@@ -2,10 +2,10 @@
 FROM node:22-slim AS css-builder
 WORKDIR /tmp
 COPY package.json package-lock.json ./
-COPY frontend/input.css frontend/input.css
-COPY frontend/index.html frontend/index.html
-# Copy JS modules (vendor/ has no Tailwind class names but is small enough to include)
-COPY frontend/js/ frontend/js/
+# Copy every frontend input, not a hand-listed subset: Tailwind scans index.html
+# and js/*.js (@source) and resolves @import "./tokens.css". Enumerating files
+# here meant a new stylesheet silently broke the image build.
+COPY frontend/ frontend/
 RUN npm ci && npm run build:css
 
 # ── Stage 2: Python runtime ──────────────────────────────────────────────────
