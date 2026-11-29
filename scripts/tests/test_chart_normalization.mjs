@@ -40,12 +40,14 @@ globalThis.getComputedStyle = () => ({ getPropertyValue: () => '#123456' });
 
 const { state } = await import('../../frontend/js/state.js');
 const {
-  normalizeCardValue, cardZoneBounds, CARD_NORM_PAD, CARD_NORM_SPAN,
+  normalizeCardValue, cardZoneBounds, cardZonesPlugin, CARD_NORM_PAD, CARD_NORM_SPAN,
 } = await import('../../frontend/js/chart-plugins.js');
 const {
   normalizeCardSeries, _buildDatasets, _transformModalBuckets, formatTooltipItem, _calculateBuckets,
 } = await import('../../frontend/js/chart-helpers.js');
-const { trendDelta } = await import('../../frontend/js/format.js');
+const {
+  trendDelta, fmtScore, fmtMsCompact, fmtMsCompactPlain, fmtLatency,
+} = await import('../../frontend/js/format.js');
 
 // Mirrors config/app.yaml color_thresholds (the shape /api/config ships).
 state.colorThresholds = {
@@ -127,30 +129,75 @@ test('_buildDatasets: both speed series read "up = better"', () => {
     'TTFT must fall as TTFT rises (200ms plots above 5000ms)');
 });
 
-test('cardZoneBounds: bands and points share one helper and one direction', () => {
-  const tpsCfg = state.colorThresholds.tps;
-  const ttftCfg = state.colorThresholds.ttft;
+// Drive the real painter with a fake chart. Bands are filled in tier order, so
+// calls[i] is the painted rectangle for tier i and its `y` is the top pixel.
+function paintCardBands(view, bucketKey, values) {
+  const calls = [];
+  const ctx = {
+    save() {}, restore() {}, beginPath() {}, rect() {}, clip() {},
+    createLinearGradient() { return { addColorStop() {} }; },
+    fillRect(x, y, w, h) { calls.push({ x, y, w, h }); },
+  };
+  const top = 0, bottom = 100;
+  const pixelFor = (v) => bottom - v * (bottom - top);
+  const chart = {
+    _view: view,
+    _full: false,
+    _buckets: values.map(v => ({ [bucketKey]: v })),
+    chartArea: { left: 0, right: 100, top, bottom },
+    scales: { y: { getPixelForValue: pixelFor } },
+    ctx,
+  };
+  cardZonesPlugin.beforeDatasetsDraw(chart);
+  return { calls, pixelFor };
+}
 
-  const tpsZones = cardZoneBounds(tpsCfg, 10, 200);
-  assert.equal(tpsZones.length, 5);
-  assert.equal(tpsZones[0].upper, Infinity);
-  closeTo(tpsZones[1].lower, normalizeCardValue(50, 10, 200, true));
-  closeTo(tpsZones[1].upper, normalizeCardValue(100, 10, 200, true));
+test('card tier bands agree with the plotted direction (pixel order)', () => {
+  // One representative value per tier, best first. The domain is their min/max.
+  const cases = [
+    { view: 'speed', bucket: 'tps', cfgKey: 'tps', values: [150, 70, 40, 20, 5] },
+    { view: 'health', bucket: 'ttft', cfgKey: 'ttft', values: [500, 2000, 4000, 7000, 11000] },
+    { view: 'consistency', bucket: 'p99', cfgKey: 'raw_p99_itl_ms', values: [10, 50, 100, 300, 800] },
+  ];
 
-  const ttftZones = cardZoneBounds(ttftCfg, 500, 12000);
-  assert.equal(ttftZones[0].lower, -Infinity);
-  closeTo(ttftZones[2].lower, normalizeCardValue(3000, 500, 12000, false));
-  closeTo(ttftZones[2].upper, normalizeCardValue(5000, 500, 12000, false));
+  for (const { view, bucket, cfgKey, values } of cases) {
+    const cfg = state.colorThresholds[cfgKey];
+    const hib = cfg.higher_is_better;
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const { calls, pixelFor } = paintCardBands(view, bucket, values);
+    const yFor = (v) => pixelFor(normalizeCardValue(v, min, max, hib));
 
-  // A value one step better than the threshold plots above the band boundary,
-  // and one step worse plots below it, for both directions.
-  const tpsBoundary = tpsZones[1].lower;
-  assert.ok(normalizeCardValue(51, 10, 200, true) > tpsBoundary);
-  assert.ok(normalizeCardValue(49, 10, 200, true) < tpsBoundary);
+    assert.equal(calls.length, 5, `${view}: expected 5 painted bands`);
+    for (let i = 1; i < calls.length; i++) {
+      assert.ok(calls[i].y > calls[i - 1].y,
+        `${view}: band ${i} must sit below band ${i - 1} (${calls[i - 1].y} -> ${calls[i].y})`);
+    }
 
-  const ttftBoundary = ttftZones[2].lower;
-  assert.ok(normalizeCardValue(2999, 500, 12000, false) > ttftBoundary);
-  assert.ok(normalizeCardValue(3001, 500, 12000, false) < ttftBoundary);
+    // Each representative point must fall inside its own tier's painted band.
+    for (let i = 0; i < values.length; i++) {
+      const y = yFor(values[i]);
+      const band = calls[i];
+      assert.ok(y >= band.y - 1e-6 && y <= band.y + band.h + 1e-6,
+        `${view}: ${values[i]} (y=${y}) must land in band ${i} [${band.y}, ${band.y + band.h}]`);
+    }
+
+    // One step better than a threshold plots above its band boundary; one step
+    // worse plots below it.
+    for (let i = 0; i < cfg.thresholds.length - 1; i++) {
+      const t = cfg.thresholds[i];
+      const boundaryY = calls[i + 1].y;
+      const better = hib ? t + 1 : t - 1;
+      const worse = hib ? t - 1 : t + 1;
+      assert.ok(yFor(better) < boundaryY,
+        `${view}: ${better} (better than ${t}) must plot above boundary ${boundaryY}`);
+      assert.ok(yFor(worse) > boundaryY,
+        `${view}: ${worse} (worse than ${t}) must plot below boundary ${boundaryY}`);
+    }
+
+    assert.ok(yFor(values[0]) < yFor(values[4]),
+      `${view}: the best tier must plot above the worst tier`);
+  }
 
   assert.throws(() => cardZoneBounds({ thresholds: [1, 0] }, 0, 10), TypeError);
 });
@@ -205,22 +252,52 @@ test('_calculateBuckets: corrupt cache is replaced, width change recomputes', ()
   window.innerWidth = 1000;
 
   localStorage.setItem(KEY, 'abc');
-  assert.equal(_calculateBuckets('modal'), 66);
+  assert.equal(_calculateBuckets(), 66);
   assert.deepEqual(JSON.parse(localStorage.getItem(KEY)), { w: 1000, n: 66 });
 
   localStorage.setItem(KEY, JSON.stringify({ w: 1000, n: 33 }));
-  assert.equal(_calculateBuckets('modal'), 33, 'valid cache must be reused');
+  assert.equal(_calculateBuckets(), 33, 'valid cache must be reused');
 
   window.innerWidth = 400;
-  assert.equal(_calculateBuckets('modal'), 26, 'viewport change must recompute');
+  assert.equal(_calculateBuckets(), 26, 'viewport change must recompute');
   assert.deepEqual(JSON.parse(localStorage.getItem(KEY)), { w: 400, n: 26 });
 
   localStorage.setItem(KEY, JSON.stringify({ w: 400, n: 9999 }));
-  assert.equal(_calculateBuckets('modal'), 26, 'out-of-bounds count must be replaced');
+  assert.equal(_calculateBuckets(), 26, 'out-of-bounds count must be replaced');
 
   localStorage.setItem(KEY, JSON.stringify({ w: 400, n: 33 }));
-  assert.equal(_calculateBuckets('modal'), 33);
-  assert.equal(_calculateBuckets('modal', true), 26, 'force must bypass the cache');
+  assert.equal(_calculateBuckets(), 33);
+  assert.equal(_calculateBuckets(true), 26, 'force must bypass the cache');
+});
+
+test('fmtScore: composite scores use points, never percent', () => {
+  const html = fmtScore(71.5);
+  assert.ok(html.startsWith('72'), `expected 72 points, got ${html}`);
+  assert.ok(html.includes('>pts</span>'), `expected pts unit, got ${html}`);
+  assert.ok(!html.includes('%'), `score must not render a percent sign: ${html}`);
+  assert.equal(fmtScore(null), '--');
+});
+
+test('sub-millisecond formatting keeps nonzero precision', () => {
+  const cases = [
+    [0.005, '0.005'],
+    [0.02, '0.02'],
+    [0.5, '0.50'],
+    [1, '1'],
+    [1.4, '1'],
+    [120, '120'],
+  ];
+  for (const [value, expected] of cases) {
+    assert.equal(fmtMsCompactPlain(value, 1), `${expected}ms`, `plain ${value}ms`);
+    assert.equal(
+      fmtMsCompact(value, 1),
+      `${expected}<span class="text-xs font-normal text-text-faint">ms</span>`,
+      `compact ${value}ms`,
+    );
+  }
+  assert.equal(fmtLatency(0.02), '0.02ms');
+  assert.equal(fmtMsCompactPlain(0, 1), '0ms');
+  assert.equal(fmtMsCompactPlain(0.0004, 1), '<0.001ms');
 });
 
 test('trendDelta: every unit keeps a real nonzero change visible', () => {

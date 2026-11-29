@@ -594,6 +594,19 @@ class _ITLStats:
     stall_metrics: dict
 
 
+def _round_itl_ms(value: float | None) -> float | None:
+    """Round an ITL millisecond summary without erasing sub-millisecond signal.
+
+    At or above 1 ms one decimal is enough. Below it, three decimals keep a
+    0.005 or 0.02 ms median visible; rounding those to 0.0 destroyed the
+    headlined value for very fast providers. This is the single rule for every
+    ITL millisecond field returned by ``_compute_itl_statistics``.
+    """
+    if value is None:
+        return None
+    return round(value, 1) if abs(value) >= 1.0 else round(value, 3)
+
+
 def _compute_itl_statistics(
     model_label: str,
     token_times: list[float],
@@ -695,12 +708,12 @@ def _compute_itl_statistics(
     effective_p99_itl_ms: float | None = None
 
     if raw_stat_itls:
-        raw_avg_itl_ms = round(sum(raw_stat_itls) / len(raw_stat_itls), 2)
+        raw_avg_itl_ms = _round_itl_ms(sum(raw_stat_itls) / len(raw_stat_itls))
         sorted_raw = sorted(raw_stat_itls)
         mid = len(sorted_raw) // 2
         raw_median_itl_ms = sorted_raw[mid] if len(sorted_raw) % 2 else (sorted_raw[mid - 1] + sorted_raw[mid]) / 2
 
-        _raw_p99 = round(percentile(sorted_raw, 99), 1)
+        _raw_p99 = _round_itl_ms(percentile(sorted_raw, 99))
 
         jitter_source = network_jitter_ms
         _raw_shrinkage: float | None = None
@@ -715,19 +728,19 @@ def _compute_itl_statistics(
         if _raw_shrinkage is not None and raw_median_itl_ms > 0 and len(raw_stat_itls) >= 10:
             adjusted_raw = [raw_median_itl_ms + _raw_shrinkage * (itl - raw_median_itl_ms) for itl in raw_stat_itls]
             sorted_adjusted_raw = sorted(adjusted_raw)
-            raw_p99_itl_ms = round(percentile(sorted_adjusted_raw, 99), 1)
-            raw_avg_itl_ms = round(sum(adjusted_raw) / len(adjusted_raw), 2)
-            raw_max_itl_ms_out = round(raw_median_itl_ms + _raw_shrinkage * (raw_max_itl_ms - raw_median_itl_ms), 1)
+            raw_p99_itl_ms = _round_itl_ms(percentile(sorted_adjusted_raw, 99))
+            raw_avg_itl_ms = _round_itl_ms(sum(adjusted_raw) / len(adjusted_raw))
+            raw_max_itl_ms_out = _round_itl_ms(raw_median_itl_ms + _raw_shrinkage * (raw_max_itl_ms - raw_median_itl_ms))
         else:
             raw_p99_itl_ms = _raw_p99
-            raw_max_itl_ms_out = round(raw_max_itl_ms, 1)
+            raw_max_itl_ms_out = _round_itl_ms(raw_max_itl_ms)
 
     if stat_itls:
         _eff_sorted = sorted(stat_itls)
         _eff_mid = len(_eff_sorted) // 2
         _eff_median = _eff_sorted[_eff_mid] if len(_eff_sorted) % 2 else (_eff_sorted[_eff_mid - 1] + _eff_sorted[_eff_mid]) / 2
-        _eff_avg = round(sum(stat_itls) / len(stat_itls), 2)
-        _eff_p99 = round(percentile(_eff_sorted, 99), 1)
+        _eff_avg = _round_itl_ms(sum(stat_itls) / len(stat_itls))
+        _eff_p99 = _round_itl_ms(percentile(_eff_sorted, 99))
 
         jitter_source = network_jitter_ms
         _eff_shrinkage: float | None = None
@@ -740,7 +753,7 @@ def _compute_itl_statistics(
         if _eff_shrinkage is not None and _eff_median > 0 and len(stat_itls) >= 10:
             _adjusted_eff = [_eff_median + _eff_shrinkage * (itl - _eff_median) for itl in stat_itls]
             _sorted_adjusted_eff = sorted(_adjusted_eff)
-            _eff_p99_adjusted = round(percentile(_sorted_adjusted_eff, 99), 1)
+            _eff_p99_adjusted = _round_itl_ms(percentile(_sorted_adjusted_eff, 99))
             if _eff_median >= 1.0:
                 effective_itl_tail_ratio = round(_eff_p99_adjusted / _eff_median, 2)
             elif _eff_avg is not None and _eff_avg > 0:
@@ -763,16 +776,16 @@ def _compute_itl_statistics(
             effective_itl_tail_ratio = min(effective_itl_tail_ratio, 100.0)
 
         if _eff_shrinkage is not None and _eff_median > 0 and len(stat_itls) >= 10:
-            effective_median_itl_ms = round(_eff_median, 1)
-            effective_avg_itl_ms = round(_eff_median + _eff_shrinkage * (_eff_avg - _eff_median), 1)
+            effective_median_itl_ms = _round_itl_ms(_eff_median)
+            effective_avg_itl_ms = _round_itl_ms(_eff_median + _eff_shrinkage * (_eff_avg - _eff_median))
             effective_p99_itl_ms = _eff_p99_adjusted
         else:
-            effective_median_itl_ms = round(_eff_median, 1) if _eff_median else None
-            effective_avg_itl_ms = round(_eff_avg, 1) if _eff_avg else None
-            effective_p99_itl_ms = round(_eff_p99, 1) if _eff_p99 else None
+            effective_median_itl_ms = _round_itl_ms(_eff_median) if _eff_median else None
+            effective_avg_itl_ms = _round_itl_ms(_eff_avg) if _eff_avg else None
+            effective_p99_itl_ms = _round_itl_ms(_eff_p99) if _eff_p99 else None
 
     if raw_max_itl_ms_out is None:
-        raw_max_itl_ms_out = round(raw_max_itl_ms, 1) if raw_itls else None
+        raw_max_itl_ms_out = _round_itl_ms(raw_max_itl_ms) if raw_itls else None
 
     _SHRINKAGE_MIN = 0.01
     _shrinkage_ok = shrinkage_factor is None or shrinkage_factor > _SHRINKAGE_MIN
@@ -784,7 +797,7 @@ def _compute_itl_statistics(
         stall_count=stall_count,
         hiccup_count=hiccup_count,
         raw_max_itl_ms=raw_max_itl_ms_out,
-        raw_median_itl_ms=round(raw_median_itl_ms, 1) if raw_median_itl_ms is not None else None,
+        raw_median_itl_ms=_round_itl_ms(raw_median_itl_ms),
         raw_avg_itl_ms=raw_avg_itl_ms,
         raw_p99_itl_ms=raw_p99_itl_ms,
         effective_median_itl_ms=effective_median_itl_ms,
@@ -1054,35 +1067,78 @@ def compute_stream_metrics(
 # Fallback for raw (possibly truncated) HTTP error bodies that are not valid
 # JSON. The structured walk below is preferred because it returns the real
 # string instead of JSON-escaped text.
+_REQUEST_ID_MAX_LEN = 256
 _REQUEST_ID_RE = re.compile(
-    r'"(?:id|request_id|req_id|request-id)"\s*:\s*"([^"]{1,256})"',
+    rf'"(?:id|request_id|req_id|request-id)"\s*:\s*"([^"]{{1,{_REQUEST_ID_MAX_LEN}}})"',
     re.IGNORECASE,
 )
 
 _REQUEST_ID_KEYS = ("request_id", "req_id", "request-id")
 
 
-def _find_request_id(value) -> str | None:
-    """Walk a parsed JSON structure for a request id, including nested error.
+def _clean_request_id(candidate) -> str | None:
+    """Validate a provider request id before it can reach SQLite or orjson.
+
+    ``json.loads`` accepts lone surrogates (``"req\\ud800id"``); sqlite3 then
+    raises ``UnicodeEncodeError`` on insert and orjson raises ``TypeError``.
+    A failed batch write is re-queued, so one bad id stopped every model from
+    persisting until restart.
+
+    A candidate must be a string, non-empty after surrounding whitespace is
+    stripped (interior newlines are kept), and UTF-8 encodable. Accepted values
+    are truncated to the raw-body regex bound. Non-strings and unusable values
+    return ``None``.
+    """
+    if not isinstance(candidate, str):
+        return None
+    candidate = candidate.strip()
+    if not candidate:
+        return None
+    try:
+        candidate.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return candidate[:_REQUEST_ID_MAX_LEN]
+
+
+def _scan_request_id(value) -> tuple[str | None, bool]:
+    """Walk parsed JSON for a usable request id.
+
+    Returns ``(id, saw_key)``. ``saw_key`` records that a request-id key was
+    present even when its value was unusable, so the raw-body fallback cannot
+    resurrect an escaped surrogate as if it were a real id.
 
     Bare ``id`` is deliberately ignored here: in SSE chunks it is the OpenAI
     completion id, not a request id.
     """
     if isinstance(value, dict):
+        saw_key = False
         for key in _REQUEST_ID_KEYS:
-            candidate = value.get(key)
-            if isinstance(candidate, str) and candidate:
-                return candidate
+            if key in value:
+                saw_key = True
+                found = _clean_request_id(value[key])
+                if found:
+                    return found, True
         for nested in value.values():
-            found = _find_request_id(nested)
+            found, nested_saw = _scan_request_id(nested)
             if found:
-                return found
-    elif isinstance(value, list):
+                return found, True
+            saw_key = saw_key or nested_saw
+        return None, saw_key
+    if isinstance(value, list):
+        saw_key = False
         for nested in value:
-            found = _find_request_id(nested)
+            found, nested_saw = _scan_request_id(nested)
             if found:
-                return found
-    return None
+                return found, True
+            saw_key = saw_key or nested_saw
+        return None, saw_key
+    return None, False
+
+
+def _find_request_id(value) -> str | None:
+    """Return the first usable request id in a parsed JSON structure."""
+    return _scan_request_id(value)[0]
 
 
 def _extract_request_id(body: str) -> str | None:
@@ -1091,11 +1147,15 @@ def _extract_request_id(body: str) -> str | None:
     except (TypeError, ValueError):
         parsed = None
     if parsed is not None:
-        found = _find_request_id(parsed)
+        found, saw_key = _scan_request_id(parsed)
         if found:
             return found
+        if saw_key:
+            # The structured id exists but is unusable (surrogate, empty, ...).
+            # Do not let the raw-text fallback return its escaped form.
+            return None
     m = _REQUEST_ID_RE.search(body[:2000])
-    return m.group(1) if m else None
+    return _clean_request_id(m.group(1)) if m else None
 
 
 def _extract_request_id_from_chunk(chunk: dict) -> str | None:
@@ -1310,9 +1370,11 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                                                        write=httpx_safety,
                                                        pool=30)) as resp:
                 status_code = resp.status_code
-                _request_id = (resp.headers.get("x-request-id")
-                               or resp.headers.get("request-id")
-                               or resp.headers.get("x-stainless-request-id"))
+                _request_id = _clean_request_id(
+                    resp.headers.get("x-request-id")
+                    or resp.headers.get("request-id")
+                    or resp.headers.get("x-stainless-request-id")
+                )
                 if status_code != 200:
                     body_text = (await resp.aread()).decode()[:2000]
                     error, error_trace = format_api_error(status_code, body_text)

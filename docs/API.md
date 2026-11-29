@@ -35,7 +35,7 @@ ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation 
   - [DELETE /api/push/subscribe](#delete-apipushsubscribe) - Unsubscribe from web push
   - [PUT /api/push/preferences](#put-apipushpreferences) - Update notification preferences
   - [POST /api/push/test](#post-apipushtest) - Send a test push notification
-  - [GET /api/push/validate](#get-apipushvalidate) - Validate push endpoint registration
+  - [GET /api/push/validate](#get-apipushvalidate) - Validate push subscription for a client
 - [Health](#health) - Readiness and liveness probes
   - [GET /health](#get-health) - Readiness probe (provider-dependent)
   - [GET /livez](#get-livez) - Liveness probe (process-only)
@@ -55,13 +55,13 @@ Get model metrics and chart data. Operates in two modes:
 | Parameter | Type | Required | Default | Enum | Description |
 |-----------|------|----------|---------|------|-------------|
 | `model` | string | no | - | - | Model key (`Provider::model_id`). Triggers single-model mode. Max 256 chars. |
-| `type` | string | no | `card` | `card`, `modal`, `history` | Response type (requires `model`). |
+| `type` | string | no | none (collection mode) | `card`, `modal`, `history` | Response type; requires `model`. Without `model`, omitting `type` selects collection mode and supplying any `type` is a 400. Defaults to `card` when `model` is present. |
 | `since` | number | no | - | - | Unix epoch (float) - only results at or after this timestamp. |
 | `until` | number | no | - | - | Unix epoch (float) - only results before this timestamp. |
 | `before` | number | no | - | - | Unix epoch (float) - history pagination cursor (return rows before this timestamp). |
 | `buckets` | integer | no | 20 | - | Number of chart buckets for `card`/`modal` types (single-model mode). |
 | `test_type` | string | no | `benchmark` | `benchmark`, `health` | Filter chart data by test type. |
-| `view` | string | no | `speed` | `speed`, `consistency`, `scores`, `health` | Chart view for `card`/`modal` types. |
+| `view` | string | no | `speed` | `speed`, `consistency`, `scores`, `health` | Chart view for `card`/`modal` types. Card charts support only `speed`, `consistency`, and `scores`; `health` is modal-only. |
 | `providers` | string | no | - | - | Comma-separated provider names to filter collection-mode results. Max 512 chars. |
 | `detail_providers` | string | no | - | - | Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only. |
 | `card_buckets` | string | no | - | `1` | Set to `1` to include pre-computed card chart buckets in collection-mode response. |
@@ -148,7 +148,7 @@ curl http://localhost:8080/api/metrics
 | `degraded_since` | number | Present only when non-null and not archived; Unix epoch when degradation started. |
 | `tps_degraded_since` | number | Present only when non-null and not archived. |
 | `ttft_degraded_since` | number | Present only when non-null and not archived. |
-| `card_buckets` | object | Present only with `card_buckets=1`; pre-computed card charts keyed `shared`, `speed`, `consistency`, `scores`, `health`. |
+| `card_buckets` | object | Present only with `card_buckets=1`; pre-computed card charts keyed `shared` plus one key per card view: `speed`, `consistency`, `scores`. `health` is not emitted (card charts are benchmark-only). |
 
 **`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`; `change` is the absolute delta in `unit` (`pts` for scores); `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped.
 
@@ -231,7 +231,7 @@ curl http://localhost:8080/api/config
   "last_run_ago_seconds": 13,
   "next_run_in_seconds": 1,
   "color_thresholds": {"tiers": [...], "uptime": {...}, "tps": {...}},
-  "time_ranges": [{"key": "4h", "label": "4h"}, ...],
+  "time_ranges": [{"key": "12h", "label": "12h"}, ...],
   "status_values": ["online", "degraded", "error", "unknown"],
   "test_types": ["benchmark", "health", "audit", "probe"],
   "chart_views": ["speed", "consistency", "scores", "health"],
@@ -395,7 +395,11 @@ curl http://localhost:8080/api/vapid-key
 
 ### POST /api/push/subscribe
 
-Subscribe to web push notifications. Rate-limited (default 20/min per IP). Returns 409 if the endpoint is already registered to a different `client_id`.
+Subscribe to web push notifications. Rate-limited (default 20/min per IP). Returns 409 if the endpoint is already registered to a different `client_id` (unless the stored key material still matches, which reclaims it).
+
+This route upserts exactly one endpoint. It never deletes another row: a refreshed subscription (`pushsubscriptionchange`) carries new keys that cannot prove ownership of the old one, so the stale row is removed later by delivery failure (410/404/403/401) or by the retention purge. `keys.auth` and `keys.p256dh` are validated and stored in canonical base64url form (padding is normalized away), so both spellings of the same key identify the same subscription.
+
+**Storage bounds** (`notifications.push` in `app.yaml`): a client keeps at most `max_per_client` rows (least-recently-active are trimmed in the same transaction), and the table holds at most `max_total` rows. When the table is full, rows inactive for `retention_days` are evicted first; if it is still full the request is rejected with 503 rather than evicting a recently active subscriber.
 
 **Request body** - `PushSubscribeBody`:
 
@@ -405,15 +409,15 @@ Subscribe to web push notifications. Rate-limited (default 20/min per IP). Retur
 | `keys.p256dh` | string | yes | P-256 public key (base64url, 65 bytes, validated on the P-256 curve) |
 | `keys.auth` | string | yes | Auth secret (base64url, 16 bytes) |
 | `client_id` | string | yes | Client identifier (from localStorage) |
-| `prefs` | object\|null | no | Notification preferences dict (validated server-side via `sanitize_prefs`) |
+| `prefs` | object\|null | no | Notification preferences dict (validated server-side via `sanitize_prefs`, max 32 KB serialized) |
 
 **Responses**:
 - `200`: Subscribed/updated.
 - `400`: Invalid endpoint, keys, or client_id.
 - `409`: Endpoint already registered to another client.
 - `429`: Rate limited.
-- `503`: Push not available.
-- `422`: Validation error.
+- `422`: Validation error (including prefs over 32 KB).
+- `503`: Push not available, or the subscription table is at `max_total` with every row still active.
 
 **Example**:
 ```bash
@@ -429,18 +433,19 @@ curl -X POST http://localhost:8080/api/push/subscribe \
 
 ### DELETE /api/push/subscribe
 
-Unsubscribe from web push. When `client_id` is provided, deletes ALL subscriptions for that client (bulk unsubscribe). Rate-limited with the subscribe bucket. Returns a constant `{"ok": true}` regardless of whether a subscription was removed, so it cannot be used as an existence oracle.
+Unsubscribe from web push. Without `client_id` the endpoint URL itself is the bearer secret. With `client_id` the request must also carry the `auth` secret of a subscription the caller owns, so a guessed 32-bit `client_id` cannot silently mute a subscriber. Rate-limited with the subscribe bucket. Returns a constant `{"ok": true}` for every well-formed success, wrong-auth, and unknown-subscription case, so it cannot be used as an existence oracle.
 
 **Request body** - `PushUnsubscribeBody`:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `endpoint` | string\|null | no | Push endpoint URL to remove |
-| `client_id` | string\|null | no | Client identifier - if present, removes ALL subscriptions for this client |
+| `client_id` | string\|null | no | Client identifier - if present, removes the subscriptions this `auth` proves ownership of |
+| `auth` | string\|null | with `client_id` | Subscription auth secret (base64url, 16 bytes, canonicalized) - ownership proof |
 
 **Responses**:
 - `200`: `{"ok": true}` (always, when the request is well-formed).
-- `400`: Missing both `endpoint` and `client_id`.
+- `400`: Missing both `endpoint` and `client_id`, or invalid `auth` with `client_id`.
 - `429`: Rate limited.
 - `422`: Validation error.
 
@@ -448,7 +453,7 @@ Unsubscribe from web push. When `client_id` is provided, deletes ALL subscriptio
 ```bash
 curl -X DELETE http://localhost:8080/api/push/subscribe \
   -H "Content-Type: application/json" \
-  -d '{"endpoint": "https://fcm.googleapis.com/fcm/send/..."}'
+  -d '{"client_id": "c_1a2b3c4d", "auth": "q1w2e3r4t5y6u7i8o9p0"}'
 ```
 
 ### PUT /api/push/preferences
@@ -465,9 +470,9 @@ the same `{"ok": true}` body; the route is not an existence oracle.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `prefs` | object | yes | Notification preferences (validated server-side via `sanitize_prefs`) |
-| `client_id` | string\|null | no | Client identifier - if present, updates ALL subscriptions for this client |
-| `auth` | string\|null | with `client_id` | Subscription auth secret (base64url, 16 bytes) - ownership proof |
+| `prefs` | object | yes | Notification preferences (validated server-side via `sanitize_prefs`, max 32 KB serialized) |
+| `client_id` | string\|null | no | Client identifier - if present, updates the subscriptions this `auth` proves ownership of |
+| `auth` | string\|null | with `client_id` | Subscription auth secret (base64url, 16 bytes) - ownership proof, canonicalized before comparison |
 | `endpoint` | string\|null | no | Push endpoint URL (used if `client_id` is absent) |
 
 **Responses**:
@@ -510,21 +515,20 @@ curl -X POST http://localhost:8080/api/push/test \
 
 ### GET /api/push/validate
 
-Validate push endpoint registration. Requires both `client_id` and `endpoint` - returns `{"valid": false}` without `client_id` (blocks endpoint enumeration).
+Check whether this client still has a push subscription. Validates by `client_id` alone: a push endpoint URL is a bearer capability (anyone holding it can have messages delivered to that browser), so it is never accepted or read by this route. Returns `{"valid": false}` without `client_id` (blocks enumeration).
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `endpoint` | string | no | `""` | Push endpoint URL (from the browser's `PushSubscription`). Max 2048 chars. |
 | `client_id` | string | no | `""` | Client identifier (generated by the frontend, stored in localStorage). Max 64 chars. |
 
 **Responses**:
-- `200`: `{"valid": true\|false}` - `true` only if subscription exists AND `client_id` matches.
+- `200`: `{"valid": true\|false}` - `true` iff at least one subscription row exists for `client_id`.
 - `429`: Rate limited.
 - `422`: Validation error.
 
 **Example**:
 ```bash
-curl "http://localhost:8080/api/push/validate?endpoint=https://...&client_id=c_a1b2c3d4"
+curl "http://localhost:8080/api/push/validate?client_id=c_a1b2c3d4"
 ```
 ```json
 {"valid": true}

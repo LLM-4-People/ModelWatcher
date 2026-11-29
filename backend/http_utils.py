@@ -25,6 +25,12 @@ GLOBAL_RATE_LIMIT_KEY = "_g"
 # per request, and a log record only needs the first few hundred characters.
 MAX_SINGLE_LINE_LEN = 512
 
+# Query bounds shared by the FastAPI parameter declarations in main.py (the
+# documented contract) and the request-side validators in routes.py (the
+# enforced contract), so the two can never drift apart.
+MAX_BUCKETS = 500
+MAX_HISTORY_LIMIT = 5000
+
 # Characters in these Unicode categories can split a log line (Zl/Zp), hide or
 # reorder text (Cf), or drive a terminal (Cc: ESC, NUL, C1). http_utils owns
 # this set because it is a leaf module: importing backend.state here would

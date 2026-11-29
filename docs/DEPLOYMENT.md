@@ -299,19 +299,27 @@ docker compose -f compose.modelwatcher.yaml up -d
 
 ### Image tags
 
-`.github/workflows/docker-publish.yml` builds from the commit CI verified
-(`github.event.workflow_run.head_sha`), not from the default-branch head at run
-time, and applies `sha-<commit>` with that same commit. Published tags:
+`.github/workflows/docker-publish.yml` builds the commit CI verified
+(`github.event.workflow_run.head_sha` for a `workflow_run`, `github.sha`
+otherwise), not from the default-branch head at run time, and applies
+`sha-<commit>` with that same commit. Published tags:
 
 | Trigger | Tags pushed |
 |---------|-------------|
-| CI success on `main` (`workflow_run`) | `latest`, `sha-<commit>` |
-| `v*` release tag push | `<tag>` (e.g. `v1.4.0`), `sha-<commit>` |
-| manual dispatch | `latest`, `sha-<commit>` |
+| CI success on `main` (`workflow_run`) **and that commit is still the remote `main` head** | `latest`, `sha-<commit>` |
+| `v*.*.*` release tag push | `<tag>` (e.g. `v1.4.0`), `sha-<commit>` |
+| manual dispatch on `refs/heads/main` at the current head | `latest`, `sha-<commit>` |
+| manual dispatch on any other ref, or a stale CI re-run | `sha-<commit>` (plus `<tag>` for a tag ref) |
 
-Release-tag builds do not wait for CI and do not move `latest`; `latest` only
-follows `main`. Pin a deployment with `image: ghcr.io/llm-4-people/modelwatcher:v1.4.0`
-or a `sha-<commit>` tag when you need the exact tested commit.
+`latest` is pushed only when the ref is exactly `refs/heads/main` *and*
+`SOURCE_SHA` equals the current remote `main` head; otherwise the run still
+publishes its `sha-` tag and records the skipped `latest` in the job summary, so
+a re-run of an old CI run can never move `latest` backwards. Release-tag builds
+and manual dispatches do not wait for CI. Tag pushes bypass CI by design, so a
+release tag must be cut from a commit whose CI run is already green - verify the
+run for that SHA on the Actions tab before tagging. Pin a deployment with
+`image: ghcr.io/llm-4-people/modelwatcher:v1.4.0` or a `sha-<commit>` tag when
+you need the exact tested commit.
 
 ## Building from source
 

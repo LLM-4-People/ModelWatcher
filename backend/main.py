@@ -19,6 +19,7 @@ import backend.db_push
 import backend.state as st
 from backend import favicons, push_routes, routes
 from backend.config import apply_db_changes, config_watcher, reload_config
+from backend.http_utils import MAX_BUCKETS, MAX_HISTORY_LIMIT
 from backend.metrics import make_cache_entry
 from backend.middleware import ConnectionLimiterMiddleware, RequestSizeLimitMiddleware, SecurityHeadersMiddleware
 from backend.scheduler import scheduler
@@ -29,7 +30,7 @@ from backend.schemas import (
     PushUnsubscribeBody,
     PushUpdatePrefsBody,
 )
-from backend.state import TEST_BENCHMARK
+from backend.state import MAX_CLIENT_ID_LEN, MAX_MODEL_KEY_LEN, TEST_BENCHMARK
 from backend.stats import bench_only, compute_reliability_score, compute_trends
 from backend.websocket import websocket_endpoint, ws_mgr
 
@@ -46,6 +47,21 @@ def _async_exception_handler(loop, context):
     msg = context.get("message", "Unhandled exception in async task")
     exc = context.get("exception")
     st.log_error(msg, exc)
+
+
+def _probe_epoch_from_row(lpr):
+    """The probe schedule epoch a restarted process may seed from a DB row.
+
+    ``last_probe_epoch`` is the schedule's only record that a capability
+    observation happened. A failed probe parsed nothing, so restoring its
+    timestamp would defer the next attempt by a whole probe interval (24 h)
+    after a restart - the same reason the runtime writer only sets it on
+    success. ``last_probe_result`` is seeded regardless so the failure stays
+    visible in the UI.
+    """
+    if lpr and lpr.get("success") is not False:
+        return lpr.get("ts_epoch")
+    return None
 
 
 async def _startup():
@@ -115,7 +131,7 @@ async def _startup():
             last_health_success_epoch=lsh.get("ts_epoch") if lsh else None,
             last_audit_epoch=lar.get("ts_epoch") if lar else None,
             last_audit_result=lar if lar else None,
-            last_probe_epoch=lpr.get("ts_epoch") if lpr else None,
+            last_probe_epoch=_probe_epoch_from_row(lpr),
             last_probe_result=lpr if lpr else None,
             first_ts_epoch=ms.get("first_ts_epoch"),
             total_tests=ms.get("total_tests", 0),
@@ -194,6 +210,12 @@ async def _startup():
     push_routes.init_vapid()
 
     await asyncio.to_thread(push_routes.cleanup_invalid_push_subs)
+
+    stale_push_subs = await asyncio.to_thread(
+        backend.db_push.delete_stale_push_subs, st.c.notif_push_retention_days)
+    if stale_push_subs:
+        st.log.info("Startup: deleted %d stale push subscriptions (retention=%dd)",
+                    stale_push_subs, st.c.notif_push_retention_days)
 
     push_subs = await asyncio.to_thread(backend.db_push.all_push_subs)
     if push_subs:
@@ -413,18 +435,18 @@ async def _client_error(request: Request, body: ClientErrorBody):
              400: {"description": "Invalid parameter (bad type, bad time range, type without model)"},
          })
 async def _get_metrics(request: Request,
-                      model: str = Query(default=None, max_length=256, description="Model key (`Provider::model_id`). Triggers single-model mode."),
+                      model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model mode."),
                       type: str = Query(default=None, description="Response type (requires `model`).", json_schema_extra={"enum": ["card", "modal", "history"]}),
                       since: float = Query(default=None, description="Unix epoch (float) - only results at or after this timestamp."),
                       until: float = Query(default=None, description="Unix epoch (float) - only results before this timestamp."),
                       before: float = Query(default=None, description="Unix epoch (float) - history pagination cursor (return rows before this timestamp)."),
-                      buckets: int = Query(default=20, ge=1, le=500, description="Number of chart buckets for `card`/`modal` types (single-model mode)."),
+                      buckets: int = Query(default=20, ge=1, le=MAX_BUCKETS, description="Number of chart buckets for `card`/`modal` types (single-model mode)."),
                       test_type: str = Query(default="benchmark", description="Filter chart data by test type.", json_schema_extra={"enum": ["benchmark", "health"]}),
                       view: str = Query(default="speed", description="Chart view for `card`/`modal` types.", json_schema_extra={"enum": ["speed", "consistency", "scores", "health"]}),
                       providers: str = Query(default=None, max_length=512, description="Comma-separated provider names to filter collection-mode results."),
                       detail_providers: str = Query(default=None, description="Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only."),
                       card_buckets: str = Query(default=None, description="Set to `1` to include pre-computed card chart buckets in collection-mode response.", json_schema_extra={"enum": ["1"]}),
-                      limit: int = Query(default=50, ge=1, le=5000, description="Maximum history rows to return (`type=history` only)."),
+                      limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (`type=history` only)."),
                       sort: str = Query(default=None, description="Comma-separated sort keys for `type=history`. Valid keys: `time`, `ttft`, `tps`, `stalls`, `p99`, `batch`, `tail`. Prefix with `-` for descending (e.g. `-tps`).")):
     return await routes.get_metrics(request)
 
@@ -451,8 +473,8 @@ def _liveness_check():
                      "With `model`: returns latest result plus history for that model.",
          responses={400: {"description": "Invalid model key"}})
 async def _get_audit(request: Request,
-                     model: str = Query(default=None, max_length=256, description="Model key (`Provider::model_id`). Triggers single-model mode with history."),
-                     limit: int = Query(default=50, ge=1, le=5000, description="Maximum history rows to return (single-model mode)."),
+                     model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model mode with history."),
+                     limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (single-model mode)."),
                      since: float = Query(default=None, description="Unix epoch (float) - only return results at or after this timestamp.")):
     return await routes.get_audit(request)
 
@@ -465,7 +487,7 @@ async def _get_audit(request: Request,
              400: {"description": "Invalid model key"},
              404: {"description": "Model not found"},
          })
-async def _get_model_info(request: Request, model: str = Query(default=None, max_length=256, description="Model key (`Provider::model_id`). Triggers single-model detail mode."),
+async def _get_model_info(request: Request, model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model detail mode."),
                           history: int = Query(default=0, ge=0, le=1, description="Set to `1` to include probe history (single-model mode).")):
     return await routes.get_model_info(request, model, history)
 
@@ -494,18 +516,22 @@ async def _push_subscribe(request: Request, body: PushSubscribeBody):
 
 @app.delete("/api/push/subscribe", tags=["Notifications"], summary="Unsubscribe from web push",
          description="Unsubscribe. If `client_id` is provided, deletes ALL subscriptions for that client. "
-                     "Otherwise deletes the single `endpoint`.",
-         responses={400: {"description": "Missing endpoint and client_id"}})
+                     "Otherwise deletes the single `endpoint`. Rate-limited per IP.",
+         responses={
+             400: {"description": "Missing endpoint and client_id"},
+             429: {"description": "Rate limited"},
+         })
 async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
     return await push_routes.handle_push_unsubscribe(request, body)
 
 
 @app.put("/api/push/preferences", tags=["Notifications"], summary="Update notification preferences",
          description="Update notification prefs for a push subscriber. If `client_id` is provided, "
-                     "updates ALL subscriptions for that client (sync across tabs/devices). Rate-limited per IP.",
+                     "updates ALL subscriptions for that client (sync across tabs/devices). Rate-limited per IP. "
+                     "Unknown subscriptions and mismatched credentials get the same `{\"ok\": true}` response, "
+                     "so this route is not an existence oracle and never returns 404.",
          responses={
              400: {"description": "Invalid prefs or missing endpoint/client_id"},
-             404: {"description": "Unknown subscription"},
              429: {"description": "Rate limited"},
          })
 async def _push_update_prefs(request: Request, body: PushUpdatePrefsBody):
@@ -524,14 +550,14 @@ async def _push_test(request: Request, body: PushTestBody):
     return await push_routes.handle_push_test(request, body)
 
 
-@app.get("/api/push/validate", tags=["Notifications"], summary="Validate push endpoint registration",
-         description="Check whether a push endpoint is still registered for a specific client. "
-                     "Requires both `client_id` and `endpoint`. Returns `{valid: false}` without `client_id` to block enumeration.",
+@app.get("/api/push/validate", tags=["Notifications"], summary="Validate push subscription for a client",
+         description="Check whether this client still has a push subscription. Requires `client_id`; "
+                     "returns `{valid: false}` otherwise (blocks enumeration). The push endpoint is a bearer "
+                     "capability and is never accepted or read by this route.",
          responses={429: {"description": "Rate limited"}})
 async def _push_validate(request: Request,
-                         endpoint: str = Query(default="", max_length=2048, description="Push endpoint URL (from the browser's PushSubscription)."),
-                         client_id: str = Query(default="", max_length=64, description="Client identifier (generated by the frontend, stored in localStorage).")):
-    return await push_routes.handle_push_validate(request, endpoint, client_id)
+                         client_id: str = Query(default="", max_length=MAX_CLIENT_ID_LEN, description="Client identifier (generated by the frontend, stored in localStorage).")):
+    return await push_routes.handle_push_validate(request, client_id)
 
 
 @app.get("/api/notifications", tags=["Notifications"], summary="Get notification config and history",
@@ -539,7 +565,7 @@ async def _push_validate(request: Request,
                      "History is scoped by `client_id` (only notifications after subscription time) and `since` timestamp.",
          responses={400: {"description": "Invalid client_id or since parameter"}})
 def _get_notifications(since: str = Query(default=None, description="ISO 8601 datetime string - only return notifications after this timestamp."),
-                      client_id: str = Query(default=None, max_length=64, description="Client identifier. Scopes history to notifications after the client's subscription `created_at`.")):
+                      client_id: str = Query(default=None, max_length=MAX_CLIENT_ID_LEN, description="Client identifier. Scopes history to notifications after the client's subscription `created_at`.")):
     return routes.get_notifications(since, client_id)
 
 

@@ -1,7 +1,7 @@
 // Tooltip system: hover (desktop), long-press (touch), and focus support.
 // Single shared #help-tip div with content from three resolution paths:
 // data-tip-id (registered tip), data-tip (HELP dict + tier scale), or raw text.
-import { HELP, isRecentTouch, wasTouchMove, isTouchDevice } from './utils.js';
+import { HELP, isRecentTouch, wasTouchMove, isTouchDevice, logWarn, logTag } from './utils.js';
 import { tierScaleHTML } from './format.js';
 
 // Registered tooltips are keyed by a stable id (provider/model) so repeated
@@ -13,10 +13,17 @@ const _TIP_CACHE_MAX = 2000;
 const _tipHTML = new Map();
 
 function _storeTip(id, kind, value) {
-  if (!_tipHTML.has(id) && _tipHTML.size >= _TIP_CACHE_MAX) {
+  // True LRU on write: a re-registration (same id, e.g. a card refreshed by a WS
+  // update) moves the entry to the newest position. Map.set alone keeps the old
+  // insertion slot, so a hot id sits at the front and is evicted by a burst of
+  // one-off ids such as the history table's per-row tips.
+  const entry = { kind, value: value == null ? '' : String(value) };
+  if (_tipHTML.has(id)) {
+    _tipHTML.delete(id);
+  } else if (_tipHTML.size >= _TIP_CACHE_MAX) {
     _tipHTML.delete(_tipHTML.keys().next().value);
   }
-  _tipHTML.set(id, { kind, value: value == null ? '' : String(value) });
+  _tipHTML.set(id, entry);
 }
 
 /** Rich tooltip: the caller supplies trusted HTML (already escaped data). */
@@ -112,7 +119,7 @@ function copyTipText(el) {
       if (_current) _setContent(_resolveContent(_current));
       else _hide();
     }, 800);
-  }).catch(() => {});
+  }).catch(e => logWarn(logTag('Tooltip', '\u2190', 'Warn', 'Clipboard'), e));
 }
 
 export function initTooltips() {

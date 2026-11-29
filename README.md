@@ -49,7 +49,10 @@ Live instance: <https://stats.ai4fun.dev>
 ```bash
 mkdir modelwatcher && cd modelwatcher
 mkdir -p config data
+sudo chown -R 1000:1000 data
 ```
+
+The image runs as `appuser` (uid 1000), so it cannot create the SQLite database in a `data/` directory owned by another uid. See [data directory ownership](docs/DEPLOYMENT.md#the-data-directory-must-be-owned-by-uid-1000) for the rationale and alternatives.
 
 **2. Download the compose and env files**
 

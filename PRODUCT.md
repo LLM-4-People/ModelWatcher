@@ -62,7 +62,9 @@ without rebuilding the pipeline.
 - API keys arrive through environment variables referenced from `models.yaml`.
 - The dashboard is a read-only public surface by default: there are no accounts, no
   sessions, and no write APIs beyond push subscriptions and notification preferences
-  scoped to a browser-generated client id, plus the rate-limited client-error log sink.
+  scoped to a browser-generated client id, the test-push endpoint (`POST /api/push/test`,
+  which delivers a real notification to the caller's own subscription), and the
+  rate-limited client-error log sink.
 - Operators keep the tab open on a second monitor and rely on web push when they are
   away. Mobile use is real but secondary: a phone check after a push notification.
 - Tests cost real money and real rate-limit budget, so cadence, token ceilings, and

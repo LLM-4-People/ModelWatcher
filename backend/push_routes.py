@@ -31,7 +31,7 @@ from backend.state import (
     push_available,
     sanitize_prefs,
 )
-from backend.validation import validate_push_key
+from backend.validation import canonical_b64url
 
 # ── Push state ───────────────────────────────────────────────────────────────
 
@@ -136,6 +136,14 @@ def _validate_client_id_str(client_id, required=False, check_len=True) -> JSONRe
     return None
 
 
+def _canonical_key_matches(stored: str, canonical: str, expected_bytes: int, label: str) -> bool:
+    """Compare stored key material in canonical form (padding is not identity)."""
+    if not stored:
+        return False
+    stored_canonical, err = canonical_b64url(stored, expected_bytes, label)
+    return err is None and stored_canonical == canonical
+
+
 # ── VAPID init ───────────────────────────────────────────────────────────────
 
 def init_vapid():
@@ -163,13 +171,17 @@ def init_vapid():
 
 
 def cleanup_invalid_push_subs():
-    """Remove push subscriptions with invalid endpoints or keys from the database.
+    """Remove invalid push subscriptions and canonicalize stored keys.
 
     Called at startup to purge subscriptions that predate endpoint-origin
     validation and P-256 key checks (SSRF bypass, missing key validation).
+    Stored key material is also rewritten to its canonical base64url spelling:
+    every comparison uses the canonical form, so a row persisted with optional
+    padding would otherwise never match its own client again.
     """
     subs = db_push.all_push_subs()
     removed = 0
+    normalized = 0
     for sub in subs:
         endpoint = sub.get("endpoint", "")
         err_msg = _validate_push_endpoint(endpoint)
@@ -179,11 +191,21 @@ def cleanup_invalid_push_subs():
             continue
         p256dh = sub.get("keys", {}).get("p256dh", "")
         auth = sub.get("keys", {}).get("auth", "")
-        if validate_push_key(p256dh, 65, "p256dh") or validate_push_key(auth, 16, "auth"):
+        canon_p256dh, p256dh_err = canonical_b64url(p256dh, 65, "p256dh")
+        canon_auth, auth_err = canonical_b64url(auth, 16, "auth")
+        if p256dh_err or auth_err:
             db_push.delete_push_sub(endpoint)
             removed += 1
+            continue
+        if canon_p256dh != p256dh or canon_auth != auth:
+            db_push.upsert_push_sub(endpoint, canon_p256dh, canon_auth,
+                                    sub.get("client_id", ""), sub.get("prefs") or {},
+                                    sub.get("created_at") or 0.0, sub.get("last_active") or 0.0)
+            normalized += 1
     if removed:
         log.info("Cleaned up %d invalid push subscription(s)", removed)
+    if normalized:
+        log.info("Canonicalized keys for %d push subscription(s)", normalized)
 
 
 # ── Push API route handlers ──────────────────────────────────────────────────
@@ -191,10 +213,12 @@ def cleanup_invalid_push_subs():
 async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
     """POST /api/push/subscribe - Subscribe to web push notifications.
 
-    Returns 409 if the endpoint is already registered to a different client
-    (prevents endpoint hijacking) unless the key material matches (reclaim).
-    Deletes prior subscriptions for the same client_id before upserting to
-    avoid zombie subs.
+    Upserts exactly one endpoint. Returns 409 if the endpoint is already
+    registered to a different client (prevents endpoint hijacking) unless the
+    key material matches (reclaim). It never deletes another row: a refreshed
+    subscription arrives with new keys that cannot prove ownership of the old
+    one, so stale rows are removed by delivery failure (410/404/403/401) or the
+    retention purge instead of by an unauthenticated caller.
     """
     if not push_available:
         return error_response("Push not available", 503)
@@ -206,10 +230,10 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
     if err:
         return err
     keys = body.keys
-    p256dh_err = validate_push_key(keys.p256dh, 65, "p256dh")
+    p256dh, p256dh_err = canonical_b64url(keys.p256dh, 65, "p256dh")
     if p256dh_err:
         return error_response(p256dh_err, 400)
-    auth_err = validate_push_key(keys.auth, 16, "auth")
+    auth, auth_err = canonical_b64url(keys.auth, 16, "auth")
     if auth_err:
         return error_response(auth_err, 400)
     client_id = body.client_id
@@ -221,24 +245,23 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
     existing = await asyncio.to_thread(db_push.get_push_sub_on_write, endpoint)
     if existing and existing.get("client_id") != client_id:
         existing_keys = existing.get("keys", {})
-        if existing_keys.get("p256dh") == keys.p256dh and existing_keys.get("auth") == keys.auth:
+        if (_canonical_key_matches(existing_keys.get("p256dh", ""), p256dh, 65, "p256dh")
+                and _canonical_key_matches(existing_keys.get("auth", ""), auth, 16, "auth")):
             log.info("Push subscription client_id reclaimed: %s -> %s for %s",
                      _sub_hash(existing.get("client_id", "")), _sub_hash(client_id), _ep_origin(endpoint))
         else:
             return error_response("Endpoint already registered to another client", 409)
-    if client_id and not (existing and existing.get("endpoint") == endpoint):
-        try:
-            await asyncio.to_thread(db_push.delete_push_subs_by_client, client_id)
-        except Exception as e:
-            log_error("Failed to delete zombie push subs for client %s", e)
     created_at = existing.get("created_at", now) if existing else now
-    ok = await asyncio.to_thread(
-        db_push.upsert_push_sub, endpoint, keys.p256dh, keys.auth,
+    status = await asyncio.to_thread(
+        db_push.upsert_push_sub_bounded, endpoint, p256dh, auth,
         client_id, prefs, created_at, now,
+        c.notif_push_max_per_client, c.notif_push_max_total, c.notif_push_retention_days,
     )
-    if not ok:
+    if status == db_push.PUSH_SUBSCRIBE_UNAVAILABLE:
         log_error("Push subscription write failed")
         return error_response("Failed to save subscription", 500)
+    if status == db_push.PUSH_SUBSCRIBE_FULL:
+        return error_response("Push subscription limit reached", 503)
     log.info("Push subscription added: %s (client %s)", _ep_origin(endpoint), _sub_hash(client_id))
     return orjson_response({"ok": True})
 
@@ -246,8 +269,10 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
 async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
     """DELETE /api/push/subscribe - Unsubscribe from web push notifications.
 
-    If client_id is provided, deletes ALL subscriptions for that client
-    (bulk unsubscribe across tabs/devices). Otherwise deletes by endpoint.
+    With ``client_id`` the caller must also send the subscription's ``auth``
+    secret; only rows it can prove it owns are deleted. Without ``client_id``
+    the endpoint URL itself is the bearer secret. Every success, wrong-auth, and
+    unknown case returns the same ``{"ok": true}`` so this is not an oracle.
     """
     # client_id is a 32-bit device identifier, so every endpoint that accepts it
     # must be throttled; otherwise it can be guessed and used to remove another
@@ -266,7 +291,10 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
         if err:
             return err
     if client_id and len(client_id) <= MAX_CLIENT_ID_LEN:
-        deleted = await asyncio.to_thread(db_push.delete_push_subs_by_client, client_id)
+        auth, auth_err = canonical_b64url(body.auth or "", 16, "auth")
+        if auth_err:
+            return error_response(auth_err, 400)
+        deleted = await asyncio.to_thread(db_push.delete_push_subs_by_client, client_id, auth)
         if deleted > 0:
             log.info("Push subscription(s) removed: %d for client %s", deleted, _sub_hash(client_id))
     elif endpoint:
@@ -302,8 +330,7 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
         if err:
             return err
     if client_id and len(client_id) <= MAX_CLIENT_ID_LEN:
-        auth = body.auth or ""
-        auth_err = validate_push_key(auth, 16, "auth")
+        auth, auth_err = canonical_b64url(body.auth or "", 16, "auth")
         if auth_err:
             return error_response(auth_err, 400)
         await asyncio.to_thread(
@@ -365,32 +392,24 @@ async def handle_push_test(request: Request, body: PushTestBody):
         return error_response("Push delivery failed", 502)
 
 
-async def handle_push_validate(request: Request, endpoint: str = "", client_id: str = ""):
-    """GET /api/push/validate - Check whether a push endpoint is still registered for a client.
+async def handle_push_validate(request: Request, client_id: str = ""):
+    """GET /api/push/validate - Check whether this client still has a subscription.
 
-    Requires both endpoint and client_id: returning valid=false without
-    client_id blocks endpoint enumeration. Returns valid=true only when the
-    subscription exists AND the client_id matches.
+    A push endpoint URL is a bearer capability: anyone holding it can have
+    messages delivered to that browser. It must never travel in a query string
+    (proxies, CDNs, access logs, and browser history record those), so this
+    route answers from ``client_id`` alone. Every non-match returns the same
+    ``{"valid": false}`` so the route cannot enumerate registrations.
     """
     if not push_available:
         return {"valid": False}
     rl = check_rate_limit(_validate_times, client_ip(request), 60, c.notif_rate_limit_validate)
     if rl:
         return rl
-    if not endpoint or len(endpoint) > MAX_ENDPOINT_LEN:
-        return {"valid": False}
     if not client_id or len(client_id) > MAX_CLIENT_ID_LEN:
         return {"valid": False}
-    sub = await asyncio.to_thread(db_push.get_push_sub_on_write, endpoint)
-    if not sub:
-        log.debug("Push validate: unknown endpoint %s", _ep_origin(endpoint))
-        return {"valid": False}
-    if sub.get("client_id") == client_id:
-        return {"valid": True}
-    # Identical body for "unknown" and "owned by someone else" so the endpoint
-    # cannot be used to enumerate registrations.
-    log.debug("Push validate: client mismatch for %s", _ep_origin(endpoint))
-    return {"valid": False}
+    sub = await asyncio.to_thread(db_push.get_push_sub_by_client, client_id)
+    return {"valid": True} if sub else {"valid": False}
 
 
 def handle_vapid_key():

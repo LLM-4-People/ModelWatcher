@@ -3,7 +3,7 @@
 // updates on WS messages. Metric tiles render from last_test only (no fallback).
 import { state, recalcCounts, setMetrics, LS } from './state.js';
 import { slug, esc, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText } from './utils.js';
-import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, fmtNum, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML } from './format.js';
+import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtScore, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML } from './format.js';
 import { updateStatusLegend } from './help.js';
 import { observeChart, unobserveChartsInContainer, initPendingChartsInContainer, disconnectLazyChartObserver, CARD_VIEWS, getCardView, switchCardView, _fetchMetaClear, chartPhHTML } from './chart.js';
 import { fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
@@ -156,15 +156,15 @@ function _scoreItem(label, score, trend, placeholder = false) {
   const fullName = label === 'C' ? 'Consistency' : label === 'S' ? 'Speed' : 'Reliability';
   if (score == null && !placeholder) return null;
   if (placeholder) {
-    const html = `<span class="text-text-muted">${label}</span><span class="text-text-faint">--%</span>`;
-    const tipLine = `<span class="text-text-muted">${fullName}</span> <span class="text-text-muted">\u00b7</span> <span class="text-text-faint">--%</span>`;
+    const html = `<span class="text-text-muted">${label}</span><span class="text-text-faint">${fmtScore(null)}</span>`;
+    const tipLine = `<span class="text-text-muted">${fullName}</span> <span class="text-text-muted">\u00b7</span> <span class="text-text-faint">${fmtScore(null)}</span>`;
     return { html, tipLine };
   }
   const color = scoreColor(score);
   const arrow = trendArrow(trend);
   const arrowCls = trend ? trendColor(trend) : '';
   const arrowSpan = arrow ? `<span class="score-trend ${arrowCls}">${arrow}</span>` : '';
-  const html = `<span class="text-text-muted">${label}</span><span class="${color}">${fmtNum(score, 0)}</span><span class="text-text-muted">%</span>${arrowSpan}`;
+  const html = `<span class="text-text-muted">${label}</span><span class="${color}">${fmtScore(score, 0)}</span>${arrowSpan}`;
   let trendHTML = '';
   if (trend?.direction === 'improving') {
     trendHTML = ` <span class="text-tier-success">${trendDelta(trend)}</span>`;
@@ -173,7 +173,7 @@ function _scoreItem(label, score, trend, placeholder = false) {
   } else if (trend?.direction === 'stable' && trend?.unit) {
     trendHTML = ` <span class="text-text-muted">${trendDelta(trend)}</span>`;
   }
-  const tipLine = `<span class="text-text-muted">${fullName}</span> <span class="text-text-muted">\u00b7</span> <span class="${color}">${fmtNum(score, 0)}%</span>${trendHTML ? ' <span class="text-text-muted">\u00b7</span>' : ''}${trendHTML}`;
+  const tipLine = `<span class="text-text-muted">${fullName}</span> <span class="text-text-muted">\u00b7</span> <span class="${color}">${fmtScore(score, 0)}</span>${trendHTML ? ' <span class="text-text-muted">\u00b7</span>' : ''}${trendHTML}`;
   return { html, tipLine };
 }
 

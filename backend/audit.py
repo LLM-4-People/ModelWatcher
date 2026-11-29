@@ -33,6 +33,11 @@ _SUITE_CHECKS: dict[str, Callable[[], bool]] = {}
 _MAX_ERROR_LEN = 300
 _MAX_RESPONSE_LEN = 4000
 
+# How long a killed audit child gets to be reaped before we stop waiting.
+# SIGKILL cannot be ignored, so this only bounds a process stuck in
+# uninterruptible sleep; the audit result is already forfeited either way.
+_TERMINATE_WAIT_S = 5.0
+
 
 def _find_synbad_bin() -> str:
     """Resolve the SynBad binary path.
@@ -294,6 +299,40 @@ def _parse_synbad_output(stdout: str, stderr: str) -> dict:
     }
 
 
+async def _reap_process(proc: asyncio.subprocess.Process) -> None:
+    """Kill and reap an audit child so it cannot outlive the audit task.
+
+    The single terminate path for every exit that leaves a child running:
+    timeout, cancellation (shutdown), and any error after the child spawned.
+    ``kill()`` only requests termination - ``wait()`` is what reaps the child,
+    and it must survive a repeat cancellation (the shutdown drain cancels
+    twice), so the wait task is never cancelled by our own cancellation; it is
+    only dropped after the deadline. A cancellation seen during the wait is
+    re-raised once the child is reaped.
+    """
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    reap = asyncio.ensure_future(proc.wait())
+    cancelled = False
+    deadline = time.monotonic() + _TERMINATE_WAIT_S
+    while not reap.done():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            st.log_error(f"Audit: child pid {proc.pid} not reaped within {_TERMINATE_WAIT_S}s")
+            reap.cancel()
+            break
+        try:
+            await asyncio.wait({reap}, timeout=remaining)
+        except asyncio.CancelledError:
+            cancelled = True
+    if reap.done() and not reap.cancelled() and reap.exception() is not None:
+        st.log_error(f"Audit: reaping child pid {proc.pid} failed", reap.exception())
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> dict:
     """Run SynBad eval suite via CLI subprocess."""
     if not os.path.isfile(_SYNBAD_BIN):
@@ -340,6 +379,7 @@ async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> di
     version = _get_synbad_version()
 
     start = time.monotonic()
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -349,10 +389,6 @@ async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> di
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=st.c.test_timeout)
     except TimeoutError:
-        with contextlib.suppress(Exception):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.wait()
         duration_ms = round((time.monotonic() - start) * 1000)
         return {**_ERR_BASE, "duration_ms": duration_ms, "error": "timeout",
                 "suite_version": version, "params": params}
@@ -360,6 +396,12 @@ async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> di
         duration_ms = round((time.monotonic() - start) * 1000)
         return {**_ERR_BASE, "duration_ms": duration_ms, "error": f"synbad: {exc}",
                 "suite_version": version, "params": params}
+    finally:
+        # One terminate path for every exit above: timeout, cancellation, and
+        # any error after the child spawned. A child left running would keep
+        # spending provider quota after the audit task is gone.
+        if proc is not None and proc.returncode is None:
+            await _reap_process(proc)
 
     duration_ms = round((time.monotonic() - start) * 1000)
     result = _parse_synbad_output(

@@ -10,8 +10,15 @@ on:
   # A release tag publishes a versioned image. Tag pushes do not run CI first,
   # so this deliberately bypasses the workflow_run gate (see docs/DEPLOYMENT.md).
   push:
-    tags: ["v*"]
+    tags: ["v*.*.*"]
   workflow_dispatch:
+
+# One publish per ref at a time. A newer run supersedes an older one instead of
+# racing it; the head check below still refuses to move `latest` backwards when
+# an old CI run is re-run after main has advanced.
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   REGISTRY: ghcr.io
@@ -44,10 +51,10 @@ jobs:
           ref: ${{ env.SOURCE_SHA }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to ghcr.io
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -61,10 +68,28 @@ jobs:
         run: |
           set -euo pipefail
           image="${REGISTRY}/${IMAGE_NAME_LOWER}"
+          # latest belongs to main alone. A release tag must not move it, a
+          # dispatch from a feature branch must not move it, and a re-run of an
+          # old CI run must not move it retroactively (verified against the
+          # remote head, not the ref GitHub recorded for the run).
+          latest_ok=false
+          reason=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            reason="tag build ${GITHUB_REF_NAME} never moves latest"
+          elif [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            reason="ref ${GITHUB_REF} is not refs/heads/main"
+          else
+            main_sha="$(git ls-remote origin refs/heads/main | cut -f1 || true)"
+            if [ -n "${main_sha}" ] && [ "${main_sha}" = "${SOURCE_SHA}" ]; then
+              latest_ok=true
+            else
+              reason="SOURCE_SHA ${SOURCE_SHA} is not the current main head (${main_sha:-unavailable})"
+            fi
+          fi
+
           {
             echo "tags<<TAGS_EOF"
-            # latest tracks main; a release tag must not move it backwards.
-            if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            if [ "${latest_ok}" = true ]; then
               echo "${image}:latest"
             fi
             echo "${image}:sha-${SOURCE_SHA}"
@@ -73,10 +98,16 @@ jobs:
             fi
             echo "TAGS_EOF"
           } >> "$GITHUB_OUTPUT"
-          cat "$GITHUB_OUTPUT"
+
+          if [ "${latest_ok}" = true ]; then
+            echo "Publishing \`${image}:latest\` from \`${SOURCE_SHA}\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Skipped \`latest\`: ${reason}. Publishing \`sha-${SOURCE_SHA}\` only." >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Skipped latest tag: ${reason}"
+          fi
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true

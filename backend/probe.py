@@ -379,9 +379,13 @@ def _extract_response_meta(resp: dict, is_anthropic: bool = False) -> dict:
                 meta["finish_reason"] = fr
             msg = c0.get("message", {})
             if isinstance(msg, dict):
-                if "reasoning" in msg:
+                # Mirror _detect_reasoning: a key that is present but null/empty
+                # observed nothing. Presence alone must not assert reasoning.
+                reasoning = msg.get("reasoning")
+                reasoning_content = msg.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning:
                     meta["reasoning_field"] = "reasoning"
-                elif "reasoning_content" in msg:
+                elif isinstance(reasoning_content, str) and reasoning_content:
                     meta["reasoning_field"] = "reasoning_content"
     usage = resp.get("usage", {})
     if isinstance(usage, dict):

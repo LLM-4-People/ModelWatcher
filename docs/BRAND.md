@@ -25,6 +25,7 @@ node graph.
 | `frontend/icon-48.png` | 48×48 | Header logo, simplified mark | Derived drawing |
 | `frontend/icon-192.png` | 192×192 | PWA icon, apple-touch-icon, push notification icon | Full mark |
 | `frontend/icon-512.png` | 512×512 | PWA install icon | Full mark (master) |
+| `frontend/icon-maskable-512.png` | 512×512 | PWA maskable install icon (Android) | Master, scaled and centred |
 | `frontend/badge-96.png` | 96×96 | Monochrome push badge (Android) | Separate silhouette |
 | `frontend/og-image.jpg` | 1200×630 | Open Graph / Twitter card | Composed |
 
@@ -35,10 +36,33 @@ typeset, so it cannot be misspelled.
 
 `scripts/util/check_brand_assets.py` (also run as a pytest via
 `scripts/tests/test_brand_assets.py`) enforces the contract: every referenced asset
-exists, every icon is a square PNG with fully transparent corners and an opaque centre,
-the social card is exactly 1200×630, byte budgets hold, no orphan PNG ships in
-`frontend/`, the manifest declares 192 and 512, and the Open Graph tags use absolute
+exists, every `any` icon is a square PNG with fully transparent corners and an opaque
+centre, the social card is exactly 1200×630, byte budgets hold, no orphan PNG ships in
+`frontend/`, the manifest declares 192, 512, and a maskable icon, every declared icon
+exists at its declared pixel size, the maskable icon is opaque and keeps all of its
+non-background pixels inside the 80% safe circle, and the Open Graph tags use absolute
 URLs.
+
+## Maskable icon
+
+Android masks the launcher icon into a shape of the launcher's choosing. An `any`-only
+icon is then letterboxed: the mark shrinks into a plate, and the installed app no longer
+reads as the same object as the header. `icon-maskable-512.png` exists so that cannot
+happen.
+
+- Safe zone: a centred circle of diameter 80% of the icon (radius 40%, 204.8 px at 512).
+  The launcher guarantees that circle survives; everything outside it may be cropped.
+- The variant is **derived, never redrawn**: the master is scaled with Pillow until its
+  farthest opaque pixel sits inside the circle, then centred. The mark's shape is
+  unchanged; nothing is cropped.
+- The master's farthest opaque pixel is 317 px from centre, so the tile renders at
+  323 px (63% of the canvas) and the safe-zone margin is ~4 px of breathing room.
+- Background: the icon field colour, sampled from the source corner. The master's
+  corners are transparent, so it falls back to the manifest's `background_color`
+  (Field Navy). The result is fully opaque RGB, so there is no alpha fringe at the
+  mask edge.
+- The checker measures every pixel that differs from that corner colour. One pixel
+  outside 204.8 px from centre fails the gate; scale, do not crop.
 
 ## Using the mark
 
@@ -63,7 +87,8 @@ URLs.
 The mark is an editorial asset, not a build artifact: it was produced with an image
 model (Ideogram for the mark, GPT Image 2.6 Flare for the radar background) and composed
 with Pillow. To change it, generate a new mark, re-derive the two simplified variants,
-recompose the card, then run the checker. The checker is the gate; there is no script
-that silently rewrites these files.
+re-derive the maskable variant (scale and centre, never redraw), recompose the card, then
+run the checker. The checker is the gate; there is no script that silently rewrites these
+files.
 
 Color values live in `DESIGN.md` and `frontend/input.css`; this file never restates them.

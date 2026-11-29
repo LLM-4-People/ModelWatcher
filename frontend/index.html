@@ -29,31 +29,10 @@
 <style>@font-face{font-family:'Inter Fallback';src:local('Arial');ascent-override:90.20%;descent-override:22.48%;line-gap-override:0.00%;size-adjust:107.40%}@font-face{font-family:'Inter';font-style:normal;font-weight:100 900;font-display:swap;src:url('__STATIC_PREFIX__/fonts/inter-latin-wght-normal.woff2') format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}html{background:#f8fafc;color:#0f172a;font-family:'Inter','Inter Fallback',system-ui,-apple-system,sans-serif}html.dark{background:#0c1220;color:#e2e8f0}.float-bar{position:sticky;z-index:50}header.float-bar{top:0}footer.float-bar{bottom:0}html:not(.dark) #theme-btn .icon-sun{display:none}html.dark #theme-btn .icon-moon{display:none}</style>
 <link rel="preload" href="__STATIC_PREFIX__/tailwind.min.css" as="style">
 <link rel="stylesheet" href="__STATIC_PREFIX__/tailwind.min.css">
+<!-- Token values are owned by tokens.css. Loaded after the built bundle so the
+     runtime values win even when the deployed tailwind.min.css is stale. -->
+<link rel="stylesheet" href="__STATIC_PREFIX__/tokens.css">
 <style>
-  /* Light-mode contrast tokens. Kept byte-identical to frontend/input.css by
-     scripts/tests/test_design_tokens.py; this block is the runtime owner until
-     the compiled Tailwind bundle is rebuilt on the deployment machine. */
-  :root {
-    --color-text-muted: #55606f;
-    --color-text-faint: #5b6676;
-    --chart-label-cc-tps: #0e7490;
-    --chart-label-cc-ttft: #7c3aed;
-    --chart-label-cc-uptime: #c2410c;
-    --chart-label-cc-tails: #be185d;
-    --chart-label-cc-batching: #0f766e;
-    --color-status-online: #15803d;
-    --color-status-degraded: #b45309;
-    --color-status-error: #b91c1c;
-    --color-status-testing: #0f766e;
-    --color-tier-success: #15803d;
-    --color-tier-warn: #b45309;
-    --color-tier-teal: #0f766e;
-    --color-notif-offline: #b91c1c;
-    --color-notif-recovered: #15803d;
-    --color-notif-degraded: #b45309;
-    --color-notif-added: #0f766e;
-    --color-notif-removed: #be185d;
-  }
   body { font-variant-numeric: tabular-nums; }
   [id^="chart-ph-"] { color: var(--color-text-muted); font-size: 11px; }
   @keyframes fade-in { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
@@ -183,8 +162,10 @@
   }
   .provider-toggle:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }
   .provider-archived { box-shadow: inset 3px 0 0 var(--color-surface-400); }
-  .provider-archived .provider-header { opacity: .6; transition: opacity .15s ease; }
-  .provider-archived .provider-header:hover { opacity: 1; }
+  /* Dim by colour, never opacity: opacity multiplies every descendant's text
+     colour against the page background (the archived chip fell to 2.48:1). */
+  .provider-archived .provider-header { color: var(--color-text-faint); transition: color .15s ease; }
+  .provider-archived .provider-header:hover { color: var(--color-text-secondary); }
   .provider-link {
     text-decoration: none; color: inherit; touch-action: manipulation; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     display: inline-flex; align-items: center; padding-top: 6px; padding-bottom: 6px;
@@ -801,7 +782,16 @@
     border-color: var(--color-text-muted);
   }
   .filter-status-opts button:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 1px; }
-  .filter-disabled { opacity: 0.35; pointer-events: none; cursor: default; }
+  /* Unavailable filter option: dim with colour, never opacity (the bucket value
+     is information). The dashed outline is the non-colour affordance; filter.js
+     sets aria-disabled for assistive tech. `cursor` is omitted: it is inert
+     under pointer-events: none. */
+  .filter-disabled {
+    color: var(--color-text-muted);
+    outline: 1px dashed currentColor;
+    outline-offset: -3px;
+    pointer-events: none;
+  }
   .filter-specs-btn {
     display: inline-flex; align-items: center; gap: 4px;
     padding: 5px 10px; font-size: 11px; font-weight: 500;
@@ -958,7 +948,7 @@
           <button type="button" data-ctx="0-64k" class="text-text-muted">&le;64K</button>
           <button type="button" data-ctx="64k-262k" class="text-text-muted">64K&ndash;262K</button>
           <button type="button" data-ctx="262k-1m" class="text-text-muted">262K&ndash;1M</button>
-          <button type="button" data-ctx="gte1m" class="text-text-muted">&gt;1M</button>
+          <button type="button" data-ctx="gte1m" class="text-text-muted">&ge;1M</button>
         </div>
       </div>
       <div class="filter-group">

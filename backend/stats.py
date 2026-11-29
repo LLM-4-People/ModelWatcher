@@ -292,6 +292,13 @@ def _reliability_formula(avail_score: float, quality: float) -> float:
     return round(min(max(reliability, 0), 100), 1)
 
 
+def _availability_pct(records: list[dict]) -> float | None:
+    """Availability of exactly these records (0-100), or None when empty."""
+    if not records:
+        return None
+    return round(sum(1 for r in records if r.get("available")) / len(records) * 100, 1)
+
+
 def compute_reliability_score(model_key: str, color_thresholds: dict | None = None) -> float | None:
     """Compute reliability score (0-100) for a model from its recent history.
 
@@ -333,25 +340,23 @@ def compute_reliability_score(model_key: str, color_thresholds: dict | None = No
     return result
 
 
-def compute_range_reliability(records: list[dict], uptime_pct: float | None = None,
-                              color_thresholds: dict | None = None) -> float | None:
-    """Compute reliability score from an arbitrary list of records.
+def compute_range_reliability(records: list[dict], *, uptime_pct: float | None,
+                              color_thresholds: dict | None = None,
+                              min_points: int | None = None) -> float | None:
+    """Reliability for exactly the record set passed in.
 
-    Unlike compute_reliability_score (which reads from model_cache),
-    this works with any record list - used for range-aware scoring.
-    If uptime_pct is not provided, it's computed from the records.
+    ``uptime_pct`` is required and owns the availability scope: range callers
+    derive it from ``records`` with ``_availability_pct``; the 24 h card passes
+    the model's hot-window uptime. The function never borrows one scope for the
+    other, so a clean range cannot be scored with an unrelated model-level
+    uptime (and the reliability arrow cannot disagree with the score).
+
+    ``min_points`` overrides the scoring floor only for trend windows, which
+    use the smaller trend minimum (see ``compute_trends``).
     """
     ct = color_thresholds or c.color_thresholds
-    min_pts = c.min_data_points_score
-    if len(records) < min_pts:
-        return None
-
-    if uptime_pct is None:
-        avail_count = sum(1 for r in records if r.get("available"))
-        if not records:
-            return None
-        uptime_pct = round(avail_count / len(records) * 100, 1)
-    if uptime_pct is None:
+    floor = c.min_data_points_score if min_points is None else min_points
+    if len(records) < floor or uptime_pct is None:
         return None
 
     uptime_cfg = ct.get("uptime", {})
@@ -530,9 +535,16 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None) ->
     # Reliability is a model_state aggregate, not a test_results column, so it
     # cannot participate in the column-driven loop above (selecting it from
     # test_results raised "no such column"). The branch only needs the record
-    # windows, which is why it is computed here.
-    bl_r = compute_range_reliability(baseline_recs, color_thresholds=color_thresholds)
-    rc_r = compute_range_reliability(recent_recs, color_thresholds=color_thresholds)
+    # windows, which is why it is computed here. Trend windows use the trend
+    # floor (not the scoring floor) so all three score arrows appear together.
+    bl_r = compute_range_reliability(
+        baseline_recs, uptime_pct=_availability_pct(baseline_recs),
+        color_thresholds=color_thresholds, min_points=min_recent,
+    )
+    rc_r = compute_range_reliability(
+        recent_recs, uptime_pct=_availability_pct(recent_recs),
+        color_thresholds=color_thresholds, min_points=min_recent,
+    )
     if bl_r is not None and rc_r is not None:
         delta = rc_r - bl_r
         threshold = _TREND_THRESHOLDS.get("reliability_score", 5.0)
@@ -949,17 +961,19 @@ def compute_bucketed_history(records: list[dict], buckets: int,
 
 # ── Score assembly helpers ──────────────────────────────────────────────────
 
-def range_scores(entry: dict, records: list[dict]) -> dict:
+def range_scores(records: list[dict], *, uptime_pct: float | None) -> dict:
     """Compute scores from a range-specific set of records.
 
     consistency/speed come from median of per-test scores in range records.
-    reliability is computed from the provided records.
+    ``uptime_pct`` is required at the call boundary and must describe the same
+    scope as ``records``: the modal passes availability recomputed from the
+    selected range, while the 24 h card passes the model's entry uptime. A
+    silent default let a clean range be scored with the model's 24 h uptime.
     """
     c_vals = [r["consistency_score"] for r in records if r.get("consistency_score") is not None] if records else []
     s_vals = [r["speed_score"] for r in records if r.get("speed_score") is not None] if records else []
     consistency = round(_median(c_vals), 1) if c_vals else None
     speed = round(_median(s_vals), 1) if s_vals else None
-    uptime_pct = entry.get("uptime_pct")
     reliability = compute_range_reliability(records, uptime_pct=uptime_pct) if records else None
     return {
         "consistency": consistency,
@@ -977,7 +991,7 @@ def cached_range_scores(entry: dict) -> dict:
     if cached is not None and entry.get("_cached_scores_version") == entry.get("_scores_version"):
         return cached
     rh = bench_only(entry.get("recent_history", []))
-    scores = range_scores(entry, rh)
+    scores = range_scores(rh, uptime_pct=entry.get("uptime_pct"))
     entry["_cached_scores"] = scores
     entry["_cached_scores_version"] = entry.get("_scores_version", 0)
     return scores
@@ -1013,9 +1027,10 @@ def cached_card_buckets(entry: dict) -> dict:
     """Card chart buckets with version-based caching.
 
     Returns deduplicated {shared: [...], speed: [...], consistency: [...],
-    scores: [...], health: [...]} for all four card chart views.
+    scores: [...]} for the three card chart views.
     Shared fields (ts, available_rate, degraded_rate, count) appear once
     in the "shared" array; per-view metrics appear under each view key.
+    Card charts are benchmark-only, so no health key is emitted.
     """
     cached = entry.get("_card_buckets")
     if cached is not None and entry.get("_card_buckets_version") == entry.get("_scores_version"):
@@ -1446,7 +1461,7 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
             _, _, bucket_width = _bucket_params(min(ts_vals), max(ts_vals), effective_buckets)
             data_until = max(ts_vals)
         bucket_data = compute_bucketed_history(range_records, effective_buckets, detail, view)
-        scores = range_scores(entry, range_records)
+        scores = range_scores(range_records, uptime_pct=_availability_pct(range_records))
         trends = compute_trends(range_records) if detail == "modal" and range_records else entry.get("trends", {})
     else:
         # SQL-based bucketing - compute bucket width from actual data range
@@ -1475,7 +1490,7 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
             model_key, cap, test_type="benchmark", since=since, until=until,
             columns=_RANGE_RECORD_COLUMNS, sort="time", finals_only=True,
         )
-        scores = range_scores(entry, range_records)
+        scores = range_scores(range_records, uptime_pct=_availability_pct(range_records))
         trends = compute_trends(range_records) if detail == "modal" and range_records else entry.get("trends", {})
         if bench_range:
             data_until = bench_range[1]

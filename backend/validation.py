@@ -61,3 +61,20 @@ def validate_push_key(key: str, expected_bytes: int, label: str) -> str | None:
         if not is_on_p256_curve(raw):
             return "Invalid p256dh key - point not on P-256 curve"
     return None
+
+
+def canonical_b64url(key: str, expected_bytes: int, label: str) -> tuple[str, str | None]:
+    """Validate a push key and return its single canonical spelling.
+
+    Base64url permits optional trailing padding, so the same 16 bytes can arrive
+    as ``abc…`` or ``abc…==``. Stored and compared values must use one spelling:
+    validate first, then re-encode the decoded bytes without padding.
+
+    Returns ``(canonical, None)`` on success or ``("", error_message)``.
+    """
+    err = validate_push_key(key, expected_bytes, label)
+    if err:
+        return "", err
+    unpadded = key.rstrip("=")
+    raw = base64.urlsafe_b64decode(unpadded + "=" * (-len(unpadded) % 4))
+    return base64.urlsafe_b64encode(raw).decode().rstrip("="), None

@@ -625,7 +625,16 @@ async def _fetch_list_endpoint(client, url: str, headers: dict, timeout: float) 
 
 
 def _model_id_from_obj(m: dict) -> str:
-    model_id = m.get("id") or m.get("name", "")
+    """Extract a model id from one listing entry.
+
+    Accepts any provider shape: a non-string ``id``/``name`` (integer, list,
+    object) is not an id at all. Coercing it with ``str()`` would mint a fake
+    ``"12345"`` and hide the malformed entry; returning ``""`` lets the caller
+    skip that one model while the rest of the provider's listing still lands.
+    """
+    model_id = m.get("id") or m.get("name") or ""
+    if not isinstance(model_id, str):
+        return ""
     if model_id.startswith("models/"):
         model_id = model_id[len("models/"):]
     return model_id
@@ -674,7 +683,15 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
         models_list = await _fetch_list_endpoint(client, url, headers, timeout)
         for m in models_list:
             model_id = _model_id_from_obj(m)
-            if not model_id or model_id in seen_ids:
+            if not model_id:
+                # One malformed entry (integer/object id, or no id at all) must
+                # not fail the provider: report it and keep the sibling models.
+                raw_id = m.get("id") or m.get("name")
+                if raw_id:
+                    log.warning("Model info: %s listing entry has a non-string id (%s) - skipped",
+                                provider_name, type(raw_id).__name__)
+                continue
+            if model_id in seen_ids:
                 continue
             seen_ids.add(model_id)
             all_raw[model_id] = m

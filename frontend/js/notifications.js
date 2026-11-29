@@ -122,8 +122,7 @@ function _getClientId() {
 // Auth secret of the active subscription in the same base64url form the
 // subscribe path persisted: PushSubscription.toJSON() is the encoder that
 // produced the stored keys.auth, so reusing it keeps the proof byte-identical.
-function _pushAuthKey() {
-  const sub = window._pushSub;
+function _pushAuthKey(sub = window._pushSub) {
   if (!sub || typeof sub.toJSON !== 'function') return '';
   try { return sub.toJSON()?.keys?.auth || ''; } catch (e) { logError(logTag('Push', '←', 'Error', 'AuthKey'), e); return ''; }
 }
@@ -1096,15 +1095,14 @@ export async function initPush() {
       if (sub) {
         let shouldPost = false;
         try {
-          const v = await api(`/api/push/validate?endpoint=${encodeURIComponent(sub.endpoint)}&client_id=${encodeURIComponent(_getClientId())}`);
+          // client_id only: a push endpoint is a bearer capability and must
+          // never appear in a query string (logs, proxies, browser history).
+          const v = await api(`/api/push/validate?client_id=${encodeURIComponent(_getClientId())}`);
           if (v?.valid) {
             logDebug(logTag('Push', '←', 'Validate', 'valid - resyncing'));
             shouldPost = true;
-          } else if (v?.reason === 'client_mismatch') {
-            logInfo(logTag('Push', '←', 'Reclaim', 'client_id mismatch - reclaiming via resubscribe'));
-            shouldPost = true;
           } else {
-            logError(logTag('Push', '←', 'Stale'), new Error(v?.reason || 'not found on server'));
+            logError(logTag('Push', '←', 'Stale'), new Error('not registered on server'));
             state._pushExpired = true;
             const deadEndpoint = sub.endpoint;
             try { await sub.unsubscribe(); } catch (e) { logError(logTag('Push', '←', 'Error', 'Unsubscribe'), e); }
@@ -1212,22 +1210,26 @@ export async function initPush() {
       return;
     }
     let delEndpoint = null;
+    let delAuth = '';
     try {
     if (!sub) await _refreshSub();
     if (sub) {
+      // Capture the ownership proof before unsubscribing: the endpoint alone
+      // cannot authorise a bulk client_id delete.
+      delAuth = _pushAuthKey(sub);
       delEndpoint = sub.endpoint;
       await sub.unsubscribe();
       sub = null;
       window._pushSub = null;
     }
-    // Delete ALL server-side subscriptions for this client (not just current endpoint)
+    // Delete the subscriptions this auth secret proves ownership of. Without
+    // both values, fall back to the endpoint (itself the bearer secret).
     const cid = _getClientId();
-    const delBody = { client_id: cid };
-    if (delEndpoint) delBody.endpoint = delEndpoint;
+    const delBody = (cid && delAuth) ? { client_id: cid, auth: delAuth } : { endpoint: delEndpoint };
     if (delBody.client_id || delBody.endpoint) {
-      logInfo(logTag('Push', '→', 'Unsubscribe', cid ? `client=${cid}` : `endpoint`));
+      logInfo(logTag('Push', '→', 'Unsubscribe', delBody.client_id ? `client=${cid}` : 'endpoint'));
       const res = await api('/api/push/subscribe', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(delBody) });
-      if (res) logInfo(logTag('Push', '←', 'Unsubscribe', `deleted=${res.deleted}`));
+      if (res?.ok) logInfo(logTag('Push', '←', 'Unsubscribe', delBody.client_id ? 'client+auth' : 'endpoint'));
       else logWarn(logTag('Push', '←', 'Warn', 'UnsubscribeFailed'));
     }
     setLocal(false);
@@ -1241,16 +1243,9 @@ export async function initPush() {
     if (!sub) await _refreshSub();
     if (!sub) { logDebug(logTag('Push', '←', 'ActiveCheck', 'no sub after refresh')); return false; }
     try {
-      const v = await api(`/api/push/validate?endpoint=${encodeURIComponent(sub.endpoint)}&client_id=${encodeURIComponent(_getClientId())}`);
+      // client_id only: never put the push endpoint (a bearer capability) in a URL.
+      const v = await api(`/api/push/validate?client_id=${encodeURIComponent(_getClientId())}`);
       if (!v || !v.valid) {
-        if (v?.reason === 'client_mismatch') {
-          logInfo(logTag('Push', '←', 'Reclaim', 'activeCheck client_id mismatch - reclaiming'));
-          const subJSON = sub.toJSON();
-          try {
-            await fetch('/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...subJSON, client_id: _getClientId(), prefs: buildNotifPrefs() }) });
-          } catch (e) { logDebug(logTag('Push', '←', 'Resync'), e); }
-          return true;
-        }
         state._pushExpired = true;
         const deadEndpoint = sub.endpoint;
         try { await sub.unsubscribe(); } catch (e) { logError(logTag('Push', '←', 'Error', 'Unsubscribe'), e); }

@@ -248,7 +248,7 @@ export function _fetchForRange(modelId, rangeKey, view) {
   }
 
   const seq = beginFetch();
-  fetchChartData(modelId, since, _calculateBuckets('modal'), 'modal', 'benchmark', requestedView, until).then(data => {
+  fetchChartData(modelId, since, _calculateBuckets(), 'modal', 'benchmark', requestedView, until).then(data => {
     if (!data || _openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
     const buckets = _transformModalBuckets(data.buckets);
     if (_modalBucketsFn) _modalBucketsFn(buckets);
@@ -265,7 +265,7 @@ export function _fetchForRange(modelId, rangeKey, view) {
 export function _fetchHealthForRange(modelId, since, switchChart = true) {
   const until = _chartUntil;
   const seq = beginFetch();
-  fetchChartData(modelId, since, _calculateBuckets('modal'), 'modal', 'health', 'health', until).then(data => {
+  fetchChartData(modelId, since, _calculateBuckets(), 'modal', 'health', 'health', until).then(data => {
     if (!data || _openModelKey !== modelId || !isFetchCurrent(seq, 'health')) return;
     _healthBuckets = _transformModalBuckets(data.buckets);
     if (switchChart) {
@@ -325,6 +325,14 @@ export function _dateNavTarget(iso, key) {
   else if (key === 'Home') dt.setDate(dt.getDate() - dt.getDay());
   else dt.setDate(dt.getDate() + (6 - dt.getDay()));
   return _localDateISO(dt.getTime() / 1000);
+}
+
+/**
+ * Pure dismissal rule for the one document-level click listener: a click closes
+ * the popover only when it lands outside both the popover and its trigger.
+ */
+export function _dateRangeOutsideClickCloses(popover, target, trigger) {
+  return !!popover && !!target && !popover.contains(target) && target !== trigger;
 }
 
 export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart') {
@@ -536,14 +544,19 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
   _setExpanded(anchorEl, true);
 
   _dateRangeClickHandler = (e) => {
-    if (_dateRangePopover && !_dateRangePopover.contains(e.target) && e.target !== anchorEl) {
+    if (_dateRangeOutsideClickCloses(_dateRangePopover, e.target, _dateRangeTrigger)) {
       // The click already moved focus where the user aimed it; do not steal it back.
       _closeDateRangePopover({ restoreFocus: false });
     }
   };
   restorePopoverFocus('');
   setTimeout(() => {
-    document.addEventListener('click', _dateRangeClickHandler, { once: true });
+    // One persistent listener, removed by _closeDateRangePopover(). A one-shot
+    // listener would be consumed by the first inside click (status line, month
+    // label, empty cell) and leave the popover with no outside-click dismissal.
+    // If the popover was closed before this timer fired, do not leak the listener.
+    if (!_dateRangePopover || !_dateRangeClickHandler) return;
+    document.addEventListener('click', _dateRangeClickHandler);
   }, 0);
   // Capture phase: the document-level Escape handler in app.js closes the
   // whole modal, and it was registered first, so stopPropagation in the bubble

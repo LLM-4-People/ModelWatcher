@@ -22,8 +22,11 @@ colors:
   text-strong-dark: "#e2e8f0"
   text-secondary-dark: "#cbd5e1"
   text-muted-dark: "#94a3b8"
+  text-faint-light: "#5b6676"
+  text-faint-dark: "#8896a8"
+  signal-red-critical-dark: "#ff6b6b"
   border-light: "#cbd5e1"
-  border-dark: "#334155"
+  border-dark: "#475569"
 typography:
   headline:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
@@ -161,11 +164,15 @@ semantic status hues that are re-tuned per theme for contrast.
 - **Raised Navy** (`#141c2b`) / **Raised Paper** (`#ffffff`): cards and panels.
 - **Overlay Navy** (`#1e293b`) / **Overlay Paper** (`#f1f5f9`): table headers, inset
   tiles, hover surfaces.
-- **Slate text ramp**: strong, secondary, muted, faint in both themes. Faint is for
-  units and timestamps only, never for body copy.
+- **Slate text ramp**: strong, secondary, muted, faint in both themes (`#0f172a` /
+  `#334155` / `#55606f` / `#5b6676` light; `#e2e8f0` / `#cbd5e1` / `#94a3b8` /
+  `#8896a8` dark). Faint is for units and timestamps only, never for body copy.
+  Every step is at least 4.5:1 on all four surfaces in its own theme.
 - **Signal green / amber / red** (`#15803d`, `#b45309`, `#b91c1c` light; `#86efac`,
   `#fde68a`, `#fca5a5` dark): online, degraded, error. Critical severity uses
-  `#991b1b` / `#ef4444` so the worst tier is distinct from the bad tier.
+  `#991b1b` light and `#ff6b6b` dark, so the worst tier is distinct from the bad
+  tier — on navy, severity escalates by heat (brighter, more saturated red),
+  because darkening red would drop it under 4.5:1.
 
 ### Named Rules
 **The Signal Rarity Rule.** Cyan, aqua, and blue are reserved for measurement and
@@ -174,6 +181,30 @@ wrong.
 
 **The Two-Theme Rule.** Every color decision is made twice and verified in both themes.
 A token that only works on navy is unfinished.
+
+**The No-Faded-Text Rule.** Text is dimmed by choosing a different color token, never by
+`opacity`. Opacity multiplies a descendant's text color against whatever surface sits
+behind it and silently breaks AA; the archived-provider header and the disabled filter
+option both shipped that bug. Dimming state that is still information uses a muted token
+plus a non-color affordance (dashed outline), not a fade.
+
+### Token Architecture
+
+`frontend/tokens.css` is the single owner of every `--color-*` and `--chart-*` value.
+It declares `:root` (light) first and `.dark` (overrides) second, in that order; equal
+specificity means source order makes `.dark` win in dark mode. No token value may be
+declared anywhere else.
+
+Two consumers load the one file:
+- `frontend/input.css` imports it once (`@import "./tokens.css";`) so a Tailwind v4
+  build bundles the values, then keeps only the `@theme inline` utility mapping.
+- `frontend/index.html` links it as a stylesheet after `tailwind.min.css`, so runtime
+  values are correct even when the deployed bundle is stale.
+
+`scripts/tests/test_design_tokens.py` enforces single ownership, the `:root` → `.dark`
+order, 4.5:1 for every text token pair in both themes, the no-opacity rule, and this
+file's frontmatter palette against `tokens.css` (the frontmatter is documentation, never
+a second owner).
 
 ## Typography
 
@@ -264,7 +295,11 @@ the 3 px provider rail. No clipping paths, no skewed panels, no nested card stac
 - **Style:** 6 px radius, 1 px border, 11 px medium text, 3×8 px padding. Tier chips
   tint background and border from the tier color at 12–15% opacity.
 - **State:** selected chips use the strong border plus tint; capability chips are
-  neutral until hovered, with an accessible name on the glyph group.
+  neutral until hovered, with an accessible name on the glyph group. A chip that
+  would match zero models keeps its label and value readable in
+  `--color-text-muted` (6.39:1 light / 6.65:1 dark on the raised bar), adds a 1 px
+  dashed outline, and is announced with `aria-disabled="true"`; it is never faded
+  with `opacity`.
 - **Status:** degraded and offline badges replace score badges but never hide
   capability badges; the card must still say what the model can do.
 
@@ -287,7 +322,9 @@ the 3 px provider rail. No clipping paths, no skewed panels, no nested card stac
   border, logo + name + schedule line + fleet summary. Icon buttons are 32 px with
   accessible labels.
 - **Provider sections:** collapsible with a rotating chevron, an inset 3 px accent
-  rail, and a count of `online / total` using glyphs plus text.
+  rail, and a count of `online / total` using glyphs plus text. An archived
+  provider dims its header with `--color-text-faint` (5.56:1 light / 6.21:1 dark)
+  and brightens to secondary on hover — never with `opacity`.
 - **Footer:** sticky schedule line and legend entry; never overlaps content because the
   page reserves bottom padding.
 

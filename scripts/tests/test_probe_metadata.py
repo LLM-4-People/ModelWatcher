@@ -11,7 +11,7 @@ import time
 import pytest
 
 import backend.state as st
-from backend import audit, config, db_probe, favicons, model_info, probe, scheduler, stats
+from backend import audit, config, db_probe, favicons, model_info, probe, routes, scheduler, stats
 
 _PROVIDER = {
     "name": "TestProv",
@@ -44,6 +44,13 @@ class _FakeClient:
 
     async def get(self, url, **kwargs):
         return self._handler(url, kwargs)
+
+
+class _SilentWS:
+    """Stand-in WS manager for the scheduler's probe/audit broadcast."""
+
+    async def broadcast(self, *args, **kwargs):
+        return None
 
 
 def _install_probe(monkeypatch, handler, errors=None):
@@ -328,6 +335,8 @@ def test_failed_audit_is_logged(monkeypatch, tmp_path):
     monkeypatch.setattr(st.c, "test_timeout", 5, raising=False)
 
     class _Proc:
+        returncode = None
+
         async def communicate(self):
             return b"", b"boom"
 
@@ -397,3 +406,142 @@ def test_empty_string_metadata_never_sets_a_field():
         {"name": "", "details.family": "", "description": "", "context_length": 4096}
     )
     assert info == {"context_window": 4096}
+
+
+# ── FIX 9: malformed listing id cannot abort the provider fetch ──────────────
+
+
+def test_non_string_listing_id_is_skipped_and_sibling_metadata_lands(monkeypatch):
+    payload = {
+        "data": [
+            {"id": 12345},
+            {"id": "good", "context_length": 8192},
+        ]
+    }
+    _install_provider_fetch(monkeypatch, payload)
+    warnings = []
+    monkeypatch.setattr(model_info.log, "warning", lambda *a, **k: warnings.append(a))
+
+    result = asyncio.run(
+        model_info.fetch_provider_models("P", {"api_url": "https://api.example.com/v1", "api_key": "k"})
+    )
+
+    assert result["good"]["context_window"] == 8192
+    assert len(warnings) == 1 and "non-string id" in warnings[0][0]
+
+
+def test_model_id_from_obj_never_coerces_non_strings():
+    assert model_info._model_id_from_obj({"id": 12345}) == ""
+    assert model_info._model_id_from_obj({"id": {"nested": 1}}) == ""
+    assert model_info._model_id_from_obj({"name": ["a"]}) == ""
+    assert model_info._model_id_from_obj({"id": None, "name": "ok"}) == "ok"
+    assert model_info._model_id_from_obj({"id": "models/m"}) == "m"
+
+
+# ── FIX 10: probe history tie-break is newest-id at the limit ────────────────
+
+
+def test_probe_history_limit_breaks_timestamp_ties_by_newest_id(fresh_db):
+    ts = time.time()
+    db_probe.insert_probe_result("P::m", {"ts_epoch": ts, "provider": "P", "success": True, "served_by": "old"})
+    db_probe.insert_probe_result("P::m", {"ts_epoch": ts, "provider": "P", "success": True, "served_by": "new"})
+
+    history = db_probe.get_probe_history("P::m", 1)
+
+    assert history[-1]["served_by"] == "new"
+    assert db_probe.get_latest_probe_results()["P::m"]["served_by"] == "new"
+
+
+# ── FIX 11: a null reasoning key is not an observed reasoning verdict ────────
+
+
+def test_null_reasoning_key_does_not_assert_thinking(monkeypatch):
+    null_reasoning = {"choices": [{"message": {"content": "hi", "reasoning": None}}]}
+    _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, null_reasoning))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["thinking"] is False
+    assert result["reasoning_field"] is None
+    assert "thinking" not in scheduler._probe_info_updates(result)
+
+
+def test_present_reasoning_text_asserts_thinking(monkeypatch):
+    observed = {"choices": [{"message": {"content": "hi", "reasoning": "thinking..."}}]}
+    _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, observed))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["thinking"] is True
+    assert result["reasoning_field"] == "reasoning"
+
+
+# ── FIX 12: probe history keeps the tri-state boolean verdict ────────────────
+
+
+def test_model_info_history_keeps_thinking_false(fresh_db, monkeypatch):
+    import orjson
+
+    monkeypatch.setattr(st, "model_info_cache", {_MODEL_KEY: {"context_window": 8192}})
+    monkeypatch.setattr(st, "model_cache", {_MODEL_KEY: {"status": "unknown"}})
+    db_probe.insert_probe_result(_MODEL_KEY, {"ts_epoch": time.time(), "provider": "P",
+                                              "success": True, "thinking": False})
+
+    response = asyncio.run(routes.get_model_info(None, model=_MODEL_KEY, history=1))
+    rows = orjson.loads(response.body)["history"]
+
+    assert rows and rows[-1]["thinking"] is False
+
+
+# ── FIX 13: only a successful probe advances the probe schedule ──────────────
+
+
+def test_failed_probe_leaves_probe_schedule_untouched(fresh_db, monkeypatch):
+    seeded = time.time() - 600
+    st.model_cache.clear()
+    st.model_cache[_MODEL_KEY] = {"status": "unknown", "last_probe_epoch": seeded}
+    st.model_info_cache.clear()
+
+    async def _failed(mk):
+        return {"success": False, "error": "no probe responses (HTTP 503)", "provider": "TestProv"}
+
+    monkeypatch.setattr(probe, "run_probe_test", _failed)
+    monkeypatch.setattr(scheduler, "ws_mgr", _SilentWS())
+
+    asyncio.run(scheduler._run_probe_managed(_MODEL_KEY))
+
+    entry = st.model_cache[_MODEL_KEY]
+    assert entry["last_probe_epoch"] == seeded
+    assert entry["last_probe_result"]["success"] is False
+    assert "503" in entry["last_probe_result"]["error"]
+
+
+def test_successful_probe_advances_probe_schedule(fresh_db, monkeypatch):
+    seeded = time.time() - 600
+    st.model_cache.clear()
+    st.model_cache[_MODEL_KEY] = {"status": "unknown", "last_probe_epoch": seeded}
+    st.model_info_cache.clear()
+
+    async def _ok(mk):
+        return {"success": True, "thinking": True, "provider": "TestProv", "duration_ms": 1.0}
+
+    monkeypatch.setattr(probe, "run_probe_test", _ok)
+    monkeypatch.setattr(scheduler, "ws_mgr", _SilentWS())
+
+    asyncio.run(scheduler._run_probe_managed(_MODEL_KEY))
+
+    entry = st.model_cache[_MODEL_KEY]
+    assert entry["last_probe_epoch"] > seeded
+    assert entry["last_probe_result"]["success"] is True
+
+
+def test_restart_never_seeds_probe_epoch_from_a_failed_row():
+    import backend.main as main
+
+    failed = {"success": False, "ts_epoch": 1234.5, "error": "no probe responses"}
+    ok = {"success": True, "ts_epoch": 1234.5}
+
+    assert main._probe_epoch_from_row(failed) is None
+    assert main._probe_epoch_from_row(ok) == 1234.5
+    assert main._probe_epoch_from_row({"ts_epoch": 9.0}) == 9.0  # legacy row keeps its meaning
+    assert main._probe_epoch_from_row(None) is None

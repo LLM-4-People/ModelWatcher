@@ -8,8 +8,11 @@ flood that evicted a victim's bucket.
 """
 import asyncio
 import base64
+import inspect
 import logging
+import time
 import unicodedata
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -20,7 +23,14 @@ import backend.db_probe as db_probe
 import backend.db_push as db_push
 import backend.push_routes as push_routes
 from backend.config import reload_config
-from backend.schemas import MAX_CLIENT_ERROR_TEXT_LEN, PushUpdatePrefsBody
+from backend.schemas import (
+    MAX_CLIENT_ERROR_TEXT_LEN,
+    PushKeys,
+    PushSubscribeBody,
+    PushUnsubscribeBody,
+    PushUpdatePrefsBody,
+)
+from backend.state import _PREF_BOOL_KEYS, _PREF_LIST_KEYS, _PREF_STR_KEYS, _PREF_TIER_KEYS
 
 ENDPOINT = "https://fcm.googleapis.com/fcm/send/victim-token"
 
@@ -57,7 +67,11 @@ def _update_prefs(client_id=None, auth=None, prefs=None):
 def push_db(fresh_db, monkeypatch):
     """Isolated rate-limit state plus one subscription the test can mute."""
     reload_config()
+    monkeypatch.setattr(push_routes, "push_available", True)
     monkeypatch.setattr(push_routes, "_prefs_update_times", {})
+    monkeypatch.setattr(push_routes, "_subscribe_times", {})
+    monkeypatch.setattr(push_routes, "_unsubscribe_times", {})
+    monkeypatch.setattr(push_routes, "_validate_times", {})
     db_push.upsert_push_sub(ENDPOINT, "p256dh-placeholder", AUTH, "c_victim",
                             {"enabled": True}, 1.0, 1.0)
     return fresh_db
@@ -112,6 +126,252 @@ def test_unknown_endpoint_update_is_not_an_existence_oracle(push_db):
     unknown = asyncio.run(push_routes.handle_push_update_prefs(_request(), body))
     assert known.status_code == unknown.status_code == 200
     assert known.body == unknown.body == b'{"ok":true}'
+
+
+# ── Unsubscribe requires proof of ownership ────────────────────────────────
+
+
+def _unsubscribe(client_id=None, auth=None, endpoint=None):
+    body = PushUnsubscribeBody(client_id=client_id, auth=auth, endpoint=endpoint)
+    return asyncio.run(push_routes.handle_push_unsubscribe(_request(), body))
+
+
+def _valid_p256dh() -> str:
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    key = ec.generate_private_key(ec.SECP256R1())
+    return _b64url(key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint))
+
+
+def _subscribe(endpoint, client_id, auth=AUTH, prefs=None):
+    body = PushSubscribeBody(
+        endpoint=endpoint,
+        keys=PushKeys(p256dh=_valid_p256dh(), auth=auth),
+        client_id=client_id,
+        prefs=prefs,
+    )
+    return asyncio.run(push_routes.handle_push_subscribe(_request(), body))
+
+
+def _endpoints() -> set[str]:
+    return {s["endpoint"] for s in db_push.all_push_subs()}
+
+
+def test_guessed_client_id_delete_mutates_nothing_and_is_not_an_oracle(push_db):
+    """client_id alone is a 32-bit guess: it must not authorise a bulk delete."""
+    guessed = _unsubscribe(client_id="c_victim", auth=WRONG_AUTH)
+    unknown = _unsubscribe(client_id="c_nobody", auth=WRONG_AUTH)
+
+    assert guessed.status_code == unknown.status_code == 200
+    assert guessed.body == unknown.body == b'{"ok":true}'
+    assert _endpoints() == {ENDPOINT}, "a guessed client_id deleted a victim's row"
+
+    owned = _unsubscribe(client_id="c_victim", auth=AUTH)
+    assert owned.body == b'{"ok":true}'
+    assert _endpoints() == set()
+
+
+def test_subscribing_under_a_victim_client_id_does_not_delete_their_rows(push_db):
+    """POST deleted every row for the client before any ownership check."""
+    resp = _subscribe("https://fcm.googleapis.com/fcm/send/attacker", "c_victim")
+    assert resp.status_code == 200, resp.body
+    assert ENDPOINT in _endpoints(), "subscribe destroyed a row it does not own"
+    victim = db_push.get_push_sub_on_write(ENDPOINT)
+    assert victim["keys"]["auth"] == AUTH
+    assert victim["prefs"] == {"enabled": True}
+
+
+def test_refreshed_subscription_keeps_both_rows_and_purges_the_stale_one(push_db):
+    """pushsubscriptionchange sends new keys the old row cannot prove ownership of."""
+    refreshed = "https://fcm.googleapis.com/fcm/send/victim-token-refreshed"
+    resp = _subscribe(refreshed, "c_victim", auth=_b64url(b"newauthsecret123"))
+    assert resp.status_code == 200, resp.body
+    # No eager delete (new keys cannot prove ownership), and no loss either.
+    assert _endpoints() == {ENDPOINT, refreshed}
+
+    # The stale row is inactive and is removed by the retention purge.
+    assert db_push.delete_stale_push_subs(30) == 1
+    assert _endpoints() == {refreshed}
+
+
+def test_a_410_delivery_also_removes_the_stale_row(push_db):
+    """The other convergence path: the push service reports the old sub gone."""
+    class _Response:
+        status_code = 410
+
+    class _Gone(Exception):
+        response = _Response()
+
+    assert push_routes._is_dead_push_sub(_Gone())
+    push_routes._remove_dead_sub(ENDPOINT)
+    assert _endpoints() == set()
+
+
+# ── Push subscription storage bounds ──────────────────────────────────────
+
+
+def test_six_subscriptions_for_one_client_leave_five_newest_kept(push_db):
+    """Unbounded fabricated POSTs used to grow the table forever."""
+    endpoints = [f"https://fcm.googleapis.com/fcm/send/cap-{i}" for i in range(6)]
+    for ep in endpoints:
+        assert _subscribe(ep, "c_cap").status_code == 200
+
+    rows = [s for s in db_push.all_push_subs() if s["client_id"] == "c_cap"]
+    assert len(rows) == 5, "per-client cap not applied"
+    kept = {s["endpoint"] for s in rows}
+    assert endpoints[-1] in kept, "the newest subscription was trimmed"
+    assert endpoints[0] not in kept, "the oldest subscription survived"
+
+
+def _seed_recent(count: int, prefix: str, now: float):
+    for i in range(count):
+        db_push.upsert_push_sub(f"https://fcm.googleapis.com/fcm/send/{prefix}-{i}",
+                                _valid_p256dh(), AUTH, f"c_{prefix}_{i}",
+                                {"enabled": True}, now, now)
+
+
+def test_a_full_table_refuses_an_unknown_subscriber_without_evicting_recent_rows(
+        push_db, monkeypatch):
+    """A full table must reject, never sacrifice a recently active row."""
+    now = time.time()
+    _seed_recent(3, "recent", now)
+    monkeypatch.setattr(push_routes.c, "notif_push_max_total", 4)
+    db_push.upsert_push_sub(ENDPOINT, _valid_p256dh(), AUTH, "c_victim", {}, now, now)
+    before = _endpoints()
+
+    resp = _subscribe("https://fcm.googleapis.com/fcm/send/newcomer", "c_newcomer")
+    assert resp.status_code == 503
+    assert _endpoints() == before, "a recent subscriber was evicted to admit a stranger"
+
+
+def test_a_full_table_evicts_only_stale_rows_to_admit_a_new_subscriber(
+        fresh_db, monkeypatch):
+    reload_config()
+    monkeypatch.setattr(push_routes, "push_available", True)
+    monkeypatch.setattr(push_routes, "_subscribe_times", {})
+    monkeypatch.setattr(push_routes.c, "notif_push_max_total", 3)
+    now = time.time()
+    _seed_recent(2, "recent", now)
+    stale = "https://fcm.googleapis.com/fcm/send/stale"
+    db_push.upsert_push_sub(stale, _valid_p256dh(), AUTH, "c_stale", {}, 1.0, 1.0)
+
+    newcomer = "https://fcm.googleapis.com/fcm/send/newcomer"
+    resp = _subscribe(newcomer, "c_newcomer")
+    assert resp.status_code == 200, resp.body
+    endpoints = _endpoints()
+    assert stale not in endpoints, "the stale row was not evicted to make room"
+    assert newcomer in endpoints
+    assert len(endpoints) == 3
+
+
+def test_resubscribe_is_admitted_even_when_the_table_is_over_a_lowered_cap(
+        push_db, monkeypatch):
+    """Lowering max_total must not 503 the existing subscribers' refreshes."""
+    _seed_recent(3, "recent", time.time())
+    monkeypatch.setattr(push_routes.c, "notif_push_max_total", 2)
+
+    resp = _subscribe(ENDPOINT, "c_victim")
+    assert resp.status_code == 200, resp.body
+    assert ENDPOINT in _endpoints()
+
+
+# ── One canonical key spelling ────────────────────────────────────────────
+
+
+def test_both_base64url_spellings_update_the_same_row(push_db):
+    """Padding is not identity: SQL equality used to match only one spelling."""
+    padded = AUTH + "=="
+    first = _update_prefs(client_id="c_victim", auth=padded)
+    assert first.status_code == 200
+    assert first.body == b'{"ok":true}'
+    assert db_push.get_push_sub_by_client("c_victim")["prefs"]["enabled"] is False
+
+    second = _update_prefs(client_id="c_victim", auth=AUTH, prefs={"enabled": True})
+    assert second.body == b'{"ok":true}'
+    assert db_push.get_push_sub_by_client("c_victim")["prefs"]["enabled"] is True
+
+
+def test_subscribe_stores_the_canonical_spelling(push_db):
+    """A padded POST must not persist a spelling its own client cannot match."""
+    padded = AUTH + "=="
+    resp = _subscribe("https://fcm.googleapis.com/fcm/send/canonical", "c_canon", auth=padded)
+    assert resp.status_code == 200, resp.body
+    stored = db_push.get_push_sub_by_client("c_canon")
+    assert stored["keys"]["auth"] == AUTH
+    assert _update_prefs(client_id="c_canon", auth=padded).status_code == 200
+
+
+def test_startup_cleanup_canonicalizes_a_legacy_padded_row(push_db):
+    """Rows stored before canonicalization must converge, not become unusable."""
+    db_push.upsert_push_sub(ENDPOINT, _valid_p256dh(), AUTH + "==", "c_victim", {}, 1.0, 1.0)
+    push_routes.cleanup_invalid_push_subs()
+
+    assert db_push.get_push_sub_by_client("c_victim")["keys"]["auth"] == AUTH
+    assert _update_prefs(client_id="c_victim", auth=AUTH).status_code == 200
+
+
+# ── Push validate keeps the endpoint out of URLs ───────────────────────────
+
+
+def _validate_app():
+    from fastapi import Query
+
+    app = FastAPI()
+
+    @app.get("/api/push/validate")
+    async def validate(request: Request, client_id: str = Query(default="")):
+        return await push_routes.handle_push_validate(request, client_id)
+
+    return app
+
+
+def test_push_validate_answers_by_client_id_and_ignores_endpoint(push_db, monkeypatch):
+    """The push endpoint is a bearer capability: it must never be required."""
+    monkeypatch.setattr(push_routes, "push_available", True)
+    monkeypatch.setattr(push_routes, "_validate_times", {})
+
+    # The handler cannot read the endpoint at all - there is no parameter for it.
+    assert "endpoint" not in inspect.signature(push_routes.handle_push_validate).parameters
+
+    with TestClient(_validate_app()) as client:
+        with_endpoint = client.get("/api/push/validate", params={
+            "client_id": "c_victim", "endpoint": ENDPOINT})
+        without_endpoint = client.get("/api/push/validate",
+                                      params={"client_id": "c_victim"})
+        unknown = client.get("/api/push/validate", params={"client_id": "c_nobody"})
+        missing = client.get("/api/push/validate")
+
+    assert with_endpoint.status_code == 200
+    assert with_endpoint.json() == without_endpoint.json() == {"valid": True}
+    assert unknown.json() == missing.json() == {"valid": False}
+
+
+def test_frontend_validate_urls_never_contain_a_push_endpoint():
+    """A grep of the JS must show every validate URL carries only client_id."""
+    src = (Path(__file__).resolve().parents[2] / "frontend" / "js" / "notifications.js").read_text()
+    occurrences = []
+    start = 0
+    while True:
+        idx = src.find("/api/push/validate", start)
+        if idx < 0:
+            break
+        occurrences.append(src[idx:idx + 200])
+        start = idx + 1
+
+    assert len(occurrences) >= 2, "expected initPush and _isPushActive validate calls"
+    for call in occurrences:
+        url = call.split("`")[0] if "`" in call else call.split("'")[0]
+        assert "client_id=" in url, f"validate URL missing client_id: {url}"
+        assert "endpoint=" not in url, f"push endpoint leaked into a URL: {url}"
+    assert "?endpoint=" not in src
+
+
+def test_frontend_unsubscribe_proves_ownership_when_it_sends_client_id():
+    """A client_id-only DELETE body would be an unauthenticated mute."""
+    src = (Path(__file__).resolve().parents[2] / "frontend" / "js" / "notifications.js").read_text()
+    assert "{ client_id: cid, auth: delAuth }" in src, "unsubscribe no longer sends auth"
+    assert "{ client_id: cid }" not in src, "unsubscribe regressed to client_id alone"
+    assert ": { endpoint: delEndpoint }" in src, "endpoint fallback removed"
 
 
 # ── Audit history projection ───────────────────────────────────────────────
@@ -245,6 +505,67 @@ def test_sanitize_prefs_bounds_strings_and_strips_provider_controls():
     })
     assert len(prefs["enabled_at"]) == MAX_PREF_ITEM_LEN
     assert prefs["providers"] == ["GoogleFAKE LOG"]
+
+
+# ── Prefs values are validated, never coerced ─────────────────────────────
+
+
+def test_string_false_never_enables_offline_notifications():
+    """bool(\"false\") is True - the exact bug that silently enabled alerts."""
+    from backend.state import sanitize_prefs
+
+    assert sanitize_prefs({"offline": "false"}) == {"offline": False}
+    assert sanitize_prefs({"offline": "FALSE"}) == {"offline": False}
+    assert sanitize_prefs({"offline": "true"}) == {"offline": True}
+    for poison in (0, 1, "yes", "1", " false", "false ", [], {}, 3.5, None):
+        assert sanitize_prefs({"offline": poison}) == {}, f"coerced {poison!r}"
+
+
+@pytest.mark.parametrize("key", sorted(_PREF_BOOL_KEYS))
+def test_every_boolean_pref_accepts_only_booleans_and_true_false_strings(key):
+    from backend.state import sanitize_prefs
+
+    assert sanitize_prefs({key: True}) == {key: True}
+    assert sanitize_prefs({key: False}) == {key: False}
+    assert sanitize_prefs({key: "true"}) == {key: True}
+    assert sanitize_prefs({key: "False"}) == {key: False}
+    for poison in (0, 1, "yes", "1", " false", [], {}, 3.5, None):
+        assert sanitize_prefs({key: poison}) == {}, f"{key} coerced {poison!r}"
+
+
+@pytest.mark.parametrize("key", sorted(_PREF_TIER_KEYS))
+def test_every_tier_pref_is_a_clamped_int(key):
+    from backend.state import sanitize_prefs
+
+    assert sanitize_prefs({key: 2}) == {key: 2}
+    assert sanitize_prefs({key: 9}) == {key: 4}
+    assert sanitize_prefs({key: -5}) == {key: 0}
+    for poison in ("bad", None, [], {}):
+        assert sanitize_prefs({key: poison}) == {}, f"{key} coerced {poison!r}"
+
+
+@pytest.mark.parametrize("key", sorted(_PREF_LIST_KEYS))
+def test_every_list_pref_keeps_only_cleaned_non_empty_strings(key):
+    """str({'x': 1}) minted a bogus provider name from a dict."""
+    from backend.state import sanitize_prefs
+
+    raw = ["Google", 1, {"x": 1}, "", "\x00", "A\x00B"]
+    assert sanitize_prefs({key: raw}) == {key: ["Google", "AB"]}
+
+
+@pytest.mark.parametrize("key", sorted(_PREF_STR_KEYS))
+def test_every_string_pref_rejects_non_strings(key):
+    from backend.state import sanitize_prefs
+
+    assert sanitize_prefs({key: "2026-01-01T00:00:00Z"}) == {key: "2026-01-01T00:00:00Z"}
+    for poison in (1, {"x": 1}, ["a"], ""):
+        assert sanitize_prefs({key: poison}) == {}, f"{key} coerced {poison!r}"
+
+
+def test_unknown_prefs_are_dropped():
+    from backend.state import sanitize_prefs
+
+    assert sanitize_prefs({"bogus": True, "offline": True, "__proto__": 1}) == {"offline": True}
 
 
 # ── Rate-limit bucket eviction ─────────────────────────────────────────────

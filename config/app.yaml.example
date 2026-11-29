@@ -172,10 +172,17 @@ notifications:
     history_size: 50          # Max notifications kept in in-memory history
     retention_days: 7         # Days before in-app history entries are deleted
     api_response_cap: 30     # Max notifications returned by /api/notifications
+  # Push subscription storage and dispatch bounds
+  push:
+    max_per_client: 5        # Max stored subscriptions per client (oldest-activity rows pruned on subscribe)
+    max_total: 1000          # Max stored subscriptions across all clients
+    retention_days: 30       # Rows inactive longer than this are purged
+    dispatch_concurrency: 8  # Parallel outbound push calls per notification
+    dispatch_timeout: 20     # Overall time budget for one notification's push fan-out (seconds)
   # Rate limits for API endpoints (requests per minute)
   rate_limits:
-    prefs_per_minute: 12        # Max PUT /api/push/preferences requests per minute per client
-    push_test_per_minute: 6     # Max POST /api/push/test requests per minute per client
+    prefs_per_minute: 12        # Max PUT /api/push/preferences requests per minute per client IP
+    push_test_per_minute: 6     # Max POST /api/push/test requests per minute (single global bucket)
     subscribe_per_minute: 20   # Max POST /api/push/subscribe requests per minute per IP
     validate_per_minute: 30    # Max GET /api/push/validate requests per minute per IP
     client_error_per_minute: 10 # Max POST /api/client-error requests per minute per IP
@@ -286,15 +293,13 @@ scores:
 
 # Time ranges for modal chart views
 # Client uses these for range pills; server uses for bucketed aggregation
-# key: duration identifier (number + s/m/h/d/w/mo, e.g. "4h", "7d", "30d")
+# key: duration identifier (number + s/m/h/d/w/mo, e.g. "12h", "7d", "30d")
 # label: display text shown on range pills
 # seconds is auto-computed from key by config.py
 time_ranges:
-  - { key: "4h", label: "4h" }
   - { key: "12h", label: "12h" }
   - { key: "24h", label: "24h" }
   - { key: "3d", label: "3d" }
   - { key: "7d", label: "7d" }
   - { key: "14d", label: "14d" }
   - { key: "30d", label: "30d" }
-  - { key: "90d", label: "90d" }

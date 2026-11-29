@@ -8,6 +8,7 @@ in-app history, and WebSocket broadcast.
 
 import asyncio
 import collections
+import concurrent.futures
 import hmac
 import time
 from datetime import UTC, datetime, timedelta
@@ -189,7 +190,13 @@ def should_notify_model(webhook_cfg: dict, model_key: str) -> bool:
 # ── Push sending ─────────────────────────────────────────────────────────────
 
 def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):
-    """Send a push notification to subscribers whose prefs match. Blocking."""
+    """Send a push notification to matching subscribers with bounded fan-out.
+
+    The subscriber list is snapshotted once. Sends run on a pool of
+    ``notifications.push.dispatch_concurrency`` workers under one
+    ``dispatch_timeout`` budget, so a status change can never wait on thousands
+    of sequential 30s-bounded HTTP calls.
+    """
     if not push_available or not push_routes.vapid_private:
         return
     from backend.state import webpush
@@ -197,10 +204,8 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
     if not subs:
         return
     payload = orjson.dumps({"title": title, "body": body, "tag": tag, "url": c.site_url}).decode()
-    sent = 0
     skipped = 0
-    failed = 0
-    dead = []
+    targets = []
     for sub in subs:
         prefs = sub.get("prefs")
         # Fall back to created_at when enabled_at is absent so recovery grounding still works.
@@ -214,6 +219,13 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
             log.debug("Push skipped for %s: event=%s model=%s",
                       _sub_hash(sub["endpoint"]), event_type, model_key)
             continue
+        targets.append(sub)
+    if not targets:
+        log.debug("Push: 0 sent, %d skipped, 0 failed of %d subs event=%s model=%s",
+                  skipped, len(subs), event_type, model_key)
+        return
+
+    def deliver(sub):
         try:
             webpush(
                 subscription_info=sub,
@@ -223,20 +235,50 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
                 ttl=c.notif_push_ttl,
                 timeout=30,
             )
-            sent += 1
+            return True
         except Exception as e:
-            failed += 1
             _log_push_error(sub["endpoint"], e)
-            if _is_dead_push_sub(e):
-                dead.append(sub["endpoint"])
+            try:
+                return None if _is_dead_push_sub(e) else False
+            except Exception as check_err:
+                log_error("Push dead-subscription check failed", check_err)
+                return False
+
+    sent = 0
+    failed = 0
+    dead = []
+    workers = max(1, int(c.notif_push_dispatch_concurrency))
+    budget = max(0.0, float(c.notif_push_dispatch_timeout))
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="push")
+    try:
+        futures = {executor.submit(deliver, sub): sub for sub in targets}
+        pending = set(futures)
+        try:
+            for fut in concurrent.futures.as_completed(futures, timeout=budget):
+                pending.discard(fut)
+                outcome = fut.result()
+                if outcome is None:
+                    failed += 1
+                    dead.append(futures[fut]["endpoint"])
+                elif outcome:
+                    sent += 1
+                else:
+                    failed += 1
+        except concurrent.futures.TimeoutError:
+            log.warning("Push dispatch budget %.1fs exhausted: %d sent, %d skipped, %d failed, "
+                        "%d unfinished of %d targets (event=%s model=%s)",
+                        budget, sent, skipped, failed, len(pending), len(targets), event_type, model_key)
+    finally:
+        # Do not wait: running sends are bounded by the webpush timeout. Queued
+        # sends are cancelled, so the caller returns within the budget.
+        executor.shutdown(wait=False, cancel_futures=True)
     if dead:
         for ep in dead:
             _remove_dead_sub(ep)
         invalidate_push_subs_cache()
         log.info("Removed %d expired push subscription(s)", len(dead))
     log.debug("Push: %d sent, %d skipped, %d failed of %d subs event=%s model=%s",
-              sent, skipped, failed, len(subs),
-              event_type, model_key)
+              sent, skipped, failed, len(subs), event_type, model_key)
 
 
 async def send_push(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):

@@ -23,19 +23,17 @@ def _bootstrap_environment() -> Path:
     tmp = Path(tempfile.mkdtemp(prefix="mw-tests-"))
     os.environ["MW_DATA_DIR"] = str(tmp / "data")
     os.environ["MW_DISABLE_TESTS"] = "1"
-
     cfg_dir = tmp / "config"
     cfg_dir.mkdir()
     for stem in _CONFIG_FILES:
-        tracked = REPO_ROOT / "config" / f"{stem}.yaml"
+        # Always the tracked template. A developer's or deployment's live
+        # config/<stem>.yaml carries real endpoints, keys, and site settings;
+        # copying it would make the suite depend on the machine it runs on.
         example = REPO_ROOT / "config" / f"{stem}.yaml.example"
-        target = cfg_dir / f"{stem}.yaml"
-        if tracked.exists():
-            shutil.copy(tracked, target)
-        elif example.exists():
-            shutil.copy(example, target)
-        else:  # pragma: no cover - repository invariant
+        if not example.exists():  # pragma: no cover - repository invariant
             raise RuntimeError(f"missing config template for {stem}")
+        target = cfg_dir / f"{stem}.yaml"
+        shutil.copy(example, target)
         os.environ[f"MW_{stem.upper()}_YAML"] = str(target)
     return tmp
 

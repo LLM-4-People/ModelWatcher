@@ -5,6 +5,7 @@ transaction boundaries, cancellation-safe flushes, one-shot migrations,
 counter semantics, deterministic "latest row" selection, and index shape.
 """
 import asyncio
+import logging
 import sqlite3
 import threading
 import time
@@ -124,6 +125,26 @@ def _blocking_execute(monkeypatch, started, release):
     monkeypatch.setattr(db, "_execute_write", blocking_execute)
 
 
+def _slow_execute(monkeypatch, started, sleep_s=0.4, fail=False):
+    """Make the model_state upsert occupy *sleep_s* seconds in the executor.
+
+    Runs in the to_thread worker, so the event loop stays free to deliver
+    cancellations while the write is genuinely in flight. With fail=True the
+    statement raises afterwards, exercising the requeue path.
+    """
+    real_execute = db._execute_write
+
+    def slow_execute(sql, params=()):
+        if "INSERT INTO model_state" in sql:
+            started.set()
+            time.sleep(sleep_s)
+            if fail:
+                raise sqlite3.OperationalError("injected write failure")
+        return real_execute(sql, params)
+
+    monkeypatch.setattr(db, "_execute_write", slow_execute)
+
+
 def _wait_started(started):
     async def poll():
         for _ in range(500):
@@ -148,6 +169,95 @@ def test_flush_cancellation_completes_the_batch(fresh_db, monkeypatch):
         await _wait_started(started)
         task.cancel()
         release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert batcher._rows == []
+    assert _count_rows(fresh_db._db_path) == 1
+
+
+def test_double_cancellation_requeues_a_failed_batch(fresh_db, monkeypatch, caplog):
+    """A second cancel during the drain must not abandon the buffered batch.
+
+    Regression: the drain awaited the executor future unshielded, so a second
+    CancelledError escaped before flush() could re-queue - the batch was gone
+    from memory and absent from disk. main._shutdown cancels pending tasks once
+    per drain round, and a write can occupy SQLite's 5 s busy_timeout, so the
+    second cancel genuinely lands mid-drain.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    batcher.add("P::m", _record(1000.0), _state_kwargs())
+
+    started = threading.Event()
+    _slow_execute(monkeypatch, started, sleep_s=0.4, fail=True)
+
+    async def scenario():
+        task = asyncio.create_task(batcher.flush())
+        await _wait_started(started)
+        task.cancel()                      # ~5 % into the write
+        await asyncio.sleep(0.008)         # ~2 % later, still writing
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        asyncio.run(scenario())
+
+    added = 1
+    assert len(batcher._rows) + _count_rows(fresh_db._db_path) == added
+    assert batcher._consecutive_failures == 1, "failed batch must be re-queued"
+    assert any("re-queued for retry" in r.getMessage() for r in caplog.records)
+
+
+def test_double_cancellation_reports_a_failed_immediate_write(fresh_db, monkeypatch, caplog):
+    """The drain must read an already-decided exception without awaiting again."""
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    model_cache.clear()
+    entry = make_cache_entry()
+    model_cache["P::m"] = entry
+
+    started = threading.Event()
+    _slow_execute(monkeypatch, started, sleep_s=0.4, fail=True)
+
+    async def scenario():
+        task = asyncio.create_task(
+            db.record_result_async("P::m", _record(1000.0), True, model_cache)
+        )
+        await _wait_started(started)
+        task.cancel()
+        await asyncio.sleep(0.008)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        asyncio.run(scenario())
+
+    assert _count_rows(fresh_db._db_path) == 0
+    assert entry["total_tests"] == 0 and entry["recent_history"] == []
+    # The durable outcome is decided and logged before cancellation propagates.
+    assert any("draining after cancellation" in r.getMessage() for r in caplog.records)
+    assert any("cache rolled back" in r.getMessage() for r in caplog.records)
+
+
+def test_double_cancellation_successful_write_inserts_once(fresh_db, monkeypatch):
+    """Two cancels during a successful write: exactly one durable row, no duplicate."""
+    monkeypatch.setattr(db, "write_batcher", None)
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    batcher.add("P::m", _record(1000.0), _state_kwargs())
+
+    started = threading.Event()
+    _slow_execute(monkeypatch, started, sleep_s=0.4)
+
+    async def scenario():
+        task = asyncio.create_task(batcher.flush())
+        await _wait_started(started)
+        task.cancel()
+        await asyncio.sleep(0.008)
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
@@ -738,6 +848,72 @@ def test_prune_trailing_failures_failure_keeps_deleted_history(fresh_db, monkeyp
     assert _table_count(fresh_db._db_path, "test_results") == 2
 
 
+# ── Archive ordering ───────────────────────────────────────────────────────
+
+
+def test_archive_flushes_buffered_rows_before_pruning(fresh_db, monkeypatch):
+    """A result still buffered when the archive decision is made must not survive the prune.
+
+    Regression: prune_trailing_failures reads durable rows only, and
+    apply_auto_archive archived+pruned without flushing the write batcher, so a
+    failure accepted just before the decision landed after the prune and stayed
+    forever (and the cache was never re-synced).
+    """
+    reload_config()
+    from backend import scheduler
+    from backend import state as st
+
+    key = "P::m"
+    st.model_registry.append({"id": key, "provider": "P", "model_id": "m", "name": "m"})
+    st._archived_model_keys.pop(key, None)
+    st.model_cache[key] = make_cache_entry(status="error", degraded_since=time.time() - 10_000)
+    monkeypatch.setattr(st.c, "auto_archive_enabled", True, raising=False)
+    monkeypatch.setattr(st.c, "auto_archive_offline_duration", 1, raising=False)
+
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+
+    now = time.time()
+    db.insert_result(key, _record(now - 10, available=True, success=True))
+    db.commit()
+    # Failures accepted before the archive decision but not yet durable.
+    batcher.add(key, _record(now, available=False, success=False), _state_kwargs("error"))
+
+    asyncio.run(scheduler.apply_auto_archive())
+
+    assert batcher._rows == [], "the archive path must flush the buffered rows"
+    assert key in st._archived_model_keys
+    assert _table_count(fresh_db._db_path, "test_results") == 1, \
+        "the trailing failure must be pruned after the flush"
+    ce = st.model_cache[key]
+    assert (ce["total_tests"], ce["total_success"]) == (1, 1)
+    assert ce["last_test"]["success"] is True
+    assert ce["status"] == "online"
+
+
+def test_archive_without_prior_success_leaves_history_untouched(fresh_db, monkeypatch):
+    """A buffered failure for a never-successful model stays: prune has no cutoff."""
+    reload_config()
+    from backend import scheduler
+    from backend import state as st
+
+    key = "P::never"
+    st.model_registry.append({"id": key, "provider": "P", "model_id": "never", "name": "never"})
+    st._archived_model_keys.pop(key, None)
+    st.model_cache[key] = make_cache_entry(status="error", degraded_since=time.time() - 10_000)
+    monkeypatch.setattr(st.c, "auto_archive_enabled", True, raising=False)
+    monkeypatch.setattr(st.c, "auto_archive_offline_duration", 1, raising=False)
+
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+    batcher.add(key, _record(time.time(), available=False, success=False), _state_kwargs("error"))
+
+    asyncio.run(scheduler.apply_auto_archive())
+
+    assert batcher._rows == []
+    assert _table_count(fresh_db._db_path, "test_results") == 1
+
+
 # ── Startup bulk-load shape ────────────────────────────────────────────────
 
 
@@ -829,7 +1005,7 @@ def test_recent_history_row_shape_satisfies_every_consumer(fresh_db):
     finals = bench_only(rows)
     assert [r.get("request_id") for r in finals] == [f"fin{i}" for i in range(8)]
     assert compute_trends(finals)["tps"]["direction"] == "improving"
-    assert range_scores({}, finals)["consistency"] == 83.5
+    assert range_scores(finals, uptime_pct=100.0)["consistency"] == 83.5
 
     entry = make_cache_entry(recent_history=rows, _scores_version=1)
     buckets = cached_card_buckets(entry)

@@ -4,6 +4,8 @@ Each assertion exists because the named bug shipped: a browser-only ReferenceErr
 a handler attached to the wrong node, a view that plotted the wrong data, and a
 tooltip cache that evicted live entries.
 """
+import html
+import json
 import re
 import shutil
 import subprocess
@@ -477,3 +479,468 @@ def test_chart_vendor_load_failure_has_one_reporting_path():
         p.read_text(encoding="utf-8").count(message) for p in JS.glob("*.js")
     )
     assert occurrences == 1, "the vendor-failure message must live in exactly one place"
+
+
+# Shared browser stub for modules that only touch the DOM at call time.
+_BROWSER_STUB = r"""
+import assert from 'node:assert/strict';
+globalThis.window = {
+  innerWidth: 1280,
+  addEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+};
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+const __listeners = {};
+const __tip = {
+  style: {}, textContent: '', innerHTML: '', id: '', setAttribute() {},
+  classList: { add() {}, remove() {} },
+  getBoundingClientRect: () => ({ bottom: 0, left: 0, width: 0, height: 0, top: 0 }),
+};
+globalThis.document = {
+  addEventListener: (t, h) => { (__listeners[t] ||= []).push(h); },
+  removeEventListener() {},
+  createElement: () => __tip,
+  body: { appendChild() {} },
+  documentElement: { classList: { add() {}, remove() {}, toggle() {} }, style: { setProperty() {} } },
+  head: { appendChild() {} },
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+globalThis.MutationObserver = class { observe() {} };
+globalThis.requestAnimationFrame = (cb) => cb();
+globalThis.innerHeight = 720;
+globalThis.innerWidth = 1280;
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+"""
+
+
+def _run_plain_node(tmp_path: Path, body: str) -> None:
+    if not _NODE:
+        pytest.skip("node is required for the executable frontend contracts")
+    (tmp_path / "run.mjs").write_text(body, encoding="utf-8")
+    proc = subprocess.run(
+        [_NODE, str(tmp_path / "run.mjs")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
+
+
+def _brace_body(src: str, open_brace: int) -> str:
+    depth = 0
+    i = open_brace
+    while i < len(src):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_brace + 1:i]
+        i += 1
+    return src[open_brace + 1:]
+
+
+def _strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text.strip()
+
+
+def test_date_range_outside_click_dismissal_is_not_one_shot(tmp_path):
+    """Regression: `{ once: true }` made the *first* document click consume the
+    dismissal handler, so an inside click (status line, month label, empty cell)
+    left the popover open to outside clicks until Escape/Apply/Clear."""
+    ranges = _read("modal-ranges.js")
+    assert "export function _dateRangeOutsideClickCloses(popover, target, trigger)" in ranges
+    assert "document.addEventListener('click', _dateRangeClickHandler);" in ranges
+    assert "document.removeEventListener('click', _dateRangeClickHandler);" in ranges
+    assert "once: true" not in ranges, "the dismissal listener must not be one-shot"
+
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const inside = { id: 'inside' };
+const outside = { id: 'outside' };
+const trigger = { id: 'trigger' };
+const pop = { contains: (t) => t === inside };
+assert.equal(R._dateRangeOutsideClickCloses(pop, inside, trigger), false, 'inside click closed it');
+assert.equal(R._dateRangeOutsideClickCloses(pop, outside, trigger), true, 'outside click did not close it');
+assert.equal(R._dateRangeOutsideClickCloses(pop, trigger, trigger), false, 'trigger click closed it');
+assert.equal(R._dateRangeOutsideClickCloses(null, outside, trigger), false, 'no popover to close');
+// Neither judgement consumes the rule: an inside click followed by an outside click closes.
+const decisions = [inside, outside].map(t => R._dateRangeOutsideClickCloses(pop, t, trigger));
+assert.deepEqual(decisions, [false, true]);
+console.log('dismissal ok');
+""")
+
+
+def test_filter_context_labels_match_the_owner():
+    """Regression: the static `>1M` label disagreed with CONTEXT_DEFS' `≥1M`.
+
+    The last bucket is inclusive of 1M, so the markup claimed a different
+    boundary than the filter applied until init rewrote the button text.
+    """
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    block = re.search(r'<div id="filter-ctx".*?</div>', index, re.S).group(0)
+    static = {
+        key: html.unescape(re.sub(r"<[^>]+>", "", label)).strip()
+        for key, label in re.findall(
+            r'<button[^>]*data-ctx="([^"]+)"[^>]*>(.*?)</button>', block, re.S)
+    }
+    defs = re.search(r"export const CONTEXT_DEFS = \[(.*?)\n\];", _read("filter.js"), re.S).group(1)
+    owner = {
+        key: json.loads(f'"{label}"')
+        for key, label in re.findall(
+            r"\{\s*key:\s*'([^']+)'\s*,\s*label:\s*'((?:\\.|[^'\\])*)'", defs)
+    }
+    assert static == owner, f"filter labels drifted from CONTEXT_DEFS: {static} != {owner}"
+
+
+def test_context_window_buckets_are_gapless_and_include_one_million(tmp_path):
+    """Regression: the last bucket used `> 1000000`, so exactly 1,000,000 tokens
+    matched no bucket and those models vanished from every context filter."""
+    source = _read("filter.js")
+    assert "ctx > 1000000" not in source
+    assert "ctx >= def.min && (def.max == null || ctx < def.max)" in source
+    assert "label: '\\u22651M'" in source
+    # The visible buttons are static markup; init rewrites their text from
+    # CONTEXT_DEFS so the label cannot disagree with the applied bucket.
+    assert "  _renderContextOptions();\n  _renderScoreSegments();" in source
+
+    filter_url = (JS / "filter.js").resolve().as_uri()
+    _run_plain_node(tmp_path, _BROWSER_STUB + rf"""
+const F = await import({filter_url!r});
+const buckets = F.CONTEXT_DEFS.filter(d => d.key !== 'all');
+for (const v of [0, 262143, 262144, 999999, 1000000, 1048576]) {{
+  const hits = buckets.filter(b => F._matchesContextValue({{ context_window: v }}, b.key));
+  assert.equal(hits.length, 1, `${{v}} matched ${{hits.length}} buckets: ${{hits.map(h => h.key)}}`);
+}}
+assert.equal(F._matchesContextValue({{ context_window: 1000000 }}, 'gte1m'), true);
+assert.equal(F._matchesContextValue({{ context_window: 1000000 }}, '262k-1m'), false);
+assert.equal(F._matchesContextValue({{ context_window: 999999 }}, '262k-1m'), true);
+assert.equal(F._matchesContextValue({{ context_window: 1048576 }}, 'gte1m'), true);
+assert.equal(F._matchesContextValue({{}}, 'gte1m'), false, 'missing context must not match');
+assert.equal(F._matchesContextValue({{ context_window: 0 }}, 'all'), true);
+const gte = buckets.find(b => b.key === 'gte1m');
+assert.ok(gte.label.includes('\u22651M'), gte.label);
+const labels = Object.fromEntries(
+  F.CONTEXT_DEFS.map(d => [d.key, {{ textContent: d.key === 'gte1m' ? '>1M (stale)' : 'stale' }}]),
+);
+document.querySelector = (sel) => {{
+  const m = sel.match(/\[data-ctx="([^"]+)"\]$/);
+  return m ? (labels[m[1]] || null) : null;
+}};
+F._renderContextOptions();
+assert.equal(labels.gte1m.textContent, '\u22651M');
+assert.equal(labels['262k-1m'].textContent, '262K\u20131M');
+assert.equal(labels.all.textContent, 'All');
+console.log('context buckets ok');
+""")
+
+
+def test_frontend_has_no_silent_catches():
+    """Regression: empty catches hid failed audit/model-info fetches, clipboard
+    writes, client-error reports, and RTT probes from the console entirely."""
+    allowed = {
+        # Chart.register() is idempotent; a second registration for the already
+        # registered LogarithmicScale is expected, not a failure worth logging.
+        ("chart.js", "already registered"),
+    }
+    offenders = []
+    for path in sorted(JS.glob("*.js")):
+        src = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"\.catch\(\s*\(\s*\)\s*=>\s*\{", src):
+            if not _strip_comments(_brace_body(src, match.end() - 1)):
+                offenders.append((path.name, src[:match.start()].count("\n") + 1, ".catch(() => {})"))
+        for match in re.finditer(r"catch\s*(?:\([^)]*\))?\s*\{", src):
+            body = _brace_body(src, match.end() - 1)
+            if _strip_comments(body):
+                continue
+            if any(path.name == name and marker in body for name, marker in allowed):
+                continue
+            offenders.append((path.name, src[:match.start()].count("\n") + 1, "empty catch"))
+    assert not offenders, f"silent catches: {offenders}"
+
+
+def test_tooltip_cache_is_lru_and_keeps_hot_ids(tmp_path):
+    """Regression: Map insertion order never refreshed on re-registration, so a
+    hot id stayed at the front and a burst of one-off `ok-*` ids evicted it."""
+    source = _read("tooltips.js")
+    assert "_tipHTML.delete(id);" in source
+    assert "if (_tipHTML.has(id))" in source
+
+    tips_url = (JS / "tooltips.js").resolve().as_uri()
+    _run_plain_node(tmp_path, _BROWSER_STUB + rf"""
+const T = await import({tips_url!r});
+T.initTooltips();
+let seq = 0;
+let probeEl = null;
+const hover = (id) => {{
+  __tip.textContent = '';
+  __tip.innerHTML = '';
+  probeEl = {{
+    id: 'p' + (++seq),
+    isConnected: true,
+    dataset: {{ tipId: id }},
+    closest: (sel) => (sel === '[data-tip], [data-tip-id]' ? probeEl : null),
+    getBoundingClientRect: () => ({{ bottom: 0, left: 0, width: 0, height: 0, top: 0 }}),
+  }};
+  __listeners.mouseover[0]({{ target: probeEl }});
+  return __tip.textContent;
+}};
+T.registerTextTip('hot', 'v0');
+for (let i = 0; i < 1999; i++) T.registerTextTip('cold' + i, 'c');
+T.registerTextTip('hot', 'v1');          // must move hot to the newest position
+T.registerTextTip('cold1999', 'c');      // over the cap: evict the oldest entry
+assert.equal(hover('hot'), 'v1', 'hot id was evicted despite being re-registered');
+assert.equal(hover('cold0'), '', 'the oldest cold id should have been evicted');
+// A long churn of cold ids must not evict the id that keeps being refreshed.
+for (let i = 0; i < 2100; i++) {{
+  T.registerTextTip('hot', 'h' + i);
+  T.registerTextTip('churn' + i, 'x');
+}}
+assert.equal(hover('hot'), 'h2099', 'hot id did not survive a churn of 2100 cold ids');
+console.log('lru ok');
+""")
+
+
+# ── History pagination stays inside the selected time range ──────────────────
+# Regression: `_loadMoreHistory()` sent `before` with since/until hard-coded to
+# null, so page 2 was answered from all history, and `_hasMore` was forced true
+# whenever a since existed. The table could walk back past the range end.
+
+_HISTORY_STUBS = {
+    "state.mjs": """
+export const state = { _backendDown: false, _apiFailStreak: 0, _suppressDeployReload: false };
+export const _etags = {};
+""",
+    "utils.mjs": """
+export const esc = (v) => String(v ?? '');
+export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
+export const logError = () => {};
+export const logDebug = () => {};
+export const logWarn = () => {};
+export const logInfo = () => {};
+export const logTag = (...a) => a.filter(Boolean).join(' ');
+""",
+    "format.mjs": """
+export const STATUS_TEXT = { online: 'text-status-online', degraded: 'text-status-degraded', error: 'text-status-error' };
+export const tpsColor = () => '';
+export const ttftColor = () => '';
+export const stallColor = () => '';
+export const p99ItlColor = () => '';
+export const tailColor = () => '';
+export const batchingColor = () => '';
+export const fmtLatency = (v) => String(v ?? '--');
+export const fmtTps = (v) => String(v ?? '--');
+export const fmtTail = (v) => String(v ?? '--');
+export const fmtBatching = (v) => String(v ?? '--');
+export const fmtMsCompact = (v) => String(v ?? '--');
+export const recordErrorText = () => '';
+export const degradedDescHTML = () => '';
+""",
+    "tooltips.mjs": """
+export function registerTip() {}
+""",
+    "modal-ranges.mjs": """
+let _since = null;
+let _until = null;
+export function __setRange(since, until) { _since = since; _until = until; }
+export function getHistSince() { return _since; }
+export function getHistUntil() { return _until; }
+export function _localDateISO() { return '2026-01-01'; }
+export function _updateHistRangeLabel() {}
+export function setOpenModelKey() {}
+""",
+}
+
+
+def _write_history_harness(tmp_path: Path) -> None:
+    """Copy the real api.js + modal-history.js with only their leaf imports stubbed."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _HISTORY_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    api = _read("api.js")
+    api = api.replace("'./state.js'", "'./stubs/state.mjs'")
+    api = api.replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "api.mjs").write_text(api, encoding="utf-8")
+    history = _read("modal-history.js")
+    for target in ("utils", "format", "tooltips", "modal-ranges"):
+        history = history.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    history = history.replace("'./api.js'", "'./api.mjs'")
+    (tmp_path / "modal-history.mjs").write_text(history, encoding="utf-8")
+
+
+def test_history_load_more_sends_the_live_range_and_trusts_server_has_more(tmp_path):
+    """(a) the page URL carries the active range, (b) `_hasMore` comes only from
+    the response, (c) appending a page does not change the next page's bounds."""
+    source = _read("modal-history.js")
+    assignments = re.findall(r"_(?:hasMoreBenchmark|hasMoreHealth)\s*=\s*([^;]+);", source)
+    assert assignments
+    for expr in assignments:
+        assert expr.strip() in {"false", "data.has_more || false"}, expr
+    assert "if (!nonDefaultSort && getHistSince() != null)" not in source
+    load_more = re.search(r"export function _loadMoreHistory\(\) \{.*?\n\}", source, re.S).group(0)
+    assert "getHistSince(), getHistUntil()" in load_more
+    assert ", null, null, null)" not in load_more
+
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+globalThis.__fetches = [];
+globalThis.fetch = (url) => new Promise((resolve) => globalThis.__fetches.push({ url, resolve }));
+const tick = () => new Promise((r) => setImmediate(r));
+const H = await import('./modal-history.mjs');
+const R = await import('./stubs/modal-ranges.mjs');
+const last = () => globalThis.__fetches[globalThis.__fetches.length - 1];
+const params = (f) => new URL(f.url, 'https://example.test').searchParams;
+const reply = (f, body) => f.resolve({ ok: true, json: async () => body });
+const rows = (...ts) => ts.map((t) => ({ ts_epoch: t, success: true }));
+const sent = () => H.getBenchmarkHistory().map((r) => r.ts_epoch);
+
+H.setOpenModelKey('P::m');
+R.__setRange(1000, null);
+H._fetchInitialHistory('P::m');
+let f = last();
+assert.equal(params(f).get('model'), 'P::m');
+assert.equal(params(f).get('type'), 'history');
+assert.equal(params(f).get('test_type'), 'benchmark');
+assert.equal(params(f).get('since'), '1000', 'initial fetch lost since');
+assert.equal(params(f).get('until'), null);
+reply(f, { has_more: true, history: rows(1005, 1004) });
+await tick();
+assert.ok(H._loadMoreHTML('tr').includes('Load more'), 'server has_more=true must show pagination');
+
+H._loadMoreHistory();
+f = last();
+assert.equal(params(f).get('before'), '1004', 'cursor must be the oldest loaded row');
+assert.equal(params(f).get('since'), '1000', 'load-more URL dropped the selected since');
+assert.equal(params(f).get('until'), null);
+reply(f, { has_more: true, history: rows(1003, 1002) });
+await tick();
+assert.deepEqual(sent(), [1005, 1004, 1003, 1002]);
+
+H._loadMoreHistory();
+f = last();
+assert.equal(params(f).get('before'), '1002', 'cursor did not follow the appended page');
+assert.equal(params(f).get('since'), '1000', 'appending changed the next page range');
+reply(f, { has_more: false, history: rows(1001) });
+await tick();
+assert.deepEqual(sent(), [1005, 1004, 1003, 1002, 1001], 'partially filled last page');
+assert.equal(H._loadMoreHTML('tr'), '', 'a partial page with has_more=false must end pagination');
+let settled = globalThis.__fetches.length;
+H._loadMoreHistory();
+assert.equal(globalThis.__fetches.length, settled, 'paginated past the range end');
+
+// A range with exactly one page must not offer Load more even though since is set.
+R.__setRange(1004, null);
+H._fetchInitialHistory('P::m');
+f = last();
+assert.equal(params(f).get('since'), '1004');
+reply(f, { has_more: false, history: rows(1005, 1004) });
+await tick();
+assert.equal(H._loadMoreHTML('tr'), '', 'server has_more=false must clear a previously true value');
+
+// until set with no since: both pages keep until and keep sending no since.
+R.__setRange(null, 1004);
+H._fetchInitialHistory('P::m');
+f = last();
+assert.equal(params(f).get('since'), null);
+assert.equal(params(f).get('until'), '1004');
+reply(f, { has_more: true, history: rows(1004, 1003) });
+await tick();
+H._loadMoreHistory();
+f = last();
+assert.equal(params(f).get('since'), null);
+assert.equal(params(f).get('until'), '1004', 'load-more dropped until');
+reply(f, { has_more: false, history: rows(1002) });
+await tick();
+assert.deepEqual(sent(), [1004, 1003, 1002]);
+
+// Range switch while a page is in flight: the sequence guard drops the stale page.
+R.__setRange(1000, null);
+H._fetchInitialHistory('P::m');
+reply(last(), { has_more: true, history: rows(1005, 1004) });
+await tick();
+H._loadMoreHistory();
+const stale = last();
+R.__setRange(1004, null);
+H._fetchInitialHistory('P::m');
+const fresh = last();
+reply(stale, { has_more: true, history: rows(1003, 1002) });
+await tick();
+assert.deepEqual(sent(), [1005, 1004], 'a stale page appended rows from the old range');
+assert.equal(H._loadMoreHTML('tr'), '', 'a stale page re-enabled pagination');
+reply(fresh, { has_more: false, history: rows(1005, 1004) });
+await tick();
+assert.deepEqual(sent(), [1005, 1004], 'the new range was not applied');
+assert.equal(H._loadMoreHTML('tr'), '');
+console.log('history pagination ok');
+""")
+
+
+def test_history_pagination_stays_inside_the_selected_range(fresh_db):
+    """Regression proof against the real response builder.
+
+    With rows 900..1005, `since=1004` is one exhausted page. The old client sent
+    page 2 with `since=None` and got rows 1003/1002 (outside the range); keeping
+    the bounds returns an empty page with has_more=false.
+    """
+    from backend.config import reload_config
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+    from backend.stats import build_history_response
+
+    reload_config()
+    key = "Range::history"
+    model_cache[key] = make_cache_entry()
+    try:
+        for ts in range(900, 1006):
+            fresh_db.insert_result(key, {
+                "ts_epoch": float(ts),
+                "timestamp": f"2026-01-01T00:{ts // 60:02d}:{ts % 60:02d}Z",
+                "test_type": "benchmark",
+                "available": True,
+                "success": True,
+                "degraded": False,
+                "tps": float(ts),
+                "ttft_ms": 100.0,
+            })
+        fresh_db.commit()
+
+        def page(before, since, until=None, limit=2):
+            body = build_history_response(key, before, limit, "benchmark", since, until)
+            assert isinstance(body, dict), body
+            return [int(r["ts_epoch"]) for r in body["history"]], body["has_more"]
+
+        def walk(since, until=None, limit=2):
+            pages, before = [], None
+            while True:
+                rows, more = page(before, since, until, limit)
+                pages.append(rows)
+                if not more:
+                    return pages
+                assert rows, "has_more with an empty page"
+                before = rows[-1]
+                assert len(pages) < 200, "pagination never terminated"
+
+        # Exactly one page, exhausted.
+        assert page(None, 1004) == ([1005, 1004], False)
+
+        # What the old client asked for: the range is dropped and page 2 escapes.
+        escaped, escaped_more = page(1004, None)
+        assert escaped[:2] == [1003, 1002] and escaped_more is True
+
+        # The fixed request keeps the range: there is nothing left.
+        assert page(1004, 1004) == ([], False)
+
+        # Partially filled last page (5 rows in pages of 2).
+        assert walk(1001) == [[1005, 1004], [1003, 1002], [1001]]
+
+        # until set but since null: the walk starts at until and stops at 900.
+        pages = walk(None, 1004)
+        flat = [ts for p in pages for ts in p]
+        assert flat[0] == 1004 and flat[-1] == 900
+        assert 1005 not in flat
+        assert all(ts <= 1004 for ts in flat)
+    finally:
+        model_cache.pop(key, None)

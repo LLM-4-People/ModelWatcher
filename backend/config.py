@@ -276,7 +276,7 @@ def _validate_config(cfg: dict):
     _validate_string_list("websocket.allowed_origins", ws["allowed_origins"])
 
     notif = cfg["notifications"]
-    for key in ("enabled", "webhook_timeout", "push_ttl", "events", "in_app", "rate_limits"):
+    for key in ("enabled", "webhook_timeout", "push_ttl", "events", "in_app", "push", "rate_limits"):
         if key not in notif:
             raise ValueError(f"app.yaml: notifications.{key} is required")
     _validate_bool("notifications.enabled", notif["enabled"])
@@ -302,6 +302,16 @@ def _validate_config(cfg: dict):
     _validate_int("notifications.in_app.history_size", in_app["history_size"], min_value=1)
     _validate_int("notifications.in_app.retention_days", in_app["retention_days"], min_value=1)
     _validate_int("notifications.in_app.api_response_cap", in_app["api_response_cap"], min_value=1)
+    push_limits = notif["push"]
+    _validate_mapping("notifications.push", push_limits)
+    for key in ("max_per_client", "max_total", "retention_days", "dispatch_concurrency", "dispatch_timeout"):
+        if key not in push_limits:
+            raise ValueError(f"app.yaml: notifications.push.{key} is required")
+    _validate_int("notifications.push.max_per_client", push_limits["max_per_client"], min_value=1)
+    _validate_int("notifications.push.max_total", push_limits["max_total"], min_value=1)
+    _validate_int("notifications.push.retention_days", push_limits["retention_days"], min_value=1)
+    _validate_int("notifications.push.dispatch_concurrency", push_limits["dispatch_concurrency"], min_value=1)
+    _validate_number("notifications.push.dispatch_timeout", push_limits["dispatch_timeout"], min_value=0, inclusive=False)
     rate_limits = notif["rate_limits"]
     _validate_mapping("notifications.rate_limits", rate_limits)
     for key in ("prefs_per_minute", "push_test_per_minute", "subscribe_per_minute", "validate_per_minute", "client_error_per_minute"):
@@ -721,6 +731,12 @@ def reload_config(log_changes: bool = False) -> dict:
     c.notif_in_app_history_size = in_app["history_size"]
     c.notif_in_app_retention_days = in_app["retention_days"]
     c.notif_in_app_api_response_cap = in_app["api_response_cap"]
+    push_limits = notif["push"]
+    c.notif_push_max_per_client = push_limits["max_per_client"]
+    c.notif_push_max_total = push_limits["max_total"]
+    c.notif_push_retention_days = push_limits["retention_days"]
+    c.notif_push_dispatch_concurrency = push_limits["dispatch_concurrency"]
+    c.notif_push_dispatch_timeout = push_limits["dispatch_timeout"]
     rate_limits = notif["rate_limits"]
     c.notif_rate_limit_prefs = rate_limits["prefs_per_minute"]
     c.notif_rate_limit_push_test = rate_limits["push_test_per_minute"]

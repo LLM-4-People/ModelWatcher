@@ -3,11 +3,27 @@
 FastAPI auto-generates OpenAPI request body schemas from these models,
 so handlers receive validated instances instead of raw dicts.
 """
-from pydantic import BaseModel, Field
+import orjson
+from pydantic import BaseModel, Field, field_validator
 
 # Bound on every free-text field of a client error report. The 1 MB request
 # middleware cap alone let one report make the server scan ~1 MB of text.
 MAX_CLIENT_ERROR_TEXT_LEN = 4096
+
+# One subscription's stored prefs are re-parsed and scanned on every
+# notification; 32 KB is far beyond any real preference set.
+MAX_PREFS_JSON_BYTES = 32 * 1024
+
+
+def _bounded_prefs(value):
+    if value is not None:
+        try:
+            size = len(orjson.dumps(value))
+        except TypeError as e:
+            raise ValueError("prefs must be a JSON object") from e
+        if size > MAX_PREFS_JSON_BYTES:
+            raise ValueError(f"prefs exceeds {MAX_PREFS_JSON_BYTES} bytes")
+    return value
 
 
 class PushKeys(BaseModel):
@@ -21,17 +37,28 @@ class PushSubscribeBody(BaseModel):
     client_id: str = Field(description="Client identifier (from localStorage)")
     prefs: dict | None = Field(default=None, description="Notification preferences dict (validated server-side via sanitize_prefs)")
 
+    @field_validator("prefs")
+    @classmethod
+    def _validate_prefs(cls, value):
+        return _bounded_prefs(value)
+
 
 class PushUnsubscribeBody(BaseModel):
     endpoint: str | None = Field(default=None, description="Push endpoint URL to remove")
-    client_id: str | None = Field(default=None, description="Client identifier - if present, removes ALL subscriptions for this client")
+    client_id: str | None = Field(default=None, description="Client identifier - if present, removes the subscriptions this auth secret proves ownership of")
+    auth: str | None = Field(default=None, description="Subscription auth secret (base64url) - required with client_id as ownership proof")
 
 
 class PushUpdatePrefsBody(BaseModel):
     prefs: dict = Field(description="Notification preferences (validated server-side via sanitize_prefs)")
-    client_id: str | None = Field(default=None, description="Client identifier - if present, updates ALL subscriptions for this client")
+    client_id: str | None = Field(default=None, description="Client identifier - if present, updates the subscriptions this auth secret proves ownership of")
     auth: str | None = Field(default=None, description="Subscription auth secret (base64url) - required with client_id as ownership proof")
     endpoint: str | None = Field(default=None, description="Push endpoint URL (used if client_id is absent)")
+
+    @field_validator("prefs")
+    @classmethod
+    def _validate_prefs(cls, value):
+        return _bounded_prefs(value)
 
 
 class PushTestBody(BaseModel):

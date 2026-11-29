@@ -98,7 +98,7 @@ export function reportClientError(payload) {
       body: JSON.stringify(payload),
       keepalive: true,
       credentials: 'same-origin',
-    }).catch(() => {});
+    }).catch(e => logWarn(logTag('Utils', '\u2190', 'Warn', 'ClientErrorReport'), e));
   } catch (e) { console.warn('[ModelWatcher] client error report failed', e); }
 }
 

@@ -20,6 +20,7 @@ Example files are provided: `config/app.yaml.example`, `config/models.yaml.examp
   - [notifications](#notifications---notification-system) - Notification system
     - [notifications.events](#notificationsevents) - Event toggles
     - [notifications.in_app](#notificationsin_app) - In-app toast settings
+    - [notifications.push](#notificationspush) - Push subscription storage and dispatch bounds
     - [notifications.rate_limits](#notificationsrate_limits) - Rate limits
     - [notifications.webhooks](#notificationswebhooks) - Webhook channels
   - [color_thresholds](#color_thresholds---tier-system) - Tier system
@@ -27,6 +28,7 @@ Example files are provided: `config/app.yaml.example`, `config/models.yaml.examp
     - [color_thresholds.<metric>](#color_thresholdsmetric) - Per-metric thresholds
   - [scores](#scores---composite-scores) - Composite scores
   - [time_ranges](#time_ranges---modal-chart-time-ranges) - Modal chart time ranges
+    - [Eligible ranges](#eligible-ranges) - Which range pills activate for a model
 - [models.yaml](#modelsyaml) - Provider definitions
   - [Provider fields](#provider-fields) - Required and optional provider-level fields
   - [Model fields](#model-fields) - Required and optional per-model fields
@@ -170,6 +172,7 @@ Archived models stop being tested but remain visible in the UI. Auto-archived mo
 | `degraded_tps_tier` | int | (required) | Tier index (0-4) that triggers TPS degradation alerts. |
 | `degraded_ttft_tier` | int | (required) | Tier index (0-4) that triggers TTFT degradation alerts. |
 | `in_app` | object | (required) | In-app toast notification settings (see below). |
+| `push` | object | (required) | Push subscription storage and dispatch bounds (see below). |
 | `rate_limits` | object | (required) | Rate limits for API endpoints (requests per minute, see below). |
 | `webhooks` | list | (required) | Webhook channels (set to `[]` when not using webhooks). |
 
@@ -206,6 +209,16 @@ Archived models stop being tested but remain visible in the UI. Auto-archived mo
 | `subscribe_per_minute` | int | Max `POST /api/push/subscribe` per minute per IP |
 | `validate_per_minute` | int | Max `GET /api/push/validate` per minute per IP |
 | `client_error_per_minute` | int | Max `POST /api/client-error` per minute per IP |
+
+#### `notifications.push`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `max_per_client` | int | `5` | Max stored subscriptions per `client_id`. Older rows are trimmed on subscribe, in the same transaction. |
+| `max_total` | int | `1000` | Max stored subscriptions across all clients. |
+| `retention_days` | int | `30` | Rows with `last_active` older than this are purged by the periodic cleanup and at startup. When the table is full, only rows this stale are evicted to admit a new subscriber; if none are, the subscribe is rejected with 503. |
+| `dispatch_concurrency` | int | `8` | Parallel outbound push calls per notification. |
+| `dispatch_timeout` | number | `20` | Overall time budget (seconds) for one notification's push fan-out. Unfinished sends are cancelled and a warning logs sent/skipped/failed counts. |
 
 #### `notifications.webhooks`
 
@@ -304,22 +317,31 @@ A list of time range definitions for modal chart views. The client uses these fo
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `key` | duration | Duration identifier (e.g. `"4h"`, `"7d"`, `"30d"`) |
+| `key` | duration | Duration identifier (e.g. `"12h"`, `"7d"`, `"30d"`) |
 | `label` | string | Display text shown on range pills |
 
 `seconds` is auto-computed from `key` by `config.py`.
 
 ```yaml
 time_ranges:
-  - { key: "4h", label: "4h" }
   - { key: "12h", label: "12h" }
   - { key: "24h", label: "24h" }
   - { key: "3d", label: "3d" }
   - { key: "7d", label: "7d" }
   - { key: "14d", label: "14d" }
   - { key: "30d", label: "30d" }
-  - { key: "90d", label: "90d" }
 ```
+
+#### Eligible ranges
+
+A configured range only lights up when it is usable for that model. A range is eligible when **all** of these hold:
+
+- Its duration is at least **4× `testing.benchmark.interval`** — below that a pill holds too few benchmark samples to resolve anything.
+- The model's data spans the full range (`now - first result >= range duration`).
+- The range window reaches the most recent benchmark (`now - last benchmark < range duration`).
+- For ranges inside `metrics.recent_history`, at least 2 benchmark records fall in the window.
+
+Eligibility is evaluated per model, so different models can show different pills. With the example `testing.benchmark.interval: 7200` (2 h), the minimum eligible range is `8h`; a `4h` entry could never activate. Keep every configured range within `metrics.retention_days`, since older data is purged and the span test will fail — with `retention_days: 90`, a `90d` range can never be fully spanned.
 
 ---
 
@@ -331,7 +353,7 @@ Defines LLM providers and their models. API keys reference environment variables
 
 | Field | Required | Type | Description |
 |-------|----------|------|-------------|
-| `name` | yes | string | Provider display name (used in model keys: `"ProviderName::model_id"`, must be unique) |
+| `name` | yes | string | Provider display name (used in model keys: `"ProviderName::model_id"`, must be unique). May contain spaces, dots, accents and CJK. A comma is rejected (it is the wire separator of `?providers=A,B`), as are control characters, path separators, `..`, and glob metacharacters (`*?[]`) — the name is also the cached-favicon filename stem. |
 | `api_url` | yes | string | Base API URL. `"anthropic"` in the URL triggers the Anthropic streaming path. `https://` added if missing. |
 | `api_key` | no | string | API key via `${VAR_NAME}` env var (unresolved vars stay as literal `${...}` strings). Optional, but providers that require authentication fail without it. |
 | `models` | yes | list | Non-empty list of model objects |

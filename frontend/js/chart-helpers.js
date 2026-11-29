@@ -791,7 +791,7 @@ function _writeBucketCache(width, count) {
   }
 }
 
-export function _calculateBuckets(_chartType, force = false) {
+export function _calculateBuckets(force = false) {
   const viewportWidth = window.innerWidth;
   if (!force) {
     const cached = _readBucketCache();

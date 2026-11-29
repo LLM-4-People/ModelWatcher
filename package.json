@@ -1,6 +1,9 @@
 {
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "build:css": "npx @tailwindcss/cli -i frontend/input.css -o frontend/tailwind.min.css --minify",
     "watch:css": "npx @tailwindcss/cli -i frontend/input.css -o frontend/tailwind.min.css --minify --watch",

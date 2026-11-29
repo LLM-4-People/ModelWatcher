@@ -8,8 +8,47 @@ batched WebSocket broadcasts). Subclasses implement flush().
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
+from typing import Any
 
 _log = logging.getLogger("modelwatcher")
+
+
+class FlushSnapshot:
+    """One flush's claim on the work it took out of a batcher's buffer.
+
+    A flush takes its work before its first await. Until ``commit()`` the claim
+    is reversible: ``restore()`` - also run automatically when the enclosing
+    ``with`` block exits with an exception, which is how a flush cancelled by
+    shutdown hands its work back - returns the items to the buffer so the next
+    flush (including the final one in ``stop()``) still processes them.
+
+    ``commit()`` marks the work delivered and is permanent. Restoring after the
+    side effect would replay it, so a flush commits at exactly the point where
+    replay stops being safe: BroadcastBatcher right after its broadcast,
+    WriteBatcher right after its transaction commits.
+    """
+
+    def __init__(self, take: Callable[[], Any], restore: Callable[[Any], None]):
+        self._restore = restore
+        self.items = take()
+
+    def commit(self) -> None:
+        """Mark the taken work delivered; a later restore becomes a no-op."""
+        self._restore = None
+
+    def restore(self) -> None:
+        restore, self._restore = self._restore, None
+        if restore is not None:
+            restore(self.items)
+
+    def __enter__(self) -> "FlushSnapshot":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc_type is not None:
+            self.restore()
+        return False
 
 
 class PeriodicBatcher:
@@ -48,3 +87,11 @@ class PeriodicBatcher:
 
     async def flush(self):
         raise NotImplementedError
+
+    def flush_snapshot(self, take: Callable[[], Any], restore: Callable[[Any], None]) -> FlushSnapshot:
+        """Claim the buffer for one flush, restoring it if that flush raises.
+
+        The single shared snapshot/re-queue mechanism for both batchers, so
+        neither can drop work that was taken but never delivered.
+        """
+        return FlushSnapshot(take, restore)

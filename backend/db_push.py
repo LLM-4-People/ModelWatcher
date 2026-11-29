@@ -4,10 +4,21 @@ Split from backend.db - push subscriptions are a self-contained concern.
 Imports the shared write connection and lock from backend.db.
 """
 
+import time
+
 import orjson
 
 import backend.db as db
-from backend.state import log_error
+from backend.state import log, log_error
+
+# Result codes for upsert_push_sub_bounded. Callers map these to HTTP statuses.
+PUSH_SUBSCRIBE_OK = "ok"
+PUSH_SUBSCRIBE_FULL = "full"
+PUSH_SUBSCRIBE_UNAVAILABLE = "unavailable"
+
+
+class _PushTableFull(Exception):
+    """Internal: the global cap cannot admit a new row without evicting a recent one."""
 
 
 def _serialize_prefs(prefs) -> str:
@@ -77,14 +88,96 @@ def delete_push_sub(endpoint: str) -> int:
         return cursor.rowcount
 
 
-def delete_push_subs_by_client(client_id: str) -> int:
-    """Delete ALL push subscriptions for a client_id. Returns number of rows deleted."""
+def delete_push_subs_by_client(client_id: str, auth: str) -> int:
+    """Delete the subscriptions a client can prove it owns.
+
+    ``auth`` is the subscription's auth secret. Without it a guessed client_id
+    would let anyone silently mute another subscriber.
+    """
     if db._write_conn is None:
         return 0
     with db._write_lock:
-        cursor = db._write_conn.execute("DELETE FROM push_subscriptions WHERE client_id = ?", (client_id,))
+        cursor = db._write_conn.execute(
+            "DELETE FROM push_subscriptions WHERE client_id = ? AND auth = ?",
+            (client_id, auth),
+        )
         db._write_conn.commit()
         return cursor.rowcount
+
+
+def delete_stale_push_subs(retention_days: int) -> int:
+    """Delete subscriptions inactive for longer than ``retention_days``."""
+    if db._write_conn is None:
+        return 0
+    cutoff = time.time() - retention_days * 86400
+    with db._write_lock:
+        cursor = db._write_conn.execute(
+            "DELETE FROM push_subscriptions WHERE last_active < ?",
+            (cutoff,),
+        )
+        db._write_conn.commit()
+        return cursor.rowcount
+
+
+def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: str,
+                            prefs: dict, created_at: float, last_active: float,
+                            max_per_client: int, max_total: int,
+                            retention_days: int) -> str:
+    """Upsert one endpoint, enforcing the per-client and global storage caps.
+
+    Everything happens in one transaction: the upsert, the per-client trim, and
+    the global prune. A full table raises to roll the whole subscribe back, so
+    the caller can reject it without leaving a half-applied change behind.
+    Global eviction only considers rows inactive for ``retention_days``; a row
+    that is still active is never sacrificed to admit an unknown subscriber.
+    An endpoint that already exists is always accepted (a re-subscribe), even
+    while the table is over a lowered cap.
+    """
+    if db._write_conn is None:
+        return PUSH_SUBSCRIBE_UNAVAILABLE
+    try:
+        with db._write_lock, db._write_transaction():
+            is_new = db._write_conn.execute(
+                "SELECT 1 FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
+            ).fetchone() is None
+            db._write_conn.execute(
+                "INSERT INTO push_subscriptions (endpoint, p256dh, auth, client_id, prefs, created_at, last_active) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (endpoint) DO UPDATE SET "
+                "p256dh = excluded.p256dh, auth = excluded.auth, client_id = excluded.client_id, "
+                "prefs = excluded.prefs, last_active = excluded.last_active",
+                (endpoint, p256dh, auth, client_id,
+                 _serialize_prefs(prefs),
+                 created_at, last_active),
+            )
+            # Keep only this client's most recently active rows.
+            db._write_conn.execute(
+                "DELETE FROM push_subscriptions WHERE client_id = ? AND endpoint NOT IN ("
+                "SELECT endpoint FROM push_subscriptions WHERE client_id = ? "
+                "ORDER BY last_active DESC, rowid DESC LIMIT ?)",
+                (client_id, client_id, max_per_client),
+            )
+            total = db._write_conn.execute(
+                "SELECT COUNT(*) FROM push_subscriptions"
+            ).fetchone()[0]
+            if total > max_total:
+                cutoff = last_active - retention_days * 86400
+                db._write_conn.execute(
+                    "DELETE FROM push_subscriptions WHERE endpoint IN ("
+                    "SELECT endpoint FROM push_subscriptions WHERE last_active < ? "
+                    "ORDER BY last_active ASC, rowid ASC LIMIT ?)",
+                    (cutoff, total - max_total),
+                )
+                total = db._write_conn.execute(
+                    "SELECT COUNT(*) FROM push_subscriptions"
+                ).fetchone()[0]
+                if total > max_total and is_new:
+                    raise _PushTableFull
+    except _PushTableFull:
+        log.warning("Push subscription table is full (%d >= %d) - rejecting new subscriber",
+                    total, max_total)
+        return PUSH_SUBSCRIBE_FULL
+    return PUSH_SUBSCRIBE_OK
 
 
 def update_push_sub_prefs(endpoint: str, prefs: dict, last_active: float) -> int:

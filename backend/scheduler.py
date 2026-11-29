@@ -15,6 +15,7 @@ import uuid
 
 import backend.db as db
 import backend.db_probe as db_probe
+import backend.db_push as db_push
 import backend.state as st
 from backend.batch import PeriodicBatcher
 from backend.metrics import ensure_model
@@ -193,14 +194,32 @@ class BroadcastBatcher(PeriodicBatcher):
             }
 
     async def flush(self):
-        """Flush all pending results as a single WS broadcast."""
+        """Flush all pending results as a single WS broadcast.
+
+        The snapshot is restored if this flush is cancelled before the
+        broadcast goes out (shutdown cancels the loop mid-flush), so the final
+        flush in stop() still delivers the batch. The commit point is the
+        broadcast: replaying it after that would duplicate the notifications,
+        so a cancellation during notification dispatch only propagates
+        (at-most-once, never twice).
+        """
         if not self._pending:
             return
-        batch = self._pending.copy()
-        self._pending.clear()
-        results = {mk: info["msg"] for mk, info in batch.items()}
-        await ws_mgr.broadcast({"type": "result_batch", "results": results})
-        await _dispatch_notifications(batch)
+        with self.flush_snapshot(self._take_pending, self._restore_pending) as snap:
+            batch = snap.items
+            results = {mk: info["msg"] for mk, info in batch.items()}
+            await ws_mgr.broadcast({"type": "result_batch", "results": results})
+            snap.commit()
+            await _dispatch_notifications(batch)
+
+    def _take_pending(self) -> dict[str, dict]:
+        """Take the whole buffer; results added during the flush land in the new one."""
+        batch, self._pending = self._pending, {}
+        return batch
+
+    def _restore_pending(self, batch: dict[str, dict]) -> None:
+        """Return an undelivered snapshot, letting newer results win per model."""
+        self._pending = {**batch, **self._pending}
 
 
 # Singleton - started/stopped by main.py lifespan
@@ -560,6 +579,14 @@ async def apply_auto_archive():
                     )
 
     if newly_archived:
+        # The prune below is a read-modify-write over durable rows only, so
+        # every result accepted before this archive decision must be on disk
+        # first. A row still buffered in the write batcher is invisible to the
+        # prune and lands afterwards, leaving the archived model's trailing
+        # failures in place with no cache re-sync. Flush only for this
+        # transition - flushing every scheduler cycle would defeat batching.
+        if db.write_batcher is not None:
+            await db.write_batcher.flush()
         await asyncio.to_thread(db.set_archived, set(newly_archived), True, "auto")
         await asyncio.to_thread(db.prune_trailing_failures, set(newly_archived))
         st.invalidate_metrics_cache()
@@ -760,10 +787,9 @@ async def _run_audit_managed(model_key: str):
 
         result = await run_audit_test(model_key)
         if result is None:
-            # Don't update last_audit_epoch on failure - allow retry sooner
-            entry = st.model_cache.get(model_key, {})
-            entry["last_audit_result"] = None
-            st.invalidate_metrics_cache()
+            # A run that produced no result owns no result: leave the last
+            # completed audit (epoch and payload) untouched so /api/audit keeps
+            # serving it. Not advancing the epoch also allows a retry sooner.
             st.log.info("Audit %s: no result (suite unavailable?)", model_key)
             return
 
@@ -791,19 +817,17 @@ async def _run_audit_managed(model_key: str):
             "result": audit_stripped,
         })
     except asyncio.CancelledError:
-        # Do not update last_audit_epoch: a shutdown is not a completed audit.
+        # Do not touch last_audit_epoch or last_audit_result: a shutdown is not
+        # a completed audit, so the last completed run still owns both fields.
         # Re-raise so the shutdown drain observes the abort (same contract as
         # _run_test_managed).
         st.log.debug("audit cancelled %s", model_key)
-        _ae = st.model_cache.get(model_key)
-        if _ae:
-            _ae["last_audit_result"] = None
         raise
     except Exception as e:
+        # Same ownership rule: a crashed run leaves the last completed audit in
+        # place. The DB still holds that row, so clearing the cache here would
+        # make /api/audit disagree with durable state.
         st.log_error(f"Uncaught exception in audit for {model_key}", e)
-        _ae = st.model_cache.get(model_key)
-        if _ae:
-            _ae["last_audit_result"] = None
     finally:
         st.running_audit.discard(model_key)
         _ae = st.model_cache.get(model_key)
@@ -875,10 +899,14 @@ async def _run_probe_managed(model_key: str):
             )
             st.log.info("Probe %s: %s (%.1fs)", model_key, cap_str or "no changes",
                         result.get("duration_ms", 0) / 1000)
+            # The epoch is the schedule's only record that a capability
+            # observation actually happened. A failed probe parsed nothing, so
+            # stamping it would defer the next attempt by a whole probe
+            # interval and hide a transient upstream failure for a day.
+            entry["last_probe_epoch"] = ts
         else:
             st.log.info("Probe %s: failed - %s", model_key, result.get("error", "unknown"))
 
-        entry["last_probe_epoch"] = ts
         stripped = st.strip_internal(result)
         stripped.pop("model_key", None)
         entry["last_probe_result"] = stripped
@@ -961,6 +989,9 @@ async def scheduler():
                         probe_deleted = await asyncio.to_thread(db_probe.delete_old_probe_results, cutoff)
                         if probe_deleted:
                             st.log.info("DB cleanup: deleted %d old probe results (retention=%dd)", probe_deleted, st.c.retention_days)
+                        push_deleted = await asyncio.to_thread(db_push.delete_stale_push_subs, st.c.notif_push_retention_days)
+                        if push_deleted:
+                            st.log.info("DB cleanup: deleted %d stale push subscriptions (retention=%dd)", push_deleted, st.c.notif_push_retention_days)
                         reg_keys = {e["id"] for e in st.model_registry}
                         reg_providers = {e["provider"] for e in st.model_registry}
                         removed = await asyncio.to_thread(db.delete_removed_entries, reg_keys, reg_providers)

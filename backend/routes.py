@@ -7,12 +7,14 @@ import re
 import time
 
 import orjson
-from fastapi import Query, Request
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
 import backend.state as st
 from backend.http_utils import (
+    MAX_BUCKETS,
+    MAX_HISTORY_LIMIT,
     check_rate_limit,
     client_ip,
     compute_etag,
@@ -255,8 +257,6 @@ _CONSOLE_LEVELS = {"debug": 0, "info": 1, "warning": 2, "error": 3}
 _METRICS_RESPONSE_TYPES = frozenset({"card", "modal", "history"})
 _TEST_TYPES = frozenset((st.TEST_BENCHMARK, st.TEST_HEALTH))
 _CHART_VIEWS = frozenset({"speed", "consistency", "scores", "health"})
-_MAX_BUCKETS = 500
-_MAX_HISTORY_LIMIT = 5000
 _VALID_SORT_KEYS = frozenset({"time", "ttft", "tps", "stalls", "p99", "batch", "tail"})
 
 
@@ -419,7 +419,7 @@ def manifest():
     return Response(content=content, media_type="application/manifest+json")
 
 
-async def list_providers(request: Request, providers: str = Query(default=None, max_length=512)):
+async def list_providers(request: Request, providers: str | None = None):
     prov_set = set(providers.split(",")) if providers else None
     if prov_set is None:
         if st.providers_cache["dirty"] or st.providers_cache["data"] is None:
@@ -463,7 +463,7 @@ async def get_metrics(request: Request):
             return err
         if since is not None and until is not None and since > until:
             return _query_error("Invalid time range")
-        buckets, err = _query_int(request, "buckets", 20, min_value=1, max_value=_MAX_BUCKETS)
+        buckets, err = _query_int(request, "buckets", 20, min_value=1, max_value=MAX_BUCKETS)
         if err:
             return err
         test_type, err = _query_choice(request, "test_type", st.TEST_BENCHMARK, _TEST_TYPES)
@@ -483,7 +483,7 @@ async def get_metrics(request: Request):
                     if key and key not in _VALID_SORT_KEYS:
                         return _query_error("Invalid sort")
 
-            limit, err = _query_int(request, "limit", 50, min_value=1, max_value=_MAX_HISTORY_LIMIT)
+            limit, err = _query_int(request, "limit", 50, min_value=1, max_value=MAX_HISTORY_LIMIT)
             if err:
                 return err
             result = await asyncio.to_thread(build_history_response, model_key, before, limit, test_type, since, until, sort)
@@ -654,7 +654,7 @@ async def get_audit(request: Request):
     since, err = _query_float(request, "since")
     if err:
         return err
-    limit, err = _query_int(request, "limit", 50, min_value=1, max_value=_MAX_HISTORY_LIMIT)
+    limit, err = _query_int(request, "limit", 50, min_value=1, max_value=MAX_HISTORY_LIMIT)
     if err:
         return err
     # Bound the query by the operator's history budget instead of rejecting a
@@ -678,8 +678,7 @@ async def get_audit(request: Request):
     return orjson_response(latest_all)
 
 
-async def get_model_info(request: Request, model: str = Query(default=None, max_length=256),
-                        history: int = Query(default=0)):
+async def get_model_info(request: Request, model: str | None = None, history: int = 0):
     """GET /api/model-info - Model capability and metadata.
 
     No params: lightweight capability summary for all models (ETag-cached).
@@ -697,15 +696,13 @@ async def get_model_info(request: Request, model: str = Query(default=None, max_
         if history:
             import backend.db_probe as db_probe
             probe_history = await asyncio.to_thread(db_probe.get_probe_history, model, 50)
-            history = []
-            for r in probe_history:
-                r = st.strip_internal(r)
-                t = r.get("thinking")
-                if isinstance(t, bool):
-                    r["thinking"] = "enabled" if t else None
-                    if r["thinking"] is None:
-                        r.pop("thinking", None)
-                history.append(r)
+            # Probe history is raw observation data: keep thinking as the
+            # tri-state boolean it was recorded as (True = reasoning observed,
+            # False = a parsed response was inspected and had none, absent =
+            # no opinion). Only the merged summary/detail expose the canonical
+            # "enabled"/rich display string. Collapsing False to absent here
+            # would erase the one positive no-reasoning verdict.
+            history = [st.strip_internal(r) for r in probe_history]
             response_data["history"] = history
         return orjson_response(response_data)
     if st.model_info_response_cache["dirty"] or st.model_info_response_cache["data"] is None:

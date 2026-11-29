@@ -630,6 +630,17 @@ def _write_transaction():
         raise
 
 
+def _drain_outcome(fut: asyncio.Future):
+    """Read an already-decided executor outcome without awaiting it again."""
+    if fut.cancelled():  # pragma: no cover - shield prevents this
+        return False
+    exc = fut.exception()
+    if exc is not None:
+        log_error("Write failed while draining after cancellation", exc)
+        return False
+    return fut.result()
+
+
 async def _await_write(fn, *args):
     """Run a blocking write in the executor without abandoning it on cancel.
 
@@ -637,17 +648,34 @@ async def _await_write(fn, *args):
     rollback before this returns - cancellation cannot drop a batch that was
     already removed from the buffer. Callers decide how to handle a failed
     write and re-raise cancellation afterwards.
+
+    Repeated cancellation cannot abandon the drain: every ``CancelledError`` is
+    recorded and the drain is re-shielded on the same future, so a shutdown
+    loop that cancels a task once per round still learns the durable outcome.
+    The loop only re-arms while ``fut`` is pending, and the pending write is
+    bounded by SQLite's own busy/statement timeout - no spin, no unbounded
+    retry. Durable outcome decided, then cancellation propagates.
     """
     fut = asyncio.ensure_future(asyncio.to_thread(fn, *args))
-    try:
-        return await asyncio.shield(fut), False
-    except asyncio.CancelledError:
+    cancelled = False
+    while True:
         try:
-            result = await fut
+            return await asyncio.shield(fut), cancelled
+        except asyncio.CancelledError:
+            cancelled = True
+            if fut.done():
+                # The durable outcome is already decided. Read it without
+                # awaiting again, so a later cancellation cannot skip the
+                # caller's re-queue / rollback path.
+                return _drain_outcome(fut), cancelled
+            # Still writing: re-shield the same future and keep waiting.
+            continue
         except Exception as e:
-            log_error("Write failed while draining after cancellation", e)
-            result = False
-        return result, True
+            if cancelled:
+                log_error("Write failed while draining after cancellation", e)
+            else:
+                log_error("Write failed", e)
+            return False, cancelled
 
 
 class _WriteFailedCancelled(Exception):
@@ -1898,23 +1926,32 @@ class WriteBatcher(PeriodicBatcher):
     async def flush(self):
         """Flush the buffer to SQLite in a single transaction.
 
-        The batch is removed from the buffer before writing so concurrent adds
-        are not lost. A failed or cancelled write is re-queued after the
-        executor thread has actually finished - never dropped mid-flight.
+        The snapshot (``FlushSnapshot``, shared with BroadcastBatcher) claims
+        the buffer before the first await and restores it if this flush does not
+        reach its commit point - the transaction commit - so a concurrent add
+        is never lost and a cancelled flush hands its rows back. A failed write
+        re-queues through the same restore path; a committed flush never
+        replays (replay would duplicate rows).
         """
-        with self._buf_lock:
-            if not self._rows:
+        with self.flush_snapshot(self._take_rows, self._requeue) as snap:
+            batch = snap.items
+            if not batch:
                 return
-            batch = self._rows[:]
-            self._rows.clear()
+            ok, cancelled = await _await_write(self._flush_batch, batch)
+            if ok:
+                snap.commit()  # committed: restoring now would duplicate rows
+                with self._buf_lock:
+                    self._consecutive_failures = 0
+            else:
+                snap.restore()
+            if cancelled:
+                raise asyncio.CancelledError from None
 
-        ok, cancelled = await _await_write(self._flush_batch, batch)
-        if not ok:
-            self._requeue(batch)
-        if cancelled:
-            raise asyncio.CancelledError from None
+    def _take_rows(self) -> list[tuple[str, tuple, dict]]:
+        """Take the whole buffer; rows added during the flush land in the new one."""
         with self._buf_lock:
-            self._consecutive_failures = 0
+            batch, self._rows = self._rows, []
+            return batch
 
     def _requeue(self, batch: list[tuple[str, tuple, dict]]):
         """Put a batch back after a failed flush, preserving ordering."""

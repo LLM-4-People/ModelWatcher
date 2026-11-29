@@ -480,10 +480,6 @@ export function _fetchInitialHistory(modelId) {
       _benchmarkHistory = data.history || [];
       _hasMoreBenchmark = data.has_more || false;
     }
-    if (!nonDefaultSort && getHistSince() != null) {
-      if (isHealth) _hasMoreHealth = true;
-      else _hasMoreBenchmark = true;
-    }
     _renderSortedData(false);
   }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'HistoryFetch'), e));
 }
@@ -502,7 +498,9 @@ export function _loadMoreHistory() {
   const seq = _histSeq;
   _loadingMore = true;
   const testType = isHealth ? 'health' : 'benchmark';
-  fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, null, null, null).then(data => {
+  // The page must stay inside the selected range: without since/until the
+  // server answers from all history and has_more describes that wider set.
+  fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, getHistSince(), getHistUntil(), null).then(data => {
     if (!data || _openModelKey !== modelId || _histSeq !== seq) { _loadingMore = false; return; }
     const newRows = data.history || [];
     if (isHealth) {

@@ -19,6 +19,7 @@ from backend.stats import (
     CARD_VIEW_METRICS,
     bench_only,
     cached_card_buckets,
+    cached_range_scores,
     compute_bucketed_history,
     compute_trends,
     tier_idx,
@@ -325,6 +326,95 @@ def test_itl_artifact_floor_stays_below_observed_median():
     assert stats.raw_median_itl_ms is not None
     assert stats.burst_arrival_pct < 100
     assert stats.stall_count == 1
+
+
+@pytest.mark.parametrize("expected_ms", [0.005, 0.02, 0.05, 0.5, 3.0])
+def test_itl_summary_rounding_preserves_sub_millisecond_signal(expected_ms):
+    """round(x, 1) turned a 0.005 or 0.02 ms median into 0.0.
+
+    Every ITL millisecond summary follows one rule: 1 decimal at or above
+    1 ms, 3 decimals below it.
+    """
+    reload_config()
+    token_times = [i * expected_ms / 1000 for i in range(40)]
+    tc = _TokenCounts(
+        completion_tokens=40,
+        per_chunk_tokens=[1] * 40,
+        tiktoken_total=40,
+        answer_token_estimate=40,
+        reasoning_token_estimate=0,
+        chunk_token_ratio=1.0,
+        chunk_token_cv=0.0,
+        chunk_token_max=1,
+        token_count_for_tps=40,
+    )
+    stats = _compute_itl_statistics(
+        "fixture", token_times, tc, "benchmark", None, None, 40,
+    )
+    assert stats.raw_median_itl_ms == expected_ms
+    assert stats.raw_avg_itl_ms == expected_ms
+    assert stats.raw_p99_itl_ms == expected_ms
+    assert stats.effective_median_itl_ms == expected_ms
+    assert stats.effective_avg_itl_ms == expected_ms
+    assert stats.effective_p99_itl_ms == expected_ms
+
+
+def _scored_records(n, *, start=0):
+    return [
+        {
+            "ts_epoch": 1000.0 + start + i,
+            "test_type": "benchmark",
+            "available": True,
+            "success": True,
+            "degraded": False,
+            "tps": 40.0,
+            "ttft_ms": 500.0,
+            "consistency_score": 60.0 + i,
+            "speed_score": 60.0 + i,
+        }
+        for i in range(n)
+    ]
+
+
+@pytest.mark.parametrize("n", [6, 7, 8, 9])
+def test_all_three_score_trends_share_one_sample_floor(n):
+    """n=8 dropped only the reliability arrow: its window floor was 3, not 2."""
+    reload_config()
+    trends = compute_trends(_scored_records(n))
+    assert {"consistency_score", "speed_score", "reliability_score"} <= set(trends)
+
+
+def test_modal_range_reliability_uses_the_ranges_own_availability(fresh_db):
+    """A clean selected range scored R=25 because it borrowed the 24 h uptime=50.
+
+    The modal paths must measure availability from the range's records; the
+    24 h card keeps the entry uptime.
+    """
+    from backend.stats import build_chart_response
+
+    reload_config()
+    now = time.time()
+    records = _scored_records(4)
+    for i, record in enumerate(records):
+        record["ts_epoch"] = now - 50 + i
+    key = "P::range"
+    model_cache[key] = make_cache_entry(
+        recent_history=records,
+        uptime_pct=50.0,
+        first_ts_epoch=records[0]["ts_epoch"],
+        _scores_version=1,
+    )
+    try:
+        payload = build_chart_response(
+            key, since=now - 50, buckets=4, detail="modal",
+            test_type="benchmark", view="scores",
+        )
+        assert payload["scores"]["reliability"] == 100.0
+
+        card = cached_range_scores(model_cache[key])
+        assert card["reliability"] == 25.0  # uptime 50, quality 100 %
+    finally:
+        model_cache.pop(key, None)
 
 
 def _b64(raw: bytes) -> str:

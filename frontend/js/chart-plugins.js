@@ -108,15 +108,22 @@ function _tierIntervals(cfg) {
 
 // Card tier zones in normalized axis space. The plotted point and the band
 // boundary for the same threshold therefore go through the same helper with the
-// same direction flag.
+// same direction flag. The infinite sentinels need the direction swap too: the
+// quality axis is always "up = better", so a lower-is-better metric's best end
+// (-Infinity) is the top of the axis, not the bottom.
 export function cardZoneBounds(cfg, min, max) {
   const ge = cfg?.higher_is_better;
   if (typeof ge !== 'boolean' || !Array.isArray(cfg?.thresholds)) {
     throw new TypeError('cardZoneBounds requires color-threshold config with higher_is_better');
   }
+  const mapBound = (b) => {
+    if (b === -Infinity) return ge ? -Infinity : Infinity;
+    if (b === Infinity) return ge ? Infinity : -Infinity;
+    return normalizeCardValue(b, min, max, ge);
+  };
   return _tierIntervals(cfg).map(z => ({
-    lower: z.lower === -Infinity ? -Infinity : normalizeCardValue(z.lower, min, max, ge),
-    upper: z.upper === Infinity ? Infinity : normalizeCardValue(z.upper, min, max, ge),
+    lower: mapBound(z.lower),
+    upper: mapBound(z.upper),
   }));
 }
 

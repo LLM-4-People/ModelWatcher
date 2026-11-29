@@ -15,7 +15,7 @@ export const filter = {
   consistencyRange: 'all', // 'all' | SCORE_TIERS key (e.g. '80', '60', '40', '20', '0')
   speedRange: 'all',
   reliabilityRange: 'all',
-  context: 'all',         // 'all' | '200k-1m' | 'gte1m'
+  context: 'all',         // 'all' | CONTEXT_DEFS key ('0-64k' | ... | 'gte1m')
   paramSize: 'all',       // 'all' | 'lt70' | '70-235' | '235-500' | 'gt500'
   caps: new Set(),        // empty = no filter; entries are capability keys
 };
@@ -64,12 +64,15 @@ const SCORE_METRICS = [
   { key: 'reliabilityRange', label: 'Reliability', scoreKey: 'reliability', tabKey: 'reliability' },
 ];
 let _activeScoreTab = 0; // index into SCORE_METRICS
-const CONTEXT_DEFS = [
+export const CONTEXT_DEFS = [
   { key: 'all',      label: 'All' },
-  { key: '0-64k',    label: '\u226464K' },
-  { key: '64k-262k', label: '64K\u2013262K' },
-  { key: '262k-1m',  label: '262K\u20131M' },
-  { key: 'gte1m',    label: '>1M' },
+  // Half-open [min, max) buckets from one owner, so a value lands in exactly one
+  // bucket. The last bucket is unbounded and inclusive of its min: `> 1M` left
+  // exactly 1,000,000 matching no bucket at all.
+  { key: '0-64k',    label: '\u226464K',        min: 0,       max: 64000 },
+  { key: '64k-262k', label: '64K\u2013262K',    min: 64000,   max: 262000 },
+  { key: '262k-1m',  label: '262K\u20131M',     min: 262000,  max: 1000000 },
+  { key: 'gte1m',    label: '\u22651M',         min: 1000000, max: null },
 ];
 const PARAM_DEFS = [
   { key: 'all',      label: 'All' },
@@ -161,15 +164,13 @@ function _parseParamB(s) {
   return n; // in billions
 }
 
-function _matchesContextValue(entry, value) {
+export function _matchesContextValue(entry, value) {
   if (value === 'all') return true;
   const ctx = entry.context_window;
   if (ctx == null) return false;
-  if (value === '0-64k')      return ctx < 64000;
-  if (value === '64k-262k')   return ctx >= 64000 && ctx < 262000;
-  if (value === '262k-1m')    return ctx >= 262000 && ctx < 1000000;
-  if (value === 'gte1m')      return ctx > 1000000;
-  return true;
+  const def = CONTEXT_DEFS.find(d => d.key === value);
+  if (!def || def.min == null) return true;
+  return ctx >= def.min && (def.max == null || ctx < def.max);
 }
 
 function _matchesParamValue(entry, value) {
@@ -321,6 +322,16 @@ function _renderStatusOptions() {
     const isActive = d.key === filter.status;
     return `<button type="button" data-status="${d.key}"${isActive ? ' class="active"' : ''}>${dotHTML(d.dot)}${d.label}</button>`;
   }).join(''));
+}
+
+// The context buttons are static markup in index.html, but CONTEXT_DEFS owns
+// their labels and ranges. Rewriting the text on init keeps the visible label
+// from drifting from the predicate that implements the bucket (it said ">1M"
+// while the bucket also matches exactly 1M).
+export function _renderContextOptions() {
+  for (const d of CONTEXT_DEFS) {
+    setText(document.querySelector(`#filter-ctx [data-ctx="${d.key}"]`), d.label);
+  }
 }
 
 function _renderScoreSegments() {
@@ -826,6 +837,7 @@ export function initFilter() {
   _initialized = true;
   _load();
   _renderStatusOptions();
+  _renderContextOptions();
   _renderScoreSegments();
   _syncUI();
   _wireEvents();

@@ -92,6 +92,55 @@ def test_request_id_is_not_json_escaped_text():
     assert _extract_request_id('{"id": "completion-1"}') == "completion-1"
 
 
+def test_request_id_rejects_lone_surrogates_before_storage():
+    """A surrogate id wedged SQLite/orjson and every later batch flush.
+
+    json.loads accepts ``"req\\ud800id"``; the raw-text fallback must not
+    resurrect its escaped form either.
+    """
+    from backend.streaming import _extract_request_id, _extract_request_id_from_chunk
+
+    assert _extract_request_id_from_chunk({"request_id": "req\ud800id"}) is None
+    assert _extract_request_id_from_chunk({"error": {"req_id": "\ud800"}}) is None
+    assert _extract_request_id('{"error": {"request_id": "req\\ud800id"}}') is None
+
+
+def test_request_id_is_capped_before_storage():
+    """A 100 000-char id was accepted and stored verbatim."""
+    from backend.streaming import _REQUEST_ID_MAX_LEN, _extract_request_id, _extract_request_id_from_chunk
+
+    value = _extract_request_id_from_chunk({"request_id": "x" * 100_000})
+    assert value is not None
+    assert len(value) == _REQUEST_ID_MAX_LEN
+    # The raw-body fallback uses the same bound: a truncated body whose id is
+    # over 256 chars cannot match, so nothing slips through.
+    assert _extract_request_id('{"error": {"request_id": "' + "y" * 300) is None
+
+
+def test_validated_request_id_survives_sqlite_and_orjson(tmp_path):
+    """The accepted value must be encodable by both storage layers."""
+    import sqlite3
+
+    import orjson
+
+    from backend.streaming import _extract_request_id
+
+    request_id = _extract_request_id('{"error": {"request_id": "réq-1"}}')
+    assert request_id == "réq-1"
+
+    conn = sqlite3.connect(tmp_path / "request-ids.db")
+    try:
+        conn.execute("CREATE TABLE ids (request_id TEXT NOT NULL)")
+        conn.execute("INSERT INTO ids VALUES (?)", (request_id,))
+        conn.commit()
+        stored = conn.execute("SELECT request_id FROM ids").fetchone()[0]
+    finally:
+        conn.close()
+
+    assert stored == request_id
+    assert orjson.loads(orjson.dumps({"request_id": request_id}))["request_id"] == request_id
+
+
 def test_single_line_rejects_log_forgery():
     from backend.http_utils import single_line
 

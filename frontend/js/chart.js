@@ -285,7 +285,7 @@ export function _resizeCharts() {
 // (one 'modal' entry, shape {w, n}). Invalidate it by asking that owner to
 // recompute from the current viewport instead of naming the storage key here.
 export function invalidateBucketCache() {
-  _calculateBuckets('modal', true);
+  _calculateBuckets(true);
 }
 
 let _cleanupTimer = null;

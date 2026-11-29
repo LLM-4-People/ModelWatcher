@@ -166,7 +166,7 @@ def get_probe_history(model_key: str, limit: int = 20, since: float | None = Non
         where = " AND ".join(conditions)
         rows = conn.execute(
             f"SELECT * FROM (SELECT * FROM probe_results WHERE {where} "
-            f"ORDER BY ts_epoch DESC LIMIT ?) ORDER BY ts_epoch ASC",
+            f"ORDER BY ts_epoch DESC, id DESC LIMIT ?) ORDER BY ts_epoch ASC, id ASC",
             (*params, limit),
         ).fetchall()
         return [_probe_row_to_dict(r) for r in rows]

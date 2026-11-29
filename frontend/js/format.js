@@ -238,14 +238,37 @@ export function fmtTps(val) {
   return `${Number(val).toFixed(1)}<span class="text-xs font-normal text-text-faint">t/s</span>`;
 }
 
+// Composite scores are 0-100 points, not percentages (backend stats.py emits
+// "pts" as the trend unit). One formatter owned here so every consumer agrees.
+export const SCORE_UNIT = 'pts';
+
+export function fmtScore(score, dec = 0) {
+  if (score == null) return '--';
+  return `${fmtNum(score, dec)}<span class="text-xs font-normal text-text-faint">${SCORE_UNIT}</span>`;
+}
+
 function fmtTpsPlain(val) {
   if (val == null) return '--';
   return `${Number(val).toFixed(1)} t/s`;
 }
 
+// Sub-millisecond values are real (ITL can be 0.02ms), so only a true zero is
+// "0". Three decimals keep the backend's sub-ms precision; values with fewer
+// than two decimals are padded, and a positive value below display resolution
+// never collapses to zero.
+function _fmtMsNumber(v) {
+  if (!Number.isFinite(v) || v < 0) return '--';
+  if (v === 0) return '0';
+  if (v >= 1) return String(Math.round(v));
+  if (v < 0.001) return '<0.001';
+  const trimmed = v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+  const decimals = trimmed.includes('.') ? trimmed.split('.')[1].length : 0;
+  return decimals >= 2 ? trimmed : v.toFixed(2);
+}
+
 function _fmtMs(ms) {
   if (ms == null) return { n: '--', unit: '' };
-  if (ms < 1000) return { n: Math.round(ms), unit: 'ms' };
+  if (ms < 1000) return { n: _fmtMsNumber(ms), unit: 'ms' };
   return { n: (ms / 1000).toFixed(2), unit: 's' };
 }
 
@@ -264,13 +287,13 @@ export function fmtLatency(ms) {
 export function fmtMsCompact(v, dec = 1) {
   if (v == null) return '--';
   const unit = v >= 1000 ? 's' : 'ms';
-  const n = v >= 1000 ? (v / 1000).toFixed(dec) : Math.round(v);
+  const n = v >= 1000 ? (v / 1000).toFixed(dec) : _fmtMsNumber(v);
   return `${n}<span class="text-xs font-normal text-text-faint">${unit}</span>`;
 }
 
 export function fmtMsCompactPlain(v, dec = 1) {
   if (v == null) return '--';
-  return v >= 1000 ? (v / 1000).toFixed(dec) + 's' : Math.round(v) + 'ms';
+  return v >= 1000 ? (v / 1000).toFixed(dec) + 's' : _fmtMsNumber(v) + 'ms';
 }
 
 export function fmtUptime(pct) {

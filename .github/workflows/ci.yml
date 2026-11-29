@@ -75,6 +75,14 @@ jobs:
             node --check "$f"
           done
 
+      # --help is the only harness path that must work without Playwright or a
+      # live server; it proves flag metadata and module wiring stay loadable.
+      - name: Harness CLI smoke
+        run: |
+          set -euo pipefail
+          node tests/perf-test.mjs --help > /dev/null
+          node tests/stress-ui.mjs --help > /dev/null
+
       - name: Build Tailwind CSS (validates @source/@theme config)
         run: npm run build:css
 
@@ -85,10 +93,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: false
@@ -135,6 +143,30 @@ jobs:
             sleep 1
           done
           test "$ready" = 1 || { echo "FAIL: /api/config never became reachable"; exit 1; }
+
+          echo "== built CSS is served =="
+          css_prefix="$(python3 -c "import yaml;print(yaml.safe_load(open('config/app.yaml.example'))['app']['static_url_prefix'])")"
+          curl -fsS "http://127.0.0.1:8080${css_prefix}/tailwind.min.css" -o "$RUNNER_TEMP/mw-ci.css"
+          test "$(wc -c < "$RUNNER_TEMP/mw-ci.css")" -gt 5000 || {
+            echo "FAIL: served CSS is implausibly small"; exit 1;
+          }
+          grep -q '@layer' "$RUNNER_TEMP/mw-ci.css" || {
+            echo "FAIL: served CSS is not a compiled Tailwind bundle"; exit 1;
+          }
+
+          echo "== /health returns its JSON contract =="
+          health_code="$(curl -sS -o "$RUNNER_TEMP/mw-health.json" -w '%{http_code}' http://127.0.0.1:8080/health)"
+          case "$health_code" in
+            200|503) ;;
+            *) echo "FAIL: /health returned HTTP ${health_code}"; exit 1 ;;
+          esac
+          python3 -c "import json; body = json.load(open('$RUNNER_TEMP/mw-health.json')); assert body.get('status') in ('healthy', 'degraded'), body"
+
+          echo "== audit runtime is installed and loadable =="
+          docker exec mw-ci test -x /opt/node_modules/.bin/synbad
+          # openai is nested under SynBad in the lockfile, so resolve it from
+          # SynBad's own tree - the same way its CLI resolves it at run time.
+          docker exec mw-ci node -e "require.resolve('openai', { paths: ['/opt/node_modules/@syntheticlab/synbad'] })"
 
           echo "== liveness from inside the container =="
           docker exec mw-ci python3 -c \

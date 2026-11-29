@@ -20,7 +20,7 @@ This guide covers local setup, project structure, testing, and conventions for c
 - [Adding a new test type](#adding-a-new-test-type) - 9-step guide
 - [Config hot-reload](#config-hot-reload) - watchfiles, in-place mutation
 - [Utility scripts](#utility-scripts) - Import checker, DB scale tester
-- [Performance/stress test scripts](#performancestress-test-scripts) - Not included in repo
+- [Performance/stress test scripts](#performancestress-test-scripts) - Browser harnesses, budgets, staging targets
 
 ## Local setup
 
@@ -41,7 +41,7 @@ npm ci
 
 Use `npm install` instead of `npm ci` only when you are intentionally changing dependencies (it updates `package-lock.json`, which is tracked and used by CI and the Docker build).
 
-Python dependencies are declared as compatible ranges (`>=x,<y`), not exact pins; `requirements-dev.txt` adds `pytest`, `pytest-timeout`, and `ruff` and is not installed in the production image.
+Python dependencies are declared as compatible ranges (`>=x,<y`), not exact pins; `requirements-dev.txt` adds `pytest`, `pytest-timeout`, and `ruff` and is not installed in the production image. Starlette is deliberately not pinned separately: `backend/http_utils.py`, `backend/routes.py`, and `backend/main.py` import it directly, but FastAPI already constrains it to a compatible range, so a second pin would only create a conflict to maintain — it must track FastAPI.
 
 ### Build Tailwind CSS
 
@@ -184,10 +184,10 @@ Each test file includes a docstring describing the bug family it catches.
 | Job | Gates |
 |-----|-------|
 | `python` | Bootstraps `config/app.yaml` + `config/models.yaml` from the tracked examples, then four gates: `ruff check backend scripts`, `python -m compileall -q backend`, `python scripts/util/_check_imports.py` (no circular imports, including `from backend import x` forms), and `python -m pytest scripts/tests/ -v --timeout=60` (with `MW_DISABLE_TESTS=1`) |
-| `frontend` | `npm ci`, `node --check` on every ES module, the service worker, and the `tests/` harness (`.mjs` files including `tests/lib/`), then `npm run build:css` to validate the Tailwind `@source`/`@theme` config |
-| `docker` | Full multi-stage image build (no push) with GitHub Actions layer cache, then a smoke run that asserts the image user is `appuser`, `/livez` returns 200 from inside the container, the `HEALTHCHECK` reaches `healthy` within a bounded poll, and `/api/config` + `/` serve the app |
+| `frontend` | `npm ci`, `node --check` on every ES module, the service worker, and the `tests/` harness (`.mjs` files including `tests/lib/`), a `--help` smoke of the perf and stress CLIs (no Playwright or network required), then `npm run build:css` to validate the Tailwind `@source`/`@theme` config |
+| `docker` | Full multi-stage image build (no push) with GitHub Actions layer cache, then a smoke run that asserts the image user is `appuser`, `/api/config` + `/` serve the app, the built Tailwind bundle is served and non-trivial, `/health` returns its JSON status, `/livez` returns 200 from inside the container, the `HEALTHCHECK` reaches `healthy` within a bounded poll, and the SynBad audit runtime is installed and loadable |
 
-The Docker publish workflow (`.github/workflows/docker-publish.yml`) triggers on `workflow_run` after the CI workflow completes successfully on `main` (and on manual dispatch). A `v*` tag push publishes a versioned image directly; tag builds do not run CI first. Every build checks out `github.event.workflow_run.head_sha || github.sha` - the commit CI verified - and tags that same commit with `sha-<commit>`; `latest` is only pushed for non-tag builds. A red CI run is unfinished work: fix the root cause, rerun the full local gate, and push the fix.
+The Docker publish workflow (`.github/workflows/docker-publish.yml`) triggers on `workflow_run` after the CI workflow completes successfully on `main`, on a `v*.*.*` tag push, and on manual dispatch. Every build checks out `github.event.workflow_run.head_sha || github.sha` - the commit CI verified - and tags that same commit with `sha-<commit>`. `latest` is only pushed when the ref is exactly `refs/heads/main` **and** that commit is still the remote head at publish time; a stale CI re-run or a dispatch from any other ref publishes only its `sha-` (and, for tags, version) tag and records the skip in the job summary. Tag builds do not run CI first (see [DEPLOYMENT.md](DEPLOYMENT.md#image-tags)). A red CI run is unfinished work: fix the root cause, rerun the full local gate, and push the fix.
 
 ## Frontend conventions
 
@@ -292,15 +292,27 @@ Config is mutated in-place so all modules holding references see the update imme
 
 ## Performance/stress test scripts
 
-The `package.json` defines npm scripts for performance and stress testing, but the test scripts themselves (`tests/perf-test.mjs`, `tests/stress-ui.mjs`, etc.) are **not included in the repository** - they are maintained separately. The `tests/` directory is a placeholder. If you have the test scripts, place them in `tests/` and run:
+The harnesses are tracked in the repository:
+
+- `tests/perf-test.mjs` - cold load, web vitals, network, WebSocket handshake, and modal-open budgets.
+- `tests/stress-ui.mjs` - replays a synthetic WebSocket burst through the real handlers and measures UI responsiveness.
+- `tests/stress-profile.mjs` - the same burst plus a CPU profile and heap-snapshot summary.
+- `tests/lib/` - shared code: `config.mjs` owns the target URL, DOM contract, endpoints, runs, and every budget; `cli.mjs` parses flags; `harness.mjs` owns Playwright; `messages.mjs`, `report.mjs`, `profile.mjs`, and `stress.mjs` hold the rest.
+
+CI syntax-checks every file with `node --check` and smoke-runs `--help` for the perf and stress CLIs, but never executes a full harness - that needs Chromium and a live instance.
+
+Install the browser once, then point the harness at a staging instance:
 
 ```bash
-npm run perf          # Full performance test
-npm run perf:quick    # Quick performance test
-npm run perf:har      # With HAR capture
-npm run perf:install  # Install perf test dependencies (npm ci + playwright chromium)
-npm run stress        # Full stress test
-npm run stress:quick  # Quick stress test
-npm run stress:profile       # Stress test with profiling
-npm run stress:profile:quick # Quick stress test with profiling
+npm run perf:install   # npm ci + Chromium, once
+
+MW_TEST_URL=https://tst-stats.ai4fun.dev npm run perf
+MW_TEST_URL=https://tst-stats.ai4fun.dev npm run perf:quick
+npm run perf:har        # adds a HAR capture to tests/.artifacts/
+MW_TEST_URL=https://tst-stats.ai4fun.dev npm run stress
+npm run stress:quick
+npm run stress:profile
+npm run stress:profile:quick
 ```
+
+`MW_TEST_URL` must be an origin (no path, query, or hash). The harnesses **refuse `stats.ai4fun.dev` by design**, so a run can never load production. JSON reports and HAR captures land in the gitignored `tests/.artifacts/`. `--help` works before Playwright is installed, and unknown flags are usage errors rather than silently ignored.

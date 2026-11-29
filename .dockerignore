@@ -5,6 +5,11 @@ config/
 data/
 .env
 .env.*
+# Generated assets that .gitignore already owns. `frontend/tailwind.min.css` is
+# built by `npm run build:css`; a local build would otherwise bake a stale copy
+# into /app/frontend, where routes.py's ?v= hasher prefers it over the fresh
+# /opt/frontend bundle the image serves.
+frontend/tailwind.min.css
 __pycache__/
 *.pyc
 *.pyo

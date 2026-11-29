@@ -16,7 +16,9 @@ permissions:
   security-events: write
 
 concurrency:
-  group: codeql-${{ github.ref }}
+  # Include the event so the Monday schedule never cancels an in-flight push
+  # analysis of the same ref.
+  group: codeql-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

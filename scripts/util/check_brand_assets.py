@@ -5,10 +5,16 @@ The icon set and social card are referenced by filename from four places
 or a wrongly sized export breaks install prompts, push notifications, or link
 previews silently, so this gate checks the files themselves and the references.
 
+The manifest is the owner of the install icon list, so every icon it declares is
+resolved against the file on disk. A ``maskable`` icon must also be opaque and
+keep every non-background pixel inside the W3C safe circle; otherwise Android
+letterboxes the mark inside the launcher plate.
+
 Run standalone (``python3 scripts/util/check_brand_assets.py``) or via
 ``scripts/tests/test_brand_assets.py``.
 """
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -22,20 +28,26 @@ FRONTEND = ROOT / "frontend"
 MAX_ICON_BYTES = 400_000
 MAX_OG_BYTES = 900_000
 OG_SIZE = (1200, 630)
+OG_IMAGE = "og-image.jpg"
+
+# W3C maskable icons: the launcher keeps at least a centred circle of 80% of the
+# icon's width visible, so every pixel of the mark must live inside it.
+MASKABLE_SAFE_RATIO = 0.8
 
 _SOURCE_FILES = ("index.html", "manifest.json", "sw.js")
 _ICON_RE = re.compile(r"icon-(\d+)\.png")
 _ASSET_RE = re.compile(r"__STATIC_PREFIX__/([\w.-]+\.(?:png|jpg))")
+_SIZES_RE = re.compile(r"(\d+)x(\d+)")
 
 
-def _read_sources() -> dict[str, str]:
-    return {name: (FRONTEND / name).read_text(encoding="utf-8") for name in _SOURCE_FILES}
+def _read_sources(frontend: Path) -> dict[str, str]:
+    return {name: (frontend / name).read_text(encoding="utf-8") for name in _SOURCE_FILES}
 
 
 def _referenced_assets(sources: dict[str, str]) -> set[str]:
     names = {m.group(1) for text in sources.values() for m in _ASSET_RE.finditer(text)}
     if "__OG_IMAGE_URL__" in sources["index.html"]:
-        names.add("og-image.jpg")
+        names.add(OG_IMAGE)
     return names
 
 
@@ -64,8 +76,79 @@ def _check_image(path: Path, expected: tuple[int, int], fmt: str, *,
     return errors
 
 
-def check() -> list[str]:
-    sources = _read_sources()
+def _icon_name(src: str) -> str:
+    """Basename of a manifest src; routes.manifest() appends ?v= at serve time."""
+    return Path(src.split("?", 1)[0]).name
+
+
+def _declared_size(icon: dict) -> tuple[int, int] | None:
+    match = _SIZES_RE.fullmatch(str(icon.get("sizes", "")))
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _purposes(icon: dict) -> frozenset[str]:
+    return frozenset(str(icon.get("purpose", "any")).split())
+
+
+def _safe_zone(image: Image.Image) -> tuple[int, float, float]:
+    """Return (outside_count, outermost_distance, safe_radius) for non-bg pixels.
+
+    The background is the icon's own corner pixel, so a full-bleed field is not
+    counted as mark. Pixel centres are measured from the centre of the canvas.
+    """
+    rgb = image.convert("RGB")
+    background = rgb.getpixel((0, 0))
+    width, height = rgb.size
+    radius = MASKABLE_SAFE_RATIO * min(width, height) / 2
+    center_x, center_y = width / 2, height / 2
+    pixels = rgb.load()
+    outside = 0
+    outermost = 0.0
+    for y in range(height):
+        for x in range(width):
+            if pixels[x, y] == background:
+                continue
+            distance = math.hypot(x + 0.5 - center_x, y + 0.5 - center_y)
+            outermost = max(outermost, distance)
+            if distance > radius:
+                outside += 1
+    return outside, outermost, radius
+
+
+def _manifest_icon_errors(frontend: Path, icon: dict) -> list[str]:
+    src = str(icon.get("src") or "")
+    if not src:
+        return ["manifest.json: an icon entry has no src"]
+    name = _icon_name(src)
+    path = frontend / name
+    if not path.exists():
+        return [f"manifest.json: {name} is declared but missing on disk"]
+
+    errors = []
+    if path.stat().st_size > MAX_ICON_BYTES:
+        errors.append(f"{name}: {path.stat().st_size} bytes exceeds {MAX_ICON_BYTES}")
+    with Image.open(path) as image:
+        declared = _declared_size(icon)
+        if declared and image.size != declared:
+            errors.append(
+                f"{name}: {image.size[0]}x{image.size[1]} on disk != "
+                f"manifest sizes {icon.get('sizes')!r}"
+            )
+        if "maskable" in _purposes(icon):
+            if image.convert("RGBA").getchannel("A").getextrema() != (255, 255):
+                errors.append(f"{name}: maskable icon must be fully opaque")
+            outside, outermost, radius = _safe_zone(image)
+            if outside:
+                errors.append(
+                    f"{name}: {outside} pixel(s) outside the "
+                    f"{MASKABLE_SAFE_RATIO:.0%} safe circle "
+                    f"(outermost {outermost:.1f}px > {radius:.1f}px)"
+                )
+    return errors
+
+
+def check(frontend: Path = FRONTEND) -> list[str]:
+    sources = _read_sources(frontend)
     errors: list[str] = []
 
     referenced = _referenced_assets(sources)
@@ -73,24 +156,40 @@ def check() -> list[str]:
         match = _ICON_RE.fullmatch(name)
         if match:
             size = int(match.group(1))
-            errors += _check_image(FRONTEND / name, (size, size), "PNG",
-                                    require_alpha=True, max_bytes=MAX_ICON_BYTES)
-        elif name in ("og-image.png", "og-image.jpg"):
-            fmt = "JPEG" if name.endswith(".jpg") else "PNG"
-            errors += _check_image(FRONTEND / name, OG_SIZE, fmt,
+            errors += _check_image(frontend / name, (size, size), "PNG",
+                                   require_alpha=True, max_bytes=MAX_ICON_BYTES)
+        elif name.startswith("og-image."):
+            if name != OG_IMAGE:
+                errors.append(f"{name}: the social card must be {OG_IMAGE} (JPEG)")
+                continue
+            errors += _check_image(frontend / name, OG_SIZE, "JPEG",
                                    require_alpha=False, max_bytes=MAX_OG_BYTES)
 
-    # A PNG that nothing references is dead weight in the image.
-    on_disk = {p.name for p in FRONTEND.iterdir() if p.suffix.lower() in (".png", ".jpg")}
+    # A PNG that nothing references is dead weight in the image. An alternate
+    # social-card name is worse: it is not the file the OG tags point at.
+    on_disk = {p.name for p in frontend.iterdir() if p.suffix.lower() in (".png", ".jpg")}
     for name in sorted(on_disk - referenced):
-        errors.append(f"{name}: present in frontend/ but never referenced")
+        if name.startswith("og-image."):
+            errors.append(f"{name}: the social card must be {OG_IMAGE} (JPEG)")
+        else:
+            errors.append(f"{name}: present in frontend/ but never referenced")
+
+    # Every declared icon must exist at the declared size, and a maskable one
+    # must survive the launcher's mask without clipping or letterboxing.
+    manifest = json.loads((frontend / "manifest.json").read_text(encoding="utf-8"))
+    icons = [icon for icon in manifest.get("icons", []) if isinstance(icon, dict)]
+    for icon in icons:
+        errors += _manifest_icon_errors(frontend, icon)
 
     # The manifest must declare every size an install prompt can ask for.
-    manifest = json.loads((FRONTEND / "manifest.json").read_text(encoding="utf-8"))
-    declared = {tuple(icon["sizes"].split("x")) for icon in manifest.get("icons", [])}
+    declared = {tuple(str(icon.get("sizes", "")).split("x")) for icon in icons}
     for required in (("192", "192"), ("512", "512")):
         if required not in declared:
             errors.append(f"manifest.json: missing {required[0]}x{required[1]} icon")
+
+    # Without a maskable icon Android letterboxes the mark in the launcher plate.
+    if not any("maskable" in _purposes(icon) for icon in icons):
+        errors.append("manifest.json: no maskable icon declared")
 
     # The social card must be reachable as an absolute URL.
     html = sources["index.html"]

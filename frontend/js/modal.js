@@ -2,7 +2,7 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state } from './state.js';
-import { slug, esc, logError, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn } from './utils.js';
+import { slug, esc, logError, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
@@ -68,7 +68,7 @@ function _fetchAuditEvals(modelId) {
   const md = state.metrics[modelId];
   if (!md) return;
   // Always fetch full audit data on modal open - last_audit_result from /api/metrics
-  // has suites stripped by _lightweight_audit, so we need /api/audit for the full data
+  // has suites stripped by stats.lightweight_audit, so we need /api/audit for the full data
   const seq = ++_auditFetchSeq;
   api(`/api/audit?model=${encodeURIComponent(modelId)}`).then(data => {
     if (_auditFetchSeq !== seq || _openModelKey !== modelId || !data || !data.latest) return;
@@ -85,7 +85,7 @@ function _fetchAuditEvals(modelId) {
         chkEl.innerHTML = modalCheckLineHTML(md);
       }
     }
-  }).catch(() => {});
+  }).catch(e => logWarn(logTag('Modal', '\u2190', 'Warn', 'AuditFetch'), e));
 }
 
 function _fetchModelInfoDetail(modelId) {
@@ -99,7 +99,7 @@ function _fetchModelInfoDetail(modelId) {
       const md = state.metrics[modelId];
       if (entry && md) infoEl.innerHTML = _modalInfoHTML(entry, md);
     }
-  }).catch(() => {});
+  }).catch(e => logWarn(logTag('Modal', '\u2190', 'Warn', 'ModelInfoFetch'), e));
 }
 
 // ── Last raw benchmark expandable section ─────────────────────────────
@@ -261,12 +261,12 @@ id: 'audit-results', title: 'LAST AUDITS',
 
 const _MW_ACC_COLLAPSED = 'mw_acc_collapsed';
 function _accState(id) {
-  try { return JSON.parse(localStorage.getItem(_MW_ACC_COLLAPSED) || '{}'); } catch { return {}; }
+  try { return JSON.parse(localStorage.getItem(_MW_ACC_COLLAPSED) || '{}'); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); return {}; }
 }
 function _setAccCollapsed(id, closed) {
   const s = _accState();
   s[id] = closed;
-  try { localStorage.setItem(_MW_ACC_COLLAPSED, JSON.stringify(s)); } catch { /* ignore */ }
+  try { localStorage.setItem(_MW_ACC_COLLAPSED, JSON.stringify(s)); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); }
 }
 function _isAccOpen(id, fallback) {
   const s = _accState();

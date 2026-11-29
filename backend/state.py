@@ -318,10 +318,19 @@ _PREF_STR_KEYS = frozenset({"enabled_at"})
 # Derive VALID_PREFS from type sets - single source of truth
 VALID_PREFS = _PREF_BOOL_KEYS | _PREF_TIER_KEYS | _PREF_LIST_KEYS | _PREF_STR_KEYS
 _TIER_MAX = 4
+# Explicit wire allowance for booleans rendered as strings. Anything else is
+# dropped: bool("false") is True, which silently enabled notifications.
+_PREF_BOOL_WIRE = {"true": True, "false": False}
 
 
 def sanitize_prefs(prefs: dict) -> dict:
-    """Filter and coerce prefs: only VALID_PREFS keys, values forced to correct types."""
+    """Keep only VALID_PREFS keys with values of the declared type.
+
+    Booleans accept real booleans and the exact strings "true"/"false"
+    (case-insensitive); tiers are clamped ints; provider entries must be
+    non-empty strings after control-character removal. Nothing is minted from
+    another type, so an invalid value is dropped instead of silently flipped.
+    """
     if not isinstance(prefs, dict):
         return {}
     result = {}
@@ -329,7 +338,10 @@ def sanitize_prefs(prefs: dict) -> dict:
         if k not in VALID_PREFS:
             continue
         if k in _PREF_BOOL_KEYS:
-            result[k] = bool(v)
+            if isinstance(v, bool):
+                result[k] = v
+            elif isinstance(v, str) and v.lower() in _PREF_BOOL_WIRE:
+                result[k] = _PREF_BOOL_WIRE[v.lower()]
         elif k in _PREF_TIER_KEYS:
             if v is None:
                 continue
@@ -342,7 +354,14 @@ def sanitize_prefs(prefs: dict) -> dict:
                 # Bound both the number of entries and each entry: this list is
                 # persisted per subscriber and scanned on every notification.
                 # Provider names are logged, so control characters are dropped.
-                result[k] = [clean_text(str(p)[:MAX_PREF_ITEM_LEN]) for p in v[:MAX_PREF_LIST_ITEMS]]
+                items = []
+                for p in v[:MAX_PREF_LIST_ITEMS]:
+                    if not isinstance(p, str):
+                        continue
+                    item = clean_text(p)[:MAX_PREF_ITEM_LEN]
+                    if item:
+                        items.append(item)
+                result[k] = items
         elif k in _PREF_STR_KEYS and isinstance(v, str):
             # Every string pref is persisted and may be logged: bound it before
             # scanning, using the same limit items use, then strip controls.
