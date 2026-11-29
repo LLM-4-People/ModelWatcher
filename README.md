@@ -10,7 +10,7 @@ Live instance: <https://stats.ai4fun.dev>
 - [Tech stack](#tech-stack) - Backend, frontend, database, real-time
 - [Quick start (Docker compose)](#quick-start-docker-compose) - 3-step setup
 - [Configuration](#configuration) - Three YAML config files
-- [API](#api) - 15 REST endpoints, Swagger UI, ReDoc
+- [API](#api) - 16 REST endpoints, Swagger UI, ReDoc
 - [Architecture](#architecture) - System design overview
 - [Development](#development) - Local setup and testing
 - [PWA and notifications](#pwa-and-notifications) - Installable app, push notifications
@@ -29,7 +29,7 @@ Live instance: <https://stats.ai4fun.dev>
 - **Tier system** - Five quality tiers (Excellent / Good / OK / Bad / Critical) with per-metric thresholds and composite C/S/R scores
 - **Charts** - Chart.js time-scale charts with four views (speed, consistency, scores, health) and bucketed server-side aggregation
 - **Hot-reload** - Configuration changes (providers, intervals, thresholds) take effect without a server restart
-- **PWA** - Installable progressive web app with offline-capable shell, background push notifications, and service-worker-based auto-update
+- **PWA** - Installable progressive web app with background push notifications and service-worker-based auto-update. The service worker is push-only (no fetch handler), so it never caches page content
 
 ## Tech stack
 
@@ -101,7 +101,7 @@ Example files are provided (`*.example`). See [docs/CONFIGURATION.md](docs/CONFI
 
 ## API
 
-15 REST endpoints across 7 tags. Interactive docs are available at runtime:
+16 REST endpoints across 7 tags. Interactive docs are available at runtime:
 
 - **Swagger UI**: `/api/docs`
 - **ReDoc**: `/api/redoc`
@@ -141,6 +141,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system design document 
 ## Development
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for local setup, project structure, testing, and conventions.
+
+**Brand assets** - Logo, icon, and color usage are documented in [docs/BRAND.md](docs/BRAND.md).
+
+**Observability** - All backend logging goes through the `log` logger and `log_error()` in `backend/state.py`. Browser errors go through `logError()` and are reported to `POST /api/client-error`.
 
 ## PWA and notifications
 

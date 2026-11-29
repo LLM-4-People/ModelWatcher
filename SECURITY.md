@@ -37,8 +37,8 @@ ModelWatcher is a self-hosted monitoring dashboard. When deploying:
 - **API keys** are stored in `config/models.yaml` or environment variables - never commit them to version control. The `config/*.yaml` files are gitignored by default.
 - **HTTPS** is required for web push notifications (VAPID protocol). Use a reverse proxy (nginx, Caddy, Traefik) with TLS.
 - **VAPID keys** are auto-generated on first run in `data/vapid_private.pem` and `data/vapid_public.txt`. Back these up - if lost, all existing push subscriptions become invalid.
-- **SQLite database** (`data/metrics.db`) contains test results and push subscription endpoints. Protect the `data/` directory with appropriate filesystem permissions.
-- **Rate limiting** is applied to push subscribe, validate, test, and client error endpoints. Adjust in `config/app.yaml` under `notifications.rate_limits`.
+- **SQLite database** (`data/metrics.db`) contains test results and push subscription endpoints. Protect the `data/` directory with appropriate filesystem permissions. Set `MW_DATA_DIR` to relocate all mutable state (database, VAPID keys, favicons) when the default path is not appropriate.
+- **Rate limiting** is applied to push subscribe, preferences, validate, test, and client error endpoints. Adjust in `config/app.yaml` under `notifications.rate_limits`.
 - **Request body size** is limited to 1MB by `MAX_REQUEST_BODY_BYTES` in `backend/state.py`.
 - **WebSocket connections** are origin-checked and connection-limited. Configure `websocket.allowed_origins` and `server.max_connections` in `config/app.yaml`.
 - **Error messages** are template-based (never pass through raw provider error messages) and PII-scrubbed via regex patterns for API keys, org IDs, and UUIDs.

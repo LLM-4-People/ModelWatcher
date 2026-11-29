@@ -1,16 +1,37 @@
 name: Build and push Docker image
 
 on:
-  push:
+  # Publish only after the CI workflow succeeds for the same commit.
+  # workflow_dispatch remains available for an intentional manual rebuild.
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
+  # A release tag publishes a versioned image. Tag pushes do not run CI first,
+  # so this deliberately bypasses the workflow_run gate (see docs/DEPLOYMENT.md).
+  push:
+    tags: ["v*"]
   workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # The commit this run builds and tags. Under workflow_run, github.sha is the
+  # default-branch head observed when the run starts, NOT the commit CI tested,
+  # so every tag uses this single expression instead.
+  SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   build-and-push:
+    # Only a successful push-to-main CI run (or a tag/manual run) publishes an
+    # image. A pull_request-triggered CI run must never publish, and checkout v7
+    # refuses to check out a fork commit from workflow_run anyway.
+    if: >-
+      github.event_name == 'push'
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'workflow_run'
+          && github.event.workflow_run.conclusion == 'success'
+          && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -18,7 +39,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -33,15 +56,30 @@ jobs:
       - name: Lowercase image name
         run: echo "IMAGE_NAME_LOWER=$(echo ${{ env.IMAGE_NAME }} | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
 
+      - name: Compute image tags
+        id: tags
+        run: |
+          set -euo pipefail
+          image="${REGISTRY}/${IMAGE_NAME_LOWER}"
+          {
+            echo "tags<<TAGS_EOF"
+            # latest tracks main; a release tag must not move it backwards.
+            if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+              echo "${image}:latest"
+            fi
+            echo "${image}:sha-${SOURCE_SHA}"
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              echo "${image}:${GITHUB_REF_NAME}"
+            fi
+            echo "TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWER }}:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWER }}:sha-${{ github.sha }}
-            ${{ github.ref_type == 'tag' && format('{0}/{1}:{2}', env.REGISTRY, env.IMAGE_NAME_LOWER, github.ref_name) || '' }}
+          tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-

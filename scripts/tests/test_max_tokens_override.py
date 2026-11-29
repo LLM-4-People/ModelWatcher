@@ -25,7 +25,7 @@ def test_streaming_honors_request_options_max_tokens():
     hits = [ln for ln in lines if "req_max_tokens if req_max_tokens else" in ln]
     assert len(hits) >= 3, (
         "max_tokens override must be honored in the health, anthropic-thinking, "
-        "and default (openai benchmark) branches - found: %d" % len(hits)
+        f"and default (openai benchmark) branches - found: {len(hits)}"
     )
 
 

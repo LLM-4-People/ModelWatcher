@@ -8,27 +8,36 @@ long-offline models, and the BroadcastBatcher that coalesces WS result messages.
 """
 
 import asyncio
+import contextlib
 import random
 import time
 import uuid
 
-import backend.state as st
 import backend.db as db
 import backend.db_probe as db_probe
-from backend.state import utc_now_iso, TEST_HEALTH, TEST_BENCHMARK, TEST_AUDIT, TEST_PROBE, parse_model_key
-from backend.streaming import stream_test, strip_health_metrics
-from backend.metrics import ensure_model
-from backend.stats import find_critical_metrics, cached_range_scores, THRESHOLD_TO_RESULT_KEY
-from backend.state import strip_internal
+import backend.state as st
 from backend.batch import PeriodicBatcher
+from backend.metrics import ensure_model
+from backend.models import get_provider_concurrency, get_provider_for
 from backend.notifications import (
-    notify_status_change, check_tps_degradation, check_ttft_degradation,
+    check_tps_degradation,
+    check_ttft_degradation,
+    notify_status_change,
 )
-from backend.websocket import ws_mgr
 from backend.prompts import random_prompt
-from backend.models import get_provider_for, get_provider_concurrency
-from backend.security import scrub_pii, safe_internal_error, is_internal_error
-
+from backend.security import is_internal_error, safe_internal_error, scrub_pii
+from backend.state import (
+    TEST_AUDIT,
+    TEST_BENCHMARK,
+    TEST_HEALTH,
+    TEST_PROBE,
+    parse_model_key,
+    strip_internal,
+    utc_now_iso,
+)
+from backend.stats import THRESHOLD_TO_RESULT_KEY, cached_range_scores, find_critical_metrics
+from backend.streaming import stream_test, strip_health_metrics
+from backend.websocket import ws_mgr
 
 # ── Concurrency control ────────────────────────────────────────────────────────
 
@@ -330,10 +339,7 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
                     skip = 0
 
                 # Generate prompt based on test type.
-                if test_type == TEST_HEALTH:
-                    prompt = random.choice(st.c.health_prompts)
-                else:
-                    prompt = random_prompt()
+                prompt = random.choice(st.c.health_prompts) if test_type == TEST_HEALTH else random_prompt()
 
                 retry_count = skip
                 result = None
@@ -537,7 +543,7 @@ async def apply_auto_archive():
     for provider, keys in provider_models.items():
         # If ALL models in a provider are offline for >= threshold, archive them all
         if keys and all(_model_offline_for(k, threshold, now) for k in keys):
-            st._archived_model_keys.update({k: "auto" for k in keys})
+            st._archived_model_keys.update(dict.fromkeys(keys, "auto"))
             newly_archived.extend(keys)
             st.log.info(
                 "Auto-archived provider %s: all %d model(s) offline for >= %ds",
@@ -735,7 +741,10 @@ async def _run_test_managed(model_key: str, test_type: str = TEST_BENCHMARK):
     try:
         await run_test(model_key, test_type=test_type)
     except asyncio.CancelledError:
+        # Never swallow cancellation: shutdown awaits these tasks and a supervisor
+        # must be able to observe that the test was aborted.
         st.log.debug("run_test_managed cancelled %s type=%s", model_key, test_type)
+        raise
     except Exception as e:
         st.log_error(f"Uncaught exception in managed test for {model_key}", e)
 
@@ -782,10 +791,14 @@ async def _run_audit_managed(model_key: str):
             "result": audit_stripped,
         })
     except asyncio.CancelledError:
+        # Do not update last_audit_epoch: a shutdown is not a completed audit.
+        # Re-raise so the shutdown drain observes the abort (same contract as
+        # _run_test_managed).
         st.log.debug("audit cancelled %s", model_key)
         _ae = st.model_cache.get(model_key)
         if _ae:
             _ae["last_audit_result"] = None
+        raise
     except Exception as e:
         st.log_error(f"Uncaught exception in audit for {model_key}", e)
         _ae = st.model_cache.get(model_key)
@@ -801,10 +814,38 @@ async def _run_audit_managed(model_key: str):
             st._wake_event.set()
 
 
+def _probe_info_updates(result: dict) -> dict:
+    """Build the model_info update for a successful probe result.
+
+    Only observed values are persisted. ``supports_tools`` is asserted only by
+    a positive tool call - a prose answer is "not observed" (None) and must not
+    clear a provider-declared capability. A False thinking verdict is a
+    positive no-reasoning observation but still has no richer string form, so
+    it is not written over the declared thinking value (the probe result in
+    model_cache remains the live veto).
+    """
+    info_updates = {}
+    for field in ("supports_vision", "supports_tools", "supports_structured_output",
+                  "supports_cache", "thinking", "served_by",
+                  "engine_version", "tensor_parallel", "served_model",
+                  "quantization", "fp_server", "fp_features"):
+        v = result.get(field)
+        if v is None:
+            continue
+        if field == "supports_tools" and v is not True:
+            continue
+        if field == "thinking" and isinstance(v, bool):
+            v = "enabled" if v else None
+        if v is not None:
+            info_updates[field] = v
+    if result.get("system_fingerprint"):
+        info_updates["fingerprint"] = result["system_fingerprint"]
+    return info_updates
+
+
 async def _run_probe_managed(model_key: str):
     """Run a capability probe for a model. Like audit - no status changes, no retries."""
     from backend.probe import run_probe_test
-    import backend.db as db; import backend.db_probe as db_probe
     try:
         entry = st.model_cache.get(model_key)
         if not entry:
@@ -820,19 +861,7 @@ async def _run_probe_managed(model_key: str):
         await asyncio.to_thread(db_probe.insert_probe_result, model_key, result)
 
         if result.get("success"):
-            info_updates = {}
-            for field in ("supports_vision", "supports_tools", "supports_structured_output",
-                         "supports_cache", "thinking", "served_by",
-                         "engine_version", "tensor_parallel", "served_model",
-                         "quantization", "fp_server", "fp_features"):
-                v = result.get(field)
-                if v is not None:
-                    if field == "thinking" and isinstance(v, bool):
-                        v = "enabled" if v else None
-                    if v is not None:
-                        info_updates[field] = v
-            if result.get("system_fingerprint"):
-                info_updates["fingerprint"] = result["system_fingerprint"]
+            info_updates = _probe_info_updates(result)
 
             if info_updates:
                 await asyncio.to_thread(db.update_model_info, model_key, info_updates, True)
@@ -862,10 +891,11 @@ async def _run_probe_managed(model_key: str):
             "result": stripped,
         })
     except asyncio.CancelledError:
+        # Do not update last_probe_epoch: a shutdown or restart is not a completed
+        # probe, so the next run must not be deferred by a whole probe interval.
+        # Re-raise so the shutdown drain observes the abort.
         st.log.debug("probe cancelled %s", model_key)
-        _entry = st.model_cache.get(model_key)
-        if _entry:
-            _entry["last_probe_epoch"] = time.time()
+        raise
     except Exception as e:
         st.log_error(f"Uncaught exception in probe for {model_key}", e)
         _entry = st.model_cache.get(model_key)
@@ -893,78 +923,81 @@ async def scheduler():
     if st.scheduler_running:
         return
     st.scheduler_running = True
-    st._wake_event = asyncio.Event()
-    st.config_changed = asyncio.Event()
-    stagger_msg = ", stagger: 1 provider at a time" if st.c.benchmark_stagger else ""
-    audit_msg = f"{st.c.audit_interval}s" if st.c.audit_interval else "disabled"
-    archive_msg = f", auto-archive: {st.c.auto_archive_offline_duration}s" if st.c.auto_archive_enabled else ""
-    st.log.info(
-        "Scheduler started - benchmark: %ss, health: %ss, audit: %s, probe: %ss, max concurrent: %d%s%s (first run in %ds)",
-        st.c.benchmark_interval, st.c.health_interval, audit_msg, st.c.probe_interval, st.c.max_concurrent_tests, stagger_msg, archive_msg, st.c.initial_delay,
-    )
-    await asyncio.sleep(st.c.initial_delay)
-    _last_cleanup = time.monotonic()
-    while True:
-        try:
-            await apply_auto_archive()
-            undispatched = _iter_undispatched_models()
-            dispatched = _dispatch_due(undispatched)
-            if dispatched:
-                st.last_run_time = time.monotonic()
+    # Everything after the flag is set must clear it again, including a
+    # cancellation during the initial delay or the error backoff. Otherwise the
+    # flag stays True and no later scheduler() call will ever run.
+    try:
+        st._wake_event = asyncio.Event()
+        st.config_changed = asyncio.Event()
+        stagger_msg = ", stagger: 1 provider at a time" if st.c.benchmark_stagger else ""
+        audit_msg = f"{st.c.audit_interval}s" if st.c.audit_interval else "disabled"
+        archive_msg = f", auto-archive: {st.c.auto_archive_offline_duration}s" if st.c.auto_archive_enabled else ""
+        st.log.info(
+            "Scheduler started - benchmark: %ss, health: %ss, audit: %s, probe: %ss, max concurrent: %d%s%s (first run in %ds)",
+            st.c.benchmark_interval, st.c.health_interval, audit_msg, st.c.probe_interval, st.c.max_concurrent_tests, stagger_msg, archive_msg, st.c.initial_delay,
+        )
+        await asyncio.sleep(st.c.initial_delay)
+        _last_cleanup = time.monotonic()
+        while True:
+            try:
+                await apply_auto_archive()
+                undispatched = _iter_undispatched_models()
+                dispatched = _dispatch_due(undispatched)
+                if dispatched:
+                    st.last_run_time = time.monotonic()
 
-            # Periodic DB cleanup: delete old results and orphaned entries
-            now = time.monotonic()
-            if now - _last_cleanup >= st.c.cleanup_interval:
-                _last_cleanup = now
-                try:
-                    import backend.db as db; import backend.db_probe as db_probe
-                    cutoff = time.time() - st.c.retention_days * 86400
-                    deleted = await asyncio.to_thread(db.delete_old_results, cutoff)
-                    if deleted:
-                        st.log.info("DB cleanup: deleted %d old results (retention=%dd)", deleted, st.c.retention_days)
-                    audit_deleted = await asyncio.to_thread(db_probe.delete_old_audit_results, cutoff)
-                    if audit_deleted:
-                        st.log.info("DB cleanup: deleted %d old audit results (retention=%dd)", audit_deleted, st.c.retention_days)
-                    probe_deleted = await asyncio.to_thread(db_probe.delete_old_probe_results, cutoff)
-                    if probe_deleted:
-                        st.log.info("DB cleanup: deleted %d old probe results (retention=%dd)", probe_deleted, st.c.retention_days)
-                    reg_keys = {e["id"] for e in st.model_registry}
-                    reg_providers = {e["provider"] for e in st.model_registry}
-                    removed = await asyncio.to_thread(db.delete_removed_entries, reg_keys, reg_providers)
-                    if removed["models"] or removed["providers"]:
-                        st.log.info("DB cleanup: removed %d orphaned models (%d results), %d orphaned providers",
-                                    removed["models"], removed["results"], removed["providers"])
-                        for mk in list(st.model_cache.keys()):
-                            if mk not in reg_keys:
-                                st.model_cache.pop(mk, None)
-                        st.invalidate_metrics_cache()
-                        st.invalidate_providers_cache()
-                        st.invalidate_model_info_response_cache()
-                except Exception as e:
-                    st.log_error("DB cleanup error", e)
+                # Periodic DB cleanup: delete old results and orphaned entries
+                now = time.monotonic()
+                if now - _last_cleanup >= st.c.cleanup_interval:
+                    _last_cleanup = now
+                    try:
+                        cutoff = time.time() - st.c.retention_days * 86400
+                        deleted = await asyncio.to_thread(db.delete_old_results, cutoff)
+                        if deleted:
+                            st.log.info("DB cleanup: deleted %d old results (retention=%dd)", deleted, st.c.retention_days)
+                        audit_deleted = await asyncio.to_thread(db_probe.delete_old_audit_results, cutoff)
+                        if audit_deleted:
+                            st.log.info("DB cleanup: deleted %d old audit results (retention=%dd)", audit_deleted, st.c.retention_days)
+                        probe_deleted = await asyncio.to_thread(db_probe.delete_old_probe_results, cutoff)
+                        if probe_deleted:
+                            st.log.info("DB cleanup: deleted %d old probe results (retention=%dd)", probe_deleted, st.c.retention_days)
+                        reg_keys = {e["id"] for e in st.model_registry}
+                        reg_providers = {e["provider"] for e in st.model_registry}
+                        removed = await asyncio.to_thread(db.delete_removed_entries, reg_keys, reg_providers)
+                        if removed["models"] or removed["providers"]:
+                            st.log.info("DB cleanup: removed %d orphaned models (%d results), %d orphaned providers",
+                                        removed["models"], removed["results"], removed["providers"])
+                            for mk in list(st.model_cache.keys()):
+                                if mk not in reg_keys:
+                                    st.model_cache.pop(mk, None)
+                            st.invalidate_metrics_cache()
+                            st.invalidate_providers_cache()
+                            st.invalidate_model_info_response_cache()
+                    except Exception as e:
+                        st.log_error("DB cleanup error", e)
 
-            # Sleep until next due test, config change, or test completion
-            health_wait = _next_due_in(TEST_HEALTH, undispatched) if st.c.health_enabled else float("inf")
-            bench_wait = _next_due_in(TEST_BENCHMARK, undispatched)
-            audit_wait = _next_due_in(TEST_AUDIT, undispatched) if st.c.audit_enabled else float("inf")
-            probe_wait = _next_due_in(TEST_PROBE, undispatched) if st.c.probe_enabled else float("inf")
-            sleep_time = min(health_wait, bench_wait, audit_wait, probe_wait)
+                # Sleep until next due test, config change, or test completion
+                health_wait = _next_due_in(TEST_HEALTH, undispatched) if st.c.health_enabled else float("inf")
+                bench_wait = _next_due_in(TEST_BENCHMARK, undispatched)
+                audit_wait = _next_due_in(TEST_AUDIT, undispatched) if st.c.audit_enabled else float("inf")
+                probe_wait = _next_due_in(TEST_PROBE, undispatched) if st.c.probe_enabled else float("inf")
+                sleep_time = min(health_wait, bench_wait, audit_wait, probe_wait)
 
-            if (st.running_tests or st.running_health or st.running_audit or st.running_probe) and sleep_time < 1.0:
-                sleep_time = 1.0
+                if (st.running_tests or st.running_health or st.running_audit or st.running_probe) and sleep_time < 1.0:
+                    sleep_time = 1.0
 
-            st.next_run_time = time.monotonic() + sleep_time
-            if sleep_time > 0:
-                try:
-                    await asyncio.wait_for(st._wake_event.wait(), timeout=sleep_time)
-                except asyncio.TimeoutError:
-                    pass
-                st._wake_event.clear()
-                st.config_changed.clear()
-        except asyncio.CancelledError:
-            st.scheduler_running = False
-            st.log.info("Scheduler stopped")
-            break
-        except Exception as e:
-            st.log_error("Scheduler error", e)
-            await asyncio.sleep(5.0)
+                st.next_run_time = time.monotonic() + sleep_time
+                if sleep_time > 0:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(st._wake_event.wait(), timeout=sleep_time)
+                    st._wake_event.clear()
+                    st.config_changed.clear()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                st.log_error("Scheduler error", e)
+                await asyncio.sleep(5.0)
+    except asyncio.CancelledError:
+        st.log.info("Scheduler stopped")
+    finally:
+        st.scheduler_running = False

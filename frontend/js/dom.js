@@ -5,9 +5,9 @@ import { state, recalcCounts, setMetrics, LS } from './state.js';
 import { slug, esc, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText } from './utils.js';
 import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, fmtNum, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML } from './format.js';
 import { updateStatusLegend } from './help.js';
-import { observeChart, unobserveChartsInContainer, initPendingChartsInContainer, disconnectLazyChartObserver, CHART_VIEWS, getCardView, switchCardView, _fetchMetaClear, chartPhHTML } from './chart.js';
+import { observeChart, unobserveChartsInContainer, initPendingChartsInContainer, disconnectLazyChartObserver, CARD_VIEWS, getCardView, switchCardView, _fetchMetaClear, chartPhHTML } from './chart.js';
 import { fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
-import { registerTip } from './tooltips.js';
+import { registerTip, registerTextTip } from './tooltips.js';
 import { applyFilter, invalidateFilterCache } from './filter.js';
 
 let _scheduleUIFn = null;
@@ -15,7 +15,6 @@ export function setScheduleUI(fn) { _scheduleUIFn = fn; }
 
 function _scheduleUI(opts) { if (_scheduleUIFn) _scheduleUIFn(opts); }
 
-let _provTipSeq = 0;
 let _scrollObserver = null;
 let _pendingFetches = new Set();
 
@@ -59,8 +58,10 @@ export function providerName(name, url, extraClasses = '', logoSrc = '', title =
   const text = esc(name);
   let tipAttr = '';
   if (title) {
-    const id = `prov-${++_provTipSeq}`;
-    registerTip(id, esc(title));
+    // Stable per-provider id: the card and the modal title register the same key,
+    // so re-renders overwrite instead of growing the bounded cache.
+    const id = `prov-${slug(name)}`;
+    registerTextTip(id, title);
     tipAttr = ` data-tip-id="${id}"`;
   }
   const inner = url
@@ -76,6 +77,7 @@ function deferredCardsHTML(count) {
 }
 
 const _STATUS_ORDER = ['online', 'degraded', 'error', 'testing'];
+const _STATUS_GLYPH = { online: '\u25cf', degraded: '\u25b2', error: '\u2717', testing: '\u25cc' };
 
 function _providerScoreBadges(provider) {
   const ps = state.providerSummaries[provider];
@@ -98,7 +100,7 @@ function _providerScoreBadges(provider) {
   if (ps.since_ts != null) {
     sinceLine = `<span class="block text-center w-full text-text-faint">Since ${fmtSince(ps.since_ts * 1000)}</span>`;
   }
-  const groupHTML = _scoreGroupHTML(items, tipLines, 'pscores', sinceLine);
+  const groupHTML = _scoreGroupHTML(items, tipLines, `pscores-${slug(provider)}`, sinceLine);
   return groupHTML || '';
 }
 
@@ -116,12 +118,14 @@ function providerCountBadges(counts, total, slugStr, providerName) {
   }
   const badges = _STATUS_ORDER
     .filter(k => counts[k] > 0)
-    .map(k => `<span class="${STATUS_TEXT[k]}">${counts[k]}</span>`)
+    .map(k => `<span class="${STATUS_TEXT[k]}"><span aria-hidden="true">${_STATUS_GLYPH[k]}</span>${counts[k]}</span>`)
     .join('');
   const ariaParts = _STATUS_ORDER.filter(k => counts[k] > 0).map(k => `${counts[k]} ${k}`);
   if (archivedCount > 0) ariaParts.push(`${archivedCount} archived`);
   const aria = ariaParts.join(', ');
-  return `<span class="text-xs ml-auto flex items-center gap-2" aria-label="${aria}"${idAttr}>${scoreHTML}${sep}${badges}${archivedBadge}</span>`;
+  // role="group", not "img": the score badge inside is a focusable tooltip
+  // target, and an img's descendants are presentational.
+  return `<span class="text-xs ml-auto flex items-center gap-2" role="group" aria-label="${aria}"${idAttr}>${scoreHTML}${sep}${badges}${archivedBadge}</span>`;
 }
 
 export function _healthErrorIfNewer(data, lt) {
@@ -148,8 +152,6 @@ export function _statusMessage(data, lt) {
   return [retry, msg].filter(Boolean).join(' \u2014 ');
 }
 
-let _tipIdCounter = 0;
-
 function _scoreItem(label, score, trend, placeholder = false) {
   const fullName = label === 'C' ? 'Consistency' : label === 'S' ? 'Speed' : 'Reliability';
   if (score == null && !placeholder) return null;
@@ -165,9 +167,9 @@ function _scoreItem(label, score, trend, placeholder = false) {
   const html = `<span class="text-text-muted">${label}</span><span class="${color}">${fmtNum(score, 0)}</span><span class="text-text-muted">%</span>${arrowSpan}`;
   let trendHTML = '';
   if (trend?.direction === 'improving') {
-    trendHTML = ` <span class="text-success-400">${trendDelta(trend)}</span>`;
+    trendHTML = ` <span class="text-tier-success">${trendDelta(trend)}</span>`;
   } else if (trend?.direction === 'degrading') {
-    trendHTML = ` <span class="text-danger-400">${trendDelta(trend)}</span>`;
+    trendHTML = ` <span class="text-tier-danger">${trendDelta(trend)}</span>`;
   } else if (trend?.direction === 'stable' && trend?.unit) {
     trendHTML = ` <span class="text-text-muted">${trendDelta(trend)}</span>`;
   }
@@ -177,9 +179,8 @@ function _scoreItem(label, score, trend, placeholder = false) {
 
 const _SEP = '<span class="score-sep"></span>';
 
-function _scoreGroupHTML(items, tipLines, tipPrefix, headerLine) {
+function _scoreGroupHTML(items, tipLines, tipId, headerLine) {
   if (!items.length) return '';
-  const tipId = `${tipPrefix}-${++_tipIdCounter}`;
   const content = (headerLine ? headerLine + '<div class="mb-0.5"></div>' : '') + tipLines.join('<br>');
   registerTip(tipId, content);
   return `<span class="score-group" data-tip-id="${tipId}" tabindex="0">${items.join(_SEP)}</span>`;
@@ -208,7 +209,7 @@ function scoreBadges(data) {
     const item = _scoreItem(label, score, trend, label === 'R' && score == null && hasAny);
     if (item) { items.push(item.html); tipLines.push(item.tipLine); }
   }
-  return _scoreGroupHTML(items, tipLines, 'scores', _trendSinceLine(data));
+  return _scoreGroupHTML(items, tipLines, `scores-${slug(data.id)}`, _trendSinceLine(data));
 }
 
 
@@ -222,27 +223,29 @@ function capabilitiesBadge(entry) {
   ];
   const caps = allCaps.filter(c => entry[c.key]);
   if (!caps.length) return '';
-  const tipId = `caps-${++_tipIdCounter}`;
+  // Stable per-model id: updateCardDOM re-registers on every result, so a counter
+  // would churn the tooltip cache and evict entries live nodes still reference.
+  const tipId = `caps-${slug(entry.id)}`;
   const tipHTML = `Model capabilities:<br>` + caps.map(c => `\u2022 ${c.label} \u2014 ${c.desc}`).join('<br>');
   registerTip(tipId, tipHTML);
   return `<span class="badge-chip badge-caps" data-tip-id="${tipId}" tabindex="0"><span class="text-text-secondary">${caps.map(c => c.label).join(', ')}</span></span>`;
 }
 
 
-function offlineBadge(lt, status, data) {
+function offlineBadge(lt, status, data, entry) {
   if (status !== 'error') return '';
-  const tipId = `off-${++_tipIdCounter}`;
+  const tipId = `off-${slug(entry.id)}`;
   const errText = _statusMessage(data, lt) || 'Endpoint unreachable';
   const eventTs = _eventTimestamp(data, lt);
   const tsStr = eventTs ? fmtEventTime(eventTs) : '';
   const tipText = tsStr ? `${tsStr} · ${errText}` : errText;
-  registerTip(tipId, esc(tipText));
+  registerTextTip(tipId, tipText);
   return `<span class="badge-chip" data-tip="offline" data-tip-id="${tipId}" tabindex="0"><span class="text-text-muted">\u2717</span><span class="${STATUS_TEXT.error}">Offline</span></span>`;
 }
 
-function degradedBadge(lt, status) {
+function degradedBadge(lt, status, entry) {
   if (!lt.degraded && status !== 'degraded') return '';
-  const tipId = `deg-${++_tipIdCounter}`;
+  const tipId = `deg-${slug(entry.id)}`;
   const desc = degradedDescHTML(lt);
   const tsStr = lt.timestamp ? fmtEventTime(lt.timestamp) : '';
   const tip = tsStr ? `<span class="opacity-60">${esc(tsStr)}</span><br>${desc}` : desc;
@@ -272,7 +275,7 @@ function _providerArchivedSource(entries) {
 }
 
 function topBadges(lt, status, data, entry) {
-  const statusBadge = status === 'error' ? offlineBadge(lt, status, data) : degradedBadge(lt, status);
+  const statusBadge = status === 'error' ? offlineBadge(lt, status, data, entry) : degradedBadge(lt, status, entry);
   const caps = capabilitiesBadge(entry || {});
   const archived = archivedBadge(entry || {});
   if (statusBadge) return statusBadge + caps + archived;
@@ -288,15 +291,15 @@ export function reliableIndicator(reliable, compact, lt, tipKey = 'itlReliable')
   if (lt && (lt.degraded || lt.success === false)) return '';
   if (lt && lt.burst_arrival_pct != null && lt.burst_arrival_pct >= 30) return '';
   const cls = compact ? 'text-[10px]' : 'text-xs';
-  return `<span class="${cls} text-success-400" data-tip="${tipKey}" tabindex="0"><span class="tip-label">✓</span></span>`;
+  return `<span class="${cls} text-tier-success" data-tip="${tipKey}" tabindex="0"><span class="tip-label">✓</span></span>`;
 }
 
 // ── Check status line (single chip with inline last-OK) ─────────────────
 
 const _CHK_SYM = {
-  ok:       { ch: '●', cls: 'text-success-400' },
-  degraded: { ch: '▲', cls: 'text-warn-400' },
-  failed:   { ch: '✗', cls: 'text-danger-400' },
+  ok:       { ch: '●', cls: 'text-tier-success' },
+  degraded: { ch: '▲', cls: 'text-tier-warn' },
+  failed:   { ch: '✗', cls: 'text-tier-danger' },
   unknown:  { ch: '●', cls: 'text-text-faint' },
 };
 
@@ -402,19 +405,18 @@ function buildCardDOM(entry, data) {
   const safeId = slug(entry.id);
   const { isD, isE, isUnknown, isArchived, isBenchmarkTesting } = statusDecorState(data);
   const glowCls = (isBenchmarkTesting ? ' testing-pulse' : '') + (isArchived ? ' archived-glow' : isD ? ' degraded-glow' : isE ? ' error-glow' : isUnknown ? '' : ' online-glow');
-  const nameTag = `<span class="font-semibold text-sm cursor-pointer transition-colors truncate">${esc(entry.name)}</span>`;
+  const nameTag = `<button type="button" class="card-open font-semibold text-sm transition-colors truncate">${esc(entry.name)}</button>`;
   const ttftVal = _latestTTFT(data, lt);
   const p99Val = lt.raw_p99_itl_ms;
   const scoreHTML = scoreBadges(data);
-  if (entry.description) registerTip(`mi-${safeId}`, esc(entry.description));
-  const archivedCls = entry.archived ? ' archived-card' : '';
+  if (entry.description) registerTextTip(`mi-${safeId}`, entry.description);
   return `
-  <div id="card-${safeId}" class="min-w-0 bg-raised rounded-xl card-hover fade-in-once cursor-pointer px-3 pt-3 pb-0${glowCls}${archivedCls}" data-model-key="${safeId}" role="button" tabindex="0" aria-label="View details for ${esc(entry.name)}">
+  <div id="card-${safeId}" class="min-w-0 bg-raised rounded-xl card-hover fade-in-once cursor-pointer px-3 pt-3 pb-0${glowCls}" data-model-key="${esc(entry.id)}" role="group" aria-label="${esc(entry.name)} metrics">
      <div class="flex items-start justify-between shrink-0">
       <div class="flex flex-col min-w-0 overflow-hidden"${entry.description ? ` data-tip-id="mi-${safeId}" tabindex="0"` : ''}>
         <div class="flex items-center gap-2">
           ${nameTag}
-          <span id="testing-label-${safeId}" class="testing-dots ${isBenchmarkTesting ? 'inline-flex' : 'hidden'}" data-tip="testing" tabindex="0"><span></span><span></span><span></span></span>
+          <span id="testing-label-${safeId}" class="testing-label ${isBenchmarkTesting ? 'inline' : 'hidden'}" data-tip="testing" tabindex="0">Testing</span>
         </div>
          <div class="text-xs font-mono text-text-muted ml-0 truncate">${esc(entry.model_id)}</div>
         ${_modelInfoLine(entry, safeId)}
@@ -425,10 +427,10 @@ function buildCardDOM(entry, data) {
     </div>
     <div id="scores-${safeId}" class="${scoreHTML ? 'flex justify-center mb-1 mt-1' : 'mb-1'}">${scoreHTML || ''}</div>
     <div class="grid grid-cols-4 gap-2 text-center">
-      ${metricCellHTML({ label: 'TTFT', tipKey: 'ttft', colorVar: 'ttft', valueCls: ttftVal != null ? ttftColor(ttftVal) : '', valueHTML: ttftVal != null ? fmtCritical('ttft', ttftVal, fmtTTFT(ttftVal)) : '-', id: `ttft-${safeId}`, wrapperCls: ttftVal == null ? 'hidden' : '' })}
-      ${metricCellHTML({ label: 'TPS', tipKey: 'tps', colorVar: 'tps', valueCls: lt.tps != null ? tpsColor(lt.tps) : '', valueHTML: lt.tps != null ? fmtCritical('tps', lt.tps, fmtTps(lt.tps)) : '-', id: `tps-${safeId}`, wrapperCls: lt.tps == null ? 'hidden' : '' })}
-      ${metricCellHTML({ label: 'P99 ITL', tipKey: 'p99Itl', colorVar: 'tails', valueCls: p99Val != null ? p99ItlColor(p99Val) : '', valueHTML: p99Val != null ? fmtCritical('raw_p99_itl_ms', p99Val, fmtMsCompact(p99Val)) : '-', id: `p99-${safeId}`, wrapperCls: p99Val == null ? 'hidden' : '' })}
-      ${metricCellHTML({ label: 'Uptime', tipKey: 'uptime', colorVar: 'uptime', valueCls: data.uptime_pct != null ? uptimeColor(data.uptime_pct) : '', valueHTML: data.uptime_pct != null ? fmtCritical('uptime', data.uptime_pct, fmtUptime(data.uptime_pct)) : '-', id: `up-${safeId}`, wrapperCls: data.uptime_pct == null ? 'hidden' : '' })}
+      ${metricCellHTML({ label: 'TTFT', tipKey: 'ttft', colorVar: 'ttft', valueCls: ttftVal != null ? ttftColor(ttftVal) : 'text-text-faint', valueHTML: ttftVal != null ? fmtCritical('ttft', ttftVal, fmtTTFT(ttftVal)) : '&mdash;', id: `ttft-${safeId}` })}
+      ${metricCellHTML({ label: 'TPS', tipKey: 'tps', colorVar: 'tps', valueCls: lt.tps != null ? tpsColor(lt.tps) : 'text-text-faint', valueHTML: lt.tps != null ? fmtCritical('tps', lt.tps, fmtTps(lt.tps)) : '&mdash;', id: `tps-${safeId}` })}
+      ${metricCellHTML({ label: 'P99 ITL', tipKey: 'p99Itl', colorVar: 'tails', valueCls: p99Val != null ? p99ItlColor(p99Val) : 'text-text-faint', valueHTML: p99Val != null ? fmtCritical('raw_p99_itl_ms', p99Val, fmtMsCompact(p99Val)) : '&mdash;', id: `p99-${safeId}` })}
+      ${metricCellHTML({ label: 'Uptime', tipKey: 'uptime', colorVar: 'uptime', valueCls: data.uptime_pct != null ? uptimeColor(data.uptime_pct) : 'text-text-faint', valueHTML: data.uptime_pct != null ? fmtCritical('uptime', data.uptime_pct, fmtUptime(data.uptime_pct)) : '&mdash;', id: `up-${safeId}` })}
     </div>
       <div class="h-36 relative mb-3"><canvas id="chart-${safeId}" class="w-full h-full" width="300" height="144"></canvas>${chartPhHTML('chart-' + safeId, isArchived ? 'No data' : (data.data_start_epoch ? 'No data' : 'No data yet'))}</div>
   </div>`;
@@ -448,7 +450,7 @@ export function updateCardDOM(modelId) {
   applyStatusDecor(card, data);
 
   const testingLabel = document.getElementById(`testing-label-${safeId}`);
-  if (testingLabel) { testingLabel.classList.toggle('hidden', !isBenchmarkTesting); testingLabel.classList.toggle('inline-flex', isBenchmarkTesting); }
+  if (testingLabel) { testingLabel.classList.toggle('hidden', !isBenchmarkTesting); testingLabel.classList.toggle('inline', isBenchmarkTesting); }
 
   setHTML(document.getElementById(`badges-${safeId}`), topBadges(lt, data.status, data, entry));
 
@@ -477,7 +479,7 @@ export function updateCardDOM(modelId) {
 
   const miEl = document.getElementById(`mi-${safeId}`);
   if (miEl) {
-    if (entry.description) registerTip(`mi-${safeId}`, esc(entry.description));
+    if (entry.description) registerTextTip(`mi-${safeId}`, entry.description);
     const miHTML = _modelInfoLine(entry, safeId);
     miEl.outerHTML = miHTML;
   }
@@ -684,7 +686,7 @@ function renderChartViewPills() {
   const el = document.getElementById('chart-view-pills');
   if (!el) return;
   const current = getCardView();
-  el.innerHTML = CHART_VIEWS.map(v =>
+  el.innerHTML = CARD_VIEWS.map(v =>
     `<button class="chart-view-pill${v.key === current ? ' active' : ''}" data-card-view="${v.key}" data-tip="${v.tip}" tabindex="0">${v.label}</button>`
   ).join('');
   el.querySelectorAll('[data-card-view]').forEach(btn => {
@@ -770,6 +772,19 @@ export function buildProviderSections() {
   applyFilter();
 }
 
+export function updateFleetSummary() {
+  const el = document.getElementById('fleet-summary');
+  if (!el) return;
+  const counts = state._counts || {};
+  const shown = _STATUS_ORDER.filter(k => counts[k] > 0);
+  el.innerHTML = shown.map(k =>
+    `<span class="${STATUS_TEXT[k]}" aria-hidden="true">${_STATUS_GLYPH[k]}</span><span class="${STATUS_TEXT[k]}">${counts[k]}</span>`
+  ).join('<span class="text-text-faint">\u00b7</span>');
+  el.setAttribute('aria-label', shown.length
+    ? shown.map(k => `${counts[k]} ${k}`).join(', ')
+    : 'No test results yet');
+}
+
 const _phealthCache = {};
 
 export function updateProviderCounts(changedModelId) {
@@ -853,8 +868,6 @@ export async function refreshModelList({ rebuild = true } = {}) {
   applyProvidersData(providers);
   if (caps) mergeModelInfo(caps);
   if (rebuild) buildProviderSections();
-  const warnEl = document.getElementById('config-warning');
-  if (warnEl) warnEl.classList.add('hidden');
   return providers;
   } catch (e) { logError(logTag('DOM', '←', 'Error', 'ModelList'), e); return null; }
 }

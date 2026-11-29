@@ -47,7 +47,6 @@ def _find_bare_pass_on_broad_exception():
             else:
                 continue  # narrow exception (ImportError, ValueError, etc.) - pass is fine
 
-            key = (f.name, node.lineno, "")
             # Check against known-OK contexts (line-number independent)
             src_lines = src.splitlines()
             nearby = "\n".join(src_lines[max(0, node.lineno-3):node.lineno+3])

@@ -23,13 +23,10 @@ Then:
 
 import argparse
 import json
-import math
-import os
 import random
 import sqlite3
-import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 BENCH_INTERVAL = 5 * 3600   # 5 hours
@@ -247,7 +244,7 @@ def _tuple(d):
 
 
 def _bench(model_key, provider, ts_epoch, is_error=False):
-    ts_iso = datetime.fromtimestamp(ts_epoch, tz=timezone.utc).isoformat()
+    ts_iso = datetime.fromtimestamp(ts_epoch, tz=UTC).isoformat()
     tps = round(random.uniform(15, 140), 2)
     ttft = round(random.uniform(150, 6000), 1)
     median_itl = round(random.uniform(5, 50), 1)
@@ -323,7 +320,7 @@ def _bench(model_key, provider, ts_epoch, is_error=False):
 
 
 def _health(model_key, provider, ts_epoch, is_error=False):
-    ts_iso = datetime.fromtimestamp(ts_epoch, tz=timezone.utc).isoformat()
+    ts_iso = datetime.fromtimestamp(ts_epoch, tz=UTC).isoformat()
     ttft = round(random.uniform(150, 6000), 1) if not is_error else None
 
     return _tuple({
@@ -544,8 +541,8 @@ def main():
             pname = PROVIDER_NAMES[pi] if pi < len(PROVIDER_NAMES) else f"Provider{pi}"
             f.write(f"  - name: \"{pname}\"\n")
             f.write(f"    api_url: \"https://api.provider{pi}.example.com/v1\"\n")
-            f.write(f"    api_key: \"${{MW_SCALE_TEST_KEY}}\"\n")
-            f.write(f"    models:\n")
+            f.write("    api_key: \"${MW_SCALE_TEST_KEY}\"\n")
+            f.write("    models:\n")
             for mj in range(args.models_per):
                 mid = MODEL_IDS[mj % len(MODEL_IDS)]
                 if mj >= len(MODEL_IDS):
@@ -575,6 +572,7 @@ def main():
         print("  Warning: Pillow not installed, generating SVG placeholders instead")
     if _has_pil:
         import colorsys
+
         from PIL import Image, ImageDraw, ImageFont
 
     for pi in range(args.providers):
@@ -590,10 +588,10 @@ def main():
             letter = pname[0].upper()
             try:
                 font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 26)
-            except (OSError, IOError):
+            except OSError:
                 try:
                     font = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 26)
-                except (OSError, IOError):
+                except OSError:
                     font = ImageFont.load_default()
             bbox = draw.textbbox((0, 0), letter, font=font)
             tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -612,7 +610,7 @@ def main():
                 f.write(svg)
 
     print()
-    print(f"Done!")
+    print("Done!")
     print(f"  Database:    {db_path} ({db_size_mb:.1f} MB)")
     print(f"  Models YAML: {yaml_path} ({yaml_size_kb:.0f} KB)")
     print(f"  App YAML:    {app_dst} ({app_size_kb:.0f} KB)")
@@ -622,9 +620,9 @@ def main():
     print(f"  Results:     {count:,}")
     print()
     print("To use:")
-    print(f"  MW_DB_NAME=metrics-scale-test.db MW_MODELS_YAML=models-scale-test.yaml \\")
-    print(f"  MW_APP_YAML=app-scale-test.yaml MW_SCALE_TEST_KEY=dummy MW_DISABLE_TESTS=1 \\")
-    print(f"  uvicorn backend.main:app --host 0.0.0.0 --port 8080 --reload --reload-dir backend")
+    print("  MW_DB_NAME=metrics-scale-test.db MW_MODELS_YAML=models-scale-test.yaml \\")
+    print("  MW_APP_YAML=app-scale-test.yaml MW_SCALE_TEST_KEY=dummy MW_DISABLE_TESTS=1 \\")
+    print("  uvicorn backend.main:app --host 0.0.0.0 --port 8080 --reload --reload-dir backend")
 
 
 if __name__ == "__main__":

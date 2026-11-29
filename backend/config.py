@@ -5,18 +5,27 @@ import math
 import os
 import re
 import time
+import unicodedata
 
 import yaml
 
-from backend.state import (
-    c, app_cfg, models_cfg, model_registry, model_cache, log, log_error,
-    apply_log_level,
-    CONFIG_DIR, awatch, Change, ensure_scheme,
-)
-from backend.models import build_model_registry
-from backend.websocket import ws_mgr
 import backend.state as st
-
+from backend.models import build_model_registry
+from backend.state import (
+    CONFIG_DIR,
+    Change,
+    app_cfg,
+    apply_log_level,
+    awatch,
+    c,
+    ensure_scheme,
+    log,
+    log_error,
+    model_cache,
+    model_registry,
+    models_cfg,
+)
+from backend.websocket import ws_mgr
 
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "mo": 2592000}
 _DURATION_RE = re.compile(r"^(\d+)\s*(s|m|h|d|w|mo)$", re.IGNORECASE)
@@ -416,11 +425,59 @@ def _validate_audits_cfg(cfg: dict):
             _validate_string(f"audits.audit.suites.{suite_name}.url", suite_cfg["url"], prefix="audits.yaml:")
             if "skip_reasoning" in suite_cfg:
                 _validate_bool(f"audits.audit.suites.{suite_name}.skip_reasoning", suite_cfg["skip_reasoning"], prefix="audits.yaml:")
-            if "reasoning_effort" in suite_cfg and suite_cfg["reasoning_effort"] is not None:
-                if suite_cfg["reasoning_effort"] not in ("low", "medium", "high"):
-                    raise ValueError(f"audits.audit.suites.{suite_name}.reasoning_effort must be low/medium/high or null")
+            if (
+                "reasoning_effort" in suite_cfg
+                and suite_cfg["reasoning_effort"] is not None
+                and suite_cfg["reasoning_effort"] not in ("low", "medium", "high")
+            ):
+                raise ValueError(f"audits.audit.suites.{suite_name}.reasoning_effort must be low/medium/high or null")
             if "only" in suite_cfg and suite_cfg["only"] is not None:
                 _validate_string(f"audits.audit.suites.{suite_name}.only", suite_cfg["only"], prefix="audits.yaml:")
+
+
+_PROVIDER_NAME_GLOB_CHARS = frozenset(("*", "?", "[", "]"))
+_PROVIDER_NAME_PATH_SEPARATORS = frozenset(("/", "\\"))
+_PROVIDER_NAME_CONTROL_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
+
+
+def _provider_name_error(idx: int, rule: str, detail: str) -> ValueError:
+    return ValueError(f"models.yaml: providers[{idx}].name violates rule {rule!r}: {detail}")
+
+
+def _validate_provider_name(idx: int, name: str) -> None:
+    """Enforce the full provider-name contract at the config trust boundary.
+
+    A provider name is a filename stem and a wire-protocol token: it is used
+    in the comma-separated ``?providers=`` filter and in the favicon cache
+    filename. Rejecting here (instead of rewriting) keeps the configured name,
+    the model keys, and the cache identity identical.
+    """
+    if not name.strip():
+        raise _provider_name_error(idx, "non-empty", "provider names must not be blank")
+    if "," in name:
+        raise _provider_name_error(
+            idx, "no comma",
+            "a comma splits the ?providers=A,B filter into two providers",
+        )
+    for ch in name:
+        if unicodedata.category(ch) in _PROVIDER_NAME_CONTROL_CATEGORIES:
+            raise _provider_name_error(
+                idx, "no control characters",
+                "control/format/line-separator characters are not allowed",
+            )
+    for ch in name:
+        if ch in _PROVIDER_NAME_PATH_SEPARATORS:
+            raise _provider_name_error(idx, "no path separators", "'/' and '\\' are not allowed")
+    if ".." in name:
+        raise _provider_name_error(idx, "no parent traversal", "consecutive dots ('..') are not allowed")
+    for ch in name:
+        if ch in _PROVIDER_NAME_GLOB_CHARS:
+            raise _provider_name_error(
+                idx, "no glob metacharacters",
+                "'*', '?', '[' and ']' are not allowed",
+            )
+    if not name.isprintable():
+        raise _provider_name_error(idx, "printable", "only printable characters are allowed")
 
 
 def _validate_models_cfg(cfg: dict):
@@ -440,6 +497,7 @@ def _validate_models_cfg(cfg: dict):
                 raise ValueError(f"models.yaml: providers[{idx}].{key} is required")
             _validate_string(f"models.providers[{idx}].{key}", provider[key], prefix="models.yaml:")
         p_name = provider["name"]
+        _validate_provider_name(idx, p_name)
         if p_name in seen_provider_names:
             raise ValueError(f"models.yaml: duplicate provider name {p_name!r} - provider names must be unique")
         seen_provider_names.add(p_name)
@@ -742,7 +800,7 @@ def reload_config(log_changes: bool = False) -> dict:
     # Invalidate per-model score caches when history retention changes
     if c.recent_history_seconds != old_recent_history_seconds and model_cache:
         from backend.db import _effective_history_cap
-        from backend.stats import compute_trends, bench_only
+        from backend.stats import bench_only, compute_trends
         cap = _effective_history_cap()
         cutoff = time.time() - c.recent_history_seconds
         for entry in model_cache.values():
@@ -798,16 +856,29 @@ _RESET_EPOCH_RE = re.compile(r"^\s*reset_epoch:\s*true\s*(?:#.*)?$", re.MULTILIN
 
 
 def _strip_reset_epoch_from_yaml():
-    """Remove reset_epoch lines from models.yaml in-place (preserves file permissions/inode)."""
+    """Remove reset_epoch lines from models.yaml in-place (preserves file permissions/inode).
+
+    The reset itself already took effect in memory (``apply_reset_epochs`` runs
+    first), so a config directory mounted read-only must not abort startup. Only
+    ``OSError`` is tolerated, and it is logged once with the actionable remedy.
+    """
     path = CONFIG_DIR / "models.yaml"
-    with open(path, 'r+') as f:
-        text = f.read()
-        new_text = _RESET_EPOCH_RE.sub("", text)
-        if new_text != text:
-            f.seek(0)
-            f.write(new_text)
-            f.truncate()
-            log.info("Stripped reset_epoch from models.yaml")
+    try:
+        with open(path, 'r+') as f:
+            text = f.read()
+            new_text = _RESET_EPOCH_RE.sub("", text)
+            if new_text != text:
+                f.seek(0)
+                f.write(new_text)
+                f.truncate()
+                log.info("Stripped reset_epoch from models.yaml")
+    except OSError as e:
+        log.warning(
+            "reset_epoch applied in memory but %s could not be rewritten (%s). "
+            "The config directory is read-only or owned by another user; "
+            "remove the 'reset_epoch: true' lines by hand or mount config read-write.",
+            path, e,
+        )
 
 
 def apply_reset_epochs(reset_keys: set[str]):
@@ -945,7 +1016,7 @@ async def config_watcher():
                     _mi.start_model_info_fetch()
                 except ValueError as e:
                     log_error("Config validation failed during hot-reload - shutting down", e)
-                    raise SystemExit(f"FATAL: invalid config: {e}")
+                    raise SystemExit(f"FATAL: invalid config: {e}") from e
             # awatch exited cleanly (shouldn't happen in normal operation)
             log.warning("Config watcher: awatch exited unexpectedly, restarting")
             crash_count = 0
@@ -955,4 +1026,4 @@ async def config_watcher():
             if crash_count < _MAX_WATCHER_RESTARTS and not st._shutting_down:
                 await asyncio.sleep(min(30, 2 ** crash_count))
     if crash_count >= _MAX_WATCHER_RESTARTS:
-        log_error("Config watcher terminated - exceeded %d restarts" % _MAX_WATCHER_RESTARTS)
+        log_error(f"Config watcher terminated - exceeded {_MAX_WATCHER_RESTARTS} restarts")

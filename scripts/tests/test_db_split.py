@@ -7,7 +7,6 @@ with `if _write_conn is None: return False`.
 Catches bug family #7: callers not updated after db split (db.all_push_subs
 → db_push.all_push_subs).
 """
-import ast
 import pathlib
 
 import pytest

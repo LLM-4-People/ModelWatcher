@@ -33,6 +33,38 @@ function _fillZoneRect(ctx, x, y, w, h, radii) {
   }
 }
 
+// Card charts normalize each series into 0.08..0.92 of the axis. Datasets and
+// the tier-zone bands must use this same mapping, or a point can be drawn inside
+// the wrong tier band.
+export const CARD_NORM_PAD = 0.08;
+export const CARD_NORM_SPAN = 0.84;
+
+// The direction comes from the metric's own color-threshold config; there is no
+// default because a guessed direction silently paints every point in the wrong
+// half of the axis (TTFT would read "slow = better").
+export function normalizeCardValue(value, min, max, higherIsBetter) {
+  if (typeof higherIsBetter !== 'boolean') {
+    throw new TypeError('normalizeCardValue requires an explicit higherIsBetter boolean');
+  }
+  if (value == null) return null;
+  if (min === max) return 0.5;
+  const qualityMin = higherIsBetter ? min : max;
+  const qualitySpan = higherIsBetter ? max - min : min - max;
+  return CARD_NORM_PAD + ((value - qualityMin) / qualitySpan) * CARD_NORM_SPAN;
+}
+
+// Scores are absolute 0..100 on a 0..1 card axis, so they need no range
+// padding. Kept here so the dataset builder and the zone painter share one
+// mapping.
+export function normalizeCardScore(value) {
+  return Number.isFinite(value) ? value / 100 : null;
+}
+
+export function metricHigherIsBetter(cfgKey) {
+  if (cfgKey === '__scores') return _SCORE_THRESHOLDS.higher_is_better;
+  return state.colorThresholds?.[cfgKey]?.higher_is_better;
+}
+
 export const _ZONE_TIERS = {
   'accent-400': { base: 'zoneBaseAccent',     fill: 0.14, border: 0.30 },
   'success-400': { base: 'zoneBaseSuccess',   fill: 0.12, border: 0.30 },
@@ -46,10 +78,47 @@ export const _ZONE_METRIC_MAP = {
   speed: { cfg: 'tps', bucket: 'tps' },
   consistency: { cfg: 'raw_p99_itl_ms', bucket: 'p99' },
   health: { cfg: 'ttft', bucket: 'ttft' },
-  scores: { cfg: '__scores', bucket: 'cs', normFn: v => v / 100 },
+  scores: { cfg: '__scores', bucket: 'cs', normFn: normalizeCardScore },
 };
 
 export const _SCORE_THRESHOLDS = { higher_is_better: true, thresholds: [80, 60, 40, 20, 0] };
+
+// Tier intervals in the metric's own units. Direction decides which side of a
+// threshold is the better tier; both the raw (modal) and normalized (card) zone
+// painters derive their rectangles from this one function.
+function _tierIntervals(cfg) {
+  const ts = cfg.thresholds;
+  const ge = cfg.higher_is_better;
+  const out = [];
+  for (let i = 0; i < ts.length; i++) {
+    if (ge) {
+      out.push({
+        lower: i === ts.length - 1 ? -Infinity : ts[i],
+        upper: i === 0 ? Infinity : ts[i - 1],
+      });
+    } else {
+      out.push({
+        lower: i === 0 ? -Infinity : ts[i - 1],
+        upper: i === ts.length - 1 ? Infinity : ts[i],
+      });
+    }
+  }
+  return out;
+}
+
+// Card tier zones in normalized axis space. The plotted point and the band
+// boundary for the same threshold therefore go through the same helper with the
+// same direction flag.
+export function cardZoneBounds(cfg, min, max) {
+  const ge = cfg?.higher_is_better;
+  if (typeof ge !== 'boolean' || !Array.isArray(cfg?.thresholds)) {
+    throw new TypeError('cardZoneBounds requires color-threshold config with higher_is_better');
+  }
+  return _tierIntervals(cfg).map(z => ({
+    lower: z.lower === -Infinity ? -Infinity : normalizeCardValue(z.lower, min, max, ge),
+    upper: z.upper === Infinity ? Infinity : normalizeCardValue(z.upper, min, max, ge),
+  }));
+}
 
 export function evenTimeTicks(scale) {
   const maxTicks = scale.options.ticks.maxTicksLimit || 11;
@@ -251,37 +320,29 @@ export const cardZonesPlugin = {
     if (!scale) return;
     const { left, right, top, bottom } = chart.chartArea;
     const ctx = chart.ctx;
-    let pixelFor;
+    const pixelFor = (v) => scale.getPixelForValue(v);
+    let zones;
     if (full) {
-      pixelFor = (v) => scale.getPixelForValue(v);
+      zones = _tierIntervals(cfg).slice(0, tiers.length).map((z, i) => ({ ...z, color: tiers[i].color }));
     } else {
       let dMin = Infinity, dMax = -Infinity;
       for (const b of buckets) {
         const v = b[mapping.bucket];
-        if (v != null) {
+        if (Number.isFinite(v)) {
           if (v < dMin) dMin = v;
           if (v > dMax) dMax = v;
         }
       }
       if (dMin === Infinity) return;
       if (dMin === dMax) { dMin -= 1; dMax += 1; }
-      const norm = mapping.normFn || (v => 0.05 + ((v - dMin) / (dMax - dMin)) * 0.9);
-      pixelFor = (v) => scale.getPixelForValue(norm(v));
-    }
-    const ts = cfg.thresholds;
-    const ge = cfg.higher_is_better;
-    const zones = [];
-    if (ge) {
-      for (let i = 0; i < ts.length && i < tiers.length; i++) {
-        const upper = i === 0 ? Infinity : ts[i - 1];
-        const lower = i === ts.length - 1 ? -Infinity : ts[i];
-        zones.push({ upper, lower, color: tiers[i].color });
-      }
-    } else {
-      for (let i = 0; i < ts.length && i < tiers.length; i++) {
-        const lower = i === 0 ? -Infinity : ts[i - 1];
-        const upper = i === ts.length - 1 ? Infinity : ts[i];
-        zones.push({ lower, upper, color: tiers[i].color });
+      if (mapping.normFn) {
+        zones = _tierIntervals(cfg).slice(0, tiers.length).map((z, i) => ({
+          lower: z.lower === -Infinity ? -Infinity : mapping.normFn(z.lower),
+          upper: z.upper === Infinity ? Infinity : mapping.normFn(z.upper),
+          color: tiers[i].color,
+        }));
+      } else {
+        zones = cardZoneBounds(cfg, dMin, dMax).slice(0, tiers.length).map((z, i) => ({ ...z, color: tiers[i].color }));
       }
     }
     ctx.save();

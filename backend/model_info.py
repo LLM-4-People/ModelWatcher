@@ -11,10 +11,12 @@ patterns; unknown paths are silently ignored.
 """
 
 import asyncio
+import math
 import re
 
 import backend.state as st
-from backend.state import MODEL_INFO_FIELDS as _METADATA_FIELDS, log, log_error
+from backend.state import MODEL_INFO_FIELDS as _METADATA_FIELDS
+from backend.state import log, log_error
 
 _HF_SEARCH_URL = "https://huggingface.co/api/models"
 _HF_MODEL_URL = "https://huggingface.co/api/models/{model_id}"
@@ -30,6 +32,34 @@ _HF_FIELDS = frozenset((
     "description", "license", "owner", "context_window", "architecture",
     "quantization", "param_count", "tokenizer", "created",
 ))
+
+# Single numeric contract for canonical fields: (minimum, maximum), inclusive.
+# Context/output windows and expert counts must be positive; prices may be zero
+# but never negative. The upper bounds keep values inside SQLite's int64 range
+# after the integral-price rounding below.
+_CANONICAL_NUMERIC_BOUNDS = {
+    "context_window": (1, 100_000_000),
+    "output_context": (1, 100_000_000),
+    "input_price": (0.0, 1_000_000.0),
+    "output_price": (0.0, 1_000_000.0),
+    "cache_price": (0.0, 1_000_000.0),
+    "reasoning_price": (0.0, 1_000_000.0),
+    "image_price": (0.0, 1_000_000.0),
+    "created": (0.0, 4_102_444_800.0),
+    "num_experts": (1, 1_000_000),
+    "num_experts_per_tok": (1, 1_000_000),
+    "num_shared_experts": (1, 1_000_000),
+    "moe_intermediate_size": (1, 100_000_000),
+}
+
+
+def _valid_numeric(value, low, high) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if not math.isfinite(value):
+        return False
+    return low <= value <= high
+
 
 _HF_ORG_PREFIXES = (
     "mistralai", "meta-llama", "google", "openai", "anthropic",
@@ -61,24 +91,41 @@ def _fmt_params(n: int) -> str:
 def _as_int(v) -> int | None:
     try:
         return int(v)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
 def _as_float(v) -> float | None:
+    """Coerce to a finite float. NaN and +/-inf are not metadata values."""
     try:
-        return float(v)
-    except (ValueError, TypeError):
+        f = float(v)
+    except (ValueError, TypeError, OverflowError):
         return None
+    return f if math.isfinite(f) else None
+
+
+_TRUE_BOOL_STRINGS = frozenset(("true", "1", "yes", "on", "enabled"))
+_FALSE_BOOL_STRINGS = frozenset(("false", "0", "no", "off", "disabled"))
 
 
 def _as_bool(v) -> bool | None:
+    """Coerce a provider boolean. Unknown spellings are None, never False.
+
+    A provider that sends ``"on"`` or ``"enabled"`` must not have a correct
+    stored capability overwritten with an explicit negative.
+    """
     if isinstance(v, bool):
         return v
     if isinstance(v, (int, float)):
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
         return bool(v)
     if isinstance(v, str):
-        return v.lower() in ("true", "1", "yes")
+        s = v.strip().lower()
+        if s in _TRUE_BOOL_STRINGS:
+            return True
+        if s in _FALSE_BOOL_STRINGS:
+            return False
     return None
 
 
@@ -231,7 +278,7 @@ def _flatten(obj, prefix: str = "") -> dict[str, object]:
 
 
 class FieldRule:
-    __slots__ = ("pattern", "canonical", "transform", "priority")
+    __slots__ = ("canonical", "pattern", "priority", "transform")
 
     def __init__(self, pattern: str, canonical: str, transform=None, priority: int = 0):
         self.pattern = pattern
@@ -424,7 +471,7 @@ def _apply_rule(rule: FieldRule, path: str, value, best: dict, per_token_pricing
         if mapped:
             for k, v in mapped.items():
                 existing = best.get(k)
-                if existing is None or 0 > existing[0]:
+                if existing is None or existing[0] < 0:
                     best[k] = (0, v)
         return None
 
@@ -461,10 +508,7 @@ def extract_model_info(flat: dict[str, object]) -> dict:
                 cache_pricing_present_as_null = True
             continue
         if isinstance(value, str) and value == "":
-            base = path.rsplit(".", 1)[-1] if "." in path else path
-            if base not in ("details.family", "details.parameter_size", "details.quantization_level",
-                           "details.format", "details.parent_model"):
-                continue
+            continue
 
         matched = False
         rules = _RULE_INDEX.get(path)
@@ -474,28 +518,27 @@ def extract_model_info(flat: dict[str, object]) -> dict:
                     _apply_rule(rule, path, value, best, per_token_pricing_used, pricing_unit_holder)
                     matched = True
 
-        if not matched:
-            if "." in path:
-                parts = path.rsplit(".", 1)
-                tail = parts[-1]
+        if not matched and "." in path:
+            parts = path.rsplit(".", 1)
+            tail = parts[-1]
 
-                suffix_rules = _SUFFIX_INDEX.get(tail)
-                if suffix_rules:
-                    for sr in suffix_rules:
-                        if sr.pattern == tail:
+            suffix_rules = _SUFFIX_INDEX.get(tail)
+            if suffix_rules:
+                for sr in suffix_rules:
+                    if sr.pattern == tail:
+                        _apply_rule(sr, path, value, best, per_token_pricing_used, pricing_unit_holder)
+                        matched = True
+                        break
+
+            if not matched and path.count(".") >= 2:
+                rparts = path.rsplit(".", 2)
+                compound = ".".join(rparts[-2:])
+                suffix_rules2 = _SUFFIX_INDEX.get(compound)
+                if suffix_rules2:
+                    for sr in suffix_rules2:
+                        if sr.pattern == compound:
                             _apply_rule(sr, path, value, best, per_token_pricing_used, pricing_unit_holder)
-                            matched = True
                             break
-
-                if not matched and path.count(".") >= 2:
-                    rparts = path.rsplit(".", 2)
-                    compound = ".".join(rparts[-2:])
-                    suffix_rules2 = _SUFFIX_INDEX.get(compound)
-                    if suffix_rules2:
-                        for sr in suffix_rules2:
-                            if sr.pattern == compound:
-                                _apply_rule(sr, path, value, best, per_token_pricing_used, pricing_unit_holder)
-                                break
 
     pricing_unit = pricing_unit_holder[0]
 
@@ -506,6 +549,13 @@ def extract_model_info(flat: dict[str, object]) -> dict:
         for key in per_token_pricing_used:
             if key in info and isinstance(info[key], (int, float)):
                 info[key] = info[key] / 1_000_000
+
+    # One validation point for the canonical numeric contract. Transforms can
+    # overflow a finite input to inf (per-token multipliers), so this runs
+    # before the price rounding that used to raise on NaN/inf.
+    for key, (low, high) in _CANONICAL_NUMERIC_BOUNDS.items():
+        if key in info and not _valid_numeric(info[key], low, high):
+            del info[key]
 
     _PRICE_KEYS = ("input_price", "output_price", "cache_price", "reasoning_price", "image_price")
     for key in _PRICE_KEYS:
@@ -635,7 +685,11 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
     for model_id, raw in all_raw.items():
         if model_id not in registered_ids:
             continue
-        parsed = parse_model_object(raw)
+        try:
+            parsed = parse_model_object(raw)
+        except Exception as e:
+            log_error(f"Model info: failed to parse listing for {provider_name}/{model_id}", e)
+            continue
         if parsed:
             result[model_id] = parsed
 
@@ -711,7 +765,11 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
             log.debug('Per-model fallback %s/%s: accepting single-model listing (id=%s)',
                       provider_name, model_id, _model_id_from_obj(match))
         if match:
-            parsed = parse_model_object(match)
+            try:
+                parsed = parse_model_object(match)
+            except Exception as e:
+                log_error(f"Model info: failed to parse fallback listing for {provider_name}/{model_id}", e)
+                continue
             if parsed:
                 result[model_id] = parsed
 
@@ -828,7 +886,7 @@ def _extract_readme_description(md: str) -> str | None:
                     paragraphs.append(text)
                 current = []
             continue
-        if stripped.startswith(">") or stripped.startswith("<"):
+        if stripped.startswith((">", "<")):
             if current:
                 text = " ".join(current).strip()
                 if len(text) > 50:
@@ -1150,7 +1208,6 @@ async def _fetch_hf_for_model(model_id: str, existing: dict | None = None,
     if cached:
         return dict(cached)
 
-    clean_id = _strip_colon_suffixes(model_id)
     for prefix in _HF_ORG_PREFIXES:
         base = _strip_colon_suffixes(lookup).rsplit("/", 1)[-1] if "/" in _strip_colon_suffixes(lookup) else _strip_colon_suffixes(lookup)
         alt_key = _normalize_hf_key(f"{prefix}/{base}")
@@ -1279,7 +1336,7 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
         base = _normalize_hf_key(_strip_colon_suffixes(mid))
         base_to_entries.setdefault(base, []).append(entry)
     updated = 0
-    for base, group in base_to_entries.items():
+    for group in base_to_entries.values():
         if len(group) < 2:
             continue
         best_desc = None
@@ -1302,9 +1359,7 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
             for k in _HF_SHARABLE_FIELDS:
                 if k == "description":
                     existing_desc = cached.get("description")
-                    if not existing_desc:
-                        fill[k] = best_source_cache[k]
-                    elif _HF_PLACEHOLDER_RE.match(existing_desc) and len(best_desc) > len(existing_desc):
+                    if not existing_desc or (_HF_PLACEHOLDER_RE.match(existing_desc) and len(best_desc) > len(existing_desc)):
                         fill[k] = best_source_cache[k]
                 elif cached.get(k) is None and best_source_cache.get(k) is not None:
                     fill[k] = best_source_cache[k]
@@ -1336,9 +1391,7 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
             for k in _HF_SHARABLE_FIELDS:
                 if k == "description":
                     existing_desc = cached.get("description")
-                    if not existing_desc:
-                        fill[k] = source_desc
-                    elif _HF_PLACEHOLDER_RE.match(existing_desc) and len(source_desc) > len(existing_desc):
+                    if not existing_desc or (_HF_PLACEHOLDER_RE.match(existing_desc) and len(source_desc) > len(existing_desc)):
                         fill[k] = source_desc
                 elif cached.get(k) is None and source.get(k) is not None:
                     fill[k] = source[k]
@@ -1392,9 +1445,7 @@ async def fetch_model_info_for_keys(model_keys: list[str]) -> int:
         keys_needing_fetch = []
         for key in keys:
             cached = st.model_info_cache.get(key)
-            if not cached:
-                keys_needing_fetch.append(key)
-            elif not any(v is not None for k, v in cached.items()
+            if not cached or not any(v is not None for k, v in cached.items()
                          if k not in st.MODEL_INFO_BOOL_FIELDS):
                 keys_needing_fetch.append(key)
         if keys_needing_fetch:
@@ -1410,8 +1461,11 @@ async def fetch_model_info_for_keys(model_keys: list[str]) -> int:
         fetch_tasks = [_limited_fetch(name, cfg) for name, cfg, _ in providers_to_fetch]
         fetched_results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
 
-        for (provider_name, _, keys_needing_fetch), fetched in zip(providers_to_fetch, fetched_results):
-            if isinstance(fetched, Exception) or not fetched:
+        for (provider_name, _, keys_needing_fetch), fetched in zip(providers_to_fetch, fetched_results, strict=False):
+            if isinstance(fetched, Exception):
+                log_error(f"Model info: provider fetch failed for {provider_name}", fetched)
+                continue
+            if not fetched:
                 continue
             for key in keys_needing_fetch:
                 entry = key_to_entry[key]
@@ -1465,8 +1519,11 @@ async def fetch_all_model_info() -> int:
     fetch_tasks = [_limited_fetch(p.get("name", ""), p) for p in providers]
     fetched_results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
 
-    for provider, fetched in zip(providers, fetched_results):
-        if isinstance(fetched, Exception) or not fetched:
+    for provider, fetched in zip(providers, fetched_results, strict=False):
+        if isinstance(fetched, Exception):
+            log_error(f"Model info: provider fetch failed for {provider.get('name', '?')}", fetched)
+            continue
+        if not fetched:
             continue
         name = provider.get("name", "")
         for entry in st.model_registry:

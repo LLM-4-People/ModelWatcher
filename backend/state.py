@@ -8,7 +8,7 @@ import asyncio
 import logging
 import sys
 from collections import deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +20,7 @@ if sys.platform == "win32":
     mimetypes.add_type("application/javascript", ".mjs")
 
 import os as _os
+
 if _os.environ.get("TZ"):
     import time as _time
     _time.tzset()
@@ -63,8 +64,13 @@ def apply_log_level(level: str):
 _BASE_DIR = Path(__file__).resolve().parent.parent
 
 CONFIG_DIR = _BASE_DIR / "config"
-DATA_DIR = _BASE_DIR / "data"
-DATA_DIR.mkdir(exist_ok=True)
+# MW_DATA_DIR redirects all mutable state (SQLite, VAPID keys, favicons) so
+# tests and secondary instances never touch the deployment's data directory.
+_data_dir_env = _os.environ.get("MW_DATA_DIR")
+DATA_DIR = Path(_data_dir_env).expanduser() if _data_dir_env else _BASE_DIR / "data"
+if not DATA_DIR.is_absolute():
+    DATA_DIR = _BASE_DIR / DATA_DIR
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 VAPID_KEY_FILE = DATA_DIR / "vapid_private.pem"
 VAPID_PUB_FILE = DATA_DIR / "vapid_public.txt"
@@ -180,6 +186,10 @@ def get_http_client() -> httpx.AsyncClient:
     max_keepalive_connections=0 ensures connections are closed after each request.
     """
     global _http_client
+    if _shutting_down:
+        # Recreating the client during shutdown would leak it: nothing closes a
+        # client created after _shutdown closed the shared one.
+        raise RuntimeError("HTTP client is unavailable during shutdown")
     if _http_client is None or _http_client.is_closed:
         _http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(30.0, connect=float(c.http_connect_timeout)),
@@ -281,8 +291,22 @@ MAX_REQUEST_BODY_BYTES = 1_048_576
 
 # ── Shared helpers (DRY) ──────────────────────────────────────────────────────
 
-# Type-specific pref keys - derived from VALID_PREFS so adding a new pref
-# only requires updating VALID_PREFS and the appropriate type set below.
+MAX_PREF_LIST_ITEMS = 200
+MAX_PREF_ITEM_LEN = 128
+
+
+def clean_text(text: str) -> str:
+    """Drop non-printable characters before text is persisted or logged.
+
+    ``str.isprintable()`` excludes Cc/Cf/Zl/Zp (plus other separators), which
+    covers line breaks, bidi overrides, NUL, ESC and C1 controls. http_utils
+    owns the category set for log lines; this is the stdlib-only equivalent
+    that keeps state.py a leaf module.
+    """
+    return "".join(ch for ch in text if ch.isprintable())
+
+# Type-specific pref keys - a pref must be listed here to survive sanitization,
+# so adding a new pref only requires updating the appropriate type set below.
 _PREF_BOOL_KEYS = frozenset({
     "enabled", "offline", "recovered", "recovered_offline", "recovered_degraded", "degraded",
     "degraded_tps", "recovered_tps", "degraded_ttft", "recovered_ttft",
@@ -315,16 +339,22 @@ def sanitize_prefs(prefs: dict) -> dict:
                 continue
         elif k in _PREF_LIST_KEYS:
             if isinstance(v, list):
-                result[k] = [str(p) for p in v]
-        elif k in _PREF_STR_KEYS:
-            if isinstance(v, str) and v:
-                result[k] = v
+                # Bound both the number of entries and each entry: this list is
+                # persisted per subscriber and scanned on every notification.
+                # Provider names are logged, so control characters are dropped.
+                result[k] = [clean_text(str(p)[:MAX_PREF_ITEM_LEN]) for p in v[:MAX_PREF_LIST_ITEMS]]
+        elif k in _PREF_STR_KEYS and isinstance(v, str):
+            # Every string pref is persisted and may be logged: bound it before
+            # scanning, using the same limit items use, then strip controls.
+            cleaned = clean_text(v[:MAX_PREF_ITEM_LEN])
+            if cleaned:
+                result[k] = cleaned
     return result
 
 
 def utc_now_iso() -> str:
     """Current UTC time as ISO format string."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def parse_model_key(model_key: str) -> tuple[str, str]:
@@ -541,7 +571,7 @@ def ensure_scheme(url: str) -> str:
 # ── Optional dependencies ───────────────────────────────────────────────────
 
 try:
-    from watchfiles import awatch, Change
+    from watchfiles import Change, awatch
 except ImportError:
     awatch = None
     Change = None

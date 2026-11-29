@@ -1,3 +1,11 @@
+---
+name: Bug report
+about: Report a problem with ModelWatcher
+title: "[Bug]: "
+labels: bug
+assignees: ""
+---
+
 ## Bug report
 
 **Describe the bug**

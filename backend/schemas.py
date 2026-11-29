@@ -5,6 +5,10 @@ so handlers receive validated instances instead of raw dicts.
 """
 from pydantic import BaseModel, Field
 
+# Bound on every free-text field of a client error report. The 1 MB request
+# middleware cap alone let one report make the server scan ~1 MB of text.
+MAX_CLIENT_ERROR_TEXT_LEN = 4096
+
 
 class PushKeys(BaseModel):
     p256dh: str = Field(description="P-256 public key (base64url, 65 bytes)")
@@ -26,6 +30,7 @@ class PushUnsubscribeBody(BaseModel):
 class PushUpdatePrefsBody(BaseModel):
     prefs: dict = Field(description="Notification preferences (validated server-side via sanitize_prefs)")
     client_id: str | None = Field(default=None, description="Client identifier - if present, updates ALL subscriptions for this client")
+    auth: str | None = Field(default=None, description="Subscription auth secret (base64url) - required with client_id as ownership proof")
     endpoint: str | None = Field(default=None, description="Push endpoint URL (used if client_id is absent)")
 
 
@@ -34,11 +39,11 @@ class PushTestBody(BaseModel):
 
 
 class ClientErrorBody(BaseModel):
-    message: str = Field(description="Error message")
-    source: str = Field(default="", description="Source script URL")
+    message: str = Field(max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Error message")
+    source: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Source script URL")
     line: int | None = Field(default=None, description="Line number")
     col: int | None = Field(default=None, description="Column number")
-    stack: str = Field(default="", description="Stack trace")
-    type: str = Field(default="", description="Error type: 'error' or 'rejection'")
-    url: str = Field(default="", description="Page URL")
-    ua: str = Field(default="", description="User agent string")
+    stack: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Stack trace")
+    type: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Error type: 'error' or 'rejection'")
+    url: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Page URL")
+    ua: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="User agent string")

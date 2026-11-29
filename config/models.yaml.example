@@ -58,6 +58,8 @@
 #                   false omits it (some providers reject this field)
 #   logprobs        true  (default) includes logprobs: true in benchmark requests
 #                   false omits it (some providers reject this field)
+#   max_tokens      null  (default) uses the configured per-test-type target
+#                   (benchmark, health, or probe); an integer overrides it
 
 providers:
   - name: "Example OpenAI-Compatible"
@@ -73,6 +75,7 @@ providers:
     #   token_param: "both"
     #   stream_options: true
     #   logprobs: true
+    #   max_tokens: null              # null = use the configured per-test-type target
     models:
       - id: "model-id"
         name: "Display Name"

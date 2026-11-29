@@ -5,14 +5,15 @@ two places defining the same fields, guaranteed to drift.
 
 Catches bug family #11: duplicate imports (e.g., _hexToRgba imported twice).
 """
-import ast
 import pathlib
 
-import pytest
-
 from backend.schemas import (
-    PushSubscribeBody, PushUnsubscribeBody, PushUpdatePrefsBody,
-    PushTestBody, ClientErrorBody, PushKeys,
+    ClientErrorBody,
+    PushKeys,
+    PushSubscribeBody,
+    PushTestBody,
+    PushUnsubscribeBody,
+    PushUpdatePrefsBody,
 )
 
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
@@ -98,7 +99,7 @@ def test_no_duplicate_imports_in_chart_helpers():
     import pathlib
     frontend = pathlib.Path(__file__).resolve().parents[2] / "frontend" / "js"
     src = (frontend / "chart-helpers.js").read_text()
-    import_lines = [l.strip() for l in src.splitlines() if l.strip().startswith("import")]
+    import_lines = [line.strip() for line in src.splitlines() if line.strip().startswith("import")]
     imported_names = []
     for line in import_lines:
         if "{" in line and "}" in line:

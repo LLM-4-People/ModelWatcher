@@ -8,8 +8,8 @@ import secrets
 
 from fastapi.responses import JSONResponse
 
-from backend.state import c, MAX_REQUEST_BODY_BYTES
 import backend.state as st
+from backend.state import MAX_REQUEST_BODY_BYTES, c
 
 _BODY_TOO_LARGE = JSONResponse(status_code=413, content={"error": "Request body too large"})
 
@@ -38,7 +38,9 @@ class RequestSizeLimitMiddleware:
                         await _BODY_TOO_LARGE(scope, receive, send)
                         return
                 except (ValueError, TypeError):
-                    pass
+                    # Malformed header: fall through to byte counting below,
+                    # which still caps the body. Never echo the raw value.
+                    st.log.debug("Ignoring malformed Content-Length header")
                 break
 
         # Wrap receive() so chunked bodies without Content-Length are also capped
@@ -160,11 +162,11 @@ class SecurityHeadersMiddleware:
                 if needs_csp:
                     csp = (
                         f"default-src 'self'; "
-                        f"script-src 'self' 'nonce-{nonce}' https://static.cloudflareinsights.com; "
+                        f"script-src 'self' 'nonce-{nonce}'; "
                         f"style-src 'self' 'unsafe-inline'; "
                         f"img-src 'self' data:; "
-                        f"connect-src 'self' ws: wss: https://static.cloudflareinsights.com; "
-                        f"font-src 'self' https://cdn.jsdelivr.net; "
+                        f"connect-src 'self' ws: wss:; "
+                        "font-src 'self'; "
                         f"manifest-src 'self'; "
                         f"worker-src 'self'; "
                         f"object-src 'none'; "

@@ -6,8 +6,6 @@ values (reliability weights 0.5/0.5 vs config 0.75/0.25).
 import ast
 import pathlib
 
-import pytest
-
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 
 
@@ -24,18 +22,17 @@ def test_no_getattr_with_non_none_default():
         src = f.read_text()
         tree = ast.parse(src)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if (isinstance(node.func.value, ast.Name)
-                        and node.func.value.id == "c"
-                        and node.func.attr == "getattr"):
-                    pass
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id == "getattr" and len(node.args) >= 3:
-                    first = node.args[0]
-                    if isinstance(first, ast.Name) and first.id == "c":
-                        third = node.args[2]
-                        if not (isinstance(third, ast.Constant) and third.value is None):
-                            violations.append(f"{f.name}:{node.lineno}")
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 3
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == "c"
+            ):
+                third = node.args[2]
+                if not (isinstance(third, ast.Constant) and third.value is None):
+                    violations.append(f"{f.name}:{node.lineno}")
     assert not violations, f"getattr with non-None default found: {violations}"
 
 

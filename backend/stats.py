@@ -12,10 +12,9 @@ from typing import Any
 
 from backend.state import c, log, normalize_thinking
 
-
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-def _lightweight_audit(ar: dict | None) -> dict | None:
+def lightweight_audit(ar: dict | None) -> dict | None:
     """Strip suites from audit result for summary/polling responses.
 
     Cards only need top-level ``total``/``pass_rate``/``success``/``duration_ms``.
@@ -374,15 +373,32 @@ def compute_range_reliability(records: list[dict], uptime_pct: float | None = No
 # ── Trends (test-count-based) ───────────────────────────────────────────────
 
 def bench_only(records: list[dict]) -> list[dict]:
-    """Filter records to benchmark-only (excludes health checks)."""
-    return [r for r in records if r.get("test_type", "benchmark") == "benchmark"]
+    """Filter to benchmark FINAL results only (no health checks, no retries).
 
+    This is the single policy point for everything derived from recent_history:
+    scores, trends, and RAM chart buckets must describe the same record set as
+    the SQL bucket/history queries, which already filter ``retry_attempt IS NULL``.
+    Retry attempts remain available in the raw history table.
+    """
+    return [
+        r for r in records
+        if r.get("test_type", "benchmark") == "benchmark"
+        and r.get("retry_attempt") is None
+    ]
+
+# Record-level metrics only: every name here must be a column of test_results,
+# because range queries select exactly this list. ``reliability_score`` is a
+# model_state aggregate, not a record field, and never produced a trend.
 _TREND_METRICS = [
     "tps", "ttft_ms", "stall_count", "raw_p99_itl_ms",
     "effective_itl_tail_ratio", "chunk_token_ratio",
     "consistency_score", "speed_score",
-    "available", "reliability_score",
+    "available",
 ]
+
+# The UI reads only these three score trends (dom.js score badges). Shipping the
+# full per-metric trend map was half of the collection payload.
+_UI_TREND_METRICS = ("consistency_score", "speed_score", "reliability_score")
 
 _TREND_HIB = {
     "tps": True, "ttft_ms": False, "stall_count": False,
@@ -407,7 +423,11 @@ _TREND_THRESHOLDS = {
 
 _TREND_BINARY = frozenset({"available"})
 
-_TREND_MIN_RECENT = 3
+# Columns needed by range_scores() + compute_trends(); keeps chart requests from
+# SELECT * (which pulled error text and unused metrics for up to 2000 rows).
+_RANGE_RECORD_COLUMNS = tuple(dict.fromkeys((
+    "ts_epoch", "test_type", "available", "degraded", *_TREND_METRICS,
+)))
 
 
 def _sliding_medianCompare(baseline: list[float], recent: list[float],
@@ -455,11 +475,14 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None) ->
     baseline_recs = records[:split]
     recent_recs = records[split:]
 
-    if len(recent_recs) < _TREND_MIN_RECENT:
+    # The configured minimum applies per window; keep a floor of 2 so a single
+    # sample can never masquerade as a trend.
+    min_recent = max(2, int(c.min_data_points_trend))
+    if len(baseline_recs) < min_recent or len(recent_recs) < min_recent:
         return {}
 
     log.debug("trends: n=%d split=%d/%d since=%s", n, len(baseline_recs), len(recent_recs),
-              since_ts and time.strftime("%Y-%m-%d %H:%M", time.gmtime(since_ts)) or "?")
+              (since_ts and time.strftime("%Y-%m-%d %H:%M", time.gmtime(since_ts))) or "?")
 
     trends = {}
 
@@ -488,26 +511,9 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None) ->
             }
             continue
 
-        if metric == "reliability_score":
-            bl_r = compute_range_reliability(baseline_recs, color_thresholds=color_thresholds)
-            rc_r = compute_range_reliability(recent_recs, color_thresholds=color_thresholds)
-            if bl_r is None or rc_r is None:
-                continue
-            delta = rc_r - bl_r
-            direction = "stable"
-            if abs(delta) >= threshold:
-                direction = "improving" if delta > 0 else "degrading"
-            trends[metric] = {
-                "direction": direction,
-                "change": round(abs(delta), 1),
-                "unit": unit,
-                "data_points": len(recent_recs),
-            }
-            continue
-
         bl_vals = [r[metric] for r in baseline_recs if r.get(metric) is not None]
         rc_vals = [r[metric] for r in recent_recs if r.get(metric) is not None]
-        if len(bl_vals) < min_pts or len(rc_vals) < _TREND_MIN_RECENT:
+        if len(bl_vals) < min_pts or len(rc_vals) < min_recent:
             continue
 
         result = _sliding_medianCompare(bl_vals, rc_vals, hib, threshold)
@@ -519,6 +525,25 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None) ->
             "change": result["change"],
             "unit": unit,
             "data_points": len(rc_vals),
+        }
+
+    # Reliability is a model_state aggregate, not a test_results column, so it
+    # cannot participate in the column-driven loop above (selecting it from
+    # test_results raised "no such column"). The branch only needs the record
+    # windows, which is why it is computed here.
+    bl_r = compute_range_reliability(baseline_recs, color_thresholds=color_thresholds)
+    rc_r = compute_range_reliability(recent_recs, color_thresholds=color_thresholds)
+    if bl_r is not None and rc_r is not None:
+        delta = rc_r - bl_r
+        threshold = _TREND_THRESHOLDS.get("reliability_score", 5.0)
+        direction = "stable"
+        if abs(delta) >= threshold:
+            direction = "improving" if delta > 0 else "degrading"
+        trends["reliability_score"] = {
+            "direction": direction,
+            "change": round(abs(delta), 1),
+            "unit": _TREND_UNITS.get("reliability_score", "pts"),
+            "data_points": len(recent_recs),
         }
 
     if since_ts is not None:
@@ -536,7 +561,6 @@ CARD_VIEW_METRICS = {
     "speed": ["tps", "ttft_ms"],
     "consistency": ["raw_p99_itl_ms", "chunk_token_ratio"],
     "scores": ["consistency_score", "speed_score"],
-    "health": ["ttft_ms"],
 }
 
 
@@ -558,6 +582,7 @@ def _aggregate_card_bucket(records: list[dict], bucket_start: float,
         "available_rate": round(avail_count / n, 3) if n else 0,
         "degraded_rate": round(degraded_count / n, 3) if n else 0,
         "count": n,
+        "band_kind": "p10p90",
     }
 
     ar = shared["available_rate"] if shared["available_rate"] is not None else 0
@@ -611,6 +636,8 @@ def _bucket_reliability(available_rate: float, degraded_rate: float,
 def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
                             view: str = "speed") -> dict:
     """Nested metrics with avg/p10/p90 for modal full charts."""
+    # The band is a true P10-P90 percentile range on this path; the SQL path
+    # (long ranges) can only provide min/max. The label must say which is which.
     def _pstats(key):
         vals = [r[key] for r in records if r.get(key) is not None]
         if not vals:
@@ -628,6 +655,7 @@ def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
         "available_rate": round(avail_count / n, 3) if records else 0,
         "degraded_rate": round(degraded_count / n, 3) if records else 0,
         "count": len(records),
+        "band_kind": "p10p90",
     }
 
     base["tps"] = _pstats("tps")
@@ -741,9 +769,7 @@ def _attach_markers(bucket_data: list[dict], markers: list[dict],
         old_count = b.get("count") or 0
         old_avail = b.get("available_rate")
         old_degr_rate = b.get("degraded_rate") or 0.0
-        if old_count == 0:
-            old_avail = 1.0
-        elif old_avail is None:
+        if old_count == 0 or old_avail is None:
             old_avail = 1.0
         old_success = round(old_avail * old_count)
         old_degraded = round(old_degr_rate * old_count)
@@ -958,7 +984,7 @@ def cached_range_scores(entry: dict) -> dict:
 
 
 _SHARED_KEYS = frozenset(("ts", "available_rate", "degraded_rate", "count"))
-_CARD_BUCKET_VIEWS = ("speed", "consistency", "scores", "health")
+_CARD_BUCKET_VIEWS = ("speed", "consistency", "scores")
 
 
 def _split_card_buckets(combined: list[dict]) -> dict:
@@ -1124,7 +1150,7 @@ def compute_provider_summaries(
     if pre_accumulated is not None:
         grouped = pre_accumulated
     else:
-        from backend.state import model_cache, _archived_model_keys
+        from backend.state import _archived_model_keys, model_cache
 
         grouped = {}
         for k, entry in model_cache.items():
@@ -1177,7 +1203,7 @@ def compute_provider_summaries(
             agg_scores["reliability"] = _median(rs)
 
         agg_trends = {}
-        for key, arr in zip(_PROVIDER_SCORE_TRENDS, (ct, st_t, rt)):
+        for key, arr in zip(_PROVIDER_SCORE_TRENDS, (ct, st_t, rt), strict=False):
             mt = _median_trend(arr)
             if mt:
                 agg_trends[key] = mt
@@ -1186,7 +1212,7 @@ def compute_provider_summaries(
         if agg_scores:
             summary["scores"] = agg_scores
         if agg_trends:
-            summary["trends"] = agg_trends
+            summary["trends"] = ui_trends(agg_trends)
         if since_ts is not None:
             summary["since_ts"] = since_ts
         result[pname] = summary
@@ -1196,7 +1222,41 @@ def compute_provider_summaries(
 
 # ── API response builders ───────────────────────────────────────────────────
 
+def ui_trends(trends: dict | None) -> dict:
+    """Project the stored trend map onto the keys the UI renders.
+
+    The full map is kept in memory and in the database; only the three score
+    trends are consumed by cards, provider headers, and the modal.
+    """
+    if not trends:
+        return {}
+    projected = {k: trends[k] for k in _UI_TREND_METRICS if k in trends}
+    # "Since ..." is rendered from the same map; it is a timestamp, not a trend.
+    if "since_ts" in trends:
+        projected["since_ts"] = trends["since_ts"]
+    return projected
+
+
 def _compute_available_ranges(entry: dict) -> list[str]:
+    """Return the eligible time ranges, memoized per score version and minute.
+
+    Eligibility depends on the data (version) and on wall-clock age, so the cache
+    key carries both. Without this, every cache rebuild rescanned recent_history
+    once per range for every model.
+    """
+    bucket = int(time.time() // 60)
+    if (entry.get("_ranges_version") == entry.get("_scores_version")
+            and entry.get("_ranges_bucket") == bucket
+            and "_ranges_cache" in entry):
+        return entry["_ranges_cache"]
+    result = _compute_available_ranges_uncached(entry)
+    entry["_ranges_cache"] = result
+    entry["_ranges_version"] = entry.get("_scores_version")
+    entry["_ranges_bucket"] = bucket
+    return result
+
+
+def _compute_available_ranges_uncached(entry: dict) -> list[str]:
     """Compute which time ranges have data for this model.
 
     Returns a list of range keys from c.time_ranges that are eligible:
@@ -1217,6 +1277,7 @@ def _compute_available_ranges(entry: dict) -> list[str]:
     data_age = now - data_start
     rh = entry.get("recent_history", [])
     rh_secs = c.recent_history_seconds
+    bench_rh = bench_only(rh) if rh else []
     result = []
     for r in ranges:
         secs = r.get("seconds", 0)
@@ -1228,9 +1289,7 @@ def _compute_available_ranges(entry: dict) -> list[str]:
             continue
         if rh and rh_secs and secs <= rh_secs:
             range_start = now - secs
-            bench_count = sum(1 for rec in rh
-                              if rec.get("test_type", "benchmark") == "benchmark"
-                              and rec.get("ts_epoch", 0) >= range_start)
+            bench_count = sum(1 for rec in bench_rh if rec.get("ts_epoch", 0) >= range_start)
             if bench_count < 2:
                 continue
         result.append(r["key"])
@@ -1251,7 +1310,7 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
     detail_providers=[] for summaries-only (no per-model data at all).
     last_success_test is excluded - not used by cards or modal.
     """
-    from backend.state import model_cache, _archived_model_keys, TEST_HEALTH, TEST_BENCHMARK, TEST_AUDIT, TEST_PROBE
+    from backend.state import TEST_AUDIT, TEST_BENCHMARK, TEST_HEALTH, TEST_PROBE, _archived_model_keys, model_cache
 
     safe = {}
     model_filter = detail_providers if detail_providers is not None else providers
@@ -1285,9 +1344,9 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
             "health_request_id": entry.get("last_health_request_id"),
             "health_success_epoch": entry.get("last_health_success_epoch"),
             "scores": scores,
-            "trends": entry.get("trends", {}),
+            "trends": ui_trends(entry.get("trends", {})),
             "last_test": lt,
-            "last_audit_result": _lightweight_audit(entry.get("last_audit_result")),
+            "last_audit_result": lightweight_audit(entry.get("last_audit_result")),
             "last_audit_epoch": entry.get("last_audit_epoch"),
         }
         if is_archived:
@@ -1330,8 +1389,8 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
     aggregated ("speed", "consistency", "scores", "health"). until is an
     optional upper bound on ts_epoch for date-range filtering.
     """
-    from backend.state import model_cache
     from backend import db
+    from backend.state import model_cache
 
     entry = model_cache.get(model_key)
     if not entry:
@@ -1344,10 +1403,7 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         # Modal charts can use the full data range (first_ts_epoch)
         if detail == "card":
             rh = entry.get("recent_history", [])
-            if rh:
-                since = rh[0].get("ts_epoch", rh[0].get("_ts_epoch", now))
-            else:
-                since = now - 86400
+            since = rh[0].get("ts_epoch", rh[0].get("_ts_epoch", now)) if rh else now - 86400
         else:
             since = data_start
     if since <= 0:
@@ -1412,7 +1468,13 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
                 b["reliability_score"] = {"avg": rv} if rv is not None else None
         # Also load raw records for range-aware scoring
         cap = c.history_query_limit
-        range_records = db.get_model_history(model_key, cap, test_type="benchmark", since=since, until=until)
+        # compute_trends expects oldest-first records (75% baseline, then 25%
+        # recent). get_model_history defaults to newest-first, so request an
+        # explicit ascending sort and only the columns both consumers need.
+        range_records = db.get_model_history(
+            model_key, cap, test_type="benchmark", since=since, until=until,
+            columns=_RANGE_RECORD_COLUMNS, sort="time", finals_only=True,
+        )
         scores = range_scores(entry, range_records)
         trends = compute_trends(range_records) if detail == "modal" and range_records else entry.get("trends", {})
         if bench_range:
@@ -1456,7 +1518,7 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
     if ttftds is not None:
         result["ttft_degraded_since"] = ttftds
     if detail == "modal":
-        result["trends"] = trends
+        result["trends"] = ui_trends(trends)
     return result
 
 
@@ -1471,17 +1533,19 @@ def build_history_response(model_key: str, before: float | None = None,
     server-side ordering (dash-prefix format). Fetches cap+1 rows to detect
     has_more without a second query.
     """
-    from backend.state import model_cache
     from backend import db
+    from backend.state import model_cache
 
     entry = model_cache.get(model_key)
     if not entry:
         return {"error": "Model not found"}, 404
 
     cap = min(limit, c.history_query_limit)
+    # finals_only stays False: the history table is a diagnostic log and shows
+    # retry attempts. Scores/trends/charts request finals only.
     rows = db.get_model_history(model_key, cap + 1, test_type=test_type, before=before,
                                 since=since, until=until, sort=sort,
-                                columns=db._HISTORY_TABLE_COLS)
+                                columns=db._HISTORY_TABLE_COLS, finals_only=False)
     has_more = len(rows) > cap
     history = rows[:cap]
 
@@ -1507,19 +1571,79 @@ _MODEL_INFO_SUMMARY_FIELDS = (
 )
 
 
-def _canonical_thinking(model_info_thinking, probe_thinking):
-    """Merge thinking values from model_info and probe into a canonical string.
+_PROBE_BOOL_FIELDS = frozenset((
+    "supports_vision", "supports_tools", "supports_structured_output", "supports_cache",
+))
+_PROBE_STRING_FIELDS = frozenset((
+    "served_by", "quantization", "engine_version", "served_model", "fp_server", "fp_features",
+))
 
-    model_info stores thinking as a rich string ("enabled", "effort",
-    "budget:N", etc.) or None. Probe stores it as a bool (True = reasoning
-    detected). A live negative probe (thinking=False) vetoes a stale
-    model_info claim; otherwise the richer source wins.
+
+def _probe_has_evidence(probe) -> bool:
+    """Whether a probe result carries observations that may override metadata.
+
+    A failed probe parsed nothing, so every field it lacks is unknown rather
+    than false. Rows are written with an explicit ``success`` flag; a missing
+    flag (legacy row) is treated as evidence so an old successful probe keeps
+    its meaning.
     """
-    if probe_thinking is False:
-        return None
-    if probe_thinking is True:
-        return "enabled"
+    return bool(probe) and probe.get("success") is not False
+
+
+def _canonical_thinking(model_info_thinking, probe) -> str | None:
+    """Merge declared thinking with a probe verdict.
+
+    ``probe`` is the full probe result so a failed run can never veto a
+    declared capability. Within a probe that ran, True asserts reasoning and
+    False is a positive "no reasoning observed" verdict emitted only when a
+    real response was inspected; None means no opinion.
+    """
+    if _probe_has_evidence(probe):
+        probe_thinking = probe.get("thinking")
+        if probe_thinking is True:
+            return "enabled"
+        if probe_thinking is False:
+            return None
     return normalize_thinking(model_info_thinking)
+
+
+def _merge_declared_and_probe(mi, probe) -> dict:
+    """Single merge rule for provider-declared metadata and probe observations.
+
+    Declared values are the baseline. Probe values win only when the probe ran
+    and observed them: a positive tool call asserts tools, while a prose answer
+    arrives as None and leaves the declaration intact. Probe-only strings fill
+    gaps and never overwrite a declared value.
+    """
+    mi = mi or {}
+    entry = {}
+    for f in _MODEL_INFO_SUMMARY_FIELDS:
+        v = mi.get(f)
+        if v is None:
+            continue
+        if f in _PROBE_BOOL_FIELDS:
+            entry[f] = bool(v)
+        elif f != "thinking":
+            entry[f] = v
+    for f in (*_PROBE_STRING_FIELDS, "tensor_parallel"):
+        v = mi.get(f)
+        if v is not None:
+            entry[f] = v
+
+    canonical = _canonical_thinking(mi.get("thinking"), probe)
+    if canonical is not None:
+        entry["thinking"] = canonical
+
+    if _probe_has_evidence(probe):
+        for f in _PROBE_BOOL_FIELDS:
+            pv = probe.get(f)
+            if pv is not None:
+                entry[f] = bool(pv)
+        for f in (*_PROBE_STRING_FIELDS, "tensor_parallel"):
+            pv = probe.get(f)
+            if pv is not None and f not in entry:
+                entry[f] = pv
+    return entry
 
 
 def build_model_info_summary() -> dict:
@@ -1530,48 +1654,16 @@ def build_model_info_summary() -> dict:
     results from model_cache. Used by GET /api/model-info (no model param),
     ETag-cached.
     """
-    from backend.state import model_info_cache, model_cache
-
-    _PROBE_BOOL_FIELDS = frozenset(("supports_vision", "supports_tools", "supports_structured_output", "supports_cache"))
-    _PROBE_STRING_FIELDS = frozenset(("served_by", "quantization", "engine_version", "served_model", "fp_server", "fp_features"))
+    from backend.state import model_cache, model_info_cache
 
     seen = set()
     result = {}
-
-    def _merge_entry(mk, mi, probe):
-        entry = {}
-        for f in _MODEL_INFO_SUMMARY_FIELDS:
-            v = mi.get(f) if mi else None
-            if v is not None:
-                if f in _PROBE_BOOL_FIELDS:
-                    entry[f] = bool(v)
-                elif f == "thinking":
-                    continue
-                else:
-                    entry[f] = v
-        probe_thinking = probe.get("thinking") if probe else None
-        canonical = _canonical_thinking(mi.get("thinking") if mi else None, probe_thinking)
-        if canonical is not None:
-            entry["thinking"] = canonical
-        if probe:
-            for f in _PROBE_BOOL_FIELDS:
-                pv = probe.get(f)
-                if pv is not None:
-                    entry[f] = bool(pv)
-            for f in _PROBE_STRING_FIELDS:
-                pv = probe.get(f)
-                if pv is not None and f not in entry:
-                    entry[f] = pv
-            tp = probe.get("tensor_parallel")
-            if tp is not None and "tensor_parallel" not in entry:
-                entry["tensor_parallel"] = tp
-        return entry
 
     for mk, mi in model_info_cache.items():
         seen.add(mk)
         mc = model_cache.get(mk)
         probe = mc.get("last_probe_result") if mc else None
-        entry = _merge_entry(mk, mi, probe)
+        entry = _merge_declared_and_probe(mi, probe)
         if entry:
             result[mk] = entry
 
@@ -1581,7 +1673,7 @@ def build_model_info_summary() -> dict:
         probe = mc.get("last_probe_result")
         if not probe:
             continue
-        entry = _merge_entry(mk, None, probe)
+        entry = _merge_declared_and_probe(None, probe)
         if entry:
             result[mk] = entry
 
@@ -1596,7 +1688,7 @@ def build_model_info_detail(model_key: str) -> dict | None:
     /api/model-info?model=X - NOT cached (fresh per request). Probe history
     is fetched separately in the route handler when history=1.
     """
-    from backend.state import model_info_cache, model_cache, strip_internal
+    from backend.state import model_cache, model_info_cache, strip_internal
 
     mi = model_info_cache.get(model_key, {})
     mc = model_cache.get(model_key)
@@ -1605,23 +1697,18 @@ def build_model_info_detail(model_key: str) -> dict | None:
     if not mi and not probe:
         return None
 
-    latest = dict(mi)
-
-    canonical = _canonical_thinking(mi.get("thinking"), probe.get("thinking") if probe else None)
-    if canonical is not None:
-        latest["thinking"] = canonical
-    elif "thinking" in latest:
-        del latest["thinking"]
-
-    for f in ("supports_vision", "supports_tools", "supports_structured_output", "supports_cache"):
-        pv = probe.get(f) if probe else None
-        if pv is not None:
-            latest[f] = bool(pv)
-        elif f in latest and latest[f] is not None:
+    merged = _merge_declared_and_probe(mi, probe)
+    latest = {**mi, **merged}
+    # A probe that positively observed no reasoning must clear the declared
+    # claim even though the declared dict still contains it.
+    if "thinking" not in merged:
+        latest.pop("thinking", None)
+    for f in _PROBE_BOOL_FIELDS:
+        if latest.get(f) is not None:
             latest[f] = bool(latest[f])
 
-    if probe:
-        for f in ("reasoning_field", "system_fingerprint", "served_by"):
+    if _probe_has_evidence(probe):
+        for f in ("reasoning_field", "system_fingerprint"):
             pv = probe.get(f)
             if pv is not None and f not in latest:
                 latest[f] = pv

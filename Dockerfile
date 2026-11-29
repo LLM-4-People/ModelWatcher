@@ -1,12 +1,12 @@
 # ── Stage 1: Build Tailwind CSS ──────────────────────────────────────────────
 FROM node:22-slim AS css-builder
 WORKDIR /tmp
-COPY package.json ./
+COPY package.json package-lock.json ./
 COPY frontend/input.css frontend/input.css
 COPY frontend/index.html frontend/index.html
-# Copy JS modules (excluding vendor/ - Chart.js has no Tailwind class names)
+# Copy JS modules (vendor/ has no Tailwind class names but is small enough to include)
 COPY frontend/js/ frontend/js/
-RUN npm install && npm run build:css
+RUN npm ci && npm run build:css
 
 # ── Stage 2: Python runtime ──────────────────────────────────────────────────
 FROM python:3.13-slim-trixie
@@ -26,14 +26,14 @@ ENV TZ=UTC
 ENV NODE_PATH=/opt/node_modules
 ENV SYNBAD_BIN=/opt/node_modules/.bin/synbad
 
-# Install Python dependencies (latest stable, no pins - fresh build gets newest)
+# Install Python dependencies (compatible ranges; resolution is verified by CI)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 # Install Node.js production dependencies (only @syntheticlab/synbad)
 WORKDIR /opt
-COPY package.json ./
-RUN npm install --omit=dev
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
 # Copy application code (config/ is NOT copied - mounted at runtime; examples live in the repo)
 WORKDIR /app
@@ -41,9 +41,16 @@ COPY backend/ backend/
 COPY frontend/ frontend/
 COPY --from=css-builder /tmp/frontend/tailwind.min.css /opt/frontend/tailwind.min.css
 
-# Health check - uses the /health endpoint
+# The data dir must be writable by the runtime user before it is switched. Importing
+# backend.state creates the directory, so a bare `docker run` without a mount would
+# otherwise crash on permissions.
+RUN mkdir -p /app/data && chown -R appuser:appuser /app/data
+VOLUME ["/app/data"]
+
+# Liveness, not readiness: /health reports provider health and would restart the
+# container during an upstream outage. /livez only fails once shutdown begins.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:${PORT:-8080}/health').read()" || exit 1
+    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:${PORT:-8080}/livez').read()" || exit 1
 
 # Run as non-root user
 USER appuser

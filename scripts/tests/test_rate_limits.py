@@ -3,10 +3,7 @@
 Catches bug family #2: push_routes had subscribe=20, validate=30
 hardcoded; routes had client-error=10 hardcoded - bypassing config.
 """
-import re
 import pathlib
-
-import pytest
 
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 
@@ -25,9 +22,9 @@ def test_no_hardcoded_rate_limits_in_routes():
     """routes.py should not have hardcoded numeric rate limits."""
     src = (BACKEND / "routes.py").read_text()
     for line in src.splitlines():
-        if "check_rate_limit(" in line and "def check_rate_limit" not in line and "def check_rate_limit" not in line:
-            assert "c.notif_rate_limit_" in line, \
-                f"Hardcoded rate limit in routes.py: {line.strip()}"
+        if "check_rate_limit(" in line and "def check_rate_limit" not in line:
+            assert "st.c.notif_rate_limit_" in line, \
+                f"Rate limit must read config via st.c in routes.py: {line.strip()}"
 
 
 def test_config_has_all_rate_limit_keys():

@@ -5,7 +5,7 @@ config lookup by model key. The registry is the single source of truth
 for which models exist and which provider they belong to.
 """
 
-from backend.state import models_cfg, model_registry, MODEL_INFO_FIELDS, ensure_scheme, _archived_model_keys
+from backend.state import MODEL_INFO_FIELDS, _archived_model_keys, ensure_scheme, model_registry, models_cfg
 
 _provider_by_name: dict[str, dict] = {}
 

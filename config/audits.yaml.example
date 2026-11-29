@@ -13,7 +13,9 @@
 #
 # Required:
 #   enabled   true/false - master toggle for audit tests
-#   interval  How often to run audit tests (seconds or duration string: 6h, 1d, etc.)
+#   interval  How often to run audit tests, in integer seconds (minimum 60).
+#             Duration strings such as "6h" are rejected, and a rejected value
+#             disables audits entirely.
 #   suites    Dict of suite configurations (keyed by suite name)
 #
 # ── Suite fields ────────────────────────────────────────────────────────────

@@ -1,0 +1,347 @@
+"""Measurement accuracy and unit invariants.
+
+These tests lock the semantics that dashboard numbers depend on: tier
+boundaries, trend direction, status ownership, token validation, tooltip
+units, and sorting. Each one encodes a defect that was observed in the code
+or the API contract.
+"""
+import base64
+import time
+
+import pytest
+
+from backend import db
+from backend.config import reload_config
+from backend.metrics import make_cache_entry
+from backend.notifications import _fmt_metric_value
+from backend.state import THINK_END, model_cache, strip_internal
+from backend.stats import (
+    CARD_VIEW_METRICS,
+    bench_only,
+    cached_card_buckets,
+    compute_bucketed_history,
+    compute_trends,
+    tier_idx,
+)
+from backend.streaming import _compute_itl_statistics, _TokenCounts, extract_completion_tokens, split_thinking
+from backend.validation import validate_push_key
+
+
+def _record_for_db(ts, *, tps=50.0, ttft=100.0, test_type="benchmark", retry_attempt=None):
+    record = {
+        "ts_epoch": ts,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+        "test_type": test_type,
+        "available": True,
+        "success": True,
+        "degraded": False,
+        "tps": tps,
+        "ttft_ms": ttft,
+    }
+    if retry_attempt is not None:
+        record["retry_attempt"] = retry_attempt
+        record["retry_total"] = 1
+    return record
+
+
+def test_strip_internal_preserves_falsy_values_and_does_not_mutate():
+    source = {
+        "a": 1,
+        "b": None,
+        "zero": 0,
+        "false": False,
+        "empty": "",
+        "id": 9,
+        "rn": 2,
+        "error_trace": "trace",
+        "_ts_epoch": 1.0,
+        "trends_json": "{}",
+    }
+    cleaned = strip_internal(source)
+
+    assert cleaned == {"a": 1, "zero": 0, "false": False, "empty": ""}
+    # The caller's record must not be modified.
+    assert source["error_trace"] == "trace"
+    assert source["id"] == 9
+
+
+@pytest.mark.parametrize(
+    "value, thresholds, higher_is_better, expected",
+    [
+        (100, [100, 50, 30, 15, 0], True, 0),
+        (99.9, [100, 50, 30, 15, 0], True, 1),
+        (50, [100, 50, 30, 15, 0], True, 1),
+        (49.9, [100, 50, 30, 15, 0], True, 2),
+        (1000, [1000, 3000, 5000, 10000, 0], False, 1),
+        (999.9, [1000, 3000, 5000, 10000, 0], False, 0),
+        (5000, [1000, 3000, 5000, 10000, 0], False, 3),
+        (None, [100, 50, 30, 15, 0], True, -1),
+        (10, [], True, -1),
+    ],
+)
+def test_tier_idx_boundaries(value, thresholds, higher_is_better, expected):
+    assert tier_idx(value, thresholds, higher_is_better) == expected
+
+
+def test_parse_sort_time_is_ascending_without_conflicting_clause():
+    assert db.parse_sort("time") == "ts_epoch ASC"
+    assert "DESC" not in db.parse_sort("time")
+
+
+def test_parse_sort_unknown_falls_back_to_newest_first():
+    assert db.parse_sort("nonsense") == "ts_epoch DESC"
+
+
+def test_notification_units():
+    assert _fmt_metric_value("burst_arrival_pct", 30.0).endswith("30.0%")
+    assert _fmt_metric_value("effective_itl_tail_ratio", 4.2).endswith("4.2×")
+    assert _fmt_metric_value("chunk_token_ratio", 3.0).endswith("3.0×")
+    assert _fmt_metric_value("stall_count", 2) == "Stalls: 2"
+
+
+@pytest.mark.parametrize(
+    "usage, is_anthropic, max_tokens, expected",
+    [
+        ({"completion_tokens": 500}, False, 1000, 500),
+        ({"output_tokens": 500}, True, 1000, 500),
+        ({"completion_tokens": 0}, False, 1000, None),
+        ({"completion_tokens": -1}, False, 1000, None),
+        ({"completion_tokens": 1201}, False, 1000, None),
+        ({"completion_tokens": 1200}, False, 1000, 1200),
+        (None, False, 1000, None),
+        ({}, False, 1000, None),
+    ],
+)
+def test_completion_token_validation(usage, is_anthropic, max_tokens, expected):
+    assert extract_completion_tokens(usage, is_anthropic, max_tokens) == expected
+
+
+def test_split_thinking_reasoning_boundary():
+    content, reasoning, ended = split_thinking(None, f"reasoning{THINK_END}answer", False)
+    assert (content, reasoning, ended) == ("answer", "reasoning", True)
+
+
+def test_split_thinking_promotes_reasoning_after_boundary():
+    content, reasoning, ended = split_thinking(None, "late reasoning", True)
+    assert (content, reasoning, ended) == ("late reasoning", None, True)
+
+
+def test_split_thinking_content_only_boundary():
+    content, reasoning, ended = split_thinking(f"reasoning{THINK_END}answer", None, False)
+    assert (content, reasoning, ended) == ("answer", "reasoning", True)
+
+
+def test_split_thinking_whitespace_answer_is_none():
+    content, reasoning, ended = split_thinking(f"reasoning{THINK_END}   ", None, False)
+    assert content is None
+    assert reasoning == "reasoning"
+    assert ended is True
+
+
+@pytest.mark.parametrize(
+    "old_status, old_source, test_type, available, degraded, retry, expected",
+    [
+        ("online", None, "benchmark", True, False, None, ("online", None)),
+        ("online", None, "benchmark", True, True, None, ("degraded", "benchmark")),
+        ("online", None, "benchmark", False, False, None, ("error", None)),
+        # A clean health success must not clear benchmark-owned degradation.
+        ("degraded", "benchmark", "health", True, False, None, ("degraded", "benchmark")),
+        ("degraded", "health", "health", True, False, None, ("online", None)),
+        ("online", None, "health", False, False, None, ("error", None)),
+        # Retries always degrade, and a health retry preserves benchmark ownership.
+        ("online", None, "benchmark", False, False, 0, ("degraded", "benchmark")),
+        ("degraded", "benchmark", "health", False, False, 1, ("degraded", "benchmark")),
+        ("degraded", "health", "health", False, False, 1, ("degraded", "health")),
+    ],
+)
+def test_status_machine(old_status, old_source, test_type, available, degraded, retry, expected):
+    assert db._derive_status_from_result(
+        old_status, old_source, test_type, available, degraded, retry
+    ) == expected
+
+
+def test_compute_trends_improving_when_records_are_oldest_first():
+    reload_config()
+    records = [
+        {"ts_epoch": i, "test_type": "benchmark", "available": True, "tps": 10 + i * 8}
+        for i in range(12)
+    ]
+    trends = compute_trends(records)
+    assert trends["tps"]["direction"] == "improving"
+
+
+def test_compute_trends_degrading_when_tps_falls():
+    reload_config()
+    records = [
+        {"ts_epoch": i, "test_type": "benchmark", "available": True, "tps": 100 - i * 8}
+        for i in range(12)
+    ]
+    trends = compute_trends(records)
+    assert trends["tps"]["direction"] == "degrading"
+
+
+def test_compute_trends_reliability_badge_has_a_direction():
+    """Reliability is a model_state column, not a test_results column.
+
+    Regression: it was left in the column-driven loop only, so the branch never
+    ran and ui_trends() shipped no reliability arrow, permanently.
+    """
+    reload_config()
+    records = [
+        {
+            "ts_epoch": i,
+            "test_type": "benchmark",
+            "available": True,
+            "degraded": i < 9,
+            "tps": 40.0,
+            "ttft_ms": 500.0,
+            "consistency_score": 40.0 + i,
+            "speed_score": 40.0 + i,
+        }
+        for i in range(12)
+    ]
+    trends = compute_trends(records)
+    assert {"consistency_score", "speed_score", "reliability_score", "since_ts"} <= set(trends)
+    assert trends["reliability_score"]["direction"] == "improving"
+
+
+def test_bench_only_drops_health_checks_and_retry_attempts():
+    """Retries are diagnostic rows, not measurements for scores/trends/charts."""
+    records = [
+        {"test_type": "benchmark", "retry_attempt": None, "tps": 10},
+        {"test_type": "benchmark", "retry_attempt": 0, "tps": 999},
+        {"test_type": "health", "retry_attempt": None, "ttft_ms": 10},
+        {"test_type": "health", "retry_attempt": 1, "ttft_ms": 10},
+    ]
+    assert bench_only(records) == [records[0]]
+
+
+def test_modal_range_query_excludes_retry_attempts(fresh_db):
+    """A short SQL range must not score partial retries.
+
+    The history table keeps retries (it is a diagnostic log); scores, trends,
+    and charts use finals only.
+    """
+    reload_config()
+    now = 10_000.0
+    for i in range(3):
+        db.insert_result("P::finals", _record_for_db(now - 30 + i * 10, tps=10.0 + i))
+    db.insert_result(
+        "P::finals",
+        _record_for_db(now - 5, tps=999.0, retry_attempt=0),
+    )
+    db.commit()
+
+    rows = db.get_model_history(
+        "P::finals", 50, test_type="benchmark", since=now - 100,
+        columns=("ts_epoch", "tps", "retry_attempt"), sort="time", finals_only=True,
+    )
+    assert [r["tps"] for r in rows] == [10.0, 11.0, 12.0]
+    assert all(r.get("retry_attempt") is None for r in rows)
+
+    # The history table keeps its previous behaviour: retries are visible.
+    from backend.stats import build_history_response
+
+    key = "P::finals"
+    model_cache[key] = make_cache_entry()
+    try:
+        history = build_history_response(
+            key, limit=50, test_type="benchmark", since=now - 100,
+        )
+        assert any(r.get("retry_attempt") == 0 for r in history["history"])
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_sql_and_ram_buckets_describe_the_same_final_record_set(fresh_db):
+    """RAM charts plotted retries that the SQL path already excluded."""
+    reload_config()
+    now = time.time()
+    for i in range(4):
+        db.insert_result("P::buckets", _record_for_db(now - 40 + i * 10, tps=20.0 + i, ttft=100.0 + i))
+    db.insert_result(
+        "P::buckets",
+        _record_for_db(now - 1, tps=999.0, ttft=9999.0, retry_attempt=0),
+    )
+    db.commit()
+
+    recent = db.load_all_recent_history(limit=50)["P::buckets"]
+    finals = [r for r in recent if r.get("retry_attempt") is None]
+    ram = compute_bucketed_history(finals, 4, "card", "speed")
+
+    lo_hi = db.query_time_range("P::buckets", "benchmark", now - 100)
+    bucket_width = (lo_hi[1] - lo_hi[0]) / 4
+    sql = db.query_bucketed_history(
+        "P::buckets", now - 100, bucket_width, "benchmark", "card", "speed",
+    )
+
+    assert sum(b["count"] for b in ram) == 4
+    assert sum(b["count"] for b in sql) == 4
+    assert sum(round(b["available_rate"] * b["count"]) for b in ram) == 4
+    assert sum(round(b["available_rate"] * b["count"]) for b in sql) == 4
+    assert max(b.get("tps") or 0 for b in ram) < 999.0
+    assert max(b.get("tps") or 0 for b in sql) < 999.0
+
+
+def test_card_buckets_do_not_compute_a_dead_health_view():
+    """Card payloads carried a duplicate benchmark-TTFT 'health' view nobody reads."""
+    assert "health" not in CARD_VIEW_METRICS
+    reload_config()
+    entry = make_cache_entry(
+        recent_history=[
+            {"ts_epoch": 1000.0 + i, "test_type": "benchmark", "available": True,
+             "degraded": False, "tps": 10.0, "ttft_ms": 100.0,
+             "raw_p99_itl_ms": 20.0, "chunk_token_ratio": 1.0,
+             "consistency_score": 80.0, "speed_score": 90.0}
+            for i in range(5)
+        ],
+        _scores_version=1,
+    )
+    buckets = cached_card_buckets(entry)
+    assert set(buckets) == {"shared", "speed", "consistency", "scores"}
+
+
+def test_itl_artifact_floor_stays_below_observed_median():
+    """A 0.02 ms median was filtered to None with 100% 'burst arrivals'.
+
+    Stall detection must keep using the unfiltered ITLs (10 s gap still counts).
+    """
+    reload_config()
+    token_times = [i * 0.00002 for i in range(30)] + [0.00058 + 10.0]
+    tc = _TokenCounts(
+        completion_tokens=31,
+        per_chunk_tokens=[1] * 31,
+        tiktoken_total=31,
+        answer_token_estimate=31,
+        reasoning_token_estimate=0,
+        chunk_token_ratio=1.0,
+        chunk_token_cv=0.0,
+        chunk_token_max=1,
+        token_count_for_tps=31,
+    )
+    stats = _compute_itl_statistics(
+        "fixture", token_times, tc, "benchmark", None, None, 31,
+    )
+    assert stats.raw_median_itl_ms is not None
+    assert stats.burst_arrival_pct < 100
+    assert stats.stall_count == 1
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def test_validate_push_key_rejects_appended_junk():
+    valid = _b64(b"A" * 16)
+    assert validate_push_key(valid, 16, "auth") is None
+    assert validate_push_key(valid + "!!!!", 16, "auth") is not None
+
+
+def test_validate_push_key_rejects_padding_in_the_middle():
+    assert validate_push_key("QUFB=QUFB", 16, "auth") is not None
+
+
+def test_validate_push_key_length_and_prefix():
+    assert validate_push_key(_b64(b"A" * 15), 16, "auth") is not None
+    # A 65-byte blob that does not start with 0x04 is not an uncompressed point.
+    assert validate_push_key(_b64(b"\x05" + b"A" * 64), 65, "p256dh") is not None

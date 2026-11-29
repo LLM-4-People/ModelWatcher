@@ -6,9 +6,8 @@ and frontend ("P99 ITL (raw)") because they were maintained independently.
 Catches bug family #10: _EVENT_LABELS (backend) vs _TYPE_LABELS (frontend)
 were maintained independently with no contract test.
 """
-import pytest
 
-from backend.state import EVENT_LABELS, METRIC_LABELS, STATUS_VALUES, TEST_TYPES, CHART_VIEWS
+from backend.state import CHART_VIEWS, EVENT_LABELS, METRIC_LABELS, STATUS_VALUES, TEST_TYPES
 
 
 def test_event_labels_is_complete():

@@ -1,0 +1,933 @@
+"""Database integrity invariants.
+
+Each test locks a defect that was observed in the persistence layer:
+transaction boundaries, cancellation-safe flushes, one-shot migrations,
+counter semantics, deterministic "latest row" selection, and index shape.
+"""
+import asyncio
+import sqlite3
+import threading
+import time
+
+import pytest
+
+from backend import db, migrations
+from backend.config import reload_config
+from backend.metrics import make_cache_entry
+from backend.state import model_cache
+
+
+def _state_kwargs(status="online", total_tests=1, total_success=1):
+    return {
+        "status": status,
+        "degraded_source": None,
+        "uptime_pct": 100.0,
+        "total_tests": total_tests,
+        "total_success": total_success,
+        "first_ts_epoch": 1000.0,
+        "reliability_score": None,
+        "trends_json": None,
+    }
+
+
+def _record(ts, *, test_type="benchmark", available=True, success=True,
+            retry_attempt=None, **extra):
+    rec = {
+        "test_type": test_type,
+        "available": available,
+        "success": success,
+        "ts_epoch": ts,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+        "ttft_ms": 100.0,
+        "tps": 50.0,
+    }
+    if retry_attempt is not None:
+        rec["retry_attempt"] = retry_attempt
+        rec["retry_total"] = 1
+    rec.update(extra)
+    return rec
+
+
+def _count_rows(path, table="test_results"):
+    conn = sqlite3.connect(str(path))
+    try:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        conn.close()
+
+
+# ── Write transaction boundaries ───────────────────────────────────────────
+
+
+def test_flush_failure_rolls_back_and_retry_inserts_once(fresh_db, monkeypatch):
+    """A failed batch must not leave its rows behind for the retry to duplicate."""
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    batcher.add("P::m", _record(1000.0), _state_kwargs())
+
+    real_upsert = db.upsert_model_state
+    calls = {"n": 0}
+
+    def flaky_upsert(model_key, state_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("simulated write failure")
+        return real_upsert(model_key, state_kwargs)
+
+    monkeypatch.setattr(db, "upsert_model_state", flaky_upsert)
+
+    async def scenario():
+        await batcher.flush()
+        assert len(batcher._rows) == 1
+        assert fresh_db._write_conn.in_transaction is False
+        await batcher.flush()
+        assert batcher._rows == []
+
+    asyncio.run(scenario())
+    assert _count_rows(fresh_db._db_path) == 1
+
+
+def test_failed_insert_result_leaves_no_open_transaction(fresh_db):
+    """A failed statement must roll back, not wait for an unrelated commit()."""
+    bad = _record(1000.0, ttft_ms=object())
+    with pytest.raises(sqlite3.ProgrammingError):
+        fresh_db.insert_result("P::m", bad)
+    assert fresh_db._write_conn.in_transaction is False
+    assert _count_rows(fresh_db._db_path) == 0
+
+
+def test_persist_failure_cannot_be_published_by_later_commit(fresh_db, monkeypatch):
+    """insert_result + upsert_model_state are one unit: no half-applied row."""
+    monkeypatch.setattr(db, "write_batcher", None)
+
+    def boom(model_key, state_kwargs):
+        raise RuntimeError("simulated upsert failure")
+
+    monkeypatch.setattr(db, "upsert_model_state", boom)
+    ok = asyncio.run(db._persist_record("P::m", _record(1000.0), _state_kwargs()))
+    assert ok is False
+    fresh_db.commit()  # unrelated later commit must not publish the insert
+    assert _count_rows(fresh_db._db_path) == 0
+
+
+# ── Cancellation-safe writes ───────────────────────────────────────────────
+
+
+def _blocking_execute(monkeypatch, started, release):
+    real_execute = db._execute_write
+
+    def blocking_execute(sql, params=()):
+        if "INSERT INTO model_state" in sql:
+            started.set()
+            assert release.wait(5), "write was never released"
+        return real_execute(sql, params)
+
+    monkeypatch.setattr(db, "_execute_write", blocking_execute)
+
+
+def _wait_started(started):
+    async def poll():
+        for _ in range(500):
+            if started.is_set():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("write thread never started")
+    return poll()
+
+
+def test_flush_cancellation_completes_the_batch(fresh_db, monkeypatch):
+    """Cancelling flush mid-write must still persist (or requeue) the batch."""
+    monkeypatch.setattr(db, "write_batcher", None)
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    batcher.add("P::m", _record(1000.0), _state_kwargs())
+
+    started, release = threading.Event(), threading.Event()
+    _blocking_execute(monkeypatch, started, release)
+
+    async def scenario():
+        task = asyncio.create_task(batcher.flush())
+        await _wait_started(started)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert batcher._rows == []
+    assert _count_rows(fresh_db._db_path) == 1
+
+
+def test_persist_record_cancellation_completes_the_write(fresh_db, monkeypatch):
+    """The immediate (non-batched) path must not abandon an in-flight write."""
+    monkeypatch.setattr(db, "write_batcher", None)
+    started, release = threading.Event(), threading.Event()
+    _blocking_execute(monkeypatch, started, release)
+
+    async def scenario():
+        task = asyncio.create_task(
+            db._persist_record("P::m", _record(1000.0), _state_kwargs())
+        )
+        await _wait_started(started)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert _count_rows(fresh_db._db_path) == 1
+
+
+# ── Shutdown interleaving ──────────────────────────────────────────────────
+
+
+def test_close_waits_for_inflight_write(fresh_db, monkeypatch):
+    """close() must not close the connection under a thread that holds the lock."""
+    monkeypatch.setattr(db, "write_batcher", None)
+    started, release, close_done = threading.Event(), threading.Event(), threading.Event()
+    _blocking_execute(monkeypatch, started, release)
+
+    def writer():
+        asyncio.run(db._persist_record("P::m", _record(1000.0), _state_kwargs()))
+
+    write_thread = threading.Thread(target=writer)
+    write_thread.start()
+    assert started.wait(5)
+
+    def closer():
+        fresh_db.close()
+        close_done.set()
+
+    close_thread = threading.Thread(target=closer)
+    close_thread.start()
+    assert close_done.wait(0.2) is False, "close() ran while a write held the lock"
+
+    release.set()
+    write_thread.join(5)
+    close_thread.join(5)
+    assert close_done.is_set()
+    assert fresh_db._write_conn is None
+    assert _count_rows(fresh_db._db_path) == 1
+
+
+def test_write_after_close_fails_loudly(fresh_db):
+    fresh_db.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        fresh_db.insert_result("P::m", _record(1000.0))
+    with pytest.raises(sqlite3.ProgrammingError):
+        fresh_db.upsert_model_state("P::m", _state_kwargs())
+
+
+# ── Counter semantics ──────────────────────────────────────────────────────
+
+
+def test_counters_identical_through_runtime_and_recompute(fresh_db, monkeypatch):
+    """Final results count, retries do not; success = endpoint reachable."""
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    now = time.time()
+    fixture = [
+        _record(now - 40, test_type="benchmark", available=True, success=True),
+        _record(now - 30, test_type="health", available=True, success=False),
+        _record(now - 20, test_type="benchmark", available=False, success=False,
+                retry_attempt=0),
+        _record(now - 10, test_type="benchmark", available=False, success=False),
+    ]
+
+    runtime_key = "Runtime::counters"
+    model_cache.pop(runtime_key, None)
+    model_cache[runtime_key] = make_cache_entry()
+
+    async def run_runtime():
+        await db.record_result_async(
+            runtime_key, dict(fixture[0]), True, model_cache
+        )
+        await db.record_result_async(
+            runtime_key, dict(fixture[1]), True, model_cache
+        )
+        await db.record_retry_async(runtime_key, dict(fixture[2]), model_cache)
+        await db.record_result_async(
+            runtime_key, dict(fixture[3]), False, model_cache
+        )
+
+    asyncio.run(run_runtime())
+    runtime_counters = (
+        model_cache[runtime_key]["total_tests"],
+        model_cache[runtime_key]["total_success"],
+    )
+    assert runtime_counters == (3, 2)
+
+    recompute_key = "Recompute::counters"
+    model_cache.pop(recompute_key, None)
+    model_cache[recompute_key] = make_cache_entry()
+    db.upsert_model_state(recompute_key, _state_kwargs("unknown", 0, 0))
+    db.commit()
+    for rec in fixture:
+        db.insert_result(recompute_key, dict(rec))
+    db.commit()
+    recomputed = db._recompute_model_state(recompute_key, db._write_conn)
+    db.commit()
+    assert recomputed[:2] == runtime_counters
+
+    db.reconcile_model_state()
+    conn = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        rows = {
+            row[0]: (row[1], row[2])
+            for row in conn.execute(
+                "SELECT model_key, total_tests, total_success FROM model_state"
+            )
+        }
+    finally:
+        conn.close()
+    assert rows[runtime_key] == runtime_counters
+    assert rows[recompute_key] == runtime_counters
+
+    model_cache.pop(runtime_key, None)
+    model_cache.pop(recompute_key, None)
+
+
+# ── Reconcile memory shape ─────────────────────────────────────────────────
+
+
+class _StreamOnlyCursor:
+    """Cursor proxy that fails if a full-table result is materialised."""
+
+    def __init__(self, cursor, sql):
+        self._cursor = cursor
+        self._sql = sql
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        raise AssertionError(f"fetchall() materialised a streaming query: {self._sql}")
+
+
+class _StreamOnlyConnection:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params=()):
+        return _StreamOnlyCursor(self._conn.execute(sql, params), sql)
+
+    def close(self):
+        self._conn.close()
+
+
+def test_reconcile_streams_rows_without_fetchall(fresh_db, monkeypatch):
+    """Reconcile must replay the cursor, not materialise every result row."""
+    reload_config()
+    now = time.time()
+    key = "Replay::ties"
+    rows = [
+        _record(now - 50, available=True, success=True),
+        _record(now - 40, test_type="health", available=False, success=False),
+        _record(now - 30, available=False, success=False, retry_attempt=0),
+        # Equal timestamps: id order decides, matching the previous replay.
+        _record(now - 20, available=False, success=False),
+        _record(now - 20, available=True, success=False),
+        _record(now - 10, available=True, success=True),
+    ]
+    db.upsert_model_state(key, _state_kwargs("unknown", 0, 0))
+    for rec in rows:
+        db.insert_result(key, dict(rec))
+    db.commit()
+
+    db_rows = sqlite3.connect(str(fresh_db._db_path))
+    db_rows.row_factory = sqlite3.Row
+    try:
+        replay = db_rows.execute(
+            "SELECT test_type, available, degraded, retry_attempt FROM test_results "
+            "WHERE model_key = ? ORDER BY ts_epoch ASC, id ASC", (key,)
+        ).fetchall()
+    finally:
+        db_rows.close()
+
+    expected_status, expected_source = "unknown", None
+    expected_tests = expected_success = 0
+    for row in replay:
+        expected_status, expected_source = db._derive_status_from_result(
+            expected_status, expected_source, row["test_type"],
+            bool(row["available"]), bool(row["degraded"]), row["retry_attempt"],
+        )
+        inc_tests, inc_success = db._counter_increments(
+            row["retry_attempt"], bool(row["available"])
+        )
+        expected_tests += inc_tests
+        expected_success += inc_success
+
+    stream_conn = _StreamOnlyConnection(sqlite3.connect(str(fresh_db._db_path)))
+    stream_conn._conn.row_factory = sqlite3.Row
+    monkeypatch.setattr(db, "_read_conn", lambda: stream_conn)
+    monkeypatch.setattr(db, "_return_read_conn", lambda conn, discard=False: conn.close())
+    db.reconcile_model_state()
+
+    assert (expected_status, expected_source) == ("online", None)
+
+    check = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        state = check.execute(
+            "SELECT status, degraded_source, total_tests, total_success "
+            "FROM model_state WHERE model_key = ?", (key,)
+        ).fetchone()
+    finally:
+        check.close()
+    assert state == (expected_status, expected_source, expected_tests, expected_success)
+    assert (expected_tests, expected_success) == (5, 3)
+
+
+# ── Startup bulk-load selection ────────────────────────────────────────────
+
+
+def test_successful_benchmarks_require_success(fresh_db):
+    """A newer reachable-but-failed benchmark must not replace the last success."""
+    db.insert_result("P::m", _record(1000.0, available=True, success=True,
+                                     request_id="older-success"))
+    db.insert_result("P::m", _record(2000.0, available=True, success=False,
+                                     request_id="newer-failure"))
+    db.commit()
+    latest = db.load_all_last_successful_benchmarks()["P::m"]
+    assert latest["request_id"] == "older-success"
+
+
+def test_latest_row_tie_breaks_by_newest_id(fresh_db):
+    """Equal timestamps resolve to the row inserted last, deterministically."""
+    db.insert_result("P::m", _record(1000.0, available=True, success=True,
+                                     request_id="first"))
+    db.insert_result("P::m", _record(1000.0, available=True, success=False,
+                                     request_id="second"))
+    db.commit()
+    latest = db.load_all_last_benchmark_results()["P::m"]
+    assert latest["request_id"] == "second"
+
+
+def test_recent_history_is_bounded_and_oldest_first(fresh_db):
+    """Per-model cap/time window, oldest-first, without a full-table window sort."""
+    reload_config()
+    now = time.time()
+    for i in range(5):
+        db.insert_result("A::m", _record(now - 50 + i * 10, request_id=f"a{i + 1}"))
+    for i in range(2):
+        db.insert_result("B::m", _record(now - 30 + i * 10, request_id=f"b{i + 1}"))
+    db.insert_result(
+        "A::old",
+        _record(now - db.c.recent_history_seconds - 10, request_id="too-old"),
+    )
+    db.commit()
+
+    history = db.load_all_recent_history(limit=3)
+    assert [r["request_id"] for r in history["A::m"]] == ["a3", "a4", "a5"]
+    assert [r["request_id"] for r in history["B::m"]] == ["b1", "b2"]
+    assert "A::old" not in history
+
+
+# ── Migrations: atomicity and one-shot safety ──────────────────────────────
+
+
+def _fresh_schema_conn(path):
+    conn = sqlite3.connect(str(path))
+    conn.executescript(db._SCHEMA_SQL)
+    return conn
+
+
+def test_migration_dml_and_version_commit_atomically(tmp_path, monkeypatch):
+    conn = _fresh_schema_conn(tmp_path / "atomic.db")
+
+    def boom(c):
+        c.execute(
+            "INSERT INTO model_info (model_key, provider, model_id) VALUES ('P::m', 'P', 'm')"
+        )
+        raise RuntimeError("simulated crash between DML and version insert")
+
+    monkeypatch.setattr(migrations, "_MIGRATIONS", [(1, "boom", boom)])
+    with pytest.raises(RuntimeError):
+        migrations.run_migrations(conn)
+
+    assert conn.execute("SELECT COUNT(*) FROM model_info").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 0
+    assert conn.in_transaction is False
+
+    def succeed(c):
+        c.execute(
+            "INSERT INTO model_info (model_key, provider, model_id) VALUES ('P::ok', 'P', 'ok')"
+        )
+
+    monkeypatch.setattr(migrations, "_MIGRATIONS", [(1, "ok", succeed)])
+    migrations.run_migrations(conn)
+    assert conn.execute("SELECT COUNT(*) FROM model_info").fetchone()[0] == 1
+    assert conn.execute(
+        "SELECT COUNT(*) FROM schema_migrations WHERE version = 1"
+    ).fetchone()[0] == 1
+    conn.close()
+
+
+def test_v14_rerun_preserves_real_zeros(tmp_path):
+    """After v14, 0 means "known unsupported"; a re-run must not null it."""
+    conn = _fresh_schema_conn(tmp_path / "supports.db")
+    migrations.run_migrations(conn)
+
+    # Write legitimate zeros *after* the migration first applied.
+    conn.execute(
+        "INSERT INTO model_info (model_key, provider, model_id, "
+        "supports_vision, supports_tools, supports_cache) "
+        "VALUES ('P::m', 'P', 'm', 0, 0, 0)"
+    )
+    conn.execute("DELETE FROM schema_migrations WHERE version = 14")
+    conn.commit()
+
+    migrations.run_migrations(conn)
+    row = conn.execute(
+        "SELECT supports_vision, supports_tools, supports_cache FROM model_info"
+    ).fetchone()
+    assert row == (0, 0, 0)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"
+    ).fetchone()[0] == 1
+    conn.close()
+
+
+def test_v18_rerun_preserves_real_zeros(tmp_path):
+    conn = _fresh_schema_conn(tmp_path / "structured.db")
+    migrations.run_migrations(conn)
+
+    conn.execute(
+        "INSERT INTO model_info (model_key, provider, model_id, "
+        "supports_structured_output) VALUES ('P::m', 'P', 'm', 0)"
+    )
+    conn.execute("DELETE FROM schema_migrations WHERE version = 18")
+    conn.commit()
+
+    migrations.run_migrations(conn)
+    assert conn.execute(
+        "SELECT supports_structured_output FROM model_info"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM schema_migrations WHERE version = 18"
+    ).fetchone()[0] == 1
+    conn.close()
+
+
+def test_v27_rerun_preserves_normalized_thinking(tmp_path):
+    """'enabled' is TEXT; an unguarded re-run would null it as a legacy value."""
+    conn = _fresh_schema_conn(tmp_path / "thinking.db")
+    migrations.run_migrations(conn)
+
+    conn.execute(
+        "INSERT INTO model_info (model_key, provider, model_id, thinking) "
+        "VALUES ('P::m', 'P', 'm', 'enabled')"
+    )
+    conn.execute("DELETE FROM schema_migrations WHERE version = 27")
+    conn.commit()
+
+    migrations.run_migrations(conn)
+    assert conn.execute(
+        "SELECT thinking FROM model_info"
+    ).fetchone()[0] == "enabled"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM schema_migrations WHERE version = 27"
+    ).fetchone()[0] == 1
+    conn.close()
+
+
+# ── Index shape ────────────────────────────────────────────────────────────
+
+
+def test_provider_index_dropped_and_replay_index_kept(fresh_db):
+    conn = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        names = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='test_results'"
+            )
+        }
+    finally:
+        conn.close()
+    assert "idx_results_provider_ts" not in names
+    assert "idx_results_model_ts_asc" in names
+
+
+def test_replay_order_uses_ascending_index(fresh_db):
+    for i in range(100):
+        fresh_db.insert_result("P::m", _record(1000.0 + i))
+    fresh_db.commit()
+    plan = fresh_db._write_conn.execute(
+        "EXPLAIN QUERY PLAN SELECT model_key, test_type, available, degraded, retry_attempt "
+        "FROM test_results ORDER BY model_key ASC, ts_epoch ASC, id ASC"
+    ).fetchall()
+    detail = " ".join(row[-1] for row in plan)
+    assert "idx_results_model_ts_asc" in detail
+    assert "TEMP B-TREE" not in detail.upper()
+
+
+# ── Transaction failure boundaries (multi-statement writers) ───────────────
+
+
+class _StatementFailingConnection:
+    """Proxy that raises on a chosen statement, after earlier ones executed."""
+
+    def __init__(self, conn, fail_on):
+        self._conn = conn
+        self._fail_on = fail_on
+        self._failed = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, sql, params=()):
+        if not self._failed and self._fail_on(sql):
+            self._failed = True
+            raise sqlite3.OperationalError("simulated disk I/O error")
+        return self._conn.execute(sql, params)
+
+
+class _CommitFailingConnection:
+    """Proxy whose first commit() fails after the rows were executed."""
+
+    def __init__(self, conn, failures=1):
+        self._conn = conn
+        self._remaining = failures
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def commit(self):
+        if self._remaining > 0:
+            self._remaining -= 1
+            raise sqlite3.OperationalError("simulated disk I/O error")
+        return self._conn.commit()
+
+
+class _PartialExecutemanyConnection:
+    """Proxy that applies the first row of executemany(), then fails."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def executemany(self, sql, seq):
+        rows = list(seq)
+        self._conn.executemany(sql, rows[:1])
+        raise sqlite3.OperationalError("simulated disk I/O error")
+
+
+def _table_count(path, table):
+    conn = sqlite3.connect(str(path))
+    try:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_failed_commit_rolls_back_and_a_retried_batch_does_not_duplicate(fresh_db, monkeypatch):
+    """A commit() failure left the transaction open; flush requeued and duplicated."""
+    reload_config()
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    batcher.add("P::m1", _record(1000.0, request_id="m1"), _state_kwargs())
+    batcher.add("P::m2", _record(1001.0, request_id="m2"), _state_kwargs())
+    monkeypatch.setattr(db, "_write_conn", _CommitFailingConnection(fresh_db._write_conn))
+
+    async def scenario():
+        await batcher.flush()
+        # An unrelated later commit on the same connection must publish nothing.
+        db.upsert_provider("P")
+        assert _count_rows(fresh_db._db_path) == 0
+        await batcher.flush()
+
+    asyncio.run(scenario())
+    assert _count_rows(fresh_db._db_path) == 2
+    conn = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        assert [r[0] for r in conn.execute(
+            "SELECT request_id FROM test_results ORDER BY request_id"
+        )] == ["m1", "m2"]
+    finally:
+        conn.close()
+
+
+def test_delete_removed_entries_failure_rolls_back_every_table(fresh_db, monkeypatch):
+    """A failing second DELETE used to leave both models deleted for readers."""
+    db.insert_result("Gone::a", _record(1000.0))
+    db.insert_result("Gone::b", _record(1001.0))
+    db.upsert_model_state("Gone::a", _state_kwargs())
+    db.upsert_model_state("Gone::b", _state_kwargs())
+    db.commit()
+
+    monkeypatch.setattr(
+        db, "_write_conn",
+        _StatementFailingConnection(
+            fresh_db._write_conn,
+            lambda sql: sql.startswith("DELETE FROM audit_results"),
+        ),
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        db.delete_removed_entries(set(), set())
+
+    assert _table_count(fresh_db._db_path, "model_state") == 2
+    assert _table_count(fresh_db._db_path, "test_results") == 2
+
+
+def test_delete_old_results_failure_keeps_retained_rows(fresh_db, monkeypatch):
+    """The DELETE ran before the first_ts_epoch UPDATE failed; rollback must undo it."""
+    db.insert_result("P::m", _record(1000.0))
+    db.commit()
+    monkeypatch.setattr(
+        db, "_write_conn",
+        _StatementFailingConnection(
+            fresh_db._write_conn,
+            lambda sql: sql.startswith("UPDATE model_state"),
+        ),
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        db.delete_old_results(2000.0)
+    assert _table_count(fresh_db._db_path, "test_results") == 1
+
+
+def test_reconcile_failure_keeps_previous_status(fresh_db, monkeypatch):
+    """Reconcile's bulk reset ran before the per-model update failed."""
+    db.insert_result("P::m", _record(1000.0, available=True, success=True))
+    db.upsert_model_state("P::m", _state_kwargs("error", 9, 0))
+    db.commit()
+
+    monkeypatch.setattr(
+        db, "_write_conn",
+        _StatementFailingConnection(
+            fresh_db._write_conn,
+            lambda sql: sql.startswith("UPDATE model_state SET status = ?"),
+        ),
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        db.reconcile_model_state()
+
+    conn = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        assert conn.execute(
+            "SELECT status, total_tests FROM model_state WHERE model_key = 'P::m'"
+        ).fetchone() == ("error", 9)
+    finally:
+        conn.close()
+
+
+def test_set_archived_failure_archives_nothing(fresh_db, monkeypatch):
+    """A half-applied executemany must not archive only some requested models."""
+    monkeypatch.setattr(db, "_write_conn", _PartialExecutemanyConnection(fresh_db._write_conn))
+    with pytest.raises(sqlite3.OperationalError):
+        db.set_archived({"A::m", "B::m"}, True, "manual")
+    assert db.load_all_archived() == {}
+
+
+def test_prune_trailing_failures_failure_keeps_deleted_history(fresh_db, monkeypatch):
+    """The trailing DELETE ran before the recompute UPDATE failed."""
+    db.insert_result("P::m", _record(1000.0, available=True, success=True))
+    db.insert_result("P::m", _record(2000.0, available=False, success=False))
+    db.upsert_model_state("P::m", _state_kwargs())
+    db.commit()
+
+    monkeypatch.setattr(
+        db, "_write_conn",
+        _StatementFailingConnection(
+            fresh_db._write_conn,
+            lambda sql: sql.startswith("UPDATE model_state SET total_tests"),
+        ),
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        db.prune_trailing_failures({"P::m"})
+    assert _table_count(fresh_db._db_path, "test_results") == 2
+
+
+# ── Startup bulk-load shape ────────────────────────────────────────────────
+
+
+def test_load_all_last_returns_one_newest_row_per_model_without_rn(fresh_db):
+    """The ROW_NUMBER window scanned every row; per-model LIMIT 1 must agree."""
+    db.insert_result("A::m", _record(1000.0, request_id="a-old"))
+    db.insert_result("A::m", _record(2000.0, request_id="a-new"))
+    db.insert_result("B::m", _record(3000.0, test_type="health", request_id="b-health"))
+    db.insert_result("C::m", _record(4000.0, request_id="c-first"))
+    db.insert_result("C::m", _record(4000.0, request_id="c-second"))
+    db.commit()
+
+    results = db.load_all_last_results()
+    assert set(results) == {"A::m", "B::m", "C::m"}
+    assert results["A::m"]["request_id"] == "a-new"
+    assert results["B::m"]["request_id"] == "b-health"
+    assert results["C::m"]["request_id"] == "c-second"
+    assert all("rn" not in row for row in results.values())
+
+    benchmarks = db.load_all_last_benchmark_results()
+    assert set(benchmarks) == {"A::m", "C::m"}
+    assert benchmarks["C::m"]["request_id"] == "c-second"
+
+    plan = " ".join(
+        row[-1] for row in fresh_db._write_conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM test_results "
+            "WHERE model_key = ? AND test_type = ? "
+            "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+            ("A::m", "benchmark"),
+        )
+    )
+    assert "TEMP B-TREE" not in plan.upper()
+
+
+def test_recent_history_row_shape_satisfies_every_consumer(fresh_db):
+    """recent_history is a projection; every RAM consumer must still find its keys.
+
+    Consumers: calc_uptime_pct (available, retry_attempt, ts_epoch), bench_only
+    and compute_trends (test_type, retry_attempt, degraded, tps, ttft_ms,
+    stall_count, raw_p99_itl_ms, effective_itl_tail_ratio, chunk_token_ratio,
+    consistency_score, speed_score, available, ts_epoch), range_scores, the RAM
+    chart bucket path, notifications (success, tps, ttft_ms), and
+    _sync_cache_after_prune (success, error, ttft_ms). last_test is loaded in
+    full from its own per-model query, so critical_metrics stays out.
+    """
+    from backend.stats import (
+        bench_only,
+        cached_card_buckets,
+        compute_trends,
+        find_critical_metrics,
+        range_scores,
+    )
+
+    reload_config()
+    now = time.time()
+    for i in range(8):
+        db.insert_result("P::hist", _record(
+            now - 80 + i * 10, tps=5.0 if i == 0 else 40.0 + i * 10,
+            ttft_ms=321.0, stall_count=20 if i == 0 else 2,
+            raw_p99_itl_ms=600.0 if i == 0 else 55.0,
+            effective_itl_tail_ratio=2.5, chunk_token_ratio=1.5,
+            consistency_score=80.0 + i, speed_score=77.0,
+            raw_median_itl_ms=100.0, raw_max_itl_ms=5000.0,
+            chunk_token_cv=2.0, burst_arrival_pct=60.0,
+            critical_metrics=["tps"], request_id=f"fin{i}",
+        ))
+    db.insert_result("P::hist", _record(
+        now - 10, test_type="health", available=False, success=False,
+        request_id="health", error="HTTP 500",
+    ))
+    db.insert_result("P::hist", _record(
+        now - 5, tps=999.0, retry_attempt=0, retry_total=1,
+    ))
+    db.commit()
+
+    rows = db.load_all_recent_history(limit=50)["P::hist"]
+    final = next(r for r in rows if r.get("request_id") == "fin0")
+    assert "critical_metrics" not in final
+    assert {
+        "ts_epoch", "test_type", "available", "success", "degraded",
+        "tps", "ttft_ms", "stall_count", "raw_p99_itl_ms",
+        "raw_median_itl_ms", "raw_max_itl_ms",
+        "effective_itl_tail_ratio", "chunk_token_ratio",
+        "chunk_token_cv", "burst_arrival_pct",
+        "consistency_score", "speed_score", "request_id",
+    } <= set(final)
+    assert "tps" in find_critical_metrics(final)
+
+    finals = bench_only(rows)
+    assert [r.get("request_id") for r in finals] == [f"fin{i}" for i in range(8)]
+    assert compute_trends(finals)["tps"]["direction"] == "improving"
+    assert range_scores({}, finals)["consistency"] == 83.5
+
+    entry = make_cache_entry(recent_history=rows, _scores_version=1)
+    buckets = cached_card_buckets(entry)
+    assert sum(b["count"] for b in buckets["shared"]) == 8
+
+    health = next(r for r in rows if r.get("request_id") == "health")
+    assert health["success"] is False
+    assert health["error"] == "HTTP 500"
+
+
+def test_pruned_last_test_is_reloaded_in_full(fresh_db):
+    """last_test must keep its full field set after the trimmed history prune."""
+    reload_config()
+    now = time.time()
+    db.insert_result("P::prune", _record(
+        now - 20, available=True, success=True, critical_metrics=["tps"],
+        request_id="last-success",
+    ))
+    db.insert_result("P::prune", _record(now - 10, available=False, success=False))
+    db.upsert_model_state("P::prune", _state_kwargs())
+    db.commit()
+
+    key = "P::prune"
+    model_cache[key] = make_cache_entry(
+        recent_history=db.load_all_recent_history(limit=50)[key],
+    )
+    try:
+        db.prune_trailing_failures({key})
+        last_test = model_cache[key]["last_test"]
+        assert last_test["request_id"] == "last-success"
+        assert last_test["critical_metrics"] == ["tps"]
+        assert "timestamp" in last_test
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── Failed write + cancellation ────────────────────────────────────────────
+
+
+def test_cancelled_failed_write_rolls_cache_counters_back(fresh_db, monkeypatch):
+    """A failed write used to leave cache counters ahead of the durable state."""
+    reload_config()
+    monkeypatch.setattr(db, "write_batcher", None)
+
+    async def failed_drain(fn, *args):
+        return False, True
+
+    monkeypatch.setattr(db, "_await_write", failed_drain)
+    key = "P::cancel"
+    model_cache.pop(key, None)
+    model_cache[key] = make_cache_entry()
+    model_cache[key]["testing_benchmark"] = True
+    try:
+        async def scenario():
+            with pytest.raises(asyncio.CancelledError):
+                await db.record_result_async(
+                    key, _record(1000.0), True, model_cache,
+                )
+
+        asyncio.run(scenario())
+        entry = model_cache[key]
+        assert (entry["total_tests"], entry["total_success"]) == (0, 0)
+        assert entry["recent_history"] == []
+        assert entry["status"] == "unknown"
+        # The test is over even though its durable write failed.
+        assert entry["testing_benchmark"] is False
+        assert _count_rows(fresh_db._db_path) == 0
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_close_refuses_reentrancy_and_bounds_a_wedged_writer(fresh_db, monkeypatch):
+    """RLock let a lock-holding thread close mid-transaction and hang shutdown."""
+    db._write_lock.acquire()
+    try:
+        with pytest.raises(RuntimeError):
+            db.close()
+        assert db._write_conn is not None
+    finally:
+        db._write_lock.release()
+
+    monkeypatch.setattr(db, "_CLOSE_LOCK_TIMEOUT_SECS", 0.05)
+    held, release = threading.Event(), threading.Event()
+
+    def holder():
+        with db._write_lock:
+            held.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert held.wait(5)
+    try:
+        with pytest.raises(RuntimeError):
+            db.close()
+    finally:
+        release.set()
+        thread.join(5)
+    assert db._write_conn is not None
+
+

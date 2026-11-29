@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-29T00:00:00Z",
+  "title": "Design System: ModelWatcher",
+  "extensions": {
+    "colorMeta": {
+      "console-blue": { "role": "primary", "displayName": "Console Blue", "canonical": "#3b82f6" },
+      "console-blue-strong": { "role": "primary", "displayName": "Console Blue Strong", "canonical": "#2563eb" },
+      "radar-cyan": { "role": "secondary", "displayName": "Radar Cyan", "canonical": "#0891b2" },
+      "pulse-aqua": { "role": "tertiary", "displayName": "Pulse Aqua", "canonical": "#0d9488" },
+      "signal-green": { "role": "neutral", "displayName": "Signal Green", "canonical": "#15803d" },
+      "signal-amber": { "role": "neutral", "displayName": "Signal Amber", "canonical": "#b45309" },
+      "signal-red": { "role": "neutral", "displayName": "Signal Red", "canonical": "#b91c1c" },
+      "signal-red-critical": { "role": "neutral", "displayName": "Critical Red", "canonical": "#991b1b" },
+      "field-navy": { "role": "neutral", "displayName": "Field Navy", "canonical": "#0c1220" },
+      "paper": { "role": "neutral", "displayName": "Paper", "canonical": "#f8fafc" }
+    },
+    "typographyMeta": {
+      "headline": { "displayName": "Headline", "purpose": "App name and modal model name. Never larger than 18px." },
+      "title": { "displayName": "Title", "purpose": "Metric values, provider names, section heads." },
+      "body": { "displayName": "Body", "purpose": "Descriptions, settings labels, history text." },
+      "label": { "displayName": "Label", "purpose": "Metric labels and table headers, uppercase 10px." },
+      "data": { "displayName": "Data", "purpose": "Any number that can change; tabular figures." }
+    },
+    "shadows": [
+      { "name": "card-rest", "value": "0 1px 3px rgba(0,0,0,.06), 0 1px 2px rgba(0,0,0,.04)", "purpose": "Every model card and static panel." },
+      { "name": "card-hover", "value": "0 8px 30px rgba(0,0,0,.12)", "purpose": "Pointer hover lift, 150ms ease-out." },
+      { "name": "panel", "value": "0 20px 60px rgba(0,0,0,.15)", "purpose": "Dialogs, popovers, the notification sheet." }
+    ],
+    "motion": [
+      { "name": "ease-out", "value": "cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "Default state transitions." },
+      { "name": "testing-pulse", "value": "border-angle 2s linear infinite", "purpose": "The single loop animation, while a benchmark runs." }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "score-visible", "value": "420px" },
+      { "name": "desktop", "value": "1024px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Model card",
+      "kind": "card",
+      "refersTo": "card-model",
+      "description": "One endpoint: name, model id, capability badges, four metric tiles, sparkline.",
+      "html": "<div class=\"ds-card\"><div class=\"ds-card-head\"><div><div class=\"ds-card-name\">Qwen3 32B</div><div class=\"ds-card-id\">qwen3-32b</div></div><div class=\"ds-score\">C 82 · S 74 · R 91</div></div><div class=\"ds-tiles\"><div class=\"ds-tile\"><div class=\"ds-tile-label\">TTFT</div><div class=\"ds-tile-value\">0.42<span class=\"ds-unit\">s</span></div></div><div class=\"ds-tile\"><div class=\"ds-tile-label\">TPS</div><div class=\"ds-tile-value\">84.1<span class=\"ds-unit\">t/s</span></div></div><div class=\"ds-tile\"><div class=\"ds-tile-label\">P99 ITL</div><div class=\"ds-tile-value\">31<span class=\"ds-unit\">ms</span></div></div><div class=\"ds-tile\"><div class=\"ds-tile-label\">Uptime</div><div class=\"ds-tile-value\">99.5<span class=\"ds-unit\">%</span></div></div></div></div>",
+      "css": ".ds-card { background: #141c2b; border: 1px solid rgba(51,65,85,.5); border-radius: 12px; padding: 12px 12px 0; box-shadow: 0 1px 3px rgba(6,10,22,.25); color: #e2e8f0; font-family: Inter, system-ui, sans-serif; transition: transform .15s cubic-bezier(.16,1,.3,1), box-shadow .15s; } .ds-card:hover { transform: translateY(-2px); box-shadow: 0 8px 30px rgba(6,10,22,.55); } .ds-card-head { display: flex; justify-content: space-between; gap: 8px; } .ds-card-name { font-size: 14px; font-weight: 600; } .ds-card-id { font-size: 12px; color: #94a3b8; font-variant-numeric: tabular-nums; } .ds-score { font-size: 11px; color: #94a3b8; white-space: nowrap; } .ds-tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; margin-top: 10px; }"
+    },
+    {
+      "name": "Metric tile",
+      "kind": "custom",
+      "description": "Label above a value with its unit one step smaller; the height never changes when a value is missing.",
+      "html": "<div class=\"ds-tile\"><div class=\"ds-tile-label\">TPS</div><div class=\"ds-tile-value\">84.1<span class=\"ds-unit\">t/s</span></div></div>",
+      "css": ".ds-tile { background: #141c2b; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; text-align: center; font-family: Inter, system-ui, sans-serif; } .ds-tile-label { font-size: 10px; font-weight: 500; letter-spacing: .05em; text-transform: uppercase; color: #55606f; margin-bottom: 2px; } .ds-tile-value { font-size: 16px; font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; color: #0f172a; } .ds-unit { font-size: 12px; font-weight: 400; color: #5b6676; margin-left: 2px; }"
+    },
+    {
+      "name": "Badge chip",
+      "kind": "chip",
+      "description": "Capability, status, or score chip. Status chips always carry a glyph and a word.",
+      "html": "<div class=\"ds-chips\"><span class=\"ds-chip\">Vision, Tools, JSON</span><span class=\"ds-chip ds-chip-degraded\">\u26a0 Degraded</span><span class=\"ds-chip ds-chip-offline\">\u2717 Offline</span></div>",
+      "css": ".ds-chips { display: flex; gap: 6px; flex-wrap: wrap; font-family: Inter, system-ui, sans-serif; } .ds-chip { display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 11px; font-weight: 500; color: #334155; background: #ffffff; white-space: nowrap; } .ds-chip-degraded { color: #b45309; border-color: #b45309; background: rgba(180,83,9,.12); } .ds-chip-offline { color: #b91c1c; border-color: #b91c1c; background: rgba(185,28,28,.12); }"
+    },
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The single action style: enable notifications, apply a date range, send a test push.",
+      "html": "<button class=\"ds-btn-primary\">Enable notifications</button>",
+      "css": ".ds-btn-primary { background: #2563eb; color: #ffffff; border: none; border-radius: 8px; padding: 8px 14px; font-family: Inter, system-ui, sans-serif; font-size: 13px; font-weight: 600; cursor: pointer; transition: filter .15s, box-shadow .15s; } .ds-btn-primary:hover { filter: brightness(.92); } .ds-btn-primary:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; } .ds-btn-primary:disabled { opacity: .5; cursor: not-allowed; }"
+    },
+    {
+      "name": "Chart view pill",
+      "kind": "button",
+      "description": "Segmented control above every chart. 24px minimum height on desktop, 32px on mobile.",
+      "html": "<div class=\"ds-pills\"><button class=\"ds-pill active\">TPS</button><button class=\"ds-pill\">ITL</button><button class=\"ds-pill\">Scores</button></div>",
+      "css": ".ds-pills { display: inline-flex; gap: 3px; font-family: Inter, system-ui, sans-serif; } .ds-pill { background: none; border: 1px solid #cbd5e1; border-radius: 6px; color: #55606f; font-size: 11px; line-height: 1; padding: 6px 8px; min-height: 24px; cursor: pointer; transition: color .15s, border-color .15s; } .ds-pill:hover { color: #0f172a; } .ds-pill.active { color: #2563eb; border-color: #2563eb; } .ds-pill:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }"
+    },
+    {
+      "name": "Notification toast",
+      "kind": "custom",
+      "description": "Top-right transient alert; the only surface with a colored accent bar, and it uses a glyph rather than color alone.",
+      "html": "<div class=\"ds-toast\"><span class=\"ds-toast-icon\">\u2715</span><div><div class=\"ds-toast-title\">OpenAI \u2013 gpt-4o \u2013 Offline</div><div class=\"ds-toast-body\">Connection timed out</div></div></div>",
+      "css": ".ds-toast { display: flex; gap: 8px; align-items: flex-start; width: 320px; padding: 10px 12px; border-radius: 12px; background: #1e293b; border: 1px solid rgba(51,65,85,.6); box-shadow: 0 20px 60px rgba(6,10,22,.55); color: #e2e8f0; font-family: Inter, system-ui, sans-serif; } .ds-toast-icon { color: #f87171; font-size: 12px; line-height: 18px; } .ds-toast-title { font-size: 12px; font-weight: 600; } .ds-toast-body { font-size: 11px; color: #94a3b8; margin-top: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Radar Room",
+    "overview": "The product is an instrument, not a magazine. It should feel like a quiet control room at night: dark field, a few precise lights, every number legible at arm's length, and nothing on screen competing with the measurement. The neon eye and radar sweep in the mark are the origin of the whole language: dark surfaces, cyan and aqua signals, thin structure lines, and glow used only where something is live. Density is deliberate. This is an Operate surface: the operator scans dozens of models per visit, so the card is a compact readout and the modal is the only place detail expands. Expression lives in precision: tabular numerals, exact units, tier colors that mean the same thing everywhere, and one authored motion moment (the testing pulse) rather than entrance effects on every block. Light mode is a first-class theme, not an inversion: paper-white surfaces, darker status hues that hold AA contrast on white, and the same tier semantics. Nothing in the UI may be understandable only by hue; every status carries a glyph or a word.",
+    "keyCharacteristics": [
+      "Deep navy field with paper-white counterpart; both at equal fidelity.",
+      "Cyan/aqua as signal color, never as decoration.",
+      "Four-metric card rhythm; detail only on demand.",
+      "Tabular numerals and explicit units on every value.",
+      "One live-state animation; everything else is instant."
+    ],
+    "rules": [
+      { "name": "The Signal Rarity Rule", "body": "Cyan, aqua, and blue are reserved for measurement and interaction. If a surface is colored and nothing is being measured or clicked, it is wrong.", "section": "colors" },
+      { "name": "The Two-Theme Rule", "body": "Every color decision is made twice and verified in both themes. A token that only works on navy is unfinished.", "section": "colors" },
+      { "name": "The Unit Always Shows Rule", "body": "A bare number is a bug. 45.2 is not TPS; 45.2 t/s is. Units attach to the value, not to the label.", "section": "typography" },
+      { "name": "The Tabular Rule", "body": "Any number rendered in a list, card, or table uses tabular figures, so updates never shift layout.", "section": "typography" },
+      { "name": "The Earned Glow Rule", "body": "A glow means something is happening: online, degraded, error, archived, or testing. If the state is not live, the surface is flat.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do show the unit on every value, styled one step smaller than the number.",
+      "Do use tabular numerals for every changing number.",
+      "Do keep the four-metric card rhythm; add detail in the modal, not the card.",
+      "Do verify both themes and the 360 px breakpoint before calling a UI change done.",
+      "Do pair every status color with a glyph and an accessible name.",
+      "Do keep tap targets at 32 px minimum and dialogs focus-trapped with focus return."
+    ],
+    "donts": [
+      "Don't add a second accent hue for decoration; cyan and aqua mean measurement.",
+      "Don't use gradient text, glass panels, or colored halos as ornament.",
+      "Don't nest cards or wrap a card in another bordered container.",
+      "Don't hide a metric tile or collapse its height when a value is missing.",
+      "Don't animate entrances on scroll or repeat the same fade on every section.",
+      "Don't ship a color-only signal; color blindness and monochrome screens exist.",
+      "Don't load fonts or libraries from a third-party CDN; vendor and self-host."
+    ]
+  }
+}

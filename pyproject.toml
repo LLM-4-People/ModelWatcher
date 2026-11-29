@@ -1,0 +1,26 @@
+[tool.pytest.ini_options]
+testpaths = ["scripts/tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "integration: requires a reachable ModelWatcher instance (set MW_INTEGRATION_URL)",
+]
+filterwarnings = [
+    "error::RuntimeWarning",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RUF"]
+ignore = [
+    # Fought by the codebase's compact style; these are style-only.
+    "E501",   # line length is handled by the formatter, not every literal
+    "RUF001", # ambiguous unicode in comments/labels is intentional (×, ⚠, ✓)
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"backend/migrations.py" = ["B007"]  # migration loops are intentionally simple

@@ -110,9 +110,47 @@ async def _probe_request(client, url: str, headers: dict, body: dict, timeout: f
         return None, None
 
 
+def _probe_failure_reason(statuses: list[int]) -> str:
+    """Describe a probe run that received no response at all.
+
+    Only HTTP status codes are included - never exception text or URLs, which
+    can carry provider account identifiers.
+    """
+    if statuses:
+        return "no probe responses (HTTP " + ", ".join(str(s) for s in statuses) + ")"
+    return "no probe responses"
+
+
+def _response_exposes_reasoning_fields(resp: dict, is_anthropic: bool) -> bool:
+    """Whether a parsed response has the shape needed for a thinking verdict.
+
+    ``False`` is only reported when a real response was inspected and carried
+    no reasoning field. A response without an inspectable message/content
+    shape proves nothing and must leave thinking undecided (``None``).
+    """
+    if not isinstance(resp, dict):
+        return False
+    if is_anthropic:
+        content = resp.get("content")
+        return isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") in ("text", "thinking")
+            for block in content
+        )
+    choices = resp.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        return isinstance(choices[0].get("message"), dict)
+    return False
+
+
 async def _probe_tools(client, base_url: str, headers: dict, model_id: str,
                        timeout: float, max_tokens: int, is_anthropic: bool,
-                       token_param: str) -> tuple[bool | None, dict | None]:
+                       token_param: str) -> tuple[bool | None, dict | None, int | None]:
+    """Detect tool calling. Absence is "not observed" (None), never False.
+
+    A tool-capable model can legitimately answer the probe in prose, so a
+    response without a tool call is not evidence that tools are unsupported.
+    Only an observed tool call asserts support.
+    """
     if is_anthropic:
         body = {
             "model": model_id,
@@ -120,7 +158,7 @@ async def _probe_tools(client, base_url: str, headers: dict, model_id: str,
             "tools": [_ANTHROPIC_BASIC_TOOL],
             "messages": [{"role": "user", "content": "What time is it?"}],
         }
-        resp, _ = await _probe_request(client, f"{base_url}/messages", headers, body, timeout)
+        resp, status = await _probe_request(client, f"{base_url}/messages", headers, body, timeout)
     else:
         body = {
             "model": model_id,
@@ -128,21 +166,21 @@ async def _probe_tools(client, base_url: str, headers: dict, model_id: str,
             "tools": [_BASIC_TOOL],
         }
         _apply_token_params(body, max_tokens, token_param)
-        resp, _ = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
+        resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
     if resp is None:
-        return None, None
+        return None, None, status
     if is_anthropic:
         content = resp.get("content", [])
         for block in content:
             if isinstance(block, dict) and block.get("type") == "tool_use":
-                return True, resp
-        return False, resp
+                return True, resp, status
+        return None, resp, status
     tool_calls = None
     choices = resp.get("choices")
     if isinstance(choices, list) and choices:
         msg = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
         tool_calls = msg.get("tool_calls")
-    return bool(tool_calls), resp
+    return (True if tool_calls else None), resp, status
 
 
 def _vision_response_text(resp: dict, is_anthropic: bool) -> str:
@@ -175,7 +213,7 @@ def _vision_response_text(resp: dict, is_anthropic: bool) -> str:
 
 async def _probe_vision(client, base_url: str, headers: dict, model_id: str,
                         timeout: float, max_tokens: int, is_anthropic: bool,
-                        token_param: str) -> tuple[bool | None, dict | None]:
+                        token_param: str) -> tuple[bool | None, dict | None, int | None]:
     prompt = "Read the text in this image. Output only the text, nothing else."
     if is_anthropic:
         body = {
@@ -189,7 +227,7 @@ async def _probe_vision(client, base_url: str, headers: dict, model_id: str,
                 ],
             }],
         }
-        resp, _ = await _probe_request(client, f"{base_url}/messages", headers, body, timeout)
+        resp, status = await _probe_request(client, f"{base_url}/messages", headers, body, timeout)
     else:
         body = {
             "model": model_id,
@@ -202,13 +240,13 @@ async def _probe_vision(client, base_url: str, headers: dict, model_id: str,
             }],
         }
         _apply_token_params(body, max_tokens, token_param)
-        resp, _ = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
+        resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
     if resp is None:
-        return None, None
+        return None, None, status
     text = _vision_response_text(resp, is_anthropic)
     if _VISION_SECRET.lower() in text:
-        return True, resp
-    return False, resp
+        return True, resp, status
+    return False, resp, status
 
 
 def _looks_like_json(text: str) -> bool:
@@ -221,7 +259,7 @@ def _looks_like_json(text: str) -> bool:
 
 async def _probe_json_mode(client, base_url: str, headers: dict, model_id: str,
                            timeout: float, max_tokens: int, is_anthropic: bool,
-                           token_param: str) -> tuple[bool | None, dict | None]:
+                           token_param: str) -> tuple[bool | None, dict | None, int | None]:
     if is_anthropic:
         body = {
             "model": model_id,
@@ -248,18 +286,18 @@ async def _probe_json_mode(client, base_url: str, headers: dict, model_id: str,
         resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
     if resp is None:
         if status is not None and 400 <= status < 500:
-            return False, None
-        return None, None
+            return False, None, status
+        return None, None, status
     if is_anthropic:
         blocks = resp.get("content", [])
         has_tool = any(b.get("type") == "tool_use" for b in blocks if isinstance(b, dict))
         has_json = any(b.get("type") == "text" and _looks_like_json(b.get("text", "")) for b in blocks if isinstance(b, dict))
-        return has_tool or has_json, resp
+        return has_tool or has_json, resp, status
     try:
         content = resp.get("choices", [{}])[0].get("message", {}).get("content", "")
-        return _looks_like_json(content), resp
+        return _looks_like_json(content), resp, status
     except (IndexError, KeyError, TypeError):
-        return False, resp
+        return False, resp, status
 
 
 def _detect_reasoning(resp: dict, is_anthropic: bool = False) -> str | None:
@@ -399,36 +437,45 @@ async def run_probe_test(model_key: str) -> dict:
     supports_tools = None
     supports_vision = None
     supports_json = None
-    thinking = None
+    detected_reasoning = None
     reasoning_field = None
     supports_cache = None
     system_fingerprint = None
     response_meta = {}
     served_model = None
-    probes_attempted = 3
+
     tools_r, vision_r, json_r = await asyncio.gather(
         _probe_tools(client, base, headers, model_id, timeout, max_tokens, is_a, token_param),
         _probe_vision(client, base, headers, model_id, timeout, max_tokens, is_a, token_param),
         _probe_json_mode(client, base, headers, model_id, timeout, max_tokens, is_a, token_param),
         return_exceptions=True,
     )
-    probes_succeeded = sum(1 for r in (tools_r, vision_r, json_r) if not isinstance(r, Exception))
 
     _names = ("tools", "vision", "json_mode")
     _unwrapped = []
-    for _name, _r in zip(_names, (tools_r, vision_r, json_r)):
+    for _name, _r in zip(_names, (tools_r, vision_r, json_r), strict=False):
         if isinstance(_r, Exception):
             log_error(f"Probe {_name} failed for {model_key}", _r)
-            _unwrapped.append((None, None))
+            _unwrapped.append((None, None, None))
         elif isinstance(_r, BaseException):
             raise _r
         else:
             _unwrapped.append(_r)
-    (tools_ok, tools_resp), (vision_ok, vision_resp), (json_ok, json_resp) = _unwrapped
+    (tools_ok, tools_resp, tools_status), (vision_ok, vision_resp, vision_status), \
+        (json_ok, json_resp, json_status) = _unwrapped
+
+    # A probe only "succeeded" when at least one request produced a parsed
+    # response. HTTP errors and transport exceptions leave resp=None, so a
+    # fully failed run cannot be recorded as a successful probe.
+    responses = [r for r in (tools_resp, vision_resp, json_resp) if isinstance(r, dict)]
+    if not responses:
+        statuses = sorted({s for s in (tools_status, vision_status, json_status) if s is not None})
+        result["success"] = False
+        result["error"] = _probe_failure_reason(statuses)
 
     supports_tools = tools_ok
     if tools_resp:
-        thinking = _detect_reasoning(tools_resp, is_a)
+        detected_reasoning = _detect_reasoning(tools_resp, is_a)
         cache_detected = _detect_cache(tools_resp, is_a)
         if cache_detected is not None:
             supports_cache = cache_detected
@@ -446,8 +493,8 @@ async def run_probe_test(model_key: str) -> dict:
 
     supports_json = json_ok
     if json_resp:
-        if thinking is None:
-            thinking = _detect_reasoning(json_resp, is_a)
+        if detected_reasoning is None:
+            detected_reasoning = _detect_reasoning(json_resp, is_a)
         if supports_cache is None:
             cache_detected = _detect_cache(json_resp, is_a)
             if cache_detected is not None:
@@ -470,15 +517,20 @@ async def run_probe_test(model_key: str) -> dict:
 
     elapsed = time.monotonic() - t0
 
-    if probes_attempted > 0 and probes_succeeded == 0:
-        result["success"] = False
-
     result["supports_tools"] = supports_tools
     result["supports_vision"] = supports_vision
     result["supports_structured_output"] = supports_json
     result["supports_cache"] = supports_cache
-    result["thinking"] = bool(thinking) or reasoning_field is not None
-    result["reasoning_field"] = reasoning_field or thinking
+    # No parsed response -> no opinion. A real response that was inspected and
+    # carried no reasoning field is positive evidence of "no reasoning".
+    if detected_reasoning or reasoning_field is not None:
+        thinking_value = True
+    elif any(_response_exposes_reasoning_fields(r, is_a) for r in responses):
+        thinking_value = False
+    else:
+        thinking_value = None
+    result["thinking"] = thinking_value
+    result["reasoning_field"] = reasoning_field or detected_reasoning
     result["system_fingerprint"] = system_fingerprint
     result["response_meta"] = response_meta or None
     result["duration_ms"] = round(elapsed * 1000, 1)

@@ -9,7 +9,7 @@ import { STATUS_DOT, TIER_TEXT, TIER_BG, SCORE_TIERS } from './format.js';
 
 // ── Filter state ──────────────────────────────────────────────────────────
 
-const filter = {
+export const filter = {
   search: '',             // lowercase search query
   status: 'all',          // 'all' | 'online' | 'degraded' | 'offline' | 'archived'
   consistencyRange: 'all', // 'all' | SCORE_TIERS key (e.g. '80', '60', '40', '20', '0')
@@ -31,16 +31,33 @@ const STATUS_DEFS = [
   { key: 'offline',  label: 'Offline',  dot: STATUS_DOT.error },
   { key: 'archived', label: 'Archived', dot: 'bg-surface-400' },
 ];
-// Score range options derived from SCORE_TIERS - exact same boundaries as card colors.
-// Each option is a range [min, max] matching the card's tier system.
-const SCORE_DEFS = [
+// Score range options derived from SCORE_TIERS - the same list scoreColor() walks
+// to pick the card colour. Buckets are half-open [min, max): the upper edge is
+// the next tier's min, so a fractional score (e.g. 79.6) lands in exactly one
+// bucket - the one whose colour it already shows. Inclusive integer bounds
+// (`nextMin - 1`) left a gap: 79.6 matched neither 60-79 nor 80-100.
+export const SCORE_DEFS = [
   { key: 'all', label: 'All', min: null, max: null, tierKey: null },
   ...SCORE_TIERS.map((t, i) => {
-    const upper = i > 0 ? SCORE_TIERS[i - 1].min - 1 : 100;
-    const label = t.min === 0 ? `\u2264${upper}%` : `${t.min}\u2013${upper}%`;
-    return { key: String(t.min), label, min: t.min, max: upper, tierKey: t.key };
+    const max = i > 0 ? SCORE_TIERS[i - 1].min : Infinity;
+    const label = i === 0
+      ? `\u2265${t.min}%`
+      : (t.min === 0 ? `<${max}%` : `${t.min}\u2013<${max}%`);
+    return { key: String(t.min), label, min: t.min, max, tierKey: t.key };
   }),
 ];
+const _SCORE_DEF_BY_KEY = new Map(SCORE_DEFS.map(d => [d.key, d]));
+
+// The single bucket lookup shared by matching and (via tierKey) colour. Returns
+// null for values outside the 0-100 contract so they never match a range filter.
+export function scoreBucketFor(value) {
+  if (value == null || typeof value !== 'number' || !Number.isFinite(value)) return null;
+  for (const def of SCORE_DEFS) {
+    if (def.min == null) continue;
+    if (value >= def.min && value < def.max) return def;
+  }
+  return null;
+}
 const SCORE_METRICS = [
   { key: 'consistencyRange', label: 'Consistency', scoreKey: 'consistency', tabKey: 'consistency' },
   { key: 'speedRange',       label: 'Speed',       scoreKey: 'speed',       tabKey: 'speed' },
@@ -97,27 +114,39 @@ function _matchesSearch(entry) {
   return filter.search.split(/\s+/).filter(Boolean).every(t => h.includes(t));
 }
 
-function _matchesStatus(entry, metrics) {
-  if (filter.status === 'all') return true;
-  if (filter.status === 'archived') return !!entry.archived;
+function _matchesStatusValue(entry, metrics, value) {
+  if (value === 'all') return true;
+  if (value === 'archived') return !!entry.archived;
   // Non-archived statuses: exclude archived models
   if (entry.archived) return false;
   const s = metrics?.status || 'unknown';
-  if (filter.status === 'offline') return s === 'error' || s === 'unknown';
-  return s === filter.status;
+  if (value === 'offline') return s === 'error' || s === 'unknown';
+  return s === value;
+}
+
+function _matchesStatus(entry, metrics) {
+  return _matchesStatusValue(entry, metrics, filter.status);
+}
+
+function _matchesScoreRange(metrics, scoreKey, rangeKey) {
+  if (rangeKey === 'all') return true;
+  const def = _SCORE_DEF_BY_KEY.get(rangeKey);
+  if (!def || def.min == null) return true; // unknown legacy key - ignore, don't hide
+  // Bucket identity is the predicate: scoreBucketFor() partitions the range, so
+  // a value can satisfy at most one score option (and it is the colour's tier).
+  return scoreBucketFor(metrics?.scores?.[scoreKey]) === def;
+}
+
+function _matchesScoreFilters(metrics, skipFilterKey = null) {
+  for (const m of SCORE_METRICS) {
+    if (m.key === skipFilterKey) continue;
+    if (!_matchesScoreRange(metrics, m.scoreKey, filter[m.key])) return false;
+  }
+  return true;
 }
 
 function _matchesScore(metrics) {
-  const sc = metrics?.scores;
-  for (const m of SCORE_METRICS) {
-    const rangeKey = filter[m.key];
-    if (rangeKey === 'all') continue;
-    const def = SCORE_DEFS.find(d => d.key === rangeKey);
-    if (!def || def.min == null) continue;
-    const v = sc?.[m.scoreKey];
-    if (v == null || v < def.min || v > def.max) return false;
-  }
-  return true;
+  return _matchesScoreFilters(metrics);
 }
 
 function _parseParamB(s) {
@@ -132,27 +161,39 @@ function _parseParamB(s) {
   return n; // in billions
 }
 
-function _matchesSpecs(entry) {
-  if (filter.context !== 'all') {
-    const ctx = entry.context_window;
-    if (ctx == null) return false;
-    if (filter.context === '0-64k')    { if (ctx >= 64000) return false; }
-    else if (filter.context === '64k-262k') { if (ctx < 64000 || ctx >= 262000) return false; }
-    else if (filter.context === '262k-1m')  { if (ctx < 262000 || ctx >= 1000000) return false; }
-    else if (filter.context === 'gte1m')    { if (ctx <= 1000000) return false; }
-  }
-  if (filter.paramSize !== 'all') {
-    const p = _parseParamB(entry.param_count);
-    if (p == null) return false;
-    if (filter.paramSize === 'lt70')    { if (p >= 70) return false; }
-    if (filter.paramSize === '70-235')  { if (p < 70 || p >= 235) return false; }
-    if (filter.paramSize === '235-500') { if (p < 235 || p >= 500) return false; }
-    if (filter.paramSize === 'gt500')   { if (p < 500) return false; }
-  }
-  for (const cap of filter.caps) {
+function _matchesContextValue(entry, value) {
+  if (value === 'all') return true;
+  const ctx = entry.context_window;
+  if (ctx == null) return false;
+  if (value === '0-64k')      return ctx < 64000;
+  if (value === '64k-262k')   return ctx >= 64000 && ctx < 262000;
+  if (value === '262k-1m')    return ctx >= 262000 && ctx < 1000000;
+  if (value === 'gte1m')      return ctx > 1000000;
+  return true;
+}
+
+function _matchesParamValue(entry, value) {
+  if (value === 'all') return true;
+  const p = _parseParamB(entry.param_count);
+  if (p == null) return false;
+  if (value === 'lt70')    return p < 70;
+  if (value === '70-235')  return p >= 70 && p < 235;
+  if (value === '235-500') return p >= 235 && p < 500;
+  if (value === 'gt500')   return p >= 500;
+  return true;
+}
+
+function _matchesCapsSet(entry, caps) {
+  for (const cap of caps) {
     if (!entry[cap]) return false;
   }
   return true;
+}
+
+function _matchesSpecs(entry) {
+  return _matchesContextValue(entry, filter.context)
+    && _matchesParamValue(entry, filter.paramSize)
+    && _matchesCapsSet(entry, filter.caps);
 }
 
 function _entryMatches(entry) {
@@ -206,13 +247,17 @@ export function applyFilter() {
     const card = document.getElementById('card-' + slug(entry.id));
     if (!card) continue; // deferred/collapsed provider - section visibility already set above
     const wasHidden = card.hidden;
-    card.hidden = !match;
+    // `hidden` is an attribute reflection: writing it dirties layout even when
+    // the value is unchanged, and applyFilter runs on every WS flush.
+    if (wasHidden !== !match) card.hidden = !match;
     if (match && wasHidden) _newlyVisibleProviders.add(entry.provider);
   }
 
   for (const provider of state.providerOrder) {
     const section = document.getElementById('section-' + slug(provider));
-    if (section) section.hidden = !sectionVisible[provider];
+    if (!section) continue;
+    const nextHidden = !sectionVisible[provider];
+    if (section.hidden !== nextHidden) section.hidden = nextHidden;
   }
 
   // After visibility changes, trigger chart init for cards now near viewport.
@@ -222,6 +267,7 @@ export function applyFilter() {
   if (_newlyVisibleProviders.size) refreshVisibleCharts();
 
   _updateCount(visible, total);
+  _updateEmptyState(visible, total);
   _updateChips();
   _updateDisabledOptions();
 }
@@ -385,6 +431,22 @@ function _updateCount(visible, total) {
   footer.hidden = !active;
 }
 
+function _updateEmptyState(visible, total) {
+  const el = document.getElementById('filter-empty');
+  if (!el) return;
+  // Keep the skeleton as the loading state; only explain a settled empty result.
+  const loading = !!document.getElementById('skeleton');
+  const show = !loading && visible === 0 && (total === 0 || filterActive());
+  el.hidden = !show;
+  if (!show) return;
+  const title = el.querySelector('div');
+  const clear = document.getElementById('filter-empty-clear');
+  if (title) {
+    title.textContent = total === 0 ? 'No models configured' : 'No models match these filters';
+  }
+  if (clear) clear.hidden = total === 0 || !filterActive();
+}
+
 function _updateChips() {
   const container = document.getElementById('filter-chips');
   if (!container) return;
@@ -424,44 +486,130 @@ function _updateChips() {
   ).join(''));
 }
 
+// ── Per-dimension option counts (memoized) ────────────────────────────────
+// Counting each option by re-running the whole predicate matrix costs
+// O(options × models) per call - 21 × 100 with a single active dimension - and
+// frame.js runs applyFilter on every WS flush. Instead, count one dimension's
+// options in a single pass over the entries that satisfy the *other*
+// dimensions, and memoize on (data version, dimension, other-dimension
+// signature). The cache has one owner and is cleared by invalidateFilterCache().
+
+const _OPTION_COUNTS_CACHE_MAX = 128;
+const _optionCountsCache = new Map();
+const _SCORE_METRIC_BY_FILTER_KEY = new Map(SCORE_METRICS.map(m => [m.key, m]));
+
+let _dataSig = null;
+let _dataVer = 0;
+
+// Every field the predicates read. A change bumps the data version, so stale
+// counts can never be reused after a metrics/registry update.
+const _DATA_CAP_KEYS = CAP_DEFS.map(d => d.key);
+
+function _dataSignature() {
+  const parts = [];
+  for (const e of state.models) {
+    const m = state.metrics[e.id];
+    const sc = m?.scores;
+    parts.push(e.id, e.name, e.provider, e.model_id,
+      e.archived ? 1 : 0, e.context_window ?? '', e.param_count ?? '');
+    for (const k of _DATA_CAP_KEYS) parts.push(e[k] ? 1 : 0);
+    parts.push(m?.status || '', sc?.consistency ?? '', sc?.speed ?? '', sc?.reliability ?? '');
+  }
+  return parts.join('\u0001');
+}
+
+function _dataVersion() {
+  const sig = _dataSignature();
+  if (sig !== _dataSig) { _dataSig = sig; _dataVer++; }
+  return _dataVer;
+}
+
+function _otherDimsSignature(dimId) {
+  const parts = [`search:${filter.search}`, `caps:${[...filter.caps].sort().join(',')}`];
+  if (dimId !== 'status')    parts.push(`status:${filter.status}`);
+  if (dimId !== 'context')   parts.push(`context:${filter.context}`);
+  if (dimId !== 'paramSize') parts.push(`paramSize:${filter.paramSize}`);
+  for (const m of SCORE_METRICS) {
+    if (m.key !== dimId) parts.push(`${m.key}:${filter[m.key]}`);
+  }
+  return parts.join('\u0001');
+}
+
+function _dimensionOptions(dimId) {
+  if (dimId === 'status')    return STATUS_DEFS.map(d => d.key).filter(k => k !== 'all');
+  if (dimId === 'context')   return CONTEXT_DEFS.map(d => d.key).filter(k => k !== 'all');
+  if (dimId === 'paramSize') return PARAM_DEFS.map(d => d.key).filter(k => k !== 'all');
+  if (dimId === 'caps')      return CAP_DEFS.map(d => d.key);
+  return SCORE_DEFS.map(d => d.key).filter(k => k !== 'all'); // score metric dimension
+}
+
+function _matchesExcept(entry, dimId) {
+  const m = state.metrics[entry.id];
+  if (!_matchesSearch(entry)) return false;
+  if (dimId !== 'status' && !_matchesStatusValue(entry, m, filter.status)) return false;
+  if (!_matchesScoreFilters(m, _SCORE_METRIC_BY_FILTER_KEY.has(dimId) ? dimId : null)) return false;
+  if (dimId !== 'context' && !_matchesContextValue(entry, filter.context)) return false;
+  if (dimId !== 'paramSize' && !_matchesParamValue(entry, filter.paramSize)) return false;
+  if (dimId !== 'caps' && !_matchesCapsSet(entry, filter.caps)) return false;
+  return true;
+}
+
+function _dimensionOptionMatches(dimId, entry, value) {
+  if (dimId === 'status')    return _matchesStatusValue(entry, state.metrics[entry.id], value);
+  if (dimId === 'context')   return _matchesContextValue(entry, value);
+  if (dimId === 'paramSize') return _matchesParamValue(entry, value);
+  if (dimId === 'caps')      return !!entry[value];
+  const metric = _SCORE_METRIC_BY_FILTER_KEY.get(dimId);
+  return metric ? _matchesScoreRange(state.metrics[entry.id], metric.scoreKey, value) : true;
+}
+
+function _optionCounts(version, dimId) {
+  const key = `${version}\u0000${dimId}\u0000${_otherDimsSignature(dimId)}`;
+  const cached = _optionCountsCache.get(key);
+  if (cached) return cached;
+  const options = _dimensionOptions(dimId);
+  const counts = new Map();
+  for (const entry of state.models) {
+    if (!_matchesExcept(entry, dimId)) continue;
+    for (const value of options) {
+      if (_dimensionOptionMatches(dimId, entry, value)) {
+        counts.set(value, (counts.get(value) || 0) + 1);
+      }
+    }
+  }
+  if (_optionCountsCache.size >= _OPTION_COUNTS_CACHE_MAX) {
+    _optionCountsCache.delete(_optionCountsCache.keys().next().value); // oldest entry
+  }
+  _optionCountsCache.set(key, counts);
+  return counts;
+}
+
 // ── Grey out filter options that would show zero models ───────────────────
-// For each option, temporarily swap that one filter dimension and count
-// matches. O(options × models) - ~27 × 31 = 837 evaluations, sub-millisecond.
-
-function _countWithOverride(key, value) {
-  const saved = filter[key];
-  filter[key] = value;
-  let count = 0;
-  for (const entry of state.models) {
-    if (_entryMatches(entry)) count++;
-  }
-  filter[key] = saved;
-  return count;
-}
-
-function _countWithCap(capKey) {
-  filter.caps.add(capKey);
-  let count = 0;
-  for (const entry of state.models) {
-    if (_entryMatches(entry)) count++;
-  }
-  filter.caps.delete(capKey);
-  return count;
-}
 
 function _setBtnDisabled(btn, disabled) {
   if (!btn) return;
+  // Re-renders are frequent; skip the class/attribute writes when unchanged.
+  if (btn.dataset.filterDisabled === String(disabled)) return;
+  btn.dataset.filterDisabled = String(disabled);
   btn.classList.toggle('filter-disabled', disabled);
   btn.setAttribute('aria-disabled', String(disabled));
 }
 
 function _updateDisabledOptions() {
+  const version = _dataVersion();
+  const byDim = new Map();
+  const countFor = (dimId, value) => {
+    let counts = byDim.get(dimId);
+    if (!counts) { counts = _optionCounts(version, dimId); byDim.set(dimId, counts); }
+    return counts.get(value) || 0;
+  };
+
   // Status: skip "all" (always available) and current selection
   for (const d of STATUS_DEFS) {
     if (d.key === 'all' || d.key === filter.status) continue;
     _setBtnDisabled(
       document.querySelector(`#filter-status [data-status="${d.key}"]`),
-      _countWithOverride('status', d.key) === 0
+      countFor('status', d.key) === 0
     );
   }
 
@@ -471,7 +619,7 @@ function _updateDisabledOptions() {
     if (d.key === 'all' || d.key === filter[activeMetric.key]) continue;
     _setBtnDisabled(
       document.querySelector(`#filter-score-range [data-score="${d.key}"]`),
-      _countWithOverride(activeMetric.key, d.key) === 0
+      countFor(activeMetric.key, d.key) === 0
     );
   }
 
@@ -480,7 +628,7 @@ function _updateDisabledOptions() {
     if (d.key === 'all' || d.key === filter.context) continue;
     _setBtnDisabled(
       document.querySelector(`#filter-ctx [data-ctx="${d.key}"]`),
-      _countWithOverride('context', d.key) === 0
+      countFor('context', d.key) === 0
     );
   }
 
@@ -489,7 +637,7 @@ function _updateDisabledOptions() {
     if (d.key === 'all' || d.key === filter.paramSize) continue;
     _setBtnDisabled(
       document.querySelector(`#filter-param [data-param="${d.key}"]`),
-      _countWithOverride('paramSize', d.key) === 0
+      countFor('paramSize', d.key) === 0
     );
   }
 
@@ -501,7 +649,7 @@ function _updateDisabledOptions() {
     }
     _setBtnDisabled(
       document.querySelector(`#filter-caps [data-cap="${d.key}"]`),
-      _countWithCap(d.key) === 0
+      countFor('caps', d.key) === 0
     );
   }
 }
@@ -681,12 +829,19 @@ export function initFilter() {
   _renderScoreSegments();
   _syncUI();
   _wireEvents();
+  // The empty-state panel is a sibling of the filter bar, so its button cannot be
+  // reached by the bar's delegated click handler.
+  document.getElementById('filter-empty-clear')?.addEventListener('click', _clearAll);
   bar.hidden = false;
   applyFilter();
   logInfo(logTag('Filter', '\u2192', 'Init'));
 }
 
-// Invalidate haystack cache when model list changes (called from dom.js if needed)
+// Invalidate derived caches when the model list changes (called from dom.js).
+// This is the single clearing point for the search haystacks and the memoized
+// option counts; the counts also key on the data version, so a metrics update
+// invalidates them without another path.
 export function invalidateFilterCache() {
   _haystacks = null;
+  _optionCountsCache.clear();
 }

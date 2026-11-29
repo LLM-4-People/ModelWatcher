@@ -45,8 +45,8 @@ export const STATUS_DOT = {
 
 export const FRESHNESS_TIERS = [
   { label: 'Fresh', dot: 'bg-text-muted', text: 'text-text-secondary' },
-  { label: 'Aging', dot: 'bg-warn-400', text: 'text-warn-400' },
-  { label: 'Stale', dot: 'bg-danger-400', text: 'text-danger-400' },
+  { label: 'Aging', dot: 'bg-warn-400', text: 'text-tier-warn' },
+  { label: 'Stale', dot: 'bg-danger-400', text: 'text-tier-danger' },
 ];
 
 const FRESHNESS_TEXT = FRESHNESS_TIERS.map(t => t.text);
@@ -162,19 +162,34 @@ export function trendArrow(trend) {
 
 export function trendColor(trend) {
   if (!trend?.direction) return '';
-  if (trend.direction === 'improving') return 'text-success-400';
-  if (trend.direction === 'degrading') return 'text-danger-400';
+  if (trend.direction === 'improving') return 'text-tier-success';
+  if (trend.direction === 'degrading') return 'text-tier-danger';
   return 'text-text-muted';
 }
+
+// Decimals per trend unit (backend/stats.py _TREND_UNITS). A coarser display
+// would print a real change as zero: score deltas arrive rounded to 1 decimal,
+// native-unit deltas to 2. Unknown units use the native precision rather than
+// hiding a nonzero change.
+const _TREND_UNIT_DECIMALS = {
+  pts: 1,
+  pp: 1,
+  ms: 2,
+  't/s': 2,
+  '\u00d7': 2,
+  s: 2,
+};
+const _TREND_DEFAULT_DECIMALS = 2;
 
 export function trendDelta(trend) {
   if (!trend?.direction) return '';
   const unit = trend.unit || '';
   const val = trend.change || 0;
-  const formatted = unit === 'pts' || unit === 'pp' ? fmtNum(val, 0) : fmtNum(val, 1);
+  const dec = _TREND_UNIT_DECIMALS[unit] ?? _TREND_DEFAULT_DECIMALS;
+  const formatted = fmtNum(val, dec);
   if (trend.direction === 'improving') return `+${formatted} ${unit}`.trim();
   if (trend.direction === 'degrading') return `-${formatted} ${unit}`.trim();
-  return `\u00b10.0 ${unit}`.trim();
+  return `\u00b1${formatted} ${unit}`.trim();
 }
 
 export function fmtCritical(metric, value, formattedText) {
@@ -393,7 +408,7 @@ const _LABEL_COLORS = { tps: '#22d3ee', ttft: '#a78bfa', uptime: '#fb923c', tail
 
 export function metricCellHTML({ label, tipKey, colorVar, valueCls, valueHTML, id, mode = 'card', extra = '', wrapperCls: wrapperOverride = '' }) {
   const isCard = mode === 'card';
-  const _baseWrapperCls = isCard ? '' : 'bg-overlay rounded-lg p-2';
+  const _baseWrapperCls = isCard ? '' : 'bg-raised rounded-lg p-2 border border-border-subtle';
   const wrapperCls = wrapperOverride || _baseWrapperCls;
   const valSizeCls = 'text-base';
   const labelSpacing = 'mb-0.5';

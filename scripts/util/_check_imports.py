@@ -1,15 +1,52 @@
-"""Check backend modules for circular import risks."""
+"""Verify the backend import graph invariants.
+
+Checks, in order:
+
+1. No cycle exists among **top-level** backend imports. A cycle only becomes a
+   runtime risk when it is formed at module load time; imports inside functions
+   exist precisely to break those cycles, so they are reported but not fatal.
+2. The shared leaf modules never import another backend module at load time, so
+   every module can depend on them without creating a cycle.
+3. Nothing imports the composition root (``main``).
+4. Route modules (``routes``, ``push_routes``) do not import each other. Shared
+   helpers belong in ``http_utils``, which both import.
+
+``from backend import a, b`` binds ``backend.a`` and ``backend.b``, so those
+aliases are expanded before the rules run; otherwise that form is invisible to
+every check even though it creates the same edges as ``import backend.a``.
+
+Usage: ``python3 scripts/util/_check_imports.py [backend-dir]``. The optional
+directory lets tests run the gate against a throwaway copy of the package.
+
+Exits 1 when any invariant fails, so CI can gate on it.
+"""
 import ast
 import os
+import sys
 
-BACKEND_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "backend")
+
+def _resolve_backend_dir():
+    """Return the package to inspect: explicit argv[1], else ../backend."""
+    if len(sys.argv) > 1:
+        return os.path.abspath(sys.argv[1])
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "backend",
+    )
+
+
+BACKEND_DIR = _resolve_backend_dir()
 MODULES = sorted(
     f[:-3] for f in os.listdir(BACKEND_DIR)
     if f.endswith(".py") and f != "__init__.py"
 )
 
+LEAF_MODULES = frozenset({"state", "batch", "http_utils"})
+ROOT_MODULE = "main"
+ROUTE_MODULES = frozenset({"routes", "push_routes"})
 
-def find_parent_function(tree, target_node):
+
+def _parent_function(tree, target_node):
     """Return the name of the function containing target_node, or None."""
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -20,177 +57,165 @@ def find_parent_function(tree, target_node):
 
 
 def extract_imports(module_name):
-    """Extract top-level and lazy backend imports from a module."""
+    """Return (top_level, lazy) backend imports as (line, target[, function])."""
     filepath = os.path.join(BACKEND_DIR, module_name + ".py")
-    with open(filepath) as f:
-        source = f.read()
-    tree = ast.parse(source)
+    with open(filepath, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=filepath)
 
-    top_level = []  # [(line, target_module)]
-    lazy = []       # [(line, function_name, target_module)]
-
+    top_level = []
+    lazy = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                modname = alias.name
-                if modname.startswith("backend."):
-                    parts = modname.split(".")
-                    if len(parts) >= 2 and parts[1] in MODULES:
-                        parent = find_parent_function(tree, node)
-                        if parent:
-                            lazy.append((node.lineno, parent, parts[1]))
-                        else:
-                            top_level.append((node.lineno, parts[1]))
-        elif isinstance(node, ast.ImportFrom):
-            if node.module and node.module.startswith("backend."):
-                parts = node.module.split(".")
-                if len(parts) >= 2 and parts[1] in MODULES:
-                    parent = find_parent_function(tree, node)
-                    if parent:
-                        lazy.append((node.lineno, parent, parts[1]))
-                    else:
-                        top_level.append((node.lineno, parts[1]))
-
+            targets = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module == "backend":
+            # `from backend import routes, stats` binds backend.routes and
+            # backend.stats; skipping the aliases made these edges invisible.
+            targets = [
+                f"backend.{alias.name}"
+                for alias in node.names
+                if alias.name != "*"
+            ]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            targets = [node.module]
+        else:
+            continue
+        for modname in targets:
+            if not modname.startswith("backend."):
+                continue
+            parts = modname.split(".")
+            if len(parts) < 2 or parts[1] not in MODULES:
+                continue
+            parent = _parent_function(tree, node)
+            if parent:
+                lazy.append((node.lineno, parent, parts[1]))
+            else:
+                top_level.append((node.lineno, parts[1]))
     return top_level, lazy
 
 
-# Documented dependency chain (earlier <- later)
-CHAIN = [
-    "state",
-    "security", "prompts", "websocket", "metrics", "middleware",
-    "ping", "stats", "model_info",
-    "validation", "favicons", "models", "db",
-    "streaming", "push_routes", "notifications", "routes",
-    "scheduler", "config",
-    "main",
-]
+def find_cycles(graph):
+    """Return strongly connected components with more than one node (Tarjan)."""
+    index = {}
+    low = {}
+    on_stack = {}
+    stack = []
+    cycles = []
+    counter = [0]
 
-CHAIN_RANK = {name: i for i, name in enumerate(CHAIN)}
+    def strongconnect(node):
+        index[node] = low[node] = counter[0]
+        counter[0] += 1
+        stack.append(node)
+        on_stack[node] = True
+        for neighbour in graph.get(node, ()):
+            if neighbour not in index:
+                strongconnect(neighbour)
+                low[node] = min(low[node], low[neighbour])
+            elif on_stack.get(neighbour):
+                low[node] = min(low[node], index[neighbour])
+        if low[node] == index[node]:
+            component = []
+            while True:
+                member = stack.pop()
+                on_stack[member] = False
+                component.append(member)
+                if member == node:
+                    break
+            if len(component) > 1:
+                cycles.append(sorted(component))
+
+    for node in graph:
+        if node not in index:
+            strongconnect(node)
+    return cycles
 
 
 def main():
-    print("=" * 80)
-    print("BACKEND CIRCULAR IMPORT ANALYSIS")
-    print("=" * 80)
-    print()
+    print("=" * 78)
+    print("BACKEND IMPORT GRAPH")
+    print("=" * 78)
 
-    all_top = {}  # module -> [(line, target)]
-    all_lazy = {}  # module -> [(line, func, target)]
-
+    top_by_module = {}
+    lazy_by_module = {}
     for mod in MODULES:
-        top, lazy = extract_imports(mod)
-        all_top[mod] = top
-        all_lazy[mod] = lazy
+        top_by_module[mod], lazy_by_module[mod] = extract_imports(mod)
 
-    # --- Top-level imports ---
-    print("TOP-LEVEL BACKEND IMPORTS (module load time)")
-    print("-" * 80)
-    violations = []
+    graph = {mod: [target for _, target in top_by_module[mod]] for mod in MODULES}
+
+    print("\nTOP-LEVEL BACKEND IMPORTS (module load time)")
+    print("-" * 78)
     for mod in MODULES:
-        if not all_top[mod]:
-            continue
-        rank = CHAIN_RANK.get(mod, -1)
-        for line, target in all_top[mod]:
-            target_rank = CHAIN_RANK.get(target, -1)
-            direction = "OK" if rank > target_rank else "VIOLATION"
-            if direction == "VIOLATION":
-                violations.append((mod, line, target))
-            print(f"  {mod:20s} -> {target:20s}  (line {line:4d})  "
-                  f"[{mod}#{rank} -> {target}#{target_rank}]  {direction}")
+        for line, target in top_by_module[mod]:
+            print(f"  {mod:18s} -> {target:18s} (line {line})")
 
-    print()
-    print("LAZY IMPORTS (inside functions)")
-    print("-" * 80)
-    for mod in MODULES:
-        if not all_lazy[mod]:
-            continue
-        rank = CHAIN_RANK.get(mod, -1)
-        for line, func, target in all_lazy[mod]:
-            target_rank = CHAIN_RANK.get(target, -1)
-            legit = "legit" if rank < target_rank else "UNNECESSARY"
-            print(f"  {mod:20s} -> {target:20s}  (line {line:4d}, in {func}())  "
-                  f"[{mod}#{rank} -> {target}#{target_rank}]  {legit}")
-    print()
-
-    # --- Circular import detection ---
-    print("CIRCULAR IMPORT RISK ANALYSIS")
-    print("-" * 80)
-
-    # Build graph from top-level imports only
-    graph = {}
-    for mod in MODULES:
-        graph[mod] = [target for _, target in all_top[mod]]
-
-    # Detect cycles via DFS
-    def find_cycles(graph):
-        visited = set()
-        rec_stack = set()
-        cycles = []
-
-        def dfs(node, path):
-            visited.add(node)
-            rec_stack.add(node)
-            for neighbor in graph.get(node, []):
-                if neighbor not in visited:
-                    dfs(neighbor, path + [neighbor])
-                elif neighbor in rec_stack:
-                    # Found a cycle
-                    cycle_start = path.index(neighbor)
-                    cycle = path[cycle_start:] + [neighbor]
-                    cycles.append(cycle)
-            rec_stack.discard(node)
-
-        for node in graph:
-            if node not in visited:
-                dfs(node, [node])
-
-        return cycles
+    failures = []
 
     cycles = find_cycles(graph)
+    print("\nCYCLES (top-level)")
+    print("-" * 78)
     if cycles:
-        print("  CIRCULAR IMPORTS DETECTED:")
         for cycle in cycles:
-            print(f"    {' -> '.join(cycle)}")
+            print(f"  FAIL  cycle: {' -> '.join(cycle)}")
+            failures.append(f"import cycle among {', '.join(cycle)}")
     else:
-        print("  No circular imports at module load time.")
+        print("  ok    none")
 
-    print()
+    print("\nLEAF MODULES HAVE NO BACKEND IMPORTS")
+    print("-" * 78)
+    for mod in sorted(LEAF_MODULES):
+        if mod not in top_by_module:
+            continue
+        if top_by_module[mod]:
+            print(f"  FAIL  {mod} imports "
+                  f"{', '.join(sorted({t for _, t in top_by_module[mod]}))}")
+            failures.append(f"{mod} must not import backend modules")
+        else:
+            print(f"  ok    {mod}")
 
-    # --- Violations ---
-    if violations:
-        print("DEPENDENCY CHAIN VIOLATIONS")
-        print("-" * 80)
-        for mod, line, target in violations:
-            rank = CHAIN_RANK.get(mod, -1)
-            target_rank = CHAIN_RANK.get(target, -1)
-            print(f"  {mod} (rank {rank}) imports {target} (rank {target_rank}) "
-                  f"at top level (line {line})")
-            print(f"    -> {target} appears EARLIER in the chain, "
-                  f"but {mod} imports it at load time")
-            print(f"    -> This means {mod} depends on {target}, "
-                  f"but {target} should not depend on {mod}")
+    print("\nCOMPOSITION ROOT IS NOT IMPORTED")
+    print("-" * 78)
+    importers = sorted(m for m in MODULES if ROOT_MODULE in graph[m])
+    if importers:
+        print(f"  FAIL  imported by {', '.join(importers)}")
+        failures.extend(f"{m} imports {ROOT_MODULE}" for m in importers)
     else:
-        print("No dependency chain violations found.")
+        print(f"  ok    nothing imports {ROOT_MODULE}")
 
-    print()
-    print("=" * 80)
-    print("SUMMARY")
-    print("=" * 80)
-    print(f"  Modules analyzed: {len(MODULES)}")
-    print(f"  Top-level import violations: {len(violations)}")
-    print(f"  Circular imports: {len(cycles)}")
+    print("\nROUTE MODULES ARE INDEPENDENT")
+    print("-" * 78)
+    peer_edges = [
+        (mod, target)
+        for mod in sorted(ROUTE_MODULES)
+        if mod in graph
+        for target in graph[mod]
+        if target in ROUTE_MODULES and target != mod
+    ]
+    if peer_edges:
+        for mod, target in peer_edges:
+            print(f"  FAIL  {mod} -> {target} (use http_utils)")
+            failures.append(f"{mod} imports peer route module {target}")
+    else:
+        print("  ok    no route-to-route imports")
 
-    # Count lazy imports per module
-    lazy_counts = {}
+    print("\nLAZY IMPORTS (inside functions, cycle breakers)")
+    print("-" * 78)
+    total_lazy = 0
     for mod in MODULES:
-        lazy_counts[mod] = len(all_lazy[mod])
-    lazy_modules = {m: c for m, c in lazy_counts.items() if c > 0}
-    if lazy_modules:
-        print(f"  Lazy imports (break cycles): {sum(lazy_modules.values())} "
-              f"in {len(lazy_modules)} modules")
-        for m, c in lazy_modules.items():
-            print(f"    {m}: {c} lazy import(s)")
+        for line, func, target in lazy_by_module[mod]:
+            total_lazy += 1
+            print(f"  {mod:18s} -> {target:18s} (line {line}, in {func}())")
+    if not total_lazy:
+        print("  none")
+
+    print("\n" + "=" * 78)
+    if failures:
+        print(f"RESULT: FAIL ({len(failures)} violation(s))")
+        for failure in failures:
+            print(f"  - {failure}")
+        return 1
+    print(f"RESULT: PASS ({len(MODULES)} modules, {total_lazy} lazy imports)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

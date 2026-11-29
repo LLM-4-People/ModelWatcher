@@ -253,7 +253,7 @@ color_thresholds:
     thresholds: [2.0, 4.0, 10, 25, 0]
   chunk_token_ratio:
     higher_is_better: false
-    # ≤1.5: Excellent (token-by-token), <3.0: Good (mild batching), <5.0: OK (moderate), <8.0: Bad (severe), else: Critical (broken)
+    # <1.5: Excellent (token-by-token), <3.0: Good (mild batching), <5.0: OK (moderate), <8.0: Bad (severe), else: Critical (broken)
     # Tokens per SSE delivery. Ratio × ITL = perceived inter-chunk interval.
     # At 25ms ITL: 1.5=37ms(instant), 3=75ms(borderline), 5=125ms(stuttery), 8+=200ms+(broken)
     thresholds: [1.5, 3.0, 5.0, 8.0, 0]

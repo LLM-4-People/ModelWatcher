@@ -2,7 +2,7 @@
 // Multiple WS messages for different models within one frame collapse into one flush.
 import { state } from './state.js';
 import { slug } from './utils.js';
-import { updateProviderCounts, updateCardDOM, updateTimeAgoLabels } from './dom.js';
+import { updateFleetSummary, updateProviderCounts, updateCardDOM, updateTimeAgoLabels } from './dom.js';
 import { updateStatusLegend } from './help.js';
 import { updateChartForModel } from './chart.js';
 import { updateModalIfNeeded } from './modal-loader.js';
@@ -40,8 +40,16 @@ function _flush() {
   _d.checkLines = false;
   _d.modal = null;
 
-  if (summary) updateStatusLegend();
-  if (providers) updateProviderCounts();
+  if (summary) { updateStatusLegend(); updateFleetSummary(); }
+  if (providers) {
+    // Refresh only the providers whose model changed; a full refresh rewrote
+    // every provider header on every result message.
+    if (models.size) {
+      for (const id of models) updateProviderCounts(id);
+    } else {
+      updateProviderCounts();
+    }
+  }
   for (const id of models) {
     if (document.getElementById(`card-${slug(id)}`)) updateCardDOM(id);
   }

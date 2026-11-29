@@ -138,10 +138,38 @@ const _BENCH_ACC_DETAIL = BENCH_COLS.filter(c => c.tier2);
 const _HEALTH_ACC_SUMMARY = new Set(HEALTH_COLS.filter(c => !c.tier2).map(c => c.id));
 const _HEALTH_ACC_DETAIL = HEALTH_COLS.filter(c => c.tier2);
 
-export function _showTier2() { return _historyTab === 'health' || localStorage.getItem('mw_table_cols') === '1'; }
+function _tier2VisibleNow() {
+  return _historyTab === 'health' || localStorage.getItem('mw_table_cols') === '1';
+}
+function _colsFor(tab, showTier2) {
+  const cols = tab === 'health' ? HEALTH_COLS : BENCH_COLS;
+  return showTier2 ? cols : cols.filter(c => !c.tier2);
+}
+
+// A sort column is only meaningful while it is an active (visible) column of
+// the current tab. `time` is always active.
+function _sortIsActive(showTier2) {
+  if (_sortCol === 'time') return true;
+  return _colsFor(_historyTab, showTier2).some(c => c.sort === _sortCol);
+}
+
+// Column-visibility owner: the "+ Columns" toggle only writes localStorage, so
+// the transition is observed here (the single place that decides tier-2
+// visibility). Hiding the sorted tier-2 column must drop the sort to time/desc,
+// otherwise requests keep `sort=-p99` and _loadMoreHTML() suppresses pagination.
+let _tier2Visible = null;
+export function _showTier2() {
+  const visible = _tier2VisibleNow();
+  if (_tier2Visible !== null && _tier2Visible !== visible && !_sortIsActive(visible)) {
+    _sortCol = 'time';
+    _sortDir = 'desc';
+  }
+  _tier2Visible = visible;
+  return visible;
+}
+
 function _activeCols() {
-  const cols = _historyTab === 'health' ? HEALTH_COLS : BENCH_COLS;
-  return _showTier2() ? cols : cols.filter(c => !c.tier2);
+  return _colsFor(_historyTab, _showTier2());
 }
 function _colSpan() { return _activeCols().length; }
 
@@ -338,7 +366,17 @@ export function _activeHistory() {
 }
 
 export function getHistoryTab() { return _historyTab; }
-export function _setHistoryTab(tab) { _historyTab = tab; }
+
+// Tab-switch owner for the sort rule: a tab switch always restarts at
+// time/desc (the previous tab's column may not exist here) and invalidates any
+// in-flight page so a stale response cannot land in the new tab.
+export function _setHistoryTab(tab) {
+  _historyTab = tab;
+  _sortCol = 'time';
+  _sortDir = 'desc';
+  _histSeq++;
+  _loadingMore = false;
+}
 export function getBenchmarkHistory() { return _benchmarkHistory; }
 export function getHealthTableRows() { return _healthTableRows; }
 
@@ -459,10 +497,13 @@ export function _loadMoreHistory() {
   const history = _activeHistory();
   const before = history.length ? history[history.length - 1].ts_epoch : null;
   if (before == null) return;
+  // Same sequence as _fetchInitialHistory: a refetch (new range, sort, or tab)
+  // supersedes this page. A stale page must not append rows or touch _hasMore.
+  const seq = _histSeq;
   _loadingMore = true;
   const testType = isHealth ? 'health' : 'benchmark';
   fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, null, null, null).then(data => {
-    if (!data || _openModelKey !== modelId) return;
+    if (!data || _openModelKey !== modelId || _histSeq !== seq) { _loadingMore = false; return; }
     const newRows = data.history || [];
     if (isHealth) {
       _hasMoreHealth = data.has_more || false;
@@ -499,6 +540,7 @@ export function resetHistoryState() {
   _hasMoreHealth = false;
   _loadingMore = false;
   _historyTab = 'benchmark';
+  _tier2Visible = null;
   _okTipSeq = 0;
   _collapsedDays.clear();
   _sortCol = 'time';
@@ -513,4 +555,5 @@ export function resetHistoryForOpen() {
   _hasMoreHealth = false;
   _loadingMore = false;
   _historyTab = 'benchmark';
+  _tier2Visible = null;
 }

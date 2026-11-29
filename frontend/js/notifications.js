@@ -75,7 +75,7 @@ function _loadNotifSettings() {
     }
     const enabledAt = localStorage.getItem('mw_notif_enabled_at');
     if (enabledAt) state._notifEnabledAt = enabledAt;
-    if (localStorage.getItem('mw_notif_local') === '1' && typeof Notification !== 'undefined' && Notification.permission === 'granted') state._notifyLocal = true;
+    if (localStorage.getItem('mw_notif_local') === '1' && _HAS_NOTIFICATION && _notifPermission() === 'granted') state._notifyLocal = true;
   } catch (e) { logError(logTag('Notif', '←', 'Error', 'SettingsLoad'), e); }
 }
 
@@ -117,6 +117,15 @@ function _getClientId() {
     localStorage.setItem(LS.CLIENT_ID, id);
   }
   return id;
+}
+
+// Auth secret of the active subscription in the same base64url form the
+// subscribe path persisted: PushSubscription.toJSON() is the encoder that
+// produced the stored keys.auth, so reusing it keeps the proof byte-identical.
+function _pushAuthKey() {
+  const sub = window._pushSub;
+  if (!sub || typeof sub.toJSON !== 'function') return '';
+  try { return sub.toJSON()?.keys?.auth || ''; } catch (e) { logError(logTag('Push', '←', 'Error', 'AuthKey'), e); return ''; }
 }
 
 // --- Shared post-mutation sync ---
@@ -207,15 +216,15 @@ async function _syncPushPrefs() {
   if (!window._pushSub) return;
   const cid = _getClientId();
   try {
-    const body = { prefs: buildNotifPrefs(), client_id: cid };
-    if (window._pushSub) body.endpoint = window._pushSub.endpoint;
+    const body = { prefs: buildNotifPrefs(), client_id: cid, auth: _pushAuthKey() };
+    body.endpoint = window._pushSub.endpoint;
     const res = await api('/api/push/preferences', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
     if (res === null) logWarn(logTag('Push', '←', 'Warn', 'PrefsSyncFailed'));
-    else if (res?.updated > 0) logDebug(logTag('Push', '←', 'Sync', `${res.updated} sub(s) updated`));
+    else logDebug(logTag('Push', '←', 'Sync', 'prefs synced'));
   } catch (e) { logError(logTag('Push', '←', 'Error', 'PrefsSync'), e); }
 }
 
@@ -270,7 +279,7 @@ export function handleNotification(notif) {
   if (state._notifSettings.popups !== false) showToast(notif);
 
   // Browser notification - same tag deduplicates with server push if it arrives
-  if (state._notifSettings.popups !== false && Notification.permission === 'granted') {
+  if (state._notifSettings.popups !== false && _notifPermission() === 'granted') {
     try {
       const { provider } = parseModelKey(notif.model_key);
       const model = _displayName(notif.model_key);
@@ -280,6 +289,11 @@ export function handleNotification(notif) {
     } catch (e) { logError(logTag('Notif', '\u2190', 'Error', 'BrowserNotify'), e); }
   }
 }
+
+// Notification API access goes through these helpers: the API is absent in some
+// embedded browsers, and an unguarded read threw before the toast could render.
+const _HAS_NOTIFICATION = typeof Notification !== 'undefined';
+function _notifPermission() { return _HAS_NOTIFICATION ? Notification.permission : 'denied'; }
 
 // --- Toast popups ---
 
@@ -546,7 +560,7 @@ export function syncNotifSettingsUI() {
   _setToggle('toggle-push', pushOn);
   const pushLabel = document.getElementById('push-status-label');
   if (pushLabel) {
-    if (Notification.permission === 'denied') setText(pushLabel, 'Push notifications (blocked)');
+    if (_notifPermission() === 'denied') setText(pushLabel, 'Push notifications (blocked)');
     else if (window._pushSub) setText(pushLabel, 'Push notifications (server-delivered)');
     else if (state._notifyLocal) setText(pushLabel, 'Push notifications (tab-only)');
     else if (state._pushExpired) setText(pushLabel, 'Push notifications (expired - re-enable)');
@@ -579,7 +593,7 @@ function _updateBellIcon() {
   const bellSvg = document.getElementById('notify-icon-bell');
   const slashSvg = document.getElementById('notify-icon-slash');
   const s = state._notifSettings;
-  const blocked = s.enabled && typeof Notification !== 'undefined' && Notification.permission === 'denied';
+  const blocked = s.enabled && _HAS_NOTIFICATION && _notifPermission() === 'denied';
   const active = s.enabled && !blocked && (window._pushSub || state._notifyLocal);
   const failed = s.enabled && !blocked && !active && state._pushExpired;
   let st, showSlash = false, label;
@@ -837,11 +851,11 @@ async function _handleToggleClick(opt, el) {
       _clearNotifHistory();
     } else if (isMaster && newVal) {
       refreshNotifHistory();
-      if (Notification.permission !== 'denied' && !window._pushSub && !localStorage.getItem('mw_push_opt_out')) {
+      if (_notifPermission() !== 'denied' && !window._pushSub && !localStorage.getItem('mw_push_opt_out')) {
         logInfo(logTag('Push', '→', 'AutoEnable', 'master toggle on - requesting push permission'));
         window._pushInitPromise.then(() => window._requestPushPermission?.()).then(() => syncNotifSettingsUI()).catch(e => logError(logTag('Push', '←', 'Error', 'PermissionRequest'), e));
       } else {
-        logDebug(logTag('Push', '→', 'AutoEnable', `skipped - perm=${Notification.permission} hasSub=${!!window._pushSub} optOut=${localStorage.getItem('mw_push_opt_out') === '1'}`));
+        logDebug(logTag('Push', '→', 'AutoEnable', `skipped - perm=${_notifPermission()} hasSub=${!!window._pushSub} optOut=${localStorage.getItem('mw_push_opt_out') === '1'}`));
       }
     }
   } catch (e) {
@@ -990,7 +1004,7 @@ export function initNotifSystem() {
         await window._pushInitPromise;
         if (wasActive) {
           await window._disablePush?.();
-        } else if (Notification.permission === 'denied') {
+        } else if (_notifPermission() === 'denied') {
           _setToggle('toggle-push', false);
         } else {
           if (!window._requestPushPermission) { _setToggle('toggle-push', false); }
@@ -1026,7 +1040,7 @@ export function initNotifSystem() {
               setText(pushTestBtn, 'Sent!');
             }
           } catch (e) { setText(pushTestBtn, 'Error'); logError(logTag('Push', '←', 'Error', 'TestSend'), e); }
-        } else if (Notification.permission === 'granted') {
+        } else if (_notifPermission() === 'granted') {
           try {
             new Notification((window.__APP_NAME__ || 'ModelWatcher') + ' test', { body: 'Notifications are working!', tag: 'mw-test' });
             setText(pushTestBtn, 'Sent! (local)');
@@ -1051,8 +1065,8 @@ export async function initPush() {
   const btn = document.getElementById('notify-btn');
   if (!btn) { logWarn(logTag('Push', '→', 'Init', 'no notify-btn')); return; }
   const setLocal = (on) => { state._notifyLocal = on; _updateBellIcon(); _saveNotifyLocal(); };
-  if (!('Notification' in window)) { logInfo(logTag('Push', '←', 'Unavailable')); document.documentElement.classList.remove('bell-fouc-on', 'bell-fouc-active'); _updateBellIcon(); return; }
-  const perm = Notification.permission;
+  if (!_HAS_NOTIFICATION) { logInfo(logTag('Push', '←', 'Unavailable')); document.documentElement.classList.remove('bell-fouc-on', 'bell-fouc-active'); _updateBellIcon(); return; }
+  const perm = _notifPermission();
   const canPush = 'serviceWorker' in navigator && 'PushManager' in window;
   const optOut = localStorage.getItem('mw_push_opt_out') === '1';
   logInfo(logTag('Push', '→', 'Init', `perm=${perm} canPush=${canPush} optOut=${optOut} clientId=${_getClientId()}`));
@@ -1127,13 +1141,13 @@ export async function initPush() {
 
   if (!sub) {
     const savedLocal = localStorage.getItem('mw_notif_local');
-    logDebug(logTag('Push', '←', 'NoSub', `local=${savedLocal} perm=${Notification.permission} optOut=${optOut}`));
-    if (savedLocal === '1' && Notification.permission === 'granted') {
+    logDebug(logTag('Push', '←', 'NoSub', `local=${savedLocal} perm=${_notifPermission()} optOut=${optOut}`));
+    if (savedLocal === '1' && _notifPermission() === 'granted') {
       state._notifyLocal = true;
       logInfo(logTag('Push', '←', 'Local', 'tab-only notifications active'));
       _updateBellIcon();
       syncNotifSettingsUI();
-    } else if (Notification.permission === 'granted' && !optOut && canPush && reg && vapidKey) {
+    } else if (_notifPermission() === 'granted' && !optOut && canPush && reg && vapidKey) {
       logInfo(logTag('Push', '→', 'AutoResub', 'permission granted but no sub - resubscribing'));
       try {
         sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKey });
@@ -1157,8 +1171,8 @@ export async function initPush() {
   document.documentElement.classList.remove('bell-fouc-on', 'bell-fouc-active');
   _updateBellIcon();
   window._requestPushPermission = async () => {
-    logInfo(logTag('Push', '→', 'RequestPerm', `perm=${Notification.permission} hasSub=${!!sub} canPush=${canPush} hasReg=${!!reg} hasVapid=${!!vapidKey}`));
-    if (Notification.permission === 'denied') return false;
+    logInfo(logTag('Push', '→', 'RequestPerm', `perm=${_notifPermission()} hasSub=${!!sub} canPush=${canPush} hasReg=${!!reg} hasVapid=${!!vapidKey}`));
+    if (_notifPermission() === 'denied') return false;
     try {
       const perm = await Notification.requestPermission();
       logDebug(logTag('Push', '←', 'RequestPerm', `result=${perm}`));
@@ -1222,7 +1236,7 @@ export async function initPush() {
   };
   window._isPushActive = async () => {
     try {
-    if (Notification.permission !== 'granted') { logDebug(logTag('Push', '←', 'ActiveCheck', `perm=${Notification.permission}`)); return false; }
+    if (_notifPermission() !== 'granted') { logDebug(logTag('Push', '←', 'ActiveCheck', `perm=${_notifPermission()}`)); return false; }
     if (!canPush || !reg) { logDebug(logTag('Push', '←', 'ActiveCheck', `canPush=${canPush} reg=${!!reg}`)); return false; }
     if (!sub) await _refreshSub();
     if (!sub) { logDebug(logTag('Push', '←', 'ActiveCheck', 'no sub after refresh')); return false; }

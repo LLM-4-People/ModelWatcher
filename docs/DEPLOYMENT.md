@@ -19,13 +19,14 @@ This guide covers deploying ModelWatcher with Docker Compose, including nginx re
   - [Diagnostics](#diagnostics) - MW_DISABLE_TESTS
   - [Config overrides](#config-overrides) - MW_MODELS_YAML, MW_APP_YAML, etc.
 - [Nginx reverse proxy](#nginx-reverse-proxy) - HTTPS termination and WebSocket proxying
-- [Health check](#health-check) - Docker HEALTHCHECK via /health endpoint
+- [Health check](#health-check) - Docker HEALTHCHECK polls /livez (liveness); /health is readiness, never a restart trigger
 - [PWA and push notifications](#pwa-and-push-notifications) - VAPID, HTTPS, installation, push flow
   - [VAPID keys](#vapid-keys) - Auto-generated on first run
   - [HTTPS requirement](#https-requirement) - Required for web push
   - [Installing the PWA](#installing-the-pwa) - Browser install and background push
   - [Push notification flow](#push-notification-flow) - 7-step subscription lifecycle
 - [Updating](#updating) - Pull latest image and restart
+  - [Image tags](#image-tags) - Publish triggers and the tag scheme
 - [Building from source](#building-from-source) - Use compose.modelwatcher.build.yaml for development
 - [Scaling considerations](#scaling-considerations) - Single-process limits and tuning
 
@@ -41,6 +42,8 @@ This guide covers deploying ModelWatcher with Docker Compose, including nginx re
 ```bash
 mkdir modelwatcher && cd modelwatcher
 mkdir -p config data
+# The container runs as uid/gid 1000 and a bind mount keeps host ownership.
+sudo chown 1000:1000 data
 ```
 
 ### 2. create environment and config files
@@ -82,7 +85,7 @@ app:
 ### 3. pull and run
 
 ```bash
-docker compose up -d
+docker compose -f compose.modelwatcher.yaml up -d
 ```
 
 ### 4. check status
@@ -99,10 +102,26 @@ All runtime values (`PORT`, `restart`, `TZ`, `FORWARDED_ALLOW_IPS`, API keys) co
 
 | Mount | Mode | Purpose |
 |-------|------|---------|
-| `./config:/app/config:rw` | read-write | Config files. `config.py` strips `reset_epoch: true` from `models.yaml` in-place after processing. Hot-reloaded by `watchfiles` without container restart. |
-| `./data:/app/data:rw` | read-write | SQLite database (`metrics.db` + WAL files), VAPID keys, cached favicons. |
+| `./config:/app/config:rw` | read-write | Config files. `config.py` strips `reset_epoch: true` from `models.yaml` in-place after processing. Hot-reloaded by `watchfiles` without container restart. A read-only mount is tolerated: the in-memory reset still applies and the rewrite is skipped with a warning. |
+| `./data:/app/data:rw` | read-write | SQLite database (`metrics.db` + WAL files), VAPID keys, cached favicons. Must be writable by uid 1000 - see below. |
 
-The `data/` directory is created automatically if it does not exist.
+### The `data/` directory must be owned by uid 1000
+
+The image runs as `appuser` (uid/gid 1000). A bind mount keeps the **host**
+directory's ownership, and Docker creates a missing source directory as
+`root:root 0755`. `backend.state` only does `mkdir(exist_ok=True)`, so it
+succeeds against that root-owned directory; `db.init` then fails to create
+`metrics.db` and the container exits on startup. Nothing in the Dockerfile can
+chown a bind mount - it is a host prerequisite, not automation:
+
+```bash
+mkdir -p data
+sudo chown 1000:1000 data
+```
+
+If you cannot chown the host directory (e.g. a root-squashed NFS share), run the
+container as a user that can write there with `user: "<uid>:<gid>"` in a compose
+override, and make the mount path writable by that uid instead.
 
 ## Environment variables
 
@@ -111,7 +130,7 @@ The `data/` directory is created automatically if it does not exist.
 Config changes in `./config/` are hot-reloaded by `watchfiles` without container restart. Environment variables (`.env`) are read by Docker Compose at container creation time, not at runtime. After editing `.env`, you **must recreate the container**:
 
 ```bash
-docker compose up -d
+docker compose -f compose.modelwatcher.yaml up -d
 ```
 
 
@@ -151,7 +170,7 @@ docker compose -f compose.modelwatcher.yaml up -d
 
 ### Provider API keys
 
-Set one per provider referenced in `config/models.yaml` via `${VAR_NAME}` syntax. See [.env.example](../.env.example) for the full list. Names must match the references in your `models.yaml`.
+Set one per provider referenced in `config/models.yaml` via `${VAR_NAME}` syntax. See [.env.example](../.env.example) for the variables the app reads (provider keys there are illustrative). Names must match the references in your `models.yaml`.
 
 ### Diagnostics
 
@@ -166,8 +185,10 @@ Set one per provider referenced in `config/models.yaml` via `${VAR_NAME}` syntax
 | `MW_MODELS_YAML` | Override models config file path |
 | `MW_APP_YAML` | Override app config file path |
 | `MW_AUDITS_YAML` | Override audits config file path |
+| `MW_DATA_DIR` | Redirect all mutable state (SQLite database, VAPID keys, cached favicons). Relative paths resolve against the project root. |
 | `MW_DB_NAME` | Override SQLite database filename (example: `metrics.db`) |
 | `MW_BUILT_CSS_PATH` | Override built CSS path (example: `/opt/frontend/tailwind.min.css`) |
+| `SYNBAD_BIN` | Override the SynBad CLI path used by audit tests (example: `/opt/node_modules/.bin/synbad`) |
 | `TZ` | Timezone (set to `UTC` in the Dockerfile). `tzdata` is installed in the image. |
 
 ## Nginx reverse proxy
@@ -217,14 +238,18 @@ Set `FORWARDED_ALLOW_IPS` to your nginx server's IP (e.g. `127.0.0.1` if nginx i
 
 ## Health check
 
-The Dockerfile includes a `HEALTHCHECK` that polls the `/health` endpoint:
+The Dockerfile includes a `HEALTHCHECK` that polls the `/livez` endpoint:
 
 ```dockerfile
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:${PORT:-8080}/health').read()" || exit 1
+    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:${PORT:-8080}/livez').read()" || exit 1
 ```
 
-The `/health` endpoint returns `{"status": "healthy"}` (200) when the scheduler is alive, models exist, and at least one is online or degraded. Otherwise it returns 503.
+`/livez` is a liveness probe: it returns `{"status": "alive"}` (200) while the process is serving requests and `{"status": "shutting_down"}` (503) once shutdown begins. It deliberately ignores provider state, so a provider outage does not make Docker restart an otherwise healthy container.
+
+`/health` is the readiness probe: it returns `{"status": "healthy"}` (200) when the scheduler is alive, models exist, and at least one is online or degraded; otherwise 503. Use it for load-balancer or uptime checks, not as a container restart trigger.
+
+Only a failing `/livez` (the Docker `HEALTHCHECK`) can restart the container; a failing `/health` must never be wired to a restart policy or an orchestrator restart.
 
 Check container health:
 
@@ -272,6 +297,22 @@ docker compose -f compose.modelwatcher.yaml pull
 docker compose -f compose.modelwatcher.yaml up -d
 ```
 
+### Image tags
+
+`.github/workflows/docker-publish.yml` builds from the commit CI verified
+(`github.event.workflow_run.head_sha`), not from the default-branch head at run
+time, and applies `sha-<commit>` with that same commit. Published tags:
+
+| Trigger | Tags pushed |
+|---------|-------------|
+| CI success on `main` (`workflow_run`) | `latest`, `sha-<commit>` |
+| `v*` release tag push | `<tag>` (e.g. `v1.4.0`), `sha-<commit>` |
+| manual dispatch | `latest`, `sha-<commit>` |
+
+Release-tag builds do not wait for CI and do not move `latest`; `latest` only
+follows `main`. Pin a deployment with `image: ghcr.io/llm-4-people/modelwatcher:v1.4.0`
+or a `sha-<commit>` tag when you need the exact tested commit.
+
 ## Building from source
 
 For local development or customization, use `compose.modelwatcher.build.yaml` instead of the pre-built image. This requires cloning the repository:
@@ -301,6 +342,8 @@ python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8080 --loop uvloop
 ```
 
 **Audits require `node_modules/.bin/synbad`** (installed by `npm install`, or set `SYNBAD_BIN`). Without it, audits silently skip - the scheduler logs a warning once per hour. If audits stop working (e.g., after `git clean -fdx` or a fresh clone), re-run `npm install`.
+
+`routes.built_css()` serves `/opt/frontend/tailwind.min.css` first and falls back to `frontend/tailwind.min.css`, so a bare-metal run serves the local `npm run build:css` output without setting `MW_BUILT_CSS_PATH`.
 
 ## Scaling considerations
 

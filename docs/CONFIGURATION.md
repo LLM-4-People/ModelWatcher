@@ -96,7 +96,7 @@ app:
 | `target_total_tokens` | int | (required) | Total output token ceiling for all models (reasoning + answer combined). Models that exceed this stop at the ceiling (`finish_reason="length"`). |
 | `min_tokens` | int | (required) | Minimum tokens for a valid benchmark result (checked against `completion_tokens`). |
 | `min_chunks` | int | (required) | Minimum streaming chunks for a valid benchmark result (independent of `min_tokens`). |
-| `anthropic_thinking_budget` | int\|null | (required) | Anthropic-specific `budget_tokens` for extended thinking. `null` disables Anthropic extended thinking (param omitted). |
+| `anthropic_thinking_budget` | int\|null | no | Anthropic-specific `budget_tokens` for extended thinking. `null` (or omitted) disables Anthropic extended thinking (param omitted). |
 | `prompts.suffix` | string | (required) | Suffix appended to every random prompt - drives output length for TPS/TTFT measurement. |
 
 #### `testing.health_check` - lightweight health checks
@@ -213,7 +213,7 @@ Each webhook entry:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `name` | string | yes | Webhook name |
+| `name` | string | no | Webhook label used in log messages (falls back to the URL prefix when omitted) |
 | `url` | string | yes | Webhook URL (receives HTTP POST with JSON payload) |
 | `secret` | string | no | HMAC-SHA256 signing secret (`X-ModelWatcher-Signature` header) |
 | `filters.providers` | list | no | Provider allowlist (empty = all) |
@@ -333,7 +333,7 @@ Defines LLM providers and their models. API keys reference environment variables
 |-------|----------|------|-------------|
 | `name` | yes | string | Provider display name (used in model keys: `"ProviderName::model_id"`, must be unique) |
 | `api_url` | yes | string | Base API URL. `"anthropic"` in the URL triggers the Anthropic streaming path. `https://` added if missing. |
-| `api_key` | yes | string | API key via `${VAR_NAME}` env var (unresolved vars stay as literal `${...}` strings) |
+| `api_key` | no | string | API key via `${VAR_NAME}` env var (unresolved vars stay as literal `${...}` strings). Optional, but providers that require authentication fail without it. |
 | `models` | yes | list | Non-empty list of model objects |
 | `concurrent_models` | no | int | Models tested concurrently within this provider (default: 1 = sequential) |
 | `provider_url` | no | string | Override provider homepage URL for favicon/title fetching and frontend link. Auto-derived from `api_url` when omitted. |
@@ -360,13 +360,14 @@ Defines LLM providers and their models. API keys reference environment variables
 
 ### `request_options`
 
-All optional. Apply to OpenAI-compatible endpoints only (not Anthropic). Can be set at provider level and/or per-model (model overrides merge on top).
+All optional. Set at provider level and/or per-model (model overrides merge on top). `token_param`, `stream_options`, and `logprobs` apply to OpenAI-compatible endpoints only. `max_tokens` applies to benchmark, health, and probe requests for both API formats.
 
 | Field | Default | Values | Description |
 |-------|---------|--------|-------------|
 | `token_param` | `"both"` | `"both"`, `"completion"`, `"legacy"` | `"both"` sends `max_completion_tokens` + `max_tokens`; `"completion"` sends `max_completion_tokens` only (modern APIs); `"legacy"` sends `max_tokens` only (older APIs like DeepSeek) |
 | `stream_options` | `true` | bool | `true` includes `stream_options: {include_usage: true}`; `false` omits it |
-| `logprobs` | `true` | bool | `true` includes `logprobs: true` in benchmark requests; `false` omits it |
+| `logprobs` | `true` | bool | `true` includes `logprobs: true` in benchmark requests; `false` omits it (health checks never send it) |
+| `max_tokens` | `null` | int | Overrides the per-test-type output ceiling (`testing.benchmark.target_total_tokens`, `testing.health_check.max_tokens`, `testing.probe.max_tokens`). Use for reasoning models that need more output budget to emit an answer |
 
 ```yaml
 providers:
@@ -396,7 +397,7 @@ Defines automated compliance test suites that run against monitored LLM endpoint
 | Field | Required | Type | Description |
 |-------|----------|------|-------------|
 | `enabled` | yes | bool | Master toggle for audit tests |
-| `interval` | yes | duration | How often to run audit tests (seconds or duration string: `6h`, `1d`, etc.) |
+| `interval` | yes | int | How often to run audit tests, in integer seconds (validated as an integer >= 60; duration strings such as `6h` are not accepted here) |
 | `suites` | yes | object | Dict of suite configurations (keyed by suite name) |
 
 ### Suite fields
@@ -460,6 +461,7 @@ Names must match the `${VAR_NAME}` references in your `models.yaml`. These are e
 | `MW_MODELS_YAML` | Override models config file path |
 | `MW_APP_YAML` | Override app config file path |
 | `MW_AUDITS_YAML` | Override audits config file path |
+| `MW_DATA_DIR` | Redirect all mutable state (SQLite database, VAPID keys, cached favicons). Relative paths resolve against the project root. Default: `data/`. |
 | `MW_DB_NAME` | Override SQLite database filename (default: `metrics.db`) |
 | `MW_BUILT_CSS_PATH` | Override built CSS path (default: `/opt/frontend/tailwind.min.css`) |
 
@@ -476,6 +478,7 @@ Names must match the `${VAR_NAME}` references in your `models.yaml`. These are e
 | Variable | Description |
 |----------|-------------|
 | `MW_DISABLE_TESTS` | Set to skip scheduler, model_info, favicons, config_watcher, and BroadcastBatcher tasks (for running diagnostics without triggering tests) |
+| `SYNBAD_BIN` | Path to the SynBad CLI used by audit tests. Defaults to `node_modules/.bin/synbad` (or `/opt/node_modules/.bin/synbad` in the Docker image). |
 
 | Variable | Description |
 |----------|-------------|

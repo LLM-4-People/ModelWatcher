@@ -10,26 +10,33 @@ import asyncio
 import collections
 import hmac
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import UTC, datetime, timedelta
 
 import orjson
-from fastapi.responses import JSONResponse
 
-import backend.state as st
-import backend.db as db
 import backend.db_push as db_push
 import backend.push_routes as push_routes
-from backend.state import (
-    c, log, log_error, push_available, utc_now_iso, parse_model_key,
-    EVENT_LABELS, METRIC_LABELS,
-)
-from backend.push_routes import (
-    _is_dead_push_sub, _sub_hash, _log_push_error, _remove_dead_sub,
-)
-from backend.websocket import ws_mgr
+import backend.state as st
+from backend.http_utils import error_response, orjson_response
 from backend.models import _registry_by_id
+from backend.push_routes import (
+    _is_dead_push_sub,
+    _log_push_error,
+    _remove_dead_sub,
+    _sub_hash,
+)
+from backend.state import (
+    EVENT_LABELS,
+    METRIC_LABELS,
+    c,
+    log,
+    log_error,
+    parse_model_key,
+    push_available,
+    utc_now_iso,
+)
 from backend.stats import tier_idx
-
+from backend.websocket import ws_mgr
 
 # ── Shared helpers ───────────────────────────────────────────────────────────
 
@@ -176,9 +183,7 @@ def should_notify_model(webhook_cfg: dict, model_key: str) -> bool:
     if not _provider_matches(filters.get("providers", []), model_key):
         return False
     models = filters.get("models", [])
-    if models and model_key not in models:
-        return False
-    return True
+    return not (models and model_key not in models)
 
 
 # ── Push sending ─────────────────────────────────────────────────────────────
@@ -201,7 +206,7 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
         # Fall back to created_at when enabled_at is absent so recovery grounding still works.
         if prefs and "enabled_at" not in prefs and sub.get("created_at"):
             try:
-                prefs = {**prefs, "enabled_at": datetime.fromtimestamp(sub["created_at"], tz=timezone.utc).isoformat()}
+                prefs = {**prefs, "enabled_at": datetime.fromtimestamp(sub["created_at"], tz=UTC).isoformat()}
             except (ValueError, TypeError, OSError):
                 log.debug("Recovery grounding: invalid created_at for fallback enabled_at")
         if not should_notify(prefs, event_type, model_key, degradation):
@@ -344,7 +349,11 @@ def _check_metric_degradation(
     prev_val = prev_record.get(metric_key) if prev_record else None
     prev_tier = tier_idx(prev_val, thresholds, higher_is_better) if prev_record else 0
 
-    base_result = {"current_value": current_value, "current_tier": current_tier, "threshold": thresholds[degraded_tier], "prev_value": prev_val, "prev_tier": prev_tier, "degraded_tier": degraded_tier}
+    # A metric enters the degraded tier when it crosses the boundary BETWEEN
+    # degraded_tier-1 and degraded_tier. Reporting thresholds[degraded_tier]
+    # would name the next (worse) boundary, one tier away from what fired.
+    threshold = thresholds[degraded_tier - 1] if degraded_tier > 0 else thresholds[0]
+    base_result = {"current_value": current_value, "current_tier": current_tier, "threshold": threshold, "prev_value": prev_val, "prev_tier": prev_tier, "degraded_tier": degraded_tier}
 
     transition = _detect_transition(current_tier, prev_tier, degraded_tier)
     now = time.time()
@@ -412,8 +421,10 @@ def _fmt_metric_value(metric: str, value) -> str:
     if metric == "ttft":
         formatted = _fmt_ttft(value)
         return f"{label}: {formatted}" if formatted else label
-    if metric in ("effective_itl_tail_ratio", "chunk_token_ratio", "burst_arrival_pct"):
+    if metric in ("effective_itl_tail_ratio", "chunk_token_ratio"):
         return f"{label}: {value:.1f}×"
+    if metric == "burst_arrival_pct":
+        return f"{label}: {value:.1f}%"
     if metric.endswith("_ms"):
         formatted = _fmt_ttft(value)
         return f"{label}: {formatted}" if formatted else label
@@ -617,10 +628,7 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
 
         if event_type in ("recovered", "partially_recovered"):
             prev_status = (degradation or {}).get("prev_status")
-            if prev_status == "error":
-                split_event = "recovered_offline"
-            else:
-                split_event = "recovered_degraded"
+            split_event = "recovered_offline" if prev_status == "error" else "recovered_degraded"
         else:
             split_event = event_type
 
@@ -786,10 +794,9 @@ def handle_get_notifications(since: str | None = None, client_id: str | None = N
     the optional since param (ISO 8601). Server-side config is stripped to
     app_name, enabled, and in_app settings to prevent information leakage.
     """
-    from backend.routes import orjson_response, error_response
     if client_id and (len(client_id) > st.MAX_CLIENT_ID_LEN or "\x00" in client_id):
         return error_response("Invalid client_id")
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=c.notif_in_app_retention_days)).isoformat()
+    cutoff = (datetime.now(UTC) - timedelta(days=c.notif_in_app_retention_days)).isoformat()
     min_ts = cutoff
     if since:
         try:
@@ -801,7 +808,7 @@ def handle_get_notifications(since: str | None = None, client_id: str | None = N
     if client_sub:
         created = client_sub.get("created_at", 0)
         if created:
-            created_ts = datetime.fromtimestamp(created, tz=timezone.utc).isoformat()
+            created_ts = datetime.fromtimestamp(created, tz=UTC).isoformat()
             min_ts = max(min_ts, created_ts)
     history = [n for n in _notif_history if n.get("timestamp", "") > min_ts][-c.notif_in_app_api_response_cap:] if min_ts else []
     prefs = client_sub.get("prefs") if client_sub else None

@@ -5,23 +5,25 @@ Thank you for your interest in contributing. This guide covers the essentials.
 ## Getting started
 
 1. **Fork and clone** the repository.
-2. **Install dependencies**: `pip install -r requirements.txt && npm install`
-3. **Copy config templates**: `cp config/app.yaml.example config/app.yaml && cp config/models.yaml.example config/models.yaml`
-4. **Set required env vars**: See `.env.example` for the full list.
+2. **Install dependencies**: `pip install -r requirements-dev.txt && npm ci`
+3. **Copy config templates**: `cp config/app.yaml.example config/app.yaml && cp config/models.yaml.example config/models.yaml` (optionally `cp config/audits.yaml.example config/audits.yaml`)
+4. **Set required env vars**: See `.env.example` for the environment variables the app reads.
 5. **Run the server**: `python -m uvicorn backend.main:app --reload --reload-dir backend`
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for a full local setup guide.
 
 ## Branch strategy
 
+`main` is the active branch and the live integration branch. Changes land on `main` through pull requests, and CI plus the Docker publish workflow run against it.
+
 | Branch | Purpose |
 |--------|---------|
-| `testing` | Active development. All PRs target this branch. |
-| `main` | Stable releases. Merged from `testing` when ready. |
+| `main` | Active development and integration. All PRs target this branch. |
+| `testing` | Legacy branch, no longer used. It has an unrelated history with no merge base, so do not merge it. |
 
-- Create feature branches from `testing`
-- Open pull requests against `testing`, not `main`
-- `main` is updated via merge from `testing` after review
+- Create feature branches from `main`
+- Open pull requests against `main`, not `testing`
+- Do not merge `testing` into `main`
 
 ## Code style
 
@@ -54,12 +56,15 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for a full local setup guide.
 - Use sentence case for all comments and markdown headers
 - No em dashes (U+2014/U+2013) - use regular hyphens
 - Keep comments minimal - only non-obvious decisions and gotchas
+- Log backend errors with `log_error()` (never a silent `except`) and browser errors with `logError()`; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#observability)
 
 ## Testing
 
 - Run the test suite: `npm test` (or `python3 -m pytest scripts/tests/ -v`)
+- The suite lives in `scripts/tests/`; `conftest.py` provides shared fixtures and
+  data-directory isolation. `npm test` reports the current count - do not restate it here.
 - Add tests for bug fixes that reproduce the issue
-- Tests are in `scripts/tests/`
+- Tests are offline and write only to an isolated `MW_DATA_DIR`; they never touch the deployment database
 - Do not run performance test scripts (`npm run perf`, `npm run stress`) - these are for the deployment environment only
 
 ## Commit messages

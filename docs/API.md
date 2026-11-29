@@ -1,6 +1,6 @@
 # REST API reference
 
-ModelWatcher exposes 15 REST endpoints across 7 tags. Interactive documentation is available at runtime:
+ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation is available at runtime:
 
 - **Swagger UI**: `/api/docs`
 - **ReDoc**: `/api/redoc`
@@ -36,8 +36,9 @@ ModelWatcher exposes 15 REST endpoints across 7 tags. Interactive documentation 
   - [PUT /api/push/preferences](#put-apipushpreferences) - Update notification preferences
   - [POST /api/push/test](#post-apipushtest) - Send a test push notification
   - [GET /api/push/validate](#get-apipushvalidate) - Validate push endpoint registration
-- [Health](#health) - Service health check
-  - [GET /health](#get-health) - Service health check
+- [Health](#health) - Readiness and liveness probes
+  - [GET /health](#get-health) - Readiness probe (provider-dependent)
+  - [GET /livez](#get-livez) - Liveness probe (process-only)
 - [WebSocket](#websocket) - Real-time update channel
 
 ---
@@ -54,7 +55,7 @@ Get model metrics and chart data. Operates in two modes:
 | Parameter | Type | Required | Default | Enum | Description |
 |-----------|------|----------|---------|------|-------------|
 | `model` | string | no | - | - | Model key (`Provider::model_id`). Triggers single-model mode. Max 256 chars. |
-| `type` | string | no | - | `card`, `modal`, `history` | Response type (requires `model`). |
+| `type` | string | no | `card` | `card`, `modal`, `history` | Response type (requires `model`). |
 | `since` | number | no | - | - | Unix epoch (float) - only results at or after this timestamp. |
 | `until` | number | no | - | - | Unix epoch (float) - only results before this timestamp. |
 | `before` | number | no | - | - | Unix epoch (float) - history pagination cursor (return rows before this timestamp). |
@@ -68,7 +69,7 @@ Get model metrics and chart data. Operates in two modes:
 | `sort` | string | no | - | - | Comma-separated sort keys for `type=history`. Valid keys: `time`, `ttft`, `tps`, `stalls`, `p99`, `batch`, `tail`. Prefix with `-` for descending. |
 
 **Responses**:
-- `200`: Collection mode returns an object keyed by model key; single-model mode returns a single model object or history array.
+- `200`: Collection mode returns per-model objects keyed by model key plus a `providers` sibling (see below); single-model mode returns a single model object or history array.
 - `400`: Invalid parameter (bad type, bad time range, `type` without `model`).
 - `422`: Validation error.
 
@@ -81,15 +82,85 @@ curl http://localhost:8080/api/metrics
   "DeepSeek::deepseek-v4-flash": {
     "status": "online",
     "testing": false,
-    "uptime_pct": 100.0,
+    "uptime_pct": 99.8,
     "last_benchmark_epoch": 1785545522.8,
     "last_success_epoch": 1785545522.8,
     "data_start_epoch": 1784000000.0,
-    "scores": {"consistency": 0.85, "speed": 0.72, "reliability": 0.91},
-    "trends": {"tps": "up", "ttft": "flat"}
+    "available_ranges": ["24h", "7d", "30d"],
+    "health_enabled": true,
+    "health_ts_epoch": 1785545900.0,
+    "health_success": true,
+    "health_ttft_ms": 412.5,
+    "health_request_id": "req_abc123",
+    "health_success_epoch": 1785545900.0,
+    "scores": {"consistency": 85.0, "speed": 72.0, "reliability": 91.0},
+    "trends": {
+      "consistency_score": {"direction": "improving", "change": 3.2, "unit": "pts", "data_points": 18},
+      "speed_score": {"direction": "stable", "change": 1.4, "unit": "pts", "data_points": 18},
+      "reliability_score": {"direction": "degrading", "change": 2.1, "unit": "pts", "data_points": 18},
+      "since_ts": 1785369600.0
+    },
+    "last_test": {"success": true, "ttft_ms": 428.0, "tps": 84.1},
+    "last_audit_result": {"passed": 12, "total": 12, "pass_rate": 1.0},
+    "last_audit_epoch": 1785513600.0
+  },
+  "providers": {
+    "DeepSeek": {
+      "counts": {"online": 2, "degraded": 0, "error": 0, "testing": 0},
+      "total": 2,
+      "scores": {"consistency": 85.0, "speed": 72.0, "reliability": 91.0},
+      "trends": {
+        "consistency_score": {"direction": "improving", "change": 3.0, "unit": "pts", "data_points": 36}
+      },
+      "since_ts": 1785369600.0
+    }
   }
 }
 ```
+
+**Collection-mode per-model fields**:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `status` | string | `online`, `degraded`, `error`, or `unknown`. Archived models always report `unknown`. |
+| `testing` | boolean | True while any test type is running for the model. |
+| `testing_type` | string | Present only while testing: `benchmark`, `health`, `audit`, or `probe`. |
+| `uptime_pct` | number\|null | Rolling uptime percentage. |
+| `last_benchmark_epoch` | number\|null | Unix epoch of the most recent benchmark. |
+| `last_success_epoch` | number\|null | Unix epoch of the most recent successful benchmark. |
+| `data_start_epoch` | number\|null | Unix epoch of the model's oldest retained result. |
+| `available_ranges` | array[string] | Time-range keys eligible for this model (enough span and at least two benchmark samples). |
+| `health_enabled` | boolean | Global `testing.health_check.enabled` setting. |
+| `health_ts_epoch` | number\|null | Unix epoch of the latest health check. |
+| `health_success` | boolean\|null | Whether the latest health check succeeded. |
+| `health_ttft_ms` | number\|null | TTFT from the latest health check. |
+| `health_request_id` | string\|null | Provider request id from the latest health check. |
+| `health_success_epoch` | number\|null | Unix epoch of the latest successful health check. |
+| `scores` | object | `{consistency, speed, reliability}` on a 0-100 scale; each value is number\|null when there are too few data points. |
+| `trends` | object | Score trends only (see below); `{}` when there is insufficient data. |
+| `last_test` | object | Most recent benchmark record (stripped); `{}` when the model has never been benchmarked. |
+| `last_audit_result` | object\|null | Latest audit result with `suites` stripped in collection mode. |
+| `last_audit_epoch` | number\|null | Unix epoch of the latest audit. |
+| `archived` | boolean | Present as `true` only for archived models. |
+| `archived_by` | string | Present only for archived models with a known source: `manual` or `auto`. |
+| `health_error` | string | Present only when non-null and the model is not archived. |
+| `degraded_source` | string | Present only when non-null and not archived: `benchmark` or `health`. |
+| `degraded_since` | number | Present only when non-null and not archived; Unix epoch when degradation started. |
+| `tps_degraded_since` | number | Present only when non-null and not archived. |
+| `ttft_degraded_since` | number | Present only when non-null and not archived. |
+| `card_buckets` | object | Present only with `card_buckets=1`; pre-computed card charts keyed `shared`, `speed`, `consistency`, `scores`, `health`. |
+
+**`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`; `change` is the absolute delta in `unit` (`pts` for scores); `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped.
+
+**`providers` sibling**:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `counts` | object | Always present: integer `online`, `degraded`, `error`, and `testing` counts. |
+| `total` | integer | Number of non-archived models in the provider. |
+| `scores` | object | Present only when at least one model has scores; medians of the per-model `consistency`, `speed`, `reliability` values. |
+| `trends` | object | Present only when at least one model has score trends; same shape as the per-model `trends`. |
+| `since_ts` | number | Present only when a trend window start is known. |
 
 **Example - single-model history**:
 ```bash
@@ -137,7 +208,7 @@ curl http://localhost:8080/api/providers
 
 ### GET /api/config
 
-Get runtime configuration. Returns merged config: app name, intervals, audit/probe settings, color thresholds, and time ranges.
+Get runtime configuration. Returns merged config: app name, intervals, audit/probe settings, color thresholds, time ranges, and the canonical label vocabularies. Response is ETag-cached with a 10-second TTL.
 
 **Responses**:
 - `200`: Config object (see below).
@@ -149,7 +220,7 @@ curl http://localhost:8080/api/config
 ```json
 {
   "app_name": "ModelWatcher",
-  "benchmark_interval_seconds": 7200,
+  "benchmark_interval_seconds": 14400,
   "health_interval_seconds": 300,
   "health_enabled": true,
   "audit_enabled": true,
@@ -160,9 +231,16 @@ curl http://localhost:8080/api/config
   "last_run_ago_seconds": 13,
   "next_run_in_seconds": 1,
   "color_thresholds": {"tiers": [...], "uptime": {...}, "tps": {...}},
-  "time_ranges": [{"key": "4h", "label": "4h"}, ...]
+  "time_ranges": [{"key": "4h", "label": "4h"}, ...],
+  "status_values": ["online", "degraded", "error", "unknown"],
+  "test_types": ["benchmark", "health", "audit", "probe"],
+  "chart_views": ["speed", "consistency", "scores", "health"],
+  "event_labels": {"offline": "Offline", "recovered": "Recovered", "...": "..."},
+  "metric_labels": {"tps": "TPS", "ttft": "TTFT", "...": "..."}
 }
 ```
+
+`status_values`, `test_types`, `chart_views`, `event_labels`, and `metric_labels` are the canonical vocabularies owned by `backend/state.py`. The frontend reads labels from this response instead of hardcoding its own.
 
 ### GET /api/deploy-version
 
@@ -187,14 +265,14 @@ Report a client-side error (from `window.onerror` / `unhandledrejection`). Rate-
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `message` | string | yes | - | Error message |
-| `source` | string | no | `""` | Source script URL |
+| `message` | string | yes | - | Error message (max 4096 chars) |
+| `source` | string | no | `""` | Source script URL (max 4096 chars) |
 | `line` | integer\|null | no | null | Line number |
 | `col` | integer\|null | no | null | Column number |
-| `stack` | string | no | `""` | Stack trace |
-| `type` | string | no | `""` | Error type: `"error"` or `"rejection"` |
-| `url` | string | no | `""` | Page URL |
-| `ua` | string | no | `""` | User agent string |
+| `stack` | string | no | `""` | Stack trace (max 4096 chars) |
+| `type` | string | no | `""` | Error type: `"error"` or `"rejection"` (max 4096 chars) |
+| `url` | string | no | `""` | Page URL (max 4096 chars) |
+| `ua` | string | no | `""` | User agent string (max 4096 chars) |
 
 **Responses**:
 - `200`: Success (acknowledged).
@@ -219,11 +297,11 @@ Get audit test results (SynBad-based compliance tests).
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `model` | string | no | - | Model key (`Provider::model_id`). Triggers single-model mode with history. Max 256 chars. |
-| `limit` | integer | no | 50 | Maximum history rows to return (single-model mode). |
+| `limit` | integer | no | 50 | Maximum history rows to return (single-model mode). Capped at 5000 by query validation, then clamped to `metrics.history_query_limit`. |
 | `since` | number | no | - | Unix epoch (float) - only return results at or after this timestamp. |
 
 **Responses**:
-- `200`: Without `model`: all models' latest results. With `model`: latest result + history for that model.
+- `200`: Without `model`: all models' latest results. With `model`: `latest` (full suites, from `model_cache`) plus a bounded `history` where each row is stripped of `suites` by `stats.lightweight_audit()`.
 - `400`: Invalid model key.
 - `422`: Validation error.
 
@@ -351,7 +429,7 @@ curl -X POST http://localhost:8080/api/push/subscribe \
 
 ### DELETE /api/push/subscribe
 
-Unsubscribe from web push. When `client_id` is provided, deletes ALL subscriptions for that client (bulk unsubscribe).
+Unsubscribe from web push. When `client_id` is provided, deletes ALL subscriptions for that client (bulk unsubscribe). Rate-limited with the subscribe bucket. Returns a constant `{"ok": true}` regardless of whether a subscription was removed, so it cannot be used as an existence oracle.
 
 **Request body** - `PushUnsubscribeBody`:
 
@@ -361,8 +439,9 @@ Unsubscribe from web push. When `client_id` is provided, deletes ALL subscriptio
 | `client_id` | string\|null | no | Client identifier - if present, removes ALL subscriptions for this client |
 
 **Responses**:
-- `200`: Unsubscribed.
+- `200`: `{"ok": true}` (always, when the request is well-formed).
 - `400`: Missing both `endpoint` and `client_id`.
+- `429`: Rate limited.
 - `422`: Validation error.
 
 **Example**:
@@ -376,18 +455,24 @@ curl -X DELETE http://localhost:8080/api/push/subscribe \
 
 Update notification preferences. Rate-limited (12/min per IP).
 
+With `client_id`, the request must also carry the subscription's `auth` secret:
+a guessed client_id alone cannot update (or mute) another client's
+subscriptions. Tabs of the same browser share both values, so cross-tab sync
+keeps working. Every success, wrong-auth, and unknown-subscription case returns
+the same `{"ok": true}` body; the route is not an existence oracle.
+
 **Request body** - `PushUpdatePrefsBody`:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `prefs` | object | yes | Notification preferences (validated server-side via `sanitize_prefs`) |
 | `client_id` | string\|null | no | Client identifier - if present, updates ALL subscriptions for this client |
+| `auth` | string\|null | with `client_id` | Subscription auth secret (base64url, 16 bytes) - ownership proof |
 | `endpoint` | string\|null | no | Push endpoint URL (used if `client_id` is absent) |
 
 **Responses**:
-- `200`: Preferences updated.
-- `400`: Invalid prefs or missing endpoint/client_id.
-- `404`: Unknown subscription.
+- `200`: `{"ok": true}` - constant on success, wrong `auth`, and unknown subscription.
+- `400`: Invalid prefs, missing/invalid `auth` with `client_id`, or missing endpoint/client_id.
 - `429`: Rate limited.
 - `422`: Validation error.
 
@@ -395,7 +480,7 @@ Update notification preferences. Rate-limited (12/min per IP).
 ```bash
 curl -X PUT http://localhost:8080/api/push/preferences \
   -H "Content-Type: application/json" \
-  -d '{"endpoint": "https://...", "prefs": {"enabled": true, "offline": true, "degraded_tps_tier": 2}}'
+  -d '{"client_id": "c_1a2b3c4d", "auth": "q1w2e3r4t5y6u7i8o9p0", "prefs": {"enabled": true, "offline": true, "degraded_tps_tier": 2}}'
 ```
 
 ### POST /api/push/test
@@ -451,7 +536,7 @@ curl "http://localhost:8080/api/push/validate?endpoint=https://...&client_id=c_a
 
 ### GET /health
 
-Service health check. Returns only `{"status": "healthy" | "degraded"}` - server-side details are stripped to prevent information leakage. Used by the Docker `HEALTHCHECK`.
+Readiness probe. Returns only `{"status": "healthy" | "degraded"}` - server-side details are stripped to prevent information leakage. Healthy requires the scheduler to be alive, at least one model to exist, and at least one model to be online or degraded. Because a provider outage makes this return 503, it is not a suitable container restart trigger.
 
 **Responses**:
 - `200`: `{"status": "healthy"}` - scheduler alive, models exist, at least one online or degraded.
@@ -463,6 +548,22 @@ curl http://localhost:8080/health
 ```
 ```json
 {"status": "healthy"}
+```
+
+### GET /livez
+
+Liveness probe. Returns `200 {"status": "alive"}` while the process is serving requests, and `503 {"status": "shutting_down"}` once shutdown has begun. It never depends on provider or scheduler state, so an orchestrator restarts a wedged process without restarting healthy containers during an upstream outage. This is what the Docker `HEALTHCHECK` probes.
+
+**Responses**:
+- `200`: `{"status": "alive"}`.
+- `503`: `{"status": "shutting_down"}`.
+
+**Example**:
+```bash
+curl http://localhost:8080/livez
+```
+```json
+{"status": "alive"}
 ```
 
 ---

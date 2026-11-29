@@ -100,14 +100,19 @@ def update_push_sub_prefs(endpoint: str, prefs: dict, last_active: float) -> int
         return cursor.rowcount
 
 
-def update_all_push_sub_prefs_by_client(client_id: str, prefs: dict, last_active: float) -> int:
-    """Update prefs and last_active for ALL subscriptions belonging to a client_id."""
+def update_all_push_sub_prefs_by_client(client_id: str, auth: str, prefs: dict, last_active: float) -> int:
+    """Update prefs and last_active for the subscriptions a client can prove it owns.
+
+    ``auth`` is the subscription's auth secret, so a guessed client_id alone
+    cannot update (or mute) another client's subscriptions.
+    """
     if db._write_conn is None:
         return 0
     with db._write_lock:
         cursor = db._write_conn.execute(
-            "UPDATE push_subscriptions SET prefs = ?, last_active = ? WHERE client_id = ?",
-            (_serialize_prefs(prefs), last_active, client_id),
+            "UPDATE push_subscriptions SET prefs = ?, last_active = ? "
+            "WHERE client_id = ? AND auth = ?",
+            (_serialize_prefs(prefs), last_active, client_id, auth),
         )
         db._write_conn.commit()
         return cursor.rowcount

@@ -5,7 +5,7 @@ building live in backend.stats. This module only provides
 ensure_model() and make_cache_entry() for cache entry construction.
 """
 
-from backend.state import model_cache, invalidate_metrics_cache
+from backend.state import invalidate_metrics_cache, model_cache
 
 
 def make_cache_entry(**overrides) -> dict:

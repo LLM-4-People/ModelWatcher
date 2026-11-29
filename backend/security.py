@@ -177,7 +177,6 @@ def format_api_error(status_code: int, body: str) -> tuple[str, str | None]:
         return f"{prefix}: {status_msg}", None
     except json.JSONDecodeError:
         log.debug("Non-JSON API error body (HTTP %d)", status_code)
-        pass
     # Non-JSON: status code message only (no HTML parsing, no raw text passthrough)
     return f"{prefix}: {status_msg}", None
 
@@ -196,10 +195,9 @@ def extract_stream_error(chunk, is_anthropic=False) -> tuple[str, str | None]:
     """
     err_obj = chunk.get("error", chunk) if is_anthropic else chunk.get("error", {})
     trace = _extract_and_scrub_trace(err_obj) if isinstance(err_obj, dict) else None
-    if isinstance(err_obj, dict):
-        # Only use template when structured fields (type/code/status) are present
-        if err_obj.get("type") or err_obj.get("code") or err_obj.get("status"):
-            return f"Stream error: {_safe_error_msg(None, err_obj)}", trace
+    # Only use the template when structured fields (type/code/status) are present.
+    if isinstance(err_obj, dict) and (err_obj.get("type") or err_obj.get("code") or err_obj.get("status")):
+        return f"Stream error: {_safe_error_msg(None, err_obj)}", trace
     # No structured fields - generic fallback
     return "Stream error", trace
 

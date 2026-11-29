@@ -3,36 +3,35 @@
 import asyncio
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI, Request, Query
+import orjson
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
-import orjson
-
-import backend.state as st
 import backend.db as db
-import backend.db_push
 import backend.db_probe as db_probe
-from backend.config import reload_config, config_watcher, apply_db_changes
+import backend.db_push
+import backend.state as st
+from backend import favicons, push_routes, routes
+from backend.config import apply_db_changes, config_watcher, reload_config
 from backend.metrics import make_cache_entry
-from backend.stats import compute_trends, compute_reliability_score, bench_only
-from backend.websocket import ws_mgr, websocket_endpoint
-from backend.middleware import ConnectionLimiterMiddleware, SecurityHeadersMiddleware, RequestSizeLimitMiddleware
+from backend.middleware import ConnectionLimiterMiddleware, RequestSizeLimitMiddleware, SecurityHeadersMiddleware
 from backend.scheduler import scheduler
-from backend.state import TEST_BENCHMARK
-from backend import routes
-from backend import notifications
-from backend import push_routes
-from backend import favicons
 from backend.schemas import (
-    PushSubscribeBody, PushUnsubscribeBody, PushUpdatePrefsBody, PushTestBody, ClientErrorBody,
+    ClientErrorBody,
+    PushSubscribeBody,
+    PushTestBody,
+    PushUnsubscribeBody,
+    PushUpdatePrefsBody,
 )
-
+from backend.state import TEST_BENCHMARK
+from backend.stats import bench_only, compute_reliability_score, compute_trends
+from backend.websocket import websocket_endpoint, ws_mgr
 
 # Load config at import time so st.c is populated before module-level
 # code that references st.c.app_name, st.c.static_url_prefix, etc.
@@ -142,7 +141,7 @@ async def _startup():
                 st.log.debug("%s: pending retry detected (attempt %d/%d, %.0fs ago) - will resume", mk, ra, rt, time.time() - ts)
         st.model_cache[mk] = cache_entry
 
-    for mk, entry in st.model_cache.items():
+    for entry in st.model_cache.values():
         if entry.get("status") in ("error", "degraded"):
             ts = None
             lt = entry.get("last_test")
@@ -209,8 +208,8 @@ async def _startup():
         st.log.info("MW_DISABLE_TESTS set - scheduler, favicons, ping disabled")
     else:
         st._scheduler_task = st.create_task(scheduler(), name="scheduler")
-        from backend.scheduler import BroadcastBatcher
         import backend.scheduler as _sched
+        from backend.scheduler import BroadcastBatcher
         _sched.broadcast_batcher = BroadcastBatcher(flush_interval=st.c.write_batch_interval)
         _sched.broadcast_batcher.start()
         st.log.info("BroadcastBatcher started (interval=%.1fs)", st.c.write_batch_interval)
@@ -239,34 +238,49 @@ async def _shutdown():
     for task in (st._scheduler_task, st._config_watcher_task):
         if task and not task.done():
             task.cancel()
-            try:
+            with suppress(asyncio.CancelledError):
                 await task
-            except asyncio.CancelledError:
-                pass
 
-    for task in list(st._background_tasks):
-        if not task.done():
+    # Stop the batchers before the HTTP client and the database. Stopping flushes
+    # buffered results, which dispatches notifications and can enqueue webhook
+    # deliveries, so those tasks must exist before the drain below and the HTTP
+    # client must still be open for them.
+    #
+    # The reference is cleared BEFORE the await: stop() snapshots the buffer and
+    # awaits a thread write, and a test still finishing during that window would
+    # otherwise add() to a batcher that is already stopping, leaving the row in
+    # an orphaned buffer forever. With the reference gone, late records take the
+    # immediate-write path while the DB is still open.
+    write_batcher = db.write_batcher
+    db.write_batcher = None
+    if write_batcher:
+        await write_batcher.stop()
+    import backend.scheduler as _sched2
+    broadcast_batcher = _sched2.broadcast_batcher
+    _sched2.broadcast_batcher = None
+    if broadcast_batcher:
+        await broadcast_batcher.stop()
+
+    # Drain in-flight deliveries, then cancel what is left. Repeat because a
+    # finishing task can enqueue another. Exceptions are already logged by the
+    # tracked-task done callback in state.create_task.
+    for _ in range(3):
+        pending = [t for t in st._background_tasks if not t.done()]
+        if not pending:
+            break
+        _, still = await asyncio.wait(pending, timeout=2.0)
+        for task in still:
             task.cancel()
-    if st._background_tasks:
-        await asyncio.sleep(0.2)
-        for task in list(st._background_tasks):
-            if not task.done():
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception as e:
-                    st.log_error("Background task cleanup error", e)
+        # Bounded: a task that swallows CancelledError must not hold shutdown
+        # open indefinitely. Whatever survives is left to the interpreter.
+        for task in pending:
+            if task.done():
+                continue
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait({task}, timeout=1.0)
 
     if st._http_client and not st._http_client.is_closed:
         await st._http_client.aclose()
-    if db.write_batcher:
-        await db.write_batcher.stop()
-        db.write_batcher = None
-    import backend.scheduler as _sched2
-    if _sched2.broadcast_batcher:
-        await _sched2.broadcast_batcher.stop()
-        _sched2.broadcast_batcher = None
     await asyncio.to_thread(db.close)
 
 
@@ -324,7 +338,7 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 
 # ── Middleware (outer → inner) ────────────────────────────────────────────────
 
-app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RequestSizeLimitMiddleware)
 app.add_middleware(ConnectionLimiterMiddleware)
@@ -421,6 +435,15 @@ async def _get_metrics(request: Request,
          responses={503: {"description": "Service degraded or unhealthy"}})
 def _health_check():
     return routes.health_check()
+
+
+@app.get("/livez", tags=["Health"], summary="Process liveness probe",
+         description="Returns `200 {\"status\":\"alive\"}` while the process can serve requests, "
+                     "and `503` once shutdown has begun. Never depends on provider state, so an "
+                     "orchestrator will not restart the container during an upstream outage.",
+         responses={503: {"description": "Shutting down"}})
+def _liveness_check():
+    return routes.liveness_check()
 
 
 @app.get("/api/audit", tags=["Audit"], summary="Get audit test results",

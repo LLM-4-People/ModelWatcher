@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MW_DISABLE_TESTS: "1"
+
+jobs:
+  python:
+    name: Python tests and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+
+      # config/app.yaml and config/models.yaml are deployment-specific and not
+      # tracked. Tests import backend.main, which loads config at import time,
+      # so a clean checkout must bootstrap them from the tracked examples.
+      - name: Bootstrap config from tracked examples
+        run: |
+          cp config/app.yaml.example config/app.yaml
+          cp config/models.yaml.example config/models.yaml
+
+      - name: Lint (ruff)
+        run: python -m ruff check backend scripts
+
+      - name: Byte-compile backend
+        run: python -m compileall -q backend
+
+      - name: Backend import graph
+        run: python scripts/util/_check_imports.py
+
+      - name: Unit, contract, and invariant tests
+        run: python -m pytest scripts/tests/ -v --timeout=60
+
+  frontend:
+    name: Frontend syntax and CSS build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install Node dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Syntax-check ES modules
+        run: |
+          set -euo pipefail
+          for f in frontend/js/*.js frontend/js/vendor/*.js frontend/sw.js tests/*.mjs tests/lib/*.mjs; do
+            node --check "$f"
+          done
+
+      - name: Build Tailwind CSS (validates @source/@theme config)
+        run: npm run build:css
+
+  docker:
+    name: Docker image builds
+    runs-on: ubuntu-latest
+    needs: [python, frontend]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: modelwatcher:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-run the image
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mw-config" "$RUNNER_TEMP/mw-data"
+          cp config/app.yaml.example "$RUNNER_TEMP/mw-config/app.yaml"
+          cp config/models.yaml.example "$RUNNER_TEMP/mw-config/models.yaml"
+          chmod -R 0777 "$RUNNER_TEMP/mw-data"
+          docker run -d --name mw-ci \
+            -e PORT=8080 \
+            -e MW_DISABLE_TESTS=1 \
+            -v "$RUNNER_TEMP/mw-config:/app/config:ro" \
+            -v "$RUNNER_TEMP/mw-data:/app/data:rw" \
+            -p 8080:8080 \
+            modelwatcher:ci
+
+          # Always dump the container log on the way out (success or failure).
+          cleanup() { docker logs mw-ci || true; docker rm -f mw-ci || true; }
+          trap cleanup EXIT
+
+          echo "== image runs as the non-root appuser =="
+          user="$(docker inspect --format '{{.Config.User}}' mw-ci)"
+          test "$user" = "appuser" || {
+            echo "FAIL: image runs as '${user}', expected appuser"; exit 1;
+          }
+
+          echo "== HTTP readiness (bounded) =="
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/api/config >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            test "$(docker inspect --format '{{.State.Running}}' mw-ci)" = "true" || {
+              echo "FAIL: container exited during startup"; exit 1;
+            }
+            sleep 1
+          done
+          test "$ready" = 1 || { echo "FAIL: /api/config never became reachable"; exit 1; }
+
+          echo "== liveness from inside the container =="
+          docker exec mw-ci python3 -c \
+            "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8080/livez'); assert r.status == 200, r.status"
+
+          echo "== Docker HEALTHCHECK reports healthy (bounded) =="
+          health=starting
+          for _ in $(seq 1 90); do
+            health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' mw-ci)"
+            test "$health" = "healthy" && break
+            sleep 2
+          done
+          test "$health" = "healthy" || {
+            echo "FAIL: HEALTHCHECK status is '${health}', expected 'healthy'"; exit 1;
+          }
+
+          # The served name comes from the example config; read it from there so
+          # the smoke never hardcodes a second copy of app.name.
+          app_name="$(python3 -c "import yaml;print(yaml.safe_load(open('config/app.yaml.example'))['app']['name'])")"
+          curl -fsS http://127.0.0.1:8080/api/config | grep -qF "\"$app_name\""
+          curl -fsS http://127.0.0.1:8080/ | grep -qF "$app_name"

@@ -10,7 +10,12 @@ services:
     volumes:
       # Read-write: config dir (hot-reloaded by watchfiles, no restart needed)
       - "./config:/app/config:rw"
-      # Read-write: SQLite DB, VAPID keys, favicons
+      # Read-write: SQLite DB, VAPID keys, favicons.
+      # PREREQUISITE: Docker preserves the host directory's ownership for a bind
+      # mount. The image runs as `appuser` (uid/gid 1000), and Docker creates a
+      # missing ./data as root:root 0755, so the app cannot create metrics.db and
+      # startup fails. Create it first as uid 1000:
+      #   mkdir -p data && sudo chown 1000:1000 data
       - "./data:/app/data:rw"
     ports:
       - '127.0.0.1:${PORT}:${PORT}'

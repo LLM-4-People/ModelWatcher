@@ -1,3 +1,10 @@
+# Keep the build context small and free of secrets. The Dockerfile copies only
+# backend/, frontend/, requirements.txt, package.json, and package-lock.json;
+# config/ is mounted at run time and carries real API keys.
+config/
+data/
+.env
+.env.*
 __pycache__/
 *.pyc
 *.pyo
@@ -5,10 +12,11 @@ __pycache__/
 .ruff_cache/
 .git/
 .gitignore
-.env
-.env.example
-data/
 .venv/
 node_modules/
 tests/
 scripts/
+docs/
+.github/
+test-results/
+playwright-report/

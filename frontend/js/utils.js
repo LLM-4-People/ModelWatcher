@@ -102,6 +102,33 @@ export function reportClientError(payload) {
   } catch (e) { console.warn('[ModelWatcher] client error report failed', e); }
 }
 
+const _TAB_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * Keep Tab focus inside an open dialog. Returns true when the event was handled.
+ * Dialogs are rebuilt while open, so callers pass the live container each time
+ * instead of caching a focusable list.
+ *
+ * `extraScopes` are rendered outside the dialog (a popover appended to <body>)
+ * but are still part of its focus scope, so the trap cycles through the union
+ * instead of yanking focus back into the container.
+ */
+export function trapTabIn(container, e, extraScopes = []) {
+  if (e.key !== 'Tab' || !container) return false;
+  const scopes = [container, ...extraScopes].filter(s => s && typeof s.querySelectorAll === 'function');
+  const focusables = scopes
+    .flatMap(root => [...root.querySelectorAll(_TAB_SELECTOR)])
+    .filter(el => el.offsetParent !== null);
+  if (!focusables.length) return false;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  const inside = scopes.some(root => root.contains(active));
+  if (e.shiftKey && (active === first || !inside)) { e.preventDefault(); last.focus(); return true; }
+  if (!e.shiftKey && (active === last || !inside)) { e.preventDefault(); first.focus(); return true; }
+  return false;
+}
+
 export function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : ''; }
 
 // Shared colored dot HTML - used by help legends, filter status options, etc.
@@ -127,7 +154,23 @@ export function logTag(comp, dir, type, ...rest) {
   return `${comp} ${dir} ${type}${rest.filter(Boolean).map(s => ' - ' + s).join('')}`;
 }
 
-export function slug(s) { return s.replace(/[^a-zA-Z0-9_-]/g, '_'); }
+// Element ids derived from a model key (card-, chart-, caps-, scores-...) must be
+// injective: the readable part collapses every non-[A-Za-z0-9_-] character to '_',
+// so the raw name is hashed as well. `Prov::gpt-4.1` and `Prov::gpt-4_1` sanitize
+// to the same string but keep distinct ids.
+function _stableHash(s) {
+  let h = 0x811c9dc5; // FNV-1a 32-bit
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+export function slug(s) {
+  const raw = String(s ?? '');
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_') + '-' + _stableHash(raw);
+}
 
 export function parseModelKey(mk) {
   const idx = mk.indexOf('::');
@@ -195,7 +238,7 @@ export function collapsibleHTML({ id, title, bodyHTML, open = false, tipKey, btn
   const extraBtnCls = btnCls ? ` ${btnCls}` : '';
   const extraWrapCls = wrapperCls ? ` ${wrapperCls}` : '';
   return `<div class="acc-section${extraWrapCls}"${id ? ` data-section="${id}"` : ''}>
-  <button class="acc-btn${extraBtnCls}" data-state="${stateAttr}" aria-expanded="${open}" tabindex="0"${tipAttr}>
+  <button class="acc-btn${extraBtnCls}"${id ? ` id="acc-${id}"` : ''} data-state="${stateAttr}" aria-expanded="${open}" tabindex="0"${tipAttr}>
     ${chevronSVG()}<span>${esc(title)}</span>
   </button>
   <div class="acc-body" data-state="${stateAttr}"${id ? ` role="region" aria-labelledby="acc-${id}"` : ''}><div>${bodyHTML}</div></div>

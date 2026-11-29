@@ -68,17 +68,15 @@ document.addEventListener('click', e => {
   const card = e.target.closest('[data-model-key]');
   if (card) {
     if (e.target.closest('.provider-link')) return;
-    openModal(card.dataset.modelKey);
+    // data-model-key holds the raw model key ("Provider::model"), not a slug:
+    // a slug can collide, and an id collision must never select another model.
+    const modelKey = card.dataset.modelKey;
+    if (modelKey) openModal(modelKey);
   }
 });
 
-document.addEventListener('keydown', e => {
-  if (e.key !== 'Enter' && e.key !== ' ') return;
-  const card = e.target.closest('[data-model-key]');
-  if (!card) return;
-  e.preventDefault();
-  openModal(card.dataset.modelKey);
-});
+// Cards open on pointer click. Keyboard activation is the model-name button
+// inside the card, so no document-level Enter/Space handler is needed.
 
 document.addEventListener('animationend', e => { if (e.animationName === 'fade-in') e.target.classList.remove('fade-in-once', 'fade-in'); });
 

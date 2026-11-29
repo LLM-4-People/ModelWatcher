@@ -18,10 +18,16 @@ from dataclasses import dataclass, field
 import httpx
 import tiktoken
 
-from backend.state import c, log, THINK_END, TEST_HEALTH, TEST_BENCHMARK, update_provider_rtt, get_provider_jitter
 import backend.state as st
-from backend.security import scrub_pii, format_api_error, extract_stream_error, safe_internal_error, is_internal_error
-from backend.stats import compute_stall_metrics, empty_stall_metrics, compute_consistency_score, compute_speed_score, percentile
+from backend.security import extract_stream_error, format_api_error, is_internal_error, safe_internal_error, scrub_pii
+from backend.state import TEST_BENCHMARK, TEST_HEALTH, THINK_END, c, get_provider_jitter, log, update_provider_rtt
+from backend.stats import (
+    compute_consistency_score,
+    compute_speed_score,
+    compute_stall_metrics,
+    empty_stall_metrics,
+    percentile,
+)
 
 _enc = tiktoken.get_encoding("o200k_base")
 
@@ -69,7 +75,7 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
                         if frame_tracker is not None:
                             frame_tracker["_chunk_event_count"] += 1
                         yield (ev_name, ev_data)
-                raise asyncio.TimeoutError()
+                raise TimeoutError()
             effective_timeout = min(activity_timeout, remaining)
         else:
             effective_timeout = activity_timeout
@@ -83,7 +89,7 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
                 for ev_name, ev_data in _parse_sse_text(remaining, event_name, data_lines):
                     yield (ev_name, ev_data)
             break
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # Per-chunk activity timeout - flush remaining buffer before stalling.
             if buf.strip():
                 remaining_text = buf.decode("utf-8", errors="replace")
@@ -96,7 +102,7 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
                 raise
             raise StreamStalledError(
                 f"No data received for {activity_timeout}s - stream stalled"
-            )
+            ) from None
 
         buf += chunk
         buf = buf.replace(b"\r\n", b"\n")
@@ -264,9 +270,7 @@ def parse_anthropic_event(event_name, chunk) -> dict:
             thinking = delta.get("thinking")
             if thinking is not None:
                 result["reasoning"] = thinking
-        elif delta_type == "signature_delta":
-            pass
-        elif delta_type == "input_json_delta":
+        elif delta_type == "signature_delta" or delta_type == "input_json_delta":
             pass
         return result
 
@@ -307,11 +311,11 @@ def parse_openai_chunk(chunk) -> dict:
     if not isinstance(chunk, dict):
         return result
 
-    if "error" in chunk and chunk["error"]:
+    if chunk.get("error"):
         result["is_error"] = True
         return result
 
-    if "choices" in chunk and chunk["choices"]:
+    if chunk.get("choices"):
         choice = chunk["choices"][0]
         delta = choice.get("delta", {})
         content = delta.get("content")
@@ -330,7 +334,7 @@ def parse_openai_chunk(chunk) -> dict:
     elif "usage" in chunk:
         pass
 
-    if "usage" in chunk and chunk["usage"]:
+    if chunk.get("usage"):
         has_choices = bool(chunk.get("choices"))
         result["usage_update"] = ("final_usage" if not has_choices else "inline_usage", chunk["usage"])
 
@@ -441,10 +445,7 @@ def extract_completion_tokens(usage_info: dict | None, is_anthropic: bool, max_t
     if not usage_info:
         return None
     raw = None
-    if is_anthropic:
-        raw = usage_info.get("output_tokens")
-    else:
-        raw = usage_info.get("completion_tokens")
+    raw = usage_info.get("output_tokens") if is_anthropic else usage_info.get("completion_tokens")
     if raw is None:
         return None
     if raw <= 0:
@@ -540,7 +541,7 @@ def _validate_token_counts(
                     "%s: completion_tokens=%d vs chunk_count=%d (ratio=%.1f) - "
                     "implausibly high, tiktoken (%s) does not confirm, falling back to chunk_count",
                     model_label, completion_tokens, chunk_count, ratio,
-                    "%.1f tok/chunk" % avg_tok_per_chunk if tiktoken_total else "N/A",
+                    f"{avg_tok_per_chunk:.1f} tok/chunk" if tiktoken_total else "N/A",
                 )
                 completion_tokens = None
 
@@ -578,7 +579,7 @@ class _ITLStats:
     stall_count: int
     hiccup_count: int
     raw_max_itl_ms: float | None
-    raw_median_itl_ms: float
+    raw_median_itl_ms: float | None
     raw_avg_itl_ms: float | None
     raw_p99_itl_ms: float | None
     effective_median_itl_ms: float | None
@@ -619,15 +620,37 @@ def _compute_itl_statistics(
             _local_itls.append(raw_itls[k] / n_k if n_k > 0 else raw_itls[k])
         effective_itls = _local_itls
 
-    # Sub-millisecond ITLs indicate chunks arriving in the same event-loop tick
-    # or coalesced by a proxy/CDN. A high burst rate strongly suggests proxy/CDN
-    # buffering is distorting timing. Health checks have too few ITLs
-    # (max_tokens=10) for burst analysis - skip.
+    _raw_itls_pos: list[float] = [itl for itl in raw_itls if itl > 0]
+    _raw_median = 0.0
+    if _raw_itls_pos:
+        _sraw = sorted(_raw_itls_pos)
+        _rmid = len(_sraw) // 2
+        _raw_median = _sraw[_rmid] if len(_sraw) % 2 else (_sraw[_rmid - 1] + _sraw[_rmid]) / 2
+
+    # Artifact floor: gaps this small belong to the event loop coalescing
+    # multiple SSE chunks in one tick, or to a proxy/CDN buffering. A fixed
+    # 1 ms floor misclassifies genuinely fast providers (e.g. local vLLM at
+    # ~0.8 ms/token) as 100% burst arrivals, so scale the floor with the
+    # observed median, capped at 1 ms and floored at 0.05 ms. The cap at half
+    # the median is essential: a 0.05 ms floor above a 0.02 ms median filters
+    # every real sample out (median None, 100% "bursts"). Stall detection
+    # below keeps using the unfiltered ITLs.
+    if _is_health:
+        _artifact_floor_ms = 0.0
+    elif _raw_median > 0:
+        _artifact_floor_ms = min(
+            1.0, max(0.05, _raw_median * 0.05), _raw_median * 0.5
+        )
+    else:
+        _artifact_floor_ms = 0.05
+
+    # A high burst rate strongly suggests proxy/CDN buffering is distorting
+    # timing. Health checks have too few ITLs (max_tokens=10) for burst analysis.
     if _is_health or not raw_itls:
         burst_arrivals = 0
         burst_arrival_pct = 0.0
     else:
-        _burst_count = sum(1 for itl in raw_itls if itl < 1.0)
+        _burst_count = sum(1 for itl in raw_itls if itl < _artifact_floor_ms)
         burst_arrivals = _burst_count
         burst_arrival_pct = round(_burst_count / len(raw_itls) * 100, 1)
 
@@ -639,37 +662,23 @@ def _compute_itl_statistics(
 
     stall_count = 0
     raw_max_itl_ms = 0.0
-    _raw_itls_pos: list[float] = []
-    if raw_itls:
-        for itl in raw_itls:
-            if itl > effective_stall_threshold:
-                stall_count += 1
-            if itl > raw_max_itl_ms:
-                raw_max_itl_ms = itl
-            if itl > 0:
-                _raw_itls_pos.append(itl)
+    for itl in raw_itls:
+        if itl > effective_stall_threshold:
+            stall_count += 1
+        if itl > raw_max_itl_ms:
+            raw_max_itl_ms = itl
 
     stall_metrics = compute_stall_metrics(raw_itls, effective_stall_threshold, chunk_count) if not _is_health else empty_stall_metrics()
 
-    _raw_median = 0.0
-    if _raw_itls_pos:
-        _sraw = sorted(_raw_itls_pos)
-        _rmid = len(_sraw) // 2
-        _raw_median = _sraw[_rmid] if len(_sraw) % 2 else (_sraw[_rmid - 1] + _sraw[_rmid]) / 2
     # Adaptive hiccup threshold: hiccup_multiplier x raw median (default 3x).
     # Falls back to config stall_hiccup_ms when median is 0 (no ITLs or all zero).
     hiccup_threshold = c.hiccup_multiplier * _raw_median if _raw_median > 0 else c.stall_hiccup_ms
     hiccup_count = sum(1 for itl in _raw_itls_pos if itl > hiccup_threshold)
 
-    # Filter out zero-ms ITLs - artifacts from the async event loop coalescing
-    # multiple SSE chunks in one tick (not real latency events). Health checks
-    # use 0 as the floor because they produce very few ITLs (max_tokens=10) and
-    # sub-ms filtering would discard nearly all of them.
-    _filter_min = 0 if _is_health else 1.0
-    raw_stat_itls = [itl for itl in raw_itls if itl > _filter_min]
-    stat_itls = [itl for itl in effective_itls if itl > _filter_min]
+    raw_stat_itls = [itl for itl in raw_itls if itl > _artifact_floor_ms]
+    stat_itls = [itl for itl in effective_itls if itl > _artifact_floor_ms]
 
-    raw_median_itl_ms = 0.0
+    raw_median_itl_ms: float | None = None
     raw_p99_itl_ms = None
     raw_avg_itl_ms = None
     raw_max_itl_ms_out: float | None = None
@@ -767,14 +776,15 @@ def _compute_itl_statistics(
 
     _SHRINKAGE_MIN = 0.01
     _shrinkage_ok = shrinkage_factor is None or shrinkage_factor > _SHRINKAGE_MIN
-    itl_reliable = bool(raw_median_itl_ms >= 1.0 and len(raw_stat_itls) >= 10
+    itl_reliable = bool(raw_median_itl_ms is not None and raw_median_itl_ms >= 1.0
+                        and len(raw_stat_itls) >= 10
                         and burst_arrival_pct < 30 and _shrinkage_ok)
 
     return _ITLStats(
         stall_count=stall_count,
         hiccup_count=hiccup_count,
         raw_max_itl_ms=raw_max_itl_ms_out,
-        raw_median_itl_ms=round(raw_median_itl_ms, 1),
+        raw_median_itl_ms=round(raw_median_itl_ms, 1) if raw_median_itl_ms is not None else None,
         raw_avg_itl_ms=raw_avg_itl_ms,
         raw_p99_itl_ms=raw_p99_itl_ms,
         effective_median_itl_ms=effective_median_itl_ms,
@@ -969,7 +979,10 @@ def compute_stream_metrics(
     if gen_time_s > 0 and tc.token_count_for_tps > 1:
         tpot_ms = round(gen_time_s / (tc.token_count_for_tps - 1) * 1000, 2)
 
-    total_latency_ms = round(ttft_ms + gen_time_s * 1000, 1)
+    # Wall-clock request duration. Previously this summed an RTT-adjusted TTFT
+    # with an unadjusted generation time, producing a number that matched
+    # neither the wall clock nor a fully network-free latency.
+    total_latency_ms = round(total_ms, 1)
 
     itl = _compute_itl_statistics(
         model_label, token_times, tc, test_type,
@@ -1038,26 +1051,64 @@ def compute_stream_metrics(
 
 # ── Request ID extraction ────────────────────────────────────────────────────
 
+# Fallback for raw (possibly truncated) HTTP error bodies that are not valid
+# JSON. The structured walk below is preferred because it returns the real
+# string instead of JSON-escaped text.
 _REQUEST_ID_RE = re.compile(
     r'"(?:id|request_id|req_id|request-id)"\s*:\s*"([^"]{1,256})"',
     re.IGNORECASE,
 )
 
-# Strict variant for SSE chunks - excludes bare "id" (OpenAI completion ID,
-# not a request ID) to avoid false positives.
-_REQUEST_ID_RE_STRICT = re.compile(
-    r'"(?:request_id|req_id|request-id)"\s*:\s*"([^"]{1,256})"',
-    re.IGNORECASE,
-)
+_REQUEST_ID_KEYS = ("request_id", "req_id", "request-id")
+
+
+def _find_request_id(value) -> str | None:
+    """Walk a parsed JSON structure for a request id, including nested error.
+
+    Bare ``id`` is deliberately ignored here: in SSE chunks it is the OpenAI
+    completion id, not a request id.
+    """
+    if isinstance(value, dict):
+        for key in _REQUEST_ID_KEYS:
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate:
+                return candidate
+        for nested in value.values():
+            found = _find_request_id(nested)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for nested in value:
+            found = _find_request_id(nested)
+            if found:
+                return found
+    return None
+
 
 def _extract_request_id(body: str) -> str | None:
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError):
+        parsed = None
+    if parsed is not None:
+        found = _find_request_id(parsed)
+        if found:
+            return found
     m = _REQUEST_ID_RE.search(body[:2000])
     return m.group(1) if m else None
 
 
 def _extract_request_id_from_chunk(chunk: dict) -> str | None:
-    """Extract request ID from a parsed SSE chunk (strict - no bare 'id')."""
-    return _REQUEST_ID_RE_STRICT.search(json.dumps(chunk)[:2000]) if chunk else None
+    """Extract the real request-id string from a parsed SSE chunk.
+
+    Reads the parsed structure (including a nested ``error`` object) instead of
+    regexing ``json.dumps(chunk)``: the serialized form escapes non-ASCII and
+    quotes (``réq-1`` -> ``r\\u00e9q-1``, ``a"b`` -> ``a\\"b``) and returned the
+    escaped text as the id. Returns ``str | None``, never a Match object.
+    """
+    if not isinstance(chunk, dict) or not chunk:
+        return None
+    return _find_request_id(chunk)
 
 
 # ── Streaming test execution ─────────────────────────────────────────────────
@@ -1304,11 +1355,10 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                             _request_id = _extract_request_id_from_chunk(chunk)
                         break
 
-                    if is_anthropic and parsed.get("block_type_start") is not None:
-                        if parsed["block_type_start"] == "thinking":
-                            ss._anthropic_current_thinking = True
-                            if ss.thinking_start_time is None:
-                                ss.thinking_start_time = time.monotonic()
+                    if is_anthropic and parsed.get("block_type_start") == "thinking":
+                        ss._anthropic_current_thinking = True
+                        if ss.thinking_start_time is None:
+                            ss.thinking_start_time = time.monotonic()
 
                     content = parsed.get("content")
                     reasoning = parsed.get("reasoning")
@@ -1325,10 +1375,7 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
 
                     if parsed.get("usage_update") is not None:
                         src, usage_data = parsed["usage_update"]
-                        if src in ("final_usage", "message_delta"):
-                            usage_info = usage_data
-                            usage_source = src
-                        elif usage_info is None:
+                        if src in ("final_usage", "message_delta") or usage_info is None:
                             usage_info = usage_data
                             usage_source = src
 
@@ -1338,7 +1385,7 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                     if parsed.get("is_stream_end"):
                         break
 
-    except asyncio.TimeoutError:
+    except TimeoutError:
         log.warning("%s: request timed out", model_label)
         error = "Request timed out"
     except StreamStalledError as e:

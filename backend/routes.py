@@ -7,15 +7,32 @@ import re
 import time
 
 import orjson
-from fastapi import Request, Query
+from fastapi import Query, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
 import backend.state as st
-from backend.stats import build_summary_response, build_chart_response, build_history_response, cached_card_buckets, build_model_info_summary, build_model_info_detail
-from backend.schemas import ClientErrorBody
+from backend.http_utils import (
+    check_rate_limit,
+    client_ip,
+    compute_etag,
+    error_response,
+    etag_response,
+    orjson_response,
+    short_hash,
+    single_line,
+)
 from backend.models import get_providers_grouped
-
+from backend.schemas import ClientErrorBody
+from backend.stats import (
+    build_chart_response,
+    build_history_response,
+    build_model_info_detail,
+    build_model_info_summary,
+    build_summary_response,
+    cached_card_buckets,
+    lightweight_audit,
+)
 
 # ── Shared utilities (used by push_routes, notifications, etc.) ────────────
 
@@ -23,28 +40,10 @@ _client_error_times: dict[str, list[float]] = {}
 _metrics_rebuild_lock = asyncio.Lock()
 _model_info_rebuild_lock = asyncio.Lock()
 _config_cache: dict = {"raw": None, "etag": None, "expires": 0.0}
-
-
-def check_rate_limit(buckets: dict, key: str, window_s: float, max_count: int, label: str = "Rate limited") -> JSONResponse | None:
-    """Sliding-window rate limiter. Per-key (e.g. per-IP) or global (key='_g')."""
-    now = time.monotonic()
-    times = buckets.setdefault(key, [])
-    recent = [t for t in times if now - t < window_s]
-    times[:] = recent
-    if len(recent) >= max_count:
-        return error_response(label, 429)
-    times.append(now)
-    return None
-
-
-def client_ip(request: Request) -> str:
-    """Extract client IP for rate limiting.
-
-    Uses request.client.host (set by uvicorn --proxy-headers when behind a
-    reverse proxy). Never trusts X-Forwarded-For - it is client-controlled
-    and trivially spoofed, allowing per-IP rate limit bypass.
-    """
-    return request.client.host if request.client else "_unknown"
+# Filtered /api/metrics responses: serialising and hashing the filtered body on
+# every poll (including 304s) cost ~5 ms. Keyed by filter shape + cache version.
+_FILTERED_METRICS_MAX = 8
+_filtered_metrics_cache: dict[tuple, tuple[int, bytes, str]] = {}
 
 
 # ── Placeholders ───────────────────────────────────────────────────────────
@@ -56,10 +55,6 @@ _PLACEHOLDER_DESC = "__APP_DESCRIPTION__"
 # Pre-compiled regex patterns - rebuilt when static_url_prefix changes
 _prefix_re_cache: dict[str, re.Pattern] = {}
 _prefix_re_key: str = ""
-
-
-def _short_hash(data: bytes) -> str:
-    return hashlib.sha1(data).hexdigest()[:16]
 
 
 def _get_prefix_re(pattern_template: str) -> re.Pattern:
@@ -107,14 +102,16 @@ def _asset_fingerprint() -> str:
         try:
             h.update(f.relative_to(st.FRONTEND_DIR).as_posix().encode())
             h.update(f.read_bytes())
-        except OSError:
-            pass
+        except OSError as e:
+            # A file that vanished or is unreadable must not change the
+            # fingerprint silently: the asset would keep an old ?v= value.
+            st.log.debug("Asset fingerprint skipped %s: %s", f.name, e)
     fp = h.hexdigest()[:16]
     _asset_fingerprint_cache = fp
     return fp
 
 
-def _file_version(path_suffix: str) -> str:
+def _file_version(path_suffix: str, js_mtime: float | None = None) -> str:
     """Content-based version hash for a frontend file, cached by mtime.
 
     Returns a short SHA1 hex digest that changes only when the file's
@@ -137,16 +134,16 @@ def _file_version(path_suffix: str) -> str:
         mt = f.stat().st_mtime
     except (OSError, FileNotFoundError):
         return str(_static_version())
-    jmt = _js_max_mtime() if is_js else 0.0
+    jmt = (js_mtime if js_mtime is not None else _js_max_mtime()) if is_js else 0.0
     cached = _file_version_cache.get(path_suffix)
     if cached and cached[0] == mt and cached[2] == jmt:
         return cached[1]
     try:
-        h = _short_hash(f.read_bytes())
+        h = short_hash(f.read_bytes())
     except (FileNotFoundError, OSError):
         return str(_static_version())
     if is_js and jmt:
-        h = _short_hash((h + str(jmt)).encode())
+        h = short_hash((h + str(jmt)).encode())
     _file_version_cache[path_suffix] = (mt, h, jmt)
     return h
 
@@ -233,7 +230,7 @@ def serve_js(request: Request, path_suffix: str) -> Response:
         body = _rewrite_js_imports(f.read_bytes(), path_suffix)
         _js_rewrite_cache[path_suffix] = (mt, jmt, body)
 
-    etag = _compute_etag(body)
+    etag = compute_etag(body)
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
     return Response(content=body, media_type="application/javascript", headers={"ETag": etag, "Cache-Control": "no-cache"})
@@ -243,10 +240,14 @@ _CACHE_VER_PLACEHOLDER = '__CACHE_VERSION__'
 
 
 def _replace_placeholders(text: str) -> str:
-    """Replace __STATIC_PREFIX__, __APP_NAME__, __APP_DESCRIPTION__ placeholders with configured values."""
+    """Replace shared template placeholders with configured values."""
+    site_url = st.c.site_url.rstrip("/")
     text = text.replace(_PLACEHOLDER_PREFIX, st.c.static_url_prefix)
     text = text.replace(_PLACEHOLDER_NAME, st.c.app_name)
     text = text.replace(_PLACEHOLDER_DESC, st.c.app_description)
+    text = text.replace("__SITE_URL__", site_url)
+    # Crawlers require an absolute social-card URL.
+    text = text.replace("__OG_IMAGE_URL__", f"{site_url}{st.c.static_url_prefix}/og-image.jpg")
     return text
 
 
@@ -305,35 +306,6 @@ def _query_int(request: Request, name: str, default: int, *, min_value: int, max
     return value, None
 
 
-def _compute_etag(body: bytes) -> str:
-    """Compute a short ETag hash from a response body."""
-    return f'"{_short_hash(body)}"'
-
-
-def orjson_response(data, *, status_code=200, headers=None):
-    return Response(content=orjson.dumps(data), media_type="application/json",
-                    status_code=status_code, headers=headers or {})
-
-
-def error_response(message: str, status_code: int = 400) -> JSONResponse:
-    return JSONResponse({"error": message}, status_code=status_code)
-
-
-def _etag_response(request: Request, data=None, *, body=None, etag=None) -> Response:
-    """Return JSON response with ETag, or 304 if client sends matching If-None-Match.
-
-    Simple usage: _etag_response(request, data_dict)
-    Cached usage: _etag_response(request, body=bytes, etag=string)
-    """
-    if body is None:
-        body = orjson.dumps(data)
-    if etag is None:
-        etag = _compute_etag(body)
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag})
-    return Response(content=body, media_type="application/json", headers={"ETag": etag})
-
-
 # ── Route handler functions ──────────────────────────────────────────────────
 
 def index(request: Request):
@@ -341,23 +313,23 @@ def index(request: Request):
 
     Replaces __STATIC_PREFIX__/__APP_NAME__/__APP_DESCRIPTION__, appends per-file
     content-hash ?v= params to asset URLs, injects modulepreload tags, and adds the
-    FOUC + CSP nonce scripts. Clears all version caches at the start of each request
-    so fresh hashes are computed.
+    FOUC + CSP nonce scripts. Version caches are mtime-keyed and self-invalidate.
     """
     nonce = getattr(request.state, 'csp_nonce', '')
     prefix = st.c.static_url_prefix
-    _file_version_cache.clear()
-    _js_rewrite_cache.clear()
-    global _static_version_cache, _asset_fingerprint_cache
-    _static_version_cache = None
-    _asset_fingerprint_cache = None
+    # The version/rewrite/fingerprint caches are mtime-keyed and self-invalidate.
+    # Clearing them per request forced a full re-read, re-hash, and re-splice of
+    # every frontend file on every page view. Leave them warm.
     html = (st.FRONTEND_DIR / "index.html").read_text()
     html = _replace_placeholders(html)
+    # One stat pass for the whole page: each JS version needs the shared JS mtime,
+    # and recomputing it per file made a page view glob the js/ tree 17 times.
+    js_mtime = _js_max_mtime()
 
     def _version_replacer(m):
         prefix_part = m.group(1)
         file_path = m.group(2)
-        v = _file_version(file_path)
+        v = _file_version(file_path, js_mtime)
         return f"{prefix_part}{prefix}/{file_path}?v={v}\""
 
     html = _get_prefix_re(r'((?:href|src)="){}/([^"]+)"').sub(_version_replacer, html)
@@ -375,7 +347,7 @@ def index(request: Request):
     ]
     preload_tags = []
     for m in _MODULE_PRELOAD_ORDER:
-        v = _file_version(f"js/{m}.js")
+        v = _file_version(f"js/{m}.js", js_mtime)
         preload_tags.append(f'<link rel="modulepreload" href="{prefix}/js/{m}.js?v={v}">')
     preload_block = "\n".join(preload_tags)
     html = html.replace('<script type="module"', preload_block + "\n<script type=\"module\"", 1)
@@ -392,21 +364,30 @@ def index(request: Request):
             'html.bell-fouc-active #notify-btn #notify-icon-bell{fill:currentColor}'
             '</style>'
         )
+        # Render-blocking: a throw here (blocked storage, corrupt JSON) leaves the
+        # page in the wrong theme with no completed module to log it, because the
+        # module logger and window.onerror are registered later. Every read is
+        # guarded and the outer catch reports to the same console the app logger
+        # uses.
         fouc_script = (
             f'<script nonce="{nonce}">'
             '(function(){'
-            'var t=localStorage.getItem("mw_theme");'
+            'function ls(k){try{return localStorage.getItem(k)}catch(e){return null}}'
+            'try{'
+            'var t=ls("mw_theme");'
             'var d=t==="dark"||(t!=="light"&&window.matchMedia("(prefers-color-scheme:dark)").matches);'
             'document.documentElement.classList.toggle("dark",d);'
             'var m=document.querySelector(\'meta[name="theme-color"]\');'
             'if(m)m.content=d?"#0c1220":"#f8fafc";'
-            'var ns=JSON.parse(localStorage.getItem("mw_notif_settings")||"{}");'
+            'var ns={};'
+            'try{ns=JSON.parse(ls("mw_notif_settings")||"{}")||{}}catch(e){ns={}}'
             'if(ns.enabled){'
-            'var nl=localStorage.getItem("mw_notif_local")==="1";'
+            'var nl=ls("mw_notif_local")==="1";'
             'var np=typeof Notification!=="undefined"&&Notification.permission==="granted";'
             'document.documentElement.classList.add((nl||np)?"bell-fouc-active":"bell-fouc-on");'
             '}'
             'try{localStorage.removeItem("mw_dh");localStorage.removeItem("mw_pf")}catch(e){}'
+            '}catch(e){console.error("[ModelWatcher]","fouc",e)}'
             '})()</script>'
         )
         html = html.replace('<head>', '<head>' + bell_fouc_css + fouc_script, 1)
@@ -446,10 +427,10 @@ async def list_providers(request: Request, providers: str = Query(default=None, 
             data = await asyncio.to_thread(get_providers_grouped)
             body = orjson.dumps(data)
             st.providers_cache["data"] = data
-            st.providers_cache["etag"] = _compute_etag(body)
+            st.providers_cache["etag"] = compute_etag(body)
             st.providers_cache["raw"] = body
             st.providers_cache["dirty"] = st.providers_cache.get("version", 0) != cache_version
-        return _etag_response(request, body=st.providers_cache["raw"], etag=st.providers_cache["etag"])
+        return etag_response(request, body=st.providers_cache["raw"], etag=st.providers_cache["etag"])
     return orjson_response(await asyncio.to_thread(get_providers_grouped, prov_set))
 
 
@@ -526,39 +507,10 @@ async def get_metrics(request: Request):
     # detail_providers=[] means "explicitly empty" (summaries only, no per-model data)
     detail_providers = [p.strip() for p in detail_str.split(",") if p.strip()] if detail_str is not None else None
     include_card_buckets = request.query_params.get("card_buckets") == "1"
-    # Filtered requests: try fast path from cached full response
-    if providers is not None or detail_providers is not None:
-        cached_data = st.metrics_cache.get("data")
-        if cached_data is not None and not st.metrics_cache.get("dirty", True):
-            provider_set = set(providers) if providers else None
-            model_filter_set = set(detail_providers) if detail_providers is not None else provider_set
-            skip_models = detail_providers is not None and not detail_providers
-            filtered = {}
-            for k, v in cached_data.items():
-                if k == "providers":
-                    if provider_set:
-                        filtered["providers"] = {pn: ps for pn, ps in v.items() if pn in provider_set}
-                    else:
-                        filtered["providers"] = v
-                    continue
-                if skip_models:
-                    continue
-                if model_filter_set:
-                    pname = k.split("::")[0]
-                    if pname not in model_filter_set:
-                        continue
-                if include_card_buckets:
-                    if "card_buckets" not in v:
-                        entry = st.model_cache.get(k)
-                        cb = cached_card_buckets(entry) if entry else {}
-                        filtered[k] = {**v, "card_buckets": cb}
-                    else:
-                        filtered[k] = v
-                else:
-                    filtered[k] = {mk: mv for mk, mv in v.items() if mk != "card_buckets"}
-            return _etag_response(request, data=filtered)
-        filtered_resp = await asyncio.to_thread(build_summary_response, providers, detail_providers=detail_providers, include_card_buckets=include_card_buckets)
-        return _etag_response(request, data=filtered_resp)
+    # The frontend always polls with ?providers=..., so the filtered path is the
+    # hot path. Rebuild the full response first when it is dirty: filtering a
+    # cold cache meant every conditional poll re-ran build_summary_response and
+    # re-serialized ~1 MB only to compare ETags and discard the body.
     if st.metrics_cache["dirty"] or st.metrics_cache["data"] is None:
         async with _metrics_rebuild_lock:
             if st.metrics_cache["dirty"] or st.metrics_cache["data"] is None:
@@ -566,7 +518,7 @@ async def get_metrics(request: Request):
                 data = await asyncio.to_thread(build_summary_response, include_card_buckets=True)
                 body = orjson.dumps(data)
                 st.metrics_cache["data"] = data
-                st.metrics_cache["etag"] = _compute_etag(body)
+                st.metrics_cache["etag"] = compute_etag(body)
                 st.metrics_cache["raw"] = body
                 stripped = {}
                 for k, v in data.items():
@@ -576,11 +528,55 @@ async def get_metrics(request: Request):
                         stripped[k] = {mk: mv for mk, mv in v.items() if mk != "card_buckets"}
                 stripped_body = orjson.dumps(stripped)
                 st.metrics_cache["stripped_raw"] = stripped_body
-                st.metrics_cache["stripped_etag"] = _compute_etag(stripped_body)
+                st.metrics_cache["stripped_etag"] = compute_etag(stripped_body)
                 st.metrics_cache["dirty"] = st.metrics_cache.get("version", 0) != cache_version
+    # Filtered requests: filter the cached full response.
+    if providers is not None or detail_providers is not None:
+        cached_data = st.metrics_cache["data"]
+        provider_set = set(providers) if providers else None
+        model_filter_set = set(detail_providers) if detail_providers is not None else provider_set
+        skip_models = detail_providers is not None and not detail_providers
+        filtered = {}
+        for k, v in cached_data.items():
+            if k == "providers":
+                if provider_set:
+                    filtered["providers"] = {pn: ps for pn, ps in v.items() if pn in provider_set}
+                else:
+                    filtered["providers"] = v
+                continue
+            if skip_models:
+                continue
+            if model_filter_set:
+                pname = k.split("::")[0]
+                if pname not in model_filter_set:
+                    continue
+            if include_card_buckets:
+                if "card_buckets" not in v:
+                    entry = st.model_cache.get(k)
+                    cb = cached_card_buckets(entry) if entry else {}
+                    filtered[k] = {**v, "card_buckets": cb}
+                else:
+                    filtered[k] = v
+            else:
+                filtered[k] = {mk: mv for mk, mv in v.items() if mk != "card_buckets"}
+        cache_key = (tuple(sorted(provider_set or ())),
+                     tuple(sorted(model_filter_set or ())),
+                     skip_models, bool(include_card_buckets))
+        version = st.metrics_cache.get("version", 0)
+        hit = _filtered_metrics_cache.get(cache_key)
+        if hit and hit[0] == version:
+            return etag_response(request, body=hit[1], etag=hit[2])
+        body = orjson.dumps(filtered)
+        etag = compute_etag(body)
+        if len(_filtered_metrics_cache) >= _FILTERED_METRICS_MAX:
+            # Evict the oldest entry: a clear() made a round-robin over more
+            # keys than the cap degenerate to a 0% hit rate.
+            _filtered_metrics_cache.pop(next(iter(_filtered_metrics_cache)))
+        _filtered_metrics_cache[cache_key] = (version, body, etag)
+        return etag_response(request, body=body, etag=etag)
     if not include_card_buckets:
-        return _etag_response(request, body=st.metrics_cache["stripped_raw"], etag=st.metrics_cache["stripped_etag"])
-    return _etag_response(request, body=st.metrics_cache["raw"], etag=st.metrics_cache["etag"])
+        return etag_response(request, body=st.metrics_cache["stripped_raw"], etag=st.metrics_cache["stripped_etag"])
+    return etag_response(request, body=st.metrics_cache["raw"], etag=st.metrics_cache["etag"])
 
 
 def get_config(request: Request):
@@ -611,9 +607,9 @@ def get_config(request: Request):
             "metric_labels": st.METRIC_LABELS,
         })
         _config_cache["raw"] = raw
-        _config_cache["etag"] = _compute_etag(raw)
+        _config_cache["etag"] = compute_etag(raw)
         _config_cache["expires"] = now + 10
-    return _etag_response(request, body=_config_cache["raw"], etag=_config_cache["etag"])
+    return etag_response(request, body=_config_cache["raw"], etag=_config_cache["etag"])
 
 
 def health_check():
@@ -633,26 +629,46 @@ def health_check():
     )
 
 
+def liveness_check():
+    """Return 200 while the process can serve requests; 503 once shutting down.
+
+    Liveness must never depend on provider state: an orchestrator that restarts the
+    container because every upstream is down would turn an outage into a crash loop.
+    Readiness (are models answering?) is ``/health``.
+    """
+    alive = not st._shutting_down
+    return JSONResponse(
+        status_code=200 if alive else 503,
+        content={"status": "alive" if alive else "shutting_down"},
+    )
+
+
 async def get_audit(request: Request):
     """GET /api/audit - Audit test results for models.
 
     Without ?model= returns all models' latest results.
-    With ?model= returns latest result + history for that model.
-    With ?model=&type=evals&id=N returns individual eval details for a specific result.
+    With ?model= returns the latest result (with suites) plus a bounded,
+    suites-less history for that model.
     """
-    import backend.db as db; import backend.db_probe as db_probe
+    import backend.db_probe as db_probe
     since, err = _query_float(request, "since")
     if err:
         return err
     limit, err = _query_int(request, "limit", 50, min_value=1, max_value=_MAX_HISTORY_LIMIT)
     if err:
         return err
+    # Bound the query by the operator's history budget instead of rejecting a
+    # limit the documented API accepts.
+    limit = min(limit, st.c.history_query_limit)
     model_key = request.query_params.get("model")
     if model_key is not None:
         err = _validate_model_key(model_key)
         if err:
             return err
-        history = await asyncio.to_thread(db_probe.get_audit_history, model_key, limit, since)
+        rows = await asyncio.to_thread(db_probe.get_audit_history, model_key, limit, since)
+        # History rows are summaries. Returning full suites here let one request
+        # materialise tens of megabytes; the modal only reads ``latest``.
+        history = [lightweight_audit(st.strip_internal(row)) for row in rows]
         # Latest from in-memory model_cache (already full with suites) — no DB hit.
         # Fall back to DB history tail only in the window before the first runtime
         # audit lands in cache (e.g. fresh process loading from DB at startup).
@@ -699,13 +715,22 @@ async def get_model_info(request: Request, model: str = Query(default=None, max_
                 data = build_model_info_summary()
                 body = orjson.dumps(data)
                 st.model_info_response_cache["data"] = data
-                st.model_info_response_cache["etag"] = _compute_etag(body)
+                st.model_info_response_cache["etag"] = compute_etag(body)
                 st.model_info_response_cache["raw"] = body
                 st.model_info_response_cache["dirty"] = st.model_info_response_cache.get("version", 0) != cache_version
-    return _etag_response(request, body=st.model_info_response_cache["raw"], etag=st.model_info_response_cache["etag"])
+    return etag_response(request, body=st.model_info_response_cache["raw"], etag=st.model_info_response_cache["etag"])
 
 def built_css():
-    return Response(content=st.BUILT_CSS_PATH.read_bytes(), media_type="text/css")
+    """Serve the compiled Tailwind bundle.
+
+    Production images write it to ``BUILT_CSS_PATH`` (/opt/frontend). Bare-metal
+    development writes it to ``frontend/tailwind.min.css`` via npm run build:css,
+    so resolve the configured path first and fall back to the in-repo build.
+    """
+    path = st.BUILT_CSS_PATH
+    if not path.exists():
+        path = st.FRONTEND_DIR / "tailwind.min.css"
+    return Response(content=path.read_bytes(), media_type="text/css")
 
 
 async def handle_client_error(request: Request, body: ClientErrorBody):
@@ -714,27 +739,27 @@ async def handle_client_error(request: Request, body: ClientErrorBody):
     Rate limited per-IP (10/min). Logs the error with context for server-side
     observability.
     """
-    rl = check_rate_limit(_client_error_times, client_ip(request), 60, c.notif_rate_limit_client_error)
+    rl = check_rate_limit(_client_error_times, client_ip(request), 60, st.c.notif_rate_limit_client_error)
     if rl:
         return rl
-    msg = body.message[:500]
+    msg = single_line(body.message)
     if not msg.strip():
         return _query_error("Missing message")
-    source = body.source[:200]
+    source = single_line(body.source)
     line = body.line
     col = body.col
-    stack = body.stack[:2000]
-    err_type = body.type[:20]
-    url = body.url[:200]
-    ua = body.ua[:200]
+    stack = single_line(body.stack)
+    err_type = single_line(body.type)
+    url = single_line(body.url)
+    ua = single_line(body.ua)
     ip = client_ip(request)
     loc_parts = [source, line, col]
     loc = ":".join(str(p) for p in loc_parts if p is not None) if any(p is not None for p in loc_parts) else ""
     st.log.error("[CLIENT] %s %s%s ip=%s%s url=%s ua=%s",
-                err_type or "error", msg[:200],
+                err_type or "error", msg,
                 f" at {loc}" if loc else "",
                 ip,
-                f" stack={stack[:300]}" if stack else "",
+                f" stack={stack}" if stack else "",
                 url, ua)
     return orjson_response({"ok": True})
 

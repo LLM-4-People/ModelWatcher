@@ -14,7 +14,10 @@ services:
       - ".:/app:ro"
       # Read-write: config dir only (config.py strips reset_epoch from models.yaml in-place)
       - "./config:/app/config:rw"
-      # Read-write: SQLite DB, VAPID keys, favicons
+      # Read-write: SQLite DB, VAPID keys, favicons.
+      # The image user is `appuser` (uid/gid 1000); a bind mount keeps the host
+      # directory's ownership, so create ./data as uid 1000 before first start:
+      #   mkdir -p data && sudo chown 1000:1000 data
       - "./data:/app/data:rw"
     ports:
       - '127.0.0.1:${PORT}:${PORT}'

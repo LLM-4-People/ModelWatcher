@@ -5,7 +5,11 @@ the Web Push spec. Uses cryptography's curve-point decoding to reject
 points that are well-formed but NOT on the P-256 curve.
 """
 
+import base64
+import re
+
 MAX_KEY_LEN = 256  # also used for model_key length checks
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def is_on_p256_curve(raw: bytes) -> bool:
@@ -15,12 +19,12 @@ def is_on_p256_curve(raw: bytes) -> bool:
     cryptography's from_encoded_point() raises ValueError for such inputs.
     """
     try:
-        from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey, SECP256R1
+        from cryptography.hazmat.primitives.asymmetric.ec import SECP256R1, EllipticCurvePublicKey
         EllipticCurvePublicKey.from_encoded_point(SECP256R1(), raw)
         return True
     except Exception as e:
-        from backend.state import log_error
-        log_error("P-256 curve validation failed", e)
+        from backend.state import log
+        log.debug("P-256 curve validation rejected a client key: %s", e)
         return False
 
 
@@ -29,19 +33,25 @@ def validate_push_key(key: str, expected_bytes: int, label: str) -> str | None:
 
     For p256dh keys, verifies the 0x04 prefix and curve membership in addition
     to length. auth keys are length-checked only (16 bytes per Web Push spec).
+    Non-base64url characters are rejected explicitly: ``urlsafe_b64decode``
+    silently ignores them, which would otherwise accept a key with junk appended.
     """
-    import base64
-    from backend.state import log_error
+    from backend.state import log
 
     if not key:
         return f"Missing {label} key"
     if len(key) > MAX_KEY_LEN:
         return f"{label} key too long"
+
+    unpadded = key.rstrip("=")
+    if "=" in unpadded or not _B64URL_RE.fullmatch(unpadded):
+        log.debug("Rejected %s key with non-base64url characters", label)
+        return f"Invalid {label} key encoding"
+
     try:
-        padded = key + "=" * (-len(key) % 4)
-        raw = base64.urlsafe_b64decode(padded)
+        raw = base64.urlsafe_b64decode(unpadded + "=" * (-len(unpadded) % 4))
     except Exception as e:
-        log_error(f"Invalid base64 in {label} key", e)
+        log.debug("Invalid base64 in %s key: %s", label, e)
         return f"Invalid {label} key encoding"
     if len(raw) != expected_bytes:
         return f"Invalid {label} key length"

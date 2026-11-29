@@ -1,13 +1,36 @@
 // Tooltip system: hover (desktop), long-press (touch), and focus support.
 // Single shared #help-tip div with content from three resolution paths:
-// data-tip-id (registered HTML), data-tip (HELP dict + tier scale), or raw text.
+// data-tip-id (registered tip), data-tip (HELP dict + tier scale), or raw text.
 import { HELP, isRecentTouch, wasTouchMove, isTouchDevice } from './utils.js';
 import { tierScaleHTML } from './format.js';
 
-const _tipHTML = {};
+// Registered tooltips are keyed by a stable id (provider/model) so repeated
+// updates overwrite instead of accumulating. The cap is a safety net for any
+// future dynamic id: evict the oldest entry rather than growing without bound.
+// Entries are typed: 'text' is escaped once at render time, 'html' is trusted
+// markup supplied by the caller. There is no content sniffing.
+const _TIP_CACHE_MAX = 2000;
+const _tipHTML = new Map();
 
-export function registerTip(id, html) { _tipHTML[id] = html; }
-export function clearTips(prefix) { if (!prefix) { Object.keys(_tipHTML).forEach(k => delete _tipHTML[k]); return; } Object.keys(_tipHTML).forEach(k => { if (k.startsWith(prefix)) delete _tipHTML[k]; }); }
+function _storeTip(id, kind, value) {
+  if (!_tipHTML.has(id) && _tipHTML.size >= _TIP_CACHE_MAX) {
+    _tipHTML.delete(_tipHTML.keys().next().value);
+  }
+  _tipHTML.set(id, { kind, value: value == null ? '' : String(value) });
+}
+
+/** Rich tooltip: the caller supplies trusted HTML (already escaped data). */
+export function registerTip(id, html) { _storeTip(id, 'html', html); }
+
+/** Plain-text tooltip: escaped once, here at render time, never at registration. */
+export function registerTextTip(id, text) { _storeTip(id, 'text', text); }
+
+export function clearTips(prefix) {
+  if (!prefix) { _tipHTML.clear(); return; }
+  for (const k of _tipHTML.keys()) {
+    if (k.startsWith(prefix)) _tipHTML.delete(k);
+  }
+}
 
 let _tip = null;
 let _current = null;
@@ -15,16 +38,24 @@ let _shownByTap = false;
 
 function _resolveContent(el) {
   const tipId = el.dataset.tipId;
-  if (tipId && _tipHTML[tipId]) return _tipHTML[tipId];
+  if (tipId && _tipHTML.has(tipId)) return _tipHTML.get(tipId);
   const key = el.dataset.tip;
-  if (!key) return '';
-  const raw = HELP[key] || key;
-  return raw + tierScaleHTML(key);
+  if (!key) return null;
+  return { kind: 'html', value: (HELP[key] || key) + tierScaleHTML(key) };
 }
 
-function _setContent(html) {
-  if (/<[a-zA-Z]/.test(html)) { _tip.innerHTML = html; } else { _tip.textContent = html; }
+function _setContent(entry) {
+  if (!_tip || !entry) return;
+  if (entry.kind === 'text') _tip.textContent = entry.value;
+  else _tip.innerHTML = entry.value;
 }
+
+function _plainText(entry) {
+  if (!entry) return '';
+  if (entry.kind === 'text') return String(entry.value).replace(/\s+/g, ' ').trim();
+  return new DOMParser().parseFromString(entry.value, 'text/html').body.textContent.replace(/\s+/g, ' ').trim();
+}
+
 
 function _positionAtRect(r) {
   _tip.style.top = '0'; _tip.style.left = '0'; _tip.style.visibility = 'hidden';
@@ -45,7 +76,7 @@ function _show(el, byTap) {
   if (_current && !_current.isConnected) _hide();
   if (el === _current) return;
   const content = _resolveContent(el);
-  if (!content) return;
+  if (!content || !content.value) return;
   _current = el;
   _shownByTap = !!byTap;
   _setContent(content);
@@ -53,31 +84,26 @@ function _show(el, byTap) {
 }
 
 function _hide() {
-  if (!_current) return;
   _current = null;
   _shownByTap = false;
-  _tip.classList.remove('visible');
+  if (_tip) _tip.classList.remove('visible');
 }
 
 export function showTip(html, rect) {
-  _current = null;
-  _shownByTap = false;
-  _setContent(html);
+  _hide();
+  _setContent({ kind: 'html', value: html });
   _positionAtRect(rect);
 }
 
 export function hideTip() {
-  _current = null;
-  _shownByTap = false;
-  _tip.classList.remove('visible');
+  _hide();
 }
 
 let _copiedTimer = 0;
 
 function copyTipText(el) {
   const content = _resolveContent(el);
-  if (!content) return;
-  const plain = new DOMParser().parseFromString(content, 'text/html').body.textContent.replace(/\s+/g, ' ').trim();
+  const plain = _plainText(content);
   if (!plain) return;
   navigator.clipboard.writeText(plain).then(() => {
     _tip.textContent = 'Copied!';

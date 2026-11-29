@@ -9,11 +9,20 @@ import time
 
 import orjson
 
-from backend.state import log, log_error
 import backend.db as db
-
+from backend.state import log
 
 # ── Audit results ────────────────────────────────────────────────────────────
+
+# Summary projection for history reads. ``suites_json`` is deliberately absent:
+# one audit row can carry ~93 KB of eval JSON, and a 2000-row history request
+# used to materialise hundreds of MB only to drop it at the API boundary.
+_AUDIT_SUMMARY_COLUMNS = (
+    "model_key", "ts_epoch", "passed", "total", "pass_rate", "success",
+    "duration_ms", "error",
+)
+_AUDIT_SUMMARY_SELECT = ", ".join(_AUDIT_SUMMARY_COLUMNS)
+
 
 def insert_audit_result(model_key: str, result: dict):
     """Insert an audit result row. Called via asyncio.to_thread."""
@@ -34,7 +43,11 @@ def insert_audit_result(model_key: str, result: dict):
 
 
 def get_audit_history(model_key: str, limit: int = 50, since: float | None = None) -> list[dict]:
-    """Get audit results for a model, oldest-first."""
+    """Get audit result summaries for a model, oldest-first.
+
+    Only summary columns are read, so the heavy ``suites_json`` blob is never
+    materialised for history requests.
+    """
     with db._ReadConn() as conn:
         conditions = ["model_key = ?"]
         params: list = [model_key]
@@ -43,20 +56,27 @@ def get_audit_history(model_key: str, limit: int = 50, since: float | None = Non
             params.append(since)
         where = " AND ".join(conditions)
         rows = conn.execute(
-            f"SELECT * FROM (SELECT * FROM audit_results WHERE {where} "
-            f"ORDER BY ts_epoch DESC LIMIT ?) ORDER BY ts_epoch ASC",
+            f"SELECT {_AUDIT_SUMMARY_SELECT} FROM ("
+            f"SELECT id, {_AUDIT_SUMMARY_SELECT} FROM audit_results WHERE {where} "
+            f"ORDER BY ts_epoch DESC, id DESC LIMIT ?) "
+            f"ORDER BY ts_epoch ASC, id ASC",
             (*params, limit),
         ).fetchall()
         return [_audit_row_to_dict(r) for r in rows]
 
 
 def get_latest_audit_results() -> dict[str, dict]:
-    """Get the most recent audit result per model."""
+    """Get the most recent audit result per model, full suites included.
+
+    Ties on ``ts_epoch`` resolve to the newest id, matching
+    ``db._load_all_last`` so the same rule picks the latest row everywhere.
+    """
     with db._ReadConn() as conn:
         rows = conn.execute(
-            "SELECT a.* FROM audit_results a "
-            "INNER JOIN (SELECT model_key, MAX(ts_epoch) AS max_ts FROM audit_results GROUP BY model_key) latest "
-            "ON a.model_key = latest.model_key AND a.ts_epoch = latest.max_ts"
+            f"SELECT {_AUDIT_SUMMARY_SELECT}, suites_json FROM ("
+            "SELECT a.*, ROW_NUMBER() OVER ("
+            "PARTITION BY a.model_key ORDER BY a.ts_epoch DESC, a.id DESC"
+            ") AS rn FROM audit_results a) WHERE rn = 1"
         ).fetchall()
         return {r["model_key"]: _audit_row_to_dict(r) for r in rows}
 
@@ -72,12 +92,14 @@ def delete_old_audit_results(cutoff_epoch: float) -> int:
 
 
 def _audit_row_to_dict(row) -> dict:
+    """Convert an audit row; only attach suites when the query selected them."""
     d = dict(row)
     d.pop("id", None)
     if "success" in d and d["success"] is not None:
         d["success"] = bool(d["success"])
-    sj = d.pop("suites_json", None)
-    d["suites"] = orjson.loads(sj) if sj else []
+    if "suites_json" in d:
+        sj = d.pop("suites_json")
+        d["suites"] = orjson.loads(sj) if sj else []
     return {k: v for k, v in d.items() if v is not None}
 
 
@@ -118,12 +140,17 @@ def insert_probe_result(model_key: str, result: dict):
 
 
 def get_latest_probe_results() -> dict[str, dict]:
-    """Get the most recent probe result per model."""
+    """Get the most recent probe result per model.
+
+    Ties on ``ts_epoch`` resolve to the newest id, matching
+    ``db._load_all_last`` so the same rule picks the latest row everywhere.
+    """
     with db._ReadConn() as conn:
         rows = conn.execute(
-            "SELECT p.* FROM probe_results p "
-            "INNER JOIN (SELECT model_key, MAX(ts_epoch) AS max_ts FROM probe_results GROUP BY model_key) latest "
-            "ON p.model_key = latest.model_key AND p.ts_epoch = latest.max_ts"
+            "SELECT * FROM ("
+            "SELECT *, ROW_NUMBER() OVER ("
+            "PARTITION BY model_key ORDER BY ts_epoch DESC, id DESC"
+            ") AS rn FROM probe_results) WHERE rn = 1"
         ).fetchall()
         return {r["model_key"]: _probe_row_to_dict(r) for r in rows}
 
@@ -158,6 +185,7 @@ def delete_old_probe_results(cutoff_epoch: float) -> int:
 def _probe_row_to_dict(row) -> dict:
     d = dict(row)
     d.pop("id", None)
+    d.pop("rn", None)
     for k in ("success", "supports_vision", "supports_tools", "supports_structured_output", "supports_cache", "thinking"):
         if k in d and d[k] is not None:
             v = d[k]
@@ -166,6 +194,6 @@ def _probe_row_to_dict(row) -> dict:
     if rm:
         try:
             d["response_meta"] = orjson.loads(rm)
-        except Exception as e:
+        except Exception:
             log.debug("Corrupt response_meta JSON in probe_results for %s", d.get("model_key", "?"))
     return {k: v for k, v in d.items() if v is not None}

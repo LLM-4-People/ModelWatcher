@@ -18,7 +18,6 @@ const _nextFrame = (cb) => requestAnimationFrame(() => requestAnimationFrame(cb)
 
 let _chartObserver = null;
 const _pendingCharts = new Map();
-const _visibleCharts = new Set();
 let _viewGen = 0;
 const _TTL_MS = 5000;
 const _lastFetch = new Map();
@@ -28,6 +27,10 @@ const _INIT_YIELD_MS = 16;
 let _initQueue = [];
 let _initInFlight = 0;
 let _initSinceYield = 0;
+// Per-canvas cap on re-queueing inits invalidated by a card-view switch, so a
+// flapping generation cannot spin the drain loop forever.
+const _MAX_STALE_INIT_REQUEUES = 2;
+const _staleInitRequeues = new Map();
 
 export function clearModelChartCache(modelId, view) {
   if (!modelId) return;
@@ -51,12 +54,36 @@ export const CHART_VIEWS = [
   { key: 'health', label: 'Health + TTFT', tip: 'chartHealth' },
 ];
 
+// Card charts have room for three short pills. The health view is modal-only:
+// card buckets are benchmark-only, so a "health" pill would plot benchmark TTFT
+// under a health label.
+export const CARD_VIEWS = [
+  { key: 'speed', label: 'TPS', tip: 'chartSpeed' },
+  { key: 'consistency', label: 'ITL', tip: 'chartConsistency' },
+  { key: 'scores', label: 'Scores', tip: 'chartScores' },
+];
+
 export function getCardView() {
-  return localStorage.getItem('mw_card_view') || 'speed';
+  const saved = localStorage.getItem('mw_card_view');
+  return CARD_VIEWS.some(v => v.key === saved) ? saved : 'speed';
 }
 
 function setCardView(view) {
   localStorage.setItem('mw_card_view', view);
+}
+
+// Single owner for "the vendored Chart.js bundle did not load". Callers must
+// not surface a raw error string; the placeholder is the user-facing report.
+export function chartLoadErrorHTML() {
+  return '<span class="text-status-error">Chart library failed to load. Reload the page to retry.</span>';
+}
+
+export function reportChartLoadFailure(canvasId, err) {
+  logError(logTag('Chart', '\u2190', 'Error', 'VendorLoad', canvasId), err);
+  const ph = document.getElementById(_phId(canvasId));
+  if (!ph) return;
+  ph.classList.remove('hidden');
+  ph.innerHTML = chartLoadErrorHTML();
 }
 
 export function _loadChartJS() {
@@ -83,7 +110,7 @@ export function _loadChartJS() {
   return promise;
 }
 
-export function initChart(canvasId, buckets, full, view = 'speed', modelId = '', expanded = false, size = null) {
+export function initChart(canvasId, buckets, full, view = 'speed', modelId = '', size = null) {
   logDebug(logTag('Chart', '\u2192', 'Init', modelId || canvasId, full ? 'Full' : 'Card'));
   const canvas = document.getElementById(canvasId);
   if (!canvas || typeof Chart === 'undefined') return;
@@ -111,9 +138,12 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
   const labels = buckets.map(b => b.timestamp);
   const datasets = _buildDatasets(buckets, full, view);
 
-  const axisRanges = _axisConfig(buckets, full, view, expanded);
+  // No caller ever passed expanded=true (the "fullscreen" chart in modal.js's
+  // header comment does not exist), so the axis branch is dead: charts always
+  // use the normal axis density.
+  const axisRanges = _axisConfig(buckets, full, view, false);
 
-  const opts = chartOptions(full, view, axisRanges, expanded, pw, ph);
+  const opts = chartOptions(full, view, axisRanges, false, pw, ph);
   const range = _dataRange(buckets, view);
   if (range.min != null) opts.scales.x.min = range.min;
   if (range.max != null) opts.scales.x.max = range.max;
@@ -134,7 +164,7 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
   if (phEl && phEl !== canvas) phEl.classList.add('hidden');
 }
 
-export function updateChartView(canvasId, buckets, full, view, modelId = '', expanded = false) {
+export function updateChartView(canvasId, buckets, full, view, modelId = '') {
   const chart = state.charts[canvasId];
   if (!chart) return false;
   if (chart._full !== full) return false;
@@ -147,11 +177,11 @@ export function updateChartView(canvasId, buckets, full, view, modelId = '', exp
   chart.data.labels = buckets.map(b => b.timestamp);
   chart.data.datasets = _buildDatasets(buckets, full, view);
 
-  const axisRanges = _axisConfig(buckets, full, view, expanded);
+  const axisRanges = _axisConfig(buckets, full, view, false);
 
   const canvas = chart.canvas;
   const { w: pw, h: ph } = _readParentSize(canvas);
-  const opts = chartOptions(full, view, axisRanges, expanded, pw, ph);
+  const opts = chartOptions(full, view, axisRanges, false, pw, ph);
   const range = _dataRange(buckets, view);
   if (range.min != null) opts.scales.x.min = range.min;
   if (range.max != null) opts.scales.x.max = range.max;
@@ -251,11 +281,11 @@ export function _resizeCharts() {
   }
 }
 
+// The bucket cache has a single owner: _calculateBuckets() in chart-helpers.js
+// (one 'modal' entry, shape {w, n}). Invalidate it by asking that owner to
+// recompute from the current viewport instead of naming the storage key here.
 export function invalidateBucketCache() {
-  localStorage.removeItem('mw_buckets_card');
-  localStorage.removeItem('mw_buckets_modal');
-  localStorage.removeItem('mw_buckets2_card');
-  localStorage.removeItem('mw_buckets2_modal');
+  _calculateBuckets('modal', true);
 }
 
 let _cleanupTimer = null;
@@ -342,12 +372,7 @@ function initLazyChartObserver() {
     for (const entry of entries) {
       const canvasId = entry.target.id;
       if (!canvasId) continue;
-      if (entry.isIntersecting) {
-        _visibleCharts.add(canvasId);
-        _scheduleChartInit(canvasId);
-      } else {
-        _visibleCharts.delete(canvasId);
-      }
+      if (entry.isIntersecting) _scheduleChartInit(canvasId);
     }
   }, { rootMargin: `${_OFFSCREEN_MARGIN}px 0px`, threshold: 0 });
   window.addEventListener('scroll', _onScroll, { passive: true });
@@ -381,6 +406,22 @@ function _scheduleNextDrain() {
   }
 }
 
+// A card-view switch bumps _viewGen while inits are in flight, which makes the
+// buckets computed for the old view stale. Cutting the work would leave the card
+// blank until a scroll/resize (switchCardView only updates charts that already
+// exist), so re-queue it for the current generation. Bounded per canvas: a
+// generation that flaps during every retry must not spin the drain loop.
+function _requeueStaleInit(canvasId) {
+  if (!_pendingCharts.has(canvasId)) return;
+  const attempts = (_staleInitRequeues.get(canvasId) || 0) + 1;
+  if (attempts > _MAX_STALE_INIT_REQUEUES) {
+    _staleInitRequeues.delete(canvasId);
+    return;
+  }
+  _staleInitRequeues.set(canvasId, attempts);
+  if (!_initQueue.includes(canvasId)) _initQueue.push(canvasId);
+}
+
 function _drainInitQueue() {
   while (_initInFlight < _INIT_BATCH && _initQueue.length) {
     const canvasId = _initQueue.shift();
@@ -401,13 +442,28 @@ function _drainInitQueue() {
     if (!buckets || buckets.length < 2) { _initInFlight--; _scheduleNextDrain(); continue; }
     _lastFetch.set(modelId + ':' + view, Date.now());
     _loadChartJS().then(() => {
-      if (state.charts[canvasId] || gen !== _viewGen) { _initInFlight--; _scheduleNextDrain(); return; }
+      if (state.charts[canvasId]) { _initInFlight--; _scheduleNextDrain(); return; }
+      if (gen !== _viewGen) {
+        _initInFlight--;
+        _requeueStaleInit(canvasId);
+        _scheduleNextDrain();
+        return;
+      }
       _nextFrame(() => {
-        initChart(canvasId, buckets, false, view, modelId, false, size);
+        if (state.charts[canvasId]) { _initInFlight--; _scheduleNextDrain(); return; }
+        // The generation can still change between the load and the paint.
+        if (gen !== _viewGen) {
+          _initInFlight--;
+          _requeueStaleInit(canvasId);
+          _scheduleNextDrain();
+          return;
+        }
+        _staleInitRequeues.delete(canvasId); // chain ended - reset the bound
+        initChart(canvasId, buckets, false, view, modelId, size);
         _initInFlight--;
         _scheduleNextDrain();
       });
-    }).catch(e => { logError(logTag('Chart', '\u2190', 'Error', 'LazyInit'), e); _initInFlight--; _scheduleNextDrain(); });
+    }).catch(e => { reportChartLoadFailure(canvasId, e); _initInFlight--; _scheduleNextDrain(); });
   }
 }
 
@@ -430,6 +486,7 @@ export function disconnectLazyChartObserver() {
   _initQueue = [];
   _initInFlight = 0;
   _initSinceYield = 0;
+  _staleInitRequeues.clear();
 }
 
 export function unobserveChartsInContainer(container) {
@@ -440,7 +497,7 @@ export function unobserveChartsInContainer(container) {
     if (!canvasId) continue;
     _chartObserver.unobserve(canvas);
     _pendingCharts.delete(canvasId);
-    _visibleCharts.delete(canvasId);
+    _staleInitRequeues.delete(canvasId);
   }
 }
 

@@ -6,15 +6,25 @@ database the full schema (``db._SCHEMA_SQL``) already contains all
 current columns, so the probe-based column helpers silently skip the
 ALTERs - only the version record is inserted.
 
+Every migration runs inside one ``BEGIN IMMEDIATE`` transaction together
+with its ``schema_migrations`` row, so a crash can never leave the DML
+applied without the version record (or vice versa). Destructive data
+migrations additionally record a marker in ``schema_migration_markers``
+so a re-run cannot rewrite values that became meaningful after the
+migration first ran.
+
 To add a new migration:
     1. Append a ``(version, name, callable)`` entry to ``_MIGRATIONS``.
     2. If the migration adds columns, also add them to
        ``db._SCHEMA_SQL`` (for fresh-DB creation) and
        ``db._RESULT_COLUMNS`` (for test_results INSERT) as needed.
     3. That's it - ``run_migrations()`` picks it up automatically.
+    4. Migrations must not call ``conn.commit()``; ``run_migrations()``
+       owns the transaction boundary.
 """
 
 import sqlite3
+import time
 
 from backend.state import log, log_error
 
@@ -26,53 +36,79 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 );
 """
 
+_SCHEMA_MARKERS_TABLE = """
+CREATE TABLE IF NOT EXISTS schema_migration_markers (
+    marker      TEXT PRIMARY KEY,
+    applied_at  REAL NOT NULL
+);
+"""
 
-def _migrate_columns(conn, table: str, probe_column: str,
+_MARKER_SUPPORTS_NULL = "model_info_supports_null"
+_MARKER_STRUCTURED_OUTPUT = "model_info_structured_output"
+_MARKER_THINKING_NORMALIZE = "thinking_normalize"
+
+
+def _marker_applied(conn: sqlite3.Connection, marker: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM schema_migration_markers WHERE marker = ?", (marker,)
+    ).fetchone() is not None
+
+
+def _set_marker(conn: sqlite3.Connection, marker: str):
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_migration_markers (marker, applied_at) VALUES (?, ?)",
+        (marker, time.time()),
+    )
+
+
+def _migrate_columns(conn, table: str,
                       columns: list[tuple[str, str]],
-                      post_sql: list[str] | None = None,
                       label: str = ""):
-    try:
-        conn.execute(f"SELECT {probe_column} FROM {table} LIMIT 1")
-    except sqlite3.OperationalError:
-        for col_name, col_type in columns:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
-        for sql in (post_sql or []):
-            conn.execute(sql)
-        conn.commit()
-        names = ", ".join(c[0] for c in columns)
-        log.info("Migrated %s: added %s column%s", table, names, f" ({label})" if label else "")
+    """Add missing columns one by one so a partially applied migration re-runs safely.
+
+    ``conn.commit()`` is intentionally absent - run_migrations() wraps the
+    migration and its version row in a single transaction.
+    """
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    missing = [(name, col_type) for name, col_type in columns if name not in existing]
+    if not missing:
+        return
+    for col_name, col_type in missing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
+    names = ", ".join(c[0] for c in missing)
+    log.info("Migrated %s: added %s column%s", table, names, f" ({label})" if label else "")
 
 
 def _migration_test_type(conn: sqlite3.Connection):
-    _migrate_columns(conn, "test_results", "test_type",
+    _migrate_columns(conn, "test_results",
                      [("test_type", "TEXT DEFAULT 'benchmark'")])
 
 
 def _migration_first_ts_epoch(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_state", "first_ts_epoch",
+    _migrate_columns(conn, "model_state",
                      [("first_ts_epoch", "REAL")])
 
 
 def _migration_jitter_burst(conn: sqlite3.Connection):
-    _migrate_columns(conn, "test_results", "network_jitter_ms",
+    _migrate_columns(conn, "test_results",
                      [("network_jitter_ms", "REAL"),
                       ("burst_arrivals", "INTEGER"),
                       ("burst_arrival_pct", "REAL")])
 
 
 def _migration_chunk_token_stats(conn: sqlite3.Connection):
-    _migrate_columns(conn, "test_results", "chunk_token_cv",
+    _migrate_columns(conn, "test_results",
                      [("chunk_token_cv", "REAL"),
                       ("chunk_token_max", "INTEGER")])
 
 
 def _migration_itl_reliable(conn: sqlite3.Connection):
-    _migrate_columns(conn, "test_results", "itl_reliable",
+    _migrate_columns(conn, "test_results",
                      [("itl_reliable", "INTEGER DEFAULT 0")])
 
 
 def _migration_scores_stall_detail(conn: sqlite3.Connection):
-    _migrate_columns(conn, "test_results", "consistency_score",
+    _migrate_columns(conn, "test_results",
                      [("consistency_score", "REAL"),
                       ("speed_score", "REAL"),
                       ("stall_first_pct", "REAL"),
@@ -82,23 +118,23 @@ def _migration_scores_stall_detail(conn: sqlite3.Connection):
 
 
 def _migration_reliability_trends(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_state", "reliability_score",
+    _migrate_columns(conn, "model_state",
                      [("reliability_score", "REAL"),
                       ("trends_json", "TEXT")])
 
 
 def _migration_degraded_source(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_state", "degraded_source",
+    _migrate_columns(conn, "model_state",
                      [("degraded_source", "TEXT")])
 
 
 def _migration_frame_batch_pct(conn: sqlite3.Connection):
-    _migrate_columns(conn, "test_results", "frame_batch_pct",
+    _migrate_columns(conn, "test_results",
                      [("frame_batch_pct", "REAL")])
 
 
 def _migration_effective_itl(conn: sqlite3.Connection):
-    _migrate_columns(conn, "test_results", "effective_median_itl_ms",
+    _migrate_columns(conn, "test_results",
                      [("effective_median_itl_ms", "REAL"),
                       ("effective_avg_itl_ms", "REAL"),
                       ("effective_p99_itl_ms", "REAL")])
@@ -121,12 +157,11 @@ def _migration_itl_renames(conn: sqlite3.Connection):
                 conn.execute(f"ALTER TABLE test_results RENAME COLUMN {old_col} TO {new_col}")
             except sqlite3.OperationalError as e:
                 log.warning("Column rename %s -> %s skipped: %s", old_col, new_col, e)
-        conn.commit()
         log.info("Migrated test_results: renamed ITL metric columns (max/median/avg/p99/tail_ratio)")
 
 
 def _migration_model_info_metadata(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_info", "context_window",
+    _migrate_columns(conn, "model_info",
                      [("context_window", "INTEGER"),
                       ("output_context", "INTEGER"),
                       ("supports_cache", "INTEGER"),
@@ -142,24 +177,32 @@ def _migration_model_info_extra_rename(conn: sqlite3.Connection):
         cols = [row[1] for row in conn.execute("PRAGMA table_info(model_info)").fetchall()]
         if "extra" in cols and "description" not in cols:
             conn.execute("ALTER TABLE model_info RENAME COLUMN extra TO description")
-            conn.commit()
             log.info("Migrated model_info: renamed 'extra' to 'description'")
     except Exception as e:
         log_error("model_info column migration check failed", e)
 
 
 def _migration_model_info_supports_null(conn: sqlite3.Connection):
+    """One-shot: legacy 0 values in supports_* meant "unknown".
+
+    After this migration, 0 means "known not supported" and is meaningful, so
+    a re-run must not null it. The marker makes the rewrite one-shot: a retry
+    after the version row was lost skips the DML and leaves real zeros intact.
+    """
+    if _marker_applied(conn, _MARKER_SUPPORTS_NULL):
+        return
     try:
         conn.execute("UPDATE model_info SET supports_vision = NULL WHERE supports_vision = 0")
         conn.execute("UPDATE model_info SET supports_tools = NULL WHERE supports_tools = 0")
         conn.execute("UPDATE model_info SET supports_cache = NULL WHERE supports_cache = 0")
-        conn.commit()
+        _set_marker(conn, _MARKER_SUPPORTS_NULL)
     except Exception as e:
         log_error("model_info supports_* null migration failed", e)
+        raise
 
 
 def _migration_model_info_extended(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_info", "modalities",
+    _migrate_columns(conn, "model_info",
                      [("modalities", "TEXT"),
                       ("tokenizer", "TEXT"),
                       ("reasoning_price", "REAL"),
@@ -169,12 +212,12 @@ def _migration_model_info_extended(conn: sqlite3.Connection):
 
 
 def _migration_model_info_license(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_info", "license",
+    _migrate_columns(conn, "model_info",
                      [("license", "TEXT")])
 
 
 def _migration_model_info_moe(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_info", "thinking",
+    _migrate_columns(conn, "model_info",
                      [("thinking", "TEXT"),
                       ("quantization", "TEXT"),
                       ("served_by", "TEXT"),
@@ -183,13 +226,21 @@ def _migration_model_info_moe(conn: sqlite3.Connection):
 
 
 def _migration_model_info_structured_output(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_info", "supports_structured_output",
-                     [("supports_structured_output", "INTEGER")],
-                     post_sql=["UPDATE model_info SET supports_structured_output = NULL WHERE supports_structured_output = 0"])
+    """One-shot: legacy 0 in supports_structured_output meant "unknown".
+
+    The marker protects real zeros written after the migration first ran, so
+    a re-run cannot turn "known not supported" back into "unknown".
+    """
+    _migrate_columns(conn, "model_info",
+                     [("supports_structured_output", "INTEGER")])
+    if _marker_applied(conn, _MARKER_STRUCTURED_OUTPUT):
+        return
+    conn.execute("UPDATE model_info SET supports_structured_output = NULL WHERE supports_structured_output = 0")
+    _set_marker(conn, _MARKER_STRUCTURED_OUTPUT)
 
 
 def _migration_model_info_moe_detail(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_info", "num_experts",
+    _migrate_columns(conn, "model_info",
                      [("num_experts", "INTEGER"),
                       ("num_experts_per_tok", "INTEGER"),
                       ("num_shared_experts", "INTEGER"),
@@ -200,14 +251,15 @@ def _migration_request_id(conn: sqlite3.Connection):
     cols = [r[1] for r in conn.execute("PRAGMA table_info(test_results)").fetchall()]
     if "request_id" not in cols:
         conn.execute("ALTER TABLE test_results ADD COLUMN request_id TEXT")
-        conn.commit()
         log.info("Migrated test_results: added request_id column")
 
 
 def _migration_probe_results(conn: sqlite3.Connection):
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
     if "probe_results" not in tables:
-        conn.executescript("""
+        # Individual statements, not executescript: the latter implicitly
+        # commits and would break run_migrations()'s transaction boundary.
+        conn.execute("""
             CREATE TABLE probe_results (
                 id                          INTEGER PRIMARY KEY AUTOINCREMENT,
                 model_key                   TEXT NOT NULL,
@@ -225,11 +277,10 @@ def _migration_probe_results(conn: sqlite3.Connection):
                 error                       TEXT,
                 duration_ms                 REAL,
                 response_meta               TEXT
-            );
-            CREATE INDEX idx_probe_model_ts ON probe_results (model_key, ts_epoch DESC);
-            CREATE INDEX idx_probe_epoch ON probe_results (ts_epoch);
+            )
         """)
-        conn.commit()
+        conn.execute("CREATE INDEX idx_probe_model_ts ON probe_results (model_key, ts_epoch DESC)")
+        conn.execute("CREATE INDEX idx_probe_epoch ON probe_results (ts_epoch)")
         log.info("Migrated: created probe_results table")
 
 
@@ -237,12 +288,11 @@ def _migration_probe_add_success(conn: sqlite3.Connection):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(probe_results)").fetchall()}
     if "success" not in cols:
         conn.execute("ALTER TABLE probe_results ADD COLUMN success INTEGER NOT NULL DEFAULT 0")
-        conn.commit()
         log.info("Migrated: added success column to probe_results")
 
 
 def _migration_probe_fingerprint(conn: sqlite3.Connection):
-    _migrate_columns(conn, "probe_results", "served_model",
+    _migrate_columns(conn, "probe_results",
                      [("engine_version", "TEXT"),
                       ("tensor_parallel", "INTEGER"),
                       ("served_model", "TEXT")])
@@ -274,13 +324,12 @@ def _migration_probe_fingerprint(conn: sqlite3.Connection):
                     vals.append(row["id"])
                     conn.execute(
                         f"UPDATE probe_results SET {', '.join(sets)} WHERE id = ?", vals)
-        conn.commit()
         log.info("Backfilled probe_results: parsed %d fingerprints", len(rows))
     conn.row_factory = None
 
 
 def _migration_model_info_fingerprint(conn: sqlite3.Connection):
-    _migrate_columns(conn, "model_info", "fingerprint",
+    _migrate_columns(conn, "model_info",
                      [("fingerprint", "TEXT"),
                       ("engine_version", "TEXT"),
                       ("tensor_parallel", "INTEGER"),
@@ -330,7 +379,6 @@ def _migration_model_info_fingerprint(conn: sqlite3.Connection):
             if sets:
                 vals.append(row["model_key"])
                 conn.execute(f"UPDATE model_info SET {', '.join(sets)} WHERE model_key = ?", vals)
-        conn.commit()
         log.info("Backfilled model_info: fingerprint data for %d models", len(rows))
     conn.row_factory = None
 
@@ -361,7 +409,6 @@ def _migration_fingerprint_backfill(conn: sqlite3.Connection):
                     vals.append(row["id"])
                     conn.execute(
                         f"UPDATE probe_results SET {', '.join(sets)} WHERE id = ?", vals)
-        conn.commit()
         log.info("Backfilled probe_results fingerprints: %d rows", len(rows))
     mi_rows = conn.execute(
         "SELECT mi.model_key, pr.system_fingerprint, pr.served_by, "
@@ -406,7 +453,6 @@ def _migration_fingerprint_backfill(conn: sqlite3.Connection):
             if sets:
                 vals.append(row["model_key"])
                 conn.execute(f"UPDATE model_info SET {', '.join(sets)} WHERE model_key = ?", vals)
-        conn.commit()
         log.info("Backfilled model_info fingerprints: %d models", len(mi_rows))
     conn.row_factory = None
 
@@ -418,12 +464,13 @@ def _migration_fp_substructure(conn: sqlite3.Connection):
         ("model_info", ("fp_server TEXT", "fp_features TEXT")),
     ):
         for col_def in cols:
-            col = col_def.split()[0]
             try:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_def}")
-            except Exception:
-                pass
-    conn.commit()
+            except sqlite3.OperationalError as e:
+                # Existing columns are expected on fresh and re-run schemas.
+                if "duplicate column name" not in str(e).lower():
+                    log_error(f"Adding {table}.{col_def.split()[0]} failed", e)
+                    raise
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
         "SELECT id, system_fingerprint FROM probe_results "
@@ -448,7 +495,6 @@ def _migration_fp_substructure(conn: sqlite3.Connection):
                     vals.append(row["id"])
                     conn.execute(
                         f"UPDATE probe_results SET {', '.join(sets)} WHERE id = ?", vals)
-        conn.commit()
         log.info("Backfilled probe_results fp sub-structure: %d rows", len(rows))
     mi_rows = conn.execute(
         "SELECT mi.model_key, pr.system_fingerprint "
@@ -477,7 +523,6 @@ def _migration_fp_substructure(conn: sqlite3.Connection):
                     vals.append(row["model_key"])
                     conn.execute(
                         f"UPDATE model_info SET {', '.join(sets)} WHERE model_key = ?", vals)
-        conn.commit()
         log.info("Backfilled model_info fp sub-structure: %d models", len(mi_rows))
     conn.row_factory = None
 
@@ -488,22 +533,31 @@ def _migration_thinking_normalize(conn: sqlite3.Connection):
     Older code stored model_info.thinking as TEXT '0'/'1'/'false'/'true'
     instead of NULL/'enabled', and probe_results.thinking as TEXT '0'/'1'
     instead of INTEGER 0/1. This migration cleans both tables.
+
+    One-shot via marker: 'enabled' is itself TEXT, so an unguarded re-run
+    would mistake it for a stale legacy value and null it.
     """
-    _THINKING_MAP = {"0": None, "1": "enabled", "false": None, "true": "enabled",
-                     "yes": "enabled", "no": None, "disabled": None}
+    if _marker_applied(conn, _MARKER_THINKING_NORMALIZE):
+        return
+    # Lossless transform: only collapse values that carry no meaning. 'enabled'
+    # and any unrecognized non-empty value are preserved as-is - old code nulled
+    # them, destroying a legitimate capability flag on a pre-v27 database.
+    _THINKING_MAP = {"0": None, "false": None, "no": None, "disabled": None,
+                     "none": None, "null": None, "": None,
+                     "1": "enabled", "true": "enabled", "yes": "enabled"}
     conn.row_factory = None
 
     mi_rows = conn.execute("SELECT model_key, thinking FROM model_info WHERE thinking IS NOT NULL AND typeof(thinking) = 'text'").fetchall()
     fixed = 0
     for mk, tv in mi_rows:
-        nv = _THINKING_MAP.get(str(tv).lower())
+        key = str(tv).strip().lower()
+        nv = _THINKING_MAP[key] if key in _THINKING_MAP else str(tv).strip() or None
         if nv is None:
             conn.execute("UPDATE model_info SET thinking = NULL WHERE model_key = ?", (mk,))
         else:
             conn.execute("UPDATE model_info SET thinking = ? WHERE model_key = ?", (nv, mk))
         fixed += 1
     if fixed:
-        conn.commit()
         log.info("Normalized model_info.thinking: %d rows", fixed)
 
     pr_rows = conn.execute("SELECT rowid, thinking FROM probe_results WHERE thinking IS NOT NULL AND typeof(thinking) = 'text'").fetchall()
@@ -513,8 +567,8 @@ def _migration_thinking_normalize(conn: sqlite3.Connection):
         conn.execute("UPDATE probe_results SET thinking = ? WHERE rowid = ?", (nv, rid))
         fixed_pr += 1
     if fixed_pr:
-        conn.commit()
         log.info("Normalized probe_results.thinking: %d rows", fixed_pr)
+    _set_marker(conn, _MARKER_THINKING_NORMALIZE)
 
 
 def _migration_drop_ping_jitter(conn: sqlite3.Connection):
@@ -524,19 +578,18 @@ def _migration_drop_ping_jitter(conn: sqlite3.Connection):
     except sqlite3.OperationalError:
         return
     conn.execute("ALTER TABLE test_results DROP COLUMN ping_jitter_ms")
-    conn.commit()
     log.info("Dropped ping_jitter_ms column from test_results")
 
 
 def _migration_archived_flag(conn: sqlite3.Connection):
     """Add archived column to model_state for persistent archive state."""
-    _migrate_columns(conn, "model_state", "archived",
+    _migrate_columns(conn, "model_state",
                      [("archived", "INTEGER NOT NULL DEFAULT 0")])
 
 
 def _migration_archived_by(conn: sqlite3.Connection):
     """Track archive source: 'manual' (models.yaml) vs 'auto' (auto-archive)."""
-    _migrate_columns(conn, "model_state", "archived_by",
+    _migrate_columns(conn, "model_state",
                      [("archived_by", "TEXT")])
 
 
@@ -578,9 +631,37 @@ def _migration_prune_archived_trailing(conn: sqlite3.Connection):
             _recompute_model_state(mk, conn)
 
     if total_deleted:
-        conn.commit()
         log.info("Pruned %d trailing failure(s) for archived models", total_deleted)
     conn.row_factory = None
+
+
+def _migration_query_indexes(conn: sqlite3.Connection):
+    """Indexes for the query shapes used by startup and chart requests.
+
+    ``(model_key, test_type, ts_epoch DESC)`` lets the per-type "latest row"
+    and history queries evaluate test_type in the index instead of touching
+    the table for every index entry. ``(model_key, ts_epoch)`` serves the
+    ascending replay in reconcile_model_state without a temp B-tree sort.
+    """
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_results_model_type_ts "
+        "ON test_results (model_key, test_type, ts_epoch DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_results_model_ts_asc "
+        "ON test_results (model_key, ts_epoch)"
+    )
+
+
+def _migration_drop_unused_indexes(conn: sqlite3.Connection):
+    """Drop idx_results_provider_ts: no backend query filters or sorts by provider.
+
+    test_results reads are keyed by model_key or ts_epoch; provider is only a
+    stored denormalized column. The index cost writes without serving a plan.
+    ``idx_results_model_ts_asc`` is retained because it supplies the ordered
+    scan for reconcile_model_state's (model_key, ts_epoch, id) replay.
+    """
+    conn.execute("DROP INDEX IF EXISTS idx_results_provider_ts")
 
 
 _MIGRATIONS: list[tuple[int, str, object]] = [
@@ -615,6 +696,12 @@ _MIGRATIONS: list[tuple[int, str, object]] = [
     (29, "archived_flag",               _migration_archived_flag),
     (30, "prune_archived_trailing",     _migration_prune_archived_trailing),
     (31, "archived_by",                 _migration_archived_by),
+    (32, "query_indexes",               _migration_query_indexes),
+    (33, "drop_unused_indexes",         _migration_drop_unused_indexes),
+    # v33 was shipped while _SCHEMA_SQL still created the index on the next
+    # boot, so a database that recorded v33 can carry the index again. This
+    # re-asserts the end state for those databases; it is idempotent.
+    (34, "drop_unused_indexes_again",   _migration_drop_unused_indexes),
 ]
 
 _LATEST_VERSION = _MIGRATIONS[-1][0]
@@ -625,12 +712,12 @@ def run_migrations(conn: sqlite3.Connection):
 
     Called from db.init() on the setup connection after _SCHEMA_SQL has
     executed, so all tables/indexes exist (possibly without all columns
-    on upgraded databases). Each migration runs once and is recorded in
-    schema_migrations.
+    on upgraded databases). Each migration and its schema_migrations row run
+    in one BEGIN IMMEDIATE transaction: a crash can never apply the DML
+    without recording the version (which would re-run it later).
     """
-    import time as _time
-
-    conn.executescript(_SCHEMA_MIGRATIONS_TABLE)
+    conn.execute(_SCHEMA_MIGRATIONS_TABLE)
+    conn.execute(_SCHEMA_MARKERS_TABLE)
 
     applied = {
         row[0] for row in
@@ -641,12 +728,17 @@ def run_migrations(conn: sqlite3.Connection):
     for version, name, fn in _MIGRATIONS:
         if version in applied:
             continue
-        fn(conn)
-        conn.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-            (version, name, _time.time()),
-        )
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            fn(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                (version, name, time.time()),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         log.info("Schema migration v%d applied: %s", version, name)
         any_run = True
 

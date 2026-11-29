@@ -8,7 +8,6 @@ import pytest
 
 from backend.model_info import extract_model_info
 
-
 CASES = [
     # metadata.limits.max_output_tokens -> output_context
     ({"metadata.limits.max_output_tokens": 131072}, {"output_context": 131072}),

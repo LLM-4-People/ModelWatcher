@@ -1,6 +1,6 @@
 // Help/reference panel with Legend + Glossary tabs. Uses callback pattern
 // (setCloseNotifPanel) instead of importing notifications.js to avoid a cycle.
-import { HELP, esc, initSheetDrag, BP_SM, collapsibleHTML, setHTML, dotHTML } from './utils.js';
+import { HELP, esc, initSheetDrag, BP_SM, collapsibleHTML, setHTML, dotHTML, trapTabIn } from './utils.js';
 import { tierScaleHTML, FRESHNESS_TIERS, TIER_DOT_BG, STATUS_DOT } from './format.js';
 import { state, _NOTIF_OPTS } from './state.js';
 
@@ -113,8 +113,16 @@ function openHelpPanel() {
   if (backdrop && window.innerWidth < BP_SM) backdrop.classList.add('open');
   document.body.classList.add('overflow-hidden');
   const closeBtn = panel.querySelector('.help-close-btn');
-  if (closeBtn) closeBtn.focus();
+  const target = closeBtn && closeBtn.offsetParent !== null ? closeBtn : panel.querySelector('.help-tab');
+  if (target) target.focus();
 }
+
+// The panel declares aria-modal, so focus must stay inside it while open.
+document.addEventListener('keydown', e => {
+  if (!_open) return;
+  const panel = document.getElementById('help-panel');
+  if (panel) trapTabIn(panel, e);
+});
 
 export function closeHelpPanel() {
   if (!_open) return;

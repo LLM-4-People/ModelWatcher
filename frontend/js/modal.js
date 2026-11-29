@@ -4,19 +4,20 @@
 import { state } from './state.js';
 import { slug, esc, logError, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
-import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML } from './chart.js';
+import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
 import { api, fetchModelInfoDetail } from './api.js';
-import { registerTip, clearTips } from './tooltips.js';
+import { registerTextTip, clearTips } from './tooltips.js';
 import {
+  trapTabIn,
   _sinceForRange, _rangeLabel, _updateRangeUI,
   _rangePillsHTML, _applyChartRange, _applyCustomRange,
   _fetchForRange, _fetchHealthForRange, _updateChartViewUI,
-  _openDateRangePicker, _closeDateRangePopover,
-  _isRangeEligible,
+  _openDateRangePicker,
+  _isRangeEligible, isDateRangePopoverOpen, getDateRangePopover,
   setHistFetchFn, setModalBucketsFn, setModalInfoHTMLFn,
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
-  getHealthBuckets, getHistSince, getHistUntil, getChartSince, getTimeRange, getFetchSeq,
+  getHealthBuckets, getHistSince, getHistUntil, getChartSince, getTimeRange,
   resetRangeState, initRangeStateForOpen,
 } from './modal-ranges.js';
 import {
@@ -46,7 +47,7 @@ function _modalTitleHTML(entry) {
     const imgTag = `<img src="${esc(logo)}" alt="${esc(entry.provider)}" class="provider-logo" loading="lazy">`;
     const linkCls = `provider-link transition-colors ${pCls}`.trim();
     let tipAttr = '';
-    if (title) { const id = `prov-${Date.now()}`; registerTip(id, esc(title)); tipAttr = ` data-tip-id="${id}"`; }
+    if (title) { const id = `prov-${slug(entry.provider)}`; registerTextTip(id, title); tipAttr = ` data-tip-id="${id}"`; }
     provider = url
       ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="${linkCls}"${tipAttr}>${imgTag}</a>`
       : `<span class="${pCls}"${tipAttr}>${imgTag}</span>`;
@@ -148,7 +149,7 @@ function _rawSectionHTML(lt) {
   if (lt.stall_first_pct != null) stalls.push(kvRow('First stall:', `${lt.stall_first_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
   if (lt.stall_last_pct != null) stalls.push(kvRow('Last stall:', `${lt.stall_last_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
   if (lt.stall_clusters != null) stalls.push(_rawRow('Stall clusters', lt.stall_clusters));
-  if (lt.stall_ratio != null) stalls.push(_rawRow('Stall ratio', lt.stall_ratio));
+  if (lt.stall_ratio != null) stalls.push(kvRow('Stall ratio:', `${(lt.stall_ratio * 100).toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
   const meta = [];
   if (lt.request_id) meta.push(kvRow('Request ID:', esc(lt.request_id), { mono: true }));
   const parts = [...output];
@@ -179,7 +180,7 @@ function _auditSuiteSection(s, idx) {
   const incomplete = total === 0;
 
   const rows = [];
-  rows.push(kvRow('Tool:', url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="text-accent-400 hover:underline">${esc(suiteLabel)}</a>` : esc(suiteLabel)));
+  rows.push(kvRow('Tool:', url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="text-tier-accent hover:underline">${esc(suiteLabel)}</a>` : esc(suiteLabel)));
 
   const params = s.params || {};
   const paramParts = Object.entries(params).map(([k, v]) => {
@@ -192,7 +193,7 @@ function _auditSuiteSection(s, idx) {
   if (s.ts_epoch) rows.push(kvRow('Tested:', `<span class="text-text-muted">${esc(timeAgo(new Date(s.ts_epoch * 1000).toISOString()))}</span>`));
 
   if (incomplete && s.error) {
-    rows.push(kvRow('Result:', `<span class="text-warn-400">${esc(s.error)}</span>${duration ? `<span class="kv-unit">${duration}</span>` : ''}`));
+    rows.push(kvRow('Result:', `<span class="text-tier-warn">${esc(s.error)}</span>${duration ? `<span class="kv-unit">${duration}</span>` : ''}`));
   } else {
     rows.push(kvRow('Result:', `<span class="${rateCls}">${passed}/${total} passed</span><span class="kv-unit">(${rate}%)</span>${duration ? `<span class="kv-unit">${duration}</span>` : ''}`));
   }
@@ -203,17 +204,17 @@ function _auditSuiteSection(s, idx) {
     for (const e of evals) {
       const ok = e.passed === true;
       const dotCls = ok ? 'bg-success-400' : 'bg-danger-400';
-      const nameCls = ok ? 'kv-value' : 'kv-value text-danger-400';
+      const nameCls = ok ? 'kv-value' : 'kv-value text-tier-danger';
       const nm = esc(e.name);
       if (!ok && (e.error || e.response)) {
         const errId = `audit-err-${idx}-${slug(e.name)}`;
-        rows.push(`<span class="kv-label">${nm}</span><span class="${nameCls}"><span class="inline-block w-1.5 h-1.5 rounded-full ${dotCls} align-middle"></span> <a href="javascript:void(0)" class="text-danger-400 hover:underline" data-expand-err="${errId}">{...}</a></span>`);
+        rows.push(`<span class="kv-label">${nm}</span><span class="${nameCls}"><span class="inline-block w-1.5 h-1.5 rounded-full ${dotCls} align-middle"></span> <a href="javascript:void(0)" class="text-tier-danger hover:underline" data-expand-err="${errId}">{...}</a></span>`);
         const detailParts = [];
         if (e.response) {
           const respStr = typeof e.response === 'string' ? e.response : JSON.stringify(e.response, null, 2);
           detailParts.push(`<div class="mb-1"><span class="font-medium text-text-muted">Response:</span></div><pre class="audit-pre">${esc(respStr)}</pre>`);
         }
-        if (e.error) detailParts.push(`<div class="mb-1"><span class="font-medium text-text-muted">Error:</span></div><pre class="audit-pre text-danger-400">${esc(e.error)}</pre>`);
+        if (e.error) detailParts.push(`<div class="mb-1"><span class="font-medium text-text-muted">Error:</span></div><pre class="audit-pre text-tier-danger">${esc(e.error)}</pre>`);
         rows.push(`<div id="${errId}" class="hidden text-xs -mt-1 mb-1" style="grid-column:1/-1">${detailParts.join('')}</div>`);
       } else {
         rows.push(`<span class="kv-label">${nm}</span><span class="${nameCls}"><span class="inline-block w-1.5 h-1.5 rounded-full ${dotCls} align-middle"></span></span>`);
@@ -366,7 +367,7 @@ function _modalInfoHTML(entry, data) {
       const rid = healthNewer ? (data.health_request_id || lt.request_id) : lt.request_id;
       return `
     <div class="${isDeg ? 'bg-warn-500/10 border-warn-500/20' : 'bg-danger-500/10 border-danger-500/20'} border rounded-lg p-3 mb-4">
-      <div class="text-xs font-medium ${isDeg ? 'text-warn-400' : 'text-danger-400'} mb-1">${isDeg ? '\u26a0 Degraded' : 'Error'}</div>
+      <div class="text-xs font-medium ${isDeg ? 'text-tier-warn' : 'text-tier-danger'} mb-1">${isDeg ? '\u26a0 Degraded' : 'Error'}</div>
       <div class="border-t border-surface-700/30 mb-2"></div><div class="text-[10px] ${isDeg ? STATUS_TEXT.degraded : STATUS_TEXT.error} font-mono">${eventTs ? `<span class="text-text-muted">${esc(fmtEventTime(eventTs))}</span><span class="text-text-muted/40 mx-0.5">\u00b7</span>` : ''}${isDeg && lt.degraded ? degradedDescHTML(lt) : esc(msg || recordErrorText(lt))}</div>
       ${rid ? `<div class="text-[10px] text-text-muted/60 font-mono mt-1.5" title="Provider request ID">req: ${esc(rid)}</div>` : ''}
     </div>`;
@@ -377,7 +378,7 @@ function _modalInfoHTML(entry, data) {
       ${lt.tps != null ? metricCellHTML({ label: 'TPS', tipKey: 'tps', colorVar: 'tps', valueCls: tpsColor(lt.tps), valueHTML: fmtCritical('tps', lt.tps, fmtTps(lt.tps)), mode: 'modal' }) : ''}
       ${lt.ttft_ms != null ? metricCellHTML({ label: 'TTFT', tipKey: 'ttft', colorVar: 'ttft', valueCls: ttftColor(lt.ttft_ms), valueHTML: fmtCritical('ttft', lt.ttft_ms, fmtTTFT(lt.ttft_ms)), mode: 'modal' }) : ''}
       ${lt.raw_p99_itl_ms != null ? metricCellHTML({ label: 'P99 ITL (raw)', tipKey: 'p99Itl', colorVar: 'tails', valueCls: p99ItlColor(lt.raw_p99_itl_ms), valueHTML: fmtCritical('raw_p99_itl_ms', lt.raw_p99_itl_ms, fmtMsCompact(lt.raw_p99_itl_ms)), mode: 'modal', extra: reliableIndicator(lt.itl_reliable, true, lt, 'itlReliable') }) : ''}
-      ${lt.stall_count ? metricCellHTML({ label: 'Stalls', tipKey: 'stall', valueCls: stallColor(lt.stall_count), valueHTML: String(lt.stall_count), mode: 'modal' }) : ''}
+      ${lt.stall_count != null ? metricCellHTML({ label: 'Stalls', tipKey: 'stall', valueCls: stallColor(lt.stall_count), valueHTML: String(lt.stall_count), mode: 'modal' }) : ''}
       ${lt.effective_itl_tail_ratio != null ? metricCellHTML({ label: 'Tail (eff.)', tipKey: 'itlTailRatio', valueCls: tailColor(lt.effective_itl_tail_ratio), valueHTML: fmtCritical('effective_itl_tail_ratio', lt.effective_itl_tail_ratio, fmtTail(lt.effective_itl_tail_ratio)), mode: 'modal' }) : ''}
       ${lt.chunk_token_ratio != null ? metricCellHTML({ label: 'Batch', tipKey: 'batching', valueCls: batchingColor(lt.chunk_token_ratio), valueHTML: fmtBatching(lt.chunk_token_ratio), mode: 'modal' }) : ''}
       ${lt.network_jitter_ms != null ? metricCellHTML({ label: 'Jitter', tipKey: 'networkJitter', valueCls: 'text-text-primary', valueHTML: fmtMsCompact(lt.network_jitter_ms), mode: 'modal' }) : ''}
@@ -389,9 +390,12 @@ function _modalInfoHTML(entry, data) {
 
 // ── Modal open/close ────────────────────────────────────────────────────────
 
+let _returnFocusEl = null;
+
 export function openModal(key) {
   logDebug(logTag('Modal', '→', 'Open', key));
-  const entry = state._modelMap[key] || state.models.find(m => slug(m.id) === key);
+  _returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const entry = state._modelMap[key] || state.models.find(m => m.id === key);
   if (!entry) return;
   _openModelKey = entry.id;
   setRangeOpenModelKey(entry.id);
@@ -453,6 +457,8 @@ export function openModal(key) {
   applyStatusDecor(decor, data);
   if (decor) decor.classList.add('fade-in');
   if (modalEl) { modalEl.classList.remove('hidden'); modalEl.classList.add('flex'); }
+  // aria-modal promises protected focus; move it into the dialog.
+  requestAnimationFrame(() => { document.getElementById('modal-close')?.focus(); });
 
   _modalBuckets = [];
   const history = _activeHistory();
@@ -488,7 +494,7 @@ export function openModal(key) {
         <button id="toggle-cols" class="chart-view-pill${_showTier2() ? ' active' : ''}${BENCH_COLS.some(c => c.tier2) && getHistoryTab() === 'benchmark' ? '' : ' hidden'}" data-tip="toggleColumns">+ Columns</button>
      </div>
      <div class="flex items-center gap-2 mb-2 shrink-0">
-       <button class="chart-view-pill" id="hist-custom-range" data-tip="customDateRange"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>
+       <button class="chart-view-pill" id="hist-custom-range" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>
        <span class="text-[10px] text-text-muted" id="hist-range-label">${_rangeLabel(getHistSince(), getHistUntil())}</span>
       </div>
         <div class="hidden sm:block w-full">
@@ -589,16 +595,21 @@ export function openModal(key) {
         localStorage.setItem('mw_chart_view', newView);
         const since = getTimeRange() === 'custom' ? getChartSince() : _sinceForRange(getTimeRange());
         if (newView === 'health' && getHealthBuckets() === null) {
-          _fetchHealthForRange(openId, since, getFetchSeq());
+          // The fetch owns the sequence; it invalidates any benchmark response
+          // still in flight so a stale render cannot repaint this view.
+          _fetchHealthForRange(openId, since);
         } else if (newView === 'health' && getHealthBuckets()) {
           if (!updateChartView('modal-chart', getHealthBuckets(), true, 'health')) initChart('modal-chart', getHealthBuckets(), true, 'health', '', false);
         } else {
-          if (!updateChartView('modal-chart', _modalBuckets, true, newView)) initChart('modal-chart', _modalBuckets, true, newView, '', false);
+          // Opening straight into the health view never fetched benchmark
+          // buckets, so the first switch back needs a benchmark fetch.
+          if (!_modalBuckets.length) _fetchForRange(openId, getTimeRange());
+          else if (!updateChartView('modal-chart', _modalBuckets, true, newView)) initChart('modal-chart', _modalBuckets, true, newView, '', false);
         }
         _updateChartViewUI(newView);
       });
     });
-  }).catch(e => logError(logTag('Modal', '←', 'Error', 'ChartInit'), e));
+  }).catch(e => reportChartLoadFailure('modal-chart', e));
 
   _fetchForRange(entry.id, rangeKey, view);
   _fetchInitialHistory(entry.id);
@@ -607,7 +618,6 @@ export function openModal(key) {
 }
 
 export function closeModal() {
-  _closeDateRangePopover();
   resetRangeState();
   resetHistoryState();
   setRangeOpenModelKey(null);
@@ -623,7 +633,20 @@ export function closeModal() {
   if (modalEl) { modalEl.classList.add('hidden'); modalEl.classList.remove('flex'); }
   applyStatusDecor(decor, {});
   if (state.charts['modal-chart']) { state.charts['modal-chart'].destroy(); delete state.charts['modal-chart']; }
+  if (_returnFocusEl && _returnFocusEl.isConnected) _returnFocusEl.focus();
+  _returnFocusEl = null;
 }
+
+// Keep Tab inside the dialog while it is open. The modal body is rebuilt on
+// every open, so the listener lives on document and reads focusables live. An
+// open date-range popover is rendered on <body> but belongs to the dialog's
+// focus scope, so Tab cycles through #modal ∪ popover instead of being yanked
+// back into the container.
+document.addEventListener('keydown', e => {
+  const modal = document.getElementById('modal');
+  if (!modal || modal.classList.contains('hidden')) return;
+  trapTabIn(modal, e, isDateRangePopoverOpen() ? [getDateRangePopover()] : []);
+});
 
 export function updateModalIfNeeded(modelId, { record, testType } = {}) {
   if (!_openModelKey || _openModelKey !== modelId) return;

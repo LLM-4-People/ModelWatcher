@@ -2,11 +2,14 @@
 // transforms. Card charts normalize 0-1; modal charts use raw values with dual
 // Y-axes. Bucket transforms handle both dedup (shared) and legacy array formats.
 import { state, CC } from './state.js';
-import { esc, BP_SM, isTouchDevice } from './utils.js';
+import { esc, BP_SM, isTouchDevice, logWarn } from './utils.js';
 import { fmtMsCompactPlain } from './format.js';
 import { showTip, hideTip } from './tooltips.js';
 import { chartColors as _chartColors } from './theme.js';
-import { _hexToRgba, _ZONE_TIERS, _SCORE_THRESHOLDS } from './chart-plugins.js';
+import {
+  _hexToRgba, _ZONE_TIERS, _SCORE_THRESHOLDS,
+  normalizeCardValue, normalizeCardScore, metricHigherIsBetter,
+} from './chart-plugins.js';
 
 
 export const _TIME_SCALE = {
@@ -65,22 +68,28 @@ function _endpointArrays(data, dotColor) {
   };
 }
 
-function _normalizeValues(values) {
+// Direction-aware normalization for one card series. The metric's own
+// higher_is_better flag decides which end of the observed range is "good", so
+// every plotted series reads the same way: up = better. When the config has not
+// arrived yet there is no direction to apply, so the series plots nothing rather
+// than guessing a direction.
+export function normalizeCardSeries(values, cfgKey) {
+  const higherIsBetter = metricHigherIsBetter(cfgKey);
+  if (typeof higherIsBetter !== 'boolean') return values.map(() => null);
   let min = Infinity, max = -Infinity;
-  for (let i = 0; i < values.length; i++) {
-    if (values[i] != null) { if (values[i] < min) min = values[i]; if (values[i] > max) max = values[i]; }
+  for (const v of values) {
+    if (Number.isFinite(v)) { if (v < min) min = v; if (v > max) max = v; }
   }
   if (min === Infinity) return values.map(() => null);
-  if (min === max) return values.map(v => v != null ? 0.5 : null);
-  const range = max - min;
-  return values.map(v => v != null ? 0.08 + ((v - min) / range) * 0.84 : null);
+  return values.map(v => Number.isFinite(v) ? normalizeCardValue(v, min, max, higherIsBetter) : null);
 }
 
 function _lineDS(key, buckets, opts) {
   const { normalized, yAxisID, dash, tension, pointRadius, borderWidth, pointHoverRadius, spanGaps, gradient, view, full, dataOverride } = opts;
   const mKey = key === 'health' ? 'ttft' : key;
+  const cfgKey = _KEY_CFG_METRIC[key] || key;
   const rawValues = buckets.map(b => b[mKey]);
-  const data = dataOverride || (normalized ? _normalizeValues(rawValues) : rawValues);
+  const data = dataOverride || (normalized ? normalizeCardSeries(rawValues, cfgKey) : rawValues);
   const color = _LINE_COLORS[key] || CC.tps;
   const prScalar = typeof pointRadius === 'number' ? pointRadius : 0;
   const dotColor = _endpointDotColor(view, key, buckets);
@@ -163,7 +172,7 @@ export function _buildDatasets(buckets, full, view) {
     const datasets = [];
     for (const sc of scoreCfg) {
       const rawScores = buckets.map(b => b[sc.key]);
-      const dataOverride = normalized ? rawScores.map(v => v != null ? v / 100 : null) : null;
+      const dataOverride = normalized ? rawScores.map(normalizeCardScore) : null;
       datasets.push(_lineDS(sc.key, buckets, {
         normalized, yAxisID: yLeft, label: sc.label, view, full,
         dash: sc.dash, tension: tens, pointRadius: pr, pointHoverRadius: phr,
@@ -227,7 +236,12 @@ export function formatTooltipItem(ctx) {
   if (!mk || !b) return `${esc(dsLabel)}: --`;
 
   const val = b[mk];
-  if (val == null) return `${esc(dsLabel)}: --`;
+  if (!Number.isFinite(val)) return `${esc(dsLabel)}: --`;
+
+  const band = b.band_kind === 'minmax' ? 'Min\u2013max' : 'P10\u2013P90';
+  const lo = b[mk + '_lo'];
+  const hi = b[mk + '_hi'];
+  const hasRange = Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi;
 
   if (mk === 'cs' || mk === 'ss' || mk === 'rs') {
     return `${esc(dsLabel)}: ${Math.round(val)}`;
@@ -236,22 +250,22 @@ export function formatTooltipItem(ctx) {
   if (mk === 'batch') {
     const est = b.batch_estimated;
     const ePfx = est ? '~' : '';
-    if (bucketed && b[mk + '_lo'] != null && b[mk + '_lo'] !== b[mk + '_hi']) {
-      return `${esc(dsLabel)}: ${ePfx}${val.toFixed(1)}\u00d7 (P10\u2013P90: ${ePfx}${b[mk + '_lo'].toFixed(1)}\u2013${ePfx}${b[mk + '_hi'].toFixed(1)}\u00d7)`;
+    if (bucketed && hasRange) {
+      return `${esc(dsLabel)}: ${ePfx}${val.toFixed(1)}\u00d7 (${band}: ${ePfx}${lo.toFixed(1)}\u2013${ePfx}${hi.toFixed(1)}\u00d7)`;
     }
     return `${esc(dsLabel)}: ${ePfx}${val.toFixed(1)}\u00d7`;
   }
   if (mk === 'tps') {
-    if (bucketed && b.tps_lo != null && b.tps_lo !== b.tps_hi) {
-      return `${esc(dsLabel)}: ${val.toFixed(1)} (P10\u2013P90: ${b.tps_lo.toFixed(1)}\u2013${b.tps_hi.toFixed(1)})`;
+    if (bucketed && hasRange) {
+      return `${esc(dsLabel)}: ${val.toFixed(1)} (${band}: ${lo.toFixed(1)}\u2013${hi.toFixed(1)})`;
     }
     return `${esc(dsLabel)}: ${val.toFixed(1)}`;
   }
   const estMs = mk === 'ttft' ? b.ttft_estimated : mk === 'p99' ? b.p99_estimated : false;
   const ePfx = estMs ? '~' : '';
-  const showRange = mk === 'ttft' ? (b[mk + '_lo'] != null && b[mk + '_lo'] !== b[mk + '_hi']) : (bucketed && b[mk + '_lo'] != null && b[mk + '_lo'] !== b[mk + '_hi']);
+  const showRange = mk === 'ttft' ? hasRange : (bucketed && hasRange);
   if (showRange) {
-    return `${esc(dsLabel)}: ${ePfx}${fmtMsCompactPlain(val, 2)} (P10\u2013P90: ${ePfx}${fmtMsCompactPlain(b[mk + '_lo'], 1)}\u2013${ePfx}${fmtMsCompactPlain(b[mk + '_hi'], 1)})`;
+    return `${esc(dsLabel)}: ${ePfx}${fmtMsCompactPlain(val, 2)} (${band}: ${ePfx}${fmtMsCompactPlain(lo, 1)}\u2013${ePfx}${fmtMsCompactPlain(hi, 1)})`;
   }
   return `${esc(dsLabel)}: ${ePfx}${fmtMsCompactPlain(val, 2)}`;
 }
@@ -422,15 +436,17 @@ export function externalTooltip(context) {
     const lo = bucket[m.mk + '_lo'];
     const hi = bucket[m.mk + '_hi'];
     const est = bucket[m.mk + '_estimated'] ? '~' : '';
+    const band = bucket.band_kind === 'minmax' ? 'Min\u2013max' : 'P10\u2013P90';
+    const hasRange = Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi;
     let text;
-    if (val == null) {
+    if (!Number.isFinite(val)) {
       text = `${m.key}: --`;
     } else if (m.mk === 'batch') {
-      text = lo != null && lo !== hi ? `${m.key}: ${est}${val.toFixed(1)}\u00d7 (P10\u2013P90: ${est}${lo.toFixed(1)}\u2013${est}${hi.toFixed(1)}\u00d7)` : `${m.key}: ${est}${val.toFixed(1)}\u00d7`;
+      text = hasRange ? `${m.key}: ${est}${val.toFixed(1)}\u00d7 (${band}: ${est}${lo.toFixed(1)}\u2013${est}${hi.toFixed(1)}\u00d7)` : `${m.key}: ${est}${val.toFixed(1)}\u00d7`;
     } else if (m.mk === 'tps') {
-      text = lo != null && lo !== hi ? `${m.key}: ${est}${val.toFixed(1)} (P10\u2013P90: ${est}${lo.toFixed(1)}\u2013${est}${hi.toFixed(1)})` : `${m.key}: ${est}${val.toFixed(1)}`;
+      text = hasRange ? `${m.key}: ${est}${val.toFixed(1)} (${band}: ${est}${lo.toFixed(1)}\u2013${est}${hi.toFixed(1)})` : `${m.key}: ${est}${val.toFixed(1)}`;
     } else {
-      text = lo != null && lo !== hi ? `${m.key}: ${est}${fmtMsCompactPlain(val, 2)} (P10\u2013P90: ${est}${fmtMsCompactPlain(lo, 1)}\u2013${est}${fmtMsCompactPlain(hi, 1)})` : `${m.key}: ${est}${fmtMsCompactPlain(val, 2)}`;
+      text = hasRange ? `${m.key}: ${est}${fmtMsCompactPlain(val, 2)} (${band}: ${est}${fmtMsCompactPlain(lo, 1)}\u2013${est}${fmtMsCompactPlain(hi, 1)})` : `${m.key}: ${est}${fmtMsCompactPlain(val, 2)}`;
     }
     const dot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${m.color};margin-right:6px;vertical-align:middle"></span>`;
     items.push({ key: m.key, html: `${dot}${text}` });
@@ -619,6 +635,16 @@ export function _axisConfig(buckets, full, view, expanded) {
   return axisRanges;
 }
 
+// Bucket metrics arrive as a plain number (card) or as an {avg,p10,p90}
+// object (modal). Only a finite number may reach the chart/tooltip code; any
+// other shape becomes null instead of leaking through to `toFixed`.
+function _finiteMetric(raw, key = 'avg') {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw[key] ?? raw.avg;
+  return Number.isFinite(v) ? v : null;
+}
+
 export function _transformCardBuckets(serverBuckets, view = 'speed') {
   const isDedup = serverBuckets && !Array.isArray(serverBuckets) && serverBuckets.shared;
   if (isDedup) {
@@ -639,19 +665,20 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
         failure_count: failureCount,
         degraded_count: degradedCount,
         count: s.count,
+        band_kind: s.band_kind,
       };
       if (view === 'speed') {
-        base.tps = v.tps; base.tps_lo = v.tps_p10 ?? v.tps; base.tps_hi = v.tps_p90 ?? v.tps;
-        base.ttft = v.ttft_ms; base.ttft_lo = v.ttft_ms_p10 ?? v.ttft_ms; base.ttft_hi = v.ttft_ms_p90 ?? v.ttft_ms;
+        base.tps = _finiteMetric(v.tps); base.tps_lo = _finiteMetric(v.tps_p10 ?? v.tps); base.tps_hi = _finiteMetric(v.tps_p90 ?? v.tps);
+        base.ttft = _finiteMetric(v.ttft_ms); base.ttft_lo = _finiteMetric(v.ttft_ms_p10 ?? v.ttft_ms); base.ttft_hi = _finiteMetric(v.ttft_ms_p90 ?? v.ttft_ms);
       } else if (view === 'consistency') {
-        base.p99 = v.raw_p99_itl_ms; base.p99_lo = v.raw_p99_itl_ms_p10 ?? v.raw_p99_itl_ms; base.p99_hi = v.raw_p99_itl_ms_p90 ?? v.raw_p99_itl_ms;
-        base.batch = v.chunk_token_ratio; base.batch_lo = v.chunk_token_ratio_p10 ?? v.chunk_token_ratio; base.batch_hi = v.chunk_token_ratio_p90 ?? v.chunk_token_ratio;
+        base.p99 = _finiteMetric(v.raw_p99_itl_ms); base.p99_lo = _finiteMetric(v.raw_p99_itl_ms_p10 ?? v.raw_p99_itl_ms); base.p99_hi = _finiteMetric(v.raw_p99_itl_ms_p90 ?? v.raw_p99_itl_ms);
+        base.batch = _finiteMetric(v.chunk_token_ratio); base.batch_lo = _finiteMetric(v.chunk_token_ratio_p10 ?? v.chunk_token_ratio); base.batch_hi = _finiteMetric(v.chunk_token_ratio_p90 ?? v.chunk_token_ratio);
       } else if (view === 'scores') {
-        base.cs = v.consistency_score;
-        base.ss = v.speed_score;
-        base.rs = v.reliability_score;
+        base.cs = _finiteMetric(v.consistency_score);
+        base.ss = _finiteMetric(v.speed_score);
+        base.rs = _finiteMetric(v.reliability_score);
       } else if (view === 'health') {
-        base.ttft = v.ttft_ms; base.ttft_lo = v.ttft_ms_p10 ?? v.ttft_ms; base.ttft_hi = v.ttft_ms_p90 ?? v.ttft_ms;
+        base.ttft = _finiteMetric(v.ttft_ms); base.ttft_lo = _finiteMetric(v.ttft_ms_p10 ?? v.ttft_ms); base.ttft_hi = _finiteMetric(v.ttft_ms_p90 ?? v.ttft_ms);
       }
       return base;
     });
@@ -675,19 +702,20 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
       failure_count: failureCount,
       degraded_count: degradedCount,
       count: b.count,
+      band_kind: b.band_kind,
     };
     if (view === 'speed') {
-      base.tps = b.tps; base.tps_lo = b.tps_p10 ?? b.tps; base.tps_hi = b.tps_p90 ?? b.tps;
-      base.ttft = b.ttft_ms; base.ttft_lo = b.ttft_ms_p10 ?? b.ttft_ms; base.ttft_hi = b.ttft_ms_p90 ?? b.ttft_ms;
+      base.tps = _finiteMetric(b.tps); base.tps_lo = _finiteMetric(b.tps_p10 ?? b.tps); base.tps_hi = _finiteMetric(b.tps_p90 ?? b.tps);
+      base.ttft = _finiteMetric(b.ttft_ms); base.ttft_lo = _finiteMetric(b.ttft_ms_p10 ?? b.ttft_ms); base.ttft_hi = _finiteMetric(b.ttft_ms_p90 ?? b.ttft_ms);
     } else if (view === 'consistency') {
-      base.p99 = b.raw_p99_itl_ms; base.p99_lo = b.raw_p99_itl_ms_p10 ?? b.raw_p99_itl_ms; base.p99_hi = b.raw_p99_itl_ms_p90 ?? b.raw_p99_itl_ms;
-      base.batch = b.chunk_token_ratio; base.batch_lo = b.chunk_token_ratio_p10 ?? b.chunk_token_ratio; base.batch_hi = b.chunk_token_ratio_p90 ?? b.chunk_token_ratio;
+      base.p99 = _finiteMetric(b.raw_p99_itl_ms); base.p99_lo = _finiteMetric(b.raw_p99_itl_ms_p10 ?? b.raw_p99_itl_ms); base.p99_hi = _finiteMetric(b.raw_p99_itl_ms_p90 ?? b.raw_p99_itl_ms);
+      base.batch = _finiteMetric(b.chunk_token_ratio); base.batch_lo = _finiteMetric(b.chunk_token_ratio_p10 ?? b.chunk_token_ratio); base.batch_hi = _finiteMetric(b.chunk_token_ratio_p90 ?? b.chunk_token_ratio);
     } else if (view === 'scores') {
-      base.cs = b.consistency_score;
-      base.ss = b.speed_score;
-      base.rs = b.reliability_score;
+      base.cs = _finiteMetric(b.consistency_score);
+      base.ss = _finiteMetric(b.speed_score);
+      base.rs = _finiteMetric(b.reliability_score);
     } else if (view === 'health') {
-      base.ttft = b.ttft_ms; base.ttft_lo = b.ttft_ms_p10 ?? b.ttft_ms; base.ttft_hi = b.ttft_ms_p90 ?? b.ttft_ms;
+      base.ttft = _finiteMetric(b.ttft_ms); base.ttft_lo = _finiteMetric(b.ttft_ms_p10 ?? b.ttft_ms); base.ttft_hi = _finiteMetric(b.ttft_ms_p90 ?? b.ttft_ms);
     }
     return base;
   });
@@ -695,10 +723,10 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
 
 export function _transformModalBuckets(serverBuckets) {
   return (serverBuckets || []).map(b => {
-    const tps = b.tps?.avg ?? b.tps;
-    const ttft = b.ttft_ms?.avg ?? b.ttft_ms;
-    const p99 = b.raw_p99_itl_ms?.avg ?? b.raw_p99_itl_ms;
-    const batch = b.chunk_token_ratio?.avg ?? b.chunk_token_ratio;
+    const tps = _finiteMetric(b.tps);
+    const ttft = _finiteMetric(b.ttft_ms);
+    const p99 = _finiteMetric(b.raw_p99_itl_ms);
+    const batch = _finiteMetric(b.chunk_token_ratio);
     const hasData = b.count > 0;
     const failureCount = hasData && b.available_rate != null
       ? Math.round((1 - b.available_rate) * b.count)
@@ -709,35 +737,69 @@ export function _transformModalBuckets(serverBuckets) {
     return {
       _ts: b.ts,
       timestamp: new Date(b.ts * 1000).toISOString(),
-      tps, tps_lo: b.tps?.p10 ?? b.tps, tps_hi: b.tps?.p90 ?? b.tps,
-      ttft, ttft_lo: b.ttft_ms?.p10 ?? b.ttft_ms, ttft_hi: b.ttft_ms?.p90 ?? b.ttft_ms,
-      p99, p99_lo: b.raw_p99_itl_ms?.p10 ?? b.raw_p99_itl_ms, p99_hi: b.raw_p99_itl_ms?.p90 ?? b.raw_p99_itl_ms,
-      batch, batch_lo: b.chunk_token_ratio?.p10 ?? b.chunk_token_ratio, batch_hi: b.chunk_token_ratio?.p90 ?? b.chunk_token_ratio,
-      cs: b.consistency_score?.avg ?? b.consistency_score,
-      ss: b.speed_score?.avg ?? b.speed_score,
-      rs: b.reliability_score?.avg ?? b.reliability_score,
+      tps, tps_lo: _finiteMetric(b.tps, 'p10'), tps_hi: _finiteMetric(b.tps, 'p90'),
+      ttft, ttft_lo: _finiteMetric(b.ttft_ms, 'p10'), ttft_hi: _finiteMetric(b.ttft_ms, 'p90'),
+      p99, p99_lo: _finiteMetric(b.raw_p99_itl_ms, 'p10'), p99_hi: _finiteMetric(b.raw_p99_itl_ms, 'p90'),
+      batch, batch_lo: _finiteMetric(b.chunk_token_ratio, 'p10'), batch_hi: _finiteMetric(b.chunk_token_ratio, 'p90'),
+      cs: _finiteMetric(b.consistency_score),
+      ss: _finiteMetric(b.speed_score),
+      rs: _finiteMetric(b.reliability_score),
       ttft_estimated: !!b.ttft_ms_estimated,
       p99_estimated: !!b.raw_p99_itl_ms_estimated,
       batch_estimated: !!b.chunk_token_ratio_estimated,
       failure_count: failureCount,
       degraded_count: degradedCount,
       count: b.count,
+      band_kind: b.band_kind,
     };
   });
 }
 
-export function _calculateBuckets(chartType, force = false) {
-  const key = `mw_buckets2_${chartType}`;
-  if (!force) {
-    const cached = localStorage.getItem(key);
-    if (cached) return parseInt(cached);
+// Modal bucket cache: this is the one owner of the stored shape ({w, n}) and
+// the bounds. Card charts are served pre-computed `card_buckets`, so the legacy
+// 'card' density branch and its mw_buckets2_card/mw_buckets_card keys are gone.
+// The first parameter stays for existing call sites (modal-ranges.js passes
+// 'modal'); there is only one cache entry now.
+const _BUCKET_CACHE_KEY = 'mw_buckets2_modal';
+const _BUCKET_MIN = 10;
+const _BUCKET_MAX = 500;           // backend routes.py _MAX_BUCKETS
+const _BUCKET_WIDTH_RATIO = 0.8;
+const _BUCKET_WIDTH_MAX = 800;
+const _BUCKET_PX_PER_POINT = 12;
+
+function _readBucketCache() {
+  try {
+    const raw = localStorage.getItem(_BUCKET_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const n = parsed?.n;
+    const w = parsed?.w;
+    if (!Number.isInteger(n) || n < _BUCKET_MIN || n > _BUCKET_MAX) return null;
+    if (!Number.isFinite(w) || w <= 0) return null;
+    return { w, n };
+  } catch (e) {
+    logWarn('Chart: ignoring corrupt bucket cache: %s', e?.message || e);
+    return null;
   }
-  const width = chartType === 'card'
-    ? Math.min(window.innerWidth / 3, 300)
-    : Math.min(window.innerWidth * 0.8, 800);
-  const pxPerPoint = chartType === 'card' ? 8 : 12;
-  const buckets = Math.max(10, Math.floor(width / pxPerPoint));
-  localStorage.setItem(key, buckets);
+}
+
+function _writeBucketCache(width, count) {
+  try {
+    localStorage.setItem(_BUCKET_CACHE_KEY, JSON.stringify({ w: width, n: count }));
+  } catch (e) {
+    logWarn('Chart: bucket cache write failed: %s', e?.message || e);
+  }
+}
+
+export function _calculateBuckets(_chartType, force = false) {
+  const viewportWidth = window.innerWidth;
+  if (!force) {
+    const cached = _readBucketCache();
+    if (cached && cached.w === viewportWidth) return cached.n;
+  }
+  const chartWidth = Math.min(viewportWidth * _BUCKET_WIDTH_RATIO, _BUCKET_WIDTH_MAX);
+  const buckets = Math.max(_BUCKET_MIN, Math.floor(chartWidth / _BUCKET_PX_PER_POINT));
+  _writeBucketCache(viewportWidth, buckets);
   return buckets;
 }
 

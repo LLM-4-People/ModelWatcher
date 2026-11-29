@@ -22,7 +22,7 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('push', (e) => {
   let data = {};
-  if (e.data) { try { data = e.data.json(); } catch {} }
+  if (e.data) { try { data = e.data.json(); } catch (err) { console.error('[sw] push payload is not JSON', err); } }
   e.waitUntil(
     self.registration.showNotification(data.title || '__APP_NAME__', {
       body: data.body || '',

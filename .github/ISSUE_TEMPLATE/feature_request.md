@@ -1,3 +1,11 @@
+---
+name: Feature request
+about: Suggest an idea or improvement for ModelWatcher
+title: "[Feature]: "
+labels: enhancement
+assignees: ""
+---
+
 ## Feature request
 
 **Is your feature request related to a problem?**

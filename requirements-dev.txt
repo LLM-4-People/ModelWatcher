@@ -2,3 +2,5 @@
 # Install locally: pip install -r requirements-dev.txt
 -r requirements.txt
 pytest
+pytest-timeout
+ruff

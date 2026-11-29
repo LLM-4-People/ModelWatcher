@@ -15,19 +15,23 @@ import orjson
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-import backend.db as db
 import backend.db_push as db_push
+from backend.http_utils import check_rate_limit, client_ip, error_response, orjson_response
+from backend.schemas import PushSubscribeBody, PushTestBody, PushUnsubscribeBody, PushUpdatePrefsBody
 from backend.state import (
-    c, log, log_error, push_available,
-    VAPID_KEY_FILE, VAPID_PUB_FILE,
-    VALID_PUSH_HOSTS, VALID_PUSH_SUFFIXES,
-    MAX_ENDPOINT_LEN, MAX_CLIENT_ID_LEN,
+    MAX_CLIENT_ID_LEN,
+    MAX_ENDPOINT_LEN,
+    VALID_PUSH_HOSTS,
+    VALID_PUSH_SUFFIXES,
+    VAPID_KEY_FILE,
+    VAPID_PUB_FILE,
+    c,
+    log,
+    log_error,
+    push_available,
     sanitize_prefs,
 )
 from backend.validation import validate_push_key
-from backend.routes import check_rate_limit, client_ip, orjson_response, error_response
-from backend.schemas import PushSubscribeBody, PushUnsubscribeBody, PushUpdatePrefsBody, PushTestBody
-
 
 # ── Push state ───────────────────────────────────────────────────────────────
 
@@ -42,6 +46,7 @@ _prefs_update_times: dict[str, list[float]] = {}
 _push_test_times: dict[str, list[float]] = {}
 _subscribe_times: dict[str, list[float]] = {}
 _validate_times: dict[str, list[float]] = {}
+_unsubscribe_times: dict[str, list[float]] = {}
 
 
 def _is_dead_push_sub(exc: Exception) -> bool:
@@ -52,9 +57,7 @@ def _is_dead_push_sub(exc: Exception) -> bool:
         if status in _DEAD_HTTP_STATUSES:
             return True
     msg = str(exc).lower()
-    if any(k in msg for k in ("invalid p256dh", "missing keys", "missing endpoint")):
-        return True
-    return False
+    return bool(any(k in msg for k in ("invalid p256dh", "missing keys", "missing endpoint")))
 
 
 def _sub_hash(identifier: str) -> str:
@@ -148,7 +151,7 @@ def init_vapid():
     from py_vapid import Vapid
     v = Vapid()
     v.generate_keys()
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, PrivateFormat, NoEncryption
+    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
     from py_vapid import b64urlencode
     pub_bytes = v.public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
     vapid_public = b64urlencode(pub_bytes)
@@ -246,6 +249,12 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
     If client_id is provided, deletes ALL subscriptions for that client
     (bulk unsubscribe across tabs/devices). Otherwise deletes by endpoint.
     """
+    # client_id is a 32-bit device identifier, so every endpoint that accepts it
+    # must be throttled; otherwise it can be guessed and used to remove another
+    # visitor's subscription.
+    rl = check_rate_limit(_unsubscribe_times, client_ip(request), 60, c.notif_rate_limit_subscribe)
+    if rl:
+        return rl
     client_id = body.client_id or ""
     endpoint = body.endpoint or ""
     if client_id:
@@ -268,15 +277,19 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
         return error_response("client_id too long", 400)
     else:
         return error_response("Missing endpoint and client_id", 400)
-    return orjson_response({"ok": True, "deleted": deleted > 0})
+    # Constant response: reporting whether anything was deleted turned this into
+    # an unauthenticated existence oracle.
+    return orjson_response({"ok": True})
 
 
 async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
     """PUT /api/push/preferences - Update notification prefs for a push subscriber.
 
-    Rate limited per-IP. If client_id is provided, updates ALL subscriptions
-    for that client (ensures sync across tabs/devices); otherwise updates by
-    endpoint. Returns 404 if no matching subscription exists.
+    Rate limited per-IP. With ``client_id`` the caller must also send the
+    subscription's ``auth`` secret: a guessed client_id cannot mute another
+    subscriber. Without ``client_id`` the endpoint URL itself is the bearer
+    secret. Every success, mismatch, and unknown subscription gets the same
+    ``{"ok": true}`` body so this route is not an existence oracle.
     """
     rl = check_rate_limit(_prefs_update_times, client_ip(request), 60, c.notif_rate_limit_prefs)
     if rl:
@@ -289,7 +302,13 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
         if err:
             return err
     if client_id and len(client_id) <= MAX_CLIENT_ID_LEN:
-        rows = await asyncio.to_thread(db_push.update_all_push_sub_prefs_by_client, client_id, prefs, now)
+        auth = body.auth or ""
+        auth_err = validate_push_key(auth, 16, "auth")
+        if auth_err:
+            return error_response(auth_err, 400)
+        await asyncio.to_thread(
+            db_push.update_all_push_sub_prefs_by_client, client_id, auth, prefs, now
+        )
     else:
         endpoint = body.endpoint or ""
         if endpoint:
@@ -300,10 +319,10 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
             if client_id and len(client_id) > MAX_CLIENT_ID_LEN:
                 return error_response("client_id too long", 400)
             return error_response("Missing endpoint and client_id", 400)
-        rows = await asyncio.to_thread(db_push.update_push_sub_prefs, endpoint, prefs, now)
-    if rows == 0:
-        return error_response("Unknown subscription", 404)
-    return orjson_response({"ok": True, "updated": rows})
+        await asyncio.to_thread(db_push.update_push_sub_prefs, endpoint, prefs, now)
+    # Constant response: an "updated" count or a 404 made this an
+    # unauthenticated existence oracle and leaked subscription ownership.
+    return orjson_response({"ok": True})
 
 
 async def handle_push_test(request: Request, body: PushTestBody):
@@ -364,10 +383,14 @@ async def handle_push_validate(request: Request, endpoint: str = "", client_id: 
         return {"valid": False}
     sub = await asyncio.to_thread(db_push.get_push_sub_on_write, endpoint)
     if not sub:
-        return {"valid": False, "reason": "not_found"}
+        log.debug("Push validate: unknown endpoint %s", _ep_origin(endpoint))
+        return {"valid": False}
     if sub.get("client_id") == client_id:
         return {"valid": True}
-    return {"valid": False, "reason": "client_mismatch"}
+    # Identical body for "unknown" and "owned by someone else" so the endpoint
+    # cannot be used to enumerate registrations.
+    log.debug("Push validate: client mismatch for %s", _ep_origin(endpoint))
+    return {"valid": False}
 
 
 def handle_vapid_key():

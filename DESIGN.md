@@ -1,0 +1,317 @@
+---
+name: ModelWatcher
+description: Live endpoint telemetry for LLM APIs, read at a glance.
+colors:
+  console-blue: "#3b82f6"
+  console-blue-strong: "#2563eb"
+  radar-cyan: "#0891b2"
+  pulse-aqua: "#0d9488"
+  signal-green: "#15803d"
+  signal-amber: "#b45309"
+  signal-red: "#b91c1c"
+  signal-red-critical: "#991b1b"
+  field-navy: "#0c1220"
+  raised-navy: "#141c2b"
+  overlay-navy: "#1e293b"
+  paper: "#f8fafc"
+  raised-paper: "#ffffff"
+  overlay-paper: "#f1f5f9"
+  text-strong-light: "#0f172a"
+  text-secondary-light: "#334155"
+  text-muted-light: "#55606f"
+  text-strong-dark: "#e2e8f0"
+  text-secondary-dark: "#cbd5e1"
+  text-muted-dark: "#94a3b8"
+  border-light: "#cbd5e1"
+  border-dark: "#334155"
+typography:
+  headline:
+    fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
+    fontSize: "18px"
+    fontWeight: 600
+    lineHeight: 1.4
+    letterSpacing: "-0.01em"
+  title:
+    fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
+    fontSize: "16px"
+    fontWeight: 600
+    lineHeight: 1.4
+  body:
+    fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
+    fontSize: "14px"
+    fontWeight: 400
+    lineHeight: 1.5
+  label:
+    fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
+    fontSize: "10px"
+    fontWeight: 500
+    lineHeight: 1.2
+    letterSpacing: "0.05em"
+  micro:
+    fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
+    fontSize: "11px"
+    fontWeight: 400
+    lineHeight: 1.4
+  control:
+    fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
+    fontSize: "13px"
+    fontWeight: 600
+    lineHeight: 1.4
+  mono:
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+    fontSize: "12px"
+    fontWeight: 400
+    lineHeight: 1.5
+  data:
+    fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
+    fontSize: "16px"
+    fontWeight: 700
+    lineHeight: 1.3
+    fontFeature: "tabular-nums"
+rounded:
+  micro: "4px"
+  chip: "6px"
+  control: "8px"
+  card: "12px"
+  dialog: "16px"
+  sheet: "24px"
+  pill: "999px"
+spacing:
+  hairline: "2px"
+  tight: "4px"
+  compact: "8px"
+  card-gap: "10px"
+  card-padding: "12px"
+  section: "24px"
+components:
+  card-model:
+    backgroundColor: "{colors.raised-paper}"
+    textColor: "{colors.text-strong-light}"
+    rounded: "{rounded.card}"
+    padding: "12px 12px 0"
+  card-model-dark:
+    backgroundColor: "{colors.raised-navy}"
+    textColor: "{colors.text-strong-dark}"
+    rounded: "{rounded.card}"
+    padding: "12px 12px 0"
+  chip-notification:
+    backgroundColor: "{colors.overlay-paper}"
+    textColor: "{colors.text-secondary-light}"
+    rounded: "{rounded.pill}"
+    padding: "3px 10px"
+  button-primary:
+    backgroundColor: "{colors.console-blue-strong}"
+    textColor: "#ffffff"
+    rounded: "{rounded.chip}"
+    padding: "8px 14px"
+  label-metric:
+    textColor: "{colors.text-muted-light}"
+    typography: "{typography.label}"
+    padding: "0"
+---
+
+# Design System: ModelWatcher
+
+## Overview
+
+**Creative North Star: "The Radar Room"**
+
+The product is an instrument, not a magazine. It should feel like a quiet control room
+at night: dark field, a few precise lights, every number legible at arm's length, and
+nothing on screen competing with the measurement. The neon eye and radar sweep in the
+mark are the origin of the whole language — dark surfaces, cyan and aqua signals,
+thin structure lines, and glow used only where something is live.
+
+Density is deliberate. This is an Operate surface: the operator scans dozens of models
+per visit, so the card is a compact readout (name, id, four metrics, a sparkline) and
+the modal is the only place detail expands. Expression lives in precision: tabular
+numerals, exact units, tier colors that mean the same thing everywhere, and one
+authored motion moment (the testing pulse) rather than entrance effects on every block.
+
+Light mode is a first-class theme, not an inversion: paper-white surfaces, darker
+status hues that hold AA contrast on white, and the same tier semantics. Nothing in the
+UI may be understandable only by hue; every status carries a glyph or a word.
+
+**Key Characteristics:**
+- Deep navy field with paper-white counterpart; both at equal fidelity.
+- Cyan/aqua as signal color, never as decoration.
+- Four-metric card rhythm; detail only on demand.
+- Tabular numerals and explicit units on every value.
+- One live-state animation; everything else is instant.
+
+## Colors
+
+A restrained instrument palette: one blue for action, cyan/aqua for data, and three
+semantic status hues that are re-tuned per theme for contrast.
+
+### Primary
+- **Console Blue** (`#3b82f6`, strong `#2563eb`): focus rings, links, primary buttons,
+  selected states. Used sparingly so it always means "interactive".
+
+### Secondary
+- **Radar Cyan** (`#0891b2` light, `#06b6d4` dark): the TPS series, throughput labels,
+  and the mark's beam. Data, not chrome.
+
+### Tertiary
+- **Pulse Aqua** (`#0d9488` light, `#14b8a6` dark): batching series, cache/teal tier,
+  "added" notifications. The second data voice.
+
+### Neutral
+- **Field Navy** (`#0c1220`) / **Paper** (`#f8fafc`): page backgrounds.
+- **Raised Navy** (`#141c2b`) / **Raised Paper** (`#ffffff`): cards and panels.
+- **Overlay Navy** (`#1e293b`) / **Overlay Paper** (`#f1f5f9`): table headers, inset
+  tiles, hover surfaces.
+- **Slate text ramp**: strong, secondary, muted, faint in both themes. Faint is for
+  units and timestamps only, never for body copy.
+- **Signal green / amber / red** (`#15803d`, `#b45309`, `#b91c1c` light; `#86efac`,
+  `#fde68a`, `#fca5a5` dark): online, degraded, error. Critical severity uses
+  `#991b1b` / `#ef4444` so the worst tier is distinct from the bad tier.
+
+### Named Rules
+**The Signal Rarity Rule.** Cyan, aqua, and blue are reserved for measurement and
+interaction. If a surface is colored and nothing is being measured or clicked, it is
+wrong.
+
+**The Two-Theme Rule.** Every color decision is made twice and verified in both themes.
+A token that only works on navy is unfinished.
+
+## Typography
+
+**Display Font:** Inter (self-hosted variable, latin subset)
+**Body Font:** Inter
+**Label Font:** Inter, uppercase at 10 px for metric labels
+
+**Character:** A working sans with a tall x-height and true tabular figures. It reads
+as instrumentation because of consistency, not because it is condensed or monospaced.
+
+### Hierarchy
+- **Headline** (600, 18 px, 1.4): app name and modal model name. Never larger; the
+  data is the hero.
+- **Title** (600, 16 px, 1.4): metric values, provider names, section heads.
+- **Body** (400, 14 px, 1.5): descriptions, settings labels, history text.
+- **Label** (500, 10 px, 0.05em, uppercase): metric labels, table headers, day
+  separators. Always paired with a value directly below or beside it.
+- **Data** (700, 16 px, tabular): every number that can change. Units render one step
+  smaller and in the faint color, never at full strength.
+- **Micro** (400, 11 px): audit output, dense table text, secondary chips.
+- **Control** (600, 13 px): buttons, accordion headers, and the four primary controls
+  in a panel. One step above body, so a control always reads as actionable.
+- **Mono** (400, 12 px): model ids and raw audit payloads only. Not a costume for
+  "technical"; it marks machine identifiers.
+- **Sort indicator** (0.65 em of its 10 px header, 6.5 px): the asc/desc arrow glyph in
+  sortable table headers. It is an icon-sized mark, not body text, so it scales with the
+  header instead of joining the type ramp.
+
+### Named Rules
+**The Unit Always Shows Rule.** A bare number is a bug. `45.2` is not TPS; `45.2 t/s`
+is. Units attach to the value, not to the label.
+
+**The Tabular Rule.** Any number rendered in a list, card, or table uses tabular
+figures, so updates never shift layout.
+
+## Layout
+
+A sticky header and footer frame a scrolling field of provider sections. Cards flow in
+a `repeat(auto-fill, minmax(340px, 1fr))` grid with a 10 px gap; below 640 px the grid
+collapses to one column and secondary chrome (column toggle, score badges under 420 px)
+drops away rather than shrinking. Provider sections are separated by a 3 px inset
+accent rail, not by boxes inside boxes.
+
+The detail dialog is capped at 896 px and 300 px chart height, with an eight-column
+metric grid on desktop, four at `sm`, two on phones. Spacing follows a 2/4/8/10/12/24
+rhythm: hairline separations, compact intra-group gaps, and 24 px between sections.
+More space above a heading than below it, always.
+
+## Elevation & Depth
+
+Depth is tonal first and shadow second. Cards sit on a raised surface with a 1 px
+border and a soft two-layer shadow (ambient + contact); hover lifts them with a wider,
+softer shadow. Nothing uses a hard offset or a colored halo as decoration. Live state
+adds an inset glow keyed to status (green, amber, red, aqua) plus the testing pulse
+ring; those are the only glows in the system, and each one maps to a real condition.
+
+### Shadow Vocabulary
+- **Card at rest** (`0 1px 3px rgba(0,0,0,.06), 0 1px 2px rgba(0,0,0,.04)`): every
+  model card and static panel.
+- **Card hover** (`0 8px 30px rgba(0,0,0,.12)`): pointer hover only, with a 150 ms
+  ease-out.
+- **Panel** (`0 20px 60px rgba(0,0,0,.15)` light, `rgba(6,10,22,.55)` dark): dialogs,
+  popovers, the notification sheet.
+
+### Named Rules
+**The Earned Glow Rule.** A glow means something is happening: online, degraded,
+error, archived, or testing. If the state is not live, the surface is flat.
+
+## Shapes
+
+Corners are soft but not playful: 4 px for inline marks, 6 px for chips, 8 px for
+controls and inputs, 12 px for cards and tiles, 16 px for dialogs, 24 px for the mobile
+sheet's top corners, fully round for status dots, toggles, and the notification badge. Borders are 1 px hairlines at low opacity; the only thicker line is
+the 3 px provider rail. No clipping paths, no skewed panels, no nested card stacks.
+
+## Components
+
+### Cards (model)
+- **Shape:** 12 px radius, 1 px border, 12 px padding, zero bottom padding so the
+  sparkline sits on the card edge.
+- **Structure:** name + model id + optional capability badges on top; four metric
+  tiles (TTFT, TPS, P99 ITL, Uptime) in a fixed four-column row; 144 px chart.
+- **States:** online/degraded/error/archived glows, testing ring, hover lift, keyboard
+  focus ring. A failed benchmark shows em dashes, never stale values.
+- **Rule:** tiles never reflow. Missing values keep the tile height and show `—`.
+
+### Chips and badges
+- **Style:** 6 px radius, 1 px border, 11 px medium text, 3×8 px padding. Tier chips
+  tint background and border from the tier color at 12–15% opacity.
+- **State:** selected chips use the strong border plus tint; capability chips are
+  neutral until hovered, with an accessible name on the glyph group.
+- **Status:** degraded and offline badges replace score badges but never hide
+  capability badges; the card must still say what the model can do.
+
+### Buttons and controls
+- **Shape:** 6–8 px radius, 8×14 px padding, 12–13 px semibold text.
+- **Primary:** console blue 600 with white text; hover darkens via brightness, never
+  shifts hue.
+- **Ghost/secondary:** transparent with hairline border; hover uses the neutral tint.
+- **Focus:** 2 px focus ring in `--color-focus-ring` at 1–2 px offset, visible in both
+  themes and on every control including icon buttons.
+- **Mobile:** minimum 32 px height for pills, tabs, and load-more; 38 px calendar days.
+
+### Inputs
+- **Style:** 1 px border, raised surface, 8 px radius, 13 px text, 8×10 px padding.
+- **Focus:** border shifts to the focus ring color plus a 1 px ring; no glow.
+- **Invalid:** red border and a message that names the field and the fix.
+
+### Navigation and chrome
+- **Header:** sticky, translucent page-colored bar with backdrop blur, 1 px bottom
+  border, logo + name + schedule line + fleet summary. Icon buttons are 32 px with
+  accessible labels.
+- **Provider sections:** collapsible with a rotating chevron, an inset 3 px accent
+  rail, and a count of `online / total` using glyphs plus text.
+- **Footer:** sticky schedule line and legend entry; never overlaps content because the
+  page reserves bottom padding.
+
+### Signature: the testing ring
+A 2 px conic-gradient ring in aqua rotates around the card border while a benchmark
+runs, paired with a static, focusable "Testing" label. It is the one loop animation in
+the product; under reduced motion the rotation stops and the ring renders as a solid
+aqua outline.
+
+## Do's and Don'ts
+
+### Do:
+- **Do** show the unit on every value, styled one step smaller than the number.
+- **Do** use tabular numerals for every changing number.
+- **Do** keep the four-metric card rhythm; add detail in the modal, not the card.
+- **Do** verify both themes and the 360 px breakpoint before calling a UI change done.
+- **Do** pair every status color with a glyph and an accessible name.
+- **Do** keep tap targets at 32 px minimum and dialogs focus-trapped with focus return.
+
+### Don't:
+- **Don't** add a second accent hue for decoration; cyan and aqua mean measurement.
+- **Don't** use gradient text, glass panels, or colored halos as ornament.
+- **Don't** nest cards or wrap a card in another bordered container.
+- **Don't** hide a metric tile or collapse its height when a value is missing.
+- **Don't** animate entrances on scroll or repeat the same fade on every section.
+- **Don't** ship a color-only signal; color blindness and monochrome screens exist.
+- **Don't** load fonts or libraries from a third-party CDN; vendor and self-host.

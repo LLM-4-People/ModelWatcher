@@ -10,9 +10,11 @@ This guide covers local setup, project structure, testing, and conventions for c
   - [Build Tailwind CSS](#build-tailwind-css) - One-time and watch modes
   - [Run the server](#run-the-server) - uvicorn with --reload
 - [Project structure](#project-structure) - Backend, frontend, config, scripts
-- [Testing](#testing) - 89 tests across 9 files
+- [Testing](#testing) - The pytest suite and the CI gates
 - [Frontend conventions](#frontend-conventions) - Named exports, ES modules, Tailwind
 - [Backend conventions](#backend-conventions) - Package architecture, naming, error handling
+- [Observability](#observability) - Backend log path and client error reporting
+- [Brand assets](#brand-assets) - Logo, icon, and color references
 - [Adding a new provider](#adding-a-new-provider) - Env var, recreate, edit YAML
   - [Anthropic providers](#anthropic-providers) - Triggering the Anthropic streaming path
 - [Adding a new test type](#adding-a-new-test-type) - 9-step guide
@@ -34,8 +36,12 @@ This guide covers local setup, project structure, testing, and conventions for c
 python3 -m pip install -r requirements.txt -r requirements-dev.txt
 
 # Node.js dependencies (Tailwind CSS, SynBad, perf test tools)
-npm install
+npm ci
 ```
+
+Use `npm install` instead of `npm ci` only when you are intentionally changing dependencies (it updates `package-lock.json`, which is tracked and used by CI and the Docker build).
+
+Python dependencies are declared as compatible ranges (`>=x,<y`), not exact pins; `requirements-dev.txt` adds `pytest`, `pytest-timeout`, and `ruff` and is not installed in the production image.
 
 ### Build Tailwind CSS
 
@@ -81,7 +87,7 @@ The dashboard is available at `http://localhost:8080`.
 
 ```
 ModelWatcher/
-├── backend/                     # Python backend package (27 modules)
+├── backend/                     # Python backend package (27 functional modules + __init__.py)
 │   ├── __init__.py
 │   ├── state.py                 # Shared mutable state, paths, constants, logging, canonical labels
 │   ├── security.py              # PII-safe error messages, stream error extraction
@@ -113,8 +119,11 @@ ModelWatcher/
 │   ├── index.html              # HTML structure + inline CSS (no inline JS)
 │   ├── input.css               # Tailwind v4 input
 │   ├── js/                      # 22 ES modules (no bundler, no build step)
+│   ├── fonts/                   # Self-hosted Inter variable font (CSP font-src 'self')
 │   ├── sw.js                    # Service worker (push-only)
 │   ├── manifest.json           # PWA manifest
+│   ├── icon-*.png, badge-96.png # PWA / push icons (checked by check_brand_assets.py)
+│   ├── og-image.jpg            # Open Graph social card (1200x630)
 │   └── js/vendor/               # Chart.js + date-fns adapter (local, not CDN)
 ├── config/                      # 3 YAML config files + .example templates
 │   ├── app.yaml.example
@@ -122,11 +131,13 @@ ModelWatcher/
 │   └── audits.yaml.example
 ├── data/                        # SQLite DB, VAPID keys, favicons (gitignored)
 ├── scripts/
-│   ├── tests/                   # Pytest unit tests (9 files)
-│   └── util/                    # Infrastructure scripts
-├── tests/                       # Performance/stress test scripts (Node.js)
+│   ├── tests/                   # Pytest suites (+ conftest.py)
+│   └── util/                    # _check_imports.py (CI gate), check_brand_assets.py, scale_test_db.py
+├── tests/                       # Performance/stress harness (Node.js)
+│   └── lib/                     # Shared harness modules (config, messages, report, profile, stress)
 ├── requirements.txt             # Python runtime deps
-├── requirements-dev.txt         # Python dev deps (adds pytest)
+├── requirements-dev.txt         # Python dev deps (adds pytest + ruff)
+├── pyproject.toml              # pytest + ruff configuration (single owner)
 ├── package.json                 # Node deps (Tailwind, SynBad, perf tools)
 ├── Dockerfile                   # Multi-stage: node CSS builder + python runtime
 └── compose.modelwatcher.yaml         # Pre-built image compose config (pulls from ghcr.io)
@@ -139,25 +150,49 @@ ModelWatcher/
 npm test    # or: python3 -m pytest scripts/tests/ -v
 ```
 
-89 tests across 9 files. Most tests are pure unit tests (extract_model_info, config validation, schema checks, dead-code detection) - no API keys, no network, no database. The `test_api_errors.py` file tests the live `/api/*` endpoints for error format uniformity and requires network access to the running server.
+The suite lives in `scripts/tests/`; the command above owns the current test count. `conftest.py` holds the shared fixtures. The suite is deterministic: no API keys, no network, and no writes to the production database. `conftest.py` points `MW_DATA_DIR` at a temporary directory, so each run uses an isolated SQLite database, VAPID key pair, and favicon cache. `test_api_errors.py` drives the FastAPI app in-process through Starlette's `TestClient`, so error-shape contracts are verified without a running deployment. `test_startup_smoke.py` runs the full startup and shutdown path with tests disabled. Set `MW_INTEGRATION_URL` (and use a dedicated integration test file) when you intentionally want to exercise an external instance.
 
 | Test file | What it covers |
 |-----------|---------------|
-| `test_api_errors.py` | API error responses are uniform (`{"error": "..."}`) across all routes |
+| `test_api_errors.py` | API error responses are uniform (`{"error": "..."}`) across all routes, in-process; client-error endpoint regression |
+| `test_brand_assets.py` | Brand assets referenced by `index.html`, `manifest.json`, and `sw.js` exist and match their declared size/format |
 | `test_config_no_defaults.py` | Config has no defaults in code - config is the sole source of truth |
+| `test_contract_gates.py` | Import graph invariants, result column selection, `request_id` type, log-injection guard, rate-limit pruning, ETag 304, prefs bounds, audit payload trimming, UI trends and range memoization |
+| `test_db_integrity.py` | Transaction boundaries, cancellation-safe writes, close/write ordering, counter parity, latest-row tie-break, atomic migrations, replay index shape |
 | `test_db_split.py` | `db_push` and `db_probe` modules use live binding for `db._write_conn` (no stale `None` capture) |
+| `test_design_tokens.py` | Runtime light-mode tokens in `index.html` match the design-system source in `frontend/input.css` |
 | `test_error_logging.py` | No silent exception swallows in backend (no `except: pass`) |
+| `test_frontend_contract.py` | Browser-only guards: tooltip ID stability, clear-filters handler, capture-phase Escape, card view exclusion, shared normalization, dialog tab trap |
+| `test_max_tokens_override.py` | `request_options.max_tokens` overrides apply to health, benchmark, and probe requests |
+| `test_measurement_units.py` | Measurement semantics: tier boundaries, trend direction, status ownership, token validation, units, and sorting |
+| `test_migrations.py` | A fresh database reaches the latest schema version, creates the query indexes, and is idempotent; also asserts a recorded drop migration (v33/v34, `idx_results_provider_ts`) is re-asserted when schema creation reintroduces the index |
 | `test_pricing.py` | `extract_model_info()` pricing normalization (per-token, per-million, cents-per-million) |
 | `test_rate_limits.py` | All rate limits come from config, none hardcoded |
+| `test_repo_hygiene.py` | Generated artifacts (build output, databases, keys, caches, dependencies) stay ignored and untracked; `package-lock.json` remains tracked for CI |
 | `test_rules.py` | `extract_model_info()` rules: context window, capabilities, thinking, modalities, Ollama suffix rules, two real-world fixtures |
 | `test_schemas.py` | Pydantic body models match handler field expectations (no drift) |
 | `test_ssoT_labels.py` | Single source of truth for labels - `state.py` owns, `/api/config` exposes, frontend does not redefine |
+| `test_startup_smoke.py` | Full application startup and shutdown completes with `MW_DISABLE_TESTS=1` and an isolated data directory |
+| `test_toc_anchors.py` | Every internal markdown anchor link points to an existing heading |
 
 Each test file includes a docstring describing the bug family it catches.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs three jobs on every push to `main`, every pull request targeting `main`, and manual dispatch:
+
+| Job | Gates |
+|-----|-------|
+| `python` | Bootstraps `config/app.yaml` + `config/models.yaml` from the tracked examples, then four gates: `ruff check backend scripts`, `python -m compileall -q backend`, `python scripts/util/_check_imports.py` (no circular imports, including `from backend import x` forms), and `python -m pytest scripts/tests/ -v --timeout=60` (with `MW_DISABLE_TESTS=1`) |
+| `frontend` | `npm ci`, `node --check` on every ES module, the service worker, and the `tests/` harness (`.mjs` files including `tests/lib/`), then `npm run build:css` to validate the Tailwind `@source`/`@theme` config |
+| `docker` | Full multi-stage image build (no push) with GitHub Actions layer cache, then a smoke run that asserts the image user is `appuser`, `/livez` returns 200 from inside the container, the `HEALTHCHECK` reaches `healthy` within a bounded poll, and `/api/config` + `/` serve the app |
+
+The Docker publish workflow (`.github/workflows/docker-publish.yml`) triggers on `workflow_run` after the CI workflow completes successfully on `main` (and on manual dispatch). A `v*` tag push publishes a versioned image directly; tag builds do not run CI first. Every build checks out `github.event.workflow_run.head_sha || github.sha` - the commit CI verified - and tags that same commit with `sha-<commit>`; `latest` is only pushed for non-tag builds. A red CI run is unfinished work: fix the root cause, rerun the full local gate, and push the fix.
 
 ## Frontend conventions
 
 - **Named exports only** - no default exports. This makes dependencies explicit.
+- **Card accessibility** - each card is `role="group"` with `data-model-key`; the model name is a real `<button class="card-open">`. Pointer clicks anywhere on the card open the modal, while keyboard activation uses the name button, so no focusable descendant sits inside a button role.
 - **ES modules** - no bundler, no build step for JS. Served directly with `?v=` content-hash params for cache busting.
 - **Mutable shared state** via exported `const` object (`state`). Primitive `let` exports use setter functions (`setChartReady()`) because live bindings are read-only for primitives.
 - **No function duplication** - if two modules need the same logic, extract it to a shared module (`prefs.js` for notification prefs, `utils.js` for collapsibles/esc).
@@ -173,6 +208,16 @@ Each test file includes a docstring describing the bug family it catches.
 - **`app_cfg` / `models_cfg` / `model_registry`** are mutated in-place (`.clear(); .update()` / `.clear(); .extend()`) instead of rebinding, so all modules holding references see the update.
 - **Error handling**: Every `except` block must call `log_error(msg, exc)` or re-raise. Never bare `pass`. Two global safety nets (`@app.exception_handler`, `loop.set_exception_handler`) catch anything missed.
 - **PII-safe errors**: Provider API errors use template-based messages, never passing through raw `error.message`. See `backend/security.py`.
+
+## Observability
+
+- **Backend** - every module logs through the `log` logger and `log_error(msg, exc)` in `backend/state.py`. Do not add a second logging setup or print statements. The global exception handler and `loop.set_exception_handler` route unhandled errors into the same logger.
+- **Frontend** - every `catch` block calls `logError(ctx, err)`. `window.onerror` and `unhandledrejection` are the safety nets, and `reportClientError()` posts browser errors to `POST /api/client-error` so they appear in the backend log.
+- **Local debugging** - set `app.log_level: "debug"` in `config/app.yaml` and watch the server output. `MW_DISABLE_TESTS=1` runs the app without the scheduler so you can inspect startup without triggering provider requests.
+
+## Brand assets
+
+Logo, icon, and color usage are documented in [BRAND.md](BRAND.md). The runtime palette itself lives in `frontend/input.css` (`@theme`), and the favicon/PWA icon files live in `frontend/`.
 
 ## Adding a new provider
 
@@ -241,7 +286,8 @@ Config is mutated in-place so all modules holding references see the update imme
 
 | Script | Purpose | Run command |
 |--------|---------|-------------|
-| `scripts/util/_check_imports.py` | Scans `backend/` for lazy imports and reports the no-circular-imports invariant | `python3 scripts/util/_check_imports.py` |
+| `scripts/util/_check_imports.py` | Scans `backend/` for lazy imports and reports the no-circular-imports invariant (CI gate). Accepts an optional backend directory so tests can run it against a throwaway copy. | `python3 scripts/util/_check_imports.py [backend-dir]` |
+| `scripts/util/check_brand_assets.py` | Verifies the icon set and social card exist at the expected sizes and that `index.html`, `manifest.json`, and `sw.js` reference them; also enforces the `__OG_IMAGE_URL__` / `__SITE_URL__` absolute-URL contract (run by `test_brand_assets.py` and as a standalone gate) | `python3 scripts/util/check_brand_assets.py` |
 | `scripts/util/scale_test_db.py` | Generates a synthetic SQLite database with configurable provider/model counts and history depth for scale testing | See its docstring |
 
 ## Performance/stress test scripts
@@ -252,7 +298,7 @@ The `package.json` defines npm scripts for performance and stress testing, but t
 npm run perf          # Full performance test
 npm run perf:quick    # Quick performance test
 npm run perf:har      # With HAR capture
-npm run perf:install  # Install perf test dependencies (npm + playwright chromium)
+npm run perf:install  # Install perf test dependencies (npm ci + playwright chromium)
 npm run stress        # Full stress test
 npm run stress:quick  # Quick stress test
 npm run stress:profile       # Stress test with profiling

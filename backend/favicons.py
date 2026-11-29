@@ -13,15 +13,18 @@ Titles are cached in memory and exposed via /api/providers.
 
 import asyncio
 import base64
-import httpx
+import hashlib
 import re
 import time
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urljoin, urlparse
+from xml.etree import ElementTree
 
-import backend.state as st
+import httpx
+
 import backend.db as db
+import backend.state as st
 
 FAVICON_DIR = st.DATA_DIR / "favicons"
 FAVICON_DIR.mkdir(exist_ok=True)
@@ -32,18 +35,49 @@ _FETCH_TIMEOUT = 15
 _CONCURRENCY = 2
 _LOGO_SIZE = 32
 _MATTE_COLOR = (255, 255, 255)
-_VALID_EXTS = frozenset({".svg", ".png"})
+_ICON_EXTS = (".svg", ".png")
+_UNSAFE_SLUG_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def _provider_slug(provider_name: str) -> str:
-    return provider_name.replace(" ", "_")
+    """Map a config-validated provider name to a unique filename stem.
+
+    ``_validate_provider_name()`` already rejected control characters, path
+    separators, glob metacharacters, commas, and ``..``. This mapping only
+    folds printable characters outside ``[A-Za-z0-9._-]`` (spaces, mostly)
+    into the filename charset; the name hash keeps ``A B`` and ``A_B``
+    distinct instead of colliding on one file.
+    """
+    stem = _UNSAFE_SLUG_CHARS.sub("_", provider_name)
+    stem = stem.strip("._") or "provider"
+    digest = hashlib.sha1(provider_name.encode("utf-8")).hexdigest()[:8]
+    return f"{stem[:48].rstrip('._') or 'provider'}-{digest}"
+
+
+def _favicon_path(slug: str, ext: str) -> Path:
+    """Resolve one cached icon path, refusing anything outside FAVICON_DIR."""
+    root = FAVICON_DIR.resolve()
+    path = (root / f"{slug}{ext}").resolve()
+    if path.parent != root:
+        raise ValueError("favicon path escapes FAVICON_DIR")
+    return path
+
+
+def _remove_cached_icons(slug: str) -> None:
+    """Delete only this provider's known icon candidates.
+
+    Explicit candidates (never a glob) mean a provider name can never match or
+    delete another provider's cached file.
+    """
+    for ext in _ICON_EXTS:
+        _favicon_path(slug, ext).unlink(missing_ok=True)
+
 
 _favicon_task: asyncio.Task | None = None
 
 _ICON_LINK_RE = re.compile(r'<link\s[^>]*?rel\s*=\s*["\'](?:shortcut\s+)?icon["\'][^>]*?>', re.IGNORECASE)
 _HREF_RE = re.compile(r'href\s*=\s*(?:["\']([^"\']*)["\']|([^\s>]+))', re.IGNORECASE)
 _SIZES_RE = re.compile(r'sizes\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
-_SVG_SIGNATURES = (b"<?xm", b"<svg")
 _TITLE_RE = re.compile(r'<title[^>]*>(.*?)</title>', re.IGNORECASE | re.DOTALL)
 
 
@@ -69,7 +103,25 @@ def root_url(base_url: str) -> str:
 
 
 def _is_svg(content: bytes) -> bool:
-    return any(content[:len(s)] == s for s in _SVG_SIGNATURES)
+    """Whether bytes are a parseable SVG document with an <svg> root.
+
+    An XML declaration alone is not evidence (an XML error page starts with
+    ``<?xml`` too), so the document is parsed and the root element checked.
+    """
+    if not content or len(content) > _MAX_ICON_BYTES:
+        return False
+    head = content.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not head.startswith((b"<?xml", b"<svg")):
+        return False
+    # No DTDs: an icon never needs one, and it removes entity expansion from
+    # the untrusted response body.
+    if b"<!DOCTYPE" in head[:2048] or b"<!ENTITY" in head[:2048]:
+        return False
+    try:
+        root = ElementTree.fromstring(content)
+    except (ElementTree.ParseError, ValueError, LookupError, UnicodeError):
+        return False
+    return root.tag == "svg" or root.tag.endswith("}svg")
 
 
 def _process_raster(content: bytes) -> bytes | None:
@@ -129,7 +181,12 @@ def _icon_priority(tag: str, href: str) -> int:
             w = int(sizes.group(1).split("x")[0])
             return abs(w - 32) + 1
         except (ValueError, IndexError):
-            pass
+            # Tolerant per-item parse guard: a malformed sizes attribute only
+            # loses its ranking hint, not favicon detection.
+            st.log.debug(
+                "Favicon: malformed icon sizes attribute (href path %s)",
+                (urlparse(href).path or "?")[:120],
+            )
     if ext in (".png", ".webp"):
         return 50
     return 100
@@ -219,9 +276,7 @@ def _looks_like_icon(resp: httpx.Response) -> bool:
         return True
     if content[:2] == b"\xff\xd8":
         return True
-    if content[:6] in (b"GIF87a", b"GIF89a"):
-        return True
-    return False
+    return content[:6] in (b"GIF87a", b"GIF89a")
 
 
 async def _fetch_icon(client: httpx.AsyncClient, domain: str, timeout: httpx.Timeout,
@@ -317,20 +372,19 @@ async def fetch_provider_favicon(provider_name: str, base_url: str) -> str | Non
         is_svg = _is_svg(content)
         slug = _provider_slug(provider_name)
 
-        for old in FAVICON_DIR.glob(f"{slug}.*"):
-            old.unlink(missing_ok=True)
+        _remove_cached_icons(slug)
 
         filepath = None
         if is_svg:
             processed = _process_svg(content)
-            filepath = FAVICON_DIR / f"{slug}.svg"
+            filepath = _favicon_path(slug, ".svg")
             filepath.write_bytes(processed)
             st.log.debug("Favicon: saved %s (svg, %d bytes)%s", provider_name, len(processed),
                          "" if icon_url == f"{domain}/favicon.ico" else f" [from {icon_url}]")
         else:
             processed = _process_raster(content)
             if processed:
-                filepath = FAVICON_DIR / f"{slug}.png"
+                filepath = _favicon_path(slug, ".png")
                 filepath.write_bytes(processed)
                 st.log.debug("Favicon: saved %s (png, %d→%d bytes)%s", provider_name, len(content), len(processed),
                              "" if icon_url == f"{domain}/favicon.ico" else f" [from {icon_url}]")
@@ -373,6 +427,15 @@ async def fetch_all_favicons():
             async with sem:
                 await _fetch_provider_title(name, url)
 
+        # One batch read instead of two synchronous get_provider() calls per
+        # provider on the event loop, and one pass instead of two (the second
+        # pass previously queued duplicate title fetches).
+        candidate_names = [
+            p.get("name", "") for p in providers
+            if p.get("name") and (p.get("provider_url") or p.get("api_url", ""))
+        ]
+        provider_rows = await asyncio.to_thread(db.get_providers_batch, candidate_names)
+
         for p in providers:
             name = p.get("name", "")
             url = p.get("provider_url") or p.get("api_url", "")
@@ -380,26 +443,13 @@ async def fetch_all_favicons():
                 continue
             if name in stale_set or not provider_logo_path(name):
                 favicon_tasks.append(_limited_favicon(name, url))
-            else:
-                prov = db.get_provider(name)
-                if not prov or not prov.get("page_title"):
-                    title_tasks.append(_limited_title(name, url))
+            prov = provider_rows.get(name)
+            if not prov or not prov.get("page_title"):
+                title_tasks.append(_limited_title(name, url))
 
         if favicon_tasks:
             st.log.info("Favicon: fetching for %d providers", len(favicon_tasks))
             await asyncio.gather(*favicon_tasks)
-
-        # Fetch titles for providers that already have cached favicons but no title
-        for p in providers:
-            name = p.get("name", "")
-            url = p.get("provider_url") or p.get("api_url", "")
-            if not name or not url:
-                continue
-            if name in stale_set or not provider_logo_path(name):
-                continue  # already fetched above
-            prov = db.get_provider(name)
-            if not prov or not prov.get("page_title"):
-                title_tasks.append(_limited_title(name, url))
 
         if title_tasks:
             st.log.info("Favicon: fetching titles for %d providers", len(title_tasks))
@@ -426,9 +476,10 @@ async def _fetch_provider_title(provider_name: str, base_url: str) -> None:
 
 def provider_logo_path(provider_name: str) -> Path | None:
     """Find the cached favicon file for a provider. Returns Path or None."""
-    slug = provider_name.replace(" ", "_")
-    for f in FAVICON_DIR.glob(f"{slug}.*"):
-        if f.is_file() and f.stat().st_size > 0 and f.suffix in _VALID_EXTS:
+    slug = _provider_slug(provider_name)
+    for ext in _ICON_EXTS:
+        f = _favicon_path(slug, ext)
+        if f.is_file() and f.stat().st_size > 0:
             return f
     return None
 

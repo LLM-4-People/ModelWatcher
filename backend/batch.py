@@ -6,6 +6,7 @@ batched WebSocket broadcasts). Subclasses implement flush().
 """
 
 import asyncio
+import contextlib
 import logging
 
 _log = logging.getLogger("modelwatcher")
@@ -30,10 +31,8 @@ class PeriodicBatcher:
     async def stop(self):
         if self._task and not self._task.done():
             self._task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-            except asyncio.CancelledError:
-                pass
         await self.flush()
 
     async def _flush_loop(self):

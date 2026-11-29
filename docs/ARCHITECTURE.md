@@ -12,11 +12,11 @@ ModelWatcher is a real-time LLM API monitoring dashboard. This document covers t
 - [Data flow](#data-flow) - Config to WebSocket broadcast
   - [Key data structures](#key-data-structures) - model_registry, model_cache, recent_history, metrics_cache
 - [Module dependency graph](#module-dependency-graph) - Backend and frontend import structure
-  - [Backend](#backend-backend---27-modules) - 27 modules, strictly unidirectional imports
+  - [Backend](#backend-backend---28-modules) - 28 modules, strictly unidirectional imports
   - [Frontend](#frontend-frontendjs---22-modules) - 22 ES modules, no bundler, no build step
 - [Single-source-of-truth principle](#single-source-of-truth-principle) - Config, labels, tiers, error format
 - [Error handling - the 3-net model](#error-handling---the-3-net-model)
-- [SQLite schema](#sqlite-schema) - 7 tables, WAL mode, connection model
+- [SQLite schema](#sqlite-schema) - 9 tables, WAL mode, connection model
   - [Connection model](#connection-model) - Write lock, read pool, PRAGMAs
   - [Read vs write path](#read-vs-write-path) - Hot path (model_cache) vs cold path (SQLite)
 - [Config hot-reload](#config-hot-reload) - watchfiles, in-place mutation, wake event
@@ -46,6 +46,7 @@ ModelWatcher is a real-time LLM API monitoring dashboard. This document covers t
 │  │              SQLite (WAL mode) - data/metrics.db       │  │
 │  │  test_results · model_state · providers · model_info   │  │
 │  │  push_subscriptions · audit_results · probe_results    │  │
+│  │  schema_migrations · schema_migration_markers          │  │
 │  └───────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
                        │ httpx (HTTP/1.1, fresh TCP+TLS per request)
@@ -64,10 +65,10 @@ Three layers:
 
 | Type | What it does | When it runs | What it measures |
 |------|-------------|--------------|-------------------|
-| **Benchmark** | Full streaming test with a long prompt (structured essay, ~8 sections × 350 words) | `testing.benchmark.interval` (default 7200s / 2h) | TTFT, TPS, TPOT, ITL (raw + effective), stall count, hiccup count, max/median/avg/p99 ITL, tail ratio, batching ratio, burst arrivals, chunk token CV, thinking duration, network RTT |
-| **Health check** | Minimal request with a short prompt (e.g. "Respond with OK.") | `testing.health_check.interval` (default 300s / 5min) | TTFT, reachability (success/failure), network RTT only. All other metrics stripped. |
+| **Benchmark** | Full streaming test with a long prompt (structured essay, ~8 sections × 350 words) | `testing.benchmark.interval` (example: 14400s / 4h) | TTFT, TPS, TPOT, ITL (raw + effective), stall count, hiccup count, max/median/avg/p99 ITL, tail ratio, batching ratio, burst arrivals, chunk token CV, thinking duration, network RTT |
+| **Health check** | Minimal request with a short prompt (e.g. "Respond with OK.") | `testing.health_check.interval` (example: 300s / 5min) | TTFT, reachability (success/failure), network RTT only. All other metrics stripped. |
 | **Audit** | Automated compliance test suites (currently [SynBad](https://github.com/synthetic-lab/synbad) only; extensible to other providers in the future) | `audit.interval` (example: 21600s / 6h) | Pass/fail per eval, pass rate, suite results (reasoning, code generation, etc.) |
-| **Probe** | Capability detection via lightweight completion requests | `testing.probe.interval` (default 86400s / 24h) | Vision, tools, structured output, cache support, thinking/reasoning, system fingerprint, served-by |
+| **Probe** | Capability detection via lightweight completion requests | `testing.probe.interval` (example: 86400s / 24h) | Vision, tools, structured output, cache support, thinking/reasoning, system fingerprint, served-by |
 
 ### Scheduling
 
@@ -130,6 +131,15 @@ run_test(model_key, test_type)
 
 After the retry loop, benchmarks run a **Critical→Degraded check**: if 2+ metrics hit the Critical tier, the result is flagged degraded with `reason="critical_tier"`.
 
+### Measurement semantics
+
+- `total_latency_ms` is the wall-clock request duration. It is not RTT-adjusted; TTFT is the network-adjusted field.
+- The latency ITL statistics (`raw_median_itl_ms`, `raw_avg_itl_ms`, `raw_p99_itl_ms`, `raw_max_itl_ms`, and their effective counterparts) are `null` when no inter-token interval exists (for example a single-token response), rather than `0`. Counts such as `stall_count` remain `0`.
+- The burst-artifact floor scales with the observed median ITL (5%, capped at 1 ms and floored at 0.05 ms) instead of a fixed 1 ms, so genuinely fast providers are not classified as 100% burst arrivals.
+- Chart buckets carry `band_kind`: `"p10p90"` for in-memory ranges (true percentile band) and `"minmax"` for long SQL ranges (honest min-max band).
+- Trends split history oldest-first (75% baseline, 25% recent) before comparing medians.
+- A degradation notification's `threshold` field is the boundary that fired (`thresholds[degraded_tier - 1]`), not the next worse boundary.
+
 ## Anthropic vs OpenAI dual streaming paths
 
 Detection is based on `"anthropic" in api_url.lower()`.
@@ -187,19 +197,25 @@ scheduler()  dispatches due tests per model per test type
 
 ## Module dependency graph
 
-### Backend (`backend/` - 27 modules)
+### Backend (`backend/` - 28 modules)
+
+There are 28 Python files: 27 functional modules plus `__init__.py`.
 
 Strictly unidirectional, no circular imports:
 
 ```
 state.py ← security.py, prompts.py, websocket.py, metrics.py, middleware.py, stats.py, model_info.py
-          ← validation.py, favicons.py, models.py, db.py, migrations.py
+          ← validation.py, favicons.py, models.py, db.py, db_push.py, db_probe.py, migrations.py
           ← streaming.py, routes.py, push_routes.py, notifications.py, audit.py, probe.py
           ← scheduler.py, config.py ← main.py
 batch.py (zero backend deps, imported by db.py and scheduler.py)
+http_utils.py (zero backend deps, imported by routes.py, push_routes.py, notifications.py)
+schemas.py (zero backend deps, imported by routes.py, push_routes.py, main.py)
 ```
 
 - `state.py` is the root - no imports from other backend modules. All domain modules import from here. Key exports: `c` (config namespace), `model_cache`, `model_registry`, `log`, `log_error`, HTTP client, paths, constants.
+- `db_push.py` and `db_probe.py` import the shared `_write_conn`/`_write_lock` from `db.py` to persist push subscriptions and audit/probe results.
+- `http_utils.py` owns the shared route helpers (`orjson_response`, `error_response`, `etag_response`, `check_rate_limit`, `client_ip`, `single_line`, `compute_etag`), so route modules import it instead of each other.
 - `config.py` uses lazy imports (inside function bodies) for `db.py`, `scheduler.py`, `stats.py`, `favicons.py`, `model_info.py`, `notifications.py` to avoid circular dependencies.
 - Modules that **mutate** shared state use `import backend.state as st` and access via `st.variable` (avoids value-copying from `from ... import` for rebound primitives).
 
@@ -208,13 +224,14 @@ batch.py (zero backend deps, imported by db.py and scheduler.py)
 ```
 state.js ← utils.js ─── format.js
   │    ╲         │    ╲        │
-  │     api.js ──┘     ╲      ├── chart.js ← api.js, tooltips.js, theme.js
-  │                    ╲ │    ├── tooltips.js
+  │     api.js ──┘     ╲      ├── chart-plugins.js ← format.js, theme.js
+  │                    ╲ │    ├── chart-helpers.js ← utils.js, format.js, tooltips.js, theme.js, chart-plugins.js
   │                     └─────┤
-  │                           ├── help.js
-  └────────────────────────── dom.js       modal-loader.js ← modal.js ── notifications.js ←── prefs.js
+  │                           ├── chart.js ← chart-plugins.js, chart-helpers.js
+  │                           ├── help.js ──────────────────────╲
+  └────────────────────────── dom.js ← filter.js       modal-loader.js ← modal.js ← modal-ranges.js, modal-history.js ── notifications.js ←── prefs.js
                               │                    ↑                  │   ╱
-                              frame.js ← modal-loader.js         ws.js ────┘─╱
+                              frame.js ← modal-loader.js, filter.js  ws.js ────┘─╱
                               theme.js                              │          ╱
                               cache.js                            app.js ─────╱
 ```
@@ -224,6 +241,9 @@ state.js ← utils.js ─── format.js
 - Mutable shared state via exported `const` object (`state`); primitives use setter functions (`setChartReady()`).
 - `prefs.js` breaks a near-circular dependency between `notifications.js` and `ws.js`.
 - `modal-loader.js` is a lazy-loading proxy - imports `modal.js` dynamically on first call.
+- `chart-plugins.js` holds custom Chart.js plugins; `chart-helpers.js` holds dataset builders, axis config, and tooltip rendering.
+- `modal-ranges.js` owns modal time-range state and shared fetch helpers; `modal-history.js` owns the history table.
+- `filter.js` hides and shows cards via CSS so chart instances survive filtering.
 
 ## Single-source-of-truth principle
 
@@ -249,9 +269,11 @@ If you forget a catch block, the first two nets still catch and log the error. T
 
 **PII-safe error messages**: Provider API errors use template-based messages (structured fields → safe lookup), never passing through raw `error.message` which may contain names, org IDs, or billing URLs. Regex scrubbing is retained as defense-in-depth for stack traces.
 
+**Observability**: Backend logging goes through the `log` logger and `log_error()` in `backend/state.py`, so there is one log schema and one destination. Browser errors go through `logError()` and are posted to `/api/client-error`, where they enter the same backend log with request context.
+
 ## SQLite schema
 
-All persistence is via SQLite with WAL mode at `data/metrics.db`.
+All persistence is via SQLite with WAL mode at `data/metrics.db`. There are nine tables: seven domain tables plus `schema_migrations` and `schema_migration_markers` for version tracking and one-shot migration markers.
 
 | Table | Purpose | Key columns |
 |-------|---------|-------------|
@@ -263,18 +285,22 @@ All persistence is via SQLite with WAL mode at `data/metrics.db`.
 | `audit_results` | Audit test results (currently SynBad) | `id`, `model_key`, `ts_epoch`, `passed`, `total`, `pass_rate`, `success`, `duration_ms`, `error`, `suites_json` |
 | `probe_results` | Capability probe test results | `id`, `model_key`, `ts_epoch`, `provider`, `success`, `supports_vision`, `supports_tools`, `supports_structured_output`, `supports_cache`, `thinking`, `reasoning_field`, `system_fingerprint`, `served_by`, `engine_version`, `tensor_parallel`, `served_model`, `quantization`, `fp_server`, `fp_features`, `error`, `duration_ms`, `response_meta` |
 | `schema_migrations` | Database schema version tracking | `version`, `name`, `applied_at` |
+| `schema_migration_markers` | One-shot markers for destructive data migrations (created in `run_migrations`, not `_SCHEMA_SQL`) | `marker`, `applied_at` |
 
 ### Connection model
 
 - **`_write_conn`**: Single long-lived connection, serialized by `_write_lock = threading.RLock()`. Accessed from async callers via `asyncio.to_thread()` to avoid blocking the event loop.
 - **`_read_conn()`**: Small read connection pool (size 2). WAL allows concurrent readers.
 - **PRAGMAs**: `page_size=16384`, `journal_mode=WAL`, `synchronous=NORMAL`, `mmap_size=4GB`, `cache_size=128MB`, `wal_autocheckpoint=5000`, `busy_timeout=5000`, `temp_store=MEMORY`, `foreign_keys=ON`.
+- **Query indexes**: migrations own index creation. v32 adds `idx_results_model_type_ts` on `test_results (model_key, test_type, ts_epoch DESC)` (per-type latest/history queries) and `idx_results_model_ts_asc` on `test_results (model_key, ts_epoch)` (ascending reconcile replay without a temp sort; it also serves per-model recent-history queries). v33 drops `idx_results_provider_ts`, because no backend query filters or sorts `test_results` by provider. v34 (`drop_unused_indexes_again`) re-asserts that same idempotent drop, because v33 had been recorded before schema creation stopped recreating the index, so an affected database could carry the index again after a later boot.
+- **Migrations**: each pending migration runs its DML and its `schema_migrations` insert in one `BEGIN IMMEDIATE` transaction, rolling back both on failure. The destructive data migrations (v14, v18, v27) are marker-gated in `schema_migration_markers`, so a re-run cannot null values that later became meaningful.
+- **Counters**: `_counter_increments()` is the single definition for the runtime write path, archive/recompute, and startup reconcile. `total_tests` counts final result records only (retry attempts never count); `total_success` counts final records where `available` is true (reachable), regardless of benchmark completion.
 
 ### Read vs write path
 
 - **Read (hot path)**: `/api/metrics` reads from `model_cache` (in-memory), ETag-cached, rebuilt when dirty.
 - **Read (cold path)**: Modal history/chart queries hit SQLite directly via `db.get_model_history()` (through `asyncio.to_thread`).
-- **Write**: `record_result_async()` updates `model_cache` first (append to `recent_history`, set status/epochs), then SQLite INSERT + upsert `model_state` + commit, then invalidate ETag cache.
+- **Write**: `record_result_async()` updates `model_cache` first (append to `recent_history`, set status/epochs), then `_persist_record()` inserts the result and upserts `model_state` inside one `_write_transaction()` under `_write_lock`, then invalidates the ETag cache. A failed statement rolls back immediately; a cancelled write is drained before the cancellation propagates. `db.close()` takes the write lock so it cannot close under an in-flight write. Residual risk: rows still buffered in `WriteBatcher` at a hard kill (SIGKILL) are lost; graceful shutdown stops the batcher and drains the buffer.
 
 ## Config hot-reload
 

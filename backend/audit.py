@@ -15,6 +15,7 @@ to override auto-detection.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -63,6 +64,7 @@ _EVAL_FAILED_RE = re.compile(r"❌\s+([\w/\-]+)\s+failed")
 _ERR_MSG_RE = re.compile(r"^(\w+Error(?:\s+\[\w+\])?)\s*:\s*(.+)")
 _SUMMARY_RE = re.compile(r"(\d+)/(\d+)\s+evals\s+passed")
 _RESPONSE_RE = re.compile(r"^Response:\s*$")
+_FAILURE_ITEM_RE = re.compile(r"^[-*]\s+([\w/.\-]+)\s*$")
 
 _ERR_BASE = {"suite": "synbad", "passed": 0, "total": 0, "pass_rate": 0.0, "evals": [], "success": False}
 
@@ -140,11 +142,39 @@ def _parse_tool_args(response: dict) -> dict:
             continue
         args = fn.get("arguments")
         if isinstance(args, str):
-            try:
+            with contextlib.suppress(json.JSONDecodeError, ValueError):
                 fn["arguments"] = json.loads(args)
-            except (json.JSONDecodeError, ValueError):
-                pass
     return response
+
+
+def _stderr_tail(stderr: str) -> str:
+    """Return a bounded, single-line tail of stderr for an unparseable run."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return " | ".join(lines[-3:])[-_MAX_ERROR_LEN:]
+
+
+def _parse_failure_names(text: str) -> list[str]:
+    """Extract eval names from SynBad's ``Failures:`` list block."""
+    names: list[str] = []
+    in_block = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if "failures:" in stripped.lower():
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        m = _FAILURE_ITEM_RE.match(stripped)
+        if m:
+            name = m.group(1)
+            if name not in names:
+                names.append(name)
+            continue
+        if stripped:
+            in_block = False
+    return names
 
 
 def _parse_synbad_output(stdout: str, stderr: str) -> dict:
@@ -223,12 +253,35 @@ def _parse_synbad_output(stdout: str, stderr: str) -> dict:
         passed = int(m.group(1))
         total = int(m.group(2))
 
+    # SynBad's partial summary names failures in a "Failures:" list without an
+    # "❌ ... failed" line, so parse that block too. Without it a 2/3 run had
+    # no failed eval and therefore error=None.
+    failure_names = _parse_failure_names(stdout)
+    for name in _parse_failure_names(stderr):
+        if name not in failure_names:
+            failure_names.append(name)
+    known = {e["name"] for e in evals}
+    for name in failure_names:
+        if name not in known:
+            evals.append({"name": name, "passed": False})
+            known.add(name)
+    if total < len(failure_names):
+        total = len(failure_names)
+
     evals.sort(key=lambda e: e["name"])
 
+    failed_names = [e["name"] for e in evals if not e.get("passed")]
+    success = total > 0 and passed == total and not failed_names
     suite_error = None
-    if passed < total:
-        failed_names = [e["name"] for e in evals if not e.get("passed")]
-        suite_error = "; ".join(failed_names) if failed_names else None
+    if not success:
+        if failed_names:
+            suite_error = "; ".join(failed_names)
+        elif total > passed:
+            suite_error = f"{total - passed}/{total} evals failed with no per-eval details"
+        else:
+            tail = _stderr_tail(stderr)
+            suite_error = f"no parseable output: {tail}" if tail else "no parseable output"
+        suite_error = suite_error[:_MAX_ERROR_LEN]
 
     return {
         "suite": "synbad",
@@ -236,7 +289,7 @@ def _parse_synbad_output(stdout: str, stderr: str) -> dict:
         "total": total,
         "pass_rate": round(passed / total, 4) if total > 0 else 0.0,
         "evals": evals,
-        "success": passed == total and total > 0,
+        "success": success,
         "error": suite_error,
     }
 
@@ -295,15 +348,11 @@ async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> di
             env=env,
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=st.c.test_timeout)
-    except asyncio.TimeoutError:
-        try:
+    except TimeoutError:
+        with contextlib.suppress(Exception):
             proc.kill()
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             await proc.wait()
-        except Exception:
-            pass
         duration_ms = round((time.monotonic() - start) * 1000)
         return {**_ERR_BASE, "duration_ms": duration_ms, "error": "timeout",
                 "suite_version": version, "params": params}
@@ -320,15 +369,12 @@ async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> di
     result["duration_ms"] = duration_ms
     result["suite_version"] = version
     result["params"] = params
-    if result["evals"]:
-        failed = [e for e in result["evals"] if not e.get("passed")]
-        if failed:
-            for e in failed:
-                st.log.warning("SynBad %s: %s failed - %s", model_id, e["name"], e.get("error", "unknown"))
-        else:
-            st.log.debug("SynBad %s: %d/%d passed", model_id, result["passed"], result["total"])
-    elif result.get("error"):
-        st.log.warning("SynBad %s: %s", model_id, result["error"])
+    if result["success"]:
+        st.log.debug("SynBad %s: %d/%d passed", model_id, result["passed"], result["total"])
+    else:
+        # Every failure path has a real error string (named evals, summary
+        # counts, stderr tail, or "no parseable output"), so this always logs.
+        st.log.warning("SynBad %s: audit failed - %s", model_id, result.get("error") or "unknown")
     return result
 
 
@@ -413,13 +459,19 @@ async def run_audit_test(model_key: str) -> dict | None:
         if r.get("error"):
             errors.append(r["error"])
 
+    success = all(r.get("success", False) for r in suite_results)
+    if not success and not errors:
+        # A failed suite always carries an error now; keep the aggregate
+        # contract even if a future runner omits one.
+        errors.append("audit failed")
+
     ts_epoch = time.time()
     return {
         "suites": suite_results,
         "passed": total_passed,
         "total": total_count,
         "pass_rate": round(total_passed / total_count, 4) if total_count > 0 else 0.0,
-        "success": all(r.get("success", False) for r in suite_results),
+        "success": success,
         "error": "; ".join(errors) if errors else None,
         "duration_ms": sum(r.get("duration_ms", 0) for r in suite_results),
         "ts_epoch": ts_epoch,

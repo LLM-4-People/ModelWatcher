@@ -12,11 +12,14 @@ let _chartUntil = null;
 let _histSince = null;
 let _histUntil = null;
 let _histRangeKey = null;
+let _histDataStart = null;
 let _timeRange = null;
 let _dateRangePopover = null;
 let _dateRangeClickHandler = null;
+let _dateRangeTrigger = null;
 let _healthBuckets = null;
 let _openModelKey = null;
+let _inflightFetches = 0;
 
 let _histFetchFn = null;
 let _modalBucketsFn = null;
@@ -32,7 +35,43 @@ export function getHistSince() { return _histSince; }
 export function getHistUntil() { return _histUntil; }
 export function getChartSince() { return _chartSince; }
 export function getTimeRange() { return _timeRange; }
-export function getFetchSeq() { return _fetchSeq; }
+
+// ── Fetch sequencing ────────────────────────────────────────────────────────
+// One owner for "which fetch may still render". Every network entry point calls
+// beginFetch() exactly once and settles it with endFetch() on every exit path.
+// A response renders only while its sequence is newest AND the view it was
+// started for is still the selected view; the view is never re-derived at
+// resolve time. The counter is monotonic across modal opens, so a close/reopen
+// can never make an old response look current.
+function _selectedView() {
+  const v = (localStorage.getItem('mw_chart_view') || '').trim();
+  return (v === 'health' || v === 'consistency' || v === 'scores') ? v : 'speed';
+}
+export function beginFetch() {
+  _fetchSeq += 1;
+  _inflightFetches += 1;
+  _syncRangeLoading();
+  return _fetchSeq;
+}
+
+export function endFetch() {
+  if (_inflightFetches > 0) _inflightFetches -= 1;
+  _syncRangeLoading();
+}
+
+export function isFetchCurrent(seq, view) {
+  return seq === _fetchSeq && view === _selectedView();
+}
+
+export function isRangeLoading() { return _inflightFetches > 0; }
+
+// The only place that toggles the pill loading class.
+function _syncRangeLoading() {
+  const loading = _inflightFetches > 0;
+  document.querySelectorAll('[data-range]').forEach(btn => {
+    btn.classList.toggle('loading', loading && !btn.classList.contains('active'));
+  });
+}
 
 export function _localDateISO(val) {
   const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
@@ -70,19 +109,23 @@ export function _rangeLabel(since, until) {
 }
 
 export function _updateHistRangeLabel(history) {
-  const label = document.getElementById('hist-range-label');
-  if (!label) return;
+  // Data extent is display information, never a filter. Writing it into
+  // _histSince pinned "Max" to the first page's oldest row and persisted the
+  // pin, so the label stopped saying "All time" and every later request was
+  // bounded by an accidental `since`.
+  let earliest = null;
   if (history && history.length) {
-    const epochs = history.filter(h => h.ts_epoch).map(h => h.ts_epoch);
-    if (epochs.length) {
-      const earliest = Math.min(...epochs);
-      if (_histSince == null || earliest < _histSince) {
-        _histSince = earliest;
-        _lsSetOrRemove('mw_hist_since', _histSince);
-      }
+    for (const h of history) {
+      if (h.ts_epoch != null && (earliest == null || h.ts_epoch < earliest)) earliest = h.ts_epoch;
     }
   }
+  _histDataStart = earliest;
+  const label = document.getElementById('hist-range-label');
+  if (!label) return;
   label.textContent = _rangeLabel(_histSince, _histUntil);
+  label.title = (_histSince == null && _histUntil == null && _histDataStart != null)
+    ? `Earliest loaded record: ${new Date(_histDataStart * 1000).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}`
+    : '';
 }
 
 export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, showCustom = true) {
@@ -94,7 +137,7 @@ export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, sh
     return `<button class="chart-view-pill${active ? ' active' : ''}" data-${attrName}="${r.key}">${r.label || r.key}</button>`;
   }).join('');
   if (showCustom) {
-    html += `<button class="chart-view-pill${activeKey === 'custom' ? ' active' : ''}" data-${attrName}="custom" data-tip="customDateRange"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>`;
+    html += `<button class="chart-view-pill${activeKey === 'custom' ? ' active' : ''}" data-${attrName}="custom" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>`;
   }
   return html;
 }
@@ -131,23 +174,23 @@ export function _applyChartRange(rangeKey) {
     localStorage.removeItem('mw_chart_until');
   }
   _updatePillUI('range', rangeKey);
-  _fetchForRange(_openModelKey, rangeKey, state.charts['modal-chart']?._view);
+  _fetchForRange(_openModelKey, rangeKey);
 }
 
 export function _applyHistRange(rangeKey) {
-  if (rangeKey === _histRangeKey) return;
+  // Re-selecting a range must re-apply it: the old early return kept a stale
+  // `since` pinned by the (former) data-extent write, so clicking "Max" could
+  // never clear it. Skip only when nothing would change.
+  const [since, until] = _rangeSinceUntil(rangeKey);
+  if (rangeKey === _histRangeKey && since === _histSince && until === _histUntil) return;
   _histRangeKey = rangeKey;
   localStorage.setItem('mw_hist_range', rangeKey);
-  _histSince = null;
-  _histUntil = null;
-  if (rangeKey !== 'max') {
-    const [since] = _rangeSinceUntil(rangeKey);
-    _histSince = since;
-  }
+  _histSince = since;
+  _histUntil = until;
   _lsSetOrRemove('mw_hist_since', _histSince);
   _lsSetOrRemove('mw_hist_until', _histUntil);
   const label = document.getElementById('hist-range-label');
-  if (label) label.textContent = _rangeLabel(_histSince, _histUntil);
+  if (label) { label.textContent = _rangeLabel(_histSince, _histUntil); label.title = ''; }
   const histBtn = document.getElementById('hist-custom-range');
   if (histBtn) histBtn.classList.remove('active');
   if (_histFetchFn) _histFetchFn(_openModelKey);
@@ -167,7 +210,7 @@ export function _applyCustomRange(since, until, target = 'chart') {
     _lsSetOrRemove('mw_chart_since', since);
     _lsSetOrRemove('mw_chart_until', until);
     _updatePillUI('range', 'custom');
-    _fetchForRange(_openModelKey, 'custom', state.charts['modal-chart']?._view);
+    _fetchForRange(_openModelKey, 'custom');
   }
   if (target === 'history') {
     _histRangeKey = 'custom';
@@ -185,8 +228,8 @@ export function _applyCustomRange(since, until, target = 'chart') {
 }
 
 export function _fetchForRange(modelId, rangeKey, view) {
-  const seq = ++_fetchSeq;
   if (state._backendDown) return;
+  const requestedView = view || _selectedView();
   let since, until;
   if (rangeKey === 'custom') {
     since = _chartSince;
@@ -195,39 +238,41 @@ export function _fetchForRange(modelId, rangeKey, view) {
     [since, until] = _rangeSinceUntil(rangeKey);
   }
   _healthBuckets = null;
-  const effectiveView = view || state.charts['modal-chart']?._view || 'speed';
-  _setRangeLoading(true);
 
-  fetchChartData(modelId, since, _calculateBuckets('modal'), 'modal', 'benchmark', effectiveView, until).then(data => {
-    if (!data || _openModelKey !== modelId || _fetchSeq !== seq) return;
+  // Health is a separate dataset from a separate endpoint; asking for the health
+  // view starts that fetch instead of starting a benchmark fetch that could
+  // repaint a health chart with benchmark series.
+  if (requestedView === 'health') {
+    _fetchHealthForRange(modelId, since);
+    return;
+  }
+
+  const seq = beginFetch();
+  fetchChartData(modelId, since, _calculateBuckets('modal'), 'modal', 'benchmark', requestedView, until).then(data => {
+    if (!data || _openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
     const buckets = _transformModalBuckets(data.buckets);
     if (_modalBucketsFn) _modalBucketsFn(buckets);
-    const curView = localStorage.getItem('mw_chart_view') || 'speed';
-    const hasChart = !!state.charts['modal-chart'];
-    const targetView = (hasChart && curView !== 'health') ? curView : effectiveView;
-    if (targetView !== 'health') {
-      if (!updateChartView('modal-chart', buckets, true, targetView)) initChart('modal-chart', buckets, true, targetView, '', false);
-    }
+    if (!updateChartView('modal-chart', buckets, true, requestedView)) initChart('modal-chart', buckets, true, requestedView, '', false);
     const infoEl = document.getElementById('modal-info');
     if (infoEl && _modalInfoHTMLFn) {
       const entry = state._modelMap[modelId];
       if (entry) infoEl.innerHTML = _modalInfoHTMLFn(entry, state.metrics[modelId] || {});
     }
   }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'RangeFetch'), e))
-  .finally(() => { if (_fetchSeq === seq) _setRangeLoading(false); });
-
-  if (effectiveView === 'health') _fetchHealthForRange(modelId, since, seq, true);
+  .finally(endFetch);
 }
 
-export function _fetchHealthForRange(modelId, since, seq, switchChart = true) {
+export function _fetchHealthForRange(modelId, since, switchChart = true) {
   const until = _chartUntil;
+  const seq = beginFetch();
   fetchChartData(modelId, since, _calculateBuckets('modal'), 'modal', 'health', 'health', until).then(data => {
-    if (!data || _openModelKey !== modelId || _fetchSeq !== seq) return;
+    if (!data || _openModelKey !== modelId || !isFetchCurrent(seq, 'health')) return;
     _healthBuckets = _transformModalBuckets(data.buckets);
     if (switchChart) {
       if (!updateChartView('modal-chart', _healthBuckets, true, 'health')) initChart('modal-chart', _healthBuckets, true, 'health', '', false);
     }
-  }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'HealthFetch'), e));
+  }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'HealthFetch'), e))
+  .finally(endFetch);
 }
 
 export function _updateChartViewUI(view) {
@@ -241,22 +286,49 @@ export function _updateChartViewUI(view) {
   if (healthBtn) healthBtn.classList.toggle('active', view === 'health');
 }
 
-export function _setRangeLoading(loading) {
-  document.querySelectorAll('[data-range]').forEach(btn => {
-    btn.classList.toggle('loading', loading && !btn.classList.contains('active'));
-  });
+export function isDateRangePopoverOpen() { return !!_dateRangePopover; }
+export function getDateRangePopover() { return _dateRangePopover; }
+
+function _setExpanded(el, value) {
+  if (el) el.setAttribute('aria-expanded', value ? 'true' : 'false');
 }
 
-export function _closeDateRangePopover() {
+export function _closeDateRangePopover({ restoreFocus = true } = {}) {
+  const trigger = _dateRangeTrigger;
+  const wasOpen = !!_dateRangePopover;
   if (_dateRangePopover) { _dateRangePopover.remove(); _dateRangePopover = null; }
   if (_dateRangeClickHandler) { document.removeEventListener('click', _dateRangeClickHandler); _dateRangeClickHandler = null; }
-  document.removeEventListener('keydown', _dateRangeEscHandler);
+  document.removeEventListener('keydown', _dateRangeEscHandler, true);
+  _dateRangeTrigger = null;
+  _setExpanded(trigger, false);
+  if (wasOpen && restoreFocus && trigger && trigger.isConnected) trigger.focus();
 }
 
-export function _dateRangeEscHandler(e) { if (e.key === 'Escape') { _closeDateRangePopover(); e.stopPropagation(); } }
+export function _dateRangeEscHandler(e) {
+  if (e.key !== 'Escape' || !_dateRangePopover) return;
+  _closeDateRangePopover();
+  e.stopPropagation();
+}
+
+const _DATE_NAV_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
+
+/** Pure calendar movement: one day, one week, or the Sunday/Saturday bounds. */
+export function _dateNavTarget(iso, key) {
+  if (!iso || !_DATE_NAV_KEYS.includes(key)) return null;
+  const [y, m, d] = iso.split('-').map(Number);
+  if (!y || !m || !d) return null;
+  const dt = new Date(y, m - 1, d);
+  if (key === 'ArrowLeft') dt.setDate(dt.getDate() - 1);
+  else if (key === 'ArrowRight') dt.setDate(dt.getDate() + 1);
+  else if (key === 'ArrowUp') dt.setDate(dt.getDate() - 7);
+  else if (key === 'ArrowDown') dt.setDate(dt.getDate() + 7);
+  else if (key === 'Home') dt.setDate(dt.getDate() - dt.getDay());
+  else dt.setDate(dt.getDate() + (6 - dt.getDay()));
+  return _localDateISO(dt.getTime() / 1000);
+}
 
 export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart') {
-  _closeDateRangePopover();
+  _closeDateRangePopover({ restoreFocus: false });
 
   const now = new Date();
   const todayISO = _localDateISO(now.getTime() / 1000);
@@ -284,6 +356,43 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
     return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
   };
 
+  function renderFocusKey() {
+    const el = document.activeElement;
+    if (!el || !pop.contains(el) || !el.dataset) return '';
+    if (el.dataset.drpDate) return `date:${el.dataset.drpDate}`;
+    if (el.dataset.calDir) return `nav:${el.dataset.calDir}`;
+    if (el.classList.contains('drp-apply')) return 'apply';
+    if (el.classList.contains('drp-clear')) return 'clear';
+    return '';
+  }
+
+  function restorePopoverFocus(key) {
+    let el = null;
+    if (key.startsWith('date:')) el = pop.querySelector(`[data-drp-date="${key.slice(5)}"]:not([disabled])`);
+    else if (key.startsWith('nav:')) el = pop.querySelector(`[data-cal-dir="${key.slice(4)}"]`);
+    else if (key === 'apply') el = pop.querySelector('.drp-apply:not([disabled])');
+    else if (key === 'clear') el = pop.querySelector('.drp-clear');
+    if (!el) el = pop.querySelector('[data-drp-date]:not([disabled])');
+    if (!el) el = pop.querySelector('[data-cal-dir="-1"]');
+    if (el) el.focus();
+  }
+
+  function moveDayFocus(fromIso, key) {
+    const targetIso = _dateNavTarget(fromIso, key);
+    if (!targetIso) return false;
+    if ((minISO && targetIso < minISO) || targetIso > todayISO) return false;
+    const [ty, tm] = targetIso.split('-').map(Number);
+    if (ty !== viewYear || tm - 1 !== viewMonth) {
+      viewYear = ty;
+      viewMonth = tm - 1;
+      render();
+    }
+    const el = pop.querySelector(`[data-drp-date="${targetIso}"]:not([disabled])`);
+    if (!el) return false;
+    el.focus();
+    return true;
+  }
+
   function render() {
     const firstDay = new Date(viewYear, viewMonth, 1).getDay();
     const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
@@ -309,8 +418,13 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
       if (isEnd) cls += ' cal-range-end';
       if (isInRange) cls += ' cal-in-range';
 
-      grid += `<button class="${cls}" data-drp-date="${iso}" ${isOutOfRange ? 'disabled' : ''}>${d}</button>`;
+      const selected = isStart || isEnd ? ' aria-pressed="true"' : '';
+      grid += `<button class="${cls}" data-drp-date="${iso}"${selected} ${isOutOfRange ? 'disabled' : ''}>${d}</button>`;
     }
+
+    // One owner for "what had focus": read the live control before the grid is
+    // rebuilt, then restore that exact control (date cell or month nav) after.
+    const restoreFocusKey = renderFocusKey();
 
     const statusText = !selStart ? 'Select start date'
       : !selEnd ? `${fmtDate(selStart)} \u2192 now`
@@ -330,6 +444,8 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
       </div>
     `;
 
+    restorePopoverFocus(restoreFocusKey);
+
     pop.querySelector('[data-cal-dir="-1"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       viewMonth--;
@@ -341,6 +457,13 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
       viewMonth++;
       if (viewMonth > 11) { viewMonth = 0; viewYear++; }
       render();
+    });
+
+    pop.querySelector('.cal-grid')?.addEventListener('keydown', (e) => {
+      const iso = e.target?.dataset?.drpDate;
+      if (!iso || !_DATE_NAV_KEYS.includes(e.key)) return;
+      e.preventDefault();
+      moveDayFocus(iso, e.key);
     });
 
     pop.querySelectorAll('[data-drp-date]:not([disabled])').forEach(btn => {
@@ -408,25 +531,37 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
     pop.style.left = `${left}px`;
   }
   _dateRangePopover = pop;
+  _dateRangeTrigger = anchorEl;
+  anchorEl.setAttribute('aria-haspopup', 'dialog');
+  _setExpanded(anchorEl, true);
 
   _dateRangeClickHandler = (e) => {
-    if (_dateRangePopover && !_dateRangePopover.contains(e.target) && e.target !== anchorEl) _closeDateRangePopover();
+    if (_dateRangePopover && !_dateRangePopover.contains(e.target) && e.target !== anchorEl) {
+      // The click already moved focus where the user aimed it; do not steal it back.
+      _closeDateRangePopover({ restoreFocus: false });
+    }
   };
+  restorePopoverFocus('');
   setTimeout(() => {
     document.addEventListener('click', _dateRangeClickHandler, { once: true });
   }, 0);
-  document.addEventListener('keydown', _dateRangeEscHandler);
+  // Capture phase: the document-level Escape handler in app.js closes the
+  // whole modal, and it was registered first, so stopPropagation in the bubble
+  // phase would arrive too late.
+  document.addEventListener('keydown', _dateRangeEscHandler, true);
 }
 
 export function resetRangeState() {
-  _closeDateRangePopover();
+  _closeDateRangePopover({ restoreFocus: false });
   _chartSince = null;
   _chartUntil = null;
   _histSince = null;
   _histUntil = null;
+  _histDataStart = null;
   _histRangeKey = null;
   _timeRange = null;
-  _fetchSeq = 0;
+  // _fetchSeq is deliberately NOT reset: it is monotonic so that a response
+  // from a previous open can never look current after close → reopen.
   _healthBuckets = null;
 }
 
