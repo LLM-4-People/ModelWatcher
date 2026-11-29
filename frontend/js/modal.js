@@ -2,14 +2,13 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state } from './state.js';
-import { slug, esc, logError, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML } from './utils.js';
+import { slug, esc, logError, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
 import { api, fetchModelInfoDetail } from './api.js';
 import { registerTextTip, clearTips } from './tooltips.js';
 import {
-  trapTabIn,
   _sinceForRange, _rangeLabel, _updateRangeUI,
   _rangePillsHTML, _applyChartRange, _applyCustomRange,
   _fetchForRange, _fetchHealthForRange, _updateChartViewUI,

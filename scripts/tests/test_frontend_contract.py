@@ -254,6 +254,9 @@ def test_modal_focus_trap_covers_open_date_range_popover(tmp_path):
 
     modal = _read("modal.js")
     assert "trapTabIn(modal, e, isDateRangePopoverOpen() ? [getDateRangePopover()] : [])" in modal
+    ranges_imports = re.search(r"import \{([^}]*)\} from './modal-ranges.js'", modal, re.S).group(1)
+    assert "trapTabIn" not in ranges_imports, "trapTabIn lives in utils.js, not modal-ranges.js"
+    assert "trapTabIn" in re.search(r"import \{([^}]*)\} from './utils.js'", modal, re.S).group(1)
     ranges = _read("modal-ranges.js")
     assert "export function isDateRangePopoverOpen()" in ranges
     assert "export function getDateRangePopover()" in ranges
