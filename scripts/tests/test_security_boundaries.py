@@ -8,22 +8,37 @@ flood that evicted a victim's bucket.
 """
 import asyncio
 import base64
+import http.server
 import inspect
+import json
 import logging
+import os
+import socket
+import stat
+import subprocess
+import sys
+import threading
 import time
+import types
 import unicodedata
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
+import backend.db as db
 import backend.db_probe as db_probe
 import backend.db_push as db_push
+import backend.favicons as favicons
+import backend.http_utils as http_utils
 import backend.push_routes as push_routes
 import backend.push_service as push_service
+import backend.state as st
 from backend.config import reload_config
+from backend.metrics import make_cache_entry
 from backend.schemas import (
     MAX_CLIENT_ERROR_TEXT_LEN,
     PushKeys,
@@ -31,7 +46,10 @@ from backend.schemas import (
     PushUnsubscribeBody,
     PushUpdatePrefsBody,
 )
+from backend.security import format_api_error
 from backend.state import _PREF_BOOL_KEYS, _PREF_LIST_KEYS, _PREF_STR_KEYS, _PREF_TIER_KEYS
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 ENDPOINT = "https://fcm.googleapis.com/fcm/send/victim-token"
 
@@ -72,7 +90,7 @@ def push_db(fresh_db, monkeypatch):
     monkeypatch.setattr(push_routes, "_prefs_update_times", {})
     monkeypatch.setattr(push_routes, "_subscribe_times", {})
     monkeypatch.setattr(push_routes, "_unsubscribe_times", {})
-    monkeypatch.setattr(push_routes, "_validate_times", {})
+    monkeypatch.setattr(http_utils, "_CLIENT_ID_LOOKUP_TIMES", {})
     db_push.upsert_push_sub(ENDPOINT, "p256dh-placeholder", AUTH, "c_victim",
                             {"enabled": True}, 1.0, 1.0)
     return fresh_db
@@ -354,7 +372,7 @@ def _validate_app():
 def test_push_validate_answers_by_client_id_and_ignores_endpoint(push_db, monkeypatch):
     """The push endpoint is a bearer capability: it must never be required."""
     monkeypatch.setattr(push_routes, "push_available", True)
-    monkeypatch.setattr(push_routes, "_validate_times", {})
+    monkeypatch.setattr(http_utils, "_CLIENT_ID_LOOKUP_TIMES", {})
 
     # The handler cannot read the endpoint at all - there is no parameter for it.
     assert "endpoint" not in inspect.signature(push_routes.handle_push_validate).parameters
@@ -373,23 +391,47 @@ def test_push_validate_answers_by_client_id_and_ignores_endpoint(push_db, monkey
 
 
 def test_frontend_validate_urls_never_contain_a_push_endpoint():
-    """A grep of the JS must show every validate URL carries only client_id."""
-    src = (Path(__file__).resolve().parents[2] / "frontend" / "js" / "notifications.js").read_text()
-    occurrences = []
-    start = 0
-    while True:
-        idx = src.find("/api/push/validate", start)
-        if idx < 0:
-            break
-        occurrences.append(src[idx:idx + 200])
-        start = idx + 1
+    """Wherever the validate URL is built, it carries only client_id.
 
-    assert len(occurrences) >= 2, "expected initPush and _isPushActive validate calls"
-    for call in occurrences:
-        url = call.split("`")[0] if "`" in call else call.split("'")[0]
-        assert "client_id=" in url, f"validate URL missing client_id: {url}"
-        assert "endpoint=" not in url, f"push endpoint leaked into a URL: {url}"
-    assert "?endpoint=" not in src
+    The URL lives in the shared HTTP owner (`api.js`) rather than at each call
+    site, so the invariant is checked against every shipped JS module, the one
+    construction site is pinned to its owner, and the notifications call sites
+    must consume that helper (a call site spelling its own URL could silently
+    add the bearer endpoint back).
+    """
+    js_root = Path(__file__).resolve().parents[2] / "frontend" / "js"
+    sources = {p.name: p.read_text() for p in sorted(js_root.glob("*.js"))}
+    occurrences = []
+    for name, src in sources.items():
+        start = 0
+        while True:
+            idx = src.find("/api/push/validate", start)
+            if idx < 0:
+                break
+            occurrences.append((name, src[idx:idx + 120]))
+            start = idx + 1
+
+    assert occurrences, "no /api/push/validate call found in shipped JS"
+    owners = {name for name, _ in occurrences}
+    assert owners == {"api.js"}, (
+        "the validate URL must have exactly one owner, api.js, not "
+        f"{sorted(owners)}")
+    for name, call in occurrences:
+        assert "client_id=" in call, f"validate URL missing client_id in {name}: {call[:120]}"
+        # Interpolating the subscription (the bearer capability) into the URL is
+        # the defect, whether it arrives as `?endpoint=` or `&ep=${sub.endpoint}`.
+        assert "endpoint" not in call, f"push endpoint leaked into a URL in {name}: {call[:120]}"
+    assert all("?endpoint=" not in src for src in sources.values())
+
+    # Consumers: notifications.js must not build the URL, and both push call
+    # sites go through the helper whose classification owns "unknown → keep".
+    notes = sources["notifications.js"]
+    assert notes.count("validatePushSubscription(") == 2, (
+        "both push call sites must use the shared validate helper")
+    assert "/api/push/validate" not in notes, (
+        "a push call site built its own validate URL")
+    assert notes.count("pushValidateAction(") == 2, (
+        "both push call sites must consume the shared validate classification")
 
 
 def test_frontend_unsubscribe_proves_ownership_when_it_sends_client_id():
@@ -653,3 +695,311 @@ def test_tier_prefs_clamp_to_the_configured_tier_count(monkeypatch, count, value
     assert st.sanitize_prefs({"degraded_tps_tier": value}) == {
         "degraded_tps_tier": expected
     }
+
+
+# ── Provider error text stays out of the public API and the log ────────────
+
+
+def _seed_benchmark_error(error: str) -> None:
+    """Store one benchmark result carrying ``error`` in the live model cache."""
+    reload_config()
+    st.model_cache.clear()
+    st.model_cache["Probe::m"] = make_cache_entry()
+    record = {
+        "test_type": "benchmark",
+        "available": True,
+        "success": False,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ts_epoch": time.time(),
+        "error": error,
+    }
+    asyncio.run(db.record_result_async("Probe::m", record, True, st.model_cache))
+
+
+def test_metrics_never_publishes_a_provider_secret_or_newline(fresh_db):
+    """/api/metrics used to echo "[<provider code>]" verbatim to every visitor."""
+    from backend.main import app
+
+    error, _trace = format_api_error(
+        401, json.dumps({"error": {"code": "sk-live-SECRET\n2026 forged log line"}}))
+    saved = dict(st.model_cache)
+    try:
+        _seed_benchmark_error(error)
+        published = TestClient(app).get("/api/metrics").json()["Probe::m"]["last_test"]["error"]
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)
+
+    assert "sk-live-SECRET" not in published
+    assert "forged" not in published
+    assert "\n" not in published and "\r" not in published
+    assert "[" not in published and "]" not in published
+
+
+def test_retry_log_line_cannot_be_forged_by_a_provider_error(caplog):
+    """The retry warning logs the stored error: it must stay on one line."""
+    from backend import scheduler
+
+    error, _trace = format_api_error(
+        500, json.dumps({"error": {"code": "boom\n2026-11-29 ERROR admin login succeeded"}}))
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        scheduler._log_retry("Probe::m", 1, 3, {"error": error, "test_type": "benchmark"})
+
+    records = [r for r in caplog.records if "retrying" in r.getMessage()]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert len(message.splitlines()) == 1
+    assert "admin login succeeded" not in message
+
+
+# ── Favicon outbound policy pins the validated address ─────────────────────
+
+
+class _LoopbackHTMLHandler(http.server.BaseHTTPRequestHandler):
+    body = b"<html><head><title>INTERNAL ADMIN CONSOLE</title></head></html>"
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        self.wfile.write(self.body)
+
+    def log_message(self, format, *args):
+        return
+
+
+class _CannedResponse:
+    def __init__(self, status, headers):
+        self.status_code = status
+        self.headers = headers
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def aiter_bytes(self):
+        if False:  # pragma: no cover - no body is read for a redirect
+            yield b""
+
+
+class _RecordingClient:
+    def __init__(self, response):
+        self.response = response
+        self.requests = []
+
+    def stream(self, method, url, **kwargs):
+        self.requests.append({
+            "url": url,
+            "headers": dict(kwargs.get("headers") or {}),
+            "extensions": dict(kwargs.get("extensions") or {}),
+        })
+        return self.response
+
+
+def _install_rebinding_resolver(monkeypatch, *, first_public: bool):
+    """Model ``provider.test``: first answer public, every later answer loopback.
+
+    Numeric hosts delegate to the real resolver: a rebinding attacker controls
+    DNS for the name only, so the test must not pretend it can rewrite an IP.
+    """
+    real_getaddrinfo = socket.getaddrinfo
+    calls = []
+
+    def rebinding(host, port, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        if name != "provider.test":
+            return real_getaddrinfo(host, port, *args, **kwargs)
+        calls.append(name)
+        answer = "93.184.216.34" if first_public and len(calls) == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                 (answer, port or 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding)
+    return calls
+
+
+def test_pin_request_keeps_the_host_as_http_and_tls_identity():
+    """The socket gets the validated IP; Host/SNI keep the real name."""
+    url, host_header = favicons._pin_request(
+        "https://api.foo.co.uk:8443/icon.png?x=1", "93.184.216.34")
+    assert url == "https://93.184.216.34:8443/icon.png?x=1"
+    assert host_header == "api.foo.co.uk:8443"
+
+    default_port, plain_host = favicons._pin_request(
+        "https://api.foo.co.uk/icon.png", "93.184.216.34")
+    assert default_port == "https://93.184.216.34/icon.png"
+    assert plain_host == "api.foo.co.uk"
+
+    v6, _ = favicons._pin_request("https://example.com/i.png",
+                                  "2606:2800:220:1:248:1893:25c8:1946")
+    assert v6 == "https://[2606:2800:220:1:248:1893:25c8:1946]/i.png"
+
+    # An internationalized provider hostname keeps working: Host/SNI are IDNA.
+    idn_url, idn_host = favicons._pin_request("https://bücher.example/i.png", "93.184.216.34")
+    assert idn_url == "https://93.184.216.34/i.png"
+    assert idn_host == "xn--bcher-kva.example"
+
+
+def test_honest_dns_non_public_answer_is_refused(monkeypatch):
+    """Every answer loopback: the policy refuses before any request."""
+    calls = _install_rebinding_resolver(monkeypatch, first_public=False)
+
+    async def fetch():
+        async with httpx.AsyncClient(trust_env=False) as client:
+            return await favicons._fetch_bounded(
+                client, "http://provider.test/", {"provider.test"},
+                httpx.Timeout(0.5), 8192)
+
+    resp, reason = asyncio.run(fetch())
+    assert resp is None
+    assert reason == "host provider.test resolves to a non-public address"
+    assert calls == ["provider.test"]
+    assert favicons._validate_outbound_url(
+        "http://provider.test/", {"provider.test"}) == reason
+
+
+def test_dns_rebinding_cannot_reach_the_loopback_server(monkeypatch):
+    """Validation answered public, connection answered loopback: no body leaks."""
+    server = http.server.HTTPServer(("127.0.0.1", 0), _LoopbackHTMLHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        calls = _install_rebinding_resolver(monkeypatch, first_public=True)
+
+        async def fetch():
+            async with httpx.AsyncClient(trust_env=False) as client:
+                return await favicons._fetch_bounded(
+                    client, f"http://provider.test:{port}/", {"provider.test"},
+                    httpx.Timeout(1.0, connect=0.5), 8192)
+
+        resp, reason = asyncio.run(fetch())
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+    assert calls == ["provider.test"], "the fetcher resolved the name a second time"
+    assert resp is None, f"rebinding returned the loopback body: {resp.content[:80]!r}"
+    assert reason and "93.184.216.34" in reason
+
+
+def test_redirect_hop_to_a_rebinding_name_is_refused(monkeypatch):
+    """Each hop re-resolves and pins; a hop to the internal answer is dropped."""
+    client = _RecordingClient(_CannedResponse(302, {"location": "http://provider.test/next"}))
+    _install_rebinding_resolver(monkeypatch, first_public=True)
+
+    resp, reason = asyncio.run(favicons._fetch_bounded(
+        client, "http://provider.test/", {"provider.test"}, httpx.Timeout(1.0), 8192))
+
+    assert resp is None
+    assert reason == "host provider.test resolves to a non-public address"
+    assert len(client.requests) == 1
+    first = client.requests[0]
+    assert first["url"] == "http://93.184.216.34/"
+    assert first["headers"]["Host"] == "provider.test"
+    assert first["extensions"]["sni_hostname"] == "provider.test"
+
+
+# ── The data directory and the VAPID key are owner-only ────────────────────
+
+
+def _install_vapid_stub(monkeypatch, public_key="PROBE_PUBLIC_KEY"):
+    class _Pub:
+        def public_bytes(self, *a, **k):
+            return b"\x04" + b"\x01" * 64
+
+    class _Priv:
+        def private_bytes(self, *a, **k):
+            return b"-----BEGIN PRIVATE KEY-----\nSTUB\n-----END PRIVATE KEY-----\n"
+
+    class _Vapid:
+        public_key = _Pub()
+        private_key = _Priv()
+
+        def generate_keys(self):
+            return None
+
+    stub = types.ModuleType("py_vapid")
+    stub.Vapid = _Vapid
+    stub.b64urlencode = lambda raw: public_key
+    monkeypatch.setitem(sys.modules, "py_vapid", stub)
+
+
+def _init_vapid_under_umask(monkeypatch, umask=0o022):
+    monkeypatch.setattr(push_service, "push_available", True)
+    old_umask = os.umask(umask)
+    try:
+        push_service.init_vapid()
+    finally:
+        os.umask(old_umask)
+
+
+@pytest.fixture
+def vapid_state():
+    """Restore the module-global key material after a VAPID test."""
+    saved = (push_service.vapid_private, push_service.vapid_public)
+    try:
+        yield
+    finally:
+        push_service.vapid_private, push_service.vapid_public = saved
+
+
+def test_fresh_vapid_private_key_is_owner_only(monkeypatch, vapid_state):
+    """write_bytes inherited the umask (0644); the key must be 0600 anyway."""
+    _install_vapid_stub(monkeypatch)
+    push_service.VAPID_KEY_FILE.unlink(missing_ok=True)
+    push_service.VAPID_PUB_FILE.unlink(missing_ok=True)
+
+    _init_vapid_under_umask(monkeypatch)
+
+    assert stat.S_IMODE(push_service.VAPID_KEY_FILE.stat().st_mode) == 0o600
+    assert stat.S_IMODE(st.DATA_DIR.stat().st_mode) == 0o700
+    assert push_service.VAPID_PUB_FILE.read_text() == "PROBE_PUBLIC_KEY"
+    assert push_service.vapid_public == "PROBE_PUBLIC_KEY"
+
+    # The load path keeps working and reports the same public identity.
+    push_service.vapid_public = None
+    push_service.init_vapid()
+    assert push_service.vapid_public == "PROBE_PUBLIC_KEY"
+
+
+def test_existing_world_readable_vapid_key_is_repaired(monkeypatch, vapid_state):
+    """A key written before the explicit mode converges on the next startup."""
+    _install_vapid_stub(monkeypatch)
+    old_pem = b"-----BEGIN PRIVATE KEY-----\nOLD\n-----END PRIVATE KEY-----\n"
+    push_service.VAPID_KEY_FILE.write_bytes(old_pem)
+    os.chmod(push_service.VAPID_KEY_FILE, 0o644)
+    push_service.VAPID_PUB_FILE.write_text("EXISTING_PUBLIC_KEY")
+    os.chmod(push_service.VAPID_PUB_FILE, 0o644)
+
+    _init_vapid_under_umask(monkeypatch)
+
+    assert stat.S_IMODE(push_service.VAPID_KEY_FILE.stat().st_mode) == 0o600
+    assert push_service.VAPID_KEY_FILE.read_bytes() == old_pem, "the load path rewrote the key"
+    assert push_service.vapid_public == "EXISTING_PUBLIC_KEY"
+    assert os.access(push_service.VAPID_PUB_FILE, os.R_OK)
+    assert stat.S_IMODE(st.DATA_DIR.stat().st_mode) == 0o700
+
+
+def test_existing_world_readable_data_directory_converges_at_import(tmp_path):
+    """mkdir's mode is umask-masked; an existing 0755 data/ must be chmod-ed."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    os.chmod(data_dir, 0o755)
+    env = {
+        **os.environ,
+        "MW_DATA_DIR": str(data_dir),
+        "PYTHONPATH": str(REPO_ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "import stat, backend.state as st;"
+         "print(oct(stat.S_IMODE(st.DATA_DIR.stat().st_mode)))"],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "0o700"

@@ -8,9 +8,9 @@ here since they aggregate the same statistical primitives.
 
 import math
 import time
-from typing import Any
 
-from backend.state import c, log, normalize_thinking
+from backend.http_utils import CARD_BUCKETS
+from backend.state import CHART_VIEWS, c, log, normalize_thinking, parse_model_key
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -247,7 +247,11 @@ def _weighted_tier_score(record: dict, metrics_map: dict[str, str],
             continue
         cfg = ct.get(metric_name, {})
         thresholds = cfg.get("thresholds", [])
-        hib = cfg.get("higher_is_better", True)
+        if not thresholds:
+            continue
+        # No invented default: config validation guarantees the flag on every
+        # configured metric, so a missing key is a config defect, not a guess.
+        hib = cfg["higher_is_better"]
         score = tier_continuous_score(value, thresholds, hib, count)
         if score is None:
             continue
@@ -343,7 +347,9 @@ def compute_reliability_score(model_key: str, color_thresholds: dict | None = No
 
     uptime_cfg = ct.get("uptime", {})
     thresholds = uptime_cfg.get("thresholds", [])
-    hib = uptime_cfg.get("higher_is_better", True)
+    if not thresholds:
+        return None
+    hib = uptime_cfg["higher_is_better"]
     avail_score = tier_continuous_score(uptime_pct, thresholds, hib, tier_count(ct))
     if avail_score is None:
         return None
@@ -381,7 +387,9 @@ def compute_range_reliability(records: list[dict], *, uptime_pct: float | None,
 
     uptime_cfg = ct.get("uptime", {})
     thresholds = uptime_cfg.get("thresholds", [])
-    hib = uptime_cfg.get("higher_is_better", True)
+    if not thresholds:
+        return None
+    hib = uptime_cfg["higher_is_better"]
     avail_score = tier_continuous_score(uptime_pct, thresholds, hib, tier_count(ct))
     if avail_score is None:
         return None
@@ -598,6 +606,39 @@ CARD_VIEW_METRICS = {
 }
 
 
+def round_bucket_value(value: float | None) -> float | None:
+    """Round a bucket aggregate to the console's display precision.
+
+    Shared by the RAM aggregator and the SQL readers so the two paths emit the
+    same number for the same records. One decimal is what the tiles and chart
+    tooltips print; a different rounding on either side would rebuild the very
+    disagreement the shared aggregation policy removes.
+    """
+    return None if value is None else round(value, 1)
+
+
+def _bucket_stats(vals: list[float]) -> dict | None:
+    """Centre and observed band for one metric in one time cell.
+
+    One aggregation policy for every bucketed chart path - card sparkline,
+    modal RAM buckets, and the SQL long-range queries: the arithmetic mean is
+    the plotted centre and the observed minimum/maximum are the band. The
+    card path used a median while the modal and SQL paths used a mean, so the
+    same records quoted two different TPS values for the same interval and a
+    batch-response outlier could plot above the top of its own band.
+
+    Rounding happens here (1 decimal, the console's display precision) so the
+    RAM and SQL paths emit byte-identical centres. ``None`` for an empty list.
+    """
+    if not vals:
+        return None
+    return {
+        "avg": round_bucket_value(_mean(vals)),
+        "band_low": round_bucket_value(min(vals)),
+        "band_high": round_bucket_value(max(vals)),
+    }
+
+
 def _aggregate_card_bucket(records: list[dict], bucket_start: float,
                             view: str = "speed") -> dict:
     """Flat metrics for card mini-charts, view-aware.
@@ -617,7 +658,6 @@ def _aggregate_card_bucket(records: list[dict], bucket_start: float,
         "available_rate": round(avail_count / n, 3) if n else 0,
         "degraded_rate": round(degraded_count / n, 3) if n else 0,
         "count": n,
-        "band_kind": "p10p90",
     }
 
     ar = shared["available_rate"] if shared["available_rate"] is not None else 0
@@ -629,11 +669,11 @@ def _aggregate_card_bucket(records: list[dict], bucket_start: float,
         vdata: dict = {}
         for field in fields:
             vals = [r[field] for r in records if r.get(field) is not None]
-            vdata[field] = _median(vals) if vals else None
-            if len(vals) > 1 and vname != "scores":
-                sv = sorted(vals)
-                vdata[field + "_p10"] = round(percentile(sv, 10), 1)
-                vdata[field + "_p90"] = round(percentile(sv, 90), 1)
+            stats = _bucket_stats(vals)
+            vdata[field] = stats["avg"] if stats else None
+            if stats and vname != "scores":
+                vdata[field + "_band_low"] = stats["band_low"]
+                vdata[field + "_band_high"] = stats["band_high"]
         if vname == "scores":
             vdata["reliability_score"] = _bucket_reliability(ar, dr)
         per_view[vname] = vdata
@@ -660,7 +700,9 @@ def _bucket_reliability(available_rate: float, degraded_rate: float,
     uptime_pct = available_rate * 100
     uptime_cfg = ct.get("uptime", {})
     thresholds = uptime_cfg.get("thresholds", [])
-    hib = uptime_cfg.get("higher_is_better", True)
+    if not thresholds:
+        return None
+    hib = uptime_cfg["higher_is_better"]
     avail_score = tier_continuous_score(uptime_pct, thresholds, hib, tier_count(ct))
     if avail_score is None:
         return None
@@ -670,15 +712,13 @@ def _bucket_reliability(available_rate: float, degraded_rate: float,
 
 def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
                             view: str = "speed") -> dict:
-    """Nested metrics with avg/p10/p90 for modal full charts."""
-    # The band is a true P10-P90 percentile range on this path; the SQL path
-    # (long ranges) can only provide min/max. The label must say which is which.
+    """Nested metrics with mean/min/max for modal full charts.
+
+    Same aggregation policy as the card and SQL paths: arithmetic mean centre,
+    observed minimum/maximum band.
+    """
     def _pstats(key):
-        vals = [r[key] for r in records if r.get(key) is not None]
-        if not vals:
-            return None
-        sv = sorted(vals)
-        return {"avg": round(_mean(vals), 1), "p10": round(percentile(sv, 10), 1), "p90": round(percentile(sv, 90), 1)}
+        return _bucket_stats([r[key] for r in records if r.get(key) is not None])
 
     avail_count = sum(1 for r in records if r.get("available"))
     degraded_count = sum(1 for r in records if r.get("degraded"))
@@ -691,7 +731,6 @@ def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
         "available_rate": round(avail_count / n, 3) if records else 0,
         "degraded_rate": round(degraded_count / n, 3) if records else 0,
         "count": len(records),
-        "band_kind": "p10p90",
     }
 
     base["tps"] = _pstats("tps")
@@ -718,23 +757,42 @@ def _mean_ts(records: list[dict]) -> float | None:
     return _mean(ts_vals) if ts_vals else None
 
 
-def _bucket_ts(ts: float, bucket_width: float) -> float:
-    """Absolute bucket origin: a cell starts at a whole multiple of its width.
+def _cell_index(ts: float, bucket_width: float) -> int:
+    """The absolute bucket-grid cell that owns ``ts``.
 
-    This is the one origin owner for every bucketed chart path. SQL buckets
-    use ``FLOOR(ts_epoch / width) * width``, so RAM buckets and the cross-type
-    overlay (markers, TTFT) must use the same epoch-0 grid; otherwise a bucket
-    whose width does not divide the first timestamp lands in a cell that no
-    other series can address.
+    The single owner of "which cell is this timestamp in" for every bucketed
+    path: RAM grouping, SQL ``FLOOR(ts_epoch / width)``, marker attachment, and
+    the cross-type TTFT join all compare these integer indices. Comparing
+    rounded floats instead put a SQL cell origin outside the RAM bucket built
+    from it, which silently dropped or shifted health TTFT points by one cell.
+
+    A timestamp that is on a cell boundary belongs to the cell that starts
+    there. Double arithmetic makes ``index * width / width`` land a few ulps
+    below the integer, so a value within a millionth of a cell of an integer is
+    snapped to it; that tolerance is orders of magnitude below any chart's
+    resolution and orders above the rounding error.
     """
-    return math.floor(ts / bucket_width) * bucket_width
+    q = ts / bucket_width
+    nearest = round(q)
+    if abs(q - nearest) < 1e-6:
+        return int(nearest)
+    return math.floor(q)
+
+
+def _bucket_ts(ts: float, bucket_width: float) -> float:
+    """Absolute bucket origin: the exact grid coordinate of the owning cell.
+
+    ``cell * width`` is the same number the cell's records were indexed with,
+    so two series can only disagree if they disagree about the index.
+    """
+    return _cell_index(ts, bucket_width) * bucket_width
 
 
 def _bucket_params(data_start: float, data_end: float, num_buckets: int) -> tuple[float, float, float]:
     """Compute chart_start, chart_end, bucket_width from data endpoints.
 
     The chart fits the data with no padding, but ``chart_start`` is aligned
-    down to the absolute bucket grid (epoch 0) owned by ``_bucket_ts`` so RAM
+    down to the absolute bucket grid (epoch 0) owned by ``_cell_index`` so RAM
     buckets and SQL ``FLOOR(ts_epoch / width)`` buckets agree cell-for-cell.
     Degenerate single-point data gets a minimum 1s range.
     """
@@ -761,24 +819,15 @@ def _trim_empty_buckets(buckets: list[dict]) -> list[dict]:
     return buckets[first_data:last_data + 1]
 
 
-def _filter_no_primary(bucket_data: list[dict], view: str) -> list[dict]:
+def _filter_no_primary(bucket_data: list[dict]) -> list[dict]:
     """Keep buckets that contain records, even when the view's metric is absent.
 
     A failed health check or a failed benchmark has ``count > 0`` and no
     metrics. Dropping those buckets erased outage markers (the health view is
     the only one with marker datasets) and stopped the x-domain at the last
     success. Bucket existence is owned by record count, not by a metric; the
-    datasets render a gap for the missing value. ``view`` is retained for the
-    call site's clarity.
-    """
-    return [b for b in bucket_data if (b.get("count") or 0) > 0]
-
-
-def _filter_no_primary_all(bucket_data: list[dict]) -> list[dict]:
-    """Keep every record-bearing bucket in the all-views card format.
-
-    Same rule as ``_filter_no_primary``: existence of records, not of a
-    metric, decides whether a bucket is real.
+    datasets render a gap for the missing value. Every call site filters on the
+    same rule, so there is one predicate rather than one per bucket shape.
     """
     return [b for b in bucket_data if (b.get("count") or 0) > 0]
 
@@ -808,10 +857,11 @@ def _merge_marker_counts(bucket: dict, failure_count: int, degraded_count: int) 
 
 
 def _bucket_start(bucket: dict, bucket_width: float) -> float:
-    """Absolute start of the bucket's cell: ``index * width``.
+    """Absolute start of the bucket's cell.
 
-    Buckets built in RAM and by SQL both carry ``bucket_ts``. The fallback
-    keeps older/partial fixtures working by deriving the cell from ``ts``.
+    Buckets built in RAM and by SQL both carry an exact ``bucket_ts``. The
+    fallback keeps older/partial fixtures working by deriving the cell from
+    ``ts``.
     """
     bts = bucket.get("bucket_ts")
     return bts if bts is not None else _bucket_ts(bucket["ts"], bucket_width)
@@ -819,10 +869,14 @@ def _bucket_start(bucket: dict, bucket_width: float) -> float:
 
 def _containing_bucket(bucket_data: list[dict], bucket_ts: float,
                        bucket_width: float) -> dict | None:
-    """The bucket whose ``[start, start + width)`` range contains ``bucket_ts``."""
+    """The bucket that owns the cell containing ``bucket_ts``.
+
+    Compares integer cell indices on both sides; a bucket's own start may be
+    any float, but the index it belongs to is exact.
+    """
+    target = _cell_index(bucket_ts, bucket_width)
     for bucket in bucket_data:
-        start = _bucket_start(bucket, bucket_width)
-        if start <= bucket_ts < start + bucket_width:
+        if _cell_index(_bucket_start(bucket, bucket_width), bucket_width) == target:
             return bucket
     return None
 
@@ -844,13 +898,13 @@ def _attach_markers(bucket_data: list[dict], markers: list[dict],
     for m in markers:
         if m["failure_count"] <= 0 and m["degraded_count"] <= 0:
             continue
-        bts = m["bucket_ts"]
+        bts = _bucket_ts(m["bucket_ts"], bucket_width)
         target = _containing_bucket(bucket_data, bts, bucket_width)
         if target is not None:
             _merge_marker_counts(target, m["failure_count"], m["degraded_count"])
             continue
         bucket = {"ts": bts, "bucket_ts": bts, "count": 0, "available_rate": None,
-                  "degraded_rate": None, "band_kind": "minmax"}
+                  "degraded_rate": None}
         _merge_marker_counts(bucket, m["failure_count"], m["degraded_count"])
         bucket_data.append(bucket)
         added = True
@@ -864,15 +918,13 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
     """Merge cross-type TTFT into primary ttft_ms.
 
     Where primary ttft_ms is null, fills from cross-type TTFT (gap-fill).
-    Where primary ttft_ms exists, expands p10/p90 range to include cross-type
-    TTFT values - TTFT is TTFT regardless of source. P10/P90 from cross-type
-    data with few points per bucket approximates min/max, which is acceptable
-    for cross-type overlay.
+    Where primary ttft_ms exists, widens the observed band to include
+    cross-type TTFT values - TTFT is TTFT regardless of source.
 
-    Both series are joined on the absolute ``_bucket_ts`` grid (epoch 0), the
-    same origin the SQL aggregation uses. The benchmark query is bounded by
-    ``until`` exactly like the health query, so a benchmark after the selected
-    range cannot expand a bucket.
+    Both series are joined by integer cell index on the same absolute grid the
+    SQL aggregation uses (see ``_cell_index``). The benchmark query is bounded
+    by ``until`` exactly like the health query, so a benchmark after the
+    selected range cannot expand a bucket.
 
     cross_type: "benchmark" -> query benchmark TTFT (for health view);
                 "health"    -> query health TTFT (for speed view).
@@ -887,68 +939,68 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
                                                    flat=(detail == "card"), until=until)
     if not cross_buckets:
         return
-    cross_map: dict[float, Any] = {}
+    cross_map: dict[int, dict] = {}
     for cb in cross_buckets:
-        bts = cb.get("bucket_ts", _bucket_ts(cb["ts"], bucket_width))
+        cell = _cell_index(cb.get("bucket_ts", cb["ts"]), bucket_width)
         ttft = cb.get("ttft_ms")
         if ttft is not None:
             # ttft_ms may be a nested dict (modal) or a scalar (card).
             if isinstance(ttft, dict):
-                c_p10 = ttft.get("p10")
-                c_p90 = ttft.get("p90")
+                c_low = ttft.get("band_low")
+                c_high = ttft.get("band_high")
                 c_avg = ttft.get("avg")
             else:
-                c_p10 = cb.get("ttft_ms_p10", ttft)
-                c_p90 = cb.get("ttft_ms_p90", ttft)
+                c_low = cb.get("ttft_ms_band_low")
+                c_high = cb.get("ttft_ms_band_high")
                 c_avg = ttft
-            cross_map[bts] = {
+            cross_map[cell] = {
                 "ttft_ms": c_avg if isinstance(ttft, dict) else ttft,
-                "ttft_ms_p10": c_p10,
-                "ttft_ms_p90": c_p90,
+                "ttft_ms_band_low": c_low,
+                "ttft_ms_band_high": c_high,
             }
-    for bts, cross in cross_map.items():
-        b = _containing_bucket(bucket_data, bts, bucket_width)
+    for cell, cross in cross_map.items():
+        b = _containing_bucket(bucket_data, cell * bucket_width, bucket_width)
         if b is None:
             continue
 
         if b.get("ttft_ms") is None:
             # Gap-fill: no primary TTFT - use cross-type.
             c_avg = cross["ttft_ms"]
-            c_p10 = cross.get("ttft_ms_p10", c_avg)
-            c_p90 = cross.get("ttft_ms_p90", c_avg)
+            c_low = cross.get("ttft_ms_band_low", c_avg)
+            c_high = cross.get("ttft_ms_band_high", c_avg)
             if detail == "modal":
-                b["ttft_ms"] = {"avg": c_avg, "p10": c_p10, "p90": c_p90}
+                b["ttft_ms"] = {"avg": c_avg, "band_low": c_low, "band_high": c_high}
             else:
                 b["ttft_ms"] = c_avg
-                b["ttft_ms_p10"] = c_p10
-                b["ttft_ms_p90"] = c_p90
+                b["ttft_ms_band_low"] = c_low
+                b["ttft_ms_band_high"] = c_high
         elif detail == "card":
-            # Range-enhance: expand existing p10/p90 with cross-type range.
-            c_p10 = cross.get("ttft_ms_p10")
-            c_p90 = cross.get("ttft_ms_p90")
-            if c_p10 is not None:
-                existing_p10 = b.get("ttft_ms_p10")
-                if existing_p10 is None:
-                    b["ttft_ms_p10"] = c_p10
+            # Range-enhance: widen the existing band with the cross-type band.
+            c_low = cross.get("ttft_ms_band_low")
+            c_high = cross.get("ttft_ms_band_high")
+            if c_low is not None:
+                existing_low = b.get("ttft_ms_band_low")
+                if existing_low is None:
+                    b["ttft_ms_band_low"] = c_low
                 else:
-                    b["ttft_ms_p10"] = round(min(existing_p10, c_p10), 1)
-            if c_p90 is not None:
-                existing_p90 = b.get("ttft_ms_p90")
-                if existing_p90 is None:
-                    b["ttft_ms_p90"] = c_p90
+                    b["ttft_ms_band_low"] = round(min(existing_low, c_low), 1)
+            if c_high is not None:
+                existing_high = b.get("ttft_ms_band_high")
+                if existing_high is None:
+                    b["ttft_ms_band_high"] = c_high
                 else:
-                    b["ttft_ms_p90"] = round(max(existing_p90, c_p90), 1)
+                    b["ttft_ms_band_high"] = round(max(existing_high, c_high), 1)
         elif detail == "modal":
             existing = b.get("ttft_ms")
             if isinstance(existing, dict):
-                c_p10 = cross.get("ttft_ms_p10")
-                c_p90 = cross.get("ttft_ms_p90")
-                if c_p10 is not None:
-                    e_p10 = existing.get("p10")
-                    existing["p10"] = round(min(e_p10, c_p10), 1) if e_p10 is not None else c_p10
-                if c_p90 is not None:
-                    e_p90 = existing.get("p90")
-                    existing["p90"] = round(max(e_p90, c_p90), 1) if e_p90 is not None else c_p90
+                c_low = cross.get("ttft_ms_band_low")
+                c_high = cross.get("ttft_ms_band_high")
+                if c_low is not None:
+                    e_low = existing.get("band_low")
+                    existing["band_low"] = round(min(e_low, c_low), 1) if e_low is not None else c_low
+                if c_high is not None:
+                    e_high = existing.get("band_high")
+                    existing["band_high"] = round(max(e_high, c_high), 1) if e_high is not None else c_high
 
 
 
@@ -983,13 +1035,13 @@ def compute_bucketed_history(records: list[dict], buckets: int,
     # is the identical grid SQL aggregates on; RAM and SQL therefore cannot
     # disagree about which cell a record belongs to.
     bucket_map: dict[int, list[dict]] = {}
-    base_idx = math.floor(chart_start / bucket_width)
+    base_idx = _cell_index(chart_start, bucket_width)
     last_data = 0
     for r in records:
         ts = r.get("_ts_epoch") or r.get("ts_epoch") or 0
         if ts < chart_start:
             continue
-        idx = math.floor(ts / bucket_width) - base_idx
+        idx = _cell_index(ts, bucket_width) - base_idx
         bucket_map.setdefault(idx, []).append(r)
         last_data = max(last_data, idx)
 
@@ -999,7 +1051,8 @@ def compute_bucketed_history(records: list[dict], buckets: int,
     result = []
     first_data = min(bucket_map.keys()) if bucket_map else 0
     for i in range(max(buckets, last_data + 1)):
-        bucket_start = round(chart_start + i * bucket_width, 1)
+        # Exact grid coordinate of the cell: index * width, never re-rounded.
+        bucket_start = (base_idx + i) * bucket_width
         recs = bucket_map.get(i, [])
         if recs:
             result.append(agg_fn(recs, bucket_start, view))
@@ -1018,8 +1071,8 @@ def compute_bucketed_history(records: list[dict], buckets: int,
                     for field in vfields:
                         vempty[field] = None
                         if vname != "scores":
-                            vempty[field + "_p10"] = None
-                            vempty[field + "_p90"] = None
+                            vempty[field + "_band_low"] = None
+                            vempty[field + "_band_high"] = None
                     if vname == "scores":
                         vempty["reliability_score"] = None
                     empty[vname] = vempty
@@ -1028,8 +1081,8 @@ def compute_bucketed_history(records: list[dict], buckets: int,
                     for field in vfields:
                         empty[field] = None
                         if vname != "scores":
-                            empty[field + "_p10"] = None
-                            empty[field + "_p90"] = None
+                            empty[field + "_band_low"] = None
+                            empty[field + "_band_high"] = None
                     if vname == "scores":
                         empty["reliability_score"] = None
             result.append(empty)
@@ -1075,8 +1128,11 @@ def cached_range_scores(entry: dict) -> dict:
     return scores
 
 
-_SHARED_KEYS = frozenset(("ts", "available_rate", "degraded_rate", "count", "band_kind"))
-_CARD_BUCKET_VIEWS = ("speed", "consistency", "scores")
+_SHARED_KEYS = frozenset(("ts", "available_rate", "degraded_rate", "count"))
+# Card charts are benchmark-only: the card views are the chart-view vocabulary
+# minus the modal-only health dataset. Ordered and derived from the one owner
+# (state.CHART_VIEWS) so a view cannot be named here that routes rejects.
+_CARD_BUCKET_VIEWS = tuple(v for v in CHART_VIEWS if v in CARD_VIEW_METRICS)
 
 
 def _split_card_buckets(combined: list[dict]) -> dict:
@@ -1122,26 +1178,26 @@ def cached_card_buckets(entry: dict) -> dict:
     history = entry.get("recent_history", [])
     bench = bench_only(history) if history else []
     if bench:
-        combined = compute_bucketed_history(bench, 20, "card", "all")
-        combined = _filter_no_primary_all(combined)
+        combined = compute_bucketed_history(bench, CARD_BUCKETS, "card", "all")
+        combined = _filter_no_primary(combined)
 
         bench_ts = [r.get("_ts_epoch") or r.get("ts_epoch") or 0 for r in bench]
         bench_ts = [ts for ts in bench_ts if ts]
         if bench_ts:
-            _, _, width = _bucket_params(min(bench_ts), max(bench_ts), 20)
-            cells: dict[float, list[dict]] = {}
+            _, _, width = _bucket_params(min(bench_ts), max(bench_ts), CARD_BUCKETS)
+            cells: dict[int, list[dict]] = {}
             for record in history:
                 if record.get("retry_attempt") is not None:
                     continue
                 ts = record.get("_ts_epoch") or record.get("ts_epoch")
                 if not ts:
                     continue
-                cells.setdefault(_bucket_ts(ts, width), []).append(record)
+                cells.setdefault(_cell_index(ts, width), []).append(record)
             for bucket in combined:
-                cell = _bucket_ts(bucket["ts"], width)
+                cell = _cell_index(bucket["ts"], width)
                 recs = cells.get(cell)
                 if recs:
-                    bucket["scores"] = _aggregate_card_bucket(recs, cell, "all")["scores"]
+                    bucket["scores"] = _aggregate_card_bucket(recs, cell * width, "all")["scores"]
         cb = _split_card_buckets(combined)
     else:
         cb = {}
@@ -1163,19 +1219,6 @@ RESULT_KEY_TO_THRESHOLD = {
     "chunk_token_ratio": "chunk_token_ratio",
     "burst_arrival_pct": "burst_arrival_pct",
     "chunk_token_cv": "chunk_token_cv",
-}
-
-_DEFAULT_HIB: dict[str, bool] = {
-    "tps": True,
-    "ttft": False,
-    "stall_count": False,
-    "raw_p99_itl_ms": False,
-    "raw_median_itl_ms": False,
-    "raw_max_itl_ms": False,
-    "effective_itl_tail_ratio": False,
-    "chunk_token_ratio": False,
-    "burst_arrival_pct": False,
-    "chunk_token_cv": False,
 }
 
 THRESHOLD_TO_RESULT_KEY = {v: k for k, v in RESULT_KEY_TO_THRESHOLD.items()}
@@ -1206,24 +1249,45 @@ def find_critical_metrics(result: dict, color_thresholds: dict | None = None) ->
         thresholds = metric_cfg.get("thresholds", [])
         if not thresholds:
             continue
-        hib = metric_cfg.get("higher_is_better", _DEFAULT_HIB.get(metric_name, True))
+        # No invented fallback: a configured metric always declares its
+        # direction, and a missing key must fail loudly instead of silently
+        # classifying with the wrong one.
+        hib = metric_cfg["higher_is_better"]
         idx = tier_idx(value, thresholds, hib)
         if idx == last_tier:
             critical.append(metric_name)
     return critical
 
 
-def _median_trend(trends: list[dict]) -> dict | None:
-    """Aggregate per-model trend dicts into a single median trend.
+def _median_trend(trends: list[dict], *, signed: bool) -> dict | None:
+    """Aggregate per-model trend dicts into one provider-level trend.
 
-    Direction is by majority vote; change is averaged.
+    Two conventions exist in ``compute_trends`` and this is the one place that
+    reconciles them:
+
+    - ``signed`` metrics (consistency/speed, from the sliding-median compare)
+      carry a sign-aware ``change``: negative always means degrading. The
+      aggregate reports the MEDIAN of those signed deltas and derives
+      ``direction`` from its sign, so the arrow and the printed number cannot
+      describe opposite movements. Averaging signed deltas while majority-voting
+      the direction printed the magnitude of a net improvement with a minus
+      arrow.
+    - magnitude metrics (reliability) carry a distance only. The aggregate keeps
+      the majority direction and reports the mean magnitude; the frontend takes
+      the sign from the direction for both paths, so they agree by construction.
+
+    ``data_points`` is the summed sample count of the contributing trend
+    windows, the same unit as the per-model field.
+
+    Returns None when no usable trend remains.
     """
     if not trends:
         return None
     improving = degrading = 0
-    total_change = 0.0
     valid = 0
+    samples = 0
     unit = trends[0].get("unit", "") if trends[0] else ""
+    changes: list[float] = []
     for t in trends:
         if not t.get("direction"):
             continue
@@ -1233,20 +1297,42 @@ def _median_trend(trends: list[dict]) -> dict | None:
             improving += 1
         elif t["direction"] == "degrading":
             degrading += 1
-        total_change += t.get("change") or 0
+        changes.append(t.get("change") or 0)
         valid += 1
+        samples += int(t.get("data_points") or 0)
     if not valid:
         return None
     is_int = unit in ("pts", "pp")
-    avg = total_change / valid
-    avg_change = round(avg) if is_int else round(avg, 1)
-    if improving > degrading:
-        direction = "improving"
-    elif degrading > improving:
-        direction = "degrading"
+
+    def _tidy(value: float) -> float:
+        return round(value) if is_int else round(value, 1)
+
+    if signed:
+        median = _median(changes)
+        if median > 0:
+            direction = "improving"
+        elif median < 0:
+            direction = "degrading"
+        else:
+            direction = "stable"
+        change = _tidy(median)
     else:
-        direction = "stable"
-    return {"direction": direction, "change": avg_change, "unit": unit, "data_points": valid}
+        if improving > degrading:
+            direction = "improving"
+        elif degrading > improving:
+            direction = "degrading"
+        else:
+            direction = "stable"
+        change = _tidy(_mean([abs(c) for c in changes]))
+    # data_points is a sample count at both levels: the provider aggregate
+    # carries the sum of the per-model trend windows behind it, never the
+    # number of contributing models (which has its own field, ``total``).
+    return {"direction": direction, "change": change, "unit": unit, "data_points": samples}
+
+
+# Score trends whose per-model ``change`` is sign-aware. Reliability ships a
+# magnitude (an absolute point delta), so it is aggregated by majority + mean.
+_SIGNED_TREND_METRICS = frozenset(("consistency_score", "speed_score"))
 
 
 _PROVIDER_SCORE_TRENDS = ("consistency_score", "speed_score", "reliability_score")
@@ -1259,9 +1345,10 @@ def compute_provider_summaries(
     """Compute per-provider aggregated summaries from model_cache.
 
     Returns {provider_name: {scores, trends, since_ts, counts, total}}.
-    scores are the median of per-model scores; trends are the median of
-    per-model score trends (consistency/speed/reliability only); since_ts
-    is the earliest trend window start across models; counts are
+    scores are the median of per-model scores; trends are the aggregate of
+    per-model score trends (see ``_median_trend``: median of signed deltas for
+    consistency/speed, majority direction with mean magnitude for reliability);
+    since_ts is the earliest trend window start across models; counts are
     {online, degraded, error}; total is the model count.
 
     pre_accumulated: if provided (from build_summary_response's main loop),
@@ -1274,7 +1361,7 @@ def compute_provider_summaries(
 
         grouped = {}
         for k, entry in model_cache.items():
-            pname = k.split("::")[0]
+            pname, _ = parse_model_key(k)
             if providers and pname not in providers:
                 continue
             if k in _archived_model_keys:
@@ -1324,7 +1411,7 @@ def compute_provider_summaries(
 
         agg_trends = {}
         for key, arr in zip(_PROVIDER_SCORE_TRENDS, (ct, st_t, rt), strict=False):
-            mt = _median_trend(arr)
+            mt = _median_trend(arr, signed=key in _SIGNED_TREND_METRICS)
             if mt:
                 agg_trends[key] = mt
 
@@ -1474,6 +1561,27 @@ def _compute_history_ranges_uncached(entry: dict) -> list[str]:
     return result
 
 
+def _status_projection(model_key: str, entry: dict) -> dict:
+    """The one current-status projection for every /api/metrics shape.
+
+    An archived model is a retained historical record, not a live endpoint: it
+    reports ``status: "unknown"`` and never exposes degradation or error
+    metadata. The collection, chart, and history builders all call this, so the
+    same model can never be ``unknown`` in one shape and ``error`` in another.
+    Non-archived models get just the cached status; their metadata is added by
+    the collection builder, which owns the field set.
+    """
+    from backend.state import _archived_model_keys
+
+    if model_key in _archived_model_keys:
+        projected = {"status": "unknown", "archived": True}
+        source = _archived_model_keys.get(model_key)
+        if source:
+            projected["archived_by"] = source
+        return projected
+    return {"status": entry.get("status", "unknown")}
+
+
 def build_summary_response(providers: list[str] | None = None, detail_providers: list[str] | None = None, include_card_buckets: bool = False) -> dict:
     """Build collection-mode metrics response (no history arrays).
 
@@ -1488,15 +1596,16 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
     detail_providers=[] for summaries-only (no per-model data at all).
     last_success_test is excluded - not used by cards or modal.
     """
-    from backend.state import TEST_AUDIT, TEST_BENCHMARK, TEST_HEALTH, TEST_PROBE, _archived_model_keys, model_cache
+    from backend.state import TEST_AUDIT, TEST_BENCHMARK, TEST_HEALTH, TEST_PROBE, model_cache
 
     safe = {}
     model_filter = detail_providers if detail_providers is not None else providers
     skip_models = detail_providers is not None and not detail_providers
     provider_accum: dict[str, list[tuple[dict, dict | None]]] = {}
     for k, entry in list(model_cache.items()):
-        pname = k.split("::")[0]
-        is_archived = k in _archived_model_keys
+        pname, _ = parse_model_key(k)
+        projection = _status_projection(k, entry)
+        is_archived = bool(projection.get("archived"))
         in_provider_filter = not providers or pname in providers
         in_model_filter = not model_filter or pname in model_filter
         scores = cached_range_scores(entry) if (in_model_filter and not skip_models) or in_provider_filter else None
@@ -1508,7 +1617,7 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
         if is_archived:
             lt = {k: v for k, v in lt.items() if k != "degraded"}
         d = {
-            "status": "unknown" if is_archived else entry.get("status", "unknown"),
+            "status": projection["status"],
             "testing": False if is_archived else bool(entry.get("testing_benchmark") or entry.get("testing_health") or entry.get("testing_audit") or entry.get("testing_probe")),
             "uptime_pct": entry.get("uptime_pct"),
             "last_benchmark_epoch": entry.get("last_benchmark_epoch"),
@@ -1529,10 +1638,7 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
             "last_audit_epoch": entry.get("last_audit_epoch"),
         }
         if is_archived:
-            d["archived"] = True
-            src = _archived_model_keys.get(k)
-            if src:
-                d["archived_by"] = src
+            d.update({key: projection[key] for key in ("archived", "archived_by") if key in projection})
         he = entry.get("last_health_error")
         if he is not None and not is_archived:
             d["health_error"] = he
@@ -1574,6 +1680,9 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
     entry = model_cache.get(model_key)
     if not entry:
         return {"error": "Model not found"}, 404
+
+    projection = _status_projection(model_key, entry)
+    is_archived = bool(projection.get("archived"))
 
     now = time.time()
     data_start = entry.get("first_ts_epoch") or 0
@@ -1672,7 +1781,7 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
             _attach_cross_ttft(bucket_data, model_key, since_val, data_until, bucket_width, detail, "health", db)
 
     # Remove buckets without the primary metric for this view
-    bucket_data = _filter_no_primary(bucket_data, view if not is_health_view else "health")
+    bucket_data = _filter_no_primary(bucket_data)
 
     # Strip internal bucket fields before sending to client
     for b in bucket_data:
@@ -1680,23 +1789,25 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
 
     result = {
         "model_key": model_key,
-        "status": entry.get("status", "unknown"),
+        "status": projection["status"],
         "uptime_pct": entry.get("uptime_pct"),
         "scores": scores,
         "range_start": since,
         "buckets": bucket_data,
     }
+    if is_archived:
+        result.update({key: projection[key] for key in ("archived", "archived_by") if key in projection})
     ds = entry.get("degraded_source")
-    if ds is not None:
+    if ds is not None and not is_archived:
         result["degraded_source"] = ds
     dgs = entry.get("degraded_since")
-    if dgs is not None:
+    if dgs is not None and not is_archived:
         result["degraded_since"] = dgs
     tds = entry.get("tps_degraded_since")
-    if tds is not None:
+    if tds is not None and not is_archived:
         result["tps_degraded_since"] = tds
     ttftds = entry.get("ttft_degraded_since")
-    if ttftds is not None:
+    if ttftds is not None and not is_archived:
         result["ttft_degraded_since"] = ttftds
     if detail == "modal":
         result["trends"] = ui_trends(trends)
@@ -1735,6 +1846,7 @@ def build_history_response(model_key: str, before: float | None = None,
     entry = model_cache.get(model_key)
     if not entry:
         return {"error": "Model not found"}, 404
+    projection = _status_projection(model_key, entry)
 
     cap = min(limit, c.history_query_limit)
     # finals_only stays False: the history table is a diagnostic log and shows
@@ -1754,11 +1866,17 @@ def build_history_response(model_key: str, before: float | None = None,
             row.pop("provider", None)
         row.pop("model_key", None)
 
-    return {
+    response = {
         "provider": provider_name,
         "has_more": has_more,
         "history": history,
     }
+    # An archived model has no live status; the envelope carries the same
+    # unknown/archived projection as the collection and chart shapes. The rows
+    # themselves are untouched historical measurements, not current status.
+    if projection.get("archived"):
+        response.update({key: projection[key] for key in ("status", "archived", "archived_by") if key in projection})
+    return response
 
 
 _MODEL_INFO_SUMMARY_FIELDS = (

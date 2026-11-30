@@ -6,7 +6,7 @@ import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsibl
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
-import { api, fetchModelInfoDetail } from './api.js';
+import { api, fetchModelInfoDetail, HISTORY_PAGE_SIZE } from './api.js';
 import { registerTextTip, clearTips } from './tooltips.js';
 import {
   _sinceForRange, _rangeLabel, _updateRangeUI,
@@ -29,13 +29,17 @@ import {
   resetHistoryState, resetHistoryForOpen, _syncHistoryOrder,
   getHistoryTab, _setHistoryTab, getBenchmarkHistory, getHealthTableRows,
 } from './modal-history.js';
-import { HISTORY_PAGE_SIZE } from './api.js';
 
 setHistFetchFn(_fetchInitialHistory);
 setModalBucketsFn(b => { _modalBuckets = b; });
 setModalInfoHTMLFn((entry, data) => _modalInfoHTML(entry, data));
 
-function _modalTitleHTML(entry) {
+// The h2's content must be phrasing content only: a <div> is invalid inside a
+// heading, and with no separator the accessible name ran the display name and
+// the model id together ("…Flashdeepseek-v4.1-flash"). The id line is a
+// `display:block` span; "model id:" is a visually hidden label that supplies
+// the one separator between the two parts.
+export function _modalTitleHTML(entry) {
   const logo = state.providerLogos[entry.provider] || '';
   const url = state.providerUrls[entry.provider] || '';
   const title = state.providerTitles[entry.provider] || '';
@@ -53,7 +57,7 @@ function _modalTitleHTML(entry) {
   } else {
     provider = providerName(entry.provider, url, pCls, logo, title);
   }
-  return `<span class="flex items-center whitespace-nowrap">${provider} <span class="text-text-faint mx-1">&middot;</span> <span class="text-text-secondary">${esc(entry.name)}</span></span><div class="text-xs font-mono text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap">${esc(entry.model_id)}</div>`;
+  return `<span class="flex items-center whitespace-nowrap">${provider} <span class="text-text-faint mx-1">&middot;</span> <span class="text-text-secondary">${esc(entry.name)}</span></span><span class="block text-xs font-mono text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap"><span class="visually-hidden">model id: </span>${esc(entry.model_id)}</span>`;
 }
 
 let _dataAgeSec = 0;
@@ -390,6 +394,14 @@ function _modalInfoHTML(entry, data) {
 
 let _returnFocusEl = null;
 
+// The scroll container is static markup in index.html, so it keeps the previous
+// model's offset across opens. Every rebuild of #modal-body (and the deferred
+// history slot) goes through here so a new model always opens at the top.
+function _resetModalScroll() {
+  const ms = document.getElementById('modal-scroll');
+  if (ms) ms.scrollTop = 0;
+}
+
 export function openModal(key) {
   logDebug(logTag('Modal', '→', 'Open', key));
   _returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -481,6 +493,7 @@ export function openModal(key) {
     <div class="mb-5 relative shrink-0 h-[300px]"><canvas id="modal-chart" class="w-full h-full"></canvas>${chartPhHTML('modal-chart')}</div>
     <div id="modal-deferred"></div>
   `;
+  _resetModalScroll();
 
   const openId = entry.id;
   requestAnimationFrame(() => {
@@ -573,6 +586,9 @@ export function openModal(key) {
     _bindSortHeaders();
     const ms = document.getElementById('modal-scroll');
     if (ms && !ms._modelInfoBound) { ms.addEventListener('click', e => { const btn = e.target.closest('[data-section="model-info"] > .acc-btn, [data-section="raw-measurements"] > .acc-btn, [data-section="audit-results"] > .acc-btn'); if (btn) _toggleCollapsible(btn); const errLink = e.target.closest('[data-expand-err]'); if (errLink) { const el = document.getElementById(errLink.dataset.expandErr); if (el) el.classList.toggle('hidden'); e.preventDefault(); } }); ms._modelInfoBound = true; }
+    // The deferred history slot replaced content after the first reset; the
+    // offset must still be the top of the new model's body.
+    _resetModalScroll();
   });
 
   _loadChartJS().then(() => {

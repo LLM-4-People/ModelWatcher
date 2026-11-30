@@ -108,7 +108,7 @@ pending[0].resolve({ buckets: [{ key: 'tps' }, { key: 'ttft' }] });
 await tick();
 assert.equal(globalThis.__chart._view, 'health', 'stale speed response repainted the chart');
 assert.deepEqual(globalThis.__chart.datasets, health, 'stale datasets replaced the health view');
-assert.equal(R.isRangeLoading(), false);
+assert.ok(PILLS.every(p => !p.classList.contains('loading')), 'a settled fetch left a pill loading');
 console.log('stale view ok');
 """)
 
@@ -142,6 +142,10 @@ console.log('history extent ok');
 def test_range_loading_clears_when_a_fetch_is_superseded(tmp_path):
     """Regression: the superseding fetch bumped the sequence and returned early
     while the backend was down, so no exit path cleared the loading class."""
+    ranges = _read("modal-ranges.js")
+    assert "isRangeLoading" not in ranges, "a test-only loading helper is back"
+    assert "function _syncRangeLoading()" in ranges
+
     _run_node(tmp_path, r"""
 const R = await import('./modal-ranges.mjs');
 R.setOpenModelKey('m');
@@ -149,13 +153,12 @@ localStorage.setItem('mw_chart_view', 'speed');
 R._fetchForRange('m', '7d', 'speed');
 R._fetchForRange('m', '1h', 'speed');
 assert.equal(pending.length, 2);
+assert.ok(PILLS.every(p => p.classList.contains('loading')), 'an in-flight fetch is not visible on the range pills');
 pending[1].reject(new Error('backend down'));
 await tick();
-assert.equal(R.isRangeLoading(), true, 'the first fetch is still outstanding');
-assert.ok(PILLS.every(p => p.classList.contains('loading')));
+assert.ok(PILLS.every(p => p.classList.contains('loading')), 'the remaining fetch lost its visible loading state');
 pending[0].resolve({ buckets: [] });
 await tick();
-assert.equal(R.isRangeLoading(), false, 'loading stayed on after the last fetch settled');
 assert.ok(PILLS.every(p => !p.classList.contains('loading')), 'a pill kept the loading class');
 console.log('loading ok');
 """)

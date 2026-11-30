@@ -53,7 +53,11 @@ MUTED = (148, 163, 184)
 TILE_RADIUS_RATIO = 0.22
 MARK_WIDTH_RATIO = 0.90
 MASKABLE_SAFE_RATIO = 0.80
-DESCRIPTION = "Live stats & benchmarks for AI models"
+# The card tagline (social card, README banner, GitHub card). This constant is
+# its only owner: `docs/BRAND.md` quotes it and `check_brand_assets.py` fails if
+# the two disagree. It is *not* `app.description` — that is the deployment's
+# plain meta description (config/app.yaml), which is allowed to differ.
+TAGLINE = "Live stats & benchmarks for AI models"
 WORDMARK = "ModelWatcher"
 
 
@@ -324,7 +328,7 @@ def _wordmark(canvas: Image.Image, x: float, baseline: float, size: float,
     rule_y = baseline + 18 * unit
     draw.rectangle([x, rule_y, x + 120 * unit, rule_y + 2 * unit],
                    fill=(*CYAN, 170))
-    draw.text((x, baseline + 60 * unit), DESCRIPTION,
+    draw.text((x, baseline + 60 * unit), TAGLINE,
               font=ImageFont.truetype(fonts[400], description_size),
               fill=(*MUTED, 255), anchor="ls")
 

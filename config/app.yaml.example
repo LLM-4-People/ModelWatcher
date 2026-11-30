@@ -7,7 +7,8 @@ app:
   description: "Real-time LLM API monitoring dashboard"
   # Enable uvicorn --reload (hot-reload backend on file change). Disable in production.
   debug: true
-  # URL prefix for frontend assets (requires server restart - not hot-reloadable)
+  # URL prefix for frontend assets. Startup-only: a config reload that changes
+  # this value keeps the startup prefix and logs a restart-required warning.
   static_url_prefix: "/frontend"
   # Logging verbosity: "debug" | "info" | "warning" | "error"
   # Controls both backend Python logs and browser console output.
@@ -112,6 +113,11 @@ metrics:
   write_batch_interval: 2.0
   # Maximum buffered results before triggering an immediate flush
   write_batch_max_buffer: 200
+  # Hard capacity bound for the write batcher: buffered rows plus rows a flush
+  # has taken but not committed. At the cap new results are written
+  # synchronously (and fail loudly if the store cannot accept them) instead of
+  # growing memory without limit. Must be >= write_batch_max_buffer.
+  write_batch_max_pending: 1000
 
 # Auto-archive: automatically archive models/providers that have been offline
 # (error status) for a continuous period. Shares the same archive mechanism
@@ -139,8 +145,9 @@ stalls:
 
 # WebSocket settings
 websocket:
-  # Protocol-level WS ping/pong is configured via uvicorn CLI flags
-  # (--ws-ping-interval, --ws-ping-timeout) - see Dockerfile
+  # Protocol-level WS ping/pong is owned by the Dockerfile ENV block
+  # (UVICORN_WS_PING_INTERVAL / UVICORN_WS_PING_TIMEOUT); uvicorn and the
+  # __main__ runner read those names. Do not restate the values here.
   # Empty list = all origins allowed (not recommended for production)
   allowed_origins:
     - *site_url

@@ -4,7 +4,7 @@
 import { state, _NOTIF_OPTS, LS } from './state.js';
 import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, BP_SM, setText, setHTML, collapsibleHTML, toggleCollapsible } from './utils.js';
 import { TIER_TEXT, TIER_BG, timeAgo } from './format.js';
-import { api } from './api.js';
+import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
 import { openModal } from './modal-loader.js';
 import { buildNotifPrefs, syncWSPrefs } from './prefs.js';
@@ -1097,11 +1097,14 @@ export async function initPush() {
         try {
           // client_id only: a push endpoint is a bearer capability and must
           // never appear in a query string (logs, proxies, browser history).
-          const v = await api(`/api/push/validate?client_id=${encodeURIComponent(_getClientId())}`);
-          if (v?.valid) {
+          // Only an explicit 200 {valid:false} is a definitive answer; a 304,
+          // 429, 5xx or transport failure leaves the subscription untouched and
+          // a later page load retries the validate.
+          const action = pushValidateAction(await validatePushSubscription(_getClientId()));
+          if (action === 'resync') {
             logDebug(logTag('Push', '←', 'Validate', 'valid - resyncing'));
             shouldPost = true;
-          } else {
+          } else if (action === 'unsubscribe') {
             logError(logTag('Push', '←', 'Stale'), new Error('not registered on server'));
             state._pushExpired = true;
             const deadEndpoint = sub.endpoint;
@@ -1110,6 +1113,8 @@ export async function initPush() {
             window._pushSub = null;
             if (deadEndpoint) try { await api('/api/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint: deadEndpoint }) }); } catch (e) { logDebug(logTag('Push', '←', 'DeleteDead'), e); }
             _updateBellIcon();
+          } else {
+            logInfo(logTag('Push', '←', 'Validate', 'unknown - keeping subscription'));
           }
         } catch (e) { logError(logTag('Push', '←', 'Error', 'Validation'), e); }
         if (shouldPost && sub) {
@@ -1244,8 +1249,15 @@ export async function initPush() {
     if (!sub) { logDebug(logTag('Push', '←', 'ActiveCheck', 'no sub after refresh')); return false; }
     try {
       // client_id only: never put the push endpoint (a bearer capability) in a URL.
-      const v = await api(`/api/push/validate?client_id=${encodeURIComponent(_getClientId())}`);
-      if (!v || !v.valid) {
+      // An unknown outcome (304/429/5xx/network/backend-down) is not evidence
+      // that the subscription is dead: report what is known locally and leave it
+      // for the next load to re-check.
+      const action = pushValidateAction(await validatePushSubscription(_getClientId()));
+      if (action === 'keep') {
+        logInfo(logTag('Push', '←', 'ActiveCheck', 'validate unknown - keeping subscription'));
+        return true;
+      }
+      if (action === 'unsubscribe') {
         state._pushExpired = true;
         const deadEndpoint = sub.endpoint;
         try { await sub.unsubscribe(); } catch (e) { logError(logTag('Push', '←', 'Error', 'Unsubscribe'), e); }

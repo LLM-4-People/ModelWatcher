@@ -153,6 +153,8 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for local setup, project structur
 
 **Observability** - All backend logging goes through the `log` logger and `log_error()` in `backend/state.py`. Browser errors go through `logError()` and are reported to `POST /api/client-error`.
 
+**Quality** - The audit record, fix approach, and verification gate are in [docs/QUALITY.md](docs/QUALITY.md).
+
 ## PWA and notifications
 
 ModelWatcher is an installable progressive web app (PWA):

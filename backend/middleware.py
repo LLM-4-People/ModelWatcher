@@ -110,8 +110,80 @@ class ConnectionLimiterMiddleware:
             self._active -= 1
 
 
+# ── Response headers: the single owner ──────────────────────────────────────
+#
+# Every response the app emits gets its cache policy and security headers here.
+# SecurityHeadersMiddleware applies this to the ASGI response it wraps; main.py's
+# global exception handler applies the same function to the 500 that Starlette's
+# ServerErrorMiddleware emits OUTSIDE that middleware, so an unhandled error
+# cannot ship without nosniff / frame-options / referrer-policy / no-cache.
+
+_CACHE_IMMUTABLE = b"public, max-age=31536000, immutable"
+_CACHE_STATIC_ASSET = b"public, max-age=2592000"
+_CACHE_REVALIDATE = b"no-cache"
+_CACHE_PRIVATE = b"no-cache, private"
+
+
+def _cache_policy(path: str, query_string: bytes = b"") -> bytes:
+    """Per-path cache policy: hashed assets immutable, API private, rest revalidate."""
+    has_version = query_string.startswith(b"v=")
+    if path.startswith(st.c.static_url_prefix + "/"):
+        if path == f"{st.c.static_url_prefix}/manifest.json":
+            return _CACHE_REVALIDATE
+        if has_version:
+            return _CACHE_IMMUTABLE
+        if path.endswith((".js", ".mjs", ".css")):
+            return _CACHE_REVALIDATE
+        return _CACHE_STATIC_ASSET
+    if path in ("/", "/sw.js"):
+        return _CACHE_REVALIDATE
+    if path.startswith("/api/"):
+        return _CACHE_PRIVATE
+    return _CACHE_REVALIDATE
+
+
+def _csp(nonce: str) -> str:
+    return (
+        f"default-src 'self'; "
+        f"script-src 'self' 'nonce-{nonce}'; "
+        f"style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data:; "
+        f"connect-src 'self'; "
+        f"font-src 'self'; "
+        f"manifest-src 'self'; "
+        f"worker-src 'self'; "
+        f"object-src 'none'; "
+        f"frame-ancestors 'self'; "
+        f"base-uri {c.site_url};"
+    )
+
+
+def apply_security_headers(headers, *, path: str, query_string: bytes = b"",
+                           status_code: int = 200, nonce: str = ""):
+    """Return ASGI header pairs with the cache policy and security headers applied.
+
+    ``headers`` is an iterable of ``[name, value]`` byte pairs (the ASGI shape).
+    Existing cache-control/pragma/expires values are replaced so exactly one
+    policy can apply. Error responses (status >= 400) always revalidate, so a
+    404 or 500 is never cached. A non-empty ``nonce`` adds the CSP for HTML/SW.
+    """
+    effective_cache = _CACHE_REVALIDATE if status_code >= 400 else _cache_policy(path, query_string)
+    out = [h for h in headers
+           if h[0] != b"cache-control" and h[0] != b"pragma" and h[0] != b"expires"]
+    out.append([b"cache-control", effective_cache])
+    if effective_cache not in (_CACHE_IMMUTABLE, _CACHE_STATIC_ASSET):
+        out.append([b"pragma", b"no-cache"])
+        out.append([b"expires", b"0"])
+    out.append([b"x-content-type-options", b"nosniff"])
+    out.append([b"x-frame-options", b"SAMEORIGIN"])
+    out.append([b"referrer-policy", b"strict-origin-when-cross-origin"])
+    if nonce:
+        out.append([b"content-security-policy", _csp(nonce).encode()])
+    return out
+
+
 class SecurityHeadersMiddleware:
-    """ASGI middleware adding security headers, per-path cache policy, and CSP.
+    """ASGI middleware applying the shared header policy to every response.
 
     Differentiates cache policy by path: hashed assets (?v=) are immutable,
     JS/CSS revalidate, images long-cached, API routes private/no-cache.
@@ -120,29 +192,9 @@ class SecurityHeadersMiddleware:
     SW responses. Only intercepts http.response.start - WebSocket
     upgrades pass through untouched.
     """
-    _CACHE_IMMUTABLE = b"public, max-age=31536000, immutable"
-    _CACHE_STATIC_ASSET = b"public, max-age=2592000"
-    _CACHE_REVALIDATE = b"no-cache"
-    _CACHE_PRIVATE = b"no-cache, private"
 
     def __init__(self, app):
         self.app = app
-
-    def _cache_policy(self, path: str, query_string: bytes = b"") -> bytes:
-        has_version = query_string.startswith(b"v=")
-        if path.startswith(st.c.static_url_prefix + "/"):
-            if path == f"{st.c.static_url_prefix}/manifest.json":
-                return SecurityHeadersMiddleware._CACHE_REVALIDATE
-            if has_version:
-                return SecurityHeadersMiddleware._CACHE_IMMUTABLE
-            if path.endswith((".js", ".mjs", ".css")):
-                return SecurityHeadersMiddleware._CACHE_REVALIDATE
-            return SecurityHeadersMiddleware._CACHE_STATIC_ASSET
-        if path in ("/", "/sw.js"):
-            return SecurityHeadersMiddleware._CACHE_REVALIDATE
-        if path.startswith("/api/"):
-            return SecurityHeadersMiddleware._CACHE_PRIVATE
-        return SecurityHeadersMiddleware._CACHE_REVALIDATE
 
     async def __call__(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket"):
@@ -154,38 +206,16 @@ class SecurityHeadersMiddleware:
         needs_csp = path in ("/", "/sw.js")
         nonce = secrets.token_urlsafe(16) if needs_csp else ""
         scope.setdefault("state", {})["csp_nonce"] = nonce
-        cache_header = self._cache_policy(path, query_string)
 
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
-                status_code = message.get("status", 200)
-                # Never cache error responses - prevents 404s from being cached for 30 days
-                effective_cache = b"no-cache" if status_code >= 400 else cache_header
-                headers = list(message.get("headers", []))
-                headers = [h for h in headers if h[0] != b"cache-control" and h[0] != b"pragma" and h[0] != b"expires"]
-                headers.append([b"cache-control", effective_cache])
-                if effective_cache not in (self._CACHE_IMMUTABLE, self._CACHE_STATIC_ASSET):
-                    headers.append([b"pragma", b"no-cache"])
-                    headers.append([b"expires", b"0"])
-                headers.append([b"x-content-type-options", b"nosniff"])
-                headers.append([b"x-frame-options", b"SAMEORIGIN"])
-                headers.append([b"referrer-policy", b"strict-origin-when-cross-origin"])
-                if needs_csp:
-                    csp = (
-                        f"default-src 'self'; "
-                        f"script-src 'self' 'nonce-{nonce}'; "
-                        f"style-src 'self' 'unsafe-inline'; "
-                        f"img-src 'self' data:; "
-                        f"connect-src 'self'; "
-                        "font-src 'self'; "
-                        f"manifest-src 'self'; "
-                        f"worker-src 'self'; "
-                        f"object-src 'none'; "
-                        f"frame-ancestors 'self'; "
-                        f"base-uri {c.site_url};"
-                    )
-                    headers.append([b"content-security-policy", csp.encode()])
-                message["headers"] = headers
+                message["headers"] = apply_security_headers(
+                    message.get("headers", []),
+                    path=path,
+                    query_string=query_string,
+                    status_code=message.get("status", 200),
+                    nonce=nonce,
+                )
             await send(message)
 
         try:

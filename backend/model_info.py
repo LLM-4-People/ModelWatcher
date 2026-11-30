@@ -612,6 +612,25 @@ def _build_headers(api_key: str, custom_headers: dict | None = None) -> dict:
     return headers
 
 
+def _metadata_timeout() -> float:
+    """The one owner of the metadata request budget.
+
+    ``server.http_connect_timeout`` governs every listing, detail, Ollama, and
+    HuggingFace request; no call site gets to invent a budget of its own.
+    """
+    return st.c.http_connect_timeout
+
+
+async def _metadata_get(client, url: str, timeout: float, **kwargs):
+    """The only place a metadata GET sets its timeout."""
+    return await client.get(url, timeout=timeout, **kwargs)
+
+
+async def _metadata_post(client, url: str, timeout: float, **kwargs):
+    """The only place a metadata POST sets its timeout."""
+    return await client.post(url, timeout=timeout, **kwargs)
+
+
 _ALT_LIST_ENDPOINTS = {
     "ollama": ["/api/tags"],
 }
@@ -631,7 +650,7 @@ def _detect_provider_tag(api_url: str) -> str:
 
 async def _fetch_list_endpoint(client, url: str, headers: dict, timeout: float) -> list[dict]:
     try:
-        resp = await client.get(url, headers=headers, timeout=timeout)
+        resp = await _metadata_get(client, url, timeout, headers=headers)
         if resp.status_code != 200:
             return []
         data = resp.json()
@@ -680,7 +699,7 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
     root_url = base_url.rsplit("/v1", 1)[0] if "/v1" in base_url else base_url
     headers = _build_headers(api_key, provider_cfg.get("headers"))
     client = st.get_http_client()
-    timeout = st.c.http_connect_timeout
+    timeout = _metadata_timeout()
 
     urls_to_try = []
     if custom_models_url:
@@ -746,7 +765,7 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
             model_id = entry["model_id"]
             if model_id not in result and model_id not in seen_ids:
                 continue
-            detail = await _fetch_model_detail(provider_cfg, model_id)
+            detail = await _fetch_model_detail(provider_cfg, model_id, timeout)
             if detail:
                 existing = result.get(model_id, {})
                 for k, v in detail.items():
@@ -763,8 +782,9 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
             if model_id not in seen_ids:
                 continue
             try:
-                resp = await client.post(ollama_show_url, headers=headers, timeout=10,
-                                         json={"model": model_id, "verbose": True})
+                resp = await _metadata_post(client, ollama_show_url, timeout,
+                                            headers=headers,
+                                            json={"model": model_id, "verbose": True})
                 if resp.status_code == 200:
                     show_data = resp.json()
                     if isinstance(show_data, dict):
@@ -843,8 +863,8 @@ async def _fetch_per_model_details(client, base_url: str, headers: dict,
                 return
         try:
             async with sem:
-                resp = await client.get(f"{base_url}/models/{model_id}",
-                                         headers=headers, timeout=10)
+                resp = await _metadata_get(client, f"{base_url}/models/{model_id}",
+                                           timeout, headers=headers)
             if resp.status_code != 200:
                 return
             data = resp.json()
@@ -865,7 +885,7 @@ async def _fetch_per_model_details(client, base_url: str, headers: dict,
     await asyncio.gather(*[_fetch_one(mid) for mid in registered_ids])
 
 
-async def _fetch_model_detail(provider_cfg: dict, model_id: str) -> dict | None:
+async def _fetch_model_detail(provider_cfg: dict, model_id: str, timeout: float) -> dict | None:
     detail_url_template = provider_cfg.get("model_info_url")
     if not detail_url_template:
         return None
@@ -876,8 +896,8 @@ async def _fetch_model_detail(provider_cfg: dict, model_id: str) -> dict | None:
 
     try:
         client = st.get_http_client()
-        resp = await client.post(url, headers=headers, timeout=10,
-                                 json={"model": model_id})
+        resp = await _metadata_post(client, url, timeout,
+                                    headers=headers, json={"model": model_id})
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -1055,11 +1075,13 @@ def clear_hf_cache():
     _hf_prefix_hint.clear()
 
 
-async def _fetch_hf_model(model_id: str) -> dict | None:
+async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
     url = _HF_MODEL_URL.format(model_id=model_id)
     try:
         client = st.get_http_client()
-        resp = await client.get(url, timeout=10, headers={"Accept": "application/json"}, follow_redirects=True)
+        resp = await _metadata_get(client, url, timeout,
+                                   headers={"Accept": "application/json"},
+                                   follow_redirects=True)
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -1119,9 +1141,10 @@ async def _fetch_hf_model(model_id: str) -> dict | None:
             if not has_config:
                 return None
             try:
-                resp = await client.get(
+                resp = await _metadata_get(
+                    client,
                     f"https://huggingface.co/{model_id}/raw/main/config.json",
-                    timeout=10, follow_redirects=True)
+                    timeout, follow_redirects=True)
                 if resp.status_code != 200:
                     return None
                 cfg = resp.json()
@@ -1134,9 +1157,10 @@ async def _fetch_hf_model(model_id: str) -> dict | None:
             if "tokenizer" in result:
                 return None
             try:
-                resp = await client.get(
+                resp = await _metadata_get(
+                    client,
                     f"https://huggingface.co/{model_id}/raw/main/tokenizer_config.json",
-                    timeout=10, follow_redirects=True)
+                    timeout, follow_redirects=True)
                 if resp.status_code != 200:
                     return None
                 tok_cfg = resp.json()
@@ -1147,9 +1171,10 @@ async def _fetch_hf_model(model_id: str) -> dict | None:
 
         async def _fetch_readme():
             try:
-                resp = await client.get(
+                resp = await _metadata_get(
+                    client,
                     _HF_README_URL.format(model_id=model_id),
-                    timeout=10, follow_redirects=True)
+                    timeout, follow_redirects=True)
                 if resp.status_code != 200:
                     return None
                 return _extract_readme_description(resp.text)
@@ -1202,7 +1227,7 @@ async def _fetch_hf_model(model_id: str) -> dict | None:
         return None
 
 
-async def _search_hf_models(model_id: str) -> str | None:
+async def _search_hf_models(model_id: str, timeout: float) -> str | None:
     search_name = model_id.rsplit("/", 1)[-1] if "/" in model_id else model_id
     mid_tokens = {t for t in _tokenize(search_name) if len(t) >= 3}
     if not mid_tokens:
@@ -1211,8 +1236,8 @@ async def _search_hf_models(model_id: str) -> str | None:
     try:
         client = st.get_http_client()
         params = {"search": search_name, "sort": "downloads", "direction": "-1", "limit": "10"}
-        resp = await client.get(_HF_SEARCH_URL, params=params, timeout=10,
-                                headers={"Accept": "application/json"})
+        resp = await _metadata_get(client, _HF_SEARCH_URL, timeout, params=params,
+                                   headers={"Accept": "application/json"})
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -1241,7 +1266,7 @@ async def _search_hf_models(model_id: str) -> str | None:
         return None
 
 
-async def _fetch_hf_for_model(model_id: str, existing: dict | None = None,
+async def _fetch_hf_for_model(model_id: str, timeout: float, existing: dict | None = None,
                               hf_id_override: str | None = None) -> dict | None:
     existing = existing or {}
     needs_any = any(k not in existing or existing.get(k) is None for k in _HF_FIELDS)
@@ -1264,13 +1289,13 @@ async def _fetch_hf_for_model(model_id: str, existing: dict | None = None,
 
     result = None
     if hf_id_override:
-        result = await _fetch_hf_model(hf_id_override)
+        result = await _fetch_hf_model(hf_id_override, timeout)
 
     if not result:
         candidates = _hf_candidates(model_id)
         quant_result = None
         for candidate in candidates:
-            candidate_result = await _fetch_hf_model(candidate)
+            candidate_result = await _fetch_hf_model(candidate, timeout)
             if not candidate_result:
                 continue
             if candidate_result.get("quantization") and len(candidates) > 1:
@@ -1287,9 +1312,9 @@ async def _fetch_hf_for_model(model_id: str, existing: dict | None = None,
                     result[k] = v
 
     if not result:
-        hf_id = await _search_hf_models(_strip_colon_suffixes(model_id))
+        hf_id = await _search_hf_models(_strip_colon_suffixes(model_id), timeout)
         if hf_id:
-            result = await _fetch_hf_model(hf_id)
+            result = await _fetch_hf_model(hf_id, timeout)
 
     if result:
         _hf_canonical_cache[cache_key] = result
@@ -1322,12 +1347,14 @@ async def _enrich_hf(entries: list[dict], fields: frozenset) -> int:
     """
     import backend.db as db
     sem = asyncio.Semaphore(_FETCH_CONCURRENCY)
+    timeout = _metadata_timeout()
 
     async def _fetch_one(entry):
         cached = st.model_info_cache.get(entry["id"], {})
         async with sem:
             hf_result = await _fetch_hf_for_model(
                 entry["model_id"],
+                timeout,
                 existing=cached,
                 hf_id_override=entry.get("hf_id"),
             )

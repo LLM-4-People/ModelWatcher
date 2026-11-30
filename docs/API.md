@@ -10,8 +10,8 @@ ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation 
 
 - **Base URL**: The host and port the server is bound to (e.g. `http://localhost:8080`).
 - **Content type**: All request and response bodies are `application/json`.
-- **Error format**: All errors return `{"error": "<message>"}` - including 422 validation errors and 404s. No `{"detail": [...]}` format is used anywhere.
-- **Rate limiting**: Several endpoints are rate-limited (configured in `app.yaml` under `notifications.rate_limits`). Rate-limited responses return HTTP 429.
+- **Error format**: All errors return `{"error": "<message>"}` - including 422 validation errors and 404s. No `{"detail": [...]}` format is used anywhere. The served OpenAPI document declares that same object (the `ErrorResponse` component, `{"error": string}`) for every operation's 422, so generated clients parse the real shape.
+- **Rate limiting**: Several endpoints are rate-limited (configured in `app.yaml` under `notifications.rate_limits`). Rate-limited responses return HTTP 429 with the same `{"error": "<message>"}` body.
 
 ## Table of contents
 
@@ -56,23 +56,24 @@ Get model metrics and chart data. Operates in two modes:
 |-----------|------|----------|---------|------|-------------|
 | `model` | string | no | - | - | Model key (`Provider::model_id`). Triggers single-model mode. Max 256 chars. |
 | `type` | string | no | none (collection mode) | `card`, `modal`, `history` | Response type; requires `model`. Without `model`, omitting `type` selects collection mode and supplying any `type` is a 400. Defaults to `card` when `model` is present. |
-| `since` | number | no | - | - | Unix epoch (float) - only results at or after this timestamp. |
-| `until` | number | no | - | - | Unix epoch (float) - only results before this timestamp. |
-| `before` | number | no | - | - | Unix epoch (float) - history pagination cursor (return rows before this timestamp). |
-| `before_id` | integer | no | - | - | Row id of the last row on the previous history page (its `row_id`), used with `before` so rows sharing a timestamp never skip or repeat. Pagination requires a time-ordered `sort`; any other sort with a cursor returns 400. |
+| `since` | number | no | - | - | Unix epoch (float) - only results at or after this timestamp. Non-numeric, negative, or non-finite values return 422 (FastAPI is the only parser). |
+| `until` | number | no | - | - | Unix epoch (float) - only results before this timestamp. Non-numeric, negative, or non-finite values return 422. |
+| `before` | number | no | - | - | Unix epoch (float) - history pagination cursor (return rows before this timestamp). Non-numeric, negative, or non-finite values return 422. |
+| `before_id` | integer | no | - | >= 1 | Row id of the last row on the previous history page (its `row_id`), used with `before` so rows sharing a timestamp never skip or repeat. Pagination requires a time-ordered `sort`; any other sort with a cursor returns 400. Values below 1 return 422. |
 | `buckets` | integer | no | 20 | 1-500 | Number of chart buckets for `card`/`modal` types (single-model mode). Values outside 1-500 return 422. |
-| `test_type` | string | no | `benchmark` | `benchmark`, `health` | Filter chart data by test type. `type=card` supports `benchmark` only; `test_type=health` requires `type=modal` (otherwise 400). |
-| `view` | string | no | `speed` | `speed`, `consistency`, `scores`, `health` | Chart view for `card`/`modal` types. Card charts support only `speed`, `consistency`, and `scores`; `health` is modal-only (otherwise 400). |
+| `test_type` | string | no | `benchmark` | `benchmark`, `health` | Filter chart/history data by test type. `type=card` supports `benchmark` only; `modal` and `history` accept both (the modal Health tab reads health history). |
+| `view` | string | no | `speed` | `speed`, `consistency`, `scores`, `health` | Chart view for `card`/`modal` types. Card charts support only `speed`, `consistency`, and `scores`; `health` is modal-only and requires `test_type=health` (otherwise 400). |
 | `providers` | string | no | - | - | Comma-separated provider names to filter collection-mode results. Max 512 chars. |
 | `detail_providers` | string | no | - | - | Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only. |
 | `card_buckets` | string | no | - | `1` | Set to `1` to include pre-computed card chart buckets in collection-mode response. |
-| `limit` | integer | no | 50 | 1-5000 | Maximum history rows to return (`type=history` only). Values outside 1-5000 return 422. |
-| `sort` | string | no | - | - | Comma-separated sort keys for `type=history`. Valid keys: `time`, `ttft`, `tps`, `stalls`, `p99`, `batch`, `tail`. Prefix with `-` for descending. |
+| `limit` | integer | no | 50 | 1-5000 | Maximum history rows to return (`type=history` only). Values outside 1-5000 return 422; a value above `metrics.history_query_limit` is silently clamped to it, and `has_more` in the response reports that more rows remain (the same clamp `/api/audit` applies). |
+| `sort` | string | no | - | - | Comma-separated sort keys for `type=history`. The accepted set is generated from `db.sort_keys()` and published in this endpoint's OpenAPI `sort` parameter description; it is not repeated here. Prefix with `-` for descending. |
 
 **Responses**:
 - `200`: Collection mode returns per-model objects keyed by model key plus a `providers` sibling (see below); single-model mode returns a single model object or history array.
-- `400`: Invalid parameter (bad type, bad time range, `type` without `model`, or `type=card` combined with `test_type=health`/`view=health` — card charts are benchmark-only, so use `type=modal` for health).
-- `422`: Validation error.
+- `400`: Invalid parameter (bad type, bad time range, `type` without `model`, `type=card` combined with `test_type=health`/`view=health` — card charts are benchmark-only, so use `type=modal` for health — or `view=health` without `test_type=health`).
+- `404`: Model not found (single-model mode: the key is well-formed but absent from the registry).
+- `422`: Validation error (`{"error": "<message>"}`).
 
 **Example - collection mode**:
 ```bash
@@ -153,7 +154,7 @@ curl http://localhost:8080/api/metrics
 | `ttft_degraded_since` | number | Present only when non-null and not archived. |
 | `card_buckets` | object | Present only with `card_buckets=1`; pre-computed card charts keyed `shared` plus one key per card view: `speed`, `consistency`, `scores`. `health` is not emitted (card charts are benchmark-only). |
 
-**`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`; `change` is the absolute delta in `unit` (`pts` for scores); `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped.
+**`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`; `change` is the absolute delta in `unit` (`pts` for scores); `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped. The same shape and the same `data_points` unit apply at provider level: the aggregate's `data_points` is the **sum of the contributing models' trend windows** (two models with 18 samples each → 36), while the provider's own `total` remains the model count.
 
 **`providers` sibling**:
 
@@ -162,13 +163,26 @@ curl http://localhost:8080/api/metrics
 | `counts` | object | Always present: integer `online`, `degraded`, `error`, and `testing` counts. |
 | `total` | integer | Number of non-archived models in the provider. |
 | `scores` | object | Present only when at least one model has scores; medians of the per-model `consistency`, `speed`, `reliability` values. |
-| `trends` | object | Present only when at least one model has score trends; same four-key score shape as the per-model `trends` objects (`direction`, `change`, `unit`, `data_points`). Unlike the per-model object, `since_ts` is emitted as a sibling field, not inside it. |
+| `trends` | object | Present only when at least one model has score trends; same four-key score shape as the per-model `trends` objects (`direction`, `change`, `unit`, `data_points`). `data_points` is the summed sample count behind the aggregate, not the number of models. Unlike the per-model object, `since_ts` is emitted as a sibling field, not inside it. |
 | `since_ts` | number | Present only when a trend window start is known. |
+
+**Chart bucket shape** (`type=card` and `type=modal`): one aggregation policy for every bucketed path. The plotted centre is the arithmetic mean of the records in the time cell and `band_low`/`band_high` are the observed minimum/maximum, all rounded to one decimal. There is no `band_kind` discriminator and no p10/p90 band.
+
+- **Card buckets** are flat. Every bucket has `ts`, `available_rate`, `degraded_rate`, and `count`. The selected view adds scalar metrics plus their observed band:
+  - `speed`: `tps`, `ttft_ms`, and `tps_band_low`/`tps_band_high`, `ttft_ms_band_low`/`ttft_ms_band_high`.
+  - `consistency`: `raw_p99_itl_ms`, `chunk_token_ratio` and their `_band_low`/`_band_high` fields.
+  - `scores`: `consistency_score`, `speed_score`, `reliability_score` (no band; these are already 0-100 aggregates).
+  - `health` is not a card view (card charts are benchmark-only).
+- **Modal buckets** nest each metric as `{"avg", "band_low", "band_high"}` for `tps`, `ttft_ms`, `raw_p99_itl_ms`, `chunk_token_ratio`, `stall_count`, and `effective_itl_tail_ratio`; `consistency_score`, `speed_score`, and `reliability_score` are `{"avg"}` (no band). `available_rate`, `degraded_rate`, and `count` stay scalar. The modal `health` view carries a nested `ttft_ms` only (plus the shared scalar fields).
+
+**Archived models (single-model shapes)**: an archived key reports `status: "unknown"` and `archived: true` (plus `archived_by` when known) in `type=card`, `type=modal`, and `type=history`, exactly like the collection. No `degraded_source`, `degraded_since`, `tps_degraded_since`, `ttft_degraded_since`, or `health_error` is emitted for it. The history **rows** remain untouched historical measurements; only the envelope carries the projection.
 
 **Example - single-model history**:
 ```bash
 curl "http://localhost:8080/api/metrics?model=DeepSeek::deepseek-v4-flash&type=history&limit=10"
 ```
+
+**`type=history` response**: `{"provider": string|null, "has_more": boolean, "history": [...]}`. Each row is the stored record and includes `available` (endpoint reachable), `success` (benchmark completed), and `degraded` (performance flagged), alongside `test_type`, `ts_epoch`, `row_id`, and the metric fields. `status`/`archived`/`archived_by` are added to the envelope only for an archived model. `limit` is validated as 1-5000 and then clamped to `metrics.history_query_limit`, so a larger `limit` returns at most that many rows and sets `has_more: true` when the tail was cut. Continue paging with the composite cursor: send the last row's `ts_epoch` as `before` and its `row_id` as `before_id`.
 
 ---
 
@@ -302,7 +316,7 @@ Get audit test results (SynBad-based compliance tests).
 |-----------|------|----------|---------|-------------|
 | `model` | string | no | - | Model key (`Provider::model_id`). Triggers single-model mode with history. Max 256 chars. |
 | `limit` | integer | no | 50 | Maximum history rows to return (single-model mode). Capped at 5000 by query validation, then clamped to `metrics.history_query_limit`. |
-| `since` | number | no | - | Unix epoch (float) - only return results at or after this timestamp. |
+| `since` | number | no | - | Unix epoch (float) - only return results at or after this timestamp. Non-numeric, negative, or non-finite values return 422. |
 
 **Responses**:
 - `200`: Without `model`: all models' latest results. With `model`: `latest` (full suites, from `model_cache`) plus a bounded `history` where each row is stripped of `suites` by `stats.lightweight_audit()`.
@@ -324,14 +338,14 @@ Get model capability and metadata (populated by probes and provider API fetches)
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `model` | string | no | - | Model key (`Provider::model_id`). Triggers single-model detail mode. Max 256 chars. |
+| `model` | string | no | - | Model key (`Provider::model_id`). Triggers single-model detail mode. Max 256 chars. An explicitly empty value (`?model=`) returns 400, the same as `/api/metrics` and `/api/audit`. |
 | `history` | integer | no | 0 | `0` or `1`. Set to `1` to include probe history (single-model mode). |
 
 **Responses**:
 - `200`: Model metadata (context window, pricing, capabilities, etc.) or a collection of all models' metadata.
-- `400`: Invalid model key.
+- `400`: Invalid model key (including an empty `?model=`).
 - `404`: Model not found.
-- `422`: Validation error.
+- `422`: Validation error (`{"error": "<message>"}`).
 
 **Example**:
 ```bash
@@ -346,6 +360,8 @@ curl "http://localhost:8080/api/model-info?model=DeepSeek::deepseek-v4-flash"
 
 Get notification config and in-app history. Server-side config is returned in a stripped form (only `app_name`, `enabled`, and `in_app` settings) to prevent information leakage.
 
+Rate-limited per IP on the shared client-id lookup budget (`notifications.rate_limits.validate_per_minute`), which `/api/push/validate` consumes too: alternating between history polling and a subscription check draws from one per-IP allowance instead of two. Exceeding it returns 429 `{"error": "Rate limited"}`.
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `since` | string | no | - | ISO 8601 datetime string - only return notifications after this timestamp. |
@@ -354,7 +370,8 @@ Get notification config and in-app history. Server-side config is returned in a 
 **Responses**:
 - `200`: Config + history array.
 - `400`: Invalid `client_id` or `since` parameter.
-- `422`: Validation error.
+- `422`: Validation error (`{"error": "<message>"}`).
+- `429`: Rate limited (`{"error": "Rate limited"}`).
 
 **Example**:
 ```bash
@@ -520,7 +537,7 @@ curl -X POST http://localhost:8080/api/push/test \
 
 ### GET /api/push/validate
 
-Check whether this client still has a push subscription. Validates by `client_id` alone: a push endpoint URL is a bearer capability (anyone holding it can have messages delivered to that browser), so it is never accepted or read by this route. Returns `{"valid": false}` without `client_id` (blocks enumeration).
+Check whether this client still has a push subscription. Validates by `client_id` alone: a push endpoint URL is a bearer capability (anyone holding it can have messages delivered to that browser), so it is never accepted or read by this route. Returns `{"valid": false}` without `client_id` (blocks enumeration). Shares the per-IP client-id lookup budget with `/api/notifications` (`notifications.rate_limits.validate_per_minute`), so mixed traffic cannot double the ceiling.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|

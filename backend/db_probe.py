@@ -25,13 +25,18 @@ _AUDIT_SUMMARY_SELECT = ", ".join(_AUDIT_SUMMARY_COLUMNS)
 
 
 def insert_audit_result(model_key: str, result: dict):
-    """Insert an audit result row. Called via asyncio.to_thread."""
+    """Insert an audit result row. Called via asyncio.to_thread.
+
+    Uses the shared write transaction so a failed statement or commit cannot
+    leave the connection's transaction open for the next unrelated writer to
+    publish or discard these rows.
+    """
     if db._write_conn is None:
         log.error("insert_audit_result: DB write connection is None - result DROPPED for %s", model_key)
         return
     suites_json = orjson.dumps(result.get("suites", [])).decode()
-    with db._write_lock:
-        db._write_conn.execute(
+    with db._write_lock, db._write_transaction():
+        db._execute_write(
             "INSERT INTO audit_results (model_key, ts_epoch, passed, total, pass_rate, success, duration_ms, error, suites_json) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (model_key, result["ts_epoch"],
@@ -39,7 +44,6 @@ def insert_audit_result(model_key: str, result: dict):
              1 if result.get("success", False) else 0,
              result.get("duration_ms"), result.get("error"), suites_json),
         )
-        db._write_conn.commit()
 
 
 def get_audit_history(model_key: str, limit: int = 50, since: float | None = None) -> list[dict]:
@@ -70,13 +74,27 @@ def get_latest_audit_results() -> dict[str, dict]:
 
     Ties on ``ts_epoch`` resolve to the newest id, matching
     ``db._load_all_last`` so the same rule picks the latest row everywhere.
+
+    Winner selection runs over ``(model_key, id)`` only; the heavy
+    ``suites_json`` blob is fetched afterwards for the winning ids, so it is
+    read once per model instead of being carried through the window for every
+    historical row (audit history is retained for the whole retention window).
     """
     with db._ReadConn() as conn:
+        winners = conn.execute(
+            "SELECT model_key, id FROM ("
+            "SELECT model_key, id, ROW_NUMBER() OVER ("
+            "PARTITION BY model_key ORDER BY ts_epoch DESC, id DESC"
+            ") AS rn FROM audit_results) WHERE rn = 1"
+        ).fetchall()
+        if not winners:
+            return {}
+        ids = [row["id"] for row in winners]
+        placeholders = ",".join("?" for _ in ids)
         rows = conn.execute(
-            f"SELECT {_AUDIT_SUMMARY_SELECT}, suites_json FROM ("
-            "SELECT a.*, ROW_NUMBER() OVER ("
-            "PARTITION BY a.model_key ORDER BY a.ts_epoch DESC, a.id DESC"
-            ") AS rn FROM audit_results a) WHERE rn = 1"
+            f"SELECT id, {_AUDIT_SUMMARY_SELECT}, suites_json FROM audit_results "
+            f"WHERE id IN ({placeholders})",
+            ids,
         ).fetchall()
         return {r["model_key"]: _audit_row_to_dict(r) for r in rows}
 
@@ -85,10 +103,10 @@ def delete_old_audit_results(cutoff_epoch: float) -> int:
     """Delete audit results older than cutoff. Returns count deleted."""
     if db._write_conn is None:
         return 0
-    with db._write_lock:
-        cur = db._write_conn.execute("DELETE FROM audit_results WHERE ts_epoch < ?", (cutoff_epoch,))
-        db._write_conn.commit()
-        return cur.rowcount
+    with db._write_lock, db._write_transaction():
+        return db._execute_write(
+            "DELETE FROM audit_results WHERE ts_epoch < ?", (cutoff_epoch,)
+        ).rowcount
 
 
 def _audit_row_to_dict(row) -> dict:
@@ -123,14 +141,19 @@ def _cap_meta_dict(meta):
 
 
 def insert_probe_result(model_key: str, result: dict):
-    """Insert a probe result row. Called via asyncio.to_thread."""
+    """Insert a probe result row. Called via asyncio.to_thread.
+
+    Uses the shared write transaction so a failed statement or commit cannot
+    leave the connection's transaction open for the next unrelated writer to
+    publish or discard this row.
+    """
     if db._write_conn is None:
         log.error("insert_probe_result: DB write connection is None - result DROPPED for %s", model_key)
         return
     rm = result.get("response_meta")
     rm_json = orjson.dumps(_cap_meta_dict(rm)).decode() if rm else None
-    with db._write_lock:
-        db._write_conn.execute(
+    with db._write_lock, db._write_transaction():
+        db._execute_write(
             "INSERT INTO probe_results "
             "(model_key, ts_epoch, provider, success, supports_vision, supports_tools, "
             "supports_structured_output, supports_cache, thinking, reasoning_field, "
@@ -154,7 +177,6 @@ def insert_probe_result(model_key: str, result: dict):
              _cap_meta(result.get("fp_features")),
              _cap_meta(result.get("error")), result.get("duration_ms"), rm_json),
         )
-        db._write_conn.commit()
 
 
 def get_latest_probe_results() -> dict[str, dict]:
@@ -194,10 +216,10 @@ def delete_old_probe_results(cutoff_epoch: float) -> int:
     """Delete probe results older than cutoff. Returns count deleted."""
     if db._write_conn is None:
         return 0
-    with db._write_lock:
-        cur = db._write_conn.execute("DELETE FROM probe_results WHERE ts_epoch < ?", (cutoff_epoch,))
-        db._write_conn.commit()
-        return cur.rowcount
+    with db._write_lock, db._write_transaction():
+        return db._execute_write(
+            "DELETE FROM probe_results WHERE ts_epoch < ?", (cutoff_epoch,)
+        ).rowcount
 
 
 def _probe_row_to_dict(row) -> dict:

@@ -55,6 +55,45 @@ jobs:
       - name: Unit, contract, and invariant tests
         run: python -m pytest scripts/tests/ -v --timeout=60
 
+  lock:
+    name: Dependency lock is current
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # Pinned to the release that generated the committed lock, so a uv
+      # output-format change cannot masquerade as a dependency change.
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.11.17"
+          enable-cache: false
+
+      - name: Regenerate the lock
+        run: python scripts/util/regen_requirements_lock.py
+
+      # `git diff` says nothing about an untracked file, so fail loudly first:
+      # the image installs this lock and the tree must contain it.
+      - name: The lock is tracked
+        run: git ls-files --error-unmatch requirements.lock
+
+      - name: The committed lock matches requirements.txt
+        run: git diff --exit-code -- requirements.lock
+
+      # The image runs pip with --require-hashes on Linux; dry-run the same
+      # install so a lock that only works on another platform fails here.
+      - name: The lock installs with hashes on Linux
+        run: |
+          set -euo pipefail
+          uv venv "$RUNNER_TEMP/lock-venv" --python 3.13
+          uv pip install --dry-run --require-hashes \
+            --python "$RUNNER_TEMP/lock-venv/bin/python" -r requirements.lock
+
   frontend:
     name: Frontend syntax and CSS build
     runs-on: ubuntu-latest
@@ -89,7 +128,7 @@ jobs:
   docker:
     name: Docker image builds
     runs-on: ubuntu-latest
-    needs: [python, frontend]
+    needs: [python, frontend, lock]
     steps:
       - uses: actions/checkout@v7
 

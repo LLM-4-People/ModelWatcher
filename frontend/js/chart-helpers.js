@@ -3,7 +3,7 @@
 // Y-axes. Bucket transforms handle both dedup (shared) and legacy array formats.
 import { state, CC, LS } from './state.js';
 import { esc, BP_SM, isTouchDevice, logWarn } from './utils.js';
-import { fmtMsCompactPlain, fmtScore } from './format.js';
+import { fmtMsCompactPlain, fmtScore, metricLabel, metricTitle, metricUnit, displayValue } from './format.js';
 import { showTip, hideTip } from './tooltips.js';
 import { chartColors as _chartColors } from './theme.js';
 import {
@@ -98,6 +98,8 @@ function _lineDS(key, buckets, opts) {
   const gradAlpha = full ? _GRADIENT_ALPHA : _CARD_GRADIENT_ALPHA;
   return {
     label: opts.label,
+    _metricKey: opts.metricKey,
+    _bucketKey: opts.bucketKey,
     data,
     borderColor: color,
     backgroundColor: 'transparent',
@@ -165,16 +167,17 @@ export function _buildDatasets(buckets, full, view) {
 
   if (isScores) {
     const scoreCfg = [
-      { key: 'cs', label: 'Consistency', dash: [] },
-      { key: 'ss', label: 'Speed', dash: [6, 3] },
-      { key: 'rs', label: 'Reliability', dash: [2, 4] },
+      { key: 'cs', metricKey: 'consistency_score', dash: [] },
+      { key: 'ss', metricKey: 'speed_score', dash: [6, 3] },
+      { key: 'rs', metricKey: 'reliability', dash: [2, 4] },
     ];
     const datasets = [];
     for (const sc of scoreCfg) {
       const rawScores = buckets.map(b => b[sc.key]);
       const dataOverride = normalized ? rawScores.map(normalizeCardScore) : null;
       datasets.push(_lineDS(sc.key, buckets, {
-        normalized, yAxisID: yLeft, label: sc.label, view, full,
+        normalized, yAxisID: yLeft, label: metricLabel(sc.metricKey),
+        metricKey: sc.metricKey, bucketKey: sc.key, view, full,
         dash: sc.dash, tension: tens, pointRadius: pr, pointHoverRadius: phr,
         borderWidth: bw, spanGaps: true, dataOverride,
       }));
@@ -185,17 +188,21 @@ export function _buildDatasets(buckets, full, view) {
   const datasets = [];
 
   const leftKey = isHealth ? 'health' : (isConsistency ? 'p99' : 'tps');
-  const leftLabel = isHealth ? 'TTFT' : (isConsistency ? 'Tails' : 'TPS');
+  // The legend name comes from the same label owner the tiles and history use
+  // (the Consistency series used to be named "Tails", a word used nowhere else).
+  const leftMetric = isHealth ? 'ttft' : (isConsistency ? 'raw_p99_itl_ms' : 'tps');
   datasets.push(_lineDS(leftKey, buckets, {
-    normalized, yAxisID: yLeft, label: leftLabel, view, full,
+    normalized, yAxisID: yLeft, label: metricLabel(leftMetric),
+    metricKey: leftMetric, bucketKey: leftKey, view, full,
     tension: tens, pointRadius: pr, pointHoverRadius: phr, borderWidth: bw,
   }));
 
   if (!isHealth) {
     const rightKey = isConsistency ? 'batch' : 'ttft';
-    const rightLabel = isConsistency ? 'Batching' : 'TTFT';
+    const rightMetric = isConsistency ? 'chunk_token_ratio' : 'ttft';
     datasets.push(_lineDS(rightKey, buckets, {
-      normalized, yAxisID: yRight, label: rightLabel, view, full,
+      normalized, yAxisID: yRight, label: metricLabel(rightMetric),
+      metricKey: rightMetric, bucketKey: rightKey, view, full,
       dash: [], tension: tens, pointRadius: pr, pointHoverRadius: phr, borderWidth: bw,
     }));
   }
@@ -208,6 +215,43 @@ export function _buildDatasets(buckets, full, view) {
   return datasets;
 }
 
+const _MARKER_CFG = {
+  'Failure': { key: 'failure_count', icon: '\u2717', colorVar: '--color-notif-offline', noun: 'failure', nounPlural: 'failures' },
+  'Degraded': { key: 'degraded_count', icon: '\u26a0', colorVar: '--color-notif-degraded', noun: 'degraded', nounPlural: 'degraded' },
+};
+
+// One line of tooltip text for a bucket metric. Both the per-series path and
+// the pair fallback go through it, so the band label and the unit cannot drift
+// between them: every band is an observed min-max range (one aggregation
+// policy on the backend), and TPS always carries its t/s unit.
+function _tooltipText(mk, label, val, lo, hi, est, bucketed) {
+  const hasRange = Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi;
+  const ePfx = est ? '~' : '';
+  if (mk === 'cs' || mk === 'ss' || mk === 'rs') {
+    return `${esc(label)}: ${fmtScore(val)}`;
+  }
+  if (mk === 'batch') {
+    if (bucketed && hasRange) {
+      return `${esc(label)}: ${ePfx}${displayValue('chunk_token_ratio', val).toFixed(1)}\u00d7 (Min\u2013max: ${ePfx}${displayValue('chunk_token_ratio', lo).toFixed(1)}\u2013${ePfx}${displayValue('chunk_token_ratio', hi).toFixed(1)}\u00d7)`;
+    }
+    return `${esc(label)}: ${ePfx}${displayValue('chunk_token_ratio', val).toFixed(1)}\u00d7`;
+  }
+  if (mk === 'tps') {
+    const shown = displayValue('tps', val).toFixed(1);
+    const unit = metricUnit('tps');
+    const suffix = unit ? ` ${unit}` : '';
+    if (bucketed && hasRange) {
+      return `${esc(label)}: ${shown}${suffix} (Min\u2013max: ${displayValue('tps', lo).toFixed(1)}\u2013${displayValue('tps', hi).toFixed(1)}${suffix})`;
+    }
+    return `${esc(label)}: ${shown}${suffix}`;
+  }
+  const showRange = mk === 'ttft' ? hasRange : (bucketed && hasRange);
+  if (showRange) {
+    return `${esc(label)}: ${ePfx}${fmtMsCompactPlain(val, 2)} (Min\u2013max: ${ePfx}${fmtMsCompactPlain(lo, 1)}\u2013${ePfx}${fmtMsCompactPlain(hi, 1)})`;
+  }
+  return `${esc(label)}: ${ePfx}${fmtMsCompactPlain(val, 2)}`;
+}
+
 export function formatTooltipItem(ctx) {
   const dsLabel = ctx.dataset.label;
   const idx = ctx.dataIndex;
@@ -216,10 +260,6 @@ export function formatTooltipItem(ctx) {
   const bucketed = chart._bucketed;
   const b = buckets?.[idx];
 
-  const _MARKER_CFG = {
-    'Failure': { key: 'failure_count', icon: '\u2717', colorVar: '--color-notif-offline', noun: 'failure', nounPlural: 'failures' },
-    'Degraded': { key: 'degraded_count', icon: '\u26a0', colorVar: '--color-notif-degraded', noun: 'degraded', nounPlural: 'degraded' },
-  };
   const mc = _MARKER_CFG[dsLabel];
   if (mc) {
     if (!b) return `<b style="color:var(${mc.colorVar})">${mc.icon}</b> ${dsLabel}`;
@@ -231,43 +271,21 @@ export function formatTooltipItem(ctx) {
 
   if (dsLabel.startsWith('_')) return null;
 
-  const metricKeys = { 'TPS': 'tps', 'TTFT': 'ttft', 'Tails': 'p99', 'Batching': 'batch', 'Consistency': 'cs', 'Speed': 'ss', 'Reliability': 'rs' };
-  const mk = metricKeys[dsLabel];
-  if (!mk || !b) return `${esc(dsLabel)}: --`;
+  // The dataset carries its metric key (set by _buildDatasets); the printed
+  // name is resolved through the same label owner the tiles use. No second
+  // label->key table.
+  const metricKey = ctx.dataset._metricKey;
+  const mk = ctx.dataset._bucketKey;
+  const label = metricKey ? metricLabel(metricKey) : dsLabel;
+  if (!mk || !b) return `${esc(label)}: --`;
 
   const val = b[mk];
-  if (!Number.isFinite(val)) return `${esc(dsLabel)}: --`;
+  if (!Number.isFinite(val)) return `${esc(label)}: --`;
 
-  const band = b.band_kind === 'minmax' ? 'Min\u2013max' : 'P10\u2013P90';
-  const lo = b[mk + '_lo'];
-  const hi = b[mk + '_hi'];
-  const hasRange = Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi;
-
-  if (mk === 'cs' || mk === 'ss' || mk === 'rs') {
-    return `${esc(dsLabel)}: ${fmtScore(val)}`;
-  }
-
-  if (mk === 'batch') {
-    const est = b.batch_estimated;
-    const ePfx = est ? '~' : '';
-    if (bucketed && hasRange) {
-      return `${esc(dsLabel)}: ${ePfx}${val.toFixed(1)}\u00d7 (${band}: ${ePfx}${lo.toFixed(1)}\u2013${ePfx}${hi.toFixed(1)}\u00d7)`;
-    }
-    return `${esc(dsLabel)}: ${ePfx}${val.toFixed(1)}\u00d7`;
-  }
-  if (mk === 'tps') {
-    if (bucketed && hasRange) {
-      return `${esc(dsLabel)}: ${val.toFixed(1)} (${band}: ${lo.toFixed(1)}\u2013${hi.toFixed(1)})`;
-    }
-    return `${esc(dsLabel)}: ${val.toFixed(1)}`;
-  }
-  const estMs = mk === 'ttft' ? b.ttft_estimated : mk === 'p99' ? b.p99_estimated : false;
-  const ePfx = estMs ? '~' : '';
-  const showRange = mk === 'ttft' ? hasRange : (bucketed && hasRange);
-  if (showRange) {
-    return `${esc(dsLabel)}: ${ePfx}${fmtMsCompactPlain(val, 2)} (${band}: ${ePfx}${fmtMsCompactPlain(lo, 1)}\u2013${ePfx}${fmtMsCompactPlain(hi, 1)})`;
-  }
-  return `${esc(dsLabel)}: ${ePfx}${fmtMsCompactPlain(val, 2)}`;
+  const est = mk === 'batch' ? b.batch_estimated
+    : mk === 'ttft' ? b.ttft_estimated
+      : mk === 'p99' ? b.p99_estimated : false;
+  return _tooltipText(mk, label, val, b[mk + '_lo'], b[mk + '_hi'], est, bucketed);
 }
 
 export const _SQRT2 = Math.sqrt(2);
@@ -420,40 +438,32 @@ export function externalTooltip(context) {
   const cc = _chartColors();
   const metricPairs = {
     speed: [
-      { key: 'TPS', mk: 'tps', color: cc.tps },
-      { key: 'TTFT', mk: 'ttft', color: cc.ttft },
+      { metricKey: 'tps', mk: 'tps', color: cc.tps },
+      { metricKey: 'ttft', mk: 'ttft', color: cc.ttft },
     ],
     consistency: [
-      { key: 'Tails', mk: 'p99', color: cc.tails },
-      { key: 'Batching', mk: 'batch', color: cc.batching },
+      { metricKey: 'raw_p99_itl_ms', mk: 'p99', color: cc.tails },
+      { metricKey: 'chunk_token_ratio', mk: 'batch', color: cc.batching },
     ],
     health: [
-      { key: 'TTFT', mk: 'ttft', color: cc.ttft },
+      { metricKey: 'ttft', mk: 'ttft', color: cc.ttft },
     ],
   };
   const pairMetrics = metricPairs[view] || [];
   const seenKeys = new Set(items.map(it => it.key));
   for (const m of pairMetrics) {
-    if (seenKeys.has(m.key)) continue;
+    const label = metricLabel(m.metricKey);
+    if (seenKeys.has(label)) continue;
     if (!bucket) continue;
     const val = bucket[m.mk];
     const lo = bucket[m.mk + '_lo'];
     const hi = bucket[m.mk + '_hi'];
-    const est = bucket[m.mk + '_estimated'] ? '~' : '';
-    const band = bucket.band_kind === 'minmax' ? 'Min\u2013max' : 'P10\u2013P90';
-    const hasRange = Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi;
-    let text;
-    if (!Number.isFinite(val)) {
-      text = `${m.key}: --`;
-    } else if (m.mk === 'batch') {
-      text = hasRange ? `${m.key}: ${est}${val.toFixed(1)}\u00d7 (${band}: ${est}${lo.toFixed(1)}\u2013${est}${hi.toFixed(1)}\u00d7)` : `${m.key}: ${est}${val.toFixed(1)}\u00d7`;
-    } else if (m.mk === 'tps') {
-      text = hasRange ? `${m.key}: ${est}${val.toFixed(1)} (${band}: ${est}${lo.toFixed(1)}\u2013${est}${hi.toFixed(1)})` : `${m.key}: ${est}${val.toFixed(1)}`;
-    } else {
-      text = hasRange ? `${m.key}: ${est}${fmtMsCompactPlain(val, 2)} (${band}: ${est}${fmtMsCompactPlain(lo, 1)}\u2013${est}${fmtMsCompactPlain(hi, 1)})` : `${m.key}: ${est}${fmtMsCompactPlain(val, 2)}`;
-    }
+    const est = !!bucket[m.mk + '_estimated'];
+    const text = Number.isFinite(val)
+      ? _tooltipText(m.mk, label, val, lo, hi, est, true)
+      : `${esc(label)}: --`;
     const dot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${m.color};margin-right:6px;vertical-align:middle"></span>`;
-    items.push({ key: m.key, html: `${dot}${text}` });
+    items.push({ key: label, html: `${dot}${text}` });
   }
 
   const html = (titleLines.length ? `<div style="color:var(--color-chart-tooltip-title);font-weight:600;margin-bottom:4px">${esc(titleLines[0])}</div>` : '') +
@@ -580,7 +590,7 @@ export function chartOptions(full, view, axisRanges, expanded, chartW, chartH) {
         ...(leftIsLog ? { min: leftRange.min, max: leftRange.max } : { min: isScores ? 0 : leftRange.min, max: isScores ? 100 : leftRange.max }),
         ticks: { color: leftColor, font: { size: isMobile ? 9 : 10 }, callback: _dedupCb(v => isScores ? Math.round(v) : ((isConsistency || isHealth) ? fmtMsCompactPlain(v, 1) : Math.round(v))), ...(isScores ? { stepSize: 25, maxTicksLimit: 5 } : (leftIsLog ? { maxTicksLimit: logTicks, autoSkip: false } : tickOpts(leftRange))) },
         grid: { color: cc.gridSubtle, drawOnChartArea: true },
-        title: { display: !isMobile, text: isScores ? 'Score' : (isConsistency ? 'Tails' : (isHealth ? 'TTFT' : 'TPS')), color: leftColor, font: { size: 11 } },
+        title: { display: !isMobile, text: isScores ? 'Score' : metricTitle(isConsistency ? 'raw_p99_itl_ms' : (isHealth ? 'ttft' : 'tps')), color: leftColor, font: { size: 11 } },
       },
       'y-right': {
         type: rightIsLog ? 'logarithmic' : 'linear', position: 'right',
@@ -589,7 +599,7 @@ export function chartOptions(full, view, axisRanges, expanded, chartW, chartH) {
         ...(rightIsLog ? { min: rightRange.min, max: rightRange.max } : { min: rightRange.min, max: rightRange.max }),
         ticks: { color: rightColor, font: { size: isMobile ? 9 : 10 }, callback: _dedupCb(v => isConsistency ? (v != null ? Math.round(v * 10) / 10 + '\u00d7' : '') : fmtMsCompactPlain(v, 1)), ...(rightIsLog ? { maxTicksLimit: logTicks, autoSkip: false } : tickOpts(rightRange)) },
         grid: { drawOnChartArea: false },
-        title: { display: !isMobile, text: isConsistency ? 'Batching' : 'TTFT', color: rightColor, font: { size: 11 } },
+        title: { display: !isMobile, text: metricTitle(isConsistency ? 'chunk_token_ratio' : 'ttft'), color: rightColor, font: { size: 11 } },
       },
       'y-markers': {
         type: 'linear', position: 'right', display: false,
@@ -687,20 +697,19 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
         failure_count: failureCount,
         degraded_count: degradedCount,
         count: s.count,
-        band_kind: s.band_kind,
       };
       if (view === 'speed') {
-        base.tps = _finiteMetric(v.tps); base.tps_lo = _finiteMetric(v.tps_p10 ?? v.tps); base.tps_hi = _finiteMetric(v.tps_p90 ?? v.tps);
-        base.ttft = _finiteMetric(v.ttft_ms); base.ttft_lo = _finiteMetric(v.ttft_ms_p10 ?? v.ttft_ms); base.ttft_hi = _finiteMetric(v.ttft_ms_p90 ?? v.ttft_ms);
+        base.tps = _finiteMetric(v.tps); base.tps_lo = _finiteMetric(v.tps_band_low ?? v.tps); base.tps_hi = _finiteMetric(v.tps_band_high ?? v.tps);
+        base.ttft = _finiteMetric(v.ttft_ms); base.ttft_lo = _finiteMetric(v.ttft_ms_band_low ?? v.ttft_ms); base.ttft_hi = _finiteMetric(v.ttft_ms_band_high ?? v.ttft_ms);
       } else if (view === 'consistency') {
-        base.p99 = _finiteMetric(v.raw_p99_itl_ms); base.p99_lo = _finiteMetric(v.raw_p99_itl_ms_p10 ?? v.raw_p99_itl_ms); base.p99_hi = _finiteMetric(v.raw_p99_itl_ms_p90 ?? v.raw_p99_itl_ms);
-        base.batch = _finiteMetric(v.chunk_token_ratio); base.batch_lo = _finiteMetric(v.chunk_token_ratio_p10 ?? v.chunk_token_ratio); base.batch_hi = _finiteMetric(v.chunk_token_ratio_p90 ?? v.chunk_token_ratio);
+        base.p99 = _finiteMetric(v.raw_p99_itl_ms); base.p99_lo = _finiteMetric(v.raw_p99_itl_ms_band_low ?? v.raw_p99_itl_ms); base.p99_hi = _finiteMetric(v.raw_p99_itl_ms_band_high ?? v.raw_p99_itl_ms);
+        base.batch = _finiteMetric(v.chunk_token_ratio); base.batch_lo = _finiteMetric(v.chunk_token_ratio_band_low ?? v.chunk_token_ratio); base.batch_hi = _finiteMetric(v.chunk_token_ratio_band_high ?? v.chunk_token_ratio);
       } else if (view === 'scores') {
         base.cs = _finiteMetric(v.consistency_score);
         base.ss = _finiteMetric(v.speed_score);
         base.rs = _finiteMetric(v.reliability_score);
       } else if (view === 'health') {
-        base.ttft = _finiteMetric(v.ttft_ms); base.ttft_lo = _finiteMetric(v.ttft_ms_p10 ?? v.ttft_ms); base.ttft_hi = _finiteMetric(v.ttft_ms_p90 ?? v.ttft_ms);
+        base.ttft = _finiteMetric(v.ttft_ms); base.ttft_lo = _finiteMetric(v.ttft_ms_band_low ?? v.ttft_ms); base.ttft_hi = _finiteMetric(v.ttft_ms_band_high ?? v.ttft_ms);
       }
       rows.push(base);
     });
@@ -726,20 +735,19 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
       failure_count: failureCount,
       degraded_count: degradedCount,
       count: b.count,
-      band_kind: b.band_kind,
     };
     if (view === 'speed') {
-      base.tps = _finiteMetric(b.tps); base.tps_lo = _finiteMetric(b.tps_p10 ?? b.tps); base.tps_hi = _finiteMetric(b.tps_p90 ?? b.tps);
-      base.ttft = _finiteMetric(b.ttft_ms); base.ttft_lo = _finiteMetric(b.ttft_ms_p10 ?? b.ttft_ms); base.ttft_hi = _finiteMetric(b.ttft_ms_p90 ?? b.ttft_ms);
+      base.tps = _finiteMetric(b.tps); base.tps_lo = _finiteMetric(b.tps_band_low ?? b.tps); base.tps_hi = _finiteMetric(b.tps_band_high ?? b.tps);
+      base.ttft = _finiteMetric(b.ttft_ms); base.ttft_lo = _finiteMetric(b.ttft_ms_band_low ?? b.ttft_ms); base.ttft_hi = _finiteMetric(b.ttft_ms_band_high ?? b.ttft_ms);
     } else if (view === 'consistency') {
-      base.p99 = _finiteMetric(b.raw_p99_itl_ms); base.p99_lo = _finiteMetric(b.raw_p99_itl_ms_p10 ?? b.raw_p99_itl_ms); base.p99_hi = _finiteMetric(b.raw_p99_itl_ms_p90 ?? b.raw_p99_itl_ms);
-      base.batch = _finiteMetric(b.chunk_token_ratio); base.batch_lo = _finiteMetric(b.chunk_token_ratio_p10 ?? b.chunk_token_ratio); base.batch_hi = _finiteMetric(b.chunk_token_ratio_p90 ?? b.chunk_token_ratio);
+      base.p99 = _finiteMetric(b.raw_p99_itl_ms); base.p99_lo = _finiteMetric(b.raw_p99_itl_ms_band_low ?? b.raw_p99_itl_ms); base.p99_hi = _finiteMetric(b.raw_p99_itl_ms_band_high ?? b.raw_p99_itl_ms);
+      base.batch = _finiteMetric(b.chunk_token_ratio); base.batch_lo = _finiteMetric(b.chunk_token_ratio_band_low ?? b.chunk_token_ratio); base.batch_hi = _finiteMetric(b.chunk_token_ratio_band_high ?? b.chunk_token_ratio);
     } else if (view === 'scores') {
       base.cs = _finiteMetric(b.consistency_score);
       base.ss = _finiteMetric(b.speed_score);
       base.rs = _finiteMetric(b.reliability_score);
     } else if (view === 'health') {
-      base.ttft = _finiteMetric(b.ttft_ms); base.ttft_lo = _finiteMetric(b.ttft_ms_p10 ?? b.ttft_ms); base.ttft_hi = _finiteMetric(b.ttft_ms_p90 ?? b.ttft_ms);
+      base.ttft = _finiteMetric(b.ttft_ms); base.ttft_lo = _finiteMetric(b.ttft_ms_band_low ?? b.ttft_ms); base.ttft_hi = _finiteMetric(b.ttft_ms_band_high ?? b.ttft_ms);
     }
     return base;
   });
@@ -762,10 +770,10 @@ export function _transformModalBuckets(serverBuckets) {
     return {
       _ts: ts,
       timestamp: new Date(ts * 1000).toISOString(),
-      tps, tps_lo: _finiteMetric(b.tps, 'p10'), tps_hi: _finiteMetric(b.tps, 'p90'),
-      ttft, ttft_lo: _finiteMetric(b.ttft_ms, 'p10'), ttft_hi: _finiteMetric(b.ttft_ms, 'p90'),
-      p99, p99_lo: _finiteMetric(b.raw_p99_itl_ms, 'p10'), p99_hi: _finiteMetric(b.raw_p99_itl_ms, 'p90'),
-      batch, batch_lo: _finiteMetric(b.chunk_token_ratio, 'p10'), batch_hi: _finiteMetric(b.chunk_token_ratio, 'p90'),
+      tps, tps_lo: _finiteMetric(b.tps, 'band_low'), tps_hi: _finiteMetric(b.tps, 'band_high'),
+      ttft, ttft_lo: _finiteMetric(b.ttft_ms, 'band_low'), ttft_hi: _finiteMetric(b.ttft_ms, 'band_high'),
+      p99, p99_lo: _finiteMetric(b.raw_p99_itl_ms, 'band_low'), p99_hi: _finiteMetric(b.raw_p99_itl_ms, 'band_high'),
+      batch, batch_lo: _finiteMetric(b.chunk_token_ratio, 'band_low'), batch_hi: _finiteMetric(b.chunk_token_ratio, 'band_high'),
       cs: _finiteMetric(b.consistency_score),
       ss: _finiteMetric(b.speed_score),
       rs: _finiteMetric(b.reliability_score),
@@ -775,7 +783,6 @@ export function _transformModalBuckets(serverBuckets) {
       failure_count: failureCount,
       degraded_count: degradedCount,
       count: b.count,
-      band_kind: b.band_kind,
     };
   });
 }

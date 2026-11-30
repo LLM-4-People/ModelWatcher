@@ -1,0 +1,202 @@
+# Quality and audit record
+
+This document records the round-5 quality audit of ModelWatcher: the domains that were
+audited, the findings each produced, how the fixes were approached, and the gate that
+prevents the same defects from returning. It is a record of evidence, not a claim that
+the code is defect-free.
+
+## Table of contents
+
+- [Purpose](#purpose) - What this record covers and what it does not
+- [Method](#method) - Read-only audits, proof, severity scale
+- [Findings](#findings) - Derived counts per domain
+- [Status by domain](#status-by-domain) - What was fixed and what remains tracked
+- [Fix approach](#fix-approach) - Owner-level fixes, not symptom masks
+- [Verification gate](#verification-gate) - Commands that must pass
+- [How to reproduce](#how-to-reproduce) - Run the gate and probe a deployment
+- [Tracked residual work](#tracked-residual-work) - Known, non-blocking debt
+
+## Purpose
+
+The audit's goal was to find correctness, durability, security, accessibility, and
+contract defects in the working tree and fix each one at its owner. `docs/API.md`
+documents the HTTP contract; `docs/ARCHITECTURE.md` documents the design. This page
+documents the audit itself: counts, decisions, and the checks that keep the fixes
+honest.
+
+It does not replace the test suite. A green gate is evidence that the encoded
+invariants hold, not proof that every possible defect is absent.
+
+## Method
+
+Ten read-only audits covered the tree at the audited commit. Each auditor was
+required to prove a finding with an executed probe (temporary SQLite database, an
+in-process Starlette `TestClient`, a Node fixture, or a GET-only request against the
+deployed site) or a concrete code path and its observable consequence. Findings carry
+a severity:
+
+| Severity | Meaning |
+|----------|---------|
+| **P0** | Data loss or corruption, security bypass, crash, or a wrong published measurement |
+| **P1** | User-visible wrong behavior, contract or documentation drift, or a resource leak |
+| **P2** | Hygiene, dead code, duplication, or minor performance debt |
+
+Every finding named a file and line, a mechanism, evidence, an owner-level fix, and a
+prevention test. A finding without a repro or a concrete failure path was dropped; so
+were style preferences and hypothetical scale concerns.
+
+The dependency review (`deps-pr6.md`) was a merge-safety review of Dependabot PR #6,
+not an audit domain: it produced no severity-classified findings and is therefore not
+counted below. The security domain was audited twice; `security-verified.md` supersedes
+`security.md`, and only the verified file's findings are counted here.
+
+## Findings
+
+Counts are derived from the `- severity:` lines in the audit records, after removing
+the superseded security file. They are: **1 P0 · 23 P1 · 56 P2** across ten domains.
+
+| Domain | Scope | P0 | P1 | P2 | Total |
+|--------|-------|----|----|----|-------|
+| Lifecycle, concurrency, scheduling | `main.py`, `scheduler.py`, `gate.py`, `config.py`, `state.py` | 1 | 3 | 0 | 4 |
+| Persistence and durability | `db.py`, `db_push.py`, `db_probe.py`, `migrations.py`, `batch.py` | 0 | 3 | 5 | 8 |
+| Performance and resources | routes, stats, caches, chart and startup cost | 0 | 1 | 2 | 3 |
+| Measurement accuracy and units | streaming, stats, probe/audit, chart maths, formatting | 0 | 2 | 4 | 6 |
+| API and client contracts | routes, stats, schemas, WebSocket, clients, `API.md` | 0 | 2 | 7 | 9 |
+| Frontend runtime | ES modules, service worker, modal, charts, WebSocket | 0 | 4 | 6 | 10 |
+| Design, accessibility, identity | HTML/CSS, dialogs, help panel, tokens, brand | 0 | 3 | 6 | 9 |
+| Security and privacy | errors, validation, SSRF, headers, rate limits, file modes | 0 | 2 | 5 | 7 |
+| Rules and single sources of truth | whole repository | 0 | 1 | 13 | 14 |
+| Delivery, CI, docs accuracy | workflows, Docker, dependencies, scripts, docs | 0 | 2 | 8 | 10 |
+| **Total** | | **1** | **23** | **56** | **80** |
+
+## Status by domain
+
+| Domain | Status | What changed |
+|--------|--------|--------------|
+| Lifecycle | **Closed** | The scheduler's wait is unconditional and floored (`_MIN_LOOP_WAIT`), so a due-but-undispatchable test type cannot spin the loop; `_test_type_available()` owns dispatchability for both `_due_tests()` and `_next_due_in()`. `run_test()` re-resolves the registry after the gates, so a model removed while queued cannot run or write rows. `app.static_url_prefix` is startup-only. `degraded_since` is persisted and replayed instead of re-derived from the last benchmark. |
+| Persistence | **Closed** | Batched writes are bounded and three-state (`buffered` / `flush_now` / `rejected`); a rejected row writes synchronously and a failed durable write rolls the cache snapshot back. Audit/probe writes share the transactional boundary. `db.init()` is re-entrant. Counters are lifetime values owned by the write path. Migration v11/v13 assert their postconditions. `first_ts_epoch` no longer persists `0`. |
+| Performance | **Closed** | `WriteBatcher` has a hard `write_batch_max_pending` capacity and the scheduler stops dispatching while saturated. Cleanup computes the stale set in Python from indexed `DISTINCT model_key` scans instead of a wide `NOT IN` under the write lock. JS import rewriting resolves the tree mtime once per request. |
+| Measurement | **Closed** | One bucket grid (`_cell_index`) puts a record in exactly one cell on every path; the centre is the arithmetic mean and the band is observed min/max. Provider score trends use the median of signed deltas with the direction derived from the sign. Displayed scores and metrics round before their tier is coloured. A reasoning-only 200 remains `available` (reachable) without being a successful benchmark. |
+| API contracts | **Closed** | The published OpenAPI 422 uses `ErrorResponse`, matching the body the server returns. History pages use the composite `(before, before_id)` cursor. `view=health` requires `test_type=health`. REST and WS both project trends through `ui_trends()` to the three score trends plus `since_ts`, while the full per-metric map stays internal. Documented limits, 404s, and health-history support match the handlers. |
+| Frontend runtime | **Closed** | Push validation is tri-state: only a definitive `200 {"valid": false}` unsubscribes, and every transient/unknown outcome keeps the subscription. A modal chart survives a provider refresh (`chart._full`), removed models are pruned from client state, and `#modal-scroll` resets on open. History uses a monotonic sequence plus a per-open generation. A superseded socket cannot write shared state. Deploy-version polling reloads on the first poll after an outage. |
+| Design and accessibility | **Closed** | The help panel is `hidden` + `inert` while closed and carries `aria-modal` only while open, with the WAI-ARIA tabs pattern and roving tabindex. Closed accordions are inert. The modal title is phrasing-only content. Tier chips and dark-theme faint text meet WCAG AA. The toast dismiss target is 24×24. `TAGLINE` owns the social-card copy. |
+| Security | **Closed** | Provider text reaches a stored/served error only through the `_ERROR_TEMPLATES` allowlist; unknown codes emit no tag. Favicon fetching is IP-pinned with per-hop re-validation, `Host`, and TLS `sni_hostname`. The global 500 handler re-applies the shared security-header builder. `/api/notifications` and `/api/push/validate` share the client-id lookup budget. The VAPID private key is `0600` and `data/` is `0700`. The documented CSP matches the enforced `connect-src 'self'`. |
+| Rules | **Closed, size debt frozen** | Invalid `audits.yaml` fails fast instead of silently disabling auditing. `higher_is_better` is a required boolean. `CARD_BUCKETS` has one owner (`http_utils.CARD_BUCKETS`), and provider-metadata fetches spend `http_connect_timeout` through one helper. Ad-hoc `split("::")` call sites now use `parse_model_key()`, and the test-only `isRangeLoading()` export and duplicate `api.js` import are gone. The chart-view vocabulary has one owner (`state.CHART_VIEWS`), history sort keys have one owner (`db.sort_keys()`), FastAPI is the only numeric query parser, `providers_needing_fetch()` has no code-side default, and the WebSocket keepalive is owned by the Dockerfile `ENV`. Existing module/function size debt is frozen by `scripts/tests/test_structure.py` and may not grow. |
+| Delivery and docs | **Closed, 1 exception by decision** | Dependencies resolve through `requirements.lock` with hashed installs, and the Docker bases are digest-pinned with a checksum-verified Node tarball. The scale-test utility resolves the repository root. Deployment health/restart wording, backend module counts, and the complete suite table match the tree. Core dumps are ignored and CODEOWNERS names real owners. AGENTS.md stays untracked by explicit policy (below). |
+
+## Fix approach
+
+Every fix changed the owner of the behavior, not the call site that observed it:
+
+- **One owner per fact.** Tier resolution lives in `tier_idx()`, bucket geometry in
+  `_cell_index`/`_bucket_start`/`_containing_bucket`, card bucket count in
+  `http_utils.CARD_BUCKETS`, labels in `state.py`, the card tagline in `TAGLINE`, and
+  the CSP in `middleware._csp()`. Duplicate constants were deleted rather than kept in
+  sync by hand.
+- **Validate at the trust boundary.** `audits.yaml` joins `app.yaml` and `models.yaml`
+  in failing fast with a `ValueError` naming the file and path, before any in-memory
+  config is mutated. Request bodies are bounded by schema and middleware, and provider
+  error text is mapped through templates before it can be stored or served.
+- **Make durability explicit.** A result is published only after SQLite accepts it:
+  the cache entry is snapshotted, the insert and `model_state` upsert share one
+  transaction, and a refused write restores the snapshot. Buffered writes have a hard
+  capacity and a synchronous fallback. Cancellation drains to commit or rollback.
+- **Revalidate after waiting.** A model can disappear while a test waits for a
+  concurrency permit, so the registry is checked again after the gates. A socket or a
+  fetch response can be superseded while it is in flight, so the modal tracks the
+  model, view, generation, and monotonic sequence.
+- **Make state match the accessibility tree.** A visually collapsed element is also
+  `inert` and `aria-hidden`; a hidden dialog is `hidden`; a selected tab reports
+  `aria-selected`; a target is at least 24×24. These are state-owner changes, not CSS
+  patches.
+- **Encode the defect as a test.** Each class of bug has a deterministic prevention
+  test (listed in `docs/DEVELOPMENT.md`). The suite uses a temporary data directory, an
+  in-process `TestClient`, and Node fixtures, so the gate needs no API keys, network,
+  or production database.
+
+## Verification gate
+
+Run from the repository root. Every command exits non-zero on failure.
+
+```bash
+set -euo pipefail
+
+# Python: lint, byte-compile, import graph, full deterministic suite
+ruff check backend scripts
+python3 -m compileall -q backend
+python3 scripts/util/_check_imports.py
+python3 -m pytest scripts/tests/ -q -p no:warnings   # includes the size ratchet (test_structure.py)
+
+# Frontend: syntax and the chart regression fixture
+for f in frontend/js/*.js frontend/js/vendor/*.js frontend/sw.js; do node --check "$f"; done
+node scripts/tests/test_chart_normalization.mjs
+
+# Generated assets and patch hygiene
+python3 scripts/util/check_brand_assets.py
+python3 scripts/util/scale_test_db.py --help
+git diff --check
+```
+
+The documentation-specific subset is useful while editing docs:
+
+```bash
+python3 -m pytest \
+  scripts/tests/test_docs_contract.py \
+  scripts/tests/test_toc_anchors.py \
+  scripts/tests/test_repo_hygiene.py \
+  scripts/tests/test_brand_assets.py \
+  scripts/tests/test_workflow_pipelines.py \
+  -q -p no:warnings
+```
+
+CI runs the same gates in `.github/workflows/ci.yml`: the Python job (ruff,
+byte-compile, import graph, pytest), the dependency-lock job (regenerate, diff,
+hashed install), the frontend job (ES-module syntax, harness `--help`, Tailwind
+build), and the Docker job (build and smoke-run). A deployment is not ready to ship
+until those jobs are green for the exact commit.
+
+## How to reproduce
+
+The audits were read-only and their raw records are not tracked. Two things are
+reproducible from the repository:
+
+1. **Run the gate** with the commands in [Verification gate](#verification-gate). This
+   re-runs every prevention test the fixes added, against an isolated temporary data
+   directory.
+
+2. **Probe a running deployment** with GET-only requests. These are safe against a
+   live instance and cover the contracts the audits touched.
+
+```bash
+# Liveness (process alive) and readiness (scheduler plus at least one model up)
+curl -fsS https://stats.ai4fun.dev/livez
+curl -fsS https://stats.ai4fun.dev/health
+
+# Runtime config: intervals, tiers, time ranges, label vocabulary
+curl -fsS https://stats.ai4fun.dev/api/config
+
+# Metrics shape (substitute a provider name from /api/providers)
+curl -fsS "https://stats.ai4fun.dev/api/metrics?providers=DeepSeek"
+curl -fsS -o /dev/null -w '%{http_code}\n' \
+  "https://stats.ai4fun.dev/api/metrics?model=DeepSeek::deepseek-chat&type=history&limit=5"
+```
+
+The chart, database, scheduler, and frontend findings were reproduced with the
+fixtures now owned by `scripts/tests/`: `fresh_db` (real temporary SQLite through
+`db.init()`), Starlette's `TestClient`, the Node chart fixture, and the scheduler
+liveness harness. Their docstrings state the defect each one locks.
+
+## Tracked residual work
+
+These are known, non-blocking items from the audit that remain after round 5. They are
+tracked here so they are not silently rediscovered as new findings.
+
+| Item | Domain | Why it is not release-blocking |
+|------|--------|-------------------------------|
+| Several production modules and functions exceed the repository's own size limits. `scripts/tests/test_structure.py` records each existing violation in an exact allowlist and fails on any growth or new violation. | Rules | Structural debt with no observed behavior defect, now frozen rather than unbounded. Splitting a module is a refactor to schedule deliberately; the ratchet prevents new debt and makes each removal visible. |
+| `AGENTS.md` is deliberately untracked (`.gitignore` comment plus `test_repo_hygiene.py`). It contains local host paths and the private-remote procedure, and the GitHub mirror is public. | Delivery | Accepted by decision; `docs/ARCHITECTURE.md` carries the public architecture contract. |
+| The documented staging instance can be down (502), so harness commands that target it are not always runnable. | Delivery | Environment availability, not a code defect; the deterministic suite uses no network. |
+
+Everything else in the ten domains has a landed fix and a gate entry. Any future
+finding should be added to the relevant domain's record, fixed at its owner, and
+covered by a prevention test before this table is updated.

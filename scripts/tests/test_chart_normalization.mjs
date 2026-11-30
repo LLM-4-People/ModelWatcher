@@ -48,10 +48,14 @@ const {
 } = await import('../../frontend/js/chart-plugins.js');
 const {
   normalizeCardSeries, _buildDatasets, _transformModalBuckets, formatTooltipItem, _calculateBuckets,
+  chartOptions,
 } = await import('../../frontend/js/chart-helpers.js');
 const {
   trendDelta, fmtScore, fmtScoreValue, fmtMsCompact, fmtMsCompactPlain, fmtLatency, fmtTTFT,
-  scoreTiers, tierCount, scoreColor,
+  scoreTiers, tierCount, scoreColor, displayValue, displayScore,
+  fmtTps, fmtUptime, fmtBatching, fmtTail, fmtCritical,
+  tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor,
+  metricLabel, metricTitle, TIER_TEXT,
 } = await import('../../frontend/js/format.js');
 const {
   filter, scoreDefs, invalidateScoreDefs, scoreBucketFor, refreshScoreRanges,
@@ -70,6 +74,16 @@ state.colorThresholds = {
   ttft: { higher_is_better: false, thresholds: [1000, 3000, 5000, 10000, 0] },
   raw_p99_itl_ms: { higher_is_better: false, thresholds: [30, 80, 200, 500, 0] },
   chunk_token_ratio: { higher_is_better: false, thresholds: [1.5, 3.0, 5.0, 8.0, 0] },
+  effective_itl_tail_ratio: { higher_is_better: false, thresholds: [2.0, 4.0, 10, 25, 0] },
+  uptime: { higher_is_better: true, thresholds: [99, 95, 85, 50, 0] },
+  stall_count: { higher_is_better: false, thresholds: [1, 2, 3, 15, 0] },
+};
+// /api/config ships this label map (backend/state.py METRIC_LABELS). Charts
+// resolve legend/axis/tooltip names through it.
+state.metricLabels = {
+  tps: 'TPS', ttft: 'TTFT', stall_count: 'Stalls',
+  raw_p99_itl_ms: 'P99 ITL (raw)', chunk_token_ratio: 'Batching',
+  consistency_score: 'Consistency', speed_score: 'Speed', reliability: 'Reliability',
 };
 
 const SHIPPED_CONFIG = state.colorThresholds;
@@ -139,9 +153,9 @@ test('normalizeCardSeries: builder reads the direction from state config', () =>
 
 test('_buildDatasets: both speed series read "up = better"', () => {
   const buckets = [
-    { tps: 100, ttft: 200, failure_count: 0, degraded_count: 0, count: 1, band_kind: 'p10p90' },
-    { tps: 50, ttft: 1000, failure_count: 0, degraded_count: 0, count: 1, band_kind: 'p10p90' },
-    { tps: 10, ttft: 5000, failure_count: 0, degraded_count: 0, count: 1, band_kind: 'p10p90' },
+    { tps: 100, ttft: 200, failure_count: 0, degraded_count: 0, count: 1 },
+    { tps: 50, ttft: 1000, failure_count: 0, degraded_count: 0, count: 1 },
+    { tps: 10, ttft: 5000, failure_count: 0, degraded_count: 0, count: 1 },
   ];
   const [tpsDS, ttftDS] = _buildDatasets(buckets, false, 'speed');
   assert.ok(tpsDS.data[0] > tpsDS.data[1] && tpsDS.data[1] > tpsDS.data[2], 'TPS must fall with TPS');
@@ -230,7 +244,7 @@ test('_transformModalBuckets: non-numeric metric shapes become null', () => {
     tps: {},
     ttft_ms: { avg: null },
     raw_p99_itl_ms: '42',
-    chunk_token_ratio: { avg: 5, p10: 4, p90: 6 },
+    chunk_token_ratio: { avg: 5, band_low: 4, band_high: 6 },
     consistency_score: { avg: 70 },
     speed_score: null,
     reliability_score: { avg: NaN },
@@ -258,13 +272,13 @@ test('formatTooltipItem: valid transformed bucket still formats', () => {
   const [bucket] = _transformModalBuckets([{
     ts: 1,
     count: 1,
-    tps: { avg: 42.5, p10: 40, p90: 45 },
-    ttft_ms: { avg: 800, p10: 700, p90: 900 },
+    tps: { avg: 42.5, band_low: 40, band_high: 45 },
+    ttft_ms: { avg: 800, band_low: 700, band_high: 900 },
   }]);
-  const tpsCtx = { dataset: { label: 'TPS' }, dataIndex: 0, chart: { _buckets: [bucket], _bucketed: false } };
-  assert.equal(formatTooltipItem(tpsCtx), 'TPS: 42.5');
-  const ttftCtx = { dataset: { label: 'TTFT' }, dataIndex: 0, chart: { _buckets: [bucket], _bucketed: false } };
-  assert.equal(formatTooltipItem(ttftCtx), 'TTFT: 800ms (P10\u2013P90: 700ms\u2013900ms)');
+  const tpsCtx = { dataset: { label: 'TPS', _metricKey: 'tps', _bucketKey: 'tps' }, dataIndex: 0, chart: { _buckets: [bucket], _bucketed: false } };
+  assert.equal(formatTooltipItem(tpsCtx), 'TPS: 42.5 t/s');
+  const ttftCtx = { dataset: { label: 'TTFT', _metricKey: 'ttft', _bucketKey: 'ttft' }, dataIndex: 0, chart: { _buckets: [bucket], _bucketed: false } };
+  assert.equal(formatTooltipItem(ttftCtx), 'TTFT: 800ms (Min\u2013max: 700ms\u2013900ms)');
 });
 
 test('_calculateBuckets: corrupt cache is replaced, width change recomputes', () => {
@@ -405,8 +419,12 @@ test('shipped five-tier score bands are byte-identical to the legacy output', ()
     assert.equal(scoreColor(band.min), colors[i], `tier ${i} starts with its own colour`);
     assert.equal(scoreColor(band.min + 0.01), colors[i], `tier ${i} keeps its colour above the boundary`);
     if (i < bands.length - 1) {
-      assert.equal(scoreColor(band.min - 0.01), colors[i + 1],
-        `tier ${i + 1} starts just below the ${band.min} boundary`);
+      // One display step below the boundary: 79.9 prints "79.9" and is Good.
+      // 79.99 prints "80" and must stay in the band its printed value names.
+      assert.equal(scoreColor(band.min - 0.1), colors[i + 1],
+        `tier ${i + 1} starts one display step below the ${band.min} boundary`);
+      assert.equal(scoreColor(band.min - 0.01), colors[i],
+        `a shadow value that prints ${band.min} keeps the ${band.min} band`);
     }
   });
   assert.equal(scoreColor(80), 'text-tier-accent');
@@ -520,7 +538,7 @@ test('filter score ranges: shipped five bands are byte-identical', () => {
   assert.equal(scoreBucketFor(80).label, '\u226580 pts');
   assert.equal(scoreBucketFor(60).label, '60\u2013<80 pts');
   assert.equal(scoreBucketFor(20).label, '20\u2013<40 pts');
-  assert.equal(scoreBucketFor(19.999).label, '<20 pts');
+  assert.equal(scoreBucketFor(19.999).label, '20\u2013<40 pts');
   assert.equal(scoreBucketFor(0).label, '<20 pts');
   assert.equal(scoreBucketFor(100).label, '\u226580 pts');
   assert.equal(scoreBucketFor(-0.1), null, 'values below the 0-100 contract never match');
@@ -595,8 +613,10 @@ test('filter score ranges follow a six-tier schema after invalidation', () => {
     // Exact half-open edges come from scoreTiers(), not from the rounded label.
     for (let i = 0; i < bands.length; i++) {
       assert.equal(scoreBucketFor(bands[i].min), defs[i + 1], `lower edge ${bands[i].min}`);
-      if (i < bands.length - 1) assert.equal(scoreBucketFor(bands[i].min - 0.001), defs[i + 2],
-        `just below ${bands[i].min} belongs to the next band`);
+      // One display step below the printed boundary: 83.299 prints "83.3",
+      // so it belongs to the 83.3 band; 83.2 prints "83.2" and is the next one.
+      if (i < bands.length - 1) assert.equal(scoreBucketFor(bands[i].min - 0.1), defs[i + 2],
+        `one display step below ${bands[i].min} belongs to the next band`);
     }
     assert.equal(scoreBucketFor(-0.001), null, 'the lowest band still starts at 0');  } finally {
     restoreShippedTiers();
@@ -706,7 +726,7 @@ test('no tier schema means no score bands and no fallback colours', () => {
 
 test('card bands name the primary metric on the canvas', () => {
   assert.equal(cardZoneLabel('speed'), 'TPS tier bands');
-  assert.equal(cardZoneLabel('consistency'), 'P99 ITL tier bands');
+  assert.equal(cardZoneLabel('consistency'), 'P99 ITL (raw) tier bands');
   assert.equal(cardZoneLabel('health'), 'TTFT tier bands');
   assert.equal(cardZoneLabel('scores'), 'Scores tier bands');
   assert.equal(cardZoneLabel('unknown'), ZONE_BANDS_FALLBACK_LABEL);
@@ -753,4 +773,161 @@ test('trendDelta: every unit keeps a real nonzero change visible', () => {
     'lower-is-better rising (slower) is negative');
   assert.equal(trendDelta(null), '');
   assert.equal(trendDelta({ change: 1 }), '');
+});
+
+
+// ── Printed value vs tier colour (one number) ──────────────────────────────
+
+test('every configured metric prints the value its tier colour used', () => {
+  const cases = [
+    { metric: 'tps', fmt: fmtTps, color: tpsColor },
+    { metric: 'uptime', fmt: fmtUptime, color: uptimeColor },
+    { metric: 'raw_p99_itl_ms', fmt: (v) => fmtMsCompactPlain(v, 1), color: p99ItlColor },
+    { metric: 'ttft', fmt: fmtTTFT, color: ttftColor },
+    { metric: 'chunk_token_ratio', fmt: fmtBatching, color: batchingColor },
+    { metric: 'effective_itl_tail_ratio', fmt: fmtTail, color: tailColor },
+    { metric: 'stall_count', fmt: (v) => String(displayValue('stall_count', v)), color: stallColor },
+  ];
+  const classToColor = new Map(Object.entries(TIER_TEXT).map(([color, cls]) => [cls, color]));
+  const tierOfColour = (cls) => {
+    const color = classToColor.get(cls);
+    return SHIPPED_TIERS.findIndex(t => t.color === color);
+  };
+  // Parse the printed text back to the metric's canonical unit (ms for the
+  // latencies, whose formatter switches to seconds at 1000ms).
+  const printedNumber = (html) => {
+    const text = String(html).replace(/<[^>]+>/g, '').trim();
+    const n = parseFloat(text);
+    if (/^-?[\d.]+s$/.test(text)) return n * 1000;
+    return n;
+  };
+
+  for (const { metric, fmt, color } of cases) {
+    const cfg = state.colorThresholds[metric];
+    assert.ok(cfg, `${metric} is not in the shipped test config`);
+    for (const threshold of cfg.thresholds) {
+      if (threshold === 0) continue; // sentinel bound, not a printed boundary
+      for (const delta of [-1e-3, 1e-3, -0.05, 0.05]) {
+        const raw = threshold + delta;
+        if (raw < 0) continue;
+        const printed = printedNumber(fmt(raw));
+        assert.ok(Number.isFinite(printed), `${metric}: ${raw} printed no number (${fmt(raw)})`);
+        const printedTier = tierIndex(cfg, printed);
+        const colourTier = tierOfColour(color(raw));
+        assert.equal(printedTier, colourTier,
+          `${metric}: raw ${raw} printed ${printed} (tier ${printedTier}) in tier-${colourTier} colour`);
+        // The Critical underline must mean the printed value's own tier.
+        const underlined = String(fmtCritical(metric, raw, 'x')).includes('underline');
+        assert.equal(underlined, printedTier === cfg.thresholds.length - 1,
+          `${metric}: raw ${raw} printed ${printed}; critical marker disagrees`);
+      }
+    }
+  }
+});
+
+// ── Printed score vs band (one rounding) ───────────────────────────────────
+
+function assertPrintedScoreMatchesBand(score) {
+  const printed = Number(fmtScoreValue(score));
+  const def = scoreBucketFor(score);
+  assert.ok(def, `score ${score} matched no filter band (printed ${printed})`);
+  assert.ok(printed >= def.min, `printed ${printed} is below its band ${def.label}`);
+  if (def.max !== Infinity) {
+    assert.ok(printed < def.max, `printed ${printed} is above its band ${def.label}`);
+  }
+  const classToColor = new Map(Object.entries(TIER_TEXT).map(([color, cls]) => [cls, color]));
+  assert.equal(def.tierKey, classToColor.get(scoreColor(score)),
+    `score ${score} printed ${printed}: colour and filter band disagree`);
+}
+
+test('printed score and filter band use one rounded number (5 tiers)', () => {
+  restoreShippedTiers();
+  invalidateScoreDefs();
+  for (const band of scoreTiers()) {
+    if (band.min === 0) continue;
+    for (const delta of [-0.6, -0.1, -1e-6, 0, 1e-6, 0.1, 0.6]) {
+      const score = band.min + delta;
+      if (score < 0 || score > 100) continue;
+      assertPrintedScoreMatchesBand(score);
+    }
+  }
+  // The provider-level regression: median(79.9, 80.0) = 79.95 prints "80".
+  assert.equal(displayScore(79.95), 80);
+  assert.ok(fmtScore(79.95).startsWith('80<'), fmtScore(79.95));
+  assert.equal(scoreBucketFor(79.95).label, '\u226580 pts');
+  assert.equal(scoreColor(79.95), 'text-tier-accent');
+});
+
+test('printed score and filter band use one rounded number (6 tiers)', () => {
+  withTiers([
+    { label: 'A', color: 'accent-400' },
+    { label: 'B', color: 'success-400' },
+    { label: 'C', color: 'warn-400' },
+    { label: 'D', color: 'danger-400' },
+    { label: 'E', color: 'danger-700' },
+    { label: 'F', color: 'teal-400' },
+  ]);
+  try {
+    invalidateScoreDefs();
+    for (const band of scoreTiers()) {
+      if (band.min === 0) continue;
+      for (const delta of [-0.6, -0.1, -1e-6, 0, 1e-6, 0.1, 0.6]) {
+        const score = band.min + delta;
+        if (score < 0 || score > 100) continue;
+        assertPrintedScoreMatchesBand(score);
+      }
+    }
+    // 83.299 prints 83.3 and must satisfy the \u226583.3 band.
+    assert.equal(Number(fmtScoreValue(83.299)), 83.3);
+    assert.equal(scoreBucketFor(83.299).label, '\u226583.3 pts');
+    assert.equal(Number(fmtScoreValue(66.66)), 66.7);
+    assert.equal(scoreBucketFor(66.66).label, '66.7\u2013<83.3 pts');
+  } finally {
+    restoreShippedTiers();
+    invalidateScoreDefs();
+  }
+});
+
+// ── Chart vocabulary and units (one label owner) ────────────────────────────
+
+test('chart legends, axis titles, and TPS tooltips resolve through the label owner', () => {
+  const buckets = [{
+    tps: 42.5, ttft: 800, p99: 20, batch: 1.5,
+    cs: 70, ss: 80, rs: 90, count: 1,
+    tps_lo: 40, tps_hi: 45, ttft_lo: 700, ttft_hi: 900,
+    p99_lo: 18, p99_hi: 22, batch_lo: 1.4, batch_hi: 1.6,
+    failure_count: 0, degraded_count: 0,
+  }];
+
+  for (const view of ['speed', 'consistency', 'health']) {
+    for (const ds of _buildDatasets(buckets, true, view)) {
+      if (ds._metricKey) {
+        assert.equal(ds.label, metricLabel(ds._metricKey),
+          `${view}: dataset label bypasses metricLabel`);
+      }
+    }
+  }
+  const consistency = _buildDatasets(buckets, true, 'consistency');
+  assert.equal(consistency[0].label, 'P99 ITL (raw)');
+  assert.notEqual(consistency[0].label, 'Tails');
+
+  const speedOpts = chartOptions(true, 'speed', {}, false, 900, 300);
+  assert.equal(speedOpts.scales['y-left'].title.text, 'TPS (t/s)');
+  assert.equal(speedOpts.scales['y-right'].title.text, metricTitle('ttft'));
+  const consistencyOpts = chartOptions(true, 'consistency', {}, false, 900, 300);
+  assert.equal(consistencyOpts.scales['y-left'].title.text, metricTitle('raw_p99_itl_ms'));
+  assert.equal(consistencyOpts.scales['y-right'].title.text, metricTitle('chunk_token_ratio'));
+
+  const ctx = (metricKey, bucketKey, bucket) => ({
+    dataset: { label: metricLabel(metricKey), _metricKey: metricKey, _bucketKey: bucketKey },
+    dataIndex: 0,
+    chart: { _buckets: [bucket], _bucketed: true },
+  });
+  const tpsTip = formatTooltipItem(ctx('tps', 'tps', buckets[0]));
+  assert.ok(tpsTip.includes('TPS'), tpsTip);
+  assert.ok(tpsTip.includes('42.5 t/s'), `TPS tooltip lost its unit: ${tpsTip}`);
+  assert.ok(tpsTip.includes('Min\u2013max'), tpsTip);
+  const itlTip = formatTooltipItem(ctx('raw_p99_itl_ms', 'p99', buckets[0]));
+  assert.ok(itlTip.includes('P99 ITL (raw)'), itlTip);
+  assert.ok(itlTip.includes('20ms'), itlTip);
 });

@@ -13,6 +13,7 @@ letterboxes the mark inside the launcher plate.
 Run standalone (``python3 scripts/util/check_brand_assets.py``) or via
 ``scripts/tests/test_brand_assets.py``.
 """
+import importlib.util
 import json
 import math
 import re
@@ -24,6 +25,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "frontend"
 DOCS = ROOT / "docs" / "assets"
+BRAND_DOC = ROOT / "docs" / "BRAND.md"
 
 # Byte budgets keep the PWA install fast on mobile networks.
 MAX_ICON_BYTES = 400_000
@@ -39,6 +41,47 @@ _SOURCE_FILES = ("index.html", "manifest.json", "sw.js")
 _ICON_RE = re.compile(r"icon-(\d+)\.png")
 _ASSET_RE = re.compile(r"__STATIC_PREFIX__/([\w.-]+\.(?:png|jpg))")
 _SIZES_RE = re.compile(r"(\d+)x(\d+)")
+
+_TAGLINE: str | None = None
+
+
+def _composer_tagline() -> str:
+    """Read the card tagline from its only owner, the composer module.
+
+    ``compose_brand.TAGLINE`` is the single constant; nothing restates it. The
+    module is loaded by path because this file is run both as a script (where
+    the sibling directory is on ``sys.path``) and through an importlib spec from
+    the pytest suite (where it is not).
+    """
+    global _TAGLINE
+    if _TAGLINE is None:
+        path = Path(__file__).with_name("compose_brand.py")
+        spec = importlib.util.spec_from_file_location("compose_brand", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _TAGLINE = str(module.TAGLINE)
+    return _TAGLINE
+
+
+def _tagline_errors(brand_text: str, tagline: str) -> list[str]:
+    """BRAND.md must quote the composer's tagline and name its owner."""
+    errors = []
+    if tagline not in brand_text:
+        errors.append(
+            f"docs/BRAND.md: does not quote the composer's TAGLINE {tagline!r}"
+        )
+    if "TAGLINE" not in brand_text:
+        errors.append(
+            "docs/BRAND.md: does not name the composer's TAGLINE constant as the owner"
+        )
+    # The old doc claimed the card matched `app.description`; the two are
+    # separate strings (the deployment's meta description is plainer), so the
+    # false single-source claim must not come back.
+    if "matches `app.description`" in brand_text:
+        errors.append(
+            "docs/BRAND.md: claims the tagline matches app.description, but it does not"
+        )
+    return errors
 
 
 def _read_sources(frontend: Path) -> dict[str, str]:
@@ -176,6 +219,12 @@ def _documentation_errors() -> list[str]:
     readme = ROOT / "README.md"
     if readme.exists() and "readme-banner.png" not in readme.read_text(encoding="utf-8"):
         errors.append("README.md: does not reference docs/assets/readme-banner.png")
+    if not BRAND_DOC.exists():
+        errors.append("docs/BRAND.md: missing")
+    else:
+        errors += _tagline_errors(
+            BRAND_DOC.read_text(encoding="utf-8"), _composer_tagline()
+        )
     return errors
 
 

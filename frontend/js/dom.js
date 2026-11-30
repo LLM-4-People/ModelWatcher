@@ -337,8 +337,8 @@ function _checkSlot(sym, label, age, interval, lastOkEpoch) {
 export function modalCheckLineHTML(data) {
   const lt = data.last_test || {};
   const now = Date.now() / 1000;
-  const hInterval = state.healthInterval || 60;
-  const bInterval = state.benchmarkInterval || 3600;
+  const hInterval = state.healthInterval;
+  const bInterval = state.benchmarkInterval;
 
   const hAge = data.health_ts_epoch != null ? (now - data.health_ts_epoch) : null;
   const hSym = _healthSym(data.health_success);
@@ -353,7 +353,7 @@ export function modalCheckLineHTML(data) {
   }
   slots += _checkSlot(bSym, '<span class="chk-label-full">Bench</span><span class="chk-label-short">BM</span>', bAge, bInterval, data.last_success_epoch);
   if (state.auditEnabled && (data.last_audit_result != null || data.last_audit_epoch != null)) {
-    const aInterval = state.auditInterval || 21600;
+    const aInterval = state.auditInterval;
     const aAge = data.last_audit_epoch != null ? (now - data.last_audit_epoch) : null;
     const ar = data.last_audit_result;
     const aTotal = ar?.total;
@@ -486,13 +486,19 @@ export function updateCardDOM(modelId) {
 }
 
 
+// The interval comes from /api/config only. Until it lands (or when the request
+// fails) the header says "unknown" instead of restating an app.yaml value.
+function _scheduleIntervalText(seconds) {
+  return seconds != null && seconds > 0 ? fmtSeconds(seconds) : '\u2014';
+}
+
 export function renderSchedule() {
   const el = document.getElementById('schedule-info');
   if (!el) return;
   const parts = [];
-  if (state.healthEnabled && state.healthInterval) parts.push(`\u23f1 Health: ${fmtSeconds(state.healthInterval)}`);
-  parts.push(`Bench: ${fmtSeconds(state.benchmarkInterval || 3600)}`);
-  if (state.auditEnabled && state.auditInterval) parts.push(`Audit: ${fmtSeconds(state.auditInterval)}`);
+  if (state.healthEnabled) parts.push(`\u23f1 Health: ${_scheduleIntervalText(state.healthInterval)}`);
+  parts.push(`Bench: ${_scheduleIntervalText(state.benchmarkInterval)}`);
+  if (state.auditEnabled) parts.push(`Audit: ${_scheduleIntervalText(state.auditInterval)}`);
   setHTML(el, parts.join(' \u00b7 '));
 }
 
@@ -526,7 +532,7 @@ function _deferProviderCards(providerSlug) {
 
 const _STALE_THRESHOLD = 5 * 60 * 1000;
 
-async function _fetchAndRenderProvider(providerName, providerSlug, contentEl) {
+async function _fetchAndRenderProvider(providerName, providerSlug) {
   if (_pendingFetches.has(providerName)) return;
   if (state.fetchedProviders.has(providerName)) return;
 
@@ -536,6 +542,8 @@ async function _fetchAndRenderProvider(providerName, providerSlug, contentEl) {
   if (hasMetrics && state._modelCaps && dataAge < _STALE_THRESHOLD) {
     logDebug(logTag('DOM', '→', 'LazyRender', 'Provider', providerName));
     state.fetchedProviders.add(providerName);
+    const contentEl = _providerContentEl(providerSlug);
+    if (!contentEl) return;
     _renderProviderCards(providerSlug, contentEl);
     initPendingChartsInContainer(contentEl);
     _scheduleUI({ models: providerModels.map(e => e.id), providers: true });
@@ -553,12 +561,24 @@ async function _fetchAndRenderProvider(providerName, providerSlug, contentEl) {
   setMetrics(metricsData);
   state.fetchedProviders.add(providerName);
   state._providerDataAt[providerName] = Date.now();
+  // Re-resolve after the await: a rebuild (config reload, filter) may have
+  // replaced the section while the fetch was in flight, and writing into the
+  // captured element would render into a detached node.
+  const contentEl = _providerContentEl(providerSlug);
+  if (!contentEl) return;
   _renderProviderCards(providerSlug, contentEl);
   initPendingChartsInContainer(contentEl);
   _scheduleUI({ models: Object.keys(metricsData), providers: true });
 }
 
-export function initScrollObserver() {
+// The one lookup for a provider's card container (null when the section is gone).
+function _providerContentEl(providerSlug) {
+  return document.getElementById(`content-${providerSlug}`);
+}
+
+// The one place that arms lazy provider fetches. Called only from
+// buildProviderSections(), after the section DOM it must observe exists.
+function initScrollObserver() {
   if (_scrollObserver) _scrollObserver.disconnect();
   const collapsed = _collapsedProviders();
   _scrollObserver = new IntersectionObserver((entries) => {
@@ -569,8 +589,7 @@ export function initScrollObserver() {
       const providerSlug = sec.dataset.providerSlug;
       const providerName = state.providerOrder.find(p => slug(p) === providerSlug);
       if (!providerName) continue;
-      const content = sec.querySelector('.provider-content');
-      _fetchAndRenderProvider(providerName, providerSlug, content);
+      _fetchAndRenderProvider(providerName, providerSlug);
       _scrollObserver.unobserve(sec);
     }
   }, { rootMargin: '400px 0px' });
@@ -661,7 +680,7 @@ function applyProviderCollapse() {
           const providerName = state.providerOrder.find(p => slug(p) === providerSlug);
           const hasDeferred = content.querySelector('.grid[data-deferred]');
           if (providerName && !state.fetchedProviders.has(providerName)) {
-            _fetchAndRenderProvider(providerName, providerSlug, content);
+            _fetchAndRenderProvider(providerName, providerSlug);
           } else if (hasDeferred) {
             _renderProviderCards(providerSlug, content);
             initPendingChartsInContainer(content);
@@ -734,10 +753,15 @@ function _providerSectionHTML(provider, entries, m, collapsed) {
 
 export function buildProviderSections() {
   for (const key in _phealthCache) delete _phealthCache[key];
+  // Full (modal) charts live outside the provider DOM: rebuilding the sections
+  // must not tear one down, or a config reload leaves the open modal with no
+  // chart and no placeholder until the user clicks a range pill.
   for (const key in state.charts) {
-    if (state.charts[key]) state.charts[key].destroy();
+    const chart = state.charts[key];
+    if (!chart || chart._full) continue;
+    chart.destroy();
+    delete state.charts[key];
   }
-  state.charts = {};
   disconnectLazyChartObserver();
   const container = document.getElementById('provider-sections');
   if (!container) return;
@@ -770,6 +794,11 @@ export function buildProviderSections() {
   if (skel) skel.remove();
   renderChartViewPills();
   applyFilter();
+  // The rebuild replaced every section element, so the previous observations
+  // are gone. Re-arm the lazy provider fetches here, where the new DOM is
+  // created: a provider added by a config reload would otherwise keep its
+  // skeleton cards forever.
+  initScrollObserver();
 }
 
 export function updateFleetSummary() {
@@ -836,9 +865,30 @@ export function applyProvidersData(providers) {
     }
   }
   state.models.sort((a, b) => a.name.localeCompare(b.name));
+  // One owner for "the client mirrors the configured registry": every per-model
+  // or per-provider cache must drop entries the registry no longer has, or a
+  // model removed by a config change keeps its metrics/caps for the session.
+  _pruneToRegistry(new Set(state.models.map(m => m.id)), new Set(state.providerOrder));
   invalidateFilterCache(); // names/provider/model_id may have changed → drop search haystacks
   recalcCounts();
   updateStatusLegend();
+}
+
+function _pruneToRegistry(modelKeys, providerNames) {
+  for (const k of Object.keys(state.metrics)) {
+    if (!modelKeys.has(k)) delete state.metrics[k];
+  }
+  if (state._modelCaps) {
+    for (const k of Object.keys(state._modelCaps)) {
+      if (!modelKeys.has(k)) delete state._modelCaps[k];
+    }
+  }
+  for (const p of [...state.fetchedProviders]) {
+    if (!providerNames.has(p)) state.fetchedProviders.delete(p);
+  }
+  for (const p of Object.keys(state._providerDataAt)) {
+    if (!providerNames.has(p)) delete state._providerDataAt[p];
+  }
 }
 
 export function mergeModelInfo(caps) {

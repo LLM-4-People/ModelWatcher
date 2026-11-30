@@ -13,6 +13,7 @@ This guide covers deploying ModelWatcher with Docker Compose, including nginx re
 - [Volume mounts](#volume-mounts) - Read-write config and data
 - [Environment variables](#environment-variables) - Server bind, API keys, overrides
   - [Changing environment variables](#changing-environment-variables) - Requires container recreate
+  - [Required config keys and hot reload](#required-config-keys-and-hot-reload) - Add new required keys before pulling
   - [Adding a new provider (operational workflow)](#adding-a-new-provider-operational-workflow) - Env var, recreate, then edit YAML
   - [Server bind](#server-bind) - HOST, PORT, FORWARDED_ALLOW_IPS, TZ, restart
   - [Provider API keys](#provider-api-keys) - Env var references via ${VAR_NAME} syntax
@@ -96,7 +97,7 @@ docker logs -f modelwatcher
 
 The dashboard is available at `http://localhost:8080`.
 
-All runtime values (`PORT`, `restart`, `TZ`, `FORWARDED_ALLOW_IPS`, API keys) come from `.env`, not from inline `environment:` blocks.
+All runtime values (`PORT`, `restart`, `TZ`, `FORWARDED_ALLOW_IPS`, the optional `UVICORN_WS_PING_*` overrides, API keys) come from `.env`, not from inline `environment:` blocks.
 
 ## Volume mounts
 
@@ -109,10 +110,12 @@ All runtime values (`PORT`, `restart`, `TZ`, `FORWARDED_ALLOW_IPS`, API keys) co
 
 The image runs as `appuser` (uid/gid 1000). A bind mount keeps the **host**
 directory's ownership, and Docker creates a missing source directory as
-`root:root 0755`. `backend.state` only does `mkdir(exist_ok=True)`, so it
-succeeds against that root-owned directory; `db.init` then fails to create
-`metrics.db` and the container exits on startup. Nothing in the Dockerfile can
-chown a bind mount - it is a host prerequisite, not automation:
+`root:root 0755`. `backend.state._ensure_private_dir()` creates `data/` with
+mode `0700` and then explicitly chmods it (so an existing 0755 directory
+converges at startup) and logs when it cannot; against a root-owned bind mount
+that chmod fails, `db.init` cannot create `metrics.db`, and the container exits
+on startup. Nothing in the Dockerfile can chown a bind mount - it is a host
+prerequisite, not automation:
 
 ```bash
 mkdir -p data
@@ -166,6 +169,8 @@ docker compose -f compose.modelwatcher.yaml up -d
 | `PORT` | `8080` | Bind port |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted proxy IPs for `X-Forwarded-*` headers. Set to your nginx proxy IP when behind a reverse proxy. |
 | `TZ` | `UTC` | Timezone. `tzdata` is installed in the Docker image. Set to your local timezone (e.g. `America/Toronto`) for correct log timestamps. |
+| `UVICORN_WS_PING_INTERVAL` | `30` | WebSocket ping interval in seconds. Owned by the image's `ENV` block (`UVICORN_WS_PING_INTERVAL=30 UVICORN_WS_PING_TIMEOUT=90`); uvicorn's CLI reads the `UVICORN_*` names directly, so the CMD passes no ping flags. Override only if a proxy needs a different keepalive. |
+| `UVICORN_WS_PING_TIMEOUT` | `90` | Seconds a client may miss pongs before uvicorn closes the socket. Same owner as above; must stay below the reverse proxy's `proxy_read_timeout`. |
 | `restart` | `unless-stopped` | Docker Compose restart policy. Must be set in `.env` (no fallback in compose file). |
 
 ### Provider API keys
@@ -227,7 +232,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # WebSocket timeout (should exceed uvicorn --ws-ping-timeout of 90s)
+        # WebSocket timeout (should exceed UVICORN_WS_PING_TIMEOUT, 90 s by default)
         proxy_read_timeout 300s;
         proxy_send_timeout 300s;
     }
@@ -245,11 +250,11 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:${PORT:-8080}/livez').read()" || exit 1
 ```
 
-`/livez` is a liveness probe: it returns `{"status": "alive"}` (200) while the process is serving requests and `{"status": "shutting_down"}` (503) once shutdown begins. It deliberately ignores provider state, so a provider outage does not make Docker restart an otherwise healthy container.
+`/livez` is a liveness probe: it returns `{"status": "alive"}` (200) while the process is serving requests and `{"status": "shutting_down"}` (503) once shutdown begins. It deliberately ignores provider state, so a provider outage never marks the container itself unhealthy.
 
 `/health` is the readiness probe: it returns `{"status": "healthy"}` (200) when the scheduler is alive, models exist, and at least one is online or degraded; otherwise 503. Use it for load-balancer or uptime checks, not as a container restart trigger.
 
-Only a failing `/livez` (the Docker `HEALTHCHECK`) can restart the container; a failing `/health` must never be wired to a restart policy or an orchestrator restart.
+The `HEALTHCHECK` only records `docker inspect --format='{{.State.Health.Status}}'` for monitoring and alerting: Docker's `restart:` policy (the `${restart}` value in both compose files) acts on the container's process exit status, not on health. So a failing `/livez` restarts nothing, and a hung-but-running container stays up indefinitely while showing `unhealthy`. If a restart is actually wanted, give the job to a mechanism that consumes health - a Kubernetes liveness probe, a health-watching sidecar such as `autoheal`, or a systemd unit's `WatchdogSec` heartbeat - never to compose's `restart:` and never to `/health` (readiness).
 
 Check container health:
 
@@ -263,7 +268,7 @@ ModelWatcher is an installable progressive web app (PWA). Push notifications req
 
 ### VAPID keys
 
-VAPID keys are auto-generated on first startup and stored in `data/vapid_private.pem` and `data/vapid_public.txt`. No manual setup needed.
+VAPID keys are auto-generated on first startup and stored in `data/vapid_private.pem` and `data/vapid_public.txt`. No manual setup needed. The private key is written with mode `0600` and an existing key's mode is repaired on load; the public key stays readable. The `data/` directory itself is forced to `0700` at startup.
 
 If you need to regenerate them (e.g., after clearing `data/`), delete both files and restart the container.
 
@@ -297,6 +302,45 @@ docker compose -f compose.modelwatcher.yaml pull
 docker compose -f compose.modelwatcher.yaml up -d
 ```
 
+### Required config keys and hot reload
+
+`config/app.yaml` is validated as a whole and every key is required — the code
+has no silent defaults. Because the config watcher hot-reloads on save, a release
+that adds a required key will make the running server refuse the new config (and
+stop serving) until that key exists. Before updating a deployment that keeps its
+own `config/` directory, diff it against the tracked template and add new keys
+first:
+
+```bash
+python3 - <<'PY'
+import yaml
+def keys(d, pre=""):
+    out = set()
+    for k, v in d.items():
+        out.add(pre + k)
+        if isinstance(v, dict):
+            out |= keys(v, pre + k + ".")
+    return out
+example = yaml.safe_load(open("config/app.yaml.example"))
+live = yaml.safe_load(open("config/app.yaml"))
+print("add these keys before deploying:", sorted(keys(example) - keys(live)))
+PY
+```
+
+A missing or invalid key aborts startup with a message naming the key, so the
+failure is visible in the container logs rather than degrading silently.
+
+This release adds one required key, `metrics.write_batch_max_pending` (the hard
+cap for buffered plus in-flight SQLite writes, which must be `>=`
+`metrics.write_batch_max_buffer`). Add it to a deployment's `config/app.yaml`
+before pulling.
+
+A schema migration runs inside `db.init()` at process start, so it does not
+apply on a hot reload: this release's v35 (`model_state.degraded_since`) is
+additive and nullable, takes effect on the next server start, and startup
+derives the value for legacy NULL rows. Until that restart the new code runs
+against the older schema only as far as it explicitly does.
+
 ### Image tags
 
 `.github/workflows/docker-publish.yml` builds the commit CI verified
@@ -321,6 +365,11 @@ run for that SHA on the Actions tab before tagging. Pin a deployment with
 `image: ghcr.io/llm-4-people/modelwatcher:v1.4.0` or a `sha-<commit>` tag when
 you need the exact tested commit.
 
+The image itself is reproducible from pinned inputs: both base images are
+pinned to multi-arch manifest-list digests, Python dependencies install only
+from `requirements.lock` with `--require-hashes`, and Node comes from the
+official tarball pinned by `NODE_VERSION` and checked against `SHASUMS256.txt`.
+
 ## Building from source
 
 For local development or customization, use `compose.modelwatcher.build.yaml` instead of the pre-built image. This requires cloning the repository:
@@ -342,12 +391,14 @@ If you run the app directly on a host instead of using the Docker image:
 ```bash
 git clone https://github.com/LLM-4-People/ModelWatcher.git
 cd ModelWatcher
-python3 -m pip install -r requirements.txt
+python3 -m pip install --require-hashes -r requirements.lock
 npm install               # installs synbad (audit runner) + Tailwind (CSS build)
 npm run build:css
 # Set up .env and config/ as described above
 python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8080 --loop uvloop
 ```
+
+The Docker image exports `UVICORN_WS_PING_INTERVAL=30` and `UVICORN_WS_PING_TIMEOUT=90` in its `ENV` block, and uvicorn reads those names automatically. A bare-metal run has neither, so uvicorn's own defaults (20 s for both) apply unless you export the two variables first; `python3 -m backend.main` reads the same names and forwards them only when present.
 
 **Audits require `node_modules/.bin/synbad`** (installed by `npm install`, or set `SYNBAD_BIN`). Without it, audits silently skip - the scheduler logs a warning once per hour. If audits stop working (e.g., after `git clean -fdx` or a fresh clone), re-run `npm install`.
 

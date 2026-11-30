@@ -70,7 +70,27 @@ _data_dir_env = _os.environ.get("MW_DATA_DIR")
 DATA_DIR = Path(_data_dir_env).expanduser() if _data_dir_env else _BASE_DIR / "data"
 if not DATA_DIR.is_absolute():
     DATA_DIR = _BASE_DIR / DATA_DIR
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _ensure_private_dir(path: Path) -> None:
+    """Create ``path`` (and parents) and force its mode to 0700.
+
+    The data directory holds the SQLite database and the VAPID signing key, so
+    the access boundary is the directory itself: a 0755 ``data/`` makes every
+    current and future file inside it readable by every local account no matter
+    what mode each file has. ``mkdir(mode=...)`` alone is not enough because the
+    process umask masks it, and an existing directory is never re-moded by
+    mkdir, so the explicit chmod also makes a pre-existing 0755 directory
+    converge at startup.
+    """
+    try:
+        _os.makedirs(path, mode=0o700, exist_ok=True)
+        _os.chmod(path, 0o700)
+    except OSError:
+        log_error(f"Cannot restrict permissions on data directory {path}")
+
+
+_ensure_private_dir(DATA_DIR)
 
 VAPID_KEY_FILE = DATA_DIR / "vapid_private.pem"
 VAPID_PUB_FILE = DATA_DIR / "vapid_public.txt"
@@ -242,31 +262,66 @@ _config_watcher_task = None
 _shutting_down: bool = False
 
 
-# ── Metrics cache (ETag-based) ───────────────────────────────────────────────
+# ── Response caches (ETag-based) ─────────────────────────────────────────────
 
-metrics_cache: dict = {"data": None, "etag": None, "raw": None, "dirty": True, "version": 0}
 
-providers_cache: dict = {"data": None, "etag": None, "raw": None, "dirty": True, "version": 0}
+def response_cache() -> dict:
+    """Create one response-level ETag cache with the canonical key set.
 
-model_info_response_cache: dict = {"data": None, "etag": None, "raw": None, "dirty": True, "version": 0}
+    Every response cache in the process is an instance of this shape, so a
+    reader or invalidator never has to know which route built it:
+
+    - ``data``/``etag``/``raw``/``dirty``/``version``: the identity body and its
+      dirty-version race guard;
+    - ``stripped_*`` and ``gzip_*``: the optional projection and pre-compressed
+      codings /api/metrics serves alongside the full body. They exist on every
+      cache (as ``None``) so the key set never depends on which endpoint has
+      been exercised.
+
+    Writers assign these keys directly; a new cache must be an instance of this
+    factory instead of inventing a parallel shape.
+    """
+    return {
+        "data": None,
+        "etag": None,
+        "raw": None,
+        "dirty": True,
+        "version": 0,
+        "stripped_etag": None,
+        "stripped_raw": None,
+        "gzip_raw": None,
+        "gzip_stripped": None,
+    }
+
+
+def invalidate_cache(cache: dict) -> None:
+    """Mark one response cache dirty and advance its version.
+
+    The single invalidation primitive: bumping the version is what tells in-flight
+    rebuilds that the body they are about to publish is already superseded.
+    """
+    cache["dirty"] = True
+    cache["version"] += 1
+
+
+metrics_cache: dict = response_cache()
+providers_cache: dict = response_cache()
+model_info_response_cache: dict = response_cache()
 
 
 def invalidate_providers_cache():
     """Mark the providers cache as needing rebuild."""
-    providers_cache["dirty"] = True
-    providers_cache["version"] += 1
+    invalidate_cache(providers_cache)
 
 
 def invalidate_metrics_cache():
     """Mark /api/metrics ETag cache as dirty."""
-    metrics_cache["dirty"] = True
-    metrics_cache["version"] += 1
+    invalidate_cache(metrics_cache)
 
 
 def invalidate_model_info_response_cache():
     """Mark the model-info response cache as needing rebuild."""
-    model_info_response_cache["dirty"] = True
-    model_info_response_cache["version"] += 1
+    invalidate_cache(model_info_response_cache)
 
 
 # ── Aggregated model health counter (avoids o(n) scan in health_check endpoint) ──
@@ -427,7 +482,8 @@ def test_type_allows_status(test_type: str, status: str | None) -> bool:
 # ── Canonical label / view vocabularies - single source of truth ────────────
 # EVENT_LABELS/METRIC_LABELS are consumed by notifications.py and shipped to the
 # frontend via /api/config; CHART_VIEWS is the one owner of the chart-view keys
-# (routes.py validation, stats.py aggregation, /api/config). Do not duplicate.
+# (routes.py validation, stats.py card-view dispatch, main.py OpenAPI enum).
+# Do not duplicate.
 
 CHART_VIEWS = ("speed", "consistency", "scores", "health")
 

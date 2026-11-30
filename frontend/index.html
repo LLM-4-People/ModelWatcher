@@ -34,6 +34,13 @@
 <link rel="stylesheet" href="__STATIC_PREFIX__/tokens.css">
 <style>
   body { font-variant-numeric: tabular-nums; }
+  /* Text that assistive tech must read but the layout must not show (labels
+     that disambiguate a heading's parts, e.g. "model id"). */
+  .visually-hidden {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%);
+    white-space: nowrap; border: 0;
+  }
   [id^="chart-ph-"] { color: var(--color-text-muted); font-size: 11px; }
   @keyframes fade-in { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
   .fade-in { animation: fade-in .3s ease-out; }
@@ -371,7 +378,14 @@
   .toast-model { font-size: 11px; color: var(--color-text-muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .toast-provider { font-size: 10px; color: var(--color-text-faint); margin-top: 2px; text-transform: uppercase; letter-spacing: .5px; }
   .toast-detail { font-size: 11px; color: var(--color-text-secondary); margin-top: 3px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.4; }
-  .toast-dismiss { flex-shrink: 0; background: none; border: none; color: var(--color-text-faint); cursor: pointer; padding: 0 2px; font-size: 16px; line-height: 1; }
+  .toast-dismiss {
+    flex-shrink: 0; background: none; border: none; color: var(--color-text-faint); cursor: pointer;
+    padding: 0 2px; font-size: 16px; line-height: 1;
+    /* WCAG 2.2 target size (2.5.8): a 24x24 box with the glyph centred. The
+       glyph alone is ~10x16, so the padding inside the button is the target. */
+    min-width: 24px; min-height: 24px;
+    display: flex; align-items: center; justify-content: center;
+  }
   @keyframes toast-in { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: translateX(0); } }
   @keyframes toast-out { from { opacity: 1; transform: translateX(0); } to { opacity: 0; transform: translateX(40px); } }
   @media (prefers-reduced-motion: reduce) {
@@ -394,6 +408,11 @@
     pointer-events: none;
   }
   #help-panel.open { transform: translateX(0); pointer-events: auto; }
+  /* help.js owns both states: after the slide-out finishes it sets [hidden], so
+     the closed panel is display:none (no box, no tab stops, no a11y subtree)
+     even though the base rule is display:flex. `inert`/`aria-hidden` are set at
+     the start of the close so the tab order is correct during the animation. */
+  #help-panel[hidden] { display: none; }
   .help-drag-handle {
     display: none; width: 36px; height: 4px; border-radius: 4px;
     background: var(--color-toggle-track); margin: 8px auto 4px; cursor: grab;
@@ -433,6 +452,9 @@
   .help-tab.active { color: var(--color-tier-accent); border-bottom-color: var(--color-accent-500); }
   .help-tab-content { display: none; flex-direction: column; flex: 1; min-height: 0; }
   .help-tab-content.active { display: flex; }
+  /* The inactive tabpanel is removed with [hidden]; the class alone only
+     switches the layout. Declared after .active so it always wins. */
+  .help-tab-content[hidden] { display: none; }
   .help-body { flex: 1; min-height: 0; overflow-y: auto; }
   .acc-section { border-bottom: 1px solid var(--color-border-default); }
   .acc-section:last-child { border-bottom: none; }
@@ -646,6 +668,18 @@
   .tier-seg-opt:last-child { border-right: none; }
   .tier-seg-opt:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; z-index: 1; }
   .tier-seg-opt.active { font-weight: 700; }
+
+  /* Selected tier / score-range chip. The label is painted in the readable
+     primary text colour, never in the tier colour on top of the same tier's
+     12% tint (that pairing measured 3.9-4.5:1 and failed AA). The tier is still
+     carried -- by the chip's tint plus a 2 px bar in `currentColor`, which is
+     the tier colour the component sets via `text-tier-*`. Applying the same
+     rule to the filter segments keeps the selected range legible. */
+  .tier-seg-opt.active,
+  .filter-seg button.active {
+    -webkit-text-fill-color: var(--color-text-primary);
+    box-shadow: inset 0 -2px 0 currentColor;
+  }
 
   /* Settings body & rows */
   .notif-settings-body { padding: 0; }
@@ -1016,21 +1050,21 @@
 </div>
 
 <div id="help-backdrop"></div>
-<div id="help-panel" role="dialog" aria-modal="true" aria-label="Help & reference">
+<div id="help-panel" role="dialog" aria-label="Help & reference" hidden inert aria-hidden="true">
   <div class="help-drag-handle"></div>
   <div class="help-header">
     <h2>Help & Reference</h2>
     <button class="help-close-btn" aria-label="Close help panel">&times;</button>
   </div>
-  <div class="help-tab-bar">
-    <button class="help-tab active" data-tab="legend">Legend</button>
-    <button class="help-tab" data-tab="glossary">Glossary</button>
+  <div class="help-tab-bar" role="tablist" aria-label="Help sections">
+    <button class="help-tab active" id="help-tab-btn-legend" role="tab" data-tab="legend" aria-selected="true" aria-controls="help-tab-legend" tabindex="0">Legend</button>
+    <button class="help-tab" id="help-tab-btn-glossary" role="tab" data-tab="glossary" aria-selected="false" aria-controls="help-tab-glossary" tabindex="-1">Glossary</button>
   </div>
   <div class="help-body">
-    <div id="help-tab-legend" class="help-tab-content active">
+    <div id="help-tab-legend" class="help-tab-content active" role="tabpanel" aria-labelledby="help-tab-btn-legend" tabindex="0">
       <div id="help-legend-content"></div>
     </div>
-    <div id="help-tab-glossary" class="help-tab-content">
+    <div id="help-tab-glossary" class="help-tab-content" role="tabpanel" aria-labelledby="help-tab-btn-glossary" tabindex="0" hidden>
       <div id="help-glossary-content"></div>
     </div>
     </div>

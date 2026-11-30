@@ -14,7 +14,7 @@
 #   models     Non-empty list of model objects (see model fields below)
 #
 # Optional:
-#   concurrent_models  Models tested concurrently within this provider (default: 1 = sequential)
+#   concurrent_models  Models tested concurrently within this provider (integer >= 1, default: 1 = sequential)
 #   provider_url       Override the provider homepage URL for favicon/title fetching and frontend link.
 #                      Auto-derived from api_url root domain when omitted. Use when the API domain
 #                      differs from the provider's public website (e.g., subdomain with separate SSL cert).

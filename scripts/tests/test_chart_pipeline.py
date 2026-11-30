@@ -15,6 +15,7 @@ import time
 import pytest
 
 from backend import db
+from backend import stats as stats_mod
 from backend.config import reload_config
 from backend.metrics import make_cache_entry
 from backend.state import model_cache
@@ -24,6 +25,7 @@ from backend.stats import (
     build_summary_response,
     cached_card_buckets,
     cached_range_scores,
+    compute_bucketed_history,
 )
 
 
@@ -125,9 +127,9 @@ def test_absolute_grid_lets_cross_type_ttft_expand_the_right_bucket(fresh_db):
         db.commit()
 
         body = build_chart_response(key, 1800, 4, "card", "benchmark", "speed", 5800)
-        p90s = [b.get("ttft_ms_p90") for b in body["buckets"]]
+        highs = [b.get("ttft_ms_band_high") for b in body["buckets"]]
 
-        assert max(v or 0 for v in p90s) == 999.0, body["buckets"]
+        assert max(v or 0 for v in highs) == 999.0, body["buckets"]
     finally:
         model_cache.pop(key, None)
 
@@ -158,6 +160,114 @@ def test_benchmark_only_failure_cell_creates_a_health_marker(fresh_db):
         model_cache.pop(key, None)
 
 
+# ── B2: bucket identity is an integer cell, not a rounded float ─────────────
+
+@pytest.mark.parametrize("width", [368.875, 294.0, 1000 / 7, 421.5714])
+def test_cross_type_health_ttft_lands_in_the_bucket_that_owns_its_cell(fresh_db, width):
+    """A rounded RAM bucket start put a SQL cell origin outside its own bucket.
+
+    ``compute_bucketed_history`` rounded ``bucket_ts`` to one decimal while the
+    SQL grid (and therefore the cross-type join) used the exact cell origin, so
+    a health TTFT could be dropped or attached one cell early. The cells here
+    are derived from the computed width, and each health check sits half a cell
+    after a benchmark, so its value must be the observed minimum of exactly the
+    bucket whose ``[start, start + width)`` contains it.
+    """
+    reload_config()
+    key = f"Chart::drift-{width!r}"
+    base = 1_700_000_000.123
+    cells = 8
+    benchmark_ts = [base + i * width for i in range(cells + 1)]
+    health_ts = [base + i * width + width / 2 for i in range(cells)]
+    health_ttfts = [50.0 + i for i in range(cells)]
+    bench = [_record(ts, tps=10.0, ttft=100.0, request_id=f"b{i}")
+             for i, ts in enumerate(benchmark_ts)]
+    for ts, ttft in zip(health_ts, health_ttfts, strict=True):
+        db.insert_result(key, _record(ts, test_type="health", ttft=ttft))
+    db.commit()
+    _install(key, bench, first_ts=base)
+    try:
+        chart_start, _, computed_width = stats_mod._bucket_params(
+            min(benchmark_ts), max(benchmark_ts), cells,
+        )
+        assert computed_width == pytest.approx(width, abs=1e-6)
+        buckets = compute_bucketed_history(bench, cells, "modal", "speed")
+
+        # Every cell origin addresses exactly its own bucket. This is the
+        # invariant the 0.1s rounding broke.
+        for i, bucket in enumerate(buckets):
+            origin = chart_start + i * computed_width
+            assert stats_mod._containing_bucket(buckets, origin, computed_width) is bucket
+
+        stats_mod._attach_cross_ttft(
+            buckets, key, min(benchmark_ts), max(benchmark_ts),
+            computed_width, "modal", "health", db,
+        )
+
+        by_cell = {stats_mod._cell_index(b["bucket_ts"], computed_width): b for b in buckets}
+        for ts, ttft in zip(health_ts, health_ttfts, strict=True):
+            cell = stats_mod._cell_index(ts, computed_width)
+            bucket = by_cell.get(cell)
+            assert bucket is not None, f"no bucket owns cell {cell} (ts={ts})"
+            band = bucket["ttft_ms"]
+            assert band is not None, f"health TTFT lost for cell {cell}"
+            assert band["band_low"] == ttft, (cell, band, ttft)
+            assert band["band_low"] <= ttft <= band["band_high"]
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_every_bucket_origin_round_trips_through_the_containment_lookup():
+    """A bucket must own its own cell for a range of non-integer widths."""
+    reload_config()
+    for width in (368.875, 294.0, 1000 / 7, 421.5714):
+        buckets = [
+            {"bucket_ts": (10_000 + i) * width, "ts": (10_000 + i) * width, "count": 1}
+            for i in range(12)
+        ]
+        for i, bucket in enumerate(buckets):
+            origin = bucket["bucket_ts"]
+            assert stats_mod._containing_bucket(buckets, origin, width) is bucket, (width, i)
+            assert stats_mod._cell_index(origin, width) == 10_000 + i
+
+
+# ── B3: one aggregation policy for card, modal-RAM, and SQL buckets ─────────
+
+def test_bucket_policy_is_identical_across_all_three_paths(fresh_db):
+    """Card used a median, modal/SQL a mean, and RAM a P10-P90 band.
+
+    The same skewed cell ([50 x5, 51 x5, 900]) must produce the same centre and
+    the same observed min/max band in every path, and the centre must lie
+    inside its own band.
+    """
+    reload_config()
+    key = "Chart::one-policy"
+    ts = 1_000_000.0
+    values = [50.0] * 5 + [51.0] * 5 + [900.0]
+    records = [_record(ts, tps=value, ttft=100.0 + value) for value in values]
+    for record in records:
+        db.insert_result(key, dict(record, request_id=f"r{record['tps']}"))
+    db.commit()
+    try:
+        card_ram = compute_bucketed_history(records, 1, "card", "speed")[0]
+        modal_ram = compute_bucketed_history(records, 1, "modal", "speed")[0]["tps"]
+        card_sql = db.query_bucketed_history(key, ts - 1, 1.0, "benchmark", "card", "speed")[0]
+        modal_sql = db.query_bucketed_history(key, ts - 1, 1.0, "benchmark", "modal", "speed")[0]["tps"]
+
+        expected = round(sum(values) / len(values), 1)
+        for centre in (card_ram["tps"], modal_ram["avg"], card_sql["tps"], modal_sql["avg"]):
+            assert centre == expected
+        for band in (modal_ram, modal_sql):
+            assert band["band_low"] == 50.0
+            assert band["band_high"] == 900.0
+            assert band["band_low"] <= band["avg"] <= band["band_high"]
+        assert card_ram["tps_band_low"] == card_sql["tps_band_low"] == 50.0
+        assert card_ram["tps_band_high"] == card_sql["tps_band_high"] == 900.0
+        assert "band_kind" not in card_ram and "band_kind" not in modal_ram
+    finally:
+        model_cache.pop(key, None)
+
+
 # ── C: the benchmark TTFT overlay honours the selected range end ─────────────
 
 def test_health_view_benchmark_ttft_respects_until(fresh_db):
@@ -177,17 +287,12 @@ def test_health_view_benchmark_ttft_respects_until(fresh_db):
         body = build_chart_response(key, 1000, 1, "modal", "health", "health", 1200)
         bucket = next(b for b in body["buckets"] if b["ts"] == 1200.0)
 
-        assert bucket["ttft_ms"]["p90"] == 50.0, body["buckets"]
+        assert bucket["ttft_ms"]["band_high"] == 50.0, body["buckets"]
     finally:
         model_cache.pop(key, None)
 
 
 # ── G: RAM and SQL aggregate on one absolute grid ───────────────────────────
-
-def _buckets_for_compare(buckets):
-    """Drop the band-provenance label; everything else must match cell-for-cell."""
-    return [{k: v for k, v in b.items() if k != "band_kind"} for b in buckets]
-
 
 def test_ram_and_sql_share_one_absolute_grid(fresh_db):
     """t0 % 23 == 11; the same 4 records must bucket identically in both paths.
@@ -214,8 +319,8 @@ def test_ram_and_sql_share_one_absolute_grid(fresh_db):
         _install(key, rows[1:], first_ts=t0)
         sql = build_chart_response(key, t0, 2, "modal", "benchmark", "speed", t0 + 46)
 
-        ram_buckets = _buckets_for_compare(ram["buckets"])
-        sql_buckets = _buckets_for_compare(sql["buckets"])
+        ram_buckets = ram["buckets"]
+        sql_buckets = sql["buckets"]
 
         assert [b["count"] for b in ram_buckets] == [2, 1, 1]
         assert [b["tps"]["avg"] for b in ram_buckets] == [15.0, 30.0, 40.0]
@@ -225,9 +330,11 @@ def test_ram_and_sql_share_one_absolute_grid(fresh_db):
             assert ram_b["available_rate"] == sql_b["available_rate"]
             assert ram_b["degraded_rate"] == sql_b["degraded_rate"]
             assert ram_b["ts"] == pytest.approx(sql_b["ts"])
-            # Bands are P10-P90 in RAM and min/max in SQL (band_kind says
-            # which); the averages and the equal-valued TTFT band must agree.
+            # One aggregation policy: the centre and the observed band are
+            # identical in RAM and SQL for the same records.
             assert ram_b["tps"]["avg"] == pytest.approx(sql_b["tps"]["avg"])
+            assert ram_b["tps"]["band_low"] == pytest.approx(sql_b["tps"]["band_low"])
+            assert ram_b["tps"]["band_high"] == pytest.approx(sql_b["tps"]["band_high"])
             assert ram_b["ttft_ms"] == pytest.approx(sql_b["ttft_ms"])
 
         axis = [b["ts"] for b in ram_buckets]
@@ -237,23 +344,31 @@ def test_ram_and_sql_share_one_absolute_grid(fresh_db):
         model_cache.pop(key, None)
 
 
-def test_every_card_view_carries_band_kind(fresh_db):
-    """chart-helpers reads s.band_kind; _SHARED_KEYS dropped it (proven None)."""
+def test_every_card_view_carries_the_same_band_fields(fresh_db):
+    """One band vocabulary: observed min/max, in every card view, no band_kind."""
     reload_config()
-    entry = make_cache_entry(
-        recent_history=[
-            _record(1000.0 + i, tps=10.0 + i, ttft=100.0 + i)
-            for i in range(5)
-        ],
-        _scores_version=1,
-    )
+    records = []
+    for i in range(5):
+        record = _record(1000.0 + i, tps=10.0 + i, ttft=100.0 + i)
+        record["raw_p99_itl_ms"] = 20.0 + i
+        record["chunk_token_ratio"] = 1.0 + i / 10
+        records.append(record)
+    entry = make_cache_entry(recent_history=records, _scores_version=1)
     buckets = cached_card_buckets(entry)
 
     assert set(buckets) == {"shared", "speed", "consistency", "scores"}
     assert len(buckets["shared"]) == 5
     for view in ("speed", "consistency", "scores"):
         assert len(buckets[view]) == len(buckets["shared"])
-    assert all(item["band_kind"] == "p10p90" for item in buckets["shared"])
+    for view, fields in (("speed", ("tps", "ttft_ms")), ("consistency", ("raw_p99_itl_ms", "chunk_token_ratio"))):
+        for bucket in buckets[view]:
+            for field in fields:
+                assert field in bucket
+                assert field + "_band_low" in bucket
+                assert field + "_band_high" in bucket
+                assert field + "_p10" not in bucket
+                assert field + "_p90" not in bucket
+    assert all("band_kind" not in item for item in buckets["shared"])
 
 
 def test_card_scores_availability_includes_health_checks(fresh_db):
@@ -494,3 +609,85 @@ def test_metrics_ships_history_ranges_alongside_available_ranges(monkeypatch):
         assert "4h" not in body[key]["available_ranges"]
     finally:
         st.model_cache.pop(key, None)
+
+
+def test_provider_trend_data_points_counts_samples_not_models():
+    """`data_points` is a sample count at both levels.
+
+    Two models with 18 samples each must aggregate to 36 (the number of
+    observations behind the provider trend), while ``total`` stays the model
+    count. Reporting the number of models put two different units under one
+    field name.
+    """
+    from backend import state as st
+    from backend.stats import compute_provider_summaries
+
+    trends = {
+        "consistency_score": {"direction": "improving", "change": 3.0, "unit": "pts", "data_points": 18},
+        "speed_score": {"direction": "stable", "change": 1.0, "unit": "pts", "data_points": 18},
+        "reliability_score": {"direction": "degrading", "change": 2.0, "unit": "pts", "data_points": 18},
+    }
+    keys = ["TrendSum::one", "TrendSum::two"]
+    try:
+        for key in keys:
+            st.model_cache[key] = make_cache_entry(trends=dict(trends))
+        summary = compute_provider_summaries(providers=["TrendSum"])["TrendSum"]
+        assert summary["total"] == 2
+        for name in ("consistency_score", "speed_score", "reliability_score"):
+            assert summary["trends"][name]["data_points"] == 36, summary["trends"][name]
+    finally:
+        for key in keys:
+            st.model_cache.pop(key, None)
+
+
+def test_archived_model_reports_unknown_in_every_metrics_shape(fresh_db):
+    """One archive projection: collection, card, modal and history agree.
+
+    The chart builders read the cache entry directly, so an archived model used
+    to keep publishing its last live ``error`` status and degradation metadata
+    while the collection reported ``unknown``.
+    """
+    from backend import state as st
+
+    reload_config()
+    key = "Chart::archived"
+    st.model_cache[key] = make_cache_entry(
+        status="error",
+        degraded_source="benchmark",
+        degraded_since=1799992800.0,
+        tps_degraded_since=1799992900.0,
+        ttft_degraded_since=1799993000.0,
+        last_health_error="connection refused",
+        last_test={"success": False, "degraded": True, "error": "boom"},
+        first_ts_epoch=1799990000.0,
+    )
+    st._archived_model_keys[key] = "auto"
+    try:
+        collection = build_summary_response()[key]
+        assert collection["status"] == "unknown"
+        assert collection["archived"] is True
+        assert collection["archived_by"] == "auto"
+        for field in ("health_error", "degraded_source", "degraded_since",
+                      "tps_degraded_since", "ttft_degraded_since"):
+            assert field not in collection, field
+
+        for detail in ("card", "modal"):
+            body = build_chart_response(key, 1799990000.0, 4, detail,
+                                        "benchmark", "speed", 1800000000.0)
+            assert body["status"] == "unknown", (detail, body["status"])
+            assert body["archived"] is True
+            assert body["archived_by"] == "auto"
+            for field in ("degraded_source", "degraded_since",
+                          "tps_degraded_since", "ttft_degraded_since",
+                          "health_error"):
+                assert field not in body, (detail, field)
+
+        history = build_history_response(key, None, 2, "benchmark")
+        assert history["status"] == "unknown"
+        assert history["archived"] is True
+        assert history["archived_by"] == "auto"
+        for field in ("degraded_source", "degraded_since", "health_error"):
+            assert field not in history, field
+    finally:
+        st.model_cache.pop(key, None)
+        st._archived_model_keys.pop(key, None)

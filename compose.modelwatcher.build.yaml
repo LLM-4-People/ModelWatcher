@@ -8,7 +8,7 @@ services:
     container_name: 'modelwatcher'
     env_file: .env
     # Development override: enable uvicorn --reload for backend code changes
-    command: ["sh", "-c", "uvicorn backend.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8080} --reload --reload-dir backend --loop uvloop --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\" --log-level warning --ws-ping-interval 30 --ws-ping-timeout 90"]
+    command: ["sh", "-c", "uvicorn backend.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8080} --reload --reload-dir backend --loop uvloop --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\" --log-level warning"]
     volumes:
       # Read-only: backend/, frontend/, etc. (uvicorn --reload watches via inotify, works on :ro)
       - ".:/app:ro"

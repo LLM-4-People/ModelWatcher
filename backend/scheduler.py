@@ -37,11 +37,19 @@ from backend.state import (
     strip_internal,
     utc_now_iso,
 )
-from backend.stats import THRESHOLD_TO_RESULT_KEY, cached_range_scores, find_critical_metrics
+from backend.stats import THRESHOLD_TO_RESULT_KEY, cached_range_scores, find_critical_metrics, ui_trends
 from backend.streaming import stream_test, strip_health_metrics
 from backend.websocket import ws_mgr
 
 # ── Concurrency control ────────────────────────────────────────────────────────
+
+# Implementation floor on the scheduler's inter-cycle wait. This is NOT a config
+# knob: "which model is due" (_next_due_in) and "which test may be dispatched"
+# (_dispatch_due) are separate answers, and a future divergence between them
+# must not remove the loop body's only await. Without the floor such a model
+# reports a 0 wait on every cycle and the loop spins synchronously, wedging the
+# event loop (no HTTP, WebSocket, or liveness probe is served).
+_MIN_LOOP_WAIT = 0.05
 
 # Limits are mutable in place (see backend/gate.py): a config reload must never
 # replace a gate that tests still hold permits from.
@@ -143,7 +151,7 @@ def _build_retry_record(result, attempt, total_attempts):
         "timestamp": utc_now_iso(),
         "_ts_epoch": ts,
         "ts_epoch": ts,
-        "available": result.get("success", False),
+        "available": bool(result.get("available", False)),
         "retry_attempt": attempt,
         "retry_total": total_attempts,
         **result,
@@ -309,7 +317,10 @@ async def _broadcast_result(model_key: str, record: dict, uptime_pct: float | No
         "test_type": record.get("test_type", TEST_BENCHMARK),
         "status": entry.get("status"),
         "scores": cached_range_scores(entry),
-        "trends": entry.get("trends", {}),
+        # One shipped trend shape for both transports: the REST builders and
+        # this broadcast both go through ui_trends(), which projects the stored
+        # map onto the three score trends plus since_ts.
+        "trends": ui_trends(entry.get("trends")),
     }
     ds = entry.get("degraded_source")
     if ds is not None:
@@ -407,6 +418,17 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
             provider_gate = _get_provider_gate(provider.get("name", ""))
             await provider_gate.acquire()
             try:
+                # The registry is the single owner of which models exist. The
+                # snapshot above was taken before the gates, which can queue for
+                # minutes: a models.yaml edit in that window removes the key,
+                # and a queued test must not resurrect it (cache entry, durable
+                # row, and an /api/metrics model for a model that is gone).
+                # Re-resolve now and use the fresh provider, which also drops a
+                # stale api_key/api_url snapshot.
+                provider = get_provider_for(model_key)
+                if not provider:
+                    st.log.warning("%s: removed from the registry while queued; abandoning test", model_key)
+                    return {"error": f"Model {model_key} not found"}
                 ensure_model(model_key)
                 # Consume pending-retry flag (set by scheduler for due-checking).
                 st.model_cache[model_key].pop("_pending_retry", None)
@@ -471,7 +493,10 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
                         result["degraded_reason"] = "critical_tier"
                         result["critical_metrics"] = critical
 
-                available = result.get("available", result.get("success", False))
+                # Reachability is measured, not inferred from success: a
+                # reasoning-only 200 answered the request but failed the
+                # benchmark, and must not be published as downtime.
+                available = bool(result.get("available", False))
                 ts = time.time()
                 record = {
                     "timestamp": utc_now_iso(),
@@ -585,6 +610,27 @@ def _stagger_allowed_provider(undispatched: list[str] | None = None) -> str | No
 # ── Due model detection ────────────────────────────────────────────────────────
 
 
+def _test_type_available(test_type: str) -> bool:
+    """Whether this test type may be dispatched at all in the current config.
+
+    Single owner for "is this test type runnable": ``_due_tests`` and
+    ``_next_due_in`` both consult it, so a disabled test type (or an enabled
+    audit whose runner is missing) can never be reported as due. Reporting it
+    due while ``_dispatch_due`` can never admit it is what used to make the
+    scheduler loop spin without yielding.
+    """
+    if test_type == TEST_HEALTH:
+        return bool(st.c.health_enabled)
+    if test_type == TEST_AUDIT:
+        # Local import: mirrors the dispatch-time import and keeps audit's
+        # module load (SynBad wiring) out of the scheduler import path.
+        from backend.audit import audit_available
+        return bool(audit_available())
+    if test_type == TEST_PROBE:
+        return bool(st.c.probe_enabled)
+    return True
+
+
 def _iter_undispatched_models() -> list[str]:
     """Return model keys not currently in any running_* set, excluding archived models."""
     return [e["id"] for e in st.model_registry if e["id"] not in st.running_tests and e["id"] not in st.running_health and e["id"] not in st.running_audit and e["id"] not in st.running_probe and e["id"] not in st._archived_model_keys]
@@ -594,7 +640,13 @@ def _iter_undispatched_models() -> list[str]:
 
 
 def _model_offline_for(key: str, threshold: float, now: float) -> bool:
-    """Check if a model has been in error status for >= threshold seconds."""
+    """Check if a model has been in error status for >= threshold seconds.
+
+    An unknown start is not evidence of a long outage: it is skipped, never
+    assumed old. Assuming old archived models that had failed minutes ago,
+    because the old startup derivation used the last (successful, hours-old)
+    benchmark timestamp as the outage start.
+    """
     ce = st.model_cache.get(key)
     if not ce or ce.get("status") != "error":
         return False
@@ -724,10 +776,16 @@ async def apply_auto_archive():
 def _due_tests(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None = None) -> list[str]:
     """Return model keys that are past their test interval for the given test_type.
 
+    Returns [] when the test type cannot be dispatched at all (see
+    ``_test_type_available``), so this answer always agrees with
+    ``_next_due_in``.
+
     When stagger is enabled, benchmarks are restricted to a single provider
     at a time - either the one currently running or the first due provider
     in sorted order.
     """
+    if not _test_type_available(test_type):
+        return []
     interval, epoch_key = st.test_type_schedule(test_type)
     now = time.time()
     stagger_provider = (
@@ -753,7 +811,14 @@ def _due_tests(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None =
 
 
 def _next_due_in(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None = None) -> float:
-    """Seconds until the soonest undispatched model becomes due for the given test_type."""
+    """Seconds until the soonest undispatched model becomes due for the given test_type.
+
+    Returns ``inf`` when the test type cannot be dispatched at all (see
+    ``_test_type_available``), matching ``_due_tests`` so a model that can
+    never be admitted never reports a 0 wait.
+    """
+    if not _test_type_available(test_type):
+        return float("inf")
     interval, epoch_key = st.test_type_schedule(test_type)
     now = time.time()
     stagger_provider = (
@@ -805,11 +870,13 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     single provider at a time.
     """
     und = undispatched or _iter_undispatched_models()
+    # Dispatchability is owned by _test_type_available() inside _due_tests():
+    # an unavailable test type returns [] there, so no duplicate enable checks
+    # live here.
     bench_due = _due_tests(TEST_BENCHMARK, und)
-    health_due = _due_tests(TEST_HEALTH, und) if st.c.health_enabled else []
-    from backend.audit import audit_available
-    audit_due = _due_tests(TEST_AUDIT, und) if audit_available() else []
-    probe_due = _due_tests(TEST_PROBE, und) if st.c.probe_enabled else []
+    health_due = _due_tests(TEST_HEALTH, und)
+    audit_due = _due_tests(TEST_AUDIT, und)
+    probe_due = _due_tests(TEST_PROBE, und)
     due_providers = {mk: parse_model_key(mk)[0] for mk in bench_due + health_due + audit_due + probe_due}
     inflight = _provider_inflight()
     bench_count = 0
@@ -1120,7 +1187,17 @@ async def scheduler():
             try:
                 await apply_auto_archive()
                 undispatched = _iter_undispatched_models()
-                dispatched = _dispatch_due(undispatched)
+                # Producer backpressure: at the write batcher's hard capacity
+                # the durable store cannot accept another result, so a new
+                # test would only produce a result the cache must roll back.
+                # Skip dispatch and wait at least one flush interval below;
+                # add() also reports "rejected" in this state and
+                # _persist_record then writes synchronously, so the loop can
+                # neither spin nor outrun the writer.
+                persist_saturated = (
+                    db.write_batcher is not None and db.write_batcher.is_saturated()
+                )
+                dispatched = 0 if persist_saturated else _dispatch_due(undispatched)
                 if dispatched:
                     st.last_run_time = time.monotonic()
 
@@ -1157,22 +1234,36 @@ async def scheduler():
                     except Exception as e:
                         st.log_error("DB cleanup error", e)
 
-                # Sleep until next due test, config change, or test completion
-                health_wait = _next_due_in(TEST_HEALTH, undispatched) if st.c.health_enabled else float("inf")
+                # Ordering: dispatch first, then wait. Every cycle asks
+                # _dispatch_due() what it can start and _next_due_in() when the
+                # next model is due; both consult _test_type_available(), so a
+                # test type that can never be dispatched reports no wait. The
+                # floor below keeps a future divergence between those two
+                # answers from removing this body's only await (a synchronous
+                # spin would wedge the event loop).
+                health_wait = _next_due_in(TEST_HEALTH, undispatched)
                 bench_wait = _next_due_in(TEST_BENCHMARK, undispatched)
-                audit_wait = _next_due_in(TEST_AUDIT, undispatched) if st.c.audit_enabled else float("inf")
-                probe_wait = _next_due_in(TEST_PROBE, undispatched) if st.c.probe_enabled else float("inf")
+                audit_wait = _next_due_in(TEST_AUDIT, undispatched)
+                probe_wait = _next_due_in(TEST_PROBE, undispatched)
                 sleep_time = min(health_wait, bench_wait, audit_wait, probe_wait)
 
+                # While the write batcher is saturated, one flush interval is
+                # the floor: the next batch flush (or the synchronous write on
+                # rejection) is what can free capacity, so waking sooner would
+                # only re-check a state that cannot have changed.
+                if persist_saturated:
+                    sleep_time = max(sleep_time, st.c.write_batch_interval)
+
+                # A test in flight may finish (or free a slot) at any moment.
                 if (st.running_tests or st.running_health or st.running_audit or st.running_probe) and sleep_time < 1.0:
                     sleep_time = 1.0
 
+                sleep_time = max(sleep_time, _MIN_LOOP_WAIT)
                 st.next_run_time = time.monotonic() + sleep_time
-                if sleep_time > 0:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(st._wake_event.wait(), timeout=sleep_time)
-                    st._wake_event.clear()
-                    st.config_changed.clear()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(st._wake_event.wait(), timeout=sleep_time)
+                st._wake_event.clear()
+                st.config_changed.clear()
             except asyncio.CancelledError:
                 raise
             except Exception as e:

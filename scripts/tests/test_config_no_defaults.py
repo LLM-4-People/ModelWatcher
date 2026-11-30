@@ -207,3 +207,126 @@ def test_notifications_module_has_no_cooldown_literals():
     assert "c.notif_metric_cooldown_seconds" in src
     assert "c.notif_cooldown_max_entries" in src
     assert "c.notif_status_cooldown_seconds" in src
+
+
+# ── audits.yaml follows the same fail-fast policy as app.yaml/models.yaml ────
+# Regression: a present-but-invalid audits file was caught by a broad
+# `except Exception`, logged, and downgraded to "audits disabled". A typo in
+# app.yaml/models.yaml aborts startup, so the operator's explicit intent to run
+# audits was the one config that could be silently discarded. Only a missing
+# file may select the documented "audits disabled" path.
+
+_VALID_AUDITS = """\
+audit:
+  enabled: true
+  interval: 3600
+  suites:
+    synbad:
+      enabled: true
+      stream: true
+      count: 1
+      url: "https://example.invalid/synbad"
+"""
+
+_INVALID_AUDITS = _VALID_AUDITS.replace("stream: true", 'stream: "yes-please"')
+
+
+def _restore_audits_env(original: str | None):
+    import os
+
+    from backend.config import reload_config
+
+    if original is None:
+        os.environ.pop("MW_AUDITS_YAML", None)
+    else:
+        os.environ["MW_AUDITS_YAML"] = original
+    reload_config()
+
+
+def test_invalid_audits_file_fails_fast_and_leaves_runtime_unchanged(monkeypatch, tmp_path):
+    import os
+
+    from backend import state as st
+    from backend.config import reload_config
+
+    original = os.environ.get("MW_AUDITS_YAML")
+    good = tmp_path / "audits-valid.yaml"
+    good.write_text(_VALID_AUDITS, encoding="utf-8")
+    bad = tmp_path / "audits-invalid.yaml"
+    bad.write_text(_INVALID_AUDITS, encoding="utf-8")
+    try:
+        monkeypatch.setenv("MW_AUDITS_YAML", str(good))
+        reload_config()
+        baseline = (st.c.audit_enabled, st.c.audit_interval, copy.deepcopy(st.c.audit_suites))
+        assert baseline[0] is True and baseline[1] == 3600
+
+        monkeypatch.setenv("MW_AUDITS_YAML", str(bad))
+        with pytest.raises(ValueError) as excinfo:
+            reload_config()
+
+        message = str(excinfo.value)
+        assert str(bad) in message, f"the failing path is not named: {message}"
+        assert "stream must be true or false" in message, message
+        assert (st.c.audit_enabled, st.c.audit_interval, st.c.audit_suites) == baseline, (
+            "a failed audits load mutated c.audit_*"
+        )
+    finally:
+        _restore_audits_env(original)
+
+
+def test_unparsable_audits_file_fails_fast(monkeypatch, tmp_path):
+    import os
+
+    from backend.config import reload_config
+
+    original = os.environ.get("MW_AUDITS_YAML")
+    broken = tmp_path / "audits-broken.yaml"
+    broken.write_text("audit: [unclosed\n", encoding="utf-8")
+    try:
+        monkeypatch.setenv("MW_AUDITS_YAML", str(broken))
+        with pytest.raises(ValueError) as excinfo:
+            reload_config()
+        message = str(excinfo.value)
+        assert "audits.yaml" in message, message
+        assert str(broken) in message, f"the failing path is not named: {message}"
+    finally:
+        _restore_audits_env(original)
+
+
+def test_missing_audits_file_disables_audits_without_raising(monkeypatch, tmp_path):
+    import os
+
+    from backend import state as st
+    from backend.config import reload_config
+
+    original = os.environ.get("MW_AUDITS_YAML")
+    missing = tmp_path / "audits-absent.yaml"
+    assert not missing.exists()
+    try:
+        monkeypatch.setenv("MW_AUDITS_YAML", str(missing))
+        reload_config()
+        assert st.c.audit_enabled is False
+        assert st.c.audit_interval is None
+        assert st.c.audit_suites == {}
+    finally:
+        _restore_audits_env(original)
+
+
+def test_valid_audits_file_loads(monkeypatch, tmp_path):
+    import os
+
+    from backend import state as st
+    from backend.config import reload_config
+
+    original = os.environ.get("MW_AUDITS_YAML")
+    good = tmp_path / "audits-valid.yaml"
+    good.write_text(_VALID_AUDITS, encoding="utf-8")
+    try:
+        monkeypatch.setenv("MW_AUDITS_YAML", str(good))
+        reload_config()
+        assert st.c.audit_enabled is True
+        assert st.c.audit_interval == 3600
+        assert st.c.audit_suites["synbad"]["stream"] is True
+        assert st.c.audit_suites["synbad"]["url"] == "https://example.invalid/synbad"
+    finally:
+        _restore_audits_env(original)

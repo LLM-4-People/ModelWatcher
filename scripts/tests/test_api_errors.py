@@ -7,17 +7,21 @@ Runs fully in-process through Starlette's TestClient so the suite is
 deterministic and does not depend on a live deployment. Set
 MW_INTEGRATION_URL to exercise an external instance instead.
 """
+import json
 import os
 import pathlib
+import unicodedata
 import warnings
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
+from backend.security import extract_stream_error, format_api_error
 
 BASE = os.environ.get("MW_INTEGRATION_URL", "").rstrip("/")
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # The TestClient emits a Starlette deprecation warning about httpx; it is
 # environmental noise, not an application warning.
@@ -83,6 +87,35 @@ def test_422_bad_float(client):
     assert "detail" not in body
 
 
+NUMERIC_QUERY_CASES = [
+    "/api/metrics?model=x&type=card&buckets=0",
+    "/api/metrics?model=x&type=card&buckets=-1",
+    "/api/metrics?model=x&type=card&buckets=abc",
+    "/api/metrics?model=x&type=card&buckets=501",
+    "/api/metrics?model=x&type=history&limit=0",
+    "/api/metrics?model=x&type=history&limit=5001",
+    "/api/metrics?model=x&type=card&since=abc",
+    "/api/metrics?model=x&type=history&before_id=0",
+    "/api/audit?limit=abc",
+    "/api/audit?since=abc",
+]
+
+
+@pytest.mark.parametrize("path", NUMERIC_QUERY_CASES)
+def test_numeric_query_bounds_have_one_contract(client, path):
+    """One parser, one contract: out-of-bound numerics are 422 ``{"error"}``.
+
+    Regression: the route declared typed bounds (422) while the handler re-parsed
+    the raw string (400). The same input therefore answered two different
+    status/body contracts depending on which layer saw it, and the handler's
+    error branches were unreachable over HTTP.
+    """
+    code, body = _get_error(client, path)
+    assert code == 422, (path, code, body)
+    assert set(body) == {"error"}, (path, body)
+    assert body["error"], (path, body)
+
+
 def test_client_error_endpoint_accepts_and_logs(client):
     """POST /api/client-error must return 200, not crash on an undefined name.
 
@@ -135,3 +168,333 @@ def test_no_raw_jsonresponse_error_in_handlers():
     for i, line in enumerate((BACKEND / "push_routes.py").read_text().splitlines(), 1):
         if 'JSONResponse({"error"' in line:
             pytest.fail(f"push_routes.py:{i} uses raw JSONResponse error instead of error_response()")
+
+
+# ── Provider error tags are allowlisted, not echoed ────────────────────────
+#
+# error.code / error.type is provider-controlled text. It used to be appended
+# verbatim as " [<tag>]" and published on the unauthenticated dashboard, in
+# notification bodies, and in the retry log - so a provider could put a key, PII,
+# or a newline there and have it served verbatim.
+
+_UNSAFE_TAGS = [
+    "sk-live-SECRETKEY1234567890",
+    "bad\nFAKE LOG",
+    "bad\r\nFAKE LOG",
+    "bad\x00\x1b\x9b\x85line",
+    "ACME-PII-1234",
+    "Rate_Limit_Exceeded",  # same enum, wrong case: the allowlist is exact
+]
+
+
+def _assert_no_published_text(msg: str, tag: str) -> None:
+    assert "[" not in msg and "]" not in msg, f"unknown tag emitted a bracket: {msg!r}"
+    assert "sk-" not in msg
+    assert tag not in msg
+    assert "\n" not in msg and "\r" not in msg
+    assert "\ufffd" not in msg
+    assert all(unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"} for ch in msg), msg
+
+
+@pytest.mark.parametrize("tag", _UNSAFE_TAGS)
+@pytest.mark.parametrize("field", ["code", "type"])
+def test_unknown_provider_error_tag_is_never_published(field, tag):
+    """Only the enum values in _ERROR_TEMPLATES may become a '[...]' tag."""
+    msg, trace = format_api_error(401, json.dumps({"error": {field: tag}}))
+    assert trace is None
+    _assert_no_published_text(msg, tag)
+
+
+@pytest.mark.parametrize("tag", _UNSAFE_TAGS)
+def test_unknown_stream_error_tag_is_never_published(tag):
+    """Stream errors use the same policy as HTTP errors."""
+    msg, trace = extract_stream_error({"error": {"type": tag}})
+    assert trace is None
+    _assert_no_published_text(msg, tag)
+
+
+@pytest.mark.parametrize("status,body,expected", [
+    (429, {"code": "rate_limit_exceeded"},
+     "HTTP 429: Rate limit exceeded [rate_limit_exceeded]"),
+    (401, {"type": "authentication_error"},
+     "HTTP 401: Authentication failed [authentication_error]"),
+    (429, {"status": "RESOURCE_EXHAUSTED"},
+     "HTTP 429: Rate limit exceeded [RESOURCE_EXHAUSTED]"),
+    (429, {"code": 429}, "HTTP 429: Rate limit exceeded"),
+])
+def test_known_provider_error_tags_are_still_published(status, body, expected):
+    """The allowlist keeps the operator-facing enum tags that are useful."""
+    msg, trace = format_api_error(status, json.dumps({"error": body}))
+    assert trace is None
+    assert msg == expected
+
+
+def test_known_stream_error_tag_is_still_published():
+    msg, _ = extract_stream_error({"error": {"type": "overloaded_error"}})
+    assert msg == "Stream error: Server overloaded [overloaded_error]"
+
+
+@pytest.mark.parametrize("suffix,tagged", [
+    ("\u2028", True),   # Zl: dropped by single_line, enum still recognizable
+    ("\x00", True),     # Cc: dropped
+    ("\x1b", True),     # Cc: dropped
+    ("\u202e", True),   # Cf: dropped
+    ("\n", False),      # whitespace control becomes a space, so the enum no longer matches
+    ("\r", False),
+    ("\t", False),
+])
+def test_provider_control_bytes_never_ride_along_with_a_known_enum(suffix, tagged):
+    """single_line runs before the allowlist check, so no byte tags along."""
+    msg, _ = format_api_error(429, json.dumps({"error": {"code": "rate_limit_exceeded" + suffix}}))
+    expected = "HTTP 429: Rate limit exceeded" + (" [rate_limit_exceeded]" if tagged else "")
+    assert msg == expected
+    assert all(unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"} for ch in msg)
+
+
+
+# ── OpenAPI publishes the contract the handlers actually implement ──────────
+#
+# FastAPI generated its stock HTTPValidationError ({"detail": [...]}) for every
+# operation with parameters, while _validation_exception_handler rewrote every
+# 422 to {"error": ...}. A generated client (or Swagger "Try it out") read
+# detail[0].msg and found nothing. main.py now rewrites the finished document at
+# one choke point; no route can publish a different 422.
+
+
+def _openapi_operations_with_422(schema):
+    ops = []
+    for path, item in schema["paths"].items():
+        for method, operation in item.items():
+            if not isinstance(operation, dict):
+                continue
+            if "422" in operation.get("responses", {}):
+                ops.append((method.upper(), path, operation))
+    return ops
+
+
+def test_openapi_declares_the_error_object_for_every_422(client):
+    schema = client.get("/api/openapi.json").json()
+
+    assert "HTTPValidationError" not in json.dumps(schema), (
+        "the served document still advertises FastAPI's detail[] shape")
+
+    from backend.main import ErrorResponse
+
+    assert schema["components"]["schemas"]["ErrorResponse"] == ErrorResponse.model_json_schema()
+
+    operations = _openapi_operations_with_422(schema)
+    assert len(operations) >= 10, operations
+    for method, path, operation in operations:
+        content = operation["responses"]["422"]["content"]["application/json"]["schema"]
+        assert content == {"$ref": "#/components/schemas/ErrorResponse"}, (
+            f"{method} {path} declares a different 422 body: {content}")
+
+
+def test_real_422_body_validates_against_the_declared_model(client):
+    """The declared schema and the emitted body are the same object."""
+    from backend.main import ErrorResponse
+
+    resp = client.get("/api/metrics?buckets=0")
+    assert resp.status_code == 422
+    body = resp.json()
+    assert set(body) == {"error"}
+    ErrorResponse.model_validate(body)
+    assert "buckets" in body["error"]
+
+
+# ── before_id is a declared parameter and pages equal-timestamp rows ────────
+
+
+def test_openapi_declares_before_id_for_history_pagination(client):
+    schema = client.get("/api/openapi.json").json()
+    params = {p["name"]: p for p in schema["paths"]["/api/metrics"]["get"]["parameters"]}
+
+    assert "before_id" in params, "the composite cursor's second half is undeclared"
+    assert "integer" in json.dumps(params["before_id"]["schema"])
+    assert params["before_id"]["in"] == "query"
+
+
+def test_history_pagination_cursor_pages_equal_timestamps(fresh_db):
+    """A spec-driven page 2 must use (before, before_id) and lose no row."""
+    from fastapi.testclient import TestClient
+
+    from backend import db
+    from backend.config import reload_config
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    reload_config()
+    key = "Api::pagination"
+    model_cache[key] = make_cache_entry(first_ts_epoch=1800000000.0, _scores_version=1)
+    try:
+        for i in range(3):
+            db.insert_result(key, {
+                "ts_epoch": 1800000000.0,
+                "timestamp": "2027-01-15T08:00:00Z",
+                "test_type": "benchmark",
+                "available": True,
+                "success": True,
+                "degraded": False,
+                "tps": 50.0,
+                "ttft_ms": 100.0,
+                "request_id": f"same-{i}",
+            })
+        db.commit()
+
+        http = TestClient(app)
+        page1 = http.get(f"/api/metrics?model={key}&type=history&limit=2&test_type=benchmark").json()
+        assert len(page1["history"]) == 2
+        assert page1["has_more"] is True
+        cursor = page1["history"][-1]
+
+        # Timestamp-only cursors drop every remaining row that shares the epoch.
+        timestamp_only = http.get(
+            f"/api/metrics?model={key}&type=history&limit=2&test_type=benchmark"
+            f"&before={cursor['ts_epoch']}").json()
+        assert timestamp_only["history"] == []
+        assert timestamp_only["has_more"] is False
+
+        page2 = http.get(
+            f"/api/metrics?model={key}&type=history&limit=2&test_type=benchmark"
+            f"&before={cursor['ts_epoch']}&before_id={cursor['row_id']}").json()
+        assert [row["request_id"] for row in page2["history"]] == ["same-0"]
+        assert page2["has_more"] is False
+
+        seen = {row["request_id"] for row in page1["history"]} | {row["request_id"] for row in page2["history"]}
+        assert seen == {"same-0", "same-1", "same-2"}, "composite pagination dropped a row"
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── Every response, including an unhandled 500, carries the header policy ───
+
+
+def _assert_security_headers(response):
+    assert response.headers.get("x-content-type-options") == "nosniff"
+    assert response.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert response.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+    assert response.headers.get("cache-control") == "no-cache"
+
+
+def test_unhandled_500_carries_security_headers():
+    """ServerErrorMiddleware sits outside SecurityHeadersMiddleware.
+
+    The global Exception handler therefore applies the shared builder itself;
+    before that, an unhandled crash shipped zero security headers.
+    """
+    from fastapi.testclient import TestClient
+
+    from backend.main import app as backend_app
+
+    path = "/__contract_test/unhandled"
+
+    def _boom():
+        raise RuntimeError("boom")
+
+    backend_app.add_api_route(path, _boom, methods=["GET"], include_in_schema=False)
+    try:
+        resp = TestClient(backend_app, raise_server_exceptions=False).get(path)
+    finally:
+        backend_app.router.routes[:] = [
+            route for route in backend_app.router.routes
+            if getattr(route, "path", None) != path
+        ]
+
+    assert resp.status_code == 500
+    assert resp.json() == {"error": "Internal Server Error"}
+    _assert_security_headers(resp)
+
+
+def test_404_and_400_keep_security_headers(client):
+    for path, expected in (("/api/nonexistent", 404), ("/api/metrics?type=invalid", 400)):
+        resp = client.get(path)
+        assert resp.status_code == expected
+        _assert_security_headers(resp)
+
+
+# ── The model param has one rule across the three endpoints ─────────────────
+
+
+@pytest.mark.parametrize("path", [
+    "/api/metrics?model=",
+    "/api/audit?model=",
+    "/api/model-info?model=",
+])
+def test_explicitly_empty_model_is_rejected_everywhere(client, path):
+    resp = client.get(path)
+    assert resp.status_code == 400
+    assert resp.json() == {"error": "Invalid model"}
+
+
+def test_model_info_absent_model_is_the_collection(client):
+    resp = client.get("/api/model-info")
+    assert resp.status_code == 200
+
+
+# ── (type, test_type, view) acceptance matrix ───────────────────────────────
+
+
+@pytest.mark.parametrize("response_type,test_type,view,expected", [
+    ("card", "benchmark", "speed", 200),
+    ("card", "health", "speed", 400),
+    ("card", "benchmark", "health", 400),
+    ("modal", "benchmark", "speed", 200),
+    ("modal", "health", "health", 200),
+    ("modal", "benchmark", "health", 400),
+    ("history", "benchmark", "speed", 200),
+    ("history", "health", "speed", 200),
+    ("history", "health", "health", 200),
+    ("history", "benchmark", "health", 400),
+])
+def test_metrics_acceptance_matrix(fresh_db, response_type, test_type, view, expected):
+    """Card is benchmark-only; modal/history accept health; the health view needs health data."""
+    from fastapi.testclient import TestClient
+
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    key = "Api::matrix"
+    model_cache[key] = make_cache_entry(
+        recent_history=[{
+            "ts_epoch": 1000.0, "test_type": "benchmark", "available": True,
+            "success": True, "degraded": False, "tps": 50.0, "ttft_ms": 100.0,
+        }],
+        first_ts_epoch=1000.0,
+        _scores_version=1,
+    )
+    try:
+        resp = TestClient(app).get(
+            f"/api/metrics?model={key}&type={response_type}"
+            f"&test_type={test_type}&view={view}&buckets=4")
+    finally:
+        model_cache.pop(key, None)
+
+    assert resp.status_code == expected, resp.text
+    if expected == 400:
+        assert resp.json()["error"]
+
+
+# ── docs/API.md states the enforced contract ────────────────────────────────
+
+
+def test_api_doc_states_the_enforced_contract():
+    """The reference and the code share one acceptance matrix and error shape."""
+    text = (ROOT / "docs" / "API.md").read_text()
+    assert "`modal` and `history` accept both" in text
+    assert "`health` is modal-only and requires `test_type=health`" in text
+    assert "silently clamped to it" in text
+    assert "`before_id`" in text
+    assert "ErrorResponse" in text
+    assert "validate_per_minute" in text
+
+
+def test_unknown_well_formed_model_key_is_a_404(client):
+    """The documented 404 for an unknown model is real on both read shapes.
+
+    `NoSuch::model` passes model-key validation (non-empty, within the length
+    bound), so the miss is resolved by the response builder, not the validator.
+    """
+    for shape in ("card", "modal", "history"):
+        code, body = _get_error(client, f"/api/metrics?model=NoSuch::model&type={shape}")
+        assert code == 404, (shape, code, body)
+        assert body == {"error": "Model not found"}

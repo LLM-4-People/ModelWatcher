@@ -81,7 +81,11 @@ installed app no longer reads as the same object as the header.
 - Left: the mark, the wordmark, a short cyan rule, and the tagline. Right: a radar
   field — concentric arcs, tick marks, a sweep and a bright blip — that echoes the
   iris instead of the generic node network it replaced.
-- Tagline: "Live stats & benchmarks for AI models" (matches `app.description`).
+- Tagline: "Live stats & benchmarks for AI models". The string is owned once, by
+  the `TAGLINE` constant in `scripts/util/compose_brand.py`; this line quotes it
+  and `check_brand_assets.py` fails if the two disagree. It is deliberately not
+  `app.description`: the deployment's meta/manifest description is a separate,
+  plainer string (`config/app.yaml`), and the card copy does not follow it.
 - Text is typeset in the self-hosted Inter, converted to static instances at
   compose time. Text sits inside a 44 px margin and stays above 90% width safety
   for card cropping.

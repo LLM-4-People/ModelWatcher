@@ -2,9 +2,14 @@
 
 The repo uses a whitelist .gitignore (`*` then explicit `!` negations), so any
 new pattern that un-ignores a directory silently makes every artifact inside it
-committable. These tests pin the artifacts that must never be committed and the
-lockfile that CI needs.
+committable. These tests pin the artifacts that must never be committed, the
+lockfile that CI needs, the documents that must stay tracked, the files the
+Docker build context may not contain, and the owners CODEOWNERS may name.
 """
+import fnmatch
+import os
+import posixpath
+import re
 import subprocess
 from pathlib import Path
 
@@ -59,7 +64,165 @@ def test_no_generated_artifacts_are_tracked():
 
 @requires_git
 def test_lockfile_is_tracked():
-    """CI runs `npm ci` in the CSS stage, which requires a committed lockfile."""
+    """CI runs `npm ci` in the CSS stage and `--require-hashes` in the image."""
     tracked = set(_git("ls-files", "-z").stdout.split("\0"))
     assert "package-lock.json" in tracked
     assert "package.json" in tracked
+    assert "requirements.lock" in tracked, (
+        "requirements.lock must be tracked: the Docker build installs it with "
+        "--require-hashes and the CI lock job rejects an untracked lock"
+    )
+
+
+# --- documents that must stay in the published tree -------------------------
+
+
+@requires_git
+def test_readme_and_every_doc_are_tracked():
+    """A source-of-truth document must not be excluded by the whitelist."""
+    tracked = set(_git("ls-files", "-z").stdout.split("\0"))
+    docs = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "docs").glob("*.md"))
+    assert docs, "docs/ holds no markdown files"
+    missing = [name for name in ["README.md", *docs] if name not in tracked]
+    assert not missing, f"tracked-doc set is incomplete: {missing}"
+
+
+@requires_git
+def test_agents_md_stays_local_and_the_policy_is_documented():
+    """AGENTS.md carries internal host paths and the private-remote procedure.
+
+    The GitHub mirror of this repository is public, so the briefing is a local
+    operator document by design. The exclusion must be explicit, so a future
+    whitelist edit does not publish it by accident.
+    """
+    policy = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "AGENTS.md is deliberately not tracked" in policy
+    assert "docs/ARCHITECTURE.md" in policy
+
+    tracked = set(_git("ls-files", "-z").stdout.split("\0"))
+    assert "AGENTS.md" not in tracked
+    assert _git("check-ignore", "-q", "AGENTS.md").returncode == 0
+
+
+# --- Docker build context ---------------------------------------------------
+
+# The largest legitimate context file is well under 1 MB; a Python core dump is
+# ~205 MB. Anything above this budget is an accident, not source.
+MAX_CONTEXT_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _dockerignore_patterns() -> list[str]:
+    return [
+        line.strip()
+        for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def _dockerignored(rel: str, patterns: list[str]) -> bool:
+    for pattern in patterns:
+        if pattern.endswith("/"):
+            base = pattern.rstrip("/")
+            if rel == base or rel.startswith(base + "/"):
+                return True
+        elif any(ch in pattern for ch in "*?["):
+            if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(posixpath.basename(rel), pattern):
+                return True
+        elif rel == pattern or rel.startswith(pattern + "/"):
+            return True
+    return False
+
+
+def _docker_context() -> list[Path]:
+    patterns = _dockerignore_patterns()
+    files: list[Path] = []
+
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        rel_dir = Path(dirpath).relative_to(ROOT).as_posix()
+        rel_dir = "" if rel_dir == "." else rel_dir
+        dirnames[:] = [
+            name for name in dirnames
+            if not _dockerignored(f"{rel_dir}/{name}" if rel_dir else name, patterns)
+        ]
+        for name in filenames:
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if not _dockerignored(rel, patterns):
+                files.append(Path(dirpath) / name)
+    return files
+
+
+@pytest.mark.parametrize("name", ["core", "core.12345"])
+def test_core_dump_patterns_are_explicit_in_both_ignore_files(name):
+    """kernel.core_pattern=core drops dumps in the working directory."""
+    docker = _dockerignore_patterns()
+    assert "core" in docker
+    assert "core.*" in docker
+    assert _dockerignored(name, docker)
+
+    git_patterns = [
+        line.strip()
+        for line in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert "core" in git_patterns
+    assert "core.*" in git_patterns
+
+
+def test_docker_context_has_no_oversized_file():
+    """A crash dump or a generated archive must never be uploaded with a build."""
+    oversized = sorted(
+        (path.relative_to(ROOT).as_posix(), path.stat().st_size)
+        for path in _docker_context()
+        if path.stat().st_size > MAX_CONTEXT_FILE_BYTES
+    )
+    assert not oversized, (
+        f"files above the {MAX_CONTEXT_FILE_BYTES // (1024 * 1024)} MB context budget: "
+        f"{oversized}"
+    )
+
+
+# --- CODEOWNERS -------------------------------------------------------------
+
+ORG_SLUG = "LLM-4-People"
+OWNER_RE = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9-]*(/[A-Za-z0-9._-]+)?$")
+
+
+def _codeowners_rules() -> list[tuple[str, list[str]]]:
+    path = ROOT / ".github" / "CODEOWNERS"
+    assert path.is_file(), "CODEOWNERS is missing; delete it deliberately or fix it"
+    rules = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        rules.append((parts[0], parts[1:]))
+    return rules
+
+
+def test_codeowners_never_names_a_bare_organization():
+    """CODEOWNERS takes @user or @org/team; a bare org resolves to nobody."""
+    for pattern, owners in _codeowners_rules():
+        for owner in owners:
+            assert owner.startswith("@"), f"{pattern}: {owner!r} is not a GitHub owner"
+            assert OWNER_RE.match(owner), f"{pattern}: {owner!r} is not @user or @org/team"
+            if "/" not in owner:
+                assert owner[1:].lower() != ORG_SLUG.lower(), (
+                    f"{pattern}: @{ORG_SLUG} is an organization, so no code owner is assigned"
+                )
+
+
+def test_codeowners_protects_itself():
+    """The ownership policy is reviewed like any other change."""
+    patterns = [pattern for pattern, owners in _codeowners_rules() if owners]
+    assert "/.github/CODEOWNERS" in patterns
+
+
+@requires_git
+def test_codeowners_is_not_ignored():
+    """CODEOWNERS has no file extension, so `!.github/**/*.*` alone misses it.
+
+    While it is ignored the file exists only in the working directory: GitHub
+    never receives it and every ownership rule in it is inert.
+    """
+    assert _git("check-ignore", "-q", ".github/CODEOWNERS").returncode != 0

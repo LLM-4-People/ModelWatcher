@@ -9,6 +9,7 @@ import orjson
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
@@ -20,9 +21,14 @@ import backend.push_service as push_service
 import backend.state as st
 from backend import favicons, push_routes, routes
 from backend.config import apply_db_changes, config_watcher, reload_config
-from backend.http_utils import MAX_BUCKETS, MAX_HISTORY_LIMIT
+from backend.http_utils import CARD_BUCKETS, MAX_BUCKETS, MAX_HISTORY_LIMIT
 from backend.metrics import make_cache_entry
-from backend.middleware import ConnectionLimiterMiddleware, RequestSizeLimitMiddleware, SecurityHeadersMiddleware
+from backend.middleware import (
+    ConnectionLimiterMiddleware,
+    RequestSizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+    apply_security_headers,
+)
 from backend.scheduler import probe_epoch_for_attempt, scheduler
 from backend.schemas import (
     ClientErrorBody,
@@ -42,6 +48,19 @@ try:
     reload_config()
 except Exception as _config_err:
     raise SystemExit(f"FATAL: config load failed at import time: {_config_err}") from _config_err
+
+
+# Generated surfaces: the history sort keys and chart views have one owner
+# (db.sort_keys() / state.CHART_VIEWS); the OpenAPI parameter descriptions are
+# derived, so a key cannot be documented here but rejected by the handler.
+_HISTORY_SORT_KEYS = db.sort_keys()
+_HISTORY_SORT_DESCRIPTION = (
+    "Comma-separated sort keys for `type=history`. Valid keys: "
+    + ", ".join(f"`{key}`" for key in _HISTORY_SORT_KEYS)
+    + ". Prefix with `-` for descending (e.g. `-tps`)."
+)
+_CHART_VIEW_ENUM = list(st.CHART_VIEWS)
+_CHART_VIEW_LIST = ", ".join(f"`{view}`" for view in st.CHART_VIEWS)
 
 
 def _async_exception_handler(loop, context):
@@ -140,6 +159,7 @@ async def _startup():
             last_probe_epoch=_probe_epoch_from_row(lpr),
             last_probe_result=lpr if lpr else None,
             first_ts_epoch=ms.get("first_ts_epoch"),
+            degraded_since=ms.get("degraded_since"),
             total_tests=ms.get("total_tests", 0),
             total_success=ms.get("total_success", 0),
             recent_history=rh,
@@ -163,18 +183,30 @@ async def _startup():
                 st.log.debug("%s: pending retry detected (attempt %d/%d, %.0fs ago) - will resume", mk, ra, rt, time.time() - ts)
         st.model_cache[mk] = cache_entry
 
-    for entry in st.model_cache.values():
-        if entry.get("status") in ("error", "degraded"):
-            ts = None
-            lt = entry.get("last_test")
-            if lt:
-                ts = lt.get("ts_epoch")
-            if not ts:
-                he = entry.get("last_health_epoch")
-                if he:
-                    ts = he
-            if ts:
-                entry["degraded_since"] = ts
+    for mk, entry in st.model_cache.items():
+        if entry.get("status") not in ("error", "degraded"):
+            continue
+        if entry.get("degraded_since") is not None:
+            # Persisted by the writer (model_state.degraded_since): the single
+            # owner of the outage start across restarts.
+            continue
+        # Legacy row (the column was added in migration v35): derive the
+        # outage start from the newest result that is NOT a clean success.
+        # last_test is the most recent BENCHMARK and is usually an earlier
+        # success, so using it (the old behavior) overstated a fresh outage by
+        # hours - startup auto-archive then archived the model immediately and
+        # pruned the failures that documented the outage. A successful
+        # benchmark is never allowed to define the start.
+        candidates = []
+        for rec in (last_benchmark_results.get(mk), last_health_results.get(mk)):
+            if not rec:
+                continue
+            clean_success = bool(rec.get("available", False) and rec.get("success", False))
+            if rec.get("degraded") or not clean_success:
+                candidates.append(rec.get("ts_epoch"))
+        candidates = [ts for ts in candidates if ts]
+        if candidates:
+            entry["degraded_since"] = max(candidates)
 
     from backend.scheduler import apply_auto_archive
     await apply_auto_archive()
@@ -205,9 +237,16 @@ async def _startup():
 
     st.invalidate_metrics_cache()
 
-    db.write_batcher = db.WriteBatcher(flush_interval=st.c.write_batch_interval, max_buffer=st.c.write_batch_max_buffer)
+    db.write_batcher = db.WriteBatcher(
+        flush_interval=st.c.write_batch_interval,
+        max_buffer=st.c.write_batch_max_buffer,
+        max_pending=st.c.write_batch_max_pending,
+    )
     db.write_batcher.start()
-    st.log.info("WriteBatcher started (interval=%.1fs, max_buffer=%d)", st.c.write_batch_interval, st.c.write_batch_max_buffer)
+    st.log.info(
+        "WriteBatcher started (interval=%.1fs, max_buffer=%d, max_pending=%d)",
+        st.c.write_batch_interval, st.c.write_batch_max_buffer, st.c.write_batch_max_pending,
+    )
 
     all_model_info = await asyncio.to_thread(db.load_all_model_info)
     st.model_info_cache.update(all_model_info)
@@ -369,10 +408,74 @@ app = FastAPI(
 )
 
 
+class ErrorResponse(BaseModel):
+    """Error body: ``{"error": "<message>"}``."""
+
+    error: str = Field(description="Human-readable error message.")
+
+
+# Every 400/404/422/429/500 response is built from that shape
+# (``http_utils.error_response`` and the three exception handlers below), so the
+# served OpenAPI document declares this model for every operation's 422 and
+# generated clients parse the real body instead of FastAPI's stock detail[].
+
+
+def _install_error_response_schema(target: FastAPI) -> None:
+    """Rewrite the generated document so every 422 declares ``ErrorResponse``.
+
+    FastAPI generates its stock ``HTTPValidationError`` for any operation that
+    declares parameters or a body, but ``_validation_exception_handler`` rewrites
+    every 422 into ``{"error": ...}``. Post-processing the finished document once
+    here keeps one owner for the shape: no route can publish a different 422 and
+    the generator, the handler, and ``docs/API.md`` read the same declaration.
+    """
+    original_openapi = target.openapi
+
+    def openapi_with_error_contract():
+        schema = original_openapi()
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        components[ErrorResponse.__name__] = ErrorResponse.model_json_schema()
+        error_ref = {"$ref": f"#/components/schemas/{ErrorResponse.__name__}"}
+        for path_item in schema.get("paths", {}).values():
+            for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue
+                responses = operation.get("responses")
+                if isinstance(responses, dict) and "422" in responses:
+                    responses["422"] = {
+                        "description": "Validation error",
+                        "content": {"application/json": {"schema": error_ref}},
+                    }
+        # Unreferenced now; leaving them would advertise a shape nothing returns.
+        components.pop("HTTPValidationError", None)
+        components.pop("ValidationError", None)
+        return schema
+
+    target.openapi = openapi_with_error_contract
+
+
+_install_error_response_schema(app)
+
+
 @app.exception_handler(Exception)
 async def _global_exception_handler(request: Request, exc: Exception):
     st.log_error("Unhandled exception", exc)
-    return JSONResponse(status_code=500, content={"error": "Internal Server Error"})
+    # Starlette registers this handler with ServerErrorMiddleware, which wraps
+    # the app ABOVE SecurityHeadersMiddleware: this response never passes through
+    # the middleware. Apply the shared header builder here so an unhandled 500
+    # carries the same security and cache headers as every other response.
+    headers = apply_security_headers(
+        (),
+        path=request.url.path,
+        query_string=request.scope.get("query_string", b""),
+        status_code=500,
+        nonce=getattr(request.state, "csp_nonce", ""),
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"error": "Internal Server Error"},
+        headers={name.decode("latin-1"): value.decode("latin-1") for name, value in headers},
+    )
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -472,25 +575,32 @@ async def _client_error(request: Request, body: ClientErrorBody):
          description="**Collection mode** (no `model` param): returns all models' status, scores, trends, and optional card chart buckets. "
                      "ETag-cached. **Single-model mode** (with `model`): returns chart data (`type=card|modal`), "
                      "history table (`type=history`), or individual model detail. "
-                     "Filter by test type (`benchmark` or `health`) and chart view (`speed`, `consistency`, `scores`, `health`).",
+                     f"Filter by test type (`benchmark` or `health`) and chart view ({_CHART_VIEW_LIST}).",
          responses={
              400: {"description": "Invalid parameter (bad type, bad time range, type without model)"},
          })
 async def _get_metrics(request: Request,
                       model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model mode."),
                       type: str = Query(default=None, description="Response type (requires `model`).", json_schema_extra={"enum": ["card", "modal", "history"]}),
-                      since: float = Query(default=None, description="Unix epoch (float) - only results at or after this timestamp."),
-                      until: float = Query(default=None, description="Unix epoch (float) - only results before this timestamp."),
-                      before: float = Query(default=None, description="Unix epoch (float) - history pagination cursor (return rows before this timestamp)."),
-                      buckets: int = Query(default=20, ge=1, le=MAX_BUCKETS, description="Number of chart buckets for `card`/`modal` types (single-model mode)."),
-                      test_type: str = Query(default="benchmark", description="Filter chart data by test type.", json_schema_extra={"enum": ["benchmark", "health"]}),
-                      view: str = Query(default="speed", description="Chart view for `card`/`modal` types.", json_schema_extra={"enum": ["speed", "consistency", "scores", "health"]}),
+                      since: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only results at or after this timestamp."),
+                      until: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only results before this timestamp."),
+                      before: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - history pagination cursor (return rows before this timestamp)."),
+                      before_id: int = Query(default=None, ge=1, le=2**63 - 1, description="Row id of the last row on the previous history page (its `row_id`). The second half of the `(before, before_id)` cursor, so rows sharing one timestamp are neither skipped nor repeated."),
+                      buckets: int = Query(default=CARD_BUCKETS, ge=1, le=MAX_BUCKETS, description="Number of chart buckets for `card`/`modal` types (single-model mode)."),
+                      test_type: str = Query(default="benchmark", description="Filter chart data by test type. `type=card` is benchmark-only; `modal` and `history` accept both.", json_schema_extra={"enum": ["benchmark", "health"]}),
+                      view: str = Query(default="speed", description="Chart view for `card`/`modal` types. `health` requires `test_type=health`.", json_schema_extra={"enum": _CHART_VIEW_ENUM}),
                       providers: str = Query(default=None, max_length=MAX_PROVIDER_FILTER_LEN, description="Comma-separated provider names to filter collection-mode results."),
                       detail_providers: str = Query(default=None, description="Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only."),
                       card_buckets: str = Query(default=None, description="Set to `1` to include pre-computed card chart buckets in collection-mode response.", json_schema_extra={"enum": ["1"]}),
-                      limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (`type=history` only)."),
-                      sort: str = Query(default=None, description="Comma-separated sort keys for `type=history`. Valid keys: `time`, `ttft`, `tps`, `stalls`, `p99`, `batch`, `tail`. Prefix with `-` for descending (e.g. `-tps`).")):
-    return await routes.get_metrics(request)
+                      limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (`type=history` only). Values above `metrics.history_query_limit` are clamped to it; `has_more` reports that more rows remain."),
+                      sort: str = Query(default=None, description=_HISTORY_SORT_DESCRIPTION)):
+    return await routes.get_metrics(
+        request, model=model, type_=type, since=since, until=until,
+        before=before, before_id=before_id, buckets=buckets,
+        test_type=test_type, view=view, providers=providers,
+        detail_providers=detail_providers, card_buckets=card_buckets,
+        limit=limit, sort=sort,
+    )
 
 
 @app.get("/health", tags=["Health"], summary="Service health check",
@@ -517,8 +627,8 @@ def _liveness_check():
 async def _get_audit(request: Request,
                      model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model mode with history."),
                      limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (single-model mode)."),
-                     since: float = Query(default=None, description="Unix epoch (float) - only return results at or after this timestamp.")):
-    return await routes.get_audit(request)
+                     since: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only return results at or after this timestamp.")):
+    return await routes.get_audit(request, model=model, limit=limit, since=since)
 
 
 @app.get("/api/model-info", tags=["Model Info"], summary="Get model capability and metadata",
@@ -558,10 +668,11 @@ async def _push_subscribe(request: Request, body: PushSubscribeBody):
 
 
 @app.delete("/api/push/subscribe", tags=["Notifications"], summary="Unsubscribe from web push",
-         description="Unsubscribe. If `client_id` is provided, deletes ALL subscriptions for that client. "
-                     "Otherwise deletes the single `endpoint`. Rate-limited per IP.",
+         description="Unsubscribe. With `client_id`, the request must also carry that subscription's "
+                     "`auth` secret and deletes the matching subscription(s); without `client_id` the "
+                     "endpoint URL itself is the bearer secret. Rate-limited per IP.",
          responses={
-             400: {"description": "Missing endpoint and client_id"},
+             400: {"description": "Missing endpoint and client_id, or invalid auth"},
              429: {"description": "Rate limited"},
          })
 async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
@@ -569,8 +680,9 @@ async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
 
 
 @app.put("/api/push/preferences", tags=["Notifications"], summary="Update notification preferences",
-         description="Update notification prefs for a push subscriber. If `client_id` is provided, "
-                     "updates ALL subscriptions for that client (sync across tabs/devices). Rate-limited per IP. "
+         description="Update notification prefs for a push subscriber. With `client_id`, the request "
+                     "must also carry the subscription's `auth` secret and updates the matching "
+                     "subscription(s) for that client (sync across tabs/devices). Rate-limited per IP. "
                      "Unknown subscriptions and mismatched credentials get the same `{\"ok\": true}` response, "
                      "so this route is not an existence oracle and never returns 404.",
          responses={
@@ -605,11 +717,17 @@ async def _push_validate(request: Request,
 
 @app.get("/api/notifications", tags=["Notifications"], summary="Get notification config and history",
          description="Returns notification config (`app_name`, `enabled`, `in_app`) and in-app notification history. "
-                     "History is scoped by `client_id` (only notifications after subscription time) and `since` timestamp.",
-         responses={400: {"description": "Invalid client_id or since parameter"}})
-def _get_notifications(since: str = Query(default=None, description="ISO 8601 datetime string - only return notifications after this timestamp."),
+                     "History is scoped by `client_id` (only notifications after subscription time) and `since` timestamp. "
+                     "Rate-limited per IP on the shared client-id lookup budget (`validate_per_minute`), "
+                     "the same budget `/api/push/validate` spends, so alternating the two cannot double it.",
+         responses={
+             400: {"description": "Invalid client_id or since parameter"},
+             429: {"description": "Rate limited"},
+         })
+def _get_notifications(request: Request,
+                      since: str = Query(default=None, description="ISO 8601 datetime string - only return notifications after this timestamp."),
                       client_id: str = Query(default=None, max_length=MAX_CLIENT_ID_LEN, description="Client identifier. Scopes history to notifications after the client's subscription `created_at`.")):
-    return routes.get_notifications(since, client_id)
+    return routes.get_notifications(request, since, client_id)
 
 
 # ── WebSocket endpoint ───────────────────────────────────────────────────────
@@ -626,6 +744,15 @@ if __name__ == "__main__":
         uvloop.install()
     except ImportError:
         st.log.info("uvloop not available, using default event loop")
+    # WS ping/timeout are owned by the launch environment (the Dockerfile ENV
+    # block). Read the same UVICORN_* names the CLI reads and pass them only
+    # when set; absent means uvicorn's own default, never a second literal here.
+    ws_options = {}
+    for env_name, option in (("UVICORN_WS_PING_INTERVAL", "ws_ping_interval"),
+                             ("UVICORN_WS_PING_TIMEOUT", "ws_ping_timeout")):
+        raw = os.environ.get(env_name)
+        if raw is not None:
+            ws_options[option] = float(raw)
     uvicorn.run(
         "backend.main:app",
         host=os.environ.get("HOST", "0.0.0.0"),
@@ -634,6 +761,5 @@ if __name__ == "__main__":
         forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"),
         reload=st.c.debug,
         log_level="warning",
-        ws_ping_interval=30,
-        ws_ping_timeout=90,
+        **ws_options,
     )

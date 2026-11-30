@@ -20,7 +20,7 @@ import socket
 import time
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunsplit
 from xml.etree import ElementTree
 
 import httpx
@@ -41,7 +41,9 @@ _ICON_EXTS = (".svg", ".png")
 _UNSAFE_SLUG_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 
 # Outbound policy: every GET in this module (homepage, icon, every redirect
-# hop) passes through _validate_outbound_url() first.
+# hop) passes through _outbound_addresses() first, and the request then
+# connects to one of the addresses that check returned - never a second DNS
+# answer for the same name.
 _OUTBOUND_SCHEMES = frozenset(("http", "https"))
 _MAX_REDIRECTS = 3
 _REDIRECT_CODES = frozenset((301, 302, 303, 307, 308))
@@ -100,6 +102,8 @@ def _validate_outbound_url(url: str, allowed_hosts) -> str | None:
     """The single outbound-request policy for this module.
 
     Returns ``None`` when the URL may be fetched, otherwise a short reason.
+    Thin wrapper over ``_outbound_addresses``; the fetcher uses that function
+    directly so it can connect to the exact addresses the policy approved.
 
     Rules:
     1. Absolute ``http``/``https`` URL only - ``file:``, ``ftp:``, ``data:``,
@@ -114,36 +118,81 @@ def _validate_outbound_url(url: str, allowed_hosts) -> str | None:
        cannot be fetched anyway, and rebinding to an internal address is the
        attack this rule exists to stop.
     """
+    return _outbound_addresses(url, allowed_hosts)[1]
+
+
+def _outbound_addresses(url: str, allowed_hosts) -> tuple[list[str], str | None]:
+    """Validate ``url`` and return the resolved addresses it may connect to.
+
+    Returns ``(addresses, None)`` when the URL may be fetched, otherwise
+    ``([], reason)``. The addresses are the ones resolved during THIS check,
+    and the fetcher must connect to one of them without resolving the name
+    again: httpx resolving the hostname a second time is exactly how a
+    rebinding name (public answer for validation, loopback answer for the
+    connection) used to bypass the policy.
+    """
     try:
         parsed = urlparse(url)
+        port = parsed.port
     except ValueError:
-        return "unparseable url"
+        return [], "unparseable url"
     if parsed.scheme.lower() not in _OUTBOUND_SCHEMES:
-        return f"scheme {parsed.scheme or '(none)'} not allowed"
+        return [], f"scheme {parsed.scheme or '(none)'} not allowed"
     if parsed.username or parsed.password:
-        return "userinfo not allowed"
+        return [], "userinfo not allowed"
     host = parsed.hostname
     if not host:
-        return "no host"
+        return [], "no host"
+    if port is not None and not 0 < port < 65536:
+        return [], "invalid port"
     scope = _host_scope(host)
     if not scope:
-        return "no host"
+        return [], "no host"
     # Same web property: the host itself, or a subdomain of one. ``app.umans.ai``
     # stays inside ``umans.ai`` (the documented homepage-redirect case) while
     # ``example.com.evil.net`` does not.
     allowed_scopes = {_host_scope(h) for h in allowed_hosts if h}
     if not any(scope == s or scope.endswith("." + s) for s in allowed_scopes):
-        return f"host {scope} outside provider scope"
+        return [], f"host {scope} outside provider scope"
     try:
         addresses = _resolve_addresses(host)
     except (OSError, UnicodeError):
-        return f"host {host} does not resolve"
+        return [], f"host {host} does not resolve"
     if not addresses:
-        return f"host {host} does not resolve"
+        return [], f"host {host} does not resolve"
     for address in addresses:
         if not _address_is_public(address):
-            return f"host {host} resolves to a non-public address"
-    return None
+            return [], f"host {host} resolves to a non-public address"
+    return list(dict.fromkeys(addresses)), None
+
+
+def _ascii_host(host: str) -> str:
+    """Punycode an internationalized hostname for the Host header / TLS SNI."""
+    if host.isascii():
+        return host
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return host
+
+
+def _pin_request(url: str, address: str) -> tuple[str, str]:
+    """Rewrite a validated URL so the socket connects to one validated address.
+
+    Returns ``(request_url, host_header)``. The request URL carries the IP that
+    the policy checked; the original host stays the HTTP identity (``Host``)
+    and the TLS identity (the ``sni_hostname`` extension), so certificate
+    verification still checks the site's certificate for its real name.
+    """
+    parsed = urlparse(url)
+    host = _ascii_host(parsed.hostname or "")
+    port = parsed.port
+    default_port = 443 if parsed.scheme.lower() == "https" else 80
+    authority = f"[{address}]" if ":" in address else address
+    if port is not None and port != default_port:
+        authority = f"{authority}:{port}"
+    host_header = host if port in (None, default_port) else f"{host}:{port}"
+    return urlunsplit((parsed.scheme, authority, parsed.path, parsed.query, "")), host_header
 
 
 def _provider_slug(provider_name: str) -> str:
@@ -345,36 +394,74 @@ class _Fetched:
         self.url = url
 
 
+async def _request_pinned(client, url: str, host: str, addresses: list[str],
+                          timeout, max_bytes: int,
+                          headers: dict | None) -> tuple[tuple[int, dict, bytes] | None, str | None]:
+    """GET one validated URL, connecting only to its validated addresses.
+
+    Each attempt rewrites the request to one address, keeps the original host
+    as the ``Host`` header and TLS ``sni_hostname``, and never resolves the
+    name again. A connection failure on one address falls through to the next
+    (all of them passed the public-address check); the response body is still
+    streamed and cut at ``max_bytes``.
+
+    Returns ``((status, headers, body), None)`` or ``(None, reason)``.
+    """
+    reason = "no address to connect to"
+    for address in addresses:
+        request_url, host_header = _pin_request(url, address)
+        request_headers = {**(headers or {}), "Host": host_header}
+        try:
+            async with client.stream(
+                "GET", request_url, timeout=timeout, headers=request_headers,
+                follow_redirects=False, extensions={"sni_hostname": host},
+            ) as resp:
+                if resp.status_code in _REDIRECT_CODES:
+                    return (resp.status_code, dict(resp.headers), b""), None
+                body = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > max_bytes:
+                        return None, "body exceeds size cap"
+                return (resp.status_code, dict(resp.headers), bytes(body)), None
+        except (httpx.HTTPError, OSError) as e:
+            reason = f"connection to {address} failed"
+            st.log.debug("Favicon: %s (%s)", reason, type(e).__name__)
+    return None, reason
+
+
 async def _fetch_bounded(client, url: str, allowed_hosts, timeout, max_bytes: int,
                          headers: dict | None = None) -> tuple[_Fetched | None, str | None]:
     """GET ``url`` following redirects manually, validating every hop.
 
-    ``_validate_outbound_url`` runs before each request, so a redirect to a
-    rejected address is never fetched. The body is read in chunks and cut at
-    ``max_bytes`` while streaming - the full response is never buffered first.
+    ``_outbound_addresses`` runs before each request and its result is pinned:
+    the socket connects to the exact address that was checked, so a hostname
+    that answers a public address for validation and an internal one for the
+    connection is never followed. Each redirect hop repeats resolution +
+    validation + pinning. The body is read in chunks and cut at ``max_bytes``
+    while streaming - the full response is never buffered first.
 
     Returns ``(response, None)`` or ``(None, reason)``.
     """
     current = url
     for _hop in range(_MAX_REDIRECTS + 1):
-        reason = await asyncio.to_thread(_validate_outbound_url, current, allowed_hosts)
+        addresses, reason = await asyncio.to_thread(_outbound_addresses, current, allowed_hosts)
         if reason:
             st.log.debug("Favicon: refused %s - %s", current, reason)
             return None, reason
-        async with client.stream("GET", current, timeout=timeout, headers=headers or {},
-                                 follow_redirects=False) as resp:
-            if resp.status_code in _REDIRECT_CODES:
-                location = resp.headers.get("location") or ""
-                if not location:
-                    return None, "redirect without location"
-                current = urljoin(current, location)
-                continue
-            body = bytearray()
-            async for chunk in resp.aiter_bytes():
-                body.extend(chunk)
-                if len(body) > max_bytes:
-                    return None, "body exceeds size cap"
-            return _Fetched(resp.status_code, dict(resp.headers), bytes(body), current), None
+        host = _ascii_host(urlparse(current).hostname or "")
+        result, reason = await _request_pinned(client, current, host, addresses,
+                                               timeout, max_bytes, headers)
+        if result is None:
+            return None, reason
+        status, resp_headers, body = result
+        if status in _REDIRECT_CODES:
+            location = resp_headers.get("location") or ""
+            if not location:
+                return None, "redirect without location"
+            current = urljoin(current, location)
+            continue
+        return _Fetched(status, resp_headers, body, current), None
     return None, "too many redirects"
 
 
@@ -436,8 +523,9 @@ async def _fetch_icon(client: httpx.AsyncClient, domain: str, timeout: httpx.Tim
     but title may still be present. The homepage is always fetched for the page title.
 
     Every request - homepage, discovered icon, fallback icon, and each redirect
-    hop - is validated against ``allowed_hosts`` before it is made, and bodies
-    are streamed under ``_MAX_ICON_BYTES`` / ``_MAX_HTML_BYTES``.
+    hop - passes the outbound policy before it is made and connects only to the
+    address that policy validated; bodies are streamed under
+    ``_MAX_ICON_BYTES`` / ``_MAX_HTML_BYTES``.
 
     If the homepage redirects to a different host inside the provider's scope
     (e.g. umans.ai → app.umans.ai), the favicon is fetched from the redirected

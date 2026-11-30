@@ -211,6 +211,43 @@ export const isTouchDevice = () => false;
 export const logWarn = () => {};
 """,
     "format.mjs": """
+// Mirrors frontend/js/format.js: chart-helpers imports the display-precision
+// helper and the one metric label/unit owner, so the stub must expose the real
+// behaviour rather than only the names this harness happens to assert on.
+const METRIC_LABELS = {
+  tps: 'TPS', ttft: 'TTFT', raw_p99_itl_ms: 'P99 ITL (raw)',
+  chunk_token_ratio: 'Batching', consistency_score: 'Consistency',
+  speed_score: 'Speed', reliability: 'Reliability',
+};
+const METRIC_UNITS = { tps: 't/s' };
+const DISPLAY_SPEC = {
+  tps: { dec: 1 }, uptime: { dec: 1 },
+  raw_p99_itl_ms: { dec: 1, subMs: true, unitAt: 1000 },
+  ttft: { dec: 1, subMs: true, unitAt: 1000 },
+  chunk_token_ratio: { dec: 1 },
+  effective_itl_tail_ratio: { dec: 1 },
+  stall_count: { dec: 0 },
+};
+export function metricLabel(metric) { return METRIC_LABELS[metric] || metric; }
+export function metricUnit(metric) { return METRIC_UNITS[metric] || ''; }
+export function metricTitle(metric) {
+  const unit = metricUnit(metric);
+  return unit ? metricLabel(metric) + ' (' + unit + ')' : metricLabel(metric);
+}
+export function displayValue(metric, raw, dec = null) {
+  if (raw == null) return raw;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return raw;
+  const spec = DISPLAY_SPEC[metric] || {};
+  const d = dec ?? spec.dec;
+  if (d == null) return n;
+  if (d === 0) return Math.round(n);
+  if (spec.subMs && n !== 0 && Math.abs(n) < 1) return n;
+  const scale = 10 ** d;
+  let rounded = Math.round(n * scale) / scale;
+  if (spec.unitAt && rounded >= spec.unitAt && n < spec.unitAt) rounded = spec.unitAt - 1 / scale;
+  return rounded;
+}
 export const fmtMsCompactPlain = (v) => String(v);
 export const fmtScore = (score) => (score == null
   ? '--'
@@ -322,20 +359,27 @@ def test_score_tooltip_uses_the_points_unit(tmp_path):
     _run_node(tmp_path, r"""
 import assert from 'node:assert/strict';
 const H = await import('./chart-helpers.mjs');
-const tip = (label, bucket) => H.formatTooltipItem({
-  dataset: { label }, dataIndex: 0,
+// Datasets are built the way _buildDatasets() builds them: the metric key is
+// the label owner, the bucket key selects the value. Passing only a display
+// label here would test a shape the chart never produces.
+const tip = (metricKey, bucketKey, label, bucket) => H.formatTooltipItem({
+  dataset: { label, _metricKey: metricKey, _bucketKey: bucketKey }, dataIndex: 0,
   chart: { _buckets: [bucket], _bucketed: false },
 });
-const score = tip('Consistency', { cs: 72, count: 1 });
+const score = tip('consistency_score', 'cs', 'Consistency', { cs: 72, count: 1 });
 assert.ok(score.includes('pts'), 'score tooltip lost its unit: ' + score);
 assert.ok(score.includes('72'), score);
-for (const label of ['Speed', 'Reliability']) {
-  assert.ok(tip(label, { ss: 60, rs: 60, count: 1 }).includes('pts'), label + ' tooltip lost its unit');
+for (const [metricKey, bucketKey, label] of [
+  ['speed_score', 'ss', 'Speed'],
+  ['reliability', 'rs', 'Reliability'],
+]) {
+  assert.ok(tip(metricKey, bucketKey, label, { ss: 60, rs: 60, count: 1 }).includes('pts'),
+    label + ' tooltip lost its unit');
 }
-const tps = tip('TPS', { tps: 42.5, count: 1 });
+const tps = tip('tps', 'tps', 'TPS', { tps: 42.5, count: 1 });
 assert.ok(!tps.includes('pts'), 'a TPS tooltip gained a score unit: ' + tps);
 assert.ok(tps.includes('42.5'), tps);
-const ms = tip('TTFT', { ttft: 1234, count: 1 });
+const ms = tip('ttft', 'ttft', 'TTFT', { ttft: 1234, count: 1 });
 assert.ok(!ms.includes('pts'), 'a TTFT tooltip gained a score unit: ' + ms);
 console.log('score tooltip unit ok');
 """)
@@ -585,3 +629,259 @@ console.log('history default ok');
 """
     source = source.replace("__RANGES__", json.dumps(ranges)).replace("__DEFAULTS__", json.dumps(defaults))
     _run_node(tmp_path, source)
+
+
+# ── Push validate: only a definitive answer may destroy a subscription ───────
+# Regression: `api()` returns null for 304, every non-2xx (including 429),
+# transport errors and the backend-down short-circuit. Both push call sites read
+# that as "not registered" and unsubscribed, permanently deleting a working
+# subscription after one rate-limited or failed validate.
+
+_API_STUBS = {
+    "state.mjs": """
+export const state = { _backendDown: false, _apiFailStreak: 0, _deployVersion: null };
+export const _etags = {};
+""",
+    "utils.mjs": """
+export const logError = () => {};
+export const logDebug = () => {};
+export const logWarn = () => {};
+export const logInfo = () => {};
+export const logTag = (...a) => a.filter(Boolean).join(' ');
+""",
+}
+
+
+def _write_api_harness(tmp_path: Path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _API_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("api.js")
+    for target in ("state", "utils"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "api.mjs").write_text(src, encoding="utf-8")
+
+
+def test_push_validate_only_unsubscribes_on_an_explicit_invalid_answer(tmp_path):
+    """429/500/network/backend-down are 'unknown' and must never unsubscribe."""
+    _write_api_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const A = await import('./api.mjs');
+const S = await import('./stubs/state.mjs');
+
+// Outcome classification: only an explicit `200 {valid:false}` is definitive.
+assert.equal(A.pushValidateOutcome(200, { valid: true }), 'valid');
+assert.equal(A.pushValidateOutcome(200, { valid: false }), 'invalid');
+for (const [status, body] of [[304, null], [429, { error: 'Rate limited' }], [500, null], [503, { error: 'down' }], [0, null]]) {
+  assert.equal(A.pushValidateOutcome(status, body), 'unknown', `status ${status} was treated as an answer`);
+}
+assert.equal(A.pushValidateOutcome(200, null), 'unknown', 'an empty 200 body is not a valid answer');
+assert.equal(A.pushValidateOutcome(200, { valid: 'false' }), 'unknown', 'a stringified flag was coerced');
+assert.equal(A.pushValidateOutcome(200, { valid: 0 }), 'unknown', 'a numeric flag was coerced');
+
+// The permitted consequence has one owner too.
+assert.equal(A.pushValidateAction('invalid'), 'unsubscribe');
+assert.equal(A.pushValidateAction('unknown'), 'keep');
+assert.equal(A.pushValidateAction('valid'), 'resync');
+
+// Transport failure: unknown, so the caller must keep the subscription.
+globalThis.fetch = async () => { throw new Error('network down'); };
+assert.equal(await A.validatePushSubscription('c_00000000'), 'unknown');
+assert.equal(A.pushValidateAction(await A.validatePushSubscription('c_00000000')), 'keep');
+
+// Backend-down short-circuit: no request at all, still unknown (keep).
+S.state._backendDown = true;
+let requested = 0;
+globalThis.fetch = async () => { requested++; return { status: 200, json: async () => ({ valid: false }) }; };
+assert.equal(await A.validatePushSubscription('c_00000000'), 'unknown');
+assert.equal(requested, 0, 'validate ran while the backend was marked down');
+S.state._backendDown = false;
+
+for (const status of [304, 429, 500]) {
+  globalThis.fetch = async () => ({ status, json: async () => ({ valid: false, error: 'not an answer' }) });
+  const action = A.pushValidateAction(await A.validatePushSubscription('c_00000000'));
+  assert.equal(action, 'keep', `HTTP ${status} unsubscribed the browser subscription`);
+}
+
+globalThis.fetch = async () => ({ status: 200, json: async () => ({ valid: false }) });
+assert.equal(A.pushValidateAction(await A.validatePushSubscription('c_00000000')), 'unsubscribe',
+  'a definitive invalid answer did not unsubscribe');
+
+// The URL and the rule live in api.js; both call sites only execute the action.
+console.log('push validate ok');
+""")
+    notes = _read("notifications.js")
+    assert notes.count("pushValidateAction(await validatePushSubscription(_getClientId()))") == 2, \
+        "both push call sites must share the validate decision"
+    assert "if (!v || !v.valid)" not in notes, "the 'falsy means dead' branch came back"
+    assert "/api/push/validate" not in notes, "the validate URL belongs to api.js"
+
+
+# ── A 304 config must be a no-op, not a TypeError in the recovery path ───────
+
+_STATE_STUBS = {"utils.mjs": "export const _EPHEMERAL = [];\n"}
+
+
+def test_apply_config_tolerates_a_missing_config(tmp_path):
+    """Regression: `_applyCfg(await api('/api/config'))` dereferenced cfg on a
+    304 (`api()` returns null by contract) and threw from the recovery timer."""
+    app = _read("app.js")
+    assert "function _applyCfg(cfg) {\n  // `api()` returns null for 304 as well as for transport/backend-down, so every\n  // caller (init, recovery poll) can pass a missing config. One guard here.\n  if (!cfg) return;\n" in app
+    assert "_applyCfg(c)" in app, "the recovery path must keep calling the guarded owner"
+
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _STATE_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("state.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "state.mjs").write_text(src, encoding="utf-8")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const S = await import('./state.mjs');
+assert.doesNotThrow(() => S.applyConfig(null), 'applyConfig(null) threw');
+S.applyConfig({ benchmark_interval_seconds: 1234 });
+assert.equal(S.state.benchmarkInterval, 1234);
+console.log('cfg guard ok');
+""")
+
+
+# ── A superseded socket must never write the live connection state ───────────
+
+_WS_STUBS = {
+    "state.mjs": """
+export const state = {
+  ws: null, _wsConnected: false, _wsRestarting: false, _lastWsMsg: 0,
+  _backendDown: false, _apiFailStreak: 0, charts: {}, metrics: {},
+  fetchedProviders: new Set(), _providerDataAt: {},
+};
+export const setMetrics = () => {};
+export const adjustCount = () => {};
+export const applyConfig = () => {};
+""",
+    "utils.mjs": """
+export const isOK = () => true;
+export const logError = () => {};
+export const logInfo = () => {};
+export const logWarn = () => {};
+export const logDebug = () => {};
+export const cap = (s) => String(s ?? '');
+export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const stripEphemeral = (m) => m;
+""",
+    "api.mjs": """
+export const events = [];
+export const api = async () => null;
+export const fetchProviderMetrics = async () => null;
+export function recoverBackend() { events.push('recover'); }
+export const probeBackend = async () => false;
+export function trackFail() { events.push('trackFail'); }
+""",
+    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\n",
+    "help.mjs": "export const renderHelpLegends = () => {};\n",
+    "notifications.mjs": """
+export const handleNotification = () => {};
+export const refreshNotifHistory = () => {};
+export const syncNotifSettingsUI = () => {};
+""",
+    "prefs.mjs": "export const syncWSPrefs = () => {};\n",
+    "frame.mjs": "export const scheduleUI = () => {};\n",
+    "chart.mjs": "export const clearModelChartCache = () => {};\nexport const getCardView = () => 'speed';\n",
+    "filter.mjs": "export const refreshScoreRanges = () => {};\n",
+    "cache.mjs": "export const cacheSet = () => {};\n",
+}
+
+
+def test_superseded_socket_cannot_clear_the_live_connection(tmp_path):
+    """Regression: `connectWS()` never closed the old socket, and its `onclose`
+    cleared `_wsConnected` before the ownership check, so a late close from a
+    superseded socket marked the live client disconnected (and reconnected)."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _WS_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("ws.js")
+    for target in ("state", "utils", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
+
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const timers = [];
+globalThis.setTimeout = (cb, ms) => { timers.push({ cb, ms }); return timers.length; };
+globalThis.clearTimeout = () => {};
+globalThis.setInterval = () => 0;
+globalThis.clearInterval = () => {};
+globalThis.location = { protocol: 'https:', host: 'stats.example' };
+const sockets = [];
+globalThis.WebSocket = class {
+  constructor(url) { this.url = url; sockets.push(this); }
+  close(code, reason) { this.closed = { code, reason }; }
+};
+globalThis.document = { addEventListener() {}, getElementById: () => null };
+
+const W = await import('./ws.mjs');
+const S = await import('./stubs/state.mjs');
+const API = await import('./stubs/api.mjs');
+
+W.connectWS();
+const first = sockets[0];
+assert.equal(S.state.ws, first, 'the first socket is not the live one');
+const staleClose = first.onclose;      // a handler the browser could still invoke
+first.onopen({});
+assert.equal(S.state._wsConnected, true);
+
+API.events.length = 0;
+W.connectWS();                          // the recovery poll connects again
+assert.equal(first.closed?.code, 4001, 'the superseded socket was not closed');
+assert.equal(first.onclose, null, 'the superseded socket kept its close handler');
+const second = sockets[1];
+assert.equal(S.state.ws, second);
+
+staleClose({ code: 1006 });             // late close from the old socket
+assert.equal(S.state._wsConnected, true, 'a superseded close cleared the live connection flag');
+assert.equal(S.state.ws, second, 'a superseded close detached the live socket');
+assert.equal(sockets.length, 2, 'a superseded close opened another socket');
+assert.equal(timers.length, 0, 'a superseded close armed a reconnect timer');
+assert.equal(API.events.includes('trackFail'), false, 'a superseded close counted as a live failure');
+
+// A close on the live socket still updates state and reconnects.
+second.onclose({ code: 1006 });
+assert.equal(S.state._wsConnected, false);
+assert.equal(S.state.ws, null);
+assert.equal(timers.length, 1, 'a live close must arm the reconnect');
+console.log('ws ownership ok');
+""")
+
+
+# ── A deploy during an outage must not be adopted silently ───────────────────
+
+def test_deploy_version_poll_reloads_a_version_that_changed(tmp_path):
+    """Regression: `recoverBackend()` set `_suppressDeployReload`, and the next
+    poll adopted the new version without reloading, so a deploy that landed
+    during the outage left an old bundle running against new lazy imports."""
+    _write_api_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const A = await import('./api.mjs');
+
+// Matrix: prev (remembered before the outage) × next (first poll after recovery).
+assert.equal(A.deployVersionAction(null, 'v1'), 'adopt', 'the first observation must not reload');
+assert.equal(A.deployVersionAction('v1', 'v1'), 'adopt', 'an unchanged version must not reload');
+assert.equal(A.deployVersionAction('v1', 'v2'), 'reload', 'a deploy during the outage was adopted silently');
+assert.equal(A.deployVersionAction('v1', null), 'ignore', 'a failed poll must not change the version');
+
+// The outage scenario end to end: api() short-circuits while down, so the poll
+// cannot observe v2; after recovery the remembered v1 must force a reload.
+const S = await import('./stubs/state.mjs');
+let fetches = 0;
+globalThis.fetch = async () => { fetches++; return { ok: true, status: 200, headers: new Map(), json: async () => ({ version: 'v2' }) }; };
+S.state._backendDown = true;
+assert.equal(await A.api('/api/deploy-version'), null, 'the poll must short-circuit while down');
+assert.equal(fetches, 0);
+S.state._backendDown = false;
+const d = await A.api('/api/deploy-version');
+assert.equal(A.deployVersionAction('v1', d.version), 'reload', 'post-outage poll accepted the new version');
+console.log('deploy poll ok');
+""")

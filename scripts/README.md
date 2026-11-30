@@ -1,30 +1,19 @@
 # scripts/
 
-Developer utilities for the ModelWatcher backend.
+Developer tooling for the ModelWatcher backend. The test suite, its isolation model, and the CI gates are documented in [docs/DEVELOPMENT.md#testing](../docs/DEVELOPMENT.md#testing); this page only covers what is unique to this directory.
 
 ## Structure
 
 | Directory | Purpose |
 |-----------|---------|
-| `tests/` | Pytest unit tests for `backend/model_info.py` extraction rules. Run via `npm test` or `python3 -m pytest scripts/tests/ -v`. |
-| `util/` | Reusable infrastructure scripts (circular-import checker, synthetic DB generator). |
-
-## Running the tests
-
-```bash
-npm test                          # or: python3 -m pytest scripts/tests/ -v
-```
-
-The tests are pure unit tests - they call `extract_model_info()` with synthetic
-flat-input dicts and assert the extracted fields. No API keys, no network, no
-database. They cover pricing normalization (per-token, per-million, cents-per-million),
-capability detection (vision/tools/structured-output/cache/thinking), context window
-resolution, suffix rules (Ollama), and two combined real-world model fixtures.
+| `tests/` | The repository's pytest suite. Run it with `npm test` or `python3 -m pytest scripts/tests/ -v`; the linked testing section lists every suite and the invariant it protects. It opens a real temporary SQLite database through the `fresh_db` fixture, so "isolated" does not mean database-free. |
+| `util/` | Standalone gates and generators. Each exits non-zero on failure, so CI and the tests can invoke them directly. |
 
 ## Utilities
 
-- `util/_check_imports.py` - scans `backend/` for lazy imports and reports the
-  no-circular-imports invariant. Run: `python3 scripts/util/_check_imports.py`
-- `util/scale_test_db.py` - generates a synthetic SQLite database with configurable
-  provider/model counts and history depth for scale testing. See its docstring for
-  usage.
+| Script | Purpose | Run |
+|--------|---------|-----|
+| `util/_check_imports.py` | Import-graph gate: no import cycle, leaf modules stay leaves, nothing imports `main`, domain modules never import a `*_routes` module. | `python3 scripts/util/_check_imports.py [backend-dir]` |
+| `util/check_brand_assets.py` | Brand gate: icons, maskable scale, push badge, social cards, and the `__OG_IMAGE_URL__` / `__SITE_URL__` absolute-URL contract. | `python3 scripts/util/check_brand_assets.py` |
+| `util/scale_test_db.py` | Generates a synthetic SQLite database plus matching `config/*-scale-test.yaml` for scale testing. `--data-dir` / `--config-dir` redirect every output so a run never touches the deployment tree. | `python3 scripts/util/scale_test_db.py --help` |
+| `util/sync_github_tree.sh` | Rebuilds the public mirror's orphan branch from `main`'s tree, deletions included, in a throwaway worktree. Maintainers only; see the script header. | `scripts/util/sync_github_tree.sh [--dry-run] ["commit message"]` |

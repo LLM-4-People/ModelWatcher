@@ -251,9 +251,114 @@ def _relative_luminance(rgb: tuple[int, int, int]) -> float:
 
 
 def contrast_ratio(fg: str, bg: str) -> float:
-    a, b = _relative_luminance(_parse_hex(fg)), _relative_luminance(_parse_hex(bg))
+    return _rgb_contrast(_parse_hex(fg), _parse_hex(bg))
+
+
+def _rgb_contrast(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float:
+    a, b = _relative_luminance(fg), _relative_luminance(bg)
     hi, lo = max(a, b), min(a, b)
     return (hi + 0.05) / (lo + 0.05)
+
+
+# ── Composited surfaces ──────────────────────────────────────────────────────
+# `color-mix(in srgb, X 12%, transparent)` resolves to X at 12% alpha, which
+# then composites over whatever is behind the element. Checking text only
+# against the flat surface missed two real failures: the selected tier chip
+# (tier text on its own 12% tint) and dark faint text inside a hovered row.
+# These helpers reproduce the browser's compositing so both are gated.
+
+_MIX_RE = re.compile(
+    r"color-mix\(in srgb,\s*var\((--[\w-]+)\)\s*(\d+(?:\.\d+)?)%,\s*transparent\)"
+)
+
+
+def _resolve_colour(tokens: dict[str, str], name: str):
+    """Token -> (r, g, b), or ("tint", (r, g, b), alpha) for a color-mix."""
+    value = tokens[name].strip()
+    alias = re.fullmatch(r"var\((--[\w-]+)\)", value)
+    if alias:
+        return _resolve_colour(tokens, alias.group(1))
+    tint = _MIX_RE.fullmatch(value)
+    if tint:
+        return ("tint", _resolve_colour(tokens, tint.group(1)), float(tint.group(2)) / 100)
+    return _parse_hex(value)
+
+
+def _flatten(rgb: tuple[int, int, int], alpha: float, surface: tuple[int, int, int]):
+    return tuple(round(c * alpha + s * (1 - alpha)) for c, s in zip(rgb, surface, strict=True))
+
+
+def _composite(tokens: dict[str, str], layer: str, surface: str):
+    """The painted colour of `layer` over `--color-<surface>`."""
+    base = _parse_hex(_surface_value(tokens, surface))
+    value = _resolve_colour(tokens, layer)
+    if isinstance(value[0], str):  # ("tint", rgb, alpha)
+        _, rgb, alpha = value
+        return _flatten(rgb, alpha, base)
+    return _flatten(value, 1.0, base)
+
+
+def _contrast_on_composite(tokens: dict[str, str], token: str, layer: str, surface: str) -> float:
+    return _rgb_contrast(_parse_hex(tokens[token]), _composite(tokens, layer, surface))
+
+
+TEXT_TOKENS = (
+    "--color-text-primary",
+    "--color-text-secondary",
+    "--color-text-muted",
+    "--color-text-faint",
+)
+# Neutral and brand tints used by hovered rows, selected pills and pressed
+# controls. Faint 10-12 px text (unit spans, timestamps) sits inside them.
+TINT_LAYERS = (
+    "--color-hover-bg",
+    "--color-hover-bg-strong",
+    "--color-active-bg",
+    "--color-brand-active-bg",
+)
+TIER_TOKENS = tuple(name for name in TEXT_TOKEN_SURFACES if name.startswith("--color-tier-"))
+
+
+def _text_tint_rows(light: dict[str, str], dark: dict[str, str]):
+    """Text tokens on each hover/active tint over every surface, both themes."""
+    passing, failing = [], []
+    for theme, tokens in (("light", light), ("dark", dark)):
+        for token in TEXT_TOKENS:
+            for layer in TINT_LAYERS:
+                for surface in SURFACES:
+                    ratio = _contrast_on_composite(tokens, token, layer, surface)
+                    row = (
+                        f"{theme:5s} | {token:26s} | {layer:24s} "
+                        f"over {surface:9s} | {ratio:5.2f}:1"
+                    )
+                    (passing if ratio >= AA_NORMAL else failing).append(row)
+    return passing, failing
+
+
+def _tier_chip_rows(light: dict[str, str], dark: dict[str, str]):
+    """(new passing, new failing, old failing) for tier-tinted chips.
+
+    `new` is what the selected chip paints now: primary text on the tier tint.
+    `old` is the pairing it must not paint: the tier's own text colour on the
+    same tier's tint (below AA in both themes).
+    """
+    new_passing: list[str] = []
+    new_failing: list[str] = []
+    old_failing: list[str] = []
+    for theme, tokens in (("light", light), ("dark", dark)):
+        for token in TIER_TOKENS:
+            layer = token + "-bg"
+            for surface in SURFACES:
+                bg = _composite(tokens, layer, surface)
+                fresh = _rgb_contrast(_parse_hex(tokens["--color-text-primary"]), bg)
+                old = _rgb_contrast(_parse_hex(tokens[token]), bg)
+                row = f"{theme:5s} | {token:28s} over {surface:9s} | {fresh:5.2f}:1"
+                (new_passing if fresh >= AA_NORMAL else new_failing).append(row)
+                if old < AA_NORMAL:
+                    old_failing.append(
+                        f"{theme:5s} | {token:28s} over {surface:9s} | {old:5.2f}:1"
+                    )
+    return new_passing, new_failing, old_failing
 
 
 def _surface_value(tokens: dict[str, str], surface: str) -> str:
@@ -327,6 +432,70 @@ def test_text_contrast_reaches_aa_in_both_themes() -> None:
     assert not failing, (
         "Text tokens below 4.5:1 (measured):\n" + "\n".join(failing)
         + "\n\nFull table:\n" + "\n".join(passing + failing)
+    )
+
+
+def test_text_on_hover_and_active_tints_reaches_aa() -> None:
+    """Text inside a hovered row / selected pill sits on a tint, not the surface."""
+    passing, failing = _text_tint_rows(*_theme_tokens())
+    print("\nWCAG text contrast on composited hover/active tints\n" + "\n".join(passing + failing))
+    assert not failing, (
+        "Text tokens below 4.5:1 on a hover/active tint over a surface:\n"
+        + "\n".join(failing)
+    )
+
+
+def test_gate_rejects_the_old_dark_faint_value() -> None:
+    """Negative proof: the reported #8896a8 dark faint fails the new gate.
+
+    It cleared AA on the flat panel (4.55:1) and failed on the neutral 12%
+    tint used by hovered history rows (3.94:1), which is why the value moved.
+    """
+    light, dark = _theme_tokens()
+    regressed = dict(dark)
+    regressed["--color-text-faint"] = "#8896a8"
+    _passing, failing = _text_tint_rows(light, regressed)
+    assert any("--color-text-faint" in row for row in failing), (
+        "the composite gate no longer catches the old dark faint value:\n"
+        + "\n".join(failing)
+    )
+
+
+def test_selected_tier_chips_paint_primary_text() -> None:
+    """The selected chip must paint primary text, never tier text on its tint.
+
+    `--color-tier-warn` on its own 12% tint over the panel measures 4.25:1 in
+    light; the dark danger values measure 4.46/4.27:1. Those pairs are proven
+    below AA (next test), so the chip carries the tier on its tint/bar and the
+    label uses `--color-text-primary`.
+    """
+    new_passing, new_failing, old_failing = _tier_chip_rows(*_theme_tokens())
+    print("\nPrimary text on a tier tint\n" + "\n".join(new_passing + new_failing))
+    assert not new_failing, (
+        "Primary text on a tier tint is below 4.5:1:\n" + "\n".join(new_failing)
+    )
+    assert old_failing, (
+        "the 12% tier-text-on-own-tint pairing is no longer below AA; "
+        "remove this proof and re-check the chip rule"
+    )
+    print("\nOld tier text on its own tint (must fail, not used):\n" + "\n".join(old_failing))
+
+
+def test_selected_chip_rules_repaint_the_label() -> None:
+    """One rule owns the label paint for both selected controls."""
+    owner = None
+    for _context, selector, body in _style_rules(INDEX_PATH.read_text()):
+        if ".tier-seg-opt.active" in selector and ".filter-seg button.active" in selector:
+            owner = body
+    assert owner, (
+        ".tier-seg-opt.active and .filter-seg button.active must share one "
+        "selected-chip paint rule in index.html"
+    )
+    assert re.search(r"-webkit-text-fill-color:\s*var\(--color-text-primary\)", owner), (
+        "the selected chip's label must be painted with --color-text-primary"
+    )
+    assert re.search(r"box-shadow:\s*inset 0 -2px 0 currentColor", owner), (
+        "the selected chip must still carry the tier colour on a visible bar"
     )
 
 

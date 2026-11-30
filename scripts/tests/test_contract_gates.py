@@ -959,3 +959,272 @@ def test_supported_chart_combinations_reach_the_builder(monkeypatch, query, expe
     response = client.get(f"/api/metrics?model=P::m&{query}")
     assert response.status_code == 200, response.text
     assert calls == [expected]
+
+
+def test_ws_result_trends_use_the_rest_projection(monkeypatch):
+    """Both transports ship one trend shape; the internal map stays internal.
+
+    The WS result message used to publish the full stored trend map (tps,
+    ttft_ms, ...) while REST published ui_trends(). A consumer iterating the map
+    rendered ghost rows after a live result and not after a poll.
+    """
+    import asyncio
+
+    from backend import scheduler
+    from backend import state as st
+    from backend.metrics import make_cache_entry
+    from backend.stats import ui_trends
+
+    stored = {
+        "consistency_score": {"direction": "improving", "change": 3.0, "unit": "pts", "data_points": 18},
+        "speed_score": {"direction": "stable", "change": 1.0, "unit": "pts", "data_points": 18},
+        "reliability_score": {"direction": "degrading", "change": 2.0, "unit": "pts", "data_points": 18},
+        "tps": {"direction": "improving", "change": 4.0, "unit": "t/s", "data_points": 18},
+        "ttft_ms": {"direction": "degrading", "change": 12.0, "unit": "ms", "data_points": 18},
+        "since_ts": 1785369600.0,
+    }
+    key = "WS::trends"
+    st.model_cache[key] = make_cache_entry(trends=stored)
+    sent = []
+
+    async def fake_broadcast(msg, *args, **kwargs):
+        sent.append(msg)
+
+    monkeypatch.setattr(scheduler.ws_mgr, "broadcast", fake_broadcast)
+    monkeypatch.setattr(scheduler, "broadcast_batcher", None)
+    try:
+        asyncio.run(scheduler._broadcast_result(key, {"test_type": "benchmark"}, None))
+        assert len(sent) == 1
+        assert set(sent[0]["trends"]) == set(ui_trends(stored))
+        assert "tps" not in sent[0]["trends"]
+        assert "ttft_ms" not in sent[0]["trends"]
+    finally:
+        st.model_cache.pop(key, None)
+
+
+def test_response_caches_share_one_shape_and_one_invalidator(fresh_db):
+    """Every ETag cache is a response_cache() instance with the same keys."""
+    from backend import main as backend_main
+    from backend import state as st
+
+    expected = set(st.response_cache())
+    assert {"data", "etag", "raw", "dirty", "version",
+            "stripped_etag", "stripped_raw", "gzip_raw", "gzip_stripped"} == expected
+
+    client = TestClient(backend_main.app)
+    assert client.get("/api/providers").status_code == 200
+    assert client.get("/api/metrics").status_code == 200
+    assert client.get("/api/model-info").status_code == 200
+
+    for name, cache in (("metrics", st.metrics_cache),
+                        ("providers", st.providers_cache),
+                        ("model_info", st.model_info_response_cache)):
+        assert set(cache) == expected, f"{name} cache invented a key: {set(cache) ^ expected}"
+
+    scratch = st.response_cache()
+    st.invalidate_cache(scratch)
+    assert scratch["dirty"] is True and scratch["version"] == 1
+
+    for invalidate, cache in (
+        (st.invalidate_metrics_cache, st.metrics_cache),
+        (st.invalidate_providers_cache, st.providers_cache),
+        (st.invalidate_model_info_response_cache, st.model_info_response_cache),
+    ):
+        before = cache["version"]
+        invalidate()
+        assert cache["version"] == before + 1
+        assert cache["dirty"] is True
+
+
+def test_card_bucket_default_is_owned_by_one_constant():
+    """The route default and the OpenAPI default read the same constant."""
+    from backend import main as backend_main
+    from backend.http_utils import CARD_BUCKETS
+
+    spec = backend_main.app.openapi()
+    params = spec["paths"]["/api/metrics"]["get"]["parameters"]
+    buckets = next(p for p in params if p["name"] == "buckets")
+    assert buckets["schema"]["default"] == CARD_BUCKETS
+
+    routes_src = (ROOT / "backend" / "routes.py").read_text()
+    main_src = (ROOT / "backend" / "main.py").read_text()
+    assert '"buckets", 20' not in routes_src, "routes.py still hardcodes the card-bucket default"
+    assert "default=20" not in main_src, "main.py still hardcodes the card-bucket default"
+    # The route declaration is the only owner of the default; the handler takes
+    # the already-bounded value and must not carry a second copy.
+    assert "CARD_BUCKETS" not in routes_src
+    assert main_src.count("default=CARD_BUCKETS") == 1
+
+
+def test_serve_js_walks_the_tree_at_most_once_per_request(monkeypatch):
+    """A module with N imports costs one tree scan, not N.
+
+    ``_file_version()`` used to call ``_js_max_mtime()`` for every import
+    specifier, so serving a 20-import module walked frontend/js 20 times.
+    """
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    scans = {"n": 0}
+    real_scan = routes._scan_js_tree
+
+    def counting_scan():
+        scans["n"] += 1
+        return real_scan()
+
+    monkeypatch.setattr(routes, "_scan_js_tree", counting_scan)
+    monkeypatch.setattr(routes, "_js_dir_state", None)
+    monkeypatch.setattr(routes, "_js_max_mtime_value", 0.0)
+    routes._js_rewrite_cache.clear()
+
+    client = TestClient(backend_main.app)
+    prefix = st.c.static_url_prefix
+    first = client.get(f"{prefix}/js/app.js")
+    assert first.status_code == 200
+    assert b"?v=" in first.content, "serving app.js must rewrite its import specifiers"
+    assert scans["n"] <= 1, f"one request scanned the JS tree {scans['n']} times"
+
+    for name in ("app.js", "chart.js", "ws.js", "dom.js"):
+        routes._js_rewrite_cache.pop(f"js/{name}", None)
+        assert client.get(f"{prefix}/js/{name}").status_code == 200
+    assert scans["n"] <= 1, f"later requests re-walked the tree: {scans['n']} scans"
+
+
+# ── One owner for the chart-view vocabulary ─────────────────────────────────
+
+
+def test_chart_view_vocabulary_is_owned_by_state():
+    """routes must consume state.CHART_VIEWS, not restate the keys.
+
+    The two literals drifted silently: production validated against a local
+    frozenset, so adding or removing a view in the declared owner changed
+    nothing. stats' card-view dispatch was a third copy.
+    """
+    from backend import routes, stats
+    from backend import state as st
+
+    src = (ROOT / "backend" / "routes.py").read_text()
+    assert "st.CHART_VIEWS" in src
+    assert 'frozenset({"speed"' not in src
+    assert set(routes._CHART_VIEWS) == set(st.CHART_VIEWS)
+    assert set(stats.CARD_VIEW_METRICS) == set(st.CHART_VIEWS) - {"health"}
+    assert set(stats._CARD_BUCKET_VIEWS) == set(st.CHART_VIEWS) - {"health"}
+
+
+def test_every_configured_chart_view_is_accepted_for_its_shape(monkeypatch):
+    """Each key in the owner is reachable: benchmark views via modal, health via health."""
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    seen = []
+
+    def fake_chart(model_key, since, buckets, detail, test_type, view, until):
+        seen.append(view)
+        return {"model_key": model_key, "buckets": []}
+
+    monkeypatch.setattr(routes, "build_chart_response", fake_chart)
+    client = TestClient(backend_main.app)
+    for view in st.CHART_VIEWS:
+        query = ("type=modal&test_type=health&view=health" if view == "health"
+                 else f"type=modal&view={view}")
+        response = client.get(f"/api/metrics?model=P::m&{query}")
+        assert response.status_code == 200, (view, response.text)
+    assert seen == list(st.CHART_VIEWS)
+
+
+# ── One owner for history sort keys ─────────────────────────────────────────
+
+
+def test_history_sort_keys_have_one_validation_and_execution_owner():
+    """The route's accepted set is db.sort_keys(), and each key names its column."""
+    from backend import db, routes
+
+    assert frozenset(db.sort_keys()) == routes._SORT_KEYS
+    for key in db.sort_keys():
+        clause = db.parse_sort(key)
+        assert clause.startswith(f"{db._SORT_COLUMNS[key]} "), (key, clause)
+
+
+def test_sort_key_list_is_not_restated_outside_db():
+    """No second hand-written key list in code or in docs/API.md."""
+    literal = "`time`, `ttft`, `tps`, `stalls`, `p99`, `batch`, `tail`"
+    for path in sorted((ROOT / "backend").glob("*.py")):
+        assert literal not in path.read_text(), f"{path.name} restates the sort keys"
+    assert literal not in (ROOT / "docs" / "API.md").read_text()
+    assert "db.sort_keys()" in (ROOT / "backend" / "main.py").read_text()
+
+
+def test_openapi_sort_description_is_generated_from_db():
+    """Swagger publishes exactly the owner's keys, in the owner's order."""
+    from backend import db
+    from backend import main as backend_main
+
+    schema = backend_main.app.openapi()
+    params = schema["paths"]["/api/metrics"]["get"]["parameters"]
+    description = next(p["description"] for p in params if p["name"] == "sort")
+    documented = [key for key in db.sort_keys() if f"`{key}`" in description]
+    assert documented == list(db.sort_keys())
+    assert "time" in description and "Prefix with `-` for descending" in description
+
+
+# ── Numeric query parameters are parsed once ────────────────────────────────
+
+
+def test_numeric_query_params_are_parsed_only_by_fastapi():
+    """The handler re-parse helpers are gone; bounds live once on the route."""
+    routes_src = (ROOT / "backend" / "routes.py").read_text()
+    main_src = (ROOT / "backend" / "main.py").read_text()
+    for gone in ("_query_int", "_query_float", "min_value=", "max_value="):
+        assert gone not in routes_src, f"routes still owns numeric parsing: {gone}"
+    assert main_src.count("ge=1, le=MAX_BUCKETS") == 1
+    assert main_src.count("ge=1, le=MAX_HISTORY_LIMIT") == 2
+    assert main_src.count("ge=0, allow_inf_nan=False") == 4
+    assert main_src.count("le=2**63 - 1") == 1
+
+
+# ── Provider metadata TTL is configuration, not a code default ─────────────
+
+
+def test_provider_fetch_ttl_is_mandatory():
+    """The 86400 default duplicated metrics.provider_fetch_ttl; the arg is required."""
+    from backend import db
+
+    with pytest.raises(TypeError):
+        db.providers_needing_fetch()
+
+
+# ── WebSocket keepalive has one owner ──────────────────────────────────────
+
+
+def test_ws_keepalive_is_defined_once_in_the_dockerfile_env():
+    """Dockerfile ENV owns both values; compose and __main__ inherit them."""
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    compose = (ROOT / "compose.modelwatcher.build.yaml").read_text()
+    main_src = (ROOT / "backend" / "main.py").read_text()
+    example = (ROOT / "config" / "app.yaml.example").read_text()
+
+    for name in ("UVICORN_WS_PING_INTERVAL", "UVICORN_WS_PING_TIMEOUT"):
+        assert dockerfile.count(f"{name}=") == 1, f"{name} must be defined exactly once"
+        assert name in main_src
+        assert name not in compose, "compose must inherit the image ENV, not restate it"
+
+    for path, text in (
+        (ROOT / "Dockerfile", dockerfile),
+        (ROOT / "compose.modelwatcher.build.yaml", compose),
+        (ROOT / "backend" / "main.py", main_src),
+        (ROOT / "config" / "app.yaml.example", example),
+    ):
+        assert "--ws-ping" not in text, f"{path.name} still passes a ping flag"
+        assert "ws_ping_interval=" not in text
+        assert "ws_ping_timeout=" not in text
+
+    # Production Python must not carry a private copy of the launch values.
+    for path in sorted((ROOT / "backend").glob("*.py")) + sorted(
+        (ROOT / "scripts" / "util").glob("*.py")
+    ):
+        text = path.read_text()
+        assert "--ws-ping" not in text, f"{path.name} still passes a ping flag"
+        assert "ws_ping_interval=" not in text, f"{path.name} restates the ping interval"
+        assert "ws_ping_timeout=" not in text, f"{path.name} restates the ping timeout"

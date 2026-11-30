@@ -2,22 +2,28 @@
 """
 Generate a scale-test SQLite database for ModelWatcher.
 
-Creates `data/metrics-scale-test.db` with 6 months of realistic
-benchmark + health check history for configurable numbers of
-providers and models.
+Creates `<data-dir>/metrics-scale-test.db` with realistic benchmark + health
+check history plus the matching `<config-dir>/models-scale-test.yaml`,
+`<config-dir>/app-scale-test.yaml`, and placeholder favicons, for configurable
+numbers of providers and models.
 
 Defaults: 100 providers × 50 models = 5000 models
           Benchmarks every 5h, health checks every 15m
           6 months of history (~876 benchmarks + ~17520 health per model)
 
-Usage:
-    python scripts/scale_test_db.py                    # 100×50 = 5000 models, 6mo
-    python scripts/scale_test_db.py --providers 10 --models-per 5   # 50 models (fast)
-    python scripts/scale_test_db.py --months 1          # 1 month only
+Usage (paths resolve from the repository root, whatever the working directory):
+    python3 scripts/util/scale_test_db.py                     # 100×50 = 5000 models, 6mo
+    python3 scripts/util/scale_test_db.py --providers 10 --models-per 5  # 50 models (fast)
+    python3 scripts/util/scale_test_db.py --months 1           # 1 month only
 
-Then:
-    MW_DB_NAME=metrics-scale-test.db MW_MODELS_YAML=models-scale-test.yaml \
-    MW_APP_YAML=app-scale-test.yaml MW_SCALE_TEST_KEY=dummy MW_DISABLE_TESTS=1 \
+`--data-dir` and `--config-dir` redirect every generated file, so a test or a
+throwaway run never touches the deployment's `data/` or `config/`. The app
+template is read from `<config-dir>/app.yaml`, falling back to the tracked
+`<config-dir>/app.yaml.example` when no live config exists.
+
+Then (`MW_DB_NAME` is a filename inside `MW_DATA_DIR`):
+    MW_DB_NAME=metrics-scale-test.db MW_MODELS_YAML=config/models-scale-test.yaml \
+    MW_APP_YAML=config/app-scale-test.yaml MW_SCALE_TEST_KEY=dummy MW_DISABLE_TESTS=1 \
     uvicorn backend.main:app --host 0.0.0.0 --port 8080 --reload --reload-dir backend
 """
 
@@ -25,9 +31,25 @@ import argparse
 import json
 import random
 import sqlite3
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+
+DB_NAME = "metrics-scale-test.db"
+MODELS_YAML_NAME = "models-scale-test.yaml"
+APP_YAML_NAME = "app-scale-test.yaml"
+
+
+def project_root() -> Path:
+    """Repository root, independent of the caller's working directory."""
+    return Path(__file__).resolve().parents[2]
+
+
+def db_path(data_dir: Path) -> Path:
+    """Location of the generated database inside `data_dir`."""
+    return data_dir / DB_NAME
+
 
 BENCH_INTERVAL = 5 * 3600   # 5 hours
 HEALTH_INTERVAL = 15 * 60   # 15 minutes
@@ -376,7 +398,8 @@ def _trends():
     return json.dumps(trends)
 
 
-def main():
+def main(argv=None) -> int:
+    root = project_root()
     ap = argparse.ArgumentParser(description="Generate scale-test DB for ModelWatcher")
     ap.add_argument("--providers", type=int, default=100)
     ap.add_argument("--models-per", type=int, default=50, help="Models per provider")
@@ -386,7 +409,20 @@ def main():
     ap.add_argument("--error-rate", type=float, default=0.05)
     ap.add_argument("--health-error-rate", type=float, default=0.02)
     ap.add_argument("--seed", type=int, default=42)
-    args = ap.parse_args()
+    ap.add_argument(
+        "--data-dir",
+        type=Path,
+        default=root / "data",
+        help="output directory for the database and favicons (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--config-dir",
+        type=Path,
+        default=root / "config",
+        help="directory read for app.yaml and written for the generated YAML "
+        "(default: %(default)s)",
+    )
+    args = ap.parse_args(argv)
 
     random.seed(args.seed)
 
@@ -396,14 +432,28 @@ def main():
     except ImportError:
         _has_pil = False
 
-    project_root = Path(__file__).resolve().parent.parent
-    db_path = project_root / "data" / "metrics-scale-test.db"
+    data_dir = args.data_dir.expanduser().resolve()
+    config_dir = args.config_dir.expanduser().resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
 
-    if db_path.exists():
-        db_path.unlink()
-        print(f"Removed existing {db_path}")
+    # Resolve the app template before generating any rows, so a missing config
+    # fails immediately instead of after minutes of inserts.
+    app_src = config_dir / "app.yaml"
+    if not app_src.exists():
+        app_src = config_dir / "app.yaml.example"
+    if not app_src.exists():
+        raise SystemExit(
+            f"error: no app template in {config_dir} "
+            "(copy config/app.yaml.example to config/app.yaml first)"
+        )
 
-    conn = sqlite3.connect(str(db_path))
+    db_file = db_path(data_dir)
+
+    if db_file.exists():
+        db_file.unlink()
+        print(f"Removed existing {db_file}")
+
+    conn = sqlite3.connect(str(db_file))
     conn.executescript(SCHEMA_SQL)
 
     for p in [
@@ -529,12 +579,12 @@ def main():
     count = conn.execute("SELECT COUNT(*) FROM test_results").fetchone()[0]
     ms_count = conn.execute("SELECT COUNT(*) FROM model_state").fetchone()[0]
     p_count = conn.execute("SELECT COUNT(*) FROM providers").fetchone()[0]
-    db_size_mb = db_path.stat().st_size / 1024 / 1024
+    db_size_mb = db_file.stat().st_size / 1024 / 1024
 
     conn.close()
 
-    yaml_path = project_root / "config" / "models-scale-test.yaml"
-    with open(yaml_path, "w") as f:
+    yaml_path = config_dir / MODELS_YAML_NAME
+    with open(yaml_path, "w", encoding="utf-8") as f:
         f.write("# Auto-generated scale test config\n")
         f.write("providers:\n")
         for pi in range(args.providers):
@@ -552,20 +602,19 @@ def main():
 
     yaml_size_kb = yaml_path.stat().st_size / 1024
 
-    app_src = project_root / "config" / "app.yaml"
-    app_dst = project_root / "config" / "app-scale-test.yaml"
+    app_dst = config_dir / APP_YAML_NAME
     stagger_interval = total_models * 150 + 100
     import re
-    with open(app_src) as src:
+    with open(app_src, encoding="utf-8") as src:
         app_text = src.read()
     app_text = re.sub(r'(\s+interval:\s+)\d+', rf'\g<1>{stagger_interval}', app_text, count=1)
     app_text = re.sub(r'(\s+stagger:\s+)\w+', r'\g<1>false', app_text)
-    with open(app_dst, "w") as dst:
+    with open(app_dst, "w", encoding="utf-8") as dst:
         dst.write(f"# Auto-generated - {total_models} models, stagger disabled\n")
         dst.write(app_text)
     app_size_kb = app_dst.stat().st_size / 1024
 
-    favicon_dir = project_root / "data" / "favicons"
+    favicon_dir = data_dir / "favicons"
     favicon_dir.mkdir(parents=True, exist_ok=True)
     print("Generating placeholder favicons...")
     if not _has_pil:
@@ -611,7 +660,7 @@ def main():
 
     print()
     print("Done!")
-    print(f"  Database:    {db_path} ({db_size_mb:.1f} MB)")
+    print(f"  Database:    {db_file} ({db_size_mb:.1f} MB)")
     print(f"  Models YAML: {yaml_path} ({yaml_size_kb:.0f} KB)")
     print(f"  App YAML:    {app_dst} ({app_size_kb:.0f} KB)")
     print(f"  Favicons:    {favicon_dir} ({args.providers} files)")
@@ -620,10 +669,12 @@ def main():
     print(f"  Results:     {count:,}")
     print()
     print("To use:")
-    print("  MW_DB_NAME=metrics-scale-test.db MW_MODELS_YAML=models-scale-test.yaml \\")
-    print("  MW_APP_YAML=app-scale-test.yaml MW_SCALE_TEST_KEY=dummy MW_DISABLE_TESTS=1 \\")
+    print(f"  MW_DB_NAME={DB_NAME} MW_DATA_DIR={data_dir} \\")
+    print(f"  MW_MODELS_YAML={yaml_path} MW_APP_YAML={app_dst} \\")
+    print("  MW_SCALE_TEST_KEY=dummy MW_DISABLE_TESTS=1 \\")
     print("  uvicorn backend.main:app --host 0.0.0.0 --port 8080 --reload --reload-dir backend")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

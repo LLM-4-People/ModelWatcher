@@ -235,13 +235,18 @@ export function chevronSVG(cls = 'acc-chevron', size = 14) {
 export function collapsibleHTML({ id, title, bodyHTML, open = false, tipKey, btnCls, wrapperCls }) {
   const tipAttr = tipKey ? ` data-tip="${tipKey}"` : '';
   const stateAttr = open ? 'open' : 'closed';
+  // Height-clipping a 0fr grid keeps the content *rendered*, so a closed body
+  // must also leave the accessibility tree and the tab order: `aria-hidden`
+  // for assistive tech and `inert` for focus/pointer interaction. The 0fr
+  // animation is unaffected because both are semantics, not layout.
+  const closedAttr = open ? '' : ' aria-hidden="true" inert';
   const extraBtnCls = btnCls ? ` ${btnCls}` : '';
   const extraWrapCls = wrapperCls ? ` ${wrapperCls}` : '';
   return `<div class="acc-section${extraWrapCls}"${id ? ` data-section="${id}"` : ''}>
   <button class="acc-btn${extraBtnCls}"${id ? ` id="acc-${id}"` : ''} data-state="${stateAttr}" aria-expanded="${open}" tabindex="0"${tipAttr}>
     ${chevronSVG()}<span>${esc(title)}</span>
   </button>
-  <div class="acc-body" data-state="${stateAttr}"${id ? ` role="region" aria-labelledby="acc-${id}"` : ''}><div>${bodyHTML}</div></div>
+  <div class="acc-body" data-state="${stateAttr}"${closedAttr}${id ? ` role="region" aria-labelledby="acc-${id}"` : ''}><div>${bodyHTML}</div></div>
 </div>`;
 }
 
@@ -253,7 +258,12 @@ export function toggleCollapsible(btn) {
   btn.dataset.state = nextState;
   btn.setAttribute('aria-expanded', String(expanded));
   const body = btn.nextElementSibling;
-  if (body) body.dataset.state = nextState;
+  if (body) {
+    body.dataset.state = nextState;
+    // One owner sets both the visual state and the semantic state.
+    if (expanded) { body.removeAttribute('inert'); body.removeAttribute('aria-hidden'); }
+    else { body.setAttribute('inert', ''); body.setAttribute('aria-hidden', 'true'); }
+  }
   return expanded;
 }
 

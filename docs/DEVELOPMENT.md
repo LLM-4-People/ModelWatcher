@@ -20,7 +20,7 @@ This guide covers local setup, project structure, testing, and conventions for c
 - [Adding a new test type](#adding-a-new-test-type) - 9-step guide
 - [Config hot-reload](#config-hot-reload) - watchfiles, in-place mutation
 - [Utility scripts](#utility-scripts) - Import checker, DB scale tester
-- [Performance/stress test scripts](#performancestress-test-scripts) - Browser harnesses, budgets, staging targets
+- [Performance/stress test scripts](#performancestress-test-scripts) - Browser harnesses, budgets, target selection
 
 ## Local setup
 
@@ -32,7 +32,7 @@ This guide covers local setup, project structure, testing, and conventions for c
 ### Install dependencies
 
 ```bash
-# Python dependencies (runtime + dev)
+# Python dependencies (runtime + dev; resolves the declared ranges)
 python3 -m pip install -r requirements.txt -r requirements-dev.txt
 
 # Node.js dependencies (Tailwind CSS, SynBad, perf test tools)
@@ -41,7 +41,17 @@ npm ci
 
 Use `npm install` instead of `npm ci` only when you are intentionally changing dependencies (it updates `package-lock.json`, which is tracked and used by CI and the Docker build).
 
-Python dependencies are declared as compatible ranges (`>=x,<y`), not exact pins; `requirements-dev.txt` adds `pytest`, `pytest-timeout`, and `ruff` and is not installed in the production image. Starlette is deliberately not pinned separately: `backend/http_utils.py`, `backend/routes.py`, and `backend/main.py` import it directly, but FastAPI already constrains it to a compatible range, so a second pin would only create a conflict to maintain — it must track FastAPI.
+`requirements.txt` is the human-editable source: it declares compatible ranges (`>=x,<y`), not exact pins. `requirements.lock` is the generated resolution of that file for Python 3.13 on every platform (`--universal`, so markers such as uvloop's Windows exclusion are preserved), with a SHA-256 hash for every artifact. The Docker image installs only the lock with `pip install --require-hashes`, so an image build cannot resolve a different set. `requirements-dev.txt` adds `pytest`, `pytest-timeout`, and `ruff` for local tooling and is not installed in the production image; local development resolves the ranges directly.
+
+After changing `requirements.txt`, regenerate the lock and commit both files:
+
+```bash
+python3 scripts/util/regen_requirements_lock.py
+```
+
+The helper requires `uv` and runs `uv pip compile --generate-hashes --universal --python-version 3.13 requirements.txt -o requirements.lock`. CI regenerates the lock with the same helper and fails when the committed file differs, then dry-runs a `--require-hashes` install on Linux. Do not edit `requirements.lock` by hand.
+
+Starlette is declared directly as `starlette>=1.10,<2`: `backend/http_utils.py`, `backend/routes.py`, and `backend/main.py` import it directly, and the range must stay compatible with the FastAPI version selected in the lock (FastAPI owns the effective floor).
 
 ### Build Tailwind CSS
 
@@ -87,7 +97,7 @@ The dashboard is available at `http://localhost:8080`.
 
 ```
 ModelWatcher/
-├── backend/                     # Python backend package (27 functional modules + __init__.py)
+├── backend/                     # Python backend package (29 functional modules + __init__.py)
 │   ├── __init__.py
 │   ├── state.py                 # Shared mutable state, paths, constants, logging, canonical labels
 │   ├── security.py              # PII-safe error messages, stream error extraction
@@ -145,41 +155,57 @@ ModelWatcher/
 └── compose.modelwatcher.build.yaml   # Build-based compose config (local development)
 ```
 
+`docs/ARCHITECTURE.md` is the tracked architecture reference: module boundaries, dependency direction, the SQLite schema, and the request lifecycle. `AGENTS.md` is a deliberately local operator briefing (deployment host paths and the private-remote sync procedure) and is not tracked; read `ARCHITECTURE.md` for anything that must be reviewable.
+
 ## Testing
 
 ```bash
 npm test    # or: python3 -m pytest scripts/tests/ -v
 ```
 
-The suite lives in `scripts/tests/`; the command above owns the current test count. `conftest.py` holds the shared fixtures. The suite is deterministic: no API keys, no network, and no writes to the production database. `conftest.py` points `MW_DATA_DIR` at a temporary directory, so each run uses an isolated SQLite database, VAPID key pair, and favicon cache. `test_api_errors.py` drives the FastAPI app in-process through Starlette's `TestClient`, so error-shape contracts are verified without a running deployment. `test_startup_smoke.py` runs the full startup and shutdown path with tests disabled. Set `MW_INTEGRATION_URL` (and use a dedicated integration test file) when you intentionally want to exercise an external instance.
+The suite lives in `scripts/tests/`; the command above owns the current test count. `conftest.py` holds the shared fixtures. The suite is deterministic: no API keys, no network, and no writes to the production database. `conftest.py` points `MW_DATA_DIR` at a temporary directory, so each run uses an isolated SQLite database, VAPID key pair, and favicon cache. "Unit test" here means isolated, not database-free: `fresh_db` opens a real temporary SQLite database through `db.init()`. `test_api_errors.py` drives the FastAPI app in-process through Starlette's `TestClient`, so error-shape contracts are verified without a running deployment. `test_startup_smoke.py` runs the full startup and shutdown path with tests disabled. `test_structure.py` is the size ratchet: production files may not exceed 900 lines, test files 700, and production functions 80, and every current violation is pinned in an exact allowlist so a new violation, growth of an allowed one, or a fixed entry left behind all fail. Set `MW_INTEGRATION_URL` (and use a dedicated integration test file) when you intentionally want to exercise an external instance.
 
 | Test file | What it covers |
 |-----------|---------------|
 | `test_api_errors.py` | API error responses are uniform (`{"error": "..."}`) across all routes, in-process; client-error endpoint regression |
+| `test_audit_process.py` | Audit child-process lifecycle: cancellation reaps the SynBad child, no double reap, result ratio, error boundary |
 | `test_brand_assets.py` | Brand assets referenced by `index.html`, `manifest.json`, and `sw.js` exist and match their declared size/format |
-| `test_config_no_defaults.py` | Config has no defaults in code - config is the sole source of truth |
-| `test_contract_gates.py` | Import graph invariants, result column selection, `request_id` type, log-injection guard, rate-limit pruning, ETag 304, filtered-metrics cache versioning and full-provider body reuse, prefs bounds, audit payload trimming, UI trends and range memoization |
-| `test_db_integrity.py` | Transaction boundaries, cancellation-safe writes, close/write ordering, counter parity, latest-row tie-break, atomic migrations, replay index shape |
-| `test_db_split.py` | `db_push` and `db_probe` modules use live binding for `db._write_conn` (no stale `None` capture) |
-| `test_design_tokens.py` | Runtime light-mode tokens in `index.html` match the design-system source in `frontend/input.css` |
-| `test_error_logging.py` | No silent exception swallows in backend (no `except: pass`) |
-| `test_frontend_modules.py` | Module graph and shared ownership: one vendor-failure reporter, no silent catches, shared chart normalization, one dialog focus trap |
-| `test_frontend_storage.py` | `state.js` is the sole localStorage key owner: frozen spellings, consumer coverage, FOUC bootstrap subset, IndexedDB exception, injected-drift fixtures |
+| `test_chart_normalization.py` | Runs the Node chart regression suite (`test_chart_normalization.mjs`) inside the pytest gate |
+| `test_chart_pipeline.py` | Chart bucketing: bucket existence, origin, bounds, pagination, and the cross-type overlay |
+| `test_config_no_defaults.py` | Config has no defaults in code - config is the sole source of truth; also pins the audits fail-fast policy (only a missing file disables auditing) |
+| `test_contract_gates.py` | Boundary contracts: import graph, column selection, `request_id` type, log-injection guard, rate-limit pruning, ETag 304, filtered-metrics cache, prefs bounds, audit payload trimming, range memoization |
+| `test_db_integrity.py` | Persistence invariants: transaction boundaries, cancellation-safe writes, close ordering, counter parity, deterministic latest row, atomic migrations, index shape |
+| `test_db_split.py` | `db_push` and `db_probe` use the live binding for `db._write_conn` (no stale `None` capture) |
+| `test_design_tokens.py` | `frontend/tokens.css` is the only token owner; runtime light/dark values match it and stay WCAG-safe |
+| `test_docs_contract.py` | Documentation figures match the tree: backend module count, suite table coverage, deploy health/restart wording, harness target, `scripts/README.md` |
+| `test_error_logging.py` | No silent exception swallows in the backend or the frontend |
 | `test_frontend_api_contract.py` | `/api/config` time-range defaults, no hardcoded range keys, stale-range response guards, history pagination bounds and composite cursor |
+| `test_frontend_modules.py` | Frontend module graph and shared ownership: one vendor-failure reporter, no silent catches, one chart normalization, one dialog focus trap |
+| `test_frontend_runtime.py` | Executable chart and service-worker failures: poisoned canvas, malformed bucket rows, missing tooltip unit, swallowed resubscribe, unlogged catch |
+| `test_frontend_storage.py` | `state.js` is the sole localStorage key owner: frozen spellings, consumer coverage, FOUC bootstrap subset, IndexedDB exception |
 | `test_frontend_ui_contract.py` | Browser-only UI guards: stable tooltip/element ids, focus containment and date picker, filter labels/buckets, live history placement, document same-origin/CSP |
+| `test_github_sync.py` | The public mirror matches `main`'s tree byte-for-byte, deletions included |
+| `test_lifecycle.py` | Shutdown invariants: a cancelled flush neither drops nor replays a batch, and a cancelled test leaks no concurrency permit |
 | `test_max_tokens_override.py` | `request_options.max_tokens` overrides apply to health, benchmark, and probe requests |
 | `test_measurement_units.py` | Measurement semantics: tier boundaries, trend direction, status ownership, token validation, units, and sorting |
-| `test_migrations.py` | A fresh database reaches the latest schema version, creates the query indexes, and is idempotent; also asserts a recorded drop migration (v33/v34, `idx_results_provider_ts`) is re-asserted when schema creation reintroduces the index |
-| `test_pricing.py` | `extract_model_info()` pricing normalization (per-token, per-million, cents-per-million) |
-| `test_rate_limits.py` | All rate limits come from config, none hardcoded; 1000-key bound, hot-key survival under a 5000-key flood, global bucket isolation |
-| `test_repo_hygiene.py` | Generated artifacts (build output, databases, keys, caches, dependencies) stay ignored and untracked; `package-lock.json` remains tracked for CI |
-| `test_rules.py` | `extract_model_info()` rules: context window, capabilities, thinking, modalities, Ollama suffix rules, two real-world fixtures |
+| `test_migrations.py` | A fresh database reaches the latest schema version, creates the query indexes, and is idempotent; a recorded index drop is re-asserted when schema creation reintroduces the index |
+| `test_pricing.py` | `extract_model_info()` pricing normalization (per-token, per-million, cents-per-million) and source priority |
+| `test_probe_metadata.py` | Probe, audit, favicon, and metadata parsing against injected fakes - no network |
+| `test_rate_limits.py` | All rate limits come from config, none hardcoded; 1000-key bound, hot-key survival under a flood, global bucket isolation |
+| `test_repo_hygiene.py` | Generated artifacts stay ignored and untracked; tracked-doc set, core-dump patterns, Docker context size budget, CODEOWNERS owners |
+| `test_rules.py` | `extract_model_info()` rules: context window, output context, capabilities, thinking, modalities, Ollama suffixes, two real-world fixtures |
+| `test_scale_test_db.py` | `scripts/util/scale_test_db.py` resolves the repository root, writes only into its `--data-dir`/`--config-dir`, and runs end to end |
+| `test_scheduler_lifecycle.py` | Scheduler-loop liveness: no zero-wait spin on an undispatchable test type, no resurrection of a model removed while queued, startup-only `static_url_prefix`, `concurrent_models` validation |
 | `test_schemas.py` | Pydantic body models match handler field expectations (no drift) |
-| `test_ssoT_labels.py` | Single source of truth for labels - `state.py` owns, `/api/config` exposes, frontend does not redefine |
+| `test_security_boundaries.py` | Security boundaries: subscription ownership proof, audit payload trimming, log-line injection, stored-pref and request-body bounds, rate-limit bucket isolation |
+| `test_ssoT_labels.py` | Single source of truth for labels - `state.py` owns, `/api/config` exposes, the frontend does not redefine |
 | `test_startup_smoke.py` | Full application startup and shutdown completes with `MW_DISABLE_TESTS=1` and an isolated data directory |
+| `test_structure.py` | Module/function size ratchet: production files <=900 lines, test files <=700, production functions <=80, with an exact allowlist for current violations |
 | `test_toc_anchors.py` | Every internal markdown anchor link points to an existing heading |
+| `test_workflow_pipelines.py` | Workflow shell never closes a pipe under `pipefail`: a response body is captured before `grep` |
+| `test_write_batcher.py` | `WriteBatcher` drain contract: a failed flush re-queues each row exactly once, ahead of rows added while it was in flight |
 
-Each test file includes a docstring describing the bug family it catches.
+The table is checked against the tree by `test_docs_contract.py`: a tracked suite with no row fails, and a row naming a deleted file fails. Each test file includes a docstring describing the defect it locks.
 
 ### Continuous integration
 
@@ -292,7 +318,7 @@ Config is mutated in-place so all modules holding references see the update imme
 |--------|---------|-------------|
 | `scripts/util/_check_imports.py` | Scans `backend/` for lazy imports and reports the no-circular-imports invariant (CI gate). Accepts an optional backend directory so tests can run it against a throwaway copy. | `python3 scripts/util/_check_imports.py [backend-dir]` |
 | `scripts/util/check_brand_assets.py` | Verifies the icon set and social card exist at the expected sizes and that `index.html`, `manifest.json`, and `sw.js` reference them; also enforces the `__OG_IMAGE_URL__` / `__SITE_URL__` absolute-URL contract (run by `test_brand_assets.py` and as a standalone gate) | `python3 scripts/util/check_brand_assets.py` |
-| `scripts/util/scale_test_db.py` | Generates a synthetic SQLite database with configurable provider/model counts and history depth for scale testing | See its docstring |
+| `scripts/util/scale_test_db.py` | Generates a synthetic SQLite database with configurable provider/model counts and history depth, plus the matching `config/*-scale-test.yaml`. `--data-dir` / `--config-dir` keep a run out of the deployment tree | `python3 scripts/util/scale_test_db.py --help` |
 
 ## Performance/stress test scripts
 
@@ -303,20 +329,29 @@ The harnesses are tracked in the repository:
 - `tests/stress-profile.mjs` - the same burst plus a CPU profile and heap-snapshot summary.
 - `tests/lib/` - shared code: `config.mjs` owns the target URL, DOM contract, endpoints, runs, and every budget; `cli.mjs` parses flags; `harness.mjs` owns Playwright; `messages.mjs`, `report.mjs`, `profile.mjs`, and `stress.mjs` hold the rest.
 
-CI syntax-checks every file with `node --check` and smoke-runs `--help` for the perf and stress CLIs, but never executes a full harness - that needs Chromium and a live instance.
+CI syntax-checks every file with `node --check` and smoke-runs `--help` for the perf and stress CLIs, but never executes a full harness - that needs Chromium and a reachable instance.
 
-Install the browser once, then point the harness at a staging instance:
+### Harness target
+
+`tests/lib/config.mjs` owns the target. It defaults to `http://127.0.0.1:8080`, and `MW_TEST_URL` overrides that with any deployment - a local server, a scratch VM, or a self-hosted staging host - as long as the value is an origin (no path, query, or hash) and answers `/livez` before the run:
 
 ```bash
 npm run perf:install   # npm ci + Chromium, once
 
-MW_TEST_URL=https://tst-stats.ai4fun.dev npm run perf
-MW_TEST_URL=https://tst-stats.ai4fun.dev npm run perf:quick
+# 1. Start (or pick) a deployment, then prove it is up:
+python3 -m uvicorn backend.main:app --host 127.0.0.1 --port 8080 --loop uvloop &
+curl -fsS http://127.0.0.1:8080/livez    # {"status":"alive"}
+
+# 2. Point the harness at it:
+MW_TEST_URL=http://127.0.0.1:8080 npm run perf
+MW_TEST_URL=http://127.0.0.1:8080 npm run perf:quick
 npm run perf:har        # adds a HAR capture to tests/.artifacts/
-MW_TEST_URL=https://tst-stats.ai4fun.dev npm run stress
+MW_TEST_URL=http://127.0.0.1:8080 npm run stress
 npm run stress:quick
 npm run stress:profile
 npm run stress:profile:quick
 ```
 
-`MW_TEST_URL` must be an origin (no path, query, or hash). The harnesses **refuse `stats.ai4fun.dev` by design**, so a run can never load production. JSON reports and HAR captures land in the gitignored `tests/.artifacts/`. `--help` works before Playwright is installed, and unknown flags are usage errors rather than silently ignored.
+The project's own staging host is optional and is not part of the test contract: nothing in this repository starts it, so never assume it is reachable. The check is `curl -fsS "$MW_TEST_URL/livez"` - a non-200 (a proxy `502`, for example) means the upstream is down and every harness run fails before it measures anything.
+
+The harnesses **refuse `stats.ai4fun.dev` by design**, so a run can never load production. JSON reports and HAR captures land in the gitignored `tests/.artifacts/`. `--help` works before Playwright is installed and without a reachable target, and unknown flags are usage errors rather than silently ignored.

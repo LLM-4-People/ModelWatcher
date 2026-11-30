@@ -116,8 +116,9 @@ Constraints that future work must respect:
 
 ## Evidence on Hand
 
-- Live deployment: `https://stats.ai4fun.dev` (production) and
-  `https://tst-stats.ai4fun.dev` (staging), both serving this repository.
+- Live deployment: `https://stats.ai4fun.dev` (production), serving this repository.
+  Any staging instance is self-hosted and optional; do not claim one is live without
+  checking its `/livez`.
 - Real measurement history in SQLite, including degraded and failed runs, which is the
   source for every chart and table.
 - `scripts/tests/` contains the deterministic suite (startup smoke, migrations,

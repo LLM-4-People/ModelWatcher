@@ -131,3 +131,22 @@ def test_manifest_must_declare_a_maskable_icon(brand_tree):
 
     errors = "\n".join(CHECK.check(brand_tree))
     assert "no maskable icon declared" in errors
+
+
+def test_brand_doc_tagline_is_the_composer_constant():
+    """BRAND.md quotes the card tagline; the composer's TAGLINE owns it.
+
+    The old doc claimed the card matched `app.description`, which was false
+    (the configured description is a different, plainer string), so the checker
+    gates both the quoted value and the ownership claim.
+    """
+    brand = (ROOT / "docs" / "BRAND.md").read_text(encoding="utf-8")
+    tagline = CHECK._composer_tagline()
+    assert CHECK._tagline_errors(brand, tagline) == []
+
+    drifted = brand.replace(tagline, "Live stats for AI models")
+    assert CHECK._tagline_errors(drifted, tagline), "a changed tagline was not reported"
+    assert CHECK._tagline_errors(brand.replace("TAGLINE", "DESCRIPTION"), tagline), \
+        "a doc that stops naming the owner constant was not reported"
+    assert CHECK._tagline_errors(brand + "\n- Tagline matches `app.description`.\n", tagline), \
+        "the false app.description claim was not reported"

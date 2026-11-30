@@ -2,7 +2,7 @@
 // dayBoundary (midnight separators), threshold (dashed TPS tier lines),
 // cardZones (colored tier backgrounds), gradientFill, and glow.
 import { state } from './state.js';
-import { fmtMsCompactPlain, scoreTiers } from './format.js';
+import { fmtMsCompactPlain, scoreTiers, metricLabel } from './format.js';
 import { chartColors as _chartColors } from './theme.js';
 
 
@@ -74,10 +74,14 @@ export const _ZONE_TIERS = {
   'teal-400':    { base: 'zoneBaseTeal',      fill: 0.12, border: 0.30 },
 };
 
+// The zone label names the plotted metric through the shared label owner
+// (format.js -> state.metricLabels), so the canvas says "P99 ITL (raw)" exactly
+// where the tile and history column do. Scores are not a metric, so they keep
+// their own word.
 export const _ZONE_METRIC_MAP = {
-  speed: { cfg: 'tps', bucket: 'tps', label: 'TPS' },
-  consistency: { cfg: 'raw_p99_itl_ms', bucket: 'p99', label: 'P99 ITL' },
-  health: { cfg: 'ttft', bucket: 'ttft', label: 'TTFT' },
+  speed: { cfg: 'tps', bucket: 'tps', metric: 'tps' },
+  consistency: { cfg: 'raw_p99_itl_ms', bucket: 'p99', metric: 'raw_p99_itl_ms' },
+  health: { cfg: 'ttft', bucket: 'ttft', metric: 'ttft' },
   scores: { cfg: '__scores', bucket: 'cs', normFn: normalizeCardScore, label: 'Scores' },
 };
 
@@ -96,7 +100,8 @@ export const _SCORE_THRESHOLDS = {
 export const ZONE_BANDS_FALLBACK_LABEL = 'Tier bands';
 
 export function cardZoneLabel(view) {
-  const label = _ZONE_METRIC_MAP[view]?.label;
+  const mapping = _ZONE_METRIC_MAP[view];
+  const label = mapping?.metric ? metricLabel(mapping.metric) : mapping?.label;
   return label ? `${label} tier bands` : ZONE_BANDS_FALLBACK_LABEL;
 }
 

@@ -5,7 +5,7 @@
 import { state, LS } from './state.js';
 import { slug, esc, logError, logInfo, logTag, dotHTML, setHTML, setText } from './utils.js';
 import { refreshVisibleCharts } from './chart.js';
-import { STATUS_DOT, TIER_TEXT, TIER_BG, scoreTiers, fmtScoreValue, SCORE_UNIT } from './format.js';
+import { STATUS_DOT, TIER_TEXT, TIER_BG, scoreTiers, fmtScoreValue, displayScore, SCORE_UNIT } from './format.js';
 
 // ── Filter state ──────────────────────────────────────────────────────────
 
@@ -94,9 +94,13 @@ function _pruneScoreRanges() {
 // null for values outside the 0-100 contract so they never match a range filter.
 export function scoreBucketFor(value) {
   if (value == null || typeof value !== 'number' || !Number.isFinite(value)) return null;
+  // Classify the number the badge prints: a provider median of 79.95 renders
+  // "80", so it must match the ≥80 chip, not the 60–<80 one.
+  const shown = displayScore(value);
+  if (shown == null) return null; // outside the 0-100 contract, or not a number
   for (const def of scoreDefs()) {
     if (def.min == null) continue;
-    if (value >= def.min && value < def.max) return def;
+    if (shown >= def.min && shown < def.max) return def;
   }
   return null;
 }

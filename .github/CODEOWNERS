@@ -1,0 +1,10 @@
+# Default owner for every path. CODEOWNERS accepts @username or
+# @org/team-name; a bare organization (@LLM-4-People) is not a valid owner and
+# GitHub skips the line silently. The org teams (maintainers, reviewers,
+# triagers) have no write access to this repository, so the only provable owner
+# is the repository admin. Replace @amberflag48 with @LLM-4-People/<team> once
+# that team holds write access here.
+* @amberflag48
+
+# This policy file is owned by the same account.
+/.github/CODEOWNERS @amberflag48

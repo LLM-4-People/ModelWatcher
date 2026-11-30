@@ -90,3 +90,80 @@ def test_all_rate_limit_fields_exist_on_c():
                   "notif_rate_limit_subscribe", "notif_rate_limit_validate",
                   "notif_rate_limit_client_error"):
         assert f"c.{field} = " in src, f"config.py does not assign c.{field}"
+
+
+# ── /api/notifications history polling is rate-limited per IP ───────────────
+#
+# The history route was unauthenticated and unthrottled: a client could poll it
+# in a tight loop and force the full history serialisation each time.
+
+
+def test_notifications_history_is_rate_limited_per_ip(monkeypatch):
+    """validate_per_minute + 1 requests from one IP is a 429; another IP is free."""
+    from fastapi.testclient import TestClient
+
+    from backend import http_utils, state
+    from backend import main as backend_main
+
+    monkeypatch.setattr(state.c, "notif_rate_limit_validate", 2)
+    monkeypatch.setattr(http_utils, "_CLIENT_ID_LOOKUP_TIMES", {})
+
+    client = TestClient(backend_main.app, client=("198.51.100.10", 5000))
+    first = client.get("/api/notifications")
+    second = client.get("/api/notifications")
+    limited = client.get("/api/notifications")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert limited.status_code == 429
+    assert limited.json() == {"error": "Rate limited"}
+
+    # The undated response body is still the documented config + history shape.
+    assert set(first.json()) == {"app_name", "enabled", "in_app", "history"}
+
+    # The budget is keyed by client IP: a different caller is unaffected.
+    other = TestClient(backend_main.app, client=("198.51.100.11", 5000))
+    assert other.get("/api/notifications").status_code == 200
+
+
+def test_notifications_and_push_validate_share_one_client_id_budget(fresh_db, monkeypatch):
+    """Mixed traffic consumes one per-IP budget, not one budget per route.
+
+    Both routes perform the same client_id -> subscription lookup, so an
+    attacker could otherwise alternate between them for double the ceiling.
+    """
+    from fastapi.testclient import TestClient
+
+    from backend import http_utils, push_routes, state
+    from backend import main as backend_main
+
+    monkeypatch.setattr(state.c, "notif_rate_limit_validate", 2)
+    monkeypatch.setattr(http_utils, "_CLIENT_ID_LOOKUP_TIMES", {})
+    monkeypatch.setattr(push_routes, "push_available", True)
+
+    ip = ("198.51.100.20", 5000)
+    client = TestClient(backend_main.app, client=ip)
+    assert client.get("/api/notifications").status_code == 200
+    assert client.get("/api/push/validate?client_id=c_deadbeef").status_code == 200
+    mixed = client.get("/api/push/validate?client_id=c_deadbeef")
+    assert mixed.status_code == 429
+    assert mixed.json() == {"error": "Rate limited"}
+    # The shared budget is exhausted for the other route too.
+    assert client.get("/api/notifications").status_code == 429
+    # A different IP still has its own full budget.
+    other = TestClient(backend_main.app, client=("198.51.100.21", 5000))
+    assert other.get("/api/notifications").status_code == 200
+    assert other.get("/api/push/validate?client_id=c_deadbeef").status_code == 200
+
+
+def test_client_id_lookup_budget_has_one_owner():
+    """Both routes call the shared helper; neither keeps a private bucket."""
+    from backend import routes
+
+    routes_src = (BACKEND / "routes.py").read_text()
+    push_src = (BACKEND / "push_routes.py").read_text()
+    assert "check_client_id_lookup(request, st.c.notif_rate_limit_validate)" in routes_src
+    assert "check_client_id_lookup(request, c.notif_rate_limit_validate)" in push_src
+    assert "_notifications_times" not in routes_src
+    assert "_validate_times" not in push_src
+    assert not hasattr(routes, "_notifications_times")

@@ -4,6 +4,9 @@ Covers context window, output context, tool/vision/structured-output capability
 detection, thinking/reasoning, modalities, suffix rules (Ollama), owned_by routing,
 cache inference, and two combined real-world model fixtures.
 """
+import ast
+from pathlib import Path
+
 import pytest
 
 from backend.model_info import extract_model_info
@@ -213,3 +216,64 @@ def test_extract_rules(flat_input, expected):
     for k, v in expected.items():
         assert k in result, f"expected key {k!r} missing; got {result!r}"
         assert result[k] == v, f"key {k!r}: expected {v!r}, got {result[k]!r}"
+
+
+# ── Measurement-layer structural rules ─────────────────────────────────────
+#
+# Each rule names the duplication or default that was removed; a reintroduced
+# copy fails here instead of drifting silently.
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _src(rel: str) -> str:
+    return (_ROOT / rel).read_text(encoding="utf-8")
+
+
+def _function(rel: str, name: str) -> ast.FunctionDef:
+    tree = ast.parse(_src(rel))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"{name} not found in {rel}")
+
+
+def test_one_bucket_existence_predicate_and_no_unused_view_parameter():
+    stats = _src("backend/stats.py")
+    assert stats.count("def _filter_no_primary(") == 1
+    assert "_filter_no_primary_all" not in stats
+    args = [a.arg for a in _function("backend/stats.py", "_filter_no_primary").args.args]
+    assert args == ["bucket_data"], f"unused view parameter returned: {args}"
+
+
+def test_status_derivation_has_no_unused_old_status_parameter():
+    args = [a.arg for a in _function(
+        "backend/db.py", "_derive_status_from_result",
+    ).args.args]
+    assert args == [
+        "old_degraded_source", "test_type", "available", "degraded", "retry_attempt",
+    ], f"unused parameter returned: {args}"
+
+
+def test_metric_direction_has_no_invented_default():
+    for rel in ("backend/stats.py", "backend/notifications.py"):
+        src = _src(rel)
+        assert 'get("higher_is_better"' not in src, f"{rel} invents a direction default"
+        assert "_DEFAULT_HIB" not in src, f"{rel} reintroduced the default table"
+    assert 'metric_cfg["higher_is_better"]' in _src("backend/notifications.py")
+    assert 'hib = cfg["higher_is_better"]' in _src("backend/stats.py")
+
+
+def test_model_keys_are_split_by_the_shared_parser():
+    for rel in ("backend/stats.py", "backend/db.py"):
+        assert '.split("::")' not in _src(rel), f"{rel} splits model keys by hand"
+        assert "parse_model_key(" in _src(rel), f"{rel} does not use parse_model_key"
+
+
+def test_card_bucket_count_has_one_owner():
+    http_utils = _src("backend/http_utils.py")
+    stats = _src("backend/stats.py")
+    assert "CARD_BUCKETS = 20" in http_utils
+    assert "from backend.http_utils import CARD_BUCKETS" in stats
+    assert 'compute_bucketed_history(bench, CARD_BUCKETS, "card", "all")' in stats
+    assert "_bucket_params(min(bench_ts), max(bench_ts), CARD_BUCKETS)" in stats

@@ -11,6 +11,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
+from backend.http_utils import single_line
 from backend.state import log
 
 _TRACE_KEYS = ("stack_trace", "trace", "stack")
@@ -124,6 +125,14 @@ _ERROR_TEMPLATES = {
     (None, "permission_error"):                        "Permission denied",
 }
 
+# The only tags this module will publish. Provider-supplied error.code /
+# error.type is attacker-controlled text: it can carry credentials, PII, or
+# newlines, and its value reaches /api/metrics, notification bodies, and logs.
+# An allowlist of the enum values already listed in _ERROR_TEMPLATES keeps the
+# "no provider text escapes" guarantee true for every field of the error
+# object. Case-sensitive, because providers send these exact spellings.
+_KNOWN_ERROR_TAGS = frozenset(tag for (_status, tag) in _ERROR_TEMPLATES)
+
 _STATUS_MESSAGES = {
     400: "Bad request",       401: "Authentication failed",
     402: "Billing issue",     403: "Permission denied",
@@ -147,15 +156,22 @@ def _safe_error_msg(status_code: int | None, err: dict) -> str:
     """Build a safe, standardized error message from structured error fields.
 
     Never passes through error.message - uses template lookup from
-    error.code / error.type / error.status (machine identifiers, never PII),
-    falling back to generic status-code messages.
+    error.code / error.type / error.status, falling back to generic
+    status-code messages. The suffix tag is published (API, notifications,
+    logs), so only the allowlisted enum values may appear there.
     """
     def _safe_tag(value):
-        if isinstance(value, int):
-            return str(value)
-        if isinstance(value, str):
-            return value[:120]
-        return None
+        """Return a tag only for a known enum value, never provider text.
+
+        Anything else is dropped rather than sanitized: an unknown code is not
+        useful to the reader anyway, and dropping it means no provider-supplied
+        character can reach a stored, served, or logged message. ``single_line``
+        is belt-and-suspenders for the accepted values.
+        """
+        if not isinstance(value, str):
+            return None
+        tag = single_line(value)
+        return tag if tag in _KNOWN_ERROR_TAGS else None
 
     err_code = _safe_tag(err.get("code"))
     err_type = _safe_tag(err.get("type")) or _safe_tag(err.get("status"))
@@ -175,8 +191,6 @@ def _safe_error_msg(status_code: int | None, err: dict) -> str:
     if not safe_msg:
         safe_msg = _generic(status_code or 0)
     tag = err_code or err_type
-    if tag and tag.isdigit():
-        tag = err_type or None   # numeric code is just status code - prefer type/status
     suffix = f" [{tag}]" if tag else ""
     return f"{safe_msg}{suffix}"
 

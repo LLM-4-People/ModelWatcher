@@ -1,3 +1,6 @@
+# Human-editable source of compatible ranges. The Docker image installs only
+# requirements.lock (the hashed resolution of this file); regenerate it after
+# any change here with: python3 scripts/util/regen_requirements_lock.py
 fastapi>=0.165.0,<1
 # Imported directly by backend/schemas.py for the request-body models; FastAPI
 # only guarantees it transitively, so declare the contract we rely on.

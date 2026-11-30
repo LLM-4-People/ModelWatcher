@@ -54,7 +54,7 @@ Example files are provided: `config/app.yaml.example`, `config/models.yaml.examp
 | `name` | string | (required) | Display name - used in HTML title, manifest, footer, push notification titles |
 | `description` | string | (required) | Short description - used in meta tags, manifest, og:description |
 | `debug` | bool | (required) | Enable uvicorn `--reload` (hot-reload backend on file change). Only used when running locally without Docker. The published Docker image does not use `--reload`. |
-| `static_url_prefix` | string | (required) | URL prefix for frontend assets (e.g. `/frontend`). Requires server restart - not hot-reloadable. |
+| `static_url_prefix` | string | (required) | URL prefix for frontend assets (e.g. `/frontend`). Startup-only: asset routes and the static mount are registered at import time, so a reload that changes this value keeps the startup prefix and logs a restart-required warning. |
 | `log_level` | string | (required) | Logging verbosity: `"debug"`, `"info"`, `"warning"`, `"error"`. Controls both backend Python logs and browser console output. |
 | `site_url` | string | (required) | Public URL of the dashboard - used in CSP `base-uri`, webhook payloads, WS allowed origins. |
 | `vapid_email` | string | (required) | VAPID subject claim for web push (`mailto:` or `https:` URL). |
@@ -75,7 +75,7 @@ app:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `max_connections` | int | (required) | Max concurrent HTTP connections (excess returns 503). Safety net - nginx is the primary limiter. |
-| `http_connect_timeout` | int | (required) | HTTP connect timeout in seconds (for outbound API requests to providers). |
+| `http_connect_timeout` | int | (required) | HTTP connect timeout in seconds for outbound API requests to providers. The same value is the per-request budget for every provider-metadata fetch (model listing, per-model detail, Ollama `/api/show`, HuggingFace) through `_metadata_timeout()` — there is no separate metadata timeout. |
 | `http_pool_max` | int | (required) | Max connections in the httpx connection pool. |
 
 ### `testing` - test scheduling and execution
@@ -87,7 +87,7 @@ app:
 | `retry_delay` | int | (required) | Seconds between retry attempts. |
 | `stream_activity_timeout` | int | (required) | Seconds before declaring a stream stalled. |
 | `timeout` | int | (required) | Request timeout in seconds (shared by benchmark, health, audit, and probe tests). |
-| `max_concurrent_tests` | int | (required) | Max models tested concurrently (global limit). |
+| `max_concurrent_tests` | int | (required) | Max models tested concurrently (global limit). Must be an integer >= 1. |
 
 #### `testing.benchmark` - full streaming benchmarks
 
@@ -135,6 +135,7 @@ Probes detect: vision, tools, structured output, cache support, and thinking/rea
 | `cleanup_interval` | int | (required) | How often (seconds) to run DB cleanup: delete old results and orphaned rows. |
 | `write_batch_interval` | float | (required) | How often (seconds) to flush buffered SQLite writes and WS broadcasts. |
 | `write_batch_max_buffer` | int | (required) | Maximum buffered results before triggering an immediate flush. |
+| `write_batch_max_pending` | int | (required) | Hard capacity for buffered plus in-flight writes; must be `>= write_batch_max_buffer`. At the cap a new row is written synchronously instead of buffered, and the scheduler stops dispatching while `is_saturated()` holds. |
 
 Duration strings: `s` (seconds), `m` (minutes), `h` (hours), `d` (days), `w` (weeks), `mo` (30-day months). Bare integers are treated as seconds.
 
@@ -160,7 +161,7 @@ Archived models stop being tested but remain visible in the UI. Auto-archived mo
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `allowed_origins` | list[string] | (required) | Empty list = all origins allowed (not recommended for production). Protocol-level ping/pong is configured via uvicorn CLI flags. |
+| `allowed_origins` | list[string] | (required) | Empty list = all origins allowed (not recommended for production). Protocol-level ping/pong is not configured here: it is owned by the Dockerfile `ENV` block (`UVICORN_WS_PING_INTERVAL` / `UVICORN_WS_PING_TIMEOUT`), which uvicorn and the `__main__` runner read. |
 
 ### `notifications` - notification system
 
@@ -274,7 +275,7 @@ Each metric entry:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `higher_is_better` | bool | `true` = higher is better (e.g. TPS); `false` = lower is better (e.g. TTFT) |
+| `higher_is_better` | bool | **Required.** `true` = higher is better (e.g. TPS); `false` = lower is better (e.g. TTFT). Config validation rejects a missing or non-boolean value. |
 | `thresholds` | list[N] | One threshold per configured tier. For `higher_is_better: true`, `>=` each threshold. For `false`, `<` each threshold. |
 
 Metrics with thresholds:
@@ -372,7 +373,7 @@ Defines LLM providers and their models. API keys reference environment variables
 | `api_url` | yes | string | Base API URL. `"anthropic"` in the URL triggers the Anthropic streaming path. `https://` added if missing. |
 | `api_key` | no | string | API key via `${VAR_NAME}` env var (unresolved vars stay as literal `${...}` strings). Optional, but providers that require authentication fail without it. |
 | `models` | yes | list | Non-empty list of model objects |
-| `concurrent_models` | no | int | Models tested concurrently within this provider (default: 1 = sequential) |
+| `concurrent_models` | no | int | Models tested concurrently within this provider. Must be an integer >= 1 (default: 1 = sequential). `0`/negative values are rejected at config load: the provider would be permanently due and permanently undispatchable, and a negative value reaches the concurrency gate as a raw error. |
 | `provider_url` | no | string | Override provider homepage URL for favicon/title fetching and frontend link. Auto-derived from `api_url` when omitted. |
 | `models_url` | no | string | Override the auto-detected `/models` endpoint for listing available models. |
 | `model_info_url` | no | string | Per-model detail endpoint; `{model_id}` is replaced with the model ID. |
@@ -428,6 +429,8 @@ providers:
 ## audits.yaml
 
 Defines automated compliance test suites that run against monitored LLM endpoints. Currently, the only compatible suite is [SynBad](https://github.com/synthetic-lab/synbad). The suite system is designed to be extensible - additional suite providers will be added in the future.
+
+**The file is optional, but not forgiving.** Only a *missing* `audits.yaml` disables auditing (`audit_enabled: false`, `audit_interval: null`, no suites) without an error. A file that exists must validate: an empty file or an explicit `audit: null` means "not configured", but a malformed document, a non-empty root without an `audit` key, or any invalid field raises a `ValueError` naming the file and path. That fails startup before any config is mutated; on a hot reload the previous config stays in force and the watcher exits with `FATAL: invalid config`.
 
 ### Top-level fields
 

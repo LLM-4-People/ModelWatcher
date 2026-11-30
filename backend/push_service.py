@@ -14,6 +14,7 @@ codes; it owns no delivery state and this module never imports it.
 import asyncio
 import concurrent.futures
 import hashlib
+import os
 import time
 from datetime import UTC, datetime
 from urllib.parse import urlparse
@@ -104,12 +105,41 @@ def validate_push_endpoint(endpoint: str) -> str | None:
 
 # ── VAPID init ───────────────────────────────────────────────────────────────
 
+def _restrict_vapid_key() -> None:
+    """Force the VAPID private key file to owner-only mode (0600).
+
+    Repairs a key that was written before the explicit mode existed, so a
+    pre-existing world-readable signing key converges on the next startup.
+    Failure is logged rather than raised: an inaccessible file must not stop
+    the process, but the operator has to see that the policy is not enforced.
+    """
+    try:
+        VAPID_KEY_FILE.chmod(0o600)
+    except OSError as e:
+        log_error("VAPID: cannot restrict private key permissions", e)
+
+
+def _write_private_key(pem: bytes) -> None:
+    """Write the signing key with an explicit 0600 mode, never the umask.
+
+    ``Path.write_bytes`` used the process umask (0644 here), so any local
+    account could read the key and forge pushes under this identity. The
+    post-write chmod also covers a pre-existing file, whose mode O_CREAT|
+    O_TRUNC preserves.
+    """
+    fd = os.open(VAPID_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(pem)
+    _restrict_vapid_key()
+
+
 def init_vapid():
     """Load or generate VAPID key pair for web push."""
     global vapid_private, vapid_public
     if not push_available:
         return
     if VAPID_KEY_FILE.exists():
+        _restrict_vapid_key()
         vapid_private = str(VAPID_KEY_FILE)
         vapid_public = VAPID_PUB_FILE.read_text().strip()
         log.info("Loaded VAPID key from %s", VAPID_KEY_FILE)
@@ -122,7 +152,7 @@ def init_vapid():
     pub_bytes = v.public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
     vapid_public = b64urlencode(pub_bytes)
     pem = v.private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-    VAPID_KEY_FILE.write_bytes(pem)
+    _write_private_key(pem)
     VAPID_PUB_FILE.write_text(vapid_public)
     vapid_private = str(VAPID_KEY_FILE)
     log.info("Generated new VAPID key pair at %s", VAPID_KEY_FILE)

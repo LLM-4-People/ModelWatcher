@@ -177,7 +177,7 @@ def _run_plain_node(tmp_path: Path, body: str) -> None:
 
 _HISTORY_STUBS = {
     "state.mjs": """
-export const state = { _backendDown: false, _apiFailStreak: 0, _suppressDeployReload: false };
+export const state = { _backendDown: false, _apiFailStreak: 0 };
 export const _etags = {};
 export const LS = { TABLE_COLS: 'mw_table_cols' };
 """,

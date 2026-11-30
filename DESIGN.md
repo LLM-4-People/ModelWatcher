@@ -23,7 +23,7 @@ colors:
   text-secondary-dark: "#cbd5e1"
   text-muted-dark: "#94a3b8"
   text-faint-light: "#5b6676"
-  text-faint-dark: "#8896a8"
+  text-faint-dark: "#93a2b5"
   signal-red-critical-dark: "#ff6b6b"
   border-light: "#cbd5e1"
   border-dark: "#475569"

@@ -5,6 +5,7 @@ boundaries, trend direction, status ownership, token validation, tooltip
 units, and sorting. Each one encodes a defect that was observed in the code
 or the API contract.
 """
+import asyncio
 import base64
 import time
 
@@ -17,6 +18,7 @@ from backend.notifications import _fmt_metric_value
 from backend.state import THINK_END, c, model_cache, strip_internal
 from backend.stats import (
     CARD_VIEW_METRICS,
+    _median_trend,
     _merge_declared_and_probe,
     _sliding_medianCompare,
     bench_only,
@@ -27,7 +29,14 @@ from backend.stats import (
     find_critical_metrics,
     tier_idx,
 )
-from backend.streaming import _compute_itl_statistics, _TokenCounts, extract_completion_tokens, split_thinking
+from backend.streaming import (
+    _compute_itl_statistics,
+    _TokenCounts,
+    compute_stream_metrics,
+    extract_completion_tokens,
+    split_thinking,
+    strip_health_metrics,
+)
 from backend.validation import validate_push_key
 
 
@@ -143,24 +152,26 @@ def test_split_thinking_whitespace_answer_is_none():
 
 
 @pytest.mark.parametrize(
-    "old_status, old_source, test_type, available, degraded, retry, expected",
+    "old_source, test_type, available, degraded, retry, expected",
     [
-        ("online", None, "benchmark", True, False, None, ("online", None)),
-        ("online", None, "benchmark", True, True, None, ("degraded", "benchmark")),
-        ("online", None, "benchmark", False, False, None, ("error", None)),
+        (None, "benchmark", True, False, None, ("online", None)),
+        (None, "benchmark", True, True, None, ("degraded", "benchmark")),
+        (None, "benchmark", False, False, None, ("error", None)),
         # A clean health success must not clear benchmark-owned degradation.
-        ("degraded", "benchmark", "health", True, False, None, ("degraded", "benchmark")),
-        ("degraded", "health", "health", True, False, None, ("online", None)),
-        ("online", None, "health", False, False, None, ("error", None)),
+        ("benchmark", "health", True, False, None, ("degraded", "benchmark")),
+        ("health", "health", True, False, None, ("online", None)),
+        (None, "health", False, False, None, ("error", None)),
         # Retries always degrade, and a health retry preserves benchmark ownership.
-        ("online", None, "benchmark", False, False, 0, ("degraded", "benchmark")),
-        ("degraded", "benchmark", "health", False, False, 1, ("degraded", "benchmark")),
-        ("degraded", "health", "health", False, False, 1, ("degraded", "health")),
+        (None, "benchmark", False, False, 0, ("degraded", "benchmark")),
+        ("benchmark", "health", False, False, 1, ("degraded", "benchmark")),
+        ("health", "health", False, False, 1, ("degraded", "health")),
+        # Reachable but not successful (reasoning-only 200) is not downtime.
+        (None, "benchmark", True, False, None, ("online", None)),
     ],
 )
-def test_status_machine(old_status, old_source, test_type, available, degraded, retry, expected):
+def test_status_machine(old_source, test_type, available, degraded, retry, expected):
     assert db._derive_status_from_result(
-        old_status, old_source, test_type, available, degraded, retry
+        old_source, test_type, available, degraded, retry
     ) == expected
 
 
@@ -565,3 +576,158 @@ def test_tier_continuous_score_rejects_a_mismatched_count():
 
     with pytest.raises(ValueError):
         tier_continuous_score(50, [100, 50, 0], True, count=4)
+
+
+# ── Provider trend aggregate: arrow and number describe one movement ────────
+
+def _trend(direction, change, unit="pts"):
+    return {"direction": direction, "change": change, "unit": unit, "data_points": 1}
+
+
+@pytest.mark.parametrize(
+    "trends, direction, change",
+    [
+        # The reported defect: mean of signed deltas was +3.4 with a
+        # majority-vote degrading arrow. The median is -1.0 (degrading).
+        ([_trend("improving", 10.0), _trend("improving", 10.0),
+          _trend("degrading", -1.0), _trend("degrading", -1.0),
+          _trend("degrading", -1.0)], "degrading", -1.0),
+        ([_trend("improving", 1.0), _trend("improving", 2.0),
+          _trend("improving", 4.0)], "improving", 2.0),
+        ([_trend("degrading", -1.0), _trend("degrading", -3.0),
+          _trend("degrading", -5.0)], "degrading", -3.0),
+        # A zero median is stable, and its signed change is zero.
+        ([_trend("degrading", -2.0), _trend("improving", 2.0)], "stable", 0.0),
+    ],
+)
+def test_provider_signed_trend_is_the_median_and_agrees_with_its_arrow(
+    trends, direction, change,
+):
+    out = _median_trend(trends, signed=True)
+    assert out["direction"] == direction
+    assert out["change"] == change
+    # The one invariant the UI relies on: the arrow never contradicts the
+    # printed number.
+    expected_sign = 1 if out["direction"] == "improving" else (-1 if out["direction"] == "degrading" else 0)
+    actual_sign = (out["change"] > 0) - (out["change"] < 0)
+    assert actual_sign == expected_sign
+
+
+def test_provider_magnitude_trend_keeps_the_majority_direction_and_mean_size():
+    """Reliability ships a distance, not a sign; it must stay magnitude-based."""
+    out = _median_trend([
+        _trend("improving", 2.0),
+        _trend("improving", 4.0),
+        _trend("degrading", 10.0),
+    ], signed=False)
+    assert out["direction"] == "improving"
+    # "pts" is an integer unit, so the mean magnitude keeps the existing
+    # integer display precision.
+    assert out["change"] == 5.0
+
+
+# ── Availability is reachability, not benchmark success ────────────────────
+
+def _reasoning_only(test_type="benchmark"):
+    """A 200 stream that delivered 40 reasoning chunks and no answer text."""
+    start = 1_000.0
+    token_times = [start + 0.1 + i * 0.02 for i in range(40)]
+    return compute_stream_metrics(
+        model_label="P::reasoning",
+        is_anthropic=False,
+        api_token_limit=1000,
+        start=start,
+        end=start + 1.0,
+        first_token_time=token_times[0],
+        last_token_time=token_times[-1],
+        token_times=token_times,
+        tokens=["r"] * 40,
+        answer_texts=[],
+        reasoning_texts=["r"] * 40,
+        answer_token_count=0,
+        reasoning_token_count_observed=40,
+        usage_info=None,
+        usage_source=None,
+        finish_reason="stop",
+        error=None,
+        error_trace=None,
+        status_code=200,
+        stream_error_after_tokens=False,
+        thinking_start_time=start + 0.05,
+        thinking_end_time=token_times[-1],
+        network_rtt_ms=None,
+        raw_chunks_log=[],
+        test_type=test_type,
+    )
+
+
+def test_reasoning_only_stream_is_available_but_not_successful():
+    result = _reasoning_only("benchmark")
+    assert result["available"] is True
+    assert result["success"] is False
+    assert "No answer produced" in (result["error"] or "")
+
+
+def test_reasoning_only_health_check_is_alive_and_keeps_available():
+    result = _reasoning_only("health")
+    assert result["success"] is True
+    assert result["available"] is True
+    kept = strip_health_metrics(dict(result))
+    assert kept["available"] is True
+
+
+def test_reachability_without_a_200_is_unavailable():
+    result = compute_stream_metrics(
+        model_label="P::down",
+        is_anthropic=False,
+        api_token_limit=1000,
+        start=1_000.0,
+        end=1_001.0,
+        first_token_time=None,
+        last_token_time=None,
+        token_times=[],
+        tokens=[],
+        answer_texts=[],
+        reasoning_texts=[],
+        answer_token_count=0,
+        reasoning_token_count_observed=0,
+        usage_info=None,
+        usage_source=None,
+        finish_reason=None,
+        error="Request timed out",
+        error_trace=None,
+        status_code=None,
+        stream_error_after_tokens=False,
+        thinking_start_time=None,
+        thinking_end_time=None,
+        network_rtt_ms=None,
+        raw_chunks_log=[],
+        test_type="benchmark",
+    )
+    assert result["available"] is False
+    assert result["success"] is False
+
+
+def test_reasoning_only_result_does_not_persist_as_an_outage(fresh_db):
+    reload_config()
+    key = "P::reasoning-persist"
+    model_cache[key] = make_cache_entry()
+    try:
+        result = _reasoning_only("benchmark")
+        ts = time.time()
+        record = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+            "_ts_epoch": ts,
+            "ts_epoch": ts,
+            "available": result["available"],
+            "test_type": "benchmark",
+            **result,
+        }
+        asyncio.run(db.record_result_async(key, record, result["available"], model_cache))
+
+        assert model_cache[key]["status"] != "error"
+        rows = db.get_model_history(key, 10)
+        assert rows and rows[0]["available"] is True
+        assert rows[0]["success"] is False
+    finally:
+        model_cache.pop(key, None)

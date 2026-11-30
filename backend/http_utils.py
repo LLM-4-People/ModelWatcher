@@ -34,6 +34,12 @@ MAX_SINGLE_LINE_LEN = 512
 MAX_BUCKETS = 500
 MAX_HISTORY_LIMIT = 5000
 
+# Number of time cells a card sparkline is aggregated into. Owned by the API
+# layer because the request may ask for it explicitly and the response builder
+# must use the same value the request contract describes; stats.py imports it
+# rather than repeating the literal in both card-bucket call sites.
+CARD_BUCKETS = 20
+
 # Characters in these Unicode categories can split a log line (Zl/Zp), hide or
 # reorder text (Cf), or drive a terminal (Cc: ESC, NUL, C1). http_utils owns
 # this set because it is a leaf module: importing backend.state here would
@@ -182,3 +188,20 @@ def client_ip(request: Request) -> str:
     which would let a caller bypass every per-IP limit.
     """
     return request.client.host if request.client else "_unknown"
+
+
+# One budget for every route that resolves a client_id to a push subscription
+# (/api/notifications and /api/push/validate). Both routes perform the same
+# per-IP lookup, so alternating between them must not double the ceiling. The
+# dict lives here (the leaf module both adapters already import) rather than in
+# either route module, so neither owns a second copy.
+_CLIENT_ID_LOOKUP_TIMES: dict[str, list[float]] = {}
+
+
+def check_client_id_lookup(request: Request, max_per_minute: int) -> JSONResponse | None:
+    """Consume one client-id lookup from the shared per-IP budget.
+
+    Callers pass the configured ``notifications.rate_limits.validate_per_minute``
+    ceiling; the bucket is shared, so the limit is per IP across both routes.
+    """
+    return check_rate_limit(_CLIENT_ID_LOOKUP_TIMES, client_ip(request), 60, max_per_minute)

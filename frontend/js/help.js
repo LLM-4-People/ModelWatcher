@@ -1,6 +1,6 @@
 // Help/reference panel with Legend + Glossary tabs. Uses callback pattern
 // (setCloseNotifPanel) instead of importing notifications.js to avoid a cycle.
-import { HELP, esc, initSheetDrag, BP_SM, collapsibleHTML, setHTML, dotHTML, trapTabIn } from './utils.js';
+import { HELP, esc, initSheetDrag, BP_SM, collapsibleHTML, setHTML, dotHTML, trapTabIn, toggleCollapsible } from './utils.js';
 import { tierScaleHTML, FRESHNESS_TIERS, TIER_DOT_BG, STATUS_DOT } from './format.js';
 import { state, _NOTIF_OPTS } from './state.js';
 
@@ -107,17 +107,49 @@ function _glossarySectionHTML(cat) {
 let _open = false;
 let _activeTab = 'legend';
 let _expandedSection = null; // only one section open at a time
+let _closeTimer = 0;
+// The slide is 250 ms; `transitionend` is the primary signal and this is the
+// fallback for `prefers-reduced-motion: reduce` (transition: none) and for a
+// cancelled transition.
+const _CLOSE_FALLBACK_MS = 320;
 
 // ── Panel open / close ─────────────────────────────────────────────────────
+
+function _panelEl() { return document.getElementById('help-panel'); }
+
+// The closed panel must not publish dialog semantics and must not keep its
+// controls in the tab order. `inert` + `aria-hidden` are applied at the start
+// of the close (correct tab order during the slide); `hidden` is applied after
+// it so the box disappears too. Opening reverses both before the slide starts.
+function _finishClose() {
+  clearTimeout(_closeTimer);
+  _closeTimer = 0;
+  if (_open) return;
+  const panel = _panelEl();
+  if (panel) panel.hidden = true;
+}
+
+function _onPanelTransitionEnd(e) {
+  if (e.target === e.currentTarget && e.propertyName === 'transform') _finishClose();
+}
 
 function openHelpPanel() {
   if (_open) return;
   _open = true;
-  const panel = document.getElementById('help-panel');
+  const panel = _panelEl();
   const backdrop = document.getElementById('help-backdrop');
   if (!panel) return;
+  clearTimeout(_closeTimer);
+  _closeTimer = 0;
+  panel.hidden = false;
+  panel.removeAttribute('inert');
+  panel.removeAttribute('aria-hidden');
+  panel.setAttribute('aria-modal', 'true');
   if (_closeNotifPanelFn) _closeNotifPanelFn();
   _renderTab();
+  // Flush the closed layout so the browser has a "from" style to animate; a
+  // hidden element was never laid out at translateX(100%).
+  void panel.offsetWidth;
   panel.classList.add('open');
   if (backdrop && window.innerWidth < BP_SM) backdrop.classList.add('open');
   document.body.classList.add('overflow-hidden');
@@ -129,20 +161,27 @@ function openHelpPanel() {
 // The panel declares aria-modal, so focus must stay inside it while open.
 document.addEventListener('keydown', e => {
   if (!_open) return;
-  const panel = document.getElementById('help-panel');
+  const panel = _panelEl();
   if (panel) trapTabIn(panel, e);
 });
 
 export function closeHelpPanel() {
   if (!_open) return;
   _open = false;
-  const panel = document.getElementById('help-panel');
+  const panel = _panelEl();
   const backdrop = document.getElementById('help-backdrop');
   if (panel) panel.classList.remove('open');
   if (backdrop) backdrop.classList.remove('open');
   document.body.classList.remove('overflow-hidden');
   const btn = document.getElementById('help-btn');
   if (btn) btn.focus();
+  if (panel) {
+    panel.removeAttribute('aria-modal');
+    panel.setAttribute('inert', '');
+    panel.setAttribute('aria-hidden', 'true');
+    clearTimeout(_closeTimer);
+    _closeTimer = setTimeout(_finishClose, _CLOSE_FALLBACK_MS);
+  }
 }
 
 function toggleHelpPanel() {
@@ -151,16 +190,45 @@ function toggleHelpPanel() {
 
 export function isHelpPanelOpen() { return _open; }
 
-// ── Tab switching ──────────────────────────────────────────────────────────
+// ── Tab switching (WAI-ARIA tabs: one selected tab, roving tabindex) ──────
 
-function _switchTab(tab) {
+function _tabsIn(panel) { return [...panel.querySelectorAll('.help-tab')]; }
+
+function _switchTab(tab, focusTab = false) {
   _activeTab = tab;
   _expandedSection = null; // collapse all when switching tabs
-  const panel = document.getElementById('help-panel');
+  const panel = _panelEl();
   if (!panel) return;
-  panel.querySelectorAll('.help-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  panel.querySelectorAll('.help-tab-content').forEach(c => c.classList.toggle('active', c.id === `help-tab-${tab}`));
+  _tabsIn(panel).forEach(b => {
+    const on = b.dataset.tab === tab;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+    b.setAttribute('tabindex', on ? '0' : '-1');
+    if (on && focusTab) b.focus();
+  });
+  panel.querySelectorAll('.help-tab-content').forEach(c => {
+    const on = c.id === `help-tab-${tab}`;
+    c.classList.toggle('active', on);
+    c.hidden = !on;
+  });
   if (tab === 'glossary') _renderGlossary();
+}
+
+// Automatic activation: the arrow/Home/End keys move selection and focus.
+function _tabKeydown(e) {
+  const panel = _panelEl();
+  if (!panel) return;
+  const tabs = _tabsIn(panel);
+  const idx = tabs.findIndex(b => b.dataset.tab === _activeTab);
+  if (idx < 0) return;
+  let next = -1;
+  if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+  else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === 'Home') next = 0;
+  else if (e.key === 'End') next = tabs.length - 1;
+  if (next < 0) return;
+  e.preventDefault();
+  _switchTab(tabs[next].dataset.tab, true);
 }
 
 // ── Content rendering ──────────────────────────────────────────────────────
@@ -201,17 +269,18 @@ function _renderTab() {
 // ── Section accordion ─────────────────────────────────────────────────────
 
 function _toggleSection(sectionId) {
-  _expandedSection = _expandedSection === sectionId ? null : sectionId;
-  const panel = document.getElementById('help-panel');
+  const next = _expandedSection === sectionId ? null : sectionId;
+  _expandedSection = next;
+  const panel = _panelEl();
   if (!panel) return;
   panel.querySelectorAll('.acc-section').forEach(sec => {
     const id = sec.dataset.section;
     if (!id) return;
-    const isOpen = id === _expandedSection;
     const btn = sec.querySelector('.acc-btn');
-    const body = sec.querySelector('.acc-body');
-    if (btn) { btn.dataset.state = isOpen ? 'open' : 'closed'; btn.setAttribute('aria-expanded', String(isOpen)); }
-    if (body) body.dataset.state = isOpen ? 'open' : 'closed';
+    if (!btn) return;
+    // utils.toggleCollapsible is the single owner of the expanded state, the
+    // aria-expanded flag, and the closed body's aria-hidden/inert.
+    if ((btn.dataset.state === 'open') !== (id === next)) toggleCollapsible(btn);
   });
 }
 
@@ -226,8 +295,10 @@ export function initHelpPanel() {
   if (backdrop) backdrop.addEventListener('click', closeHelpPanel);
 
   if (panel) {
+    panel.addEventListener('transitionend', _onPanelTransitionEnd);
     panel.querySelectorAll('.help-tab').forEach(b => {
       b.addEventListener('click', () => _switchTab(b.dataset.tab));
+      b.addEventListener('keydown', _tabKeydown);
     });
     panel.addEventListener('click', e => {
       const secBtn = e.target.closest('.acc-btn');
@@ -249,5 +320,8 @@ export function initHelpPanel() {
   });
 
   initSheetDrag({ handleSelector: '.help-drag-handle', panelId: 'help-panel', closeFn: closeHelpPanel, snapMs: 200 });
+  // The markup ships the initial tab state; syncing it from `_activeTab` keeps
+  // aria-selected / tabindex / [hidden] owned by the same code after any rebuild.
+  _switchTab(_activeTab);
   renderHelpLegends();
 }

@@ -521,9 +521,14 @@ export function _bindAccordionToggles() {
 }
 
 let _histSeq = 0;
+// Bumped on every open. The model key cannot distinguish two opens of the same
+// model, and a sequence that restarted at 0 could match a request from the
+// previous open, so both together decide whether a response may render.
+let _openGen = 0;
 
 export function _fetchInitialHistory(modelId) {
   const seq = ++_histSeq;
+  const gen = _openGen;
   const isHealth = _historyTab === 'health';
   if (isHealth) _hasMoreHealth = false;
   else _hasMoreBenchmark = false;
@@ -532,7 +537,7 @@ export function _fetchInitialHistory(modelId) {
   const nonDefaultSort = sort !== '-time';
   const limit = nonDefaultSort ? HISTORY_PAGE_SIZE * 4 : HISTORY_PAGE_SIZE;
   fetchHistory(modelId, null, limit, testType, getHistSince(), getHistUntil(), sort).then(data => {
-    if (!data || _openModelKey !== modelId || _histSeq !== seq) return;
+    if (!data || _openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
     if (isHealth) {
       _healthTableRows = data.history || [];
       _hasMoreHealth = data.has_more || false;
@@ -567,12 +572,13 @@ export function _loadMoreHistory() {
   // Same sequence as _fetchInitialHistory: a refetch (new range, sort, or tab)
   // supersedes this page. A stale page must not append rows or touch _hasMore.
   const seq = _histSeq;
+  const gen = _openGen;
   _loadingMore = true;
   const testType = isHealth ? 'health' : 'benchmark';
   // The page must stay inside the selected range: without since/until the
   // server answers from all history and has_more describes that wider set.
   fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, getHistSince(), getHistUntil(), null, beforeId).then(data => {
-    if (!data || _openModelKey !== modelId || _histSeq !== seq) { _loadingMore = false; return; }
+    if (!data || _openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) { _loadingMore = false; return; }
     const newRows = data.history || [];
     if (isHealth) {
       _hasMoreHealth = data.has_more || false;
@@ -656,10 +662,12 @@ export function resetHistoryState() {
   _sortCol = 'time';
   _sortDir = 'desc';
   _rowsSort = { benchmark: null, health: null };
-  _histSeq = 0;
+  // _histSeq is deliberately NOT reset: it is monotonic so a response from a
+  // previous open can never look current after close → reopen.
 }
 
 export function resetHistoryForOpen() {
+  _openGen++;
   _healthTableRows = null;
   _benchmarkHistory = [];
   _hasMoreBenchmark = false;

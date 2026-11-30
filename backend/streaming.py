@@ -350,6 +350,12 @@ def make_result(**overrides) -> dict:
     so downstream code can safely .get() any key without KeyError checks.
     """
     base = {
+        # Reachability, independent of benchmark success: True only when the
+        # provider answered the request. ``success`` says the benchmark
+        # completed; a reasoning-only 200 fails the benchmark (success=False)
+        # but the endpoint is demonstrably reachable (available=True). Callers
+        # that know the HTTP outcome override this; the default is "no answer".
+        "available": False,
         "success": False,
         "error": None,
         "error_trace": None,
@@ -401,7 +407,7 @@ def make_result(**overrides) -> dict:
 # strip_health_metrics - health checks with max_tokens=10 produce
 # unreliable TPS, ITL, stall, and batching metrics).
 _HEALTH_KEEP = frozenset({
-    "success", "error", "error_trace", "ttft_ms",
+    "available", "success", "error", "error_trace", "ttft_ms",
     "token_count", "completion_tokens", "total_latency_ms", "network_rtt_ms",
     "degraded", "degraded_reason", "test_type", "finish_reason",
     "network_jitter_ms", "shrinkage_factor",
@@ -873,6 +879,7 @@ def _check_no_answer(
                 model_label, reasoning_token_count_observed, cause,
             )
             return make_result(
+                available=True,
                 error=f"No answer produced ({cause}; {reasoning_token_count_observed} reasoning tokens, 0 answer)",
                 network_rtt_ms=network_rtt_ms,
                 network_jitter_ms=network_jitter_ms,
@@ -923,6 +930,12 @@ def compute_stream_metrics(
     """
     total_ms = (end - start) * 1000
     _is_health = test_type == TEST_HEALTH
+    # The endpoint answered iff it returned a 200 and delivered at least one
+    # stream chunk. A 4xx/5xx, a connect failure, a timeout, or a stall before
+    # the first chunk is unreachable for uptime/status purposes. Reasoning-only
+    # responses do deliver chunks, so _check_no_answer can fail the benchmark
+    # without publishing the endpoint as down.
+    available = status_code == 200 and first_token_time is not None
 
     thinking_duration_ms = None
     if thinking_start_time is not None and thinking_end_time is not None:
@@ -944,6 +957,7 @@ def compute_stream_metrics(
                 model_label, first_token_time, last_token_time, len(tokens), error,
             )
         return make_result(
+            available=available,
             error=error or "No tokens received",
             error_trace=error_trace,
             network_rtt_ms=network_rtt_ms,
@@ -1016,6 +1030,7 @@ def compute_stream_metrics(
         return no_answer
 
     _result_partial = {
+        "available": True,
         "success": True,
         "error": error if stream_error_after_tokens else None,
         "error_trace": error_trace if stream_error_after_tokens else None,
@@ -1388,6 +1403,7 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                     update_provider_rtt(provider_name, network_rtt)
                     jitter = get_provider_jitter(provider_name)
                     return make_result(
+                        available=False,
                         error=error,
                         error_trace=error_trace,
                         network_rtt_ms=network_rtt,

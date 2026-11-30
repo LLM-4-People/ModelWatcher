@@ -1,8 +1,10 @@
 """Database integrity invariants.
 
 Each test locks a defect that was observed in the persistence layer:
-transaction boundaries, cancellation-safe flushes, one-shot migrations,
-counter semantics, deterministic "latest row" selection, and index shape.
+transaction boundaries (including audit/probe writes), cancellation-safe
+flushes, batcher capacity, one-shot migrations and their postconditions,
+lifetime counters, durable degradation state, deterministic "latest row"
+selection, connection lifecycle, and index shape.
 """
 import asyncio
 import logging
@@ -368,7 +370,11 @@ def test_counters_identical_through_runtime_and_recompute(fresh_db, monkeypatch)
     recompute_key = "Recompute::counters"
     model_cache.pop(recompute_key, None)
     model_cache[recompute_key] = make_cache_entry()
-    db.upsert_model_state(recompute_key, _state_kwargs("unknown", 0, 0))
+    # Lifetime counters are owned by the write path. Seed the row as a write
+    # would have left it; _recompute_model_state must preserve those values
+    # (a prune/retention delete cannot shrink the recorded history) while
+    # deriving status and uptime from the surviving rows.
+    db.upsert_model_state(recompute_key, _state_kwargs("unknown", *runtime_counters))
     db.commit()
     for rec in fixture:
         db.insert_result(recompute_key, dict(rec))
@@ -440,7 +446,7 @@ def test_reconcile_streams_rows_without_fetchall(fresh_db, monkeypatch):
         _record(now - 20, available=True, success=False),
         _record(now - 10, available=True, success=True),
     ]
-    db.upsert_model_state(key, _state_kwargs("unknown", 0, 0))
+    # No state row: reconcile must create one for a model that has results.
     for rec in rows:
         db.insert_result(key, dict(rec))
     db.commit()
@@ -455,11 +461,13 @@ def test_reconcile_streams_rows_without_fetchall(fresh_db, monkeypatch):
     finally:
         db_rows.close()
 
+    # No state row yet: reconcile must create it and derive the counters from
+    # the replayed rows (the only case where it owns the counter definition).
     expected_status, expected_source = "unknown", None
     expected_tests = expected_success = 0
     for row in replay:
         expected_status, expected_source = db._derive_status_from_result(
-            expected_status, expected_source, row["test_type"],
+            expected_source, row["test_type"],
             bool(row["available"]), bool(row["degraded"]), row["retry_attempt"],
         )
         inc_tests, inc_success = db._counter_increments(
@@ -1107,3 +1115,394 @@ def test_close_refuses_reentrancy_and_bounds_a_wedged_writer(fresh_db, monkeypat
     assert db._write_conn is not None
 
 
+# ── first_ts_epoch: a real start, never a minted sentinel ──────────────────
+
+
+def test_retry_as_first_record_persists_a_real_first_ts(fresh_db, monkeypatch):
+    """A brand-new model's first durable write can be a retry.
+
+    It used to store 0 and ``upsert_model_state``'s COALESCE kept it forever;
+    0 reads as 1970, so every chart/history range was ineligible after a
+    restart. The retry path now owns the start timestamp like any write.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    key = "Fresh::retry-first"
+    model_cache.pop(key, None)
+    model_cache[key] = make_cache_entry()
+    ts = time.time()
+    try:
+        asyncio.run(db.record_retry_async(
+            key, _record(ts, available=False, success=False, retry_attempt=0), model_cache
+        ))
+        asyncio.run(db.record_result_async(
+            key, _record(ts, available=True, success=True), True, model_cache
+        ))
+
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            stored = conn.execute(
+                "SELECT first_ts_epoch FROM model_state WHERE model_key = ?", (key,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert stored == pytest.approx(ts)
+        assert model_cache[key]["first_ts_epoch"] == pytest.approx(ts)
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_legacy_zero_first_ts_is_repaired_and_reloads_ranges(fresh_db):
+    """A legacy ``first_ts_epoch = 0`` row converges on the real start.
+
+    The repaired value is a usable epoch: a cache entry built from it (plus the
+    reloaded history) has eligible ranges, while the 0 sentinel has none.
+    """
+    from backend import stats
+
+    reload_config()
+    now = time.time()
+    key = "Legacy::zero"
+    for days in (10, 5):
+        db.insert_result(key, _record(now - days * 86400))
+    db.insert_result(key, _record(now - 3600))
+    db.upsert_model_state(key, {**_state_kwargs(), "first_ts_epoch": 0})
+    db.commit()
+
+    db.reconcile_model_state()
+
+    conn = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        repaired = conn.execute(
+            "SELECT first_ts_epoch FROM model_state WHERE model_key = ?", (key,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert repaired == pytest.approx(now - 10 * 86400, abs=2)
+
+    # Reload exactly as _startup does: the persisted start plus the in-window
+    # history.
+    history = db.load_all_recent_history(limit=50)[key]
+    entry = make_cache_entry(
+        first_ts_epoch=repaired,
+        last_benchmark_epoch=history[-1]["ts_epoch"],
+        recent_history=history,
+        _scores_version=1,
+    )
+    assert stats._compute_available_ranges(entry)
+    assert stats._compute_history_ranges(entry)
+
+    entry["first_ts_epoch"] = 0
+    entry["_scores_version"] = 2  # bypass the per-version memo
+    assert stats._compute_available_ranges(entry) == []
+    entry["_scores_version"] = 3
+    assert stats._compute_history_ranges(entry) == []
+
+
+# ── Audit/probe writes share the test-result transaction boundary ──────────
+
+
+def test_audit_and_probe_writes_roll_back_a_failed_commit(fresh_db, monkeypatch):
+    """A failed commit must not be published by the next unrelated writer.
+
+    These four functions used raw execute()+commit(), so a failed commit left
+    the shared connection's transaction open and the rows were published (or
+    discarded) by whatever wrote next.
+    """
+    from backend import db_probe
+
+    reload_config()
+    model_cache.clear()
+    db_probe.insert_audit_result("P::m", {"ts_epoch": 1000.0, "suites": []})
+    db_probe.insert_probe_result("P::m", {"ts_epoch": 1000.0})
+
+    def audit_count():
+        return _table_count(fresh_db._db_path, "audit_results")
+
+    def probe_count():
+        return _table_count(fresh_db._db_path, "probe_results")
+
+    cases = [
+        ("insert_audit_result", lambda: db_probe.insert_audit_result(
+            "P::m", {"ts_epoch": 2000.0, "suites": []}), audit_count, 1),
+        ("insert_probe_result", lambda: db_probe.insert_probe_result(
+            "P::m", {"ts_epoch": 2000.0}), probe_count, 1),
+        ("delete_old_audit_results", lambda: db_probe.delete_old_audit_results(3000.0),
+         audit_count, 1),
+        ("delete_old_probe_results", lambda: db_probe.delete_old_probe_results(3000.0),
+         probe_count, 1),
+    ]
+    for name, call, count, expected in cases:
+        real = fresh_db._write_conn
+        monkeypatch.setattr(db, "_write_conn", _CommitFailingConnection(real))
+        with pytest.raises(sqlite3.OperationalError):
+            call()
+        assert real.in_transaction is False, f"{name} left the transaction open"
+        # An unrelated later insert + commit must publish nothing from the
+        # failed call (the exact case the shared boundary exists for).
+        db.insert_result("P::after", _record(3000.0))
+        db.commit()
+        assert count() == expected, f"{name} rows changed on a later commit"
+        monkeypatch.setattr(db, "_write_conn", real)
+
+
+# ── Lifetime counters are owned by the write path ──────────────────────────
+
+
+def test_lifetime_counters_survive_retention_and_reconcile(fresh_db, monkeypatch):
+    """Retention purges rows, not the model's recorded history.
+
+    Reconcile used to recompute the counters from surviving rows, so the same
+    model reported smaller totals after the first restart following a purge.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    key = "Lifetime::counters"
+    model_cache.pop(key, None)
+    model_cache[key] = make_cache_entry()
+    now = time.time()
+    try:
+        async def record_all():
+            for i in range(6):
+                available = i % 2 == 0
+                await db.record_result_async(
+                    key, _record(now - 600 + i * 100, available=available, success=True),
+                    available, model_cache,
+                )
+
+        asyncio.run(record_all())
+        assert (model_cache[key]["total_tests"], model_cache[key]["total_success"]) == (6, 3)
+
+        assert db.delete_old_results(now - 300) == 3
+        db.reconcile_model_state()
+
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            stored = conn.execute(
+                "SELECT total_tests, total_success FROM model_state WHERE model_key = ?",
+                (key,),
+            ).fetchone()
+            surviving = conn.execute(
+                "SELECT COUNT(*) FROM test_results WHERE model_key = ?", (key,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert surviving == 3
+        assert stored == (6, 3)
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── db.init() owns the connection lifecycle ────────────────────────────────
+
+
+def test_init_switches_paths_and_closes_the_previous_database(tmp_path):
+    """A second init() used to leak the writer and keep serving the old file."""
+    a = tmp_path / "first.db"
+    b = tmp_path / "second.db"
+
+    def file_of(conn):
+        return conn.execute("PRAGMA database_list").fetchone()[2]
+
+    db.close()
+    try:
+        db.init(a)
+        db.upsert_provider("OnlyInA", api_url="https://a.example")
+        db.commit()
+        with db._ReadConn() as conn:
+            assert file_of(conn).endswith("first.db")
+
+        db.init(b)
+
+        assert file_of(db._write_conn).endswith("second.db")
+        with db._ReadConn() as conn:
+            assert file_of(conn).endswith("second.db")
+        assert db.get_provider("OnlyInA") is None
+    finally:
+        db.close()
+
+
+def test_read_conn_reports_a_connect_failure_not_an_unbound_local(monkeypatch, caplog):
+    """connect() raising left ``conn`` unbound; the handler logged the wrong error."""
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    db.close()  # empty the read pool so _read_conn must call connect()
+    monkeypatch.setattr(sqlite3, "connect", boom)
+    with (
+        caplog.at_level(logging.WARNING, logger="modelwatcher"),
+        pytest.raises(sqlite3.OperationalError, match="unable to open database file"),
+    ):
+        db._read_conn()
+
+    assert not [
+        r for r in caplog.records if "Failed to close failed read connection" in r.getMessage()
+    ]
+    assert not any(
+        r.exc_info and isinstance(r.exc_info[1], UnboundLocalError) for r in caplog.records
+    )
+
+
+# ── Cleanup scan: O(rows), not O(rows x registered models) ─────────────────
+
+
+def test_cleanup_scan_uses_a_set_difference_and_stays_linear(fresh_db):
+    """The fact-table scan must not evaluate a NOT IN parameter list per row."""
+    reload_config()
+    conn = fresh_db._write_conn
+    conn.execute(
+        "INSERT INTO test_results (model_key, provider, ts_epoch, timestamp, "
+        "available, success, test_type) "
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100000) "
+        "SELECT 'P::m' || (n % 50), 'P', n, '2026-01-01T00:00:00Z', 1, 1, 'benchmark' FROM c"
+    )
+    conn.commit()
+
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        started = time.monotonic()
+        removed = fresh_db.delete_removed_entries({f"P::m{i}" for i in range(50)}, {"P"})
+        elapsed = time.monotonic() - started
+    finally:
+        conn.set_trace_callback(None)
+
+    assert removed["results"] == 0
+    assert not any("NOT IN" in sql and "test_results" in sql for sql in statements), \
+        "the cleanup scan still evaluates a per-row parameter list"
+    assert elapsed < 5.0, f"cleanup of 100k rows took {elapsed:.2f}s"
+
+
+# ── degraded_since is durable ──────────────────────────────────────────────
+
+
+def test_degraded_since_round_trips_and_clears_on_recovery(fresh_db, monkeypatch):
+    """The outage start must survive a restart, and recovery must clear it.
+
+    It lived only in memory, so startup re-derived it from the last benchmark
+    (usually an older success) and auto-archive fired immediately.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    key = "Degraded::since"
+    model_cache.pop(key, None)
+    model_cache[key] = make_cache_entry()
+    started = time.time()
+    try:
+        asyncio.run(db.record_result_async(
+            key, _record(1000.0, available=False, success=False), False, model_cache
+        ))
+        started_cache = model_cache[key]["degraded_since"]
+        assert started_cache is not None
+        assert started <= started_cache <= time.time()
+
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            stored = conn.execute(
+                "SELECT degraded_since FROM model_state WHERE model_key = ?", (key,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert stored == pytest.approx(started_cache)
+
+        # A restart loads the persisted value, not a synthesized one.
+        states = db.get_all_model_states()
+        reloaded = make_cache_entry(degraded_since=states[key].get("degraded_since"))
+        assert reloaded["degraded_since"] == pytest.approx(started_cache)
+
+        asyncio.run(db.record_result_async(
+            key, _record(2000.0, available=True, success=True), True, model_cache
+        ))
+        assert model_cache[key]["degraded_since"] is None
+
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            cleared = conn.execute(
+                "SELECT degraded_since FROM model_state WHERE model_key = ?", (key,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert cleared is None
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── Latest-audit selection: heavy suites read once per model ───────────────
+
+
+class _CountingCursor:
+    """Cursor proxy that records (sql, row count) for each materialised result."""
+
+    def __init__(self, cursor, sql, stats):
+        self._cursor = cursor
+        self._sql = sql
+        self._stats = stats
+
+    def fetchall(self):
+        rows = self._cursor.fetchall()
+        self._stats.append((self._sql, len(rows)))
+        return rows
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _CountingConnection:
+    def __init__(self, conn, stats):
+        self._conn = conn
+        self._stats = stats
+
+    def execute(self, sql, params=()):
+        return _CountingCursor(self._conn.execute(sql, params), sql, self._stats)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_latest_audit_selection_reads_suites_once_per_model(fresh_db, monkeypatch):
+    """Winners are picked over (model_key, id) before the heavy blob is read.
+
+    The old query carried ``a.*`` (including ``suites_json``) through the
+    window over every historical row. sqlite3 does not expose internal
+    temp-B-tree reads, so the observable contract is: no statement mixes the
+    window with ``suites_json``, and the suites-bearing statement returns
+    exactly one row per model (read once, not once per historical row).
+    """
+    from backend import db_probe
+
+    payload = "x" * 40_000
+    models = 5
+    history = 20
+    for m in range(models):
+        for i in range(history):
+            db_probe.insert_audit_result(f"P::m{m}", {
+                "ts_epoch": 1000.0 + i,
+                "passed": 1,
+                "total": 1,
+                "pass_rate": 1.0,
+                "success": True,
+                "suites": [{"blob": payload}],
+            })
+    # Equal timestamps: the newest id must win, matching db._load_all_last.
+    db_probe.insert_audit_result("P::tie", {"ts_epoch": 5000.0, "suites": [{"blob": "first"}]})
+    db_probe.insert_audit_result("P::tie", {"ts_epoch": 5000.0, "suites": [{"blob": "second"}]})
+
+    stats: list[tuple[str, int]] = []
+    real_conn = db._read_conn()
+    monkeypatch.setattr(db, "_read_conn", lambda: _CountingConnection(real_conn, stats))
+    monkeypatch.setattr(db, "_return_read_conn", lambda conn=None, discard=False: None)
+    try:
+        latest = db_probe.get_latest_audit_results()
+    finally:
+        real_conn.close()
+
+    assert set(latest) == {f"P::m{m}" for m in range(models)} | {"P::tie"}
+    assert latest["P::m0"]["ts_epoch"] == 1000.0 + history - 1
+    assert latest["P::m0"]["suites"][0]["blob"] == payload
+    assert latest["P::tie"]["suites"][0]["blob"] == "second"
+
+    assert not any("ROW_NUMBER" in sql and "suites_json" in sql for sql, _ in stats), \
+        "suites_json is still carried through the winner window"
+    suites_reads = [n for sql, n in stats if "suites_json" in sql]
+    assert suites_reads == [len(latest)], f"suites_json rows read: {suites_reads}"
+    assert sum(n for _, n in stats) == 2 * len(latest)

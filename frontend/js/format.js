@@ -41,6 +41,34 @@ export const STATUS_DOT = {
   unknown: 'bg-text-faint',
 };
 
+// ── Metric labels and units (one owner for tiles and charts) ───────────────
+//
+// The label vocabulary is shipped by the backend (`/api/config` ->
+// `metric_labels`, owned by backend/state.py METRIC_LABELS). Charts read it
+// through these accessors instead of spelling their own legend/axis names:
+// the Consistency series used to say "Tails" while the tile and history table
+// called the same metric "P99 ITL (raw)".
+//
+// `metricUnit` owns the unit suffix a chart must append to a plain number.
+// Other formatters embed their own unit (ms/s, %, ×) in the printed text, so
+// only metrics with a bare-number chart render are listed here.
+const METRIC_UNITS = {
+  tps: 't/s',
+};
+
+export function metricLabel(metric) {
+  return state.metricLabels?.[metric] || metric;
+}
+
+export function metricUnit(metric) {
+  return METRIC_UNITS[metric] || '';
+}
+
+export function metricTitle(metric) {
+  const unit = metricUnit(metric);
+  return unit ? `${metricLabel(metric)} (${unit})` : metricLabel(metric);
+}
+
 // ── Freshness (how recent is data relative to expected interval) ────────────
 
 export const FRESHNESS_TIERS = [
@@ -65,10 +93,50 @@ export function freshnessTextCls(ageSeconds, intervalSeconds) {
   return t < 0 ? 'text-text-muted' : FRESHNESS_TEXT[t];
 }
 
+// ── Display precision (what is printed is what is classified) ──────────────
+//
+// Every metric is printed at a fixed precision, and the tier predicate must
+// read that same number: a raw 29.97 printed "30.0" while `_tierIdx` read
+// 29.97, so the tile showed the OK boundary in the Bad colour. `displayValue`
+// is the one owner of "the number the console shows". Formatters print it and
+// `_tierIdx` classifies it, so the printed token and its colour cannot differ.
+//
+// `unitAt` is the existing TTFT rule generalised: 999.96 ms must not print as
+// "1000.0ms" (the ms->s boundary) because the reader sees a value the config
+// classifies one tier lower. It is pinned to 999.9 instead.
+const _DISPLAY_SPEC = {
+  tps: { dec: 1 },
+  uptime: { dec: 1 },
+  raw_p99_itl_ms: { dec: 1, subMs: true, unitAt: 1000 },
+  ttft: { dec: 1, subMs: true, unitAt: 1000 },
+  chunk_token_ratio: { dec: 1 },
+  effective_itl_tail_ratio: { dec: 1 },
+  stall_count: { dec: 0 },
+};
+
+export function displayValue(metric, raw, dec = null) {
+  if (raw == null) return raw;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return raw;
+  const spec = _DISPLAY_SPEC[metric] || {};
+  const d = dec ?? spec.dec;
+  if (d == null) return n;
+  if (d === 0) return Math.round(n);
+  // Sub-millisecond ITL/TTFT keep their 2-3 decimal signal (0.02ms is real).
+  if (spec.subMs && n !== 0 && Math.abs(n) < 1) return n;
+  const scale = 10 ** d;
+  let rounded = Math.round(n * scale) / scale;
+  if (spec.unitAt && rounded >= spec.unitAt && n < spec.unitAt) {
+    rounded = spec.unitAt - 1 / scale;
+  }
+  return rounded;
+}
+
 function _tierIdx(metric, value) {
   if (value == null) return -1;
   const cfg = state.colorThresholds[metric];
   if (!cfg || !cfg.thresholds) return -1;
+  value = displayValue(metric, value);
   const ts = cfg.thresholds;
   const tm = cfg.tier_map;
   const ge = cfg.higher_is_better;
@@ -148,24 +216,35 @@ export function tierCount() {
   return state.colorThresholds?.tiers?.length ?? 0;
 }
 
+// One decimal is the score's display precision. Both the band minimum and the
+// value compared against it come from this owner, so a score printed "80" can
+// never be coloured (or filtered) into a band whose minimum is above 80.
+export function displayScore(score, dec = 1) {
+  if (score == null) return null;
+  const n = Number(score);
+  // Composite scores are defined on 0-100. A value outside that contract is
+  // not a score (and must not round into the lowest band).
+  if (!Number.isFinite(n) || n < 0 || n > 100) return null;
+  const scale = 10 ** dec;
+  return Math.round(n * scale) / scale;
+}
+
 export function scoreTiers() {
   const tiers = state.colorThresholds?.tiers;
   if (!tiers?.length) return [];
   const step = 100 / tiers.length;
   return tiers.map((t, i) => ({
-    // One decimal is the score's display precision (fmtScore). Rounding the
-    // boundary here keeps "≥83.3 pts" and the predicate that reads it the same
-    // number: a score shown as 83.3 can never fall below a band labelled 83.3.
-    min: Math.round((100 - step * (i + 1)) * 10) / 10,
+    min: displayScore(100 - step * (i + 1)),
     key: t.color,
     label: t.label,
   }));
 }
 
 function scoreTierKey(score) {
-  if (score == null) return null;
+  const shown = displayScore(score);
+  if (shown == null) return null;
   const bands = scoreTiers();
-  for (const t of bands) if (score >= t.min) return t.key;
+  for (const t of bands) if (shown >= t.min) return t.key;
   return bands.length ? bands[bands.length - 1].key : null;
 }
 
@@ -261,7 +340,7 @@ export function fmtPricePair(inputPrice, outputPrice) {
 
 export function fmtTps(val) {
   if (val == null) return '--';
-  return `${Number(val).toFixed(1)}<span class="text-xs font-normal text-text-faint">t/s</span>`;
+  return `${Number(displayValue('tps', val)).toFixed(1)}<span class="text-xs font-normal text-text-faint">t/s</span>`;
 }
 
 // Composite scores are 0-100 points, not percentages (backend stats.py emits
@@ -275,8 +354,9 @@ export const SCORE_UNIT = 'pts';
 // range boundaries print through the same rule, so a chip edge and a badge
 // never spell the same score differently.
 export function fmtScoreValue(score, dec = 1) {
-  if (score == null) return '--';
-  return fmtNum(score, dec).replace(/\.0$/, '');
+  const shown = displayScore(score, dec);
+  if (shown == null) return '--';
+  return fmtNum(shown, dec).replace(/\.0$/, '');
 }
 
 export function fmtScore(score, dec = 1) {
@@ -294,20 +374,14 @@ function fmtTpsPlain(val) {
 // than two decimals are padded, and a positive value below display resolution
 // never collapses to zero.
 //
-// From 1ms up, one decimal keeps the printed text and the tier colour derived
-// from the raw value in agreement: rounding 999.6 to "1000" printed a value the
-// ttft config classifies as Excellent next to the "s" unit and Good colour.
-// Rounding to 1000 at one decimal is clamped to 999.9 for the same reason.
-const _MS_DECIMAL_MAX = 999.9;
-
+// The ms display rule (one decimal at or above 1 ms, three below it) is applied
+// by displayValue, which also owns the 999.96 -> 999.9 unit-boundary clamp.
+// From 1ms up, the printed text and the tier colour therefore read one number.
 function _fmtMsNumber(v) {
   if (!Number.isFinite(v) || v < 0) return '--';
   if (v === 0) return '0';
   if (v >= 1) {
     const rounded = Math.round(v * 10) / 10;
-    // Callers route >=1000 through the seconds branch; only clamp a value that
-    // would round up into the next unit, never a genuinely larger input.
-    if (rounded >= 1000 && v < 1000) return String(_MS_DECIMAL_MAX);
     return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
   }
   if (v < 0.001) return '<0.001';
@@ -318,8 +392,9 @@ function _fmtMsNumber(v) {
 
 function _fmtMs(ms) {
   if (ms == null) return { n: '--', unit: '' };
-  if (ms < 1000) return { n: _fmtMsNumber(ms), unit: 'ms' };
-  return { n: (ms / 1000).toFixed(2), unit: 's' };
+  const v = displayValue('ttft', ms);
+  if (v < 1000) return { n: _fmtMsNumber(v), unit: 'ms' };
+  return { n: (v / 1000).toFixed(2), unit: 's' };
 }
 
 export function fmtTTFT(ms) {
@@ -336,27 +411,32 @@ export function fmtLatency(ms) {
 
 export function fmtMsCompact(v, dec = 1) {
   if (v == null) return '--';
-  const unit = v >= 1000 ? 's' : 'ms';
-  const n = v >= 1000 ? (v / 1000).toFixed(dec) : _fmtMsNumber(v);
+  const shown = displayValue('raw_p99_itl_ms', v, dec);
+  const unit = shown >= 1000 ? 's' : 'ms';
+  const n = shown >= 1000 ? (shown / 1000).toFixed(dec) : _fmtMsNumber(shown);
   return `${n}<span class="text-xs font-normal text-text-faint">${unit}</span>`;
 }
 
 export function fmtMsCompactPlain(v, dec = 1) {
   if (v == null) return '--';
-  return v >= 1000 ? (v / 1000).toFixed(dec) + 's' : _fmtMsNumber(v) + 'ms';
+  const shown = displayValue('raw_p99_itl_ms', v, dec);
+  return shown >= 1000 ? (shown / 1000).toFixed(dec) + 's' : _fmtMsNumber(shown) + 'ms';
 }
 
 export function fmtUptime(pct) {
   if (pct == null) return '--<span class="text-xs font-normal text-text-faint">%</span>';
-  return `${pct.toFixed(1)}<span class="text-xs font-normal text-text-faint">%</span>`;
+  return `${displayValue('uptime', pct).toFixed(1)}<span class="text-xs font-normal text-text-faint">%</span>`;
 }
 
 export function fmtBatching(val) {
   if (val == null) return '--';
-  return `${val.toFixed(1)}<span class="text-xs font-normal text-text-faint">\u00d7</span>`;
+  return `${displayValue('chunk_token_ratio', val).toFixed(1)}<span class="text-xs font-normal text-text-faint">\u00d7</span>`;
 }
 
-export function fmtTail(val) { return fmtBatching(val); }
+export function fmtTail(val) {
+  if (val == null) return '--';
+  return `${displayValue('effective_itl_tail_ratio', val).toFixed(1)}<span class="text-xs font-normal text-text-faint">\u00d7</span>`;
+}
 
 function fmtCv(val) {
   if (val == null) return '--';

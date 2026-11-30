@@ -23,7 +23,6 @@ export function recoverBackend() {
   if (!state._backendDown) return;
   state._backendDown = false;
   state._apiFailStreak = 0;
-  state._suppressDeployReload = true;
   _updateBackendUI();
 }
 
@@ -52,6 +51,63 @@ function _onApiResult(ok) {
 
 export function trackFail() {
   _onApiResult(false);
+}
+
+// ── Push subscription validation ───────────────────────────────────────────
+// `api()` collapses 304, every non-2xx, transport errors and the backend-down
+// short-circuit into `null`. For a push validate that is not an answer: only an
+// explicit `200 {valid:false}` may destroy a subscription, everything else is
+// "unknown" and leaves it alone for a later run.
+export const PUSH_VALIDATE = { VALID: 'valid', INVALID: 'invalid', UNKNOWN: 'unknown' };
+
+// Single classification owner, shared by initPush() and _isPushActive().
+export function pushValidateOutcome(status, body) {
+  if (status !== 200) return PUSH_VALIDATE.UNKNOWN;
+  if (body?.valid === true) return PUSH_VALIDATE.VALID;
+  if (body?.valid === false) return PUSH_VALIDATE.INVALID;
+  return PUSH_VALIDATE.UNKNOWN;
+}
+
+// What the client may do with a browser subscription for each outcome. Only a
+// definitive `invalid` may destroy it; `unknown` keeps everything for a later
+// page load to re-check.
+export function pushValidateAction(outcome) {
+  if (outcome === PUSH_VALIDATE.INVALID) return 'unsubscribe';
+  if (outcome === PUSH_VALIDATE.VALID) return 'resync';
+  return 'keep';
+}
+
+// `cache: 'no-store'` keeps a cached 200 from turning into a conditional 304
+// that would be indistinguishable from a transport failure here.
+export async function validatePushSubscription(clientId) {
+  if (state._backendDown) {
+    logDebug(logTag('Push', '\u2190', 'Validate', 'unknown (backend down)'));
+    return PUSH_VALIDATE.UNKNOWN;
+  }
+  const url = `/api/push/validate?client_id=${encodeURIComponent(clientId)}`;
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    const body = res.status === 200 ? await res.json() : null;
+    const outcome = pushValidateOutcome(res.status, body);
+    if (outcome === PUSH_VALIDATE.UNKNOWN) {
+      logWarn(logTag('Push', '\u2190', 'Validate', 'unknown', String(res.status)));
+    }
+    return outcome;
+  } catch (err) {
+    logError(logTag('Push', '\u2190', 'Error', 'Validate'), err);
+    return PUSH_VALIDATE.UNKNOWN;
+  }
+}
+
+// ── Deploy version polling ─────────────────────────────────────────────────
+// Single decision owner for the 60 s poll. A version change always reloads,
+// including the first poll after an outage: the poll could not have observed
+// the new version while the API short-circuited, so adopting it silently left
+// an old bundle running against new lazily-imported modules (version skew).
+export function deployVersionAction(prev, next) {
+  if (!next) return 'ignore';
+  if (prev == null) return 'adopt';
+  return next === prev ? 'adopt' : 'reload';
 }
 
 export async function api(path, opts = {}) {

@@ -4,10 +4,10 @@
 // onopen sync - otherwise the server filters out all notifications.
 import { state, setMetrics, applyConfig, LS } from './state.js';
 import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral } from './utils.js';
-import { api, probeBackend, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
+import { api, deployVersionAction, probeBackend, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
 import { initTooltips } from './tooltips.js';
 import { _resizeCharts, invalidateBucketCache, _fetchMetaClear } from './chart.js';
-import { renderSchedule, toggleProvider, toggleAllProviders, initScrollObserver, applyProvidersData, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo } from './dom.js';
+import { renderSchedule, toggleProvider, toggleAllProviders, applyProvidersData, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo } from './dom.js';
 import { openModal, closeModal } from './modal-loader.js';
 import { closeNotifPanel, initNotifSystem, initPush, setCloseHelpPanel, syncNotifSettingsUI } from './notifications.js';
 import { buildNotifPrefs } from './prefs.js';
@@ -19,6 +19,9 @@ import { cacheGet, cacheSet } from './cache.js';
 import { initFilter, refreshScoreRanges } from './filter.js';
 
 function _applyCfg(cfg) {
+  // `api()` returns null for 304 as well as for transport/backend-down, so every
+  // caller (init, recovery poll) can pass a missing config. One guard here.
+  if (!cfg) return;
   applyConfig(cfg);
   if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
   renderSchedule();
@@ -211,7 +214,6 @@ async function init() {
   }
 
   _measureClientRTT();
-  initScrollObserver();
 
   setInterval(() => scheduleUI({ checkLines: true }), 30000);
 
@@ -233,8 +235,12 @@ async function init() {
   setInterval(() => {
     api('/api/deploy-version').then(d => {
       if (!d || !d.version) return;
-      if (state._suppressDeployReload) { state._suppressDeployReload = false; state._deployVersion = d.version; return; }
-      if (state._deployVersion && d.version !== state._deployVersion) {
+      // One decision owner (api.js): a changed version always reloads, even on
+      // the first poll after an outage, so a deploy that landed while the API
+      // was down is never adopted silently onto an old bundle.
+      const action = deployVersionAction(state._deployVersion, d.version);
+      state._deployVersion = d.version;
+      if (action === 'reload') {
         logInfo(logTag('App', '←', 'Deploy', 'Changed'));
         location.reload();
       }

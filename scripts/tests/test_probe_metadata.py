@@ -6,7 +6,10 @@ tests drive the parser or a fake subprocess directly.
 """
 
 import asyncio
+import pathlib
+import re
 import time
+from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -229,6 +232,58 @@ def test_per_model_parse_failure_is_logged_and_sibling_survives(monkeypatch):
 
     assert result["good"]["context_window"] == 8192
     assert any("bad" in msg for msg, _ in errors)
+
+
+# ── FIX 5b: every metadata request spends the configured budget ───────────────
+# Regression: `_fetch_per_model_details` accepted a `timeout` and issued its
+# requests with a hardcoded 10 s; the Ollama and HuggingFace calls repeated the
+# same literal, so `server.http_connect_timeout` governed only the listing.
+
+
+def test_per_model_detail_requests_use_the_passed_timeout(monkeypatch):
+    seen = []
+
+    def handler(url, kwargs):
+        seen.append(kwargs.get("timeout"))
+        return _Resp(200, {"id": url.rsplit("/", 1)[-1], "context_length": 8192})
+
+    monkeypatch.setattr(st, "model_registry", [
+        {"id": "P::m1", "provider": "P", "model_id": "m1", "name": "m1"},
+        {"id": "P::m2", "provider": "P", "model_id": "m2", "name": "m2"},
+    ])
+
+    result = {}
+    asyncio.run(model_info._fetch_per_model_details(
+        _FakeClient(handler), "https://api.example.com/v1", {}, 42, "P", result))
+
+    assert len(seen) == 2, f"expected one detail request per model, got {seen}"
+    assert set(seen) == {42}, f"detail requests ignored the configured timeout: {seen}"
+    assert result["m1"]["context_window"] == 8192
+    assert result["m2"]["context_window"] == 8192
+
+
+def test_huggingface_requests_use_the_configured_timeout(monkeypatch):
+    seen = []
+
+    def handler(url, kwargs):
+        seen.append(kwargs.get("timeout"))
+        return _Resp(200, {"id": "org/model"})
+
+    monkeypatch.setattr(st, "get_http_client", lambda: _FakeClient(handler))
+
+    asyncio.run(model_info._fetch_hf_model("org/model", 42))
+
+    assert seen, "the HuggingFace fetch issued no request"
+    assert set(seen) == {42}, f"HuggingFace requests ignored the configured timeout: {seen}"
+
+
+def test_model_info_has_no_hardcoded_request_timeout():
+    source = pathlib.Path(model_info.__file__).read_text(encoding="utf-8")
+    assert not re.search(r"timeout\s*=\s*[0-9]", source), \
+        "a metadata request hardcodes its timeout instead of spending the configured budget"
+    # One helper per HTTP verb owns `timeout=`; no call site can set its own.
+    assert source.count("client.get(") == 1, "a GET bypasses the timeout-owning helper"
+    assert source.count("client.post(") == 1, "a POST bypasses the timeout-owning helper"
 
 
 # ── FIX 5: boolean parsing matrix has an unknown state ───────────────────────
@@ -625,17 +680,32 @@ class _Fetch:
 
 
 class _TrapClient:
-    """Records requested URLs; serves canned responses per URL."""
+    """Records requested URLs; serves canned responses per URL.
+
+    ``_fetch_bounded`` connects to the validated IP (pinning) and keeps the
+    real host in ``Host``/``sni_hostname``, so the fake maps a pinned request
+    back to the logical URL it represents before serving the canned response.
+    """
 
     def __init__(self, routes):
         self.routes = routes
         self.requested = []
 
+    @staticmethod
+    def _logical_url(url, headers):
+        host = next((v for k, v in (headers or {}).items() if k.lower() == "host"), None)
+        if not host:
+            return url
+        parsed = urlparse(url)
+        logical = f"{parsed.scheme}://{host}{parsed.path}"
+        return f"{logical}?{parsed.query}" if parsed.query else logical
+
     def stream(self, method, url, **kwargs):
-        self.requested.append(url)
-        if url not in self.routes:
-            raise AssertionError(f"unexpected request to {url}")
-        return _Stream(self.routes[url], url)
+        logical = self._logical_url(url, kwargs.get("headers"))
+        self.requested.append(logical)
+        if logical not in self.routes:
+            raise AssertionError(f"unexpected request to {logical}")
+        return _Stream(self.routes[logical], logical)
 
 
 def _allow_public(monkeypatch):

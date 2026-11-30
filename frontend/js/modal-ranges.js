@@ -76,8 +76,6 @@ export function isFetchCurrent(seq, view) {
   return seq === _fetchSeq && view === _selectedView();
 }
 
-export function isRangeLoading() { return _inflightFetches > 0; }
-
 // The only place that toggles the pill loading class.
 function _syncRangeLoading() {
   const loading = _inflightFetches > 0;

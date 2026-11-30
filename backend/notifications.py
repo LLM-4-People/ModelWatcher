@@ -178,9 +178,11 @@ def _check_metric_degradation(
     ct = c.color_thresholds
     metric_cfg = ct.get(metric, {})
     thresholds = metric_cfg.get("thresholds", [])
-    higher_is_better = metric_cfg.get("higher_is_better", metric != "ttft")
     if not thresholds or degraded_tier >= len(thresholds):
         return None
+    # Config validation requires the direction on every configured metric; a
+    # missing key must raise instead of silently assuming "higher is better".
+    higher_is_better = metric_cfg["higher_is_better"]
 
     current_tier = tier_idx(current_value, thresholds, higher_is_better)
 

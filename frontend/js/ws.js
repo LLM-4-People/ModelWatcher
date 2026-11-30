@@ -287,11 +287,27 @@ let _wsFirstOpen = true;
 let _wsBackoff = 3000;
 let _wsConnectTimer = null;
 
+// A new socket supersedes the current one. Detach the old handlers before
+// closing: a late `onclose` from a socket the app no longer owns must not clear
+// the live connection flag or arm a second reconnect timer.
+function _detachSocket(ws) {
+  if (!ws) return;
+  ws.onopen = null;
+  ws.onclose = null;
+  ws.onerror = null;
+  ws.onmessage = null;
+  try { ws.close(4001, 'superseded'); } catch (e) { logError(logTag('WS', '\u2190', 'Error', 'Detach'), e); }
+}
+
 export function connectWS() {
   if (_wsConnectTimer) { clearTimeout(_wsConnectTimer); _wsConnectTimer = null; }
+  _detachSocket(state.ws);
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  // Every handler checks ownership before it writes shared state: `state.ws` is
+  // the one authority for which socket is live.
   ws.onopen = () => {
+    if (state.ws !== ws) return;
     _wsBackoff = 3000; recoverBackend(); state._wsConnected = true; state._lastWsMsg = Date.now();
     updateWSStatus('connected'); logInfo(logTag('WS', '\u2190', 'Open')); syncWSPrefs();
     if (_wsFirstOpen) { _wsFirstOpen = false; return; }
@@ -300,8 +316,9 @@ export function connectWS() {
     fetchProviderMetrics([...state.fetchedProviders], { cardBuckets: true }).then(m => { if (!m) return; cacheSet('metrics_initial', stripEphemeral(m), 300); setMetrics(m); for (const k of Object.keys(m)) clearModelChartCache(k); const now = Date.now(); for (const p of state.fetchedProviders) state._providerDataAt[p] = now; scheduleUI({ models: Object.keys(m), summary: true, providers: true }); }).catch(e => logError(logTag('API', '\u2190', 'Error', 'ReconnectMetrics'), e));
   };
   ws.onclose = (event) => {
-    state._wsConnected = false;
     if (state.ws !== ws) return;
+    state.ws = null;
+    state._wsConnected = false;
     const isRestart = state._wsRestarting || event.code === 1012;
     state._wsRestarting = false;
     if (!isRestart) trackFail();
@@ -314,8 +331,12 @@ export function connectWS() {
     _wsBackoff = Math.min(_wsBackoff * 2, 60000);
     _wsConnectTimer = setTimeout(connectWS, delay);
   };
-  ws.onerror = () => { logWarn(logTag('WS', '←', 'Error')); updateWSStatus('error'); };
+  ws.onerror = () => {
+    if (state.ws !== ws) return;
+    logWarn(logTag('WS', '←', 'Error')); updateWSStatus('error');
+  };
   ws.onmessage = (e) => {
+    if (state.ws !== ws) return;
     state._lastWsMsg = Date.now();
     try { const msg = JSON.parse(e.data); logDebug(_wsLogTag(msg)); handleWS(msg); } catch (err) { logError(logTag('WS', '←', 'Error', 'Parse'), err); }
   };

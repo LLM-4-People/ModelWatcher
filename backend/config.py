@@ -6,6 +6,7 @@ import os
 import re
 import time
 import unicodedata
+from pathlib import Path
 
 import yaml
 
@@ -74,24 +75,35 @@ def _resolve_env_vars(obj):
     return obj
 
 
+_CONFIG_ENV = {"models.yaml": "MW_MODELS_YAML", "app.yaml": "MW_APP_YAML", "audits.yaml": "MW_AUDITS_YAML"}
+
+
+def _config_path(name: str) -> Path:
+    """Resolved path for a config file: the env override wins over CONFIG_DIR."""
+    env_name = os.environ.get(_CONFIG_ENV.get(name, ""))
+    return CONFIG_DIR / env_name if env_name else CONFIG_DIR / name
+
+
 def _load_yaml(name: str, *, required: bool = True) -> dict:
-    """Load a YAML config file with env var resolution. Returns {} if not required and missing."""
-    env_map = {"models.yaml": "MW_MODELS_YAML", "app.yaml": "MW_APP_YAML", "audits.yaml": "MW_AUDITS_YAML"}
-    env_name = os.environ.get(env_map.get(name, ""))
-    if env_name:
-        p = CONFIG_DIR / env_name
-        if not p.exists():
-            raise FileNotFoundError(f"Env override for {name} not found: {p}")
-        with open(p) as f:
-            data = yaml.safe_load(f) or {}
-        return _resolve_env_vars(data)
-    p = CONFIG_DIR / name
+    """Load a YAML config file with env var resolution.
+
+    A missing file raises ``FileNotFoundError`` - the only signal an optional
+    caller may treat as "absent". A present file that does not parse raises
+    ``ValueError`` naming the file and its resolved path, the same fail-fast
+    contract the validators use.
+    """
+    p = _config_path(name)
     if not p.exists():
+        if os.environ.get(_CONFIG_ENV.get(name, "")):
+            raise FileNotFoundError(f"Env override for {name} not found: {p}")
         if not required:
             return {}
         raise FileNotFoundError(f"Required config file not found: {p}")
-    with open(p) as f:
-        data = yaml.safe_load(f) or {}
+    try:
+        with open(p) as f:
+            data = yaml.safe_load(f) or {}
+    except (yaml.YAMLError, UnicodeDecodeError) as e:
+        raise ValueError(f"{name}: failed to parse {p}: {e}") from e
     return _resolve_env_vars(data)
 
 
@@ -231,7 +243,7 @@ def _validate_config(cfg: dict):
         "retention_days", "uptime_window", "recent_history", "min_data_points_score",
         "min_data_points_trend", "history_query_limit", "provider_fetch_ttl",
         "cleanup_interval",
-        "write_batch_interval", "write_batch_max_buffer",
+        "write_batch_interval", "write_batch_max_buffer", "write_batch_max_pending",
     ):
         if key not in metrics:
             raise ValueError(f"app.yaml: metrics.{key} is required")
@@ -244,6 +256,15 @@ def _validate_config(cfg: dict):
     _validate_int("metrics.cleanup_interval", metrics["cleanup_interval"], min_value=60)
     _validate_number("metrics.write_batch_interval", metrics["write_batch_interval"], min_value=0.1)
     _validate_int("metrics.write_batch_max_buffer", metrics["write_batch_max_buffer"], min_value=1)
+    _validate_int("metrics.write_batch_max_pending", metrics["write_batch_max_pending"], min_value=1)
+    # The hard capacity bound must admit at least one full flush trigger,
+    # otherwise the batcher would reject rows it is configured to batch.
+    if metrics["write_batch_max_pending"] < metrics["write_batch_max_buffer"]:
+        raise ValueError(
+            "app.yaml: metrics.write_batch_max_pending must be >= "
+            f"metrics.write_batch_max_buffer (got {metrics['write_batch_max_pending']} < "
+            f"{metrics['write_batch_max_buffer']})"
+        )
     if isinstance(metrics["recent_history"], bool):
         raise ValueError("app.yaml: metrics.recent_history must be a duration, not a boolean")
     try:
@@ -438,12 +459,27 @@ def _validate_config(cfg: dict):
             )
 
 
-def _validate_audits_cfg(cfg: dict):
-    """Validate audits.yaml structure."""
-    if not cfg:
-        return
-    if not isinstance(cfg, dict):
+def _validate_audits_cfg(doc) -> dict:
+    """Validate the audits.yaml document and return its ``audit`` section.
+
+    Absence is the caller's concern: only a missing file disables auditing. A
+    present document must be a mapping; an empty document or an explicit
+    ``audit:`` null means "not configured". Anything else must match the
+    documented structure, and every failure is a ValueError naming the file,
+    the same contract app.yaml/models.yaml follow.
+    """
+    if not doc:
+        return {}
+    if not isinstance(doc, dict):
         raise ValueError("audits.yaml: root must be a mapping")
+    if "audit" not in doc:
+        raise ValueError("audits.yaml: audit section is required when the file is not empty")
+    cfg = doc["audit"]
+    if cfg is None:
+        return {}
+    _validate_mapping("audit", cfg, prefix="audits.yaml:")
+    if not cfg:
+        return {}
     for key in ("enabled", "interval"):
         if key not in cfg:
             raise ValueError(f"audits.yaml: audit.{key} is required when audit config is present")
@@ -471,6 +507,7 @@ def _validate_audits_cfg(cfg: dict):
                 raise ValueError(f"audits.audit.suites.{suite_name}.reasoning_effort must be low/medium/high or null")
             if "only" in suite_cfg and suite_cfg["only"] is not None:
                 _validate_string(f"audits.audit.suites.{suite_name}.only", suite_cfg["only"], prefix="audits.yaml:")
+    return cfg
 
 
 _PROVIDER_NAME_GLOB_CHARS = frozenset(("*", "?", "[", "]"))
@@ -541,6 +578,16 @@ def _validate_models_cfg(cfg: dict):
         seen_provider_names.add(p_name)
         if "api_key" in provider:
             _validate_string(f"models.providers[{idx}].api_key", provider["api_key"], allow_empty=True, prefix="models.yaml:")
+        if "concurrent_models" in provider:
+            # Consumed by ConcurrencyGate (>= 1). 0 would make the provider
+            # permanently due and permanently undispatchable, and a negative
+            # value raises a raw gate ValueError after c/registry mutation.
+            _validate_int(
+                f"models.providers[{idx}].concurrent_models (provider {p_name!r})",
+                provider["concurrent_models"],
+                min_value=1,
+                prefix="models.yaml:",
+            )
         models = provider.get("models")
         if not isinstance(models, list) or not models:
             raise ValueError(f"models.yaml: providers[{idx}].models must be a non-empty list")
@@ -586,6 +633,25 @@ def reload_config(log_changes: bool = False) -> dict:
     new_models_cfg = _load_yaml("models.yaml")
     _validate_config(new_app_cfg)
     _validate_models_cfg(new_models_cfg)
+
+    # audits.yaml is optional, but a present file gets the same fail-fast policy
+    # as app.yaml/models.yaml: only FileNotFoundError selects "audits disabled".
+    # Load, validate, and normalize before any mutation so a broken file raises
+    # with app_cfg/models_cfg/c exactly as they were (no partial c).
+    audits_path = _config_path("audits.yaml")
+    try:
+        audits_doc = _load_yaml("audits.yaml", required=False)
+    except FileNotFoundError:
+        audits_doc = {}
+    try:
+        audits_cfg = _validate_audits_cfg(audits_doc)
+        new_audit_enabled = audits_cfg["enabled"] if audits_cfg else False
+        new_audit_interval = audits_cfg["interval"] if audits_cfg else None
+        new_audit_suites = _normalize_audit_suites(audits_cfg.get("suites") or {}) if audits_cfg else {}
+    except ValueError as e:
+        if str(audits_path) in str(e):
+            raise
+        raise ValueError(f"{audits_path}: {e}") from e
 
     # Scan reset_epoch directives before in-memory config is updated.
     # Side effects (epoch reset, YAML rewrite) happen in apply_db_changes()
@@ -648,7 +714,21 @@ def reload_config(log_changes: bool = False) -> dict:
     server = new_app_cfg["server"]
     ws = new_app_cfg["websocket"]
 
-    c.static_url_prefix = app_section["static_url_prefix"]
+    # static_url_prefix is a startup-only fact: the asset routes and the
+    # StaticFiles mount are registered from the value present at import time
+    # (backend/main.py), so a reload cannot repoint them. Applying a different
+    # value here would emit asset URLs that have no route and blank the
+    # dashboard until a restart, so keep the value the router was built with.
+    new_prefix = app_section["static_url_prefix"]
+    current_prefix = getattr(c, "static_url_prefix", None)
+    if current_prefix is not None and new_prefix != current_prefix:
+        log.warning(
+            "app.static_url_prefix changed to %r but the routes and static mount "
+            "are fixed at import time - restart required; keeping %r",
+            new_prefix, current_prefix,
+        )
+    else:
+        c.static_url_prefix = new_prefix
     c.app_name = app_section["name"]
     c.app_description = app_section["description"]
     c.debug = app_section["debug"]
@@ -680,24 +760,11 @@ def reload_config(log_changes: bool = False) -> dict:
     c.health_max_tokens = health["max_tokens"]
     c.health_prompts = health["prompts"]
 
-    # Audit settings - from audits.yaml (optional file)
-    try:
-        _audits_raw = _load_yaml("audits.yaml", required=False)
-        audits_cfg = _audits_raw.get("audit", {}) if _audits_raw else {}
-        _validate_audits_cfg(audits_cfg)
-        if audits_cfg:
-            c.audit_enabled = audits_cfg["enabled"]
-            c.audit_interval = audits_cfg["interval"]
-            c.audit_suites = _normalize_audit_suites(audits_cfg.get("suites") or {})
-        else:
-            c.audit_enabled = False
-            c.audit_interval = None
-            c.audit_suites = {}
-    except Exception as e:
-        log_error("Failed to load audits.yaml - audit disabled", e)
-        c.audit_enabled = False
-        c.audit_interval = None
-        c.audit_suites = {}
+    # Audit settings - from audits.yaml, loaded and validated before any
+    # mutation above (a present-but-invalid file already raised).
+    c.audit_enabled = new_audit_enabled
+    c.audit_interval = new_audit_interval
+    c.audit_suites = new_audit_suites
 
     # Probe settings - from testing.probe
     probe_cfg = testing["probe"]
@@ -718,6 +785,7 @@ def reload_config(log_changes: bool = False) -> dict:
     c.cleanup_interval = metrics_cfg["cleanup_interval"]
     c.write_batch_interval = metrics_cfg["write_batch_interval"]
     c.write_batch_max_buffer = metrics_cfg["write_batch_max_buffer"]
+    c.write_batch_max_pending = metrics_cfg["write_batch_max_pending"]
     c.min_data_points_score = metrics_cfg["min_data_points_score"]
     c.min_data_points_trend = metrics_cfg["min_data_points_trend"]
 

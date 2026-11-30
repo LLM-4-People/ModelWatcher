@@ -61,6 +61,11 @@ def _set_marker(conn: sqlite3.Connection, marker: str):
     )
 
 
+def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Return the column names of *table* (the single PRAGMA probe used here)."""
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
 def _migrate_columns(conn, table: str,
                       columns: list[tuple[str, str]],
                       label: str = ""):
@@ -69,7 +74,7 @@ def _migrate_columns(conn, table: str,
     ``conn.commit()`` is intentionally absent - run_migrations() wraps the
     migration and its version row in a single transaction.
     """
-    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    existing = table_columns(conn, table)
     missing = [(name, col_type) for name, col_type in columns if name not in existing]
     if not missing:
         return
@@ -141,23 +146,43 @@ def _migration_effective_itl(conn: sqlite3.Connection):
 
 
 def _migration_itl_renames(conn: sqlite3.Connection):
-    try:
-        conn.execute("SELECT raw_max_itl_ms FROM test_results LIMIT 1")
-    except sqlite3.OperationalError:
-        _itl_renames = [
-            ("max_itl_ms", "raw_max_itl_ms"),
-            ("median_itl_ms", "raw_median_itl_ms"),
-            ("avg_itl_ms", "raw_avg_itl_ms"),
-            ("p99_itl_ms", "raw_p99_itl_ms"),
-            ("itl_tail_ratio", "effective_itl_tail_ratio"),
-            ("itl_tail_ratio_estimated", "effective_itl_tail_ratio_estimated"),
-        ]
-        for old_col, new_col in _itl_renames:
-            try:
-                conn.execute(f"ALTER TABLE test_results RENAME COLUMN {old_col} TO {new_col}")
-            except sqlite3.OperationalError as e:
-                log.warning("Column rename %s -> %s skipped: %s", old_col, new_col, e)
-        log.info("Migrated test_results: renamed ITL metric columns (max/median/avg/p99/tail_ratio)")
+    """Rename the pre-``raw_*``/``effective_*`` ITL columns.
+
+    Each rename is attempted independently so a partially renamed database can
+    converge, but the migration asserts its postcondition: every result INSERT
+    names all six target columns, so recording the version while any target is
+    missing leaves ``test_results`` permanently unwritable. Raising here rolls
+    the transaction back and keeps the version unrecorded.
+    """
+    targets = (
+        "raw_max_itl_ms", "raw_median_itl_ms", "raw_avg_itl_ms", "raw_p99_itl_ms",
+        "effective_itl_tail_ratio", "effective_itl_tail_ratio_estimated",
+    )
+    if all(col in table_columns(conn, "test_results") for col in targets):
+        return
+    for old_col, new_col in (
+        ("max_itl_ms", "raw_max_itl_ms"),
+        ("median_itl_ms", "raw_median_itl_ms"),
+        ("avg_itl_ms", "raw_avg_itl_ms"),
+        ("p99_itl_ms", "raw_p99_itl_ms"),
+        ("itl_tail_ratio", "effective_itl_tail_ratio"),
+        ("itl_tail_ratio_estimated", "effective_itl_tail_ratio_estimated"),
+    ):
+        if new_col in table_columns(conn, "test_results"):
+            continue
+        try:
+            conn.execute(f"ALTER TABLE test_results RENAME COLUMN {old_col} TO {new_col}")
+        except sqlite3.OperationalError as e:
+            log.warning("Column rename %s -> %s skipped: %s", old_col, new_col, e)
+    missing = [col for col in targets if col not in table_columns(conn, "test_results")]
+    if missing:
+        message = (
+            "ITL column rename is incomplete; missing test_results column(s): "
+            + ", ".join(missing)
+        )
+        log_error(message)
+        raise RuntimeError(message)
+    log.info("Migrated test_results: renamed ITL metric columns (max/median/avg/p99/tail_ratio)")
 
 
 def _migration_model_info_metadata(conn: sqlite3.Connection):
@@ -173,13 +198,20 @@ def _migration_model_info_metadata(conn: sqlite3.Connection):
 
 
 def _migration_model_info_extra_rename(conn: sqlite3.Connection):
-    try:
-        cols = [row[1] for row in conn.execute("PRAGMA table_info(model_info)").fetchall()]
-        if "extra" in cols and "description" not in cols:
-            conn.execute("ALTER TABLE model_info RENAME COLUMN extra TO description")
-            log.info("Migrated model_info: renamed 'extra' to 'description'")
-    except Exception as e:
-        log_error("model_info column migration check failed", e)
+    """Rename the legacy ``extra`` column to ``description`` and verify it.
+
+    A missing target column means the schema cannot satisfy the model_info
+    writers; recording the version anyway would hide that permanently, so the
+    postcondition raises and the version row is not written.
+    """
+    cols = table_columns(conn, "model_info")
+    if "description" not in cols and "extra" in cols:
+        conn.execute("ALTER TABLE model_info RENAME COLUMN extra TO description")
+        log.info("Migrated model_info: renamed 'extra' to 'description'")
+    if "description" not in table_columns(conn, "model_info"):
+        message = "model_info rename is incomplete: no description column"
+        log_error(message)
+        raise RuntimeError(message)
 
 
 def _migration_model_info_supports_null(conn: sqlite3.Connection):
@@ -593,6 +625,18 @@ def _migration_archived_by(conn: sqlite3.Connection):
                      [("archived_by", "TEXT")])
 
 
+def _migration_degraded_since(conn: sqlite3.Connection):
+    """Persist the degradation/outage start time on model_state.
+
+    It was in-memory only, so a restart re-derived it from the last benchmark -
+    usually an earlier success - and a fresh outage looked hours old: startup
+    auto-archive then archived the model immediately and pruned the failures
+    that documented the outage.
+    """
+    _migrate_columns(conn, "model_state",
+                     [("degraded_since", "REAL")])
+
+
 def _migration_prune_archived_trailing(conn: sqlite3.Connection):
     """One-shot: prune trailing failed test_results for already-archived models.
 
@@ -702,6 +746,7 @@ _MIGRATIONS: list[tuple[int, str, object]] = [
     # boot, so a database that recorded v33 can carry the index again. This
     # re-asserts the end state for those databases; it is idempotent.
     (34, "drop_unused_indexes_again",   _migration_drop_unused_indexes),
+    (35, "degraded_since",              _migration_degraded_since),
 ]
 
 _LATEST_VERSION = _MIGRATIONS[-1][0]

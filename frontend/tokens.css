@@ -219,11 +219,14 @@
   --color-overlay-bg: rgba(0, 0, 0, .5);
   --color-panel-shadow: rgba(6, 10, 22, .55);
 
-  /* Text (all >= 4.5:1 on the dark surfaces — see design-token test) */
+  /* Text (all >= 4.5:1 on the dark surfaces *and* on the neutral/brand hover
+     and active tints — see the composited rows in the design-token test).
+     `faint` is sized against the worst composite (12% neutral over the panel),
+     not the flat panel: 10-12 px unit and timestamp text sits in hovered rows. */
   --color-text-primary: #e2e8f0;
   --color-text-secondary: #cbd5e1;
   --color-text-muted: #94a3b8;
-  --color-text-faint: #8896a8;
+  --color-text-faint: #93a2b5;
 
   /* Borders */
   --color-border-default: rgba(51, 65, 85, .5);

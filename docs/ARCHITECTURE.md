@@ -81,9 +81,13 @@ The scheduler (`backend/scheduler.py`) uses a **per-model due-checking** model. 
 5. Dispatch audits.
 6. Compute next-due time as the minimum across all four test types; sleep until then or until the wake event fires.
 
+Dispatchability has one owner, `_test_type_available()` (benchmark always, health/`health_check.enabled`, audit/`audit_available()`, probe/`probe.enabled`). `_due_tests()` returns `[]` and `_next_due_in()` returns `inf` for a test type it rejects, so "due" and "dispatchable" cannot drift apart. The loop always dispatches before it waits, awaits unconditionally, and floors the wait at 0.05 s (`_MIN_LOOP_WAIT`, an implementation floor rather than a config knob), so no due/dispatch disagreement can spin the loop without yielding to the event loop.
+
+A model's registry membership is checked again *after* the concurrency gates (`run_test()` re-resolves the provider and abandons the test if the model was removed while queued), so a hot-reload removal cannot resurrect a cache entry or write rows for a model that no longer exists.
+
 Concurrency is controlled at two levels:
 - **Global semaphore** (`testing.max_concurrent_tests`, example: 50) - limits total concurrent tests.
-- **Per-provider semaphore** (`concurrent_models`, example: 1) - limits concurrent tests per provider.
+- **Per-provider semaphore** (`concurrent_models`, example: 1, must be an integer >= 1) - limits concurrent tests per provider.
 
 Benchmarks can optionally stagger by provider (`testing.benchmark.stagger: true`), cycling providers one at a time in sorted order.
 
@@ -136,8 +140,10 @@ After the retry loop, benchmarks run a **Critical→Degraded check**: if 2+ metr
 - `total_latency_ms` is the wall-clock request duration. It is not RTT-adjusted; TTFT is the network-adjusted field.
 - The latency ITL statistics (`raw_median_itl_ms`, `raw_avg_itl_ms`, `raw_p99_itl_ms`, `raw_max_itl_ms`, and their effective counterparts) are `null` when no inter-token interval exists (for example a single-token response), rather than `0`. Counts such as `stall_count` remain `0`.
 - The burst-artifact floor scales with the observed median ITL (5%, capped at 1 ms and floored at 0.05 ms) instead of a fixed 1 ms, so genuinely fast providers are not classified as 100% burst arrivals.
-- Chart buckets carry `band_kind`: `"p10p90"` for in-memory ranges (true percentile band) and `"minmax"` for long SQL ranges (honest min-max band).
-- Trends split history oldest-first (75% baseline, 25% recent) before comparing medians.
+- `available` is **measured reachability**, not benchmark success: it is set when the response is HTTP 200 and a first token arrived. A reasoning-only 200 can therefore be `available=true` with `success=false`.
+- Chart buckets follow one policy on every path: the plotted centre is the arithmetic mean of the records in the time cell and the band is the observed min/max (`<field>_band_low` / `<field>_band_high`). There is no `band_kind` discriminator and no p10/p90 band.
+- Trends split history oldest-first (75% baseline, 25% recent) before comparing medians, and are sign-aware: `_TREND_HIB` gives each metric's direction, so a rising TTFT reports a negative change. Provider aggregation (`_median_trend`) reports the median of the signed deltas for the signed score trends and the mean magnitude with a majority direction for reliability.
+- Every provider-metadata request (model listing, per-model detail, Ollama `/api/show`, HuggingFace) spends `server.http_connect_timeout` as its per-request budget through one `_metadata_timeout()` helper; there is no separate metadata timeout.
 - A degradation notification's `threshold` field is the boundary that fired (`thresholds[degraded_tier - 1]`), not the next worse boundary.
 
 ## Anthropic vs OpenAI dual streaming paths
@@ -193,7 +199,7 @@ scheduler()  dispatches due tests per model per test type
 - **`model_registry`** - Flat list of `{id, provider, model_id, name}`, built from `models.yaml` by `build_model_registry()`. Model key format: `ProviderName::model_id`.
 - **`model_cache`** - In-memory dict keyed by model key. Single hot-data store for status, testing flags, uptime, `last_test`, `last_success_test`, health data, and `recent_history`. Full history lives in SQLite.
 - **`recent_history`** - In-memory list (oldest-first), capped to cover both test intervals with 1.2x buffer. Used for uptime calculation and trends. Contains both benchmark and health records.
-- **`metrics_cache`** - Opaque dict for ETag caching of `/api/metrics` responses. Marked dirty on any `model_cache` mutation.
+- **`metrics_cache`** - ETag response cache for `/api/metrics`, an instance of `state.response_cache()`. All three response caches (`metrics_cache`, `providers_cache`, `model_info_response_cache`) come from that one factory and carry the same nine keys (`data`, `etag`, `raw`, `dirty`, `version`, `stripped_etag`, `stripped_raw`, `gzip_raw`, `gzip_stripped`); fields an endpoint does not use stay `None`. `invalidate_cache()` is the single dirty+version invalidator, and the three named invalidators delegate to it.
 
 ## Module dependency graph
 
@@ -279,7 +285,7 @@ All persistence is via SQLite with WAL mode at `data/metrics.db`. There are nine
 | Table | Purpose | Key columns |
 |-------|---------|-------------|
 | `test_results` | Individual test run records | `model_key`, `ts_epoch`, `available`, `degraded`, `ttft_ms`, `tps`, `error`, `retry_attempt`, `test_type`, `provider`, `success`, `degraded_reason`, `critical_metrics`, all metric fields |
-| `model_state` | Per-model aggregated state | `model_key`, `status`, `degraded_source`, `uptime_pct`, `total_tests`, `total_success`, `first_ts_epoch`, `reliability_score`, `trends_json`, `archived`, `archived_by`, `updated_at` |
+| `model_state` | Per-model aggregated state | `model_key`, `status`, `degraded_source`, `degraded_since`, `uptime_pct`, `total_tests`, `total_success`, `first_ts_epoch`, `reliability_score`, `trends_json`, `archived`, `archived_by`, `updated_at` |
 | `providers` | Provider metadata (TTL-cached) | `name`, `api_url`, `last_fetched_at`, `page_title`, `logo_path`, `extra` |
 | `model_info` | Per-model metadata from registry/provider APIs/HuggingFace | `model_key`, `provider`, `model_id`, `display_name`, `context_window`, `output_context`, `input_price`, `output_price`, `cache_price`, `reasoning_price`, `image_price`, `supports_vision`, `supports_tools`, `supports_structured_output`, `supports_cache`, `thinking`, `modalities`, `tokenizer`, `description`, `created`, `owner`, `license`, `quantization`, `served_by`, `architecture`, `param_count`, `num_experts`, `num_experts_per_tok`, `num_shared_experts`, `moe_intermediate_size`, `fingerprint` |
 | `push_subscriptions` | Web push subscription data | `endpoint`, `p256dh`, `auth`, `client_id`, `prefs`, `created_at`, `last_active` |
@@ -294,14 +300,16 @@ All persistence is via SQLite with WAL mode at `data/metrics.db`. There are nine
 - **`_read_conn()`**: Small read connection pool (size 2). WAL allows concurrent readers.
 - **PRAGMAs**: `page_size=16384`, `journal_mode=WAL`, `synchronous=NORMAL`, `mmap_size=4GB`, `cache_size=128MB`, `wal_autocheckpoint=5000`, `busy_timeout=5000`, `temp_store=MEMORY`, `foreign_keys=ON`.
 - **Query indexes**: migrations own index creation. v32 adds `idx_results_model_type_ts` on `test_results (model_key, test_type, ts_epoch DESC)` (per-type latest/history queries) and `idx_results_model_ts_asc` on `test_results (model_key, ts_epoch)` (ascending reconcile replay without a temp sort; it also serves per-model recent-history queries). v33 drops `idx_results_provider_ts`, because no backend query filters or sorts `test_results` by provider. v34 (`drop_unused_indexes_again`) re-asserts that same idempotent drop, because v33 had been recorded before schema creation stopped recreating the index, so an affected database could carry the index again after a later boot.
-- **Migrations**: each pending migration runs its DML and its `schema_migrations` insert in one `BEGIN IMMEDIATE` transaction, rolling back both on failure. The destructive data migrations (v14, v18, v27) are marker-gated in `schema_migration_markers`, so a re-run cannot null values that later became meaningful.
-- **Counters**: `_counter_increments()` is the single definition for the runtime write path, archive/recompute, and startup reconcile. `total_tests` counts final result records only (retry attempts never count); `total_success` counts final records where `available` is true (reachable), regardless of benchmark completion.
+- **Migrations**: each pending migration runs its DML and its `schema_migrations` insert in one `BEGIN IMMEDIATE` transaction, rolling back both on failure. The destructive data migrations (v14, v18, v27) are marker-gated in `schema_migration_markers`, so a re-run cannot null values that later became meaningful. v35 adds the nullable `degraded_since` column; it applies on the next start, and startup derives it for legacy NULL rows from the newest result that is not a clean success (never from a successful benchmark).
+- **Counters**: `_counter_increments()` is the single definition for the runtime write path, archive/recompute, and startup reconcile. `total_tests` counts final result records only (retry attempts never count); `total_success` counts final records where `available` is true (reachable), regardless of benchmark completion. Both are lifetime values owned by the write path: retention deleting old rows and archive/reconcile never shrink them, and `reconcile_model_state()` computes them only when creating a state row that does not exist yet.
 
 ### Read vs write path
 
-- **Read (hot path)**: `/api/metrics` reads from `model_cache` (in-memory), ETag-cached, rebuilt when dirty.
+- **Read (hot path)**: `/api/metrics` reads from `model_cache` (in-memory), ETag-cached, rebuilt when dirty. Every response shape (collection entry, card chart, modal chart, history envelope) projects an archived model through `stats._status_projection()`: `status: "unknown"`, `archived: true`, optional `archived_by`, and no degradation/error metadata. Historical rows are returned unchanged — they are measurements, not current status.
+- **Query contract**: FastAPI is the only numeric query parser. The wrapper routes in `main.py` declare `Query(...)` types and bounds and pass typed values into `routes.py` handlers as explicit arguments, so a malformed or out-of-range number is a 422 with the shared `{"error": ...}` body. The handler itself owns only vocabulary and cross-field rules (bad enum, `view=health` without `test_type=health`, `since > until`, unknown sort key) and answers 400. Chart views come from `state.CHART_VIEWS` and history sort keys from `db.sort_keys()`; both are derived into the OpenAPI parameter descriptions rather than restated per layer.
 - **Read (cold path)**: Modal history/chart queries hit SQLite directly via `db.get_model_history()` (through `asyncio.to_thread`).
-- **Write**: `record_result_async()` updates `model_cache` first (append to `recent_history`, set status/epochs), then `_persist_record()` inserts the result and upserts `model_state` inside one `_write_transaction()` under `_write_lock`, then invalidates the ETag cache. A failed statement rolls back immediately; a cancelled write is drained before the cancellation propagates. `db.close()` takes the write lock so it cannot close under an in-flight write. Residual risk: rows still buffered in `WriteBatcher` at a hard kill (SIGKILL) are lost; graceful shutdown stops the batcher and drains the buffer.
+- **Write**: `record_result_async()` snapshots the cache entry, updates `model_cache` (append to `recent_history`, set status/epochs), then `_persist_record()` inserts the result and upserts `model_state` inside one `_write_transaction()` under `_write_lock`, and rolls the snapshot back if the durable write is refused. A failed statement rolls back immediately; a cancelled write is drained before the cancellation propagates. `db.close()` takes the write lock so it cannot close under an in-flight write. `WriteBatcher.add()` is three-state: `buffered` (accepted), `flush_now` (threshold reached), or `rejected` (appending would exceed `metrics.write_batch_max_pending`) — a rejected row falls through to a synchronous write instead of being lost, and `is_saturated()` makes the scheduler stop dispatching while the store cannot accept more. Residual risk: rows still buffered at a hard kill (SIGKILL) are lost; graceful shutdown stops the batcher and drains the buffer.
+- **Audit/probe writes**: `db_probe.insert_audit_result()` and `insert_probe_result()` use the same lock and transaction boundary as `insert_result`, so a failed statement never leaves a shared-connection transaction open for the next writer. `get_latest_audit_results()` reads the winning `(model_key, id)` per model first and decodes `suites_json` once per winner, instead of decoding it for every row.
 
 ## Config hot-reload
 

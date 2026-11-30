@@ -48,6 +48,36 @@ def test_date_picker_escape_runs_in_capture_phase():
     assert "document.removeEventListener('keydown', _dateRangeEscHandler, true)" in ranges
 
 
+def test_range_loading_state_is_visible_on_the_range_pills():
+    """Regression: `isRangeLoading()` was exported for tests only, so production
+    shipped a loading API with no visible consumer. The one surface is the pill
+    class (`button.chart-view-pill.loading` in index.html), toggled by the single
+    owner; the helper is gone rather than kept as a second state holder."""
+    ranges = _read("modal-ranges.js")
+    assert "isRangeLoading" not in ranges, "the test-only loading export came back"
+    assert "function _syncRangeLoading()" in ranges
+    assert "document.querySelectorAll('[data-range]')" in ranges
+    assert "btn.classList.toggle('loading'" in ranges
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert ".chart-view-pill.loading {" in index, "the loading surface has no visible style"
+
+
+def test_each_frontend_module_imports_a_dependency_once():
+    """Regression: modal.js imported './api.js' twice (two module records for
+    one dependency, and a second place to update)."""
+    offenders = {}
+    for path in sorted(JS.glob("*.js")):
+        deps = re.findall(
+            r"^import\b[^'\"]*?from\s+['\"](\.[^'\"]+)['\"]",
+            path.read_text(encoding="utf-8"), re.M | re.S,
+        )
+        duplicates = sorted({d for d in deps if deps.count(d) > 1})
+        if duplicates:
+            offenders[path.name] = duplicates
+    assert not offenders, f"more than one import statement for one dependency: {offenders}"
+    assert _read("modal.js").count("from './api.js'") == 1
+
+
 def test_document_assets_are_same_origin():
     """Regression: a jsdelivr font preload stayed behind after self-hosting Inter.
 
@@ -73,11 +103,11 @@ def test_document_meta_tags_are_unique():
 def test_csp_trusts_only_the_origin():
     """The policy must not name an origin the app never loads."""
     source = (ROOT / "backend" / "middleware.py").read_text(encoding="utf-8")
-    block = re.search(r"csp = \((.*?)\n                    \)", source, re.S).group(1)
+    block = re.search(r"def _csp\(nonce: str\) -> str:\n    return \((.*?)\n    \)", source, re.S).group(1)
     assert "https://" not in block, block
-    assert "script-src 'self' 'nonce-{nonce}';" in block
-    assert "font-src 'self';" in block
-    assert "object-src 'none';" in block
+    assert "script-src 'self' 'nonce-{nonce}'; " in block
+    assert "font-src 'self'; " in block
+    assert "object-src 'none'; " in block
 
 
 def test_modal_focus_trap_covers_open_date_range_popover(tmp_path):
@@ -660,3 +690,828 @@ def test_modal_chart_reinitializes_once_the_loader_is_ready():
     # Dead imports the linker flagged: neither is used by this module.
     assert "_applyCustomRange" not in modal
     assert "logError" not in modal
+
+
+# ── Provider rebuild: charts, deferred sections, and registry pruning ───────
+# Regression: `buildProviderSections()` destroyed every chart (including the open
+# modal's `_full` chart and cleared the map), never re-armed the provider
+# observer it had just disconnected (a provider added by a config reload kept its
+# skeleton cards forever), wrote deferred cards into a container captured before
+# its await, and left removed models in `state.metrics`/`_modelCaps`.
+
+_DOM_STUBS = {
+    "state.mjs": """
+export const state = {
+  models: [], metrics: {}, _modelMap: {}, providerOrder: [], providerSummaries: {},
+  providerUrls: {}, providerLogos: {}, providerTitles: {},
+  fetchedProviders: new Set(), _providerDataAt: {}, _modelCaps: null,
+  charts: {}, timeRanges: [], timeRangeDefaults: {}, colorThresholds: {},
+  healthInterval: 60, healthEnabled: true, benchmarkInterval: 3600,
+  auditEnabled: false, auditInterval: 21600,
+};
+export const LS = { COLLAPSED: 'mw_collapsed' };
+export function recalcCounts() {}
+export function setMetrics(metrics) {
+  for (const [k, v] of Object.entries(metrics || {})) state.metrics[k] = v;
+}
+""",
+    "utils.mjs": """
+export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
+export const esc = (v) => String(v ?? '');
+export const logError = () => {};
+export const logDebug = () => {};
+export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const chevronSVG = () => '';
+export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
+export const setClass = () => {};
+export const setText = () => {};
+""",
+    "format.mjs": """
+const s = (v) => String(v ?? '');
+export const tpsColor = () => ''; export const ttftColor = () => '';
+export const uptimeColor = () => ''; export const p99ItlColor = () => '';
+export const scoreColor = () => ''; export const trendArrow = () => '';
+export const trendColor = () => ''; export const trendDelta = () => '';
+export const fmtTps = s; export const fmtScore = s; export const fmtTTFT = s;
+export const fmtUptime = s; export const fmtSeconds = s; export const fmtMsCompact = s;
+export const timeAgo = () => ''; export const fmtContext = s; export const fmtCritical = (m, v, t) => t;
+export const STATUS_TEXT = { online: '', degraded: '', error: '', testing: '', unknown: '' };
+export const degradedDescHTML = () => ''; export const recordErrorText = () => '';
+export const freshnessTextCls = () => ''; export const fmtEventTime = () => '';
+export const fmtSince = () => ''; export const metricCellHTML = (o) => '<span>' + (o.valueHTML || '') + '</span>';
+""",
+    "help.mjs": "export const updateStatusLegend = () => {};\n",
+    "chart.mjs": """
+export const events = [];
+export const observeChart = (id, model) => events.push({ type: 'observe', id, model });
+export const unobserveChartsInContainer = () => {};
+export const initPendingChartsInContainer = () => {};
+export const disconnectLazyChartObserver = () => {};
+export const CARD_VIEWS = [];
+export const getCardView = () => 'speed';
+export const switchCardView = () => {};
+export const _fetchMetaClear = () => {};
+export const chartPhHTML = () => '';
+""",
+    "api.mjs": """
+export const calls = { metrics: [], info: 0 };
+export function fetchProviderMetrics(names) {
+  return new Promise((resolve) => calls.metrics.push({ names, resolve }));
+}
+export function fetchModelInfoCapabilities() { calls.info++; return Promise.resolve(null); }
+export async function fetchProviders() { return null; }
+""",
+    "tooltips.mjs": """
+export const registerTip = () => {};
+export const registerTextTip = () => {};
+""",
+    "filter.mjs": """
+export const applyFilter = () => {};
+export const invalidateFilterCache = () => {};
+""",
+}
+
+
+def _write_dom_harness(tmp_path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _DOM_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("dom.js")
+    for target in ("state", "utils", "format", "help", "chart", "api", "tooltips", "filter"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "dom.mjs").write_text(src, encoding="utf-8")
+
+
+_DOM_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const tick = () => new Promise((r) => setImmediate(r));
+const makeClassList = () => {
+  const s = new Set();
+  return { add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c), toggle() {} };
+};
+const makeEl = (extra = {}) => ({
+  className: '', innerHTML: '', isConnected: true, dataset: {}, style: {},
+  classList: makeClassList(),
+  setAttribute() {}, removeAttribute() {}, addEventListener() {}, remove() { this.isConnected = false; },
+  querySelector: () => null, querySelectorAll: () => [], contains: () => false,
+  getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0 }),
+  ...extra,
+});
+const makeContent = (id) => {
+  const grid = makeEl({ dataset: {} });
+  return makeEl({ id, querySelector: (sel) => (sel === '.grid' ? grid : null), _grid: grid });
+};
+const makeSection = (slugId, content) => makeEl({
+  dataset: { providerSlug: slugId },
+  closest(sel) { return sel === '.provider-section' ? this : null; },
+  querySelector: (sel) => (sel === '.provider-content' ? content : null),
+});
+const byId = new Map();
+let sections = [];
+const observers = [];
+globalThis.__sections = (list) => { sections = list; };
+globalThis.__observers = observers;
+globalThis.__byId = byId;
+globalThis.IntersectionObserver = class {
+  constructor(cb, opts) { this.cb = cb; this.opts = opts; this.observed = []; observers.push(this); }
+  observe(el) { this.observed.push(el); }
+  unobserve(el) { this.observed = this.observed.filter((x) => x !== el); }
+  disconnect() { this.observed = []; }
+};
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.window = { innerWidth: 1280, addEventListener() {}, removeEventListener() {} };
+globalThis.document = {
+  getElementById: (id) => byId.get(id) ?? null,
+  querySelectorAll: (sel) => (sel === '.provider-section' ? sections : []),
+  querySelector: () => null,
+  createElement: () => makeEl(),
+  addEventListener() {}, removeEventListener() {},
+  body: { appendChild() {} },
+  documentElement: { classList: makeClassList(), style: { setProperty() {} } },
+  head: { appendChild() {} },
+};
+globalThis.__makeEl = makeEl;
+globalThis.__makeContent = makeContent;
+globalThis.__makeSection = makeSection;
+"""
+
+
+# ── The schedule header never invents a backend interval ─────────────────────
+# Regression: state.js seeded the four intervals with copies of app.yaml values
+# and renderSchedule()/modalCheckLineHTML() re-defaulted with `|| 3600`, so a
+# failed /api/config still asserted "Bench: 1h" — a number the server never had.
+
+_SCHEDULE_STUBS = {
+    **_DOM_STUBS,
+    "utils.mjs": _DOM_STUBS["utils.mjs"] + "export const _EPHEMERAL = [];\n",
+}
+
+
+def test_schedule_header_renders_config_values_only(tmp_path):
+    state_src = _read("state.js")
+    dom_src = _read("dom.js")
+    for field in ("health", "benchmark", "audit", "probe"):
+        assert not re.search(rf"{field}Interval:\s*\d", state_src), \
+            f"state.js seeds the backend's {field} interval"
+        if field != "probe":
+            assert not re.search(rf"state\.{field}Interval\s*\|\|", dom_src), \
+                f"dom.js fabricates a {field} interval before /api/config lands"
+
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _SCHEDULE_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    (tmp_path / "state.mjs").write_text(
+        state_src.replace("'./utils.js'", "'./stubs/utils.mjs'"), encoding="utf-8")
+    dom_src = dom_src.replace("'./state.js'", "'./state.mjs'")
+    for target in ("utils", "format", "help", "chart", "api", "tooltips", "filter"):
+        dom_src = dom_src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "dom.mjs").write_text(dom_src, encoding="utf-8")
+
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const el = { innerHTML: '' };
+globalThis.document = { getElementById: (id) => (id === 'schedule-info' ? el : null) };
+const D = await import('./dom.mjs');
+const S = await import('./state.mjs');
+
+// Before /api/config the header must not claim any cadence.
+S.state.benchmarkInterval = null;
+S.state.healthInterval = null;
+S.state.auditInterval = null;
+D.renderSchedule();
+assert.ok(!/\d/.test(el.innerHTML), `the header invented an interval with no config: ${el.innerHTML}`);
+assert.ok(el.innerHTML.includes('Bench'), 'the bench slot must stay visible as unknown');
+
+// After /api/config the claim is exactly the shipped value.
+S.applyConfig({ benchmark_interval_seconds: 10800, health_interval_seconds: 60, health_enabled: true });
+D.renderSchedule();
+assert.ok(el.innerHTML.includes('Bench: 10800'), el.innerHTML);
+assert.ok(el.innerHTML.includes('Health: 60'), el.innerHTML);
+assert.ok(!/Bench: 1h|Bench: 3600/.test(el.innerHTML), `a fabricated 1h claim came back: ${el.innerHTML}`);
+console.log('schedule header ok');
+""")
+
+
+def test_provider_rebuild_preserves_the_open_modal_chart(tmp_path):
+    """A config reload rebuilt the sections while the modal was open and
+    destroyed its `_full` chart with no path to re-create it."""
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const sectionEl = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', sectionEl);
+globalThis.__sections([]);
+
+const destroyed = [];
+S.state.charts = {
+  'modal-chart': { _full: true, destroy() { destroyed.push('modal-chart'); } },
+  'chart-card': { _full: false, destroy() { destroyed.push('chart-card'); } },
+};
+D.buildProviderSections();
+assert.deepEqual(destroyed, ['chart-card'], 'the rebuild destroyed the wrong charts: ' + destroyed);
+assert.ok(S.state.charts['modal-chart'], 'the open modal chart was dropped from state.charts');
+assert.equal('chart-card' in S.state.charts, false, 'a destroyed card chart stayed in state.charts');
+console.log('modal chart survival ok');
+""")
+
+
+def test_provider_rebuild_reobserves_and_fetches_a_deferred_section(tmp_path):
+    """`initScrollObserver` was only called once at init; a rebuild replaced the
+    section elements, so a new provider stayed on skeleton cards. The deferred
+    fetch also wrote into the container captured before its await."""
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const A = await import('./stubs/api.mjs');
+const U = await import('./stubs/utils.mjs');
+
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+S.state.models = [{ id: 'New::m1', provider: 'NewProv', model_id: 'm1', name: 'M1' }];
+S.state.providerOrder = ['NewProv'];
+S.state.metrics = {};
+S.state._modelCaps = {};
+S.state.fetchedProviders = new Set();
+
+const ps = U.slug('NewProv');
+const content = globalThis.__makeContent(`content-${ps}`);
+globalThis.__byId.set(`content-${ps}`, content);
+// The DOM this rebuild is about to create:
+const builtSection = globalThis.__makeSection(ps, content);
+globalThis.__sections([builtSection]);
+
+D.buildProviderSections();
+assert.ok(container.innerHTML.includes('skeleton-card'), 'the new provider did not render deferred cards');
+const obs = globalThis.__observers[globalThis.__observers.length - 1];
+assert.ok(obs, 'buildProviderSections did not re-arm the provider observer');
+assert.equal(obs.observed.length, 1, 'the deferred provider section was not observed');
+
+// Scroll it into view: it must issue a metrics request for that provider.
+obs.cb([{ isIntersecting: true, target: builtSection }]);
+assert.deepEqual(A.calls.metrics.map((c) => c.names), [['NewProv']],
+  'no metrics fetch was issued for the deferred provider');
+
+// A rebuild lands mid-fetch: the old container is detached and the cards must
+// go to the new one.
+const stale = content;
+const fresh = globalThis.__makeContent(`content-${ps}`);
+globalThis.__byId.set(`content-${ps}`, fresh);
+A.calls.metrics[0].resolve({ 'New::m1': { status: 'online', last_test: { success: true } } });
+await tick();
+
+assert.ok(fresh._grid.innerHTML.includes('New::m1'), 'cards were not rendered into the current container');
+assert.equal(stale._grid.innerHTML, '', 'cards were written into the detached container');
+assert.ok(S.state.fetchedProviders.has('NewProv'), 'the provider was not marked fetched');
+assert.ok(S.state._providerDataAt.NewProv, 'the provider data timestamp was not stored');
+console.log('deferred provider fetch ok');
+""")
+
+
+def test_provider_registry_prune_drops_removed_models(tmp_path):
+    """`setMetrics`/`applyProvidersData` only merged, so a model removed by a
+    config change kept its metrics, capabilities, and fetch bookkeeping."""
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+
+S.state.providerOrder = ['A', 'Gone'];
+S.state.models = [];
+S.state._modelMap = {};
+S.state.metrics = { 'A::m1': { status: 'online' }, 'Gone::x': { status: 'online' } };
+S.state._modelCaps = { 'A::m1': { supports_tools: true }, 'Gone::x': { supports_tools: true } };
+S.state.fetchedProviders = new Set(['A', 'Gone']);
+S.state._providerDataAt = { A: 1, Gone: 2 };
+
+D.applyProvidersData({
+  A: { api_url: 'https://a.test', models: [{ id: 'A::m1', provider: 'A', model_id: 'm1', name: 'M1' }] },
+});
+
+assert.deepEqual(Object.keys(S.state.metrics), ['A::m1'], 'removed metrics survived the registry rebuild');
+assert.deepEqual(Object.keys(S.state._modelCaps), ['A::m1'], 'removed capabilities survived the rebuild');
+assert.equal(S.state.fetchedProviders.has('Gone'), false, 'a removed provider stayed marked fetched');
+assert.equal('Gone' in S.state._providerDataAt, false, 'a removed provider kept its fetch timestamp');
+console.log('registry prune ok');
+""")
+
+
+# ── History sequence: monotonic, and an old open cannot repaint the table ───
+
+def test_history_sequence_is_monotonic_across_modal_opens(tmp_path):
+    """Regression: `resetHistoryState()` set `_histSeq = 0`, so the first request
+    of a reopen reused the sequence of an in-flight request from the previous
+    open; the stale page then overwrote the new rows, sort, and has_more."""
+    history = _read("modal-history.js")
+    reset_block = re.search(r"export function resetHistoryState\(\) \{(.*?)\n\}", history, re.S).group(1)
+    assert "_histSeq = " not in reset_block, "resetHistoryState rewinds the monotonic history sequence"
+    assert "if (!data || _openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;" in history
+    assert "export function resetHistoryForOpen() {\n  _openGen++;" in history
+
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+globalThis.__fetches = [];
+globalThis.fetch = (url) => new Promise((resolve) => globalThis.__fetches.push({ url, resolve }));
+const tick = () => new Promise((r) => setImmediate(r));
+const H = await import('./modal-history.mjs');
+const R = await import('./stubs/modal-ranges.mjs');
+const last = () => globalThis.__fetches[globalThis.__fetches.length - 1];
+const reply = (f, body) => f.resolve({ ok: true, json: async () => body });
+const ts = () => H.getBenchmarkHistory().map((r) => r.ts_epoch);
+
+// A close/reopen of the SAME model must never let the old request render, even
+// when it resolves last (the reported 3 s vs 0.8 s ordering).
+H.setOpenModelKey('P::m');
+R.__setRange(1000, null);
+H._fetchInitialHistory('P::m');
+const stale = last();
+H.resetHistoryState();          // closeModal
+H.setOpenModelKey('P::m');
+H.resetHistoryForOpen();        // openModal
+R.__setRange(2000, null);
+H._fetchInitialHistory('P::m');
+const fresh = last();
+assert.notEqual(stale, fresh);
+
+reply(fresh, { has_more: false, history: [{ ts_epoch: 9001, success: true }] });
+await tick();
+assert.deepEqual(ts(), [9001]);
+
+reply(stale, { has_more: true, history: [{ ts_epoch: 5001, success: true }, { ts_epoch: 5002, success: true }] });
+await tick();
+assert.deepEqual(ts(), [9001], 'a superseded response from the previous open repainted the table');
+assert.equal(H._loadMoreHTML('tr'), '', 'the stale page re-enabled pagination');
+
+// The sequence itself never decreases: a request started before a bare
+// resetHistoryState() (same open generation) must still be superseded by the
+// next one, which only holds if the counter kept rising.
+H.setOpenModelKey('P::m');
+H._fetchInitialHistory('P::m');
+const beforeReset = last();
+H.resetHistoryState();
+H.setOpenModelKey('P::m');
+H._fetchInitialHistory('P::m');
+const afterReset = last();
+reply(afterReset, { has_more: false, history: [{ ts_epoch: 7777, success: true }] });
+await tick();
+reply(beforeReset, { has_more: false, history: [{ ts_epoch: 6666, success: true }] });
+await tick();
+assert.deepEqual(ts(), [7777], 'the history sequence restarted and accepted an older request');
+console.log('history sequence ok');
+""")
+
+
+# ── The modal opens at the top of the new model's body ─────────────────────
+
+def test_open_modal_resets_the_scroll_container():
+    """Regression: `#modal-scroll` is static markup, so opening another model
+    kept the previous offset (the new modal opened scrolled to the bottom)."""
+    modal = _read("modal.js")
+    assert "function _resetModalScroll()" in modal
+    assert "const ms = document.getElementById('modal-scroll');\n  if (ms) ms.scrollTop = 0;" in modal
+    assert modal.count("scrollTop = 0") == 1, "the scroll reset must have one owner"
+    open_block = re.search(r"export function openModal\(key\) \{(.*?)\n\}", modal, re.S).group(1)
+    assert open_block.count("_resetModalScroll();") == 2, \
+        "openModal must reset the scroll after the body rebuild and after the deferred history slot"
+
+
+# ── Closed surfaces leave the tab order and the accessibility tree ──────────
+# Regression: `#help-panel` was hidden only by an off-screen transform, so while
+# closed it still published `aria-modal="true"` and kept six controls tabbable;
+# `collapsibleHTML` height-clipped closed accordions with no aria-hidden/inert,
+# so screen readers read them as visible and their controls stayed reachable.
+
+def _rule_bodies(selector: str) -> list[str]:
+    import test_design_tokens as design
+
+    return [
+        body
+        for _context, rule_selector, body in design._style_rules(
+            (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+        )
+        if rule_selector == selector
+    ]
+
+
+_HELP_STUBS = {
+    "format.mjs": """
+export const tierScaleHTML = () => '';
+export const FRESHNESS_TIERS = [];
+export const TIER_DOT_BG = {};
+export const STATUS_DOT = { online: '', degraded: '', error: '', testing: '', unknown: '' };
+""",
+    "state.mjs": """
+export const state = { colorThresholds: null };
+export const _NOTIF_OPTS = [];
+""",
+}
+
+_HELP_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const makeClassList = () => {
+  const s = new Set();
+  return {
+    add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c),
+    toggle: (c, on) => { if (on === undefined) { s.has(c) ? s.delete(c) : s.add(c); } else if (on) { s.add(c); } else { s.delete(c); } },
+  };
+};
+const makeEl = (extra = {}) => ({
+  dataset: {}, attributes: {}, hidden: false, style: {}, className: '', innerHTML: '',
+  classList: makeClassList(), focused: false, offsetParent: {}, offsetWidth: 100,
+  setAttribute(k, v) { this.attributes[k] = String(v); },
+  getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+  removeAttribute(k) { delete this.attributes[k]; },
+  addEventListener(t, h) { (this.handlers ||= {}); (this.handlers[t] ||= []).push(h); },
+  removeEventListener() {},
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  focus() { this.focused = true; },
+  getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0 }),
+  ...extra,
+});
+const fire = (el, type, event = {}) => {
+  const handlers = (el.handlers || {})[type] || [];
+  assert.ok(handlers.length, `no ${type} handler was registered`);
+  for (const h of handlers) h({ target: el, preventDefault() {}, stopPropagation() {}, ...event });
+};
+const panel = makeEl();
+const closeBtn = makeEl();
+const helpBtn = makeEl();
+const backdrop = makeEl({ classList: makeClassList() });
+const tabs = [
+  makeEl({ dataset: { tab: 'legend' } }),
+  makeEl({ dataset: { tab: 'glossary' } }),
+];
+tabs[0].setAttribute('aria-selected', 'true');
+tabs[1].setAttribute('aria-selected', 'false');
+const tabPanels = [
+  makeEl({ id: 'help-tab-legend' }),
+  makeEl({ id: 'help-tab-glossary' }),
+  ];
+tabPanels[1].hidden = true;
+panel.querySelectorAll = (sel) => {
+  if (sel === '.help-tab') return tabs;
+  if (sel === '.help-tab-content') return tabPanels;
+  return [];
+};
+panel.querySelector = (sel) => (sel === '.help-close-btn' ? closeBtn : null);
+const byId = new Map([
+  ['help-panel', panel], ['help-btn', helpBtn], ['help-backdrop', backdrop],
+]);
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {},
+  getElementById: (id) => byId.get(id) ?? null,
+  querySelector: () => null, querySelectorAll: () => [],
+  body: { classList: makeClassList(), appendChild() {} },
+  activeElement: null,
+};
+globalThis.window = { innerWidth: 1280, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+"""
+
+
+def _write_help_harness(tmp_path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _HELP_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    # utils.js is the real collapsible owner (a leaf module), so the accordion
+    # semantics are exercised as code rather than as a string match.
+    (tmp_path / "utils.js").write_text(_read("utils.js"), encoding="utf-8")
+    src = _read("help.js")
+    for target in ("format", "state"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "help.mjs").write_text(src, encoding="utf-8")
+
+
+def test_help_panel_closed_state_removes_dialog_semantics_and_tab_stops(tmp_path):
+    """The panel's DOM and visual state are owned by help.js; both must agree."""
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    panel_tag = re.search(r"<div id=\"help-panel\"[^>]*>", index).group(0)
+    assert 'hidden' in panel_tag, "the closed panel must start hidden"
+    assert 'inert' in panel_tag, "the closed panel must start inert"
+    assert 'aria-hidden="true"' in panel_tag, "the closed panel must start aria-hidden"
+    assert "aria-modal" not in panel_tag, "a closed panel must not publish aria-modal"
+    assert _rule_bodies("#help-panel[hidden]"), "index.html must define #help-panel[hidden]"
+
+    help_js = _read("help.js")
+    assert "panel.setAttribute('aria-modal', 'true')" in help_js
+    assert "panel.removeAttribute('inert')" in help_js
+    assert "panel.removeAttribute('aria-hidden')" in help_js
+    assert "panel.setAttribute('inert', '')" in help_js
+    assert "panel.setAttribute('aria-hidden', 'true')" in help_js
+    assert "panel.hidden = true;" in help_js
+    assert "panel.addEventListener('transitionend', _onPanelTransitionEnd)" in help_js
+    assert "setTimeout(_finishClose, _CLOSE_FALLBACK_MS)" in help_js
+
+    _write_help_harness(tmp_path)
+    _run_plain_node(tmp_path, _HELP_PRELUDE + r"""
+const H = await import('./help.mjs');
+H.initHelpPanel();
+assert.equal(panel.hidden, false, 'the static markup hidden flag is the initial state');
+
+// Closed -> opening removes every closed-state declaration before the slide.
+H.closeHelpPanel();                       // no-op while closed: never opened yet
+assert.equal(H.isHelpPanelOpen(), false);
+fire(helpBtn, 'click');
+assert.equal(H.isHelpPanelOpen(), true, 'the help button did not open the panel');
+assert.equal(panel.hidden, false, 'open panel is still hidden');
+assert.equal(panel.getAttribute('inert'), null, 'open panel is still inert');
+assert.equal(panel.getAttribute('aria-hidden'), null, 'open panel is still aria-hidden');
+assert.equal(panel.getAttribute('aria-modal'), 'true', 'open panel lost aria-modal');
+assert.ok(panel.classList.contains('open'), 'the slide class was not applied');
+
+// Open -> closing drops the dialog semantics and tab stops immediately, then
+// removes the box once the slide is over.
+fire(panel, 'click', { target: { closest: (sel) => (sel === '.help-close-btn' ? closeBtn : null) } });
+assert.equal(H.isHelpPanelOpen(), false);
+assert.equal(panel.getAttribute('aria-modal'), null, 'closed panel still publishes aria-modal');
+assert.equal(panel.getAttribute('inert'), '', 'closed panel is not inert during/after close');
+assert.equal(panel.getAttribute('aria-hidden'), 'true', 'closed panel is not aria-hidden');
+assert.equal(panel.hidden, false, 'hidden must wait for the slide to finish');
+await new Promise((r) => setTimeout(r, 360));
+assert.equal(panel.hidden, true, 'the fallback timer did not remove the closed box');
+
+// Reopening after the close restores everything.
+fire(helpBtn, 'click');
+assert.equal(panel.hidden, false);
+assert.equal(panel.getAttribute('inert'), null);
+assert.equal(panel.getAttribute('aria-hidden'), null);
+assert.equal(panel.getAttribute('aria-modal'), 'true');
+console.log('help panel lifecycle ok');
+""")
+
+
+_ACCORDION_STUB = r"""
+const makeEl = (extra = {}) => ({
+  dataset: {}, attributes: {},
+  setAttribute(k, v) { this.attributes[k] = String(v); },
+  getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+  removeAttribute(k) { delete this.attributes[k]; },
+  ...extra,
+});
+"""
+
+
+def test_collapsed_accordion_bodies_leave_the_accessibility_tree(tmp_path):
+    """A 0fr grid clips the box but not the tab order or the a11y tree."""
+    utils = _read("utils.js")
+    assert 'aria-hidden="true" inert' in utils, "closed bodies must carry aria-hidden + inert"
+    assert "body.removeAttribute('inert')" in utils
+    assert "body.removeAttribute('aria-hidden')" in utils
+    assert "body.setAttribute('inert', '')" in utils
+    assert "body.setAttribute('aria-hidden', 'true')" in utils
+    # help.js used to re-implement the collapse and only flip data-state.
+    help_js = _read("help.js")
+    toggle_block = re.search(r"function _toggleSection\(sectionId\) \{(.*?)\n\}", help_js, re.S).group(1)
+    assert "toggleCollapsible(btn)" in toggle_block
+    assert not re.search(r"\.dataset\.state\s*=(?!=)", toggle_block), (
+        "help.js must not re-implement the collapse owner"
+    )
+
+    (tmp_path / "utils.js").write_text(utils, encoding="utf-8")
+    _run_plain_node(tmp_path, _BROWSER_STUB + _ACCORDION_STUB + r"""
+const U = await import('./utils.js');
+const bodyTag = (html) => html.match(/<div class="acc-body"[^>]*>/)[0];
+const closed = U.collapsibleHTML({ id: 'x', title: 'T', bodyHTML: '<a href="#x">go</a>', open: false });
+assert.match(bodyTag(closed), /aria-hidden="true"/, closed);
+assert.match(bodyTag(closed), /\binert\b/, 'a closed body must be inert');
+const opened = U.collapsibleHTML({ id: 'x', title: 'T', bodyHTML: '<a href="#x">go</a>', open: true });
+assert.ok(!/aria-hidden|inert/.test(bodyTag(opened)), 'an open body must stay exposed: ' + bodyTag(opened));
+assert.match(bodyTag(opened), /data-state="open"/);
+
+const body = makeEl({ dataset: { state: 'closed' } });
+body.setAttribute('aria-hidden', 'true');
+body.setAttribute('inert', '');
+const btn = makeEl({ dataset: { state: 'closed' }, nextElementSibling: body });
+assert.equal(U.toggleCollapsible(btn), true);
+assert.equal(btn.getAttribute('aria-expanded'), 'true');
+assert.equal(body.dataset.state, 'open');
+assert.equal(body.getAttribute('inert'), null, 'opening left the body inert');
+assert.equal(body.getAttribute('aria-hidden'), null, 'opening left the body aria-hidden');
+assert.equal(U.toggleCollapsible(btn), false);
+assert.equal(btn.getAttribute('aria-expanded'), 'false');
+assert.equal(body.dataset.state, 'closed');
+assert.equal(body.getAttribute('inert'), '', 'closing did not make the body inert');
+assert.equal(body.getAttribute('aria-hidden'), 'true', 'closing left the body in the a11y tree');
+console.log('accordion semantics ok');
+""")
+
+
+def _tag_attributes(tag: str) -> dict[str, str]:
+    attrs = dict(re.findall(r'([\w:-]+)="([^"]*)"', tag))
+    for boolean in ("hidden", "inert", "disabled"):
+        if re.search(rf"\s{boolean}(?=[\s/>])", tag):
+            attrs[boolean] = ""
+    return attrs
+
+
+def test_help_tabs_follow_the_tabs_pattern(tmp_path):
+    """Regression: Legend/Glossary were class-only buttons with no selected state."""
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert re.search(r'<div class="help-tab-bar"[^>]*role="tablist"', index), "missing tablist"
+    tab_tags = re.findall(r"<button[^>]*\bclass=\"help-tab[^\"]*\"[^>]*>", index)
+    assert len(tab_tags) == 2, tab_tags
+    tabs = [_tag_attributes(tag) for tag in tab_tags]
+    for tab in tabs:
+        assert tab.get("role") == "tab"
+        assert tab.get("aria-controls") in ("help-tab-legend", "help-tab-glossary")
+        assert tab.get("aria-selected") in ("true", "false")
+        assert tab.get("tabindex") in ("0", "-1")
+    assert [t["aria-selected"] for t in tabs] == ["true", "false"], "exactly one tab starts selected"
+
+    panel_tags = re.findall(r'<div id="(help-tab-(?:legend|glossary))"[^>]*>', index)
+    assert len(panel_tags) == 2
+    controls = {t["aria-controls"] for t in tabs}
+    panels: dict[str, dict[str, str]] = {}
+    for panel_id in re.findall(r'id="(help-tab-(?:legend|glossary))"', index):
+        tag = re.search(rf'<div id="{panel_id}"[^>]*>', index).group(0)
+        panels[panel_id] = _tag_attributes(tag)
+        assert panels[panel_id].get("role") == "tabpanel"
+        assert panels[panel_id].get("aria-labelledby") in {t["id"] for t in tabs}
+        assert panels[panel_id].get("tabindex") == "0"
+    assert controls == set(panels), f"aria-controls does not resolve: {controls} vs {set(panels)}"
+    assert [("hidden" in panels[p]) for p in ("help-tab-legend", "help-tab-glossary")] == [False, True]
+    assert _rule_bodies(".help-tab-content[hidden]"), "a hidden tabpanel needs an explicit display rule"
+
+    help_js = _read("help.js")
+    assert "b.setAttribute('aria-selected', String(on))" in help_js
+    assert "b.setAttribute('tabindex', on ? '0' : '-1')" in help_js
+    assert "c.hidden = !on" in help_js
+    assert "e.key === 'ArrowRight'" in help_js and "e.key === 'Home'" in help_js and "e.key === 'End'" in help_js
+
+    _write_help_harness(tmp_path)
+    _run_plain_node(tmp_path, _HELP_PRELUDE + r"""
+const H = await import('./help.mjs');
+H.initHelpPanel();
+const selected = () => tabs.filter((t) => t.getAttribute('aria-selected') === 'true');
+assert.equal(selected().length, 1);
+assert.equal(tabs[0].getAttribute('tabindex'), '0');
+assert.equal(tabs[1].getAttribute('tabindex'), '-1');
+
+fire(tabs[1], 'click');
+assert.deepEqual(selected(), [tabs[1]], 'the clicked tab is not the only selected one');
+assert.equal(tabs[1].getAttribute('tabindex'), '0');
+assert.equal(tabs[0].getAttribute('tabindex'), '-1');
+assert.equal(tabPanels[1].hidden, false, 'the selected tabpanel is hidden');
+assert.equal(tabPanels[0].hidden, true, 'the inactive tabpanel is still exposed');
+
+let prevented = 0;
+fire(tabs[1], 'keydown', { key: 'ArrowRight', preventDefault: () => { prevented++; } });
+assert.equal(prevented, 1, 'ArrowRight was not handled');
+assert.deepEqual(selected(), [tabs[0]], 'ArrowRight did not wrap to the first tab');
+assert.equal(tabs[0].focused, true, 'the newly selected tab was not focused');
+
+fire(tabs[0], 'keydown', { key: 'End', preventDefault() {} });
+assert.deepEqual(selected(), [tabs[1]]);
+fire(tabs[1], 'keydown', { key: 'Home', preventDefault() {} });
+assert.deepEqual(selected(), [tabs[0]]);
+fire(tabs[0], 'keydown', { key: 'ArrowLeft', preventDefault() {} });
+assert.deepEqual(selected(), [tabs[1]], 'ArrowLeft did not wrap to the last tab');
+
+fire(tabs[0], 'keydown', { key: 'Tab', preventDefault() {} });
+assert.deepEqual(selected(), [tabs[1]], 'unhandled keys must not change the tab');
+console.log('help tabs ok');
+""")
+
+
+_MODAL_STUBS = {
+    "state.mjs": """
+export const state = { providerLogos: {}, providerUrls: {}, providerTitles: {}, metrics: {}, models: [], _modelCaps: null, charts: {} };
+export const LS = {};
+""",
+    "utils.mjs": """
+export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
+export const esc = (v) => String(v ?? '');
+export const logWarn = () => {}; export const logDebug = () => {}; export const logTag = (...a) => a.join(' ');
+export const collapsibleHTML = () => ''; export const toggleCollapsible = () => true;
+export const BP_SM = 640; export const kvRow = () => ''; export const kvSep = () => ''; export const kvGrids = () => '';
+export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
+export const trapTabIn = () => false;
+""",
+    "format.mjs": """
+const s = (v) => String(v ?? '');
+export const _tierColor = () => ''; export const tpsColor = () => ''; export const ttftColor = () => '';
+export const uptimeColor = () => ''; export const p99ItlColor = () => ''; export const tailColor = () => '';
+export const batchingColor = () => ''; export const stallColor = () => '';
+export const fmtNum = s; export const fmtTps = s; export const fmtTTFT = s; export const fmtUptime = s;
+export const fmtTail = s; export const fmtBatching = s; export const fmtCritical = (m, v, t) => t;
+export const fmtMsCompact = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
+export const fmtEventTime = s; export const timeAgo = s; export const STATUS_TEXT = {};
+export const recordErrorText = () => ''; export const degradedDescHTML = () => '';
+export const metricCellHTML = () => ''; export const moeDetail = () => '';
+""",
+    "chart.mjs": """
+export const _loadChartJS = () => Promise.resolve(); export const initChart = () => {}; export const updateChartView = () => {};
+export const CHART_VIEWS = []; export const clearModelChartCache = () => {}; export const chartPhHTML = () => '';
+export const reportChartLoadFailure = () => {};
+""",
+    "dom.mjs": """
+export const cardBadges = () => ''; export const reliableIndicator = () => ''; export const modalCheckLineHTML = () => '';
+export const providerName = (p) => '<span>' + p + '</span>'; export const _statusMessage = () => '';
+export const _eventTimestamp = () => null; export const _healthErrorIfNewer = () => null;
+export const statusDecorState = () => ''; export const applyStatusDecor = () => {};
+""",
+    "api.mjs": """
+export const api = () => Promise.resolve(null); export const fetchModelInfoDetail = () => Promise.resolve(null);
+export const HISTORY_PAGE_SIZE = 50;
+""",
+    "tooltips.mjs": "export const registerTextTip = () => {}; export const clearTips = () => {};\n",
+    "modal-ranges.mjs": """
+export const _sinceForRange = () => null; export const _rangeLabel = () => ''; export const _updateRangeUI = () => {};
+export const _rangePillsHTML = () => ''; export const _applyChartRange = () => {};
+export const _fetchForRange = () => {}; export const _fetchHealthForRange = () => {}; export const _updateChartViewUI = () => {};
+export const _toggleDateRangePicker = () => {}; export const _isRangeEligible = () => true;
+export const _isHistoryRangeEligible = () => true; export const isDateRangePopoverOpen = () => false;
+export const getDateRangePopover = () => null;
+export const setHistFetchFn = () => {}; export const setModalBucketsFn = () => {}; export const setModalInfoHTMLFn = () => {};
+export const setOpenModelKey = () => {}; export const setHealthBuckets = () => {};
+export const getHealthBuckets = () => null; export const getHistSince = () => null; export const getHistUntil = () => null;
+export const getChartSince = () => null; export const getTimeRange = () => '1h';
+export const resetRangeState = () => {}; export const initRangeStateForOpen = () => {}; export const defaultRangeKeys = () => ({});
+""",
+    "modal-history.mjs": """
+export const _historyRowsHTML = () => ''; export const _renderSortedData = () => {}; export const _bindSortHeaders = () => {};
+export const _updateSortHeaders = () => {}; export const _fetchInitialHistory = () => {}; export const _bindAccordionToggles = () => {};
+export const _bindDaySepClicks = () => {}; export const _measureTheadHeight = () => {}; export const _showTier2 = () => {};
+export const _headerHTML = () => ''; export const _accordionItems = () => ''; export const _activeHistory = () => [];
+export const BENCH_COLS = []; export const setOpenModelKey = () => {}; export const prependHistoryRecord = () => {};
+export const resetHistoryState = () => {}; export const resetHistoryForOpen = () => {}; export const _syncHistoryOrder = () => {};
+export const getHistoryTab = () => 'benchmark'; export const _setHistoryTab = () => {};
+export const getBenchmarkHistory = () => []; export const getHealthTableRows = () => [];
+""",
+}
+
+_MODAL_TARGETS = ("state", "utils", "format", "chart", "dom", "api", "tooltips", "modal-ranges", "modal-history")
+
+
+def _write_modal_harness(tmp_path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _MODAL_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("modal.js")
+    for target in _MODAL_TARGETS:
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "modal.mjs").write_text(src, encoding="utf-8")
+
+
+def test_modal_title_is_phrasing_content_with_one_separator(tmp_path):
+    """A <div> inside the <h2> was invalid and the name ran the parts together."""
+    modal = _read("modal.js")
+    title_block = re.search(r"(?:export )?function _modalTitleHTML\(entry\) \{(.*?)\n\}", modal, re.S).group(1)
+    assert "<div" not in title_block, "_modalTitleHTML still emits a block element"
+    assert 'class="visually-hidden">model id: ' in title_block, "the model id needs its one separator label"
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert re.search(r'<h2 id="modal-title"', index), "#modal-title must stay a heading"
+    assert _rule_bodies(".visually-hidden"), "index.html must own the visually-hidden rule"
+    assert "titleEl.innerHTML = _modalTitleHTML(entry);" in modal
+    assert "setHTML(document.getElementById('modal-title'), _modalTitleHTML(entry));" in modal
+
+    _write_modal_harness(tmp_path)
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.window = { innerWidth: 1280, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {}, getElementById: () => null, querySelector: () => null,
+  querySelectorAll: () => [], createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, setAttribute() {} }),
+  body: { appendChild() {} },
+};
+globalThis.localStorage = { getItem: () => null, setItem() {} };
+const M = await import('./modal.mjs');
+const html = M._modalTitleHTML({ provider: 'Prov', name: 'Flash', model_id: 'deepseek-v4.1-flash' });
+const tags = [...html.matchAll(/<\/?([a-zA-Z][\w-]*)/g)].map((m) => m[1].toLowerCase());
+const block = [...new Set(tags)].filter((t) => !['span', 'a', 'img', 'svg', 'path'].includes(t));
+assert.deepEqual(block, [], 'heading content is not phrasing-only: ' + block);
+const text = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+assert.ok(text.endsWith('Flash model id: deepseek-v4.1-flash'), 'accessible name: ' + text);
+assert.ok(!text.includes('Flashdeepseek'), 'the display name and model id ran together: ' + text);
+assert.equal((text.match(/model id:/g) || []).length, 1, 'the name has more than one separator: ' + text);
+console.log('modal title ok');
+""")
+
+
+def test_toast_dismiss_meets_the_24px_target():
+    """WCAG 2.2 target size: the dismiss glyph was ~14x16 CSS px."""
+    bodies = _rule_bodies(".toast-dismiss")
+    assert len(bodies) >= 2, "expected the base rule and the mobile override"
+    base = next((body for body in bodies if "font-size" in body), None)
+    assert base, "the .toast-dismiss base rule is missing"
+    for prop in ("min-width", "min-height"):
+        match = re.search(rf"{prop}:\s*(\d+)px", base)
+        assert match, f".toast-dismiss has no {prop}"
+        assert int(match.group(1)) >= 24, f".toast-dismiss {prop} is below 24px"
+    assert re.search(r"display:\s*flex", base)
+    assert re.search(r"align-items:\s*center", base)
+    assert re.search(r"justify-content:\s*center", base)
+    for body in bodies:
+        if body is base:
+            continue
+        assert not re.search(r"(?:^|[;{])\s*(?:min-)?(?:width|height)\s*:", body), (
+            "a responsive override must not shrink the dismiss target"
+        )

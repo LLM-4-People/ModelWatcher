@@ -14,7 +14,7 @@ from fastapi import Request
 
 import backend.db_push as db_push
 import backend.push_service as push_service
-from backend.http_utils import check_rate_limit, client_ip, error_response, orjson_response
+from backend.http_utils import check_client_id_lookup, check_rate_limit, client_ip, error_response, orjson_response
 from backend.schemas import PushSubscribeBody, PushTestBody, PushUnsubscribeBody, PushUpdatePrefsBody
 from backend.state import (
     MAX_CLIENT_ID_LEN,
@@ -30,7 +30,6 @@ from backend.validation import canonical_b64url
 _prefs_update_times: dict[str, list[float]] = {}
 _push_test_times: dict[str, list[float]] = {}
 _subscribe_times: dict[str, list[float]] = {}
-_validate_times: dict[str, list[float]] = {}
 _unsubscribe_times: dict[str, list[float]] = {}
 
 
@@ -270,7 +269,7 @@ async def handle_push_validate(request: Request, client_id: str = ""):
     """
     if not push_available:
         return {"valid": False}
-    rl = check_rate_limit(_validate_times, client_ip(request), 60, c.notif_rate_limit_validate)
+    rl = check_client_id_lookup(request, c.notif_rate_limit_validate)
     if rl:
         return rl
     if not client_id:
