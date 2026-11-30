@@ -305,7 +305,7 @@ Each score is a weighted average of metric tiers (0-1 normalized).
 | `reliability.availability_weight` | float | Weight for uptime |
 | `reliability.quality_weight` | float | Weight for quality (consistency + speed) |
 
-Weights in each `weights` object should sum to 1.0. The reliability `availability_weight + quality_weight` should sum to 1.0.
+Each weight key must be one of the result keys that scoring actually reads, and every one of those keys must be present: config validation compares the set against `stats._CONSISTENCY_METRICS` / `stats._SPEED_METRICS` and fails with `scores.<section>.weights.<key>` for a missing or unknown key (the old spelling `ttft` instead of `ttft_ms` used to validate and then contribute nothing, collapsing the score). Weights in each `weights` object should sum to 1.0. The reliability `availability_weight + quality_weight` should sum to 1.0.
 
 ```yaml
 scores:

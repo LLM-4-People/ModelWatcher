@@ -86,6 +86,9 @@ export function normalizeCardSeries(values, cfgKey) {
 
 function _lineDS(key, buckets, opts) {
   const { normalized, yAxisID, dash, tension, pointRadius, borderWidth, pointHoverRadius, spanGaps, gradient, view, full, dataOverride } = opts;
+  // `key` is the view-series id ('health', 'p99', ...), not a bucket field name.
+  // The dataset must carry the field the transform actually wrote, or the
+  // tooltip reads `b['health']` (undefined) and prints a placeholder.
   const mKey = key === 'health' ? 'ttft' : key;
   const cfgKey = _KEY_CFG_METRIC[key] || key;
   const rawValues = buckets.map(b => b[mKey]);
@@ -99,7 +102,7 @@ function _lineDS(key, buckets, opts) {
   return {
     label: opts.label,
     _metricKey: opts.metricKey,
-    _bucketKey: opts.bucketKey,
+    _bucketKey: mKey,
     data,
     borderColor: color,
     backgroundColor: 'transparent',
@@ -177,7 +180,7 @@ export function _buildDatasets(buckets, full, view) {
       const dataOverride = normalized ? rawScores.map(normalizeCardScore) : null;
       datasets.push(_lineDS(sc.key, buckets, {
         normalized, yAxisID: yLeft, label: metricLabel(sc.metricKey),
-        metricKey: sc.metricKey, bucketKey: sc.key, view, full,
+        metricKey: sc.metricKey, view, full,
         dash: sc.dash, tension: tens, pointRadius: pr, pointHoverRadius: phr,
         borderWidth: bw, spanGaps: true, dataOverride,
       }));
@@ -193,7 +196,7 @@ export function _buildDatasets(buckets, full, view) {
   const leftMetric = isHealth ? 'ttft' : (isConsistency ? 'raw_p99_itl_ms' : 'tps');
   datasets.push(_lineDS(leftKey, buckets, {
     normalized, yAxisID: yLeft, label: metricLabel(leftMetric),
-    metricKey: leftMetric, bucketKey: leftKey, view, full,
+    metricKey: leftMetric, view, full,
     tension: tens, pointRadius: pr, pointHoverRadius: phr, borderWidth: bw,
   }));
 
@@ -202,7 +205,7 @@ export function _buildDatasets(buckets, full, view) {
     const rightMetric = isConsistency ? 'chunk_token_ratio' : 'ttft';
     datasets.push(_lineDS(rightKey, buckets, {
       normalized, yAxisID: yRight, label: metricLabel(rightMetric),
-      metricKey: rightMetric, bucketKey: rightKey, view, full,
+      metricKey: rightMetric, view, full,
       dash: [], tension: tens, pointRadius: pr, pointHoverRadius: phr, borderWidth: bw,
     }));
   }
@@ -649,7 +652,7 @@ export function _axisConfig(buckets, full, view, expanded) {
   return axisRanges;
 }
 
-// Bucket metrics arrive as a plain number (card) or as an {avg,p10,p90}
+// Bucket metrics arrive as a plain number (card) or as an {avg,band_low,band_high}
 // object (modal). Only a finite number may reach the chart/tooltip code; any
 // other shape becomes null instead of leaking through to `toFixed`.
 function _finiteMetric(raw, key = 'avg') {
@@ -793,7 +796,10 @@ export function _transformModalBuckets(serverBuckets) {
 // The first parameter stays for existing call sites (modal-ranges.js passes
 // 'modal'); there is only one cache entry now, keyed by LS.BUCKET_CACHE.
 const _BUCKET_MIN = 10;
-const _BUCKET_MAX = 500;           // backend routes.py _MAX_BUCKETS
+// Local sanity bound for a persisted cache entry, not a server limit: the modal
+// requests at most a few dozen buckets for the viewport, so anything this large
+// can only be corrupt storage. No backend symbol owns this number.
+const _BUCKET_MAX = 500;
 const _BUCKET_WIDTH_RATIO = 0.8;
 const _BUCKET_WIDTH_MAX = 800;
 const _BUCKET_PX_PER_POINT = 12;
@@ -854,5 +860,5 @@ export function _phId(canvasId) {
 }
 
 export function chartPhHTML(canvasId, text = 'No data') {
-  return `<div id="${_phId(canvasId)}" class="absolute inset-0 flex items-center justify-center text-surface-500/40 text-xs select-none pointer-events-none">${text}</div>`;
+  return `<div id="${_phId(canvasId)}" class="absolute inset-0 flex items-center justify-center text-text-faint text-xs select-none pointer-events-none">${text}</div>`;
 }

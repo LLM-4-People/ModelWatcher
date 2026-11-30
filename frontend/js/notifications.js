@@ -2,7 +2,7 @@
 // are the single enforcement point; client-side handleNotification applies
 // partial defense-in-depth (master toggle + popups + recovery grounding).
 import { state, _NOTIF_OPTS, LS } from './state.js';
-import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, BP_SM, setText, setHTML, collapsibleHTML, toggleCollapsible } from './utils.js';
+import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, BP_SM, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn } from './utils.js';
 import { TIER_TEXT, TIER_BG, timeAgo } from './format.js';
 import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -443,6 +443,13 @@ function _setPanelExpanded(open) {
 
 let _panelOpenTrigger = 'notify-btn';
 
+function _setPanelModal(open) {
+  const panel = document.getElementById('notif-panel');
+  if (!panel) return;
+  if (open) panel.setAttribute('aria-modal', 'true');
+  else panel.removeAttribute('aria-modal');
+}
+
 function _openNotifPanel(forceView, triggerId) {
   _panelOpenTrigger = triggerId || 'notify-btn';
   const panel = document.getElementById('notif-panel');
@@ -461,7 +468,11 @@ function _openNotifPanel(forceView, triggerId) {
   }
   panel.classList.add('open');
   _setPanelExpanded(true);
-  if (backdrop && window.innerWidth < BP_SM) backdrop.classList.add('open');
+  // The mobile sheet covers the page behind a backdrop, so it is a real modal
+  // dialog and Tab must stay inside it. The desktop popover is not modal.
+  const isSheet = window.innerWidth < BP_SM;
+  if (backdrop && isSheet) backdrop.classList.add('open');
+  _setPanelModal(!!(backdrop && isSheet));
   const view = forceView || (state._notifSettings.enabled ? 'list' : 'settings');
   _switchPanelView(view);
   renderNotifDropdownList();
@@ -487,11 +498,22 @@ export function closeNotifPanel() {
   panel.style.transform = '';
   panel.style.transition = '';
   if (backdrop) backdrop.classList.remove('open');
+  _setPanelModal(false);
   if (wasOpen) {
     const trigger = document.getElementById(_panelOpenTrigger) || document.getElementById('notify-btn');
     if (trigger) { try { trigger.focus({ preventScroll: true }); } catch (e) { logWarn(logTag('Notif', '\u2190', 'Focus'), e); } }
   }
 }
+
+// The mobile sheet publishes aria-modal, so its focus is contained the same way
+// the modal and help dialogs contain theirs. The attribute is the switch: the
+// desktop popover never sets it, so its Tab order stays normal.
+document.addEventListener('keydown', (e) => {
+  const panel = document.getElementById('notif-panel');
+  if (!panel || !panel.classList.contains('open')) return;
+  if (panel.getAttribute('aria-modal') !== 'true') return;
+  trapTabIn(panel, e);
+});
 
 function _switchPanelView(view) {
   _panelView = view;
@@ -727,15 +749,16 @@ function renderServerInfo() {
 function _toggleRowHTML(opt) {
   if (!opt) return '';
   const toggleId = `toggle-${opt.key}`;
+  const labelId = `lbl-${opt.key}`;
   const tipAttr = opt.help ? ` data-tip="${esc(opt.help)}"` : '';
   const isAlert = !!opt.alert;
   const on = isAlert ? _alertOn(opt.key) : (state._notifSettings[opt.key] !== false);
   const checkedCls = on ? ' on' : '';
   const ariaChecked = String(on);
-  const toggleHtml = `<button type="button" id="${toggleId}" class="notif-toggle${checkedCls}" role="switch" aria-checked="${ariaChecked}" tabindex="0"${tipAttr}></button>`;
+  const toggleHtml = `<button type="button" id="${toggleId}" class="notif-toggle${checkedCls}" role="switch" aria-checked="${ariaChecked}" aria-labelledby="${labelId}" tabindex="0"${tipAttr}></button>`;
   const labelText = opt.label || opt.key;
   const descHTML = opt.desc ? `<div class="notif-setting-desc">${esc(opt.desc)}</div>` : '';
-  return `<div class="notif-setting-row"><div><div class="notif-setting-label">${esc(labelText)}</div>${descHTML}</div>${toggleHtml}</div>`;
+  return `<div class="notif-setting-row"><div><div class="notif-setting-label" id="${labelId}">${esc(labelText)}</div>${descHTML}</div>${toggleHtml}</div>`;
 }
 
 function _buildNotifBody() {
@@ -765,7 +788,7 @@ function _buildNotifBody() {
     `<div class="notif-push-section">
        <div class="notif-setting-row">
          <span class="notif-setting-label" id="push-status-label" aria-live="polite">Push notifications</span>
-         <button type="button" id="toggle-push" class="notif-toggle" role="switch" aria-checked="false" tabindex="0"></button>
+         <button type="button" id="toggle-push" class="notif-toggle" role="switch" aria-checked="false" aria-labelledby="push-status-label" tabindex="0"></button>
        </div>
        <button type="button" id="push-test-btn" class="notif-link-btn hidden">Send test push</button>
      </div>`;

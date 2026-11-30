@@ -2,12 +2,14 @@
 
 This is the lowest common point for every API route module, and it is a leaf
 module: it depends only on the standard library and the web framework, never on
-another backend module. Route modules import it instead of each other.
+another backend module. It is a transport module: route modules import it
+instead of each other, and domain modules must not import it (the import gate
+enforces this). Domain constants live in ``state`` and text sanitisation lives
+in ``security``.
 """
 
 import hashlib
 import time
-import unicodedata
 
 import orjson
 from fastapi import Request
@@ -23,44 +25,6 @@ RATE_LIMIT_MAX_KEYS = 1_000
 # Bucket-wide limits use this key. They are stored outside the per-key dict so a
 # flood of distinct client keys can never evict the shared bucket.
 GLOBAL_RATE_LIMIT_KEY = "_g"
-
-# Client-supplied log text is bounded: a 1 MB field would otherwise be scanned
-# per request, and a log record only needs the first few hundred characters.
-MAX_SINGLE_LINE_LEN = 512
-
-# Query bounds shared by the FastAPI parameter declarations in main.py (the
-# documented contract) and the request-side validators in routes.py (the
-# enforced contract), so the two can never drift apart.
-MAX_BUCKETS = 500
-MAX_HISTORY_LIMIT = 5000
-
-# Number of time cells a card sparkline is aggregated into. Owned by the API
-# layer because the request may ask for it explicitly and the response builder
-# must use the same value the request contract describes; stats.py imports it
-# rather than repeating the literal in both card-bucket call sites.
-CARD_BUCKETS = 20
-
-# Characters in these Unicode categories can split a log line (Zl/Zp), hide or
-# reorder text (Cf), or drive a terminal (Cc: ESC, NUL, C1). http_utils owns
-# this set because it is a leaf module: importing backend.state here would
-# break the import-graph contract checked by scripts/util/_check_imports.py.
-UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
-
-
-def single_line(text: str) -> str:
-    """Collapse client-supplied text into exactly one bounded log line.
-
-    Replaces whitespace controls with spaces and drops every character in
-    ``UNSAFE_TEXT_CATEGORIES`` (Cc/Cf/Zl/Zp) so U+2028, U+2029, NUL, ESC and C1
-    controls cannot forge extra lines or drive a terminal.
-    """
-    out = []
-    for ch in text[:MAX_SINGLE_LINE_LEN]:
-        if ch in "\r\n\t":
-            out.append(" ")
-        elif unicodedata.category(ch) not in UNSAFE_TEXT_CATEGORIES:
-            out.append(ch)
-    return "".join(out)
 
 
 def short_hash(data: bytes) -> str:
@@ -82,9 +46,15 @@ def error_response(message: str, status_code: int = 400) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status_code)
 
 
-def accepts_gzip(request: Request) -> bool:
-    """True when the client accepts gzip (``gzip;q=0`` explicitly declines it)."""
-    for part in request.headers.get("accept-encoding", "").split(","):
+def accepts_gzip(accept_encoding: str) -> bool:
+    """True when an ``Accept-Encoding`` header value accepts gzip.
+
+    ``gzip;q=0`` explicitly declines the coding, so it must be treated exactly
+    like a header that does not mention gzip at all. This is the one q-value
+    parser: the compression middleware and the pre-compressed cache path both
+    read the same answer.
+    """
+    for part in (accept_encoding or "").split(","):
         coding, _, params = part.partition(";")
         if coding.strip().lower() != "gzip":
             continue
@@ -110,21 +80,27 @@ def etag_response(request: Request, data=None, *, body=None, etag=None,
     -- ``gzip_body`` lets a cache owner serve bytes compressed once instead of
     paying GZipMiddleware's compression on every request. The ETag always
     describes the identity entity, so ``If-None-Match`` works for both codings.
+
+    Every representation (200 identity, 200 gzip, 304) carries
+    ``Vary: Accept-Encoding``: a cache that keyed only on the URL would
+    otherwise replay a gzip body to a client that declined it, or store a 304
+    with no notion that the coding was negotiated. Starlette's
+    ``add_vary_header`` concatenates rather than deduplicating, so
+    ``middleware.apply_security_headers`` normalises the outgoing value to a
+    single token.
     """
     if body is None:
         body = orjson.dumps(data)
     if etag is None:
         etag = compute_etag(body)
+    vary = {"Vary": "Accept-Encoding"}
     if request.headers.get("if-none-match") == etag:
-        vary = {"Vary": "Accept-Encoding"} if gzip_body is not None else {}
         return Response(status_code=304, headers={"ETag": etag, **vary})
-    if gzip_body is not None and accepts_gzip(request):
+    if gzip_body is not None and accepts_gzip(request.headers.get("accept-encoding", "")):
         return Response(content=gzip_body, media_type="application/json",
-                        headers={"ETag": etag, "Content-Encoding": "gzip",
-                                 "Vary": "Accept-Encoding"})
-    # Identity: GZipMiddleware adds Vary itself when it negotiates a large body,
-    # so setting it here would duplicate the header.
-    return Response(content=body, media_type="application/json", headers={"ETag": etag})
+                        headers={"ETag": etag, "Content-Encoding": "gzip", **vary})
+    return Response(content=body, media_type="application/json",
+                    headers={"ETag": etag, **vary})
 
 
 # Bucket-wide counters, keyed by the identity of the call site's bucket dict.

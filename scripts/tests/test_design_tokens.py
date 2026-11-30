@@ -70,28 +70,41 @@ TEXT_TOKEN_SURFACES: dict[str, tuple[str, ...]] = {
 
 # Selectors allowed to carry opacity < 1. Every entry is here because no
 # readable text is ever rendered at the dimmed value; anything else fails.
-OPACITY_ALLOWLIST: dict[str, str] = {
+# The second tuple element is the category the reason belongs to: a
+# `disabled-control` entry must actually select a disabled/aria-disabled
+# control, because WCAG 1.4.3 exempts inactive components rather than live text.
+OPACITY_ALLOWLIST: dict[str, tuple[str, str]] = {
     # Sort arrow glyph. DESIGN.md classifies it as an icon-sized mark, not body
     # text; `aria-sort` on the <th> carries the state, and it is aria-hidden.
-    ".sort-ind": "glyph-only sort arrow; state carried by aria-sort",
-    "[aria-sort] > .sort-ind": "glyph-only sort arrow; state carried by aria-sort",
+    ".sort-ind": ("glyph-only sort arrow; state carried by aria-sort", "decoration"),
+    "[aria-sort] > .sort-ind": ("glyph-only sort arrow; state carried by aria-sort", "decoration"),
     # Hidden-until-visible tooltip. opacity 0 is the *hidden* state, not dimmed
     # readable text; `.visible` restores opacity 1 before it is shown.
-    "#help-tip": "hidden state of a tooltip that is invisible until .visible",
+    "#help-tip": ("hidden state of a tooltip that is invisible until .visible", "hidden-state"),
     # Transient loading state on a chart-view pill: WCAG 1.4.3 exempts inactive
     # components, and pointer-events: none makes it non-interactive meanwhile.
-    ".chart-view-pill.loading": "transient inactive control (1.4.3 exemption)",
+    ".chart-view-pill.loading": ("transient inactive control (1.4.3 exemption)", "transient-control"),
     # Collapse chevrons: decorative glyphs; the day label and row visibility
     # already communicate collapsed state.
-    ".hist-day .day-chevron": "decorative chevron glyph",
-    ".day-sep-acc .day-chevron": "decorative chevron glyph",
-    # Calendar cells outside the month render no text at all.
-    ".cal-day.cal-empty": "empty calendar cell, no text content",
+    ".hist-day .day-chevron": ("decorative chevron glyph", "decoration"),
+    ".day-sep-acc .day-chevron": ("decorative chevron glyph", "decoration"),
+    # Out-of-range calendar days are <button disabled> controls that still render
+    # their day number; 1.4.3 exempts inactive components. The selector carries
+    # the state so this entry cannot drift onto live text.
+    ".cal-day.cal-empty[disabled]": (
+        "disabled out-of-range day button (WCAG 1.4.3 inactive control)",
+        "disabled-control",
+    ),
     # Exit-animation end state; the toast is removed from the DOM at opacity 0.
-    ".toast.toast-out": "exit animation end state, element is removed",
+    ".toast.toast-out": ("exit animation end state, element is removed", "exit-animation"),
     # Dark-mode grain texture: a pseudo-element with no text content.
-    "html.dark::after": "decorative grain pseudo-element, no text",
+    "html.dark::after": ("decorative grain pseudo-element, no text", "text-free-pseudo"),
 }
+
+OPACITY_CATEGORIES = frozenset(
+    {"decoration", "hidden-state", "transient-control", "disabled-control",
+     "exit-animation", "text-free-pseudo"}
+)
 
 
 # DESIGN.md documents the palette in YAML frontmatter. That is a *fourth* copy,
@@ -710,6 +723,13 @@ def test_gate_rejects_a_moved_token_that_loses_its_inline_mapping() -> None:
 
 def test_no_text_is_dimmed_by_opacity() -> None:
     """Any opacity < 1 must be an allowlisted, text-free decoration."""
+    for selector, (reason, category) in OPACITY_ALLOWLIST.items():
+        assert category in OPACITY_CATEGORIES, f"{selector}: unknown category {category!r}"
+        assert reason, f"{selector}: the allowlist entry has no reason"
+        if category == "disabled-control":
+            assert re.search(r"\[disabled\]|\[aria-disabled", selector), (
+                f"{selector}: a disabled-control exemption must select the disabled state"
+            )
     seen_allowlisted = set()
     offenders = []
     for source, css in _css_texts().items():
@@ -727,6 +747,106 @@ def test_no_text_is_dimmed_by_opacity() -> None:
     )
     stale = set(OPACITY_ALLOWLIST) - seen_allowlisted
     assert not stale, f"allowlist entries no longer present: {sorted(stale)}"
+
+
+# ── Alpha text utilities are decorative-only, and request IDs reach AA ──────
+# `text-<token>/<alpha>` dims live text below the AA ratio the token itself
+# guarantees. Such a utility may remain only on an aria-hidden decoration (a
+# middle dot or slash); request IDs and other readable strings use the full
+# token and are checked against every surface they paint on.
+
+_ALPHA_TEXT_RE = re.compile(r"\btext-[a-z][\w-]*/\d+\b")
+
+
+def _alpha_text_offenders(texts: dict[str, str] | None = None) -> list[str]:
+    texts = texts if texts is not None else _frontend_texts()
+    offenders: list[str] = []
+    for source, text in texts.items():
+        for match in _ALPHA_TEXT_RE.finditer(text):
+            start = text.rfind("<", 0, match.start())
+            end = text.find(">", match.end())
+            tag = text[start:end + 1] if start >= 0 and end >= 0 else ""
+            if 'aria-hidden="true"' not in tag:
+                offenders.append(f"{source}: {match.group(0)} outside an aria-hidden tag")
+    return offenders
+
+
+def test_alpha_text_utilities_are_decorative_only() -> None:
+    offenders = _alpha_text_offenders()
+    assert not offenders, (
+        "alpha text utilities dim readable text below AA; keep them only on "
+        "aria-hidden decorations:\n" + "\n".join(offenders)
+    )
+    # Negative proof: the request-ID span the finding reported must be caught.
+    live = {"modal.js": '<div class="text-text-muted/60 font-mono">req: x</div>'}
+    assert _alpha_text_offenders(live) == [
+        "modal.js: text-text-muted/60 outside an aria-hidden tag"
+    ]
+    decorative = {"dom.js": '<span class="text-text-faint/40" aria-hidden="true">/\u003c/span>'}
+    assert _alpha_text_offenders(decorative) == []
+
+
+def _request_id_contrast_rows() -> tuple[list[str], list[str]]:
+    """(old failing rows, new failing rows) for request-ID text.
+
+    The old request ID was `text-text-muted/60`; it paints on the panel surface
+    and inside the degraded/error boxes (a 10% danger/warn tint). The tooltip
+    copy uses the chart tooltip surface.
+    """
+    light, dark = _theme_tokens()
+    surfaces = (*SURFACES, "chart-tooltip-bg")
+    old_failing: list[str] = []
+    new_failing: list[str] = []
+    for theme, tokens in (("light", light), ("dark", dark)):
+        fg = _parse_hex(tokens["--color-text-muted"])
+        for surface in surfaces:
+            base = _parse_hex(_surface_value(tokens, surface))
+            for layer in ("--color-danger-500", "--color-warn-500"):
+                bg = _flatten(_parse_hex(tokens[layer]), 0.10, base)
+                old = _rgb_contrast(_flatten(fg, 0.60, bg), bg)
+                new = _rgb_contrast(fg, bg)
+                row = f"{theme:5s} | text-muted | {layer} over {surface:16s}"
+                if old < AA_NORMAL:
+                    old_failing.append(f"{row} | old {old:5.2f}:1")
+                if new < AA_NORMAL:
+                    new_failing.append(f"{row} | new {new:5.2f}:1")
+    return old_failing, new_failing
+
+
+def test_request_id_text_reaches_aa_on_its_surfaces() -> None:
+    old_failing, new_failing = _request_id_contrast_rows()
+    assert not new_failing, (
+        "Text-muted at full alpha is below AA on a request-ID surface:\n"
+        + "\n".join(new_failing)
+    )
+    assert old_failing, (
+        "the retired 60%-alpha request-ID pairing no longer fails AA; "
+        "re-check the gate before removing this proof"
+    )
+    print("\nRetired 60%-alpha request ID (measured below AA):\n" + "\n".join(old_failing))
+
+
+def test_calendar_empty_cells_are_disabled_controls() -> None:
+    """The dimmed calendar cell renders its day number, so its 0.35 opacity is
+    the inactive-control exemption, not 'no text content'."""
+    rules = [
+        body
+        for _context, selector, body in _style_rules(INDEX_PATH.read_text())
+        if selector == ".cal-day.cal-empty[disabled]"
+    ]
+    assert rules, "the disabled calendar cell rule must select its disabled state"
+    assert OPACITY_ALLOWLIST[".cal-day.cal-empty[disabled]"][1] == "disabled-control"
+    ranges = (FRONTEND / "js" / "modal-ranges.js").read_text(encoding="utf-8")
+    assert "if (isOutOfRange) cls += ' cal-empty';" in ranges
+    assert "${isOutOfRange ? 'disabled' : ''}" in ranges, (
+        "a cal-empty cell is not rendered as a disabled control"
+    )
+    live = [
+        body
+        for _context, selector, body in _style_rules(INDEX_PATH.read_text())
+        if selector == ".cal-day.cal-empty"
+    ]
+    assert not live, "a cal-empty rule without [disabled] would dim a live control"
 
 
 # Scale entries that a single rule owns: frontmatter key -> (selector, property).

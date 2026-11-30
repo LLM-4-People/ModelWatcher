@@ -14,6 +14,8 @@ from pathlib import Path
 
 import orjson
 
+import backend.state as st
+import backend.stats as stats
 from backend.batch import PeriodicBatcher
 from backend.state import (
     DATA_DIR,
@@ -743,6 +745,19 @@ def _restore_cache_entry(entry: dict, snapshot: dict):
     entry.update(snapshot)
 
 
+def _bump_entry_versions(entry: dict):
+    """Drop memoized derived answers after a durable data change.
+
+    ``_scores_version`` gates the score, card-bucket and range memos
+    (``_compute_available_ranges`` / ``_compute_history_ranges`` compare it),
+    so one bump is what a changed history/start timestamp has to do - a caller
+    that forgets it keeps serving an answer computed from data that is gone.
+    """
+    entry["_scores_version"] = entry.get("_scores_version", 0) + 1
+    entry["_cached_scores"] = None
+    entry["_card_buckets"] = None
+
+
 # ── Test results: write ────────────────────────────────────────────────────
 
 def insert_result(model_key: str, record: dict):
@@ -876,6 +891,53 @@ def prune_trailing_failures(model_keys: set[str]) -> dict[str, int]:
     return deleted
 
 
+def _running_model_keys() -> set[str]:
+    """Every model key currently dispatched or running for any test type.
+
+    Read through the state module so a rebound set (tests, or a future
+    lifecycle change) is still the one consulted at call time.
+    """
+    return st.running_tests | st.running_health | st.running_audit | st.running_probe
+
+
+async def archive_models(model_keys, source: str) -> set[str]:
+    """Archive models in one durable sequence: flush, prune, then persist.
+
+    The prune is a read-modify-write over durable rows, so every result
+    accepted before this decision must be on disk first; a row still buffered
+    lands afterwards with pre-prune counters. The prune also runs *before*
+    ``set_archived``: if it fails, nothing is archived, so the next reload or
+    scheduler cycle retries instead of leaving an archived-but-unpruned model
+    whose trailing failures can never be removed.
+
+    A test in flight is not a candidate: its result would land after the prune
+    and never be re-pruned. Deferring persists nothing, so a later call retries.
+
+    Returns the keys that were archived (the caller updates in-memory state
+    only for those).
+    """
+    keys = set(model_keys)
+    if not keys:
+        return set()
+    if write_batcher is not None and not await write_batcher.flush():
+        st.log.warning("%s-archive deferred: write batcher flush failed", source)
+        return set()
+    keys -= _running_model_keys()
+    if not keys:
+        return set()
+    try:
+        await asyncio.to_thread(prune_trailing_failures, keys)
+    except Exception as e:
+        st.log_error(f"{source}-archive: trailing-failure prune failed; nothing archived", e)
+        return set()
+    try:
+        await asyncio.to_thread(set_archived, keys, True, source)
+    except Exception as e:
+        st.log_error(f"{source}-archive: failed to persist archived state; nothing archived", e)
+        return set()
+    return keys
+
+
 def _recompute_model_state(model_key: str, conn) -> tuple:
     """Recalculate model_state status, degradation start, and uptime.
 
@@ -934,7 +996,7 @@ def _recompute_model_state(model_key: str, conn) -> tuple:
         f"UPDATE model_state SET {', '.join(sets)} WHERE model_key = ?",
         params,
     )
-    return total, ok, status, degraded_source, uptime
+    return total, ok, status, degraded_source, uptime, degraded_since
 
 
 def _sync_cache_after_prune(model_key: str, cutoff_ts: float, recompute_info):
@@ -977,23 +1039,26 @@ def _sync_cache_after_prune(model_key: str, cutoff_ts: float, recompute_info):
         ce["last_health_ttft_ms"] = None
     # Counters + status + uptime from DB recompute
     if recompute_info:
-        total, ok, status, dsrc, uptime = recompute_info
+        total, ok, status, dsrc, uptime, degraded_since = recompute_info
         ce["total_tests"] = total
         ce["total_success"] = ok
         ce["status"] = status
         ce["degraded_source"] = dsrc
         ce["uptime_pct"] = uptime
-    # Clear degradation tracking - trailing failures that set these are gone
-    ce["degraded_since"] = None
+        # The recompute is the owner of the outage start: replaying the
+        # surviving rows can still leave a real degraded_since (a degraded
+        # benchmark before the pruned failures). Unconditionally clearing it
+        # made the cache disagree with model_state and lost recovery grounding.
+        ce["degraded_since"] = degraded_since
+    # Metric-level degradation tracking was set by the failures the prune
+    # removed; the recompute does not model it, so it starts over.
     ce["tps_degraded_since"] = None
     ce["ttft_degraded_since"] = None
     # Recompute trends + reliability from pruned history
     bench_rh = bench_only(ce["recent_history"])
     ce["trends"] = compute_trends(bench_rh) if bench_rh else {}
     ce["reliability_score"] = compute_reliability_score(model_key)
-    ce["_scores_version"] = ce.get("_scores_version", 0) + 1
-    ce["_cached_scores"] = None
-    ce["_card_buckets"] = None
+    _bump_entry_versions(ce)
 
 
 def commit():
@@ -1172,6 +1237,34 @@ def _sql_bucket_stats(row, prefix: str) -> dict | None:
     }
 
 
+# SQL spelling of stats._cell_index(): a timestamp within a millionth of a cell
+# origin belongs to that cell, so a value a few ulps below an integer (e.g.
+# 699.9999995 at width 1) groups with cell 700 on both the RAM and the SQL
+# path. One fragment for every bucketed/marker query - repeating the formula
+# per query is how the two paths drifted in the first place. The tolerance is
+# ``stats.CELL_SNAP`` (owned next to ``stats._cell_index``), not a second copy.
+_SQL_CELL = "FLOOR(ts_epoch / ? + ?) * ?"
+
+
+def _cell_params(bucket_width: float) -> tuple[float, float, float]:
+    """Parameters for ``_SQL_CELL``: width, the shared snap tolerance, width."""
+    return (bucket_width, stats.CELL_SNAP, bucket_width)
+
+
+def _card_view_fields(view: str) -> tuple[str, ...]:
+    """Metric field names for one card view.
+
+    ``stats.CARD_VIEW_METRICS`` is the one owner: the RAM aggregator
+    (``_aggregate_card_bucket``) and this SQL reader both build from it, so a
+    view cannot contain different metrics depending on which path served it.
+    The health view is deliberately absent from the stats map (card charts are
+    benchmark-only), so its single field is declared here.
+    """
+    if view == "health":
+        return ("ttft_ms",)
+    return tuple(stats.CARD_VIEW_METRICS.get(view, stats.CARD_VIEW_METRICS["speed"]))
+
+
 def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                             test_type: str = "benchmark",
                             detail: str = "card",
@@ -1185,8 +1278,8 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
     Values are rounded to the console's display precision in Python so the
     RAM and SQL paths emit identical numbers for the same records.
     detail: "card" (flat metrics) or "modal" (nested avg/band_low/band_high).
-    view: "speed", "consistency", "scores", or "health" - determines which
-          metrics to SELECT in the card path.
+    view: a card view key owned by ``stats.CARD_VIEW_METRICS`` ("speed",
+          "consistency", "scores"), plus the modal-only "health".
     until: optional upper bound on ts_epoch.
     Returns list of bucket dicts ordered by time ASC.
     """
@@ -1196,19 +1289,25 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
     until_args: tuple = (until,) if until else ()
     with _ReadConn() as conn:
         if detail == "card":
-            base_cols = """
-                FLOOR(ts_epoch / ?) * ? AS bucket_ts,
+            base_cols = f"""
+                {_SQL_CELL} AS bucket_ts,
                 AVG(ts_epoch) AS ts,
                 SUM(CASE WHEN available THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS available_rate,
                 SUM(CASE WHEN degraded THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS degraded_rate,
                 COUNT(*) AS count"""
-            view_cols = {
-                "speed": ", AVG(tps) AS tps, AVG(ttft_ms) AS ttft_ms, MIN(tps) AS tps_band_low, MAX(tps) AS tps_band_high, MIN(ttft_ms) AS ttft_ms_band_low, MAX(ttft_ms) AS ttft_ms_band_high",
-                "consistency": ", AVG(raw_p99_itl_ms) AS raw_p99_itl_ms, AVG(chunk_token_ratio) AS chunk_token_ratio, MIN(raw_p99_itl_ms) AS raw_p99_itl_ms_band_low, MAX(raw_p99_itl_ms) AS raw_p99_itl_ms_band_high, MIN(chunk_token_ratio) AS chunk_token_ratio_band_low, MAX(chunk_token_ratio) AS chunk_token_ratio_band_high",
-                "scores": ", AVG(consistency_score) AS consistency_score, AVG(speed_score) AS speed_score",
-                "health": ", AVG(ttft_ms) AS ttft_ms, MIN(ttft_ms) AS ttft_ms_band_low, MAX(ttft_ms) AS ttft_ms_band_high",
-            }
-            extra = view_cols.get(view, view_cols["speed"])
+            # Same field list, same band rule as the RAM aggregator: scores are
+            # a single composite value (no observed min/max band).
+            fields = _card_view_fields(view)
+            select_parts: list[str] = []
+            aliases: list[str] = []
+            for field in fields:
+                select_parts.append(f"AVG({field}) AS {field}")
+                aliases.append(field)
+                if view != "scores":
+                    select_parts.append(f"MIN({field}) AS {field}_band_low")
+                    select_parts.append(f"MAX({field}) AS {field}_band_high")
+                    aliases.extend((f"{field}_band_low", f"{field}_band_high"))
+            extra = (", " + ", ".join(select_parts)) if select_parts else ""
             rows = conn.execute(f"""
                 SELECT
                     {base_cols}
@@ -1218,23 +1317,21 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                     {until_clause}
                 GROUP BY bucket_ts
                 ORDER BY bucket_ts ASC
-            """, (bucket_width, bucket_width, model_key, since, test_type, *until_args)).fetchall()
+            """, (*_cell_params(bucket_width), model_key, since, test_type, *until_args)).fetchall()
             result = []
             for r in rows:
                 b = {"bucket_ts": r["bucket_ts"], "ts": r["ts"],
                      "available_rate": r["available_rate"],
                      "degraded_rate": r["degraded_rate"],
                      "count": r["count"]}
-                for col in (view_cols.get(view, view_cols["speed"])
-                           .lstrip(", ").split(", ")):
-                    alias = col.split(" AS ")[-1].strip()
+                for alias in aliases:
                     b[alias] = round_bucket_value(r[alias])
                 result.append(b)
             return result
         else:  # modal
             rows = conn.execute(f"""
                 SELECT
-                    FLOOR(ts_epoch / ?) * ? AS bucket_ts,
+                    {_SQL_CELL} AS bucket_ts,
                     AVG(ts_epoch) AS ts,
                     AVG(tps) AS tps_avg, MIN(tps) AS tps_band_low, MAX(tps) AS tps_band_high,
                     AVG(ttft_ms) AS ttft_ms_avg, MIN(ttft_ms) AS ttft_ms_band_low, MAX(ttft_ms) AS ttft_ms_band_high,
@@ -1258,7 +1355,7 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                     {until_clause}
                 GROUP BY bucket_ts
                 ORDER BY bucket_ts ASC
-            """, (bucket_width, bucket_width, model_key, since, test_type, *until_args)).fetchall()
+            """, (*_cell_params(bucket_width), model_key, since, test_type, *until_args)).fetchall()
             result = []
             for r in rows:
                 bucket = {
@@ -1299,7 +1396,7 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
         if flat:
             rows = conn.execute(f"""
                 SELECT
-                    FLOOR(ts_epoch / ?) * ? AS bucket_ts,
+                    {_SQL_CELL} AS bucket_ts,
                     AVG(ts_epoch) AS ts,
                     AVG(ttft_ms) AS ttft_ms,
                     MIN(ttft_ms) AS ttft_ms_band_low,
@@ -1311,7 +1408,7 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
                     {until_clause}
                 GROUP BY bucket_ts
                 ORDER BY bucket_ts ASC
-            """, (bucket_width, bucket_width, model_key, since, *until_args)).fetchall()
+            """, (*_cell_params(bucket_width), model_key, since, *until_args)).fetchall()
             return [
                 {"bucket_ts": r["bucket_ts"], "ts": r["ts"],
                  "ttft_ms": round_bucket_value(r["ttft_ms"]),
@@ -1322,7 +1419,7 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
             ]
         rows = conn.execute(f"""
             SELECT
-                FLOOR(ts_epoch / ?) * ? AS bucket_ts,
+                {_SQL_CELL} AS bucket_ts,
                 AVG(ts_epoch) AS ts,
                 AVG(ttft_ms) AS ttft_ms_avg,
                 MIN(ttft_ms) AS ttft_ms_band_low,
@@ -1334,7 +1431,7 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
                 {until_clause}
             GROUP BY bucket_ts
             ORDER BY bucket_ts ASC
-        """, (bucket_width, bucket_width, model_key, since, *until_args)).fetchall()
+        """, (*_cell_params(bucket_width), model_key, since, *until_args)).fetchall()
         return [
             {"bucket_ts": r["bucket_ts"], "ts": r["ts"],
              "ttft_ms": {
@@ -1357,8 +1454,8 @@ def query_markers_bucketed(model_key: str, test_type: str, since: float,
     if bucket_width <= 0 or not until:
         return []
     with _ReadConn() as conn:
-        rows = conn.execute("""
-            SELECT FLOOR(ts_epoch / ?) * ? AS bucket_ts,
+        rows = conn.execute(f"""
+            SELECT {_SQL_CELL} AS bucket_ts,
                    SUM(CASE WHEN NOT available THEN 1 ELSE 0 END) AS failure_count,
                    SUM(CASE WHEN degraded THEN 1 ELSE 0 END) AS degraded_count
             FROM test_results
@@ -1367,7 +1464,7 @@ def query_markers_bucketed(model_key: str, test_type: str, since: float,
             GROUP BY bucket_ts
             HAVING failure_count > 0 OR degraded_count > 0
             ORDER BY bucket_ts ASC
-        """, (bucket_width, bucket_width, model_key, since, until, test_type)).fetchall()
+        """, (*_cell_params(bucket_width), model_key, since, until, test_type)).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -1645,13 +1742,23 @@ def load_all_recent_history(limit: int | None = None) -> dict[str, list[dict]]:
 # ── Retention ──────────────────────────────────────────────────────────────
 
 def delete_old_results(cutoff_epoch: float) -> int:
-    """Delete test results older than cutoff. Returns count deleted."""
+    """Delete test results older than cutoff. Returns count deleted.
+
+    The durable rows own a model's start timestamp, so the in-memory
+    projection is reconciled here: ``build_summary_response`` serves
+    ``first_ts_epoch`` as ``data_start_epoch`` and both range helpers memoize
+    from it, so a stale cached start kept offering ranges the retained rows no
+    longer span until the next restart.
+    """
     if _write_conn is None:
         return 0
     with _write_lock, _write_transaction():
         cur = _write_conn.execute(
             "DELETE FROM test_results WHERE ts_epoch < ?", (cutoff_epoch,)
         )
+        before = {r["model_key"]: r["first_ts_epoch"] for r in _write_conn.execute(
+            "SELECT model_key, first_ts_epoch FROM model_state"
+        ).fetchall()}
         # Re-derive first_ts_epoch from the oldest surviving result. The
         # ``<= 0`` arm repairs the legacy sentinel: an old writer stored 0 when
         # the start was unknown, and 0 reads as 1970 (every chart/history range
@@ -1664,7 +1771,22 @@ def delete_old_results(cutoff_epoch: float) -> int:
             "  AND EXISTS (SELECT 1 FROM test_results WHERE model_key = model_state.model_key)",
             (cutoff_epoch,),
         )
-        return cur.rowcount
+        starts = {r["model_key"]: r["first_ts_epoch"] for r in _write_conn.execute(
+            "SELECT model_key, first_ts_epoch FROM model_state"
+        ).fetchall()}
+        deleted = cur.rowcount
+    changed = {mk: start for mk, start in starts.items() if before.get(mk) != start}
+    synced = 0
+    for mk, start in starts.items():
+        ce = model_cache.get(mk)
+        if ce is None or ce.get("first_ts_epoch") == start:
+            continue
+        ce["first_ts_epoch"] = start
+        _bump_entry_versions(ce)
+        synced += 1
+    if deleted or changed or synced:
+        invalidate_metrics_cache()
+    return deleted
 
 
 def delete_removed_entries(registered_model_keys: set[str], registered_provider_names: set[str]) -> dict:
@@ -1911,9 +2033,7 @@ def _append_history(entry, record):
         oldest = rh[0].get("ts_epoch", rh[0].get("_ts_epoch", 0))
         if oldest < cutoff:
             entry["recent_history"] = [r for r in rh if (r.get("ts_epoch") or r.get("_ts_epoch") or 0) >= cutoff]
-    entry["_scores_version"] = entry.get("_scores_version", 0) + 1
-    entry["_cached_scores"] = None
-    entry["_card_buckets"] = None
+    _bump_entry_versions(entry)
 
 
 def _derive_status_from_result(
@@ -2111,6 +2231,12 @@ class WriteBatcher(PeriodicBatcher):
         self._rows: list[tuple[str, tuple, dict]] = []
         self._in_flight = 0
         self._buf_lock = threading.Lock()
+        # One in-flight flush at a time. The take must be ordered with the
+        # transaction: two overlapping flushes both hold a snapshot, and the
+        # older batch can reach its (lock-serialized) transaction last,
+        # overwriting model_state with pre-prune counters/status. asyncio.Lock
+        # is not loop-bound until contention, so it can be created once here.
+        self._flush_lock = asyncio.Lock()
         self._consecutive_failures = 0
         self._rejections = 0
 
@@ -2150,23 +2276,30 @@ class WriteBatcher(PeriodicBatcher):
         lost and a cancelled flush hands its rows back. A failed write re-queues
         through the same restore path; a committed flush never replays (replay
         would duplicate rows).
+
+        ``_flush_lock`` serializes overlapping callers (periodic loop,
+        ``flush_now``, the archive barrier, ``stop()``): a waiting flush takes
+        its own snapshot only after the previous one finished, so snapshot
+        order equals commit order. An older batch can therefore never overwrite
+        the model_state a newer one just committed.
         """
-        with self.flush_snapshot(self._take_rows, self._requeue) as snap:
-            batch = snap.items
-            if not batch:
-                return True
-            ok, cancelled = await _await_write(self._flush_batch, batch)
-            if ok:
-                snap.commit()  # committed: restoring now would duplicate rows
-                with self._buf_lock:
-                    self._in_flight -= len(batch)
-                    self._consecutive_failures = 0
-                    self._rejections = 0
-            else:
-                snap.restore()
-            if cancelled:
-                raise asyncio.CancelledError from None
-            return ok
+        async with self._flush_lock:
+            with self.flush_snapshot(self._take_rows, self._requeue) as snap:
+                batch = snap.items
+                if not batch:
+                    return True
+                ok, cancelled = await _await_write(self._flush_batch, batch)
+                if ok:
+                    snap.commit()  # committed: restoring now would duplicate rows
+                    with self._buf_lock:
+                        self._in_flight -= len(batch)
+                        self._consecutive_failures = 0
+                        self._rejections = 0
+                else:
+                    snap.restore()
+                if cancelled:
+                    raise asyncio.CancelledError from None
+                return ok
 
     def buffered_count(self) -> int:
         with self._buf_lock:

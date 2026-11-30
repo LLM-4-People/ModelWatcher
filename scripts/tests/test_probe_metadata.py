@@ -1119,3 +1119,146 @@ def test_one_malformed_entry_warns_once_across_listing_urls(monkeypatch):
     assert len([u for u in calls if "/models" in u]) == 2
     matches = [w for w in warnings if "non-string id" in w[0]]
     assert len(matches) == 1, warnings
+
+
+# ── HuggingFace enrichment is bounded and remembers a miss ─────────────────
+#
+# `_hf_candidates` expanded every dash prefix across 33 org prefixes: 462 URLs
+# for one long dashed model name. A 404 was never remembered, so every restart
+# and config reload repeated the whole sequence per unresolved model, and the
+# per-request timeout was not a total budget for the loop.
+
+
+def _install_hf_404(monkeypatch):
+    calls = []
+
+    def handler(url, kwargs):
+        calls.append(url)
+        return _Resp(404)
+
+    monkeypatch.setattr(st, "get_http_client", lambda: _FakeClient(handler))
+    monkeypatch.setattr(st.c, "http_connect_timeout", 5, raising=False)
+    return calls
+
+
+def test_hf_candidates_are_capped_with_the_bare_name_first():
+    long_id = "some-provider-a-very-long-model-name-that-has-many-dashes-v2-turbo-0421"
+    candidates = model_info._hf_candidates(long_id)
+    assert len(candidates) == model_info._HF_MAX_CANDIDATES
+    assert candidates[0] == long_id, "the bare id must stay the first candidate"
+
+
+def test_enrich_hf_second_run_makes_zero_requests(monkeypatch):
+    calls = _install_hf_404(monkeypatch)
+    entries = [{"id": "TestProv::hf-miss-model", "model_id":
+                "a-very-long-unresolved-model-name-with-many-dashes-v9"}]
+    model_info.clear_hf_cache()
+    try:
+        first = asyncio.run(model_info._enrich_hf(entries, model_info._HF_FIELDS))
+        first_calls = len(calls)
+        assert first == 0
+        assert first_calls <= model_info._HF_MAX_CANDIDATES + 1, (
+            f"one model probed {first_calls} URLs")
+
+        second = asyncio.run(model_info._enrich_hf(entries, model_info._HF_FIELDS))
+        assert second == 0
+        assert len(calls) == first_calls, (
+            "a remembered miss must not be re-probed on the next enrichment run")
+    finally:
+        model_info.clear_hf_cache()
+
+
+def test_hf_miss_cache_expires(monkeypatch):
+    """A remembered miss is a TTL cache, not a permanent verdict.
+
+    Enrichment is best-effort and can fail on a transient network error; a
+    process-lifetime negative entry would hide the model's metadata until the
+    next restart even after the network recovered.
+    """
+    calls = _install_hf_404(monkeypatch)
+    entries = [{"id": "TestProv::ttl-miss", "model_id": "ttl-miss-model-v1"}]
+    monkeypatch.setattr(model_info, "_HF_MISS_TTL_S", 0.0)
+    model_info.clear_hf_cache()
+    try:
+        assert asyncio.run(model_info._enrich_hf(entries, model_info._HF_FIELDS)) == 0
+        first_calls = len(calls)
+        assert first_calls > 0
+        assert asyncio.run(model_info._enrich_hf(entries, model_info._HF_FIELDS)) == 0
+        assert len(calls) > first_calls, "an expired miss must be probed again"
+    finally:
+        model_info.clear_hf_cache()
+
+
+def test_hf_budget_timeout_is_not_cached_as_a_miss(monkeypatch):
+    """A timeout is transient; only a completed miss may be remembered."""
+    class _StalledClient:
+        async def get(self, url, **kwargs):
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(st, "get_http_client", lambda: _StalledClient())
+    monkeypatch.setattr(st.c, "http_connect_timeout", 5, raising=False)
+    monkeypatch.setattr(model_info, "_HF_CANDIDATE_BUDGET_S", 0.1)
+    model_info.clear_hf_cache()
+    try:
+        assert asyncio.run(model_info._fetch_hf_for_model("stalled-cache-model", 5.0)) is None
+        assert model_info._hf_miss_cache == {}, "a timeout must not become a negative cache entry"
+    finally:
+        model_info.clear_hf_cache()
+
+
+def test_hf_candidate_loop_has_a_total_budget(monkeypatch):
+    """The per-request timeout does not bound a client that ignores it."""
+    class _StalledClient:
+        async def get(self, url, **kwargs):
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(st, "get_http_client", lambda: _StalledClient())
+    monkeypatch.setattr(st.c, "http_connect_timeout", 5, raising=False)
+    monkeypatch.setattr(model_info, "_HF_CANDIDATE_BUDGET_S", 0.2)
+    model_info.clear_hf_cache()
+    started = time.monotonic()
+    try:
+        result = asyncio.run(model_info._fetch_hf_for_model("stalled-model", 5.0))
+    finally:
+        model_info.clear_hf_cache()
+    elapsed = time.monotonic() - started
+    assert result is None
+    assert elapsed < 2.0, f"candidate loop ran {elapsed:.1f}s despite a 0.2s budget"
+
+
+# ── Provider title/description are bounded at ingestion ────────────────────
+#
+# A 400 KB <title> and a 300 KB description were stored in SQLite and served to
+# every dashboard client through /api/providers and /api/model-info.
+
+
+def test_provider_text_is_truncated_at_metadata_ingestion(fresh_db):
+    import json
+
+    from backend import db, stats
+
+    long_description = "D" * 300_000
+    info = model_info.extract_model_info({
+        "description": long_description,
+        "display_name": "N" * 300_000,
+    })
+    assert len(info["description"]) == st.MAX_PROVIDER_TEXT_LEN
+    assert len(info["display_name"]) == st.MAX_PROVIDER_TEXT_LEN
+
+    title = favicons._extract_title("<title>" + "T" * 400_000 + "</title>")
+    assert len(title) == st.MAX_PROVIDER_TEXT_LEN
+
+    key = "TestProv::bounded-text"
+    asyncio.run(asyncio.to_thread(db.update_model_info, key, info, True))
+    stored = asyncio.run(asyncio.to_thread(db.load_all_model_info))[key]
+    assert len(stored["description"]) == st.MAX_PROVIDER_TEXT_LEN
+
+    st.model_info_cache[key] = stored
+    try:
+        detail = stats.build_model_info_detail(key)
+        assert detail is not None
+        payload = json.dumps(detail)
+        assert len(detail["description"]) <= st.MAX_PROVIDER_TEXT_LEN
+        assert "D" * (st.MAX_PROVIDER_TEXT_LEN + 1) not in payload
+    finally:
+        st.model_info_cache.pop(key, None)

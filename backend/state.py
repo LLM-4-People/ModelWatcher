@@ -350,6 +350,24 @@ MAX_REQUEST_BODY_BYTES = 1_048_576
 # retained until the retention purge, so an unbounded value amplifies into
 # every history response.
 MAX_PROBE_META_LEN = 256
+# Provider-controlled title/description text (favicon page titles, model-info
+# descriptions) is persisted and re-served until retention, so ingestion
+# truncates it to this bound instead of storing an unbounded document.
+MAX_PROVIDER_TEXT_LEN = 4096
+
+# Query bounds shared by the FastAPI parameter declarations in main.py (the
+# documented contract) and the request-side validators in routes.py (the
+# enforced contract), so the two can never drift apart. They live in the
+# transport-free leaf so domain modules (stats.py) can use them without
+# importing the HTTP layer.
+MAX_BUCKETS = 500
+MAX_HISTORY_LIMIT = 5000
+
+# Number of time cells a card sparkline is aggregated into. One owner shared by
+# the request contract (the `card_buckets` default) and the response builder
+# (stats.cached_card_buckets), rather than a literal repeated in both card
+# bucket call sites.
+CARD_BUCKETS = 20
 
 # ── Core constants ───────────────────────────────────────────────────────────
 

@@ -188,6 +188,31 @@ def test_status_cooldown_key_is_required_and_bounded():
         _validate_config(broken)
 
 
+def test_score_weights_must_name_the_result_keys_stats_reads():
+    """A weight on a key stats does not read is silently dropped.
+
+    ``ttft`` validated but ``compute_speed_score`` looks up ``ttft_ms``, so
+    TTFT contributed nothing and the score collapsed to None. A missing weight
+    was accepted just the same.
+    """
+    from backend.config import _validate_config
+
+    cfg = copy.deepcopy(_app_cfg())
+    cfg["scores"]["speed"]["weights"] = {"ttft": 0.5, "tps": 0.5}
+    with pytest.raises(ValueError, match=r"scores\.speed\.weights\.ttft"):
+        _validate_config(cfg)
+
+    cfg = copy.deepcopy(_app_cfg())
+    cfg["scores"]["speed"]["weights"] = {"ttft_ms": 0.5}
+    with pytest.raises(ValueError, match=r"scores\.speed\.weights\.tps"):
+        _validate_config(cfg)
+
+    cfg = copy.deepcopy(_app_cfg())
+    cfg["scores"]["consistency"]["weights"]["stalls"] = 0.5
+    with pytest.raises(ValueError, match=r"scores\.consistency\.weights\.stalls"):
+        _validate_config(cfg)
+
+
 def test_metric_cooldown_values_land_on_c():
     """The config keys are the only source of the cooldowns and their bound."""
     from backend import state as st

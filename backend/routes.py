@@ -5,7 +5,6 @@ import gzip
 import hashlib
 import re
 import time
-from pathlib import Path
 
 import orjson
 from fastapi import Request
@@ -23,10 +22,10 @@ from backend.http_utils import (
     etag_response,
     orjson_response,
     short_hash,
-    single_line,
 )
 from backend.models import get_providers_grouped
 from backend.schemas import ClientErrorBody
+from backend.security import single_line
 from backend.stats import (
     build_chart_response,
     build_history_response,
@@ -193,55 +192,38 @@ def _safe_frontend_file(path_suffix: str, *, required_root=None, suffixes: froze
 _JS_FROM_RE = re.compile(r"""(from\s+)(['"])(\.[^'"]+\.js)\2""")
 _JS_DYNAMIC_RE = re.compile(r"""(import\(\s*)(['"])(\.[^'"]+\.js)\2""")
 _js_rewrite_cache: dict[str, tuple[float, float, bytes]] = {}
-_js_dir_state: tuple[tuple[Path, float], ...] | None = None
-_js_max_mtime_value: float = 0.0
 
 
-def _scan_js_tree() -> tuple[tuple[tuple[Path, float], ...], float]:
-    """One walk of ``frontend/js``: every directory's mtime and the newest file."""
+def _scan_js_tree() -> float:
+    """One walk of ``frontend/js``: the newest ``.js`` mtime in the tree."""
     root = st.FRONTEND_DIR / "js"
-    dirs: list[tuple[Path, float]] = []
     newest = 0.0
     try:
-        if root.is_dir():
-            dirs.append((root, root.stat().st_mtime))
-        for f in root.rglob("*"):
+        for f in root.rglob("*.js"):
             try:
                 mt = f.stat().st_mtime
             except OSError:
                 continue
-            if f.is_dir():
-                dirs.append((f, mt))
-            elif f.suffix == ".js" and mt > newest:
+            if mt > newest:
                 newest = mt
     except (OSError, ValueError):
-        return (), 0.0
-    return tuple(dirs), newest
+        return 0.0
+    return newest
 
 
 def _js_max_mtime() -> float:
-    """Newest mtime in ``frontend/js``, memoized on the tree's directory mtimes.
+    """Newest mtime in ``frontend/js``, scanned once per request.
 
-    Every JS ?v= hash incorporates this value, so a structural change (file
-    added, removed, or atomically replaced) refreshes every module URL.
-    Re-walking the tree per import specifier made a page load O(imports x
-    files); the directory mtimes are the cheap structural signal, while an
-    in-place content edit is still detected by ``_file_version``'s own per-file
-    mtime check. A warm tree costs one stat per directory, not one walk.
+    Every JS ``?v=`` hash incorporates this value, so a structural change (file
+    added or removed) and an in-place content edit both refresh every module
+    URL. It is deliberately NOT memoized across requests: a directory-mtime key
+    cannot see an in-place rewrite, so the memo left a parent module's URL (and
+    the child import URLs inside the cached rewrite) immutable for a year
+    while the edited module never got fetched. Callers resolve it once and
+    thread it through ``_rewrite_js_imports``/``_file_version``, so one request
+    still costs exactly one walk regardless of how many imports it rewrites.
     """
-    global _js_dir_state, _js_max_mtime_value
-    cached = _js_dir_state
-    if cached:
-        for path, mt in cached:
-            try:
-                if path.stat().st_mtime != mt:
-                    break
-            except OSError:
-                break
-        else:
-            return _js_max_mtime_value
-    _js_dir_state, _js_max_mtime_value = _scan_js_tree()
-    return _js_max_mtime_value
+    return _scan_js_tree()
 
 
 def _rewrite_js_imports(content: bytes, path_suffix: str, js_mtime: float) -> bytes:
@@ -335,6 +317,22 @@ _SORT_KEYS = frozenset(sort_keys())
 
 def _query_error(message: str) -> JSONResponse:
     return error_response(message)
+
+
+def _model_result_response(result):
+    """Map a single-model builder result to a JSON HTTP response.
+
+    Builders return either a payload or ``(body, status)``. A missing model is
+    constructed through the shared error helper with the literal 404 so the
+    served OpenAPI document and the handler-code contract gate can both see the
+    status the handler really returns.
+    """
+    if not isinstance(result, tuple):
+        return orjson_response(result)
+    body, status = result
+    if status == 404:
+        return error_response(body.get("error") or "Model not found", 404)
+    return JSONResponse(status_code=status, content=body)
 
 
 def _validate_model_key(model_key: str | None) -> JSONResponse | None:
@@ -542,13 +540,9 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
             return err
         if type_ == "history":
             result = await asyncio.to_thread(build_history_response, model, before, limit, test_type, since, until, sort, before_id)
-            if isinstance(result, tuple):
-                return JSONResponse(status_code=result[1], content=result[0])
-            return orjson_response(result)
+            return _model_result_response(result)
         result = await asyncio.to_thread(build_chart_response, model, since, buckets, type_, test_type, view, until)
-        if isinstance(result, tuple):
-            return JSONResponse(status_code=result[1], content=result[0])
-        return orjson_response(result)
+        return _model_result_response(result)
     # Collection mode
     if type_ is not None:
         if type_ not in _METRICS_RESPONSE_TYPES:
@@ -594,12 +588,24 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
     if providers is not None or detail_providers is not None:
         cached_data = st.metrics_cache["data"]
         provider_set = set(providers) if providers else None
-        # The frontend polls ?providers=<every provider>: that filtered body is
-        # byte-identical to the stripped full body, so serve (and ETag) that
-        # instead of serialising and caching a second ~850 KB copy.
-        if (not include_card_buckets and detail_providers is None
-                and provider_set is not None
-                and provider_set >= _all_provider_names(cached_data)):
+        # Any shape whose provider/detail filter covers EVERY provider produces
+        # the same object as the unfiltered body: the summaries map and the
+        # per-model map are both complete, so there is nothing to remove. That
+        # includes the frontend's `providers=<all>` poll (with or without card
+        # buckets) and a `detail_providers=<all>` request. Serve the cached
+        # bytes/ETag/gzip directly instead of re-serialising an ~850 KB copy
+        # into `_filtered_metrics_cache`.
+        all_providers = _all_provider_names(cached_data)
+        covers_every_provider = (
+            (provider_set is None or provider_set >= all_providers)
+            and (detail_providers is None
+                 or (bool(detail_providers) and set(detail_providers) >= all_providers))
+        )
+        if covers_every_provider:
+            if include_card_buckets:
+                return etag_response(request, body=st.metrics_cache["raw"],
+                                     etag=st.metrics_cache["etag"],
+                                     gzip_body=st.metrics_cache.get("gzip_raw"))
             return etag_response(request, body=st.metrics_cache["stripped_raw"],
                                  etag=st.metrics_cache["stripped_etag"],
                                  gzip_body=st.metrics_cache.get("gzip_stripped"))
@@ -837,9 +843,17 @@ def get_notifications(request: Request, since: str | None = None, client_id: str
     ``http_utils.check_client_id_lookup`` (the same budget and configured ceiling
     as ``/api/push/validate``): alternating between history polling and a
     subscription check cannot double the per-IP allowance.
+
+    ``notifications.build_notifications_payload`` owns the domain answer (which
+    entries an instant selects) and returns a plain dict; this adapter owns the
+    HTTP mapping, so the domain module never imports a transport helper.
     """
     rl = check_client_id_lookup(request, st.c.notif_rate_limit_validate)
     if rl:
         return rl
-    from backend.notifications import handle_get_notifications
-    return handle_get_notifications(since, client_id)
+    from backend.notifications import build_notifications_payload
+    try:
+        payload = build_notifications_payload(since, client_id)
+    except ValueError as e:
+        return _query_error(str(e))
+    return orjson_response(payload)

@@ -25,6 +25,14 @@ function _tsEpoch(record) {
   return record.timestamp ? new Date(record.timestamp).getTime() / 1000 : Date.now() / 1000;
 }
 
+// Reachability (`isOK`) answers "did the endpoint reply"; `last_success_*` means
+// "the last benchmark completed". A reasoning-only 200 is available but not a
+// success, so it must never advance the success slot. One owner for both the
+// state write and the log tag.
+function _isSuccessfulResult(record) {
+  return !!record.success && !record.degraded && record.available !== false;
+}
+
 export function refreshCardBuckets(force) {
   if (!force && Date.now() - _lastCardBucketRefresh < _CARD_BUCKET_MIN_MS) return;
   _lastCardBucketRefresh = Date.now();
@@ -66,7 +74,7 @@ function _wsLogTag(msg) {
   else if (msg.type === 'result' && msg.record) {
     if (msg.record.retry_attempt) detail = `Retry ${msg.record.retry_attempt}/${msg.record.retry_total || '?'}`;
     else if (msg.record.degraded) detail = 'Degraded';
-    else if (isOK(msg.record)) detail = 'OK';
+    else if (_isSuccessfulResult(msg.record)) detail = 'OK';
     else detail = 'Fail';
   } else if (msg.type === "result_batch" && msg.results) detail = `${Object.keys(msg.results).length} models`;
   else if (msg.type === "notification" && msg.notification) detail = cap(msg.notification.event_type);
@@ -149,7 +157,7 @@ function handleWS(msg) {
           degraded_source: msg.degraded_source ?? null,
           uptime_pct: msg.uptime_pct,
         });
-        if (nowOk && !msg.record.degraded) {
+        if (_isSuccessfulResult(msg.record)) {
           state.metrics[msg.model].last_success_epoch = _tsEpoch(msg.record);
           state.metrics[msg.model].last_success_test = msg.record;
         }

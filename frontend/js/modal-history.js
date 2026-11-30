@@ -48,14 +48,14 @@ function _okCell(h) {
 
 function _okTipCell(h, symbol, tipContent, copyable) {
   const id = `ok-${++_okTipSeq}`;
-  const rid = h.request_id ? `<br><span class="text-text-muted/60">req: ${esc(h.request_id)}</span>` : '';
+  const rid = h.request_id ? `<br><span class="text-text-muted">req: ${esc(h.request_id)}</span>` : '';
   registerTip(id, tipContent + rid);
   const copyAttr = copyable ? ' data-copy-tip' : '';
   return `<span data-tip-id="${id}" tabindex="0"${copyAttr}>${symbol}</span>`;
 }
 
 function _accMessageHTML(h) {
-  const rid = h.request_id ? `<div class="mt-0.5 text-text-muted/60">req: ${esc(h.request_id)}</div>` : '';
+  const rid = h.request_id ? `<div class="mt-0.5 text-text-muted">req: ${esc(h.request_id)}</div>` : '';
   if (h.retry_attempt) {
     const msg = esc(recordErrorText(h) || 'Retry');
     return `<div class="mt-1 text-status-degraded">${msg}</div>${rid}`;
@@ -187,11 +187,17 @@ function _hdrHTML(c) {
   const cls = [];
   if (c.sort) cls.push('sortable');
   if (c.tip) cls.push('tip-label');
+  if (c.sort) {
+    // A real focus target: the native button gives Enter/Space activation for
+    // free and keeps one tab stop per sortable column. `aria-sort` lives on the
+    // header cell (that is where assistive tech reads it).
+    const tip = c.tip ? ` data-tip="${c.tip}"` : '';
+    const indicator = `<span class="sort-ind" aria-hidden="true">${_sortIndicator(c.sort)}</span>`;
+    return `<th class="${cls.join(' ')}" data-sort="${c.sort}" data-sort-label="${c.label.replace(/\u00a0/g, ' ')}" aria-sort="none"><button type="button" class="hist-sort-btn"${tip}>${c.label}${indicator}</button></th>`;
+  }
   const attrs = [];
-  if (c.sort) attrs.push(`data-sort="${c.sort}"`, `data-sort-label="${c.label.replace(/\u00a0/g, ' ')}"`);
   if (c.tip) attrs.push(`data-tip="${c.tip}"`, 'tabindex="0"');
-  const indicator = c.sort ? `<span class="sort-ind" aria-hidden="true">${_sortIndicator(c.sort)}</span>` : '';
-  return `<th class="${cls.join(' ')}"${attrs.length ? ' ' + attrs.join(' ') : ''}>${c.label}${indicator}</th>`;
+  return `<th class="${cls.join(' ')}"${attrs.length ? ' ' + attrs.join(' ') : ''}>${c.label}</th>`;
 }
 
 function _cellHTML(c, h) {
@@ -233,7 +239,7 @@ export function _historyRowsHTML(history) {
     if (dayKey && dayKey !== prevDay) {
       prevDay = dayKey;
       const iso = _localDateISO(h.timestamp);
-      parts.push(`<tr class="hist-day" data-date="${esc(iso)}"><td colspan="${span}"><div class="hist-day-inner"><span class="day-label">${_dayLabel(h.timestamp)}</span><span class="day-chevron">▸</span></div></td></tr>`);
+      parts.push(`<tr class="hist-day" data-date="${esc(iso)}"><td colspan="${span}"><button type="button" class="hist-day-inner" data-day-toggle aria-expanded="true"><span class="day-label">${_dayLabel(h.timestamp)}</span><span class="day-chevron" aria-hidden="true">▸</span></button></td></tr>`);
     }
     let rowCls = '';
     if (h.retry_attempt) { rowCls = 'row-retry'; }
@@ -255,7 +261,7 @@ export function _accordionItems(history) {
     const dayKey = h.timestamp ? _rowDayKey(h.timestamp) : '';
     if (dayKey && dayKey !== prevDay) {
       prevDay = dayKey;
-      html += `<div class="day-sep-acc" data-date="${esc(_localDateISO(h.timestamp))}"><span class="day-chevron">▸</span>${_dayLabel(h.timestamp)}</div>`;
+      html += `<button type="button" class="day-sep-acc" data-date="${esc(_localDateISO(h.timestamp))}" data-day-toggle aria-expanded="true"><span class="day-chevron" aria-hidden="true">▸</span>${_dayLabel(h.timestamp)}</button>`;
     }
     const borderCls = h.retry_attempt ? 'border-l-2 border-l-status-degraded border-border-default' : h.degraded ? 'border-l-2 border-l-status-degraded border-border-default' : !h.success ? 'border-l-2 border-l-status-error border-border-default' : 'border-border-default';
     const detailHTML = accDetail.map(c => {
@@ -311,6 +317,10 @@ function _toggleDayCollapse(dayEl) {
     collapsed = dayEl.classList.toggle('day-collapsed');
   }
   dayEl.classList.toggle('day-collapsed', collapsed);
+  const toggle = (typeof dayEl.matches === 'function' && dayEl.matches('[data-day-toggle]'))
+    ? dayEl
+    : dayEl.querySelector('[data-day-toggle]');
+  if (toggle) toggle.setAttribute('aria-expanded', String(!collapsed));
   const chevron = dayEl.querySelector('.day-chevron');
   if (chevron) chevron.textContent = collapsed ? '▾' : '▸';
   const isAcc = dayEl.classList.contains('day-sep-acc');
@@ -339,6 +349,10 @@ function _restoreCollapsedDays() {
     const date = el.dataset.date;
     if (!date || !_collapsedDays.has(date)) return;
     el.classList.add('day-collapsed');
+    const toggle = (typeof el.matches === 'function' && el.matches('[data-day-toggle]'))
+      ? el
+      : el.querySelector('[data-day-toggle]');
+    if (toggle) toggle.setAttribute('aria-expanded', 'false');
     const chevron = el.querySelector('.day-chevron');
     if (chevron) chevron.textContent = '▾';
     const isAcc = el.classList.contains('day-sep-acc');
@@ -502,7 +516,7 @@ export function _updateSortHeaders() {
     if (col === _sortCol) {
       el.setAttribute('aria-sort', _sortDir === 'desc' ? 'descending' : 'ascending');
     } else {
-      el.removeAttribute('aria-sort');
+      el.setAttribute('aria-sort', 'none');
     }
   });
 }

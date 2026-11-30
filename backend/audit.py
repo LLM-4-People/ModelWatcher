@@ -24,9 +24,8 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import backend.state as st
-from backend.http_utils import single_line
 from backend.models import get_provider_for
-from backend.security import scrub_pii
+from backend.security import scrub_pii, single_line
 from backend.state import parse_model_key
 
 _SUITE_RUNNERS: dict[str, Callable[[dict, str, str], Awaitable[dict]]] = {}

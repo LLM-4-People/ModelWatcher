@@ -390,11 +390,22 @@ function _fmtMsNumber(v) {
   return decimals >= 2 ? trimmed : v.toFixed(2);
 }
 
+// Seconds are printed at the classified value's own resolution. The old
+// `toFixed(2)` rounded 4996 ms to "5.00" while the tier was read from 4996
+// (OK), so the reader saw a 5000 ms (Bad) number in the OK colour. Four
+// decimals round-trip displayValue's 0.1 ms resolution; trailing zeros are
+// trimmed but at least two decimals stay, so whole seconds still read "5.00".
+function _fmtSeconds(seconds) {
+  const trimmed = seconds.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  const decimals = trimmed.includes('.') ? trimmed.split('.')[1].length : 0;
+  return decimals >= 2 ? trimmed : seconds.toFixed(2);
+}
+
 function _fmtMs(ms) {
   if (ms == null) return { n: '--', unit: '' };
   const v = displayValue('ttft', ms);
   if (v < 1000) return { n: _fmtMsNumber(v), unit: 'ms' };
-  return { n: (v / 1000).toFixed(2), unit: 's' };
+  return { n: _fmtSeconds(v / 1000), unit: 's' };
 }
 
 export function fmtTTFT(ms) {
@@ -413,14 +424,14 @@ export function fmtMsCompact(v, dec = 1) {
   if (v == null) return '--';
   const shown = displayValue('raw_p99_itl_ms', v, dec);
   const unit = shown >= 1000 ? 's' : 'ms';
-  const n = shown >= 1000 ? (shown / 1000).toFixed(dec) : _fmtMsNumber(shown);
+  const n = shown >= 1000 ? _fmtSeconds(shown / 1000) : _fmtMsNumber(shown);
   return `${n}<span class="text-xs font-normal text-text-faint">${unit}</span>`;
 }
 
 export function fmtMsCompactPlain(v, dec = 1) {
   if (v == null) return '--';
   const shown = displayValue('raw_p99_itl_ms', v, dec);
-  return shown >= 1000 ? (shown / 1000).toFixed(dec) + 's' : _fmtMsNumber(shown) + 'ms';
+  return shown >= 1000 ? _fmtSeconds(shown / 1000) + 's' : _fmtMsNumber(shown) + 'ms';
 }
 
 export function fmtUptime(pct) {

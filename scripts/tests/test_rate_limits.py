@@ -167,3 +167,55 @@ def test_client_id_lookup_budget_has_one_owner():
     assert "_notifications_times" not in routes_src
     assert "_validate_times" not in push_src
     assert not hasattr(routes, "_notifications_times")
+
+
+# ── Push fan-out has its own executor ──────────────────────────────────────
+#
+# `send_push` awaited `asyncio.to_thread(_send_push_sync)`, so the whole dispatch
+# budget (20 s by default) occupied a default-executor worker that DB writes and
+# metrics builds share, and `run_test` held the provider gate until it returned.
+
+
+def test_push_dispatch_does_not_occupy_the_default_executor(monkeypatch):
+    """24 slow notifications must not delay an unrelated `asyncio.to_thread` job."""
+    import asyncio
+    import time
+
+    from backend import push_service
+    from backend import state as st
+    from backend.config import reload_config
+
+    reload_config()
+    monkeypatch.setattr(st.c, "notif_push_dispatch_concurrency", 24)
+    monkeypatch.setattr(st.c, "notif_push_dispatch_timeout", 3)
+    monkeypatch.setattr(push_service, "push_available", True)
+    monkeypatch.setattr(push_service, "vapid_private", "test-key")
+    monkeypatch.setattr(push_service, "push_subscribers", lambda: [{
+        "endpoint": "https://fcm.googleapis.com/fcm/send/one",
+        "keys": {"p256dh": "x", "auth": "y"},
+        "prefs": None,
+    }])
+
+    def slow_webpush(**kwargs):
+        time.sleep(2.5)
+        return True
+
+    monkeypatch.setattr(st, "webpush", slow_webpush, raising=False)
+
+    async def scenario():
+        pushes = [asyncio.create_task(push_service.send_push("t", "b"))
+                  for _ in range(24)]
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        await asyncio.to_thread(lambda: None)
+        elapsed = time.monotonic() - started
+        await asyncio.gather(*pushes)
+        return elapsed
+
+    try:
+        elapsed = asyncio.run(scenario())
+    finally:
+        push_service.shutdown_push_executor()
+
+    assert elapsed < 0.1, (
+        f"a default-executor job waited {elapsed * 1000:.0f} ms while pushes ran")

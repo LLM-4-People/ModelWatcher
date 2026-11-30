@@ -100,10 +100,11 @@ ModelWatcher/
 ├── backend/                     # Python backend package (29 functional modules + __init__.py)
 │   ├── __init__.py
 │   ├── state.py                 # Shared mutable state, paths, constants, logging, canonical labels
-│   ├── security.py              # PII-safe error messages, stream error extraction
+│   ├── security.py              # PII-safe error messages, single-line text bounds, stream error extraction
 │   ├── prompts.py              # Word banks, random prompt generation
 │   ├── websocket.py             # WSManager, WebSocket endpoint
 │   ├── batch.py                 # PeriodicBatcher base class
+│   ├── gate.py                  # ConcurrencyGate (mutable-limit async counting gate)
 │   ├── db.py                    # SQLite persistence (WAL mode, thread-safe writes)
 │   ├── db_push.py              # Push subscription persistence (split from db.py)
 │   ├── db_probe.py             # Audit/probe result persistence (split from db.py)
@@ -118,8 +119,9 @@ ModelWatcher/
 │   ├── notifications.py       # Degradation detection, notification construction/dispatch
 │   ├── push_service.py        # VAPID lifecycle, push delivery, subscriber filter
 │   ├── push_routes.py         # Push HTTP adapter (validation, limits, status codes)
+│   ├── http_utils.py           # Transport helpers: responses, ETags, rate limits, client IP
 │   ├── stats.py                 # Composite scores, tiers, trends, chart data
-│   ├── middleware.py           # Connection/size limit, security headers
+│   ├── middleware.py           # Connection/size limit, gzip negotiation, security headers
 │   ├── scheduler.py            # Test scheduling (benchmark, health, audit, probe)
 │   ├── routes.py               # REST API route handlers, static serving
 │   ├── audit.py                 # SynBad-based audit runner
@@ -163,7 +165,7 @@ ModelWatcher/
 npm test    # or: python3 -m pytest scripts/tests/ -v
 ```
 
-The suite lives in `scripts/tests/`; the command above owns the current test count. `conftest.py` holds the shared fixtures. The suite is deterministic: no API keys, no network, and no writes to the production database. `conftest.py` points `MW_DATA_DIR` at a temporary directory, so each run uses an isolated SQLite database, VAPID key pair, and favicon cache. "Unit test" here means isolated, not database-free: `fresh_db` opens a real temporary SQLite database through `db.init()`. `test_api_errors.py` drives the FastAPI app in-process through Starlette's `TestClient`, so error-shape contracts are verified without a running deployment. `test_startup_smoke.py` runs the full startup and shutdown path with tests disabled. `test_structure.py` is the size ratchet: production files may not exceed 900 lines, test files 700, and production functions 80, and every current violation is pinned in an exact allowlist so a new violation, growth of an allowed one, or a fixed entry left behind all fail. Set `MW_INTEGRATION_URL` (and use a dedicated integration test file) when you intentionally want to exercise an external instance.
+The suite lives in `scripts/tests/`; the command above owns the current test count. `conftest.py` holds the shared fixtures. The suite is deterministic: no API keys, no network, and no writes to the production database. `conftest.py` points `MW_DATA_DIR` at a temporary directory, so each run uses an isolated SQLite database, VAPID key pair, and favicon cache. "Unit test" here means isolated, not database-free: `fresh_db` opens a real temporary SQLite database through `db.init()`. `test_api_errors.py` drives the FastAPI app in-process through Starlette's `TestClient`, so error-shape contracts are verified without a running deployment. `test_startup_smoke.py` runs the full startup and shutdown path with tests disabled. `test_structure.py` is the size ratchet: production files may not exceed 900 lines, test files 700, and production Python functions 80, and every current violation is pinned in an exact allowlist so a new violation, growth of an allowed one, or a fixed entry left behind all fail. The 900-line production-file cap covers shipped JavaScript as well (`frontend/js/*.js` modules excluding `vendor/`, plus `frontend/sw.js`); JavaScript function length is not measured, because the ratchet parses Python with `ast` rather than adding a second parser. Set `MW_INTEGRATION_URL` (and use a dedicated integration test file) when you intentionally want to exercise an external instance.
 
 | Test file | What it covers |
 |-----------|---------------|
@@ -177,7 +179,7 @@ The suite lives in `scripts/tests/`; the command above owns the current test cou
 | `test_db_integrity.py` | Persistence invariants: transaction boundaries, cancellation-safe writes, close ordering, counter parity, deterministic latest row, atomic migrations, index shape |
 | `test_db_split.py` | `db_push` and `db_probe` use the live binding for `db._write_conn` (no stale `None` capture) |
 | `test_design_tokens.py` | `frontend/tokens.css` is the only token owner; runtime light/dark values match it and stay WCAG-safe |
-| `test_docs_contract.py` | Documentation figures match the tree: backend module count, suite table coverage, deploy health/restart wording, harness target, `scripts/README.md` |
+| `test_docs_contract.py` | Documentation figures match the tree: backend/frontend module counts and package listings, suite table coverage, CI job rows and uv pin, deploy health/restart wording, harness target, API trend/`until`/404/400 rows, WebSocket message table, bucket and archive wording, the round-5/6 record, structure ratchet, and `scripts/README.md` |
 | `test_error_logging.py` | No silent exception swallows in the backend or the frontend |
 | `test_frontend_api_contract.py` | `/api/config` time-range defaults, no hardcoded range keys, stale-range response guards, history pagination bounds and composite cursor |
 | `test_frontend_modules.py` | Frontend module graph and shared ownership: one vendor-failure reporter, no silent catches, one chart normalization, one dialog focus trap |
@@ -200,7 +202,7 @@ The suite lives in `scripts/tests/`; the command above owns the current test cou
 | `test_security_boundaries.py` | Security boundaries: subscription ownership proof, audit payload trimming, log-line injection, stored-pref and request-body bounds, rate-limit bucket isolation |
 | `test_ssoT_labels.py` | Single source of truth for labels - `state.py` owns, `/api/config` exposes, the frontend does not redefine |
 | `test_startup_smoke.py` | Full application startup and shutdown completes with `MW_DISABLE_TESTS=1` and an isolated data directory |
-| `test_structure.py` | Module/function size ratchet: production files <=900 lines, test files <=700, production functions <=80, with an exact allowlist for current violations |
+| `test_structure.py` | Module/function size ratchet: production files (Python or shipped JavaScript) <=900 lines, test files <=700, production Python functions <=80, with an exact allowlist for current violations |
 | `test_toc_anchors.py` | Every internal markdown anchor link points to an existing heading |
 | `test_workflow_pipelines.py` | Workflow shell never closes a pipe under `pipefail`: a response body is captured before `grep` |
 | `test_write_batcher.py` | `WriteBatcher` drain contract: a failed flush re-queues each row exactly once, ahead of rows added while it was in flight |
@@ -209,11 +211,12 @@ The table is checked against the tree by `test_docs_contract.py`: a tracked suit
 
 ### Continuous integration
 
-`.github/workflows/ci.yml` runs three jobs on every push to `main`, every pull request targeting `main`, and manual dispatch:
+`.github/workflows/ci.yml` runs four jobs on every push to `main`, every pull request targeting `main`, and manual dispatch:
 
 | Job | Gates |
 |-----|-------|
 | `python` | Bootstraps `config/app.yaml` + `config/models.yaml` from the tracked examples, then four gates: `ruff check backend scripts`, `python -m compileall -q backend`, `python scripts/util/_check_imports.py` (no circular imports, including `from backend import x` forms), and `python -m pytest scripts/tests/ -v --timeout=60` (with `MW_DISABLE_TESTS=1`) |
+| `lock` | Regenerates `requirements.lock` with the pinned uv release (`0.11.17`, via `astral-sh/setup-uv`), fails when the file is untracked or differs from the committed lock, then dry-runs `pip install --require-hashes` against it on Linux. The Docker job depends on this one, so a stale or untracked lock cannot produce an image |
 | `frontend` | `npm ci`, `node --check` on every ES module, the service worker, and the `tests/` harness (`.mjs` files including `tests/lib/`), a `--help` smoke of the perf and stress CLIs (no Playwright or network required), then `npm run build:css` to validate the Tailwind `@source`/`@theme` config |
 | `docker` | Full multi-stage image build (no push) with GitHub Actions layer cache, then a smoke run that asserts the image user is `appuser`, `/api/config` + `/` serve the app, the built Tailwind bundle is served and non-trivial, `/health` returns its JSON status, `/livez` returns 200 from inside the container, the `HEALTHCHECK` reaches `healthy` within a bounded poll, and the SynBad audit runtime is installed and loadable |
 

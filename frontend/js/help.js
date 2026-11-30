@@ -269,10 +269,17 @@ function _renderTab() {
 // ── Section accordion ─────────────────────────────────────────────────────
 
 function _toggleSection(sectionId) {
-  const next = _expandedSection === sectionId ? null : sectionId;
-  _expandedSection = next;
   const panel = _panelEl();
   if (!panel) return;
+  // The visible state lives in the button's `data-state` (owned by
+  // utils.toggleCollapsible). A tab switch resets `_expandedSection` without
+  // rebuilding every section, so deriving the next state from the private
+  // variable made the first click on a still-open section a no-op.
+  const section = [...panel.querySelectorAll('.acc-section')]
+    .find(sec => sec.dataset.section === sectionId);
+  const clickedBtn = section?.querySelector('.acc-btn');
+  const next = clickedBtn?.dataset.state === 'open' ? null : sectionId;
+  _expandedSection = next;
   panel.querySelectorAll('.acc-section').forEach(sec => {
     const id = sec.dataset.section;
     if (!id) return;

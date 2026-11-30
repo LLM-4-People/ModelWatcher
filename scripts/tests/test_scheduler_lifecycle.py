@@ -513,19 +513,23 @@ def _result(ts, *, test_type, available, success):
     }
 
 
-def test_startup_does_not_archive_a_fresh_outage(tmp_path, temp_configs):
+def test_startup_does_not_archive_a_fresh_outage(tmp_path, temp_configs, monkeypatch):
     """A restart used the last (successful) benchmark as the outage start.
 
     Seeded: a successful benchmark 2 h ago and a failed health check 2 min ago,
     with ``auto_archive.offline_duration`` 1 h. Pre-fix startup derived
     ``degraded_since`` from the 2 h-old benchmark, archived the model on boot,
     and pruned the failing row that documented the outage.
+
+    ``_shutdown`` leaves ``_shutting_down`` True (a real process exits); this
+    test shares the module with later tests, so monkeypatch restores the flag.
     """
     import sqlite3
 
     import backend.db as db
     import backend.main as main
 
+    monkeypatch.setattr(st, "_shutting_down", False)
     apply, app_text, _models = temp_configs
     assert "offline_duration: 1d" in app_text
     app_text = app_text.replace("offline_duration: 1d", "offline_duration: 1h")
@@ -668,3 +672,97 @@ def test_scheduler_stops_dispatching_while_the_write_batcher_is_saturated(monkey
         f"scheduler iterated {waits['n'] // 4} times in 0.3s: the write_batch_interval "
         f"floor did not hold"
     )
+
+
+# ── WS result envelopes use the REST archived projection ────────────────────
+
+
+def _archive_for_ws(monkeypatch, key: str, source: str | None) -> None:
+    monkeypatch.setattr(st, "model_cache", {
+        key: make_cache_entry(
+            status="online",
+            degraded_source="benchmark",
+            degraded_since=1234.0,
+            total_tests=1,
+            total_success=1,
+            last_test={"test_type": "benchmark", "available": True, "success": True},
+        ),
+    })
+    monkeypatch.setattr(st, "_archived_model_keys", {} if source is None else {key: source})
+
+
+def test_ws_result_envelope_uses_the_archived_projection(monkeypatch):
+    """REST and WS must answer one current status for one model.
+
+    Regression: the envelope copied model_cache directly, so a result for an
+    archived model broadcast ``online`` plus degraded_source while REST
+    reported ``unknown``/archived.
+    """
+    key = "P::archived-ws"
+    _archive_for_ws(monkeypatch, key, "manual")
+    sent = []
+
+    async def fake_broadcast(msg, *args, **kwargs):
+        sent.append(msg)
+
+    monkeypatch.setattr(sch.ws_mgr, "broadcast", fake_broadcast)
+    monkeypatch.setattr(sch, "broadcast_batcher", None)
+
+    asyncio.run(sch._broadcast_result(key, {"test_type": "benchmark"}, None))
+
+    msg = sent[0]
+    assert msg["status"] == "unknown"
+    assert msg["archived"] is True
+    assert msg["archived_by"] == "manual"
+    assert "degraded_source" not in msg
+    assert "degraded_since" not in msg
+
+
+def test_ws_result_batch_reuses_the_archived_envelope(monkeypatch):
+    """result_batch ships the same objects, so the projection covers both."""
+    key = "P::archived-batch"
+    _archive_for_ws(monkeypatch, key, "auto")
+    sent = []
+
+    async def fake_broadcast(msg, *args, **kwargs):
+        sent.append(msg)
+
+    monkeypatch.setattr(sch.ws_mgr, "broadcast", fake_broadcast)
+    batcher = sch.BroadcastBatcher(flush_interval=3600)
+    monkeypatch.setattr(sch, "broadcast_batcher", batcher)
+
+    async def scenario():
+        await sch._broadcast_result(key, {"test_type": "benchmark"}, None)
+        await batcher.flush()
+
+    asyncio.run(scenario())
+
+    batch = sent[0]
+    assert batch["type"] == "result_batch"
+    msg = batch["results"][key]
+    assert msg["status"] == "unknown"
+    assert msg["archived"] is True
+    assert msg["archived_by"] == "auto"
+    assert "degraded_source" not in msg
+    assert "degraded_since" not in msg
+
+
+def test_ws_result_envelope_keeps_degradation_for_a_live_model(monkeypatch):
+    """The suppression is scoped to archived models, not applied globally."""
+    key = "P::live-ws"
+    _archive_for_ws(monkeypatch, key, None)
+    sent = []
+
+    async def fake_broadcast(msg, *args, **kwargs):
+        sent.append(msg)
+
+    monkeypatch.setattr(sch.ws_mgr, "broadcast", fake_broadcast)
+    monkeypatch.setattr(sch, "broadcast_batcher", None)
+
+    asyncio.run(sch._broadcast_result(key, {"test_type": "benchmark"}, None))
+
+    msg = sent[0]
+    assert msg["status"] == "online"
+    assert "archived" not in msg
+    assert msg["degraded_source"] == "benchmark"
+    assert msg["degraded_since"] == 1234.0

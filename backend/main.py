@@ -11,7 +11,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
 import backend.db as db
@@ -21,10 +20,10 @@ import backend.push_service as push_service
 import backend.state as st
 from backend import favicons, push_routes, routes
 from backend.config import apply_db_changes, config_watcher, reload_config
-from backend.http_utils import CARD_BUCKETS, MAX_BUCKETS, MAX_HISTORY_LIMIT
 from backend.metrics import make_cache_entry
 from backend.middleware import (
     ConnectionLimiterMiddleware,
+    QValueGZipMiddleware,
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
     apply_security_headers,
@@ -37,7 +36,15 @@ from backend.schemas import (
     PushUnsubscribeBody,
     PushUpdatePrefsBody,
 )
-from backend.state import MAX_CLIENT_ID_LEN, MAX_MODEL_KEY_LEN, MAX_PROVIDER_FILTER_LEN, TEST_BENCHMARK
+from backend.state import (
+    CARD_BUCKETS,
+    MAX_BUCKETS,
+    MAX_CLIENT_ID_LEN,
+    MAX_HISTORY_LIMIT,
+    MAX_MODEL_KEY_LEN,
+    MAX_PROVIDER_FILTER_LEN,
+    TEST_BENCHMARK,
+)
 from backend.stats import bench_only, compute_reliability_score, compute_trends
 from backend.websocket import websocket_endpoint, ws_mgr
 
@@ -502,7 +509,7 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 # Security headers must be outermost: every response, including the 413 from the
 # body limiter and the 503 from the connection limiter, must carry
 # nosniff/frame-options/cache policy.
-app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
+app.add_middleware(QValueGZipMiddleware, minimum_size=500, compresslevel=6)
 app.add_middleware(RequestSizeLimitMiddleware)
 app.add_middleware(ConnectionLimiterMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
@@ -564,7 +571,7 @@ def _deploy_version():
          description="Receives error reports from the browser's `window.onerror` and `unhandledrejection` handlers. "
                      "Rate-limited per IP.",
          responses={
-             400: {"description": "Blank or missing message"},
+             400: {"description": "Blank message (a missing `message` field is rejected by request validation with 422)"},
              429: {"description": "Rate limited"},
          })
 async def _client_error(request: Request, body: ClientErrorBody):
@@ -578,12 +585,13 @@ async def _client_error(request: Request, body: ClientErrorBody):
                      f"Filter by test type (`benchmark` or `health`) and chart view ({_CHART_VIEW_LIST}).",
          responses={
              400: {"description": "Invalid parameter (bad type, bad time range, type without model)"},
+             404: {"description": "Model not found"},
          })
 async def _get_metrics(request: Request,
                       model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model mode."),
                       type: str = Query(default=None, description="Response type (requires `model`).", json_schema_extra={"enum": ["card", "modal", "history"]}),
                       since: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only results at or after this timestamp."),
-                      until: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only results before this timestamp."),
+                      until: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only results at or before this timestamp."),
                       before: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - history pagination cursor (return rows before this timestamp)."),
                       before_id: int = Query(default=None, ge=1, le=2**63 - 1, description="Row id of the last row on the previous history page (its `row_id`). The second half of the `(before, before_id)` cursor, so rows sharing one timestamp are neither skipped nor repeated."),
                       buckets: int = Query(default=CARD_BUCKETS, ge=1, le=MAX_BUCKETS, description="Number of chart buckets for `card`/`modal` types (single-model mode)."),
@@ -686,7 +694,7 @@ async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
                      "Unknown subscriptions and mismatched credentials get the same `{\"ok\": true}` response, "
                      "so this route is not an existence oracle and never returns 404.",
          responses={
-             400: {"description": "Invalid prefs or missing endpoint/client_id"},
+             400: {"description": "Invalid prefs values, invalid auth, or missing endpoint/client_id (a non-object `prefs` is rejected by request validation with 422)"},
              429: {"description": "Rate limited"},
          })
 async def _push_update_prefs(request: Request, body: PushUpdatePrefsBody):

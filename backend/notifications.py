@@ -15,9 +15,9 @@ import orjson
 
 import backend.db_push as db_push
 import backend.state as st
-from backend.http_utils import error_response, orjson_response
 from backend.models import _registry_by_id
 from backend.push_service import provider_matches, push_subscribers, send_push, should_notify
+from backend.security import single_line
 from backend.state import (
     EVENT_LABELS,
     METRIC_LABELS,
@@ -65,7 +65,11 @@ def should_notify_model(webhook_cfg: dict, model_key: str) -> bool:
 # ── Webhook sending ──────────────────────────────────────────────────────────
 
 async def send_webhook(webhook_cfg: dict, payload: dict):
-    """Send a notification to a single webhook endpoint. Fire-and-forget with error logging."""
+    """Send a notification to a single webhook endpoint. Fire-and-forget with error logging.
+
+    The endpoint name, the response body, and the exception text are external:
+    each is collapsed to one bounded line before it is formatted into the log.
+    """
     from backend.state import get_http_client
     try:
         url = webhook_cfg.get("url", "")
@@ -80,14 +84,17 @@ async def send_webhook(webhook_cfg: dict, payload: dict):
         if secret:
             sig = hmac.new(secret.encode(), body_bytes, "sha256").hexdigest()
             headers["X-ModelWatcher-Signature"] = f"sha256={sig}"
+        name = single_line(str(webhook_cfg.get("name", "") or url[:40]))
         client = get_http_client()
         resp = await client.post(url, content=body_bytes, headers=headers, timeout=float(c.notif_webhook_timeout))
         if resp.status_code >= 400:
-            log.warning("Webhook %s returned %d: %s", webhook_cfg.get("name", url[:40]), resp.status_code, resp.text[:200])
+            log.warning("Webhook %s returned %d: %s", name, resp.status_code,
+                        single_line((resp.text or "")[:200]))
         else:
-            log.info("Webhook %s delivered (%d)", webhook_cfg.get("name", url[:40]), resp.status_code)
+            log.info("Webhook %s delivered (%d)", name, resp.status_code)
     except Exception as e:
-        log.warning("Webhook %s failed: %s", webhook_cfg.get("name", "?"), e)
+        log.warning("Webhook %s failed: %s",
+                    single_line(str(webhook_cfg.get("name", "?"))), single_line(str(e))[:200])
 
 
 # ── Degradation detection ───────────────────────────────────────────────────
@@ -638,31 +645,64 @@ async def notify_registry_changes(
                 log_error(f"Registry notification failed for {mk}", e)
 
 
-def handle_get_notifications(since: str | None = None, client_id: str | None = None):
-    """GET /api/notifications - Return notification config + history.
+def _parse_instant(value: str) -> datetime:
+    """Parse one ISO 8601 timestamp into an aware UTC ``datetime``.
+
+    ``since`` and every stored notification timestamp go through this single
+    parser before they are compared. Comparing the strings directly made the
+    answer depend on the spelling of the offset: ``+05:00`` and ``-05:00``
+    versions of one instant sorted on opposite sides of the cutoff.
+    """
+    text = (value or "").strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def build_notifications_payload(since: str | None = None, client_id: str | None = None) -> dict:
+    """Build the /api/notifications payload (config + scoped history).
+
+    Pure domain payload: the HTTP adapter owns status codes and serialisation,
+    so this module never imports a transport helper.
 
     History is scoped by the subscriber's created_at (transparent - new
-    subscribers only see notifications from after they subscribed) and by
-    the optional since param (ISO 8601). Server-side config is stripped to
-    app_name, enabled, and in_app settings to prevent information leakage.
+    subscribers only see notifications from after they subscribed) and by the
+    optional ``since`` instant. Server-side config is stripped to app_name,
+    enabled, and in_app settings to prevent information leakage.
+
+    Raises ``ValueError`` describing the invalid input for ``client_id`` or
+    ``since``; the route maps that to a 400.
     """
     if client_id and (len(client_id) > st.MAX_CLIENT_ID_LEN or "\x00" in client_id):
-        return error_response("Invalid client_id")
-    cutoff = (datetime.now(UTC) - timedelta(days=c.notif_in_app_retention_days)).isoformat()
+        raise ValueError("Invalid client_id")
+    cutoff = datetime.now(UTC) - timedelta(days=c.notif_in_app_retention_days)
     min_ts = cutoff
     if since:
         try:
-            datetime.fromisoformat(since)
-            min_ts = max(since, cutoff)
+            min_ts = max(_parse_instant(since), cutoff)
         except (ValueError, TypeError):
-            return error_response("Invalid 'since' parameter - expected ISO 8601 datetime")
+            raise ValueError("Invalid 'since' parameter - expected ISO 8601 datetime") from None
     client_sub = db_push.get_push_sub_by_client(client_id) if client_id else None
     if client_sub:
         created = client_sub.get("created_at", 0)
         if created:
-            created_ts = datetime.fromtimestamp(created, tz=UTC).isoformat()
-            min_ts = max(min_ts, created_ts)
-    history = [n for n in _notif_history if n.get("timestamp", "") > min_ts][-c.notif_in_app_api_response_cap:] if min_ts else []
+            try:
+                created_ts = datetime.fromtimestamp(created, tz=UTC)
+            except (ValueError, TypeError, OSError, OverflowError):
+                log.debug("Notification history: invalid subscription created_at")
+            else:
+                min_ts = max(min_ts, created_ts)
+    history = []
+    for n in _notif_history:
+        try:
+            if _parse_instant(n.get("timestamp", "")) > min_ts:
+                history.append(n)
+        except (ValueError, TypeError):
+            log.debug("Notification history: skipping an unparsable timestamp")
+    history = history[-c.notif_in_app_api_response_cap:]
     prefs = client_sub.get("prefs") if client_sub else None
     if prefs:
         def _history_filter(n):
@@ -670,7 +710,7 @@ def handle_get_notifications(since: str | None = None, client_id: str | None = N
             deg = {k: v for k, v in n.items() if k not in _std_keys and v is not None} or None
             return should_notify(prefs, n.get("event_type", ""), n.get("model_key", ""), deg)
         history = [n for n in history if _history_filter(n)]
-    return orjson_response({
+    return {
         "app_name": c.app_name,
         "enabled": c.notif_enabled,
         "in_app": {
@@ -679,4 +719,4 @@ def handle_get_notifications(since: str | None = None, client_id: str | None = N
             "history_size": c.notif_in_app_history_size,
         },
         "history": history,
-    })
+    }

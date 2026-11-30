@@ -181,6 +181,16 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
 export function updateChartView(canvasId, buckets, full, view, modelId = '') {
   const chart = state.charts[canvasId];
   if (!chart) return false;
+  // openModal rebuilds #modal-body, so the id may now resolve to a different
+  // <canvas>. A chart is bound to the element it was constructed on; updating a
+  // detached one paints nothing and the visible canvas stays blank. Release it
+  // and report false so the caller's initChart() claims the current element.
+  const canvas = document.getElementById(canvasId);
+  if (chart.canvas !== canvas) {
+    chart.destroy();
+    delete state.charts[canvasId];
+    return false;
+  }
   if (chart._full !== full) return false;
   if (chart._view === view && chart._buckets === buckets) return true;
   if (!buckets || buckets.length < 2) return false;
@@ -193,7 +203,6 @@ export function updateChartView(canvasId, buckets, full, view, modelId = '') {
 
   const axisRanges = _axisConfig(buckets, full, view, false);
 
-  const canvas = chart.canvas;
   const { w: pw, h: ph } = _readParentSize(canvas);
   const opts = chartOptions(full, view, axisRanges, false, pw, ph);
   const range = _dataRange(buckets, view);

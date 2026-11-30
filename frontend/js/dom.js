@@ -389,7 +389,7 @@ function _modelInfoLine(entry, safeId) {
   const ctxIn = entry.context_window ? fmtContext(entry.context_window) : '';
   const ctxOut = entry.output_context ? fmtContext(entry.output_context) : '';
   if (ctxIn || ctxOut) {
-    if (ctxIn && ctxOut && ctxOut !== ctxIn) parts.push(`<span class="text-text-muted">${ctxIn} in</span><span class="text-text-faint/40 mx-0.5">/</span><span class="text-text-muted">${ctxOut} out</span>`);
+    if (ctxIn && ctxOut && ctxOut !== ctxIn) parts.push(`<span class="text-text-muted">${ctxIn} in</span><span class="text-text-faint/40 mx-0.5" aria-hidden="true">/</span><span class="text-text-muted">${ctxOut} out</span>`);
     else if (ctxIn) parts.push(`<span class="text-text-muted">${ctxIn} ctx</span>`);
     else parts.push(`<span class="text-text-muted">${ctxOut} out</span>`);
   }
@@ -397,7 +397,7 @@ function _modelInfoLine(entry, safeId) {
   if (entry.param_count && entry.param_count !== '0') parts.push(`<span class="text-text-muted">${esc(entry.param_count)}</span>`);
   if (entry.num_experts) parts.push(`<span class="text-text-muted">MoE</span>`);
   if (!parts.length) return safeId ? `<div id="mi-${safeId}" class="hidden"></div>` : '';
-  return `<div id="mi-${safeId}" class="mt-1 text-[10px] text-text-faint flex items-center gap-1 truncate">${parts.join('<span class="text-text-faint/40 mx-0.5">·</span>')}</div>`;
+  return `<div id="mi-${safeId}" class="mt-1 text-[10px] text-text-faint flex items-center gap-1 truncate">${parts.join('<span class="text-text-faint/40 mx-0.5" aria-hidden="true">·</span>')}</div>`;
 }
 
 function buildCardDOM(entry, data) {

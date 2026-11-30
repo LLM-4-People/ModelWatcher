@@ -150,6 +150,21 @@ def _validate_string_list(path: str, value, *, min_len: int = 0, prefix: str = "
         _validate_string(f"{path}[{idx}]", item, prefix=prefix)
 
 
+def _score_weight_keys(section_name: str) -> tuple[str, ...]:
+    """The result keys one score section weights - owned by ``stats``.
+
+    ``compute_consistency_score`` / ``compute_speed_score`` look weights up by
+    these result keys, so a config key outside the set (e.g. ``ttft`` instead
+    of ``ttft_ms``) was silently dropped and the score collapsed to None. The
+    import is lazy: config is loaded by main at import time, and this keeps
+    the validator from becoming a new top-level config -> stats edge.
+    """
+    from backend import stats
+
+    table = stats._CONSISTENCY_METRICS if section_name == "consistency" else stats._SPEED_METRICS
+    return tuple(table)
+
+
 def _validate_config(cfg: dict):
     """Validate app.yaml structure - key presence, value types, and ranges.
 
@@ -419,6 +434,16 @@ def _validate_config(cfg: dict):
         _validate_mapping(f"scores.{section_name}.weights", weights)
         if not weights:
             raise ValueError(f"app.yaml: scores.{section_name}.weights must not be empty")
+        expected = _score_weight_keys(section_name)
+        missing = [key for key in expected if key not in weights]
+        if missing:
+            raise ValueError(f"app.yaml: scores.{section_name}.weights.{missing[0]} is required")
+        unknown = [key for key in weights if key not in expected]
+        if unknown:
+            raise ValueError(
+                f"app.yaml: scores.{section_name}.weights.{unknown[0]} is not a result key "
+                f"used by {section_name} scoring (expected: {', '.join(expected)})"
+            )
         for key, weight in weights.items():
             _validate_string(f"scores.{section_name}.weights key", key)
             _validate_number(f"scores.{section_name}.weights.{key}", weight, min_value=0)
@@ -1070,14 +1095,20 @@ async def apply_db_changes(result: dict):
         if stale_manual:
             await asyncio.to_thread(db.set_archived, stale_manual, False)
         if archive_true:
-            await asyncio.to_thread(db.set_archived, archive_true, True, "manual")
+            # Already-archived keys only record their owner; nothing is
+            # re-pruned for them. Newly archived keys go through the shared
+            # sequence (barrier flush -> prune -> set_archived), exactly like
+            # auto-archive: a buffered failure must not land after the prune,
+            # and a failed prune leaves the model unarchived so the next reload
+            # retries instead of leaving it permanently unpruned.
+            already_archived = archive_true & current.keys()
+            if already_archived:
+                await asyncio.to_thread(db.set_archived, already_archived, True, "manual")
+            newly_archived = archive_true - current.keys()
+            if newly_archived:
+                await db.archive_models(newly_archived, "manual")
         if archive_false:
             await asyncio.to_thread(db.set_archived, archive_false, False)
-        # Prune trailing failures for newly archived models only (skip
-        # already-archived ones to avoid repeated no-op scans on every reload)
-        newly_archived = archive_true - current.keys()
-        if newly_archived:
-            await asyncio.to_thread(db.prune_trailing_failures, newly_archived)
         loaded = await asyncio.to_thread(db.load_all_archived)
         st._archived_model_keys.clear()
         st._archived_model_keys.update(loaded)

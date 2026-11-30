@@ -49,7 +49,7 @@ ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation 
 
 Get model metrics and chart data. Operates in two modes:
 
-- **Collection mode** (no `model` param): Returns all model metrics. ETag-cached, rebuilt from `model_cache` when dirty. Filtered responses (`providers`/`detail_providers`) are cached per filter shape and dropped when the cache version changes; a filter covering every provider with no `detail_providers` or `card_buckets` reuses the full stripped body instead of storing a duplicate. The cached full/stripped bodies are pre-compressed once and served with `Content-Encoding: gzip` and `Vary: Accept-Encoding` to clients that accept gzip; the ETag is the same for both gzip and identity, and 304 responses carry no body.
+- **Collection mode** (no `model` param): Returns all model metrics. ETag-cached, rebuilt from `model_cache` when dirty. Filtered responses (`providers`/`detail_providers`) are cached per filter shape and dropped when the cache version changes; any filter that covers every provider (`providers=<all>` with or without `card_buckets`, or `detail_providers=<all>`) reuses the matching cached full/stripped body instead of storing a duplicate. The cached full/stripped bodies are pre-compressed once and served with `Content-Encoding: gzip` and `Vary: Accept-Encoding` to clients that accept gzip; the ETag is the same for both gzip and identity, and 304 responses carry no body. `accepts_gzip()` in `backend/http_utils.py` is the one q-value parser, so `Accept-Encoding: gzip;q=0` is treated as a refusal by both this path and the compression middleware, and every 200 (identity or gzip) and every 304 carries `Vary: Accept-Encoding`.
 - **Single-model mode** (`model` param): Returns per-model data. `type` param selects between card chart data, modal chart data, or history rows.
 
 | Parameter | Type | Required | Default | Enum | Description |
@@ -57,7 +57,7 @@ Get model metrics and chart data. Operates in two modes:
 | `model` | string | no | - | - | Model key (`Provider::model_id`). Triggers single-model mode. Max 256 chars. |
 | `type` | string | no | none (collection mode) | `card`, `modal`, `history` | Response type; requires `model`. Without `model`, omitting `type` selects collection mode and supplying any `type` is a 400. Defaults to `card` when `model` is present. |
 | `since` | number | no | - | - | Unix epoch (float) - only results at or after this timestamp. Non-numeric, negative, or non-finite values return 422 (FastAPI is the only parser). |
-| `until` | number | no | - | - | Unix epoch (float) - only results before this timestamp. Non-numeric, negative, or non-finite values return 422. |
+| `until` | number | no | - | - | Unix epoch (float) - only results at or before this timestamp (the bound is inclusive). Non-numeric, negative, or non-finite values return 422. |
 | `before` | number | no | - | - | Unix epoch (float) - history pagination cursor (return rows before this timestamp). Non-numeric, negative, or non-finite values return 422. |
 | `before_id` | integer | no | - | >= 1 | Row id of the last row on the previous history page (its `row_id`), used with `before` so rows sharing a timestamp never skip or repeat. Pagination requires a time-ordered `sort`; any other sort with a cursor returns 400. Values below 1 return 422. |
 | `buckets` | integer | no | 20 | 1-500 | Number of chart buckets for `card`/`modal` types (single-model mode). Values outside 1-500 return 422. |
@@ -99,8 +99,8 @@ curl http://localhost:8080/api/metrics
     "scores": {"consistency": 85.0, "speed": 72.0, "reliability": 91.0},
     "trends": {
       "consistency_score": {"direction": "improving", "change": 3.2, "unit": "pts", "data_points": 18},
-      "speed_score": {"direction": "stable", "change": 1.4, "unit": "pts", "data_points": 18},
-      "reliability_score": {"direction": "degrading", "change": 2.1, "unit": "pts", "data_points": 18},
+      "speed_score": {"direction": "degrading", "change": -2.1, "unit": "pts", "data_points": 18},
+      "reliability_score": {"direction": "stable", "change": 0.4, "unit": "pts", "data_points": 18},
       "since_ts": 1785369600.0
     },
     "last_test": {"success": true, "ttft_ms": 428.0, "tps": 84.1},
@@ -154,7 +154,7 @@ curl http://localhost:8080/api/metrics
 | `ttft_degraded_since` | number | Present only when non-null and not archived. |
 | `card_buckets` | object | Present only with `card_buckets=1`; pre-computed card charts keyed `shared` plus one key per card view: `speed`, `consistency`, `scores`. `health` is not emitted (card charts are benchmark-only). |
 
-**`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`; `change` is the absolute delta in `unit` (`pts` for scores); `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped. The same shape and the same `data_points` unit apply at provider level: the aggregate's `data_points` is the **sum of the contributing models' trend windows** (two models with 18 samples each → 36), while the provider's own `total` remains the model count.
+**`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`. `change` is a **signed** delta for the direction-bearing score trends: positive means improving, negative means degrading, whatever the metric's unit (so a rising TTFT is negative). `reliability_score` is the exception: its `change` is a magnitude, and its `direction` comes from comparing that magnitude against the configured trend threshold. `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped. The same shape and the same `data_points` unit apply at provider level: the aggregate's `data_points` is the **sum of the contributing models' trend windows** (two models with 18 samples each → 36), while the provider's own `total` remains the model count. Provider aggregation keeps the sign for `consistency_score`/`speed_score` (median of the signed deltas, direction derived from the reported value) and reports `reliability_score` as a mean magnitude with the majority direction.
 
 **`providers` sibling**:
 
@@ -166,14 +166,14 @@ curl http://localhost:8080/api/metrics
 | `trends` | object | Present only when at least one model has score trends; same four-key score shape as the per-model `trends` objects (`direction`, `change`, `unit`, `data_points`). `data_points` is the summed sample count behind the aggregate, not the number of models. Unlike the per-model object, `since_ts` is emitted as a sibling field, not inside it. |
 | `since_ts` | number | Present only when a trend window start is known. |
 
-**Chart bucket shape** (`type=card` and `type=modal`): one aggregation policy for every bucketed path. The plotted centre is the arithmetic mean of the records in the time cell and `band_low`/`band_high` are the observed minimum/maximum, all rounded to one decimal. There is no `band_kind` discriminator and no p10/p90 band.
+**Chart bucket shape** (`type=card` and `type=modal`): one aggregation policy for every bucketed path. The plotted centre is the arithmetic mean of the records in the time cell and `band_low`/`band_high` are the observed minimum/maximum, all rounded to one decimal. A record belongs to a cell by integer cell index, so RAM aggregation and the SQL readers put it in exactly one bucket; `backend/stats.py` owns the grid (`_cell_index`, `CELL_SNAP`) and `backend/db.py` imports that tolerance for its SQL cell expression. Benchmark bucket `available_rate`/`degraded_rate` are published at 3 decimals, while `reliability_score` is derived from the exact counts before that rounding so both paths agree. There is no `band_kind` discriminator and no p10/p90 band.
 
-- **Card buckets** are flat. Every bucket has `ts`, `available_rate`, `degraded_rate`, and `count`. The selected view adds scalar metrics plus their observed band:
+- **Card buckets** are flat. Every bucket has `ts` (mean timestamp), `bucket_ts` (cell start), `available_rate`, `degraded_rate`, and `count`. The selected view adds scalar metrics plus their observed band:
   - `speed`: `tps`, `ttft_ms`, and `tps_band_low`/`tps_band_high`, `ttft_ms_band_low`/`ttft_ms_band_high`.
   - `consistency`: `raw_p99_itl_ms`, `chunk_token_ratio` and their `_band_low`/`_band_high` fields.
   - `scores`: `consistency_score`, `speed_score`, `reliability_score` (no band; these are already 0-100 aggregates).
   - `health` is not a card view (card charts are benchmark-only).
-- **Modal buckets** nest each metric as `{"avg", "band_low", "band_high"}` for `tps`, `ttft_ms`, `raw_p99_itl_ms`, `chunk_token_ratio`, `stall_count`, and `effective_itl_tail_ratio`; `consistency_score`, `speed_score`, and `reliability_score` are `{"avg"}` (no band). `available_rate`, `degraded_rate`, and `count` stay scalar. The modal `health` view carries a nested `ttft_ms` only (plus the shared scalar fields).
+- **Modal buckets** nest each metric as `{"avg", "band_low", "band_high"}` for `tps`, `ttft_ms`, `raw_p99_itl_ms`, `chunk_token_ratio`, `stall_count`, and `effective_itl_tail_ratio`; `consistency_score`, `speed_score`, and `reliability_score` are `{"avg"}` (no band). `ts`, `bucket_ts`, `available_rate`, `degraded_rate`, and `count` stay scalar. The field set is identical whether the range was served from RAM or SQL. The modal `health` view carries a nested `ttft_ms` only (plus the shared scalar fields).
 
 **Archived models (single-model shapes)**: an archived key reports `status: "unknown"` and `archived: true` (plus `archived_by` when known) in `type=card`, `type=modal`, and `type=history`, exactly like the collection. No `degraded_source`, `degraded_since`, `tps_degraded_since`, `ttft_degraded_since`, or `health_error` is emitted for it. The history **rows** remain untouched historical measurements; only the envelope carries the projection.
 
@@ -293,9 +293,9 @@ Report a client-side error (from `window.onerror` / `unhandledrejection`). Rate-
 
 **Responses**:
 - `200`: Success (acknowledged).
-- `400`: Blank or missing message.
+- `400`: Blank (whitespace-only) message.
 - `429`: Rate limited.
-- `422`: Validation error.
+- `422`: Validation error. A missing or non-string `message` is rejected by `ClientErrorBody` before the handler runs, so body-validation failures are 422, not 400.
 
 **Example**:
 ```bash
@@ -364,7 +364,7 @@ Rate-limited per IP on the shared client-id lookup budget (`notifications.rate_l
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `since` | string | no | - | ISO 8601 datetime string - only return notifications after this timestamp. |
+| `since` | string | no | - | ISO 8601 datetime string - only return notifications after this instant. The value is parsed to an aware UTC instant, so every offset spelling of one instant (`Z`, `+00:00`, `+05:00`, `-05:00`) selects the same entries. |
 | `client_id` | string | no | - | Client identifier. Scopes history to notifications after the client's subscription `created_at`. Max 64 chars. |
 
 **Responses**:
@@ -499,7 +499,7 @@ the same `{"ok": true}` body; the route is not an existence oracle.
 
 **Responses**:
 - `200`: `{"ok": true}` - constant on success, wrong `auth`, and unknown subscription.
-- `400`: Invalid prefs, missing/invalid `auth` with `client_id`, or missing endpoint/client_id.
+- `400`: Invalid prefs *values* (e.g. an out-of-range tier), missing/invalid `auth` with `client_id`, or missing endpoint/client_id. A non-object `prefs` payload is rejected by `PushUpdatePrefsBody` with 422.
 - `429`: Rate limited.
 - `422`: Validation error.
 
@@ -596,4 +596,4 @@ curl http://localhost:8080/livez
 
 ## WebSocket
 
-In addition to the REST API, a WebSocket endpoint is available at `/ws` for real-time push updates. See [ARCHITECTURE.md](ARCHITECTURE.md) for the message types broadcast by the server.
+In addition to the REST API, a WebSocket endpoint is available at `/ws` for real-time push updates. See [WebSocket message types](ARCHITECTURE.md#websocket-message-types) for the full table of message types and their payload fields.

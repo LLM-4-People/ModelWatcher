@@ -270,10 +270,36 @@ def test_model_keys_are_split_by_the_shared_parser():
         assert "parse_model_key(" in _src(rel), f"{rel} does not use parse_model_key"
 
 
-def test_card_bucket_count_has_one_owner():
-    http_utils = _src("backend/http_utils.py")
+def test_bucket_and_limit_constants_have_one_owner():
+    state = _src("backend/state.py")
     stats = _src("backend/stats.py")
-    assert "CARD_BUCKETS = 20" in http_utils
-    assert "from backend.http_utils import CARD_BUCKETS" in stats
+    for declaration in (
+        "CARD_BUCKETS = 20",
+        "MAX_BUCKETS = 500",
+        "MAX_HISTORY_LIMIT = 5000",
+        "MAX_PROVIDER_TEXT_LEN = 4096",
+    ):
+        assert declaration in state, declaration
+    assert "from backend.state import CARD_BUCKETS" in stats
+    assert "from backend.http_utils import CARD_BUCKETS" not in stats
     assert 'compute_bucketed_history(bench, CARD_BUCKETS, "card", "all")' in stats
     assert "_bucket_params(min(bench_ts), max(bench_ts), CARD_BUCKETS)" in stats
+
+
+def test_bucket_grid_snap_tolerance_has_one_owner():
+    """RAM and SQL must not keep two copies of the 1e-6 cell tolerance."""
+    stats = _src("backend/stats.py")
+    db = _src("backend/db.py")
+    assert "CELL_SNAP = 1e-6" in stats
+    assert "abs(q - nearest) < CELL_SNAP" in stats
+    assert "FLOOR(ts_epoch / ? + ?) * ?" in db
+    assert "stats.CELL_SNAP" in db
+    assert "1e-6" not in db, "db.py restates the snap tolerance"
+
+
+def test_bucket_shape_docstring_describes_mean_and_observed_band():
+    """The RAM docstring still called the modal band p10/p90."""
+    doc = ast.get_docstring(_function("backend/stats.py", "compute_bucketed_history")) or ""
+    assert "p10" not in doc and "p90" not in doc
+    assert "band_low" in doc and "band_high" in doc
+    assert "avg" in doc

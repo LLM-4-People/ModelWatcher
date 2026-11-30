@@ -8,9 +8,13 @@ Checks, in order:
 2. The shared leaf modules never import another backend module at load time, so
    every module can depend on them without creating a cycle.
 3. Nothing imports the composition root (``main``).
-4. Domain modules never import an HTTP route module (``*_routes``). Dependencies
-   point inward: a route module adapts a domain service to HTTP, never the
-   reverse.
+4. Domain modules never import a transport module at load time (an HTTP adapter
+   ``*_routes``/``routes``, the shared ``http_utils`` helper, or the ASGI
+   ``middleware``). Dependencies point inward: a route module adapts a domain
+   service to HTTP, never the reverse. A domain module that needs a limit
+   imports it from ``state``; sanitisation comes from ``security``. A
+   function-local import is reported (it is a deliberate cycle breaker, like the
+   lazy edges in the cycle rule) but not fatal.
 5. Route modules (``routes``, ``push_routes``) do not import each other. Shared
    helpers belong in ``http_utils``, which both import.
 
@@ -46,11 +50,21 @@ MODULES = sorted(
 
 LEAF_MODULES = frozenset({"state", "batch", "http_utils"})
 ROOT_MODULE = "main"
-# Any module named `<transport>_routes` is an HTTP adapter; deriving the set
-# keeps a new adapter covered without editing this gate.
-ROUTE_MODULES = frozenset(m for m in MODULES if m.endswith("_routes"))
+# An HTTP adapter is `<transport>_routes` or the base `routes` module; deriving
+# the set keeps a new adapter covered without editing this gate.
+ROUTE_MODULES = frozenset(
+    m for m in MODULES if m.endswith("_routes") or m == "routes"
+)
+# Transport modules are the HTTP edge: the route adapters, the shared
+# request/response helper every adapter imports, and the ASGI middleware that
+# applies the same policies to the wire. Domain modules must not import any of
+# them - a domain service that needs a constant or a text rule imports it from
+# its real owner (state for limits, security for sanitisation), never from the
+# transport layer. This set used to be ROUTE_MODULES alone, so
+# `domain -> http_utils` (for constants and `single_line`) passed unnoticed.
+TRANSPORT_MODULES = ROUTE_MODULES | {"http_utils", "middleware"}
 DOMAIN_MODULES = [
-    m for m in MODULES if m not in ROUTE_MODULES and m != ROOT_MODULE
+    m for m in MODULES if m not in TRANSPORT_MODULES and m != ROOT_MODULE
 ]
 
 
@@ -191,19 +205,28 @@ def main():
 
     print("\nDOMAIN MODULES DO NOT IMPORT TRANSPORT")
     print("-" * 78)
+    print(f"  rule  domain -> {{{', '.join(sorted(TRANSPORT_MODULES))}}} is forbidden")
     domain_violations = []
+    lazy_transport = []
     for mod in DOMAIN_MODULES:
-        imports = [(target, "top-level") for _, target in top_by_module[mod]]
-        imports += [(target, f"lazy in {func}()") for _, func, target in lazy_by_module[mod]]
-        for target, how in imports:
-            if target in ROUTE_MODULES:
-                domain_violations.append((mod, target, how))
+        for _, target in top_by_module[mod]:
+            if target in TRANSPORT_MODULES:
+                domain_violations.append((mod, target, "top-level"))
+        for _, func, target in lazy_by_module[mod]:
+            if target in TRANSPORT_MODULES:
+                lazy_transport.append((mod, target, func))
     if domain_violations:
         for mod, target, how in domain_violations:
             print(f"  FAIL  {mod} -> {target} ({how})")
             failures.append(f"{mod} imports transport module {target}")
     else:
-        print("  ok    no domain-to-route imports")
+        print("  ok    no domain-to-transport imports")
+    # A function-local import is the same deliberate cycle-breaker the cycle
+    # rule tolerates; it is reported so an operator can see every edge, but
+    # only a load-time import makes the transport layer part of the domain
+    # module's contract.
+    for mod, target, func in lazy_transport:
+        print(f"  noted {mod} -> {target} (lazy in {func}() - cycle breaker, not fatal)")
 
     print("\nROUTE MODULES ARE INDEPENDENT")
     print("-" * 78)

@@ -1379,6 +1379,60 @@ console.log('help tabs ok');
 """)
 
 
+def test_help_accordion_click_after_tab_switch_uses_the_dom_state(tmp_path):
+    """Regression: `_switchTab()` nulled `_expandedSection` but left the section
+    open, so the next click on the visibly-open header was a no-op (the first
+    click only re-synced the private variable; a second click closed it)."""
+    help_js = _read("help.js")
+    toggle_block = re.search(r"function _toggleSection\(sectionId\) \{(.*?)\n\}", help_js, re.S).group(1)
+    assert "clickedBtn?.dataset.state === 'open'" in toggle_block, (
+        "the next state is still derived from the private _expandedSection"
+    )
+    assert "_expandedSection === sectionId" not in toggle_block
+
+    _write_help_harness(tmp_path)
+    _run_plain_node(tmp_path, _HELP_PRELUDE + r"""
+const H = await import('./help.mjs');
+H.initHelpPanel();
+
+const body = makeEl({ dataset: {} });
+const btn = makeEl({ dataset: { state: 'open' } });
+btn.setAttribute('aria-expanded', 'true');
+btn.nextElementSibling = body;
+body.dataset.state = 'open';
+const sec = makeEl({ dataset: { section: 'legend-status' } });
+sec.querySelector = (sel) => (sel === '.acc-btn' ? btn : null);
+btn.closest = (sel) => (sel === '.acc-section' ? sec : null);
+panel.querySelectorAll = (sel) => {
+  if (sel === '.acc-section') return [sec];
+  if (sel === '.help-tab') return tabs;
+  if (sel === '.help-tab-content') return tabPanels;
+  return [];
+};
+
+// A user expands a legend section, visits Glossary, and returns: the DOM owns
+// the open state while the private pointer was reset.
+fire(tabs[1], 'click');
+fire(tabs[0], 'click');
+assert.equal(btn.dataset.state, 'open', 'setup: the legend section is visibly open');
+
+const target = { closest: (sel) => (sel === '.acc-btn' ? btn : sel === '.acc-section' ? sec : null) };
+fire(panel, 'click', { target });
+assert.equal(btn.dataset.state, 'closed',
+  'the first click after a tab switch was swallowed; the section is still open');
+assert.equal(btn.getAttribute('aria-expanded'), 'false');
+assert.equal(body.getAttribute('aria-hidden'), 'true',
+  'the closed section did not leave the accessibility tree');
+
+// A closed section opens on the first click, and the next click closes it.
+fire(panel, 'click', { target });
+assert.equal(btn.dataset.state, 'open', 'a closed section needed two clicks to open');
+fire(panel, 'click', { target });
+assert.equal(btn.dataset.state, 'closed', 'an open section needed two clicks to close');
+console.log('help accordion switch ok');
+""")
+
+
 _MODAL_STUBS = {
     "state.mjs": """
 export const state = { providerLogos: {}, providerUrls: {}, providerTitles: {}, metrics: {}, models: [], _modelCaps: null, charts: {} };
@@ -1387,6 +1441,7 @@ export const LS = {};
     "utils.mjs": """
 export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
 export const esc = (v) => String(v ?? '');
+export const HELP = { customDateRange: 'Select a custom date range.' };
 export const logWarn = () => {}; export const logDebug = () => {}; export const logTag = (...a) => a.join(' ');
 export const collapsibleHTML = () => ''; export const toggleCollapsible = () => true;
 export const BP_SM = 640; export const kvRow = () => ''; export const kvSep = () => ''; export const kvGrids = () => '';
@@ -1471,7 +1526,6 @@ def test_modal_title_is_phrasing_content_with_one_separator(tmp_path):
     assert _rule_bodies(".visually-hidden"), "index.html must own the visually-hidden rule"
     assert "titleEl.innerHTML = _modalTitleHTML(entry);" in modal
     assert "setHTML(document.getElementById('modal-title'), _modalTitleHTML(entry));" in modal
-
     _write_modal_harness(tmp_path)
     _run_plain_node(tmp_path, r"""
 import assert from 'node:assert/strict';
@@ -1515,3 +1569,368 @@ def test_toast_dismiss_meets_the_24px_target():
         assert not re.search(r"(?:^|[;{])\s*(?:min-)?(?:width|height)\s*:", body), (
             "a responsive override must not shrink the dismiss target"
         )
+
+
+# ── The full audit result survives a stripped /api/metrics poll ─────────────
+# Regression: `setMetrics` merged the ephemeral fields only when the incoming one
+# was undefined, but `/api/metrics` always ships `last_audit_result` through
+# `stats.lightweight_audit()` (no `suites`). The modal's full result from
+# `/api/audit` was overwritten and LAST AUDITS vanished on the next re-render.
+
+def _write_modal_audit_harness(tmp_path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _MODAL_STUBS.items():
+        if name == "state.mjs":
+            continue
+        (stubs / name).write_text(body, encoding="utf-8")
+    # state.js and utils.js are the real modules (leaf chain): the merge owner
+    # and the collapsible renderer must run as code.
+    (tmp_path / "utils.js").write_text(_read("utils.js"), encoding="utf-8")
+    state_src = _read("state.js")
+    (tmp_path / "state.mjs").write_text(state_src, encoding="utf-8")
+    src = _read("modal.js").replace("'./state.js'", "'./state.mjs'")
+    for target in ("format", "chart", "dom", "api", "tooltips", "modal-ranges", "modal-history"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "modal.mjs").write_text(src, encoding="utf-8")
+
+
+def test_metrics_poll_keeps_the_full_audit_result(tmp_path):
+    modal = _read("modal.js")
+    assert "export function _modalInfoHTML(entry, data)" in modal
+
+    _write_modal_audit_harness(tmp_path)
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.window = { innerWidth: 1280, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {}, getElementById: () => null, querySelector: () => null,
+  querySelectorAll: () => [], createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, setAttribute() {} }),
+  body: { appendChild() {} },
+};
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+
+const S = await import('./state.mjs');
+const M = await import('./modal.mjs');
+S.state.auditEnabled = true;
+const entry = { id: 'P::m', provider: 'P', name: 'M', model_id: 'm' };
+S.state._modelMap['P::m'] = entry;
+S.state.models = [entry];
+
+// /api/audit (modal open) ships suites + evals.
+S.setMetrics({ 'P::m': {
+  last_audit_epoch: 100,
+  last_audit_result: {
+    ts_epoch: 100,
+    suites: [{ suite: 'synbad', passed: 2, total: 2, pass_rate: 1, evals: [{ name: 'reasoning/tone', passed: true }] }],
+  },
+} });
+const before = M._modalInfoHTML(entry, S.state.metrics['P::m']);
+assert.ok(before.includes('LAST AUDITS'), 'the full audit section did not render: ' + before);
+assert.ok(before.includes('reasoning/tone'), 'the full audit evals did not render: ' + before);
+
+// The next /api/metrics poll carries the lightweight summary (no suites).
+S.setMetrics({ 'P::m': {
+  last_audit_epoch: 100,
+  last_audit_result: { ts_epoch: 100, passed: 2, total: 2, pass_rate: 1 },
+} });
+const after = M._modalInfoHTML(entry, S.state.metrics['P::m']);
+assert.ok(after.includes('LAST AUDITS'), 'a stripped metrics poll erased LAST AUDITS');
+assert.ok(after.includes('reasoning/tone'), 'a stripped metrics poll erased the audit evals');
+assert.equal(S.state.metrics['P::m'].last_audit_result.suites.length, 1,
+  'setMetrics replaced the full result with the summary');
+console.log('audit merge ok');
+""")
+
+
+# ── History sort headers and day separators are keyboard operable ────────────
+
+def test_history_sort_headers_and_day_separators_are_keyboard_controls(tmp_path):
+    """Regression: sortable `<th>` elements had no focus target (only some had a
+    tooltip tabindex) and day separators were pointer-only `<div>`/`<tr>` rows,
+    so neither could be operated from the keyboard."""
+    history = _read("modal-history.js")
+    assert '<button type="button" class="hist-sort-btn"' in history
+    assert 'aria-sort="none"' in history
+    assert "el.setAttribute('aria-sort', 'none')" in history
+    assert "data-day-toggle aria-expanded=\"true\"" in history
+    assert "toggle.setAttribute('aria-expanded', String(!collapsed))" in history
+    assert "toggle.setAttribute('aria-expanded', 'false')" in history
+
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+globalThis.__fetches = [];
+globalThis.fetch = () => new Promise(() => {});
+const attrs = new Map();
+const headers = new Map();
+for (const sort of ['time', 'ttft', 'tps', 'stalls', 'p99', 'batch', 'tail']) {
+  const ind = { textContent: '' };
+  const el = {
+    dataset: { sort },
+    setAttribute(k, v) { attrs.set(sort + ':' + k, String(v)); },
+    getAttribute(k) { return attrs.get(sort + ':' + k) ?? null; },
+    removeAttribute(k) { attrs.delete(sort + ':' + k); },
+    querySelector: (sel) => (sel === '.sort-ind' ? ind : null),
+  };
+  headers.set(sort, el);
+}
+document.querySelectorAll = (sel) => (sel === '#history-grid th[data-sort]' ? [...headers.values()] : []);
+const H = await import('./modal-history.mjs');
+
+const html = H._headerHTML();
+const ths = [...html.matchAll(/<th\b([^>]*)>([\s\S]*?)<\/th>/g)];
+assert.ok(ths.length >= 2, 'no sortable headers rendered');
+for (const [, tagAttrs, body] of ths) {
+  if (!/data-sort="/.test(tagAttrs)) continue;
+  assert.match(tagAttrs, /aria-sort="none"/, 'a sortable header has no aria-sort');
+  assert.match(body, /<button type="button" class="hist-sort-btn"/,
+    'a sortable header has no focusable control: ' + body);
+}
+
+H._updateSortHeaders();
+assert.equal(attrs.get('time:aria-sort'), 'descending');
+for (const sort of ['ttft', 'tps', 'stalls', 'p99', 'batch', 'tail']) {
+  assert.equal(attrs.get(sort + ':aria-sort'), 'none', sort + ' did not reset aria-sort to none');
+}
+
+const row = { timestamp: '2026-01-01T12:00:00.000Z', ts_epoch: 1767268800, success: true, tps: 1 };
+const rows = H._historyRowsHTML([row]);
+assert.match(rows, /<button type="button" class="hist-day-inner" data-day-toggle aria-expanded="true"/,
+  'the table day separator is not a focusable control: ' + rows);
+const accordion = H._accordionItems([row]);
+assert.match(accordion, /<button type="button" class="day-sep-acc"[^>]*data-day-toggle aria-expanded="true"/,
+  'the accordion day separator is not a focusable control: ' + accordion);
+console.log('history keyboard controls ok');
+""")
+
+
+# ── Every modal button carries an accessible name ───────────────────────────
+
+def test_every_modal_button_has_an_accessible_name(tmp_path):
+    """The two icon-only date-range buttons announced nothing but their SVG."""
+    failures = []
+    for name in ("modal.js", "modal-ranges.js"):
+        source = _read(name)
+        for tag_attrs, body in re.findall(r"<button\b([^>]*)>(.*?)</button>", source, re.S):
+            if re.search(r'aria-label="[^"]+"', tag_attrs) or "aria-labelledby=" in tag_attrs:
+                continue
+            text = re.sub(r"<[^>]+>", "", body).strip()
+            if not text:
+                failures.append(f"{name}: <button{tag_attrs}>")
+    assert not failures, "modal buttons with no accessible name:\n" + "\n".join(failures)
+
+    modal = _read("modal.js")
+    ranges = _read("modal-ranges.js")
+    assert 'aria-label="${esc(HELP.customDateRange)}"' in modal
+    assert 'aria-label="${customLabel}"' in ranges
+    assert "_rangePillsHTML(ranges, rangeKey, availableRanges, 'range', esc(HELP.customDateRange))" in modal
+
+    _write_ranges_harness(tmp_path)
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const R = await import('./modal-ranges.mjs');
+const ranges = [
+  { key: '1h', label: '1h', seconds: 3600 },
+  { key: 'max', label: 'Max', seconds: 0 },
+];
+const html = R._rangePillsHTML(ranges, 'max', ['1h', 'max'], 'range', 'Select a custom date range');
+const buttons = [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)];
+assert.equal(buttons.length, 3);
+for (const [, tagAttrs, body] of buttons) {
+  const label = (tagAttrs.match(/aria-label="([^"]*)"/) || [])[1] || '';
+  const text = body.replace(/<[^>]+>/g, '').trim();
+  assert.ok(label || text, 'a range pill has no accessible name: <button' + tagAttrs + '>');
+}
+const custom = buttons.find(([, a]) => /data-range="custom"/.test(a));
+assert.ok(custom, 'the custom-range pill is missing');
+assert.match(custom[1], /aria-label="Select a custom date range"/);
+console.log('range pill names ok');
+""")
+
+
+# ── The mobile notification sheet is a modal dialog ─────────────────────────
+# Regression: `_openNotifPanel` showed the backdrop on small screens but the
+# panel never published aria-modal and nothing trapped Tab, so keyboard focus
+# walked into the page behind the sheet.
+
+_NOTIF_STUBS = {
+    "format.mjs": """
+export const TIER_TEXT = {};
+export const TIER_BG = {};
+export const timeAgo = () => '';
+""",
+    "api.mjs": """
+export const api = async () => null;
+export const pushValidateAction = () => 'keep';
+export const validatePushSubscription = async () => 'unknown';
+""",
+    "cache.mjs": "export const cacheGet = async () => null;\nexport const cacheSet = () => {};\n",
+    "modal-loader.mjs": "export const openModal = () => {};\n",
+    "prefs.mjs": """
+export const buildNotifPrefs = () => ({ enabled: false });
+export const syncWSPrefs = () => {};
+""",
+}
+
+
+def _write_notif_harness(tmp_path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _NOTIF_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    # state.js and utils.js are the real leaf modules: the prefs store and the
+    # focus-trap owner must run as code.
+    (tmp_path / "state.js").write_text(_read("state.js"), encoding="utf-8")
+    (tmp_path / "utils.js").write_text(_read("utils.js"), encoding="utf-8")
+    src = _read("notifications.js")
+    for target in ("format", "api", "cache", "modal-loader", "prefs"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "notifications.mjs").write_text(src, encoding="utf-8")
+
+
+_NOTIF_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const listeners = {};
+const makeClassList = () => {
+  const s = new Set();
+  return {
+    add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c),
+    toggle: (c, on) => { if (on === undefined) { s.has(c) ? s.delete(c) : s.add(c); } else if (on) s.add(c); else s.delete(c); },
+  };
+};
+const makeEl = (extra = {}) => {
+  const attrs = {};
+  const el = {
+    id: '', innerHTML: '', textContent: '', style: {}, dataset: {}, hidden: false,
+    offsetParent: {}, focused: false, handlers: {}, classList: makeClassList(),
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(t, h) { (el.handlers[t] ||= []).push(h); },
+    removeEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() { el.focused = true; },
+    getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    contains() { return false; },
+    appendChild() {}, remove() {},
+    ...extra,
+  };
+  return el;
+};
+const byId = new Map();
+const panel = makeEl({ id: 'notif-panel' });
+const backdrop = makeEl({ id: 'notif-backdrop' });
+const notifyBtn = makeEl({ id: 'notify-btn' });
+const settingsBody = makeEl({ id: 'notif-settings-body' });
+byId.set('notif-panel', panel);
+byId.set('notif-backdrop', backdrop);
+byId.set('notify-btn', notifyBtn);
+byId.set('notif-settings-body', settingsBody);
+globalThis.document = {
+  addEventListener(t, h) { (listeners[t] ||= []).push(h); },
+  removeEventListener() {},
+  getElementById(id) {
+    if (!byId.has(id)) byId.set(id, makeEl({ id }));
+    return byId.get(id);
+  },
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  body: { classList: makeClassList(), appendChild() {} },
+  activeElement: null,
+};
+globalThis.window = {
+  innerWidth: 360, addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+};
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+globalThis.requestAnimationFrame = (cb) => cb();
+globalThis.setTimeout = (cb) => { cb(); return 0; };
+globalThis.clearTimeout = () => {};
+const fire = (el, type, event = {}) => {
+  const handlers = (el.handlers || {})[type] || [];
+  assert.ok(handlers.length, `no ${type} handler was registered`);
+  for (const h of handlers) h({ target: el, preventDefault() {}, stopPropagation() {}, ...event });
+};
+"""
+
+
+def test_mobile_notification_sheet_traps_focus_and_is_modal(tmp_path):
+    notif = _read("notifications.js")
+    assert "_setPanelModal(!!(backdrop && isSheet))" in notif
+    assert "_setPanelModal(false);" in notif
+    assert "trapTabIn(panel, e)" in notif
+
+    _write_notif_harness(tmp_path)
+    _run_plain_node(tmp_path, _NOTIF_PRELUDE + r"""
+const N = await import('./notifications.mjs');
+N.initNotifSystem();
+
+fire(notifyBtn, 'click');
+assert.ok(panel.classList.contains('open'), 'the bell did not open the panel');
+assert.ok(backdrop.classList.contains('open'), 'the mobile backdrop is not shown');
+assert.equal(panel.getAttribute('aria-modal'), 'true', 'the mobile sheet is not a modal dialog');
+
+// Tab from the last focusable stays inside the sheet.
+const first = makeEl();
+const last = makeEl();
+panel.querySelectorAll = () => [first, last];
+document.activeElement = last;
+let prevented = 0;
+listeners.keydown[0]({ key: 'Tab', shiftKey: false, preventDefault: () => { prevented++; } });
+assert.equal(prevented, 1, 'Tab escaped the mobile sheet');
+assert.equal(first.focused, true, 'focus did not wrap to the first control');
+
+N.closeNotifPanel();
+assert.equal(panel.getAttribute('aria-modal'), null, 'closing the sheet left aria-modal behind');
+document.activeElement = last;
+prevented = 0;
+listeners.keydown[0]({ key: 'Tab', shiftKey: false, preventDefault: () => { prevented++; } });
+assert.equal(prevented, 0, 'the trap stayed active after the sheet closed');
+
+// The desktop popover is not modal and does not trap Tab.
+window.innerWidth = 1280;
+fire(notifyBtn, 'click');
+assert.equal(panel.getAttribute('aria-modal'), null, 'the desktop popover was marked modal');
+document.activeElement = last;
+prevented = 0;
+listeners.keydown[0]({ key: 'Tab', shiftKey: false, preventDefault: () => { prevented++; } });
+assert.equal(prevented, 0, 'the desktop popover trapped Tab');
+console.log('notif sheet modal ok');
+""")
+
+
+def test_every_notification_switch_has_a_non_empty_accessible_name(tmp_path):
+    _write_notif_harness(tmp_path)
+    _run_plain_node(tmp_path, _NOTIF_PRELUDE + r"""
+const N = await import('./notifications.mjs');
+N.initNotifSystem();
+const html = settingsBody.innerHTML;
+assert.ok(html.includes('role="switch"'), 'the settings body rendered no switches');
+
+const idText = new Map();
+for (const [, id, text] of html.matchAll(/\bid="([^"]+)"[^>]*>([^<]*)</g)) {
+  idText.set(id, text.replace(/<[^>]+>/g, '').trim());
+}
+const switches = [...html.matchAll(/<button\b([^>]*\brole="switch"[^>]*)>/g)];
+assert.ok(switches.length >= 4, 'expected the master, alert, popup, and push switches');
+for (const [, tag] of switches) {
+  const ariaLabel = (tag.match(/aria-label="([^"]*)"/) || [])[1];
+  const labelledBy = (tag.match(/aria-labelledby="([^"]*)"/) || [])[1];
+  let name = '';
+  if (ariaLabel !== undefined) name = ariaLabel.trim();
+  else if (labelledBy) name = labelledBy.split(/\s+/).map((id) => idText.get(id) || '').join(' ').trim();
+  assert.ok(name, 'a switch has an empty accessible name: <button' + tag + '>');
+}
+const push = switches.find(([, tag]) => /id="toggle-push"/.test(tag));
+assert.ok(push, 'the push switch is missing');
+assert.match(push[1], /aria-labelledby="push-status-label"/);
+console.log('notif switch names ok');
+""")

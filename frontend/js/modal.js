@@ -2,7 +2,7 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state, LS } from './state.js';
-import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn } from './utils.js';
+import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn, HELP } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
@@ -344,7 +344,7 @@ function _modelInfoSectionHTML(entry) {
   });
 }
 
-function _modalInfoHTML(entry, data) {
+export function _modalInfoHTML(entry, data) {
   const lt = data.last_test || {};
   const { isD } = statusDecorState(data);
   const isE = data.status === 'error';
@@ -370,8 +370,8 @@ function _modalInfoHTML(entry, data) {
       return `
     <div class="${isDeg ? 'bg-warn-500/10 border-warn-500/20' : 'bg-danger-500/10 border-danger-500/20'} border rounded-lg p-3 mb-4">
       <div class="text-xs font-medium ${isDeg ? 'text-tier-warn' : 'text-tier-danger'} mb-1">${isDeg ? '\u26a0 Degraded' : 'Error'}</div>
-      <div class="border-t border-surface-700/30 mb-2"></div><div class="text-[10px] ${isDeg ? STATUS_TEXT.degraded : STATUS_TEXT.error} font-mono">${eventTs ? `<span class="text-text-muted">${esc(fmtEventTime(eventTs))}</span><span class="text-text-muted/40 mx-0.5">\u00b7</span>` : ''}${isDeg && lt.degraded ? degradedDescHTML(lt) : esc(msg || recordErrorText(lt))}</div>
-      ${rid ? `<div class="text-[10px] text-text-muted/60 font-mono mt-1.5" title="Provider request ID">req: ${esc(rid)}</div>` : ''}
+      <div class="border-t border-surface-700/30 mb-2"></div><div class="text-[10px] ${isDeg ? STATUS_TEXT.degraded : STATUS_TEXT.error} font-mono">${eventTs ? `<span class="text-text-muted">${esc(fmtEventTime(eventTs))}</span><span class="text-text-muted/40 mx-0.5" aria-hidden="true">\u00b7</span>` : ''}${isDeg && lt.degraded ? degradedDescHTML(lt) : esc(msg || recordErrorText(lt))}</div>
+      ${rid ? `<div class="text-[10px] text-text-muted font-mono mt-1.5" title="Provider request ID">req: ${esc(rid)}</div>` : ''}
     </div>`;
     })()}
     ${_modelInfoSectionHTML(entry)}
@@ -479,7 +479,7 @@ export function openModal(key) {
   const savedView = (localStorage.getItem(LS.CHART_VIEW) || '').trim();
   const view = (savedView === 'speed' || savedView === 'consistency' || savedView === 'scores' || savedView === 'health') ? savedView : 'speed';
 
-  const rangePillsHTML = _rangePillsHTML(ranges, rangeKey, availableRanges, 'range');
+  const rangePillsHTML = _rangePillsHTML(ranges, rangeKey, availableRanges, 'range', esc(HELP.customDateRange));
 
   const bodyEl = document.getElementById('modal-body');
   if (bodyEl) bodyEl.innerHTML = `
@@ -508,7 +508,7 @@ export function openModal(key) {
         <button id="toggle-cols" class="chart-view-pill${_showTier2() ? ' active' : ''}${BENCH_COLS.some(c => c.tier2) && getHistoryTab() === 'benchmark' ? '' : ' hidden'}" data-tip="toggleColumns">+ Columns</button>
      </div>
      <div class="flex items-center gap-2 mb-2 shrink-0">
-       <button class="chart-view-pill" id="hist-custom-range" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>
+       <button class="chart-view-pill" id="hist-custom-range" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false" aria-label="${esc(HELP.customDateRange)}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>
        <span class="text-[10px] text-text-muted" id="hist-range-label">${_rangeLabel(getHistSince(), getHistUntil())}</span>
       </div>
         <div class="hidden sm:block w-full">

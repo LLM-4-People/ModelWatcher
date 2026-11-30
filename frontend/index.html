@@ -280,11 +280,13 @@
 
   .hist-day td { background: var(--color-overlay); padding: 6px 8px 4px; font-size: 10px; font-weight: 700; color: var(--color-text-faint); text-transform: uppercase; letter-spacing: .06em; cursor: pointer; user-select: none; border-bottom: 1px solid var(--color-border-subtle); position: sticky; top: var(--thead-h, 29px); z-index: 2; }
   .hist-day:hover td { color: var(--color-text-primary); }
-  .hist-day-inner { display: flex; align-items: center; gap: 6px; }
+  .hist-day-inner { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: transparent; padding: 0; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; text-align: left; cursor: pointer; }
+  .hist-sort-btn { display: inline-flex; align-items: center; justify-content: center; gap: 2px; border: 0; background: none; padding: 0; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
+  .hist-sort-btn:focus-visible, .hist-day-inner:focus-visible, .day-sep-acc:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 3px; }
   .hist-day .day-label { flex: 1; }
   .hist-day .day-chevron { font-size: 11px; opacity: .5; transition: transform .15s; }
   .hist-day.day-collapsed .day-chevron { transform: rotate(90deg); }
-  .day-sep-acc { padding: 10px 8px 8px; font-size: 10px; font-weight: 700; color: var(--color-text-faint); text-transform: uppercase; letter-spacing: .06em; box-shadow: 0 1px 0 var(--color-border-default); margin-top: 4px; position: sticky; top: 0; z-index: 2; background: var(--color-overlay); cursor: pointer; user-select: none; display: flex; align-items: center; gap: 4px; }
+  .day-sep-acc { padding: 10px 8px 8px; font-size: 10px; font-weight: 700; color: var(--color-text-faint); text-transform: uppercase; letter-spacing: .06em; box-shadow: 0 1px 0 var(--color-border-default); margin-top: 4px; position: sticky; top: 0; z-index: 2; background: var(--color-overlay); cursor: pointer; user-select: none; display: flex; align-items: center; gap: 4px; width: 100%; border: 0; font-family: inherit; text-align: left; }
   .day-sep-acc:hover { color: var(--color-text-primary); }
   .day-sep-acc .day-chevron { font-size: 10px; opacity: .5; transition: transform .15s; }
   .day-sep-acc.day-collapsed .day-chevron { transform: rotate(90deg); }
@@ -326,7 +328,7 @@
   .cal-day { position: relative; width: 30px; height: 30px; border: none; border-radius: 8px; background: transparent; color: var(--color-text-primary); font-size: 12px; cursor: pointer; display: flex; align-items: center; justify-content: center; margin: 0 auto; font-family: inherit; }
   .cal-day:hover { background: var(--color-overlay); }
   .cal-day.cal-today { font-weight: 700; color: var(--color-tier-accent); }
-  .cal-day.cal-empty { color: var(--color-text-faint); opacity: .35; cursor: default; pointer-events: none; }
+  .cal-day.cal-empty[disabled] { color: var(--color-text-faint); opacity: .35; cursor: default; pointer-events: none; }
   .cal-day.cal-range-start, .cal-day.cal-range-end { background: var(--color-accent-400); color: var(--color-panel-bg); font-weight: 600; }
   .cal-day.cal-range-start { border-radius: 8px 0 0 8px; }
   .cal-day.cal-range-end { border-radius: 0 8px 8px 0; }

@@ -37,7 +37,13 @@ from backend.state import (
     strip_internal,
     utc_now_iso,
 )
-from backend.stats import THRESHOLD_TO_RESULT_KEY, cached_range_scores, find_critical_metrics, ui_trends
+from backend.stats import (
+    THRESHOLD_TO_RESULT_KEY,
+    _status_projection,
+    cached_range_scores,
+    find_critical_metrics,
+    ui_trends,
+)
 from backend.streaming import stream_test, strip_health_metrics
 from backend.websocket import ws_mgr
 
@@ -309,22 +315,35 @@ async def _broadcast_result(model_key: str, record: dict, uptime_pct: float | No
     result_batch; notifications remain immediate for status changes.
     """
     entry = st.model_cache.get(model_key, {})
+    # One current-status projection for REST and WS: an archived model is a
+    # retained historical record, not a live endpoint. Broadcasting the raw
+    # cache status made a finishing test report "online" over WS while REST
+    # reported "unknown"/archived for the same model.
+    projection = _status_projection(model_key, entry)
     msg = {
         "type": "result",
         "model": model_key,
         "record": strip_internal(record),
         "uptime_pct": entry.get("uptime_pct") if changed is None else uptime_pct,
         "test_type": record.get("test_type", TEST_BENCHMARK),
-        "status": entry.get("status"),
+        "status": projection.get("status"),
         "scores": cached_range_scores(entry),
         # One shipped trend shape for both transports: the REST builders and
         # this broadcast both go through ui_trends(), which projects the stored
         # map onto the three score trends plus since_ts.
         "trends": ui_trends(entry.get("trends")),
     }
-    ds = entry.get("degraded_source")
-    if ds is not None:
-        msg["degraded_source"] = ds
+    if projection.get("archived"):
+        msg["archived"] = True
+        if projection.get("archived_by"):
+            msg["archived_by"] = projection["archived_by"]
+    else:
+        ds = entry.get("degraded_source")
+        if ds is not None:
+            msg["degraded_source"] = ds
+        dsince = entry.get("degraded_since")
+        if dsince is not None:
+            msg["degraded_since"] = dsince
 
     degradation = None
     if changed:
@@ -677,12 +696,18 @@ async def apply_auto_archive():
       a read-modify-write over durable rows, so a row still buffered in the
       write batcher would land afterwards with pre-prune counters. A failed
       barrier flush defers the whole cycle.
+    * The prune runs before the archived flag is persisted: a failed prune
+      leaves the model unarchived, so the next cycle retries it instead of
+      leaving a permanent archived-but-unpruned model.
     * Models with a test in flight are not candidates: its result would land
       after the prune and never be re-pruned. Deferring persists nothing, so
       the next cycle retries.
     * In-memory archive state follows the DB: the map is updated only after
-      ``set_archived`` succeeds, so memory cannot claim an archive the DB
+      the durable archive succeeded, so memory cannot claim an archive the DB
       rejected.
+
+    The sequence itself lives in ``db.archive_models`` so manual archives
+    (``apply_db_changes``) and this cycle share exactly one ordering.
     """
     if not st.c.auto_archive_enabled:
         return
@@ -724,33 +749,14 @@ async def apply_auto_archive():
     if not candidates:
         return
 
-    # The prune below is a read-modify-write over durable rows only, so every
-    # result accepted before this archive decision must be on disk first. A row
-    # still buffered in the write batcher is invisible to the prune and lands
-    # afterwards, leaving the archived model's trailing failures in place with
-    # no cache re-sync. Flush only for this transition - flushing every
-    # scheduler cycle would defeat batching. WriteBatcher.flush() reports
-    # whether its rows reached SQLite; when it does not, archive nothing this
-    # cycle and let the next one retry.
-    if db.write_batcher is not None and not await db.write_batcher.flush():
-        st.log.warning("auto-archive deferred: write batcher flush failed")
+    # Shared archive sequence: barrier flush, busy re-check, prune, then the
+    # archived flag. A deferred or failed step archives nothing and persists
+    # nothing, so the next cycle retries.
+    archived = await db.archive_models(set(candidates), "auto")
+    if not archived:
         return
 
-    # A test may have been dispatched while the barrier flush was in flight;
-    # re-check so its result cannot land after the prune.
-    busy = _running_model_keys()
-    candidates = [k for k in candidates if k not in busy]
-    if not candidates:
-        return
-    archived = set(candidates)
-
-    try:
-        await asyncio.to_thread(db.set_archived, archived, True, "auto")
-    except Exception as e:
-        st.log_error("auto-archive: failed to persist archived state; nothing archived", e)
-        return
-
-    st._archived_model_keys.update(dict.fromkeys(candidates, "auto"))
+    st._archived_model_keys.update(dict.fromkeys(sorted(archived), "auto"))
     for provider, keys, targets, provider_wide in decisions:
         kept = [k for k in targets if k in archived]
         if not kept:
@@ -763,11 +769,6 @@ async def apply_auto_archive():
         else:
             for key in kept:
                 st.log.info("Auto-archived model %s: offline for >= %ds", key, threshold)
-
-    try:
-        await asyncio.to_thread(db.prune_trailing_failures, archived)
-    except Exception as e:
-        st.log_error("auto-archive: trailing-failure prune failed", e)
 
     st.invalidate_metrics_cache()
     st.invalidate_providers_cache()

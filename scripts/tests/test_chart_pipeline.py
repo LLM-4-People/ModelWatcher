@@ -29,20 +29,25 @@ from backend.stats import (
 )
 
 
-def _record(ts, *, test_type="benchmark", available=True, tps=50.0, ttft=100.0,
-            consistency_score=None, request_id=None):
+def _record(ts, *, test_type="benchmark", available=True, degraded=False,
+            tps=50.0, ttft=100.0, consistency_score=None, speed_score=None,
+            request_id=None, stall_count=0, tail=2.0):
     record = {
         "ts_epoch": ts,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
         "test_type": test_type,
         "available": available,
         "success": available,
-        "degraded": False,
+        "degraded": degraded,
         "tps": tps if available else None,
         "ttft_ms": ttft if available else None,
+        "stall_count": stall_count if available else None,
+        "effective_itl_tail_ratio": tail if available else None,
     }
     if consistency_score is not None:
         record["consistency_score"] = consistency_score
+    if speed_score is not None:
+        record["speed_score"] = speed_score
     if request_id is not None:
         record["request_id"] = request_id
     return record
@@ -231,6 +236,80 @@ def test_every_bucket_origin_round_trips_through_the_containment_lookup():
             assert stats_mod._cell_index(origin, width) == 10_000 + i
 
 
+class _CrossBuckets:
+    """Minimal DB adapter for the cross-type TTFT join (one query method)."""
+
+    def __init__(self, buckets):
+        self._buckets = buckets
+
+    def query_bucketed_history(self, model_key, since, bucket_width, test_type,
+                               detail, view, until=None):
+        return self._buckets
+
+    def query_bucketed_health(self, model_key, since, bucket_width, flat=False, until=None):
+        return self._buckets
+
+
+def test_overlay_attach_work_is_linear_in_buckets_and_items(monkeypatch):
+    """500 markers into 500 buckets is O(buckets x items) with a per-item scan.
+
+    ``_containing_bucket`` walked the whole bucket list for every marker and
+    every cross-type TTFT cell. The attach passes now build one cell map, so
+    the scan count is linear in the number of buckets plus items.
+    """
+    reload_config()
+    calls = {"cell": 0, "contain": 0}
+    real_cell = stats_mod._cell_index
+    real_contain = stats_mod._containing_bucket
+
+    def cell(ts, width):
+        calls["cell"] += 1
+        return real_cell(ts, width)
+
+    def contain(bucket_data, bucket_ts, bucket_width):
+        calls["contain"] += 1
+        return real_contain(bucket_data, bucket_ts, bucket_width)
+
+    monkeypatch.setattr(stats_mod, "_cell_index", cell)
+    monkeypatch.setattr(stats_mod, "_containing_bucket", contain)
+
+    buckets = [
+        {"ts": 10_000.0 + i, "bucket_ts": 10_000.0 + i, "count": 1}
+        for i in range(500)
+    ]
+    markers = [
+        {"bucket_ts": 10_000.0 + i, "failure_count": 1, "degraded_count": 0}
+        for i in range(500)
+    ]
+    # Two markers in the same new cell must materialise ONE bucket: appended
+    # buckets have to enter the lookup map for the rest of the pass.
+    markers += [
+        {"bucket_ts": 20_000.0, "failure_count": 1, "degraded_count": 0},
+        {"bucket_ts": 20_000.0, "failure_count": 1, "degraded_count": 0},
+    ]
+
+    stats_mod._attach_markers(buckets, markers, 1.0)
+    appended = [b for b in buckets if b.get("bucket_ts") == 20_000.0]
+    assert len(appended) == 1, appended
+    assert appended[0]["count"] == 2
+    assert calls["contain"] == 0, "attach pass must not rescan per item"
+    after_markers = calls["cell"]
+    assert after_markers <= 4 * (500 + len(markers)), after_markers
+
+    cross = [
+        {"bucket_ts": 10_000.0 + i, "ts": 10_000.0 + i,
+         "ttft_ms": {"avg": 100.0 + i, "band_low": 100.0 + i, "band_high": 100.0 + i}}
+        for i in range(500)
+    ]
+    stats_mod._attach_cross_ttft(
+        buckets, "Chart::linear", 9_000.0, 20_000.0, 1.0, "modal", "benchmark",
+        _CrossBuckets(cross),
+    )
+    assert calls["contain"] == 0
+    assert calls["cell"] - after_markers <= 4 * (500 + len(cross))
+    assert calls["cell"] <= 4 * (500 + len(markers) + len(cross))
+
+
 # ── B3: one aggregation policy for card, modal-RAM, and SQL buckets ─────────
 
 def test_bucket_policy_is_identical_across_all_three_paths(fresh_db):
@@ -264,6 +343,90 @@ def test_bucket_policy_is_identical_across_all_three_paths(fresh_db):
         assert card_ram["tps_band_low"] == card_sql["tps_band_low"] == 50.0
         assert card_ram["tps_band_high"] == card_sql["tps_band_high"] == 900.0
         assert "band_kind" not in card_ram and "band_kind" not in modal_ram
+    finally:
+        model_cache.pop(key, None)
+
+
+@pytest.mark.parametrize(
+    "detail, view, modal",
+    [("card", "scores", False), ("modal", "speed", True)],
+)
+def test_bucket_rates_and_reliability_use_exact_counts_on_both_paths(
+    fresh_db, detail, view, modal,
+):
+    """2 available (1 degraded) + 1 failed is R 33.8 on both paths.
+
+    The RAM aggregators rounded ``available_rate``/``degraded_rate`` to 3 dp
+    before ``_bucket_reliability`` while SQL fed exact rates, so the same cell
+    published R 33.9 or 33.8 depending on which path served it. Reliability is
+    now computed from the exact counts on both paths; only the wire rate is
+    rounded (once, to 3 dp).
+    """
+    reload_config()
+    key = f"Chart::exact-rates-{detail}"
+    ts = 1_000_000.0
+    rows = [
+        _record(ts, tps=10.0, consistency_score=80.0, speed_score=70.0),
+        _record(ts, tps=20.0, degraded=True, consistency_score=80.0, speed_score=70.0),
+        _record(ts, available=False, tps=None, ttft=None),
+    ]
+    for row in rows:
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        # RAM: recent_history covers the range.
+        _install(key, rows, first_ts=ts)
+        ram = build_chart_response(key, ts, 1, detail, "benchmark", view, ts)["buckets"][0]
+        # SQL: the cached oldest record is newer than `since`, so history does
+        # not cover the range and the response is built from SQLite.
+        _install(key, rows[1:], first_ts=ts)
+        sql = build_chart_response(key, ts - 1, 1, detail, "benchmark", view, ts)["buckets"][0]
+
+        for bucket in (ram, sql):
+            assert bucket["available_rate"] == 0.667, bucket
+            assert bucket["degraded_rate"] == 0.333, bucket
+            reliability = bucket["reliability_score"]
+            if modal:
+                reliability = reliability["avg"]
+            assert reliability == 33.8, bucket
+        assert ram["available_rate"] == sql["available_rate"]
+        assert ram["degraded_rate"] == sql["degraded_rate"]
+        assert ram["reliability_score"] == sql["reliability_score"]
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_modal_bucket_shape_is_identical_on_ram_and_sql_paths(fresh_db):
+    """RAM omitted stall_count/effective_itl_tail_ratio; SQL emitted them.
+
+    A modal bucket's field set must not depend on whether its range came from
+    recent_history or SQLite, or the chart silently loses series after a range
+    change.
+    """
+    reload_config()
+    key = "Chart::modal-shape"
+    ts = 2_000_000.0
+    rows = [
+        _record(ts, tps=10.0 + i, stall_count=i, tail=2.0 + i * 0.5)
+        for i in range(3)
+    ]
+    for row in rows:
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        _install(key, rows, first_ts=ts)
+        ram = build_chart_response(key, ts, 1, "modal", "benchmark", "speed", ts)["buckets"][0]
+        _install(key, rows[1:], first_ts=ts)
+        sql = build_chart_response(key, ts - 1, 1, "modal", "benchmark", "speed", ts)["buckets"][0]
+
+        assert set(ram) == set(sql), (sorted(ram), sorted(sql))
+        for field in ("stall_count", "effective_itl_tail_ratio"):
+            assert ram[field] == sql[field], field
+            assert ram[field] is not None, field
+        assert ram["stall_count"] == {"avg": 1.0, "band_low": 0.0, "band_high": 2.0}
+        assert ram["effective_itl_tail_ratio"] == {
+            "avg": 2.5, "band_low": 2.0, "band_high": 3.0,
+        }
     finally:
         model_cache.pop(key, None)
 
@@ -340,6 +503,48 @@ def test_ram_and_sql_share_one_absolute_grid(fresh_db):
         axis = [b["ts"] for b in ram_buckets]
         assert axis == sorted(axis)
         assert all(t0 <= ts <= t0 + 46 for ts in axis)
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_ram_keeps_the_oldest_record_when_chart_start_snaps_up(fresh_db):
+    """The earliest record must be a member of the cell that owns it.
+
+    ``MIN / width`` is 700 - 5e-7, so ``_bucket_ts`` snaps ``chart_start`` up
+    to 700 * width (1.2 s above MIN). The old ``ts < chart_start`` filter then
+    dropped the oldest record from the RAM path while SQL kept it, so the same
+    range described three records or two depending on where the data lived.
+    """
+    reload_config()
+    key = "Chart::snap-boundary"
+    minimum = 1.7e9
+    width = minimum / (700 - 5e-7)
+    maximum = minimum + 3 * width
+    rows = [_record(minimum, tps=10.0),
+            _record(minimum + width, tps=20.0),
+            _record(maximum, tps=30.0)]
+
+    chart_start, _, bucket_width = stats_mod._bucket_params(minimum, maximum, 3)
+    assert chart_start > minimum, "fixture must exercise the snap-up"
+    assert stats_mod._cell_index(minimum, bucket_width) == 700
+
+    ram = compute_bucketed_history(rows, 3, "card", "speed")
+    assert sum(b["count"] for b in ram) == len(rows), ram
+    # The oldest record's cell is present (its bucket also holds the second
+    # record when the snap puts them in one cell).
+    oldest_cell = stats_mod._cell_index(minimum, bucket_width)
+    owner = [b for b in ram if stats_mod._cell_index(b["bucket_ts"], bucket_width) == oldest_cell]
+    assert owner and owner[0]["count"] >= 1, ram
+
+    for row in rows:
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        sql = db.query_bucketed_history(
+            key, minimum, bucket_width, "benchmark", "card", "speed",
+        )
+        assert sum(b["count"] for b in sql) == len(rows), sql
+        assert sum(b["count"] for b in ram) == sum(b["count"] for b in sql)
     finally:
         model_cache.pop(key, None)
 

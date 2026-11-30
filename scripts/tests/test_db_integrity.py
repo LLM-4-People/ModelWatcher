@@ -922,6 +922,130 @@ def test_archive_without_prior_success_leaves_history_untouched(fresh_db, monkey
     assert _table_count(fresh_db._db_path, "test_results") == 1
 
 
+def test_manual_archive_holds_the_batcher_barrier(fresh_db, monkeypatch):
+    """The manual archive path shares the auto-archive sequence.
+
+    Regression: ``apply_db_changes`` called ``set_archived`` + ``prune`` with no
+    barrier (auto-archive already flushed), so a failure accepted just before
+    the decision landed after the prune and survived it forever.
+    """
+    import backend.config as config_mod
+    from backend import state as st
+
+    reload_config()
+    key = "Manual::archive"
+    now = time.time()
+    db.insert_result(key, _record(now - 10))
+    db.commit()
+
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+    batcher.add(key, _record(now, available=False, success=False), _state_kwargs("error", 2, 1))
+
+    model_cache.pop(key, None)
+    model_cache[key] = make_cache_entry(
+        status="error",
+        total_tests=2,
+        total_success=1,
+        first_ts_epoch=now - 10,
+        recent_history=[
+            _record(now - 10),
+            _record(now, available=False, success=False),
+        ],
+    )
+    monkeypatch.setattr(config_mod, "model_registry", [
+        {"id": key, "provider": "Manual", "model_id": "archive", "name": "archive", "archived": True},
+    ])
+    monkeypatch.setattr(config_mod, "models_cfg", {"providers": []})
+    try:
+        asyncio.run(config_mod.apply_db_changes({"added": [], "removed": []}))
+
+        assert batcher.buffered_count() == 0, "the manual archive path must flush first"
+        assert db.load_all_archived() == {key: "manual"}
+        assert st._archived_model_keys.get(key) == "manual"
+        assert _table_count(fresh_db._db_path, "test_results") == 1, \
+            "the trailing failure must be pruned after the barrier flush"
+        ce = model_cache[key]
+        stored = db.get_all_model_states()[key]
+        assert ce["status"] == stored["status"] == "online"
+        assert ce["total_tests"] == stored["total_tests"] == 2
+    finally:
+        model_cache.pop(key, None)
+        st._archived_model_keys.pop(key, None)
+
+
+def test_manual_directive_on_archived_model_updates_owner_without_pruning(fresh_db, monkeypatch):
+    """An already-archived key only records ``archived_by='manual'``.
+
+    Re-pruning every reload would rescan the same retained rows; the shared
+    sequence handles only newly archived keys.
+    """
+    import backend.config as config_mod
+    from backend import state as st
+
+    reload_config()
+    key = "Manual::already"
+    now = time.time()
+    db.insert_result(key, _record(now - 10))
+    db.insert_result(key, _record(now, available=False, success=False))
+    db.upsert_model_state(key, _state_kwargs("error", 2, 1))
+    db.set_archived({key}, True, "auto")
+    db.commit()
+
+    pruned = []
+    monkeypatch.setattr(db, "prune_trailing_failures", lambda keys: pruned.append(set(keys)) or {})
+    monkeypatch.setattr(config_mod, "model_registry", [
+        {"id": key, "provider": "Manual", "model_id": "already", "name": "already", "archived": True},
+    ])
+    monkeypatch.setattr(config_mod, "models_cfg", {"providers": []})
+    try:
+        asyncio.run(config_mod.apply_db_changes({"added": [], "removed": []}))
+
+        assert db.load_all_archived() == {key: "manual"}
+        assert st._archived_model_keys.get(key) == "manual"
+        assert pruned == [], "an already-archived model must not be re-pruned"
+        assert _table_count(fresh_db._db_path, "test_results") == 2
+    finally:
+        st._archived_model_keys.pop(key, None)
+
+
+def test_failed_archive_prune_leaves_the_model_unarchived_and_retryable(fresh_db, monkeypatch):
+    """A prune failure before the flag is persisted defers the archive.
+
+    It used to archive first and log the prune failure, so the next run saw the
+    model as already archived, skipped the prune, and the trailing failure was
+    permanent.
+    """
+    reload_config()
+    key = "P::prune-retry"
+    now = time.time()
+    db.insert_result(key, _record(now - 10))
+    db.insert_result(key, _record(now, available=False, success=False))
+    db.upsert_model_state(key, _state_kwargs("error", 2, 1))
+    db.commit()
+
+    monkeypatch.setattr(db, "write_batcher", None)
+    real_prune = db.prune_trailing_failures
+    attempts: list[set[str]] = []
+
+    def flaky_prune(keys):
+        attempts.append(set(keys))
+        if len(attempts) == 1:
+            raise RuntimeError("simulated prune failure")
+        return real_prune(keys)
+
+    monkeypatch.setattr(db, "prune_trailing_failures", flaky_prune)
+
+    assert asyncio.run(db.archive_models({key}, "manual")) == set()
+    assert db.load_all_archived() == {}, "a failed prune must leave the model retryable"
+    assert _table_count(fresh_db._db_path, "test_results") == 2
+
+    assert asyncio.run(db.archive_models({key}, "manual")) == {key}
+    assert db.load_all_archived() == {key: "manual"}
+    assert _table_count(fresh_db._db_path, "test_results") == 1
+    assert len(attempts) == 2
+
+
 # ── Startup bulk-load shape ────────────────────────────────────────────────
 
 
@@ -1246,6 +1370,44 @@ def test_audit_and_probe_writes_roll_back_a_failed_commit(fresh_db, monkeypatch)
         monkeypatch.setattr(db, "_write_conn", real)
 
 
+# ── Push writers share the same transaction boundary ──────────────────────
+
+
+def test_push_writers_roll_back_a_failed_commit(fresh_db, monkeypatch):
+    """A failed commit must not be published by the next unrelated writer.
+
+    These four functions used raw execute()+commit(), so a failed commit left
+    the shared connection's transaction open and a later writer published (or
+    discarded) the write the caller was told had failed.
+    """
+    from backend import db_push
+
+    reload_config()
+    now = time.time()
+    db_push.upsert_push_sub("https://push.example/one", "k", "a", "c_1", {}, now, now)
+    db_push.upsert_push_sub("https://push.example/two", "k", "a", "c_1", {}, now, now)
+    assert _table_count(fresh_db._db_path, "push_subscriptions") == 2
+
+    cases = [
+        ("upsert_push_sub", lambda: db_push.upsert_push_sub(
+            "https://push.example/three", "k", "a", "c_2", {}, now, now)),
+        ("delete_push_sub", lambda: db_push.delete_push_sub("https://push.example/one")),
+        ("delete_push_subs_by_client", lambda: db_push.delete_push_subs_by_client("c_1", "a")),
+        ("delete_stale_push_subs", lambda: db_push.delete_stale_push_subs(-1)),
+    ]
+    for name, call in cases:
+        real = fresh_db._write_conn
+        monkeypatch.setattr(db, "_write_conn", _CommitFailingConnection(real))
+        with pytest.raises(sqlite3.OperationalError):
+            call()
+        assert real.in_transaction is False, f"{name} left the transaction open"
+        # An unrelated later writer commits on the shared connection.
+        db.upsert_provider("Unrelated")
+        assert _table_count(fresh_db._db_path, "push_subscriptions") == 2, \
+            f"{name} rows changed on a later unrelated commit"
+        monkeypatch.setattr(db, "_write_conn", real)
+
+
 # ── Lifetime counters are owned by the write path ──────────────────────────
 
 
@@ -1427,6 +1589,68 @@ def test_degraded_since_round_trips_and_clears_on_recovery(fresh_db, monkeypatch
         model_cache.pop(key, None)
 
 
+def test_prune_keeps_the_recomputed_degraded_since_in_the_cache(fresh_db, monkeypatch):
+    """The cache must carry the outage start the recompute persisted.
+
+    History: clean success -> degraded benchmark -> health success -> failure.
+    Only the failure is trailing, so the prune removes it; the surviving rows
+    still establish benchmark-owned degradation. The cache sync used to null
+    degraded_since unconditionally, so cache and model_state disagreed.
+    """
+    reload_config()
+    monkeypatch.setattr(db, "write_batcher", None)
+    key = "Prune::degraded-since"
+    now = time.time()
+    rows = [
+        _record(now - 30),
+        _record(now - 20, degraded=True),
+        _record(now - 10, test_type="health"),
+        _record(now, available=False, success=False),
+    ]
+    for rec in rows:
+        db.insert_result(key, rec)
+    db.upsert_model_state(key, {
+        "status": "error",
+        "degraded_source": "benchmark",
+        "degraded_since": None,
+        "uptime_pct": 100.0,
+        "total_tests": 4,
+        "total_success": 3,
+        "first_ts_epoch": now - 30,
+        "reliability_score": None,
+        "trends_json": None,
+    })
+    db.commit()
+
+    model_cache.pop(key, None)
+    model_cache[key] = make_cache_entry(
+        status="error",
+        degraded_source="benchmark",
+        degraded_since=now - 20,
+        tps_degraded_since=now - 15,
+        ttft_degraded_since=now - 14,
+        total_tests=4,
+        total_success=3,
+        first_ts_epoch=now - 30,
+        recent_history=[dict(rec) for rec in rows],
+    )
+    try:
+        assert db.prune_trailing_failures({key}) == {key: 1}
+        ce = model_cache[key]
+        stored = db.get_all_model_states()[key]
+        assert stored["status"] == "degraded"
+        assert stored["degraded_source"] == "benchmark"
+        assert stored["degraded_since"] is not None
+        assert ce["status"] == stored["status"]
+        assert ce["degraded_source"] == stored["degraded_source"]
+        assert ce["degraded_since"] == pytest.approx(stored["degraded_since"])
+        # Metric-level tracking is what the removed failures had set.
+        assert ce["tps_degraded_since"] is None
+        assert ce["ttft_degraded_since"] is None
+    finally:
+        model_cache.pop(key, None)
+
+
 # ── Latest-audit selection: heavy suites read once per model ───────────────
 
 
@@ -1506,3 +1730,159 @@ def test_latest_audit_selection_reads_suites_once_per_model(fresh_db, monkeypatc
     suites_reads = [n for sql, n in stats if "suites_json" in sql]
     assert suites_reads == [len(latest)], f"suites_json rows read: {suites_reads}"
     assert sum(n for _, n in stats) == 2 * len(latest)
+
+
+# ── Card views: stats owns the metric list the SQL reader uses ─────────────
+
+
+def test_card_view_sql_metrics_are_derived_from_stats(fresh_db, monkeypatch):
+    """One owner for a card view's metric set.
+
+    ``stats.CARD_VIEW_METRICS`` drives the RAM aggregator and this SQL reader;
+    the SQL reader used to restate the lists, so a change in stats silently
+    split the two paths.
+    """
+    from backend import stats
+
+    reload_config()
+    key = "Views::owner"
+    db.insert_result(key, _record(
+        1000.0, tps=50.0, ttft_ms=100.0, raw_p99_itl_ms=80.0,
+        chunk_token_ratio=2.0, consistency_score=80.0, speed_score=90.0,
+        stall_count=1,
+    ))
+    db.commit()
+
+    base = {"bucket_ts", "ts", "available_rate", "degraded_rate", "count"}
+    for view, fields in stats.CARD_VIEW_METRICS.items():
+        bucket = db.query_bucketed_history(key, 0.0, 3600.0, view=view)[0]
+        metrics = {
+            key_.removesuffix("_band_low").removesuffix("_band_high")
+            for key_ in bucket if key_ not in base
+        }
+        assert metrics == set(fields), \
+            f"{view}: SQL {sorted(metrics)} != stats {sorted(fields)}"
+
+    # The owner is live: a field added to the stats map must reach the SQL path.
+    monkeypatch.setitem(
+        stats.CARD_VIEW_METRICS, "speed",
+        (*stats.CARD_VIEW_METRICS["speed"], "stall_count"),
+    )
+    bucket = db.query_bucketed_history(key, 0.0, 3600.0, view="speed")[0]
+    assert bucket["stall_count"] == pytest.approx(1.0)
+    assert bucket["stall_count_band_low"] == pytest.approx(1.0)
+    assert bucket["stall_count_band_high"] == pytest.approx(1.0)
+
+
+# ── Retention reconciles the cached start and the range memos ──────────────
+
+
+def test_retention_reconciles_the_cached_start_and_range_memos(fresh_db, monkeypatch):
+    """Deleting old rows re-derives the start in SQLite only, pre-fix.
+
+    The cache kept ``first_ts_epoch`` at the deleted start, so
+    ``/api/metrics`` served a ``data_start_epoch`` no retained row reaches and
+    the range memos kept offering ranges the data no longer spans.
+    """
+    from backend import stats
+
+    reload_config()
+    monkeypatch.setattr(db, "write_batcher", None)
+    key = "Retention::start"
+    now = time.time()
+    old_ts, recent_ts = now - 10 * 86400, now - 3600
+    db.insert_result(key, _record(old_ts, consistency_score=80.0, speed_score=90.0))
+    db.insert_result(key, _record(recent_ts, consistency_score=80.0, speed_score=90.0))
+    db.upsert_model_state(key, {
+        "status": "online",
+        "degraded_source": None,
+        "degraded_since": None,
+        "uptime_pct": 100.0,
+        "total_tests": 2,
+        "total_success": 2,
+        "first_ts_epoch": old_ts,
+        "reliability_score": 90.0,
+        "trends_json": None,
+    })
+    db.commit()
+
+    model_cache.pop(key, None)
+    model_cache[key] = make_cache_entry(
+        status="online",
+        total_tests=2,
+        total_success=2,
+        first_ts_epoch=old_ts,
+        last_benchmark_epoch=recent_ts,
+        recent_history=[_record(recent_ts, consistency_score=80.0, speed_score=90.0)],
+    )
+    try:
+        stale_ranges = stats._compute_available_ranges(model_cache[key])
+        assert stale_ranges, "the stale start must have offered some range"
+
+        assert db.delete_old_results(now - 5 * 86400) == 1
+        with db._ReadConn() as conn:
+            db_start = conn.execute(
+                "SELECT MIN(ts_epoch) FROM test_results WHERE model_key = ?", (key,)
+            ).fetchone()[0]
+        stored_start = db.get_all_model_states()[key]["first_ts_epoch"]
+        ce = model_cache[key]
+        assert ce["first_ts_epoch"] == db_start == stored_start
+
+        summary = stats.build_summary_response()[key]
+        assert summary["data_start_epoch"] == db_start
+        assert summary["available_ranges"] == stats._compute_available_ranges_uncached(
+            {**ce, "first_ts_epoch": db_start}
+        )
+        assert summary["available_ranges"] != stale_ranges
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── SQL buckets use the RAM cell index, including its boundary snap ─────────
+
+
+def test_sql_cell_index_snaps_like_the_ram_grid(fresh_db):
+    """A timestamp a few ulps below a cell origin belongs to that cell.
+
+    ``stats._cell_index`` snaps within 1e-6 of an integer; the SQL readers used
+    plain FLOOR(ts/width), so 699.9999995 at width 1 was cell 700 in RAM and
+    cell 699 in SQL. Every bucketed reader shares one SQL fragment now.
+    """
+    from backend import stats
+
+    key = "Buckets::snap"
+    width = 1.0
+    boundary = 699.9999995
+    assert stats._cell_index(boundary, width) == 700
+    db.insert_result(key, _record(boundary))
+    db.insert_result(key, _record(700.5))
+    db.insert_result(key, _record(boundary, available=False, success=False))
+    db.insert_result(key, _record(boundary, test_type="health"))
+    db.commit()
+
+    ram_ts = stats._bucket_ts(boundary, width)
+    card = db.query_bucketed_history(key, 0.0, width)
+    assert [b["bucket_ts"] for b in card] == [ram_ts]
+    assert card[0]["count"] == 3
+
+    modal = db.query_bucketed_history(key, 0.0, width, detail="modal")
+    assert [b["bucket_ts"] for b in modal] == [ram_ts]
+
+    for health in (
+        db.query_bucketed_health(key, 0.0, width, flat=True),
+        db.query_bucketed_health(key, 0.0, width),
+    ):
+        assert [b["bucket_ts"] for b in health] == [ram_ts]
+        assert health[0]["count"] == 1
+
+    markers = db.query_markers_bucketed(key, "benchmark", 0.0, 10000.0, width)
+    assert [m["bucket_ts"] for m in markers] == [ram_ts]
+    assert markers[0]["failure_count"] == 1
+
+    # The pre-fix expression is still one cell lower; this pins the tolerance.
+    with db._ReadConn() as conn:
+        old_cell = conn.execute(
+            "SELECT FLOOR(ts_epoch / ?) * ? FROM test_results WHERE model_key = ? LIMIT 1",
+            (width, width, key),
+        ).fetchone()[0]
+    assert old_cell == ram_ts - width

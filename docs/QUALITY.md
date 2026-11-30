@@ -1,15 +1,16 @@
 # Quality and audit record
 
-This document records the round-5 quality audit of ModelWatcher: the domains that were
-audited, the findings each produced, how the fixes were approached, and the gate that
-prevents the same defects from returning. It is a record of evidence, not a claim that
-the code is defect-free.
+This document records the round-5 quality audit of ModelWatcher and the round-6
+follow-up audit: the domains that were audited, the findings each produced, how the
+fixes were approached, and the gate that prevents the same defects from returning.
+It is a record of evidence, not a claim that the code is defect-free.
 
 ## Table of contents
 
 - [Purpose](#purpose) - What this record covers and what it does not
 - [Method](#method) - Read-only audits, proof, severity scale
 - [Findings](#findings) - Derived counts per domain
+  - [Round 6 follow-up](#round-6-follow-up) - The follow-up audit's count and themes
 - [Status by domain](#status-by-domain) - What was fixed and what remains tracked
 - [Fix approach](#fix-approach) - Owner-level fixes, not symptom masks
 - [Verification gate](#verification-gate) - Commands that must pass
@@ -52,6 +53,9 @@ counted below. The security domain was audited twice; `security-verified.md` sup
 
 ## Findings
 
+The table below is the round-5 record. Round-6 counts are reported separately and are
+not folded into it.
+
 Counts are derived from the `- severity:` lines in the audit records, after removing
 the superseded security file. They are: **1 P0 · 23 P1 · 56 P2** across ten domains.
 
@@ -69,6 +73,41 @@ the superseded security file. They are: **1 P0 · 23 P1 · 56 P2** across ten do
 | Delivery, CI, docs accuracy | workflows, Docker, dependencies, scripts, docs | 0 | 2 | 8 | 10 |
 | **Total** | | **1** | **23** | **56** | **80** |
 
+### Round 6 follow-up
+
+Ten independent auditors ran read-only over commit `dc8df8c`; every finding required an
+executed probe or a concrete failure path. They proved **51 findings: 0 P0 · 16 P1 ·
+35 P2**, and all of them are fixed in the round-6 fix commit (the commit this document
+change ships with). The themes, one line each:
+
+- **Durability and archive** - one `db.archive_models()` sequence (flush → prune →
+  persist) for manual and auto archives, a serialized `WriteBatcher.flush()`,
+  transactional `db_push` writes, and a prune failure that leaves the model
+  unarchived so the next cycle retries.
+- **Retention and measurement** - retention reconciles the cached start timestamp and
+  invalidates the served ranges; one integer cell index (with `CELL_SNAP`) and one
+  exact-count reliability calculation make RAM and SQL buckets agree, and modal
+  buckets carry the same field set on both paths.
+- **HTTP negotiation** - `Accept-Encoding: gzip;q=0` is respected through one q-value
+  parser, `Vary: Accept-Encoding` is present on 200 and 304, and all-provider
+  `/api/metrics` shapes reuse the cached body instead of storing a duplicate.
+- **API contract drift** - `/api/metrics` declares its 404, `until` is documented
+  inclusive, client-error/prefs request-validation failures are documented as 422,
+  and trend changes are documented with their real sign.
+- **Security and log bounds** - external text is sanitised at the log sink, unsafe
+  endpoint characters are rejected at the boundary, provider titles/descriptions are
+  truncated at ingestion, and favicon host scope compares hostnames.
+- **Frontend runtime and accessibility** - a rebuilt modal canvas is reclaimed, the
+  full audit result survives a stripped poll, sort headers and day toggles are real
+  controls, the mobile notification sheet is modal with a name for every switch, and
+  `last_success_*` advances only on a completed benchmark.
+- **Performance bounds** - HuggingFace enrichment caps its candidates and total
+  budget with a per-process miss cache, push fan-out has a dedicated dispatch
+  executor, and the bucket attach passes use one cell map.
+- **Docs and CI** - the CI count and job rows, package listings, WebSocket message
+  table, and structure/debt wording match the tree, enforced by
+  `scripts/tests/test_docs_contract.py`.
+
 ## Status by domain
 
 | Domain | Status | What changed |
@@ -81,7 +120,7 @@ the superseded security file. They are: **1 P0 · 23 P1 · 56 P2** across ten do
 | Frontend runtime | **Closed** | Push validation is tri-state: only a definitive `200 {"valid": false}` unsubscribes, and every transient/unknown outcome keeps the subscription. A modal chart survives a provider refresh (`chart._full`), removed models are pruned from client state, and `#modal-scroll` resets on open. History uses a monotonic sequence plus a per-open generation. A superseded socket cannot write shared state. Deploy-version polling reloads on the first poll after an outage. |
 | Design and accessibility | **Closed** | The help panel is `hidden` + `inert` while closed and carries `aria-modal` only while open, with the WAI-ARIA tabs pattern and roving tabindex. Closed accordions are inert. The modal title is phrasing-only content. Tier chips and dark-theme faint text meet WCAG AA. The toast dismiss target is 24×24. `TAGLINE` owns the social-card copy. |
 | Security | **Closed** | Provider text reaches a stored/served error only through the `_ERROR_TEMPLATES` allowlist; unknown codes emit no tag. Favicon fetching is IP-pinned with per-hop re-validation, `Host`, and TLS `sni_hostname`. The global 500 handler re-applies the shared security-header builder. `/api/notifications` and `/api/push/validate` share the client-id lookup budget. The VAPID private key is `0600` and `data/` is `0700`. The documented CSP matches the enforced `connect-src 'self'`. |
-| Rules | **Closed, size debt frozen** | Invalid `audits.yaml` fails fast instead of silently disabling auditing. `higher_is_better` is a required boolean. `CARD_BUCKETS` has one owner (`http_utils.CARD_BUCKETS`), and provider-metadata fetches spend `http_connect_timeout` through one helper. Ad-hoc `split("::")` call sites now use `parse_model_key()`, and the test-only `isRangeLoading()` export and duplicate `api.js` import are gone. The chart-view vocabulary has one owner (`state.CHART_VIEWS`), history sort keys have one owner (`db.sort_keys()`), FastAPI is the only numeric query parser, `providers_needing_fetch()` has no code-side default, and the WebSocket keepalive is owned by the Dockerfile `ENV`. Existing module/function size debt is frozen by `scripts/tests/test_structure.py` and may not grow. |
+| Rules | **Closed, size debt frozen** | Invalid `audits.yaml` fails fast instead of silently disabling auditing. `higher_is_better` is a required boolean. `CARD_BUCKETS` has one owner (`state.CARD_BUCKETS`), and provider-metadata fetches spend `http_connect_timeout` through one helper. Ad-hoc `split("::")` call sites now use `parse_model_key()`, and the test-only `isRangeLoading()` export and duplicate `api.js` import are gone. The chart-view vocabulary has one owner (`state.CHART_VIEWS`), history sort keys have one owner (`db.sort_keys()`), FastAPI is the only numeric query parser, `providers_needing_fetch()` has no code-side default, and the WebSocket keepalive is owned by the Dockerfile `ENV`. Existing size debt is frozen by `scripts/tests/test_structure.py` and may not grow; the ratchet now also covers shipped JavaScript file size at the same 900-line production cap (production Python functions stay at 80, and JavaScript function length is not measured). |
 | Delivery and docs | **Closed, 1 exception by decision** | Dependencies resolve through `requirements.lock` with hashed installs, and the Docker bases are digest-pinned with a checksum-verified Node tarball. The scale-test utility resolves the repository root. Deployment health/restart wording, backend module counts, and the complete suite table match the tree. Core dumps are ignored and CODEOWNERS names real owners. AGENTS.md stays untracked by explicit policy (below). |
 
 ## Fix approach
@@ -90,7 +129,7 @@ Every fix changed the owner of the behavior, not the call site that observed it:
 
 - **One owner per fact.** Tier resolution lives in `tier_idx()`, bucket geometry in
   `_cell_index`/`_bucket_start`/`_containing_bucket`, card bucket count in
-  `http_utils.CARD_BUCKETS`, labels in `state.py`, the card tagline in `TAGLINE`, and
+  `state.CARD_BUCKETS`, labels in `state.py`, the card tagline in `TAGLINE`, and
   the CSP in `middleware._csp()`. Duplicate constants were deleted rather than kept in
   sync by hand.
 - **Validate at the trust boundary.** `audits.yaml` joins `app.yaml` and `models.yaml`
@@ -188,14 +227,17 @@ liveness harness. Their docstrings state the defect each one locks.
 
 ## Tracked residual work
 
-These are known, non-blocking items from the audit that remain after round 5. They are
-tracked here so they are not silently rediscovered as new findings.
+These are known, non-blocking items from the audits that remain after rounds 5 and 6.
+They are tracked here so they are not silently rediscovered as new findings.
 
 | Item | Domain | Why it is not release-blocking |
 |------|--------|-------------------------------|
 | Several production modules and functions exceed the repository's own size limits. `scripts/tests/test_structure.py` records each existing violation in an exact allowlist and fails on any growth or new violation. | Rules | Structural debt with no observed behavior defect, now frozen rather than unbounded. Splitting a module is a refactor to schedule deliberately; the ratchet prevents new debt and makes each removal visible. |
 | `AGENTS.md` is deliberately untracked (`.gitignore` comment plus `test_repo_hygiene.py`). It contains local host paths and the private-remote procedure, and the GitHub mirror is public. | Delivery | Accepted by decision; `docs/ARCHITECTURE.md` carries the public architecture contract. |
 | The documented staging instance can be down (502), so harness commands that target it are not always runnable. | Delivery | Environment availability, not a code defect; the deterministic suite uses no network. |
+| A manual archive (`archived: true` in `models.yaml`) for a model that is running a test is deferred: `db.archive_models()` excludes busy keys and persists nothing for them, so the archive takes effect at the next config reload rather than mid-test. | Persistence | Deliberate: archiving mid-test would prune rows before that test's result lands and leave the trailing failure permanently unpruned. The directive stays in the file, so the next reload re-applies it. |
+| `stats.CELL_SNAP` is the one owner of the bucket-grid tolerance, but the grid is implemented twice: `stats._cell_index()` in Python and `db._SQL_CELL` in SQL. | Measurement | One constant and RAM==SQL equality tests pin the behavior; a second owner of the formula is a design cost, not a known mismatch. |
+| A process that has not restarted since the round-6 middleware change can still emit the same `Vary: Accept-Encoding` token twice (Starlette's `add_vary_header` appends). | Delivery | Repeated `Vary` field values are valid HTTP; `middleware._merge_vary()` collapses them on every response once the new build is running. |
 
 Everything else in the ten domains has a landed fix and a gate entry. Any future
 finding should be added to the relevant domain's record, fixed at its owner, and

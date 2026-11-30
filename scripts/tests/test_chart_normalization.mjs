@@ -362,6 +362,38 @@ test('fmtTTFT prints the value its colour tier was read from', () => {
   assert.equal(fmtLatency(999.6), '999.6ms');
 });
 
+// Regression: the seconds branch printed `toFixed(2)`, so 4996ms became "5.00"
+// while the colour had classified 4996 (OK) and the printed seconds read 5000
+// (Bad). Print enough precision to round-trip displayValue() at every boundary.
+test('TTFT seconds print enough precision to round-trip the classified value', () => {
+  const cfg = state.colorThresholds.ttft;
+  const printedMs = (html) => {
+    const text = String(html).replace(/<[^>]+>/g, '').trim();
+    const n = parseFloat(text);
+    return /^-?[\d.]+s$/.test(text) ? n * 1000 : n;
+  };
+  for (const threshold of cfg.thresholds.slice(0, -1)) {
+    for (const delta of [-4, -4.5]) {
+      const raw = threshold + delta;
+      const printed = printedMs(fmtTTFT(raw));
+      assert.equal(
+        tierIndex(cfg, printed),
+        tierIndex(cfg, displayValue('ttft', raw)),
+        `raw ${raw}ms printed ${printed}ms, a different tier than its colour`,
+      );
+    }
+  }
+  assert.equal(fmtTTFT(1000), '1.00<span class="text-xs font-normal text-text-faint">s</span>');
+  assert.equal(fmtTTFT(4996), '4.996<span class="text-xs font-normal text-text-faint">s</span>');
+  assert.equal(fmtTTFT(9999.6), '9.9996<span class="text-xs font-normal text-text-faint">s</span>');
+  assert.equal(fmtTTFT(10000), '10.00<span class="text-xs font-normal text-text-faint">s</span>');
+  assert.equal(fmtLatency(4996), '4.996s');
+  // The compact formatters share the seconds rule once a value reaches 1000ms.
+  assert.equal(fmtMsCompactPlain(4996, 1), '4.996s');
+  assert.equal(fmtMsCompact(4996, 1),
+    '4.996<span class="text-xs font-normal text-text-faint">s</span>');
+});
+
 test('dayBoundary separators stay on local midnight across a DST change', () => {
   const prevTZ = process.env.TZ;
   process.env.TZ = 'America/New_York';
@@ -930,4 +962,40 @@ test('chart legends, axis titles, and TPS tooltips resolve through the label own
   const itlTip = formatTooltipItem(ctx('raw_p99_itl_ms', 'p99', buckets[0]));
   assert.ok(itlTip.includes('P99 ITL (raw)'), itlTip);
   assert.ok(itlTip.includes('20ms'), itlTip);
+});
+
+// ── Health tooltip reads the field the transform actually wrote ─────────────
+// Regression: `_buildDatasets(..., 'health')` passed `bucketKey: 'health'` while
+// the health transform stores TTFT under `ttft`, so every health tooltip read
+// `b['health']` (undefined) and printed `TTFT: --`.
+
+test('health dataset tooltip reads the ttft bucket field', () => {
+  const buckets = _transformModalBuckets([{
+    ts: 1000,
+    count: 1,
+    ttft_ms: { avg: 812, band_low: 800, band_high: 820 },
+  }]);
+  const datasets = _buildDatasets(buckets, true, 'health');
+  const ttft = datasets.find(d => d.label === 'TTFT');
+  assert.ok(ttft, 'the health dataset list has no TTFT series');
+  assert.equal(ttft._bucketKey, 'ttft', 'the dataset points at a field the transform never wrote');
+
+  const tip = formatTooltipItem({
+    dataset: ttft,
+    dataIndex: 0,
+    chart: { _buckets: buckets, _bucketed: false },
+  });
+  assert.ok(tip.includes('TTFT'), tip);
+  assert.ok(tip.includes('812ms'), `health tooltip lost the TTFT value: ${tip}`);
+  assert.ok(!tip.includes('--'), `health tooltip still prints a placeholder: ${tip}`);
+});
+
+// ── The bucket bound and the metric-shape comment name no dead symbol ──────
+
+test('bucket helpers describe the shipped shape, not a deleted server limit', () => {
+  const src = readFileSync(join(fileURLToPath(new URL('../../frontend/js/', import.meta.url)), 'chart-helpers.js'), 'utf8');
+  assert.ok(!/_MAX_BUCKETS/.test(src), 'chart-helpers still cites the deleted routes._MAX_BUCKETS');
+  assert.ok(!/routes\.py/.test(src), 'chart-helpers names a backend module it cannot see');
+  assert.ok(!/\bp10\b|\bp90\b/.test(src), 'the bucket-shape comment still says p10/p90');
+  assert.ok(/band_low/.test(src) && /band_high/.test(src), 'the shipped band fields are not documented');
 });

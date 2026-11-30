@@ -7,11 +7,50 @@ CSP with a per-request nonce for HTML/SW responses.
 import secrets
 
 from fastapi.responses import JSONResponse
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipMiddleware
 
 import backend.state as st
+from backend.http_utils import accepts_gzip
 from backend.state import MAX_REQUEST_BODY_BYTES, c
 
 _BODY_TOO_LARGE = JSONResponse(status_code=413, content={"error": "Request body too large"})
+
+# The liveness probe must stay answerable while the app is saturated: it is the
+# orchestrator's only signal that the process is alive, and a 503 from the
+# connection cap would be indistinguishable from a shutdown. Readiness
+# (/health) stays gated because "reachable but at capacity" is not ready.
+LIVENESS_PATH = "/livez"
+
+
+class QValueGZipMiddleware(GZipMiddleware):
+    """GZipMiddleware that honours ``q=0``.
+
+    Starlette selects on the substring ``gzip`` in ``Accept-Encoding``, so a
+    client that sent ``gzip;q=0`` (an explicit refusal) still received a gzip
+    body it had told the server it could not decode. This subclass drops the
+    ``Accept-Encoding`` header before delegating when the shared q-value parser
+    (``http_utils.accepts_gzip``, the same one the pre-compressed cache path
+    uses) says gzip is not acceptable, so both agree on the negotiated coding.
+    Non-HTTP scopes pass through unchanged.
+    """
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        if not accepts_gzip(headers.get("accept-encoding", "")):
+            # No supported coding is acceptable; remove the header so the base
+            # class selects its identity responder. Copy the scope: it is
+            # shared with the inner app and must not be mutated for them.
+            scope = dict(scope)
+            scope["headers"] = [
+                (name, value) for name, value in scope["headers"]
+                if name.lower() != b"accept-encoding"
+            ]
+        await super().__call__(scope, receive, send)
 
 
 class RequestSizeLimitMiddleware:
@@ -93,6 +132,12 @@ class ConnectionLimiterMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        # Liveness is the one route that must answer even at the cap: it reports
+        # whether the process can serve at all, and its 503 means "shutting
+        # down". Readiness (/health) stays gated.
+        if scope.get("path") == LIVENESS_PATH:
+            await self.app(scope, receive, send)
+            return
         if self._active >= c.max_connections:
             response = JSONResponse(
                 status_code=503,
@@ -158,6 +203,31 @@ def _csp(nonce: str) -> str:
     )
 
 
+def _merge_vary(headers: list) -> list:
+    """Collapse every ``Vary`` header into one deduplicated value.
+
+    Both the response helper (``Vary: Accept-Encoding`` on an ETagged entity)
+    and Starlette's GZipMiddleware (which appends the same token with
+    ``add_vary_header``) can contribute, and that method concatenates rather
+    than deduplicating. The outgoing header list is normalised here, at the one
+    place every response already passes through, so the wire carries
+    ``Vary: Accept-Encoding`` exactly once.
+    """
+    tokens: list[str] = []
+    rest = []
+    for name, value in headers:
+        if name.lower() != b"vary":
+            rest.append([name, value])
+            continue
+        for token in value.decode("latin-1").split(","):
+            token = token.strip()
+            if token and token.lower() not in {t.lower() for t in tokens}:
+                tokens.append(token)
+    if tokens:
+        rest.append([b"vary", ", ".join(tokens).encode("latin-1")])
+    return rest
+
+
 def apply_security_headers(headers, *, path: str, query_string: bytes = b"",
                            status_code: int = 200, nonce: str = ""):
     """Return ASGI header pairs with the cache policy and security headers applied.
@@ -168,8 +238,9 @@ def apply_security_headers(headers, *, path: str, query_string: bytes = b"",
     404 or 500 is never cached. A non-empty ``nonce`` adds the CSP for HTML/SW.
     """
     effective_cache = _CACHE_REVALIDATE if status_code >= 400 else _cache_policy(path, query_string)
-    out = [h for h in headers
-           if h[0] != b"cache-control" and h[0] != b"pragma" and h[0] != b"expires"]
+    out = [list(h) for h in headers
+           if h[0].lower() not in (b"cache-control", b"pragma", b"expires")]
+    out = _merge_vary(out)
     out.append([b"cache-control", effective_cache])
     if effective_cache not in (_CACHE_IMMUTABLE, _CACHE_STATIC_ASSET):
         out.append([b"pragma", b"no-cache"])

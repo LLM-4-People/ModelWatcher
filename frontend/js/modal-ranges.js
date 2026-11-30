@@ -146,7 +146,7 @@ export function _updateHistRangeLabel(history) {
     : '';
 }
 
-export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, showCustom = true) {
+export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, customLabel, showCustom = true) {
   const isEligible = (r) => _isRangeEligible(r, availableRanges);
   let html = ranges.map(r => {
     const disabled = r.key !== 'max' && !isEligible(r);
@@ -155,7 +155,7 @@ export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, sh
     return `<button class="chart-view-pill${active ? ' active' : ''}" data-${attrName}="${r.key}">${r.label || r.key}</button>`;
   }).join('');
   if (showCustom) {
-    html += `<button class="chart-view-pill${activeKey === 'custom' ? ' active' : ''}" data-${attrName}="custom" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>`;
+    html += `<button class="chart-view-pill${activeKey === 'custom' ? ' active' : ''}" data-${attrName}="custom" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false" aria-label="${customLabel}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>`;
   }
   return html;
 }

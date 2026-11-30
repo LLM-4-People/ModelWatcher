@@ -13,6 +13,7 @@ patterns; unknown paths are silently ignored.
 import asyncio
 import math
 import re
+import time
 
 import backend.state as st
 from backend.security import safe_url
@@ -33,6 +34,22 @@ _HF_FIELDS = frozenset((
     "description", "license", "owner", "context_window", "architecture",
     "quantization", "param_count", "tokenizer", "created",
 ))
+
+# Free-text metadata that is stored and served to every dashboard client. Both
+# metadata paths (provider API extraction and HuggingFace enrichment) truncate
+# these at ingestion, so a 300 KB provider description or a 400 KB page title
+# can never enter SQLite, an ETag body, or a push notification payload.
+_BOUNDED_TEXT_FIELDS = ("description", "display_name")
+
+
+def _bound_text_fields(info: dict) -> dict:
+    """Truncate every free-text metadata field to MAX_PROVIDER_TEXT_LEN."""
+    for key in _BOUNDED_TEXT_FIELDS:
+        value = info.get(key)
+        if isinstance(value, str) and len(value) > st.MAX_PROVIDER_TEXT_LEN:
+            info[key] = value[:st.MAX_PROVIDER_TEXT_LEN]
+    return info
+
 
 # Single numeric contract for canonical fields: (minimum, maximum), inclusive.
 # Context/output windows and expert counts must be positive; prices may be zero
@@ -74,6 +91,23 @@ _HF_ORG_PREFIXES = (
 
 _hf_canonical_cache: dict[str, dict] = {}
 _hf_prefix_hint: dict[str, str] = {}
+
+# A candidate probe is a network walk: `_hf_candidates` expands every dash
+# prefix across every org prefix, which is 462 URLs for a long dashed model
+# name. Only the first few are plausible, so the list is capped (bare and
+# hinted candidates stay first).
+_HF_MAX_CANDIDATES = 12
+# Total wall-clock budget for one model's candidate loop. `http_connect_timeout`
+# bounds one request, not a dozen of them; without this the loop can hold an
+# enrichment slot for minutes. The search fallback is skipped after a timeout.
+_HF_CANDIDATE_BUDGET_S = 30.0
+# Canonical keys that resolved to no HuggingFace model, with the monotonic
+# time they were remembered. Enrichment runs at every restart/reload, and a 404
+# was never remembered, so each unresolved model re-probed the whole sequence
+# forever. The entry expires: a transient network failure must not suppress
+# enrichment for the rest of the process lifetime. Cleared by clear_hf_cache().
+_HF_MISS_TTL_S = 3600.0
+_hf_miss_cache: dict[str, float] = {}
 
 _FETCH_CONCURRENCY = 6
 
@@ -596,6 +630,10 @@ def extract_model_info(flat: dict[str, object]) -> dict:
         if "supports_cache" not in info:
             info["supports_cache"] = 1
 
+    # One ingestion choke point for the free-text contract: every FieldRule
+    # (description/display_name at any path priority) is bounded here, before
+    # the value can reach SQLite or an API response.
+    _bound_text_fields(info)
     return {k: v for k, v in info.items() if k in _METADATA_FIELDS and v is not None}
 
 
@@ -1066,13 +1104,14 @@ def _hf_candidates(model_id: str) -> list[str]:
                 if full not in seen:
                     candidates.append(full)
                     seen.add(full)
-    return candidates
+    return candidates[:_HF_MAX_CANDIDATES]
 
 
 def clear_hf_cache():
-    """Clear the HuggingFace canonical-id cache and prefix hint map."""
+    """Clear the HuggingFace canonical-id cache, miss cache, and prefix hints."""
     _hf_canonical_cache.clear()
     _hf_prefix_hint.clear()
+    _hf_miss_cache.clear()
 
 
 async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
@@ -1278,6 +1317,9 @@ async def _fetch_hf_for_model(model_id: str, timeout: float, existing: dict | No
     cached = _hf_canonical_cache.get(cache_key)
     if cached:
         return dict(cached)
+    missed_at = _hf_miss_cache.get(cache_key)
+    if missed_at is not None and time.monotonic() - missed_at < _HF_MISS_TTL_S:
+        return None
 
     for prefix in _HF_ORG_PREFIXES:
         base = _strip_colon_suffixes(lookup).rsplit("/", 1)[-1] if "/" in _strip_colon_suffixes(lookup) else _strip_colon_suffixes(lookup)
@@ -1291,19 +1333,30 @@ async def _fetch_hf_for_model(model_id: str, timeout: float, existing: dict | No
     if hf_id_override:
         result = await _fetch_hf_model(hf_id_override, timeout)
 
+    timed_out = False
     if not result:
         candidates = _hf_candidates(model_id)
         quant_result = None
-        for candidate in candidates:
-            candidate_result = await _fetch_hf_model(candidate, timeout)
-            if not candidate_result:
-                continue
-            if candidate_result.get("quantization") and len(candidates) > 1:
-                if not quant_result:
-                    quant_result = candidate_result
-                continue
-            result = candidate_result
-            break
+
+        async def _probe_candidates():
+            nonlocal result, quant_result
+            for candidate in candidates:
+                candidate_result = await _fetch_hf_model(candidate, timeout)
+                if not candidate_result:
+                    continue
+                if candidate_result.get("quantization") and len(candidates) > 1:
+                    if not quant_result:
+                        quant_result = candidate_result
+                    continue
+                result = candidate_result
+                return
+
+        try:
+            await asyncio.wait_for(_probe_candidates(), _HF_CANDIDATE_BUDGET_S)
+        except TimeoutError:
+            timed_out = True
+            log.debug("Model info: HF candidate budget %.1fs exhausted for %s",
+                      _HF_CANDIDATE_BUDGET_S, model_id)
         if not result and quant_result:
             result = quant_result
         if result and quant_result and result is not quant_result:
@@ -1311,13 +1364,17 @@ async def _fetch_hf_for_model(model_id: str, timeout: float, existing: dict | No
                 if k not in result or result[k] is None:
                     result[k] = v
 
-    if not result:
+    if not result and not timed_out:
         hf_id = await _search_hf_models(_strip_colon_suffixes(model_id), timeout)
         if hf_id:
             result = await _fetch_hf_model(hf_id, timeout)
 
     if result:
         _hf_canonical_cache[cache_key] = result
+    elif not timed_out:
+        # A budget timeout is transient by definition: remember it only for
+        # the TTL and let the next enrichment cycle retry the search.
+        _hf_miss_cache[cache_key] = time.monotonic()
     return result
 
 
@@ -1373,6 +1430,7 @@ async def _enrich_hf(entries: list[dict], fields: frozenset) -> int:
         hf_info = {k: v for k, v in hf_result.items() if k in fields and v is not None}
         if not hf_info:
             continue
+        _bound_text_fields(hf_info)
         fill_only = {k: v for k, v in hf_info.items() if cached.get(k) is None}
         if not fill_only:
             continue

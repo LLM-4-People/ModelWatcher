@@ -1,13 +1,18 @@
 """Documented figures and operational claims must match the tree.
 
-Every number and every test-suite row in `docs/DEVELOPMENT.md` drifted from the
-filesystem before (27 modules documented for 29, 23 rows for 33 suites), and
-`docs/DEPLOYMENT.md` claimed a failing `/livez` restarts the container, which
-Docker never does. These tests derive the figures from the tree, so a doc edit
+The round-5 contract caught module counts, suite rows, and the deploy health
+claim drifting from the filesystem (27 modules documented for 29, 23 rows for 33
+suites, `/livez` described as a restart trigger). Round 6 added the CI job rows
+and uv pin, package listings, the WebSocket message table, API contract rows
+(signed trends, inclusive `until`, 404/400/422 causes), bucket and archive
+semantics, and the structure-ratchet wording. Every figure is derived from the
+workflow, tree, schema, OpenAPI document, or source that owns it, so a doc edit
 that contradicts the code fails the build instead of a reader.
 """
 from __future__ import annotations
 
+import ast
+import inspect
 import re
 import subprocess
 from pathlib import Path
@@ -19,8 +24,15 @@ ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
 TESTS = ROOT / "scripts" / "tests"
 SCRIPTS = ROOT / "scripts"
-DEVELOPMENT = ROOT / "docs" / "DEVELOPMENT.md"
-DEPLOYMENT = ROOT / "docs" / "DEPLOYMENT.md"
+DOCS = ROOT / "docs"
+DEVELOPMENT = DOCS / "DEVELOPMENT.md"
+DEPLOYMENT = DOCS / "DEPLOYMENT.md"
+ARCHITECTURE = DOCS / "ARCHITECTURE.md"
+API = DOCS / "API.md"
+CONFIGURATION = DOCS / "CONFIGURATION.md"
+QUALITY = DOCS / "QUALITY.md"
+AGENTS = ROOT / "AGENTS.md"
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 README = SCRIPTS / "README.md"
 COMPOSE_FILES = sorted(ROOT.glob("compose*.yaml"))
 
@@ -176,3 +188,347 @@ def test_scripts_readme_keeps_the_standalone_gates():
     text = _text(README)
     for name in ("_check_imports.py", "check_brand_assets.py", "scale_test_db.py"):
         assert name in text
+
+
+# --- shared helpers for the cross-document contracts ------------------------
+
+_NUMBER_WORDS = {
+    1: "one", 2: "two", 3: "three", 4: "four", 5: "five",
+    6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten",
+}
+
+
+def _section(text: str, heading: str, *, max_level: int) -> str:
+    """Return a heading's body, stopping at the next heading of that level."""
+    start = text.index(heading) + len(heading)
+    match = re.search(rf"\n#{{1,{max_level}}} ", text[start:])
+    return text[start:start + match.start()] if match else text[start:]
+
+
+def _response_line(section: str, code: str) -> str:
+    match = re.search(rf"^- `{code}`:(.*)$", section, re.M)
+    assert match, f"no documented {code} response in this section"
+    return match.group(1)
+
+
+def _constant(path: Path, name: str):
+    tree = ast.parse(_text(path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == name
+            for target in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{path.name} no longer defines {name}")
+
+
+def _openapi() -> dict:
+    from backend.main import app
+
+    return app.openapi()
+
+
+# --- CI / package listings --------------------------------------------------
+
+
+def test_ci_job_rows_and_uv_pin_come_from_the_workflow():
+    """A job added to CI without a row (or a row for a deleted job) is drift."""
+    workflow = yaml.safe_load(_text(WORKFLOW))
+    jobs = workflow["jobs"]
+    section = _section(_text(DEVELOPMENT), "### Continuous integration", max_level=2)
+    flat = " ".join(section.split())
+    word = _NUMBER_WORDS.get(len(jobs))
+    assert word, f"extend the number-word map for {len(jobs)} CI jobs"
+    assert f"runs {word} jobs" in flat, (
+        f"docs/DEVELOPMENT.md must say the workflow runs {word} jobs"
+    )
+    documented = set(re.findall(r"^\| `([a-z][a-z0-9_-]*)` \|", section, re.M))
+    assert documented == set(jobs), (
+        f"CI job rows {sorted(documented)} do not match workflow jobs {sorted(jobs)}"
+    )
+
+    setup_uv = next(
+        step for job in jobs.values() for step in job["steps"]
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv")
+    )
+    pin = str(setup_uv["with"]["version"])
+    assert f"`{pin}`" in section, (
+        f"docs/DEVELOPMENT.md must name the workflow's uv pin {pin}"
+    )
+
+    needs = jobs["docker"].get("needs", [])
+    needs = [needs] if isinstance(needs, str) else needs
+    if "lock" in needs:
+        assert "Docker job depends on this one" in flat
+
+
+def test_backend_and_frontend_listings_match_the_tree():
+    """The structure blocks must name every module they claim to list."""
+    modules = sorted(p.name for p in BACKEND.glob("*.py") if p.name != "__init__.py")
+    development = _text(DEVELOPMENT)
+    architecture = _text(ARCHITECTURE)
+    for doc in (development, architecture):
+        missing = [name for name in modules if name not in doc]
+        assert not missing, f"backend modules missing from a package listing: {missing}"
+
+    match = re.search(r"\((\d+) functional modules \+ __init__\.py\)", development)
+    assert match and int(match.group(1)) == len(modules)
+    match = re.search(r"There are (\d+) Python files: (\d+) functional modules", architecture)
+    assert match, "docs/ARCHITECTURE.md no longer states the package file count"
+    assert int(match.group(1)) == len(modules) + 1
+    assert int(match.group(2)) == len(modules)
+
+    backend_heading = re.search(r"### Backend \(`backend/` - (\d+) modules\)", architecture)
+    frontend_heading = re.search(r"### Frontend \(`frontend/js/` - (\d+) modules\)", architecture)
+    assert backend_heading and int(backend_heading.group(1)) == len(modules)
+    frontend = len(list((ROOT / "frontend" / "js").glob("*.js")))
+    assert frontend_heading and int(frontend_heading.group(1)) == frontend
+
+
+# --- WebSocket / REST contracts --------------------------------------------
+
+
+def test_websocket_table_covers_every_server_broadcast():
+    """The table is the target of API.md's link; it must stay complete."""
+    broadcast_modules = (
+        BACKEND / "config.py", BACKEND / "notifications.py",
+        BACKEND / "scheduler.py", BACKEND / "websocket.py",
+    )
+    types: set[str] = set()
+    for path in broadcast_modules:
+        tree = ast.parse(_text(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Dict):
+                continue
+            for key, value in zip(node.keys, node.values, strict=True):
+                if (
+                    isinstance(key, ast.Constant) and key.value == "type"
+                    and isinstance(value, ast.Constant) and isinstance(value.value, str)
+                ):
+                    types.add(value.value)
+    assert types, "no broadcast 'type' literals found in the WS-producing modules"
+
+    section = _section(_text(ARCHITECTURE), "## WebSocket message types", max_level=2)
+    documented = set(re.findall(r"^\| `([a-z_]+)` \|", section, re.M))
+    assert documented == types, (
+        f"WebSocket table rows {sorted(documented)} do not match broadcasts {sorted(types)}"
+    )
+    assert "sync_prefs" not in documented, "sync_prefs is client-to-server, not a broadcast"
+    assert "ARCHITECTURE.md#websocket-message-types" in _text(API)
+
+
+def test_api_endpoint_and_tag_counts_match_the_openapi_document():
+    spec = _openapi()
+    operations = [
+        (path, method) for path, item in spec["paths"].items()
+        for method in item if method in {"get", "post", "put", "delete", "patch"}
+    ]
+    tags = {
+        tag for item in spec["paths"].values() for operation in item.values()
+        if isinstance(operation, dict) for tag in operation.get("tags", [])
+    }
+    flat = _flat(API)
+    assert f"exposes {len(operations)} REST endpoints across {len(tags)} tags" in flat
+
+
+def test_metrics_404_and_inclusive_until_match_the_document_and_code():
+    spec = _openapi()["paths"]["/api/metrics"]["get"]
+    responses = spec["responses"]
+    assert "404" in responses, sorted(responses)
+    assert "Model not found" in responses["404"]["description"]
+
+    metrics_section = _section(_text(API), "### GET /api/metrics", max_level=3)
+    assert "`404`: Model not found" in metrics_section
+    until_row = next(
+        line for line in metrics_section.splitlines() if line.startswith("| `until` |")
+    )
+    assert "at or before" in until_row and "inclusive" in until_row.lower()
+    assert "only results before" not in until_row
+
+    until = next(p for p in spec["parameters"] if p["name"] == "until")
+    assert "at or before" in until["description"]
+
+
+def test_client_error_and_prefs_causes_keep_handler_and_schema_apart():
+    """Body validation (422) must not be documented as the handler's 400."""
+    from pydantic import ValidationError
+
+    from backend.schemas import ClientErrorBody, PushUpdatePrefsBody
+
+    with pytest.raises(ValidationError):
+        ClientErrorBody()
+    with pytest.raises(ValidationError):
+        PushUpdatePrefsBody(prefs=[])
+
+    api = _text(API)
+    client = _section(api, "### POST /api/client-error", max_level=3)
+    assert "blank" in _response_line(client, 400).lower()
+    assert "422" in client and "ClientErrorBody" in client
+
+    prefs = _section(api, "### PUT /api/push/preferences", max_level=3)
+    bad_request = _response_line(prefs, 400).lower().replace("*", "")
+    assert "invalid prefs values" in bad_request
+    assert "auth" in bad_request and "endpoint" in bad_request
+    assert "non-object" in bad_request and "422" in bad_request
+
+
+# --- Measurement / persistence claims --------------------------------------
+
+
+def test_trend_changes_are_signed_and_the_example_agrees_with_its_direction():
+    api = _text(API)
+    assert "absolute delta" not in api.lower()
+
+    pairs = re.findall(
+        r'"direction":\s*"(improving|degrading|stable)",\s*"change":\s*(-?\d+(?:\.\d+)?)',
+        api,
+    )
+    assert pairs, "the trends example no longer carries direction/change pairs"
+    for direction, change in pairs:
+        value = float(change)
+        if direction == "degrading":
+            assert value <= 0, f"degrading paired with change {value}"
+        elif direction == "improving":
+            assert value >= 0, f"improving paired with change {value}"
+    assert '"direction": "degrading", "change": -2.1' in api
+
+    from backend import stats
+
+    assert "speed_score" in stats._SIGNED_TREND_METRICS
+    assert "reliability_score" not in stats._SIGNED_TREND_METRICS
+    trends = api.split("**`trends` shape**", 1)[1].split("**`providers` sibling**", 1)[0]
+    assert "magnitude" in trends.lower()
+
+
+def test_bucket_policy_matches_the_single_cell_grid():
+    from backend import db, stats
+
+    assert hasattr(stats, "CELL_SNAP")
+    assert hasattr(db, "_SQL_CELL")
+    api = _flat(API)
+    architecture = _flat(ARCHITECTURE)
+    for flat in (api, architecture):
+        assert "CELL_SNAP" in flat and "_cell_index" in flat
+        assert "integer cell index" in flat
+        assert "3 decimals" in flat and "exact" in flat
+        without_negation = flat.replace("no p10/p90 band", "")
+        assert "p10" not in without_negation and "p90" not in without_negation
+    assert "FLOOR(ts_epoch" not in architecture
+
+
+def test_archive_sequence_and_retention_reconcile_match_the_code():
+    from backend import db
+
+    source = inspect.getsource(db.archive_models)
+    body = source.split('"""', 2)[2]
+    positions = [
+        body.index("write_batcher.flush"),
+        body.index("prune_trailing_failures"),
+        body.index("set_archived"),
+    ]
+    assert positions == sorted(positions), "flush -> prune -> persist order changed"
+
+    architecture = _flat(ARCHITECTURE)
+    assert "flush the write batcher, re-check the `running_*` sets" in architecture
+    assert "A failed flush or prune archives nothing" in architecture
+
+    retention = inspect.getsource(db.delete_old_results)
+    assert "first_ts_epoch" in retention and "_bump_entry_versions" in retention
+    assert "re-derives `model_state.first_ts_epoch`" in architecture
+
+    quality = _flat(QUALITY)
+    assert "A manual archive" in quality and "next config reload" in quality
+
+
+def test_structure_ratchet_numbers_and_javascript_coverage_are_documented():
+    file_cap = _constant(TESTS / "test_structure.py", "PRODUCTION_FILE_CAP")
+    function_cap = _constant(TESTS / "test_structure.py", "FUNCTION_CAP")
+    development = _flat(DEVELOPMENT)
+    assert f"production files may not exceed {file_cap} lines" in development
+    assert f"production Python functions {function_cap}" in development
+    assert "shipped JavaScript" in development and "frontend/sw.js" in development
+    assert "JavaScript function length is not measured" in development
+
+    quality = _flat(QUALITY)
+    assert f"{file_cap}-line production cap" in quality
+    assert f"production Python functions stay at {function_cap}" in quality
+    assert "JavaScript function length is not measured" in quality
+
+
+def test_score_weight_keys_are_derived_from_the_scoring_tables():
+    from backend import stats
+
+    configuration = _text(CONFIGURATION)
+    consistency_row = next(
+        line for line in configuration.splitlines()
+        if line.startswith("| `consistency.weights` |")
+    )
+    speed_row = next(
+        line for line in configuration.splitlines()
+        if line.startswith("| `speed.weights` |")
+    )
+    consistency = set(re.findall(r"`([a-z_]+)`", consistency_row)) - {"consistency.weights"}
+    speed = set(re.findall(r"`([a-z_]+)`", speed_row)) - {"speed.weights"}
+    assert consistency == set(stats._CONSISTENCY_METRICS)
+    assert speed == set(stats._SPEED_METRICS)
+
+    flat = _flat(CONFIGURATION)
+    assert "stats._CONSISTENCY_METRICS" in flat and "stats._SPEED_METRICS" in flat
+    assert "scores.<section>.weights.<key>" in flat
+    config_source = _text(BACKEND / "config.py")
+    assert "_CONSISTENCY_METRICS" in config_source and "_SPEED_METRICS" in config_source
+
+
+def test_single_source_owner_claims_match_the_modules():
+    from backend import http_utils, security, state
+
+    assert isinstance(state.CARD_BUCKETS, int)
+    assert not hasattr(http_utils, "CARD_BUCKETS")
+    assert hasattr(security, "single_line")
+    assert not hasattr(http_utils, "single_line")
+
+    docs = " ".join(_flat(p) for p in DOCS.glob("*.md"))
+    assert "http_utils.CARD_BUCKETS" not in docs
+    assert "state.CARD_BUCKETS" in docs
+    assert "security.single_line()" in _flat(ARCHITECTURE)
+
+
+def test_http_edge_and_js_rewrite_claims_match_the_code():
+    from backend import http_utils
+
+    assert hasattr(http_utils, "accepts_gzip")
+    api = _flat(API)
+    architecture = _flat(ARCHITECTURE)
+    for flat in (api, architecture):
+        assert "gzip;q=0" in flat and "Accept-Encoding" in flat
+    assert "`_js_max_mtime()` is scanned once per request" in architecture
+    assert "not memoized across requests" in architecture
+    assert "LIVENESS_PATH" in _text(BACKEND / "middleware.py")
+    assert "connection limiter exempts `/livez` only" in architecture
+    assert "accepts_gzip" in _text(BACKEND / "http_utils.py")
+
+
+def test_quality_record_keeps_round_five_and_round_six_separate():
+    text = _text(QUALITY)
+    quality = _flat(QUALITY).replace("*", "")
+    section = _section(text, "### Round 6 follow-up", max_level=3)
+    section_flat = " ".join(section.split())
+    assert "### Round 6 follow-up" in text
+    assert "1 P0 · 23 P1 · 56 P2" in quality
+    assert "51 findings: 0 P0 · 16 P1 · 35 P2" in section_flat
+    assert "not folded into it" in quality
+    assert "after rounds 5 and 6" in quality
+    assert "[Round 6 follow-up](#round-6-follow-up)" in text
+
+
+def test_agents_briefing_matches_the_round_six_owners_when_present():
+    """AGENTS.md is deliberately untracked; the public mirror has no copy."""
+    if not AGENTS.exists():
+        pytest.skip("AGENTS.md is not present in this checkout")
+    text = _text(AGENTS)
+    for phrase in (
+        "state.CARD_BUCKETS", "CELL_SNAP", "db.archive_models",
+        "_isSuccessfulResult", "_js_max_mtime", "flush the write batcher",
+    ):
+        assert phrase in text, f"AGENTS.md drifted: missing {phrase}"
+    assert "http_utils.CARD_BUCKETS" not in text

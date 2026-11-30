@@ -9,8 +9,7 @@ here since they aggregate the same statistical primitives.
 import math
 import time
 
-from backend.http_utils import CARD_BUCKETS
-from backend.state import CHART_VIEWS, c, log, normalize_thinking, parse_model_key
+from backend.state import CARD_BUCKETS, CHART_VIEWS, c, log, normalize_thinking, parse_model_key
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -617,6 +616,17 @@ def round_bucket_value(value: float | None) -> float | None:
     return None if value is None else round(value, 1)
 
 
+def round_bucket_rate(value: float | None) -> float | None:
+    """Round a published bucket availability/degradation rate to 3 decimals.
+
+    Only the emitted rate is rounded. Reliability is derived from the exact
+    counts on both the RAM and SQL paths, so rounding the rate before the score
+    formula (as the RAM path used to) shifted R by a tenth of a point and made
+    the two paths disagree for the same records.
+    """
+    return None if value is None else round(value, 3)
+
+
 def _bucket_stats(vals: list[float]) -> dict | None:
     """Centre and observed band for one metric in one time cell.
 
@@ -651,17 +661,18 @@ def _aggregate_card_bucket(records: list[dict], bucket_start: float,
     avail_count = sum(1 for r in records if r.get("available"))
     degraded_count = sum(1 for r in records if r.get("degraded"))
     mean_ts = _mean_ts(records) or bucket_start
+    # Exact rates own the reliability score; the rounded rate is only the wire
+    # value (see round_bucket_rate).
+    available_rate = avail_count / n if n else 0
+    degraded_rate = degraded_count / n if n else 0
 
     shared: dict = {
         "ts": mean_ts,
         "bucket_ts": bucket_start,
-        "available_rate": round(avail_count / n, 3) if n else 0,
-        "degraded_rate": round(degraded_count / n, 3) if n else 0,
+        "available_rate": round_bucket_rate(available_rate),
+        "degraded_rate": round_bucket_rate(degraded_rate),
         "count": n,
     }
-
-    ar = shared["available_rate"] if shared["available_rate"] is not None else 0
-    dr = shared["degraded_rate"] if shared["degraded_rate"] is not None else 0
 
     views = CARD_VIEW_METRICS if view == "all" else {view: CARD_VIEW_METRICS.get(view, CARD_VIEW_METRICS["speed"])}
     per_view: dict[str, dict] = {}
@@ -675,7 +686,7 @@ def _aggregate_card_bucket(records: list[dict], bucket_start: float,
                 vdata[field + "_band_low"] = stats["band_low"]
                 vdata[field + "_band_high"] = stats["band_high"]
         if vname == "scores":
-            vdata["reliability_score"] = _bucket_reliability(ar, dr)
+            vdata["reliability_score"] = _bucket_reliability(available_rate, degraded_rate)
         per_view[vname] = vdata
 
     if view == "all":
@@ -715,35 +726,43 @@ def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
     """Nested metrics with mean/min/max for modal full charts.
 
     Same aggregation policy as the card and SQL paths: arithmetic mean centre,
-    observed minimum/maximum band.
+    observed minimum/maximum band. The field set is the one the SQL reader
+    publishes (``tps``, ``ttft_ms``, ``raw_p99_itl_ms``, ``chunk_token_ratio``,
+    ``stall_count``, ``effective_itl_tail_ratio``, ``consistency_score``,
+    ``speed_score``, ``reliability_score``), so a bucket's shape never depends
+    on whether its range was served from RAM or SQL.
     """
     def _pstats(key):
         return _bucket_stats([r[key] for r in records if r.get(key) is not None])
 
     avail_count = sum(1 for r in records if r.get("available"))
     degraded_count = sum(1 for r in records if r.get("degraded"))
-    n = len(records) or 1
+    n = len(records)
     mean_ts = _mean_ts(records) or bucket_start
+    # Exact rates own the reliability score; the rounded rate is only the wire
+    # value (see round_bucket_rate).
+    available_rate = avail_count / n if n else 0
+    degraded_rate = degraded_count / n if n else 0
 
     base: dict = {
         "ts": mean_ts,
         "bucket_ts": bucket_start,
-        "available_rate": round(avail_count / n, 3) if records else 0,
-        "degraded_rate": round(degraded_count / n, 3) if records else 0,
-        "count": len(records),
+        "available_rate": round_bucket_rate(available_rate),
+        "degraded_rate": round_bucket_rate(degraded_rate),
+        "count": n,
     }
 
     base["tps"] = _pstats("tps")
     base["ttft_ms"] = _pstats("ttft_ms")
     base["raw_p99_itl_ms"] = _pstats("raw_p99_itl_ms")
     base["chunk_token_ratio"] = _pstats("chunk_token_ratio")
+    base["stall_count"] = _pstats("stall_count")
+    base["effective_itl_tail_ratio"] = _pstats("effective_itl_tail_ratio")
     cs_vals = [r["consistency_score"] for r in records if r.get("consistency_score") is not None]
     ss_vals = [r["speed_score"] for r in records if r.get("speed_score") is not None]
     base["consistency_score"] = {"avg": round(_mean(cs_vals), 1)} if cs_vals else None
     base["speed_score"] = {"avg": round(_mean(ss_vals), 1)} if ss_vals else None
-    ar = base["available_rate"] if base["available_rate"] is not None else 0
-    dr = base["degraded_rate"] if base["degraded_rate"] is not None else 0
-    base["reliability_score"] = {"avg": _bucket_reliability(ar, dr)} if records else None
+    base["reliability_score"] = {"avg": _bucket_reliability(available_rate, degraded_rate)} if records else None
 
     return base
 
@@ -755,6 +774,13 @@ def _mean_ts(records: list[dict]) -> float | None:
     ts_vals = [r.get("_ts_epoch") or r.get("ts_epoch") for r in records]
     ts_vals = [t for t in ts_vals if t]
     return _mean(ts_vals) if ts_vals else None
+
+
+# One tolerance for the bucket grid: RAM grouping and the SQL readers both snap
+# a value within this fraction of a cell to the nearest integer cell. It lives
+# here, next to the index function, and ``db._cell_params`` imports it, so the
+# two paths cannot drift.
+CELL_SNAP = 1e-6
 
 
 def _cell_index(ts: float, bucket_width: float) -> int:
@@ -774,7 +800,7 @@ def _cell_index(ts: float, bucket_width: float) -> int:
     """
     q = ts / bucket_width
     nearest = round(q)
-    if abs(q - nearest) < 1e-6:
+    if abs(q - nearest) < CELL_SNAP:
         return int(nearest)
     return math.floor(q)
 
@@ -791,9 +817,11 @@ def _bucket_ts(ts: float, bucket_width: float) -> float:
 def _bucket_params(data_start: float, data_end: float, num_buckets: int) -> tuple[float, float, float]:
     """Compute chart_start, chart_end, bucket_width from data endpoints.
 
-    The chart fits the data with no padding, but ``chart_start`` is aligned
-    down to the absolute bucket grid (epoch 0) owned by ``_cell_index`` so RAM
-    buckets and SQL ``FLOOR(ts_epoch / width)`` buckets agree cell-for-cell.
+    The chart fits the data with no padding, but ``chart_start`` is aligned to
+    the absolute bucket grid (epoch 0) owned by ``_cell_index`` so RAM buckets
+    and SQL ``FLOOR(ts_epoch / width)`` buckets agree cell-for-cell. The
+    alignment can snap a few ulps above the earliest timestamp; bucket
+    membership therefore uses the cell index, never ``ts >= chart_start``.
     Degenerate single-point data gets a minimum 1s range.
     """
     data_range = data_end - data_start
@@ -872,13 +900,28 @@ def _containing_bucket(bucket_data: list[dict], bucket_ts: float,
     """The bucket that owns the cell containing ``bucket_ts``.
 
     Compares integer cell indices on both sides; a bucket's own start may be
-    any float, but the index it belongs to is exact.
+    any float, but the index it belongs to is exact. This linear scan is the
+    single-item lookup; the attach passes build one cell map and use it for
+    every item (see ``_bucket_cell_map``).
     """
     target = _cell_index(bucket_ts, bucket_width)
     for bucket in bucket_data:
         if _cell_index(_bucket_start(bucket, bucket_width), bucket_width) == target:
             return bucket
     return None
+
+
+def _bucket_cell_map(bucket_data: list[dict], bucket_width: float) -> dict[int, dict]:
+    """One ``cell_index -> bucket`` map for a whole attach pass.
+
+    Calling ``_containing_bucket`` once per marker/cross item rescanned the
+    bucket list per item (O(buckets x items)). The map is built once and the
+    marker pass inserts the buckets it appends, so lookup stays O(1).
+    """
+    return {
+        _cell_index(_bucket_start(bucket, bucket_width), bucket_width): bucket
+        for bucket in bucket_data
+    }
 
 
 def _attach_markers(bucket_data: list[dict], markers: list[dict],
@@ -895,11 +938,13 @@ def _attach_markers(bucket_data: list[dict], markers: list[dict],
     if not markers:
         return
     added = False
+    cells = _bucket_cell_map(bucket_data, bucket_width)
     for m in markers:
         if m["failure_count"] <= 0 and m["degraded_count"] <= 0:
             continue
-        bts = _bucket_ts(m["bucket_ts"], bucket_width)
-        target = _containing_bucket(bucket_data, bts, bucket_width)
+        cell = _cell_index(m["bucket_ts"], bucket_width)
+        bts = cell * bucket_width
+        target = cells.get(cell)
         if target is not None:
             _merge_marker_counts(target, m["failure_count"], m["degraded_count"])
             continue
@@ -907,6 +952,7 @@ def _attach_markers(bucket_data: list[dict], markers: list[dict],
                   "degraded_rate": None}
         _merge_marker_counts(bucket, m["failure_count"], m["degraded_count"])
         bucket_data.append(bucket)
+        cells[cell] = bucket
         added = True
     if added:
         bucket_data.sort(key=lambda b: b["ts"])
@@ -958,8 +1004,9 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
                 "ttft_ms_band_low": c_low,
                 "ttft_ms_band_high": c_high,
             }
+    cells = _bucket_cell_map(bucket_data, bucket_width)
     for cell, cross in cross_map.items():
-        b = _containing_bucket(bucket_data, cell * bucket_width, bucket_width)
+        b = cells.get(_cell_index(cell * bucket_width, bucket_width))
         if b is None:
             continue
 
@@ -1014,7 +1061,8 @@ def compute_bucketed_history(records: list[dict], buckets: int,
     emitted to cover the newest record after aligning the start downward;
     records are never clamped into the last bucket.
 
-    detail: "card" (flat metrics) or "modal" (nested avg/p10/p90).
+    detail: "card" (flat metrics, ``<field>_band_low``/``<field>_band_high``)
+    or "modal" (nested ``{avg, band_low, band_high}``).
     view: "speed", "consistency", "scores", or "health" - controls which
     metrics are aggregated. Returns buckets trimmed of leading/trailing empties.
     """
@@ -1033,15 +1081,18 @@ def compute_bucketed_history(records: list[dict], buckets: int,
     # Group records by absolute cell index: floor(ts / width). chart_start is
     # aligned to the same grid, so base_idx turns that into a list offset. This
     # is the identical grid SQL aggregates on; RAM and SQL therefore cannot
-    # disagree about which cell a record belongs to.
+    # disagree about which cell a record belongs to. Membership is the integer
+    # cell index, never the raw timestamp: aligning chart_start to the grid can
+    # snap it a few ulps *above* the earliest record, and a ``ts < chart_start``
+    # filter silently dropped that record while SQL kept it.
     bucket_map: dict[int, list[dict]] = {}
     base_idx = _cell_index(chart_start, bucket_width)
     last_data = 0
     for r in records:
         ts = r.get("_ts_epoch") or r.get("ts_epoch") or 0
-        if ts < chart_start:
-            continue
         idx = _cell_index(ts, bucket_width) - base_idx
+        if idx < 0:
+            continue
         bucket_map.setdefault(idx, []).append(r)
         last_data = max(last_data, idx)
 
@@ -1062,7 +1113,8 @@ def compute_bucketed_history(records: list[dict], buckets: int,
                            "available_rate": None, "degraded_rate": None}
             if detail == "modal":
                 for field in ("tps", "ttft_ms", "raw_p99_itl_ms",
-                              "chunk_token_ratio", "consistency_score",
+                              "chunk_token_ratio", "stall_count",
+                              "effective_itl_tail_ratio", "consistency_score",
                               "speed_score", "reliability_score"):
                     empty[field] = None
             elif is_all:
@@ -1309,13 +1361,16 @@ def _median_trend(trends: list[dict], *, signed: bool) -> dict | None:
 
     if signed:
         median = _median(changes)
-        if median > 0:
+        # Direction comes from the number that is reported, not the raw median:
+        # two sub-unit deltas tie at 0.0 after integer rounding and must read
+        # stable instead of "degrading, change 0".
+        change = _tidy(median)
+        if change > 0:
             direction = "improving"
-        elif median < 0:
+        elif change < 0:
             direction = "degrading"
         else:
             direction = "stable"
-        change = _tidy(median)
     else:
         if improving > degrading:
             direction = "improving"
@@ -1742,17 +1797,18 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         _, _, bucket_width = _bucket_params(*bench_range, buckets) if bench_range else (0, 0, 1)
         bucket_data = db.query_bucketed_history(model_key, since, bucket_width, test_type, detail, view, until=until)
         bucket_data = _trim_empty_buckets(bucket_data)
-        # Add reliability_score (SQL doesn't compute it)
-        if detail == "card":
-            for b in bucket_data:
-                ar = b.get("available_rate", 0)
-                dr = b.get("degraded_rate", 0)
-                b["reliability_score"] = _bucket_reliability(ar, dr) if ar is not None else None
-        elif detail == "modal":
-            for b in bucket_data:
-                ar = b.get("available_rate", 0)
-                dr = b.get("degraded_rate", 0)
-                rv = _bucket_reliability(ar, dr) if ar is not None else None
+        # Published rates are rounded once; reliability is computed from the
+        # exact SQL rates so the RAM and SQL paths agree on R. (See
+        # round_bucket_rate.)
+        for b in bucket_data:
+            exact_ar = b.get("available_rate")
+            exact_dr = b.get("degraded_rate")
+            rv = _bucket_reliability(exact_ar, exact_dr or 0) if exact_ar is not None else None
+            b["available_rate"] = round_bucket_rate(exact_ar)
+            b["degraded_rate"] = round_bucket_rate(exact_dr)
+            if detail == "card":
+                b["reliability_score"] = rv
+            elif detail == "modal":
                 b["reliability_score"] = {"avg": rv} if rv is not None else None
         # Also load raw records for range-aware scoring. The computation window
         # is the newest `history_query_limit` finals in the range (2000 by

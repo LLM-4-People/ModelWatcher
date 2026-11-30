@@ -740,7 +740,7 @@ def test_auto_archive_rechecks_inflight_after_barrier(monkeypatch):
 
 def test_auto_archive_leaves_memory_untouched_when_persist_fails(monkeypatch):
     """DBA3: memory follows the DB; a rejected archive changes nothing."""
-    _seed_offline_model(monkeypatch)
+    key = _seed_offline_model(monkeypatch)
     calls = _record_archive_calls(monkeypatch)
     errors = []
     monkeypatch.setattr(st, "log_error", lambda msg, exc=None: errors.append((msg, exc)))
@@ -753,7 +753,10 @@ def test_auto_archive_leaves_memory_untouched_when_persist_fails(monkeypatch):
     asyncio.run(sch.apply_auto_archive())
 
     assert st._archived_model_keys == {}
-    assert calls["pruned"] == []
+    # The shared archive sequence prunes BEFORE it persists the flag, so the
+    # prune has already run when the archive write fails. The model stays
+    # unarchived, and the next cycle retries the whole sequence.
+    assert calls["pruned"] == [{key}]
     assert calls["invalidated"] == 0
     assert len(errors) == 1
     assert isinstance(errors[0][1], RuntimeError)

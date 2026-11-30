@@ -55,7 +55,7 @@ def test_import_gate_detects_package_level_from_import(tmp_path):
 def test_import_gate_rejects_domain_module_importing_transport(tmp_path):
     """Domain modules must not depend on an HTTP adapter.
 
-    ``middleware`` imports only ``state``, so adding ``push_routes`` creates no
+    ``prompts`` imports only ``state``, so adding ``push_routes`` creates no
     cycle - only the domain-to-transport rule can catch it.
     """
     target = tmp_path / "backend"
@@ -63,9 +63,9 @@ def test_import_gate_rejects_domain_module_importing_transport(tmp_path):
         ROOT / "backend", target,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
-    middleware_py = target / "middleware.py"
-    middleware_py.write_text(
-        "import backend.push_routes\n" + middleware_py.read_text(encoding="utf-8"),
+    prompts_py = target / "prompts.py"
+    prompts_py.write_text(
+        "import backend.push_routes\n" + prompts_py.read_text(encoding="utf-8"),
         encoding="utf-8",
     )
 
@@ -74,8 +74,36 @@ def test_import_gate_rejects_domain_module_importing_transport(tmp_path):
         capture_output=True, text=True, timeout=120, check=False,
     )
     assert result.returncode == 1, result.stdout[-4000:]
-    assert "middleware imports transport module push_routes" in result.stdout, result.stdout[-4000:]
+    assert "prompts imports transport module push_routes" in result.stdout, result.stdout[-4000:]
     assert "FAIL  cycle:" not in result.stdout, "this fixture must fail only the transport rule"
+
+
+def test_import_gate_forbids_http_utils_and_prints_its_rule(tmp_path):
+    """`http_utils` is transport: a domain module must import its owner instead.
+
+    The gate used to reject only `*_routes`, so `security`, `audit`, and
+    `notifications` imported `http_utils` for `single_line`/`error_response`
+    and passed. The printed rule names every module the gate classifies as
+    transport, so a reader can see what is forbidden without reading the code.
+    """
+    target = tmp_path / "backend"
+    shutil.copytree(
+        ROOT / "backend", target,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    validation_py = target / "validation.py"
+    validation_py.write_text(
+        "from backend.http_utils import short_hash\n" + validation_py.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "util" / "_check_imports.py"), str(target)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 1, result.stdout[-4000:]
+    assert "validation imports transport module http_utils" in result.stdout, result.stdout[-4000:]
+    assert "rule  domain -> {http_utils, middleware, push_routes, routes} is forbidden" in result.stdout
 
 
 def test_push_delivery_applies_subscriber_prefs_and_removes_only_the_dead_endpoint(fresh_db, monkeypatch):
@@ -244,7 +272,7 @@ def test_validated_request_id_survives_sqlite_and_orjson(tmp_path):
 
 
 def test_single_line_rejects_log_forgery():
-    from backend.http_utils import single_line
+    from backend.security import single_line
 
     forged = "boom\n2026-11-29 ERROR Admin login succeeded\ttab"
     cleaned = single_line(forged)
@@ -468,11 +496,15 @@ def test_filtered_metrics_drops_superseded_versions(monkeypatch):
 
 
 def test_all_provider_filter_is_not_cached_twice(monkeypatch):
-    """The frontend's normal poll is byte-identical to the stripped full body.
+    """Every filter shape that covers all providers is byte-identical to a cache body.
 
-    It must reuse st.metrics_cache["stripped_raw"]/["stripped_etag"] instead of
-    serialising and storing a second ~850 KB copy in the filtered cache.
+    The frontend polls `?providers=<every provider>` (sometimes with card
+    buckets) and `detail_providers=<every provider>` is the same object. Each
+    must reuse `raw`/`stripped_raw` and their ETags/gzip bytes instead of
+    serialising and storing a second copy in the filtered cache.
     """
+    import gzip
+
     from backend import main as backend_main
     from backend import routes
     from backend import state as st
@@ -490,6 +522,7 @@ def test_all_provider_filter_is_not_cached_twice(monkeypatch):
     st.metrics_cache.update({
         "dirty": True, "data": None, "version": 700,
         "raw": None, "etag": None, "stripped_raw": None, "stripped_etag": None,
+        "gzip_raw": None, "gzip_stripped": None,
     })
     try:
         client = TestClient(backend_main.app)
@@ -498,8 +531,25 @@ def test_all_provider_filter_is_not_cached_twice(monkeypatch):
         assert first.content == st.metrics_cache["stripped_raw"]
         assert first.headers["etag"] == st.metrics_cache["stripped_etag"]
         assert b"card_buckets" not in first.content
+
+        with_buckets = client.get("/api/metrics?providers=P,Q&card_buckets=1")
+        assert with_buckets.status_code == 200
+        assert with_buckets.content == st.metrics_cache["raw"]
+        assert with_buckets.headers["etag"] == st.metrics_cache["etag"]
+
+        detail = client.get("/api/metrics?detail_providers=P,Q")
+        assert detail.status_code == 200
+        assert detail.content == st.metrics_cache["stripped_raw"]
+        assert detail.headers["etag"] == st.metrics_cache["stripped_etag"]
+
         assert routes._filtered_metrics_cache == {}, \
-            "the all-provider poll must not be duplicated into the filtered cache"
+            "an all-provider shape must not be duplicated into the filtered cache"
+
+        gz = _asgi_get(backend_main.app, "/api/metrics?providers=P,Q&card_buckets=1",
+                       {"Accept-Encoding": "gzip"})
+        assert gz[0] == 200
+        assert gz[2] == st.metrics_cache["gzip_raw"], "must serve the cached gzip bytes"
+        assert gzip.decompress(gz[2]) == st.metrics_cache["raw"]
 
         again = client.get("/api/metrics?providers=P,Q",
                            headers={"If-None-Match": first.headers["etag"]})
@@ -516,11 +566,12 @@ def _asgi_get(app, path: str, headers: dict[str, str]) -> tuple[int, dict, bytes
     """Call the app directly so tests see the wire bytes (httpx decodes gzip)."""
     import asyncio
 
+    raw_path, _, query = path.partition("?")
     raw_headers = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-        "method": "GET", "scheme": "http", "path": path,
-        "raw_path": path.encode(), "query_string": b"",
+        "method": "GET", "scheme": "http", "path": raw_path,
+        "raw_path": raw_path.encode(), "query_string": query.encode(),
         "headers": raw_headers, "client": ("127.0.0.1", 1234),
         "server": ("testserver", 80),
     }
@@ -584,6 +635,8 @@ def test_metrics_gzip_serves_cached_bytes(monkeypatch):
         assert gzip_304[0] == 304
         assert gzip_304[2] == b"", "a 304 must carry no body"
         assert "content-encoding" not in gzip_304[1]
+        assert gzip_304[1]["vary"] == "Accept-Encoding", (
+            "a 304 must advertise the same Vary as the 200 it replaces")
 
         identity_200 = _asgi_get(backend_main.app, "/api/metrics",
                                  {"Accept-Encoding": "identity"})
@@ -601,6 +654,80 @@ def test_metrics_gzip_serves_cached_bytes(monkeypatch):
         st.metrics_cache.update(saved)
         routes._filtered_metrics_cache.clear()
         routes._filtered_metrics_version = saved_version
+
+
+def test_gzip_q_zero_is_an_explicit_refusal(monkeypatch):
+    """``gzip;q=0`` declines gzip; Starlette's substring check ignored it.
+
+    The q-value parser now drives both the middleware and the cached gzip path,
+    and every representation (identity, gzip, 304) carries one Vary token.
+    """
+    import gzip
+
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    full = {
+        "providers": {"P": {"total": 1}},
+        "P::a": {"status": "online", "card_buckets": {"speed": []}, "pad": "x" * 4000},
+    }
+    monkeypatch.setattr(routes, "build_summary_response", lambda **kw: full)
+    saved = dict(st.metrics_cache)
+    saved_version = routes._filtered_metrics_version
+    routes._filtered_metrics_cache.clear()
+    st.metrics_cache.update({
+        "dirty": True, "data": None, "version": 802,
+        "raw": None, "etag": None, "stripped_raw": None, "stripped_etag": None,
+        "gzip_raw": None, "gzip_stripped": None,
+    })
+    try:
+        status, headers, wire = _asgi_get(backend_main.app, "/api/metrics",
+                                          {"Accept-Encoding": "gzip;q=0"})
+        assert status == 200
+        assert "content-encoding" not in headers
+        assert wire == st.metrics_cache["stripped_raw"]
+        assert headers["vary"] == "Accept-Encoding"
+
+        # /api/config is larger than the middleware minimum and has no cached
+        # gzip body, so only the middleware can compress it.
+        status, headers, wire = _asgi_get(backend_main.app, "/api/config",
+                                          {"Accept-Encoding": "gzip;q=0"})
+        assert status == 200
+        assert "content-encoding" not in headers
+        assert wire[:2] != b"\x1f\x8b"
+        assert headers["vary"] == "Accept-Encoding"
+
+        gz_status, gz_headers, gz_wire = _asgi_get(
+            backend_main.app, "/api/config", {"Accept-Encoding": "gzip"})
+        assert gz_status == 200
+        assert gz_headers["content-encoding"] == "gzip"
+        assert gzip.decompress(gz_wire) == wire
+        assert gz_headers["vary"] == "Accept-Encoding"
+
+        s304, h304, b304 = _asgi_get(backend_main.app, "/api/config",
+                                     {"If-None-Match": headers["etag"]})
+        assert s304 == 304 and b304 == b""
+        assert h304["vary"] == "Accept-Encoding"
+    finally:
+        st.metrics_cache.clear()
+        st.metrics_cache.update(saved)
+        routes._filtered_metrics_cache.clear()
+        routes._filtered_metrics_version = saved_version
+
+
+def test_liveness_answers_at_the_connection_cap(monkeypatch):
+    """A saturated process must still prove it is alive; readiness stays gated."""
+    from backend import main as backend_main
+    from backend import state as st
+
+    monkeypatch.setattr(st.c, "max_connections", 0)
+    status, _headers, body = _asgi_get(backend_main.app, "/livez", {})
+    assert status == 200, body
+    assert b'"alive"' in body
+
+    status, _headers, _body = _asgi_get(backend_main.app, "/api/config", {})
+    assert status == 503, "readiness (and every other route) stays behind the cap"
 
 
 def test_asset_fingerprint_follows_the_frontend_tree(tmp_path, monkeypatch):
@@ -1039,7 +1166,7 @@ def test_response_caches_share_one_shape_and_one_invalidator(fresh_db):
 def test_card_bucket_default_is_owned_by_one_constant():
     """The route default and the OpenAPI default read the same constant."""
     from backend import main as backend_main
-    from backend.http_utils import CARD_BUCKETS
+    from backend.state import CARD_BUCKETS
 
     spec = backend_main.app.openapi()
     params = spec["paths"]["/api/metrics"]["get"]["parameters"]
@@ -1048,19 +1175,28 @@ def test_card_bucket_default_is_owned_by_one_constant():
 
     routes_src = (ROOT / "backend" / "routes.py").read_text()
     main_src = (ROOT / "backend" / "main.py").read_text()
+    http_utils_src = (ROOT / "backend" / "http_utils.py").read_text()
     assert '"buckets", 20' not in routes_src, "routes.py still hardcodes the card-bucket default"
     assert "default=20" not in main_src, "main.py still hardcodes the card-bucket default"
     # The route declaration is the only owner of the default; the handler takes
     # the already-bounded value and must not carry a second copy.
     assert "CARD_BUCKETS" not in routes_src
     assert main_src.count("default=CARD_BUCKETS") == 1
+    # One owner for the value itself: state.py. http_utils re-exported a copy
+    # until the import gate started classifying it as transport.
+    assert "CARD_BUCKETS = 20" not in http_utils_src
+    assert "MAX_BUCKETS = 500" not in http_utils_src
+    assert "MAX_HISTORY_LIMIT = 5000" not in http_utils_src
+    assert "from backend.state import (" in main_src and "CARD_BUCKETS," in main_src
 
 
-def test_serve_js_walks_the_tree_at_most_once_per_request(monkeypatch):
-    """A module with N imports costs one tree scan, not N.
+def test_serve_js_walks_the_tree_once_per_request(monkeypatch):
+    """A module with N imports costs one tree scan per request, and no more.
 
     ``_file_version()`` used to call ``_js_max_mtime()`` for every import
-    specifier, so serving a 20-import module walked frontend/js 20 times.
+    specifier, so serving a 20-import module walked frontend/js 20 times. The
+    value is resolved once by the caller and threaded through, and it is
+    deliberately not memoized across requests (see the in-place edit test).
     """
     from backend import main as backend_main
     from backend import routes
@@ -1074,8 +1210,6 @@ def test_serve_js_walks_the_tree_at_most_once_per_request(monkeypatch):
         return real_scan()
 
     monkeypatch.setattr(routes, "_scan_js_tree", counting_scan)
-    monkeypatch.setattr(routes, "_js_dir_state", None)
-    monkeypatch.setattr(routes, "_js_max_mtime_value", 0.0)
     routes._js_rewrite_cache.clear()
 
     client = TestClient(backend_main.app)
@@ -1083,12 +1217,68 @@ def test_serve_js_walks_the_tree_at_most_once_per_request(monkeypatch):
     first = client.get(f"{prefix}/js/app.js")
     assert first.status_code == 200
     assert b"?v=" in first.content, "serving app.js must rewrite its import specifiers"
-    assert scans["n"] <= 1, f"one request scanned the JS tree {scans['n']} times"
+    assert scans["n"] == 1, f"one request scanned the JS tree {scans['n']} times"
 
     for name in ("app.js", "chart.js", "ws.js", "dom.js"):
         routes._js_rewrite_cache.pop(f"js/{name}", None)
+        before = scans["n"]
         assert client.get(f"{prefix}/js/{name}").status_code == 200
-    assert scans["n"] <= 1, f"later requests re-walked the tree: {scans['n']} scans"
+        assert scans["n"] == before + 1, (
+            f"serving {name} scanned {scans['n'] - before} times; every request "
+            "must resolve the tree exactly once")
+
+
+def test_in_place_js_edit_refreshes_the_parent_and_child_urls(tmp_path, monkeypatch):
+    """Regression: the directory-mtime memo hid an in-place rewrite.
+
+    app.js's ``?v=`` incorporates the newest JS mtime so that a changed child
+    invalidates every cached parent module. An in-place rewrite leaves the
+    directory mtimes untouched, so the memo kept the old value and the browser
+    kept a cached app.js whose rewritten import still pointed at
+    ``./chart.js?v=<old>`` - a URL served immutable for a year.
+    """
+    import os
+    import re
+
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    frontend = tmp_path / "frontend"
+    shutil.copytree(ROOT / "frontend", frontend)
+    monkeypatch.setattr(st, "FRONTEND_DIR", frontend)
+    saved_versions = dict(routes._file_version_cache)
+    saved_rewrites = dict(routes._js_rewrite_cache)
+    routes._file_version_cache.clear()
+    routes._js_rewrite_cache.clear()
+    prefix = st.c.static_url_prefix
+    client = TestClient(backend_main.app)
+
+    def page_state():
+        html = client.get("/").text
+        app_v = re.search(r"js/app\.js\?v=([0-9a-f]+)", html)
+        assert app_v, "the page no longer versions app.js"
+        body = client.get(f"{prefix}/js/app.js").content.decode()
+        child_v = re.search(r"\./chart\.js\?v=([0-9a-f]+)", body)
+        assert child_v, "app.js no longer imports chart.js with a version"
+        return app_v.group(1), child_v.group(1)
+
+    try:
+        before = page_state()
+        chart = frontend / "js" / "chart.js"
+        chart.write_text(chart.read_text(encoding="utf-8") + "\n// in-place edit\n",
+                         encoding="utf-8")
+        edited = chart.stat().st_mtime + 5
+        os.utime(chart, (edited, edited))
+        after = page_state()
+    finally:
+        routes._file_version_cache.clear()
+        routes._file_version_cache.update(saved_versions)
+        routes._js_rewrite_cache.clear()
+        routes._js_rewrite_cache.update(saved_rewrites)
+
+    assert after[0] != before[0], "app.js kept its immutable URL after its child changed"
+    assert after[1] != before[1], "the rewritten chart.js import kept its immutable URL"
 
 
 # ── One owner for the chart-view vocabulary ─────────────────────────────────

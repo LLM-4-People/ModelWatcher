@@ -81,8 +81,8 @@ def upsert_push_sub(endpoint: str, p256dh: str, auth: str, client_id: str,
     """Insert or update a push subscription. Returns True on success."""
     if db._write_conn is None:
         return False
-    with db._write_lock:
-        db._write_conn.execute(
+    with db._write_lock, db._write_transaction():
+        db._execute_write(
             "INSERT INTO push_subscriptions (endpoint, p256dh, auth, client_id, prefs, created_at, last_active) "
             "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (endpoint) DO UPDATE SET "
@@ -92,7 +92,6 @@ def upsert_push_sub(endpoint: str, p256dh: str, auth: str, client_id: str,
              _serialize_prefs(prefs),
              created_at, last_active),
         )
-        db._write_conn.commit()
     return True
 
 
@@ -100,9 +99,10 @@ def delete_push_sub(endpoint: str) -> int:
     """Delete a push subscription. Returns number of rows deleted."""
     if db._write_conn is None:
         return 0
-    with db._write_lock:
-        cursor = db._write_conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
-        db._write_conn.commit()
+    with db._write_lock, db._write_transaction():
+        cursor = db._write_conn.execute(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
+        )
         return cursor.rowcount
 
 
@@ -114,12 +114,11 @@ def delete_push_subs_by_client(client_id: str, auth: str) -> int:
     """
     if db._write_conn is None:
         return 0
-    with db._write_lock:
+    with db._write_lock, db._write_transaction():
         cursor = db._write_conn.execute(
             "DELETE FROM push_subscriptions WHERE client_id = ? AND auth = ?",
             (client_id, auth),
         )
-        db._write_conn.commit()
         return cursor.rowcount
 
 
@@ -128,12 +127,11 @@ def delete_stale_push_subs(retention_days: int) -> int:
     if db._write_conn is None:
         return 0
     cutoff = time.time() - retention_days * 86400
-    with db._write_lock:
+    with db._write_lock, db._write_transaction():
         cursor = db._write_conn.execute(
             "DELETE FROM push_subscriptions WHERE last_active < ?",
             (cutoff,),
         )
-        db._write_conn.commit()
         return cursor.rowcount
 
 

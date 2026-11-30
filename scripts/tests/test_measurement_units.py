@@ -598,6 +598,10 @@ def _trend(direction, change, unit="pts"):
           _trend("degrading", -5.0)], "degrading", -3.0),
         # A zero median is stable, and its signed change is zero.
         ([_trend("degrading", -2.0), _trend("improving", 2.0)], "stable", 0.0),
+        # Sub-unit deltas round to a zero integer change: direction is derived
+        # from the reported 0, not the raw negative median. Reporting
+        # "degrading" beside "0" was an arrow/number contradiction.
+        ([_trend("stable", -0.1), _trend("stable", -0.2)], "stable", 0.0),
     ],
 )
 def test_provider_signed_trend_is_the_median_and_agrees_with_its_arrow(

@@ -16,6 +16,7 @@ import backend.db_push as db_push
 import backend.push_service as push_service
 from backend.http_utils import check_client_id_lookup, check_rate_limit, client_ip, error_response, orjson_response
 from backend.schemas import PushSubscribeBody, PushTestBody, PushUnsubscribeBody, PushUpdatePrefsBody
+from backend.security import has_unsafe_text, single_line
 from backend.state import (
     MAX_CLIENT_ID_LEN,
     MAX_ENDPOINT_LEN,
@@ -42,6 +43,10 @@ def _validate_endpoint_str(endpoint):
         return error_response("Invalid endpoint type", 400)
     if _has_null(endpoint):
         return error_response("Null bytes not allowed", 400)
+    if has_unsafe_text(endpoint):
+        # Cc/Cf/Zl/Zp cannot be part of a legitimate endpoint and would forge a
+        # log record if stored and later rendered.
+        return error_response("Invalid endpoint characters", 400)
     if len(endpoint) > MAX_ENDPOINT_LEN:
         return error_response("Endpoint too long", 400)
     ep_err = push_service.validate_push_endpoint(endpoint)
@@ -246,7 +251,7 @@ async def handle_push_test(request: Request, body: PushTestBody):
             timeout=30,
         )
         status = getattr(resp, 'status_code', None)
-        body_text = getattr(resp, 'text', '')[:200] if resp else ''
+        body_text = single_line((getattr(resp, 'text', '') or '')[:200]) if resp else ''
         log.debug("Push test response: status=%s body=%s", status, body_text)
         return orjson_response({"ok": True})
     except Exception as e:

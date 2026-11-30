@@ -151,6 +151,15 @@ export function setMetrics(metrics) {
         for (const e of _EPHEMERAL) {
           if (prev[e] !== undefined && incoming[e] === undefined) incoming[e] = prev[e];
         }
+        // `/api/metrics` always ships `last_audit_result` through
+        // stats.lightweight_audit(), which deletes `suites`; the modal's full
+        // result came from /api/audit and must survive the poll or LAST AUDITS
+        // disappears on the next re-render.
+        const prevAudit = prev.last_audit_result;
+        const nextAudit = incoming.last_audit_result;
+        if (prevAudit?.suites?.length && nextAudit && !nextAudit.suites?.length) {
+          incoming.last_audit_result = prevAudit;
+        }
         if (prev.card_buckets !== undefined && incoming.card_buckets === undefined) incoming.card_buckets = prev.card_buckets;
         // archived/archived_by are server-owned: the API omits them when a model is not archived
         if (incoming.archived === undefined) delete prev.archived;

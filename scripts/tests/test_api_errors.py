@@ -159,8 +159,11 @@ def test_error_response_helper_exists():
     """The shared HTTP module owns error_response(); route modules import it."""
     shared = (BACKEND / "http_utils.py").read_text()
     assert "def error_response(" in shared
-    for route_module in ("routes.py", "push_routes.py", "notifications.py"):
+    for route_module in ("routes.py", "push_routes.py"):
         assert "error_response" in (BACKEND / route_module).read_text()
+    # Domain modules return payloads and raise for invalid input; the adapter
+    # maps that to an HTTP status, so notifications.py has no error_response.
+    assert "error_response" not in (BACKEND / "notifications.py").read_text()
 
 
 def test_no_raw_jsonresponse_error_in_handlers():
@@ -498,3 +501,95 @@ def test_unknown_well_formed_model_key_is_a_404(client):
         code, body = _get_error(client, f"/api/metrics?model=NoSuch::model&type={shape}")
         assert code == 404, (shape, code, body)
         assert body == {"error": "Model not found"}
+
+
+# ── The served OpenAPI document declares the 404 and the real causes ────────
+#
+# /api/metrics answered 404 for a well-formed unknown model while the route
+# declared only 400, and the published 400 descriptions attributed request-body
+# validation failures (422) to the handler. A generated client could not branch
+# on either contract.
+
+
+def test_openapi_declares_the_metrics_404(client):
+    schema = client.get("/api/openapi.json").json()
+    responses = schema["paths"]["/api/metrics"]["get"]["responses"]
+    assert "404" in responses, sorted(responses)
+    assert "Model not found" in responses["404"]["description"]
+    # The declaration is true: the handler returns exactly that status.
+    code, body = _get_error(client, "/api/metrics?model=NoSuch::model")
+    assert code == 404
+    assert body == {"error": "Model not found"}
+
+
+def test_openapi_documents_blank_message_and_auth_causes(client):
+    """400 descriptions name what the handler rejects, not 422 body failures."""
+    schema = client.get("/api/openapi.json").json()
+    client_error_400 = schema["paths"]["/api/client-error"]["post"]["responses"]["400"]
+    assert "Blank message" in client_error_400["description"]
+    assert "422" in client_error_400["description"]
+
+    prefs_400 = schema["paths"]["/api/push/preferences"]["put"]["responses"]["400"]
+    assert "auth" in prefs_400["description"]
+    assert "422" in prefs_400["description"]
+
+    # The split is real: a missing field and a non-object body are 422, while a
+    # blank message is the handler's 400.
+    assert client.post("/api/client-error", json={}).status_code == 422
+    assert client.post("/api/client-error", json={"message": "   "}).status_code == 400
+    prefs = client.put("/api/push/preferences", json={"prefs": "not-an-object"})
+    assert prefs.status_code == 422, prefs.text
+
+
+def test_openapi_says_until_is_inclusive(client):
+    """`until` is enforced as `<=`; the parameter description said `before`."""
+    schema = client.get("/api/openapi.json").json()
+    params = schema["paths"]["/api/metrics"]["get"]["parameters"]
+    until = next(p for p in params if p["name"] == "until")
+    assert "at or before" in until["description"]
+    assert "only results before" not in until["description"]
+
+
+# ── `since` selects instants, not ISO spellings ─────────────────────────────
+#
+# The history filter compared ISO strings lexicographically, so `+05:00` and
+# `-05:00` spellings of one instant landed on opposite sides of the cutoff and
+# the same request returned a different number of entries.
+
+
+def test_notifications_since_compares_instants_not_spellings(monkeypatch):
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from backend import http_utils, notifications
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    notifications._notif_history.clear()
+    for i, age in enumerate((180, 120, 60)):
+        notifications._notif_history.append({
+            "id": i,
+            "timestamp": (now - timedelta(seconds=age)).isoformat(),
+            "model_key": "P::m",
+            "event_type": "offline",
+            "message": f"m{i}",
+            "body": "",
+        })
+    cutoff = now - timedelta(seconds=90)
+    spellings = {
+        "utc": cutoff.isoformat(),
+        "zulu": cutoff.isoformat().replace("+00:00", "Z"),
+        "east": cutoff.astimezone(timezone(timedelta(hours=5))).isoformat(),
+        "west": cutoff.astimezone(timezone(timedelta(hours=-5))).isoformat(),
+    }
+    monkeypatch.setattr(http_utils, "_CLIENT_ID_LOOKUP_TIMES", {})
+    monkeypatch.setattr("backend.routes.check_client_id_lookup", lambda request, limit: None)
+    client = TestClient(app)
+    ids = {}
+    try:
+        for label, value in spellings.items():
+            response = client.get("/api/notifications", params={"since": value})
+            assert response.status_code == 200, (label, response.text)
+            ids[label] = [n["id"] for n in response.json()["history"]]
+    finally:
+        notifications._notif_history.clear()
+    assert {tuple(value) for value in ids.values()} == {(2,)}, (
+        f"one instant must select one set of entries, got {ids}")

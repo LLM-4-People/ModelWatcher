@@ -13,6 +13,7 @@ codes; it owns no delivery state and this module never imports it.
 
 import asyncio
 import concurrent.futures
+import functools
 import hashlib
 import os
 import time
@@ -22,6 +23,7 @@ from urllib.parse import urlparse
 import orjson
 
 import backend.db_push as db_push
+from backend.security import has_unsafe_text, single_line
 from backend.state import (
     VALID_PUSH_HOSTS,
     VALID_PUSH_SUFFIXES,
@@ -62,9 +64,15 @@ def sub_hash(identifier: str) -> str:
 
 
 def ep_origin(endpoint: str) -> str:
-    """Extract scheme://netloc from a push endpoint URL to avoid logging subscription tokens."""
+    """Extract scheme://netloc from a push endpoint URL, safe for one log line.
+
+    The netloc is client-supplied: a raw U+2028/VT/FF in the host reaches the
+    log formatter unchanged and forges a second record. Rendering through
+    ``single_line`` at this owner means every caller (subscribe, unsubscribe,
+    delivery errors, startup maintenance) gets the same safe origin.
+    """
     p = urlparse(endpoint)
-    return f"{p.scheme}://{p.netloc}"
+    return single_line(f"{p.scheme}://{p.netloc}")
 
 
 def remove_dead_sub(endpoint: str):
@@ -73,11 +81,16 @@ def remove_dead_sub(endpoint: str):
 
 
 def log_push_error(endpoint: str, e: Exception, prefix: str = "Push failed"):
-    """Log a push delivery error with endpoint origin, HTTP status, and response body."""
+    """Log a push delivery error with a safe origin, status, and response body.
+
+    Both the origin and the upstream body are external text: newlines and
+    control characters are collapsed before the record is formatted, so a push
+    service cannot forge log lines.
+    """
     resp = getattr(e, 'response', None)
     status = getattr(resp, 'status_code', '?') if resp else '?'
-    body = getattr(resp, 'text', '')[:200] if resp else ''
-    log.warning("%s for %s status=%s body=%s", prefix, ep_origin(endpoint), status, body[:100])
+    body = single_line((getattr(resp, 'text', '') or '')[:200]) if resp else ''
+    log.warning("%s for %s status=%s body=%s", prefix, ep_origin(endpoint), status, body)
 
 
 def validate_push_endpoint(endpoint: str) -> str | None:
@@ -85,6 +98,11 @@ def validate_push_endpoint(endpoint: str) -> str | None:
     Returns error message string if invalid, None if valid."""
     if not endpoint:
         return "Missing endpoint"
+    # A URL that needs sanitising before it can be logged is not a valid push
+    # endpoint: reject it at the boundary instead of storing it and rewriting
+    # every log line it touches.
+    if has_unsafe_text(endpoint):
+        return "Invalid endpoint characters"
     try:
         parsed = urlparse(endpoint)
     except Exception:
@@ -327,6 +345,16 @@ def invalidate_push_subs_cache():
 _push_executor: concurrent.futures.ThreadPoolExecutor | None = None
 _push_executor_workers = 0
 
+# The outer call (one notification) is blocking: `_send_push_sync` waits for its
+# fan-out under the dispatch budget. Running it on the default executor occupied
+# a worker reserved for DB writes and metrics builds for the whole budget, and
+# `run_test` held the provider gate until it returned. A dedicated pool keeps
+# that wait off the shared pool; it is a SECOND pool because the inner
+# `_push_executor` does the deliveries - hosting the outer wait there would
+# deadlock as soon as dispatch_concurrency is 1.
+_dispatch_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_dispatch_executor_workers = 0
+
 
 def _push_executor_for(workers: int) -> concurrent.futures.ThreadPoolExecutor:
     """Return the shared push executor, rebuilding it if the configured size changed."""
@@ -340,18 +368,36 @@ def _push_executor_for(workers: int) -> concurrent.futures.ThreadPoolExecutor:
     return _push_executor
 
 
+def _dispatch_executor_for(workers: int) -> concurrent.futures.ThreadPoolExecutor:
+    """Return the dedicated notification-dispatch pool (never the default one)."""
+    global _dispatch_executor, _dispatch_executor_workers
+    if _dispatch_executor is None or _dispatch_executor_workers != workers:
+        if _dispatch_executor is not None:
+            _dispatch_executor.shutdown(wait=False, cancel_futures=True)
+        _dispatch_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="push-dispatch")
+        _dispatch_executor_workers = workers
+    return _dispatch_executor
+
+
 def shutdown_push_executor() -> None:
-    """Cancel queued push sends and drop the shared executor.
+    """Cancel queued work and drop both push pools.
 
     Called from app shutdown before db.close(). ``wait=False`` keeps shutdown
     bounded; in-flight sends are already bounded by the webpush timeout.
     """
     global _push_executor, _push_executor_workers
+    global _dispatch_executor, _dispatch_executor_workers
     executor = _push_executor
     _push_executor = None
     _push_executor_workers = 0
+    dispatch_executor = _dispatch_executor
+    _dispatch_executor = None
+    _dispatch_executor_workers = 0
     if executor is not None:
         executor.shutdown(wait=False, cancel_futures=True)
+    if dispatch_executor is not None:
+        dispatch_executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):
@@ -448,5 +494,15 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
 
 
 async def send_push(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):
-    """Send a push notification to subscribers whose prefs match (non-blocking wrapper)."""
-    await asyncio.to_thread(_send_push_sync, title, body, tag, event_type, model_key, degradation)
+    """Send a push notification to subscribers whose prefs match (non-blocking wrapper).
+
+    The blocking fan-out runs on the dedicated dispatch pool, never the default
+    executor: the default pool is shared with DB writes and metrics builds, and
+    an outer call can occupy a worker for the whole dispatch budget.
+    """
+    workers = max(1, int(c.notif_push_dispatch_concurrency))
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(
+        _dispatch_executor_for(workers),
+        functools.partial(_send_push_sync, title, body, tag, event_type, model_key, degradation),
+    )

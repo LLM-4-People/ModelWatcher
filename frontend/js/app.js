@@ -244,7 +244,6 @@ async function init() {
         logInfo(logTag('App', '←', 'Deploy', 'Changed'));
         location.reload();
       }
-      state._deployVersion = d.version;
     }).catch(e => logError(logTag('App', '←', 'Error', 'VersionPoll'), e));
   }, 60000);
 

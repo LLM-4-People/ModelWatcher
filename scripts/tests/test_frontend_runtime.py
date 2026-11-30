@@ -193,8 +193,51 @@ console.log('cold-cache recovery ok');
 """)
 
 
-# ── D4: one malformed bucket row must not abort the transform ────────────────
+# ── D2b: a rebuilt canvas must not inherit the previous modal's chart ────────
+# Regression: `updateChartView` trusted `state.charts[canvasId]` without checking
+# that the chart still owns the canvas now in the document. `openModal` rebuilds
+# #modal-body (a new `<canvas id="modal-chart">`) and then a range fetch updated
+# the detached canvas, leaving the visible chart blank.
 
+def test_update_chart_view_releases_a_replaced_canvas_and_init_reclaims_it(tmp_path):
+    _write_chart_harness(tmp_path)
+    _run_node(tmp_path, _CHART_PRELUDE + r"""
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+const first = [
+  { timestamp: '2026-01-01T00:00:00.000Z', count: 2, tps: 1 },
+  { timestamp: '2026-01-01T00:01:00.000Z', count: 2, tps: 2 },
+];
+const second = [
+  { timestamp: '2026-01-01T00:02:00.000Z', count: 2, tps: 3 },
+  { timestamp: '2026-01-01T00:03:00.000Z', count: 2, tps: 4 },
+];
+C.initChart('modal-chart', first, true, 'speed', 'P::m');
+const oldChart = S.state.charts['modal-chart'];
+const oldCanvas = canvases['modal-chart'];
+assert.ok(oldChart && oldCanvas);
+
+// openModal replaces #modal-body: the id now resolves to a new element.
+delete canvases['modal-chart'];
+const newCanvas = canvasFor('modal-chart');
+assert.notEqual(newCanvas, oldCanvas);
+
+assert.equal(C.updateChartView('modal-chart', second, true, 'consistency'), false,
+  'updateChartView kept a chart attached to the detached canvas');
+assert.equal(oldChart.destroyed, true, 'the stale chart was not destroyed');
+assert.equal(S.state.charts['modal-chart'], undefined, 'the stale chart stayed registered');
+
+// The caller's initChart() then claims the canvas that is actually on screen.
+C.initChart('modal-chart', second, true, 'consistency', 'P::m');
+const live = S.state.charts['modal-chart'];
+assert.ok(live, 'initChart did not register the replacement canvas');
+assert.equal(live.canvas, newCanvas);
+assert.equal(FakeChart.getChart(newCanvas), live);
+console.log('modal canvas replacement ok');
+""")
+
+
+# ── D4: one malformed bucket row must not abort the transform ────────────────
 _HELPER_STUBS = {
     "state.mjs": """
 export const state = { colorThresholds: null, metrics: {}, _modelMap: {} };
@@ -572,7 +615,7 @@ def test_history_default_is_wired_to_history_ranges_not_available_ranges():
     assert "const isHistoryEligible = (r) => _isHistoryRangeEligible(r, historyRanges);" in modal
     # Chart resolution keeps its own list; the two questions are not merged.
     assert "const isChartEligible = (r) => _isRangeEligible(r, availableRanges);" in modal
-    assert "_rangePillsHTML(ranges, rangeKey, availableRanges, 'range')" in modal
+    assert "_rangePillsHTML(ranges, rangeKey, availableRanges, 'range', esc(HELP.customDateRange))" in modal
 
 
 def test_configured_mobile_history_default_survives_the_chart_floor(tmp_path):
@@ -855,8 +898,155 @@ console.log('ws ownership ok');
 """)
 
 
-# ── A deploy during an outage must not be adopted silently ───────────────────
+# ── Reachability is not success: a reasoning-only 200 is still a failure ────
+# Regression: the benchmark branch advanced `last_success_test` /
+# `last_success_epoch` on `isOK(record)`, which only says the endpoint answered.
+# A reasoning-only 200 (available=true, success=false) overwrote the last real
+# success, and the card rendered "✗ Bench 0s · OK 0s". `_wsLogTag` reported OK.
 
+_WS_LAST_SUCCESS_STUBS = {
+    **{name: body for name, body in _WS_STUBS.items() if name != "utils.mjs"},
+    # The real utils.js is the `isOK`/logging owner, so the test drives the same
+    # reachability predicate production uses instead of a stub that says true.
+    "utils.mjs": (JS / "utils.js").read_text(encoding="utf-8"),
+}
+
+_WS_LAST_SUCCESS_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const logs = [];
+console.debug = (...args) => logs.push(args.map(String).join(' '));
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+globalThis.setInterval = () => 0;
+globalThis.clearInterval = () => {};
+globalThis.location = { protocol: 'https:', host: 'stats.example' };
+const sockets = [];
+globalThis.WebSocket = class {
+  constructor(url) { this.url = url; sockets.push(this); }
+  close() {}
+};
+globalThis.document = { addEventListener() {}, getElementById: () => null };
+globalThis.window = {
+  innerWidth: 1280, __APP_NAME__: 'test', __LOG_LEVEL__: 0,
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+};
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+"""
+
+
+def test_reachable_but_failed_benchmark_never_becomes_last_success(tmp_path):
+    """`last_success_*` gates on success && !degraded, while the Health slot
+    keeps reachability and the log tag reports Fail."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _WS_LAST_SUCCESS_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("ws.js")
+    for target in ("state", "utils", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
+
+    _run_node(tmp_path, _WS_LAST_SUCCESS_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./stubs/state.mjs');
+
+const previous = { tps: 42, timestamp: '2026-01-01T00:00:00.000Z' };
+S.state.metrics['P::m'] = {
+  status: 'online',
+  last_test: previous,
+  last_success_test: previous,
+  last_success_epoch: 111,
+  last_benchmark_epoch: 111,
+};
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+
+ws.onmessage({ data: JSON.stringify({
+  type: 'result', model: 'P::m', test_type: 'benchmark', status: 'error',
+  record: {
+    available: true, success: false, degraded: false,
+    timestamp: '2026-01-02T00:00:00.000Z', test_type: 'benchmark',
+    error: 'stopped without answering',
+  },
+}) });
+
+const m = S.state.metrics['P::m'];
+assert.equal(m.last_success_test, previous, 'a reachable failure replaced the last success record');
+assert.equal(m.last_success_epoch, 111, 'a reachable failure advanced last_success_epoch');
+assert.equal(m.last_test.success, false, 'the failed benchmark was not recorded as last_test');
+assert.equal(m.health_success, true, 'reachability must still satisfy the Health slot');
+assert.ok(logs.some((line) => line.includes('Result') && line.includes('P::m') && line.includes('Fail')),
+  'the result log line did not report Fail: ' + JSON.stringify(logs));
+assert.ok(!logs.some((line) => line.includes('P::m') && /\bOK\b/.test(line)),
+  'a reachable failure was logged as OK: ' + JSON.stringify(logs));
+
+// A real success still advances both fields.
+ws.onmessage({ data: JSON.stringify({
+  type: 'result', model: 'P::m', test_type: 'benchmark', status: 'online',
+  record: {
+    available: true, success: true, degraded: false,
+    timestamp: '2026-01-03T00:00:00.000Z', test_type: 'benchmark', tps: 50,
+  },
+}) });
+assert.equal(m.last_success_test.success, true, 'a genuine success did not advance last_success_test');
+assert.equal(m.last_success_test.tps, 50);
+assert.equal(m.last_success_epoch, Date.parse('2026-01-03T00:00:00.000Z') / 1000);
+console.log('ws last success ok');
+""")
+
+
+# ── Escape on a fresh page must not evaluate the lazy modal module ──────────
+
+def test_close_modal_with_nothing_open_does_not_import_the_modal_graph(tmp_path):
+    """Regression: `modal-loader.closeModal()` always `_load()`ed, so the first
+    Escape keypress downloaded and evaluated the whole modal module graph."""
+    assert "const el = document.getElementById('modal');" in _read("modal-loader.js")
+    (tmp_path / "modal.js").write_text(
+        "globalThis.__modalEvaluated = true;\nexport function closeModal() { globalThis.__modalClosed = true; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "modal-loader.mjs").write_text(_read("modal-loader.js"), encoding="utf-8")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const modal = { classList: { hidden: true, contains(c) { return c === 'hidden'; } } };
+globalThis.document = { getElementById: (id) => (id === 'modal' ? modal : null) };
+globalThis.__modalEvaluated = false;
+const L = await import('./modal-loader.mjs');
+await L.closeModal();
+assert.equal(globalThis.__modalEvaluated, false, 'a hidden #modal still loaded the modal graph');
+modal.classList.hidden = false;
+modal.classList.contains = () => false;
+await L.closeModal();
+assert.equal(globalThis.__modalEvaluated, true, 'a visible #modal did not load the modal module');
+assert.equal(globalThis.__modalClosed, true, 'the loaded closeModal was not called');
+console.log('lazy close ok');
+""")
+
+
+# ── The deploy poll stores the version once ─────────────────────────────────
+
+def test_deploy_poll_assigns_the_version_exactly_once():
+    """The poll wrote `state._deployVersion` before and after the reload branch;
+    one owner per fact means the duplicate assignment must stay gone."""
+    app = _read("app.js")
+    block = re.search(
+        r"api\('/api/deploy-version'\)\.then\(d => \{\s*\n\s*if \(!d \|\| !d\.version\) return;(.*?)\n    \}\)\.catch",
+        app,
+        re.S,
+    )
+    assert block, "the 60s deploy poll callback was not found"
+    body = block.group(1)
+    assert body.count("state._deployVersion = d.version;") == 1, (
+        "the deploy poll stores the same version more than once"
+    )
+    assert "deployVersionAction(state._deployVersion, d.version)" in body
+    assert "if (action === 'reload')" in body
+
+
+# ── A deploy during an outage must not be adopted silently ───────────────────
 def test_deploy_version_poll_reloads_a_version_that_changed(tmp_path):
     """Regression: `recoverBackend()` set `_suppressDeployReload`, and the next
     poll adopted the new version without reloading, so a deploy that landed

@@ -9,6 +9,7 @@ the cache back instead of growing memory without limit.
 """
 import asyncio
 import logging
+import threading
 import time
 
 from backend import db
@@ -192,3 +193,73 @@ def test_capacity_defaults_to_the_flush_trigger(fresh_db):
     batcher = db.WriteBatcher(max_buffer=7)
     assert batcher._max_pending == 7
     assert db.WriteBatcher(max_buffer=7, max_pending=2)._max_pending == 7
+
+
+# ── One in-flight flush: snapshot order equals commit order ────────────────
+
+def _state_for(kind, total):
+    return {
+        "status": kind,
+        "degraded_source": None,
+        "degraded_since": None,
+        "uptime_pct": 100.0,
+        "total_tests": total,
+        "total_success": total,
+        "first_ts_epoch": 1000.0,
+        "reliability_score": None,
+        "trends_json": None,
+    }
+
+
+def test_overlapping_flushes_cannot_commit_out_of_order(fresh_db):
+    """A waiting flush takes its snapshot only after the in-flight one ends.
+
+    Regression: flush() took its rows before its first await with no in-flight
+    lock, so the older batch could reach its (lock-serialized) transaction last
+    and overwrite model_state with pre-flush counters/status.
+    """
+    key = "P::order"
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    real_flush = db.WriteBatcher._flush_batch.__get__(batcher, db.WriteBatcher)
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def blocking_flush(batch):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            release.wait(10)
+        return real_flush(batch)
+
+    batcher._flush_batch = blocking_flush
+
+    async def scenario():
+        batcher.add(key, _record(1000.0), _state_for("online", 1))
+        first = asyncio.create_task(batcher.flush())
+        await asyncio.to_thread(entered.wait, 5)
+        assert entered.is_set(), "flush #1 never reached its transaction"
+
+        batcher.add(key, _record(1001.0), _state_for("error", 2))
+        second = asyncio.create_task(batcher.flush())
+        # Give #2 every chance to take its snapshot. Under serialization it is
+        # still waiting on the in-flight lock, so the newer row stays buffered.
+        for _ in range(100):
+            await asyncio.sleep(0.001)
+        assert calls["n"] == 1, "the second flush entered its transaction concurrently"
+        assert batcher.buffered_count() == 1, "the second flush claimed rows out of order"
+        release.set()
+        return await asyncio.gather(first, second)
+
+    try:
+        assert asyncio.run(scenario()) == [True, True]
+    finally:
+        release.set()
+
+    assert _count_rows() == 2
+    with db._ReadConn() as conn:
+        row = conn.execute(
+            "SELECT status, total_tests FROM model_state WHERE model_key = ?", (key,)
+        ).fetchone()
+    assert (row["status"], row["total_tests"]) == ("error", 2), \
+        "the older flush overwrote the newer model_state"

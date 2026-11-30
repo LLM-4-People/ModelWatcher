@@ -27,6 +27,7 @@ import httpx
 
 import backend.db as db
 import backend.state as st
+from backend.security import single_line
 
 FAVICON_DIR = st.DATA_DIR / "favicons"
 FAVICON_DIR.mkdir(exist_ok=True)
@@ -52,21 +53,41 @@ _REDIRECT_CODES = frozenset((301, 302, 303, 307, 308))
 _ENDPOINT_LABELS = frozenset(("api", "www"))
 _SLUG_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$")
 _SLUG_CHARS_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
+_HOST_PORT_RE = re.compile(r":\d+$")
 
 
 def _host_scope(host: str) -> str:
     """Normalize a host to its web-property scope.
+
+    Accepts a hostname, an authority, or a full URL, and strips userinfo and a
+    ``:port`` suffix before comparing labels: the allowlist and the outbound
+    check must key on the same ``.hostname`` identity, or a provider declared on
+    a non-default port (``api.example.com:8443``) keeps the port in its scope
+    and can never match a request whose scope has none.
 
     Lowercases, drops a trailing root dot, and removes ONE leading ``api.`` or
     ``www.`` label (``api.foo.co.uk`` and ``www.foo.co.uk`` both scope to
     ``foo.co.uk``). Every other label is kept, so ``inference.api.novita.ai``
     stays itself - the scope is a property, not a registrable-domain guess.
     """
-    labels = host.lower().rstrip(".").split(".")
+    value = (host or "").strip()
+    if "://" in value:
+        value = urlparse(value).hostname or ""
+    else:
+        value = value.rsplit("@", 1)[-1]
+        # Bracketed IPv6 literal: keep the address, drop the port.
+        value = (value[1:].split("]", 1)[0] if value.startswith("[")
+                 else (_HOST_PORT_RE.sub("", value) if value.count(":") == 1 else value))
+    labels = value.lower().rstrip(".").split(".")
     if len(labels) > 2 and labels[0] in _ENDPOINT_LABELS:
         labels = labels[1:]
     return ".".join(labels)
+
+
+def _declared_host(value: str) -> str:
+    """The hostname of one configured URL, whether or not it declares a scheme."""
+    parsed = urlparse(value if "://" in value else f"https://{value}")
+    return parsed.hostname or value
 
 
 def _resolve_addresses(host: str) -> list[str]:
@@ -255,7 +276,7 @@ def root_url(base_url: str) -> str:
     if "://" not in base_url:
         base_url = f"https://{base_url}"
     parsed = urlparse(base_url)
-    return f"{parsed.scheme}://{_host_scope(parsed.netloc)}"
+    return f"{parsed.scheme}://{_host_scope(parsed.hostname or parsed.netloc)}"
 
 
 def _is_svg(content: bytes) -> bool:
@@ -341,7 +362,7 @@ def _icon_priority(tag: str, href: str) -> int:
             # loses its ranking hint, not favicon detection.
             st.log.debug(
                 "Favicon: malformed icon sizes attribute (href path %s)",
-                (urlparse(href).path or "?")[:120],
+                single_line((urlparse(href).path or "?")[:120]),
             )
     if ext in (".png", ".webp"):
         return 50
@@ -351,14 +372,19 @@ def _icon_priority(tag: str, href: str) -> int:
 def _extract_title(html: str) -> str | None:
     """Extract and clean the <title> text from HTML.
 
-    Unescapes HTML entities and strips whitespace. Returns None if missing or empty.
+    Unescapes HTML entities, strips whitespace, and bounds the result at
+    metadata ingestion: a provider page can ship a 400 KB ``<title>``, and the
+    stored value is served to every dashboard client through /api/providers.
+    Returns None if missing or empty.
     """
     m = _TITLE_RE.search(html)
     if not m:
         return None
     from html import unescape
     title = unescape(m.group(1)).strip()
-    return title or None
+    if not title:
+        return None
+    return title[:st.MAX_PROVIDER_TEXT_LEN]
 
 
 def _extract_icon_url(html: str, base_url: str) -> str | None:
@@ -447,7 +473,7 @@ async def _fetch_bounded(client, url: str, allowed_hosts, timeout, max_bytes: in
     for _hop in range(_MAX_REDIRECTS + 1):
         addresses, reason = await asyncio.to_thread(_outbound_addresses, current, allowed_hosts)
         if reason:
-            st.log.debug("Favicon: refused %s - %s", current, reason)
+            st.log.debug("Favicon: refused %s - %s", single_line(current), single_line(reason))
             return None, reason
         host = _ascii_host(urlparse(current).hostname or "")
         result, reason = await _request_pinned(client, current, host, addresses,
@@ -479,7 +505,7 @@ async def _fetch_homepage(client: httpx.AsyncClient, domain: str, timeout: httpx
         resp, reason = await _fetch_bounded(client, domain, allowed_hosts, timeout, _MAX_HTML_BYTES,
                                             headers={"Accept": "text/html"})
         if resp is None:
-            st.log.debug("Favicon: homepage %s refused - %s", domain, reason)
+            st.log.debug("Favicon: homepage %s refused - %s", single_line(domain), single_line(reason or ""))
             return None, None
         if resp.status_code != 200:
             return None, None
@@ -488,7 +514,7 @@ async def _fetch_homepage(client: httpx.AsyncClient, domain: str, timeout: httpx
             return None, None
         return resp.content.decode("utf-8", errors="replace"), resp.url
     except Exception as e:
-        st.log_error(f"Favicon: homepage fetch failed for {domain}", e)
+        st.log_error(f"Favicon: homepage fetch failed for {single_line(domain)}", e)
         return None, None
 
 
@@ -513,6 +539,19 @@ def _looks_like_icon(resp: httpx.Response) -> bool:
     if content[:2] == b"\xff\xd8":
         return True
     return content[:6] in (b"GIF87a", b"GIF89a")
+
+
+def _icon_rejection_detail(resp, reason: str | None) -> str:
+    """One log-safe reason an icon response was rejected.
+
+    ``reason`` can name an externally supplied host, and the content-type
+    header is attacker-controlled: both are collapsed to one bounded line here,
+    at the call site that formats them.
+    """
+    if reason:
+        return single_line(reason)
+    content_type = single_line((resp.headers.get("content-type", "") or "").strip())
+    return f"{resp.status_code} ct={content_type or 'empty'}"
 
 
 async def _fetch_icon(client: httpx.AsyncClient, domain: str, timeout: httpx.Timeout,
@@ -558,8 +597,8 @@ async def _fetch_icon(client: httpx.AsyncClient, domain: str, timeout: httpx.Tim
             if resp is not None and _looks_like_icon(resp):
                 return resp, icon_url, title
             st.log.debug("Favicon: %s - HTML <link rel=icon> %s not usable (%s)",
-                         provider_name, icon_url,
-                         reason or f"{resp.status_code} ct={resp.headers.get('content-type', '') or 'empty'}")
+                         provider_name, single_line(icon_url),
+                         _icon_rejection_detail(resp, reason))
 
     # Fall back to the standard /favicon.ico convention
     icon_url = f"{base_domain}/favicon.ico"
@@ -568,26 +607,31 @@ async def _fetch_icon(client: httpx.AsyncClient, domain: str, timeout: httpx.Tim
         if resp is not None and _looks_like_icon(resp):
             return resp, icon_url, title
         st.log.debug("Favicon: %s - /favicon.ico not usable (%s)", provider_name,
-                     reason or f"{resp.status_code} ct={resp.headers.get('content-type', '') or 'empty'}")
+                     _icon_rejection_detail(resp, reason))
 
     st.log.debug("Favicon: %s - no favicon found", provider_name)
     return None, None, title
 
 
 def _declared_hosts(provider_name: str, base_url: str) -> set[str]:
-    """Every host scope this provider declared in models.yaml, plus base_url."""
-    hosts = {_host_scope(urlparse(base_url).netloc or base_url)}
+    """Every host scope this provider declared in models.yaml, plus base_url.
+
+    Scope comes from ``.hostname`` (never ``.netloc``): a declared URL may carry
+    a port or userinfo, and those are not part of the host identity that
+    ``_outbound_addresses`` compares against.
+    """
+    hosts = {_host_scope(_declared_host(base_url))}
     for provider in st.models_cfg.get("providers", []):
         if provider.get("name") != provider_name:
             continue
         for key in ("api_url", "provider_url", "models_url", "model_info_url"):
             value = provider.get(key)
             if isinstance(value, str) and value:
-                hosts.add(_host_scope(urlparse(value).netloc))
+                hosts.add(_host_scope(_declared_host(value)))
         for model in provider.get("models", []):
             value = model.get("api_url") if isinstance(model, dict) else None
             if isinstance(value, str) and value:
-                hosts.add(_host_scope(urlparse(value).netloc))
+                hosts.add(_host_scope(_declared_host(value)))
     hosts.discard("")
     return hosts
 
@@ -682,14 +726,14 @@ async def fetch_provider_favicon(provider_name: str, base_url: str) -> str | Non
             filepath = _favicon_path(slug, ".svg")
             filepath.write_bytes(processed)
             st.log.debug("Favicon: saved %s (svg, %d bytes)%s", provider_name, len(processed),
-                         "" if icon_url == f"{domain}/favicon.ico" else f" [from {icon_url}]")
+                         "" if icon_url == f"{domain}/favicon.ico" else f" [from {single_line(icon_url or '')}]")
         else:
             processed = _process_raster(content)
             if processed:
                 filepath = _favicon_path(slug, ".png")
                 filepath.write_bytes(processed)
                 st.log.debug("Favicon: saved %s (png, %d→%d bytes)%s", provider_name, len(content), len(processed),
-                             "" if icon_url == f"{domain}/favicon.ico" else f" [from {icon_url}]")
+                             "" if icon_url == f"{domain}/favicon.ico" else f" [from {single_line(icon_url or '')}]")
             else:
                 st.log.warning("Favicon: %s - Pillow unavailable or processing failed, skipping", provider_name)
                 await _save_title(provider_name, base_url, title, mark_fetched=True)

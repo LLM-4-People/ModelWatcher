@@ -9,12 +9,50 @@ messages from httpx/Python (which are not provider API errors).
 
 import json
 import re
+import unicodedata
 from urllib.parse import urlsplit
 
-from backend.http_utils import single_line
 from backend.state import log
 
 _TRACE_KEYS = ("stack_trace", "trace", "stack")
+
+# Client- and provider-supplied text that reaches a log line, an error body, or
+# a stored message is bounded and stripped of every character that can split or
+# forge that line. This is the natural owner: security.py already owns the
+# "no external text escapes unchanged" policy (PII scrubbing, error templates),
+# and it is a domain module, so transport modules import the rule from here
+# instead of the other way round.
+MAX_SINGLE_LINE_LEN = 512
+
+# Characters in these Unicode categories can split a log line (Zl/Zp), hide or
+# reorder text (Cf), or drive a terminal (Cc: ESC, NUL, C1).
+UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def single_line(text: str) -> str:
+    """Collapse externally supplied text into exactly one bounded log line.
+
+    Replaces whitespace controls with spaces and drops every character in
+    ``UNSAFE_TEXT_CATEGORIES`` (Cc/Cf/Zl/Zp) so U+2028, U+2029, NUL, ESC and C1
+    controls cannot forge extra lines or drive a terminal.
+    """
+    out = []
+    for ch in text[:MAX_SINGLE_LINE_LEN]:
+        if ch in "\r\n\t":
+            out.append(" ")
+        elif unicodedata.category(ch) not in UNSAFE_TEXT_CATEGORIES:
+            out.append(ch)
+    return "".join(out)
+
+
+def has_unsafe_text(text: str) -> bool:
+    """True when ``text`` carries a character that must not be stored or logged.
+
+    The trust-boundary predicate that pairs with ``single_line``: a value the
+    server would have to rewrite to log safely is rejected instead of accepted
+    and silently altered.
+    """
+    return any(unicodedata.category(ch) in UNSAFE_TEXT_CATEGORIES for ch in text)
 
 # A log line never needs the full request URL: scheme + host + path is enough
 # to identify the endpoint, and the bound keeps a hostile URL from flooding

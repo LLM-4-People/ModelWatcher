@@ -545,7 +545,7 @@ def test_client_error_at_limit_is_logged_as_exactly_one_line(fresh_db, monkeypat
 ])
 def test_single_line_strips_every_line_separator_category(char):
     """U+2028/U+2029/ESC/NUL/C1 cannot forge a second log line."""
-    from backend.http_utils import single_line
+    from backend.security import single_line
 
     assert unicodedata.category(char) in {"Cc", "Cf", "Zl", "Zp"}
     cleaned = single_line(f"a{char}b")
@@ -555,7 +555,7 @@ def test_single_line_strips_every_line_separator_category(char):
 
 def test_single_line_bounds_the_record_length():
     """One request cannot inflate a log record without bound."""
-    from backend.http_utils import MAX_SINGLE_LINE_LEN, single_line
+    from backend.security import MAX_SINGLE_LINE_LEN, single_line
 
     assert len(single_line("a" * (MAX_SINGLE_LINE_LEN * 10))) == MAX_SINGLE_LINE_LEN
 
@@ -1003,3 +1003,152 @@ def test_existing_world_readable_data_directory_converges_at_import(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "0o700"
+
+
+# ── Externally supplied text cannot forge a log record ─────────────────────
+#
+# Every site below interpolated a header/body/host it did not author into a log
+# record. A newline or a Unicode line separator in that value produced a second
+# record the operator could not distinguish from a real one.
+
+_UNSAFE_LOG_INPUTS = ["\n", "\x0b", "\u2028"]
+
+
+def _assert_one_clean_log_record(caplog, marker: str) -> str:
+    records = [r for r in caplog.records if marker in r.getMessage()]
+    assert len(records) == 1, [r.getMessage() for r in caplog.records]
+    message = records[0].getMessage()
+    assert len(message.splitlines()) == 1, message
+    assert all(unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"} for ch in message), message
+    return message
+
+
+def test_push_endpoint_with_control_characters_is_rejected():
+    """VT/FF/U+2028 in an endpoint is a 400, not a stored log-forgery payload."""
+    for char in ("\x0b", "\x0c", "\u2028"):
+        endpoint = f"https://fcm.googleapis.com/fcm/send{char}FAKE"
+        assert push_service.validate_push_endpoint(endpoint) == "Invalid endpoint characters"
+        response = push_routes._validate_endpoint_str(endpoint)
+        assert response is not None and response.status_code == 400
+
+
+@pytest.mark.parametrize("char", _UNSAFE_LOG_INPUTS)
+def test_push_error_log_is_one_safe_line(char, caplog):
+    class _Response:
+        status_code = 500
+        text = f"boom{char}FAKE LOG LINE"
+
+    class _DeliveryError(Exception):
+        response = _Response()
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        push_service.log_push_error(
+            f"https://fcm.googleapis.com/fcm/send{char}FAKE", _DeliveryError())
+
+    message = _assert_one_clean_log_record(caplog, "Push failed")
+    assert "FAKE LOG LINE" in message, "the sanitized body must still be readable"
+
+
+@pytest.mark.parametrize("char", _UNSAFE_LOG_INPUTS)
+def test_push_test_log_is_one_safe_line(char, caplog, monkeypatch):
+    reload_config()
+
+    class _Response:
+        status_code = 200
+        text = f"ok{char}FAKE LOG LINE"
+
+    monkeypatch.setattr(push_routes, "push_available", True)
+    monkeypatch.setattr(push_service, "vapid_private", "test-key")
+    monkeypatch.setattr(push_routes.db_push, "get_push_sub_on_write",
+                        lambda endpoint: {"endpoint": ENDPOINT})
+    monkeypatch.setattr(st, "webpush", lambda **kwargs: _Response(), raising=False)
+    monkeypatch.setattr(push_routes, "_push_test_times", {})
+    monkeypatch.setattr(st.c, "notif_rate_limit_push_test", 100)
+
+    with caplog.at_level(logging.DEBUG, logger="modelwatcher"):
+        response = asyncio.run(
+            push_routes.handle_push_test(None, __import__(
+                "backend.schemas", fromlist=["PushTestBody"]).PushTestBody(endpoint=ENDPOINT)))
+
+    assert response.status_code == 200
+    message = _assert_one_clean_log_record(caplog, "Push test response")
+    assert "status=200" in message
+
+
+@pytest.mark.parametrize("char", _UNSAFE_LOG_INPUTS)
+def test_webhook_log_is_one_safe_line(char, caplog, monkeypatch):
+    from backend import notifications
+
+    reload_config()
+
+    class _Response:
+        status_code = 500
+        text = f"boom{char}FAKE LOG LINE"
+
+    class _Client:
+        async def post(self, *args, **kwargs):
+            return _Response()
+
+    monkeypatch.setattr(st, "get_http_client", lambda: _Client())
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        asyncio.run(notifications.send_webhook(
+            {"name": f"endpoint{char}name", "url": "https://hooks.example.test/x"},
+            {"event_type": "offline"}))
+
+    message = _assert_one_clean_log_record(caplog, "Webhook")
+    assert "returned 500" in message
+
+
+@pytest.mark.parametrize("char", _UNSAFE_LOG_INPUTS)
+def test_favicon_refusal_log_is_one_safe_line(char, caplog, monkeypatch):
+    """A redirect Location is attacker-controlled; the refused URL is logged."""
+    monkeypatch.setattr(favicons, "_outbound_addresses",
+                        lambda url, hosts: ([], "host outside provider scope"))
+
+    async def fetch():
+        async with httpx.AsyncClient(trust_env=False) as client:
+            return await favicons._fetch_bounded(
+                client, f"https://provider.test{char}FAKE/", {"provider.test"},
+                httpx.Timeout(0.1), 1024)
+
+    with caplog.at_level(logging.DEBUG, logger="modelwatcher"):
+        response, reason = asyncio.run(fetch())
+
+    assert response is None and reason
+    message = _assert_one_clean_log_record(caplog, "Favicon: refused")
+    assert "provider.test" in message
+
+
+# ── The favicon allowlist keys on the host, not the authority ───────────────
+
+
+def test_provider_on_a_non_default_port_keeps_its_allowlist_scope(monkeypatch):
+    """`_declared_hosts` used netloc (`host:port`) while the check used hostname.
+
+    A provider declared on :8443 therefore never matched its own scope and its
+    favicon could never be fetched.
+    """
+    monkeypatch.setattr(st, "models_cfg", {"providers": [{
+        "name": "Portified",
+        "api_url": "https://api.portified.test:8443/v1",
+        "models": [{"id": "m", "api_url": "https://inference.portified.test:9443/v1"}],
+    }]})
+    hosts = favicons._declared_hosts("Portified", "https://api.portified.test:8443/v1")
+    assert "portified.test" in hosts
+    assert all(":" not in host and "@" not in host for host in hosts)
+    assert "inference.portified.test" in hosts
+
+    monkeypatch.setattr(favicons, "_resolve_addresses", lambda host: ["93.184.216.34"])
+    addresses, reason = favicons._outbound_addresses(
+        "https://api.portified.test:8443/favicon.ico", hosts)
+    assert reason is None
+    assert addresses == ["93.184.216.34"]
+    assert favicons._validate_outbound_url(
+        "https://inference.portified.test:9443/icon.png", hosts) is None
+    assert favicons._validate_outbound_url("https://evil.test/icon.png", hosts) is not None
+
+
+def test_host_scope_strips_port_and_userinfo_defensively():
+    assert favicons._host_scope("user:pass@API.example.com:8443") == "example.com"
+    assert favicons._host_scope("api.example.com:8443") == "example.com"
+    assert favicons._host_scope("https://api.example.com:8443/v1") == "example.com"
