@@ -41,7 +41,7 @@ SQLITE_PATH = DATA_DIR / _db_name
 _PAGE_SIZE = 16384
 _db_path = SQLITE_PATH
 
-_DB_INTERNAL = frozenset(("error_trace", "id", "trends_json"))
+_DB_INTERNAL = frozenset(("error_trace", "id", "rn", "trends_json"))
 
 # ── Result record → column mapping ─────────────────────────────────────────
 
@@ -70,7 +70,7 @@ _RESULT_COLUMNS = (
 )
 
 _HISTORY_TABLE_COLS = (
-    "model_key", "provider", "ts_epoch", "timestamp",
+    "id", "model_key", "provider", "ts_epoch", "timestamp",
     "test_type",
     *RESULT_KEY_TO_THRESHOLD.keys(),
     "effective_itl_tail_ratio_estimated",
@@ -112,7 +112,7 @@ _SORT_COLUMNS = {
     "tail": "effective_itl_tail_ratio",
 }
 
-_DEFAULT_SORT = "ts_epoch DESC"
+_DEFAULT_SORT = "ts_epoch DESC, id DESC"
 
 
 def parse_sort(sort_param: str) -> str:
@@ -130,6 +130,11 @@ def parse_sort(sort_param: str) -> str:
         return _DEFAULT_SORT
     if not any(clause.startswith("ts_epoch ") for clause in clauses):
         clauses.append("ts_epoch DESC")
+    # Rows can share a timestamp; id is the deterministic tiebreak, in the
+    # same direction as time, so the composite history cursor never skips or
+    # repeats a row.
+    ts_clause = next(clause for clause in clauses if clause.startswith("ts_epoch "))
+    clauses.append("id ASC" if ts_clause.endswith(" ASC") else "id DESC")
     return ", ".join(clauses)
 
 _INSERT_SQL = (
@@ -171,7 +176,7 @@ def _record_to_row(model_key: str, record: dict) -> tuple:
 def _row_to_dict(row: sqlite3.Row) -> dict:
     """Convert a sqlite3.Row to a dict, decoding JSON columns.
 
-    Strips DB-internal fields (error_trace, id) and null-valued fields
+    Strips DB-internal fields (error_trace, id, rn) and null-valued fields
     so data from SQLite is already in its final form - no post-processing
     needed at serve time.
     """
@@ -1010,17 +1015,26 @@ def get_model_history(model_key: str, limit: int = 500,
                       since: float | None = None,
                       until: float | None = None,
                       before: float | None = None,
+                      before_id: int | None = None,
                       columns: tuple | None = None,
                       sort: str | None = None,
                       finals_only: bool = False) -> list[dict]:
     """Get recent test results for a model, newest-first by default.
 
     Filters: test_type, since (>=), until (<=), before (< for cursor pagination).
+    The page cursor is composite: ``before`` is the last row's ts_epoch and
+    ``before_id`` its row id. Rows sharing a timestamp are ordered by id, so
+    ``(ts_epoch, id)`` is the only cursor that can paginate them without
+    skipping or repeating. When only ``before`` is supplied the historical
+    timestamp-only filter is kept. The predicate follows the time direction of
+    ``sort`` so ascending and descending walks both work.
     columns selects specific columns; sort applies whitelist-validated ordering
     (dash-prefix for descending, e.g. '-tps'). finals_only excludes retry
     attempts - scores/trends/charts use it so partial retries cannot bias them;
     the history table leaves it False so retries stay visible.
     """
+    order = parse_sort(sort) if sort else _DEFAULT_SORT
+    ascending = "ts_epoch ASC" in order
     conditions = ["model_key = ?"]
     params: list = [model_key]
     if test_type:
@@ -1035,18 +1049,34 @@ def get_model_history(model_key: str, limit: int = 500,
         conditions.append("ts_epoch <= ?")
         params.append(until)
     if before is not None:
-        conditions.append("ts_epoch < ?")
-        params.append(before)
+        if before_id is not None:
+            if ascending:
+                conditions.append("(ts_epoch > ? OR (ts_epoch = ? AND id > ?))")
+            else:
+                conditions.append("(ts_epoch < ? OR (ts_epoch = ? AND id < ?))")
+            params.extend([before, before, before_id])
+        else:
+            conditions.append("ts_epoch > ?" if ascending else "ts_epoch < ?")
+            params.append(before)
     where = " AND ".join(conditions)
     params.append(limit)
     select = ", ".join(columns) if columns else "*"
-    order = parse_sort(sort) if sort else _DEFAULT_SORT
+    keep_row_id = bool(columns) and "id" in columns
     with _ReadConn() as conn:
         rows = conn.execute(
             f"SELECT {select} FROM test_results WHERE {where} ORDER BY {order} LIMIT ?",
             params,
         ).fetchall()
-        return [_row_to_dict(r) for r in rows]
+        result = []
+        for row in rows:
+            item = _row_to_dict(row)
+            if keep_row_id:
+                # _row_to_dict strips the SQLite rowid as a DB-internal field.
+                # History pagination needs it as a stable cursor for rows that
+                # share ts_epoch, so re-expose it under an explicit name.
+                item["row_id"] = row["id"]
+            result.append(item)
+        return result
 
 
 def query_time_range(model_key: str, test_type: str, since: float,
@@ -1923,20 +1953,22 @@ class WriteBatcher(PeriodicBatcher):
             self._rows.append((model_key, row, state_kwargs))
             return len(self._rows) >= self._max_buffer
 
-    async def flush(self):
+    async def flush(self) -> bool:
         """Flush the buffer to SQLite in a single transaction.
 
-        The snapshot (``FlushSnapshot``, shared with BroadcastBatcher) claims
-        the buffer before the first await and restores it if this flush does not
-        reach its commit point - the transaction commit - so a concurrent add
-        is never lost and a cancelled flush hands its rows back. A failed write
-        re-queues through the same restore path; a committed flush never
-        replays (replay would duplicate rows).
+        Returns True when the buffer is empty or the transaction committed,
+        False when the write failed and the rows were restored. The snapshot
+        (``FlushSnapshot``, shared with BroadcastBatcher) claims the buffer
+        before the first await and restores it if this flush does not reach its
+        commit point - the transaction commit - so a concurrent add is never
+        lost and a cancelled flush hands its rows back. A failed write re-queues
+        through the same restore path; a committed flush never replays (replay
+        would duplicate rows).
         """
         with self.flush_snapshot(self._take_rows, self._requeue) as snap:
             batch = snap.items
             if not batch:
-                return
+                return True
             ok, cancelled = await _await_write(self._flush_batch, batch)
             if ok:
                 snap.commit()  # committed: restoring now would duplicate rows
@@ -1946,6 +1978,11 @@ class WriteBatcher(PeriodicBatcher):
                 snap.restore()
             if cancelled:
                 raise asyncio.CancelledError from None
+            return ok
+
+    def buffered_count(self) -> int:
+        with self._buf_lock:
+            return len(self._rows)
 
     def _take_rows(self) -> list[tuple[str, tuple, dict]]:
         """Take the whole buffer; rows added during the flush land in the new one."""
@@ -1954,10 +1991,15 @@ class WriteBatcher(PeriodicBatcher):
             return batch
 
     def _requeue(self, batch: list[tuple[str, tuple, dict]]):
-        """Put a batch back after a failed flush, preserving ordering."""
+        """Put a batch back after a failed flush, preserving ordering.
+
+        Restored rows predate anything added while the flush was in flight, so
+        they are prepended instead of appended. Appending reversed the buffer
+        order and gave newer rows a lower SQLite id than the re-queued ones.
+        """
         log_error(f"WriteBatcher: flush failed, {len(batch)} rows re-queued for retry")
         with self._buf_lock:
-            self._rows.extend(batch)
+            self._rows[:0] = batch
             self._consecutive_failures += 1
             if self._consecutive_failures >= 5:
                 log.critical("WriteBatcher: %d consecutive flush failures, %d rows buffered - possible disk/SQLite issue",

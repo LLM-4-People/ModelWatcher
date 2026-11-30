@@ -22,7 +22,7 @@ from backend.config import apply_db_changes, config_watcher, reload_config
 from backend.http_utils import MAX_BUCKETS, MAX_HISTORY_LIMIT
 from backend.metrics import make_cache_entry
 from backend.middleware import ConnectionLimiterMiddleware, RequestSizeLimitMiddleware, SecurityHeadersMiddleware
-from backend.scheduler import scheduler
+from backend.scheduler import probe_epoch_for_attempt, scheduler
 from backend.schemas import (
     ClientErrorBody,
     PushSubscribeBody,
@@ -50,18 +50,19 @@ def _async_exception_handler(loop, context):
 
 
 def _probe_epoch_from_row(lpr):
-    """The probe schedule epoch a restarted process may seed from a DB row.
+    """The probe schedule epoch a restarted process seeds from a DB row.
 
-    ``last_probe_epoch`` is the schedule's only record that a capability
-    observation happened. A failed probe parsed nothing, so restoring its
-    timestamp would defer the next attempt by a whole probe interval (24 h)
-    after a restart - the same reason the runtime writer only sets it on
-    success. ``last_probe_result`` is seeded regardless so the failure stays
-    visible in the UI.
+    Delegates to ``scheduler.probe_epoch_for_attempt`` (imported here as a
+    module function) so a restart and a live
+    run schedule the next probe identically: a successful row seeds its own
+    timestamp (next attempt one interval later), a failed row seeds
+    ``ts - interval + retry_backoff`` (next attempt one backoff later, already
+    due if the restart took longer than that). ``last_probe_result`` is seeded
+    regardless so the failure stays visible in the UI.
     """
-    if lpr and lpr.get("success") is not False:
-        return lpr.get("ts_epoch")
-    return None
+    if not lpr:
+        return None
+    return probe_epoch_for_attempt(lpr.get("ts_epoch"), lpr.get("success") is not False)
 
 
 async def _startup():
@@ -73,6 +74,10 @@ async def _startup():
     Skips test-related tasks when MW_DISABLE_TESTS is set.
     """
     asyncio.get_running_loop().set_exception_handler(_async_exception_handler)
+    # A second lifespan in the same process (tests, in-process reload) must not
+    # inherit the previous shutdown: get_http_client() refuses to create a
+    # client while this is set.
+    st._shutting_down = False
 
     result = reload_config()
 
@@ -245,65 +250,95 @@ async def _startup():
 
 
 async def _shutdown():
-    """Graceful shutdown: notify WS clients, cancel tasks, close DB and HTTP client."""
+    """Graceful shutdown: notify WS clients, cancel tasks, close DB and HTTP client.
+
+    Every step is isolated: a failing batcher stop, task cancellation, or client
+    close is logged with context and must not skip the remaining steps. The DB
+    close runs in a ``finally`` so the write connection and read pool are always
+    released. Ordering is preserved: batchers flush before the HTTP client and
+    the DB close, because a flush dispatches notifications and webhooks.
+    """
     st._shutting_down = True
-    try:
+
+    async def step(label, fn):
+        try:
+            await fn()
+        except Exception as e:
+            st.log_error(f"Shutdown step failed: {label}", e)
+
+    async def _notify_clients():
         await ws_mgr.shutdown_notify("restart")
         await asyncio.sleep(0.1)
-    except Exception as e:
-        st.log_error("WS shutdown notify failed", e)
-    try:
-        await ws_mgr.close_all(code=1001, reason="server restarting")
-    except Exception as e:
-        st.log_error("WS close_all failed", e)
 
-    for task in (st._scheduler_task, st._config_watcher_task):
-        if task and not task.done():
-            task.cancel()
+    async def _cancel_task(label, task):
+        if not task or task.done():
+            return
+        task.cancel()
+        try:
             with suppress(asyncio.CancelledError):
                 await task
+        except Exception as e:
+            st.log_error(f"Shutdown step failed: cancel {label}", e)
 
-    # Stop the batchers before the HTTP client and the database. Stopping flushes
-    # buffered results, which dispatches notifications and can enqueue webhook
-    # deliveries, so those tasks must exist before the drain below and the HTTP
-    # client must still be open for them.
-    #
-    # The reference is cleared BEFORE the await: stop() snapshots the buffer and
-    # awaits a thread write, and a test still finishing during that window would
-    # otherwise add() to a batcher that is already stopping, leaving the row in
-    # an orphaned buffer forever. With the reference gone, late records take the
-    # immediate-write path while the DB is still open.
-    write_batcher = db.write_batcher
-    db.write_batcher = None
-    if write_batcher:
-        await write_batcher.stop()
-    import backend.scheduler as _sched2
-    broadcast_batcher = _sched2.broadcast_batcher
-    _sched2.broadcast_batcher = None
-    if broadcast_batcher:
-        await broadcast_batcher.stop()
+    async def _drain_background_tasks():
+        # Repeat because a finishing task can enqueue another. Exceptions are
+        # already logged by the tracked-task done callback in state.create_task.
+        for _ in range(3):
+            pending = [t for t in st._background_tasks if not t.done()]
+            if not pending:
+                break
+            _, still = await asyncio.wait(pending, timeout=2.0)
+            for task in still:
+                task.cancel()
+            # Bounded: a task that swallows CancelledError must not hold
+            # shutdown open indefinitely. Survivors are left to the interpreter.
+            for task in pending:
+                if task.done():
+                    continue
+                with suppress(asyncio.CancelledError, Exception):
+                    await asyncio.wait({task}, timeout=1.0)
 
-    # Drain in-flight deliveries, then cancel what is left. Repeat because a
-    # finishing task can enqueue another. Exceptions are already logged by the
-    # tracked-task done callback in state.create_task.
-    for _ in range(3):
-        pending = [t for t in st._background_tasks if not t.done()]
-        if not pending:
-            break
-        _, still = await asyncio.wait(pending, timeout=2.0)
-        for task in still:
-            task.cancel()
-        # Bounded: a task that swallows CancelledError must not hold shutdown
-        # open indefinitely. Whatever survives is left to the interpreter.
-        for task in pending:
-            if task.done():
-                continue
-            with suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait({task}, timeout=1.0)
+    async def _stop_write_batcher():
+        write_batcher = db.write_batcher
+        db.write_batcher = None
+        if write_batcher:
+            await write_batcher.stop()
 
-    if st._http_client and not st._http_client.is_closed:
-        await st._http_client.aclose()
-    await asyncio.to_thread(db.close)
+    async def _stop_broadcast_batcher():
+        import backend.scheduler as _sched2
+        broadcast_batcher = _sched2.broadcast_batcher
+        _sched2.broadcast_batcher = None
+        if broadcast_batcher:
+            await broadcast_batcher.stop()
+
+    async def _close_http_client():
+        if st._http_client and not st._http_client.is_closed:
+            await st._http_client.aclose()
+
+    async def _stop_push_executor():
+        from backend.notifications import shutdown_push_executor
+        shutdown_push_executor()
+
+    try:
+        await step("ws shutdown notify", _notify_clients)
+        await step("ws close_all", lambda: ws_mgr.close_all(code=1001, reason="server restarting"))
+
+        for name, task in (("scheduler", st._scheduler_task),
+                           ("config_watcher", st._config_watcher_task)):
+            await step(f"cancel {name}", lambda t=task, n=name: _cancel_task(n, t))
+
+        # The reference is cleared BEFORE the await: stop() snapshots the buffer
+        # and awaits a thread write, and a test still finishing during that
+        # window would otherwise add() to a batcher that is already stopping,
+        # leaving the row in an orphaned buffer forever. With the reference
+        # gone, late records take the immediate-write path while the DB is open.
+        await step("write batcher stop", _stop_write_batcher)
+        await step("broadcast batcher stop", _stop_broadcast_batcher)
+        await step("background task drain", _drain_background_tasks)
+        await step("push executor stop", _stop_push_executor)
+        await step("http client close", _close_http_client)
+    finally:
+        await step("db close", lambda: asyncio.to_thread(db.close))
 
 
 @asynccontextmanager
@@ -360,10 +395,14 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 
 # ── Middleware (outer → inner) ────────────────────────────────────────────────
 
+# add_middleware() prepends, so the LAST registration is the OUTERMOST wrapper.
+# Security headers must be outermost: every response, including the 413 from the
+# body limiter and the 503 from the connection limiter, must carry
+# nosniff/frame-options/cache policy.
 app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
-app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RequestSizeLimitMiddleware)
 app.add_middleware(ConnectionLimiterMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 # ── Frontend assets (excluded from OpenAPI schema) ──────────────────────────
@@ -421,7 +460,10 @@ def _deploy_version():
 @app.post("/api/client-error", tags=["Config"], summary="Report a client-side error",
          description="Receives error reports from the browser's `window.onerror` and `unhandledrejection` handlers. "
                      "Rate-limited per IP.",
-         responses={429: {"description": "Rate limited"}})
+         responses={
+             400: {"description": "Blank or missing message"},
+             429: {"description": "Rate limited"},
+         })
 async def _client_error(request: Request, body: ClientErrorBody):
     return await routes.handle_client_error(request, body)
 
@@ -508,6 +550,7 @@ def _vapid_key():
              400: {"description": "Invalid endpoint, keys, or client_id"},
              409: {"description": "Endpoint already registered to another client"},
              429: {"description": "Rate limited"},
+             500: {"description": "Failed to save subscription"},
              503: {"description": "Push not available"},
          })
 async def _push_subscribe(request: Request, body: PushSubscribeBody):

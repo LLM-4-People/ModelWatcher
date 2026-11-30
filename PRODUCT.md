@@ -88,7 +88,7 @@ Confirmed behavior, all of it enforced by code:
 - Notifications fan out to web push, WebSocket toasts, and in-app history, filtered by
   one server-side preference function; webhooks use their own per-event toggles and
   provider/model allowlist.
-- Models can be archived manually, by YAML directive, or automatically after a
+- Models can be archived by a `models.yaml` directive, or automatically after a
   configured offline duration; archived models keep their history and stop testing.
 
 Constraints that future work must respect:

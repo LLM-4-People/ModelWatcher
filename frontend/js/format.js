@@ -186,10 +186,15 @@ export function trendDelta(trend) {
   const unit = trend.unit || '';
   const val = trend.change || 0;
   const dec = _TREND_UNIT_DECIMALS[unit] ?? _TREND_DEFAULT_DECIMALS;
-  const formatted = fmtNum(val, dec);
-  if (trend.direction === 'improving') return `+${formatted} ${unit}`.trim();
-  if (trend.direction === 'degrading') return `-${formatted} ${unit}`.trim();
-  return `\u00b1${formatted} ${unit}`.trim();
+  // stats.py's sliding-median metrics ship a sign-aware change (negative =
+  // degrading, whatever the metric's unit), while availability and reliability
+  // still ship a magnitude. Taking the sign from the direction as well
+  // double-prefixed a degrading -5.0 into "--5.0"; render |change| and keep the
+  // direction as the fallback for the magnitude-only paths.
+  const sign = val < 0 || trend.direction === 'degrading'
+    ? '-'
+    : trend.direction === 'improving' ? '+' : '\u00b1';
+  return `${sign}${fmtNum(Math.abs(val), dec)} ${unit}`.trim();
 }
 
 export function fmtCritical(metric, value, formattedText) {
@@ -242,9 +247,14 @@ export function fmtTps(val) {
 // "pts" as the trend unit). One formatter owned here so every consumer agrees.
 export const SCORE_UNIT = 'pts';
 
-export function fmtScore(score, dec = 0) {
+// Scores arrive with 1 decimal. Printing an integer rounded 79.6 up to "80"
+// while the colour and the filter bucket both classified 79.6 as Good, so the
+// badge disagreed with its own colour and bucket. Keep one decimal, trim a
+// trailing ".0" so a whole score still reads "80pts".
+export function fmtScore(score, dec = 1) {
   if (score == null) return '--';
-  return `${fmtNum(score, dec)}<span class="text-xs font-normal text-text-faint">${SCORE_UNIT}</span>`;
+  const n = fmtNum(score, dec).replace(/\.0$/, '');
+  return `${n}<span class="text-xs font-normal text-text-faint">${SCORE_UNIT}</span>`;
 }
 
 function fmtTpsPlain(val) {
@@ -256,10 +266,23 @@ function fmtTpsPlain(val) {
 // "0". Three decimals keep the backend's sub-ms precision; values with fewer
 // than two decimals are padded, and a positive value below display resolution
 // never collapses to zero.
+//
+// From 1ms up, one decimal keeps the printed text and the tier colour derived
+// from the raw value in agreement: rounding 999.6 to "1000" printed a value the
+// ttft config classifies as Excellent next to the "s" unit and Good colour.
+// Rounding to 1000 at one decimal is clamped to 999.9 for the same reason.
+const _MS_DECIMAL_MAX = 999.9;
+
 function _fmtMsNumber(v) {
   if (!Number.isFinite(v) || v < 0) return '--';
   if (v === 0) return '0';
-  if (v >= 1) return String(Math.round(v));
+  if (v >= 1) {
+    const rounded = Math.round(v * 10) / 10;
+    // Callers route >=1000 through the seconds branch; only clamp a value that
+    // would round up into the next unit, never a genuinely larger input.
+    if (rounded >= 1000 && v < 1000) return String(_MS_DECIMAL_MAX);
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  }
   if (v < 0.001) return '<0.001';
   const trimmed = v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
   const decimals = trimmed.includes('.') ? trimmed.split('.')[1].length : 0;

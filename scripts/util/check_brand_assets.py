@@ -23,6 +23,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "frontend"
+DOCS = ROOT / "docs" / "assets"
 
 # Byte budgets keep the PWA install fast on mobile networks.
 MAX_ICON_BYTES = 400_000
@@ -147,9 +148,39 @@ def _manifest_icon_errors(frontend: Path, icon: dict) -> list[str]:
     return errors
 
 
+def _documentation_errors() -> list[str]:
+    """The brand's source, master and README banner are part of the contract."""
+    errors: list[str] = []
+    expected = {
+        "mark-source.png": ((1024, 1024), "RGB"),
+        "mark-master.png": (None, "RGBA"),
+        "readme-banner.png": ((1280, 400), "RGB"),
+    }
+    for name, (size, mode) in expected.items():
+        path = DOCS / name
+        if not path.exists():
+            errors.append(f"docs/assets/{name}: missing")
+            continue
+        if path.stat().st_size > MAX_OG_BYTES:
+            errors.append(f"docs/assets/{name}: {path.stat().st_size} bytes exceeds {MAX_OG_BYTES}")
+        with Image.open(path) as image:
+            if image.format != "PNG":
+                errors.append(f"docs/assets/{name}: format is {image.format}, expected PNG")
+            if size and image.size != size:
+                errors.append(f"docs/assets/{name}: size {image.size} != {size}")
+            if image.mode != mode:
+                errors.append(f"docs/assets/{name}: mode {image.mode} != {mode}")
+            if name == "mark-master.png" and image.getchannel("A").getpixel((0, 0)) != 0:
+                errors.append("docs/assets/mark-master.png: corner must be transparent")
+    readme = ROOT / "README.md"
+    if readme.exists() and "readme-banner.png" not in readme.read_text(encoding="utf-8"):
+        errors.append("README.md: does not reference docs/assets/readme-banner.png")
+    return errors
+
+
 def check(frontend: Path = FRONTEND) -> list[str]:
     sources = _read_sources(frontend)
-    errors: list[str] = []
+    errors: list[str] = _documentation_errors()
 
     referenced = _referenced_assets(sources)
     for name in sorted(referenced):
@@ -158,6 +189,9 @@ def check(frontend: Path = FRONTEND) -> list[str]:
             size = int(match.group(1))
             errors += _check_image(frontend / name, (size, size), "PNG",
                                    require_alpha=True, max_bytes=MAX_ICON_BYTES)
+        elif name == "badge-96.png":
+            errors += _check_image(frontend / name, (96, 96), "PNG",
+                                   require_alpha=False, max_bytes=MAX_ICON_BYTES)
         elif name.startswith("og-image."):
             if name != OG_IMAGE:
                 errors.append(f"{name}: the social card must be {OG_IMAGE} (JPEG)")

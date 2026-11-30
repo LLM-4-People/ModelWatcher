@@ -13,12 +13,17 @@ on:
     tags: ["v*.*.*"]
   workflow_dispatch:
 
-# One publish per ref at a time. A newer run supersedes an older one instead of
-# racing it; the head check below still refuses to move `latest` backwards when
-# an old CI run is re-run after main has advanced.
+# One publish per ref at a time, queued rather than cancelled: a run that is
+# skipped by its job `if:` must never abort an in-flight publish. The head check
+# below still refuses to move `latest` backwards when an old CI run is re-run
+# after main has advanced.
 concurrency:
   group: docker-publish-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a publish that may already be pushing: a new run whose job
+  # `if:` skips it would otherwise kill the in-flight good publish. The
+  # ls-remote head check below is what keeps `latest` correct, so queueing is
+  # safe and cancellation buys nothing.
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io

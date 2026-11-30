@@ -322,7 +322,10 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
     rl = check_rate_limit(_prefs_update_times, client_ip(request), 60, c.notif_rate_limit_prefs)
     if rl:
         return rl
-    prefs = sanitize_prefs(body.prefs)
+    # Only recognised, correctly typed keys survive sanitization. They are
+    # merged over each row's stored dict inside db_push, so an omitted or
+    # mistyped key means "unchanged" - never "reset to the default".
+    prefs_delta = sanitize_prefs(body.prefs)
     client_id = body.client_id or ""
     now = time.time()
     if client_id:
@@ -334,7 +337,7 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
         if auth_err:
             return error_response(auth_err, 400)
         await asyncio.to_thread(
-            db_push.update_all_push_sub_prefs_by_client, client_id, auth, prefs, now
+            db_push.update_all_push_sub_prefs_by_client, client_id, auth, prefs_delta, now
         )
     else:
         endpoint = body.endpoint or ""
@@ -346,7 +349,7 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
             if client_id and len(client_id) > MAX_CLIENT_ID_LEN:
                 return error_response("client_id too long", 400)
             return error_response("Missing endpoint and client_id", 400)
-        await asyncio.to_thread(db_push.update_push_sub_prefs, endpoint, prefs, now)
+        await asyncio.to_thread(db_push.update_push_sub_prefs, endpoint, prefs_delta, now)
     # Constant response: an "updated" count or a 404 made this an
     # unauthenticated existence oracle and leaked subscription ownership.
     return orjson_response({"ok": True})
@@ -406,7 +409,7 @@ async def handle_push_validate(request: Request, client_id: str = ""):
     rl = check_rate_limit(_validate_times, client_ip(request), 60, c.notif_rate_limit_validate)
     if rl:
         return rl
-    if not client_id or len(client_id) > MAX_CLIENT_ID_LEN:
+    if not client_id:
         return {"valid": False}
     sub = await asyncio.to_thread(db_push.get_push_sub_by_client, client_id)
     return {"valid": True} if sub else {"valid": False}

@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Compose every brand asset from the one generated mark.
+
+Pipeline
+--------
+``docs/assets/mark-source.png`` is the raw image-model output (navy field).
+``docs/assets/mark-master.png`` is the keyed, dilated, cropped mark (RGBA).
+The icons, maskable icon, push badge, social card and README banner are all
+derived from that master or drawn from the same geometry, so a change to the
+mark is one command rather than seven hand edits.
+
+Run ``python3 scripts/util/compose_brand.py`` (all outputs) or
+``--only master,icons,og,banner``.  Needs Pillow and, for the social card's
+Inter setting, fontTools + brotli (build-time only; the app does not need them).
+
+Text is always typeset, never generated: the social card uses the self-hosted
+Inter variable font, converted to static instances in a temp directory.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import tempfile
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, PngImagePlugin
+
+ROOT = Path(__file__).resolve().parents[2]
+FRONTEND = ROOT / "frontend"
+ASSETS = ROOT / "docs" / "assets"
+SOURCE = ASSETS / "mark-source.png"
+MASTER = ASSETS / "mark-master.png"
+
+FIELD = (12, 18, 32)
+FIELD_TUPLE = (*FIELD, 255)
+CYAN = (34, 211, 238)
+AQUA = (45, 212, 191)
+TEXT = (226, 232, 240)
+MUTED = (148, 163, 184)
+
+TILE_RADIUS_RATIO = 0.22
+MARK_WIDTH_RATIO = 0.90
+MASKABLE_SAFE_RATIO = 0.80
+DESCRIPTION = "Live stats & benchmarks for AI models"
+WORDMARK = "ModelWatcher"
+
+
+def _hex(rgb: tuple[int, int, int]) -> str:
+    return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+
+def _gradient(size: tuple[int, int], left: tuple[int, int, int],
+              right: tuple[int, int, int]) -> Image.Image:
+    """One-pixel-tall horizontal ramp, resized to size."""
+    width, height = size
+    ramp = Image.new("RGBA", (width, 1))
+    for x in range(width):
+        t = x / max(1, width - 1)
+        pixel = tuple(round(left[i] + (right[i] - left[i]) * t) for i in range(3))
+        ramp.putpixel((x, 0), (*pixel, 255))
+    return ramp.resize((width, height), Image.NEAREST)
+
+
+def _bezier(p0, p1, p2, p3, steps: int):
+    out = []
+    for i in range(steps + 1):
+        t = i / steps
+        m = 1.0 - t
+        out.append((
+            m ** 3 * p0[0] + 3 * m * m * t * p1[0] + 3 * m * t * t * p2[0] + t ** 3 * p3[0],
+            m ** 3 * p0[1] + 3 * m * m * t * p1[1] + 3 * m * t * t * p2[1] + t ** 3 * p3[1],
+        ))
+    return out
+
+
+def _almond(cx: float, cy: float, width: float, height: float, steps: int = 160):
+    """A pointed almond: two cubic arcs meeting at sharp left/right corners."""
+    left, right = (cx - width / 2, cy), (cx + width / 2, cy)
+    top = _bezier(left, (cx - width * 0.22, cy - height * 0.66),
+                  (cx + width * 0.22, cy - height * 0.66), right, steps)
+    bottom = _bezier(right, (cx + width * 0.22, cy + height * 0.66),
+                     (cx - width * 0.22, cy + height * 0.66), left, steps)
+    return top + bottom[1:]
+
+
+def prepare_master() -> Image.Image:
+    """Key the navy field out of the generated source, thicken, crop, save."""
+    src = Image.open(SOURCE).convert("RGB")
+    import numpy as np
+
+    pixels = np.asarray(src).astype(np.float32)
+    border = np.concatenate([
+        pixels[:24].reshape(-1, 3), pixels[-24:].reshape(-1, 3),
+        pixels[:, :24].reshape(-1, 3), pixels[:, -24:].reshape(-1, 3),
+    ])
+    background = np.median(border, axis=0)
+    delta = pixels - background
+    alpha = np.clip((delta.max(axis=2) - 6.0) / 90.0, 0.0, 1.0)
+    colour = np.zeros_like(pixels)
+    inside = alpha > 1e-3
+    colour[inside] = background + delta[inside] / alpha[inside][:, None]
+    mark = Image.fromarray(np.dstack([
+        np.clip(colour, 0, 255).astype(np.uint8),
+        (alpha * 255).astype(np.uint8),
+    ]), "RGBA")
+    # One modest dilation restores the stroke weight the gradient ramp softens.
+    mark.putalpha(mark.getchannel("A").filter(ImageFilter.MaxFilter(5)))
+    mark = mark.crop(mark.getbbox())
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Software", "scripts/util/compose_brand.py")
+    info.add_text("Source", "docs/assets/mark-source.png")
+    info.add_text("Palette", f"{_hex(CYAN)} -> {_hex(AQUA)} on {_hex(FIELD)}")
+    MASTER.parent.mkdir(parents=True, exist_ok=True)
+    mark.save(MASTER, pnginfo=info)
+    return mark
+
+
+def _tile(size: int, opaque: bool = False) -> Image.Image:
+    canvas = Image.new("RGBA", (size, size), FIELD_TUPLE if opaque else (0, 0, 0, 0))
+    if not opaque:
+        radius = round(size * TILE_RADIUS_RATIO)
+        ImageDraw.Draw(canvas).rounded_rectangle(
+            [0, 0, size - 1, size - 1], radius=radius, fill=FIELD_TUPLE)
+    return canvas
+
+
+def _paste_mark(canvas: Image.Image, mark: Image.Image, width: int) -> None:
+    scaled = mark.resize((width, max(1, round(mark.height * width / mark.width))),
+                         Image.LANCZOS)
+    canvas.alpha_composite(scaled, ((canvas.width - scaled.width) // 2,
+                                    (canvas.height - scaled.height) // 2))
+
+
+def _small_mark(size: int) -> Image.Image:
+    """The 32/48 simplified drawing: eye, iris ring, pupil. No radar."""
+    scale = 8
+    big = size * scale
+    mask = Image.new("L", (big, big), 0)
+    draw = ImageDraw.Draw(mask)
+    width, height = big * 0.72, big * 0.40
+    cx = cy = big / 2
+    stroke = max(2, round(big * 0.055))
+    outline = _almond(cx, cy, width, height, steps=200)
+    draw.line([*outline, outline[0]], fill=255, width=stroke, joint="curve")
+    iris = big * 0.115
+    draw.ellipse([cx - iris, cy - iris, cx + iris, cy + iris],
+                 outline=255, width=max(2, round(big * 0.045)))
+    pupil = big * 0.055
+    draw.ellipse([cx - pupil, cy - pupil, cx + pupil, cy + pupil], fill=0)
+    mask = mask.resize((size, size), Image.LANCZOS)
+    canvas = _tile(size)
+    canvas.paste(_gradient((size, size), CYAN, AQUA), (0, 0), mask)
+    return canvas
+
+
+def _visible_radius(rgb: Image.Image) -> float:
+    """Farthest pixel that differs from the corner colour, as the checker measures."""
+    import numpy as np
+
+    pixels = np.asarray(rgb)
+    background = pixels[0, 0]
+    ys, xs = np.nonzero(np.any(pixels != background, axis=2))
+    if not len(xs):
+        return 0.0
+    return float(np.max(np.hypot(xs + 0.5 - rgb.width / 2,
+                                 ys + 0.5 - rgb.height / 2)))
+
+
+def _maskable_width(master: Image.Image) -> int:
+    """Scale the composited mark until its visible extent is inside the safe circle.
+
+    The alpha bbox includes a faint glow whose corners are invisible after
+    compositing; measuring the RGB difference (exactly what the launcher mask
+    and the checker care about) puts the visible mark as large as the safe
+    circle allows instead of leaving the glow's margin empty.
+    """
+    safe = 512 * MASKABLE_SAFE_RATIO / 2 - 4
+    width = round(512 * MARK_WIDTH_RATIO)
+    for _ in range(3):
+        probe = _tile(512, opaque=True)
+        _paste_mark(probe, master, width)
+        visible = _visible_radius(probe.convert("RGB"))
+        if visible <= 0:
+            break
+        width = max(1, round(width * safe / visible))
+    return width
+
+
+def build_icons(master: Image.Image) -> None:
+    master512 = _tile(512)
+    _paste_mark(master512, master, round(512 * MARK_WIDTH_RATIO))
+    master512.save(FRONTEND / "icon-512.png", optimize=True)
+    master512.resize((192, 192), Image.LANCZOS).save(FRONTEND / "icon-192.png", optimize=True)
+    for size in (32, 48):
+        _small_mark(size).save(FRONTEND / f"icon-{size}.png", optimize=True)
+
+    maskable = _tile(512, opaque=True)
+    _paste_mark(maskable, master, _maskable_width(master))
+    maskable.convert("RGB").save(FRONTEND / "icon-maskable-512.png", optimize=True)
+
+    badge = Image.new("L", (96 * 4, 96 * 4), 0)
+    draw = ImageDraw.Draw(badge)
+    points = _almond(96 * 2, 96 * 2, 84 * 4, 46 * 4, steps=240)
+    draw.polygon(points, fill=255)
+    pupil = 9 * 4
+    draw.ellipse([96 * 2 - pupil, 96 * 2 - pupil, 96 * 2 + pupil, 96 * 2 + pupil], fill=0)
+    badge = badge.resize((96, 96), Image.LANCZOS)
+    white = Image.new("RGBA", (96, 96), (255, 255, 255, 0))
+    white.putalpha(badge)
+    white.save(FRONTEND / "badge-96.png", optimize=True)
+
+
+def _fonts() -> dict[int, Path]:
+    try:
+        from fontTools.ttLib import TTFont
+        from fontTools.varLib.instancer import instantiateVariableFont
+    except ImportError as exc:  # pragma: no cover - build-time guidance
+        raise SystemExit(
+            "compose_brand: the social card needs fontTools and brotli "
+            "(pip install fonttools brotli); they are build-time only."
+        ) from exc
+    source = FRONTEND / "fonts" / "inter-latin-wght-normal.woff2"
+    directory = Path(tempfile.mkdtemp(prefix="mw-brand-"))
+    paths: dict[int, Path] = {}
+    for weight in (400, 700):
+        font = TTFont(source)
+        font.flavor = None
+        instance = instantiateVariableFont(font, {"wght": weight})
+        path = directory / f"Inter-{weight}.ttf"
+        instance.save(path)
+        paths[weight] = path
+    return paths
+
+
+def _radial_glow(size: tuple[int, int], center: tuple[float, float],
+                 radius: float, strength: int) -> Image.Image:
+    import numpy as np
+
+    width, height = size
+    yy, xx = np.mgrid[0:height, 0:width]
+    distance = np.hypot(xx - center[0], yy - center[1])
+    alpha = (np.clip(1 - distance / radius, 0, 1) ** 2 * strength).astype(np.uint8)
+    layer = np.zeros((height, width, 4), dtype=np.uint8)
+    layer[..., 0], layer[..., 1], layer[..., 2] = CYAN
+    layer[..., 3] = alpha
+    return Image.fromarray(layer, "RGBA")
+
+
+def _grid(canvas: Image.Image, step: int, alpha: int) -> None:
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    for x in range(0, canvas.width, step):
+        draw.line([(x, 0), (x, canvas.height)], fill=(30, 41, 59, alpha), width=1)
+    for y in range(0, canvas.height, step):
+        draw.line([(0, y), (canvas.width, y)], fill=(30, 41, 59, alpha), width=1)
+    canvas.alpha_composite(overlay)
+
+
+def _radar(canvas: Image.Image, center: tuple[float, float], radii: list[float],
+           sweep: float, unit: float) -> None:
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    cx, cy = center
+    line = max(1, round(unit))
+    for radius in radii:
+        draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius],
+                     outline=(*CYAN, 44), width=line)
+    outer = radii[-1]
+    for angle in range(0, 360, 15):
+        a = math.radians(angle)
+        inner = outer - 18 * unit
+        draw.line([(cx + inner * math.cos(a), cy + inner * math.sin(a)),
+                   (cx + outer * math.cos(a), cy + outer * math.sin(a))],
+                  fill=(*CYAN, 58), width=line)
+    nodes = []
+    for angle in (10, 70, 130, 190, 250, 310):
+        a = math.radians(angle)
+        nodes.append((cx + radii[2] * math.cos(a), cy + radii[2] * math.sin(a)))
+    draw.line([*nodes, nodes[0]], fill=(*CYAN, 34), width=line)
+    glow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    for px, py in nodes:
+        r = 5 * unit
+        gdraw.ellipse([px - r, py - r, px + r, py + r], fill=(*CYAN, 120))
+    overlay.alpha_composite(glow.filter(ImageFilter.GaussianBlur(4 * unit)))
+    for px, py in nodes:
+        r = 2.6 * unit
+        draw.ellipse([px - r, py - r, px + r, py + r], fill=(*CYAN, 230))
+    sweep_rad = math.radians(sweep)
+    draw.pieslice([cx - outer, cy - outer, cx + outer, cy + outer],
+                  sweep - 7, sweep + 7, fill=(*CYAN, 16))
+    draw.line([(cx + 40 * unit * math.cos(sweep_rad), cy + 40 * unit * math.sin(sweep_rad)),
+               (cx + outer * math.cos(sweep_rad), cy + outer * math.sin(sweep_rad))],
+              fill=(*CYAN, 120), width=max(1, round(2 * unit)))
+    blip = radii[2] * 0.74
+    bx, by = cx + blip * math.cos(sweep_rad), cy + blip * math.sin(sweep_rad)
+    halo = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    hdraw = ImageDraw.Draw(halo)
+    r = 9 * unit
+    hdraw.ellipse([bx - r, by - r, bx + r, by + r], fill=(*CYAN, 150))
+    overlay.alpha_composite(halo.filter(ImageFilter.GaussianBlur(3 * unit)))
+    r = 3 * unit
+    draw.ellipse([bx - r, by - r, bx + r, by + r], fill=(255, 255, 255, 235))
+    canvas.alpha_composite(overlay)
+
+
+def _wordmark(canvas: Image.Image, x: float, baseline: float, size: float,
+              unit: float, fonts: dict[int, Path]) -> None:
+    draw = ImageDraw.Draw(canvas)
+    draw.text((x, baseline), WORDMARK, font=ImageFont.truetype(fonts[700], size),
+              fill=(*TEXT, 255), anchor="ls")
+    rule_y = baseline + 18 * unit
+    draw.rectangle([x, rule_y, x + 120 * unit, rule_y + 2 * unit],
+                   fill=(*CYAN, 170))
+    draw.text((x, baseline + 60 * unit), DESCRIPTION,
+              font=ImageFont.truetype(fonts[400], 25 * unit),
+              fill=(*MUTED, 255), anchor="ls")
+
+
+def build_og(master: Image.Image) -> None:
+    unit = 2
+    canvas = Image.new("RGBA", (1200 * unit, 630 * unit), FIELD_TUPLE)
+    canvas.alpha_composite(_radial_glow(canvas.size, (1055 * unit, 315 * unit),
+                                        560 * unit, 22))
+    _grid(canvas, 40 * unit, 16)
+    _radar(canvas, (1055 * unit, 315 * unit),
+           [80 * unit, 150 * unit, 220 * unit, 290 * unit], 250.0, unit)
+    mark = master.resize((200 * unit, round(master.height * 200 * unit / master.width)),
+                         Image.LANCZOS)
+    canvas.alpha_composite(mark, (72 * unit, round(315 * unit - mark.height / 2)))
+    _wordmark(canvas, 296 * unit, 300 * unit, 64 * unit, unit, _fonts())
+    canvas = canvas.convert("RGB").resize((1200, 630), Image.LANCZOS)
+    canvas.save(FRONTEND / "og-image.jpg", quality=92, optimize=True, progressive=True)
+
+
+def build_banner(master: Image.Image) -> None:
+    unit = 2
+    canvas = Image.new("RGBA", (1280 * unit, 400 * unit), FIELD_TUPLE)
+    canvas.alpha_composite(_radial_glow(canvas.size, (1140 * unit, 200 * unit),
+                                        420 * unit, 20))
+    _grid(canvas, 40 * unit, 14)
+    _radar(canvas, (1140 * unit, 200 * unit),
+           [50 * unit, 110 * unit, 170 * unit, 230 * unit], 250.0, unit)
+    mark = master.resize((180 * unit, round(master.height * 180 * unit / master.width)),
+                         Image.LANCZOS)
+    canvas.alpha_composite(mark, (64 * unit, round(200 * unit - mark.height / 2)))
+    draw = ImageDraw.Draw(canvas)
+    fonts = _fonts()
+    draw.text((270 * unit, 195 * unit), WORDMARK,
+              font=ImageFont.truetype(fonts[700], 52 * unit),
+              fill=(*TEXT, 255), anchor="ls")
+    draw.rectangle([270 * unit, 211 * unit, 366 * unit, 213 * unit], fill=(*CYAN, 170))
+    draw.text((270 * unit, 240 * unit), DESCRIPTION,
+              font=ImageFont.truetype(fonts[400], 20 * unit),
+              fill=(*MUTED, 255), anchor="ls")
+    canvas.convert("RGB").resize((1280, 400), Image.LANCZOS).save(
+        ASSETS / "readme-banner.png", optimize=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", default="master,icons,og,banner",
+                        help="comma-separated: master,icons,og,banner")
+    args = parser.parse_args()
+    wanted = {part.strip() for part in args.only.split(",") if part.strip()}
+    master = prepare_master() if "master" in wanted else Image.open(MASTER)
+    if "icons" in wanted:
+        build_icons(master)
+    if "og" in wanted:
+        build_og(master)
+    if "banner" in wanted:
+        build_banner(master)
+    print(f"brand assets composed: {', '.join(sorted(wanted))}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

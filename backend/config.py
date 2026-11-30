@@ -203,11 +203,12 @@ def _validate_config(cfg: dict):
         raise ValueError("app.yaml: testing.probe is required")
     probe = testing["probe"]
     _validate_mapping("testing.probe", probe)
-    for key in ("enabled", "interval", "max_tokens"):
+    for key in ("enabled", "interval", "retry_backoff", "max_tokens"):
         if key not in probe:
             raise ValueError(f"app.yaml: testing.probe.{key} is required")
     _validate_bool("testing.probe.enabled", probe["enabled"])
     _validate_int("testing.probe.interval", probe["interval"], min_value=60)
+    _validate_int("testing.probe.retry_backoff", probe["retry_backoff"], min_value=1)
     _validate_int("testing.probe.max_tokens", probe["max_tokens"], min_value=1)
 
     audit = testing.get("audit")
@@ -675,6 +676,7 @@ def reload_config(log_changes: bool = False) -> dict:
     probe_cfg = testing["probe"]
     c.probe_enabled = probe_cfg["enabled"]
     c.probe_interval = probe_cfg["interval"]
+    c.probe_retry_backoff = probe_cfg["retry_backoff"]
     c.probe_max_tokens = probe_cfg["max_tokens"]
 
     c.retention_days = metrics_cfg["retention_days"]
@@ -786,10 +788,11 @@ def reload_config(log_changes: bool = False) -> dict:
                 f"Increase testing.benchmark.interval or disable stagger."
             )
 
-    # Reset scheduler semaphores so new concurrency limits take effect
+    # Apply new concurrency limits in place. Replacing the scheduler's gates
+    # would hand a fresh, full permit set to later acquires while tests still
+    # hold permits, briefly oversubscribing the configured limit.
     import backend.scheduler as _sched
-    _sched._global_sem = None
-    _sched._provider_sems.clear()
+    _sched.apply_concurrency_limits()
     st.reset_http_client()
 
     new_model_ids = {e["id"] for e in model_registry}

@@ -189,11 +189,45 @@ def should_notify_model(webhook_cfg: dict, model_key: str) -> bool:
 
 # ── Push sending ─────────────────────────────────────────────────────────────
 
+# One bounded executor for every push fan-out. A per-event executor leaked a
+# thread pool per notification and its non-daemon workers were joined at
+# interpreter exit, so a hung 30 s webpush call outlived db.close(). The pool is
+# rebuilt only when notifications.push.dispatch_concurrency changes.
+_push_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_push_executor_workers = 0
+
+
+def _push_executor_for(workers: int) -> concurrent.futures.ThreadPoolExecutor:
+    """Return the shared push executor, rebuilding it if the configured size changed."""
+    global _push_executor, _push_executor_workers
+    if _push_executor is None or _push_executor_workers != workers:
+        if _push_executor is not None:
+            _push_executor.shutdown(wait=False, cancel_futures=True)
+        _push_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="push")
+        _push_executor_workers = workers
+    return _push_executor
+
+
+def shutdown_push_executor() -> None:
+    """Cancel queued push sends and drop the shared executor.
+
+    Called from app shutdown before db.close(). ``wait=False`` keeps shutdown
+    bounded; in-flight sends are already bounded by the webpush timeout.
+    """
+    global _push_executor, _push_executor_workers
+    executor = _push_executor
+    _push_executor = None
+    _push_executor_workers = 0
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):
     """Send a push notification to matching subscribers with bounded fan-out.
 
-    The subscriber list is snapshotted once. Sends run on a pool of
-    ``notifications.push.dispatch_concurrency`` workers under one
+    The subscriber list is snapshotted once. Sends run on the shared
+    ``notifications.push.dispatch_concurrency`` pool under one
     ``dispatch_timeout`` budget, so a status change can never wait on thousands
     of sequential 30s-bounded HTTP calls.
     """
@@ -249,29 +283,30 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
     dead = []
     workers = max(1, int(c.notif_push_dispatch_concurrency))
     budget = max(0.0, float(c.notif_push_dispatch_timeout))
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="push")
+    executor = _push_executor_for(workers)
+    futures = {executor.submit(deliver, sub): sub for sub in targets}
+    pending = set(futures)
     try:
-        futures = {executor.submit(deliver, sub): sub for sub in targets}
-        pending = set(futures)
-        try:
-            for fut in concurrent.futures.as_completed(futures, timeout=budget):
-                pending.discard(fut)
-                outcome = fut.result()
-                if outcome is None:
-                    failed += 1
-                    dead.append(futures[fut]["endpoint"])
-                elif outcome:
-                    sent += 1
-                else:
-                    failed += 1
-        except concurrent.futures.TimeoutError:
-            log.warning("Push dispatch budget %.1fs exhausted: %d sent, %d skipped, %d failed, "
-                        "%d unfinished of %d targets (event=%s model=%s)",
-                        budget, sent, skipped, failed, len(pending), len(targets), event_type, model_key)
+        for fut in concurrent.futures.as_completed(futures, timeout=budget):
+            pending.discard(fut)
+            outcome = fut.result()
+            if outcome is None:
+                failed += 1
+                dead.append(futures[fut]["endpoint"])
+            elif outcome:
+                sent += 1
+            else:
+                failed += 1
+    except concurrent.futures.TimeoutError:
+        log.warning("Push dispatch budget %.1fs exhausted: %d sent, %d skipped, %d failed, "
+                    "%d unfinished of %d targets (event=%s model=%s)",
+                    budget, sent, skipped, failed, len(pending), len(targets), event_type, model_key)
     finally:
-        # Do not wait: running sends are bounded by the webpush timeout. Queued
-        # sends are cancelled, so the caller returns within the budget.
-        executor.shutdown(wait=False, cancel_futures=True)
+        # Cancel work this event queued but that never started; the shared
+        # executor stays alive for the next notification. Running sends are
+        # bounded by the webpush timeout.
+        for fut in pending:
+            fut.cancel()
     if dead:
         for ep in dead:
             _remove_dead_sub(ep)

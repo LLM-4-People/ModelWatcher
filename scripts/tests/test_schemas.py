@@ -156,11 +156,32 @@ _RESPONSE_CALL_DEFAULTS = {
     "error_response": (1, 400),
     "orjson_response": (1, 200),
     "JSONResponse": (1, 200),
+    "Response": (1, 200),
     "HTTPException": (0, 500),
+    "StarletteHTTPException": (0, 500),
 }
 _RATE_LIMIT_CALL = "check_rate_limit"
 _RATE_LIMIT_STATUS = 429
+# Codes OpenAPI/Starlette/HTTP supply without the handler writing them, so no
+# route's `responses=` lists them. The inverse test exempts exactly these (and
+# only these) for every route; anything else a handler constructs must be
+# declared. 422 = FastAPI request validation, 500 = main.py's global exception
+# handler (reachable from every route, so it cannot be a route-level contract),
+# 304 = conditional GET answered by the shared etag_response() helper when the
+# client's If-None-Match matches.
+_IMPLICIT_CODES = frozenset({304, 422, 500})
+
+# Pre-existing gaps this gate found: none. Every code a handler constructs is
+# declared in its route's `responses=` and documented in docs/API.md. Never add
+# an entry here - fix the declaration. A stale pin fails the test, so the list
+# cannot rot or quietly absorb a new route's drift.
+_KNOWN_UNDOCUMENTED: dict[tuple[str, str], frozenset[int]] = {}
 _DELEGATION_RE = re.compile(r"return\s+(?:await\s+)?([A-Za-z_][\w]*\.)?([A-Za-z_][\w]*)\(")
+# backend/http_utils.py owns the shared STATUS vocabulary: a handler may write
+# error_response(msg, hu.HTTP_403) instead of a bare literal. Any module-level
+# int in the 1xx-5xx range whose name is a status name (HTTP_404) or ends in
+# _STATUS is a status constant, so new constants are picked up automatically.
+_STATUS_CONST_RE = re.compile(r"^(?:HTTP_)?[1-5]\d{2}$|_STATUS$")
 
 
 def _callee_name(node):
@@ -171,19 +192,42 @@ def _callee_name(node):
     return None
 
 
-def _status_codes(call, name):
+def _status_constants():
+    """Status-code constants exported by backend.http_utils (name -> code)."""
+    from backend import http_utils
+
+    return {
+        name: value
+        for name, value in vars(http_utils).items()
+        if isinstance(value, int)
+        and not isinstance(value, bool)
+        and 100 <= value <= 599
+        and _STATUS_CONST_RE.search(name)
+    }
+
+
+def _literal_codes(node, constants):
+    """Codes written in one status argument: int literals or named constants."""
+    if isinstance(node, ast.Name) and node.id in constants:
+        return {constants[node.id]}
+    if isinstance(node, ast.Attribute) and node.attr in constants:
+        return {constants[node.attr]}
+    return {
+        item.value
+        for item in ast.walk(node)
+        if isinstance(item, ast.Constant) and isinstance(item.value, int) and 100 <= item.value <= 599
+    }
+
+
+def _status_codes(call, name, constants=None):
     """Literal status codes carried by one response-constructor call."""
     index, default = _RESPONSE_CALL_DEFAULTS[name]
+    constants = _status_constants() if constants is None else constants
     nodes = []
     if len(call.args) > index:
         nodes.append(call.args[index])
     nodes.extend(kw.value for kw in call.keywords if kw.arg == "status_code")
-    codes = {
-        node.value
-        for value in nodes
-        for node in ast.walk(value)
-        if isinstance(node, ast.Constant) and isinstance(node.value, int) and 100 <= node.value <= 599
-    }
+    codes = {code for value in nodes for code in _literal_codes(value, constants)}
     return codes or {default}
 
 
@@ -220,7 +264,7 @@ def _local_imports(tree):
     return mapping
 
 
-def _reachable_codes(func, seen=None, depth=0):
+def _reachable_codes(func, seen=None, depth=0, constants=None):
     """Status codes a function (and the backend helpers it calls) can return."""
     seen = set() if seen is None else seen
     if id(func) in seen or depth > 6:
@@ -230,6 +274,7 @@ def _reachable_codes(func, seen=None, depth=0):
         tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
     except (OSError, TypeError, SyntaxError):  # pragma: no cover - builtins/C
         return set()
+    constants = _status_constants() if constants is None else constants
     local_imports = _local_imports(tree)
     codes = set()
     for node in ast.walk(tree):
@@ -237,14 +282,14 @@ def _reachable_codes(func, seen=None, depth=0):
             continue
         name = _callee_name(node.func)
         if name in _RESPONSE_CALL_DEFAULTS:
-            codes |= _status_codes(node, name)
+            codes |= _status_codes(node, name, constants)
             continue
         if name == _RATE_LIMIT_CALL:
             codes.add(_RATE_LIMIT_STATUS)
             continue
         helper = _resolve_callee(node.func, func, local_imports)
         if helper is not None and helper.__module__.startswith("backend.") and helper is not func:
-            codes |= _reachable_codes(helper, seen, depth + 1)
+            codes |= _reachable_codes(helper, seen, depth + 1, constants)
     return codes
 
 
@@ -283,6 +328,19 @@ def _api_routes():
     return [route for route in app.routes if isinstance(route, APIRoute)]
 
 
+def _is_file_route(route):
+    """True for the routes that stream bytes from disk instead of JSON.
+
+    They sit beside the StaticFiles mount, which answers a missing file with
+    the same 404 without being an APIRoute at all: OpenAPI has never modelled
+    byte serving, so a file lookup's 404 is not a documented JSON contract.
+    """
+    from backend import state as st
+
+    prefix = st.c.static_url_prefix.rstrip("/")
+    return route.path in ("/", "/sw.js") or route.path.startswith(prefix + "/")
+
+
 def test_documented_response_codes_are_reachable():
     """Every advertised status code is one the handler chain can actually return."""
     problems = []
@@ -298,6 +356,57 @@ def test_documented_response_codes_are_reachable():
                 f"not reachable from {_resolved_endpoint(route.endpoint).__name__} "
                 f"(reachable: {sorted(reachable)})"
             )
+    assert not problems, "\n".join(problems)
+
+
+def test_handler_status_codes_are_documented():
+    """Inverse gate: every non-2xx a handler constructs must be in `responses=`.
+
+    The forward test proves documented codes are reachable. Without this one a
+    handler that starts returning a new error status (e.g. a bare
+    `error_response("Forbidden", 403)`) ships an undocumented contract:
+    /api/docs never lists it, generated clients drop it, and callers cannot
+    branch on it. The reachable set comes from the same source parse, so a new
+    route, helper, or http_utils status constant is covered without edits here.
+    """
+    problems = []
+    for route in _api_routes():
+        handler = _resolved_endpoint(route.endpoint)
+        declared = _declared_codes(route)
+        reachable = _reachable_codes(handler)
+        # Codes the framework/HTTP supplies without any handler authoring them:
+        #   422 - FastAPI request validation (path/query/body parsing);
+        #   500 - main.py's @app.exception_handler(Exception), possible on
+        #         every route, so it carries no route-specific contract;
+        #   304 - conditional GET, answered by the shared etag_response()
+        #         helper only when the client sent a matching If-None-Match.
+        exempt = set(_IMPLICIT_CODES)
+        if _is_file_route(route):
+            # Byte serving: the file lookup's 404, which OpenAPI has never
+            # modelled (the sibling StaticFiles mount answers identically and
+            # is not an APIRoute at all).
+            exempt.add(404)
+        for method in sorted(route.methods):
+            pinned = _KNOWN_UNDOCUMENTED.get((method, route.path), frozenset())
+            stale = sorted(pinned & declared)
+            if stale:
+                problems.append(
+                    f"{method} {route.path}: responses= now declares {stale}; delete the stale "
+                    f"_KNOWN_UNDOCUMENTED pin"
+                )
+            undocumented = sorted(
+                code
+                for code in reachable
+                if not 200 <= code < 300
+                and code not in declared
+                and code not in exempt
+                and code not in pinned
+            )
+            if undocumented:
+                problems.append(
+                    f"{sorted(route.methods)} {route.path}: handler {handler.__name__} constructs "
+                    f"{undocumented} but responses= declares {sorted(declared)}"
+                )
     assert not problems, "\n".join(problems)
 
 

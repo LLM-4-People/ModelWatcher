@@ -87,6 +87,7 @@ testing:
   probe:
     enabled: true          # true/false - enables capability detection probes
     interval: 86400       # How often to probe in seconds
+    retry_backoff: 900    # After a failed probe, how soon to retry (seconds) - not a full interval
     max_tokens: 150       # Token budget for each probe request (reasoning models need more)
 
 metrics:

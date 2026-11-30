@@ -127,7 +127,11 @@ jobs:
           echo "== image runs as the non-root appuser =="
           user="$(docker inspect --format '{{.Config.User}}' mw-ci)"
           test "$user" = "appuser" || {
-            echo "FAIL: image runs as '${user}', expected appuser"; exit 1;
+            echo "FAIL: image metadata user is '${user}', expected appuser"; exit 1;
+          }
+          # The metadata can be overridden at run time; assert the real uid.
+          test "$(docker exec mw-ci id -un)" = "appuser" || {
+            echo "FAIL: running user is '$(docker exec mw-ci id -un)', expected appuser"; exit 1;
           }
 
           echo "== HTTP readiness (bounded) =="
@@ -150,8 +154,32 @@ jobs:
           test "$(wc -c < "$RUNNER_TEMP/mw-ci.css")" -gt 5000 || {
             echo "FAIL: served CSS is implausibly small"; exit 1;
           }
-          grep -q '@layer' "$RUNNER_TEMP/mw-ci.css" || {
-            echo "FAIL: served CSS is not a compiled Tailwind bundle"; exit 1;
+          # One class that exists only in JS and one that exists only in HTML:
+          # together they prove BOTH @source globs were scanned. `@layer` alone
+          # is framework boilerplate and survives deleting either source line.
+          grep -qF '.text-tier-accent{' "$RUNNER_TEMP/mw-ci.css" || {
+            echo "FAIL: JS-only class text-tier-accent was not compiled"; exit 1;
+          }
+          grep -qF '.min-h-screen{' "$RUNNER_TEMP/mw-ci.css" || {
+            echo "FAIL: HTML-only class min-h-screen was not compiled"; exit 1;
+          }
+
+          echo "== tokens.css is compiled into the served bundle =="
+          # Derive the expected value from the tree the image actually runs, not
+          # a literal here: a bundle built from an older tokens.css (or without
+          # the @import) must fail.
+          expected_muted="$(docker exec mw-ci awk '/^[[:space:]]*--color-text-muted:/{ sub(/^[^:]*:[[:space:]]*/, ""); sub(/;.*/, ""); gsub(/[[:space:]]/, ""); print; exit }' /app/frontend/tokens.css)"
+          test -n "$expected_muted" || {
+            echo "FAIL: /app/frontend/tokens.css has no --color-text-muted declaration"; exit 1;
+          }
+          if ! grep -qF -- "--color-text-muted:${expected_muted}" "$RUNNER_TEMP/mw-ci.css"; then
+            served_muted="$(grep -o -- '--color-text-muted:[^;}]*' "$RUNNER_TEMP/mw-ci.css" | sed -n '1,3p' | tr '\n' ' ' || true)"
+            echo "FAIL: served CSS lacks --color-text-muted:${expected_muted} from tokens.css"
+            echo "served: ${served_muted:-<no --color-text-muted declaration>}"
+            exit 1
+          fi
+          grep -qF -- '.dark{' "$RUNNER_TEMP/mw-ci.css" || {
+            echo "FAIL: served CSS has no .dark block (dark token overrides missing)"; exit 1;
           }
 
           echo "== /health returns its JSON contract =="
@@ -186,5 +214,15 @@ jobs:
           # The served name comes from the example config; read it from there so
           # the smoke never hardcodes a second copy of app.name.
           app_name="$(python3 -c "import yaml;print(yaml.safe_load(open('config/app.yaml.example'))['app']['name'])")"
-          curl -fsS http://127.0.0.1:8080/api/config | grep -qF "\"$app_name\""
-          curl -fsS http://127.0.0.1:8080/ | grep -qF "$app_name"
+          # Capture bodies to files: `curl ... | grep -q` closes the pipe on the
+          # first match, curl dies with SIGPIPE (23), and `pipefail` fails the
+          # step even though the assertion matched. `-f` keeps an HTTP 5xx body
+          # from satisfying the assertion.
+          curl -fsS --max-time 10 http://127.0.0.1:8080/api/config -o "$RUNNER_TEMP/mw-config.json"
+          grep -qF "\"$app_name\"" "$RUNNER_TEMP/mw-config.json" || {
+            echo "FAIL: /api/config did not serve app.name"; exit 1;
+          }
+          curl -fsS --max-time 10 http://127.0.0.1:8080/ -o "$RUNNER_TEMP/mw-index.html"
+          grep -qF "$app_name" "$RUNNER_TEMP/mw-index.html" || {
+            echo "FAIL: / did not serve app.name"; exit 1;
+          }

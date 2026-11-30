@@ -15,6 +15,7 @@ import math
 import re
 
 import backend.state as st
+from backend.security import safe_url
 from backend.state import MODEL_INFO_FIELDS as _METADATA_FIELDS
 from backend.state import log, log_error
 
@@ -89,6 +90,10 @@ def _fmt_params(n: int) -> str:
 
 
 def _as_int(v) -> int | None:
+    # bool is an int subclass: True would become context_window=1, a fake
+    # measurement invented from a provider flag.
+    if isinstance(v, bool):
+        return None
     try:
         return int(v)
     except (ValueError, TypeError, OverflowError):
@@ -137,9 +142,12 @@ def _list_contains(haystack, needle: str) -> bool | None:
 
 def _list_join(v) -> str | None:
     if isinstance(v, str):
-        return v
+        return v if v.strip() else None
     if isinstance(v, list):
-        return ", ".join(str(x) for x in v)
+        items = [str(x).strip() for x in v if str(x).strip()]
+        # An empty list means "not declared", never an empty modalities string
+        # that would overwrite a real declared value on an overwrite update.
+        return ", ".join(items) if items else None
     return None
 
 
@@ -242,19 +250,30 @@ def _quantization_from_str(v) -> str | None:
     return _QUANT_ALIASES.get(v.lower(), v)
 
 
+_MAX_PARAM_COUNT = 1_000_000_000_000_000  # 1e15; beyond this a count is junk
+
+
 def _param_count_from_str(v) -> str | None:
-    if not isinstance(v, str) or not v:
+    if not isinstance(v, str) or not v.strip():
         return None
-    n = _as_int(v.replace(",", ""))
-    if n is not None and n > 0:
-        return _fmt_params(n)
+    s = v.strip().replace(",", "")
+    n = _as_int(s)
+    if n is not None:
+        # A 400-digit integer parses fine but is not a parameter count; it must
+        # not reach _fmt_params (and must never fall through to float()).
+        return _fmt_params(n) if 0 < n <= _MAX_PARAM_COUNT else None
     try:
-        val = float(v)
-        if val > 0:
-            return _fmt_params(int(val))
+        val = float(s)
     except (ValueError, TypeError):
-        pass
-    return v if v else None
+        # Human-readable sizes such as "7.6B" stay verbatim.
+        log.debug("Model info: parameter_size %r is not numeric - kept verbatim", s[:64])
+        return v if v.strip() else None
+    except OverflowError:
+        log.debug("Model info: parameter_size %r overflows a float - dropped", s[:64])
+        return None
+    if not math.isfinite(val) or val <= 0 or val > _MAX_PARAM_COUNT:
+        return None
+    return _fmt_params(round(val))
 
 
 def _flatten(obj, prefix: str = "") -> dict[str, object]:
@@ -477,7 +496,10 @@ def _apply_rule(rule: FieldRule, path: str, value, best: dict, per_token_pricing
 
     if rule.transform:
         transformed = rule.transform(value)
-        if transformed is None:
+        # A transform can turn a present-but-empty input (e.g. modalities: [])
+        # into "", which is not a declaration. Drop it after the transform as
+        # well as before, so an overwrite update cannot erase a stored value.
+        if transformed is None or (isinstance(transformed, str) and not transformed.strip()):
             return None
     else:
         transformed = value
@@ -620,7 +642,7 @@ async def _fetch_list_endpoint(client, url: str, headers: dict, timeout: float) 
             models_list = list(models_list.values())
         return [m for m in models_list if isinstance(m, dict)]
     except Exception as e:
-        log_error(f"Model info: list endpoint fetch failed for {url}", e)
+        log_error(f"Model info: list endpoint fetch failed for {safe_url(url)}", e)
         return []
 
 
@@ -678,6 +700,9 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
 
     all_raw: dict[str, dict] = {}
     seen_ids: set[str] = set()
+    # One malformed entry appears in both the detailed and the plain listing.
+    # Deduplicate per fetch by the value's type so one entry yields one warning.
+    warned_bad_id_types: set[str] = set()
 
     for url in urls_to_try:
         models_list = await _fetch_list_endpoint(client, url, headers, timeout)
@@ -688,8 +713,11 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
                 # not fail the provider: report it and keep the sibling models.
                 raw_id = m.get("id") or m.get("name")
                 if raw_id:
-                    log.warning("Model info: %s listing entry has a non-string id (%s) - skipped",
-                                provider_name, type(raw_id).__name__)
+                    bad_type = type(raw_id).__name__
+                    if bad_type not in warned_bad_id_types:
+                        warned_bad_id_types.add(bad_type)
+                        log.warning("Model info: %s listing entry has a non-string id (%s) - skipped",
+                                    provider_name, bad_type)
                 continue
             if model_id in seen_ids:
                 continue
@@ -1078,7 +1106,8 @@ async def _fetch_hf_model(model_id: str) -> dict | None:
                 dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
                 result["created"] = dt.timestamp()
             except (ValueError, TypeError):
-                pass
+                log.debug("Model info: %s createdAt %r is not ISO 8601 - created left unset",
+                          model_id, created_at[:64])
 
         siblings = data.get("siblings") or []
         has_config = any(

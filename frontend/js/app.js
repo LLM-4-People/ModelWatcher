@@ -134,7 +134,8 @@ async function init() {
   initNotifSystem();
   connectWS();
 
-  try { state.collapsedProviders = JSON.parse(localStorage.getItem(LS.COLLAPSED) || '[]'); } catch (e) { state.collapsedProviders = []; }
+  try { state.collapsedProviders = JSON.parse(localStorage.getItem(LS.COLLAPSED) || '[]'); }
+  catch (e) { logError(logTag('App', '\u2190', 'Error', 'CollapsedProviders'), e); state.collapsedProviders = []; }
   localStorage.removeItem('mw_show_archived'); // setting removed; cleanup stale key
 
   // Phase 1: render from cache (instant on revisit)

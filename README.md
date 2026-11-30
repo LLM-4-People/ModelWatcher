@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/readme-banner.png" alt="ModelWatcher — a neon eye with a radar-dial iris, above the tagline Live stats &amp; benchmarks for AI models" width="100%">
+</p>
+
 # ModelWatcher
 
 Real-time dashboard that monitors LLM API endpoints by periodically sending streaming completion requests and benchmarking them.

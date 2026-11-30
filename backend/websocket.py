@@ -50,12 +50,27 @@ class WSManager:
         data = orjson.dumps(msg).decode()
         if not self.connections:
             return
-        dead = []
-        tasks = []
+        # Evaluate every filter BEFORE creating any send task. A filter raising
+        # mid-loop used to leave an already-scheduled task delivering after the
+        # caller saw the exception (a latent double-send), and the other
+        # connections silently missed the message. A bad filter now skips only
+        # that connection.
+        targets = []
         for ws in self.connections:
             prefs = self._prefs.get(ws)
-            if filter_fn is not None and prefs is not None and not filter_fn(prefs):
-                continue
+            if filter_fn is not None and prefs is not None:
+                try:
+                    if not filter_fn(prefs):
+                        continue
+                except Exception as e:
+                    log.warning("WS broadcast filter failed - skipping connection: %s", e)
+                    continue
+            targets.append(ws)
+        if not targets:
+            return
+        dead = []
+        tasks = []
+        for ws in targets:
             async def _send(w=ws):
                 try:
                     await w.send_text(data)

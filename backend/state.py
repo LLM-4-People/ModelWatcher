@@ -286,6 +286,11 @@ MAX_ENDPOINT_LEN = 2048
 MAX_CLIENT_ID_LEN = 64
 MAX_MODEL_KEY_LEN = 256
 MAX_REQUEST_BODY_BYTES = 1_048_576
+# Single owner for provider-controlled probe metadata strings (fingerprint,
+# served model, finish_reason, ...). They are stored, returned by the API, and
+# retained until the retention purge, so an unbounded value amplifies into
+# every history response.
+MAX_PROBE_META_LEN = 256
 
 # ── Core constants ───────────────────────────────────────────────────────────
 
@@ -358,7 +363,10 @@ def sanitize_prefs(prefs: dict) -> dict:
                 for p in v[:MAX_PREF_LIST_ITEMS]:
                     if not isinstance(p, str):
                         continue
-                    item = clean_text(p)[:MAX_PREF_ITEM_LEN]
+                    # Strip BEFORE the emptiness check: clean_text keeps spaces,
+                    # so "  " used to survive as a provider filter that matches
+                    # nothing.
+                    item = clean_text(p).strip()[:MAX_PREF_ITEM_LEN]
                     if item:
                         items.append(item)
                 result[k] = items

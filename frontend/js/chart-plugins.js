@@ -2,7 +2,7 @@
 // dayBoundary (midnight separators), threshold (dashed TPS tier lines),
 // cardZones (colored tier backgrounds), gradientFill, and glow.
 import { state } from './state.js';
-import { fmtMsCompactPlain } from './format.js';
+import { fmtMsCompactPlain, SCORE_TIERS } from './format.js';
 import { chartColors as _chartColors } from './theme.js';
 
 
@@ -75,13 +75,26 @@ export const _ZONE_TIERS = {
 };
 
 export const _ZONE_METRIC_MAP = {
-  speed: { cfg: 'tps', bucket: 'tps' },
-  consistency: { cfg: 'raw_p99_itl_ms', bucket: 'p99' },
-  health: { cfg: 'ttft', bucket: 'ttft' },
-  scores: { cfg: '__scores', bucket: 'cs', normFn: normalizeCardScore },
+  speed: { cfg: 'tps', bucket: 'tps', label: 'TPS' },
+  consistency: { cfg: 'raw_p99_itl_ms', bucket: 'p99', label: 'P99 ITL' },
+  health: { cfg: 'ttft', bucket: 'ttft', label: 'TTFT' },
+  scores: { cfg: '__scores', bucket: 'cs', normFn: normalizeCardScore, label: 'Scores' },
 };
 
-export const _SCORE_THRESHOLDS = { higher_is_better: true, thresholds: [80, 60, 40, 20, 0] };
+// The score bands' thresholds have one owner: SCORE_TIERS in format.js is the
+// same list scoreColor() walks, so the band a point sits in and the colour it
+// carries cannot drift apart.
+export const _SCORE_THRESHOLDS = { higher_is_better: true, thresholds: SCORE_TIERS.map(t => t.min) };
+
+// A card paints tier bands for one metric, but the speed view plots TPS and
+// TTFT on independent axes. Naming the owning metric on the canvas stops a
+// point from looking like it sits in its own series' band.
+export const ZONE_BANDS_FALLBACK_LABEL = 'Tier bands';
+
+export function cardZoneLabel(view) {
+  const label = _ZONE_METRIC_MAP[view]?.label;
+  return label ? `${label} tier bands` : ZONE_BANDS_FALLBACK_LABEL;
+}
 
 // Tier intervals in the metric's own units. Direction decides which side of a
 // threshold is the better tier; both the raw (modal) and normalized (card) zone
@@ -176,8 +189,11 @@ export const dayBoundaryPlugin = {
     const max = xScale.max;
     if (!isFinite(min) || !isFinite(max)) return;
     const start = new Date(min);
-    const firstMidnight = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1, 0, 0, 0).getTime();
-    if (firstMidnight >= max) return;
+    // Each separator is the next *local* midnight, constructed from the previous
+    // boundary's calendar date. Adding 86_400_000ms drifts an hour after a DST
+    // change (and would skip or repeat a day), so the clock fields stay at 00:00.
+    let boundary = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1, 0, 0, 0);
+    if (boundary.getTime() >= max) return;
     const ctx = chart.ctx;
     const { left, right, top, bottom } = chart.chartArea;
     const isFull = chart._full;
@@ -186,8 +202,9 @@ export const dayBoundaryPlugin = {
     ctx.strokeStyle = isFull ? cc.dayBoundary : cc.dayBoundarySubtle;
     ctx.lineWidth = 1;
     ctx.setLineDash(isFull ? [8, 4] : [4, 4]);
-    for (let t = firstMidnight; t < max; t += 86400000) {
-      const x = xScale.getPixelForValue(t);
+    for (; boundary.getTime() < max;
+      boundary = new Date(boundary.getFullYear(), boundary.getMonth(), boundary.getDate() + 1)) {
+      const x = xScale.getPixelForValue(boundary.getTime());
       if (x >= left && x <= right) {
         ctx.beginPath();
         ctx.moveTo(x, top);
@@ -315,6 +332,12 @@ export const cardZonesPlugin = {
   beforeDatasetsDraw(chart) {
     const view = chart._view;
     const mapping = _ZONE_METRIC_MAP[view];
+    const zoneLabel = cardZoneLabel(view);
+    const canvas = chart.canvas;
+    if (canvas?.setAttribute) {
+      canvas.setAttribute('aria-label', zoneLabel);
+      canvas.setAttribute('title', zoneLabel);
+    }
     if (!mapping) return;
     const isScores = mapping.cfg === '__scores';
     const cfg = isScores ? _SCORE_THRESHOLDS : state.colorThresholds?.[mapping.cfg];

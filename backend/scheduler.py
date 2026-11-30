@@ -18,6 +18,7 @@ import backend.db_probe as db_probe
 import backend.db_push as db_push
 import backend.state as st
 from backend.batch import PeriodicBatcher
+from backend.gate import ConcurrencyGate
 from backend.metrics import ensure_model
 from backend.models import get_provider_concurrency, get_provider_for
 from backend.notifications import (
@@ -42,21 +43,45 @@ from backend.websocket import ws_mgr
 
 # ── Concurrency control ────────────────────────────────────────────────────────
 
-_global_sem: asyncio.Semaphore | None = None
-_provider_sems: dict[str, asyncio.Semaphore] = {}
+# Limits are mutable in place (see backend/gate.py): a config reload must never
+# replace a gate that tests still hold permits from.
+_global_gate: ConcurrencyGate | None = None
+_provider_gates: dict[str, ConcurrencyGate] = {}
 
 
-def _get_global_sem() -> asyncio.Semaphore:
-    global _global_sem
-    if _global_sem is None:
-        _global_sem = asyncio.Semaphore(st.c.max_concurrent_tests)
-    return _global_sem
+def _get_global_gate() -> ConcurrencyGate:
+    global _global_gate
+    if _global_gate is None:
+        _global_gate = ConcurrencyGate(st.c.max_concurrent_tests, name="global")
+    return _global_gate
 
 
-def _get_provider_sem(provider_name: str) -> asyncio.Semaphore:
-    if provider_name not in _provider_sems:
-        _provider_sems[provider_name] = asyncio.Semaphore(get_provider_concurrency(provider_name))
-    return _provider_sems[provider_name]
+def _get_provider_gate(provider_name: str) -> ConcurrencyGate:
+    gate = _provider_gates.get(provider_name)
+    if gate is None:
+        gate = ConcurrencyGate(get_provider_concurrency(provider_name), name=f"provider:{provider_name}")
+        _provider_gates[provider_name] = gate
+    return gate
+
+
+def apply_concurrency_limits() -> None:
+    """Apply the configured concurrency limits to the existing gates.
+
+    Called on every config reload. Limits change in place, so a test already
+    holding a permit keeps it and the new ceiling takes effect as holders
+    release. Rebuilding the gates here would hand a second full permit set to
+    later acquires while the first is still held.
+    """
+    _get_global_gate().set_limit(st.c.max_concurrent_tests)
+    registered = {p.get("name") for p in st.models_cfg.get("providers", []) if p.get("name")}
+    for name in registered:
+        _get_provider_gate(name).set_limit(get_provider_concurrency(name))
+    # Gates for providers that are gone stay until their last test finishes, so
+    # an in-flight test is never yanked out from under itself.
+    for name in [n for n in _provider_gates if n not in registered]:
+        gate = _provider_gates[name]
+        if gate.active == 0 and gate.waiters == 0:
+            del _provider_gates[name]
 
 
 # ── Retry helpers ──────────────────────────────────────────────────────────────
@@ -196,12 +221,22 @@ class BroadcastBatcher(PeriodicBatcher):
     async def flush(self):
         """Flush all pending results as a single WS broadcast.
 
-        The snapshot is restored if this flush is cancelled before the
-        broadcast goes out (shutdown cancels the loop mid-flush), so the final
-        flush in stop() still delivers the batch. The commit point is the
-        broadcast: replaying it after that would duplicate the notifications,
-        so a cancellation during notification dispatch only propagates
-        (at-most-once, never twice).
+        Delivery contract, in order:
+
+        * The WS ``result_batch`` is **at-least-once**. ``ws_mgr.broadcast``
+          fans out concurrently and this flush commits immediately after it, so
+          if the task is cancelled mid-fan-out some connections may already
+          have the message while the snapshot is restored and the final flush
+          in ``stop()`` sends it again to everyone. The payload is an
+          idempotent latest-state batch: a duplicate is harmless, dropping it
+          would not be.
+        * Notification dispatch is **at-most-once**. It runs only after
+          ``snap.commit()``, so a cancellation before the commit never notifies
+          (the restored batch notifies when it is delivered), and a
+          cancellation during dispatch propagates without replaying it.
+
+        The commit therefore stays *after* the broadcast: moving it earlier
+        would turn a cancelled fan-out into a lost result.
         """
         if not self._pending:
             return
@@ -212,14 +247,47 @@ class BroadcastBatcher(PeriodicBatcher):
             snap.commit()
             await _dispatch_notifications(batch)
 
+    async def stop(self):
+        """Stop the flush loop and deliver what is still buffered.
+
+        A shutdown broadcast failure is logged, not raised: there is no caller
+        left to retry, the snapshot already returned the batch to ``_pending``,
+        and raising here would abort the rest of shutdown cleanup with nothing
+        gained. In-loop flushes keep raising so ``_flush_loop`` can log and
+        retry them.
+        """
+        try:
+            await super().stop()
+        except Exception as e:
+            st.log_error("BroadcastBatcher: final flush failed during shutdown; batch kept in _pending", e)
+
     def _take_pending(self) -> dict[str, dict]:
         """Take the whole buffer; results added during the flush land in the new one."""
         batch, self._pending = self._pending, {}
         return batch
 
     def _restore_pending(self, batch: dict[str, dict]) -> None:
-        """Return an undelivered snapshot, letting newer results win per model."""
-        self._pending = {**batch, **self._pending}
+        """Return an undelivered snapshot, merging each model's notification data.
+
+        The newer message wins (it carries the latest state), but a status
+        transition is one-shot: when the newer entry has no ``changed`` (a plain
+        result added while the failed flush was in flight), the buffered entry's
+        ``changed``/``degradation`` are carried over. Replacing the whole entry
+        would discard that alert and break ``add()``'s rule that a later
+        ``changed is None`` preserves the earlier transition.
+        """
+        merged = dict(batch)
+        for model_key, newer in self._pending.items():
+            buffered = merged.get(model_key)
+            if buffered is None or newer["changed"]:
+                merged[model_key] = newer
+            else:
+                merged[model_key] = {
+                    "msg": newer["msg"],
+                    "changed": buffered["changed"],
+                    "degradation": buffered["degradation"],
+                }
+        self._pending = merged
 
 
 # Singleton - started/stopped by main.py lifespan
@@ -305,7 +373,7 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
 
     test_type is TEST_BENCHMARK for full benchmarks or TEST_HEALTH for
     lightweight health checks. Concurrency is controlled by a global
-    semaphore (max_concurrent_tests) and a per-provider semaphore
+    concurrency gate (max_concurrent_tests) and a per-provider gate
     (concurrent_models). The scheduler pre-adds the model to
     running_tests/running_health before dispatching; this function ensures
     it is present (defensive for direct calls) and removes it on completion.
@@ -328,14 +396,16 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
     else:
         st.running_tests.add(model_key)
     try:
-        async with _get_global_sem():
+        global_gate = _get_global_gate()
+        await global_gate.acquire()
+        try:
             provider = get_provider_for(model_key)
             if not provider:
                 st.log.warning("%s: provider not found, cannot test", model_key)
                 return {"error": f"Model {model_key} not found"}
 
-            _psem = _get_provider_sem(provider.get("name", ""))
-            await _psem.acquire()
+            provider_gate = _get_provider_gate(provider.get("name", ""))
+            await provider_gate.acquire()
             try:
                 ensure_model(model_key)
                 # Consume pending-retry flag (set by scheduler for due-checking).
@@ -432,7 +502,9 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
                 return record
 
             finally:
-                _psem.release()
+                provider_gate.release()
+        finally:
+            global_gate.release()
 
     except asyncio.CancelledError:
         await _clear_testing_state(model_key, test_type)
@@ -530,6 +602,11 @@ def _model_offline_for(key: str, threshold: float, now: float) -> bool:
     return ds is not None and (now - ds) >= threshold
 
 
+def _running_model_keys() -> set[str]:
+    """Every model key currently dispatched or running for any test type."""
+    return st.running_tests | st.running_health | st.running_audit | st.running_probe
+
+
 async def apply_auto_archive():
     """Archive models/providers offline (error status) for >= offline_duration.
 
@@ -541,56 +618,107 @@ async def apply_auto_archive():
     false stops new auto-archiving but does NOT unarchive models that were
     previously auto-archived - use archived: false in models.yaml to
     explicitly unarchive.
+
+    Ordering rules, all of which used to be violated:
+
+    * Nothing is archived until every accepted result is durable: the prune is
+      a read-modify-write over durable rows, so a row still buffered in the
+      write batcher would land afterwards with pre-prune counters. A failed
+      barrier flush defers the whole cycle.
+    * Models with a test in flight are not candidates: its result would land
+      after the prune and never be re-pruned. Deferring persists nothing, so
+      the next cycle retries.
+    * In-memory archive state follows the DB: the map is updated only after
+      ``set_archived`` succeeds, so memory cannot claim an archive the DB
+      rejected.
     """
     if not st.c.auto_archive_enabled:
         return
     threshold = st.c.auto_archive_offline_duration
     now = time.time()
 
-    # Group non-archived, non-opted-out registry models by provider
+    # Collect the provider groups without touching _archived_model_keys: the
+    # decision is only real once it is persisted. The "all models offline"
+    # premise is evaluated over every eligible model, not just the idle ones,
+    # so a busy model never makes a partially-online provider look archived.
     provider_models: dict[str, list[str]] = {}
     for entry in st.model_registry:
-        if entry["id"] in st._archived_model_keys:
+        key = entry["id"]
+        if key in st._archived_model_keys:
             continue
         if entry.get("auto_archive") is False:
             continue
         if entry.get("archived") is False:
             continue
-        provider_models.setdefault(entry["provider"], []).append(entry["id"])
+        provider_models.setdefault(entry["provider"], []).append(key)
 
-    newly_archived: list[str] = []
+    # A model with a test in flight is not a candidate this cycle: its result
+    # would land after the prune and never be re-pruned. Nothing is persisted,
+    # so the next cycle retries it.
+    busy = _running_model_keys()
+    decisions: list[tuple[str, list[str], list[str], bool]] = []
     for provider, keys in provider_models.items():
         # If ALL models in a provider are offline for >= threshold, archive them all
         if keys and all(_model_offline_for(k, threshold, now) for k in keys):
-            st._archived_model_keys.update(dict.fromkeys(keys, "auto"))
-            newly_archived.extend(keys)
+            targets = [k for k in keys if k not in busy]
+            if targets:
+                decisions.append((provider, keys, targets, True))
+            continue
+        targets = [k for k in keys if k not in busy and _model_offline_for(k, threshold, now)]
+        if targets:
+            decisions.append((provider, keys, targets, False))
+
+    candidates = [k for _provider, _keys, targets, _wide in decisions for k in targets]
+    if not candidates:
+        return
+
+    # The prune below is a read-modify-write over durable rows only, so every
+    # result accepted before this archive decision must be on disk first. A row
+    # still buffered in the write batcher is invisible to the prune and lands
+    # afterwards, leaving the archived model's trailing failures in place with
+    # no cache re-sync. Flush only for this transition - flushing every
+    # scheduler cycle would defeat batching. WriteBatcher.flush() reports
+    # whether its rows reached SQLite; when it does not, archive nothing this
+    # cycle and let the next one retry.
+    if db.write_batcher is not None and not await db.write_batcher.flush():
+        st.log.warning("auto-archive deferred: write batcher flush failed")
+        return
+
+    # A test may have been dispatched while the barrier flush was in flight;
+    # re-check so its result cannot land after the prune.
+    busy = _running_model_keys()
+    candidates = [k for k in candidates if k not in busy]
+    if not candidates:
+        return
+    archived = set(candidates)
+
+    try:
+        await asyncio.to_thread(db.set_archived, archived, True, "auto")
+    except Exception as e:
+        st.log_error("auto-archive: failed to persist archived state; nothing archived", e)
+        return
+
+    st._archived_model_keys.update(dict.fromkeys(candidates, "auto"))
+    for provider, keys, targets, provider_wide in decisions:
+        kept = [k for k in targets if k in archived]
+        if not kept:
+            continue
+        if provider_wide and len(kept) == len(keys):
             st.log.info(
                 "Auto-archived provider %s: all %d model(s) offline for >= %ds",
                 provider, len(keys), threshold,
             )
         else:
-            for key in keys:
-                if _model_offline_for(key, threshold, now):
-                    st._archived_model_keys[key] = "auto"
-                    newly_archived.append(key)
-                    st.log.info(
-                        "Auto-archived model %s: offline for >= %ds",
-                        key, threshold,
-                    )
+            for key in kept:
+                st.log.info("Auto-archived model %s: offline for >= %ds", key, threshold)
 
-    if newly_archived:
-        # The prune below is a read-modify-write over durable rows only, so
-        # every result accepted before this archive decision must be on disk
-        # first. A row still buffered in the write batcher is invisible to the
-        # prune and lands afterwards, leaving the archived model's trailing
-        # failures in place with no cache re-sync. Flush only for this
-        # transition - flushing every scheduler cycle would defeat batching.
-        if db.write_batcher is not None:
-            await db.write_batcher.flush()
-        await asyncio.to_thread(db.set_archived, set(newly_archived), True, "auto")
-        await asyncio.to_thread(db.prune_trailing_failures, set(newly_archived))
-        st.invalidate_metrics_cache()
-        st.invalidate_providers_cache()
+    try:
+        await asyncio.to_thread(db.prune_trailing_failures, archived)
+    except Exception as e:
+        st.log_error("auto-archive: trailing-failure prune failed", e)
+
+    st.invalidate_metrics_cache()
+    st.invalidate_providers_cache()
 
 
 def _due_tests(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None = None) -> list[str]:
@@ -660,7 +788,7 @@ def _provider_inflight() -> dict[str, int]:
     concurrent_models limit allows - regardless of test type.
     """
     counts: dict[str, int] = {}
-    for mk in st.running_tests | st.running_health | st.running_audit | st.running_probe:
+    for mk in _running_model_keys():
         provider = parse_model_key(mk)[0]
         counts[provider] = counts.get(provider, 0) + 1
     return counts
@@ -688,7 +816,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     health_count = 0
     audit_count = 0
     probe_count = 0
-    global_slots = max(st.c.max_concurrent_tests - len(st.running_tests | st.running_health | st.running_audit | st.running_probe), 0)
+    global_slots = max(st.c.max_concurrent_tests - len(_running_model_keys()), 0)
     if global_slots <= 0:
         return 0
 
@@ -838,6 +966,26 @@ async def _run_audit_managed(model_key: str):
             st._wake_event.set()
 
 
+def probe_epoch_for_attempt(ts: float, success: bool) -> float:
+    """The ``last_probe_epoch`` value that schedules the next probe after one attempt.
+
+    ``_due_tests`` treats a model as due when
+    ``now - last_probe_epoch >= probe_interval``, so the stored value is a
+    schedule position, not the attempt's timestamp:
+
+    * success -> ``ts``: the next attempt is one full ``probe_interval`` later.
+    * failure -> ``ts - probe_interval + probe_retry_backoff``: the next attempt
+      is ``probe_retry_backoff`` later.
+
+    A failed probe parsed nothing, so it must not buy a full interval; it must
+    also not leave the epoch unset, because ``_due_tests`` would then report the
+    model as due on every scheduler tick and each tick writes another probe row.
+    """
+    if success:
+        return ts
+    return ts - st.c.probe_interval + st.c.probe_retry_backoff
+
+
 def _probe_info_updates(result: dict) -> dict:
     """Build the model_info update for a successful probe result.
 
@@ -899,14 +1047,14 @@ async def _run_probe_managed(model_key: str):
             )
             st.log.info("Probe %s: %s (%.1fs)", model_key, cap_str or "no changes",
                         result.get("duration_ms", 0) / 1000)
-            # The epoch is the schedule's only record that a capability
-            # observation actually happened. A failed probe parsed nothing, so
-            # stamping it would defer the next attempt by a whole probe
-            # interval and hide a transient upstream failure for a day.
-            entry["last_probe_epoch"] = ts
         else:
             st.log.info("Probe %s: failed - %s", model_key, result.get("error", "unknown"))
 
+        # One rule for both outcomes: a success defers the next probe by the
+        # full interval, a failure by the short retry backoff. Leaving the epoch
+        # unset after a failure would make every scheduler tick re-dispatch the
+        # probe (and write a row) while the interval never applies.
+        entry["last_probe_epoch"] = probe_epoch_for_attempt(ts, bool(result.get("success")))
         stripped = st.strip_internal(result)
         stripped.pop("model_key", None)
         entry["last_probe_result"] = stripped
@@ -925,10 +1073,12 @@ async def _run_probe_managed(model_key: str):
         st.log.debug("probe cancelled %s", model_key)
         raise
     except Exception as e:
+        # A crash produced no result and no row, so it must not own a schedule
+        # slot: leave last_probe_epoch untouched (the next cycle retries), the
+        # same contract as the audit handler and the cancellation path above.
+        # A *returned* failure is different - it has a result and is scheduled
+        # by probe_epoch_for_attempt().
         st.log_error(f"Uncaught exception in probe for {model_key}", e)
-        _entry = st.model_cache.get(model_key)
-        if _entry:
-            _entry["last_probe_epoch"] = time.time()
     finally:
         st.running_probe.discard(model_key)
         _entry = st.model_cache.get(model_key)

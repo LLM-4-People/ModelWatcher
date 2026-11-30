@@ -24,7 +24,9 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import backend.state as st
+from backend.http_utils import single_line
 from backend.models import get_provider_for
+from backend.security import scrub_pii
 from backend.state import parse_model_key
 
 _SUITE_RUNNERS: dict[str, Callable[[dict, str, str], Awaitable[dict]]] = {}
@@ -33,10 +35,13 @@ _SUITE_CHECKS: dict[str, Callable[[], bool]] = {}
 _MAX_ERROR_LEN = 300
 _MAX_RESPONSE_LEN = 4000
 
-# How long a killed audit child gets to be reaped before we stop waiting.
+# How long a killed audit child gets to disappear before we stop waiting.
 # SIGKILL cannot be ignored, so this only bounds a process stuck in
 # uninterruptible sleep; the audit result is already forfeited either way.
 _TERMINATE_WAIT_S = 5.0
+# Poll interval for observing the exit. Short enough to add no measurable
+# shutdown latency, long enough not to spin the event loop.
+_TERMINATE_POLL_S = 0.02
 
 
 def _find_synbad_bin() -> str:
@@ -160,6 +165,19 @@ def _stderr_tail(stderr: str) -> str:
     return " | ".join(lines[-3:])[-_MAX_ERROR_LEN:]
 
 
+def _clean_audit_error(value: str | None) -> str | None:
+    """Single-line, PII-scrubbed audit error text.
+
+    The audit error is persisted in ``audit_results.error`` and served by
+    /api/audit, so it crosses the same boundary rule as client error reports:
+    one bounded line with no control characters (ANSI drives terminals and
+    U+2028 forges log lines), API keys and org IDs redacted.
+    """
+    if not value:
+        return value
+    return single_line(scrub_pii(value))[:_MAX_ERROR_LEN]
+
+
 def _parse_failure_names(text: str) -> list[str]:
     """Extract eval names from SynBad's ``Failures:`` list block."""
     names: list[str] = []
@@ -209,7 +227,8 @@ def _parse_synbad_output(stdout: str, stderr: str) -> dict:
         m = _EVAL_FAILED_RE.match(stripped)
         if m:
             in_error_cont = False
-            eval_entry = {"name": m.group(1), "passed": False, "error": current_error}
+            eval_entry = {"name": m.group(1), "passed": False,
+                          "error": _clean_audit_error(current_error)}
             if current_response is not None:
                 eval_entry["response"] = current_response
             evals.append(eval_entry)
@@ -270,12 +289,14 @@ def _parse_synbad_output(stdout: str, stderr: str) -> dict:
         if name not in known:
             evals.append({"name": name, "passed": False})
             known.add(name)
-    if total < len(failure_names):
-        total = len(failure_names)
 
     evals.sort(key=lambda e: e["name"])
 
     failed_names = [e["name"] for e in evals if not e.get("passed")]
+    # Every named failure counts toward the denominator. A partial summary can
+    # name a failure that has no "❌ ... failed" line, and without this the run
+    # reported passed == total with a failure - i.e. a 100% pass rate.
+    total = max(total, passed + len(failed_names))
     success = total > 0 and passed == total and not failed_names
     suite_error = None
     if not success:
@@ -286,7 +307,7 @@ def _parse_synbad_output(stdout: str, stderr: str) -> dict:
         else:
             tail = _stderr_tail(stderr)
             suite_error = f"no parseable output: {tail}" if tail else "no parseable output"
-        suite_error = suite_error[:_MAX_ERROR_LEN]
+        suite_error = _clean_audit_error(suite_error)
 
     return {
         "suite": "synbad",
@@ -300,35 +321,43 @@ def _parse_synbad_output(stdout: str, stderr: str) -> dict:
 
 
 async def _reap_process(proc: asyncio.subprocess.Process) -> None:
-    """Kill and reap an audit child so it cannot outlive the audit task.
+    """Kill an audit child and wait until the OS reports it gone.
 
     The single terminate path for every exit that leaves a child running:
     timeout, cancellation (shutdown), and any error after the child spawned.
-    ``kill()`` only requests termination - ``wait()`` is what reaps the child,
-    and it must survive a repeat cancellation (the shutdown drain cancels
-    twice), so the wait task is never cancelled by our own cancellation; it is
-    only dropped after the deadline. A cancellation seen during the wait is
-    re-raised once the child is reaped.
+
+    Termination is observed by re-reading ``proc.returncode`` on a bounded
+    short sleep, never by awaiting ``proc.wait()`` once. After a cancelled
+    ``communicate()`` that wait can park on a transport waiter the already
+    scheduled exit callback never resolves, which burned the whole deadline
+    and logged a false "not reaped" even though the watcher had reaped the
+    child. ``returncode`` is the state the exit callback actually publishes,
+    so polling it converges in one event-loop turn after SIGKILL, keeps a
+    repeat cancellation (the shutdown drain cancels twice) from abandoning the
+    child, and only warns when the deadline is genuinely hit. No waiter task is
+    created, so the deadline path cannot leave a cancelled task pending.
     """
     if proc.returncode is not None:
         return
-    with contextlib.suppress(ProcessLookupError):
+    try:
         proc.kill()
-    reap = asyncio.ensure_future(proc.wait())
+    except ProcessLookupError:
+        pass  # exited between the check and the signal; the poll below sees it
+    except Exception as e:
+        st.log_error(f"Audit: killing child pid {proc.pid} failed", e)
+    started = time.monotonic()
+    deadline = started + _TERMINATE_WAIT_S
     cancelled = False
-    deadline = time.monotonic() + _TERMINATE_WAIT_S
-    while not reap.done():
+    while proc.returncode is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            st.log_error(f"Audit: child pid {proc.pid} not reaped within {_TERMINATE_WAIT_S}s")
-            reap.cancel()
+            st.log.warning("Audit: child pid %d not reaped after %.1fs", proc.pid,
+                           time.monotonic() - started)
             break
         try:
-            await asyncio.wait({reap}, timeout=remaining)
+            await asyncio.sleep(min(_TERMINATE_POLL_S, remaining))
         except asyncio.CancelledError:
             cancelled = True
-    if reap.done() and not reap.cancelled() and reap.exception() is not None:
-        st.log_error(f"Audit: reaping child pid {proc.pid} failed", reap.exception())
     if cancelled:
         raise asyncio.CancelledError
 

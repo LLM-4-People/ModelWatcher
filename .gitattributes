@@ -1,0 +1,9 @@
+# Text files are stored and checked out with LF. The project runs on Linux and
+# WSL; CRLF in a source file makes every added line a whitespace error and
+# splits diffs. Images and fonts stay byte-exact.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.woff2 binary
+*.ico binary

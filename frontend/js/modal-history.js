@@ -9,6 +9,10 @@ import { _localDateISO, _updateHistRangeLabel, getHistSince, getHistUntil, setOp
 
 let _sortCol = 'time';
 let _sortDir = 'desc';
+// The sort that produced each cached array. A tab switch or a column hide resets
+// the requested sort without refetching, so the rows can still be in the server
+// order of the previous sort while the header claims time/desc.
+let _rowsSort = { benchmark: null, health: null };
 let _benchmarkHistory = [];
 let _healthTableRows = null;
 let _hasMoreBenchmark = false;
@@ -67,37 +71,37 @@ function _accMessageHTML(h) {
 
 export const BENCH_COLS = [
   {
-    id: 'time', label: 'Time', sort: 'time',
+    id: 'time', label: 'Time', sort: 'time', field: 'ts_epoch',
     tdCls: () => 'text-text-muted',
     cell(h) { return h.timestamp ? new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'; },
   },
   {
-    id: 'ttft', label: 'TTFT', sort: 'ttft', tip: 'ttft',
+    id: 'ttft', label: 'TTFT', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
     tdCls: h => ttftColor(h.ttft_ms),
     cell(h) { return fmtLatency(h.ttft_ms); },
   },
   {
-    id: 'tps', label: 'TPS', sort: 'tps', tip: 'tps',
+    id: 'tps', label: 'TPS', sort: 'tps', field: 'tps', tip: 'tps',
     tdCls: h => tpsColor(h.tps),
     cell(h) { return fmtTps(h.tps); },
   },
   {
-    id: 'stalls', label: 'Stalls', sort: 'stalls', tip: 'stall',
+    id: 'stalls', label: 'Stalls', sort: 'stalls', field: 'stall_count', tip: 'stall',
     tdCls: h => stallColor(h.stall_count),
     cell(h) { return h.stall_count != null ? h.stall_count : '--'; },
   },
   {
-    id: 'p99', label: 'P99\u00a0ITL (raw)', sort: 'p99', tier2: true, tip: 'p99Itl',
+    id: 'p99', label: 'P99\u00a0ITL (raw)', sort: 'p99', field: 'raw_p99_itl_ms', tier2: true, tip: 'p99Itl',
     tdCls: h => p99ItlColor(h.raw_p99_itl_ms),
     cell(h) { return h.raw_p99_itl_ms != null ? fmtLatency(h.raw_p99_itl_ms) : '--'; },
   },
   {
-    id: 'batch', label: 'Batch', sort: 'batch', tier2: true, tip: 'batching',
+    id: 'batch', label: 'Batch', sort: 'batch', field: 'chunk_token_ratio', tier2: true, tip: 'batching',
     tdCls: h => batchingColor(h.chunk_token_ratio),
     cell(h) { return fmtBatching(h.chunk_token_ratio); },
   },
   {
-    id: 'tail', label: 'Tail (eff.)', sort: 'tail', tier2: true, tip: 'itlTailRatio',
+    id: 'tail', label: 'Tail (eff.)', sort: 'tail', field: 'effective_itl_tail_ratio', tier2: true, tip: 'itlTailRatio',
     tdCls: h => tailColor(h.effective_itl_tail_ratio),
     cell(h) { return h.effective_itl_tail_ratio != null ? fmtTail(h.effective_itl_tail_ratio) : '--'; },
   },
@@ -117,12 +121,12 @@ export const BENCH_COLS = [
 
 export const HEALTH_COLS = [
   {
-    id: 'time', label: 'Time', sort: 'time',
+    id: 'time', label: 'Time', sort: 'time', field: 'ts_epoch',
     tdCls: () => 'text-text-muted',
     cell(h) { return h.timestamp ? new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'; },
   },
   {
-    id: 'ttft', label: 'TTFT', sort: 'ttft', tip: 'ttft',
+    id: 'ttft', label: 'TTFT', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
     tdCls: h => ttftColor(h.ttft_ms),
     cell(h) { return fmtLatency(h.ttft_ms); },
   },
@@ -132,6 +136,11 @@ export const HEALTH_COLS = [
     cell: _okCell,
   },
 ];
+
+// Sort id -> record field, derived from the column owner (no second list).
+const _SORT_FIELDS = new Map(
+  [...BENCH_COLS, ...HEALTH_COLS].filter(c => c.sort).map(c => [c.sort, c.field]),
+);
 
 const _BENCH_ACC_SUMMARY = new Set(BENCH_COLS.filter(c => !c.tier2).map(c => c.id));
 const _BENCH_ACC_DETAIL = BENCH_COLS.filter(c => c.tier2);
@@ -361,6 +370,46 @@ export function _sortParam() {
   return `${prefix}${_sortCol}`;
 }
 
+// Newest first, then newest row id: the stable tie-break for equal timestamps,
+// matching the backend's (ts_epoch, id) ordering.
+function _rowTimeDesc(a, b) {
+  const at = a.ts_epoch ?? 0;
+  const bt = b.ts_epoch ?? 0;
+  if (at !== bt) return bt - at;
+  return (Number(b.row_id) || 0) - (Number(a.row_id) || 0);
+}
+
+function _compareRows(field, mul) {
+  return (a, b) => {
+    const av = a[field];
+    const bv = b[field];
+    // Missing values sort last in both directions. SQLite puts NULL last on DESC.
+    if (av == null || bv == null) return av == null ? (bv == null ? _rowTimeDesc(a, b) : 1) : -1;
+    if (av !== bv) return (av < bv ? -1 : 1) * mul;
+    return _rowTimeDesc(a, b);
+  };
+}
+
+// Owner of "are the cached rows in the order the header and the pagination
+// assume?". A tab switch or a column hide resets the requested sort to time/desc
+// without refetching, leaving rows in the previous sort's server order. Returns
+// true when the caller must refetch; a complete page (has_more false) is re-sorted
+// locally, an incomplete one is not, because the next cursor must be a row the
+// server placed last for THIS sort.
+export function _syncHistoryOrder(tab = _historyTab) {
+  _showTier2();  // may reset a sort whose tier-2 column was just hidden
+  const wanted = _sortParam();
+  if (_rowsSort[tab] === wanted) return false;
+  const hasMore = tab === 'health' ? _hasMoreHealth : _hasMoreBenchmark;
+  if (hasMore) return true;
+  const field = _SORT_FIELDS.get(_sortCol);
+  if (!field) return true;
+  const rows = tab === 'health' ? (_healthTableRows || []) : _benchmarkHistory;
+  rows.sort(_compareRows(field, _sortDir === 'desc' ? -1 : 1));
+  _rowsSort[tab] = wanted;
+  return false;
+}
+
 export function _activeHistory() {
   return _historyTab === 'health' ? (_healthTableRows || []) : _benchmarkHistory;
 }
@@ -369,7 +418,9 @@ export function getHistoryTab() { return _historyTab; }
 
 // Tab-switch owner for the sort rule: a tab switch always restarts at
 // time/desc (the previous tab's column may not exist here) and invalidates any
-// in-flight page so a stale response cannot land in the new tab.
+// in-flight page so a stale response cannot land in the new tab. The cached rows
+// keep the sort that produced them in `_rowsSort`; the caller asks
+// `_syncHistoryOrder()` whether it must refetch before rendering them.
 export function _setHistoryTab(tab) {
   _historyTab = tab;
   _sortCol = 'time';
@@ -398,8 +449,16 @@ export function _renderSortedData(preserveScroll = false) {
 }
 
 export function _loadMoreHTML(tag) {
-  if (_sortParam() !== '-time') return '';
   const hasMore = _historyTab === 'health' ? _hasMoreHealth : _hasMoreBenchmark;
+  // The backend rejects a (before, before_id) cursor under a non-time sort: a
+  // sorted view is the latest page, not a paginated walk. Say so instead of
+  // offering a control that cannot work.
+  if (_sortParam() !== '-time') {
+    if (!hasMore) return '';
+    const note = '<span class="text-[10px] text-text-muted">Sorted view shows the latest page &middot; sort by Time \u2193 to load more</span>';
+    if (tag === 'tr') return `<tr class="text-center py-3"><td colspan="${_colSpan()}" class="py-3">${note}</td></tr>`;
+    return `<div class="text-center py-3">${note}</div>`;
+  }
   if (!hasMore) return '';
   const btn = `<button class="chart-view-pill load-more-btn"${_loadingMore ? ' disabled' : ''}>Load more</button>`;
   if (tag === 'tr') return `<tr class="load-more-row"><td colspan="${_colSpan()}" class="text-center py-3">${btn}</td></tr>`;
@@ -480,6 +539,7 @@ export function _fetchInitialHistory(modelId) {
       _benchmarkHistory = data.history || [];
       _hasMoreBenchmark = data.has_more || false;
     }
+    _rowsSort[isHealth ? 'health' : 'benchmark'] = sort;
     _renderSortedData(false);
   }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'HistoryFetch'), e));
 }
@@ -487,12 +547,22 @@ export function _fetchInitialHistory(modelId) {
 export function _loadMoreHistory() {
   if (_loadingMore) return;
   const modelId = _openModelKey;
+  // Only a time/desc walk has a cursor. The backend rejects before/before_id
+  // under any other sort (400), so no request is attempted in that state.
   if (!modelId || _sortParam() !== '-time') return;
   const isHealth = _historyTab === 'health';
+  const tab = isHealth ? 'health' : 'benchmark';
+  // The cursor below is only valid when the cached rows are ordered by the
+  // active sort; otherwise its "last row" is an arbitrary row of the old order.
+  if (_rowsSort[tab] !== _sortParam()) return;
   if (!(isHealth ? _hasMoreHealth : _hasMoreBenchmark)) return;
   const history = _activeHistory();
-  const before = history.length ? history[history.length - 1].ts_epoch : null;
+  const last = history.length ? history[history.length - 1] : null;
+  const before = last ? last.ts_epoch : null;
   if (before == null) return;
+  // Composite cursor: (ts_epoch, id). Legacy/cached rows have no row_id, so the
+  // id half is omitted and the server falls back to the timestamp-only path.
+  const beforeId = last.row_id != null ? last.row_id : null;
   // Same sequence as _fetchInitialHistory: a refetch (new range, sort, or tab)
   // supersedes this page. A stale page must not append rows or touch _hasMore.
   const seq = _histSeq;
@@ -500,7 +570,7 @@ export function _loadMoreHistory() {
   const testType = isHealth ? 'health' : 'benchmark';
   // The page must stay inside the selected range: without since/until the
   // server answers from all history and has_more describes that wider set.
-  fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, getHistSince(), getHistUntil(), null).then(data => {
+  fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, getHistSince(), getHistUntil(), null, beforeId).then(data => {
     if (!data || _openModelKey !== modelId || _histSeq !== seq) { _loadingMore = false; return; }
     const newRows = data.history || [];
     if (isHealth) {
@@ -515,18 +585,59 @@ export function _loadMoreHistory() {
   }).catch(e => { _loadingMore = false; logError(logTag('Modal', '\u2190', 'Error', 'LoadMore'), e); });
 }
 
-export function prependHistoryRecord(record, isHealth, cap) {
-  if (isHealth) {
-    if (_healthTableRows) {
-      _healthTableRows.unshift(record);
-      if (_healthTableRows.length > cap) _healthTableRows.length = cap;
-      if (_historyTab === 'health') _renderSortedData(true);
+// (ts_epoch, row_id) is the identity the backend cursor uses. Cached and live
+// records may lack row_id, so those fall back to (ts_epoch, tps) only: keying on
+// the timestamp alone would drop distinct records that share it.
+function _sameHistoryRow(a, b) {
+  if (a.ts_epoch !== b.ts_epoch) return false;
+  if (a.row_id != null && b.row_id != null) return String(a.row_id) === String(b.row_id);
+  return a.tps === b.tps;
+}
+
+// Keep the newest `cap` rows regardless of the active sort.
+function _capRows(rows, cap) {
+  while (rows.length > cap) {
+    let oldest = 0;
+    for (let i = 1; i < rows.length; i++) {
+      if ((rows[i].ts_epoch ?? 0) < (rows[oldest].ts_epoch ?? 0)) oldest = i;
     }
-  } else {
-    _benchmarkHistory.unshift(record);
-    if (_benchmarkHistory.length > cap) _benchmarkHistory.length = cap;
-    if (_historyTab === 'benchmark') _renderSortedData(true);
+    rows.splice(oldest, 1);
   }
+}
+
+export function prependHistoryRecord(record, isHealth, cap) {
+  const tab = isHealth ? 'health' : 'benchmark';
+  const rows = isHealth ? _healthTableRows : _benchmarkHistory;
+  if (!rows) return;
+  if (rows.some(r => _sameHistoryRow(r, record))) return;
+  // The cached array is ordered by the sort that produced it (`_rowsSort`), which
+  // can trail the header while a new sort's first page is in flight.
+  const active = _historyTab === tab;
+  const sort = _rowsSort[tab] || (active ? _sortParam() : '-time');
+  const desc = sort.startsWith('-');
+  const field = _SORT_FIELDS.get(desc ? sort.slice(1) : sort);
+  const value = field ? record[field] : null;
+  const timeOrdered = sort === '-time' || sort === 'time';
+  if (field == null || value == null) {
+    if (!timeOrdered) {
+      // A row without the sorted column cannot be placed without guessing.
+      if (active) {
+        if (_openModelKey) _fetchInitialHistory(_openModelKey);
+        return;
+      }
+      // Hidden tab: its cached order is no longer trustworthy; force a refetch
+      // the next time the tab is opened.
+      _rowsSort[tab] = null;
+    }
+    rows.unshift(record);
+  } else {
+    const cmp = _compareRows(field, desc ? -1 : 1);
+    let idx = rows.findIndex(r => cmp(r, record) > 0);
+    if (idx < 0) idx = rows.length;
+    rows.splice(idx, 0, record);
+  }
+  _capRows(rows, cap);
+  if (active) _renderSortedData(true);
 }
 
 export function resetHistoryState() {
@@ -543,6 +654,7 @@ export function resetHistoryState() {
   _collapsedDays.clear();
   _sortCol = 'time';
   _sortDir = 'desc';
+  _rowsSort = { benchmark: null, health: null };
   _histSeq = 0;
 }
 
@@ -554,4 +666,5 @@ export function resetHistoryForOpen() {
   _loadingMore = false;
   _historyTab = 'benchmark';
   _tier2Visible = null;
+  _rowsSort = { benchmark: null, health: null };
 }

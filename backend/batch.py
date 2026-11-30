@@ -27,6 +27,14 @@ class FlushSnapshot:
     side effect would replay it, so a flush commits at exactly the point where
     replay stops being safe: BroadcastBatcher right after its broadcast,
     WriteBatcher right after its transaction commits.
+
+    "Delivered" is not the same as "arrived exactly once". BroadcastBatcher's
+    broadcast fans out concurrently, so a cancellation mid-fan-out can deliver
+    to a subset and still restore the snapshot; the re-flush then delivers the
+    same records again. Result batches are therefore **at-least-once**, which
+    is safe because the payload is an idempotent latest-state batch. Work that
+    must not repeat (notification dispatch) is placed after ``commit()`` and is
+    consequently **at-most-once**.
     """
 
     def __init__(self, take: Callable[[], Any], restore: Callable[[Any], None]):
@@ -72,7 +80,15 @@ class PeriodicBatcher:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-        await self.flush()
+        flushed = await self.flush()
+        if flushed is False:
+            _log.error(
+                "%s: final flush failed; %d item(s) retained for retry",
+                type(self).__name__, self.buffered_count(),
+            )
+
+    async def flush(self):
+        raise NotImplementedError
 
     async def _flush_loop(self):
         while True:
@@ -85,8 +101,9 @@ class PeriodicBatcher:
                 _log.error("%s loop error: %s", type(self).__name__, e, exc_info=True)
                 await asyncio.sleep(self._flush_interval)
 
-    async def flush(self):
-        raise NotImplementedError
+    def buffered_count(self) -> int:
+        """Items still buffered (subclasses that can report it override this)."""
+        return 0
 
     def flush_snapshot(self, take: Callable[[], Any], restore: Callable[[Any], None]) -> FlushSnapshot:
         """Claim the buffer for one flush, restoring it if that flush raises.

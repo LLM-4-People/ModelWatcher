@@ -14,7 +14,9 @@ Titles are cached in memory and exposed via /api/providers.
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import re
+import socket
 import time
 from io import BytesIO
 from pathlib import Path
@@ -37,6 +39,111 @@ _LOGO_SIZE = 32
 _MATTE_COLOR = (255, 255, 255)
 _ICON_EXTS = (".svg", ".png")
 _UNSAFE_SLUG_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+
+# Outbound policy: every GET in this module (homepage, icon, every redirect
+# hop) passes through _validate_outbound_url() first.
+_OUTBOUND_SCHEMES = frozenset(("http", "https"))
+_MAX_REDIRECTS = 3
+_REDIRECT_CODES = frozenset((301, 302, 303, 307, 308))
+# Leading labels that name an API endpoint rather than the organisation's
+# site: "api.foo.co.uk" and "www.foo.co.uk" are the same web property.
+_ENDPOINT_LABELS = frozenset(("api", "www"))
+_SLUG_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$")
+_SLUG_CHARS_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+
+def _host_scope(host: str) -> str:
+    """Normalize a host to its web-property scope.
+
+    Lowercases, drops a trailing root dot, and removes ONE leading ``api.`` or
+    ``www.`` label (``api.foo.co.uk`` and ``www.foo.co.uk`` both scope to
+    ``foo.co.uk``). Every other label is kept, so ``inference.api.novita.ai``
+    stays itself - the scope is a property, not a registrable-domain guess.
+    """
+    labels = host.lower().rstrip(".").split(".")
+    if len(labels) > 2 and labels[0] in _ENDPOINT_LABELS:
+        labels = labels[1:]
+    return ".".join(labels)
+
+
+def _resolve_addresses(host: str) -> list[str]:
+    """Every address a hostname resolves to (both families). Raises on failure."""
+    infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    return [info[4][0] for info in infos]
+
+
+def _address_is_public(address: str) -> bool:
+    """Whether one resolved address is a global unicast address.
+
+    ``ipaddress.is_global`` rejects loopback, RFC1918, link-local (including
+    the 169.254.169.254 metadata service), CGNAT, multicast, reserved and the
+    unspecified address. IPv4-mapped IPv6 forms are unwrapped and checked as
+    the IPv4 address they carry, so ``::ffff:127.0.0.1`` cannot slip through
+    and IPv6 loopback/link-local are rejected by the same rule.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return False
+    if getattr(ip, "is_site_local", False):
+        return False
+    return ip.is_global
+
+
+def _validate_outbound_url(url: str, allowed_hosts) -> str | None:
+    """The single outbound-request policy for this module.
+
+    Returns ``None`` when the URL may be fetched, otherwise a short reason.
+
+    Rules:
+    1. Absolute ``http``/``https`` URL only - ``file:``, ``ftp:``, ``data:``,
+       ``javascript:`` and relative forms are rejected. No userinfo, because
+       ``http://trusted@10.0.0.1/`` would otherwise pass a host-scope check.
+    2. The host must stay in scope: its ``_host_scope()`` must equal, or be a
+       subdomain of, one of ``allowed_hosts`` (the provider's own homepage/API/
+       declared URLs), so ``app.umans.ai`` follows from ``umans.ai`` but
+       ``example.com.evil.net`` does not. Every redirect hop re-checks this.
+    3. Every address the hostname resolves to must be public. Resolution
+       failure is a rejection (fail closed) - a name that does not resolve
+       cannot be fetched anyway, and rebinding to an internal address is the
+       attack this rule exists to stop.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "unparseable url"
+    if parsed.scheme.lower() not in _OUTBOUND_SCHEMES:
+        return f"scheme {parsed.scheme or '(none)'} not allowed"
+    if parsed.username or parsed.password:
+        return "userinfo not allowed"
+    host = parsed.hostname
+    if not host:
+        return "no host"
+    scope = _host_scope(host)
+    if not scope:
+        return "no host"
+    # Same web property: the host itself, or a subdomain of one. ``app.umans.ai``
+    # stays inside ``umans.ai`` (the documented homepage-redirect case) while
+    # ``example.com.evil.net`` does not.
+    allowed_scopes = {_host_scope(h) for h in allowed_hosts if h}
+    if not any(scope == s or scope.endswith("." + s) for s in allowed_scopes):
+        return f"host {scope} outside provider scope"
+    try:
+        addresses = _resolve_addresses(host)
+    except (OSError, UnicodeError):
+        return f"host {host} does not resolve"
+    if not addresses:
+        return f"host {host} does not resolve"
+    for address in addresses:
+        if not _address_is_public(address):
+            return f"host {host} resolves to a non-public address"
+    return None
 
 
 def _provider_slug(provider_name: str) -> str:
@@ -82,24 +189,24 @@ _TITLE_RE = re.compile(r'<title[^>]*>(.*?)</title>', re.IGNORECASE | re.DOTALL)
 
 
 def root_url(base_url: str) -> str:
-    """Extract scheme + registered domain from a URL, stripping subdomains and path.
+    """Extract the provider's web-property URL from an API URL.
 
-    Takes the last 2 netloc parts (domain + TLD), which works for all
-    common domain structures but fails on multi-part TLDs (e.g. .co.uk).
-    No current provider uses a multi-part TLD.
+    Drops only a leading ``api.``/``www.`` label (via ``_host_scope``) instead
+    of discarding everything left of the last two labels, so multi-part public
+    suffixes keep their owner: ``https://api.foo.co.uk/v1`` → ``https://foo.co.uk``.
+    Deeper subdomains are preserved (``inference.api.novita.ai`` is its own
+    host); callers that need a shared scope compare ``_host_scope`` values.
 
     Examples: https://api.deepseek.com/v1 → https://deepseek.com
               https://nano-gpt.com/api/v1 → https://nano-gpt.com
-              https://inference.api.novita.ai/v3 → https://novita.ai
+              https://api.foo.co.uk/v1 → https://foo.co.uk
     """
     # Defense-in-depth: config.py normalizes scheme at load, but root_url()
     # may be called from other paths that skip that normalization.
     if "://" not in base_url:
         base_url = f"https://{base_url}"
     parsed = urlparse(base_url)
-    parts = parsed.netloc.split(".")
-    domain = ".".join(parts[-2:]) if len(parts) > 2 else parsed.netloc
-    return f"{parsed.scheme}://{domain}"
+    return f"{parsed.scheme}://{_host_scope(parsed.netloc)}"
 
 
 def _is_svg(content: bytes) -> bool:
@@ -226,31 +333,73 @@ def _extract_icon_url(html: str, base_url: str) -> str | None:
     return candidates[0][1]
 
 
-async def _fetch_homepage(client: httpx.AsyncClient, domain: str, timeout: httpx.Timeout) -> tuple[str | None, str | None]:
+class _Fetched:
+    """A bounded response body plus the few headers this module reads."""
+
+    __slots__ = ("content", "headers", "status_code", "url")
+
+    def __init__(self, status_code: int, headers: dict, content: bytes, url: str):
+        self.status_code = status_code
+        self.headers = headers
+        self.content = content
+        self.url = url
+
+
+async def _fetch_bounded(client, url: str, allowed_hosts, timeout, max_bytes: int,
+                         headers: dict | None = None) -> tuple[_Fetched | None, str | None]:
+    """GET ``url`` following redirects manually, validating every hop.
+
+    ``_validate_outbound_url`` runs before each request, so a redirect to a
+    rejected address is never fetched. The body is read in chunks and cut at
+    ``max_bytes`` while streaming - the full response is never buffered first.
+
+    Returns ``(response, None)`` or ``(None, reason)``.
+    """
+    current = url
+    for _hop in range(_MAX_REDIRECTS + 1):
+        reason = await asyncio.to_thread(_validate_outbound_url, current, allowed_hosts)
+        if reason:
+            st.log.debug("Favicon: refused %s - %s", current, reason)
+            return None, reason
+        async with client.stream("GET", current, timeout=timeout, headers=headers or {},
+                                 follow_redirects=False) as resp:
+            if resp.status_code in _REDIRECT_CODES:
+                location = resp.headers.get("location") or ""
+                if not location:
+                    return None, "redirect without location"
+                current = urljoin(current, location)
+                continue
+            body = bytearray()
+            async for chunk in resp.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    return None, "body exceeds size cap"
+            return _Fetched(resp.status_code, dict(resp.headers), bytes(body), current), None
+    return None, "too many redirects"
+
+
+async def _fetch_homepage(client: httpx.AsyncClient, domain: str, timeout: httpx.Timeout,
+                          allowed_hosts) -> tuple[str | None, str | None]:
     """Fetch the homepage HTML at domain. Returns (html, final_url).
 
-    final_url is the URL after all redirects - may be on a different host than
-    domain (e.g. umans.ai → app.umans.ai). Used by _fetch_icon to fetch the
-    favicon from the redirected host instead of the original.
-
-    When the page exceeds _MAX_HTML_BYTES, truncates to that limit rather than
-    discarding entirely - the <head> section with favicon links and <title> is
-    almost always near the top of the HTML.
+    final_url is the URL after the validated redirect chain - may be a
+    different host inside the provider's scope (e.g. umans.ai → app.umans.ai).
+    Every hop passes ``_validate_outbound_url``, so the homepage can never be
+    followed to an internal or third-party address. The body is streamed and
+    cut at _MAX_HTML_BYTES; a page larger than that is treated as no homepage.
     """
     try:
-        resp = await client.get(domain, timeout=timeout, follow_redirects=True,
-                                headers={"Accept": "text/html"})
+        resp, reason = await _fetch_bounded(client, domain, allowed_hosts, timeout, _MAX_HTML_BYTES,
+                                            headers={"Accept": "text/html"})
+        if resp is None:
+            st.log.debug("Favicon: homepage %s refused - %s", domain, reason)
+            return None, None
         if resp.status_code != 200:
             return None, None
         ct = (resp.headers.get("content-type", "") or "").lower()
         if "html" not in ct:
             return None, None
-        final_url = str(resp.url)
-        if len(resp.content) > _MAX_HTML_BYTES:
-            st.log.debug("Favicon: homepage too large (%d bytes), truncating to %d for head parse",
-                         len(resp.content), _MAX_HTML_BYTES)
-            return resp.content[:_MAX_HTML_BYTES].decode("utf-8", errors="replace"), final_url
-        return resp.text, final_url
+        return resp.content.decode("utf-8", errors="replace"), resp.url
     except Exception as e:
         st.log_error(f"Favicon: homepage fetch failed for {domain}", e)
         return None, None
@@ -280,24 +429,30 @@ def _looks_like_icon(resp: httpx.Response) -> bool:
 
 
 async def _fetch_icon(client: httpx.AsyncClient, domain: str, timeout: httpx.Timeout,
-                      provider_name: str) -> tuple[httpx.Response | None, str | None, str | None]:
+                      provider_name: str, allowed_hosts) -> tuple[_Fetched | None, str | None, str | None]:
     """Fetch homepage for title, then try HTML <link rel="icon">, then /favicon.ico.
 
     Returns (response, url, title). When no icon is found, response and url are None
     but title may still be present. The homepage is always fetched for the page title.
 
-    If the homepage redirects to a different host (e.g. umans.ai → app.umans.ai),
-    the favicon is fetched from the redirected host, not the original domain.
+    Every request - homepage, discovered icon, fallback icon, and each redirect
+    hop - is validated against ``allowed_hosts`` before it is made, and bodies
+    are streamed under ``_MAX_ICON_BYTES`` / ``_MAX_HTML_BYTES``.
+
+    If the homepage redirects to a different host inside the provider's scope
+    (e.g. umans.ai → app.umans.ai), the favicon is fetched from the redirected
+    host, not the original domain.
 
     Icon URLs are extracted from the homepage HTML first (no extra discovery
     request - we already have the HTML). /favicon.ico is tried as a fallback
     only when no <link rel="icon"> tags are found or the extracted URL fails.
     """
-    homepage, final_url = await _fetch_homepage(client, domain, timeout)
+    homepage, final_url = await _fetch_homepage(client, domain, timeout, allowed_hosts)
     title = _extract_title(homepage) if homepage else None
 
     # Use the redirected host for favicon fetching - static assets live on the
-    # final host, which may differ from the root_url() derived domain.
+    # final host, which may differ from the root_url() derived domain. It stays
+    # inside allowed_hosts by construction (that hop was validated).
     if final_url:
         parsed_final = urlparse(final_url)
         base_domain = f"{parsed_final.scheme}://{parsed_final.netloc}"
@@ -311,24 +466,82 @@ async def _fetch_icon(client: httpx.AsyncClient, domain: str, timeout: httpx.Tim
         icon_url = _extract_icon_url(homepage, base_domain)
         if icon_url and icon_url not in tried:
             tried.add(icon_url)
-            resp = await client.get(icon_url, timeout=timeout, follow_redirects=True)
-            if _looks_like_icon(resp):
+            resp, reason = await _fetch_bounded(client, icon_url, allowed_hosts, timeout, _MAX_ICON_BYTES)
+            if resp is not None and _looks_like_icon(resp):
                 return resp, icon_url, title
-            st.log.debug("Favicon: %s - HTML <link rel=icon> %s returned %d ct=%s",
-                         provider_name, icon_url, resp.status_code,
-                         resp.headers.get("content-type", "") or "empty")
+            st.log.debug("Favicon: %s - HTML <link rel=icon> %s not usable (%s)",
+                         provider_name, icon_url,
+                         reason or f"{resp.status_code} ct={resp.headers.get('content-type', '') or 'empty'}")
 
     # Fall back to the standard /favicon.ico convention
     icon_url = f"{base_domain}/favicon.ico"
     if icon_url not in tried:
-        resp = await client.get(icon_url, timeout=timeout, follow_redirects=True)
-        if _looks_like_icon(resp):
+        resp, reason = await _fetch_bounded(client, icon_url, allowed_hosts, timeout, _MAX_ICON_BYTES)
+        if resp is not None and _looks_like_icon(resp):
             return resp, icon_url, title
-        st.log.debug("Favicon: %s - /favicon.ico returned %d ct=%s",
-                     provider_name, resp.status_code, resp.headers.get("content-type", "") or "empty")
+        st.log.debug("Favicon: %s - /favicon.ico not usable (%s)", provider_name,
+                     reason or f"{resp.status_code} ct={resp.headers.get('content-type', '') or 'empty'}")
 
     st.log.debug("Favicon: %s - no favicon found", provider_name)
     return None, None, title
+
+
+def _declared_hosts(provider_name: str, base_url: str) -> set[str]:
+    """Every host scope this provider declared in models.yaml, plus base_url."""
+    hosts = {_host_scope(urlparse(base_url).netloc or base_url)}
+    for provider in st.models_cfg.get("providers", []):
+        if provider.get("name") != provider_name:
+            continue
+        for key in ("api_url", "provider_url", "models_url", "model_info_url"):
+            value = provider.get(key)
+            if isinstance(value, str) and value:
+                hosts.add(_host_scope(urlparse(value).netloc))
+        for model in provider.get("models", []):
+            value = model.get("api_url") if isinstance(model, dict) else None
+            if isinstance(value, str) and value:
+                hosts.add(_host_scope(urlparse(value).netloc))
+    hosts.discard("")
+    return hosts
+
+
+def prune_orphan_favicons(valid_provider_names) -> int:
+    """Delete cached icons (and logo-cache entries) for providers that are gone.
+
+    A provider rename or removal deletes its DB row but used to leave the file
+    behind forever. Only files matching this module's own
+    ``<slug>-<8 hex>.<svg|png>`` naming are candidates, and a candidate is kept
+    when its slug still belongs to a configured provider - unrelated files in
+    the directory are never touched. Returns the number of files deleted.
+    """
+    valid_slugs = {_provider_slug(name) for name in valid_provider_names if name}
+    root = FAVICON_DIR.resolve()
+    removed = 0
+    try:
+        entries = list(FAVICON_DIR.iterdir())
+    except OSError as e:
+        st.log_error("Favicon: cannot list cache directory for pruning", e)
+        return 0
+    for path in entries:
+        if not path.is_file() or path.suffix.lower() not in _ICON_EXTS:
+            continue
+        stem = path.stem  # the slug IS the whole stem, hash suffix included
+        if not _SLUG_SUFFIX_RE.search(stem) or not _SLUG_CHARS_RE.match(stem):
+            continue
+        if stem in valid_slugs:
+            continue
+        try:
+            if path.resolve().parent != root:
+                continue
+            path.unlink(missing_ok=True)
+            removed += 1
+        except OSError as e:
+            st.log_error(f"Favicon: cannot remove orphan icon {path.name}", e)
+    for name in list(_logo_data_cache):
+        if name not in set(valid_provider_names):
+            _logo_data_cache.pop(name, None)
+    if removed:
+        st.log.info("Favicon: pruned %d orphan icon(s)", removed)
+    return removed
 
 
 def _client_and_domain(base_url: str) -> tuple[httpx.AsyncClient, str, httpx.Timeout]:
@@ -356,8 +569,9 @@ async def fetch_provider_favicon(provider_name: str, base_url: str) -> str | Non
     """
     try:
         client, domain, timeout = _client_and_domain(base_url)
+        allowed_hosts = _declared_hosts(provider_name, base_url)
 
-        resp, icon_url, title = await _fetch_icon(client, domain, timeout, provider_name)
+        resp, icon_url, title = await _fetch_icon(client, domain, timeout, provider_name, allowed_hosts)
 
         if resp is None:
             await _save_title(provider_name, base_url, title, mark_fetched=True)
@@ -413,6 +627,9 @@ async def fetch_all_favicons():
     """Fetch favicons for providers with stale or missing metadata."""
     try:
         providers = st.models_cfg.get("providers", [])
+        # Providers removed or renamed since the last run leave their icon file
+        # and logo-cache entry behind; prune them against the current registry.
+        await asyncio.to_thread(prune_orphan_favicons, [p.get("name", "") for p in providers])
         stale_providers = await asyncio.to_thread(db.providers_needing_fetch, st.c.provider_fetch_ttl)
         stale_set = set(stale_providers)
         favicon_tasks = []
@@ -462,7 +679,8 @@ async def _fetch_provider_title(provider_name: str, base_url: str) -> None:
     """Fetch and cache the page title for a provider."""
     try:
         client, domain, timeout = _client_and_domain(base_url)
-        homepage, _ = await _fetch_homepage(client, domain, timeout)
+        homepage, _ = await _fetch_homepage(client, domain, timeout,
+                                            _declared_hosts(provider_name, base_url))
         title = _extract_title(homepage) if homepage else None
         await asyncio.to_thread(db.upsert_provider, provider_name,
                                 page_title=title,

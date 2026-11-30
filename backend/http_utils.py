@@ -14,8 +14,11 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
-# Client-controlled rate-limit keys (IPs) must not accumulate forever.
-RATE_LIMIT_MAX_KEYS = 10_000
+# Client-controlled rate-limit keys (IPs) must not accumulate forever. Ten
+# floats per entry costs ~0.5 MB per dict at this bound, so the five per-IP
+# dicts stay near 2.5 MB under a distinct-IP flood. Hot keys are kept by the
+# LRU order, not by the size of the bound.
+RATE_LIMIT_MAX_KEYS = 1_000
 
 # Bucket-wide limits use this key. They are stored outside the per-key dict so a
 # flood of distinct client keys can never evict the shared bucket.
@@ -73,18 +76,48 @@ def error_response(message: str, status_code: int = 400) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status_code)
 
 
-def etag_response(request: Request, data=None, *, body=None, etag=None) -> Response:
+def accepts_gzip(request: Request) -> bool:
+    """True when the client accepts gzip (``gzip;q=0`` explicitly declines it)."""
+    for part in request.headers.get("accept-encoding", "").split(","):
+        coding, _, params = part.partition(";")
+        if coding.strip().lower() != "gzip":
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            name, _, value = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        return q > 0
+    return False
+
+
+def etag_response(request: Request, data=None, *, body=None, etag=None,
+                  gzip_body: bytes | None = None) -> Response:
     """Return a JSON response with an ETag, or 304 when If-None-Match matches.
 
     Simple usage: ``etag_response(request, data_dict)``
     Cached usage: ``etag_response(request, body=bytes, etag=string)``
+    Pre-compressed usage: ``etag_response(request, body=..., etag=..., gzip_body=...)``
+    -- ``gzip_body`` lets a cache owner serve bytes compressed once instead of
+    paying GZipMiddleware's compression on every request. The ETag always
+    describes the identity entity, so ``If-None-Match`` works for both codings.
     """
     if body is None:
         body = orjson.dumps(data)
     if etag is None:
         etag = compute_etag(body)
     if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag})
+        vary = {"Vary": "Accept-Encoding"} if gzip_body is not None else {}
+        return Response(status_code=304, headers={"ETag": etag, **vary})
+    if gzip_body is not None and accepts_gzip(request):
+        return Response(content=gzip_body, media_type="application/json",
+                        headers={"ETag": etag, "Content-Encoding": "gzip",
+                                 "Vary": "Accept-Encoding"})
+    # Identity: GZipMiddleware adds Vary itself when it negotiates a large body,
+    # so setting it here would duplicate the header.
     return Response(content=body, media_type="application/json", headers={"ETag": etag})
 
 

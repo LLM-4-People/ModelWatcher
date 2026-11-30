@@ -12,10 +12,12 @@ informational only - they do not affect model status.
 
 import asyncio
 import json
+import math
 import time
 
 import backend.state as st
-from backend.state import log_error, parse_fingerprint
+from backend.security import safe_url
+from backend.state import MAX_PROBE_META_LEN, log_error, parse_fingerprint
 
 _VISION_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAIAAACRXR/mAAACh0lEQVR4nO2WPWvyUBSAb8TFoVWKtGNHhYJCSmoMWCxqBd0cRIqCP8AWRUQcXEs7ZOwg/gJRQXAKloKD34KKdLFUEBdXP7CI2vMOF0KhCl544X2H+0znnHvPzZPkBMIAAPr/UPxrgd1QLRKoFglUiwSqRQLVImGHlkql8nq9cur3+1UqFUIoGAxms1lcNBqNkUgEx+FwOJfL+Xw+q9VqtVoFQdBqtQghSZI8Hg/e8/7+fnV1td1uD/WCX6jVaoPBsNlsAOD7+5vnebVaDQCpVCoWiwHAbDZjWdZsNuP9PM9PJhO5PZ1OJ5NJHLvd7nK5DAAOh6NWq/2+1j52v0SWZVutFkKo2+0aDAZcFASh3W4jhOr1usvlWi6Xq9VqvV4vl8uzszP5Jl9eXkKhEE5FUYzH4/l8/vz8nOf5Qx/VvtlyOp2SJCGEJElyOp24eHFxMRwOAaBarVoslsvLy06n0+12OY6TG4vFIsdxp6enONXpdCaTKRKJPD09He60V+v29vb19RUh9Pb2ZrfbcZFhGL1ePxgMms2m2WwWBKFerzcajevra7lRFMVoNPrzqNlsplQqF4vFX9A6OTlRKBTj8RghdHx8LNcFQWg2m19fX0dHR7KWxWLBq41GQ6PR6HQ6eX+lUplOp6lU6uHhgUhr98gDwOPjYyAQeH5+lisAUCqVbDbb/f09/hpYlr25uZEbPR4PHnDMer3mOO7z8xMvFQqFw0d+r1av12MYpt/v/9Saz+dKpTKTyeDU7Xbf3d3h+OPjg+f5n+eIophIJHA8Go30ev1isThQiwH6L384VIsEqkUC1SKBapFAtUigWiRQLRKoFglUiwSqRQLVIoFqkUC1SKBaJPwBQwUAFsynccUAAAAASUVORK5CYII="
 
@@ -106,7 +108,7 @@ async def _probe_request(client, url: str, headers: dict, body: dict, timeout: f
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        log_error(f"Probe request failed for {url}", e)
+        log_error(f"Probe request failed for {safe_url(url)}", e)
         return None, None
 
 
@@ -121,6 +123,47 @@ def _probe_failure_reason(statuses: list[int]) -> str:
     return "no probe responses"
 
 
+def _inspectable_payload(resp: object, is_anthropic: bool) -> bool:
+    """Whether a parsed 200 body has a shape the capability parsers can read.
+
+    A degenerate payload (``{}``, ``{"choices": []}``, ``{"choices": [{}]}``)
+    proves nothing: returning ``False`` for it would turn a broken proxy into a
+    negative capability verdict and overwrite a declared capability. Only a
+    real message/content shape may yield ``False``.
+    """
+    if not isinstance(resp, dict):
+        return False
+    if is_anthropic:
+        return isinstance(resp.get("content"), list)
+    choices = resp.get("choices")
+    return (
+        isinstance(choices, list)
+        and bool(choices)
+        and isinstance(choices[0], dict)
+        and isinstance(choices[0].get("message"), dict)
+    )
+
+
+def _reasoning_text_observed(value: object) -> bool:
+    """A reasoning field is evidence only when it carries visible text."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _reasoning_tokens_observed(value: object) -> bool:
+    """A reasoning-token count is evidence only when it is a positive finite number."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _cap_meta(value: str) -> str:
+    """Bound one provider-controlled metadata string at extraction time."""
+    return value[:MAX_PROBE_META_LEN]
+
+
 def _response_exposes_reasoning_fields(resp: dict, is_anthropic: bool) -> bool:
     """Whether a parsed response has the shape needed for a thinking verdict.
 
@@ -128,18 +171,7 @@ def _response_exposes_reasoning_fields(resp: dict, is_anthropic: bool) -> bool:
     no reasoning field. A response without an inspectable message/content
     shape proves nothing and must leave thinking undecided (``None``).
     """
-    if not isinstance(resp, dict):
-        return False
-    if is_anthropic:
-        content = resp.get("content")
-        return isinstance(content, list) and any(
-            isinstance(block, dict) and block.get("type") in ("text", "thinking")
-            for block in content
-        )
-    choices = resp.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        return isinstance(choices[0].get("message"), dict)
-    return False
+    return _inspectable_payload(resp, is_anthropic)
 
 
 async def _probe_tools(client, base_url: str, headers: dict, model_id: str,
@@ -169,6 +201,8 @@ async def _probe_tools(client, base_url: str, headers: dict, model_id: str,
         resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
     if resp is None:
         return None, None, status
+    if not _inspectable_payload(resp, is_anthropic):
+        return None, resp, status
     if is_anthropic:
         content = resp.get("content", [])
         for block in content:
@@ -243,6 +277,8 @@ async def _probe_vision(client, base_url: str, headers: dict, model_id: str,
         resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
     if resp is None:
         return None, None, status
+    if not _inspectable_payload(resp, is_anthropic):
+        return None, resp, status
     text = _vision_response_text(resp, is_anthropic)
     if _VISION_SECRET.lower() in text:
         return True, resp, status
@@ -288,6 +324,8 @@ async def _probe_json_mode(client, base_url: str, headers: dict, model_id: str,
         if status is not None and 400 <= status < 500:
             return False, None, status
         return None, None, status
+    if not _inspectable_payload(resp, is_anthropic):
+        return None, resp, status
     if is_anthropic:
         blocks = resp.get("content", [])
         has_tool = any(b.get("type") == "tool_use" for b in blocks if isinstance(b, dict))
@@ -301,7 +339,7 @@ async def _probe_json_mode(client, base_url: str, headers: dict, model_id: str,
 
 
 def _detect_reasoning(resp: dict, is_anthropic: bool = False) -> str | None:
-    if not isinstance(resp, dict):
+    if not _inspectable_payload(resp, is_anthropic):
         return None
     if is_anthropic:
         content = resp.get("content", [])
@@ -309,18 +347,15 @@ def _detect_reasoning(resp: dict, is_anthropic: bool = False) -> str | None:
             if isinstance(block, dict) and block.get("type") == "thinking":
                 return "thinking_block"
         return None
-    choices = resp.get("choices")
-    if isinstance(choices, list) and choices:
-        msg = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
-        if isinstance(msg, dict):
-            if msg.get("reasoning") is not None:
-                return "reasoning"
-            if msg.get("reasoning_content") is not None:
-                return "reasoning_content"
+    msg = resp["choices"][0]["message"]
+    if _reasoning_text_observed(msg.get("reasoning")):
+        return "reasoning"
+    if _reasoning_text_observed(msg.get("reasoning_content")):
+        return "reasoning_content"
     usage = resp.get("usage", {})
     if isinstance(usage, dict):
         details = usage.get("completion_tokens_details")
-        if isinstance(details, dict) and details.get("reasoning_tokens"):
+        if isinstance(details, dict) and _reasoning_tokens_observed(details.get("reasoning_tokens")):
             return "hidden"
     return None
 
@@ -362,30 +397,31 @@ def _extract_response_meta(resp: dict, is_anthropic: bool = False) -> dict:
                     meta[key] = v
         model = resp.get("model")
         if isinstance(model, str) and model:
-            meta["response_model"] = model
+            meta["response_model"] = _cap_meta(model)
         return meta
     sf = resp.get("system_fingerprint")
     if isinstance(sf, str) and sf:
-        meta["system_fingerprint"] = sf
+        meta["system_fingerprint"] = _cap_meta(sf)
     model = resp.get("model")
     if isinstance(model, str) and model:
-        meta["response_model"] = model
+        meta["response_model"] = _cap_meta(model)
     choices = resp.get("choices")
     if isinstance(choices, list) and choices:
         c0 = choices[0]
         if isinstance(c0, dict):
             fr = c0.get("finish_reason")
             if isinstance(fr, str):
-                meta["finish_reason"] = fr
+                meta["finish_reason"] = _cap_meta(fr)
             msg = c0.get("message", {})
             if isinstance(msg, dict):
-                # Mirror _detect_reasoning: a key that is present but null/empty
-                # observed nothing. Presence alone must not assert reasoning.
+                # Mirror _detect_reasoning: a key that is present but null,
+                # empty, whitespace, or non-string observed nothing. Presence
+                # alone must not assert reasoning.
                 reasoning = msg.get("reasoning")
                 reasoning_content = msg.get("reasoning_content")
-                if isinstance(reasoning, str) and reasoning:
+                if _reasoning_text_observed(reasoning):
                     meta["reasoning_field"] = "reasoning"
-                elif isinstance(reasoning_content, str) and reasoning_content:
+                elif _reasoning_text_observed(reasoning_content):
                     meta["reasoning_field"] = "reasoning_content"
     usage = resp.get("usage", {})
     if isinstance(usage, dict):

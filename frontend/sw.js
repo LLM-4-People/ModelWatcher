@@ -51,7 +51,7 @@ self.addEventListener('pushsubscriptionchange', (e) => {
   const oldSub = e.oldSubscription;
   let vapidKey = oldSub?.options?.applicationServerKey;
   e.waitUntil(
-    (vapidKey ? Promise.resolve(vapidKey) : fetch('/api/vapid-key').then(r => r.json()).then(d => d.public_key).catch(() => null)).then(key => {
+    (vapidKey ? Promise.resolve(vapidKey) : fetch('/api/vapid-key').then(r => r.json()).then(d => d.public_key).catch((err) => { console.error('[SW] VAPID key fetch failed', err); return null; })).then(key => {
       if (!key) return;
       return self.registration.pushManager.subscribe({
         userVisibleOnly: true,
@@ -72,7 +72,7 @@ self.addEventListener('pushsubscriptionchange', (e) => {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ ...newSub.toJSON(), client_id, prefs }),
-              }).catch(() => {}));
+              }).catch((err) => { console.error('[SW] resubscribe POST failed', err); }));
             };
             ch.port1.start();
             c.postMessage({ type: 'sw_needs_prefs' }, [ch.port2]);

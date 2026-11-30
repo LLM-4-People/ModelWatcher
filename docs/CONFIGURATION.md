@@ -116,6 +116,7 @@ app:
 |-------|------|---------|-------------|
 | `enabled` | bool | (required) | Enables capability detection probes. |
 | `interval` | int | (required) | How often to probe in seconds. |
+| `retry_backoff` | int | (required) | Seconds after a **failed** probe before it is retried. A returned failure (the probe ran and parsed no response) is scheduled one backoff later; a crash that produces no result leaves the schedule untouched. Default `900`. |
 | `max_tokens` | int | (required) | Token budget for each probe request (reasoning models need more). |
 
 Probes detect: vision, tools, structured output, cache support, and thinking/reasoning capability. Probe timeout uses `testing.timeout`.

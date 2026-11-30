@@ -329,10 +329,26 @@ export function _dateNavTarget(iso, key) {
 
 /**
  * Pure dismissal rule for the one document-level click listener: a click closes
- * the popover only when it lands outside both the popover and its trigger.
+ * the popover only when it lands outside both the popover and its trigger. The
+ * trigger's subtree counts as inside, because a click on the button's own SVG
+ * (`<rect>`, `<path>`) has the inner element as `target`.
  */
 export function _dateRangeOutsideClickCloses(popover, target, trigger) {
-  return !!popover && !!target && !popover.contains(target) && target !== trigger;
+  if (!popover || !target) return false;
+  if (popover.contains(target)) return false;
+  if (trigger && (target === trigger || (typeof trigger.contains === 'function' && trigger.contains(target)))) return false;
+  return true;
+}
+
+// The trigger is a toggle, not an opener: a second click closes instead of
+// closing and immediately re-opening (which also discarded a half-made range).
+// A different trigger still switches the popover to its own range/target.
+export function _toggleDateRangePicker(anchorEl, dataStartEpoch, target = 'chart') {
+  if (isDateRangePopoverOpen() && _dateRangeTrigger === anchorEl) {
+    _closeDateRangePopover();
+    return;
+  }
+  _openDateRangePicker(anchorEl, dataStartEpoch, target);
 }
 
 export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart') {

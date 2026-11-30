@@ -25,13 +25,31 @@ def _serialize_prefs(prefs) -> str:
     return orjson.dumps(prefs).decode() if isinstance(prefs, dict) else "{}"
 
 
+def _load_prefs(raw) -> dict:
+    """Decode a stored prefs blob, tolerating corruption."""
+    try:
+        value = orjson.loads(raw or "{}")
+    except Exception as e:
+        log_error("Corrupt push prefs JSON in DB, treating as empty", e)
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _merge_prefs(existing, delta: dict) -> dict:
+    """Merge a sanitized prefs delta over the stored dict.
+
+    An omitted or invalid key means "unchanged". Replacing the whole dict made
+    ``{"enabled": "off"}`` sanitize to ``{}`` and silently restore the
+    permissive defaults, re-enabling alerts the subscriber had turned off.
+    """
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged.update(delta)
+    return merged
+
+
 def _row_to_push_sub(row) -> dict:
     d = dict(row)
-    try:
-        d["prefs"] = orjson.loads(d.get("prefs", "{}"))
-    except Exception as e:
-        log_error("Corrupt push prefs JSON in DB, resetting to empty", e)
-        d["prefs"] = {}
+    d["prefs"] = _load_prefs(d.get("prefs", "{}"))
     d["keys"] = {"p256dh": d.pop("p256dh", ""), "auth": d.pop("auth", "")}
     return d
 
@@ -150,12 +168,16 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
                  _serialize_prefs(prefs),
                  created_at, last_active),
             )
-            # Keep only this client's most recently active rows.
+            # Keep only the rows this key material proves it owns. An
+            # unauthenticated subscribe must never trim another subscriber's
+            # rows for a guessed client_id: the scope is (client_id, auth),
+            # exactly like prefs/unsubscribe.
             db._write_conn.execute(
-                "DELETE FROM push_subscriptions WHERE client_id = ? AND endpoint NOT IN ("
-                "SELECT endpoint FROM push_subscriptions WHERE client_id = ? "
+                "DELETE FROM push_subscriptions "
+                "WHERE client_id = ? AND auth = ? AND endpoint NOT IN ("
+                "SELECT endpoint FROM push_subscriptions WHERE client_id = ? AND auth = ? "
                 "ORDER BY last_active DESC, rowid DESC LIMIT ?)",
-                (client_id, client_id, max_per_client),
+                (client_id, auth, client_id, auth, max_per_client),
             )
             total = db._write_conn.execute(
                 "SELECT COUNT(*) FROM push_subscriptions"
@@ -180,35 +202,49 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
     return PUSH_SUBSCRIBE_OK
 
 
-def update_push_sub_prefs(endpoint: str, prefs: dict, last_active: float) -> int:
-    """Update prefs and last_active. Returns number of rows updated."""
-    if db._write_conn is None:
-        return 0
-    with db._write_lock:
-        cursor = db._write_conn.execute(
-            "UPDATE push_subscriptions SET prefs = ?, last_active = ? WHERE endpoint = ?",
-            (_serialize_prefs(prefs), last_active, endpoint),
-        )
-        db._write_conn.commit()
-        return cursor.rowcount
+def update_push_sub_prefs(endpoint: str, prefs_delta: dict, last_active: float) -> int:
+    """Merge a sanitized prefs delta into one row's stored prefs.
 
-
-def update_all_push_sub_prefs_by_client(client_id: str, auth: str, prefs: dict, last_active: float) -> int:
-    """Update prefs and last_active for the subscriptions a client can prove it owns.
-
-    ``auth`` is the subscription's auth secret, so a guessed client_id alone
-    cannot update (or mute) another client's subscriptions.
+    The delta is merged over the stored dict, so an omitted or invalid key
+    means "unchanged" rather than "reset to the permissive default".
     """
     if db._write_conn is None:
         return 0
-    with db._write_lock:
-        cursor = db._write_conn.execute(
-            "UPDATE push_subscriptions SET prefs = ?, last_active = ? "
-            "WHERE client_id = ? AND auth = ?",
-            (_serialize_prefs(prefs), last_active, client_id, auth),
+    with db._write_lock, db._write_transaction() as conn:
+        row = conn.execute(
+            "SELECT prefs FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
+        ).fetchone()
+        if row is None:
+            return 0
+        merged = _merge_prefs(_load_prefs(row[0]), prefs_delta)
+        cursor = conn.execute(
+            "UPDATE push_subscriptions SET prefs = ?, last_active = ? WHERE endpoint = ?",
+            (_serialize_prefs(merged), last_active, endpoint),
         )
-        db._write_conn.commit()
         return cursor.rowcount
+
+
+def update_all_push_sub_prefs_by_client(client_id: str, auth: str, prefs_delta: dict, last_active: float) -> int:
+    """Merge a sanitized prefs delta into every row this client can prove it owns.
+
+    ``auth`` is the subscription's auth secret, so a guessed client_id alone
+    cannot update (or mute) another client's subscriptions. Each row merges over
+    its own stored dict so one global default cannot overwrite a per-tab choice.
+    """
+    if db._write_conn is None:
+        return 0
+    with db._write_lock, db._write_transaction() as conn:
+        rows = conn.execute(
+            "SELECT endpoint, prefs FROM push_subscriptions WHERE client_id = ? AND auth = ?",
+            (client_id, auth),
+        ).fetchall()
+        for endpoint, raw in rows:
+            merged = _merge_prefs(_load_prefs(raw), prefs_delta)
+            conn.execute(
+                "UPDATE push_subscriptions SET prefs = ?, last_active = ? WHERE endpoint = ?",
+                (_serialize_prefs(merged), last_active, endpoint),
+            )
+        return len(rows)
 
 
 def all_push_subs() -> list[dict]:

@@ -1,6 +1,7 @@
 """API route handlers (non-notification) and static file serving."""
 
 import asyncio
+import gzip
 import hashlib
 import math
 import re
@@ -46,6 +47,25 @@ _config_cache: dict = {"raw": None, "etag": None, "expires": 0.0}
 # every poll (including 304s) cost ~5 ms. Keyed by filter shape + cache version.
 _FILTERED_METRICS_MAX = 8
 _filtered_metrics_cache: dict[tuple, tuple[int, bytes, str]] = {}
+# The version whose bodies the filtered cache holds. Version changes are
+# observed here, at the single reader, so writers only signal `dirty`
+# (invalidate_metrics_cache) and never have to remember to clear this cache.
+_filtered_metrics_version = -1
+
+
+def _observe_metrics_version(version: int) -> None:
+    """Drop every filtered body built from a superseded response version."""
+    global _filtered_metrics_version
+    if version != _filtered_metrics_version:
+        _filtered_metrics_cache.clear()
+        _filtered_metrics_version = version
+
+
+def _all_provider_names(data: dict) -> set[str]:
+    """Providers a full metrics body covers: summaries plus model-key prefixes."""
+    names = set(data.get("providers") or ())
+    names.update(k.split("::")[0] for k in data if k != "providers")
+    return names
 
 
 # ── Placeholders ───────────────────────────────────────────────────────────
@@ -75,28 +95,30 @@ def _get_prefix_re(pattern_template: str) -> re.Pattern:
 
 
 _file_version_cache: dict[str, tuple[float, str, float]] = {}
-_static_version_cache: float | None = None
-_asset_fingerprint_cache: str | None = None
+# (tree mtime, fingerprint): the mtime is the cheap change signal, so a
+# long-lived process notices a deploy instead of freezing the SW cache version.
+_asset_fingerprint_cache: tuple[float, str] | None = None
+
+
+def _frontend_tree_mtime() -> float:
+    """Mtime of the most recently modified file in FRONTEND_DIR (live signal)."""
+    try:
+        return max(f.stat().st_mtime for f in st.FRONTEND_DIR.rglob("*") if f.is_file())
+    except (OSError, ValueError):
+        return 0.0
 
 
 def _static_version() -> float:
     """Mtime of the most recently modified file in FRONTEND_DIR."""
-    global _static_version_cache
-    if _static_version_cache is not None:
-        return _static_version_cache
-    try:
-        fp = max(f.stat().st_mtime for f in st.FRONTEND_DIR.rglob("*") if f.is_file())
-    except (OSError, ValueError):
-        fp = 0.0
-    _static_version_cache = fp
-    return fp
+    return _frontend_tree_mtime()
 
 
 def _asset_fingerprint() -> str:
     """Content-hash fingerprint for all frontend assets (sw.js cache versioning)."""
     global _asset_fingerprint_cache
-    if _asset_fingerprint_cache is not None:
-        return _asset_fingerprint_cache
+    mtime = _frontend_tree_mtime()
+    if _asset_fingerprint_cache is not None and _asset_fingerprint_cache[0] == mtime:
+        return _asset_fingerprint_cache[1]
     h = hashlib.sha1()
     for f in sorted(st.FRONTEND_DIR.rglob("*")):
         if not f.is_file():
@@ -109,7 +131,7 @@ def _asset_fingerprint() -> str:
             # fingerprint silently: the asset would keep an old ?v= value.
             st.log.debug("Asset fingerprint skipped %s: %s", f.name, e)
     fp = h.hexdigest()[:16]
-    _asset_fingerprint_cache = fp
+    _asset_fingerprint_cache = (mtime, fp)
     return fp
 
 
@@ -249,7 +271,10 @@ def _replace_placeholders(text: str) -> str:
     text = text.replace(_PLACEHOLDER_DESC, st.c.app_description)
     text = text.replace("__SITE_URL__", site_url)
     # Crawlers require an absolute social-card URL.
-    text = text.replace("__OG_IMAGE_URL__", f"{site_url}{st.c.static_url_prefix}/og-image.jpg")
+    text = text.replace(
+        "__OG_IMAGE_URL__",
+        f"{site_url}{st.c.static_url_prefix}/og-image.jpg?v={_file_version('og-image.jpg')}",
+    )
     return text
 
 
@@ -476,6 +501,9 @@ async def get_metrics(request: Request):
             before, err = _query_float(request, "before")
             if err:
                 return err
+            before_id, err = _query_int(request, "before_id", None, min_value=1, max_value=2**63 - 1)
+            if err:
+                return err
             sort = request.query_params.get("sort")
             if sort:
                 for part in sort.split(","):
@@ -486,7 +514,7 @@ async def get_metrics(request: Request):
             limit, err = _query_int(request, "limit", 50, min_value=1, max_value=MAX_HISTORY_LIMIT)
             if err:
                 return err
-            result = await asyncio.to_thread(build_history_response, model_key, before, limit, test_type, since, until, sort)
+            result = await asyncio.to_thread(build_history_response, model_key, before, limit, test_type, since, until, sort, before_id)
             if isinstance(result, tuple):
                 return JSONResponse(status_code=result[1], content=result[0])
             return orjson_response(result)
@@ -529,11 +557,26 @@ async def get_metrics(request: Request):
                 stripped_body = orjson.dumps(stripped)
                 st.metrics_cache["stripped_raw"] = stripped_body
                 st.metrics_cache["stripped_etag"] = compute_etag(stripped_body)
+                # Compress once here rather than letting GZipMiddleware redo it
+                # synchronously on every poll (level 6 matches the middleware).
+                st.metrics_cache["gzip_raw"] = gzip.compress(body, 6)
+                st.metrics_cache["gzip_stripped"] = gzip.compress(stripped_body, 6)
                 st.metrics_cache["dirty"] = st.metrics_cache.get("version", 0) != cache_version
+    version = st.metrics_cache.get("version", 0)
+    _observe_metrics_version(version)
     # Filtered requests: filter the cached full response.
     if providers is not None or detail_providers is not None:
         cached_data = st.metrics_cache["data"]
         provider_set = set(providers) if providers else None
+        # The frontend polls ?providers=<every provider>: that filtered body is
+        # byte-identical to the stripped full body, so serve (and ETag) that
+        # instead of serialising and caching a second ~850 KB copy.
+        if (not include_card_buckets and detail_providers is None
+                and provider_set is not None
+                and provider_set >= _all_provider_names(cached_data)):
+            return etag_response(request, body=st.metrics_cache["stripped_raw"],
+                                 etag=st.metrics_cache["stripped_etag"],
+                                 gzip_body=st.metrics_cache.get("gzip_stripped"))
         model_filter_set = set(detail_providers) if detail_providers is not None else provider_set
         skip_models = detail_providers is not None and not detail_providers
         filtered = {}
@@ -562,7 +605,6 @@ async def get_metrics(request: Request):
         cache_key = (tuple(sorted(provider_set or ())),
                      tuple(sorted(model_filter_set or ())),
                      skip_models, bool(include_card_buckets))
-        version = st.metrics_cache.get("version", 0)
         hit = _filtered_metrics_cache.get(cache_key)
         if hit and hit[0] == version:
             return etag_response(request, body=hit[1], etag=hit[2])
@@ -575,8 +617,12 @@ async def get_metrics(request: Request):
         _filtered_metrics_cache[cache_key] = (version, body, etag)
         return etag_response(request, body=body, etag=etag)
     if not include_card_buckets:
-        return etag_response(request, body=st.metrics_cache["stripped_raw"], etag=st.metrics_cache["stripped_etag"])
-    return etag_response(request, body=st.metrics_cache["raw"], etag=st.metrics_cache["etag"])
+        return etag_response(request, body=st.metrics_cache["stripped_raw"],
+                             etag=st.metrics_cache["stripped_etag"],
+                             gzip_body=st.metrics_cache.get("gzip_stripped"))
+    return etag_response(request, body=st.metrics_cache["raw"],
+                         etag=st.metrics_cache["etag"],
+                         gzip_body=st.metrics_cache.get("gzip_raw"))
 
 
 def get_config(request: Request):

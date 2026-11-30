@@ -5,7 +5,7 @@
 import { state } from './state.js';
 import { slug, esc, logError, logInfo, logTag, dotHTML, setHTML, setText } from './utils.js';
 import { refreshVisibleCharts } from './chart.js';
-import { STATUS_DOT, TIER_TEXT, TIER_BG, SCORE_TIERS } from './format.js';
+import { STATUS_DOT, TIER_TEXT, TIER_BG, SCORE_TIERS, SCORE_UNIT } from './format.js';
 
 // ── Filter state ──────────────────────────────────────────────────────────
 
@@ -41,8 +41,8 @@ export const SCORE_DEFS = [
   ...SCORE_TIERS.map((t, i) => {
     const max = i > 0 ? SCORE_TIERS[i - 1].min : Infinity;
     const label = i === 0
-      ? `\u2265${t.min}%`
-      : (t.min === 0 ? `<${max}%` : `${t.min}\u2013<${max}%`);
+      ? `\u2265${t.min} ${SCORE_UNIT}`
+      : (t.min === 0 ? `<${max} ${SCORE_UNIT}` : `${t.min}\u2013<${max} ${SCORE_UNIT}`);
     return { key: String(t.min), label, min: t.min, max, tierKey: t.key };
   }),
 ];

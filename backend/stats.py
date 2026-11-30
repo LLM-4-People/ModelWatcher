@@ -439,9 +439,11 @@ def _sliding_medianCompare(baseline: list[float], recent: list[float],
                             hib: bool, threshold: float) -> dict | None:
     """Compare medians of baseline (75% window) vs recent (25% window).
 
-    Returns {direction, change} or None if insufficient data. change is the
-    absolute delta (recent - baseline) in the metric's native unit. For
-    lower_is_better metrics the sign is flipped so positive = improving.
+    Returns {direction, change} or None if insufficient data. ``change`` is
+    sign-aware: positive means improving, negative means degrading, whatever
+    the metric's unit. ``higher_is_better`` decides the sign, so a rising TTFT
+    (lower-is-better) reports a negative change while a rising TPS reports a
+    positive one. The frontend renders the sign from this value.
     """
     bl_med = _median(baseline)
     rc_med = _median(recent)
@@ -452,10 +454,10 @@ def _sliding_medianCompare(baseline: list[float], recent: list[float],
     if not hib:
         delta = -delta
 
-    if abs(delta) < threshold:
-        return {"direction": "stable", "change": round(abs(rc_med - bl_med), 2)}
-    return {"direction": "improving" if delta > 0 else "degrading",
-            "change": round(abs(rc_med - bl_med), 2)}
+    direction = "stable"
+    if abs(delta) >= threshold:
+        direction = "improving" if delta > 0 else "degrading"
+    return {"direction": direction, "change": round(delta, 2)}
 
 
 def compute_trends(records: list[dict], color_thresholds: dict | None = None) -> dict[str, dict]:
@@ -591,6 +593,7 @@ def _aggregate_card_bucket(records: list[dict], bucket_start: float,
 
     shared: dict = {
         "ts": mean_ts,
+        "bucket_ts": bucket_start,
         "available_rate": round(avail_count / n, 3) if n else 0,
         "degraded_rate": round(degraded_count / n, 3) if n else 0,
         "count": n,
@@ -664,6 +667,7 @@ def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
 
     base: dict = {
         "ts": mean_ts,
+        "bucket_ts": bucket_start,
         "available_rate": round(avail_count / n, 3) if records else 0,
         "degraded_rate": round(degraded_count / n, 3) if records else 0,
         "count": len(records),
@@ -694,18 +698,31 @@ def _mean_ts(records: list[dict]) -> float | None:
     return _mean(ts_vals) if ts_vals else None
 
 
+def _bucket_ts(ts: float, bucket_width: float) -> float:
+    """Absolute bucket origin: a cell starts at a whole multiple of its width.
+
+    This is the one origin owner for every bucketed chart path. SQL buckets
+    use ``FLOOR(ts_epoch / width) * width``, so RAM buckets and the cross-type
+    overlay (markers, TTFT) must use the same epoch-0 grid; otherwise a bucket
+    whose width does not divide the first timestamp lands in a cell that no
+    other series can address.
+    """
+    return math.floor(ts / bucket_width) * bucket_width
+
+
 def _bucket_params(data_start: float, data_end: float, num_buckets: int) -> tuple[float, float, float]:
     """Compute chart_start, chart_end, bucket_width from data endpoints.
 
-    Charts fit exactly to data with no padding - the first data point
-    sits at the left edge and the last at the right edge.
+    The chart fits the data with no padding, but ``chart_start`` is aligned
+    down to the absolute bucket grid (epoch 0) owned by ``_bucket_ts`` so RAM
+    buckets and SQL ``FLOOR(ts_epoch / width)`` buckets agree cell-for-cell.
     Degenerate single-point data gets a minimum 1s range.
     """
     data_range = data_end - data_start
     if data_range <= 0:
         data_range = 1
     bucket_width = data_range / num_buckets if num_buckets > 0 else 1
-    return data_start, data_end, bucket_width
+    return _bucket_ts(data_start, bucket_width), data_end, bucket_width
 
 
 def _trim_empty_buckets(buckets: list[dict]) -> list[dict]:
@@ -724,73 +741,101 @@ def _trim_empty_buckets(buckets: list[dict]) -> list[dict]:
     return buckets[first_data:last_data + 1]
 
 
-_VIEW_PRIMARY_FIELD = {
-    "speed": "tps",
-    "consistency": "raw_p99_itl_ms",
-    "health": "ttft_ms",
-}
-
-
 def _filter_no_primary(bucket_data: list[dict], view: str) -> list[dict]:
-    """Remove buckets that lack the primary metric for the chart view.
+    """Keep buckets that contain records, even when the view's metric is absent.
 
-    Each view has a required metric - if a bucket has no real data point for it,
-    the bucket is meaningless for that view and should not appear in the chart.
-    - speed: tps OR ttft_ms (TTFT-only buckets from health data are kept)
-    - consistency: p99_itl_ms (requires at least 1 ITL measurement)
-    - health: ttft_ms (requires at least 1 health TTFT)
-    - scores: no filter (derived from available_rate/degraded_rate)
+    A failed health check or a failed benchmark has ``count > 0`` and no
+    metrics. Dropping those buckets erased outage markers (the health view is
+    the only one with marker datasets) and stopped the x-domain at the last
+    success. Bucket existence is owned by record count, not by a metric; the
+    datasets render a gap for the missing value. ``view`` is retained for the
+    call site's clarity.
     """
-    primary = _VIEW_PRIMARY_FIELD.get(view)
-    if primary:
-        return [b for b in bucket_data if b.get(primary) is not None]
-    return bucket_data
+    return [b for b in bucket_data if (b.get("count") or 0) > 0]
 
 
 def _filter_no_primary_all(bucket_data: list[dict]) -> list[dict]:
-    """Remove buckets lacking ANY view's primary metric (all-views combined format).
+    """Keep every record-bearing bucket in the all-views card format.
 
-    A bucket is kept if at least one view has its primary metric present.
-    Empty buckets (count=0 with no view data) are removed entirely.
+    Same rule as ``_filter_no_primary``: existence of records, not of a
+    metric, decides whether a bucket is real.
     """
-    return [b for b in bucket_data
-            if b.get("count") or any(b.get(v, {}).get(f) is not None
-                                     for v, f in _VIEW_PRIMARY_FIELD.items())]
+    return [b for b in bucket_data if (b.get("count") or 0) > 0]
+
+
+def _merge_marker_counts(bucket: dict, failure_count: int, degraded_count: int) -> None:
+    """Fold cross-type failure/degraded counts into one bucket in-place.
+
+    Adjusts count, available_rate, and degraded_rate so the frontend computes
+    marker counts from the standard fields (no extra_* keys). Degraded results
+    count as available.
+    """
+    if failure_count <= 0 and degraded_count <= 0:
+        return
+    old_count = bucket.get("count") or 0
+    old_avail = bucket.get("available_rate")
+    old_degr_rate = bucket.get("degraded_rate") or 0.0
+    if old_count == 0 or old_avail is None:
+        old_avail = 1.0
+    old_success = round(old_avail * old_count)
+    old_degraded = round(old_degr_rate * old_count)
+    new_count = old_count + failure_count + degraded_count
+    new_success = old_success + degraded_count  # degraded results ARE available
+    new_degraded = old_degraded + degraded_count
+    bucket["count"] = new_count
+    bucket["available_rate"] = min(new_success / new_count, 1.0) if new_count > 0 else 0.0
+    bucket["degraded_rate"] = min(new_degraded / new_count, 1.0) if new_count > 0 else 0.0
+
+
+def _bucket_start(bucket: dict, bucket_width: float) -> float:
+    """Absolute start of the bucket's cell: ``index * width``.
+
+    Buckets built in RAM and by SQL both carry ``bucket_ts``. The fallback
+    keeps older/partial fixtures working by deriving the cell from ``ts``.
+    """
+    bts = bucket.get("bucket_ts")
+    return bts if bts is not None else _bucket_ts(bucket["ts"], bucket_width)
+
+
+def _containing_bucket(bucket_data: list[dict], bucket_ts: float,
+                       bucket_width: float) -> dict | None:
+    """The bucket whose ``[start, start + width)`` range contains ``bucket_ts``."""
+    for bucket in bucket_data:
+        start = _bucket_start(bucket, bucket_width)
+        if start <= bucket_ts < start + bucket_width:
+            return bucket
+    return None
 
 
 def _attach_markers(bucket_data: list[dict], markers: list[dict],
-                    prefix: str, bucket_width: float) -> None:
+                    bucket_width: float) -> None:
     """Merge cross-type marker counts into chart buckets in-place.
 
-    Adjusts count, available_rate, and degraded_rate to include cross-type
-    failures/degraded results so the frontend computes correct marker counts
-    from the standard fields (no extra_* needed).
+    Marker cells are attached by containment: a cell whose ``bucket_ts`` falls
+    in an existing bucket's ``[start, start + width)`` updates that bucket. A
+    benchmark failure in a cell with no health record used to be dropped
+    because only existing health buckets were visited; such a cell now
+    materialises a marker-only bucket (count/rates, no metrics) so the outage
+    is visible.
     """
     if not markers:
         return
-    marker_map = {m["bucket_ts"]: m for m in markers}
-    for b in bucket_data:
-        bts = math.floor(b["ts"] / bucket_width) * bucket_width
-        m = marker_map.get(bts)
-        if not m:
+    added = False
+    for m in markers:
+        if m["failure_count"] <= 0 and m["degraded_count"] <= 0:
             continue
-        extra_fail = m["failure_count"]
-        extra_degr = m["degraded_count"]
-        if extra_fail <= 0 and extra_degr <= 0:
+        bts = m["bucket_ts"]
+        target = _containing_bucket(bucket_data, bts, bucket_width)
+        if target is not None:
+            _merge_marker_counts(target, m["failure_count"], m["degraded_count"])
             continue
-        old_count = b.get("count") or 0
-        old_avail = b.get("available_rate")
-        old_degr_rate = b.get("degraded_rate") or 0.0
-        if old_count == 0 or old_avail is None:
-            old_avail = 1.0
-        old_success = round(old_avail * old_count)
-        old_degraded = round(old_degr_rate * old_count)
-        new_count = old_count + extra_fail + extra_degr
-        new_success = old_success + extra_degr  # degraded results ARE available
-        new_degraded = old_degraded + extra_degr
-        b["count"] = new_count
-        b["available_rate"] = min(new_success / new_count, 1.0) if new_count > 0 else 0.0
-        b["degraded_rate"] = min(new_degraded / new_count, 1.0) if new_count > 0 else 0.0
+        bucket = {"ts": bts, "bucket_ts": bts, "count": 0, "available_rate": None,
+                  "degraded_rate": None, "band_kind": "minmax"}
+        _merge_marker_counts(bucket, m["failure_count"], m["degraded_count"])
+        bucket_data.append(bucket)
+        added = True
+    if added:
+        bucket_data.sort(key=lambda b: b["ts"])
 
 
 def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
@@ -804,6 +849,11 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
     data with few points per bucket approximates min/max, which is acceptable
     for cross-type overlay.
 
+    Both series are joined on the absolute ``_bucket_ts`` grid (epoch 0), the
+    same origin the SQL aggregation uses. The benchmark query is bounded by
+    ``until`` exactly like the health query, so a benchmark after the selected
+    range cannot expand a bucket.
+
     cross_type: "benchmark" -> query benchmark TTFT (for health view);
                 "health"    -> query health TTFT (for speed view).
     """
@@ -811,7 +861,7 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
         return
     if cross_type == "benchmark":
         cross_buckets = db.query_bucketed_history(model_key, since, bucket_width,
-                                                   "benchmark", detail, "speed")
+                                                   "benchmark", detail, "speed", until=until)
     else:
         cross_buckets = db.query_bucketed_health(model_key, since, bucket_width,
                                                    flat=(detail == "card"), until=until)
@@ -819,7 +869,7 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
         return
     cross_map: dict[float, Any] = {}
     for cb in cross_buckets:
-        bts = cb.get("bucket_ts", math.floor(cb["ts"] / bucket_width) * bucket_width)
+        bts = cb.get("bucket_ts", _bucket_ts(cb["ts"], bucket_width))
         ttft = cb.get("ttft_ms")
         if ttft is not None:
             # ttft_ms may be a nested dict (modal) or a scalar (card).
@@ -836,10 +886,9 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
                 "ttft_ms_p10": c_p10,
                 "ttft_ms_p90": c_p90,
             }
-    for b in bucket_data:
-        bts = math.floor(b["ts"] / bucket_width) * bucket_width
-        cross = cross_map.get(bts)
-        if cross is None:
+    for bts, cross in cross_map.items():
+        b = _containing_bucket(bucket_data, bts, bucket_width)
+        if b is None:
             continue
 
         if b.get("ttft_ms") is None:
@@ -888,6 +937,11 @@ def compute_bucketed_history(records: list[dict], buckets: int,
                               detail: str = "card", view: str = "speed") -> list[dict]:
     """Aggregate records into time buckets from RAM (recent_history).
 
+    Buckets use the absolute epoch-0 grid returned by ``_bucket_params`` so
+    they line up with SQL buckets and the cross-type overlay. Enough cells are
+    emitted to cover the newest record after aligning the start downward;
+    records are never clamped into the last bucket.
+
     detail: "card" (flat metrics) or "modal" (nested avg/p10/p90).
     view: "speed", "consistency", "scores", or "health" - controls which
     metrics are aggregated. Returns buckets trimmed of leading/trailing empties.
@@ -904,30 +958,34 @@ def compute_bucketed_history(records: list[dict], buckets: int,
     if bucket_width <= 0:
         return []
 
-    # Group records by bucket
+    # Group records by absolute cell index: floor(ts / width). chart_start is
+    # aligned to the same grid, so base_idx turns that into a list offset. This
+    # is the identical grid SQL aggregates on; RAM and SQL therefore cannot
+    # disagree about which cell a record belongs to.
     bucket_map: dict[int, list[dict]] = {}
+    base_idx = math.floor(chart_start / bucket_width)
+    last_data = 0
     for r in records:
         ts = r.get("_ts_epoch") or r.get("ts_epoch") or 0
         if ts < chart_start:
             continue
-        idx = int((ts - chart_start) / bucket_width)
-        idx = min(idx, buckets - 1)
+        idx = math.floor(ts / bucket_width) - base_idx
         bucket_map.setdefault(idx, []).append(r)
+        last_data = max(last_data, idx)
 
     agg_fn = _aggregate_card_bucket if detail == "card" else _aggregate_modal_bucket
     is_all = detail == "card" and view == "all"
     fields = CARD_VIEW_METRICS if is_all else {view: CARD_VIEW_METRICS.get(view, CARD_VIEW_METRICS["speed"])}
     result = []
     first_data = min(bucket_map.keys()) if bucket_map else 0
-    last_data = max(bucket_map.keys()) if bucket_map else 0
-    for i in range(buckets):
+    for i in range(max(buckets, last_data + 1)):
         bucket_start = round(chart_start + i * bucket_width, 1)
         recs = bucket_map.get(i, [])
         if recs:
             result.append(agg_fn(recs, bucket_start, view))
         elif first_data <= i <= last_data:
             # Internal empty bucket (between data points) - emit for x-axis continuity
-            empty: dict = {"ts": bucket_start, "count": 0,
+            empty: dict = {"ts": bucket_start, "bucket_ts": bucket_start, "count": 0,
                            "available_rate": None, "degraded_rate": None}
             if detail == "modal":
                 for field in ("tps", "ttft_ms", "raw_p99_itl_ms",
@@ -997,7 +1055,7 @@ def cached_range_scores(entry: dict) -> dict:
     return scores
 
 
-_SHARED_KEYS = frozenset(("ts", "available_rate", "degraded_rate", "count"))
+_SHARED_KEYS = frozenset(("ts", "available_rate", "degraded_rate", "count", "band_kind"))
 _CARD_BUCKET_VIEWS = ("speed", "consistency", "scores")
 
 
@@ -1031,6 +1089,12 @@ def cached_card_buckets(entry: dict) -> dict:
     Shared fields (ts, available_rate, degraded_rate, count) appear once
     in the "shared" array; per-view metrics appear under each view key.
     Card charts are benchmark-only, so no health key is emitted.
+
+    The scores view is the one exception: its bucket availability/degraded
+    rates are recomputed from every check in the cell (benchmark + health) on
+    the same absolute grid, because the R badge is scoped to all checks. A
+    benchmark-only rate left the R line at 100 while the badge said 25. TPS,
+    TTFT, and consistency stay benchmark-only.
     """
     cached = entry.get("_card_buckets")
     if cached is not None and entry.get("_card_buckets_version") == entry.get("_scores_version"):
@@ -1040,6 +1104,24 @@ def cached_card_buckets(entry: dict) -> dict:
     if bench:
         combined = compute_bucketed_history(bench, 20, "card", "all")
         combined = _filter_no_primary_all(combined)
+
+        bench_ts = [r.get("_ts_epoch") or r.get("ts_epoch") or 0 for r in bench]
+        bench_ts = [ts for ts in bench_ts if ts]
+        if bench_ts:
+            _, _, width = _bucket_params(min(bench_ts), max(bench_ts), 20)
+            cells: dict[float, list[dict]] = {}
+            for record in history:
+                if record.get("retry_attempt") is not None:
+                    continue
+                ts = record.get("_ts_epoch") or record.get("ts_epoch")
+                if not ts:
+                    continue
+                cells.setdefault(_bucket_ts(ts, width), []).append(record)
+            for bucket in combined:
+                cell = _bucket_ts(bucket["ts"], width)
+                recs = cells.get(cell)
+                if recs:
+                    bucket["scores"] = _aggregate_card_bucket(recs, cell, "all")["scores"]
         cb = _split_card_buckets(combined)
     else:
         cb = {}
@@ -1437,7 +1519,7 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
                              if (r.get("_ts_epoch") or r.get("ts_epoch") or 0) >= since
                              and (until is None or (r.get("_ts_epoch") or r.get("ts_epoch") or 0) <= until)])
 
-    is_health_view = test_type == "health" or (view == "health" and test_type != "benchmark")
+    is_health_view = test_type == "health"
     data_until = 0  # Max timestamp in chart data, for bounding cross-type markers
     bucket_width = 0
 
@@ -1481,15 +1563,17 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
                 dr = b.get("degraded_rate", 0)
                 rv = _bucket_reliability(ar, dr) if ar is not None else None
                 b["reliability_score"] = {"avg": rv} if rv is not None else None
-        # Also load raw records for range-aware scoring
+        # Also load raw records for range-aware scoring. The computation window
+        # is the newest `history_query_limit` finals in the range (2000 by
+        # default); an ascending LIMIT would describe the oldest rows of a long
+        # range and silently drop the newest ones. Request newest-first, then
+        # reverse for the chronological order compute_trends/range_scores need.
         cap = c.history_query_limit
-        # compute_trends expects oldest-first records (75% baseline, then 25%
-        # recent). get_model_history defaults to newest-first, so request an
-        # explicit ascending sort and only the columns both consumers need.
         range_records = db.get_model_history(
             model_key, cap, test_type="benchmark", since=since, until=until,
-            columns=_RANGE_RECORD_COLUMNS, sort="time", finals_only=True,
+            columns=_RANGE_RECORD_COLUMNS, sort="-time", finals_only=True,
         )
+        range_records.reverse()
         scores = range_scores(range_records, uptime_pct=_availability_pct(range_records))
         trends = compute_trends(range_records) if detail == "modal" and range_records else entry.get("trends", {})
         if bench_range:
@@ -1500,7 +1584,7 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         since_val = since if since else 0
         if is_health_view:
             bench_markers = db.query_markers_bucketed(model_key, "benchmark", since_val, data_until, bucket_width)
-            _attach_markers(bucket_data, bench_markers, "bench", bucket_width)
+            _attach_markers(bucket_data, bench_markers, bucket_width)
             _attach_cross_ttft(bucket_data, model_key, since_val, data_until, bucket_width, detail, "benchmark", db)
         elif view == "speed":
             _attach_cross_ttft(bucket_data, model_key, since_val, data_until, bucket_width, detail, "health", db)
@@ -1540,16 +1624,31 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
 def build_history_response(model_key: str, before: float | None = None,
                            limit: int = 50, test_type: str = "benchmark",
                            since: float | None = None, until: float | None = None,
-                           sort: str | None = None) -> dict:
+                           sort: str | None = None,
+                           before_id: int | None = None) -> dict:
     """Build raw history rows response for the detail table.
 
-    Returns newest rows first with cursor-based pagination via before.
-    since/until bound ts_epoch for date-range filtering. sort applies
-    server-side ordering (dash-prefix format). Fetches cap+1 rows to detect
-    has_more without a second query.
+    Returns newest rows first with cursor-based pagination via the composite
+    (before, before_id) pair. since/until bound ts_epoch for date-range
+    filtering. sort applies server-side ordering (dash-prefix format). Fetches
+    cap+1 rows to detect has_more without a second query.
+
+    Pagination is a timeline operation: supplying before/before_id with a sort
+    that is not time-ordered (e.g. ``-tps``) is rejected with 400 rather than
+    silently ignoring the cursor or keying it by the sort column.
+
+    ``test_results.id`` is a SQLite rowid that ``_row_to_dict()`` strips as a
+    DB-internal field. Pagination needs a deterministic cursor for rows sharing
+    ``ts_epoch``, so ``get_model_history`` re-exposes it as ``row_id`` when the
+    id column is requested (the column list below is the only place that does).
     """
     from backend import db
     from backend.state import model_cache
+
+    if before is not None or before_id is not None:
+        order = db.parse_sort(sort) if sort else db._DEFAULT_SORT
+        if not order.startswith("ts_epoch "):
+            return {"error": "Pagination requires a time sort"}, 400
 
     entry = model_cache.get(model_key)
     if not entry:
@@ -1558,7 +1657,8 @@ def build_history_response(model_key: str, before: float | None = None,
     cap = min(limit, c.history_query_limit)
     # finals_only stays False: the history table is a diagnostic log and shows
     # retry attempts. Scores/trends/charts request finals only.
-    rows = db.get_model_history(model_key, cap + 1, test_type=test_type, before=before,
+    rows = db.get_model_history(model_key, cap + 1, test_type=test_type,
+                                before=before, before_id=before_id,
                                 since=since, until=until, sort=sort,
                                 columns=db._HISTORY_TABLE_COLS, finals_only=False)
     has_more = len(rows) > cap
@@ -1606,20 +1706,22 @@ def _probe_has_evidence(probe) -> bool:
 
 
 def _canonical_thinking(model_info_thinking, probe) -> str | None:
-    """Merge declared thinking with a probe verdict.
+    """Merge declared thinking with a probe verdict at its single owner.
 
     ``probe`` is the full probe result so a failed run can never veto a
-    declared capability. Within a probe that ran, True asserts reasoning and
-    False is a positive "no reasoning observed" verdict emitted only when a
-    real response was inspected; None means no opinion.
+    declared capability. A non-empty declared string (e.g. "budget:4096") is
+    the baseline and survives a positive probe; the probe only fills when the
+    declaration is absent. A probe ``False`` is evidence of absence and vetoes
+    a declared value (represented as None, the codebase's disabled form).
     """
+    declared = normalize_thinking(model_info_thinking)
     if _probe_has_evidence(probe):
         probe_thinking = probe.get("thinking")
-        if probe_thinking is True:
-            return "enabled"
         if probe_thinking is False:
             return None
-    return normalize_thinking(model_info_thinking)
+        if probe_thinking is True and declared is None:
+            return "enabled"
+    return declared
 
 
 def _merge_declared_and_probe(mi, probe) -> dict:

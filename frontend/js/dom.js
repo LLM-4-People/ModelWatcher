@@ -164,7 +164,7 @@ function _scoreItem(label, score, trend, placeholder = false) {
   const arrow = trendArrow(trend);
   const arrowCls = trend ? trendColor(trend) : '';
   const arrowSpan = arrow ? `<span class="score-trend ${arrowCls}">${arrow}</span>` : '';
-  const html = `<span class="text-text-muted">${label}</span><span class="${color}">${fmtScore(score, 0)}</span>${arrowSpan}`;
+  const html = `<span class="text-text-muted">${label}</span><span class="${color}">${fmtScore(score)}</span>${arrowSpan}`;
   let trendHTML = '';
   if (trend?.direction === 'improving') {
     trendHTML = ` <span class="text-tier-success">${trendDelta(trend)}</span>`;
@@ -173,7 +173,7 @@ function _scoreItem(label, score, trend, placeholder = false) {
   } else if (trend?.direction === 'stable' && trend?.unit) {
     trendHTML = ` <span class="text-text-muted">${trendDelta(trend)}</span>`;
   }
-  const tipLine = `<span class="text-text-muted">${fullName}</span> <span class="text-text-muted">\u00b7</span> <span class="${color}">${fmtScore(score, 0)}</span>${trendHTML ? ' <span class="text-text-muted">\u00b7</span>' : ''}${trendHTML}`;
+  const tipLine = `<span class="text-text-muted">${fullName}</span> <span class="text-text-muted">\u00b7</span> <span class="${color}">${fmtScore(score)}</span>${trendHTML ? ' <span class="text-text-muted">\u00b7</span>' : ''}${trendHTML}`;
   return { html, tipLine };
 }
 

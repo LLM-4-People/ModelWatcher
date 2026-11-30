@@ -2,7 +2,7 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state } from './state.js';
-import { slug, esc, logError, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn } from './utils.js';
+import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
@@ -10,9 +10,9 @@ import { api, fetchModelInfoDetail } from './api.js';
 import { registerTextTip, clearTips } from './tooltips.js';
 import {
   _sinceForRange, _rangeLabel, _updateRangeUI,
-  _rangePillsHTML, _applyChartRange, _applyCustomRange,
+  _rangePillsHTML, _applyChartRange,
   _fetchForRange, _fetchHealthForRange, _updateChartViewUI,
-  _openDateRangePicker,
+  _toggleDateRangePicker,
   _isRangeEligible, isDateRangePopoverOpen, getDateRangePopover,
   setHistFetchFn, setModalBucketsFn, setModalInfoHTMLFn,
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
@@ -26,7 +26,7 @@ import {
   _showTier2, _headerHTML, _accordionItems, _activeHistory,
   BENCH_COLS,
   setOpenModelKey as setHistOpenModelKey, prependHistoryRecord,
-  resetHistoryState, resetHistoryForOpen,
+  resetHistoryState, resetHistoryForOpen, _syncHistoryOrder,
   getHistoryTab, _setHistoryTab, getBenchmarkHistory, getHealthTableRows,
 } from './modal-history.js';
 import { HISTORY_PAGE_SIZE } from './api.js';
@@ -519,7 +519,10 @@ export function openModal(key) {
       toggleBtn.addEventListener('click', () => {
         const show = localStorage.getItem('mw_table_cols') !== '1';
         localStorage.setItem('mw_table_cols', show ? '1' : '0');
-        _renderSortedData(true);
+        // Hiding the sorted tier-2 column resets the sort inside the history
+        // owner, so the cached order may no longer match the header.
+        if (_syncHistoryOrder()) _fetchInitialHistory(openId);
+        else _renderSortedData(true);
         toggleBtn.classList.toggle('active', show);
       });
     }
@@ -530,7 +533,9 @@ export function openModal(key) {
         histTabBenchmark.classList.add('active');
         histTabHealth?.classList.remove('active');
         if (toggleBtn) { toggleBtn.classList.remove('hidden'); toggleBtn.classList.toggle('active', _showTier2()); }
-        if (getBenchmarkHistory().length === 0) {
+        // Cached rows keep the sort they were fetched with; an incomplete set
+        // cannot be re-ordered into a valid cursor, so it is refetched.
+        if (getBenchmarkHistory().length === 0 || _syncHistoryOrder('benchmark')) {
           _fetchInitialHistory(openId);
         } else {
           _renderSortedData(false);
@@ -544,7 +549,7 @@ export function openModal(key) {
         histTabHealth.classList.add('active');
         histTabBenchmark?.classList.remove('active');
         if (toggleBtn) toggleBtn.classList.add('hidden');
-        if (getHealthTableRows() === null || getHealthTableRows().length === 0) {
+        if (getHealthTableRows() === null || getHealthTableRows().length === 0 || _syncHistoryOrder('health')) {
           _fetchInitialHistory(openId);
         } else {
           _renderSortedData(false);
@@ -555,7 +560,8 @@ export function openModal(key) {
     const histCustomBtn = document.getElementById('hist-custom-range');
     if (histCustomBtn) {
       histCustomBtn.addEventListener('click', () => {
-        _openDateRangePicker(histCustomBtn, dataStartEpoch, 'history');
+        // A second click closes; the opener would close-then-reopen in one click.
+        _toggleDateRangePicker(histCustomBtn, dataStartEpoch, 'history');
       });
     }
 
@@ -577,7 +583,8 @@ export function openModal(key) {
         if (btn.disabled) return;
         const newRange = btn.dataset.range;
         if (newRange === 'custom') {
-          _openDateRangePicker(btn, dataStartEpoch, 'chart');
+          // Toggle: a second click closes and keeps any half-made selection.
+          _toggleDateRangePicker(btn, dataStartEpoch, 'chart');
           return;
         }
         if (!newRange || newRange === getTimeRange()) return;
@@ -608,6 +615,14 @@ export function openModal(key) {
         _updateChartViewUI(newView);
       });
     });
+
+    // The first range fetch can resolve before the vendored Chart.js/date-adapter
+    // bundle is ready, so initChart ran against a canvas it could not claim and
+    // never retried. Now that the loader is ready, build the missing chart once
+    // from the buckets that already arrived. Never rebuild a chart that exists.
+    if (!state.charts['modal-chart'] && _modalBuckets.length > 1) {
+      initChart('modal-chart', _modalBuckets, true, view, '', false);
+    }
   }).catch(e => reportChartLoadFailure('modal-chart', e));
 
   _fetchForRange(entry.id, rangeKey, view);

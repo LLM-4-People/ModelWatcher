@@ -41,12 +41,13 @@ globalThis.getComputedStyle = () => ({ getPropertyValue: () => '#123456' });
 const { state } = await import('../../frontend/js/state.js');
 const {
   normalizeCardValue, cardZoneBounds, cardZonesPlugin, CARD_NORM_PAD, CARD_NORM_SPAN,
+  _SCORE_THRESHOLDS, cardZoneLabel, ZONE_BANDS_FALLBACK_LABEL, dayBoundaryPlugin,
 } = await import('../../frontend/js/chart-plugins.js');
 const {
   normalizeCardSeries, _buildDatasets, _transformModalBuckets, formatTooltipItem, _calculateBuckets,
 } = await import('../../frontend/js/chart-helpers.js');
 const {
-  trendDelta, fmtScore, fmtMsCompact, fmtMsCompactPlain, fmtLatency,
+  trendDelta, fmtScore, fmtMsCompact, fmtMsCompactPlain, fmtLatency, fmtTTFT, SCORE_TIERS,
 } = await import('../../frontend/js/format.js');
 
 // Mirrors config/app.yaml color_thresholds (the shape /api/config ships).
@@ -146,10 +147,11 @@ function paintCardBands(view, bucketKey, values) {
     _buckets: values.map(v => ({ [bucketKey]: v })),
     chartArea: { left: 0, right: 100, top, bottom },
     scales: { y: { getPixelForValue: pixelFor } },
+    canvas: { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } },
     ctx,
   };
   cardZonesPlugin.beforeDatasetsDraw(chart);
-  return { calls, pixelFor };
+  return { calls, pixelFor, chart };
 }
 
 test('card tier bands agree with the plotted direction (pixel order)', () => {
@@ -270,11 +272,17 @@ test('_calculateBuckets: corrupt cache is replaced, width change recomputes', ()
   assert.equal(_calculateBuckets(true), 26, 'force must bypass the cache');
 });
 
-test('fmtScore: composite scores use points, never percent', () => {
+test('fmtScore: composite scores keep the decimal their tier was read from', () => {
   const html = fmtScore(71.5);
-  assert.ok(html.startsWith('72'), `expected 72 points, got ${html}`);
+  assert.ok(html.startsWith('71.5'), `expected 71.5 points, got ${html}`);
   assert.ok(html.includes('>pts</span>'), `expected pts unit, got ${html}`);
   assert.ok(!html.includes('%'), `score must not render a percent sign: ${html}`);
+  // 79.6 is Good by colour and by the 60-<80 filter bucket; printing 80 put the
+  // badge in the next tier while its colour and bucket stayed on 79.6.
+  assert.ok(fmtScore(79.6).startsWith('79.6'), fmtScore(79.6));
+  assert.ok(fmtScore(80).startsWith('80<'), `whole scores trim the .0: ${fmtScore(80)}`);
+  assert.ok(fmtScore(71).startsWith('71<'), fmtScore(71));
+  assert.ok(fmtScore(0).startsWith('0<'), fmtScore(0));
   assert.equal(fmtScore(null), '--');
 });
 
@@ -284,8 +292,13 @@ test('sub-millisecond formatting keeps nonzero precision', () => {
     [0.02, '0.02'],
     [0.5, '0.50'],
     [1, '1'],
-    [1.4, '1'],
+    [1.04, '1'],
+    [1.4, '1.4'],
+    [2.5, '2.5'],
+    [10, '10'],
     [120, '120'],
+    [999.6, '999.6'],
+    [999.96, '999.9'],
   ];
   for (const [value, expected] of cases) {
     assert.equal(fmtMsCompactPlain(value, 1), `${expected}ms`, `plain ${value}ms`);
@@ -298,6 +311,76 @@ test('sub-millisecond formatting keeps nonzero precision', () => {
   assert.equal(fmtLatency(0.02), '0.02ms');
   assert.equal(fmtMsCompactPlain(0, 1), '0ms');
   assert.equal(fmtMsCompactPlain(0.0004, 1), '<0.001ms');
+});
+
+test('fmtTTFT prints the value its colour tier was read from', () => {
+  // 999.6ms is Excellent (<1000ms) and must print 999.6ms, not 1000ms with the
+  // ms unit, which reads as a second yet keeps the Excellent colour.
+  const near = fmtTTFT(999.6);
+  assert.ok(near.startsWith('999.6<'), near);
+  assert.ok(near.includes('>ms</span>'), near);
+  assert.equal(fmtTTFT(2.5), '2.5<span class="text-xs font-normal text-text-faint">ms</span>');
+  assert.equal(fmtTTFT(1000), '1.00<span class="text-xs font-normal text-text-faint">s</span>');
+  assert.equal(fmtLatency(2.5), '2.5ms');
+  assert.equal(fmtLatency(999.6), '999.6ms');
+});
+
+test('dayBoundary separators stay on local midnight across a DST change', () => {
+  const prevTZ = process.env.TZ;
+  process.env.TZ = 'America/New_York';
+  try {
+    const start = new Date(2026, 2, 6, 12, 0, 0).getTime();
+    const end = new Date(2026, 2, 10, 12, 0, 0).getTime();
+    const drawn = [];
+    const ctx = {
+      save() {}, restore() {}, beginPath() {}, lineTo() {}, stroke() {}, setLineDash() {},
+      moveTo(x) { drawn.push(x); },
+    };
+    const chart = {
+      _full: true,
+      chartArea: { left: 0, right: end + 1, top: 0, bottom: 100 },
+      scales: { x: { type: 'time', min: start, max: end, getPixelForValue: (v) => v } },
+      ctx,
+    };
+    dayBoundaryPlugin.beforeDatasetsDraw(chart);
+
+    assert.equal(drawn.length, 4, `expected Mar 7-10 separators, got ${drawn.length}`);
+    for (const t of drawn) {
+      const d = new Date(t);
+      assert.equal(d.getHours(), 0, `${d.toString()} is not local midnight`);
+      assert.equal(d.getMinutes(), 0);
+      assert.equal(d.getSeconds(), 0);
+      assert.equal(d.getMilliseconds(), 0);
+    }
+    const span = drawn[2] - drawn[1];
+    assert.equal(span, 23 * 3600 * 1000, 'spring-forward day is 23h, not 24h');
+  } finally {
+    if (prevTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = prevTZ;
+  }
+});
+
+test('score tier bands read their thresholds from SCORE_TIERS', () => {
+  assert.deepEqual(_SCORE_THRESHOLDS.thresholds, SCORE_TIERS.map(t => t.min));
+  assert.equal(_SCORE_THRESHOLDS.higher_is_better, true);
+  // A band change must come from the one owner: the first boundary is the
+  // normalized SCORE_TIERS[0].min, not a second hardcoded list.
+  const bounds = cardZoneBounds(_SCORE_THRESHOLDS, 0, 100);
+  assert.equal(bounds.length, SCORE_TIERS.length);
+  assert.equal(bounds[0].lower, normalizeCardValue(SCORE_TIERS[0].min, 0, 100, true));
+});
+
+test('card bands name the primary metric on the canvas', () => {
+  assert.equal(cardZoneLabel('speed'), 'TPS tier bands');
+  assert.equal(cardZoneLabel('consistency'), 'P99 ITL tier bands');
+  assert.equal(cardZoneLabel('health'), 'TTFT tier bands');
+  assert.equal(cardZoneLabel('scores'), 'Scores tier bands');
+  assert.equal(cardZoneLabel('unknown'), ZONE_BANDS_FALLBACK_LABEL);
+  assert.equal(ZONE_BANDS_FALLBACK_LABEL, 'Tier bands');
+
+  const { chart } = paintCardBands('speed', 'tps', [60, 45]);
+  assert.equal(chart.canvas.attrs['aria-label'], 'TPS tier bands');
+  assert.equal(chart.canvas.attrs.title, 'TPS tier bands');
 });
 
 test('trendDelta: every unit keeps a real nonzero change visible', () => {
@@ -324,6 +407,16 @@ test('trendDelta: every unit keeps a real nonzero change visible', () => {
   assert.equal(trendDelta({ direction: 'degrading', change: 0.3, unit: 'pp' }), '-0.3 pp');
   assert.equal(trendDelta({ direction: 'stable', change: 0.3, unit: 'ms' }), '\u00b10.30 ms');
   assert.equal(trendDelta({ direction: 'stable', change: 0.3, unit: '\u00d7' }), '\u00b10.30 \u00d7');
+  // stats.py's sliding-median metrics already carry the sign. All four
+  // direction/unit outcomes must render one sign, never a double minus.
+  assert.equal(trendDelta({ direction: 'improving', change: 4.9, unit: 't/s' }), '+4.90 t/s',
+    'higher-is-better rising is positive');
+  assert.equal(trendDelta({ direction: 'degrading', change: -4.9, unit: 't/s' }), '-4.90 t/s',
+    'higher-is-better falling is negative, not "--4.90"');
+  assert.equal(trendDelta({ direction: 'improving', change: 900, unit: 'ms' }), '+900.00 ms',
+    'lower-is-better falling (faster) is positive');
+  assert.equal(trendDelta({ direction: 'degrading', change: -900, unit: 'ms' }), '-900.00 ms',
+    'lower-is-better rising (slower) is negative');
   assert.equal(trendDelta(null), '');
   assert.equal(trendDelta({ change: 1 }), '');
 });

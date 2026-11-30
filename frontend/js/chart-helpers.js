@@ -3,7 +3,7 @@
 // Y-axes. Bucket transforms handle both dedup (shared) and legacy array formats.
 import { state, CC } from './state.js';
 import { esc, BP_SM, isTouchDevice, logWarn } from './utils.js';
-import { fmtMsCompactPlain } from './format.js';
+import { fmtMsCompactPlain, fmtScore } from './format.js';
 import { showTip, hideTip } from './tooltips.js';
 import { chartColors as _chartColors } from './theme.js';
 import {
@@ -244,7 +244,7 @@ export function formatTooltipItem(ctx) {
   const hasRange = Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi;
 
   if (mk === 'cs' || mk === 'ss' || mk === 'rs') {
-    return `${esc(dsLabel)}: ${Math.round(val)}`;
+    return `${esc(dsLabel)}: ${fmtScore(val)}`;
   }
 
   if (mk === 'batch') {
@@ -361,12 +361,16 @@ export function _axisRange(buckets, mKey, includeSpread, formatFn) {
 
 export function _dataRange(buckets, view = 'speed') {
   let min = Infinity, max = -Infinity;
-  const key = view === 'speed' ? 'tps' : view === 'consistency' ? 'p99' : view === 'scores' ? 'cs' : 'ttft';
+  // Domain membership is "this bucket carries data", not "this series has a
+  // value". The backend retains failure-only buckets (count > 0, null primary
+  // metric, markers attached), so keying the domain off the series value put
+  // the last failure marker outside the plotted range. The per-series points
+  // may stay null; only the x-domain widens. `view` is kept for callers.
   for (const b of buckets) {
-    if (b.timestamp && b[key] != null) {
-      const t = new Date(b.timestamp).getTime();
-      if (isFinite(t)) { if (t < min) min = t; if (t > max) max = t; }
-    }
+    if (!b || !(b.count > 0)) continue;
+    const t = Number.isFinite(b._ts) ? b._ts * 1000
+      : (b.timestamp ? new Date(b.timestamp).getTime() : NaN);
+    if (Number.isFinite(t)) { if (t < min) min = t; if (t > max) max = t; }
   }
   if (!isFinite(min) || !isFinite(max)) return {};
   if (max - min < 1000) {
@@ -645,20 +649,38 @@ function _finiteMetric(raw, key = 'avg') {
   return Number.isFinite(v) ? v : null;
 }
 
+// A bucket row is equally untrusted at this boundary. One null entry used to
+// throw "Cannot read properties of null", and a non-numeric ts reached
+// `new Date(ts * 1000).toISOString()` and threw "Invalid time value", blanking
+// the pane with no placeholder. Numeric strings are accepted because the
+// server has shipped them.
+function _bucketTs(b) {
+  if (!b || typeof b !== 'object') return null;
+  const ts = typeof b.ts === 'string' ? Number(b.ts.trim() || NaN) : b.ts;
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function _bucketRows(rows) {
+  return (Array.isArray(rows) ? rows : []).filter(b => _bucketTs(b) != null);
+}
+
 export function _transformCardBuckets(serverBuckets, view = 'speed') {
   const isDedup = serverBuckets && !Array.isArray(serverBuckets) && serverBuckets.shared;
   if (isDedup) {
     const shared = serverBuckets.shared;
     const viewData = serverBuckets[view] || [];
-    return shared.map((s, i) => {
+    const rows = [];
+    shared.forEach((s, i) => {
+      if (_bucketTs(s) == null) return;
       const v = viewData[i] || {};
       const hasData = s.count > 0;
       const ar = s.available_rate;
       const failureCount = hasData ? (ar != null ? Math.round((1 - ar) * s.count) : 0) : 0;
       const degradedCount = hasData && s.degraded_rate != null ? Math.round(s.degraded_rate * s.count) : 0;
+      const ts = _bucketTs(s);
       const base = {
-        _ts: s.ts,
-        timestamp: new Date(s.ts * 1000).toISOString(),
+        _ts: ts,
+        timestamp: new Date(ts * 1000).toISOString(),
         ttft_estimated: !!v.ttft_ms_estimated,
         p99_estimated: !!v.raw_p99_itl_ms_estimated,
         batch_estimated: !!v.chunk_token_ratio_estimated,
@@ -680,10 +702,11 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
       } else if (view === 'health') {
         base.ttft = _finiteMetric(v.ttft_ms); base.ttft_lo = _finiteMetric(v.ttft_ms_p10 ?? v.ttft_ms); base.ttft_hi = _finiteMetric(v.ttft_ms_p90 ?? v.ttft_ms);
       }
-      return base;
+      rows.push(base);
     });
+    return rows;
   }
-  return (serverBuckets || []).map(b => {
+  return _bucketRows(serverBuckets).map(b => {
     const hasData = b.count > 0;
     const failureCount = hasData
       ? (b.available_rate != null
@@ -693,9 +716,10 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
     const degradedCount = hasData && b.degraded_rate != null
       ? Math.round(b.degraded_rate * b.count)
       : 0;
+    const ts = _bucketTs(b);
     const base = {
-      _ts: b.ts,
-      timestamp: new Date(b.ts * 1000).toISOString(),
+      _ts: ts,
+      timestamp: new Date(ts * 1000).toISOString(),
       ttft_estimated: !!b.ttft_ms_estimated,
       p99_estimated: !!b.raw_p99_itl_ms_estimated,
       batch_estimated: !!b.chunk_token_ratio_estimated,
@@ -722,11 +746,12 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
 }
 
 export function _transformModalBuckets(serverBuckets) {
-  return (serverBuckets || []).map(b => {
+  return _bucketRows(serverBuckets).map(b => {
     const tps = _finiteMetric(b.tps);
     const ttft = _finiteMetric(b.ttft_ms);
     const p99 = _finiteMetric(b.raw_p99_itl_ms);
     const batch = _finiteMetric(b.chunk_token_ratio);
+    const ts = _bucketTs(b);
     const hasData = b.count > 0;
     const failureCount = hasData && b.available_rate != null
       ? Math.round((1 - b.available_rate) * b.count)
@@ -735,8 +760,8 @@ export function _transformModalBuckets(serverBuckets) {
       ? Math.round(b.degraded_rate * b.count)
       : 0;
     return {
-      _ts: b.ts,
-      timestamp: new Date(b.ts * 1000).toISOString(),
+      _ts: ts,
+      timestamp: new Date(ts * 1000).toISOString(),
       tps, tps_lo: _finiteMetric(b.tps, 'p10'), tps_hi: _finiteMetric(b.tps, 'p90'),
       ttft, ttft_lo: _finiteMetric(b.ttft_ms, 'p10'), ttft_hi: _finiteMetric(b.ttft_ms, 'p90'),
       p99, p99_lo: _finiteMetric(b.raw_p99_itl_ms, 'p10'), p99_hi: _finiteMetric(b.raw_p99_itl_ms, 'p90'),

@@ -17,9 +17,11 @@ _BODY_TOO_LARGE = JSONResponse(status_code=413, content={"error": "Request body 
 class RequestSizeLimitMiddleware:
     """Pure ASGI middleware that rejects oversized request bodies (1MB cap).
 
-    Checks Content-Length upfront and wraps receive() to count streaming
-    bytes, handling chunked encoding (missing Content-Length) as well.
-    Returns 413 before the request reaches the application.
+    A declared ``Content-Length`` over the cap is rejected before the body is
+    read. Requests without a trustworthy length (chunked encoding, malformed
+    header) are buffered up to the cap and replayed to the application, so an
+    oversized chunked body gets the same 413 from this middleware instead of
+    being handed to the body parser (which answered 400 for it).
     """
 
     def __init__(self, app):
@@ -30,41 +32,50 @@ class RequestSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # Reject upfront when Content-Length advertises an oversized body
+        declared = None
         for name, value in scope.get("headers", []):
             if name == b"content-length":
                 try:
-                    if int(value) > MAX_REQUEST_BODY_BYTES:
-                        await _BODY_TOO_LARGE(scope, receive, send)
-                        return
+                    declared = int(value)
                 except (ValueError, TypeError):
-                    # Malformed header: fall through to byte counting below,
-                    # which still caps the body. Never echo the raw value.
+                    # Malformed header: treat it like chunked and cap by bytes.
+                    # Never echo the raw value.
                     st.log.debug("Ignoring malformed Content-Length header")
                 break
 
-        # Wrap receive() so chunked bodies without Content-Length are also capped
-        bytes_received = 0
-        limit = MAX_REQUEST_BODY_BYTES
+        if declared is not None:
+            if declared > MAX_REQUEST_BODY_BYTES:
+                await _BODY_TOO_LARGE(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
+            return
 
-        async def limited_receive():
-            nonlocal bytes_received
+        chunks = []
+        total = 0
+        while True:
             message = await receive()
-            if message.get("type") == "http.request":
-                body = message.get("body", b"")
-                bytes_received += len(body)
-                if bytes_received > limit:
-                    raise _BodyTooLargeError()
-            return message
+            if message["type"] == "http.disconnect":
+                return
+            body = message.get("body", b"")
+            total += len(body)
+            if total > MAX_REQUEST_BODY_BYTES:
+                await _BODY_TOO_LARGE(scope, receive, send)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
 
-        try:
-            await self.app(scope, limited_receive, send)
-        except _BodyTooLargeError:
-            await _BODY_TOO_LARGE(scope, receive, send)
+        buffered = b"".join(chunks)
+        replayed = False
 
+        async def replay_receive():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": buffered, "more_body": False}
+            return await receive()
 
-class _BodyTooLargeError(Exception):
-    pass
+        await self.app(scope, replay_receive, send)
 
 
 class ConnectionLimiterMiddleware:
@@ -165,7 +176,7 @@ class SecurityHeadersMiddleware:
                         f"script-src 'self' 'nonce-{nonce}'; "
                         f"style-src 'self' 'unsafe-inline'; "
                         f"img-src 'self' data:; "
-                        f"connect-src 'self' ws: wss:; "
+                        f"connect-src 'self'; "
                         "font-src 'self'; "
                         f"manifest-src 'self'; "
                         f"worker-src 'self'; "

@@ -8,10 +8,11 @@ tests drive the parser or a fake subprocess directly.
 import asyncio
 import time
 
+import httpx
 import pytest
 
 import backend.state as st
-from backend import audit, config, db_probe, favicons, model_info, probe, routes, scheduler, stats
+from backend import audit, config, db_probe, favicons, model_info, probe, routes, scheduler, security, stats
 
 _PROVIDER = {
     "name": "TestProv",
@@ -335,15 +336,19 @@ def test_failed_audit_is_logged(monkeypatch, tmp_path):
     monkeypatch.setattr(st.c, "test_timeout", 5, raising=False)
 
     class _Proc:
+        # Mirrors asyncio.subprocess.Process: returncode is None while running
+        # and is set once the child is killed/reaped.
         returncode = None
+        pid = 4242
 
         async def communicate(self):
             return b"", b"boom"
 
         def kill(self):
-            return None
+            self.returncode = -9
 
         async def wait(self):
+            self.returncode = 0
             return 0
 
     async def fake_exec(*args, **kwargs):
@@ -367,7 +372,8 @@ def test_failed_audit_is_logged(monkeypatch, tmp_path):
     )
 
     assert result["error"] and "boom" in result["error"]
-    assert warnings and "audit failed" in warnings[0]
+    matches = [w for w in warnings if "audit failed" in w]
+    assert len(matches) == 1, warnings
 
 
 # ── FIX 8: SVG validation, probe tie-break, declared served_by ───────────────
@@ -427,7 +433,8 @@ def test_non_string_listing_id_is_skipped_and_sibling_metadata_lands(monkeypatch
     )
 
     assert result["good"]["context_window"] == 8192
-    assert len(warnings) == 1 and "non-string id" in warnings[0][0]
+    matches = [w for w in warnings if "non-string id" in w[0]]
+    assert len(matches) == 1, warnings
 
 
 def test_model_id_from_obj_never_coerces_non_strings():
@@ -493,55 +500,552 @@ def test_model_info_history_keeps_thinking_false(fresh_db, monkeypatch):
     assert rows and rows[-1]["thinking"] is False
 
 
-# ── FIX 13: only a successful probe advances the probe schedule ──────────────
+# ── FIX 13: a failed probe backs off briefly, a success waits a full interval ─
 
 
-def test_failed_probe_leaves_probe_schedule_untouched(fresh_db, monkeypatch):
-    seeded = time.time() - 600
+def _run_probe(monkeypatch, outcome, seeded=None):
+    """Drive _run_probe_managed with a canned probe outcome."""
+    config.reload_config()  # real c.probe_interval / c.probe_retry_backoff
     st.model_cache.clear()
-    st.model_cache[_MODEL_KEY] = {"status": "unknown", "last_probe_epoch": seeded}
     st.model_info_cache.clear()
+    st.model_cache[_MODEL_KEY] = {
+        "status": "online",
+        "last_probe_epoch": seeded,
+        "last_probe_result": {"marker": "old-probe"} if seeded is not None else None,
+    }
 
-    async def _failed(mk):
-        return {"success": False, "error": "no probe responses (HTTP 503)", "provider": "TestProv"}
+    async def _probe(mk):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return dict(outcome)
 
-    monkeypatch.setattr(probe, "run_probe_test", _failed)
+    monkeypatch.setattr(probe, "run_probe_test", _probe)
     monkeypatch.setattr(scheduler, "ws_mgr", _SilentWS())
-
     asyncio.run(scheduler._run_probe_managed(_MODEL_KEY))
+    return st.model_cache[_MODEL_KEY]
 
-    entry = st.model_cache[_MODEL_KEY]
-    assert entry["last_probe_epoch"] == seeded
+
+def test_restart_never_seeds_an_epoch_for_a_crash():
+    """A crash writes no row, so a restart seeds nothing and retries immediately."""
+    import backend.main as main
+
+    assert main._probe_epoch_from_row(None) is None
+
+
+def test_failed_probe_schedules_the_short_retry_backoff(fresh_db, monkeypatch):
+    entry = _run_probe(monkeypatch, {"success": False, "error": "no probe responses (HTTP 503)"})
+    ts = entry["last_probe_result"]["ts_epoch"]
+    interval, backoff = st.c.probe_interval, st.c.probe_retry_backoff
+
+    # Exactly one backoff after the attempt - not immediately, not a full interval.
+    assert (entry["last_probe_epoch"] + interval) - ts == pytest.approx(backoff)
+
+    assert scheduler._due_tests(st.TEST_PROBE, [_MODEL_KEY]) == []
+    assert scheduler._next_due_in(st.TEST_PROBE, [_MODEL_KEY]) == pytest.approx(backoff, abs=5)
+
+    # Simulate the backoff elapsing.
+    entry["last_probe_epoch"] -= backoff + 1
+    assert scheduler._due_tests(st.TEST_PROBE, [_MODEL_KEY]) == [_MODEL_KEY]
+    # The failed attempt is still the visible result.
     assert entry["last_probe_result"]["success"] is False
     assert "503" in entry["last_probe_result"]["error"]
 
 
-def test_successful_probe_advances_probe_schedule(fresh_db, monkeypatch):
-    seeded = time.time() - 600
-    st.model_cache.clear()
-    st.model_cache[_MODEL_KEY] = {"status": "unknown", "last_probe_epoch": seeded}
-    st.model_info_cache.clear()
+def test_successful_probe_schedules_the_full_interval(fresh_db, monkeypatch):
+    entry = _run_probe(monkeypatch, {"success": True, "thinking": True, "provider": "TestProv"})
+    ts = entry["last_probe_result"]["ts_epoch"]
+    interval = st.c.probe_interval
 
-    async def _ok(mk):
-        return {"success": True, "thinking": True, "provider": "TestProv", "duration_ms": 1.0}
+    assert (entry["last_probe_epoch"] + interval) - ts == pytest.approx(interval)
+    assert scheduler._due_tests(st.TEST_PROBE, [_MODEL_KEY]) == []
+    assert scheduler._next_due_in(st.TEST_PROBE, [_MODEL_KEY]) == pytest.approx(interval, abs=5)
 
-    monkeypatch.setattr(probe, "run_probe_test", _ok)
-    monkeypatch.setattr(scheduler, "ws_mgr", _SilentWS())
-
-    asyncio.run(scheduler._run_probe_managed(_MODEL_KEY))
-
-    entry = st.model_cache[_MODEL_KEY]
-    assert entry["last_probe_epoch"] > seeded
-    assert entry["last_probe_result"]["success"] is True
+    entry["last_probe_epoch"] -= interval - 60
+    assert scheduler._due_tests(st.TEST_PROBE, [_MODEL_KEY]) == []
 
 
-def test_restart_never_seeds_probe_epoch_from_a_failed_row():
+def test_crashed_probe_does_not_own_a_schedule_slot(fresh_db, monkeypatch):
+    """A run that produced no result (raise) must not advance or create an epoch."""
+    entry = _run_probe(monkeypatch, RuntimeError("boom"), seeded=222.0)
+
+    assert entry["last_probe_epoch"] == 222.0
+    # The previous observation is untouched: a crash is not a probe result.
+    assert entry["last_probe_result"] == {"marker": "old-probe"}
+    assert db_probe.get_probe_history(_MODEL_KEY, 5) == []
+    # Nothing was scheduled, so the model stays due on the next cycle.
+    entry["last_probe_epoch"] = None
+    assert scheduler._due_tests(st.TEST_PROBE, [_MODEL_KEY]) == [_MODEL_KEY]
+
+
+def test_restart_seeds_the_same_schedule_as_a_live_run(monkeypatch):
     import backend.main as main
 
-    failed = {"success": False, "ts_epoch": 1234.5, "error": "no probe responses"}
+    interval = st.c.probe_interval
+    backoff = st.c.probe_retry_backoff
     ok = {"success": True, "ts_epoch": 1234.5}
+    failed = {"success": False, "ts_epoch": 1234.5, "error": "no probe responses"}
 
-    assert main._probe_epoch_from_row(failed) is None
     assert main._probe_epoch_from_row(ok) == 1234.5
-    assert main._probe_epoch_from_row({"ts_epoch": 9.0}) == 9.0  # legacy row keeps its meaning
+    assert main._probe_epoch_from_row(failed) == 1234.5 - interval + backoff
+    # A legacy row (no success flag) keeps its meaning.
+    assert main._probe_epoch_from_row({"ts_epoch": 9.0}) == 9.0
     assert main._probe_epoch_from_row(None) is None
+    # The seeded position schedules the retry one backoff after the attempt.
+    assert (main._probe_epoch_from_row(failed) + interval) - 1234.5 == backoff
+
+
+# ── FIX 14: outbound fetches are validated per hop and capped ────────────────
+
+
+class _Stream:
+    """Fake httpx response/stream pair that records every requested URL."""
+
+    def __init__(self, fetch, url):
+        self._fetch = fetch
+        self.url = url
+        self.status_code = fetch.status
+        self.headers = dict(fetch.headers)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def aiter_bytes(self):
+        for chunk in self._fetch.chunks:
+            yield chunk
+
+
+class _Fetch:
+    def __init__(self, status=200, headers=None, chunks=()):
+        self.status = status
+        self.headers = headers or {}
+        self.chunks = list(chunks)
+
+
+class _TrapClient:
+    """Records requested URLs; serves canned responses per URL."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.requested = []
+
+    def stream(self, method, url, **kwargs):
+        self.requested.append(url)
+        if url not in self.routes:
+            raise AssertionError(f"unexpected request to {url}")
+        return _Stream(self.routes[url], url)
+
+
+def _allow_public(monkeypatch):
+    """Resolve every hostname to a public address, unless a test wants otherwise."""
+    def _resolve(host):
+        if host in ("127.0.0.1", "localhost", "169.254.169.254", "10.0.0.5", "::1", "fd00::1"):
+            return [host]
+        return ["93.184.216.34"]
+    monkeypatch.setattr(favicons, "_resolve_addresses", _resolve)
+
+
+def _run_async(coro):
+    return asyncio.run(coro)
+
+
+def test_outbound_validator_rejects_internal_targets(monkeypatch):
+    _allow_public(monkeypatch)
+    allowed = {"example.com"}
+    bad = [
+        "file:///etc/passwd",
+        "ftp://example.com/icon.png",
+        "data:image/png;base64,AAAA",
+        "http://127.0.0.1/icon.png",
+        "http://localhost/icon.png",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/icon.png",
+        "http://[::1]/icon.png",
+        "http://[fd00::1]/icon.png",
+        "http://evil.example.net/icon.png",
+        "http://example.com@10.0.0.5/icon.png",
+        "/relative.png",
+    ]
+    for url in bad:
+        print(url, "->", favicons._validate_outbound_url(url, allowed))
+        assert favicons._validate_outbound_url(url, allowed) is not None
+    assert favicons._validate_outbound_url("https://example.com/icon.png", allowed) is None
+    assert favicons._validate_outbound_url("https://api.example.com/i.png", allowed) is None
+
+
+def test_outbound_validator_rejects_ipv4_mapped_loopback(monkeypatch):
+    monkeypatch.setattr(favicons, "_resolve_addresses", lambda host: ["::ffff:127.0.0.1"])
+    assert favicons._validate_outbound_url("http://example.com/i.png", {"example.com"})
+
+
+def test_outbound_validator_fails_closed_on_unresolvable_host(monkeypatch):
+    def _boom(host):
+        raise OSError("no dns")
+    monkeypatch.setattr(favicons, "_resolve_addresses", _boom)
+    assert favicons._validate_outbound_url("https://example.com/i.png", {"example.com"})
+
+
+def test_icon_href_to_internal_host_is_never_fetched(monkeypatch):
+    _allow_public(monkeypatch)
+    monkeypatch.setattr(st, "models_cfg", {"providers": []})
+    html = b'<html><head><link rel="icon" href="http://127.0.0.1:9000/secret.png"></head></html>'
+    client = _TrapClient({
+        "https://example.com": _Fetch(headers={"content-type": "text/html"}, chunks=[html]),
+        "https://example.com/favicon.ico": _Fetch(status=404),
+    })
+    fetched, url, _title = _run_async(favicons._fetch_icon(client, "https://example.com",
+                                                           httpx.Timeout(1.0), "P", {"example.com"}))
+    print("requested:", client.requested, "| icon:", url)
+    assert fetched is None and url is None
+    assert not any("127.0.0.1" in u for u in client.requested)
+
+
+def test_homepage_redirect_to_private_host_is_rejected(monkeypatch):
+    _allow_public(monkeypatch)
+    client = _TrapClient({
+        "https://example.com": _Fetch(status=302, headers={"location": "http://169.254.169.254/latest/"}),
+    })
+    html, final = _run_async(favicons._fetch_homepage(client, "https://example.com",
+                                                      httpx.Timeout(1.0), {"example.com"}))
+    print("requested:", client.requested)
+    assert html is None and final is None
+    assert not any("169.254" in u for u in client.requested)
+
+
+def test_icon_redirect_to_private_host_is_rejected(monkeypatch):
+    _allow_public(monkeypatch)
+    html = b'<html><head><link rel="icon" href="/fav.png"></head></html>'
+    client = _TrapClient({
+        "https://example.com": _Fetch(headers={"content-type": "text/html"}, chunks=[html]),
+        "https://example.com/fav.png": _Fetch(status=302, headers={"location": "http://10.0.0.5/x.png"}),
+        "https://example.com/favicon.ico": _Fetch(status=404),
+    })
+    fetched, _url, _title = _run_async(favicons._fetch_icon(client, "https://example.com",
+                                                            httpx.Timeout(1.0), "P", {"example.com"}))
+    print("requested:", client.requested)
+    assert fetched is None
+    assert not any("10.0.0.5" in u for u in client.requested)
+
+
+def test_same_host_icon_still_works_and_oversized_body_is_cut(monkeypatch):
+    _allow_public(monkeypatch)
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 10
+    html = b'<html><head><link rel="icon" href="/fav.png"></head></html>'
+    client = _TrapClient({
+        "https://example.com": _Fetch(headers={"content-type": "text/html"}, chunks=[html]),
+        "https://example.com/fav.png": _Fetch(headers={"content-type": "image/png"}, chunks=[png]),
+    })
+    fetched, url, _title = _run_async(favicons._fetch_icon(client, "https://example.com",
+                                                           httpx.Timeout(1.0), "P", {"example.com"}))
+    assert fetched is not None and url == "https://example.com/fav.png"
+    assert favicons._looks_like_icon(fetched)
+
+    # A 2 MB stream never grows past the cap: the reader stops at _MAX_ICON_BYTES.
+    big = _TrapClient({
+        "https://example.com/favicon.ico": _Fetch(headers={"content-type": "image/png"},
+                                                  chunks=[b"\x89PNG" + b"x" * 65536] * 32),
+    })
+    resp, reason = _run_async(favicons._fetch_bounded(big, "https://example.com/favicon.ico",
+                                                      {"example.com"}, httpx.Timeout(1.0),
+                                                      favicons._MAX_ICON_BYTES))
+    print("capped ->", resp, reason)
+    assert resp is None and "cap" in reason
+
+
+def test_root_url_drops_only_the_endpoint_label():
+    assert favicons.root_url("https://api.foo.co.uk/v1") == "https://foo.co.uk"
+    assert favicons.root_url("https://www.foo.co.uk/") == "https://foo.co.uk"
+    assert favicons.root_url("https://api.deepseek.com/v1") == "https://deepseek.com"
+    assert favicons.root_url("https://nano-gpt.com/api/v1") == "https://nano-gpt.com"
+    assert favicons.root_url("https://inference.api.novita.ai/v3") == "https://inference.api.novita.ai"
+
+
+def test_prune_orphan_favicons_removes_only_vanished_providers(tmp_path, monkeypatch):
+    monkeypatch.setattr(favicons, "FAVICON_DIR", tmp_path)
+    live_slug = favicons._provider_slug("Live Prov")
+    dead_slug = favicons._provider_slug("Dead Prov")
+    live = tmp_path / f"{live_slug}.svg"
+    dead = tmp_path / f"{dead_slug}.png"
+    unrelated = tmp_path / "notes.txt"
+    lookalike = tmp_path / "logo.svg"  # unrelated file, no slug-hash suffix
+    for p in (live, dead, unrelated, lookalike):
+        p.write_bytes(b"x")
+    favicons._logo_data_cache.clear()
+    favicons._logo_data_cache["Live Prov"] = (1.0, "data:image/svg+xml;base64,AA")
+    favicons._logo_data_cache["Dead Prov"] = (1.0, "data:image/png;base64,AA")
+
+    removed = favicons.prune_orphan_favicons(["Live Prov"])
+    print("dir after:", sorted(x.name for x in tmp_path.iterdir()))
+
+    assert removed == 1
+    assert live.exists() and not dead.exists()
+    assert unrelated.exists() and lookalike.exists()
+    assert "Live Prov" in favicons._logo_data_cache
+    assert "Dead Prov" not in favicons._logo_data_cache
+
+
+def test_subdomain_redirect_inside_provider_scope_is_allowed(monkeypatch):
+    _allow_public(monkeypatch)
+    chain = {
+        "https://example.com": _Fetch(status=302, headers={"location": "https://app.example.com/home"}),
+        "https://app.example.com/home": _Fetch(headers={"content-type": "text/html"},
+                                               chunks=[b"<html><head><title>X</title></head></html>"]),
+    }
+    client = _TrapClient(chain)
+    html, final = _run_async(favicons._fetch_homepage(client, "https://example.com",
+                                                      httpx.Timeout(1.0), {"example.com"}))
+    assert html and final == "https://app.example.com/home"
+    # A lookalike suffix is still out of scope.
+    assert favicons._validate_outbound_url("https://example.com.evil.net/i.png", {"example.com"})
+
+
+# ── FIX 14: only usable reasoning values assert thinking ─────────────────────
+
+
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+@pytest.mark.parametrize("value", ["", "   ", 0, False, {}, [], 1.5])
+def test_inert_reasoning_value_never_asserts_thinking(monkeypatch, field, value):
+    """Presence is not evidence: only non-blank text proves reasoning.
+
+    An empty string, whitespace, zero, False, a container, or a float used to
+    pass the `is not None` check and set thinking=True (which then flipped
+    model_info.thinking to 'enabled' and audit skip_reasoning).
+    """
+    body = {"choices": [{"message": {"content": "hi", field: value}}]}
+    _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, body))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["thinking"] is False
+    assert result["reasoning_field"] is None
+    assert "thinking" not in scheduler._probe_info_updates(result)
+
+
+def test_reasoning_whitespace_after_valid_text_still_counts(monkeypatch):
+    body = {"choices": [{"message": {"content": "hi", "reasoning": "  step 1  "}}]}
+    _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, body))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["thinking"] is True
+    assert result["reasoning_field"] == "reasoning"
+
+
+def test_reasoning_tokens_need_a_positive_finite_number():
+    def resp(tokens):
+        return {"choices": [{"message": {"content": "hi"}}],
+                "usage": {"completion_tokens_details": {"reasoning_tokens": tokens}}}
+
+    for tokens in (0, -1, True, False, float("nan"), float("inf"), "5", None):
+        assert probe._detect_reasoning(resp(tokens)) is None, tokens
+    assert probe._detect_reasoning(resp(3)) == "hidden"
+
+
+# ── FIX 15: a degenerate 200 payload is not a capability verdict ─────────────
+
+_DEGENERATE_PAYLOADS = [{}, {"choices": []}, {"choices": [{}]}]
+
+
+@pytest.mark.parametrize("payload", _DEGENERATE_PAYLOADS)
+def test_degenerate_200_payload_keeps_every_capability_undecided(monkeypatch, payload):
+    """An empty 200 proves nothing; it must not become a negative verdict."""
+    _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, payload))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["supports_vision"] is None
+    assert result["supports_structured_output"] is None
+    assert result["supports_tools"] is None
+    assert result["thinking"] is None
+    assert scheduler._probe_info_updates(result) == {}
+
+
+def test_degenerate_200_payload_does_not_clear_declared_capabilities(monkeypatch, fresh_db):
+    from backend import db
+
+    _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, {}))
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    db.update_model_info(_MODEL_KEY, {"supports_vision": 1, "supports_structured_output": 1},
+                         overwrite=True)
+    db.update_model_info(_MODEL_KEY, scheduler._probe_info_updates(result), overwrite=True)
+
+    row = db.load_all_model_info()[_MODEL_KEY]
+    assert bool(row["supports_vision"]) is True
+    assert bool(row["supports_structured_output"]) is True
+
+
+@pytest.mark.parametrize("content", ["", "I cannot see any image."])
+def test_inspectable_non_answer_is_a_real_negative_verdict(monkeypatch, content):
+    """A parsed message that fails the probe is evidence, so False is allowed."""
+    body = {"choices": [{"message": {"content": content}}]}
+    _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, body))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["supports_vision"] is False
+    assert result["supports_structured_output"] is False
+    assert scheduler._probe_info_updates(result)["supports_vision"] is False
+
+
+# ── FIX 16: provider metadata strings are bounded at every layer ─────────────
+
+
+def test_extract_response_meta_truncates_every_provider_string():
+    huge = "x" * 500_000
+    meta = probe._extract_response_meta({
+        "model": huge,
+        "system_fingerprint": huge,
+        "choices": [{"finish_reason": huge, "message": {"content": "hi"}}],
+    })
+
+    assert len(meta["response_model"]) == st.MAX_PROBE_META_LEN
+    assert len(meta["system_fingerprint"]) == st.MAX_PROBE_META_LEN
+    assert len(meta["finish_reason"]) == st.MAX_PROBE_META_LEN
+
+
+def test_insert_probe_result_truncates_at_the_256_boundary(fresh_db):
+    exact = "a" * st.MAX_PROBE_META_LEN
+    over = "b" * (st.MAX_PROBE_META_LEN + 1)
+    db_probe.insert_probe_result("P::m", {
+        "ts_epoch": time.time(), "provider": "P", "success": True,
+        "system_fingerprint": exact, "served_model": over,
+        "response_meta": {"response_model": over},
+    })
+
+    latest = db_probe.get_latest_probe_results()["P::m"]
+
+    assert latest["system_fingerprint"] == exact
+    assert len(latest["served_model"]) == st.MAX_PROBE_META_LEN
+    assert len(latest["response_meta"]["response_model"]) == st.MAX_PROBE_META_LEN
+
+
+def test_probe_history_cannot_amplify_oversized_metadata(fresh_db, monkeypatch):
+    import orjson
+
+    huge = "S" * 500_000
+    for i in range(3):
+        db_probe.insert_probe_result("P::m", {
+            "ts_epoch": time.time() + i, "provider": "P", "success": True,
+            "system_fingerprint": huge, "served_model": huge,
+            "response_meta": {"system_fingerprint": huge, "response_model": huge},
+        })
+    monkeypatch.setattr(st, "model_info_cache", {"P::m": {"context_window": 8192}})
+    monkeypatch.setattr(st, "model_cache", {})
+
+    response = asyncio.run(routes.get_model_info(None, model="P::m", history=1))
+    rows = orjson.loads(response.body)["history"]
+
+    assert len(response.body) < 20_000
+    assert all(len(r["system_fingerprint"]) == st.MAX_PROBE_META_LEN for r in rows)
+
+
+# ── FIX 17: URL logs never carry credentials or query secrets ───────────────
+
+
+def test_safe_url_strips_userinfo_query_and_fragment():
+    rendered = security.safe_url("https://user:pass@api.x.test/v1/chat?key=SECRET123#frag")
+
+    assert rendered == "https://api.x.test/v1/chat"
+    assert "SECRET123" not in rendered
+    assert "user" not in rendered
+
+
+def test_safe_url_is_bounded():
+    assert len(security.safe_url(f"https://api.x.test/{'a' * 5000}")) == security.MAX_LOG_URL_LEN
+
+
+def test_list_fetch_failure_log_never_contains_query_secrets(monkeypatch):
+    class _Boom:
+        async def get(self, url, **kwargs):
+            raise RuntimeError("boom")
+
+    errors = []
+    monkeypatch.setattr(model_info, "log_error",
+                        lambda msg, exc=None: errors.append(msg))
+
+    asyncio.run(model_info._fetch_list_endpoint(
+        _Boom(), "https://api.x.test/v1/models?key=SECRET123", {}, 5))
+
+    assert errors
+    assert all("SECRET123" not in msg for msg in errors)
+    matches = [msg for msg in errors if "api.x.test/v1/models" in msg]
+    assert len(matches) == 1, errors
+
+
+# ── FIX 18: an empty transform result is not a declaration ──────────────────
+
+
+def test_empty_modality_list_is_not_a_declaration():
+    assert model_info._list_join([]) is None
+    assert model_info.extract_model_info({"modalities": []}) == {}
+    assert model_info.extract_model_info({"modalities": [""]}) == {}
+
+
+def test_empty_modality_list_keeps_the_declared_value(fresh_db):
+    from backend import db
+
+    db.update_model_info("P::m", {"modalities": "text, image"}, overwrite=True)
+    db.update_model_info("P::m", model_info.extract_model_info({"modalities": []}),
+                         overwrite=True)
+
+    assert db.load_all_model_info()["P::m"]["modalities"] == "text, image"
+
+
+# ── FIX 19: numeric metadata never overflows or mints booleans ──────────────
+
+
+def test_param_count_rejects_non_finite_and_absurd_inputs():
+    assert model_info._param_count_from_str("1e999") is None
+    assert model_info._param_count_from_str("nan") is None
+    assert model_info._param_count_from_str("inf") is None
+    assert model_info._param_count_from_str("9" * 400) is None
+    assert model_info._param_count_from_str("7.6B") == "7.6B"
+    assert model_info._param_count_from_str("7000000000") == "7B"
+
+
+def test_boolean_context_length_is_not_a_number():
+    assert model_info.extract_model_info({"context_length": True}) == {}
+    assert model_info.extract_model_info({"context_length": False}) == {}
+    assert model_info.extract_model_info({"context_length": 8192}) == {"context_window": 8192}
+
+
+def test_overflowing_parameter_size_does_not_drop_the_model(monkeypatch):
+    """A bad count is dropped field-by-field, never the whole model's metadata."""
+    payload = {"data": [{"id": "good", "details": {"parameter_size": "1e999"},
+                         "context_length": 8192}]}
+    _install_provider_fetch(monkeypatch, payload)
+
+    result = asyncio.run(
+        model_info.fetch_provider_models("P", {"api_url": "https://api.example.com/v1", "api_key": "k"})
+    )
+
+    assert result["good"]["context_window"] == 8192
+    assert "param_count" not in result["good"]
+
+
+# ── FIX 20: one malformed listing entry warns once, not once per URL ────────
+
+
+def test_one_malformed_entry_warns_once_across_listing_urls(monkeypatch):
+    payload = {"data": [{"id": 12345}]}
+    calls = []
+
+    def handler(url, kwargs):
+        calls.append(url)
+        return _Resp(200, payload)
+
+    monkeypatch.setattr(st, "get_http_client", lambda: _FakeClient(handler))
+    monkeypatch.setattr(st.c, "http_connect_timeout", 5, raising=False)
+    monkeypatch.setattr(st, "model_registry", [])
+    warnings = []
+    monkeypatch.setattr(model_info.log, "warning", lambda *a, **k: warnings.append(a))
+
+    asyncio.run(model_info.fetch_provider_models(
+        "P", {"api_url": "https://nano-gpt.example/v1", "api_key": "k"}))
+
+    assert len([u for u in calls if "/models" in u]) == 2
+    matches = [w for w in warnings if "non-string id" in w[0]]
+    assert len(matches) == 1, warnings

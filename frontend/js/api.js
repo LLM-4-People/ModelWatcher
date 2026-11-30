@@ -189,15 +189,18 @@ export async function fetchChartData(modelKey, since, buckets, type = 'card', te
 
 export const HISTORY_PAGE_SIZE = 50;
 
-export async function fetchHistory(modelKey, before = null, limit = HISTORY_PAGE_SIZE, testType = 'benchmark', since = null, until = null, sort = null) {
+export async function fetchHistory(modelKey, before = null, limit = HISTORY_PAGE_SIZE, testType = 'benchmark', since = null, until = null, sort = null, beforeId = null) {
   if (state._backendDown) return null;
   const params = new URLSearchParams({model: modelKey, type: 'history', limit: String(limit), test_type: testType});
   if (before != null) params.set('before', String(before));
+  // Second half of the (ts_epoch, id) cursor. Omitted for legacy rows that have
+  // no row_id, so the server keeps using the timestamp-only path.
+  if (beforeId != null) params.set('before_id', String(beforeId));
   if (since != null) params.set('since', String(since));
   if (until != null) params.set('until', String(until));
   if (sort != null) params.set('sort', sort);
   const url = `/api/metrics?${params}`;
-  logDebug(logTag('API', '→', 'History', `${modelKey} ${testType} before=${before} since=${since} until=${until} sort=${sort} limit=${limit}`));
+  logDebug(logTag('API', '→', 'History', `${modelKey} ${testType} before=${before} before_id=${beforeId} since=${since} until=${until} sort=${sort} limit=${limit}`));
   try {
     const res = await fetch(url);
     if (!res.ok) { _onApiResult(false); return null; }

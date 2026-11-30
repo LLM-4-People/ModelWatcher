@@ -105,6 +105,33 @@ def test_request_id_rejects_lone_surrogates_before_storage():
     assert _extract_request_id('{"error": {"request_id": "req\\ud800id"}}') is None
 
 
+def test_request_id_fallback_survives_unusable_non_string_values():
+    """A null or numeric request_id suppressed a valid sibling ``id``."""
+    from backend.streaming import _extract_request_id
+
+    assert _extract_request_id(
+        '{"error": {"request_id": null}, "id": "chatcmpl-9"}'
+    ) == "chatcmpl-9"
+    assert _extract_request_id(
+        '{"request_id": 123, "id": "chatcmpl-9"}'
+    ) == "chatcmpl-9"
+    assert _extract_request_id(
+        '{"request_id": "", "id": "chatcmpl-9"}'
+    ) == "chatcmpl-9"
+    # A non-empty string that failed validation must not be resurrected as the
+    # escaped text `req\ud800id`.
+    assert _extract_request_id(
+        '{"request_id": "req\\ud800id", "id": "chatcmpl-9"}'
+    ) is None
+    # Normal values, including the newline contract, are unchanged.
+    assert _extract_request_id(
+        '{"request_id": "req-9", "id": "chatcmpl-9"}'
+    ) == "req-9"
+    assert _extract_request_id(
+        '{"request_id": "a\\nb", "id": "chatcmpl-9"}'
+    ) == "a\nb"
+
+
 def test_request_id_is_capped_before_storage():
     """A 100 000-char id was accepted and stored verbatim."""
     from backend.streaming import _REQUEST_ID_MAX_LEN, _extract_request_id, _extract_request_id_from_chunk
@@ -304,6 +331,236 @@ def test_filtered_metrics_polls_do_not_rebuild(monkeypatch):
         st.metrics_cache.clear()
         st.metrics_cache.update(saved)
         routes._filtered_metrics_cache.clear()
+
+
+def test_filtered_metrics_drops_superseded_versions(monkeypatch):
+    """Regression: version-keyed bodies stayed until the 8-entry cap evicted them.
+
+    Measured 7 entries spanning two versions (~0.85 MB of stale filtered bodies)
+    after a single write. The reader observes the version, so a writer only has
+    to bump dirty/version via invalidate_metrics_cache.
+    """
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    calls = {"n": 0}
+    full = {
+        "providers": {"P": {"total": 2}, "Q": {"total": 1}},
+        "P::a": {"status": "online", "card_buckets": {"speed": []}},
+        "P::b": {"status": "degraded", "card_buckets": {"speed": []}},
+        "Q::c": {"status": "error", "card_buckets": {"speed": []}},
+    }
+
+    def fake_build(providers=None, detail_providers=None, include_card_buckets=False):
+        calls["n"] += 1
+        return full
+
+    monkeypatch.setattr(routes, "build_summary_response", fake_build)
+    saved = dict(st.metrics_cache)
+    saved_version = routes._filtered_metrics_version
+    routes._filtered_metrics_cache.clear()
+    st.metrics_cache.update({
+        "dirty": True, "data": None, "version": 500,
+        "raw": None, "etag": None, "stripped_raw": None, "stripped_etag": None,
+    })
+    try:
+        client = TestClient(backend_main.app)
+        for shape in ("providers=P", "providers=Q", "providers=P&detail_providers=Q"):
+            assert client.get(f"/api/metrics?{shape}").status_code == 200
+        assert len(routes._filtered_metrics_cache) == 3
+        assert calls["n"] == 1
+
+        st.invalidate_metrics_cache()
+        refreshed = client.get("/api/metrics?providers=P")
+        assert refreshed.status_code == 200
+        assert calls["n"] == 2, "the first poll after a write rebuilds exactly once"
+        assert routes._filtered_metrics_cache, "the polled shape is still cached"
+        stale = [v for v in routes._filtered_metrics_cache.values()
+                 if v[0] != st.metrics_cache["version"]]
+        assert not stale, "no body from a superseded version may survive a rebuild"
+        assert len(routes._filtered_metrics_cache) == 1
+
+        conditional = client.get("/api/metrics?providers=P",
+                                  headers={"If-None-Match": refreshed.headers["etag"]})
+        assert conditional.status_code == 304
+        assert calls["n"] == 2, "a warm filtered poll must not rebuild"
+    finally:
+        st.metrics_cache.clear()
+        st.metrics_cache.update(saved)
+        routes._filtered_metrics_cache.clear()
+        routes._filtered_metrics_version = saved_version
+
+
+def test_all_provider_filter_is_not_cached_twice(monkeypatch):
+    """The frontend's normal poll is byte-identical to the stripped full body.
+
+    It must reuse st.metrics_cache["stripped_raw"]/["stripped_etag"] instead of
+    serialising and storing a second ~850 KB copy in the filtered cache.
+    """
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    full = {
+        "providers": {"P": {"total": 2}, "Q": {"total": 1}},
+        "P::a": {"status": "online", "card_buckets": {"speed": []}},
+        "P::b": {"status": "degraded", "card_buckets": {"speed": []}},
+        "Q::c": {"status": "error", "card_buckets": {"speed": []}},
+    }
+    monkeypatch.setattr(routes, "build_summary_response", lambda **kw: full)
+    saved = dict(st.metrics_cache)
+    saved_version = routes._filtered_metrics_version
+    routes._filtered_metrics_cache.clear()
+    st.metrics_cache.update({
+        "dirty": True, "data": None, "version": 700,
+        "raw": None, "etag": None, "stripped_raw": None, "stripped_etag": None,
+    })
+    try:
+        client = TestClient(backend_main.app)
+        first = client.get("/api/metrics?providers=P,Q")
+        assert first.status_code == 200
+        assert first.content == st.metrics_cache["stripped_raw"]
+        assert first.headers["etag"] == st.metrics_cache["stripped_etag"]
+        assert b"card_buckets" not in first.content
+        assert routes._filtered_metrics_cache == {}, \
+            "the all-provider poll must not be duplicated into the filtered cache"
+
+        again = client.get("/api/metrics?providers=P,Q",
+                           headers={"If-None-Match": first.headers["etag"]})
+        assert again.status_code == 304
+        assert routes._filtered_metrics_cache == {}
+    finally:
+        st.metrics_cache.clear()
+        st.metrics_cache.update(saved)
+        routes._filtered_metrics_cache.clear()
+        routes._filtered_metrics_version = saved_version
+
+
+def _asgi_get(app, path: str, headers: dict[str, str]) -> tuple[int, dict, bytes]:
+    """Call the app directly so tests see the wire bytes (httpx decodes gzip)."""
+    import asyncio
+
+    raw_headers = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "GET", "scheme": "http", "path": path,
+        "raw_path": path.encode(), "query_string": b"",
+        "headers": raw_headers, "client": ("127.0.0.1", 1234),
+        "server": ("testserver", 80),
+    }
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    status = messages[0]["status"]
+    response_headers = {k.decode().lower(): v.decode() for k, v in messages[0]["headers"]}
+    body = b"".join(m.get("body", b"") for m in messages[1:] if m["type"] == "http.response.body")
+    return status, response_headers, body
+
+
+def test_metrics_gzip_serves_cached_bytes(monkeypatch):
+    """GZipMiddleware re-compressed the 1 MB card body on every poll.
+
+    The cache now owns gzip.compress(body, 6): 200/304 must work for gzip and
+    identity alike, with one ETag describing the uncompressed entity.
+    """
+    import gzip
+
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    full = {
+        "providers": {"P": {"total": 1}},
+        "P::a": {"status": "online", "card_buckets": {"speed": []}, "pad": "x" * 4000},
+    }
+    monkeypatch.setattr(routes, "build_summary_response", lambda **kw: full)
+    saved = dict(st.metrics_cache)
+    saved_version = routes._filtered_metrics_version
+    routes._filtered_metrics_cache.clear()
+    st.metrics_cache.update({
+        "dirty": True, "data": None, "version": 800,
+        "raw": None, "etag": None, "stripped_raw": None, "stripped_etag": None,
+        "gzip_raw": None, "gzip_stripped": None,
+    })
+    try:
+        gzip_200 = _asgi_get(backend_main.app, "/api/metrics",
+                             {"Accept-Encoding": "gzip"})
+        status, headers, wire = gzip_200
+        assert status == 200
+        assert headers["content-encoding"] == "gzip"
+        assert headers["vary"] == "Accept-Encoding"
+        identity = st.metrics_cache["stripped_raw"]
+        assert gzip.decompress(wire) == identity
+        assert wire == st.metrics_cache["gzip_stripped"]
+        # Same DEFLATE stream GZipMiddleware produces at level 6 (only the
+        # gzip header's mtime differs between the two calls).
+        assert wire[10:] == gzip.compress(identity, 6)[10:]
+        assert headers["etag"] == st.metrics_cache["stripped_etag"]
+
+        gzip_304 = _asgi_get(backend_main.app, "/api/metrics",
+                             {"Accept-Encoding": "gzip", "If-None-Match": headers["etag"]})
+        assert gzip_304[0] == 304
+        assert gzip_304[2] == b"", "a 304 must carry no body"
+        assert "content-encoding" not in gzip_304[1]
+
+        identity_200 = _asgi_get(backend_main.app, "/api/metrics",
+                                 {"Accept-Encoding": "identity"})
+        assert identity_200[0] == 200
+        assert "content-encoding" not in identity_200[1]
+        assert identity_200[1]["etag"] == headers["etag"], "one ETag for both codings"
+        assert identity_200[2] == identity
+
+        no_encoding = _asgi_get(backend_main.app, "/api/metrics", {})
+        assert no_encoding[0] == 200
+        assert "content-encoding" not in no_encoding[1]
+        assert no_encoding[2] == identity
+    finally:
+        st.metrics_cache.clear()
+        st.metrics_cache.update(saved)
+        routes._filtered_metrics_cache.clear()
+        routes._filtered_metrics_version = saved_version
+
+
+def test_asset_fingerprint_follows_the_frontend_tree(tmp_path, monkeypatch):
+    """Regression: the SW cache version froze for the life of the process."""
+    import os
+    from pathlib import Path as PathCls
+
+    from backend import routes
+    from backend import state as st
+
+    (tmp_path / "a.js").write_text("one")
+    (tmp_path / "b.css").write_text("two")
+    monkeypatch.setattr(st, "FRONTEND_DIR", tmp_path)
+    saved = routes._asset_fingerprint_cache
+    routes._asset_fingerprint_cache = None
+    original_read = PathCls.read_bytes
+    try:
+        first = routes._asset_fingerprint()
+        assert routes._asset_fingerprint() == first
+
+        def fail_read(*args, **kwargs):
+            raise AssertionError("an unchanged tree must not be re-hashed")
+
+        monkeypatch.setattr(PathCls, "read_bytes", fail_read)
+        assert routes._asset_fingerprint() == first
+        monkeypatch.setattr(PathCls, "read_bytes", original_read)
+
+        css = tmp_path / "b.css"
+        css.write_text("three")
+        newer = routes._frontend_tree_mtime() + 5
+        os.utime(css, (newer, newer))
+        assert routes._asset_fingerprint() != first
+        assert routes._asset_fingerprint_cache[0] == routes._frontend_tree_mtime()
+    finally:
+        routes._asset_fingerprint_cache = saved
 
 
 def test_cancelled_probe_does_not_defer_the_next_probe(fresh_db):

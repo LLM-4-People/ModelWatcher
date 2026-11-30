@@ -9,10 +9,38 @@ messages from httpx/Python (which are not provider API errors).
 
 import json
 import re
+from urllib.parse import urlsplit
 
 from backend.state import log
 
 _TRACE_KEYS = ("stack_trace", "trace", "stack")
+
+# A log line never needs the full request URL: scheme + host + path is enough
+# to identify the endpoint, and the bound keeps a hostile URL from flooding
+# the log. Credentials and query strings are stripped entirely.
+MAX_LOG_URL_LEN = 200
+
+
+def safe_url(url: object) -> str:
+    """Render a URL for logs without credentials, query string, or fragment.
+
+    Provider URLs can carry API keys in the query (``?key=SECRET``) and
+    userinfo (``https://user:pass@host``). Neither may reach a log line, error
+    report, or support bundle. The result is bounded by ``MAX_LOG_URL_LEN``.
+    """
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<invalid url>"
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    path = parts.path
+    if netloc:
+        rendered = f"{parts.scheme}://{netloc}{path}" if parts.scheme else f"{netloc}{path}"
+    else:
+        rendered = path or url.split("?", 1)[0].split("#", 1)[0]
+    return rendered[:MAX_LOG_URL_LEN]
 
 # Defense-in-depth PII scrubbing for stack traces and httpx/Python exception
 # messages. NOT used for provider error.message (template messages replace those).

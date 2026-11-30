@@ -17,6 +17,8 @@ from backend.notifications import _fmt_metric_value
 from backend.state import THINK_END, model_cache, strip_internal
 from backend.stats import (
     CARD_VIEW_METRICS,
+    _merge_declared_and_probe,
+    _sliding_medianCompare,
     bench_only,
     cached_card_buckets,
     cached_range_scores,
@@ -85,12 +87,12 @@ def test_tier_idx_boundaries(value, thresholds, higher_is_better, expected):
 
 
 def test_parse_sort_time_is_ascending_without_conflicting_clause():
-    assert db.parse_sort("time") == "ts_epoch ASC"
+    assert db.parse_sort("time") == "ts_epoch ASC, id ASC"
     assert "DESC" not in db.parse_sort("time")
 
 
 def test_parse_sort_unknown_falls_back_to_newest_first():
-    assert db.parse_sort("nonsense") == "ts_epoch DESC"
+    assert db.parse_sort("nonsense") == "ts_epoch DESC, id DESC"
 
 
 def test_notification_units():
@@ -179,6 +181,48 @@ def test_compute_trends_degrading_when_tps_falls():
     ]
     trends = compute_trends(records)
     assert trends["tps"]["direction"] == "degrading"
+
+
+@pytest.mark.parametrize(
+    "baseline, recent, hib, threshold, direction, change",
+    [
+        # Higher-is-better: the raw delta is already the improvement sign.
+        ([10.0] * 5, [100.0] * 5, True, 5.0, "improving", 90.0),
+        ([100.0] * 5, [10.0] * 5, True, 5.0, "degrading", -90.0),
+        # Lower-is-better: the sign follows the improvement direction, not the
+        # raw metric movement. Rising TTFT is degrading and negative.
+        ([100.0] * 5, [1000.0] * 5, False, 500.0, "degrading", -900.0),
+        ([1000.0] * 5, [100.0] * 5, False, 500.0, "improving", 900.0),
+    ],
+)
+def test_sliding_median_change_is_sign_aware(baseline, recent, hib, threshold,
+                                             direction, change):
+    """trendDelta renders the sign; an absolute change was wrong for TTFT."""
+    result = _sliding_medianCompare(baseline, recent, hib, threshold)
+    assert result["direction"] == direction
+    assert result["change"] == change
+
+
+@pytest.mark.parametrize(
+    "declared, probe, expected",
+    [
+        # A declared rich string survives a positive probe verdict.
+        ("budget:4096", {"success": True, "thinking": True}, "budget:4096"),
+        # The probe fills an absent declaration.
+        (None, {"success": True, "thinking": True}, "enabled"),
+        # A false verdict is evidence of absence and vetoes a declaration.
+        ("enabled", {"success": True, "thinking": False}, None),
+        ("budget:4096", {"success": True, "thinking": False}, None),
+        # A failed probe has no verdict and cannot veto.
+        ("budget:4096", {"success": False, "thinking": False}, "budget:4096"),
+        # Nothing declared, nothing observed.
+        (None, None, None),
+    ],
+)
+def test_declared_thinking_string_survives_probe_merge(declared, probe, expected):
+    mi = {"thinking": declared} if declared is not None else {}
+    entry = _merge_declared_and_probe(mi, probe)
+    assert entry.get("thinking") == expected
 
 
 def test_compute_trends_reliability_badge_has_a_direction():
@@ -278,8 +322,10 @@ def test_sql_and_ram_buckets_describe_the_same_final_record_set(fresh_db):
 
     assert sum(b["count"] for b in ram) == 4
     assert sum(b["count"] for b in sql) == 4
-    assert sum(round(b["available_rate"] * b["count"]) for b in ram) == 4
-    assert sum(round(b["available_rate"] * b["count"]) for b in sql) == 4
+    # Internal empty buckets carry no rate; both paths must still describe the
+    # same four available finals.
+    assert sum(round(b["available_rate"] * b["count"]) for b in ram if b["count"]) == 4
+    assert sum(round(b["available_rate"] * b["count"]) for b in sql if b["count"]) == 4
     assert max(b.get("tps") or 0 for b in ram) < 999.0
     assert max(b.get("tps") or 0 for b in sql) < 999.0
 

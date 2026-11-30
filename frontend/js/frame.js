@@ -1,5 +1,8 @@
 // Batched UI scheduling - coalesces DOM update requests into a single RAF tick.
 // Multiple WS messages for different models within one frame collapse into one flush.
+// Modal payloads are a list, not a slot: two results for the open model inside one
+// frame (e.g. a health check and a benchmark) both carry history rows, so the
+// last-write-wins slot silently dropped the earlier record.
 import { state } from './state.js';
 import { slug } from './utils.js';
 import { updateFleetSummary, updateProviderCounts, updateCardDOM, updateTimeAgoLabels } from './dom.js';
@@ -13,7 +16,7 @@ const _d = {
   summary: false,
   providers: false,
   checkLines: false,
-  modal: null,
+  modals: [],
 };
 
 let _rafId = 0;
@@ -23,7 +26,7 @@ export function scheduleUI({ models, summary, providers, checkLines, modal } = {
   if (summary) _d.summary = true;
   if (providers) _d.providers = true;
   if (checkLines) _d.checkLines = true;
-  if (modal) _d.modal = modal;
+  if (modal) _d.modals.push(modal);
   if (!_rafId) _rafId = requestAnimationFrame(_flush);
 }
 
@@ -33,12 +36,12 @@ function _flush() {
   const summary = _d.summary;
   const providers = _d.providers;
   const checkLines = _d.checkLines;
-  const modal = _d.modal;
+  const modals = _d.modals;
   _d.models.clear();
   _d.summary = false;
   _d.providers = false;
   _d.checkLines = false;
-  _d.modal = null;
+  _d.modals = [];
 
   if (summary) { updateStatusLegend(); updateFleetSummary(); }
   if (providers) {
@@ -61,15 +64,24 @@ function _flush() {
     const canvasId = `chart-${slug(id)}`;
     if (state.charts[canvasId]) updateChartForModel(id);
   }
-  const openModel = modal?.modelId;
+  // Apply every modal payload of the frame in arrival order. Each record owns a
+  // history prepend, so coalescing per model is only safe for the DOM refresh,
+  // not for the rows: two results must both land, newest last.
+  const modalsByModel = new Map();
+  for (const m of modals) {
+    const pending = modalsByModel.get(m.modelId);
+    if (pending) pending.push(m);
+    else modalsByModel.set(m.modelId, [m]);
+  }
+  const applyModal = (id) => {
+    const pending = modalsByModel.get(id);
+    if (!pending) { updateModalIfNeeded(id); return; }
+    modalsByModel.delete(id);
+    for (const m of pending) updateModalIfNeeded(id, { record: m.record, testType: m.testType });
+  };
   for (const id of models) {
-    if (id !== openModel && !document.getElementById(`card-${slug(id)}`)) continue;
-    const opts = (id === openModel)
-      ? { record: modal.record, testType: modal.testType }
-      : {};
-    updateModalIfNeeded(id, opts);
+    if (!modalsByModel.has(id) && !document.getElementById(`card-${slug(id)}`)) continue;
+    applyModal(id);
   }
-  if (modal && !models.has(modal.modelId)) {
-    updateModalIfNeeded(modal.modelId, { record: modal.record, testType: modal.testType });
-  }
+  for (const id of [...modalsByModel.keys()]) applyModal(id);
 }

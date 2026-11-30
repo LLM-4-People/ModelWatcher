@@ -10,7 +10,7 @@ import time
 import orjson
 
 import backend.db as db
-from backend.state import log
+from backend.state import MAX_PROBE_META_LEN, log
 
 # ── Audit results ────────────────────────────────────────────────────────────
 
@@ -105,13 +105,30 @@ def _audit_row_to_dict(row) -> dict:
 
 # ── Probe results ──────────────────────────────────────────────────────────────
 
+def _cap_meta(value):
+    """Bound a provider-controlled string again at the persistence boundary.
+
+    Probe extraction already truncates, but ``insert_probe_result`` is also
+    called directly (startup replay, tests, future callers). A direct caller
+    must not be able to store an unbounded provider string: it is retained for
+    the whole retention window and repeated in every history response.
+    """
+    return value[:MAX_PROBE_META_LEN] if isinstance(value, str) else value
+
+
+def _cap_meta_dict(meta):
+    if not isinstance(meta, dict):
+        return meta
+    return {k: _cap_meta(v) for k, v in meta.items()}
+
+
 def insert_probe_result(model_key: str, result: dict):
     """Insert a probe result row. Called via asyncio.to_thread."""
     if db._write_conn is None:
         log.error("insert_probe_result: DB write connection is None - result DROPPED for %s", model_key)
         return
     rm = result.get("response_meta")
-    rm_json = orjson.dumps(rm).decode() if rm else None
+    rm_json = orjson.dumps(_cap_meta_dict(rm)).decode() if rm else None
     with db._write_lock:
         db._write_conn.execute(
             "INSERT INTO probe_results "
@@ -122,19 +139,20 @@ def insert_probe_result(model_key: str, result: dict):
             "error, duration_ms, response_meta) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (model_key, result.get("ts_epoch", time.time()),
-             result.get("provider", ""),
+             _cap_meta(result.get("provider", "")),
              1 if result.get("success") else 0,
              1 if result.get("supports_vision") else (0 if result.get("supports_vision") is False else None),
              1 if result.get("supports_tools") else (0 if result.get("supports_tools") is False else None),
              1 if result.get("supports_structured_output") else (0 if result.get("supports_structured_output") is False else None),
              1 if result.get("supports_cache") else (0 if result.get("supports_cache") is False else None),
              1 if result.get("thinking") else (0 if result.get("thinking") is False else None),
-             result.get("reasoning_field"),
-             result.get("system_fingerprint"), result.get("served_by"),
-             result.get("engine_version"), result.get("tensor_parallel"),
-             result.get("served_model"),
-             result.get("quantization"), result.get("fp_server"), result.get("fp_features"),
-             result.get("error"), result.get("duration_ms"), rm_json),
+             _cap_meta(result.get("reasoning_field")),
+             _cap_meta(result.get("system_fingerprint")), _cap_meta(result.get("served_by")),
+             _cap_meta(result.get("engine_version")), _cap_meta(result.get("tensor_parallel")),
+             _cap_meta(result.get("served_model")),
+             _cap_meta(result.get("quantization")), _cap_meta(result.get("fp_server")),
+             _cap_meta(result.get("fp_features")),
+             _cap_meta(result.get("error")), result.get("duration_ms"), rm_json),
         )
         db._write_conn.commit()
 

@@ -5,39 +5,13 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --color-surface-50: #f8fafc;
-  --color-surface-100: #f1f5f9;
-  --color-surface-200: #e2e8f0;
-  --color-surface-300: #cbd5e1;
-  --color-surface-400: #94a3b8;
-  --color-surface-500: #64748b;
-  --color-surface-600: #475569;
-  --color-surface-700: #1e293b;
-  --color-surface-800: #141c2b;
-  --color-surface-900: #0c1220;
-
-  --color-accent-400: #60a5fa;
-  --color-accent-500: #3b82f6;
-  --color-accent-600: #2563eb;
-
-  --color-success-400: #4ade80;
-  --color-success-500: #22c55e;
-
-  --color-warn-400: #fbbf24;
-  --color-warn-500: #f59e0b;
-
-  --color-danger-400: #f87171;
-  --color-danger-500: #ef4444;
-  --color-danger-700: #b91c1c;
-
-  --color-teal-400: #2dd4bf;
-  --color-teal-500: #14b8a6;
-
+  /* Non-colour theme values only. Colour values are owned by tokens.css and
+     re-exported in the `@theme inline` block below. */
   --font-sans: 'Inter', 'Inter Fallback', system-ui, -apple-system, sans-serif;
 }
 
 @source "./index.html";
-@source "./js/*.js";
+@source "./js/**/*.js";
 
 /* Token *values* live in tokens.css (imported above). The utility mapping
    stays here in @theme inline; nothing is declared twice. */
@@ -73,6 +47,9 @@ html.dark::after {
 }
 
 [id^="card-"] {
+  /* Explicit CSS owner for the documented card radius; the card markup also
+     carries `rounded-xl`. DESIGN.md's rounded.card is gated against this. */
+  border-radius: 12px;
   box-shadow: var(--shadow-card);
   contain: layout style;
   content-visibility: auto;
@@ -89,6 +66,30 @@ html.theme-transitioning *::after {
 
 /* ── Tailwind utility mapping via @theme inline ── */
 @theme inline {
+  /* Palette primitives — values live in tokens.css `:root`. The self-reference
+     makes each utility emit `var(--color-…)` instead of re-declaring a value. */
+  --color-surface-50: var(--color-surface-50);
+  --color-surface-100: var(--color-surface-100);
+  --color-surface-200: var(--color-surface-200);
+  --color-surface-300: var(--color-surface-300);
+  --color-surface-400: var(--color-surface-400);
+  --color-surface-500: var(--color-surface-500);
+  --color-surface-600: var(--color-surface-600);
+  --color-surface-700: var(--color-surface-700);
+  --color-surface-800: var(--color-surface-800);
+  --color-surface-900: var(--color-surface-900);
+  --color-accent-400: var(--color-accent-400);
+  --color-accent-500: var(--color-accent-500);
+  --color-accent-600: var(--color-accent-600);
+  --color-success-400: var(--color-success-400);
+  --color-success-500: var(--color-success-500);
+  --color-warn-400: var(--color-warn-400);
+  --color-warn-500: var(--color-warn-500);
+  --color-danger-400: var(--color-danger-400);
+  --color-danger-500: var(--color-danger-500);
+  --color-danger-700: var(--color-danger-700);
+  --color-teal-400: var(--color-teal-400);
+  --color-teal-500: var(--color-teal-500);
   --color-base: var(--color-base);
   --color-raised: var(--color-raised);
   --color-overlay: var(--color-overlay);

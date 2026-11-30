@@ -39,6 +39,7 @@
 !package-lock.json
 !pyproject.toml
 !.gitignore
+!.gitattributes
 !.env.example
 
 __pycache__/

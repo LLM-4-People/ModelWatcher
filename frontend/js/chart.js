@@ -95,7 +95,7 @@ export function _loadChartJS() {
     s.src = `${prefix}/js/vendor/chart.umd.min.js`;
     s.onload = () => {
       if (typeof Chart !== 'undefined' && Chart.LogarithmicScale) {
-        try { Chart.register(Chart.LogarithmicScale); } catch (e) { /* already registered */ }
+        Chart.register(Chart.LogarithmicScale);
       }
       const a = document.createElement('script');
       a.src = `${prefix}/js/vendor/chartjs-adapter-date-fns.bundle.min.js`;
@@ -110,6 +110,18 @@ export function _loadChartJS() {
   return promise;
 }
 
+// Chart.js marks a canvas "in use" until that instance is destroyed. An init
+// that throws after construction (e.g. the time scale ran before the vendored
+// adapter registered) never reaches `state.charts`, so the canvas stayed
+// poisoned and every later init threw "Canvas is already in use". Release the
+// orphan; a live chart that `state.charts` still owns is destroyed by the
+// caller before this runs.
+function _releaseOrphanedChart(canvas) {
+  if (typeof Chart.getChart !== 'function') return;
+  const orphan = Chart.getChart(canvas);
+  if (orphan) orphan.destroy();
+}
+
 export function initChart(canvasId, buckets, full, view = 'speed', modelId = '', size = null) {
   logDebug(logTag('Chart', '\u2192', 'Init', modelId || canvasId, full ? 'Full' : 'Card'));
   const canvas = document.getElementById(canvasId);
@@ -118,6 +130,7 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
   const phEl = document.getElementById(phId);
   if (buckets.length < 2) {
     if (state.charts[canvasId]) { state.charts[canvasId].destroy(); delete state.charts[canvasId]; }
+    _releaseOrphanedChart(canvas);
     const ctx = canvas.getContext('2d');
     if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (phEl && phEl !== canvas) phEl.classList.remove('hidden');
@@ -125,6 +138,7 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
   }
   const { w: pw, h: ph } = size || _readParentSize(canvas);
   if (state.charts[canvasId]) { state.charts[canvasId].destroy(); delete state.charts[canvasId]; }
+  _releaseOrphanedChart(canvas);
   canvas.style.display = 'block';
   canvas.style.boxSizing = 'border-box';
   canvas.style.width = pw + 'px';

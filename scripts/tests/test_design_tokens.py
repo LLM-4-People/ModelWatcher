@@ -23,6 +23,7 @@ DESIGN_PATH = ROOT / "DESIGN.md"
 FILTER_JS_PATH = FRONTEND / "js" / "filter.js"
 
 DECL_RE = re.compile(r"(--[\w-]+)\s*:\s*([^;]+);")
+PROPERTY_RE = re.compile(r"([\w-]+)\s*:\s*([^;]+);")
 TOKEN_DECL_RE = re.compile(r"--(?:color|chart)-[\w-]+\s*:")
 
 AA_NORMAL = 4.5
@@ -372,6 +373,172 @@ def test_every_mapped_token_is_owned_by_tokens_css() -> None:
     assert not bad, "self-referential @theme inline mapping expected: " + ", ".join(bad)
 
 
+# ── Single-owner and utility-namespace gates ────────────────────────────────
+# `tokens.css` is the only declaration site. Everywhere else a `--color-*`
+# declaration must be the self-mapping `NAME: var(NAME)`; anything else is a
+# literal value and therefore a second owner. Consumers may only *reference*
+# tokens that `tokens.css` actually declares.
+
+COLOUR_DECL_RE = re.compile(r"(--color-[\w-]+)\s*:\s*([^;{}]+);")
+COLOUR_VAR_RE = re.compile(r"var\(\s*(--color-[\w-]+)\s*\)")
+COLOUR_STRING_RE = re.compile(r"""['"](--color-[\w-]+)['"]""")
+CONSUMER_SUFFIXES = (".css", ".html", ".js")
+
+# The raw palette families. Utilities for these names must exist, so each
+# moved token needs an `@theme inline` entry even when no class uses it today.
+PALETTE_TOKEN_RE = re.compile(r"--color-(?:surface|accent|success|warn|danger|teal)-\d+$")
+PALETTE_UTILITY_RE = re.compile(
+    r"\b(?:bg|text|border|ring|from|to|via|fill|stroke|shadow|outline|decoration)"
+    r"-((?:surface|accent|success|warn|danger|teal)-\d+)(?:/\d+)?\b"
+)
+EXPECTED_PALETTE = frozenset(
+    [f"--color-surface-{step}" for step in (50, 100, 200, 300, 400, 500, 600, 700, 800, 900)]
+    + [f"--color-accent-{step}" for step in (400, 500, 600)]
+    + [f"--color-success-{step}" for step in (400, 500)]
+    + [f"--color-warn-{step}" for step in (400, 500)]
+    + [f"--color-danger-{step}" for step in (400, 500, 700)]
+    + [f"--color-teal-{step}" for step in (400, 500)]
+)
+
+# Token names we reference but intentionally do not own. Empty today: every
+# `--color-*` the app touches must be declared in tokens.css. Add a name here
+# only for a Tailwind built-in we consume without declaring.
+NOT_OUR_TOKENS: frozenset[str] = frozenset()
+
+
+def _frontend_texts() -> dict[str, str]:
+    texts: dict[str, str] = {}
+    for path in sorted(FRONTEND.rglob("*")):
+        if not path.is_file() or path.suffix not in CONSUMER_SUFFIXES:
+            continue
+        texts[str(path.relative_to(FRONTEND))] = path.read_text(errors="replace")
+    return texts
+
+
+def _literal_colour_declarations(texts: dict[str, str]) -> list[str]:
+    """`--color-*: <non-var mapping>` declarations, i.e. second value owners.
+
+    The owner file is always exempt, so this returns [] for a correct tree no
+    matter which texts a caller passes in.
+    """
+    offenders: list[str] = []
+    for source, text in texts.items():
+        if Path(source).name == "tokens.css":
+            continue
+        for token, value in COLOUR_DECL_RE.findall(_strip_comments(text)):
+            if value.strip() != f"var({token})":
+                offenders.append(f"{source}: {token}: {value.strip()}")
+    return offenders
+
+
+def _undeclared_colour_references(
+    texts: dict[str, str], declared: set[str]
+) -> list[str]:
+    referenced: set[str] = set()
+    for text in texts.values():
+        css = _strip_comments(text)
+        referenced |= set(COLOUR_VAR_RE.findall(css))
+        referenced |= set(COLOUR_STRING_RE.findall(css))
+    return sorted(referenced - declared - NOT_OUR_TOKENS)
+
+
+def _inline_theme_mapping(input_css: str) -> dict[str, str]:
+    block = re.search(r"@theme\s+inline\s*\{(.*?)\n\}", _strip_comments(input_css), re.S)
+    assert block, "missing @theme inline block in input.css"
+    return dict(DECL_RE.findall(block.group(1)))
+
+
+def _missing_palette_mappings(
+    declared: dict[str, str], mapping: dict[str, str]
+) -> list[str]:
+    return sorted(
+        name
+        for name in declared
+        if PALETTE_TOKEN_RE.fullmatch(name) and name not in mapping
+    )
+
+
+def _palette_utility_tokens(texts: dict[str, str]) -> set[str]:
+    tokens: set[str] = set()
+    for text in texts.values():
+        for utility in PALETTE_UTILITY_RE.findall(text):
+            tokens.add(f"--color-{utility}")
+    return tokens
+
+
+def test_no_colour_literal_is_declared_outside_tokens_css() -> None:
+    offenders = _literal_colour_declarations(_frontend_texts())
+    assert not offenders, (
+        "tokens.css owns every --color-* value; other files may only map "
+        "NAME: var(NAME):\n" + "\n".join(offenders)
+    )
+
+
+def test_every_referenced_colour_token_is_declared_in_tokens_css() -> None:
+    light, dark = _theme_tokens()
+    missing = _undeclared_colour_references(_frontend_texts(), set(light) | set(dark))
+    assert not missing, (
+        "var(--color-*) / string references with no declaration in tokens.css: "
+        + ", ".join(missing)
+    )
+
+
+def test_palette_primitives_are_owned_and_utility_mapped() -> None:
+    light, _ = _theme_tokens()
+    palette = {name for name in light if PALETTE_TOKEN_RE.fullmatch(name)}
+    assert palette == set(EXPECTED_PALETTE), (
+        "palette primitives in tokens.css drifted; missing: "
+        f"{sorted(EXPECTED_PALETTE - palette)}, unexpected: {sorted(palette - EXPECTED_PALETTE)}"
+    )
+
+    mapping = _inline_theme_mapping(INPUT_PATH.read_text())
+    missing = _missing_palette_mappings(light, mapping)
+    assert not missing, (
+        "@theme inline must map every palette token so its utilities exist: "
+        + ", ".join(missing)
+    )
+
+    used = _palette_utility_tokens(_frontend_texts())
+    assert used <= set(EXPECTED_PALETTE), (
+        "app uses palette utilities with no token in tokens.css: "
+        + ", ".join(sorted(used - set(EXPECTED_PALETTE)))
+    )
+    unmapped = sorted(name for name in used if name not in mapping)
+    assert not unmapped, "used palette utilities are not mapped inline: " + ", ".join(unmapped)
+
+
+# ── Negative proofs: each gate must fail on the split it exists to catch ─────
+
+def test_gate_rejects_a_new_literal_in_input_css() -> None:
+    texts = {"input.css": "@theme inline {\n  --color-rogue: #123456;\n}"}
+    assert _literal_colour_declarations(texts) == ["input.css: --color-rogue: #123456"]
+    # ...while a self-mapping is accepted.
+    assert not _literal_colour_declarations(
+        {"input.css": "@theme inline {\n  --color-rogue: var(--color-rogue);\n}"}
+    )
+
+
+def test_gate_rejects_a_consumed_but_undeclared_token() -> None:
+    light, dark = _theme_tokens()
+    declared = set(light) | set(dark)
+    texts = {
+        "index.html": ".x { color: var(--color-ghost); }",
+        "js/x.js": "getComputedStyle(el).getPropertyValue('--color-phantom')",
+    }
+    assert _undeclared_colour_references(texts, declared) == [
+        "--color-ghost",
+        "--color-phantom",
+    ]
+
+
+def test_gate_rejects_a_moved_token_that_loses_its_inline_mapping() -> None:
+    light, _ = _theme_tokens()
+    mapping = _inline_theme_mapping(INPUT_PATH.read_text())
+    assert _missing_palette_mappings(light, mapping) == []
+    del mapping["--color-surface-400"]
+    assert _missing_palette_mappings(light, mapping) == ["--color-surface-400"]
+
+
 def test_no_text_is_dimmed_by_opacity() -> None:
     """Any opacity < 1 must be an allowlisted, text-free decoration."""
     seen_allowlisted = set()
@@ -393,6 +560,39 @@ def test_no_text_is_dimmed_by_opacity() -> None:
     assert not stale, f"allowlist entries no longer present: {sorted(stale)}"
 
 
+# Scale entries that a single rule owns: frontmatter key -> (selector, property).
+# The expected value is always read from that declaration, never restated here.
+SCALE_OWNERS: dict[str, tuple[str, str]] = {
+    "rounded.micro": (".provider-logo", "border-radius"),
+    "rounded.chip": (".badge-chip", "border-radius"),
+    "rounded.control": (".filter-specs-btn", "border-radius"),
+    "rounded.card": ('[id^="card-"]', "border-radius"),
+    "rounded.dialog": ("#modal-panel", "border-radius"),
+    "rounded.sheet": ("#notif-panel", "border-radius"),
+    "rounded.pill": (".notif-chip", "border-radius"),
+    "spacing.hairline": (".testing-pulse::after", "padding"),
+    "spacing.tight": (".filter-status-opts", "gap"),
+    "spacing.compact": (".hist-table td", "padding"),
+    "typography.label.fontSize": (".hist-table th", "font-size"),
+    "typography.micro.fontSize": (".help-item-desc", "font-size"),
+    "typography.control.fontSize": (".notif-setting-label", "font-size"),
+    "typography.mono.fontSize": (".kv-grid", "font-size"),
+}
+
+# Scale entries used in many rules, with no single semantic owner. The value is
+# read from DESIGN.md and must still be used at least this many times for that
+# property, so a drift to a value nothing uses fails.
+SCALE_MIN_COUNTS: dict[str, tuple[str, int]] = {
+    "typography.headline.fontSize": ("font-size", 2),
+    "typography.title.fontSize": ("font-size", 3),
+    "typography.body.fontSize": ("font-size", 3),
+    "typography.data.fontSize": ("font-size", 3),
+    "spacing.card-gap": ("gap", 3),
+    "spacing.card-padding": ("padding", 5),
+    "spacing.section": ("gap|padding|margin", 1),
+}
+
+
 def _design_frontmatter() -> dict:
     text = DESIGN_PATH.read_text()
     block = re.match(r"^---\n(.*?)\n---\n", text, re.S)
@@ -401,7 +601,7 @@ def _design_frontmatter() -> dict:
 
 
 def _primitive_tokens() -> dict[str, str]:
-    """`@theme` palette primitives from input.css (surface/accent/success/...)."""
+    """Entries in input.css's plain `@theme` block (non-colour only)."""
     css = _strip_comments(INPUT_PATH.read_text())
     block = re.search(r"@theme\s*\{(.*?)\n\}", css, re.S)
     assert block, "missing @theme block in input.css"
@@ -439,34 +639,66 @@ def test_design_md_colours_match_their_tokens() -> None:
     )
 
 
-def test_design_md_scales_are_used_by_the_css() -> None:
-    """Documented radii, spacing, and font sizes must exist in the CSS.
+def _documented_scale_value(frontmatter: dict, key: str) -> str:
+    section, *rest = key.split(".")
+    if section == "typography":
+        name, prop = rest
+        return str(frontmatter["typography"][name][prop])
+    return str(frontmatter[section][rest[0]])
 
-    Weights, line-heights, and letter-spacing are owned by Tailwind utility
-    classes in markup, not by a CSS literal, so they are intentionally out of
-    scope here; radii/spacing/font sizes do have literal owners.
-    """
+
+def _selector_declarations() -> dict[tuple[str, str], str]:
+    """Last declaration per (selector, property), including @media overrides."""
+    declarations: dict[tuple[str, str], str] = {}
+    for source in (INDEX_PATH.read_text(), INPUT_PATH.read_text()):
+        for _context, selector, body in _style_rules(source):
+            for name, value in PROPERTY_RE.findall(body):
+                declarations[(selector, name)] = value.strip()
+    return declarations
+
+
+def test_design_md_scales_match_their_owner_rule() -> None:
+    """Every documented radius/spacing/font size is pinned to one declaration."""
     frontmatter = _design_frontmatter()
-    css = INDEX_PATH.read_text() + "\n" + INPUT_PATH.read_text()
-    checks = [
-        (f"rounded.{key}", value, "border-radius")
-        for key, value in frontmatter["rounded"].items()
-    ]
-    checks += [
-        (f"spacing.{key}", value, "gap|padding|margin")
-        for key, value in frontmatter["spacing"].items()
-    ]
-    checks += [
-        (f"typography.{key}.fontSize", spec["fontSize"], "font-size")
-        for key, spec in frontmatter["typography"].items()
-    ]
+    documented = {f"rounded.{key}" for key in frontmatter["rounded"]}
+    documented |= {f"spacing.{key}" for key in frontmatter["spacing"]}
+    documented |= {f"typography.{key}.fontSize" for key in frontmatter["typography"]}
+    mapped = set(SCALE_OWNERS) | set(SCALE_MIN_COUNTS)
+    assert documented == mapped, (
+        "DESIGN.md scale entries and the gate disagree; unmapped: "
+        f"{sorted(documented - mapped)}, stale: {sorted(mapped - documented)}"
+    )
 
-    missing = []
-    for label, value, prop in checks:
-        pattern = rf"(?:{prop})\s*:\s*[^;{{}}]*{re.escape(str(value))}(?![0-9.])"
-        if not re.search(pattern, css):
-            missing.append(f'DESIGN.md {label} = "{value}" (no `{prop}: {value}` in CSS)')
-    assert not missing, "Documented scale values with no CSS owner:\n" + "\n".join(missing)
+    declarations = _selector_declarations()
+    css = INDEX_PATH.read_text() + "\n" + INPUT_PATH.read_text()
+    failures = []
+
+    for key, (selector, prop) in SCALE_OWNERS.items():
+        documented_value = _documented_scale_value(frontmatter, key)
+        owner = declarations.get((selector, prop))
+        if owner is None:
+            failures.append(f'{key} = "{documented_value}": no `{selector} {{ {prop} }}` found')
+            continue
+        owner_first = owner.split()[0]
+        if owner_first.lower() != documented_value.strip().split()[0].lower():
+            failures.append(
+                f'{key} = "{documented_value}" != {selector} {{ {prop}: {owner} }}'
+            )
+
+    for key, (props, minimum) in SCALE_MIN_COUNTS.items():
+        documented_value = _documented_scale_value(frontmatter, key)
+        pattern = (
+            rf"(?:^|[;{{])\s*(?:{props})\s*:\s*[^;{{}}]*"
+            rf"{re.escape(documented_value)}(?![0-9.])"
+        )
+        found = len(re.findall(pattern, css))
+        if found < minimum:
+            failures.append(
+                f'{key} = "{documented_value}": only {found} `{props}: {documented_value}` '
+                f"declaration(s), need >= {minimum}"
+            )
+
+    assert not failures, "DESIGN.md scale drifted from its CSS owner:\n" + "\n".join(failures)
 
 
 def test_disabled_filter_option_stays_readable() -> None:

@@ -944,3 +944,468 @@ def test_history_pagination_stays_inside_the_selected_range(fresh_db):
         assert all(ts <= 1004 for ts in flat)
     finally:
         model_cache.pop(key, None)
+
+
+# ── Frame batching keeps every modal payload ─────────────────────────────────
+# Regression: `_d.modal` was a last-write-wins slot. Two results for the open
+# model inside one frame (a health check and a benchmark) kept only the second,
+# so the first history row never reached the table.
+
+_FRAME_STUBS = {
+    "state.mjs": "export const state = { charts: {} };\n",
+    "utils.mjs": "export const slug = (s) => String(s);\n",
+    "dom.mjs": """
+export const updateFleetSummary = () => {};
+export const updateProviderCounts = () => {};
+export const updateCardDOM = () => {};
+export const updateTimeAgoLabels = () => {};
+""",
+    "help.mjs": "export const updateStatusLegend = () => {};\n",
+    "chart.mjs": "export const updateChartForModel = () => {};\n",
+    "modal-loader.mjs": """
+export const calls = [];
+export function updateModalIfNeeded(id, opts = {}) {
+  calls.push({ id, ...opts });
+  if (opts.record) globalThis.__history.unshift(opts.record.ts_epoch);
+}
+""",
+    "filter.mjs": """
+export const applyFilter = () => {};
+export const filterActive = () => false;
+""",
+}
+
+
+def test_frame_applies_every_modal_payload_in_arrival_order(tmp_path):
+    """A frame keeps a list of modal payloads, one flush, both rows land."""
+    frame = _read("frame.js")
+    assert "_d.modal = modal" not in frame
+    assert "modals: []" in frame
+    assert "_d.modals.push(modal);" in frame
+    assert "_d.modals = [];" in frame
+
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _FRAME_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = frame
+    for target in ("state", "utils", "dom", "help", "chart", "modal-loader", "filter"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "frame.mjs").write_text(src, encoding="utf-8")
+
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const frames = [];
+globalThis.requestAnimationFrame = (cb) => { frames.push(cb); return frames.length; };
+globalThis.document = { getElementById: () => null };
+globalThis.__history = [];
+const F = await import('./frame.mjs');
+const M = await import('./stubs/modal-loader.mjs');
+const flush = () => frames.shift()();
+const records = () => M.calls.filter((c) => c.record).map((c) => c.record.ts_epoch);
+
+F.scheduleUI({ models: ['P::m'], modal: { modelId: 'P::m', record: { ts_epoch: 10 }, testType: 'health' } });
+F.scheduleUI({ models: ['P::m'], modal: { modelId: 'P::m', record: { ts_epoch: 11 }, testType: 'benchmark' } });
+assert.equal(frames.length, 1, 'two schedules must coalesce into one RAF');
+flush();
+assert.deepEqual(records(), [10, 11], 'a record in the frame was dropped or reordered');
+assert.deepEqual(globalThis.__history, [11, 10], 'both rows must land, newest first');
+
+// The list is cleared per frame: the next result must not replay the old ones.
+assert.equal(frames.length, 0);
+F.scheduleUI({ modal: { modelId: 'P::m', record: { ts_epoch: 12 }, testType: 'benchmark' } });
+assert.equal(frames.length, 1);
+flush();
+assert.deepEqual(records(), [10, 11, 12], 'the previous frame leaked into the next one');
+assert.deepEqual(globalThis.__history, [12, 11, 10]);
+
+// A metadata-only payload (audit/probe refresh) must not overwrite a record
+// queued in the same frame, which the old slot did by last-write-wins.
+F.scheduleUI({ modal: { modelId: 'P::m', record: { ts_epoch: 13 }, testType: 'benchmark' } });
+F.scheduleUI({ modal: { modelId: 'P::m' } });
+flush();
+assert.deepEqual(records(), [10, 11, 12, 13], 'a refresh payload dropped the queued record');
+assert.deepEqual(globalThis.__history, [13, 12, 11, 10]);
+console.log('frame modal queue ok');
+""")
+
+
+# ── History sort ownership + composite cursor ────────────────────────────────
+# Regression: a tab switch reset the sort indicator to time/desc but re-rendered
+# the array fetched with `sort=-tps`, and load-more then used the tps-ordered
+# last row as the cursor. Rows sharing ts_epoch also need the row id in the
+# cursor, or the page repeats/skips them.
+
+def test_history_tab_switch_reorders_or_refetches_and_sends_the_composite_cursor(tmp_path):
+    modal = _read("modal.js")
+    history = _read("modal-history.js")
+    assert "export function _syncHistoryOrder(tab = _historyTab)" in history
+    assert "_rowsSort[isHealth ? 'health' : 'benchmark'] = sort;" in history
+    assert "if (_rowsSort[tab] !== _sortParam()) return;" in history
+    assert "field: 'ts_epoch'" in history
+    assert "if (_syncHistoryOrder()) _fetchInitialHistory(openId);" in modal
+    assert "_syncHistoryOrder('benchmark')" in modal
+    assert "_syncHistoryOrder('health')" in modal
+
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+globalThis.__fetches = [];
+globalThis.fetch = (url) => new Promise((resolve) => globalThis.__fetches.push({ url, resolve }));
+const tick = () => new Promise((r) => setImmediate(r));
+const headers = new Map();
+for (const sort of ['time', 'ttft', 'tps', 'stalls', 'p99', 'batch', 'tail']) {
+  const ind = { textContent: '' };
+  const el = {
+    dataset: { sort }, handlers: {},
+    addEventListener: (t, h) => { el.handlers[t] = h; },
+    setAttribute() {}, removeAttribute() {},
+    querySelector: (sel) => (sel === '.sort-ind' ? ind : null),
+  };
+  headers.set(sort, el);
+}
+document.querySelectorAll = (sel) => (sel === '#history-grid th[data-sort]' ? [...headers.values()] : []);
+const H = await import('./modal-history.mjs');
+const R = await import('./stubs/modal-ranges.mjs');
+const last = () => globalThis.__fetches[globalThis.__fetches.length - 1];
+const params = (f) => new URL(f.url, 'https://example.test').searchParams;
+const reply = (f, body) => f.resolve({ ok: true, json: async () => body });
+const ts = () => H.getBenchmarkHistory().map((r) => r.ts_epoch);
+
+H.setOpenModelKey('P::m');
+R.__setRange(1000, null);
+H._fetchInitialHistory('P::m');
+let f = last();
+assert.equal(params(f).get('sort'), '-time');
+assert.equal(params(f).get('before'), null);
+assert.equal(params(f).get('before_id'), null, 'the first page must not invent a cursor');
+reply(f, { has_more: false, history: [
+  { ts_epoch: 1005, row_id: 15, success: true },
+  { ts_epoch: 1004, row_id: 14, success: true },
+] });
+await tick();
+
+// Sort by TPS: the cached array is now in TPS order, not time order.
+headers.get('tps').handlers.click();
+f = last();
+assert.equal(params(f).get('sort'), '-tps');
+reply(f, { has_more: true, history: [
+  { ts_epoch: 1004, row_id: 14, tps: 900, success: true },
+  { ts_epoch: 1005, row_id: 15, tps: 10, success: true },
+] });
+await tick();
+assert.deepEqual(ts(), [1004, 1005], 'TPS order is not time order');
+
+// Tab round trip resets the requested sort to time/desc while the cache is
+// still TPS-ordered. With has_more the set is incomplete: refetch, do not
+// re-render TPS rows under a time indicator.
+H._setHistoryTab('health');
+H._setHistoryTab('benchmark');
+assert.equal(H._syncHistoryOrder('benchmark'), true, 'an incomplete set must be refetched');
+const queued = globalThis.__fetches.length;
+H._fetchInitialHistory('P::m');
+assert.equal(globalThis.__fetches.length, queued + 1);
+f = last();
+assert.equal(params(f).get('sort'), '-time', 'the reset sort was not requested');
+assert.equal(params(f).get('before'), null);
+reply(f, { has_more: true, history: [
+  { ts_epoch: 1005, row_id: 15, success: true },
+  { ts_epoch: 1004, row_id: 14, success: true },
+] });
+await tick();
+assert.deepEqual(ts(), [1005, 1004]);
+assert.ok(H._loadMoreHTML('tr').includes('Load more'));
+
+// The cursor is the last row of the time-ordered page, with both halves.
+H._loadMoreHistory();
+f = last();
+assert.equal(params(f).get('before'), '1004');
+assert.equal(params(f).get('before_id'), '14');
+reply(f, { has_more: true, history: [{ ts_epoch: 1003, success: true }] });
+await tick();
+assert.deepEqual(ts(), [1005, 1004, 1003]);
+
+// A legacy page-2 row has no row_id: omit the id half, keep the timestamp.
+H._loadMoreHistory();
+f = last();
+assert.equal(params(f).get('before'), '1003');
+assert.equal(params(f).get('before_id'), null, 'a legacy row must not invent a row id');
+reply(f, { has_more: false, history: [] });
+await tick();
+
+// Health tab uses the same composite cursor.
+H._setHistoryTab('health');
+H._fetchInitialHistory('P::m');
+f = last();
+assert.equal(params(f).get('test_type'), 'health');
+reply(f, { has_more: true, history: [
+  { ts_epoch: 1002, row_id: 12, success: true },
+  { ts_epoch: 1001, row_id: 11, success: true },
+] });
+await tick();
+H._loadMoreHistory();
+f = last();
+assert.equal(params(f).get('test_type'), 'health');
+assert.equal(params(f).get('before'), '1001');
+assert.equal(params(f).get('before_id'), '11');
+reply(f, { has_more: false, history: [] });
+await tick();
+
+// A complete page (has_more false) is re-sorted locally instead of refetched.
+H.resetHistoryState();
+H.setOpenModelKey('P::m');
+H._fetchInitialHistory('P::m');
+reply(last(), { has_more: false, history: [
+  { ts_epoch: 1005, row_id: 15, success: true },
+  { ts_epoch: 1004, row_id: 14, success: true },
+] });
+await tick();
+headers.get('tps').handlers.click();
+assert.equal(params(last()).get('sort'), '-tps');
+reply(last(), { has_more: false, history: [
+  { ts_epoch: 1004, row_id: 14, tps: 900, success: true },
+  { ts_epoch: 1005, row_id: 15, tps: 10, success: true },
+] });
+await tick();
+assert.deepEqual(ts(), [1004, 1005]);
+H._setHistoryTab('health');
+H._setHistoryTab('benchmark');
+const settled = globalThis.__fetches.length;
+assert.equal(H._syncHistoryOrder('benchmark'), false, 'a complete set must not refetch');
+assert.equal(globalThis.__fetches.length, settled, 'a complete set was refetched anyway');
+assert.deepEqual(ts(), [1005, 1004], 'cached rows were not re-sorted into time/desc');
+console.log('history sort + cursor ok');
+""")
+
+
+# ── Live history rows obey the active sort, and sorted views never paginate ──
+# Regression: `prependHistoryRecord` always unshifted, so under `-tps` a
+# mid-range result jumped to the top while the header still claimed TPS order;
+# the sorted view also offered Load more, whose cursor the backend now rejects.
+
+def test_history_prepend_respects_sort_and_dedupes(tmp_path):
+    source = _read("modal-history.js")
+    assert "function _sameHistoryRow(a, b)" in source
+    assert "return a.tps === b.tps;" in source
+    assert "rows.findIndex(r => cmp(r, record) > 0)" in source
+    assert "Sorted view shows the latest page" in source
+
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+globalThis.__fetches = [];
+globalThis.fetch = (url) => new Promise((resolve) => globalThis.__fetches.push({ url, resolve }));
+const tick = () => new Promise((r) => setImmediate(r));
+const headers = new Map();
+for (const sort of ['time', 'ttft', 'tps', 'stalls', 'p99', 'batch', 'tail']) {
+  const ind = { textContent: '' };
+  const el = {
+    dataset: { sort }, handlers: {},
+    addEventListener: (t, h) => { el.handlers[t] = h; },
+    setAttribute() {}, removeAttribute() {},
+    querySelector: (sel) => (sel === '.sort-ind' ? ind : null),
+  };
+  headers.set(sort, el);
+}
+document.querySelectorAll = (sel) => (sel === '#history-grid th[data-sort]' ? [...headers.values()] : []);
+const H = await import('./modal-history.mjs');
+const R = await import('./stubs/modal-ranges.mjs');
+const last = () => globalThis.__fetches[globalThis.__fetches.length - 1];
+const params = (f) => new URL(f.url, 'https://example.test').searchParams;
+const reply = (f, body) => f.resolve({ ok: true, json: async () => body });
+const ts = () => H.getBenchmarkHistory().map((r) => r.ts_epoch);
+
+H.setOpenModelKey('P::m');
+R.__setRange(1000, null);
+H._fetchInitialHistory('P::m');
+reply(last(), { has_more: false, history: [
+  { ts_epoch: 1005, row_id: 15, tps: 900, success: true },
+  { ts_epoch: 1003, row_id: 13, tps: 500, success: true },
+  { ts_epoch: 1001, row_id: 11, tps: 100, success: true },
+] });
+await tick();
+
+headers.get('tps').handlers.click();
+assert.equal(params(last()).get('sort'), '-tps');
+reply(last(), { has_more: true, history: [
+  { ts_epoch: 1005, row_id: 15, tps: 900, success: true },
+  { ts_epoch: 1003, row_id: 13, tps: 500, success: true },
+  { ts_epoch: 1001, row_id: 11, tps: 100, success: true },
+] });
+await tick();
+
+// (1) A mid-range live row lands in TPS order, not at the top.
+const fetched = globalThis.__fetches.length;
+H.prependHistoryRecord({ ts_epoch: 1004, row_id: 14, tps: 700, success: true }, false, 150);
+assert.deepEqual(ts(), [1005, 1004, 1003, 1001], 'a mid-range row was unshifted to the top');
+assert.equal(globalThis.__fetches.length, fetched, 'placing a row by the active sort must not refetch');
+
+// (2) A sorted view offers no cursor and says why.
+assert.ok(!H._loadMoreHTML('tr').includes('Load more'), 'Load more is offered under a non-time sort');
+assert.ok(H._loadMoreHTML('tr').includes('Sorted view shows the latest page'), 'the hidden control has no explanation');
+H._loadMoreHistory();
+assert.equal(globalThis.__fetches.length, fetched, 'a non-time sort sent a cursor');
+
+// (3) Duplicate (ts_epoch, row_id) is not inserted again.
+H.prependHistoryRecord({ ts_epoch: 1004, row_id: 14, tps: 700, success: true }, false, 150);
+assert.deepEqual(ts(), [1005, 1004, 1003, 1001], 'duplicate (ts, row_id) inserted twice');
+
+// Legacy rows without row_id dedupe on (ts_epoch, tps) only.
+H.prependHistoryRecord({ ts_epoch: 1003, tps: 500, success: true }, false, 150);
+assert.deepEqual(ts(), [1005, 1004, 1003, 1001], 'legacy duplicate inserted twice');
+H.prependHistoryRecord({ ts_epoch: 1003, tps: 501, success: true }, false, 150);
+assert.deepEqual(ts(), [1005, 1004, 1003, 1003, 1001], 'a distinct record sharing ts_epoch was dropped');
+
+// A row without the TPS column cannot be placed by a TPS sort: refetch.
+const beforeRefetch = globalThis.__fetches.length;
+H.prependHistoryRecord({ ts_epoch: 1006, success: false }, false, 150);
+assert.equal(globalThis.__fetches.length, beforeRefetch + 1, 'a row without the sort column must refetch');
+assert.equal(params(last()).get('sort'), '-tps');
+reply(last(), { has_more: true, history: [
+  { ts_epoch: 1006, row_id: 16, success: false },
+  { ts_epoch: 1005, row_id: 15, tps: 900, success: true },
+] });
+await tick();
+assert.deepEqual(ts(), [1006, 1005]);
+
+// Switching back to a time sort restores Load more and the composite cursor.
+headers.get('time').handlers.click();
+assert.equal(params(last()).get('sort'), '-time');
+reply(last(), { has_more: true, history: [
+  { ts_epoch: 1005, row_id: 15, success: true },
+  { ts_epoch: 1004, row_id: 14, success: true },
+] });
+await tick();
+assert.ok(H._loadMoreHTML('tr').includes('Load more'), 'time sort did not restore pagination');
+H._loadMoreHistory();
+const more = last();
+assert.equal(params(more).get('before'), '1004');
+assert.equal(params(more).get('before_id'), '14');
+reply(more, { has_more: false, history: [] });
+await tick();
+console.log('history prepend + sort cursor ok');
+""")
+
+
+# ── Date-range trigger is a toggle; the modal recovers a missing chart ───────
+# Regression: `_openDateRangePicker` always closed first, so a second trigger
+# click closed and re-opened in one event (aria-expanded true→false→true) and
+# dropped a half-made selection. A click on the trigger's own SVG counted as
+# outside, closing the popover it had just opened.
+
+def test_date_range_trigger_toggles_and_never_reopens_in_one_click(tmp_path):
+    ranges = _read("modal-ranges.js")
+    modal = _read("modal.js")
+    assert "export function _toggleDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')" in ranges
+    assert "if (isDateRangePopoverOpen() && _dateRangeTrigger === anchorEl) {" in ranges
+    assert "typeof trigger.contains === 'function' && trigger.contains(target)" in ranges
+    assert "_toggleDateRangePicker(histCustomBtn, dataStartEpoch, 'history')" in modal
+    assert "_toggleDateRangePicker(btn, dataStartEpoch, 'chart')" in modal
+    assert "_openDateRangePicker(" not in modal, "the modal must not bypass the toggle owner"
+
+    _write_ranges_harness(tmp_path)
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const makeClassList = () => {
+  const s = new Set();
+  return { add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c), toggle: (c, on) => (on ? s.add(c) : s.delete(c)) };
+};
+const makeEl = () => {
+  const attributes = {};
+  const el = {
+    className: '', innerHTML: '', isConnected: true, offsetHeight: 0, focused: false,
+    dataset: {}, style: {}, classList: makeClassList(), attributes,
+    setAttribute: (k, v) => { attributes[k] = String(v); },
+    getAttribute: (k) => (k in attributes ? attributes[k] : null),
+    removeAttribute: (k) => { delete attributes[k]; },
+    addEventListener() {}, removeEventListener() {},
+    appendChild(child) { child.isConnected = true; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    contains: () => false,
+    getBoundingClientRect: () => ({ top: 0, left: 0, width: 120, height: 24, bottom: 24 }),
+    focus() { this.focused = true; },
+    remove() { this.isConnected = false; },
+  };
+  return el;
+};
+const listeners = {};
+globalThis.document = {
+  createElement: () => makeEl(),
+  body: { appendChild() {} },
+  addEventListener: (t, h) => { (listeners[t] ||= []).push(h); },
+  removeEventListener: (t, h) => {
+    const a = listeners[t] || [];
+    const i = a.indexOf(h);
+    if (i >= 0) a.splice(i, 1);
+  },
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  activeElement: null,
+};
+globalThis.window = { innerWidth: 1280, innerHeight: 900 };
+globalThis.__fetchChartData = () => Promise.resolve({ buckets: [] });
+
+const R = await import('./modal-ranges.mjs');
+const trigger = makeEl();
+const child = makeEl();          // the trigger's own SVG <rect>
+const inside = makeEl();
+const outside = makeEl();
+trigger.contains = (t) => t === child;
+
+// First click opens; aria-expanded tracks it.
+R._toggleDateRangePicker(trigger, null, 'chart');
+assert.equal(R.isDateRangePopoverOpen(), true, 'the first trigger click did not open');
+assert.equal(trigger.attributes['aria-expanded'], 'true');
+assert.equal(trigger.attributes['aria-haspopup'], 'dialog');
+const pop = R.getDateRangePopover();
+assert.ok(pop, 'no popover was created');
+
+// A click on the trigger subtree is inside; a real outside click closes.
+assert.equal(R._dateRangeOutsideClickCloses(pop, child, trigger), false, 'the trigger SVG counted as outside');
+assert.equal(R._dateRangeOutsideClickCloses(pop, outside, trigger), true);
+pop.contains = (t) => t === inside;
+await new Promise((r) => setTimeout(r, 0));
+assert.equal(listeners.click.length, 1, 'the persistent outside-click listener was not armed');
+listeners.click[0]({ target: child });
+assert.equal(R.isDateRangePopoverOpen(), true, 'a trigger-subtree click closed the popover');
+listeners.click[0]({ target: outside });
+assert.equal(R.isDateRangePopoverOpen(), false, 'an outside click did not close it');
+assert.equal(trigger.attributes['aria-expanded'], 'false', 'aria-expanded did not follow the close');
+
+// A second trigger click closes instead of closing and re-opening.
+trigger.focused = false;
+R._toggleDateRangePicker(trigger, null, 'chart');
+assert.equal(R.isDateRangePopoverOpen(), true);
+R._toggleDateRangePicker(trigger, null, 'chart');
+assert.equal(R.isDateRangePopoverOpen(), false, 'the trigger click re-opened the popover');
+assert.equal(trigger.attributes['aria-expanded'], 'false');
+assert.equal(trigger.focused, true, 'focus did not return to the trigger');
+
+// Escape closes only the popover and stops before the modal's handler.
+let stopped = false;
+R._toggleDateRangePicker(trigger, null, 'chart');
+R._dateRangeEscHandler({ key: 'Escape', stopPropagation: () => { stopped = true; } });
+assert.equal(R.isDateRangePopoverOpen(), false);
+assert.equal(trigger.attributes['aria-expanded'], 'false');
+assert.equal(stopped, true, 'Escape would also close the whole modal');
+assert.equal(trigger.attributes['aria-expanded'], 'false');
+
+// A different trigger switches the popover rather than only closing it.
+const other = makeEl();
+R._toggleDateRangePicker(other, null, 'history');
+assert.equal(R.isDateRangePopoverOpen(), true, 'a second trigger did not switch the popover');
+assert.equal(other.attributes['aria-expanded'], 'true');
+R._closeDateRangePopover();
+assert.equal(other.attributes['aria-expanded'], 'false');
+console.log('date range toggle ok');
+""")
+
+
+def test_modal_chart_reinitializes_once_the_loader_is_ready():
+    """Regression: a fetch resolving before the date adapter left no chart."""
+    modal = _read("modal.js")
+    assert "if (!state.charts['modal-chart'] && _modalBuckets.length > 1)" in modal
+    assert "initChart('modal-chart', _modalBuckets, true, view, '', false);" in modal
+    # Dead imports the linker flagged: neither is used by this module.
+    assert "_applyCustomRange" not in modal
+    assert "logError" not in modal

@@ -275,6 +275,31 @@ def test_resubscribe_is_admitted_even_when_the_table_is_over_a_lowered_cap(
     assert ENDPOINT in _endpoints()
 
 
+def test_guessed_client_id_subscribes_cannot_trim_the_victim_rows(push_db):
+    """The per-client trim must be scoped to the presented auth secret.
+
+    Scoping only by client_id let five unauthenticated POSTs under a guessed id
+    delete the victim's row; validate still answered true, so the victim never
+    resubscribed - a silent durable mute.
+    """
+    attacker_auth = _b64url(b"attacker-secret!")
+    for i in range(6):
+        resp = _subscribe(f"https://fcm.googleapis.com/fcm/send/evil-{i}",
+                          "c_victim", auth=attacker_auth)
+        assert resp.status_code == 200, resp.body
+
+    victim = db_push.get_push_sub_on_write(ENDPOINT)
+    assert victim is not None, "an unauthenticated subscribe trimmed the victim's row"
+    assert victim["keys"]["auth"] == AUTH
+    assert victim["prefs"] == {"enabled": True}
+
+    evil = [s for s in db_push.all_push_subs() if s["keys"]["auth"] == attacker_auth]
+    assert len(evil) == 5, "the attacker's own rows were not bounded"
+    kept = {s["endpoint"] for s in evil}
+    assert "https://fcm.googleapis.com/fcm/send/evil-5" in kept
+    assert "https://fcm.googleapis.com/fcm/send/evil-0" not in kept
+
+
 # ── One canonical key spelling ────────────────────────────────────────────
 
 
@@ -549,8 +574,8 @@ def test_every_list_pref_keeps_only_cleaned_non_empty_strings(key):
     """str({'x': 1}) minted a bogus provider name from a dict."""
     from backend.state import sanitize_prefs
 
-    raw = ["Google", 1, {"x": 1}, "", "\x00", "A\x00B"]
-    assert sanitize_prefs({key: raw}) == {key: ["Google", "AB"]}
+    raw = ["Google", 1, {"x": 1}, "", "\x00", "  ", " Padded ", "A\x00B"]
+    assert sanitize_prefs({key: raw}) == {key: ["Google", "Padded", "AB"]}
 
 
 @pytest.mark.parametrize("key", sorted(_PREF_STR_KEYS))

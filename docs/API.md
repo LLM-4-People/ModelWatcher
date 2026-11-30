@@ -49,7 +49,7 @@ ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation 
 
 Get model metrics and chart data. Operates in two modes:
 
-- **Collection mode** (no `model` param): Returns all model metrics. ETag-cached, rebuilt from `model_cache` when dirty.
+- **Collection mode** (no `model` param): Returns all model metrics. ETag-cached, rebuilt from `model_cache` when dirty. Filtered responses (`providers`/`detail_providers`) are cached per filter shape and dropped when the cache version changes; a filter covering every provider with no `detail_providers` or `card_buckets` reuses the full stripped body instead of storing a duplicate. The cached full/stripped bodies are pre-compressed once and served with `Content-Encoding: gzip` and `Vary: Accept-Encoding` to clients that accept gzip; the ETag is the same for both gzip and identity, and 304 responses carry no body.
 - **Single-model mode** (`model` param): Returns per-model data. `type` param selects between card chart data, modal chart data, or history rows.
 
 | Parameter | Type | Required | Default | Enum | Description |
@@ -59,13 +59,14 @@ Get model metrics and chart data. Operates in two modes:
 | `since` | number | no | - | - | Unix epoch (float) - only results at or after this timestamp. |
 | `until` | number | no | - | - | Unix epoch (float) - only results before this timestamp. |
 | `before` | number | no | - | - | Unix epoch (float) - history pagination cursor (return rows before this timestamp). |
-| `buckets` | integer | no | 20 | - | Number of chart buckets for `card`/`modal` types (single-model mode). |
+| `before_id` | integer | no | - | - | Row id of the last row on the previous history page (its `row_id`), used with `before` so rows sharing a timestamp never skip or repeat. Pagination requires a time-ordered `sort`; any other sort with a cursor returns 400. |
+| `buckets` | integer | no | 20 | 1-500 | Number of chart buckets for `card`/`modal` types (single-model mode). Values outside 1-500 return 422. |
 | `test_type` | string | no | `benchmark` | `benchmark`, `health` | Filter chart data by test type. |
 | `view` | string | no | `speed` | `speed`, `consistency`, `scores`, `health` | Chart view for `card`/`modal` types. Card charts support only `speed`, `consistency`, and `scores`; `health` is modal-only. |
 | `providers` | string | no | - | - | Comma-separated provider names to filter collection-mode results. Max 512 chars. |
 | `detail_providers` | string | no | - | - | Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only. |
 | `card_buckets` | string | no | - | `1` | Set to `1` to include pre-computed card chart buckets in collection-mode response. |
-| `limit` | integer | no | 50 | - | Maximum history rows to return (`type=history` only). |
+| `limit` | integer | no | 50 | 1-5000 | Maximum history rows to return (`type=history` only). Values outside 1-5000 return 422. |
 | `sort` | string | no | - | - | Comma-separated sort keys for `type=history`. Valid keys: `time`, `ttft`, `tps`, `stalls`, `p99`, `batch`, `tail`. Prefix with `-` for descending. |
 
 **Responses**:
@@ -159,7 +160,7 @@ curl http://localhost:8080/api/metrics
 | `counts` | object | Always present: integer `online`, `degraded`, `error`, and `testing` counts. |
 | `total` | integer | Number of non-archived models in the provider. |
 | `scores` | object | Present only when at least one model has scores; medians of the per-model `consistency`, `speed`, `reliability` values. |
-| `trends` | object | Present only when at least one model has score trends; same shape as the per-model `trends`. |
+| `trends` | object | Present only when at least one model has score trends; same four-key score shape as the per-model `trends` objects (`direction`, `change`, `unit`, `data_points`). Unlike the per-model object, `since_ts` is emitted as a sibling field, not inside it. |
 | `since_ts` | number | Present only when a trend window start is known. |
 
 **Example - single-model history**:
@@ -276,6 +277,7 @@ Report a client-side error (from `window.onerror` / `unhandledrejection`). Rate-
 
 **Responses**:
 - `200`: Success (acknowledged).
+- `400`: Blank or missing message.
 - `429`: Rate limited.
 - `422`: Validation error.
 
@@ -321,7 +323,7 @@ Get model capability and metadata (populated by probes and provider API fetches)
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `model` | string | no | - | Model key (`Provider::model_id`). Triggers single-model detail mode. Max 256 chars. |
-| `history` | integer | no | 0 | Set to `1` to include probe history (single-model mode). |
+| `history` | integer | no | 0 | `0` or `1`. Set to `1` to include probe history (single-model mode). |
 
 **Responses**:
 - `200`: Model metadata (context window, pricing, capabilities, etc.) or a collection of all models' metadata.
@@ -417,6 +419,7 @@ This route upserts exactly one endpoint. It never deletes another row: a refresh
 - `409`: Endpoint already registered to another client.
 - `429`: Rate limited.
 - `422`: Validation error (including prefs over 32 KB).
+- `500`: Failed to save subscription.
 - `503`: Push not available, or the subscription table is at `max_total` with every row still active.
 
 **Example**:

@@ -44,6 +44,14 @@ const HELP_LABELS = {
   chartScores: 'Scores chart', chartHealth: 'Health chart',
 };
 
+// Card charts paint tier bands for a single metric, but the speed view plots
+// TPS and TTFT on independent axes, so the glossary has to say which series the
+// background describes or a band reads as belonging to the other one.
+const _CHART_BAND_NOTE = {
+  label: 'Card bands',
+  html: 'Card background bands describe the chart\u2019s primary metric (TPS in Speed, P99 ITL in Consistency, TTFT in Health, composite score in Scores) - not every plotted series.',
+};
+
 // ── Legend definitions (used by renderHelpLegends) ──────────────────────────
 
 const _STATUS_ITEMS = [
@@ -88,6 +96,7 @@ function _glossarySectionHTML(cat) {
         const html = HELP[k] + (tierScaleHTML(k) || '');
         return { label, html };
       });
+  if (cat.id === 'charts') items.push(_CHART_BAND_NOTE);
   if (!items.length) return '';
   const bodyHTML = items.map(it => `<div class="help-item"><span class="help-item-label">${esc(it.label)}</span><span class="help-item-desc">${it.html}</span></div>`).join('');
   return collapsibleHTML({ id: cat.id, title: cat.label, bodyHTML, open: _expandedSection === cat.id });

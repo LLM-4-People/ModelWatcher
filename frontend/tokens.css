@@ -2,7 +2,9 @@
    Design tokens — SINGLE SOURCE OF TRUTH
    ============================================================================
    Every `--color-*` / `--chart-*` value in the product is declared here and
-   nowhere else. Two consumers load this one file:
+   nowhere else. `input.css` only re-exports the names via `@theme inline`
+   (`--color-x: var(--color-x)`), which teaches Tailwind the utility namespace
+   without declaring a value. Two consumers load this one file:
 
      1. `frontend/input.css` imports it once, so a Tailwind build bakes the
         values into the bundle.
@@ -26,6 +28,39 @@
 /* ── Light-mode (default) semantic tokens ── */
 :root {
   color-scheme: light;
+
+  /* Palette primitives — the raw scale every semantic token and Tailwind
+     utility maps to. Theme-independent by design: the `.dark` block below
+     overrides semantic aliases, never this scale. `input.css` re-exports
+     these names through `@theme inline` so Tailwind emits the utilities
+     without declaring a second copy of any value. */
+  --color-surface-50: #f8fafc;
+  --color-surface-100: #f1f5f9;
+  --color-surface-200: #e2e8f0;
+  --color-surface-300: #cbd5e1;
+  --color-surface-400: #94a3b8;
+  --color-surface-500: #64748b;
+  --color-surface-600: #475569;
+  --color-surface-700: #1e293b;
+  --color-surface-800: #141c2b;
+  --color-surface-900: #0c1220;
+
+  --color-accent-400: #60a5fa;
+  --color-accent-500: #3b82f6;
+  --color-accent-600: #2563eb;
+
+  --color-success-400: #4ade80;
+  --color-success-500: #22c55e;
+
+  --color-warn-400: #fbbf24;
+  --color-warn-500: #f59e0b;
+
+  --color-danger-400: #f87171;
+  --color-danger-500: #ef4444;
+  --color-danger-700: #b91c1c;
+
+  --color-teal-400: #2dd4bf;
+  --color-teal-500: #14b8a6;
 
   /* Surfaces */
   --color-base: #f8fafc;

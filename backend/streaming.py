@@ -1104,9 +1104,11 @@ def _clean_request_id(candidate) -> str | None:
 def _scan_request_id(value) -> tuple[str | None, bool]:
     """Walk parsed JSON for a usable request id.
 
-    Returns ``(id, saw_key)``. ``saw_key`` records that a request-id key was
-    present even when its value was unusable, so the raw-body fallback cannot
-    resurrect an escaped surrogate as if it were a real id.
+    Returns ``(id, saw_key)``. ``saw_key`` is set only by a present, non-empty
+    string request-id value that failed validation (a lone surrogate): that is
+    the one shape the raw-body fallback would resurrect as escaped text.
+    ``None``, numeric, and empty-string values leave the fallback available, so
+    a sibling ``"id"`` can still supply the completion id.
 
     Bare ``id`` is deliberately ignored here: in SSE chunks it is the OpenAI
     completion id, not a request id.
@@ -1115,10 +1117,12 @@ def _scan_request_id(value) -> tuple[str | None, bool]:
         saw_key = False
         for key in _REQUEST_ID_KEYS:
             if key in value:
-                saw_key = True
-                found = _clean_request_id(value[key])
+                raw = value[key]
+                found = _clean_request_id(raw)
                 if found:
                     return found, True
+                if isinstance(raw, str) and raw.strip():
+                    saw_key = True
         for nested in value.values():
             found, nested_saw = _scan_request_id(nested)
             if found:

@@ -157,7 +157,7 @@ The suite lives in `scripts/tests/`; the command above owns the current test cou
 | `test_api_errors.py` | API error responses are uniform (`{"error": "..."}`) across all routes, in-process; client-error endpoint regression |
 | `test_brand_assets.py` | Brand assets referenced by `index.html`, `manifest.json`, and `sw.js` exist and match their declared size/format |
 | `test_config_no_defaults.py` | Config has no defaults in code - config is the sole source of truth |
-| `test_contract_gates.py` | Import graph invariants, result column selection, `request_id` type, log-injection guard, rate-limit pruning, ETag 304, prefs bounds, audit payload trimming, UI trends and range memoization |
+| `test_contract_gates.py` | Import graph invariants, result column selection, `request_id` type, log-injection guard, rate-limit pruning, ETag 304, filtered-metrics cache versioning and full-provider body reuse, prefs bounds, audit payload trimming, UI trends and range memoization |
 | `test_db_integrity.py` | Transaction boundaries, cancellation-safe writes, close/write ordering, counter parity, latest-row tie-break, atomic migrations, replay index shape |
 | `test_db_split.py` | `db_push` and `db_probe` modules use live binding for `db._write_conn` (no stale `None` capture) |
 | `test_design_tokens.py` | Runtime light-mode tokens in `index.html` match the design-system source in `frontend/input.css` |
@@ -167,7 +167,7 @@ The suite lives in `scripts/tests/`; the command above owns the current test cou
 | `test_measurement_units.py` | Measurement semantics: tier boundaries, trend direction, status ownership, token validation, units, and sorting |
 | `test_migrations.py` | A fresh database reaches the latest schema version, creates the query indexes, and is idempotent; also asserts a recorded drop migration (v33/v34, `idx_results_provider_ts`) is re-asserted when schema creation reintroduces the index |
 | `test_pricing.py` | `extract_model_info()` pricing normalization (per-token, per-million, cents-per-million) |
-| `test_rate_limits.py` | All rate limits come from config, none hardcoded |
+| `test_rate_limits.py` | All rate limits come from config, none hardcoded; 1000-key bound, hot-key survival under a 5000-key flood, global bucket isolation |
 | `test_repo_hygiene.py` | Generated artifacts (build output, databases, keys, caches, dependencies) stay ignored and untracked; `package-lock.json` remains tracked for CI |
 | `test_rules.py` | `extract_model_info()` rules: context window, capabilities, thinking, modalities, Ollama suffix rules, two real-world fixtures |
 | `test_schemas.py` | Pydantic body models match handler field expectations (no drift) |
