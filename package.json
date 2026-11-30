@@ -18,7 +18,7 @@
     "stress:profile:quick": "node tests/stress-profile.mjs --quick"
   },
   "devDependencies": {
-    "@tailwindcss/cli": "^4.2.4",
+    "@tailwindcss/cli": "^4.3.5",
     "tailwindcss": "^4.2.4",
     "playwright": "^1.59.1"
   },
