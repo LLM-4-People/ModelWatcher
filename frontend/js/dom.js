@@ -423,7 +423,7 @@ function buildCardDOM(entry, data) {
   const scoreHTML = scoreBadges(data);
   if (entry.description) registerTextTip(`mi-${safeId}`, entry.description);
   return `
-  <div id="card-${safeId}" class="min-w-0 bg-raised rounded-xl card-hover fade-in-once cursor-pointer px-3 pt-3 pb-0${glowCls}" data-model-key="${esc(entry.id)}" role="group" aria-label="${esc(entry.name)} metrics">
+  <div id="card-${safeId}" class="min-w-0 bg-raised rounded-xl card-hover fade-in-once cursor-pointer px-3 pt-3 pb-0 ${glowCls}" data-model-key="${esc(entry.id)}" role="group" aria-label="${esc(entry.name)} metrics">
      <div class="flex items-start justify-between shrink-0">
       <div class="flex flex-col min-w-0 overflow-hidden"${entry.description ? ` data-tip-id="mi-${safeId}" tabindex="0"` : ''}>
         <div class="flex items-center gap-2">

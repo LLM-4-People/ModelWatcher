@@ -107,7 +107,10 @@ MAP_VALUE_RE = re.compile(r""":\s*(?:"([^"]*)"|'([^']*)')""")
 DECL_RE = re.compile(r"const\s+([A-Z_][A-Z0-9_]*)\s*=\s*([\[{])")
 STYLE_RE = re.compile(r"<style[^>]*>(.*?)</style>", re.DOTALL)
 BANNER_RE = re.compile(r"tailwindcss v(\d+\.\d+\.\d+)")
-CLASS_SELECTOR_RE = re.compile(r"\.((?:\\.|[A-Za-z0-9_:/\[\]%#!.-])+)")
+# An unescaped pseudo/attribute/combinator ends a class token. Variant colons
+# are escaped in the bundle (`.hover\:underline:hover`), so the first colon is
+# part of the name and the second one is not.
+SELECTOR_TERMINATORS = frozenset(":[].#,)>+~{}(*=;|^$/")
 
 # Declarations whose string values are class lists, by project convention:
 # `_TIER_CLASSES`, `BELL_STATE_CLASSES`, `STATUS_TEXT`, `STATUS_DOT`, `_CHK_SYM`.
@@ -209,11 +212,49 @@ def extract_used_classes() -> dict[str, set[str]]:
 
 
 def _iter_selectors(text: str):
-    for match in CLASS_SELECTOR_RE.finditer(text):
-        name = match.group(1)
-        unescaped = re.sub(r"\\(.)", r"\1", name)
+    """Yield the class name of every selector, without its pseudo/combinator.
+
+    Scan from each unescaped ``.``. A backslash escapes the next character, so
+    ``.hover\\:underline:hover`` defines ``hover:underline`` (the escaped colon
+    is part of the name, the final ``:hover`` is not), and ``\\\\`` is one
+    literal backslash. The token ends at the first unescaped pseudo, attribute,
+    combinator, or whitespace character.
+    """
+    i = 0
+    end = len(text)
+    while i < end:
+        if text[i] != ".":
+            i += 1
+            continue
+        backslashes = 0
+        j = i - 1
+        while j >= 0 and text[j] == "\\":
+            backslashes += 1
+            j -= 1
+        if backslashes % 2:
+            # This dot was escaped as part of the previous class name.
+            i += 1
+            continue
+        k = i + 1
+        name: list[str] = []
+        while k < end:
+            char = text[k]
+            if char == "\\":
+                if k + 1 >= end:
+                    break
+                name.append(text[k + 1])
+                k += 2
+                continue
+            if char.isspace() or char in SELECTOR_TERMINATORS:
+                break
+            name.append(char)
+            k += 1
+        unescaped = "".join(name)
         if unescaped and unescaped[0] not in "0123456789":
             yield unescaped
+        # ``k`` is at the terminator: the next iteration handles a following
+        # ``.`` class or skips a pseudo/combinator.
+        i = k if k > i else i + 1
 
 
 def custom_selectors() -> set[str]:

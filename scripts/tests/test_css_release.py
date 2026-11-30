@@ -35,7 +35,8 @@ def _escape_selector(name: str) -> str:
     return re.sub(r"([^A-Za-z0-9_-])", r"\\\1", name)
 
 
-def _complete_css(checker, *, version: str | None = None, omit: set[str] | None = None) -> str:
+def _complete_css(checker, *, version: str | None = None, omit: set[str] | None = None,
+                 pseudo_variants: bool = False) -> str:
     """A bundle that defines every utility the source uses, minus ``omit``."""
     used = checker.extract_used_classes()
     allowed = checker.custom_selectors()
@@ -46,7 +47,13 @@ def _complete_css(checker, *, version: str | None = None, omit: set[str] | None 
     )
     resolved = version or checker.expected_tailwind_version()
     banner = f"/*! tailwindcss v{resolved} | MIT License | https://tailwindcss.com */\n"
-    return banner + "".join(f".{_escape_selector(name)}{{}}\n" for name in classes)
+    rules = []
+    for name in classes:
+        # Real Tailwind emits the escaped name followed by a pseudo/media
+        # suffix; a parser that keeps the suffix would miss the utility.
+        suffix = ":hover" if pseudo_variants and ":" in name else ""
+        rules.append(f".{_escape_selector(name)}{suffix}{{}}\n")
+    return banner + "".join(rules)
 
 
 def test_built_artifact_is_current():
@@ -105,6 +112,48 @@ def test_behaviour_hooks_are_not_utility_literals():
         assert not checker.is_utility(hook), hook
     for utility in ("py-14", "no-underline", "hover:underline", "text-[10px]", "-mt-1"):
         assert checker.is_utility(utility), utility
+
+
+@pytest.mark.parametrize(
+    "css,expected",
+    [
+        (r".hover\:underline:hover{text-decoration-line:underline}", {"hover:underline"}),
+        (r".focus\:ring-2:focus-visible{outline:2px solid}", {"focus:ring-2"}),
+        (r".md\:flex.md\:flex-col:hover{display:flex}", {"md:flex", "md:flex-col"}),
+        (r".group:hover .group-hover\:block::before{display:block}", {"group", "group-hover:block"}),
+        (r".pb-0:first-child{padding-bottom:0}", {"pb-0"}),
+    ],
+)
+def test_selector_parser_drops_pseudo_and_combinator_suffixes(css, expected):
+    """Escaped variant colons stay; an unescaped pseudo ends the class name."""
+    checker = _checker()
+    assert checker.css_selectors(css) == expected
+
+
+def test_selector_parser_does_not_invent_prefix_or_suffix_names():
+    """`.hover\\:underline:hover` defines only `hover:underline`."""
+    checker = _checker()
+    selectors = checker.css_selectors(r".hover\:underline:hover{text-decoration-line:underline}")
+    assert selectors == {"hover:underline"}
+    assert not {"hover", "underline", "hover:underline:hover"} & selectors
+
+
+def test_selector_parser_keeps_an_escaped_backslash():
+    """`\\\\` is a literal backslash; `:hover` still ends the token."""
+    checker = _checker()
+    assert checker.css_selectors(r".path\\segment:hover{color:red}") == {"path\\segment"}
+
+
+def test_absent_utility_and_banner_mismatch_are_still_reported():
+    """The selector fix must not weaken the missing-class or version checks."""
+    checker = _checker()
+    css = _complete_css(
+        checker, version="4.2.4", omit={"py-14"}, pseudo_variants=True
+    )
+    failures = checker.check_css_text(css, source="synthetic")
+    assert len(failures) == 2, failures
+    assert any("Tailwind 4.2.4" in failure and checker.expected_tailwind_version() in failure for failure in failures)
+    assert any("'py-14'" in failure for failure in failures)
 
 
 def test_cli_exits_nonzero_and_lists_failures(tmp_path, capsys):
