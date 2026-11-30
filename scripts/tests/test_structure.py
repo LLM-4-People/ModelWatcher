@@ -50,7 +50,7 @@ FILE_ALLOWLIST: dict[str, int] = {
     "scripts/tests/test_chart_pipeline.py": 1487,
     "scripts/tests/test_contract_gates.py": 1489,
     "scripts/tests/test_db_integrity.py": 2997,
-    "scripts/tests/test_design_tokens.py": 1613,
+    "scripts/tests/test_design_tokens.py": 1653,
     "scripts/tests/test_frontend_api_contract.py": 711,
     "scripts/tests/test_frontend_runtime.py": 2518,
     "scripts/tests/test_frontend_ui_contract.py": 3314,

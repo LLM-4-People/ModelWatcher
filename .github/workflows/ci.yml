@@ -54,7 +54,7 @@ jobs:
         run: python scripts/util/check_runtime_lock.py
 
       - name: Download the built CSS for the release-mode test
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: built-css
           path: frontend
@@ -163,7 +163,7 @@ jobs:
       # exact bundle this job built, so the CSS gate is part of the required
       # suite rather than a separate opt-in.
       - name: Upload the built CSS for the release-mode test
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: built-css
           path: frontend/tailwind.min.css
