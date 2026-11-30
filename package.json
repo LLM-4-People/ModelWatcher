@@ -20,7 +20,7 @@
   "devDependencies": {
     "@tailwindcss/cli": "^4.3.5",
     "tailwindcss": "^4.2.4",
-    "playwright": "^1.59.1"
+    "playwright": "^1.65.1"
   },
   "dependencies": {
     "@syntheticlab/synbad": "^0.0.8"
