@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Match
 from starlette.staticfiles import StaticFiles
 
 import backend.db as db
@@ -20,9 +21,11 @@ import backend.push_service as push_service
 import backend.state as st
 from backend import favicons, push_routes, routes
 from backend.config import apply_db_changes, config_watcher, reload_config
+from backend.http_utils import GZIP_COMPRESS_LEVEL
 from backend.metrics import make_cache_entry
 from backend.middleware import (
     ConnectionLimiterMiddleware,
+    HeadMethodMiddleware,
     QValueGZipMiddleware,
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
@@ -68,6 +71,26 @@ _HISTORY_SORT_DESCRIPTION = (
 )
 _CHART_VIEW_ENUM = list(st.CHART_VIEWS)
 _CHART_VIEW_LIST = ", ".join(f"`{view}`" for view in st.CHART_VIEWS)
+
+
+def _cause_list(causes) -> str:
+    """Sorted, backticked rendering of a handler-owned 400 cause table."""
+    return ", ".join(f"`{cause}`" for cause in sorted(causes))
+
+
+def _query_400_description(owner: str, causes) -> str:
+    """'Invalid query' description generated from the named cause table."""
+    return f"Invalid query. The handler returns exactly these 400 causes (`{owner}`): {_cause_list(causes)}."
+
+
+# F7: the OpenAPI 400 lists are generated from the tables next to the validators.
+_METRICS_400_DESCRIPTION = _query_400_description("routes.METRICS_PARAM_ERRORS", routes.METRICS_PARAM_ERRORS)
+_AUDIT_400_DESCRIPTION = _query_400_description("routes.AUDIT_PARAM_ERRORS", routes.AUDIT_PARAM_ERRORS)
+_PUSH_400_DESCRIPTION = (
+    "Invalid push request. Each push route returns the subset of these shared causes "
+    "(`push_routes.PUSH_REQUEST_ERRORS`, including the endpoint grammar in `push_service.PUSH_ENDPOINT_ERRORS`) "
+    f"that applies to the fields it accepts: {_cause_list(push_routes.PUSH_REQUEST_ERRORS)}."
+)
 
 
 def _async_exception_handler(loop, context):
@@ -208,6 +231,9 @@ async def _startup():
             recent_history=rh,
             reliability_score=ms.get("reliability_score"),
             _scores_version=len(rh),
+            # Projection marker: presence means "this entry's sequence is the
+            # durable one" (the adoption rule lives in _seed_entry_from_db).
+            _write_seq=int(ms.get("write_seq") or 0),
         )
         trends_json = ms.get("trends_json")
         if trends_json:
@@ -414,6 +440,17 @@ async def lifespan(app: FastAPI):
     await _shutdown()
 
 
+class _HeadAwareApp(FastAPI):
+    """FastAPI whose outermost boundary serves HEAD for every GET resource."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._head_shim = HeadMethodMiddleware(super().__call__)
+
+    async def __call__(self, scope, receive, send):
+        await self._head_shim(scope, receive, send)
+
+
 _TAGS = [
     {"name": "Metrics", "description": "Model metrics, chart data, and history queries."},
     {"name": "Providers", "description": "Provider and model registry listings."},
@@ -424,7 +461,7 @@ _TAGS = [
     {"name": "Health", "description": "Service health check."},
 ]
 
-app = FastAPI(
+app = _HeadAwareApp(
     title=st.c.app_name,
     lifespan=lifespan,
     default_response_class=JSONResponse,
@@ -505,13 +542,47 @@ async def _global_exception_handler(request: Request, exc: Exception):
     )
 
 
+def _allowed_methods(scope) -> set[str]:
+    """Every method the route table serves for this path.
+
+    Starlette keeps only the first PARTIAL match, so a 405 on a path with
+    sibling routes (``/api/push/subscribe`` is POST + DELETE) advertised one
+    method. ``route.matches`` is the router's own predicate, so the union cannot
+    drift; HEAD is included because ``HeadMethodMiddleware`` serves it for
+    every GET resource.
+    """
+    methods: set[str] = set()
+    # Route matching happens at the app root: a 405 raised inside a Mount
+    # carries that mount's root_path, which would hide the route from itself.
+    probe = {**scope, "method": "GET", "root_path": scope.get("app_root_path", scope.get("root_path", ""))}
+    for route in app.router.routes:
+        route_methods = getattr(route, "methods", None)
+        if route.matches(probe)[0] is Match.NONE:
+            continue
+        if not route_methods and isinstance(getattr(route, "app", None), StaticFiles):
+            # StaticFiles serves GET and HEAD for every file; releases before
+            # Starlette 1.10 raise their 405 without publishing that.
+            route_methods = ("GET", "HEAD")
+        methods.update(route_methods or ())
+    if "GET" in methods:
+        methods.add("HEAD")
+    return methods
+
+
 @app.exception_handler(StarletteHTTPException)
 async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
     # Forward the raise site's headers: RFC 9110 requires Allow on a 405, and
-    # Starlette's partial route match already sets it there. The old handler
-    # built a fresh response and dropped exc.headers entirely.
-    headers = dict(exc.headers) if exc.headers else None
-    return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)}, headers=headers)
+    # Starlette's partial route match already sets it there. That value names
+    # only the ONE partial route it kept, so merge it with every sibling route
+    # for the path and sort, giving clients and tests a stable set. An empty
+    # union never erases a header the raise site produced (StaticFiles mounts).
+    headers = dict(exc.headers) if exc.headers else {}
+    if exc.status_code == 405:
+        existing = {token.strip().upper() for token in headers.get("Allow", "").split(",") if token.strip()}
+        merged = sorted(existing | _allowed_methods(request.scope))
+        if merged:
+            headers["Allow"] = ", ".join(merged)
+    return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)}, headers=headers or None)
 
 
 @app.exception_handler(RequestValidationError)
@@ -533,7 +604,7 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 # Security headers must be outermost: every response, including the 413 from the
 # body limiter and the 503 from the connection limiter, must carry
 # nosniff/frame-options/cache policy.
-app.add_middleware(QValueGZipMiddleware, minimum_size=500, compresslevel=6)
+app.add_middleware(QValueGZipMiddleware, minimum_size=500, compresslevel=GZIP_COMPRESS_LEVEL)
 app.add_middleware(RequestSizeLimitMiddleware)
 app.add_middleware(ConnectionLimiterMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
@@ -608,7 +679,7 @@ async def _client_error(request: Request, body: ClientErrorBody):
                      "history table (`type=history`), or individual model detail. "
                      f"Filter by test type (`benchmark` or `health`) and chart view ({_CHART_VIEW_LIST}).",
          responses={
-             400: {"description": "Invalid parameter (bad type, bad time range, type without model)"},
+             400: {"description": _METRICS_400_DESCRIPTION},
              404: {"description": "Model not found"},
          })
 async def _get_metrics(request: Request,
@@ -616,14 +687,14 @@ async def _get_metrics(request: Request,
                       type: str = Query(default=None, description="Response type (requires `model`).", json_schema_extra={"enum": ["card", "modal", "history"]}),
                       since: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only results at or after this timestamp."),
                       until: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only results at or before this timestamp."),
-                      before: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - history pagination cursor (return rows before this timestamp)."),
+                      before: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - history pagination cursor: rows that follow this position in the active sort direction (older for a descending time sort such as `-time`, newer for an ascending `time`)."),
                       before_id: int = Query(default=None, ge=1, le=2**63 - 1, description="Row id of the last row on the previous history page (its `row_id`). The second half of the `(before, before_id)` cursor, so rows sharing one timestamp are neither skipped nor repeated."),
                       buckets: int = Query(default=CARD_BUCKETS, ge=1, le=MAX_BUCKETS, description="Number of chart buckets for `card`/`modal` types (single-model mode)."),
                       test_type: str = Query(default="benchmark", description="Filter chart data by test type. `type=card` is benchmark-only; `modal` and `history` accept both.", json_schema_extra={"enum": ["benchmark", "health"]}),
                       view: str = Query(default="speed", description="Chart view for `card`/`modal` types. `health` requires `test_type=health`.", json_schema_extra={"enum": _CHART_VIEW_ENUM}),
                       providers: str = Query(default=None, max_length=MAX_PROVIDER_FILTER_LEN, description="Comma-separated provider names to filter collection-mode results. Tokens are trimmed; an empty filter means all providers."),
-                      detail_providers: str = Query(default=None, description="Comma-separated provider names for per-model detail filtering (collection mode). Tokens are trimmed; an empty value means summaries only."),
-                      card_buckets: str = Query(default=None, description="Set to `1` to include pre-computed card chart buckets in collection-mode response.", json_schema_extra={"enum": ["1"]}),
+                      detail_providers: str = Query(default=None, description=f"Comma-separated provider names for per-model detail filtering (collection mode). Max {MAX_PROVIDER_FILTER_LEN} chars; a longer value returns 400 `Invalid detail_providers`. Tokens are trimmed; an empty value means summaries only."),
+                      card_buckets: str = Query(default=None, description="Set to `1` to include pre-computed card chart buckets in collection-mode response. `1` is the only accepted value; any other value returns 400 `Invalid card_buckets`.", json_schema_extra={"enum": ["1"]}),
                       limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (`type=history` only). Values above `metrics.history_query_limit` are clamped to it; `has_more` reports that more rows remain."),
                       sort: str = Query(default=None, description=_HISTORY_SORT_DESCRIPTION)):
     return await routes.get_metrics(
@@ -655,11 +726,11 @@ def _liveness_check():
 @app.get("/api/audit", tags=["Audit"], summary="Get audit test results",
          description="Without `model`: returns all models' latest audit results. "
                      "With `model`: returns latest result plus history for that model.",
-         responses={400: {"description": "Invalid model key"}})
+         responses={400: {"description": _AUDIT_400_DESCRIPTION}})
 async def _get_audit(request: Request,
                      model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model mode with history."),
                      limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (single-model mode)."),
-                     since: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only return results at or after this timestamp.")):
+                     since: float = Query(default=None, ge=0, allow_inf_nan=False, description="Unix epoch (float) - only return results at or after this timestamp. Single-model mode only: supplying it without `model` returns 400 `since parameter requires model parameter`.")):
     return await routes.get_audit(request, model=model, limit=limit, since=since)
 
 
@@ -689,7 +760,7 @@ def _vapid_key():
          description="Subscribe to web push notifications. Rate-limited per IP. "
                      "Returns 409 if endpoint already registered to a different client.",
          responses={
-             400: {"description": "Invalid endpoint, keys, or client_id"},
+             400: {"description": _PUSH_400_DESCRIPTION},
              409: {"description": "Endpoint already registered to another client"},
              429: {"description": "Rate limited"},
              500: {"description": "Failed to save subscription"},
@@ -704,7 +775,7 @@ async def _push_subscribe(request: Request, body: PushSubscribeBody):
                      "`auth` secret and deletes the matching subscription(s); without `client_id` the "
                      "endpoint URL itself is the bearer secret. Rate-limited per IP.",
          responses={
-             400: {"description": "Missing endpoint and client_id, or invalid auth"},
+             400: {"description": _PUSH_400_DESCRIPTION},
              429: {"description": "Rate limited"},
          })
 async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
@@ -718,7 +789,7 @@ async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
                      "Unknown subscriptions and mismatched credentials get the same `{\"ok\": true}` response, "
                      "so this route is not an existence oracle and never returns 404.",
          responses={
-             400: {"description": "Missing or invalid `auth` with `client_id`, or neither `endpoint` nor `client_id` supplied. Preference values are clamped or dropped by `sanitize_prefs`, never rejected; a non-object `prefs` is rejected by request validation with 422"},
+             400: {"description": _PUSH_400_DESCRIPTION + " A non-object `prefs` body is rejected by request validation with 422."},
              429: {"description": "Rate limited"},
          })
 async def _push_update_prefs(request: Request, body: PushUpdatePrefsBody):
@@ -728,7 +799,7 @@ async def _push_update_prefs(request: Request, body: PushUpdatePrefsBody):
 @app.post("/api/push/test", tags=["Notifications"], summary="Send a test push notification",
          description="Sends a test push to verify the subscription works. Rate-limited globally.",
          responses={
-             400: {"description": "No matching push subscription"},
+             400: {"description": _PUSH_400_DESCRIPTION},
              429: {"description": "Rate limited"},
              502: {"description": "Push delivery failed"},
              503: {"description": "Push not available"},
@@ -741,7 +812,10 @@ async def _push_test(request: Request, body: PushTestBody):
          description="Check whether this client still has a push subscription. Requires `client_id`; "
                      "returns `{valid: false}` otherwise (blocks enumeration). The push endpoint is a bearer "
                      "capability and is never accepted or read by this route.",
-         responses={429: {"description": "Rate limited"}})
+         responses={
+             400: {"description": _PUSH_400_DESCRIPTION},
+             429: {"description": "Rate limited"},
+         })
 async def _push_validate(request: Request,
                          client_id: str = Query(default="", max_length=MAX_CLIENT_ID_LEN, description="Client identifier (generated by the frontend, stored in localStorage).")):
     return await push_routes.handle_push_validate(request, client_id)

@@ -325,6 +325,287 @@ def test_stale_built_css_warns_once_until_rebuilt(monkeypatch, tmp_path, caplog)
 # ── Chart buckets serve `ts`, never the internal cell start ─────────────────
 
 
+# ── Conditional GET: RFC 9110 weak comparison, lists, `*`, repeated lines ───
+#
+# Both app-owned conditional responses compared the header with ``==``, so
+# ``W/"etag"``, ``*``, a comma list, and a repeated field line all returned 200
+# while a static FileResponse answered 304. ``etag_matches`` is the one owner.
+
+
+def _etag_vectors(etag: str):
+    """(header value, matches?) from RFC 9110 §13.1.2 and §8.8.3.2."""
+    return [
+        (etag, True),
+        (f"W/{etag}", True),
+        (f'"x", {etag}', True),
+        (f'"x" , {etag}', True),
+        (f'W/"x", W/{etag}', True),
+        ("*", True),
+        (f'"a,b", {etag}', True),          # a comma inside quotes is etagc
+        (f'"dead", {etag}', True),         # two field lines joined by the caller
+        (etag.strip('"'), False),          # unquoted: invalid member
+        ("not-an-etag", False),
+        ("", False),
+        (f"w/{etag}", False),              # lowercase w/ is not the weak marker
+        (etag[:-1], False),                # unbalanced quote
+        ('""', False),
+        (f'"{etag}"', False),              # double-quoted quotes: invalid
+    ]
+
+
+@pytest.mark.parametrize(("value", "expected"), _etag_vectors('"abc"'))
+def test_etag_matches_vectors(value, expected):
+    from backend.http_utils import etag_matches
+
+    assert etag_matches(value, '"abc"') is expected
+
+
+def _first_etag(client, path):
+    response = client.get(path, headers={"Accept-Encoding": "identity"})
+    assert response.status_code == 200, (path, response.text)
+    return response.headers["etag"]
+
+
+# `*` and repeated field lines are parsed by our helper only. StaticFiles uses
+# its own version-dependent parser, so it is covered by the vectors whose
+# behaviour every supported Starlette agrees on.
+_NEGOTIATED_PATHS = ["/api/providers", f"{STATIC_PREFIX}/js/app.js"]
+_STATIC_ETAG_VECTORS = (0, 1, 2, 3, 4, 6, 8, 9, 11, 13, 14)
+
+
+@pytest.mark.parametrize("path", _NEGOTIATED_PATHS)
+def test_etag_match_vectors_over_http(path):
+    client = _client()
+    etag = _first_etag(client, path)
+    for value, expected in _etag_vectors(etag):
+        status = client.get(path, headers={"If-None-Match": value}).status_code
+        assert status == (304 if expected else 200), (path, value, status)
+
+
+@pytest.mark.parametrize("index", _STATIC_ETAG_VECTORS)
+def test_static_asset_etag_semantics_are_the_control(index):
+    """Starlette's FileResponse is the reference the app-owned helpers match."""
+    client = _client()
+    path = f"{STATIC_PREFIX}/icon-32.png"
+    etag = _first_etag(client, path)
+    value, expected = _etag_vectors(etag)[index]
+    status = client.get(path, headers={"If-None-Match": value}).status_code
+    assert status == (304 if expected else 200), (value, status)
+
+
+@pytest.mark.parametrize("path", _NEGOTIATED_PATHS)
+def test_repeated_if_none_match_field_lines_are_combined(path):
+    client = _client()
+    etag = _first_etag(client, path)
+    response = client.get(path, headers=[
+        ("If-None-Match", '"deadbeef"'),
+        ("If-None-Match", etag),
+    ])
+    assert response.status_code == 304, response.text
+
+
+@pytest.mark.parametrize("path", _NEGOTIATED_PATHS)
+def test_200_and_304_agree_on_the_representation_headers(path):
+    """RFC 9110 §15.4.5: a 304 carries the ETag/Vary/Cache-Control of the 200."""
+    client = _client()
+    identity = client.get(path, headers={"Accept-Encoding": "identity"})
+    gzipped = client.get(path, headers={"Accept-Encoding": "gzip"})
+    conditional = client.get(path, headers={"If-None-Match": identity.headers["etag"]})
+    assert conditional.status_code == 304
+    for header in ("etag", "vary", "cache-control", "content-type"):
+        assert conditional.headers.get(header) == identity.headers.get(header), (path, header)
+    assert conditional.headers["vary"] == "Accept-Encoding"
+    assert conditional.content == b"", "a 304 must carry no body"
+    # The identity ETag describes both codings; gzip only changes the body.
+    assert gzipped.status_code == 200
+    assert gzipped.headers["etag"] == identity.headers["etag"]
+    assert gzipped.headers["vary"] == "Accept-Encoding"
+
+
+def test_js_304_keeps_vary_when_the_200_was_gzipped():
+    """Regression: the hand-built JS 304 emitted no Vary while the 200 had one."""
+    client = _client()
+    path = f"{STATIC_PREFIX}/js/app.js"
+    gz = client.get(path, headers={"Accept-Encoding": "gzip"})
+    assert gz.status_code == 200
+    assert gz.headers.get("content-encoding") == "gzip"
+    conditional = client.get(path, headers={"If-None-Match": gz.headers["etag"]})
+    assert conditional.status_code == 304
+    assert conditional.headers.get("vary") == "Accept-Encoding"
+    assert conditional.headers.get("cache-control") == gz.headers.get("cache-control")
+    assert conditional.content == b""
+
+
+# ── Collection mode rejects model-only parameters by presence ───────────────
+
+
+MODEL_ONLY_CASES = {
+    "since": "1",
+    "until": "2",
+    "before": "1",
+    "before_id": "1",
+    "buckets": "4",
+    "limit": "5",
+    "sort": "-time",
+    "view": "speed",
+    "test_type": "health",
+}
+
+
+@pytest.mark.parametrize(("name", "value"), sorted(MODEL_ONLY_CASES.items()))
+def test_model_only_parameter_without_model_is_a_400(name, value):
+    """A filter the server silently ignored is indistinguishable from no data."""
+    response = _client().get("/api/metrics", params={name: value})
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": f"{name} parameter requires model parameter"}
+
+
+@pytest.mark.parametrize("name", ["view", "test_type", "sort"])
+def test_bogus_model_only_value_without_model_is_still_a_mode_error(name):
+    """Presence decides, so a bogus enum cannot slip through in collection mode."""
+    response = _client().get("/api/metrics", params={name: "bogus"})
+    assert response.status_code == 400
+    assert response.json() == {"error": f"{name} parameter requires model parameter"}
+
+
+@pytest.mark.parametrize("shape", [
+    {},
+    {"providers": "DeepSeek"},
+    {"providers": "DeepSeek", "detail_providers": "DeepSeek"},
+    {"card_buckets": "1"},
+    {"providers": "DeepSeek", "card_buckets": "1"},
+    {"detail_providers": ""},
+])
+def test_frontend_collection_query_shapes_stay_200(fresh_db, shape):
+    """`fetchProviderMetrics` sends only providers/detail_providers/card_buckets."""
+    response = _client().get("/api/metrics", params=shape)
+    assert response.status_code == 200, (shape, response.text)
+
+
+@pytest.mark.parametrize("response_type", ["history", "modal"])
+def test_single_model_shapes_are_unaffected_by_the_mode_rule(fresh_db, response_type):
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    key = "Api::mode-contract"
+    model_cache[key] = make_cache_entry(
+        recent_history=[{
+            "ts_epoch": 1000.0, "test_type": "benchmark", "available": True,
+            "success": True, "degraded": False, "tps": 50.0, "ttft_ms": 100.0,
+        }],
+        first_ts_epoch=1000.0,
+        _scores_version=1,
+    )
+    try:
+        response = _client().get(
+            f"/api/metrics?model={key}&type={response_type}&test_type=benchmark&view=speed&buckets=4")
+    finally:
+        model_cache.pop(key, None)
+    assert response.status_code == 200, response.text
+
+
+# ── card_buckets is an enforced enum; detail_providers has a length bound ───
+
+
+def test_card_buckets_accepts_only_the_documented_value(fresh_db):
+    client = _client()
+    allowed = client.get("/api/metrics", params={"card_buckets": "1"})
+    assert allowed.status_code == 200
+    for value in ("0", "2", "true", "01", ""):
+        response = client.get("/api/metrics", params={"card_buckets": value})
+        assert response.status_code == 400, (value, response.text)
+        assert response.json() == {"error": "Invalid card_buckets"}
+
+
+def test_detail_providers_has_the_shared_length_bound(fresh_db):
+    from backend.state import MAX_PROVIDER_FILTER_LEN
+
+    client = _client()
+    assert client.get(
+        "/api/metrics", params={"detail_providers": "A" * MAX_PROVIDER_FILTER_LEN}
+    ).status_code == 200
+    response = client.get(
+        "/api/metrics", params={"detail_providers": "A" * (MAX_PROVIDER_FILTER_LEN + 1)})
+    assert response.status_code == 400
+    assert response.json() == {"error": "Invalid detail_providers"}
+
+
+def test_audit_since_without_model_is_a_400(fresh_db):
+    client = _client()
+    response = client.get("/api/audit", params={"since": "4102444800"})
+    assert response.status_code == 400
+    assert response.json() == {"error": "since parameter requires model parameter"}
+    assert client.get("/api/audit?model=NoSuch::model&since=1").status_code == 200
+
+
+# ── An all-archived provider has no live summary, but keeps its models ──────
+
+
+def test_all_archived_provider_is_omitted_from_the_live_summary(fresh_db):
+    """The `providers` sibling is live-only; `/api/providers` is the registry."""
+    from backend import state as st
+    from backend.metrics import make_cache_entry
+
+    grouped: dict[str, list[str]] = {}
+    for entry in st.model_registry:
+        grouped.setdefault(entry["provider"], []).append(entry["id"])
+    name, keys = next((provider, ids) for provider, ids in sorted(grouped.items())
+                      if len(ids) == 1)
+    key = keys[0]
+    saved_entry = st.model_cache.get(key)
+    saved_metrics = dict(st.metrics_cache)
+    saved_archived = dict(st._archived_model_keys)
+    st.model_cache[key] = make_cache_entry(status="unknown", recent_history=[])
+    st._archived_model_keys[key] = "auto"
+    st.invalidate_metrics_cache()
+    st.invalidate_providers_cache()
+    try:
+        client = _client()
+        body = client.get("/api/metrics", params={"providers": name}).json()
+        assert name not in body["providers"], (
+            "an all-archived provider must not get a zero-live summary entry")
+        assert body[key]["status"] == "unknown"
+        assert body[key]["archived"] is True
+        assert body[key]["archived_by"] == "auto"
+
+        registry = client.get("/api/providers", params={"providers": name}).json()
+        models = {model["id"]: model for model in registry[name]["models"]}
+        assert key in models, "/api/providers must still list the archived model"
+        assert models[key]["archived"] is True
+        assert models[key]["archived_by"] == "auto"
+    finally:
+        if saved_entry is None:
+            st.model_cache.pop(key, None)
+        else:
+            st.model_cache[key] = saved_entry
+        st.metrics_cache.clear()
+        st.metrics_cache.update(saved_metrics)
+        st._archived_model_keys.clear()
+        st._archived_model_keys.update(saved_archived)
+        st.invalidate_providers_cache()
+
+
+# ── Transport caps: 1 MiB inclusive, connection cap exempts /livez ──────────
+
+
+def test_request_body_cap_is_inclusive():
+    from backend.state import MAX_REQUEST_BODY_BYTES
+
+    assert MAX_REQUEST_BODY_BYTES == 1_048_576, (
+        "docs/API.md publishes this exact cap; update both together")
+    client = _client()
+    accepted = client.post(
+        "/api/client-error", content=b"x" * MAX_REQUEST_BODY_BYTES,
+        headers={"Content-Type": "application/json"})
+    assert accepted.status_code == 422, "a body at the cap must reach the parser"
+    rejected = client.post(
+        "/api/client-error", content=b"x" * (MAX_REQUEST_BODY_BYTES + 1),
+        headers={"Content-Type": "application/json"})
+    assert rejected.status_code == 413
+    assert rejected.json() == {"error": "Request body too large"}
+    assert rejected.headers.get("x-content-type-options") == "nosniff"
+
+
 def test_bucketed_charts_do_not_serve_bucket_ts():
     """The builder strips `bucket_ts`; the reference must not promise it."""
     from backend.metrics import make_cache_entry

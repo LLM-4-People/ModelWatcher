@@ -326,7 +326,6 @@ TEXT_TOKENS = (
 # controls. Faint 10-12 px text (unit spans, timestamps) sits inside them.
 TINT_LAYERS = (
     "--color-hover-bg",
-    "--color-hover-bg-strong",
     "--color-active-bg",
     "--color-brand-active-bg",
 )
@@ -905,7 +904,7 @@ def test_calendar_empty_cells_are_disabled_controls(tmp_path) -> None:
     assert not live, "a cal-empty rule without [disabled] would dim a live control"
 
     _run_node(tmp_path, r"""
-const R = await import('./modal-ranges.mjs');
+const R = await import('./datepicker.mjs');
 const today = '2026-11-30';
 const min = '2026-11-01';
 const cases = [
@@ -933,14 +932,32 @@ assert.equal(R._calendarDayOutOfRange('1999-01-01', today, ''), false,
   'an absent minISO marked a past day out of range');
 assert.equal(R._calendarDayOutOfRange('1999-01-01', today, null), false,
   'a null minISO marked a past day out of range');
-// The range classes and the pressed state still render together.
+// The range classes and the gridcell selection state still render together.
 const sel = R._calendarDayCellHTML('2026-11-15', 15, {
   todayISO: today, minISO: min, isStart: true, isEnd: true, isInRange: true,
 });
 for (const cls of ['cal-range-start', 'cal-range-end', 'cal-in-range']) {
   assert.ok(sel.includes(cls), `a selected cell lost ${cls}: ${sel}`);
 }
-assert.ok(sel.includes('aria-pressed="true"'), 'a selected cell lost aria-pressed');
+assert.ok(sel.includes('role="gridcell"'), 'a day is not a gridcell');
+assert.ok(sel.includes('aria-selected="true"'), 'a selected cell lost aria-selected');
+assert.ok(sel.includes('aria-label="Sunday, November 15, 2026, selected range start and end"'), sel);
+
+// A plain mid-month day: full-date name, not selected, and one roving stop
+// only for the cell the popover marks tabbable.
+const mid = R._calendarDayCellHTML('2026-11-15', 15, { todayISO: today, minISO: min, tabbable: true });
+assert.ok(mid.includes('role="gridcell"'), mid);
+assert.ok(mid.includes('aria-selected="false"'), 'an unselected day claims selection: ' + mid);
+assert.ok(mid.includes('aria-disabled="false"'), 'an enabled day claims aria-disabled: ' + mid);
+assert.equal(mid.includes(' disabled'), false, 'an enabled day is disabled: ' + mid);
+assert.ok(mid.includes('tabindex="0"'), 'the roving day is not the tab stop: ' + mid);
+assert.ok(mid.includes('aria-label="Sunday, November 15, 2026"'), mid);
+const notTabbable = R._calendarDayCellHTML('2026-11-16', 16, { todayISO: today, minISO: min });
+assert.ok(notTabbable.includes('tabindex="-1"'), 'a non-roving day is a second tab stop: ' + notTabbable);
+const out = R._calendarDayCellHTML('2026-12-01', 1, { todayISO: today, minISO: min });
+assert.ok(out.includes('tabindex="-1"'), 'an out-of-range day is a tab stop: ' + out);
+assert.ok(out.includes('aria-disabled="true"'), 'an out-of-range day is not aria-disabled: ' + out);
+assert.ok(out.includes(', unavailable"'), 'an out-of-range day has no state suffix: ' + out);
 console.log('calendar classifier ok');
 """)
 
@@ -1476,3 +1493,121 @@ def test_design_prose_hexes_are_current_token_values() -> None:
     # the prose occurrence changes; the frontmatter keeps documenting #93a2b5.
     stale = text.replace("`#93a2b5` dark", "`#8896a8` dark")
     assert _unmatched_prose_hexes(stale) == ["#8896a8"]
+
+
+# ── A6-08: an infinite animation may not dim foreground text ────────────────
+# `test_no_text_is_dimmed_by_opacity` reads declarations, so a keyframe that
+# walked opacity down to 0.6 was invisible to it. The trend arrow looped that
+# animation forever at 11 px (2.46-3.12:1 in light).
+
+_INDICATOR_INFINITE = {
+    # Non-text indicators: a 10 px dot and an empty skeleton surface. The
+    # skeleton has no text until it is replaced by the real card.
+    ".ws-dot-pulse",
+    ".ws-dot-connecting",
+    ".skeleton-card",
+}
+
+
+def _keyframe_blocks(css: str) -> dict[str, str]:
+    css = _strip_comments(css)
+    blocks: dict[str, str] = {}
+    for match in re.finditer(r"@keyframes\s+([\w-]+)\s*\{", css):
+        depth, index = 1, match.end()
+        while index < len(css) and depth:
+            if css[index] == "{":
+                depth += 1
+            elif css[index] == "}":
+                depth -= 1
+            index += 1
+        blocks[match.group(1)] = css[match.end(): index - 1]
+    return blocks
+
+
+def _infinite_animation_rows(css: str):
+    for _context, selector, body in _style_rules(css):
+        if "infinite" not in body:
+            continue
+        name = re.search(r"animation-name\s*:\s*([\w-]+)", body)
+        if not name:
+            name = re.search(r"animation\s*:\s*([\w-]+)", body)
+        if not name or name.group(1) in ("none", "initial", "inherit"):
+            continue
+        yield selector, name.group(1)
+
+
+def test_no_infinite_animation_dims_foreground_text() -> None:
+    html = INDEX_PATH.read_text()
+    keyframes = _keyframe_blocks(html)
+    offenders = []
+    for selector, name in _infinite_animation_rows(html):
+        block = keyframes.get(name, "")
+        if not re.search(r"opacity\s*:\s*0?\.\d+", block):
+            continue
+        if selector in _INDICATOR_INFINITE:
+            continue
+        offenders.append(f"{selector} -> {name}")
+    assert not offenders, (
+        "an infinite animation dims foreground text: " + ", ".join(offenders)
+    )
+
+    # The retired rule and its keyframe must not come back in any spelling.
+    assert "trend-breathe" not in html, "the trend opacity loop is back"
+    trend_rules = [body for _c, sel, body in _style_rules(html) if sel == ".score-trend"]
+    assert trend_rules, "the .score-trend rule is missing"
+    assert not any("animation" in body for body in trend_rules), (
+        ".score-trend animates again: " + " | ".join(trend_rules)
+    )
+
+
+# ── A6-09: the switch paints one 3:1 pair in both themes ────────────────────
+
+def test_toggle_states_clear_three_to_one_in_both_themes() -> None:
+    light, dark = _theme_tokens()
+    for token in ("--color-toggle-track", "--color-toggle-on"):
+        assert token in light and token in dark, f"{token} is not declared in tokens.css"
+    # One owner for the on colour: no theme-specific component override.
+    assert light["--color-toggle-on"] == dark["--color-toggle-on"], (
+        ".notif-toggle.on needs one theme-independent value"
+    )
+    assert light["--color-toggle-track"] == dark["--color-toggle-track"], (
+        ".notif-toggle track needs one theme-independent value"
+    )
+    html = INDEX_PATH.read_text()
+    assert not re.search(r"\.dark\s+\.notif-toggle\.on", html), (
+        "the dark on-colour is a second owner again; move it into tokens.css"
+    )
+    offenders = []
+    for theme, tokens in (("light", light), ("dark", dark)):
+        panel = _parse_hex(_surface_value(tokens, "panel-bg"))
+        track = _parse_hex(tokens["--color-toggle-track"])
+        on = _parse_hex(tokens["--color-toggle-on"])
+        knob = _parse_hex("#ffffff")
+        for label, fg, bg in (
+            ("track vs panel", track, panel),
+            ("on vs panel", on, panel),
+            ("knob vs off track", knob, track),
+            ("knob vs on track", knob, on),
+        ):
+            ratio = _rgb_contrast(fg, bg)
+            row = f"{theme:5s} | {label:18s} | {ratio:5.2f}:1"
+            if ratio < 3.0:
+                offenders.append(row)
+    assert not offenders, "switch pairs below 3:1:\n" + "\n".join(offenders)
+
+
+# ── A6-13: the compact day size must follow the base rule ───────────────────
+
+def test_mobile_calendar_rule_follows_the_base_rule() -> None:
+    html = INDEX_PATH.read_text()
+    base = re.search(r"^  \.cal-day \{", html, re.M)
+    mobile = re.search(
+        r"@media\s*\(max-width:\s*639px\)\s*\{[^}]*?\.cal-day\s*\{\s*width:\s*38px",
+        html,
+        re.S,
+    )
+    assert base, "the base .cal-day rule is missing"
+    assert mobile, "the compact .cal-day 38px rule is missing"
+    assert mobile.start() > base.start(), (
+        "the compact .cal-day rule sits before the base rule and loses the cascade"
+    )

@@ -1,0 +1,126 @@
+"""Prevention: a replaced WAL/SHM pair must not poison the read pool.
+
+Reproduced live (2026-11-30, 09:42 local): an out-of-process SQLite client
+(the audit probe, over a FUSE mount) opened the deployment database read/write
+and closed it, which renamed ``metrics.db-wal``/``metrics.db-shm`` out of the
+way while the server had them open. SQLite keeps one WAL-index node per
+database file per process and frees it only when the last connection closes.
+The server's existing connection kept reading the orphaned 13.4 MB WAL, while
+every NEW connection opened the new empty WAL through the stale shm header and
+short-read: ``sqlite3.OperationalError: disk I/O error``. One pooled connection
+survived, so every burst of N concurrent per-model GETs returned one 200 and
+N-1 500s forever (269 logged occurrences; collection endpoints are cache-only
+and stayed healthy).
+
+This test performs the same replacement deterministically and then requires a
+read to recover: the writer's checkpoint flushes the orphaned WAL, every
+connection is reopened, and the rows written after the replacement are still
+returned. It fails on the pre-fix code with ``disk I/O error``.
+"""
+import logging
+import os
+import sqlite3
+import time
+
+import pytest
+
+from backend import db, db_probe
+
+MODEL = "Provider::model"
+
+
+def _record(ts, request_id):
+    return {
+        "ts_epoch": float(ts),
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+        "test_type": "health",
+        "available": True,
+        "success": True,
+        "degraded": False,
+        "ttft_ms": 100.0,
+        "tps": 50.0,
+        "provider": "Provider",
+        "request_id": request_id,
+    }
+
+
+def _empty_pool():
+    with db._read_pool_lock:
+        while db._read_pool:
+            db._read_pool.pop().close()
+
+
+def test_reads_recover_when_wal_is_replaced_under_the_process(fresh_db, tmp_path, caplog):
+    db_path = str(tmp_path / "test.db")
+    now = time.time()
+
+    for i in range(3):
+        db.insert_result(MODEL, _record(now - 30 + i, f"before-{i}"))
+        db.commit()
+    assert os.path.exists(db_path + "-wal")
+    assert os.path.exists(db_path + "-shm")
+
+    # Warm the pool, then hand one pre-incident connection back: it is the
+    # connection that keeps the orphaned WAL open (the live "one winner").
+    survivor = db._read_conn()
+    db._return_read_conn(survivor)
+
+    # What the out-of-process client did: move the open -wal/-shm aside.
+    os.rename(db_path + "-wal", db_path + "-wal.hidden")
+    os.rename(db_path + "-shm", db_path + "-shm.hidden")
+
+    # The writer keeps committing to the now-orphaned WAL, as the scheduler did.
+    for i in range(3):
+        db.insert_result(MODEL, _record(now + i, f"after-{i}"))
+        db.commit()
+
+    # Force new connections: the old pooled ones are idle and never checked
+    # out again. On the pre-fix code the first read here raises disk I/O error.
+    _empty_pool()
+
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        rows = db.get_model_history(MODEL, 100)
+    assert len(rows) == 6, "the checkpoint must recover rows written to the orphaned WAL"
+    assert {r["request_id"] for r in rows} == {
+        "before-0", "before-1", "before-2", "after-0", "after-1", "after-2",
+    }
+    recovery_logs = [
+        record for record in caplog.records
+        if "DB WAL/SHM files were replaced" in record.getMessage()
+    ]
+    assert len(recovery_logs) == 1, "the replacement must be reported once at ERROR"
+    assert "reopened every connection" in recovery_logs[0].getMessage()
+
+    # The same generation serves db_probe readers and further reads.
+    assert db_probe.get_audit_history(MODEL, 10, None) == []
+    assert len(db.get_model_history(MODEL, 100)) == 6
+    _empty_pool()
+
+
+def test_read_conn_exit_recovers_after_a_disk_io_error(fresh_db, tmp_path):
+    """A replacement between checkout and query heals on the failed read's exit.
+
+    The checkout guard cannot see a rename that lands while the connection is
+    already checked out. The query then reports ``disk I/O error``; the context
+    exit triggers recovery so the next request is coherent instead of requiring
+    a restart.
+    """
+    db_path = str(tmp_path / "test.db")
+    now = time.time()
+    db.insert_result(MODEL, _record(now, "survivor"))
+    db.commit()
+    assert os.path.exists(db_path + "-wal")
+
+    generation = db._pool_generation
+    with (
+        pytest.raises(sqlite3.OperationalError, match="disk I/O error"),
+        db._ReadConn(),
+    ):
+        os.rename(db_path + "-wal", db_path + "-wal.hidden")
+        os.rename(db_path + "-shm", db_path + "-shm.hidden")
+        raise sqlite3.OperationalError("disk I/O error")
+
+    assert db._pool_generation == generation + 1, "the failed read did not recover"
+    assert db._wal_identity is None, "the reopened generation must re-adopt its files"
+    assert len(db.get_model_history(MODEL, 10)) == 1
+    _empty_pool()

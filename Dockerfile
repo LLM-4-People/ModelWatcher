@@ -85,5 +85,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 USER appuser
 
 EXPOSE 8080
-# Production: no --reload (config hot-reload handled by watchfiles on config dir)
-CMD ["sh", "-c", "uvicorn backend.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8080} --loop uvloop --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\" --log-level warning"]
+# Production: no --reload (config hot-reload handled by watchfiles on config dir).
+# `exec` makes uvicorn PID 1; without it `sh` stays PID 1, does not forward
+# SIGTERM, and Docker SIGKILLs the container after the 60 s stop grace, so the
+# lifespan cannot drain the write batcher or checkpoint the WAL.
+CMD ["sh", "-c", "exec uvicorn backend.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8080} --loop uvloop --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\" --log-level warning"]

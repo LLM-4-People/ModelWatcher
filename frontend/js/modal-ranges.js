@@ -2,9 +2,10 @@
 // independently, persists to localStorage, and provides the shared fetch
 // functions (_fetchForRange, _fetchHealthForRange) with a race-guard counter.
 import { state, LS } from './state.js';
-import { logError, logTag, BP_SM } from './utils.js';
+import { logError, logTag, isMobileViewport, _localDateISO } from './utils.js';
 import { fetchChartData } from './api.js';
 import { _transformModalBuckets, _calculateBuckets, initChart, updateChartView } from './chart.js';
+import { closeDatePicker } from './datepicker.js';
 
 let _fetchSeq = 0;
 let _chartSince = null;
@@ -14,9 +15,6 @@ let _histUntil = null;
 let _histRangeKey = null;
 let _histDataStart = null;
 let _timeRange = null;
-let _dateRangePopover = null;
-let _dateRangeClickHandler = null;
-let _dateRangeTrigger = null;
 let _healthBuckets = null;
 let _openModelKey = null;
 let _inflightFetches = 0;
@@ -34,19 +32,21 @@ export function getHealthBuckets() { return _healthBuckets; }
 export function getHistSince() { return _histSince; }
 export function getHistUntil() { return _histUntil; }
 export function getChartSince() { return _chartSince; }
+export function getChartUntil() { return _chartUntil; }
 export function getTimeRange() { return _timeRange; }
 
 // Initial chart/history ranges come from the backend's resolved map
 // (app.yaml time_range defaults -> /api/config time_range_defaults), so a
 // reconfigured time_ranges list can never select a key that does not exist.
 // Paths here (modal open, date-range Clear) share this one resolution.
+// A missing config is `null`, never `undefined`: initRangeStateForOpen must not
+// persist a key it could not resolve.
 export function defaultRangeKeys() {
-  const defaults = state.timeRangeDefaults;
-  const mobile = window.innerWidth < BP_SM;
-  return {
-    chart: mobile ? defaults.chart_mobile : defaults.chart,
-    history: mobile ? defaults.history_mobile : defaults.history,
-  };
+  const defaults = state.timeRangeDefaults || {};
+  const mobile = isMobileViewport();
+  const chart = mobile ? defaults.chart_mobile : defaults.chart;
+  const history = mobile ? defaults.history_mobile : defaults.history;
+  return { chart: chart || null, history: history || null };
 }
 
 // ── Fetch sequencing ────────────────────────────────────────────────────────
@@ -82,11 +82,6 @@ function _syncRangeLoading() {
   document.querySelectorAll('[data-range]').forEach(btn => {
     btn.classList.toggle('loading', loading && !btn.classList.contains('active'));
   });
-}
-
-export function _localDateISO(val) {
-  const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 export function _isRangeEligible(r, availableRanges) {
@@ -146,8 +141,8 @@ export function _histWindowNotice(dataStartEpoch, histSince) {
 // label is the visible word; the aria-label spells out the action.
 export function _histAllControlHTML(historyRanges, activeKey) {
   if (!Array.isArray(historyRanges) || !historyRanges.includes('max')) return '';
-  const active = activeKey === 'max' ? ' active' : '';
-  return `<button type="button" id="hist-all-range" class="chart-view-pill${active}" data-hist-range="max" aria-label="Show all history">All</button>`;
+  const active = activeKey === 'max';
+  return `<button type="button" id="hist-all-range" class="chart-view-pill${active ? ' active' : ''}" data-hist-range="max" aria-pressed="${active}" aria-label="Show all history">All</button>`;
 }
 
 function _renderHistWindowNotice() {
@@ -233,17 +228,21 @@ export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, cu
     const disabled = r.key !== 'max' && !isEligible(r);
     const active = r.key === activeKey && !disabled;
     if (disabled) return '';
-    return `<button class="chart-view-pill${active ? ' active' : ''}" data-${attrName}="${r.key}">${r.label || r.key}</button>`;
+    return `<button type="button" class="chart-view-pill${active ? ' active' : ''}" data-${attrName}="${r.key}" aria-pressed="${active}">${r.label || r.key}</button>`;
   }).join('');
   if (showCustom) {
-    html += `<button class="chart-view-pill${activeKey === 'custom' ? ' active' : ''}" data-${attrName}="custom" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false" aria-label="${customLabel}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>`;
+    html += `<button type="button" class="chart-view-pill${activeKey === 'custom' ? ' active' : ''}" data-${attrName}="custom" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false" aria-label="${customLabel}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>`;
   }
   return html;
 }
 
 export function _updatePillUI(attrName, activeKey) {
   document.querySelectorAll(`[data-${attrName}]`).forEach(btn => {
-    btn.classList.toggle('active', btn.getAttribute(`data-${attrName}`) === activeKey);
+    const on = btn.getAttribute(`data-${attrName}`) === activeKey;
+    btn.classList.toggle('active', on);
+    // The custom-range opener advertises aria-haspopup/aria-expanded (it opens a
+    // dialog, it is not a pressed state); every other pill is a toggle button.
+    if (!btn.hasAttribute('aria-haspopup')) btn.setAttribute('aria-pressed', String(on));
   });
   const active = document.querySelector(`[data-${attrName}="${activeKey}"]`);
   if (active) {
@@ -257,11 +256,14 @@ export function _updateRangeUI(activeKey) {
 }
 
 export function _lsSetOrRemove(key, value) {
-  if (value != null) localStorage.setItem(key, String(value));
+  // `setItem(k, undefined)` stores the literal "undefined"; a resolved range is
+  // always a key or a finite epoch.
+  if (value != null && value !== '') localStorage.setItem(key, String(value));
   else localStorage.removeItem(key);
 }
 
 export function _applyChartRange(rangeKey) {
+  if (!rangeKey) return;
   if (rangeKey === _timeRange && rangeKey !== 'custom') return;
   _timeRange = rangeKey;
   const [since] = _rangeSinceUntil(rangeKey);
@@ -280,6 +282,7 @@ export function _applyHistRange(rangeKey) {
   // Re-selecting a range must re-apply it: the old early return kept a stale
   // `since` pinned by the (former) data-extent write, so clicking "Max" could
   // never clear it. Skip only when nothing would change.
+  if (!rangeKey) return;
   const [since, until] = _rangeSinceUntil(rangeKey);
   if (rangeKey === _histRangeKey && since === _histSince && until === _histUntil) return;
   _histRangeKey = rangeKey;
@@ -382,323 +385,19 @@ export function _updateChartViewUI(view) {
   const consistencyBtn = document.getElementById('chart-view-consistency');
   const scoresBtn = document.getElementById('chart-view-scores');
   const healthBtn = document.getElementById('chart-view-health');
-  if (speedBtn) speedBtn.classList.toggle('active', view === 'speed');
-  if (consistencyBtn) consistencyBtn.classList.toggle('active', view === 'consistency');
-  if (scoresBtn) scoresBtn.classList.toggle('active', view === 'scores');
-  if (healthBtn) healthBtn.classList.toggle('active', view === 'health');
-}
-
-export function isDateRangePopoverOpen() { return !!_dateRangePopover; }
-export function getDateRangePopover() { return _dateRangePopover; }
-
-function _setExpanded(el, value) {
-  if (el) el.setAttribute('aria-expanded', value ? 'true' : 'false');
-}
-
-export function _closeDateRangePopover({ restoreFocus = true } = {}) {
-  const trigger = _dateRangeTrigger;
-  const wasOpen = !!_dateRangePopover;
-  if (_dateRangePopover) { _dateRangePopover.remove(); _dateRangePopover = null; }
-  if (_dateRangeClickHandler) { document.removeEventListener('click', _dateRangeClickHandler); _dateRangeClickHandler = null; }
-  document.removeEventListener('keydown', _dateRangeEscHandler, true);
-  _dateRangeTrigger = null;
-  _setExpanded(trigger, false);
-  if (wasOpen && restoreFocus && trigger && trigger.isConnected) trigger.focus();
-}
-
-export function _dateRangeEscHandler(e) {
-  if (e.key !== 'Escape' || !_dateRangePopover) return;
-  _closeDateRangePopover();
-  e.stopPropagation();
-}
-
-const _DATE_NAV_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
-
-/** Pure calendar movement: one day, one week, or the Sunday/Saturday bounds. */
-export function _dateNavTarget(iso, key) {
-  if (!iso || !_DATE_NAV_KEYS.includes(key)) return null;
-  const [y, m, d] = iso.split('-').map(Number);
-  if (!y || !m || !d) return null;
-  const dt = new Date(y, m - 1, d);
-  if (key === 'ArrowLeft') dt.setDate(dt.getDate() - 1);
-  else if (key === 'ArrowRight') dt.setDate(dt.getDate() + 1);
-  else if (key === 'ArrowUp') dt.setDate(dt.getDate() - 7);
-  else if (key === 'ArrowDown') dt.setDate(dt.getDate() + 7);
-  else if (key === 'Home') dt.setDate(dt.getDate() - dt.getDay());
-  else dt.setDate(dt.getDate() + (6 - dt.getDay()));
-  return _localDateISO(dt.getTime() / 1000);
-}
-
-/**
- * Pure dismissal rule for the one document-level click listener: a click closes
- * the popover only when it lands outside both the popover and its trigger. The
- * trigger's subtree counts as inside, because a click on the button's own SVG
- * (`<rect>`, `<path>`) has the inner element as `target`.
- */
-export function _dateRangeOutsideClickCloses(popover, target, trigger) {
-  if (!popover || !target) return false;
-  if (popover.contains(target)) return false;
-  if (trigger && (target === trigger || (typeof trigger.contains === 'function' && trigger.contains(target)))) return false;
-  return true;
-}
-
-// The trigger is a toggle, not an opener: a second click closes instead of
-// closing and immediately re-opening (which also discarded a half-made range).
-// A different trigger still switches the popover to its own range/target.
-export function _toggleDateRangePicker(anchorEl, dataStartEpoch, target = 'chart') {
-  if (isDateRangePopoverOpen() && _dateRangeTrigger === anchorEl) {
-    _closeDateRangePopover();
-    return;
-  }
-  _openDateRangePicker(anchorEl, dataStartEpoch, target);
-}
-
-// One owner for "this calendar day is outside the selectable range": before the
-// model's first data day or after today. Out-of-range days are disabled
-// controls (WCAG 1.4.3 inactive-component exemption), so the day-cell builder
-// and the keyboard-navigation guard both ask this predicate.
-export function _calendarDayOutOfRange(iso, todayISO, minISO) {
-  return Boolean((minISO && iso < minISO) || iso > todayISO);
-}
-
-// One day cell's markup. The class and the `disabled` attribute are written
-// together here, from the same predicate, so a cal-empty cell can never stay
-// focusable and a focusable cell can never be dimmed as inactive.
-export function _calendarDayCellHTML(iso, day, { todayISO, minISO, isStart = false, isEnd = false, isInRange = false } = {}) {
-  const outOfRange = _calendarDayOutOfRange(iso, todayISO, minISO);
-  let cls = 'cal-day';
-  if (iso === todayISO) cls += ' cal-today';
-  if (outOfRange) cls += ' cal-empty';
-  if (isStart) cls += ' cal-range-start';
-  if (isEnd) cls += ' cal-range-end';
-  if (isInRange) cls += ' cal-in-range';
-  const selected = isStart || isEnd ? ' aria-pressed="true"' : '';
-  return `<button class="${cls}" data-drp-date="${iso}"${selected} ${outOfRange ? 'disabled' : ''}>${day}</button>`;
-}
-
-export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart') {
-  _closeDateRangePopover({ restoreFocus: false });
-
-  const now = new Date();
-  const todayISO = _localDateISO(now.getTime() / 1000);
-  const minISO = dataStartEpoch ? _localDateISO(dataStartEpoch) : '';
-
-  const currentSince = target === 'history' ? _histSince : _chartSince;
-  const currentUntil = target === 'history' ? _histUntil : _chartUntil;
-  let selStart = currentSince ? _localDateISO(currentSince) : '';
-  let selEnd = currentUntil ? _localDateISO(currentUntil) : '';
-
-  let viewYear = selStart ? parseInt(selStart.substring(0, 4), 10) : now.getFullYear();
-  let viewMonth = selStart ? parseInt(selStart.substring(5, 7), 10) - 1 : now.getMonth();
-
-  const pop = document.createElement('div');
-  pop.className = 'date-range-popover';
-  pop.setAttribute('role', 'dialog');
-  pop.setAttribute('aria-label', 'Select date range');
-
-  const monthNames = ['January','February','March','April','May','June','July','August','September','October','November','December'];
-  const dayNames = ['Su','Mo','Tu','We','Th','Fr','Sa'];
-
-  const fmtDate = (iso) => {
-    if (!iso) return '';
-    const d = new Date(iso + 'T00:00:00');
-    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const apply = (btn, on) => {
+    if (!btn) return;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', String(on));
   };
-
-  function renderFocusKey() {
-    const el = document.activeElement;
-    if (!el || !pop.contains(el) || !el.dataset) return '';
-    if (el.dataset.drpDate) return `date:${el.dataset.drpDate}`;
-    if (el.dataset.calDir) return `nav:${el.dataset.calDir}`;
-    if (el.classList.contains('drp-apply')) return 'apply';
-    if (el.classList.contains('drp-clear')) return 'clear';
-    return '';
-  }
-
-  function restorePopoverFocus(key) {
-    let el = null;
-    if (key.startsWith('date:')) el = pop.querySelector(`[data-drp-date="${key.slice(5)}"]:not([disabled])`);
-    else if (key.startsWith('nav:')) el = pop.querySelector(`[data-cal-dir="${key.slice(4)}"]`);
-    else if (key === 'apply') el = pop.querySelector('.drp-apply:not([disabled])');
-    else if (key === 'clear') el = pop.querySelector('.drp-clear');
-    if (!el) el = pop.querySelector('[data-drp-date]:not([disabled])');
-    if (!el) el = pop.querySelector('[data-cal-dir="-1"]');
-    if (el) el.focus();
-  }
-
-  function moveDayFocus(fromIso, key) {
-    const targetIso = _dateNavTarget(fromIso, key);
-    if (!targetIso) return false;
-    if (_calendarDayOutOfRange(targetIso, todayISO, minISO)) return false;
-    const [ty, tm] = targetIso.split('-').map(Number);
-    if (ty !== viewYear || tm - 1 !== viewMonth) {
-      viewYear = ty;
-      viewMonth = tm - 1;
-      render();
-    }
-    const el = pop.querySelector(`[data-drp-date="${targetIso}"]:not([disabled])`);
-    if (!el) return false;
-    el.focus();
-    return true;
-  }
-
-  function render() {
-    const firstDay = new Date(viewYear, viewMonth, 1).getDay();
-    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
-    const selStartMs = selStart ? new Date(selStart + 'T00:00:00').getTime() : 0;
-    const selEndMs = selEnd ? new Date(selEnd + 'T00:00:00').getTime() : 0;
-
-    let grid = '';
-    dayNames.forEach(d => { grid += `<span class="cal-dow">${d}</span>`; });
-    for (let i = 0; i < firstDay; i++) grid += '<span></span>';
-    for (let d = 1; d <= daysInMonth; d++) {
-      const iso = `${viewYear}-${String(viewMonth + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-      const dayMs = new Date(iso + 'T00:00:00').getTime();
-      grid += _calendarDayCellHTML(iso, d, {
-        todayISO,
-        minISO,
-        isStart: iso === selStart,
-        isEnd: iso === selEnd,
-        isInRange: Boolean(selStart && selEnd && dayMs > selStartMs && dayMs < selEndMs),
-      });
-    }
-
-    // One owner for "what had focus": read the live control before the grid is
-    // rebuilt, then restore that exact control (date cell or month nav) after.
-    const restoreFocusKey = renderFocusKey();
-
-    const statusText = !selStart ? 'Select start date'
-      : !selEnd ? `${fmtDate(selStart)} \u2192 now`
-      : `${fmtDate(selStart)} \u2192 ${fmtDate(selEnd)}`;
-
-    pop.innerHTML = `
-      <div class="cal-header">
-        <button class="cal-nav" data-cal-dir="-1" aria-label="Previous month">&#8249;</button>
-        <span class="cal-month">${monthNames[viewMonth]} ${viewYear}</span>
-        <button class="cal-nav" data-cal-dir="1" aria-label="Next month">&#8250;</button>
-      </div>
-      <div class="drp-status${selEnd ? ' drp-status-complete' : ''}">${statusText}</div>
-      <div class="cal-grid">${grid}</div>
-      <div class="drp-actions">
-        <button class="chart-view-pill drp-clear" type="button">Clear</button>
-        <button class="chart-view-pill active drp-apply" type="button" ${!selStart ? 'disabled' : ''}>Apply</button>
-      </div>
-    `;
-
-    restorePopoverFocus(restoreFocusKey);
-
-    pop.querySelector('[data-cal-dir="-1"]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      viewMonth--;
-      if (viewMonth < 0) { viewMonth = 11; viewYear--; }
-      render();
-    });
-    pop.querySelector('[data-cal-dir="1"]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      viewMonth++;
-      if (viewMonth > 11) { viewMonth = 0; viewYear++; }
-      render();
-    });
-
-    pop.querySelector('.cal-grid')?.addEventListener('keydown', (e) => {
-      const iso = e.target?.dataset?.drpDate;
-      if (!iso || !_DATE_NAV_KEYS.includes(e.key)) return;
-      e.preventDefault();
-      moveDayFocus(iso, e.key);
-    });
-
-    pop.querySelectorAll('[data-drp-date]:not([disabled])').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const iso = btn.dataset.drpDate;
-        if (!selStart || selEnd) {
-          selStart = iso;
-          selEnd = '';
-        } else if (iso < selStart) {
-          selEnd = selStart;
-          selStart = iso;
-        } else {
-          selEnd = iso;
-        }
-        render();
-      });
-    });
-
-    pop.querySelector('.drp-apply')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (!selStart) { _closeDateRangePopover(); return; }
-      const [sy, sm, sd] = selStart.split('-').map(Number);
-      const since = new Date(sy, sm - 1, sd).getTime() / 1000;
-      let until = null;
-      if (selEnd) {
-        const [ey, em, ed] = selEnd.split('-').map(Number);
-        until = new Date(ey, em - 1, ed, 23, 59, 59).getTime() / 1000;
-      }
-      _applyCustomRange(since, until, target);
-      _closeDateRangePopover();
-    });
-
-    pop.querySelector('.drp-clear')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const { chart, history } = defaultRangeKeys();
-      if (target === 'history') _applyHistRange(history);
-      else _applyChartRange(chart);
-      _closeDateRangePopover();
-    });
-  }
-
-  render();
-
-  const rect = anchorEl.getBoundingClientRect();
-  const popW = 268;
-  const isMobile = window.innerWidth < 640;
-  if (isMobile) {
-    pop.style.cssText = 'position:fixed;bottom:0;left:0;right:0;';
-  } else {
-    pop.style.cssText = `position:fixed;top:-9999px;left:0;width:${popW}px;`;
-  }
-
-  document.body.appendChild(pop);
-
-  if (!isMobile) {
-    const popH = pop.offsetHeight;
-    let top = rect.bottom + 6;
-    let left = rect.left + rect.width / 2 - popW / 2;
-    if (top + popH > window.innerHeight - 8) top = rect.top - popH - 6;
-    if (top < 8) top = 8;
-    if (left + popW > window.innerWidth - 8) left = window.innerWidth - popW - 8;
-    if (left < 8) left = 8;
-    pop.style.top = `${top}px`;
-    pop.style.left = `${left}px`;
-  }
-  _dateRangePopover = pop;
-  _dateRangeTrigger = anchorEl;
-  anchorEl.setAttribute('aria-haspopup', 'dialog');
-  _setExpanded(anchorEl, true);
-
-  _dateRangeClickHandler = (e) => {
-    if (_dateRangeOutsideClickCloses(_dateRangePopover, e.target, _dateRangeTrigger)) {
-      // The click already moved focus where the user aimed it; do not steal it back.
-      _closeDateRangePopover({ restoreFocus: false });
-    }
-  };
-  restorePopoverFocus('');
-  setTimeout(() => {
-    // One persistent listener, removed by _closeDateRangePopover(). A one-shot
-    // listener would be consumed by the first inside click (status line, month
-    // label, empty cell) and leave the popover with no outside-click dismissal.
-    // If the popover was closed before this timer fired, do not leak the listener.
-    if (!_dateRangePopover || !_dateRangeClickHandler) return;
-    document.addEventListener('click', _dateRangeClickHandler);
-  }, 0);
-  // Capture phase: the document-level Escape handler in app.js closes the
-  // whole modal, and it was registered first, so stopPropagation in the bubble
-  // phase would arrive too late.
-  document.addEventListener('keydown', _dateRangeEscHandler, true);
+  apply(speedBtn, view === 'speed');
+  apply(consistencyBtn, view === 'consistency');
+  apply(scoresBtn, view === 'scores');
+  apply(healthBtn, view === 'health');
 }
 
 export function resetRangeState() {
-  _closeDateRangePopover({ restoreFocus: false });
+  closeDatePicker({ restoreFocus: false });
   _chartSince = null;
   _chartUntil = null;
   _histSince = null;
@@ -712,6 +411,21 @@ export function resetRangeState() {
 }
 
 export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultHistRange) {
+  if (!Array.isArray(ranges) || ranges.length === 0) {
+    // /api/config has not arrived, so no key can be resolved against the
+    // configured list. Resolving anyway wrote `max` over the saved chart and
+    // history preferences (and the literal "undefined" when no default slot
+    // existed), and the write was permanent: reopening after config arrived
+    // restored the corrupted value. Persist nothing and leave the range
+    // unselected; reopening after config applies the saved preference.
+    _timeRange = null;
+    _chartSince = null;
+    _chartUntil = null;
+    _histSince = null;
+    _histUntil = null;
+    _histRangeKey = null;
+    return { chartSince: null, chartUntil: null, histSince: null, histUntil: null, histRangeKey: null };
+  }
   _timeRange = rangeKey;
   if (rangeKey === 'custom') {
     const savedSince = localStorage.getItem(LS.CHART_SINCE);
@@ -752,6 +466,11 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
     _histUntil = savedHistUntil ? Number(savedHistUntil) : null;
   } else {
     let histRange = defaultHistRange;
+    if (!histRange || !ranges.some(r => r.key === histRange)) {
+      // A configured range list without a resolvable default is a config bug,
+      // not a reason to persist the string "null": resolve like an unset key.
+      histRange = resolveRangeKey('', ranges, isHistEligible);
+    }
     const histR = ranges.find(r => r.key === histRange);
     if (histR && !isHistEligible(histR)) {
       const candidates = ranges.filter(r => isHistEligible(r) && r.key !== 'max').sort((a, b) => a.seconds - b.seconds);

@@ -8,6 +8,7 @@ flood that evicted a victim's bucket.
 """
 import asyncio
 import base64
+import hmac
 import http.server
 import inspect
 import json
@@ -19,11 +20,13 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import types
 import unicodedata
 from pathlib import Path
 
 import httpx
+import orjson
 import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
@@ -680,6 +683,76 @@ def test_rate_limit_global_bucket_survives_a_distinct_key_flood(monkeypatch):
     assert blocked.status_code == 429
 
 
+def test_ws_connect_reservations_keep_the_cap_without_serializing_accepts(monkeypatch):
+    """A slow handshake must not block other upgrades, and the cap stays total.
+
+    The manager used to hold its lock across ``await ws.accept()``, so one
+    pending handshake stalled every new connection. Reservations count against
+    the cap and are released on a failed or cancelled accept.
+    """
+    from backend.websocket import WSManager
+
+    reload_config()
+    monkeypatch.setattr(st.c, "max_connections", 2)
+
+    class FakeWS:
+        def __init__(self, name, gate=None, fail=False):
+            self.name = name
+            self.gate = gate
+            self.fail = fail
+            self.accepted = False
+
+        async def accept(self):
+            if self.fail:
+                raise RuntimeError("simulated handshake failure")
+            if self.gate is not None:
+                await self.gate.wait()
+            self.accepted = True
+
+        async def send_text(self, _data):
+            pass
+
+    async def scenario():
+        mgr = WSManager()
+        gate = asyncio.Event()
+        slow = FakeWS("slow", gate)
+        slow_task = asyncio.ensure_future(mgr.connect(slow))
+        await asyncio.sleep(0)
+        fast = FakeWS("fast")
+        fast_task = asyncio.ensure_future(mgr.connect(fast))
+        await asyncio.sleep(0.05)
+
+        assert fast_task.done() and fast_task.result() is fast, \
+            "a pending accept stalled the second connect"
+        assert len(mgr.connections) + mgr._reservations == 2
+        assert await mgr.connect(FakeWS("third")) is None, "the cap was bypassed"
+
+        gate.set()
+        assert await slow_task is slow
+        assert [ws.name for ws in mgr.connections] == ["fast", "slow"]
+        assert mgr._reservations == 0
+        assert len(mgr.connections) + mgr._reservations <= 2
+
+        # A raising accept returns its slot and registers nothing.
+        failing = WSManager()
+        with pytest.raises(RuntimeError):
+            await failing.connect(FakeWS("boom", fail=True))
+        assert failing._reservations == 0 and failing.connections == []
+
+        # A cancelled accept returns its slot too.
+        cancelled = WSManager()
+        cancelled_gate = asyncio.Event()
+        task = asyncio.ensure_future(cancelled.connect(FakeWS("cancel", cancelled_gate)))
+        await asyncio.sleep(0)
+        assert cancelled._reservations == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cancelled._reservations == 0 and cancelled.connections == []
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("count,value,expected", [
     (4, 99, 3),
     (6, 4, 4),
@@ -1103,21 +1176,101 @@ def test_push_test_log_is_one_safe_line(char, caplog, monkeypatch):
     assert "status=200" in message
 
 
+# ── Webhook response bodies are capped, streamed, and always closed ──────────
+#
+# A1-8: `send_webhook` used `client.post`, so a non-2xx webhook page was fully
+# buffered (a 32 MB body cost +96 MB peak) before the first 200 chars were
+# logged. These fakes drive a streamed response and prove the cap, the log
+# bound, the exact HMAC body, and closure on success/failure/cancellation.
+
+_WEBHOOK_CAP = 64 * 1024
+_WEBHOOK_CHUNK = 64 * 1024
+
+
+class _WebhookResp:
+    """A streamed response whose body is generated, never retained by the fake."""
+
+    def __init__(self, status_code=200, body=b"", total=None,
+                 chunk_size=_WEBHOOK_CHUNK, fail_after=None, delay=0.0):
+        self.status_code = status_code
+        self.body = body
+        self.total = len(body) if total is None else total
+        self.chunk_size = chunk_size
+        self.fail_after = fail_after
+        self.delay = delay
+        self.consumed = 0
+        self.chunks_read = 0
+        self.closed = 0
+
+    async def aiter_bytes(self):
+        sent = 0
+        while sent < self.total:
+            if self.fail_after is not None and self.chunks_read >= self.fail_after:
+                raise httpx.ReadError("body read failed")
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            size = min(self.chunk_size, self.total - sent)
+            if self.body:
+                start = sent % len(self.body)
+                chunk = (self.body[start:] + self.body[:start])[:size]
+            else:
+                chunk = b"x" * size
+            sent += size
+            self.consumed += size
+            self.chunks_read += 1
+            yield chunk
+
+    async def aclose(self):
+        self.closed += 1
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.aclose()
+        return False
+
+
+class _HangingWebhookResp(_WebhookResp):
+    """Headers arrive, then the body never does (the timeout must own this)."""
+
+    def __init__(self):
+        super().__init__(status_code=500, total=1)
+        self.started = asyncio.Event()
+
+    async def aiter_bytes(self):
+        self.started.set()
+        await asyncio.Event().wait()
+        yield b""  # pragma: no cover - only reached if cancellation fails
+
+
+class _Client:
+    """Stand-in shared client: only `stream` is allowed, and calls are recorded."""
+
+    def __init__(self, resp, error=None):
+        self.resp = resp
+        self.error = error
+        self.calls = []
+
+    def stream(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        if self.error is not None:
+            raise self.error
+        return self.resp
+
+    async def post(self, *args, **kwargs):  # pragma: no cover - regression guard
+        raise AssertionError("send_webhook must not buffer with client.post")
+
+
 @pytest.mark.parametrize("char", _UNSAFE_LOG_INPUTS)
 def test_webhook_log_is_one_safe_line(char, caplog, monkeypatch):
     from backend import notifications
 
     reload_config()
+    resp = _WebhookResp(500, body=f"boom{char}FAKE LOG LINE".encode())
+    client = _Client(resp)
+    monkeypatch.setattr(st, "get_http_client", lambda: client)
 
-    class _Response:
-        status_code = 500
-        text = f"boom{char}FAKE LOG LINE"
-
-    class _Client:
-        async def post(self, *args, **kwargs):
-            return _Response()
-
-    monkeypatch.setattr(st, "get_http_client", lambda: _Client())
     with caplog.at_level(logging.WARNING, logger="modelwatcher"):
         asyncio.run(notifications.send_webhook(
             {"name": f"endpoint{char}name", "url": "https://hooks.example.test/x"},
@@ -1125,6 +1278,194 @@ def test_webhook_log_is_one_safe_line(char, caplog, monkeypatch):
 
     message = _assert_one_clean_log_record(caplog, "Webhook")
     assert "returned 500" in message
+    assert client.calls and client.calls[0][0] == "POST"
+    assert resp.closed >= 1
+
+
+def test_webhook_32mb_non_2xx_body_is_capped(caplog, monkeypatch):
+    """32 MB in, one log line out, and not a 32 MB allocation."""
+    from backend import notifications
+
+    reload_config()
+    monkeypatch.setattr(st.c, "notif_webhook_timeout", 2.0)
+    resp = _WebhookResp(500, total=32 * 1024 * 1024)
+    monkeypatch.setattr(st, "get_http_client", lambda: _Client(resp))
+
+    tracemalloc.start()
+    started = time.monotonic()
+    try:
+        with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+            asyncio.run(notifications.send_webhook(
+                {"name": "big", "url": "https://hooks.example.test/x"}, {"a": 1}))
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    elapsed = time.monotonic() - started
+
+    # The stream stops after the chunk that crosses the cap, inside the budget.
+    assert elapsed < 2.0, f"the 32 MB body took {elapsed:.2f}s"
+    assert resp.consumed <= _WEBHOOK_CAP + _WEBHOOK_CHUNK
+    assert resp.chunks_read <= 2
+    # Peak retained is the cap, not the 32 MB body.
+    assert peak < 2 * 1024 * 1024, f"retained {peak} bytes for a 32 MB body"
+    message = _assert_one_clean_log_record(caplog, "Webhook")
+    assert len(message) <= 300, message
+    assert len(message.rsplit(": ", 1)[1]) <= 200, message
+    assert resp.closed >= 1
+
+
+def test_webhook_cap_works_through_a_real_async_httpx_client(caplog, monkeypatch):
+    """The shared client is a real httpx client; its streamed body obeys the cap."""
+    from backend import notifications
+
+    reload_config()
+    consumed = {"n": 0}
+
+    class _Big(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while consumed["n"] < 32 * 1024 * 1024:
+                chunk = b"z" * _WEBHOOK_CHUNK
+                consumed["n"] += len(chunk)
+                yield chunk
+
+    async def handler(request):
+        return httpx.Response(500, stream=_Big())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(st, "get_http_client", lambda: client)
+    try:
+        with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+            asyncio.run(notifications.send_webhook(
+                {"name": "real", "url": "https://hooks.example.test/x"}, {"a": 1}))
+    finally:
+        asyncio.run(client.aclose())
+
+    assert consumed["n"] <= _WEBHOOK_CAP + _WEBHOOK_CHUNK
+    message = _assert_one_clean_log_record(caplog, "Webhook")
+    assert "returned 500" in message
+
+
+def test_webhook_absolute_deadline_stops_a_slow_drip(caplog, monkeypatch):
+    """One byte every 0.2 s for 10 s must die at the 0.5 s total budget."""
+    from backend import notifications
+
+    reload_config()
+    monkeypatch.setattr(st.c, "notif_webhook_timeout", 0.5)
+    resp = _WebhookResp(500, total=50 * 1024, chunk_size=1024, delay=0.2)
+    monkeypatch.setattr(st, "get_http_client", lambda: _Client(resp))
+
+    tracemalloc.start()
+    started = time.monotonic()
+    try:
+        with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+            asyncio.run(notifications.send_webhook(
+                {"name": "drip", "url": "https://hooks.example.test/x"}, {"a": 1}))
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    elapsed = time.monotonic() - started
+
+    assert 0.45 <= elapsed <= 1.5, f"a 0.5 s budget took {elapsed:.2f}s"
+    assert resp.consumed <= 4 * 1024, resp.consumed
+    assert resp.closed >= 1
+    assert peak < 1 * 1024 * 1024, f"retained {peak} bytes while dripping"
+    message = _assert_one_clean_log_record(caplog, "Webhook")
+    assert "budget" in message and "0.5" in message
+
+
+def test_webhook_32mb_success_body_is_not_consumed(caplog, monkeypatch):
+    """A success body is irrelevant: log the status without reading it."""
+    from backend import notifications
+
+    reload_config()
+    resp = _WebhookResp(200, total=32 * 1024 * 1024)
+    monkeypatch.setattr(st, "get_http_client", lambda: _Client(resp))
+
+    with caplog.at_level(logging.INFO, logger="modelwatcher"):
+        asyncio.run(notifications.send_webhook(
+            {"name": "success", "url": "https://hooks.example.test/x"}, {"a": 1}))
+
+    assert resp.consumed == 0
+    message = _assert_one_clean_log_record(caplog, "Webhook")
+    assert "delivered (200)" in message
+    assert resp.closed >= 1
+
+
+def test_webhook_binary_success_body_is_logged_safely(caplog, monkeypatch):
+    """Unparseable bytes on a 200 never reach the log or a JSON parser."""
+    from backend import notifications
+
+    reload_config()
+    resp = _WebhookResp(200, body=b"\xff\xfe\x00binary\x1b[31m")
+    monkeypatch.setattr(st, "get_http_client", lambda: _Client(resp))
+
+    with caplog.at_level(logging.INFO, logger="modelwatcher"):
+        asyncio.run(notifications.send_webhook(
+            {"name": "okbody", "url": "https://hooks.example.test/x"}, {"a": 1}))
+
+    assert resp.consumed == 0
+    message = _assert_one_clean_log_record(caplog, "Webhook")
+    assert "delivered (200)" in message and "binary" not in message
+
+
+def test_webhook_read_failure_closes_the_response(caplog, monkeypatch):
+    from backend import notifications
+
+    reload_config()
+    resp = _WebhookResp(500, total=4 * _WEBHOOK_CHUNK, fail_after=1)
+    monkeypatch.setattr(st, "get_http_client", lambda: _Client(resp))
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        asyncio.run(notifications.send_webhook(
+            {"name": "broken", "url": "https://hooks.example.test/x"}, {"a": 1}))
+
+    message = _assert_one_clean_log_record(caplog, "Webhook")
+    assert "failed" in message and "body read failed" in message
+    assert resp.consumed == _WEBHOOK_CHUNK
+    assert resp.closed >= 1
+
+
+def test_webhook_cancel_closes_the_response(monkeypatch):
+    from backend import notifications
+
+    reload_config()
+    resp = _HangingWebhookResp()
+    monkeypatch.setattr(st, "get_http_client", lambda: _Client(resp))
+
+    async def scenario():
+        task = asyncio.create_task(notifications.send_webhook(
+            {"name": "hang", "url": "https://hooks.example.test/x"}, {"a": 1}))
+        await asyncio.wait_for(resp.started.wait(), 1.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert resp.closed >= 1
+
+
+def test_webhook_hmac_signs_the_exact_streamed_body(monkeypatch):
+    from backend import notifications
+
+    reload_config()
+    resp = _WebhookResp(200)
+    client = _Client(resp)
+    monkeypatch.setattr(st, "get_http_client", lambda: client)
+    payload = {"event_type": "offline", "model_key": "P::m", "count": 3}
+
+    asyncio.run(notifications.send_webhook(
+        {"name": "signed", "url": "https://hooks.example.test/x",
+         "secret": "s3cr3t", "headers": {"X-Extra": "1"}}, payload))
+
+    method, url, kwargs = client.calls[0]
+    assert method == "POST" and url == "https://hooks.example.test/x"
+    sent = kwargs["content"]
+    assert sent == orjson.dumps(payload)
+    expected = hmac.new(b"s3cr3t", sent, "sha256").hexdigest()
+    assert kwargs["headers"]["X-ModelWatcher-Signature"] == f"sha256={expected}"
+    assert kwargs["headers"]["X-Extra"] == "1"
+    assert kwargs["timeout"] == float(st.c.notif_webhook_timeout)
+    assert resp.closed >= 1
 
 
 @pytest.mark.parametrize("char", _UNSAFE_LOG_INPUTS)
@@ -1180,3 +1521,206 @@ def test_host_scope_strips_port_and_userinfo_defensively():
     assert favicons._host_scope("user:pass@API.example.com:8443") == "example.com"
     assert favicons._host_scope("api.example.com:8443") == "example.com"
     assert favicons._host_scope("https://api.example.com:8443/v1") == "example.com"
+
+
+# ── Push log helpers and endpoint grammar survive hostile input ─────────────
+#
+# A1-7/N7/A1-2: ``ep_origin`` kept the userinfo of a client-supplied endpoint
+# and raised on a malformed IPv6 authority, ``sub_hash`` raised on a non-string
+# or a lone surrogate, and ``_validate_client_id_str`` accepted Cc/Cf, so an
+# unauthenticated request reached sqlite3 and answered 500. A log helper runs
+# on the error path: it must render something safe for every value.
+
+
+@pytest.mark.parametrize("endpoint,expected", [
+    ("https://user:TOPSECRET@fcm.googleapis.com/fcm/send/token",
+     "https://fcm.googleapis.com"),
+    ("https://user@fcm.googleapis.com:8443/fcm/send/token",
+     "https://fcm.googleapis.com:8443"),
+    ("https://fcm.googleapis.com/fcm/send/token?token=secret#frag",
+     "https://fcm.googleapis.com"),
+    ("https://[2001:db8::1]:8443/fcm/send/token",
+     "https://[2001:db8::1]:8443"),
+])
+def test_ep_origin_keeps_the_origin_and_drops_userinfo_and_query(endpoint, expected):
+    origin = push_service.ep_origin(endpoint)
+    assert origin == expected
+    assert "TOPSECRET" not in origin and "secret" not in origin
+    assert "@" not in origin
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://[::1",                      # urlparse raises ValueError
+    "https://" + "a" * 5000 + "/x",      # bounded by MAX_LOG_URL_LEN
+    "https://\ud800fcm.googleapis.com/x",  # lone surrogate in the host
+    "not a URL",
+    "",
+    None,
+    12345,
+    b"https://fcm.googleapis.com/x",
+])
+def test_ep_origin_never_raises_and_renders_one_bounded_line(endpoint):
+    from backend.security import MAX_LOG_URL_LEN
+
+    origin = push_service.ep_origin(endpoint)
+    assert isinstance(origin, str)
+    assert len(origin) <= MAX_LOG_URL_LEN
+    assert all(unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+               for ch in origin), origin
+    assert "\n" not in origin
+
+
+def test_ep_origin_uses_a_stable_placeholder_for_an_unparseable_value():
+    assert push_service.ep_origin("https://[::1") == "invalid-endpoint"
+    assert push_service.ep_origin(None) == "invalid-endpoint"
+    assert push_service.ep_origin("https://[::1") == push_service.ep_origin("https://[::1")
+
+
+@pytest.mark.parametrize("identifier", [None, 12345, b"bytes", "\ud800", "c_\ud800"])
+def test_sub_hash_never_raises_on_a_non_string_or_lone_surrogate(identifier):
+    first = push_service.sub_hash(identifier)
+    assert first == "invalid"
+    assert first == push_service.sub_hash(identifier)
+
+
+def test_sub_hash_still_identifies_a_normal_value():
+    digest = push_service.sub_hash("https://fcm.googleapis.com/fcm/send/token")
+    assert len(digest) == 8
+    assert all(ch in "0123456789abcdef" for ch in digest)
+
+
+@pytest.mark.parametrize("bad_client", ["c_\ud8000000", "c_a\nb", "c_a\x1bb", "c_\u2028x"])
+def test_every_push_route_rejects_an_unsafe_client_id(push_db, bad_client):
+    """A surrogate/newline client id is a 400, not a sqlite3 500."""
+    from backend.security import has_unsafe_text
+
+    assert has_unsafe_text(bad_client)
+    expected = b'{"error":"Invalid client_id characters"}'
+
+    subscribe = _subscribe(ENDPOINT, bad_client)
+    assert subscribe.status_code == 400 and subscribe.body == expected
+    unsubscribe = _unsubscribe(client_id=bad_client, auth=AUTH)
+    assert unsubscribe.status_code == 400 and unsubscribe.body == expected
+    prefs = _update_prefs(client_id=bad_client, auth=AUTH)
+    assert prefs.status_code == 400 and prefs.body == expected
+    validate = asyncio.run(push_routes.handle_push_validate(_request(), bad_client))
+    assert validate.status_code == 400 and validate.body == expected
+    # Nothing was written (reading by the bad id would itself raise, which is
+    # exactly why the route must reject it) and the existing row is untouched.
+    assert {sub["client_id"] for sub in db_push.all_push_subs()} == {"c_victim"}
+    assert db_push.get_push_sub_by_client("c_victim") is not None
+
+
+def test_the_real_asgi_routes_answer_400_for_a_surrogate_body(push_db):
+    """The regression is an unauthenticated 500 on the real HTTP path.
+
+    A lone surrogate survives ``json.loads`` but not ``str.encode``, so the old
+    validators passed it to sqlite3 and every route answered 500. The body is
+    sent as raw bytes because an HTTP client cannot UTF-8-encode a surrogate
+    (the hostile client sends the ``\\ud800`` JSON escape).
+    """
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.post("/api/push/subscribe")
+    async def subscribe(body: PushSubscribeBody):
+        return await push_routes.handle_push_subscribe(_request(), body)
+
+    @app.delete("/api/push/subscribe")
+    async def unsubscribe(body: PushUnsubscribeBody):
+        return await push_routes.handle_push_unsubscribe(_request(), body)
+
+    @app.put("/api/push/preferences")
+    async def prefs(body: PushUpdatePrefsBody):
+        return await push_routes.handle_push_update_prefs(_request(), body)
+
+    keys = {"p256dh": _valid_p256dh(), "auth": AUTH}
+    bodies = [
+        ("post", "/api/push/subscribe",
+         {"endpoint": ENDPOINT, "keys": keys, "client_id": "c_\ud800"}),
+        ("delete", "/api/push/subscribe", {"client_id": "c_\ud800", "auth": AUTH}),
+        ("put", "/api/push/preferences",
+         {"client_id": "c_\ud800", "auth": AUTH, "prefs": {}}),
+    ]
+    with TestClient(app) as client:
+        for method, path, payload in bodies:
+            raw = json.dumps(payload).encode()
+            response = client.request(method, path, content=raw,
+                                      headers={"content-type": "application/json"})
+            assert response.status_code == 400, (method, path, response.text)
+            assert response.json() == {"error": "Invalid client_id characters"}
+
+
+def test_push_test_route_rejects_a_surrogate_endpoint(push_db, monkeypatch):
+    from backend.schemas import PushTestBody
+
+    monkeypatch.setattr(push_routes, "push_available", True)
+    monkeypatch.setattr(push_service, "vapid_private", "test-key")
+    monkeypatch.setattr(push_routes, "_push_test_times", {})
+    monkeypatch.setattr(st.c, "notif_rate_limit_push_test", 100)
+
+    response = asyncio.run(push_routes.handle_push_test(
+        _request(), PushTestBody(endpoint="https://fcm.googleapis.com/\ud800")))
+    assert response.status_code == 400
+    assert response.body == b'{"error":"Invalid endpoint characters"}'
+
+
+def test_a_client_id_with_safe_astral_text_still_subscribes(push_db):
+    """The rule rejects unsafe categories, not all non-ASCII text."""
+    response = _subscribe("https://fcm.googleapis.com/fcm/send/emoji", "c_\U0001F680")
+    assert response.status_code == 200, response.body
+    assert db_push.get_push_sub_by_client("c_\U0001F680") is not None
+
+
+def test_push_endpoint_with_userinfo_is_rejected():
+    endpoint = "https://user:pass@example.com/push"
+    assert push_service.validate_push_endpoint(endpoint) == push_service.ERR_ENDPOINT_USERINFO
+    response = push_routes._validate_endpoint_str(endpoint)
+    assert response is not None and response.status_code == 400
+    assert response.body == b'{"error":"Invalid endpoint credentials"}'
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://user:pass@fcm.googleapis.com/fcm/send/token",
+    "https://@fcm.googleapis.com/fcm/send/token",
+])
+def test_subscribe_rejects_an_endpoint_with_userinfo(push_db, endpoint):
+    response = _subscribe(endpoint, "c_credentials")
+    assert response.status_code == 400
+    assert response.body == b'{"error":"Invalid endpoint credentials"}'
+    assert db_push.get_push_sub_by_client("c_credentials") is None
+
+
+def test_startup_cleanup_strips_credentials_from_a_legacy_endpoint(push_db, caplog):
+    legacy = "https://user:TOPSECRET@fcm.googleapis.com/fcm/send/legacy"
+    db_push.upsert_push_sub(legacy, _valid_p256dh(), AUTH, "c_legacy",
+                            {"enabled": True}, 1.0, 2.0)
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        push_service.cleanup_invalid_push_subs()
+
+    stored = db_push.get_push_sub_by_client("c_legacy")
+    assert stored is not None, "a usable legacy row must survive credential stripping"
+    assert stored["endpoint"] == "https://fcm.googleapis.com/fcm/send/legacy"
+    assert stored["prefs"] == {"enabled": True}
+    assert stored["created_at"] == 1.0
+    assert db_push.get_push_sub_on_write(legacy) is None
+    assert all("TOPSECRET" not in r.getMessage() for r in caplog.records)
+
+
+def test_startup_cleanup_removes_a_credentialed_endpoint_it_cannot_parse(push_db):
+    legacy = "https://user:pass@[::1"
+    db_push.upsert_push_sub(legacy, _valid_p256dh(), AUTH, "c_broken", {}, 1.0, 1.0)
+
+    push_service.cleanup_invalid_push_subs()
+
+    assert db_push.get_push_sub_by_client("c_broken") is None
+
+
+def test_the_new_causes_are_members_of_the_published_tables():
+    from backend.push_routes import PUSH_REQUEST_ERRORS
+
+    assert push_service.ERR_ENDPOINT_USERINFO in push_service.PUSH_ENDPOINT_ERRORS
+    assert push_service.ERR_ENDPOINT_USERINFO in PUSH_REQUEST_ERRORS
+    assert push_routes.ERR_CLIENT_ID_CHARS in PUSH_REQUEST_ERRORS

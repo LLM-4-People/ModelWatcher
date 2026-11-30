@@ -10,6 +10,7 @@ normalize for provider batching.
 
 import asyncio
 import json
+import math
 import re
 import time
 import uuid
@@ -19,7 +20,17 @@ import httpx
 import tiktoken
 
 import backend.state as st
-from backend.security import extract_stream_error, format_api_error, is_internal_error, safe_internal_error, scrub_pii
+from backend.security import (
+    MAX_ERROR_TRACE_LEN,
+    MAX_SINGLE_LINE_LEN,
+    bound_provider_text,
+    extract_stream_error,
+    format_api_error,
+    is_internal_error,
+    safe_internal_error,
+    scrub_pii,
+    single_line,
+)
 from backend.state import TEST_BENCHMARK, TEST_HEALTH, THINK_END, c, get_provider_jitter, log, update_provider_rtt
 from backend.stats import (
     compute_consistency_score,
@@ -215,12 +226,79 @@ def split_thinking(content: str | None, reasoning: str | None, thinking_ended: b
 
 # ── Provider-specific parsers ────────────────────────────────────────────────
 
+# A provider response whose *shape* is unreadable is a provider failure, not a
+# bug in this code. Raising a dedicated type lets ``stream_test`` convert it
+# into the normal failure/degraded record path (which owns the retry policy and
+# status effect) without broadening ``is_internal_error``, which must keep
+# classifying real AttributeError/TypeError code bugs as internal.
+class ProviderProtocolError(Exception):
+    """A provider response had a shape this system cannot read."""
+
+
+# A finish/stop reason is one token such as "stop" or "end_turn"; anything
+# longer is not a reason, and the stored value is re-served on every poll.
+_MAX_FINISH_REASON_LEN = 64
+
+
+def _coerce_finish_reason(value) -> str | None:
+    """Normalize a provider finish/stop reason to one bounded safe line.
+
+    Providers normally send a string, but a gateway can echo a JSON number, a
+    list, a dict, or a multi-megabyte string. Only text can be a reason; the
+    value is bounded and stripped of line-splitting characters here, so the
+    stored result and every log line that prints it share one rule.
+    """
+    if not isinstance(value, str):
+        log.warning("Ignoring non-string finish_reason (%s)", type(value).__name__)
+        return None
+    return single_line(value, _MAX_FINISH_REASON_LEN) or None
+
+
+def _require_dict(value, what: str) -> dict:
+    """Return ``value`` as a dict or raise a constant-message protocol error."""
+    if not isinstance(value, dict):
+        raise ProviderProtocolError(f"malformed {what}")
+    return value
+
+
+def _optional_dict(value, what: str) -> dict:
+    """Treat null as "absent"; any other non-dict is a protocol error."""
+    if value is None:
+        return {}
+    return _require_dict(value, what)
+
+
+def _apply_anthropic_delta(result: dict, delta: dict) -> None:
+    """Copy one content_block_delta's payload into a parsed result.
+
+    Text/thinking must be strings: a number or object there cannot be appended
+    to the answer stream, so it is a protocol error rather than a silent skip.
+    """
+    delta_type = delta.get("type", "")
+    result["delta_type"] = delta_type
+    if delta_type == "text_delta":
+        text = delta.get("text")
+        if not isinstance(text, (str, type(None))):
+            raise ProviderProtocolError("malformed text")
+        if text is not None:
+            result["content"] = text
+    elif delta_type == "thinking_delta":
+        thinking = delta.get("thinking")
+        if not isinstance(thinking, (str, type(None))):
+            raise ProviderProtocolError("malformed thinking")
+        if thinking is not None:
+            result["reasoning"] = thinking
+
+
 def parse_anthropic_event(event_name, chunk) -> dict:
     """Parse an Anthropic SSE event into a normalized result dict.
 
     Handles message_start, content_block_start/delta/stop, message_delta,
     message_stop, error, and ping events. Returns a dict with content,
     reasoning, finish_reason, usage_update, and flags for stream end/errors.
+    Raises ``ProviderProtocolError`` for an unreadable shape (``message``,
+    ``content_block``, or ``delta`` that is not an object, non-string text, a
+    non-object ``usage``), which the caller records as a provider failure.
     """
     result = {
         "content": None,
@@ -244,45 +322,38 @@ def parse_anthropic_event(event_name, chunk) -> dict:
         return result
 
     if chunk_type == "message_start":
-        msg = chunk.get("message", {})
-        if msg.get("usage"):
-            result["usage_update"] = ("message_start", msg["usage"])
+        msg = _optional_dict(chunk.get("message"), "message")
+        usage = msg.get("usage")
+        if usage:
+            _require_dict(usage, "usage")
+            result["usage_update"] = ("message_start", usage)
         return result
 
     if chunk_type == "content_block_start":
-        block = chunk.get("content_block", {})
+        block = _optional_dict(chunk.get("content_block"), "content_block")
         idx = chunk.get("index")
         result["block_type_start"] = block.get("type")
         result["block_index"] = idx
         return result
 
     if chunk_type == "content_block_delta":
-        delta = chunk.get("delta", {})
-        delta_type = delta.get("type", "")
-        result["delta_type"] = delta_type
+        delta = _optional_dict(chunk.get("delta"), "delta")
         result["block_index"] = chunk.get("index")
-
-        if delta_type == "text_delta":
-            text = delta.get("text")
-            if text is not None:
-                result["content"] = text
-        elif delta_type == "thinking_delta":
-            thinking = delta.get("thinking")
-            if thinking is not None:
-                result["reasoning"] = thinking
-        elif delta_type == "signature_delta" or delta_type == "input_json_delta":
-            pass
+        _apply_anthropic_delta(result, delta)
         return result
 
     if chunk_type == "content_block_stop":
         return result
 
     if chunk_type == "message_delta":
-        delta = chunk.get("delta", {})
-        if delta.get("stop_reason"):
-            result["finish_reason"] = delta["stop_reason"]
-        if chunk.get("usage"):
-            result["usage_update"] = ("message_delta", chunk["usage"])
+        delta = _optional_dict(chunk.get("delta"), "delta")
+        stop_reason = delta.get("stop_reason")
+        if stop_reason:
+            result["finish_reason"] = _coerce_finish_reason(stop_reason)
+        usage = chunk.get("usage")
+        if usage:
+            _require_dict(usage, "usage")
+            result["usage_update"] = ("message_delta", usage)
         return result
 
     if chunk_type == "message_stop":
@@ -298,6 +369,10 @@ def parse_openai_chunk(chunk) -> dict:
     Extracts content, reasoning (from reasoning_content/thinking_content/
     reasoning fields), finish_reason, and usage from choices[0].delta.
     Handles both inline usage (with choices) and final usage (without).
+    Raises ``ProviderProtocolError`` for an unreadable shape (``choices`` that
+    is not a list of objects, a non-object ``delta``/``usage``, or non-string
+    ``content``). A non-string reasoning field is optional metadata: it is
+    ignored with a warning instead of failing a response that did answer.
     """
     result = {
         "content": None,
@@ -315,11 +390,18 @@ def parse_openai_chunk(chunk) -> dict:
         result["is_error"] = True
         return result
 
-    if chunk.get("choices"):
-        choice = chunk["choices"][0]
-        delta = choice.get("delta", {})
+    choices = chunk.get("choices")
+    if choices:
+        if not isinstance(choices, list):
+            raise ProviderProtocolError("malformed choices")
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise ProviderProtocolError("malformed choice")
+        delta = _optional_dict(choice.get("delta"), "delta")
         content = delta.get("content")
         if content is not None:
+            if not isinstance(content, str):
+                raise ProviderProtocolError("malformed content")
             result["content"] = content
         reasoning = (
             delta.get("reasoning_content")
@@ -327,27 +409,155 @@ def parse_openai_chunk(chunk) -> dict:
             or delta.get("reasoning")
         )
         if reasoning is not None:
-            result["reasoning"] = reasoning
+            if isinstance(reasoning, str):
+                result["reasoning"] = reasoning
+            else:
+                log.warning("Ignoring non-string reasoning field (%s)", type(reasoning).__name__)
         fr = choice.get("finish_reason")
         if fr:
-            result["finish_reason"] = fr
-    elif "usage" in chunk:
-        pass
+            result["finish_reason"] = _coerce_finish_reason(fr)
 
-    if chunk.get("usage"):
-        has_choices = bool(chunk.get("choices"))
-        result["usage_update"] = ("final_usage" if not has_choices else "inline_usage", chunk["usage"])
+    usage = chunk.get("usage")
+    if usage:
+        _require_dict(usage, "usage")
+        has_choices = bool(choices)
+        result["usage_update"] = ("final_usage" if not has_choices else "inline_usage", usage)
 
     return result
 
 
 # ── Result dict factory ──────────────────────────────────────────────────────
 
+# SQLite stores signed 64-bit integers and orjson refuses anything outside that
+# range ("Integer exceeds 64-bit range"). One bound for every provider-sourced
+# numeric that may reach a result row: a value outside it is not a measurement.
+_RESULT_INT_MAX = 2**63 - 1
+
+# Counts are integer-valued; every other numeric result field is a duration,
+# rate, ratio, or score. ``bool`` is rejected by ``_finite_number`` because
+# ``True`` would otherwise become a token count of 1.
+_RESULT_COUNT_FIELDS = frozenset({
+    "token_count", "completion_tokens", "reasoning_tokens", "chunk_token_max",
+    "stall_count", "hiccup_count", "burst_arrivals", "stall_clusters",
+})
+_RESULT_FLOAT_FIELDS = frozenset({
+    "ttft_ms", "tps", "tpot_ms", "total_latency_ms", "chunk_token_ratio",
+    "chunk_token_cv", "raw_max_itl_ms", "raw_median_itl_ms", "raw_avg_itl_ms",
+    "raw_p99_itl_ms", "effective_median_itl_ms", "effective_avg_itl_ms",
+    "effective_p99_itl_ms", "effective_itl_tail_ratio", "network_rtt_ms",
+    "network_jitter_ms", "burst_arrival_pct", "shrinkage_factor",
+    "thinking_duration_ms", "consistency_score", "speed_score",
+    "stall_first_pct", "stall_last_pct", "stall_ratio",
+})
+# Per-field budget for the text result fields. ``finish_reason`` is one token;
+# ``request_id`` is provider-supplied and already validated at extraction, and
+# is re-applied here so no other producer can publish a surrogate or newline.
+_RESULT_TEXT_LIMITS = {
+    "error": MAX_SINGLE_LINE_LEN,
+    "error_trace": MAX_ERROR_TRACE_LEN,
+    "finish_reason": _MAX_FINISH_REASON_LEN,
+    "degraded_reason": 32,
+    "request_id": 256,
+    "test_type": 16,
+}
+_RESULT_BOOL_FIELDS = frozenset({
+    "available", "success", "degraded", "itl_reliable",
+    "effective_itl_tail_ratio_estimated",
+})
+
+
+def _finite_number(value, *, integer: bool = False):
+    """One numeric contract for provider-sourced result fields.
+
+    Returns a finite, non-negative int/float within SQLite's integer range, or
+    ``None`` when the value cannot be a measurement (bool, string, list, dict,
+    NaN, +/-inf, negative, or outside the storage range).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if integer:
+        try:
+            value = int(value)
+        except (OverflowError, ValueError):
+            return None
+    else:
+        try:
+            if not math.isfinite(value):
+                return None
+        except OverflowError:
+            # An int too large for a float (JSON accepts arbitrary precision)
+            # is not a measurement either.
+            return None
+    if value < 0 or value > _RESULT_INT_MAX:
+        return None
+    return value
+
+
+def normalize_result(record: dict) -> dict:
+    """Make one result record storable, serialisable, and safe to log.
+
+    ``reasoning_tokens`` and ``finish_reason`` are provider-controlled (OpenAI
+    usage details/top level and ``choices[0].finish_reason``, Anthropic
+    ``output_tokens`` and ``delta.stop_reason``). A JSON integer of ``10**30``
+    wedged SQLite and every later batch flush; a lone surrogate wedged orjson
+    and made ``/api/metrics`` answer 500; a 20 MB string was stored and
+    re-served on every poll. Every other numeric here is computed locally, and
+    is validated anyway so a future producer cannot publish an unstorable row.
+
+    A bad value is normalized to ``None`` (or coerced to its real type) with a
+    logged warning, never by discarding the whole result: one unusable field
+    must not blind the model's monitoring. Only values that cannot be expressed
+    at all are dropped, and those fields are non-essential metadata.
+
+    This is the factory half of the contract; the writer applies the same rule
+    again before publishing a record that did not come through ``make_result``
+    (see the deferred db/scheduler contract in the round-8 report).
+    """
+    for name in _RESULT_COUNT_FIELDS:
+        raw = record.get(name)
+        if raw is None:
+            continue
+        value = _finite_number(raw, integer=True)
+        if value is None:
+            log.warning("normalize_result: dropping unusable %s (%s)", name, type(raw).__name__)
+        record[name] = value
+    for name in _RESULT_FLOAT_FIELDS:
+        raw = record.get(name)
+        if raw is None:
+            continue
+        value = _finite_number(raw)
+        if value is None:
+            log.warning("normalize_result: dropping unusable %s (%s)", name, type(raw).__name__)
+        record[name] = value
+    for name, limit in _RESULT_TEXT_LIMITS.items():
+        raw = record.get(name)
+        if raw is None:
+            continue
+        if not isinstance(raw, str):
+            log.warning("normalize_result: dropping unusable %s (%s)", name, type(raw).__name__)
+            record[name] = None
+            continue
+        value = bound_provider_text(raw, limit)
+        if not value:
+            log.warning("normalize_result: dropping unusable %s (%s)", name, type(raw).__name__)
+            value = None
+        record[name] = value
+    for name in _RESULT_BOOL_FIELDS:
+        raw = record.get(name)
+        if raw is None or isinstance(raw, bool):
+            continue
+        log.warning("normalize_result: coercing non-boolean %s (%s)", name, type(raw).__name__)
+        record[name] = bool(raw)
+    return record
+
+
 def make_result(**overrides) -> dict:
     """Build a result dict with sensible defaults, overridden by keyword args.
 
     Single factory for all test result dicts - ensures every field exists
     so downstream code can safely .get() any key without KeyError checks.
+    Every record is normalized before it is returned, so no caller can publish
+    a value SQLite or orjson rejects.
     """
     base = {
         # Reachability, independent of benchmark success: True only when the
@@ -400,7 +610,7 @@ def make_result(**overrides) -> dict:
         "stall_ratio": None,
     }
     base.update(overrides)
-    return base
+    return normalize_result(base)
 
 
 # A provider error body is only parsed for a template code and a request id;
@@ -448,22 +658,28 @@ def extract_completion_tokens(usage_info: dict | None, is_anthropic: bool, max_t
     """Extract and validate completion token count from provider usage info.
 
     Provider-reported completion_tokens are frequently unreliable. Rejects
-    None, <=0, and values exceeding max_tokens * 1.2 (implausible). Returns
-    None for rejected values so callers fall back to tiktoken/chunk count.
+    non-object usage, a non-numeric/bool/NaN/inf value, None, <=0, and values
+    exceeding max_tokens * 1.2 (implausible). Returns None for rejected values
+    so callers fall back to tiktoken/chunk count - a sloppy usage field degrades
+    the token estimate, it does not fail the test.
     """
     if max_tokens is None:
         max_tokens = c.benchmark_target_tokens
-    if not usage_info:
+    if not isinstance(usage_info, dict):
         return None
-    raw = None
-    raw = usage_info.get("output_tokens") if is_anthropic else usage_info.get("completion_tokens")
+    field = "output_tokens" if is_anthropic else "completion_tokens"
+    raw = usage_info.get(field)
     if raw is None:
         return None
-    if raw <= 0:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        log.warning("Ignoring non-numeric %s (%s) - falling back to local token count",
+                    field, type(raw).__name__)
+        return None
+    if not math.isfinite(raw) or raw <= 0:
         return None
     if max_tokens > 0 and raw > max_tokens * 1.2:
         return None
-    return raw
+    return int(raw)
 
 
 # ── Network RTT ──────────────────────────────────────────────────────────────
@@ -832,14 +1048,24 @@ def _infer_reasoning_tokens(
     reasoning_token_estimate: int,
 ) -> int | None:
     reasoning_tokens: int | None = None
-    if usage_info and not is_anthropic:
+    if isinstance(usage_info, dict) and not is_anthropic:
         details = usage_info.get("completion_tokens_details") or {}
         reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
         if reasoning_tokens is None:
             reasoning_tokens = usage_info.get("reasoning_tokens")
+        # Property of the provider payload, not of this system: a bool, string,
+        # list, NaN, or a JSON integer beyond int64 is not a token count.
+        if reasoning_tokens is not None:
+            normalized = _finite_number(reasoning_tokens, integer=True)
+            if normalized is None:
+                log.warning(
+                    "%s: ignoring unusable reasoning_tokens (%s)",
+                    model_label, type(reasoning_tokens).__name__,
+                )
+            reasoning_tokens = normalized
 
-    if is_anthropic and reasoning_tokens is None and usage_info is not None and answer_token_estimate > 0:
-        output_tokens_total = usage_info.get("output_tokens")
+    if is_anthropic and reasoning_tokens is None and isinstance(usage_info, dict) and answer_token_estimate > 0:
+        output_tokens_total = _finite_number(usage_info.get("output_tokens"), integer=True)
         if output_tokens_total and output_tokens_total > answer_token_estimate:
             inferred = output_tokens_total - answer_token_estimate
             if inferred > 0:
@@ -875,7 +1101,8 @@ def _check_no_answer(
         elif test_type == TEST_HEALTH:
             log.info(
                 "%s: health check - reasoning-only response (%d reasoning tokens, 0 answer, finish_reason=%s) - model is alive",
-                model_label, reasoning_token_count_observed, finish_reason,
+                model_label, reasoning_token_count_observed,
+                single_line(finish_reason, _MAX_FINISH_REASON_LEN) if isinstance(finish_reason, str) else finish_reason,
             )
         else:
             cause = "stream error during thinking" if error else "stopped without answering"
@@ -952,14 +1179,17 @@ def compute_stream_metrics(
             log_func(
                 "No tokens received from %s - status=%s, finish_reason=%s, chunks_parsed=%d, "
                 "total=%.1fms, last_raw_chunks=%s",
-                model_label, status_code, finish_reason, len(tokens),
+                model_label, status_code,
+                single_line(finish_reason, _MAX_FINISH_REASON_LEN) if isinstance(finish_reason, str) else finish_reason,
+                len(tokens),
                 total_ms,
-                scrub_pii(str(raw_chunks_log[-5:])) if raw_chunks_log else "(none)",
+                single_line(scrub_pii(str(raw_chunks_log[-5:]))) if raw_chunks_log else "(none)",
             )
         else:
             log_func(
                 "Incomplete timing data from %s - first_token=%s, last_token=%s, chunks=%d, error=%s",
-                model_label, first_token_time, last_token_time, len(tokens), error,
+                model_label, first_token_time, last_token_time, len(tokens),
+                single_line(error) if isinstance(error, str) else error,
             )
         return make_result(
             available=available,
@@ -1400,7 +1630,7 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                     or resp.headers.get("x-stainless-request-id")
                 )
                 if status_code != 200:
-                    body_text = (await st.read_capped_body(resp, _MAX_ERROR_BODY_BYTES, truncate=True)).decode()
+                    body_text = (await st.read_capped_body(resp, _MAX_ERROR_BODY_BYTES, truncate=True)).decode("utf-8", errors="replace")
                     error, error_trace = format_api_error(status_code, body_text)
                     if not _request_id:
                         _request_id = _extract_request_id(body_text)
@@ -1434,7 +1664,16 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                     if len(_raw_chunks_log) > 20:
                         _raw_chunks_log = _raw_chunks_log[-20:]
 
-                    parsed = parse_anthropic_event(event_name, chunk) if is_anthropic else parse_openai_chunk(chunk)
+                    try:
+                        parsed = (parse_anthropic_event(event_name, chunk)
+                                  if is_anthropic else parse_openai_chunk(chunk))
+                    except ProviderProtocolError as exc:
+                        # A structurally unreadable response is the provider's
+                        # failure. Constant message: nothing from the payload
+                        # may reach the stored error or the log line.
+                        log.warning("%s: malformed provider response (%s)", model_label, exc)
+                        error = "Malformed provider response"
+                        break
 
                     if parsed["is_error"]:
                         error, error_trace = extract_stream_error(chunk, is_anthropic=is_anthropic)
@@ -1481,6 +1720,14 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
     except httpx.TimeoutException:
         log.warning("%s: request timed out (httpx safety)", model_label)
         error = "Request timed out"
+    except (httpx.DecodingError, UnicodeError) as e:
+        # A body whose Content-Encoding this client cannot decode (e.g. brotli
+        # without the optional dependency) or bytes that are not UTF-8 text is
+        # a provider/wire failure. Left to the generic handler it was an
+        # AttributeError-class "internal" error: no row, no retry, status stays
+        # online. It must become a durable failure with a safe message.
+        log.warning("%s: undecodable provider response (%s)", model_label, type(e).__name__)
+        error = safe_internal_error(e)
     except asyncio.CancelledError:
         log.debug("stream_test cancelled for %s", model_label)
         raise
@@ -1492,9 +1739,9 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
             log.debug("stream_test aborted for %s during shutdown", model_label)
             raise asyncio.CancelledError() from None
         if is_internal_error(e):
-            log.error("stream_test internal error for %s: %s", model_label, e)
+            log.error("stream_test internal error for %s: %s", model_label, single_line(str(e)))
             raise
-        log.warning("stream_test failed for %s: %s", model_label, scrub_pii(str(e))[:200])
+        log.warning("stream_test failed for %s: %s", model_label, single_line(scrub_pii(str(e)), 200))
         error = safe_internal_error(e)
 
     if error and len(ss.tokens) > 0:

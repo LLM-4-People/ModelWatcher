@@ -1,0 +1,262 @@
+"""Shared executable harness for the deploy updater/installer contract tests.
+
+The tests never touch the real Docker daemon or systemd: fake `docker`, `curl`,
+`git`, `sudo`, `id`, `getent`, `systemctl`, `journalctl` and `chown` stubs record
+argv and return scripted results. The git repository is a real temporary bare
+origin + clone, so fast-forward, divergence, dirty-tree, untracked-overwrite and
+retry paths execute for real. One world per test, nothing shared on disk.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+UPDATE = ROOT / "scripts" / "deploy" / "update.sh"
+INSTALL = ROOT / "scripts" / "deploy" / "install.sh"
+
+FAKE_DOCKER = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DOCKER_LOG:-/dev/null}"
+case " $* " in
+  *" config --quiet "*)
+    [ "${FAKE_COMPOSE_BAD:-0}" = 1 ] && { echo 'compose error: env file not found' >&2; exit 1; }
+    exit 0 ;;
+  *" config --images "*) [ -n "${FAKE_IMAGES:-}" ] && printf '%s\n' "$FAKE_IMAGES"; exit 0 ;;
+  *" images -q "*) [ -n "${FAKE_IMAGE_ID:-}" ] && printf '%s\n' "$FAKE_IMAGE_ID"; exit 0 ;;
+  *" ps -q "*) [ -n "${FAKE_CONTAINER_ID:-}" ] && printf '%s\n' "$FAKE_CONTAINER_ID"; exit 0 ;;
+  *" image inspect "*) printf '%s\n' "${FAKE_DIGEST-sha256:digest-a}"; exit 0 ;;
+  *" inspect "*)
+    [ "${FAKE_INSPECT_FAIL:-0}" = 1 ] && exit 1
+    [ -n "${FAKE_CONTAINER_IMAGE:-}" ] && printf '%s\n' "$FAKE_CONTAINER_IMAGE"; exit 0 ;;
+  *" build "*)
+    [ -n "${FAKE_BUILD_STARTED:-}" ] && : > "$FAKE_BUILD_STARTED"
+    [ -n "${FAKE_BUILD_SLEEP:-}" ] && sleep "$FAKE_BUILD_SLEEP"
+    [ "${FAKE_DOCKER_FAIL_BUILD:-0}" = 1 ] && exit 1
+    exit 0 ;;
+  *" pull "*)
+    [ "${FAKE_DOCKER_FAIL_PULL:-0}" = 1 ] && exit 1
+    [ -n "${FAKE_PULL_OUTPUT:-}" ] && printf '%s\n' "$FAKE_PULL_OUTPUT"
+    exit 0 ;;
+  *" tag "*) [ "${FAKE_DOCKER_FAIL_TAG:-0}" = 1 ] && exit 1; exit 0 ;;
+  *" stop "*) [ "${FAKE_DOCKER_FAIL_STOP:-0}" = 1 ] && exit 1; exit 0 ;;
+  *" up "*)
+    n="$(cat "${FAKE_UP_COUNT:-/dev/null}" 2>/dev/null || echo 0)"; n=$((n + 1))
+    printf '%s\n' "$n" > "${FAKE_UP_COUNT:-/dev/null}"
+    [ "$n" -le "${FAKE_UP_FAIL_TIMES:-0}" ] && exit 1
+    exit 0 ;;
+esac
+exit 0
+"""
+
+FAKE_CURL = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${CURL_LOG:-/dev/null}"
+case " $* " in
+  *"api.github.com"*)
+    [ "${FAKE_CURL_FAIL:-0}" = 1 ] && exit 22
+    if [ -n "${FAKE_CI_JSON:-}" ]; then printf '%s\n' "$FAKE_CI_JSON"
+    else printf '%s\n' '{"workflow_runs":[{"conclusion":"success"}]}'; fi
+    exit 0 ;;
+  *) [ "${FAKE_HEALTH_FAIL:-0}" = 1 ] && exit 22; exit 0 ;;
+esac
+"""
+
+FAKE_ID = """#!/bin/sh
+[ "$1" = "-u" ] && { printf '%s\n' "${FAKE_UID:-0}"; exit 0; }
+exec /usr/bin/id "$@"
+"""
+FAKE_GETENT = """#!/bin/sh
+case "$1" in
+  passwd) printf '%s\n' "${2:-user}:x:1000:1000::/home/${2:-user}:/bin/bash" ;;
+  group) printf '%s\n' 'docker:x:999:' ;;
+esac
+exit 0
+"""
+FAKE_SUDO = """#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${SUDO_LOG:-/dev/null}"
+[ "$1" = "-u" ] && shift 2
+[ "$1" = "-H" ] && shift
+if [ "${FAKE_ENV_UNREADABLE:-0}" = 1 ]; then
+  case " $* " in *" test -r "*) exit 1 ;; esac
+fi
+exec "$@"
+"""
+FAKE_SYSTEMCTL = """#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${SYSTEMCTL_LOG:-/dev/null}"
+exit 0
+"""
+FAKE_JOURNALCTL = """#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${JOURNAL_LOG:-/dev/null}"
+exit 0
+"""
+FAKE_CHOWN = """#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${CHOWN_LOG:-/dev/null}"
+exit 0
+"""
+FAKE_GIT = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${GIT_LOG:-/dev/null}"
+printf '%s|HOME=%s|PROMPT=%s|ASKPASS=%s|SSH=%s\n' "$*" "$HOME" \
+  "${GIT_TERMINAL_PROMPT:-}" "${GIT_ASKPASS:-}" "${SSH_ASKPASS:-}" \
+  >> "${GIT_ENV_LOG:-/dev/null}"
+case " $* " in
+  *" ls-remote "*) [ -n "${FAKE_GIT_SLEEP:-}" ] && exec sleep "$FAKE_GIT_SLEEP" ;;
+esac
+exec __REAL_GIT__ "$@"
+"""
+
+
+def _stub(path: Path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, text=True, capture_output=True, check=True
+    ).stdout.strip()
+
+
+def make_world(tmp_path: Path) -> dict:
+    if shutil.which("git") is None or shutil.which("bash") is None:
+        pytest.skip("git and bash are required")
+    origin, seed, repo = tmp_path / "origin.git", tmp_path / "seed", tmp_path / "repo"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+    seed.mkdir()
+    _git(seed, "init", "-b", "main")
+    _git(seed, "config", "user.email", "test@example.com")
+    _git(seed, "config", "user.name", "Test")
+    (seed / "app.txt").write_text("one\n")
+    _git(seed, "add", "app.txt")
+    _git(seed, "commit", "-m", "one")
+    _git(seed, "remote", "add", "origin", str(origin))
+    _git(seed, "push", "-u", "origin", "main")
+    _git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
+    subprocess.run(["git", "clone", str(origin), str(repo)], check=True, capture_output=True)
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "scripts" / "deploy").mkdir(parents=True)
+    for name in ("update.sh", "install.sh"):
+        dest = repo / "scripts" / "deploy" / name
+        dest.write_text((ROOT / "scripts" / "deploy" / name).read_text())
+        dest.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, body in {
+        "docker": FAKE_DOCKER, "curl": FAKE_CURL, "id": FAKE_ID,
+        "getent": FAKE_GETENT, "sudo": FAKE_SUDO, "systemctl": FAKE_SYSTEMCTL,
+        "journalctl": FAKE_JOURNALCTL, "chown": FAKE_CHOWN,
+        "git": FAKE_GIT.replace("__REAL_GIT__", shutil.which("git") or "/usr/bin/git"),
+    }.items():
+        _stub(bindir / name, body)
+    compose = tmp_path / "deploy" / "compose.yml"
+    compose.parent.mkdir()
+    compose.write_text(
+        "services:\n  modelwatcher:\n    image: testproj-modelwatcher\n"
+        "  sidecar:\n    image: sidecar-image\n"
+    )
+    units = tmp_path / "units"
+    units.mkdir()
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{bindir}:{env['PATH']}", "GIT_TERMINAL_PROMPT": "0",
+            "DOCKER_LOG": str(tmp_path / "docker.log"),
+            "CURL_LOG": str(tmp_path / "curl.log"),
+            "SUDO_LOG": str(tmp_path / "sudo.log"),
+            "SYSTEMCTL_LOG": str(tmp_path / "systemctl.log"),
+            "JOURNAL_LOG": str(tmp_path / "journal.log"),
+            "CHOWN_LOG": str(tmp_path / "chown.log"),
+            "GIT_LOG": str(tmp_path / "git.log"),
+            "GIT_ENV_LOG": str(tmp_path / "git-env.log"),
+            "MW_REPO": str(repo), "MW_COMPOSE_FILE": str(compose),
+            "MW_PROJECT": "testproj", "MW_SERVICE": "modelwatcher",
+            "MW_BRANCH": "main", "MW_HEALTH_URL": "",
+            "MW_LOCK_FILE": str(tmp_path / "update.lock"),
+            "MW_STATE_FILE": str(tmp_path / "deployed"),
+            "MW_STOP_TIMEOUT": "60", "MW_WAIT_TIMEOUT": "1",
+            "MW_UNIT_DIR": str(units),
+            "FAKE_IMAGE_ID": "sha256:0123456789abcdef",
+            "FAKE_CONTAINER_ID": "container123",
+            "FAKE_CONTAINER_IMAGE": "testproj-modelwatcher",
+            "FAKE_IMAGES": "sidecar-image\ntestproj-modelwatcher",
+            "FAKE_UP_COUNT": str(tmp_path / "up.count"),
+        }
+    )
+    return {
+        "tmp": tmp_path, "seed": seed, "repo": repo, "compose": compose,
+        "units": units, "log": tmp_path / "docker.log",
+        "curl_log": tmp_path / "curl.log", "git_log": tmp_path / "git.log",
+        "git_env_log": tmp_path / "git-env.log", "env": env,
+    }
+
+
+def env(world, **overrides) -> dict:
+    merged = dict(world["env"])
+    merged.update(overrides)
+    return merged
+
+
+def run_update(world, **overrides):
+    merged = env(world, **overrides)
+    Path(merged["FAKE_UP_COUNT"]).unlink(missing_ok=True)
+    return subprocess.run(
+        ["bash", str(UPDATE)], env=merged, text=True, capture_output=True, check=False
+    )
+
+
+def popen_update(world, **overrides):
+    merged = env(world, **overrides)
+    Path(merged["FAKE_UP_COUNT"]).unlink(missing_ok=True)
+    return subprocess.Popen(
+        ["bash", str(UPDATE)], env=merged, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+
+def calls(world, log="log") -> list[str]:
+    path = world[log]
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def mutating(calls_: list[str]) -> list[str]:
+    return [c for c in calls_ if re.search(r" (build|pull|stop|up|tag)( |$)", f" {c} ")]
+
+
+def push(world, content: str, message: str, name: str = "app.txt") -> str:
+    (world["seed"] / name).write_text(content)
+    _git(world["seed"], "add", name)
+    _git(world["seed"], "commit", "-m", message)
+    _git(world["seed"], "push", "origin", "main")
+    return _git(world["seed"], "rev-parse", "HEAD")
+
+
+def head(world, rev: str = "HEAD") -> str:
+    return _git(world["repo"], "rev-parse", rev)
+
+
+def marker(world) -> Path:
+    return Path(world["env"]["MW_STATE_FILE"])
+
+
+def install(world, *args, _timeout=None, **overrides):
+    return subprocess.run(
+        [
+            "bash", str(world["repo"] / "scripts" / "deploy" / "install.sh"),
+            "--repo", str(world["repo"]), "--compose-file", str(world["compose"]),
+            "--project", "testproj", "--service", "modelwatcher",
+            "--user", "testuser", "--health-url", "none", *args,
+        ],
+        env=env(world, **overrides), text=True, capture_output=True,
+        check=False, timeout=_timeout,
+    )
+
+
+def ilog(world, name: str) -> list[str]:
+    path = world["tmp"] / name
+    return path.read_text().splitlines() if path.exists() else []

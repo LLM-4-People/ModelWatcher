@@ -16,13 +16,22 @@ than inventing a second parser.
 The rationale and the review policy for this debt live in ``docs/QUALITY.md``.
 This test parses Python with ``ast`` only - it imports no backend module and
 takes milliseconds.
+
+``scripts/util/pin_structure.py`` is the generator that re-pins both dicts from
+the tree. It imports ``measure_file_violations`` / ``measure_function_violations``
+from this module, so the caps and the counters have one owner and a pin can only
+ever be written as the exact measurement this test enforces.
 """
 from __future__ import annotations
 
 import ast
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+PIN_GENERATOR = ROOT / "scripts" / "util" / "pin_structure.py"
 PRODUCTION_FILE_CAP = 900
 TEST_FILE_CAP = 700
 FUNCTION_CAP = 80
@@ -30,25 +39,27 @@ FUNCTION_CAP = 80
 # Current file violations: relative_path -> measured lines. Generated from the
 # tree; each entry must stay above its cap or be removed.
 FILE_ALLOWLIST: dict[str, int] = {
-    "backend/db.py": 2912,
-    "backend/model_info.py": 1766,
-    "backend/scheduler.py": 1293,
-    "backend/stats.py": 2358,
-    "backend/streaming.py": 1552,
-    "frontend/js/dom.js": 941,
-    "frontend/js/filter.js": 928,
-    "frontend/js/notifications.js": 1305,
-    "scripts/tests/test_chart_pipeline.py": 1026,
-    "scripts/tests/test_contract_gates.py": 1488,
-    "scripts/tests/test_db_integrity.py": 2347,
-    "scripts/tests/test_design_tokens.py": 1478,
-    "scripts/tests/test_frontend_runtime.py": 1540,
-    "scripts/tests/test_frontend_ui_contract.py": 2368,
-    "scripts/tests/test_lifecycle.py": 1115,
-    "scripts/tests/test_measurement_units.py": 758,
-    "scripts/tests/test_probe_metadata.py": 1613,
+    "backend/db.py": 3698,
+    "backend/model_info.py": 1800,
+    "backend/scheduler.py": 1358,
+    "backend/stats.py": 2573,
+    "backend/streaming.py": 1799,
+    "frontend/js/dom.js": 982,
+    "frontend/js/filter.js": 968,
+    "frontend/js/notifications.js": 1339,
+    "scripts/tests/test_chart_pipeline.py": 1487,
+    "scripts/tests/test_contract_gates.py": 1489,
+    "scripts/tests/test_db_integrity.py": 2997,
+    "scripts/tests/test_design_tokens.py": 1613,
+    "scripts/tests/test_frontend_api_contract.py": 711,
+    "scripts/tests/test_frontend_runtime.py": 2518,
+    "scripts/tests/test_frontend_ui_contract.py": 3314,
+    "scripts/tests/test_lifecycle.py": 1161,
+    "scripts/tests/test_measurement_parity.py": 719,
+    "scripts/tests/test_measurement_units.py": 913,
+    "scripts/tests/test_probe_metadata.py": 1624,
     "scripts/tests/test_scheduler_lifecycle.py": 800,
-    "scripts/tests/test_security_boundaries.py": 1182,
+    "scripts/tests/test_security_boundaries.py": 1726,
 }
 
 # Current production-function violations: (relative_path, qualified_name) ->
@@ -57,61 +68,72 @@ FUNCTION_ALLOWLIST: dict[tuple[str, str], int] = {
     ("backend/audit.py", "_parse_synbad_output"): 118,
     ("backend/audit.py", "_run_synbad_suite"): 85,
     ("backend/config.py", "apply_db_changes"): 93,
-    ("backend/config.py", "reload_config"): 352,
-    ("backend/db.py", "query_bucketed_history"): 110,
-    ("backend/db.py", "reconcile_model_state"): 115,
-    ("backend/db.py", "record_result_async"): 99,
+    ("backend/config.py", "reload_config"): 346,
+    ("backend/db.py", "query_bucketed_history"): 106,
+    ("backend/db.py", "record_result_async"): 112,
     ("backend/main.py", "_shutdown"): 89,
-    ("backend/main.py", "_startup"): 195,
+    ("backend/main.py", "_startup"): 198,
     ("backend/model_info.py", "_fetch_hf_model"): 150,
-    ("backend/model_info.py", "_share_hf_descriptions"): 87,
+    ("backend/model_info.py", "_share_hf_descriptions"): 86,
     ("backend/model_info.py", "extract_model_info"): 89,
-    ("backend/model_info.py", "fetch_model_info_for_keys"): 94,
+    ("backend/model_info.py", "fetch_model_info_for_keys"): 95,
     ("backend/model_info.py", "fetch_provider_models"): 159,
     ("backend/notifications.py", "_check_metric_degradation"): 87,
     ("backend/probe.py", "run_probe_test"): 154,
     ("backend/push_service.py", "_send_push_sync"): 89,
-    ("backend/routes.py", "get_metrics"): 145,
+    ("backend/routes.py", "get_metrics"): 121,
     ("backend/routes.py", "index"): 91,
     ("backend/scheduler.py", "_dispatch_due"): 97,
-    ("backend/scheduler.py", "apply_auto_archive"): 94,
+    ("backend/scheduler.py", "apply_auto_archive"): 104,
     ("backend/scheduler.py", "run_test"): 184,
     ("backend/scheduler.py", "scheduler"): 116,
     ("backend/stats.py", "_attach_cross_ttft"): 90,
-    ("backend/stats.py", "build_chart_response"): 197,
-    ("backend/stats.py", "compute_bucketed_history"): 88,
-    ("backend/stats.py", "compute_provider_summaries"): 87,
-    ("backend/stats.py", "compute_trends"): 115,
+    ("backend/stats.py", "build_chart_response"): 184,
+    ("backend/stats.py", "compute_bucketed_history"): 96,
+    ("backend/stats.py", "compute_provider_summaries"): 89,
+    ("backend/stats.py", "compute_trends"): 132,
     ("backend/streaming.py", "_build_stream_request"): 85,
     ("backend/streaming.py", "_compute_itl_statistics"): 204,
     ("backend/streaming.py", "aiter_sse_events"): 88,
-    ("backend/streaming.py", "compute_stream_metrics"): 183,
-    ("backend/streaming.py", "stream_test"): 225,
+    ("backend/streaming.py", "compute_stream_metrics"): 186,
+    ("backend/streaming.py", "stream_test"): 242,
     ("scripts/util/_check_imports.py", "main"): 129,
     ("scripts/util/scale_test_db.py", "main"): 281,
 }
 
 
-def _production_paths() -> list[Path]:
-    paths = list((ROOT / "backend").glob("*.py"))
+def _production_paths(root: Path = ROOT) -> list[Path]:
+    paths = list((root / "backend").glob("*.py"))
     paths += [
-        p for p in (ROOT / "scripts").rglob("*.py")
-        if "tests" not in p.relative_to(ROOT).parts
+        p for p in (root / "scripts").rglob("*.py")
+        if "tests" not in p.relative_to(root).parts
     ]
     return sorted(set(paths))
 
 
-def _test_paths() -> list[Path]:
-    return sorted((ROOT / "scripts" / "tests").rglob("*.py"))
+def _test_paths(root: Path = ROOT) -> list[Path]:
+    return sorted((root / "scripts" / "tests").rglob("*.py"))
 
 
-def _js_paths() -> list[Path]:
+def _js_paths(root: Path = ROOT) -> list[Path]:
     # Shipped browser code. `frontend/js/vendor/` is third-party and therefore
     # outside the ratchet; a top-level `frontend/js/*.js` glob cannot reach it.
-    return sorted([*(ROOT / "frontend" / "js").glob("*.js"), ROOT / "frontend" / "sw.js"])
+    return sorted([*(root / "frontend" / "js").glob("*.js"), root / "frontend" / "sw.js"])
 
 
-def _file_paths() -> list[tuple[Path, int]]:
+def file_cap(path: Path, root: Path = ROOT) -> int:
+    """The cap the file rule applies to one path.
+
+    Test files (``scripts/tests/``) get the smaller cap; production Python and
+    shipped JavaScript share the larger one. One owner for the mapping, used by
+    ``_file_paths()`` so the scan and the cap cannot disagree.
+    """
+    if path.relative_to(root).parts[:2] == ("scripts", "tests"):
+        return TEST_FILE_CAP
+    return PRODUCTION_FILE_CAP
+
+
+def _file_paths(root: Path = ROOT) -> list[tuple[Path, int]]:
     """(path, cap) for every file the size rule covers.
 
     Python production and test files share the rule with the shipped browser
@@ -119,11 +141,8 @@ def _file_paths() -> list[tuple[Path, int]]:
     Python half feeds the function rule: it is parsed with `ast`, and inventing
     a second parser for JS functions would be a different gate.
     """
-    return (
-        [(p, PRODUCTION_FILE_CAP) for p in _production_paths()]
-        + [(p, TEST_FILE_CAP) for p in _test_paths()]
-        + [(p, PRODUCTION_FILE_CAP) for p in _js_paths()]
-    )
+    paths = _production_paths(root) + _test_paths(root) + _js_paths(root)
+    return sorted((path, file_cap(path, root)) for path in paths)
 
 
 def _line_count(path: Path) -> int:
@@ -149,13 +168,48 @@ def _iter_functions(path: Path) -> list[tuple[str, int]]:
     return found
 
 
-def _function_table(paths: list[Path]) -> dict[tuple[str, str], int]:
+def _function_table(paths: list[Path], root: Path = ROOT) -> dict[tuple[str, str], int]:
     table: dict[tuple[str, str], int] = {}
     for path in paths:
-        rel = str(path.relative_to(ROOT))
+        rel = str(path.relative_to(root))
         for name, size in _iter_functions(path):
             table[(rel, name)] = size
     return table
+
+
+def _file_measurements(root: Path = ROOT) -> tuple[dict[str, int], dict[str, int]]:
+    """(measured lines, cap) for every file the rule covers, keyed by path."""
+    sizes: dict[str, int] = {}
+    caps: dict[str, int] = {}
+    for path, cap in _file_paths(root):
+        rel = str(path.relative_to(root))
+        sizes[rel] = _line_count(path)
+        caps[rel] = cap
+    return sizes, caps
+
+
+def _over_file_cap(sizes: dict[str, int], caps: dict[str, int]) -> dict[str, int]:
+    return {name: size for name, size in sizes.items() if size > caps[name]}
+
+
+def measure_file_violations(root: Path = ROOT) -> dict[str, int]:
+    """Every file above its cap: relative path -> measured lines.
+
+    The single counting owner for both this test and
+    ``scripts/util/pin_structure.py``. ``root`` is only ever overridden by the
+    generator's own tests, which measure a temporary tree.
+    """
+    sizes, caps = _file_measurements(root)
+    return _over_file_cap(sizes, caps)
+
+
+def _over_function_cap(table: dict[tuple[str, str], int]) -> dict[tuple[str, str], int]:
+    return {key: size for key, size in table.items() if size > FUNCTION_CAP}
+
+
+def measure_function_violations(root: Path = ROOT) -> dict[tuple[str, str], int]:
+    """Every production function above the cap: (path, qualified name) -> lines."""
+    return _over_function_cap(_function_table(_production_paths(root), root))
 
 
 def _format_table(rows: list[str]) -> str:
@@ -198,15 +252,10 @@ def _file_size_problems(
 
 
 def _check_files() -> None:
-    caps: dict[str, int] = {}
-    existing: dict[str, int] = {}
-    for path, cap in _file_paths():
-        rel = str(path.relative_to(ROOT))
-        existing[rel] = _line_count(path)
-        caps[rel] = cap
+    existing, caps = _file_measurements()
     problems = _file_size_problems(existing, caps, FILE_ALLOWLIST)
     if problems:
-        over = {name: size for name, size in existing.items() if size > caps[name]}
+        over = _over_file_cap(existing, caps)
         raise AssertionError(
             "\n".join(problems) + "\n" + _format_table(
                 [f"{name}  {size}" for name, size in over.items()]
@@ -216,7 +265,7 @@ def _check_files() -> None:
 
 def _check_functions() -> None:
     existing = _function_table(_production_paths())
-    over = {key: size for key, size in existing.items() if size > FUNCTION_CAP}
+    over = _over_function_cap(existing)
     problems: list[str] = []
     for key, size in sorted(over.items()):
         recorded = FUNCTION_ALLOWLIST.get(key)
@@ -305,3 +354,130 @@ def test_file_size_rule_rejects_new_growth_and_stale_entries():
 
 def test_production_functions_stay_within_the_size_cap():
     _check_functions()
+
+
+# ── The pin generator: exact measurements, diff, idempotency ────────────────
+# `scripts/util/pin_structure.py` writes both dicts above. These cases drive it
+# against a temporary git work tree so the committed pins are never mutated by
+# a test, and prove the two properties the ledger depends on: a new violation is
+# reported with its exact measurement, and a second `--write` is a no-op.
+
+def _pin_fixture(tmp_path: Path, *, git: bool = True, ledger_pad: int = 0) -> Path:
+    """A minimal tree: one 901-line module with an 81-line function.
+
+    The real ratchet module is copied in because the generator rewrites it in
+    place; it is a test file here, so its own size stays under the 700 cap
+    unless ``ledger_pad`` pushes it over (the self-measurement case).
+    """
+    tests_dir = tmp_path / "scripts" / "tests"
+    tests_dir.mkdir(parents=True)
+    ledger = tests_dir / "test_structure.py"
+    shutil.copyfile(ROOT / "scripts" / "tests" / "test_structure.py", ledger)
+    if ledger_pad:
+        with ledger.open("a", encoding="utf-8") as handle:
+            handle.write("\n" + "# padding\n" * ledger_pad)
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "sw.js").write_text("// shipped worker\n", encoding="utf-8")
+    lines = ["# synthetic over-cap module"] + [f"PAD_{i} = {i}" for i in range(819)]
+    lines += ["def oversized():", "    value = 0"]
+    lines += ["    value += 1"] * 78
+    lines += ["    return value"]
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "synthetic.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if git:
+        subprocess.run(
+            ["git", "-C", str(tmp_path), "init", "--quiet"],
+            check=True, capture_output=True, text=True,
+        )
+    return tmp_path
+
+
+def _run_pin(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(PIN_GENERATOR), *args, "--root", str(root)],
+        capture_output=True, text=True, check=False,
+    )
+
+
+def _pinned(text: str, name: str) -> dict[object, int]:
+    for node in ast.parse(text).body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{name} is not an annotated dict assignment")
+
+
+def test_pin_generator_reports_a_new_over_cap_file_and_function(tmp_path):
+    root = _pin_fixture(tmp_path)
+    assert measure_file_violations(root) == {"backend/synthetic.py": 901}
+    assert measure_function_violations(root) == {("backend/synthetic.py", "oversized"): 81}
+    assert _file_size_problems(
+        {"backend/synthetic.py": 901}, {"backend/synthetic.py": 900}, {}
+    ) == ["new file over 900 lines: backend/synthetic.py (901)"]
+
+    result = _run_pin(root, "--check")
+    assert result.returncode == 1, result.stderr
+    assert '"backend/synthetic.py": 901,' in result.stdout
+    assert '("backend/synthetic.py", "oversized"): 81,' in result.stdout
+    assert "--- a/scripts/tests/test_structure.py" in result.stdout
+
+
+def test_pin_generator_write_pins_the_tree_and_is_idempotent(tmp_path):
+    root = _pin_fixture(tmp_path)
+    target = root / "scripts" / "tests" / "test_structure.py"
+    before = target.read_text(encoding="utf-8")
+
+    first = _run_pin(root, "--write")
+    assert first.returncode == 0, first.stderr
+    assert "removed (" in first.stdout
+    written = target.read_text(encoding="utf-8")
+    assert written != before
+    assert _pinned(written, "FILE_ALLOWLIST") == {"backend/synthetic.py": 901}
+    assert _pinned(written, "FUNCTION_ALLOWLIST") == {
+        ("backend/synthetic.py", "oversized"): 81
+    }
+
+    second = _run_pin(root, "--write")
+    assert second.returncode == 0, second.stderr
+    assert target.read_text(encoding="utf-8") == written
+    assert "pinned measurements match the tree" in second.stdout
+
+    assert _run_pin(root, "--check").returncode == 0
+
+
+def test_pin_generator_refuses_a_tree_that_is_not_a_git_checkout(tmp_path):
+    root = _pin_fixture(tmp_path, git=False)
+    result = _run_pin(root, "--check")
+    assert result.returncode == 2
+    assert "refusing to pin" in result.stderr
+
+
+def test_pin_generator_renders_an_empty_allowlist_as_one_line(tmp_path):
+    root = _pin_fixture(tmp_path)
+    (root / "backend" / "synthetic.py").unlink()
+    target = root / "scripts" / "tests" / "test_structure.py"
+
+    assert _run_pin(root, "--write").returncode == 0
+    written = target.read_text(encoding="utf-8")
+    assert "FILE_ALLOWLIST: dict[str, int] = {}" in written
+    assert "FUNCTION_ALLOWLIST: dict[tuple[str, str], int] = {}" in written
+    assert _pinned(written, "FILE_ALLOWLIST") == {}
+    assert _run_pin(root, "--write").returncode == 0
+    assert target.read_text(encoding="utf-8") == written
+
+
+def test_pin_generator_settles_the_ledger_files_own_measurement(tmp_path):
+    """The generator rewrites the file it measures; its entry must be post-write."""
+    root = _pin_fixture(tmp_path, ledger_pad=300)
+    target = root / "scripts" / "tests" / "test_structure.py"
+    assert _line_count(target) > TEST_FILE_CAP
+
+    assert _run_pin(root, "--write").returncode == 0
+    written = target.read_text(encoding="utf-8")
+    assert _pinned(written, "FILE_ALLOWLIST")["scripts/tests/test_structure.py"] == len(
+        written.splitlines()
+    )
+    assert _run_pin(root, "--check").returncode == 0

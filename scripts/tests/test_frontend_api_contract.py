@@ -45,16 +45,26 @@ console.log('default ranges ok');
 """)
 
 
-def test_api_config_ships_resolved_time_range_defaults():
-    """One resolver output names each initial range; every slot must exist."""
+def _fake_request():
+    """Minimal Request for the pure handlers: `headers.getlist` is what the
+    conditional-GET owner reads (Starlette's Headers has it, a dict does not)."""
     from types import SimpleNamespace
 
+    headers = {"if-none-match": []}
+    return SimpleNamespace(headers=SimpleNamespace(
+        get=lambda name, default=None: headers.get(name.lower(), default),
+        getlist=lambda name: headers.get(name.lower(), []),
+    ))
+
+
+def test_api_config_ships_resolved_time_range_defaults():
+    """One resolver output names each initial range; every slot must exist."""
     from backend import routes
     from backend.config import reload_config
 
     reload_config()
     routes._config_cache["expires"] = 0
-    cfg = json.loads(routes.get_config(SimpleNamespace(headers={})).body)
+    cfg = json.loads(routes.get_config(_fake_request()).body)
     defaults = cfg["time_range_defaults"]
     assert set(defaults) == {"chart", "chart_mobile", "history", "history_mobile"}
     keys = [entry["key"] for entry in cfg["time_ranges"]]
@@ -630,4 +640,72 @@ assert.deepEqual(R._histWindowNotice(100, 500), {
   rangeKey: 'max',
 });
 console.log('history range revalidation ok');
+""")
+
+
+# ── A5-4: a modal opened before /api/config must not rewrite preferences ────
+# Regression: `initRangeStateForOpen` resolved and persisted with an empty range
+# list, so a saved `7d`/`3d` became `max`/`max` and survived the config arrival;
+# with no saved history key it wrote the literal string "undefined". The guard
+# is the lowest persistence choke point, so every caller is covered.
+
+def test_ranges_are_not_resolved_or_persisted_before_config_arrives(tmp_path):
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const S = await import('./stubs/state.mjs');
+
+const KEYS = ['mw_chart_range', 'mw_chart_since', 'mw_chart_until',
+              'mw_hist_range', 'mw_hist_since', 'mw_hist_until'];
+const snapshot = () => Object.fromEntries(KEYS.map(k => [k, localStorage.getItem(k)]));
+const storage = snapshot();
+
+// /api/config has not arrived: no range list, no defaults.
+S.state.timeRanges = [];
+S.state.timeRangeDefaults = {};
+assert.deepEqual(R.defaultRangeKeys(), { chart: null, history: null },
+  'an absent config produced undefined defaults');
+
+// A saved chart 7d / history 3d must survive an open with no config.
+localStorage.setItem('mw_chart_range', '7d');
+localStorage.setItem('mw_hist_range', '3d');
+localStorage.setItem('mw_hist_since', '111');
+const before = snapshot();
+const state = R.initRangeStateForOpen('max', [], () => true, null);
+assert.deepEqual(snapshot(), before, 'an open before config rewrote the saved preferences');
+assert.equal(state.histRangeKey, null);
+assert.equal(state.histSince, null);
+assert.equal(state.chartSince, null);
+assert.equal(R.getTimeRange(), null);
+
+// With nothing saved, the same open must not write "undefined"/"null" either.
+localStorage.clear();
+R.initRangeStateForOpen('max', [], () => true, null);
+assert.deepEqual(snapshot(), Object.fromEntries(KEYS.map(k => [k, null])),
+  'an empty-storage open wrote a sentinel: ' + JSON.stringify(snapshot()));
+
+// Config arrives: reopening honours the saved preference and resolves against
+// the configured list (the chart key is revalidated through the same rule).
+localStorage.clear();
+localStorage.setItem('mw_chart_range', '7d');
+localStorage.setItem('mw_hist_range', '3d');
+localStorage.setItem('mw_hist_since', '111');
+S.state.timeRanges = [
+  { key: '3d', seconds: 259200 }, { key: '7d', seconds: 604800 },
+  { key: '30d', seconds: 2592000 }, { key: 'max', seconds: null },
+];
+S.state.timeRangeDefaults = { chart: '7d', chart_mobile: '3d', history: '3d', history_mobile: '3d' };
+const reopened = R.initRangeStateForOpen('7d', S.state.timeRanges, () => true, '3d');
+assert.equal(reopened.histRangeKey, '3d', 'the saved history preference was not restored');
+assert.equal(localStorage.getItem('mw_hist_range'), '3d');
+assert.ok(reopened.histSince > 111, 'the frozen absolute since was replayed');
+assert.equal(localStorage.getItem('mw_chart_range'), '7d');
+
+// Per-default slot table: the desktop/mobile split comes from one owner.
+for (const [width, chart, history] of [[1280, '7d', '3d'], [390, '3d', '3d']]) {
+  globalThis.window.innerWidth = width;
+  assert.deepEqual(R.defaultRangeKeys(), { chart, history }, 'wrong defaults at ' + width + 'px');
+}
+assert.ok(!Object.values(snapshot()).some(v => v === 'undefined' || v === 'null'),
+  'a sentinel string reached localStorage: ' + JSON.stringify(snapshot()));
+console.log('no-config ranges ok');
 """)

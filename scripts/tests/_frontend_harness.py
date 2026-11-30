@@ -90,7 +90,14 @@ export const LS = {
     "utils.mjs": """
 export const logError = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const esc = (v) => String(v ?? '');
 export const BP_SM = 640;
+export const isMobileViewport = () => globalThis.window.innerWidth < BP_SM;
+export const watchBreakpoint = () => () => {};
+export const _localDateISO = (val) => {
+  const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 """,
     "api.mjs": """
 export function fetchChartData(...a) { return globalThis.__fetchChartData(...a); }
@@ -116,7 +123,10 @@ def _write_ranges_harness(tmp_path: Path) -> None:
     src = _read("modal-ranges.js")
     for target in ("state", "utils", "api", "chart"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./datepicker.js'", "'./datepicker.mjs'")
     (tmp_path / "modal-ranges.mjs").write_text(src, encoding="utf-8")
+    picker = _read("datepicker.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "datepicker.mjs").write_text(picker, encoding="utf-8")
 
 
 def _run_node(tmp_path: Path, body: str) -> None:
@@ -184,6 +194,11 @@ export const LS = { TABLE_COLS: 'mw_table_cols' };
 """,
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
+export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+export const _localDateISO = (val) => {
+  const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
 export const withPreservedFocus = (root, render) => render();
 export const logError = () => {};
@@ -217,7 +232,6 @@ let _until = null;
 export function __setRange(since, until) { _since = since; _until = until; }
 export function getHistSince() { return _since; }
 export function getHistUntil() { return _until; }
-export function _localDateISO() { return '2026-01-01'; }
 export function _updateHistRangeLabel() {}
 export function setOpenModelKey() {}
 """,

@@ -7,10 +7,9 @@ on:
     workflows: ["CI"]
     types: [completed]
     branches: [main]
-  # A release tag publishes a versioned image. Tag pushes do not run CI first,
-  # so this deliberately bypasses the workflow_run gate (see docs/DEPLOYMENT.md).
-  push:
-    tags: ["v*.*.*"]
+  # A release tag publishes through release.yml, which calls this workflow only
+  # after the full CI gate succeeds. Tag pushes no longer publish directly.
+  workflow_call:
   workflow_dispatch:
 
 # One publish per ref at a time, queued rather than cancelled: a run that is
@@ -35,11 +34,16 @@ env:
 
 jobs:
   build-and-push:
-    # Only a successful push-to-main CI run (or a tag/manual run) publishes an
-    # image. A pull_request-triggered CI run must never publish, and checkout v7
-    # refuses to check out a fork commit from workflow_run anyway.
+    # Only a successful push-to-main CI run, the release workflow's verified
+    # tag call, or a manual dispatch publishes an image. A reusable workflow
+    # inherits the caller's event payload, so the tag call arrives as `push`
+    # (and as `workflow_call` where the caller's event is reported directly);
+    # both spellings are accepted. The direct `push` trigger was removed, so a
+    # push event here is always the release workflow's call. A pull_request-
+    # triggered CI run must never publish.
     if: >-
       github.event_name == 'push'
+      || github.event_name == 'workflow_call'
       || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'workflow_run'
           && github.event.workflow_run.conclusion == 'success'
@@ -51,22 +55,22 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.SOURCE_SHA }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to ghcr.io
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Lowercase image name
-        run: echo "IMAGE_NAME_LOWER=$(echo ${{ env.IMAGE_NAME }} | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+        run: echo "IMAGE_NAME_LOWER=$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Compute image tags
         id: tags
@@ -112,7 +116,7 @@ jobs:
           fi
 
       - name: Build and push
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true

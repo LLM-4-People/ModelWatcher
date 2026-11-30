@@ -10,6 +10,11 @@ resolved against the file on disk. A ``maskable`` icon must also be opaque and
 keep every non-background pixel inside the W3C safe circle; otherwise Android
 letterboxes the mark inside the launcher plate.
 
+The gate also regenerates every derived asset from ``docs/assets/mark-source.png``
+into a temporary tree and compares decoded pixels, so a recoloured or hand-edited
+image fails even though its size, format, and references are intact. That is why
+``numpy``, ``fonttools``, and ``brotli`` are in the dev tooling (build-time only).
+
 Run standalone (``python3 scripts/util/check_brand_assets.py``) or via
 ``scripts/tests/test_brand_assets.py``.
 """
@@ -18,9 +23,10 @@ import json
 import math
 import re
 import sys
+import tempfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "frontend"
@@ -42,25 +48,109 @@ _ICON_RE = re.compile(r"icon-(\d+)\.png")
 _ASSET_RE = re.compile(r"__STATIC_PREFIX__/([\w.-]+\.(?:png|jpg))")
 _SIZES_RE = re.compile(r"(\d+)x(\d+)")
 
-_TAGLINE: str | None = None
+_COMPOSER = None
+# Generated images are identical for every candidate tree in one process, so the
+# card rendering (which instantiates the Inter variable font) runs once.
+_REGENERATED: dict[str, Image.Image] = {}
+# JPEG re-encoding can move a decoded channel by a step across Pillow builds.
+_JPEG_TOLERANCE = 2
 
 
-def _composer_tagline() -> str:
-    """Read the card tagline from its only owner, the composer module.
-
-    ``compose_brand.TAGLINE`` is the single constant; nothing restates it. The
-    module is loaded by path because this file is run both as a script (where
-    the sibling directory is on ``sys.path``) and through an importlib spec from
-    the pytest suite (where it is not).
-    """
-    global _TAGLINE
-    if _TAGLINE is None:
+def _composer():
+    """Load the composer by path (script run and importlib spec both work)."""
+    global _COMPOSER
+    if _COMPOSER is None:
         path = Path(__file__).with_name("compose_brand.py")
         spec = importlib.util.spec_from_file_location("compose_brand", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        _TAGLINE = str(module.TAGLINE)
-    return _TAGLINE
+        _COMPOSER = module
+    return _COMPOSER
+
+
+def _composer_tagline() -> str:
+    """Read the card tagline from its only owner, the composer module."""
+    return str(_composer().TAGLINE)
+
+
+def _generated_assets() -> dict[str, Image.Image]:
+    """Regenerate every derived asset into a temp tree, once per process."""
+    if _REGENERATED:
+        return _REGENERATED
+    composer = _composer()
+    with tempfile.TemporaryDirectory(prefix="mw-brand-gate-") as tmp:
+        frontend = Path(tmp) / "frontend"
+        assets = Path(tmp) / "assets"
+        frontend.mkdir()
+        assets.mkdir()
+        master = composer.prepare_master(composer.SOURCE, assets / "mark-master.png")
+        composer.build_icons(master, frontend)
+        composer.build_og(master, frontend)
+        composer.build_banner(master, assets)
+        composer.build_social(master, assets)
+        names = {
+            "icon-32.png": frontend,
+            "icon-48.png": frontend,
+            "icon-192.png": frontend,
+            "icon-512.png": frontend,
+            "icon-maskable-512.png": frontend,
+            "badge-96.png": frontend,
+            "og-image.jpg": frontend,
+            "mark-master.png": assets,
+            "readme-banner.png": assets,
+            "github-social.png": assets,
+        }
+        for name, directory in names.items():
+            with Image.open(directory / name) as image:
+                _REGENERATED[name] = image.copy()
+    return _REGENERATED
+
+
+def _label(path: Path) -> str:
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _image_delta(expected: Image.Image, candidate: Image.Image) -> int:
+    """Largest per-channel difference after decoding both images."""
+    other = candidate.convert(expected.mode)
+    difference = ImageChops.difference(expected, other)
+    return max(high for _, high in difference.getextrema())
+
+
+def _regeneration_errors(frontend: Path) -> list[str]:
+    """Every derived asset must equal a fresh build from mark-source.png."""
+    try:
+        expected = _generated_assets()
+    except (ImportError, OSError) as exc:
+        return [
+            "brand regeneration could not run "
+            f"({exc}); install the dev tooling from requirements-dev.txt"
+        ]
+    errors: list[str] = []
+    for name, image in expected.items():
+        candidate = (frontend if name in (
+            "icon-32.png", "icon-48.png", "icon-192.png", "icon-512.png",
+            "icon-maskable-512.png", "badge-96.png", "og-image.jpg",
+        ) else DOCS) / name
+        if not candidate.exists():
+            continue  # the structural checks already name a missing file
+        with Image.open(candidate) as actual:
+            if actual.size != image.size:
+                errors.append(
+                    f"{_label(candidate)}: size {actual.size} != regenerated {image.size}"
+                )
+                continue
+            delta = _image_delta(image, actual)
+            allowed = _JPEG_TOLERANCE if name.endswith(".jpg") else 0
+            if delta > allowed:
+                errors.append(
+                    f"{_label(candidate)}: differs from a regeneration of "
+                    f"docs/assets/mark-source.png (max channel delta {delta})"
+                )
+    return errors
 
 
 def _tagline_errors(brand_text: str, tagline: str) -> list[str]:
@@ -298,6 +388,9 @@ def check(frontend: Path = FRONTEND) -> list[str]:
     if "__SITE_URL__/" not in html:
         errors.append("index.html: og:url must use __SITE_URL__")
 
+    # Structural checks cannot see a recoloured or hand-edited image. Rebuild
+    # every derived asset from the one source and compare decoded pixels.
+    errors += _regeneration_errors(frontend)
     return errors
 
 

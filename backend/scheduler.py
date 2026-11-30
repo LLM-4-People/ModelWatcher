@@ -13,6 +13,8 @@ import random
 import time
 import uuid
 
+import orjson
+
 import backend.db as db
 import backend.db_probe as db_probe
 import backend.db_push as db_push
@@ -178,20 +180,63 @@ def _log_retry(model_key, attempt, total, result):
 # ── Broadcast batcher: aggregates WS result messages ──────────────────────────
 
 async def _dispatch_notifications(batch: dict):
-    """Fire accumulated notifications (immediate, not batched). Shared by BroadcastBatcher and _broadcast_result."""
+    """Fire accumulated notifications (immediate, not batched). Shared by BroadcastBatcher and _broadcast_result.
+
+    Per-model isolation: a notification that raises (a webhook/history/broadcast
+    edge for one model's payload) is logged and skipped, never allowed to abort
+    the loop. Before this, one failing model's notification propagated out of
+    ``BroadcastBatcher.flush()``, the snapshot restored the whole batch, and
+    every later flush retried the same poison - so no model's notifications
+    were delivered again.
+    """
     for model_key, info in batch.items():
         changed = info.get("changed")
         if not changed:
             continue
         degradation = info.get("degradation") or {}
         uptime_pct = info["msg"].get("uptime_pct")
-        if changed == "degraded":
-            await notify_status_change(model_key, "degraded", uptime_pct, degradation=degradation)
-        elif changed == "offline":
-            await notify_status_change(model_key, changed, uptime_pct, degradation=degradation)
-        else:
-            notif_event = "partially_recovered" if degradation.get("new_status") == "degraded" else changed
-            await notify_status_change(model_key, notif_event, uptime_pct, degradation=degradation)
+        try:
+            if changed == "degraded":
+                await notify_status_change(model_key, "degraded", uptime_pct, degradation=degradation)
+            elif changed == "offline":
+                await notify_status_change(model_key, changed, uptime_pct, degradation=degradation)
+            else:
+                notif_event = "partially_recovered" if degradation.get("new_status") == "degraded" else changed
+                await notify_status_change(model_key, notif_event, uptime_pct, degradation=degradation)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            st.log_error(f"Notification dispatch failed for {model_key} ({changed})", e)
+
+
+def _deliverable_results(batch: dict) -> dict:
+    """Drop result messages that cannot be serialised, keeping the rest.
+
+    ``ws_mgr.broadcast`` serialises the whole ``result_batch`` at once, so one
+    record carrying an unserialisable value (a provider-controlled field that
+    reached the cache before validation) used to fail every model's live
+    update and, because the flush restores its snapshot, repeat forever. The
+    check is the same serialiser the socket uses, so anything that passes here
+    is deliverable by the batch; a failure is logged and the model's message
+    dropped.
+    """
+    deliverable: dict[str, dict] = {}
+    dropped: list[str] = []
+    for model_key, info in batch.items():
+        msg = info.get("msg")
+        try:
+            orjson.dumps({"type": "result_batch", "results": {model_key: msg}})
+        except Exception as e:
+            dropped.append(model_key)
+            st.log_error(f"BroadcastBatcher: dropping unserialisable result for {model_key}", e)
+            continue
+        deliverable[model_key] = info
+    if dropped:
+        st.log_error(
+            f"BroadcastBatcher: {len(dropped)} unserialisable result(s) dropped; "
+            f"{len(deliverable)} delivered"
+        )
+    return deliverable
 
 
 class BroadcastBatcher(PeriodicBatcher):
@@ -256,10 +301,20 @@ class BroadcastBatcher(PeriodicBatcher):
             return
         with self.flush_snapshot(self._take_pending, self._restore_pending) as snap:
             batch = snap.items
-            results = {mk: info["msg"] for mk, info in batch.items()}
+            deliverable = _deliverable_results(batch)
+            if not deliverable:
+                # Every pending result was unserialisable: the poison has been
+                # logged and dropped. Commit so the snapshot is not restored
+                # (which would retry the same poison forever) and deliver no
+                # notifications for a message that never arrived.
+                snap.commit()
+                return
+            results = {mk: info["msg"] for mk, info in deliverable.items()}
             await ws_mgr.broadcast({"type": "result_batch", "results": results})
             snap.commit()
-            await _dispatch_notifications(batch)
+            # Notifications are per-model isolated inside the dispatcher, so a
+            # single model's failing alert cannot strand the rest of the batch.
+            await _dispatch_notifications(deliverable)
 
     async def stop(self):
         """Stop the flush loop and deliver what is still buffered.
@@ -789,6 +844,16 @@ async def apply_auto_archive():
 
     st.invalidate_metrics_cache()
     st.invalidate_providers_cache()
+    # One event per persisted batch. A WS-connected page skips the 30 s metrics
+    # poll and the 5 min bucket refresh copies only card_buckets, so without this
+    # a runtime auto-archive stays invisible (Offline badge, error count, absent
+    # from the Archived filter) for the tab's lifetime. A deferred archive
+    # returns above with no keys, so nothing is announced. Manual archives reach
+    # clients through `config_updated`.
+    await ws_mgr.broadcast({
+        "type": "archive",
+        "models": dict.fromkeys(sorted(archived), "auto"),
+    })
 
 
 def _due_tests(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None = None) -> list[str]:

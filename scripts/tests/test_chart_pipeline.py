@@ -18,7 +18,7 @@ from backend import db
 from backend import stats as stats_mod
 from backend.config import reload_config
 from backend.metrics import make_cache_entry
-from backend.state import model_cache
+from backend.state import c, model_cache
 from backend.stats import (
     build_chart_response,
     build_history_response,
@@ -604,6 +604,188 @@ def test_card_scores_availability_includes_health_checks(fresh_db):
     assert all(view["reliability_score"] < 100.0 for view in buckets["scores"])
 
 
+# ── Scores buckets name the two populations they carry (A7-05) ──────────────
+
+# Epoch aligned to the 60 s bucket width a one-bucket chart of this fixture
+# produces, so the benchmark and its checks share one absolute cell.
+_T0 = 1_000_020.0
+
+
+def _scores_population_records():
+    """Two clean benchmarks, five failed health checks in the first cell."""
+    records = [
+        _record(_T0, tps=10.0, consistency_score=80.0, speed_score=85.0),
+        _record(_T0 + 60, tps=11.0, consistency_score=81.0, speed_score=86.0),
+    ]
+    records += [
+        _record(_T0 + 10 + i * 10, test_type="health", available=False)
+        for i in range(5)
+    ]
+    return records
+
+
+def test_scores_bucket_publishes_the_check_population_beside_the_benchmark_count(fresh_db):
+    """count 1 / rate 1.0 / R 8.3 mixed two populations in one bucket.
+
+    The scores view plots C/S from the benchmark series and R from every final
+    check in the cell. The R population now has its own exact integers, so the
+    payload reconciles without repurposing ``count``.
+    """
+    reload_config()
+    key = "Chart::scores-population"
+    records = _scores_population_records()
+    for record in records:
+        db.insert_result(key, record)
+    db.commit()
+    try:
+        _install(key, records, first_ts=_T0)
+        ram = build_chart_response(key, _T0, 1, "modal", "benchmark", "scores")["buckets"]
+        _install(key, [], first_ts=_T0)
+        sql = build_chart_response(key, _T0, 1, "modal", "benchmark", "scores")["buckets"]
+
+        for buckets in (ram, sql):
+            bucket = next(b for b in buckets if b.get("check_count") == 6)
+            assert bucket["count"] == 1, bucket          # benchmark series
+            assert bucket["available_rate"] == 1.0
+            assert bucket["degraded_rate"] == 0.0
+            assert bucket["check_failure_count"] == 5
+            assert bucket["check_degraded_count"] == 0
+            assert bucket["reliability_score"]["avg"] == 8.3, bucket
+            assert stats_mod._bucket_reliability(
+                (bucket["check_count"] - bucket["check_failure_count"])
+                / bucket["check_count"],
+                bucket["check_degraded_count"] / bucket["check_count"],
+            ) == bucket["reliability_score"]["avg"]
+
+        # The card badge is the whole window: 2 of 7 finals available.
+        _install(key, records, first_ts=_T0)
+        assert cached_range_scores(model_cache[key])["reliability"] == 14.3
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_card_scores_publish_r_only_at_benchmark_cells():
+    """N2 residual, pinned: the card R line is benchmark-cell-only.
+
+    Benchmarks at 1000/1003 with five failed checks inside the first benchmark
+    cell: that cell's R is the all-check 8.3, the second benchmark cell has no
+    check and keeps its benchmark-only 100, and a health-only cell is not
+    emitted at all.
+    """
+    reload_config()
+    benchmarks = [
+        _record(1000.0, tps=10.0, consistency_score=80.0, speed_score=85.0),
+        _record(1003.0, tps=11.0, consistency_score=81.0, speed_score=86.0),
+    ]
+    checks = [
+        _record(1000.0 + 0.007 * (i + 1), test_type="health", available=False)
+        for i in range(5)
+    ]
+    entry = make_cache_entry(recent_history=benchmarks + checks, _scores_version=1)
+    buckets = cached_card_buckets(entry)
+
+    assert len(buckets["shared"]) == len(buckets["scores"]) == 2
+    assert all(item["count"] == 1 for item in buckets["shared"])
+    first, second = buckets["scores"]
+    assert first["check_count"] == 6, first
+    assert first["check_failure_count"] == 5
+    assert first["reliability_score"] == 8.3, first
+    assert second["check_count"] == 1, second
+    assert second["reliability_score"] == 100.0, second
+
+
+# ── A7-08: exact marker counts above the 3-dp rate's resolution ─────────────
+
+_MARKER_FINALS = 2501
+
+
+@pytest.mark.parametrize("detail", ["card", "modal"])
+@pytest.mark.parametrize("failures, degraded", [(1, 2), (2, 0)])
+def test_bucket_marker_counts_are_exact_in_a_large_cell(fresh_db, detail, failures, degraded):
+    """1 failure + 2 degraded in 2,501 finals publishes 1.0 / 0.001.
+
+    Reconstructing counts from the published 3-dp rates read 0 failures and 3
+    degraded; the integer counts are exact on both paths.
+    """
+    reload_config()
+    key = f"Chart::markers-{detail}-{failures}-{degraded}"
+    ts = 1_000_000.0
+    records = [
+        _record(ts, available=i >= failures, degraded=failures <= i < failures + degraded,
+                tps=20.0)
+        for i in range(_MARKER_FINALS)
+    ]
+    for record in records:
+        db.insert_result(key, record)
+    db.commit()
+    try:
+        _install(key, records, first_ts=ts)
+        ram = build_chart_response(key, ts, 1, detail, "benchmark", "speed", ts)["buckets"][0]
+        _install(key, [], first_ts=ts)
+        sql = build_chart_response(key, ts - 1, 1, detail, "benchmark", "speed", ts)["buckets"][0]
+
+        for bucket in (ram, sql):
+            assert bucket["count"] == _MARKER_FINALS, bucket
+            assert bucket["available_rate"] == stats_mod.round_bucket_rate(
+                (_MARKER_FINALS - failures) / _MARKER_FINALS
+            ), "the published rate is the lossy one"
+            assert bucket["failure_count"] == failures, bucket
+            assert bucket["degraded_count"] == degraded, bucket
+        assert ram["failure_count"] == sql["failure_count"]
+        assert ram["degraded_count"] == sql["degraded_count"]
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_marker_merge_prefers_the_exact_published_counts():
+    """The cross-type merge reconstructed counts from the rounded rate."""
+    bucket = {"ts": 1.0, "count": _MARKER_FINALS, "available_rate": 1.0,
+              "degraded_rate": 0.001, "failure_count": 1, "degraded_count": 2}
+    stats_mod._merge_marker_counts(bucket, failure_count=1, degraded_count=0)
+    assert bucket["count"] == _MARKER_FINALS + 1
+    assert bucket["failure_count"] == 2, "a rate reconstruction would say 1"
+    assert bucket["degraded_count"] == 2
+    assert bucket["available_rate"] == pytest.approx((_MARKER_FINALS - 1) / (_MARKER_FINALS + 1))
+
+
+def test_provider_testing_counts_every_visible_test_type_but_health():
+    """A provider whose models only ran audit/probe showed testing: 0.
+
+    The UI's visible rule is ``testing && testing_type !== 'health'``; the
+    provider count must use the same rule as the card that shows the pulse.
+    """
+    reload_config()
+    provider = "ChartTesting"
+    fixtures = {
+        "bench": {"testing_benchmark": True, "testing_health": True},
+        "health": {"testing_health": True},
+        "audit": {"testing_audit": True},
+        "probe": {"testing_probe": True},
+    }
+    keys = []
+    try:
+        for suffix, flags in fixtures.items():
+            key = f"{provider}::{suffix}"
+            model_cache[key] = make_cache_entry(status="online", **flags)
+            keys.append(key)
+        idle = f"{provider}::idle"
+        model_cache[idle] = make_cache_entry(status="online")
+        keys.append(idle)
+
+        body = build_summary_response(providers=[provider])
+        assert body["providers"][provider]["counts"]["testing"] == 3, body["providers"]
+        expected = {"bench": "benchmark", "health": "health",
+                    "audit": "audit", "probe": "probe"}
+        for suffix, test_type in expected.items():
+            assert body[f"{provider}::{suffix}"]["testing_type"] == test_type
+            assert body[f"{provider}::{suffix}"]["testing"] is True
+        assert body[idle]["testing"] is False
+        assert "testing_type" not in body[idle]
+    finally:
+        for key in keys:
+            model_cache.pop(key, None)
+
+
 # ── J: a cursor requires a time-ordered sort ────────────────────────────────
 
 def test_history_rejects_a_cursor_with_a_non_time_sort(fresh_db):
@@ -654,7 +836,10 @@ def test_range_trends_describe_the_newest_window(fresh_db):
     Row 1-10 tps=100, 11-1500 tps=50, 1501-1510 tps=10, 1511-1755 tps=10,
     1756-2000 tps=100, 2001-2010 tps=100. The oldest 2000 then look degrading
     (recent 1501-2000 median 10); the newest 2000 look improving (recent
-    1511-2010 median 100), and since_ts starts at 11, not 1.
+    1511-2010 median 100). ``since_ts`` is the start of the data behind the
+    arrows: the R trend splits every final check in the range (exact counts),
+    so it starts at row 1; the C/S benchmark window that the capped fetch
+    describes starts at row 11.
     """
     reload_config()
     key = "Chart::window"
@@ -671,7 +856,10 @@ def test_range_trends_describe_the_newest_window(fresh_db):
         db.commit()
 
         body = build_chart_response(key, 1.0, 20, "modal", "benchmark", "speed", 2010.0)
-        assert body["trends"]["since_ts"] == 11.0
+        # The R trend is exact over all 2010 finals, so its data starts at row 1
+        # (N3: min of the benchmark and check starts when an R trend exists).
+        assert body["trends"]["since_ts"] == 1.0
+        assert "reliability_score" in body["trends"]
         assert body["trends"]["consistency_score"]["direction"] == "improving"
     finally:
         model_cache.pop(key, None)
@@ -1024,3 +1212,276 @@ def test_memo_store_cannot_absorb_a_concurrent_version_bump(name, monkeypatch):
         assert second == result["value"]
     finally:
         release.set()
+
+
+# ── A7-01: the requested bucket count is the grid on both paths ─────────────
+
+def _shape(bucket):
+    """Comparable shape: population, exact markers, bands, check counts, R."""
+    out = {
+        "ts": round(bucket["ts"], 6),
+        "count": bucket["count"],
+        "failure_count": bucket.get("failure_count"),
+        "degraded_count": bucket.get("degraded_count"),
+        "check_count": bucket.get("check_count"),
+        "check_failure_count": bucket.get("check_failure_count"),
+        "check_degraded_count": bucket.get("check_degraded_count"),
+        "reliability_score": (
+            None if bucket.get("reliability_score") is None
+            else round(bucket["reliability_score"]["avg"], 1)
+        ),
+    }
+    for field in ("tps", "ttft_ms", "raw_p99_itl_ms", "chunk_token_ratio",
+                  "stall_count", "effective_itl_tail_ratio"):
+        value = bucket.get(field)
+        out[field] = None if value is None else (
+            round(value["avg"], 1), round(value["band_low"], 1), round(value["band_high"], 1),
+        )
+    return out
+
+
+@pytest.mark.parametrize("bench_count,health_count,buckets", [
+    (3, 120, 20),   # more buckets than records
+    (3, 120, 60),   # the request the RAM path used to ignore entirely
+    (6, 0, 6),      # buckets == records
+    (6, 0, 2),      # buckets < records
+    (1, 0, 20),     # one record
+    (0, 0, 20),     # no records
+])
+def test_requested_bucket_count_is_one_grid(fresh_db, bench_count, health_count, buckets):
+    """RAM used to cap the bucket count at the record count; SQL honoured it.
+
+    For buckets > records the RAM path therefore chose a different cell width,
+    so ts/count/exact markers/bands/R disagreed with SQL for the same records.
+    Both paths must use the requested count; empty cells are omitted by the
+    shared filters, not by rewriting the grid.
+    """
+    reload_config()
+    key = f"Chart::grid-{bench_count}-{health_count}-{buckets}"
+    t0 = 1_000_000.0
+    records = [
+        _record(t0 + i * 300, tps=10.0 + i, ttft=100.0 + i,
+                consistency_score=80.0, speed_score=70.0)
+        for i in range(bench_count)
+    ]
+    records += [
+        _record(t0 + i * 5, test_type="health",
+                available=(i % 4 != 0), tps=40.0, ttft=200.0 + i,
+                degraded=(i % 9 == 0))
+        for i in range(health_count)
+    ]
+    for row in records:
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        _install(key, records, first_ts=t0)
+        ram = build_chart_response(key, t0, buckets, "modal", "benchmark", "scores", t0 + 1000)
+        # Empty history: the range no longer fits RAM, so the same request is
+        # served by SQL.
+        _install(key, [], first_ts=t0)
+        sql = build_chart_response(key, t0, buckets, "modal", "benchmark", "scores", t0 + 1000)
+
+        assert [_shape(b) for b in ram["buckets"]] == [_shape(b) for b in sql["buckets"]]
+        # The published range R is the exact all-check value on both paths.
+        assert ram["scores"]["reliability"] == sql["scores"]["reliability"]
+
+        if bench_count == 1:
+            assert len(ram["buckets"]) == 1
+            # The requested grid is 20 cells wide, not min(20, 1) = 1 cell.
+            _, _, width = stats_mod._bucket_params(t0, t0, buckets)
+            assert width == pytest.approx(0.05)
+        if bench_count == 0:
+            assert ram["buckets"] == [] and sql["buckets"] == []
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_single_model_card_buckets_equal_the_collection(fresh_db):
+    """`type=card` and the collection's `card_buckets` are one grid and shape."""
+    from backend.state import CARD_BUCKETS
+
+    reload_config()
+    key = "Chart::card-parity"
+    t0 = 2_000_000.0
+    records = [
+        _record(t0 + i * 120, tps=20.0 + i,
+                available=(i % 5 != 0), degraded=(i % 7 == 0),
+                consistency_score=80.0, speed_score=70.0)
+        for i in range(40)
+    ]
+    records += [_record(t0 + i * 3, test_type="health", available=(i % 3 != 0))
+                for i in range(80)]
+    for row in records:
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        _install(key, records, first_ts=t0)
+        body = build_chart_response(key, t0, CARD_BUCKETS, "card", "benchmark", "scores", t0 + 5000)
+        collection = cached_card_buckets(model_cache[key])
+        assert len(body["buckets"]) == len(collection["shared"])
+        for single, shared in zip(body["buckets"], collection["shared"], strict=True):
+            assert single["ts"] == pytest.approx(shared["ts"])
+            assert single["count"] == shared["count"]
+            assert single["failure_count"] == shared["failure_count"]
+            assert single["degraded_count"] == shared["degraded_count"]
+            assert single["available_rate"] == shared["available_rate"]
+            assert single["degraded_rate"] == shared["degraded_rate"]
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── A7-08 / A7-09 / A3-2: exact counts, health markers, exact R ─────────────
+
+def test_bucket_marker_counts_are_exact_above_2000_finals(fresh_db):
+    """2501 finals, 1 failure, 2 degraded: 3-dp rates cannot carry the counts."""
+    reload_config()
+    key = "Chart::marker-counts"
+    t0 = 500_000.0
+    for i in range(2501):
+        db.insert_result(key, _record(
+            t0 + i * 0.001,
+            available=(i != 7),
+            degraded=(i in (11, 12)),
+        ))
+    db.commit()
+    try:
+        _install(key, [], first_ts=t0)
+        body = build_chart_response(key, t0, 1, "modal", "benchmark", "scores", t0 + 3)
+        buckets = body["buckets"]
+        # A 1-bucket request still groups on the absolute cell grid; the final
+        # point can sit on the next boundary, so the population is the sum.
+        assert sum(b["count"] for b in buckets) == 2501
+        assert sum(b["failure_count"] for b in buckets) == 1
+        assert sum(b["degraded_count"] for b in buckets) == 2
+        assert sum(b["check_failure_count"] for b in buckets) == 1
+        assert sum(b["check_degraded_count"] for b in buckets) == 2
+        # The rounded rate alone reconstructs 0 failures / 3 degraded.
+        assert all(b["available_rate"] == 1.0 for b in buckets)
+        # Rate reconstruction says 0 failures; the exact integer says 1.
+        assert sum(round((1 - b["available_rate"]) * b["count"]) for b in buckets) == 0
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_health_bucket_publishes_degraded_markers(fresh_db):
+    """9 clean + 1 degraded health check: count 1, rate 0.1, R 97.5."""
+    reload_config()
+    key = "Chart::health-degraded"
+    t0 = 700_000.0
+    # One cell: the finding's fixture is 10 health finals at one timestamp.
+    for i in range(10):
+        db.insert_result(key, _record(
+            t0, test_type="health", available=True,
+            degraded=(i == 9), ttft=100.0,
+        ))
+    db.commit()
+    try:
+        _install(key, [_record(t0, test_type="health", available=True,
+                               degraded=(i == 9), ttft=100.0) for i in range(10)],
+                 first_ts=t0)
+        body = build_chart_response(key, t0, 1, "card", "health", "health", t0 + 10)
+        bucket = body["buckets"][0]
+        assert bucket["degraded_count"] == 1
+        assert bucket["degraded_rate"] == 0.1
+        assert bucket["failure_count"] == 0
+        assert bucket["count"] == 10
+        assert bucket["ttft_ms"] == 100.0
+        modal = build_chart_response(key, t0, 1, "modal", "health", "health", t0 + 10)
+        mbucket = modal["buckets"][0]
+        assert mbucket["degraded_count"] == 1
+        assert mbucket["degraded_rate"] == 0.1
+        # R counts the degraded check in its quality term.
+        assert modal["scores"]["reliability"] == pytest.approx(97.5, abs=0.1)
+    finally:
+        model_cache.pop(key, None)
+
+
+def _reference_counts(rows):
+    """Independent two-step split over an insertion-ordered row list."""
+    ordered = sorted(rows, key=lambda r: r["ts_epoch"])
+    n = len(ordered)
+    k = max(1, n * 3 // 4)
+    baseline = ordered[:k]
+    recent = ordered[k:]
+    def agg(part):
+        return {
+            "count": len(part),
+            "available": sum(1 for r in part if r["available"]),
+            "degraded": sum(1 for r in part if r["degraded"]),
+        }
+    return {"count": n, "available": agg(ordered)["available"],
+            "degraded": agg(ordered)["degraded"],
+            "baseline": agg(baseline), "recent": agg(recent)}
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 17, 31, 40])
+@pytest.mark.parametrize("tie_group,available_pattern", [
+    (1, "alt"),      # unique timestamps
+    (7, "alt"),      # every 7 rows share a timestamp
+    (1, "none"),     # every final unavailable (all-fail range)
+    (3, "degraded"), # ties + degraded
+])
+def test_exact_range_reliability_matches_the_window_reference(
+    fresh_db, n, tie_group, available_pattern,
+):
+    """The two-step count split equals the row-numbered window result."""
+    reload_config()
+    key = f"Chart::exact-r-{n}-{tie_group}-{available_pattern}"
+    t0 = 900_000.0
+    rows = []
+    for i in range(n):
+        available = False if available_pattern == "none" else i % 3 != 0
+        row = _record(
+            t0 + (i // tie_group) * 10,
+            available=available,
+            degraded=(available_pattern == "degraded" and i % 4 == 0),
+        )
+        rows.append({**row, "available": available})
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        counts = db.query_range_reliability(key, t0 - 1)
+        expected = _reference_counts(rows)
+        assert counts["count"] == expected["count"]
+        assert counts["available"] == expected["available"]
+        assert counts["degraded"] == expected["degraded"]
+        assert counts["baseline"] == expected["baseline"]
+        assert counts["recent"] == expected["recent"]
+        if n == 1:
+            # One final check has no recent window, so the exact R trend has no
+            # arrow. This is the pinned choice for the old capped-list fallback:
+            # that fallback could not produce a trend either (its recent half
+            # was empty), so nothing is lost by dropping it.
+            assert counts["recent"]["count"] == 0
+            assert stats_mod._reliability_from_counts(counts["recent"], 2) is None
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_saturated_modal_range_never_fetches_an_untyped_history(fresh_db, monkeypatch):
+    """R is exact from counts; the capped all-check record fetch is gone."""
+    reload_config()
+    key = "Chart::no-untyped-fetch"
+    t0 = 1_500_000.0
+    cap = c.history_query_limit
+    for i in range(cap + 75):
+        db.insert_result(key, _record(t0 + i, tps=10.0 + (i % 7), consistency_score=80.0))
+    db.commit()
+    calls = []
+    real = db.get_model_history
+
+    def spy(model_key, *args, **kwargs):
+        calls.append(kwargs.get("test_type"))
+        return real(model_key, *args, **kwargs)
+
+    monkeypatch.setattr(db, "get_model_history", spy)
+    try:
+        _install(key, [], first_ts=t0)
+        body = build_chart_response(key, t0, 20, "modal", "benchmark", "speed", t0 + cap + 100)
+        assert calls, "the benchmark series still needs its capped fetch"
+        assert None not in calls, "a test_type=None history fetch was issued"
+        assert body["scores"]["reliability"] == pytest.approx(
+            stats_mod._bucket_reliability(1.0, 0.0), abs=0.1,
+        )
+    finally:
+        model_cache.pop(key, None)

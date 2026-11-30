@@ -610,6 +610,26 @@ def test_modal_r_uses_exact_range_counts_at_the_record_cap(fresh_db, total):
         model_cache.pop(key, None)
 
 
+def test_display_value_never_raises_on_a_finite_huge_value():
+    """Finite values above 1.8e307 made the scaled rounding raise OverflowError.
+
+    ``math.floor(n * 10 + 0.5)`` receives inf for a finite ``n >= 1.8e307``,
+    while the frontend's ``displayValue`` returned Infinity for the same input.
+    The backend now returns the raw finite value (the frontend guard is the
+    mirror), and non-finite inputs still pass through unchanged.
+    """
+    for metric in ("tps", "uptime", "ttft", "raw_p99_itl_ms"):
+        for raw in (1e308, -1e308, 1.8e307, -1.8e307, 1.7e308, -1.7e308):
+            assert display_value(metric, raw) == raw, (metric, raw)
+            assert display_value(metric, raw) == display_value(metric, raw)
+    # The integer path (dec=0) must not raise either.
+    assert display_value("stall_count", 1e308) == 1e308
+    assert display_value("stall_count", -1e308) == -1e308
+    for raw in (math.inf, -math.inf):
+        assert display_value("tps", raw) is raw
+    assert math.isnan(display_value("tps", math.nan))
+
+
 # ── cross-language display contract ─────────────────────────────────────────
 
 _DISPLAY_HARNESS = r"""

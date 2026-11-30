@@ -16,10 +16,16 @@ What it checks
    `tailwindcss` version.
 2. Every utility literal used by `frontend/index.html` and `frontend/js/**/*.js`
    in a class position (static `class="..."`, `className`/`classList` writes,
-   and the project's explicit class maps) has a selector in the bundle.
+   template expressions, and class maps) has a selector in the bundle.
    Behaviour hooks and custom selectors are not utilities; custom selectors are
    derived from the project's own CSS sources (`frontend/index.html` inline
    `<style>`, `frontend/tokens.css`, `frontend/input.css`), never hand-listed.
+
+Class discovery is reference- and shape-based, not name-based: a class map is
+any object whose string values are all class lists, or any object property with
+a class role (`cls`, `dot`, `text`, ...), wherever it is declared. That is what
+finds `_DOT_SIZE`, `_baseWrapperCls`, and multi-class values such as
+`BELL_STATE_CLASSES` without growing a whitelist of variable names.
 
 Usage
 -----
@@ -99,53 +105,69 @@ UTILITY_EXACT = frozenset((
 ))
 
 VARIANT_RE = re.compile(r"^(?:[a-z0-9_-]+|\[[^\]]+\]|data-\[[^\]]+\]|group-[a-z-]+|peer-[a-z-]+):")
-CLASS_ATTR_RE = re.compile(r"""\bclass(?:Name)?\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-SET_ATTR_RE = re.compile(r"""setAttribute\(\s*['"]class['"]\s*,\s*(?:"([^"]*)"|'([^']*)')""")
-CLASSLIST_RE = re.compile(r"""classList\.(?:add|remove|toggle|replace)\(([^)]*)\)""")
-STRING_RE = re.compile(r"""(['"])(.*?)\1""")
-MAP_VALUE_RE = re.compile(r""":\s*(?:"([^"]*)"|'([^']*)')""")
-DECL_RE = re.compile(r"const\s+([A-Z_][A-Z0-9_]*)\s*=\s*([\[{])")
-STYLE_RE = re.compile(r"<style[^>]*>(.*?)</style>", re.DOTALL)
 BANNER_RE = re.compile(r"tailwindcss v(\d+\.\d+\.\d+)")
 # An unescaped pseudo/attribute/combinator ends a class token. Variant colons
 # are escaped in the bundle (`.hover\:underline:hover`), so the first colon is
 # part of the name and the second one is not.
 SELECTOR_TERMINATORS = frozenset(":[].#,)>+~{}(*=;|^$/")
 
-# Declarations whose string values are class lists, by project convention:
-# `_TIER_CLASSES`, `BELL_STATE_CLASSES`, `STATUS_TEXT`, `STATUS_DOT`, `_CHK_SYM`.
-CLASS_MAP_NAMES = re.compile(r"(?:^|_)(?:CLASSES|CLS|CLASS_MAP)$|^STATUS_(?:TEXT|DOT)$|^_CHK_")
-
 CLASS_TOKEN_RE = re.compile(r"^[a-z0-9_:\[\]%#!./-]+$")
 SKIP_CHARS = frozenset("${}{}'\"`\\")
+STRING_QUOTES = frozenset("'\"`")
+# A property that holds a class list, whatever the variable is called. This is
+# a role, not a name: `dot: 'bg-text-faint'` and `cls: 'text-tier-success'` are
+# class positions even when the enclosing map has no recognised name.
+CLASS_ROLE_KEYS = frozenset(("cls", "class", "classes", "className", "dot", "text", "bg", "border"))
+
+IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+DECL_RE = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=")
+CLASS_ATTR_RE = re.compile(r"\bclass\s*=\s*")
+CLASSNAME_RE = re.compile(r"\bclassName\s*=\s*")
+SET_ATTR_RE = re.compile(r"""setAttribute\(\s*(['"])class\1\s*,""")
+CLASSLIST_RE = re.compile(r"classList\.(?:add|remove|toggle|replace)\(")
+# The project's one helper that writes `el.className` from its argument.
+SETCLASS_RE = re.compile(r"\bsetClass\(")
+
+JS_KEYWORDS = frozenset((
+    "await", "break", "case", "catch", "class", "const", "continue", "default",
+    "delete", "do", "else", "export", "extends", "false", "finally", "for",
+    "function", "if", "import", "in", "instanceof", "let", "new", "null",
+    "return", "static", "super", "switch", "this", "throw", "true", "try",
+    "typeof", "undefined", "var", "void", "while", "yield",
+))
 
 
-def _strip_template_expressions(text: str) -> str:
-    """Replace every ``${...}`` expression with a space (balanced braces).
+def _skip_string(text: str, start: int) -> int:
+    """Index after the JS string/template literal that starts at ``start``."""
+    quote = text[start]
+    i = start + 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == quote:
+            return i + 1
+        i += 1
+    return i
 
-    Class attributes that select a class inside a template expression would
-    otherwise leak the expression's tokens (`?`, `:`, variable names) into the
-    class list.
-    """
-    out: list[str] = []
-    i = 0
+
+def _take_braced(text: str, start: int) -> tuple[str, int]:
+    """Inner text of a ``${...}`` expression and the index after its ``}``."""
+    i = start
     depth = 0
     while i < len(text):
-        if text.startswith("${", i):
+        char = text[i]
+        if char in STRING_QUOTES:
+            i = _skip_string(text, i)
+            continue
+        if char == "{":
             depth += 1
-            i += 2
-            out.append(" ")
-            continue
-        if depth:
-            if text[i] == "{":
-                depth += 1
-            elif text[i] == "}":
-                depth -= 1
-            i += 1
-            continue
-        out.append(text[i])
+        elif char == "}":
+            if depth == 0:
+                return text[start:i], i + 1
+            depth -= 1
         i += 1
-    return "".join(out)
+    return text[start:], len(text)
 
 
 def _balanced_literal(text: str, start: int) -> str:
@@ -154,9 +176,13 @@ def _balanced_literal(text: str, start: int) -> str:
     depth = 0
     i = start
     while i < len(text):
-        if text[i] == opener:
+        char = text[i]
+        if char in STRING_QUOTES:
+            i = _skip_string(text, i)
+            continue
+        if char == opener:
             depth += 1
-        elif text[i] == closer:
+        elif char == closer:
             depth -= 1
             if depth == 0:
                 return text[start:i + 1]
@@ -164,12 +190,317 @@ def _balanced_literal(text: str, start: int) -> str:
     return text[start:]
 
 
-def _map_literals(text: str):
-    for match in DECL_RE.finditer(text):
-        name = match.group(1)
-        if not CLASS_MAP_NAMES.search(name):
+def _read_quoted_parts(text: str, start: int) -> tuple[list[tuple[str, str]], int]:
+    """Split a quoted/template value into literal chunks and ``${...}`` parts."""
+    quote = text[start]
+    parts: list[tuple[str, str]] = []
+    buffer: list[str] = []
+    i = start + 1
+    while i < len(text):
+        char = text[i]
+        if char == "\\":
+            buffer.append(text[i:i + 2])
+            i += 2
             continue
-        yield name, _balanced_literal(text, match.start(2))
+        if char == quote:
+            i += 1
+            break
+        if char == "$" and text.startswith("${", i):
+            parts.append(("lit", "".join(buffer)))
+            buffer = []
+            inner, i = _take_braced(text, i + 2)
+            parts.append(("expr", inner))
+            continue
+        buffer.append(char)
+        i += 1
+    parts.append(("lit", "".join(buffer)))
+    return parts, i
+
+
+def _iter_template_parts(text: str):
+    """Yield literal chunks and inner expressions from an expression string."""
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char not in STRING_QUOTES:
+            i += 1
+            continue
+        if char == "`":
+            parts, i = _read_quoted_parts(text, i)
+            yield from parts
+        else:
+            end = _skip_string(text, i)
+            yield "lit", text[i + 1:end - 1]
+            i = end
+
+
+def _mask_strings(text: str) -> str:
+    """Replace literal contents with spaces so identifiers inside strings vanish."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] in STRING_QUOTES:
+            end = _skip_string(text, i)
+            out.append(text[i] + " " * max(0, end - i - 2) + text[end - 1:end])
+            i = end
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _identifiers(text: str):
+    masked = _mask_strings(text)
+    for match in IDENT_RE.finditer(masked):
+        name = match.group(0)
+        if name in JS_KEYWORDS:
+            continue
+        before = masked[:match.start()].rstrip()
+        if before.endswith("."):
+            continue
+        yield name
+
+
+def _initializer(text: str, start: int) -> str:
+    """The initializer expression of a declaration, bounded to one statement."""
+    i = start
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if i < len(text) and text[i] in "[{":
+        return _balanced_literal(text, i)
+    depth = 0
+    begin = i
+    while i < len(text):
+        char = text[i]
+        if char in STRING_QUOTES:
+            i = _skip_string(text, i)
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth:
+                depth -= 1
+        elif depth == 0 and char in ";\n":
+            break
+        i += 1
+    return text[begin:i].strip()
+
+
+def _declarations(sources: dict[str, str]) -> dict[str, list[tuple[str, str]]]:
+    decls: dict[str, list[tuple[str, str]]] = {}
+    for where, text in sources.items():
+        if not where.endswith(".js"):
+            continue
+        for match in DECL_RE.finditer(text):
+            init = _initializer(text, match.end())
+            if init:
+                decls.setdefault(match.group(1), []).append((where, init))
+    return decls
+
+
+def _class_shaped(value: str) -> bool:
+    """Whether every whitespace token has a class-name shape (prose/hex fail)."""
+    tokens = value.split()
+    return bool(tokens) and all(CLASS_TOKEN_RE.match(token) for token in tokens)
+
+
+def _class_tokens(value: str):
+    """Return tokens when ``value`` is a class list, else ``None`` (prose/hex)."""
+    if not _class_shaped(value):
+        return None
+    tokens = value.split()
+    if not any(is_utility(token) for token in tokens):
+        return None
+    return tokens
+
+
+def _single_literal(value: str):
+    """The text of a value that is exactly one plain string/template literal."""
+    raw = value.strip()
+    if len(raw) < 2 or raw[0] not in STRING_QUOTES or raw[-1] != raw[0]:
+        return None
+    if _skip_string(raw, 0) != len(raw):
+        return None
+    parts, _ = _read_quoted_parts(raw, 0)
+    if all(kind == "lit" for kind, _ in parts):
+        return "".join(text for _, text in parts)
+    return None
+
+
+def _split_props(body: str):
+    """Yield ``(key, value)`` for the top-level properties of ``{...}``."""
+    inner = body[1:-1] if len(body) >= 2 else ""
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    i = 0
+    while i < len(inner):
+        char = inner[i]
+        if char in STRING_QUOTES:
+            i = _skip_string(inner, i)
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(inner[start:i])
+            start = i + 1
+        i += 1
+    parts.append(inner[start:])
+    for part in parts:
+        depth = 0
+        i = 0
+        while i < len(part):
+            char = part[i]
+            if char in STRING_QUOTES:
+                i = _skip_string(part, i)
+                continue
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+            elif char == ":" and depth == 0:
+                yield part[:i].strip(), part[i + 1:]
+                break
+            i += 1
+
+
+def _iter_objects(body: str):
+    """Yield every object literal nested in a declaration body."""
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char in STRING_QUOTES:
+            i = _skip_string(body, i)
+            continue
+        if char == "{":
+            yield _balanced_literal(body, i)
+            i += 1
+            continue
+        i += 1
+
+
+def _all_class_values(body: str) -> list[str]:
+    """Values of an object whose every string property is a class list."""
+    values = []
+    for _, value in _split_props(body):
+        literal = _single_literal(value)
+        if literal is not None:
+            values.append(literal)
+    if not values or not all(_class_tokens(value) for value in values):
+        return []
+    return values
+
+
+def _role_values(body: str) -> list[str]:
+    """Class-role properties (`cls`, `dot`, ...) with a class-list value."""
+    values = []
+    for key, value in _split_props(body):
+        role = key.strip().strip("'\"")
+        if role not in CLASS_ROLE_KEYS:
+            continue
+        literal = _single_literal(value)
+        if literal is not None and _class_tokens(literal):
+            values.append(literal)
+    return values
+
+
+def _shape_literals(body: str):
+    """Class-list literals found by role or by an all-class object."""
+    for obj in _iter_objects(body):
+        yield from _all_class_values(obj)
+        yield from _role_values(obj)
+
+
+def _referenced_values(body: str):
+    """Every class-shaped top-level value of a map referenced from a class position.
+
+    A referenced map is data for this position by construction, so a value that
+    is only a behaviour hook (`ws-dot-connecting`) still belongs here even though
+    it has no utility to trigger the all-class shape rule.
+    """
+    for _, value in _split_props(body):
+        literal = _single_literal(value)
+        if literal is not None and _class_shaped(literal):
+            yield literal
+
+
+def _collect_expr(expr: str, where: str, decls, add, depth: int = 3, seen=None) -> None:
+    """Add every literal in a class-position expression and follow identifiers."""
+    if depth <= 0:
+        return
+    seen = seen if seen is not None else set()
+    for kind, value in _iter_template_parts(expr):
+        if kind == "lit":
+            add(value, where)
+        else:
+            _collect_expr(value, where, decls, add, depth - 1, seen)
+    for name in _identifiers(expr):
+        if name in seen:
+            continue
+        seen.add(name)
+        for decl_where, init in decls.get(name, ()):
+            label = f"{decl_where} ({name})"
+            if init[:1] in "[{":
+                for literal in _shape_literals(init):
+                    add(literal, label)
+                for literal in _referenced_values(init):
+                    add(literal, label)
+            else:
+                _collect_expr(init, label, decls, add, depth - 1, seen)
+
+
+def _split_args(text: str, open_index: int) -> list[str]:
+    """Top-level arguments of the call whose ``(`` is at ``open_index``."""
+    args: list[str] = []
+    start = open_index + 1
+    depth = 0
+    i = start
+    while i < len(text):
+        char = text[i]
+        if char in STRING_QUOTES:
+            i = _skip_string(text, i)
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                args.append(text[start:i])
+                return args
+            depth -= 1
+        elif char == "," and depth == 0:
+            args.append(text[start:i])
+            start = i + 1
+        i += 1
+    args.append(text[start:])
+    return args
+
+
+def _collect_class_positions(text: str, where: str, decls, add) -> None:
+    for match in CLASS_ATTR_RE.finditer(text):
+        i = match.end()
+        while i < len(text) and text[i] in " \t":
+            i += 1
+        if i >= len(text) or text[i] not in STRING_QUOTES:
+            continue
+        parts, _ = _read_quoted_parts(text, i)
+        for kind, value in parts:
+            if kind == "lit":
+                add(value, where)
+            else:
+                _collect_expr(value, where, decls, add)
+    for match in CLASSNAME_RE.finditer(text):
+        _collect_expr(_initializer(text, match.end()), where, decls, add)
+    for match in SET_ATTR_RE.finditer(text):
+        args = _split_args(text, text.index("(", match.start()))
+        for expr in args[1:]:
+            _collect_expr(expr, where, decls, add)
+    for pattern in (CLASSLIST_RE, SETCLASS_RE):
+        for match in pattern.finditer(text):
+            args = _split_args(text, text.index("(", match.start()))
+            for expr in args:
+                _collect_expr(expr, where, decls, add)
 
 
 def _split_classes(raw: str):
@@ -179,36 +510,34 @@ def _split_classes(raw: str):
         yield token
 
 
-def extract_used_classes() -> dict[str, set[str]]:
-    """Return ``{class token: {source, ...}}`` from class positions in the app."""
+def extract_from_sources(sources: dict[str, str]) -> dict[str, set[str]]:
+    """Return ``{class token: {source, ...}}`` from class positions in ``sources``."""
     used: dict[str, set[str]] = {}
 
     def add(raw: str, where: str) -> None:
         for token in _split_classes(raw):
             used.setdefault(token, set()).add(where)
 
-    index_text = INDEX.read_text(encoding="utf-8")
-    for match in CLASS_ATTR_RE.finditer(index_text):
-        add(match.group(1) or match.group(2) or "", "frontend/index.html")
+    decls = _declarations(sources)
+    for where, text in sources.items():
+        _collect_class_positions(text, where, decls, add)
+    for name, entries in decls.items():
+        for decl_where, init in entries:
+            if init[:1] not in "[{":
+                continue
+            for literal in _shape_literals(init):
+                add(literal, f"{decl_where} ({name})")
+    return used
 
+
+def extract_used_classes() -> dict[str, set[str]]:
+    """Return ``{class token: {source, ...}}`` from class positions in the app."""
+    sources = {"frontend/index.html": INDEX.read_text(encoding="utf-8")}
     for path in sorted(JS_DIR.rglob("*.js")):
         if VENDOR_DIR in path.parents:
             continue
-        where = path.relative_to(ROOT).as_posix()
-        text = _strip_template_expressions(path.read_text(encoding="utf-8"))
-        for match in CLASS_ATTR_RE.finditer(text):
-            add(match.group(1) or match.group(2) or "", where)
-        for match in SET_ATTR_RE.finditer(text):
-            add(match.group(1) or match.group(2) or "", where)
-        for match in CLASSLIST_RE.finditer(text):
-            for literal in STRING_RE.findall(match.group(1)):
-                add(literal[1], where)
-        for name, body in _map_literals(text):
-            for quoted, single in MAP_VALUE_RE.findall(body):
-                literal = quoted or single
-                if CLASS_TOKEN_RE.match(literal.strip()):
-                    add(literal, f"{where} ({name})")
-    return used
+        sources[path.relative_to(ROOT).as_posix()] = path.read_text(encoding="utf-8")
+    return extract_from_sources(sources)
 
 
 def _iter_selectors(text: str):
@@ -219,6 +548,10 @@ def _iter_selectors(text: str):
     is part of the name, the final ``:hover`` is not), and ``\\\\`` is one
     literal backslash. The token ends at the first unescaped pseudo, attribute,
     combinator, or whitespace character.
+
+    A digit-leading name is a Tailwind variant utility (``.2xl\\:flex``) only
+    when it carries the variant colon; a decimal fragment such as ``.5rem`` in a
+    declaration has none and is not a selector.
     """
     i = 0
     end = len(text)
@@ -250,7 +583,7 @@ def _iter_selectors(text: str):
             name.append(char)
             k += 1
         unescaped = "".join(name)
-        if unescaped and unescaped[0] not in "0123456789":
+        if unescaped and not (unescaped[0].isdigit() and ":" not in unescaped):
             yield unescaped
         # ``k`` is at the terminator: the next iteration handles a following
         # ``.`` class or skips a pseudo/combinator.
@@ -261,7 +594,7 @@ def custom_selectors() -> set[str]:
     """Class selectors defined by the project's own CSS sources."""
     names: set[str] = set()
     index_text = INDEX.read_text(encoding="utf-8")
-    for block in STYLE_RE.findall(index_text):
+    for block in re.findall(r"<style[^>]*>(.*?)</style>", index_text, re.DOTALL):
         names.update(_iter_selectors(block))
     for name in ("tokens.css", "input.css"):
         path = FRONTEND / name

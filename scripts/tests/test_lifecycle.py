@@ -663,19 +663,18 @@ def _seed_offline_model(monkeypatch, key="P::m"):
 
 
 def _record_archive_calls(monkeypatch):
-    calls = {"archived": [], "pruned": [], "invalidated": 0}
+    """Record the one durable archive call and the cache invalidations."""
+    calls = {"archived": [], "invalidated": 0}
+    real_archive = sch.db.prune_trailing_failures_and_set_archived
 
-    def set_archived(keys, archived, source=None):
-        calls["archived"].append((set(keys), archived, source))
-
-    def prune(keys):
-        calls["pruned"].append(set(keys))
+    def archive(keys, source):
+        calls["archived"].append((set(keys), source))
+        return real_archive(keys, source)
 
     def invalidate():
         calls["invalidated"] += 1
 
-    monkeypatch.setattr(sch.db, "set_archived", set_archived)
-    monkeypatch.setattr(sch.db, "prune_trailing_failures", prune)
+    monkeypatch.setattr(sch.db, "prune_trailing_failures_and_set_archived", archive)
     monkeypatch.setattr(st, "invalidate_metrics_cache", invalidate)
     monkeypatch.setattr(st, "invalidate_providers_cache", lambda: None)
     return calls
@@ -698,15 +697,14 @@ def test_auto_archive_defers_when_barrier_flush_fails(monkeypatch):
     asyncio.run(sch.apply_auto_archive())
 
     assert batcher.calls == 1
-    assert calls["archived"] == []  # no set_archived
-    assert calls["pruned"] == []  # no prune
+    assert calls["archived"] == []  # no archive sequence
     assert st._archived_model_keys == {}  # no in-memory archive
     assert calls["invalidated"] == 0
     assert len(warnings) == 1
     assert "auto-archive deferred" in warnings[0]
 
 
-def test_auto_archive_skips_model_with_test_in_flight(monkeypatch):
+def test_auto_archive_skips_model_with_test_in_flight(fresh_db, monkeypatch):
     """DBA2b: a model whose test can still land must not be archived/pruned."""
     key = _seed_offline_model(monkeypatch)
     calls = _record_archive_calls(monkeypatch)
@@ -721,7 +719,7 @@ def test_auto_archive_skips_model_with_test_in_flight(monkeypatch):
     st.running_health.discard(key)
     asyncio.run(sch.apply_auto_archive())
     assert st._archived_model_keys == {key: "auto"}
-    assert calls["archived"] == [({key}, True, "auto")]
+    assert calls["archived"] == [({key}, "auto")]
 
 
 def test_auto_archive_rechecks_inflight_after_barrier(monkeypatch):
@@ -738,8 +736,13 @@ def test_auto_archive_rechecks_inflight_after_barrier(monkeypatch):
     assert st._archived_model_keys == {}
 
 
-def test_auto_archive_leaves_memory_untouched_when_persist_fails(monkeypatch):
-    """DBA3: memory follows the DB; a rejected archive changes nothing."""
+def test_auto_archive_leaves_memory_untouched_when_persist_fails(fresh_db, monkeypatch):
+    """DBA3: memory follows the DB; a rejected archive changes nothing.
+
+    The prune and the archived flag are one transaction, so a failed persist
+    also leaves the trailing history in place. Pre-fix the prune had already
+    committed when the flag write raised.
+    """
     key = _seed_offline_model(monkeypatch)
     calls = _record_archive_calls(monkeypatch)
     errors = []
@@ -747,22 +750,19 @@ def test_auto_archive_leaves_memory_untouched_when_persist_fails(monkeypatch):
     monkeypatch.setattr(sch.db, "write_batcher", _FakeWriteBatcher())
 
     def boom(*_args, **_kwargs):
-        raise RuntimeError("set_archived failed")
+        raise RuntimeError("archived-state persist failed")
 
-    monkeypatch.setattr(sch.db, "set_archived", boom)
+    monkeypatch.setattr(sch.db, "_set_archived_locked", boom)
     asyncio.run(sch.apply_auto_archive())
 
     assert st._archived_model_keys == {}
-    # The shared archive sequence prunes BEFORE it persists the flag, so the
-    # prune has already run when the archive write fails. The model stays
-    # unarchived, and the next cycle retries the whole sequence.
-    assert calls["pruned"] == [{key}]
+    assert calls["archived"] == [({key}, "auto")], "the sequence was not attempted"
     assert calls["invalidated"] == 0
     assert len(errors) == 1
-    assert isinstance(errors[0][1], RuntimeError)
+    assert "nothing archived" in errors[0][0]
 
 
-def test_auto_archive_healthy_path_archives_prunes_and_invalidates(monkeypatch):
+def test_auto_archive_healthy_path_archives_prunes_and_invalidates(fresh_db, monkeypatch):
     key = _seed_offline_model(monkeypatch)
     calls = _record_archive_calls(monkeypatch)
     batcher = _FakeWriteBatcher()
@@ -771,9 +771,8 @@ def test_auto_archive_healthy_path_archives_prunes_and_invalidates(monkeypatch):
     asyncio.run(sch.apply_auto_archive())
 
     assert batcher.calls == 1  # the barrier ran before the mutation
-    assert calls["archived"] == [({key}, True, "auto")]
+    assert calls["archived"] == [({key}, "auto")]
     assert st._archived_model_keys == {key: "auto"}
-    assert calls["pruned"] == [{key}]
     assert calls["invalidated"] == 1
 
 
@@ -1113,3 +1112,50 @@ def test_shutdown_closes_the_db_even_when_a_batcher_stop_raises(fresh_db, monkey
     asyncio.run(main._shutdown())  # must not raise
 
     assert main.db._write_conn is None, "db.close was skipped after a stop failure"
+
+
+def test_final_flush_webhook_uses_the_open_client_during_shutdown(fresh_db, monkeypatch):
+    """A2-6: ``_shutting_down`` must refuse only CREATING an HTTP client.
+
+    ``_shutdown`` sets the flag before the batcher stops, and the client is
+    closed after that drain. Refusing the already-open client dropped every
+    webhook the final flush dispatched.
+    """
+    import httpx
+
+    import backend.main as main
+    from backend import notifications
+
+    monkeypatch.setattr(st, "_shutting_down", False)
+    monkeypatch.setattr(st, "_scheduler_task", None)
+    monkeypatch.setattr(st, "_config_watcher_task", None)
+    monkeypatch.setattr(main.db, "write_batcher", None)
+    sent: list[str] = []
+
+    def handler(request):
+        sent.append(str(request.url))
+        return httpx.Response(200, text="ok")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(st, "_http_client", client)
+
+    class _FlushWebhookBatcher:
+        async def stop(self):
+            assert st._shutting_down is True
+            assert st.get_http_client() is client, \
+                "the open client was refused during shutdown"
+            await notifications.send_webhook(
+                {"name": "flush", "url": "https://example.invalid/flush"}, {"x": 1}
+            )
+
+    monkeypatch.setattr(sch, "broadcast_batcher", _FlushWebhookBatcher())
+    try:
+        asyncio.run(main._shutdown())
+    finally:
+        st._http_client = None
+
+    assert sent == ["https://example.invalid/flush"], \
+        "the final flush webhook never reached the transport"
+    assert client.is_closed, "shutdown must close the client after the drain"
+    with pytest.raises(RuntimeError):
+        st.get_http_client()

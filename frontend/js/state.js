@@ -150,23 +150,54 @@ export function carryFullAuditResult(prevAudit, nextAudit) {
   return sameRun ? prevAudit : nextAudit;
 }
 
-// A provider whose every registry entry is archived has no live models, so the
-// server omits it from the payload. Keeping the previous summary left a stale
-// `total` (and scores) in the provider header; this writes the truthful
-// zero-live projection for providers the payload does not name.
-function _reconcileProviderSummaries(payload) {
-  for (const provider of Object.keys(state.providerSummaries)) {
-    if (Object.prototype.hasOwnProperty.call(payload, provider)) continue;
-    const registry = state.models.filter(e => e.provider === provider);
-    if (!registry.length || registry.some(e => !e.archived)) continue;
-    const ps = state.providerSummaries[provider];
-    if (!ps) continue;
-    ps.counts = { online: 0, degraded: 0, error: 0, testing: 0 };
-    ps.total = 0;
-    delete ps.scores;
-    delete ps.trends;
-    delete ps.since_ts;
+// One archived projection, two owners. `/api/metrics` already answers
+// `status:"unknown"` for an archived model, but the `archive` WS event, an
+// archived `result`/`result_batch`, and the 5-minute bucket refresh carry no
+// status at all. The card reads `entry.archived` (badge, filter, counts) and the
+// metrics object (status dot, error/degradation text), so a path that updated
+// one owner left a card that said Offline with an Archived badge — or vice
+// versa. `models` maps a model key to:
+//   false            -> live (clear both owners)
+//   true / null      -> archived, source unknown
+//   "manual"/"auto"  -> archived with a source
+export function applyArchivedProjection(models) {
+  const keys = [];
+  for (const [key, source] of Object.entries(models || {})) {
+    const archived = source !== false;
+    const by = typeof source === 'string' ? source : null;
+    const m = state.metrics[key];
+    if (m) {
+      if (archived) {
+        m.archived = true;
+        if (by) m.archived_by = by; else delete m.archived_by;
+        // Same current-status projection the server publishes: an archived
+        // model has no live status and no degradation metadata.
+        m.status = 'unknown';
+        m.testing = false;
+        m.testing_type = null;
+        delete m.degraded_source;
+        delete m.degraded_since;
+        delete m.tps_degraded_since;
+        delete m.ttft_degraded_since;
+      } else {
+        delete m.archived;
+        delete m.archived_by;
+      }
+    }
+    const entry = state._modelMap[key];
+    if (entry) {
+      if (archived) {
+        entry.archived = true;
+        if (by) entry.archived_by = by; else delete entry.archived_by;
+      } else {
+        delete entry.archived;
+        delete entry.archived_by;
+      }
+    }
+    keys.push(key);
   }
+  recalcCounts();
+  return keys;
 }
 
 export function setMetrics(metrics) {
@@ -188,9 +219,6 @@ export function setMetrics(metrics) {
           incoming.last_audit_result = carryFullAuditResult(prev.last_audit_result, incoming.last_audit_result);
         }
         if (prev.card_buckets !== undefined && incoming.card_buckets === undefined) incoming.card_buckets = prev.card_buckets;
-        // archived/archived_by are server-owned: the API omits them when a model is not archived
-        if (incoming.archived === undefined) delete prev.archived;
-        if (incoming.archived_by === undefined) delete prev.archived_by;
       }
     }
     for (const k of Object.keys(metrics)) {
@@ -200,25 +228,13 @@ export function setMetrics(metrics) {
   } else {
     state.metrics = metrics;
   }
-  // The badge, Archived filter and counts read the registry entry, which only
-  // /api/providers refreshes. Auto-archive produces no provider refetch (and no
-  // WS message), so the poll's projection must land on both owners or the card
-  // and the filter disagree about the same model.
+  // archived/archived_by are server-owned: the API omits them for a live model,
+  // so the projection both applies and clears them on both owners.
+  const archived = {};
   for (const k of Object.keys(metrics)) {
-    const entry = state._modelMap[k];
-    if (!entry) continue;
-    const m = metrics[k];
-    if (m.archived) {
-      entry.archived = true;
-      if (m.archived_by != null) entry.archived_by = m.archived_by;
-      else delete entry.archived_by;
-    } else {
-      delete entry.archived;
-      delete entry.archived_by;
-    }
+    archived[k] = metrics[k].archived ? (metrics[k].archived_by ?? true) : false;
   }
-  if (ps) _reconcileProviderSummaries(metrics);
-  recalcCounts();
+  applyArchivedProjection(archived);
 }
 
 function countByStatus(entries, metrics) {
@@ -240,13 +256,24 @@ function countByStatus(entries, metrics) {
 export function recalcCounts() {
   state._counts = countByStatus(state.models, state.metrics);
   for (const provider of Object.keys(state.providerSummaries)) {
+    const ps = state.providerSummaries[provider];
+    if (!ps) continue;
     const entries = state.models.filter(e => e.provider === provider && !e.archived);
+    if (!entries.length && state.models.some(e => e.provider === provider)) {
+      // Every registry entry for this provider is archived: there are no live
+      // models, so the header must say so instead of keeping the last live
+      // counts (the server omits the provider from its payload for the same
+      // reason, and a runtime archive never produces a refetch).
+      ps.counts = { online: 0, degraded: 0, error: 0, testing: 0 };
+      ps.total = 0;
+      delete ps.scores;
+      delete ps.trends;
+      delete ps.since_ts;
+      continue;
+    }
     const counted = countByStatus(entries, state.metrics);
     const hasData = entries.some(e => state.metrics[e.id]?.status);
-    if (hasData) {
-      const ps = state.providerSummaries[provider];
-      if (ps) { ps.counts = counted; ps.total = entries.length; }
-    }
+    if (hasData) { ps.counts = counted; ps.total = entries.length; }
   }
 }
 

@@ -398,9 +398,11 @@ def test_shutdown_reference_flip_cannot_invert_the_final_flush(fresh_db, monkeyp
 def test_writer_sequence_is_seeded_from_the_persisted_row(fresh_db):
     """A restart must not restart the per-model sequence at 0.
 
-    ``get_all_model_states()`` is the startup loader that publishes the durable
-    sequence; the first post-restart result then writes ``persisted + 1`` and
-    passes the ordering guard instead of being silently discarded.
+    The startup loader stamps ``_write_seq`` from ``model_state`` when it
+    builds each entry; an entry built without the marker (this test) adopts the
+    durable row on its first write. The first post-restart result then writes
+    ``persisted + 1`` and passes the ordering guard instead of being silently
+    discarded.
     """
     from backend.config import reload_config
     from backend.metrics import make_cache_entry
@@ -461,3 +463,143 @@ def test_failed_write_restores_the_writer_sequence(fresh_db, monkeypatch):
         monkeypatch.setattr(db, "_await_write", real_await_write)
         model_cache.pop(key, None)
     assert _ordered_state(key)["write_seq"] == 1
+
+
+# ── A1-1: a poisoned row must not wedge the writer or the broadcaster ──────
+
+
+def test_add_rejects_a_row_that_cannot_be_converted(fresh_db):
+    """``_record_to_row`` raising must not propagate after the cache publish."""
+    batcher = db.WriteBatcher()
+    poison = _record()
+    poison["critical_metrics"] = {"unserialisable": object()}
+    assert batcher.add("P::poison", poison, dict(_STATE)) == "rejected"
+    assert batcher.buffered_count() == 0
+
+
+def test_one_unstorable_row_does_not_block_healthy_rows(fresh_db, monkeypatch):
+    """2500-char provider integer: the healthy row persists, poison is dropped."""
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    batcher.add("P::healthy", _record(request_id="healthy"), dict(_STATE))
+    poison = _record(request_id="poison")
+    poison["reasoning_tokens"] = 10 ** 30   # outside int64: sqlite refuses it
+    batcher.add("P::poison", poison, dict(_STATE))
+    assert batcher.buffered_count() == 2
+
+    assert asyncio.run(batcher.flush()) is True
+    assert batcher.buffered_count() == 0
+    with db._ReadConn() as conn:
+        rows = conn.execute(
+            "SELECT model_key FROM test_results ORDER BY id"
+        ).fetchall()
+    assert [row[0] for row in rows] == ["P::healthy"]
+    # The healthy model's state row exists; the dropped row did not wedge the
+    # transaction or leave it open.
+    assert fresh_db._write_conn.in_transaction is False
+    assert db.get_persisted_state("P::healthy") is not None
+
+
+def test_operational_error_still_requeues_the_whole_batch(fresh_db, monkeypatch):
+    """A connection-level failure is not row isolation: retry everything."""
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    for i in range(3):
+        batcher.add(f"P::m{i}", _record(request_id=f"r{i}"), dict(_STATE))
+
+    def _boom():
+        raise __import__("sqlite3").OperationalError("disk I/O error")
+
+    monkeypatch.setattr(db, "_execute_write", lambda *a, **k: _boom())
+    # _execute_write is not on the insert path inside the batch (it calls the
+    # connection directly), so make the transaction itself fail instead.
+    monkeypatch.setattr(db, "_write_transaction", lambda: (_ for _ in ()).throw(
+        __import__("sqlite3").OperationalError("disk I/O error")
+    ))
+    assert asyncio.run(batcher.flush()) is False
+    assert batcher.buffered_count() == 3
+
+
+def test_poisoned_result_does_not_wedge_the_broadcast(fresh_db):
+    """One unserialisable result must not stop every model's result_batch."""
+    from backend import scheduler
+
+    sent = []
+
+    class _WS:
+        async def broadcast(self, msg):
+            import orjson
+            orjson.dumps(msg)  # what the real socket does
+            sent.append(msg)
+
+    batcher = scheduler.BroadcastBatcher()
+    batcher.add("P::healthy", {"type": "result", "model": "P::healthy", "record": {}})
+    batcher.add("P::poison", {"type": "result", "model": "P::poison",
+                              "record": {"bad": object()}})
+    original = scheduler.ws_mgr
+    scheduler.ws_mgr = _WS()
+    try:
+        asyncio.run(batcher.flush())
+    finally:
+        scheduler.ws_mgr = original
+    assert len(sent) == 1
+    assert set(sent[0]["results"]) == {"P::healthy"}
+    assert batcher._pending == {}, "the poison was restored and will retry forever"
+
+
+def test_record_result_normalizes_before_the_cache_publish(fresh_db, monkeypatch):
+    """A 10**30 provider token count must not poison the cache or /api/metrics."""
+    import orjson
+
+    from backend import stats
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    healthy, poison = "A1::healthy", "A1::poison"
+    model_cache[healthy] = make_cache_entry()
+    model_cache[poison] = make_cache_entry()
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+    try:
+        asyncio.run(db.record_result_async(healthy, _record(), True, model_cache))
+        bad = _record(request_id="bad")
+        bad["reasoning_tokens"] = 10 ** 30   # outside int64: sqlite refuses it
+        asyncio.run(db.record_result_async(poison, bad, True, model_cache))
+
+        assert batcher.is_saturated() is False
+        # The collection body is built from the cache and serialised exactly
+        # like /api/metrics; before normalization this raised on the poison.
+        orjson.dumps(stats.build_summary_response())
+        assert asyncio.run(batcher.flush()) is True
+        with db._ReadConn() as conn:
+            rows = {row[0] for row in conn.execute("SELECT model_key FROM test_results")}
+        assert rows == {healthy, poison}
+        served = model_cache[poison]["last_test"].get("reasoning_tokens")
+        assert served != 10 ** 30
+    finally:
+        model_cache.pop(healthy, None)
+        model_cache.pop(poison, None)
+
+
+def test_retry_record_is_normalized_before_the_batch(fresh_db, monkeypatch):
+    """The retry path shares the same normalization contract as finals."""
+    import orjson
+
+    from backend import stats
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    key = "A1::retry"
+    model_cache[key] = make_cache_entry()
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+    try:
+        bad = _record(request_id="retry")
+        bad["retry_attempt"] = 0
+        bad["retry_total"] = 3
+        bad["reasoning_tokens"] = 10 ** 30
+        asyncio.run(db.record_retry_async(key, bad, model_cache))
+        orjson.dumps(stats.build_summary_response())
+        assert asyncio.run(batcher.flush()) is True
+        with db._ReadConn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM test_results").fetchone()[0] == 1
+    finally:
+        model_cache.pop(key, None)

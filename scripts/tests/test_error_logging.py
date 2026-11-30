@@ -19,6 +19,7 @@ handler that returns a deliberate fallback expression is explicit handling.
 import ast
 import pathlib
 import re
+import subprocess
 
 import pytest
 
@@ -111,6 +112,20 @@ def _find_silent_handlers(root: pathlib.Path = BACKEND) -> list[tuple[str, int, 
 # is deliberate handling and is not flagged, mirroring the Python rule.
 
 _JS_CATCH = re.compile(r"\bcatch\b")
+
+# A catch that only calls logDebug is invisible at the shipped log level (info):
+# debug lines are suppressed, so the failure reached no one. The push-state sites
+# (a malformed 200 subscribe response, a failed DELETE) were exactly that, and
+# one of them destroyed a valid browser subscription with no trace. Any
+# non-debug log call or a rethrow counts.
+_JS_ANY_LOG = re.compile(
+    r"\b(?:logError|logWarn|logInfo|logDebug|reportChartLoadFailure|reportClientError)\s*\("
+    r"|console\.(?:error|warn|log|debug)\s*\("
+)
+_JS_LOG_CALL = re.compile(
+    r"\b(?:logError|logWarn|logInfo|reportChartLoadFailure|reportClientError)\s*\("
+    r"|console\.(?:error|warn|log)\s*\(|\bthrow\b"
+)
 
 
 def _skip_js_comments_and_strings(src: str) -> str:
@@ -230,8 +245,14 @@ def _find_silent_js_handlers(root: pathlib.Path = FRONTEND) -> list[tuple[str, i
                     continue
                 end = _match_delimiter(src, i, "{", "}")
                 body = src[i + 1:end] if end >= 0 else None
-            if body is not None and body.strip(" \t\r\n;") == "":
+            if body is None:
+                continue
+            if body.strip(" \t\r\n;") == "":
                 violations.append((f.name, line, "empty catch handler"))
+            elif _JS_ANY_LOG.search(body) and not _JS_LOG_CALL.search(body):
+                # The handler logs, but only through a suppressed level: at the
+                # shipped info level the failure reached no one.
+                violations.append((f.name, line, "debug-only catch handler"))
     return violations
 
 
@@ -338,6 +359,25 @@ def test_js_gate_catches_an_empty_promise_catch_and_comment_only_body(tmp_path):
     assert found == [(1, "empty catch handler"), (2, "empty catch handler"), (5, "empty catch handler")]
 
 
+def test_js_gate_catches_a_debug_only_catch_block(tmp_path):
+    """Regression: five push-state catches logged only `logDebug`, which is
+    suppressed at the shipped info level. A malformed 200 subscribe response
+    then unsubscribed a valid browser subscription with no trace."""
+    (tmp_path / "fabricated.js").write_text(
+        "try { go(); } catch { logDebug('x', e); }\n"
+        "fetch('/a').catch(e => { logDebug('a', e); return null; });\n"
+        "try { go(); } catch (e) { logDebug('y'); return e; }\n",
+        encoding="utf-8",
+    )
+
+    found = [(line, kind) for _, line, kind in _find_silent_js_handlers(tmp_path)]
+    assert found == [
+        (1, "debug-only catch handler"),
+        (2, "debug-only catch handler"),
+        (3, "debug-only catch handler"),
+    ]
+
+
 def test_js_gate_accepts_logged_rethrown_and_fallback_handlers(tmp_path):
     (tmp_path / "fabricated.js").write_text(
         "fetch('/a').catch(e => logError('fetch', e));\n"
@@ -361,3 +401,157 @@ def test_js_gate_ignores_comments_and_strings(tmp_path):
     )
 
     assert _find_silent_js_handlers(tmp_path) == []
+
+
+# ── A8-04: a malformed 2xx must not destroy a valid push subscription ───────
+# Regression: `_requestPushPermission` parsed the subscribe response with a
+# catch that only called `logDebug` (suppressed at the shipped info level), left
+# `saveRes` null, and the next line unsubscribed the browser subscription and
+# cleared `window._pushSub`. A 2xx means the server stored it; an unreadable body
+# is a lost diagnostic, not a dead subscription.
+
+_NOTIF_STUBS = {
+    "state.mjs": """
+export const state = {
+  metrics: {}, _modelMap: {},
+  _notifSettings: { enabled: true, popups: true, providers: [] },
+  _notifUnread: 0, _notifyLocal: false, _pushExpired: false, _notifHistory: [],
+  _notifServerConfig: null, _notifPushInited: false, _notifEnabledAt: null,
+  timeRanges: [], timeRangeDefaults: {}, colorThresholds: { tiers: [] },
+};
+export const _NOTIF_OPTS = [];
+export const LS = {
+  CLIENT_ID: 'mw_client_id', NOTIF_SETTINGS: 'mw_notif_settings',
+  NOTIF_HISTORY: 'mw_notif_history', NOTIF_READ_IDS: 'mw_notif_read_ids',
+  NOTIF_ENABLED_AT: 'mw_notif_enabled_at', NOTIF_LOCAL: 'mw_notif_local',
+  NOTIF_ENABLED_ONCE: 'mw_notif_enabled_once', SW_CLEANUP: 'mw_sw_cleanup_done',
+  PUSH_OPT_OUT: 'mw_push_opt_out',
+};
+""",
+    "utils.mjs": """
+export const esc = (v) => String(v ?? '');
+export const logs = [];
+export const logError = (tag, err) => logs.push(['error', String(tag), String(err && err.message || err)]);
+export const logWarn = (tag, err) => logs.push(['warn', String(tag), String(err && err.message || err)]);
+export const logInfo = (tag) => logs.push(['info', String(tag)]);
+export const logDebug = (tag) => logs.push(['debug', String(tag)]);
+export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const cap = (s) => String(s ?? '');
+export const parseModelKey = (k) => ({ provider: '', model: String(k) });
+export const initSheetDrag = () => {};
+export const BP_SM = 640;
+export const isMobileViewport = () => globalThis.window.innerWidth < BP_SM;
+export const watchBreakpoint = () => () => {};
+export const setBodyLock = () => {};
+export const restoreFocusIfInside = () => false;
+export const setText = () => {};
+export const setHTML = () => {};
+export const collapsibleHTML = () => '';
+export const toggleCollapsible = () => true;
+export const trapTabIn = () => false;
+""",
+    "format.mjs": """
+export const TIER_TEXT = {}; export const TIER_BG = {};
+export const timeAgo = (v) => String(v);
+""",
+    "api.mjs": """
+export const api = (url) => Promise.resolve(globalThis.__apiResponse(url));
+export const pushValidateAction = (outcome) => (outcome === 'invalid' ? 'unsubscribe' : 'resync');
+export const validatePushSubscription = () => Promise.resolve('valid');
+""",
+    "cache.mjs": "export const cacheGet = async () => null;\nexport const cacheSet = () => {};\n",
+    "modal-loader.mjs": "export const openModal = () => {};\n",
+    "prefs.mjs": "export const buildNotifPrefs = () => ({});\nexport const syncWSPrefs = () => {};\n",
+}
+
+
+def _write_notifications_harness(tmp_path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _NOTIF_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = (FRONTEND / "js" / "notifications.js").read_text(encoding="utf-8")
+    for target in ("state", "utils", "format", "api", "cache", "modal-loader", "prefs"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "notifications.mjs").write_text(src, encoding="utf-8")
+
+
+def test_malformed_200_keeps_the_push_subscription_and_logs(tmp_path):
+    _write_notifications_harness(tmp_path)
+    (tmp_path / "run.mjs").write_text(r"""
+import assert from 'node:assert/strict';
+const store = new Map([['mw_notif_local', '1']]);
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+const elements = new Map();
+const el = (id) => {
+  if (!elements.has(id)) elements.set(id, {
+    id, style: {}, dataset: {},
+    attrs: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    getAttribute(n) { return this.attrs[n] ?? null; },
+    setAttribute(n, v) { this.attrs[n] = String(v); },
+    addEventListener() {}, removeEventListener() {}, querySelector: () => null,
+    querySelectorAll: () => [], appendChild() {},
+  });
+  return elements.get(id);
+};
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {},
+  getElementById: (id) => el(id),
+  querySelector: () => null, querySelectorAll: () => [],
+  createElement: () => el('created'),
+  body: { appendChild() {} },
+  documentElement: { classList: { add() {}, remove() {} } },
+};
+globalThis.window = { innerWidth: 1280, PushManager: function PushManager() {}, addEventListener() {} };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.Notification = { permission: 'granted', requestPermission: async () => 'granted' };
+let unsubscribes = 0;
+const subscription = {
+  endpoint: 'https://push.example/abc',
+  toJSON: () => ({ endpoint: 'https://push.example/abc', keys: { p256dh: 'k', auth: 'a' } }),
+  unsubscribe: async () => { unsubscribes += 1; return true; },
+};
+const registration = {
+  pushManager: { getSubscription: async () => null, subscribe: async () => subscription },
+};
+Object.defineProperty(navigator, 'serviceWorker', {
+  configurable: true,
+  value: {
+    register: async () => registration,
+    ready: Promise.resolve(),
+    getRegistrations: async () => [],
+  },
+});
+globalThis.__apiResponse = (url) => (url === '/api/vapid-key' ? { public_key: 'AQAB' } : null);
+globalThis.fetch = async (url) => {
+  if (String(url).endsWith('/api/push/subscribe')) {
+    // A 2xx whose body is not JSON: the server stored the subscription.
+    return { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+const U = await import('./stubs/utils.mjs');
+const N = await import('./notifications.mjs');
+
+await N.initPush();
+assert.equal(navigator.serviceWorker ? true : true, true);
+const request = window._requestPushPermission;
+assert.equal(typeof request, 'function', 'initPush did not expose the permission request');
+U.logs.length = 0;
+const ok = await request();
+assert.equal(unsubscribes, 0, 'a malformed 200 destroyed a valid browser subscription');
+assert.equal(ok, true, 'the permission request reported failure for a stored subscription');
+assert.equal(window._pushSub, subscription, 'the subscription was dropped from the page');
+assert.ok(U.logs.some(l => l[0] === 'error'), 'the parse failure was not logged above debug: ' + JSON.stringify(U.logs));
+console.log('push parse ok');
+""", encoding="utf-8")
+    proc = subprocess.run(
+        ["node", str(tmp_path / "run.mjs")], cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "push parse ok" in proc.stdout

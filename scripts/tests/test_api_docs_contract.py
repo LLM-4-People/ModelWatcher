@@ -1,0 +1,300 @@
+"""The API reference documents every cause the handlers can actually emit.
+
+The OpenAPI 400 descriptions and ``docs/API.md`` used to name a subset of the
+reachable causes: ``/api/metrics`` omitted ``Invalid view``/``Invalid
+test_type``/``Invalid sort`` and the mode rules, while the push routes omitted
+the endpoint-grammar causes. A client generated from the docs treated a real
+400 as an unknown failure.
+
+The cause tables live next to the validators (``routes.METRICS_PARAM_ERRORS``,
+``routes.AUDIT_PARAM_ERRORS``, ``push_routes.PUSH_REQUEST_ERRORS`` including
+``push_service.PUSH_ENDPOINT_ERRORS``). These tests drive the branches, assert
+the emitted messages are a subset of the published table, and assert the table
+is documented - plus a negative control so the subset check cannot pass
+vacuously. They also pin the transport limits (body cap, connection cap,
+``/livez`` exemption) and the two archive/provider sentences.
+"""
+from __future__ import annotations
+
+import base64
+import re
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import routes
+from backend.main import app
+
+ROOT = Path(__file__).resolve().parents[2]
+API_DOC = ROOT / "docs" / "API.md"
+CONFIG_DOC = ROOT / "docs" / "CONFIGURATION.md"
+
+
+def _flat(path: Path) -> str:
+    return " ".join(path.read_text(encoding="utf-8").split())
+
+
+def _section(heading: str) -> str:
+    """A heading's body, stopping at the next heading of the same or higher level."""
+    text = API_DOC.read_text(encoding="utf-8")
+    start = text.index(heading) + len(heading)
+    match = re.search(r"\n#{1,3} ", text[start:])
+    return text[start:start + match.start()] if match else text[start:]
+
+
+def _client() -> TestClient:
+    return TestClient(app)
+
+
+def _error(client, method: str, path: str, **kwargs) -> str:
+    response = client.request(method, path, **kwargs)
+    assert response.status_code == 400, (method, path, response.status_code, response.text)
+    body = response.json()
+    assert set(body) == {"error"}, body
+    return body["error"]
+
+
+# ── /api/metrics: every 400 branch is driven and documented ─────────────────
+
+
+def _drive_metrics_causes() -> set[str]:
+    client = _client()
+    emitted = set()
+    for params in (
+        {"type": "bogus"},
+        {"type": "history"},
+        {"model": ""},
+        {"model": "X", "type": "modal", "test_type": "bogus"},
+        {"model": "X", "type": "modal", "view": "bogus"},
+        {"model": "X", "type": "modal", "since": "10", "until": "5"},
+        {"model": "X", "type": "card", "test_type": "health"},
+        {"model": "X", "type": "modal", "view": "health", "test_type": "benchmark"},
+        {"model": "X", "type": "history", "sort": "bogus"},
+        {"card_buckets": "2"},
+        {"detail_providers": "A" * 513},
+    ):
+        emitted.add(_error(client, "GET", "/api/metrics", params=params))
+    for name, value in (
+        ("since", "1"), ("until", "2"), ("before", "1"), ("before_id", "1"),
+        ("buckets", "4"), ("limit", "5"), ("sort", "-time"),
+        ("view", "speed"), ("test_type", "health"),
+    ):
+        emitted.add(_error(client, "GET", "/api/metrics", params={name: value}))
+    return emitted
+
+
+def _metrics_documented(message: str) -> bool:
+    section = _section("### GET /api/metrics")
+    if message.endswith(" parameter requires model parameter"):
+        name = message.split(" ", 1)[0]
+        return f"`{name}`" in section and "<name> parameter requires model parameter" in section
+    return f"`{message}`" in section
+
+
+def test_metrics_400_causes_are_published_and_documented():
+    emitted = _drive_metrics_causes()
+    assert emitted, "the cause driver found no branch"
+
+    assert emitted <= routes.METRICS_PARAM_ERRORS, (
+        f"undocumented handler messages: {sorted(emitted - routes.METRICS_PARAM_ERRORS)}")
+    missing = sorted(message for message in routes.METRICS_PARAM_ERRORS
+                     if not _metrics_documented(message))
+    assert not missing, f"docs/API.md does not document these causes: {missing}"
+
+
+def test_metrics_cause_contract_has_a_negative_control():
+    """A fabricated message is in neither the table nor the docs.
+
+    The subset assertion above is meaningful only if an invented cause is
+    rejected by the same predicate; otherwise the test would pass for any text.
+    """
+    fabricated = "Invalid frobnicator"
+    assert fabricated not in routes.METRICS_PARAM_ERRORS
+    assert not _metrics_documented(fabricated)
+    assert not _metrics_documented("invalid type"), "the check is case-sensitive"
+
+
+# ── /api/audit: `since` is single-model-only ────────────────────────────────
+
+
+def test_audit_400_causes_are_published_and_documented(fresh_db):
+    emitted = {
+        _error(_client(), "GET", "/api/audit", params={"since": "4102444800"}),
+        _error(_client(), "GET", "/api/audit", params={"model": ""}),
+    }
+    assert emitted == routes.AUDIT_PARAM_ERRORS
+    section = _section("### GET /api/audit")
+    for message in routes.AUDIT_PARAM_ERRORS:
+        assert f"`{message}`" in section, message
+
+
+# ── Push: endpoint grammar, client_id and key causes ────────────────────────
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _valid_keys() -> tuple[str, dict[str, str]]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    private = ec.generate_private_key(ec.SECP256R1())
+    p256dh = _b64url(private.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
+    return p256dh, {"p256dh": p256dh, "auth": _b64url(b"0123456789abcdef")}
+
+
+def _drive_push_causes(fresh_db, monkeypatch) -> set[str]:
+    from backend import push_routes, push_service
+
+    p256dh, keys = _valid_keys()
+    good_endpoint = "https://fcm.googleapis.com/fcm/send/docs-contract"
+    big_client = "c_" + "a" * 200
+    monkeypatch.setattr(push_routes, "push_available", True)
+    monkeypatch.setattr(push_service, "vapid_private", "test-key")
+    client = _client()
+    emitted = set()
+
+    # Adapter field checks that the request schemas normally satisfy first:
+    # call the validators directly, because these messages are reachable from
+    # the handler and must be documented even though a non-string body is a 422.
+    from backend import push_routes as pr
+
+    for bad in (5, None, ["x"]):
+        assert pr._validate_endpoint_str(bad).body == b'{"error":"Invalid endpoint type"}'
+        assert pr._validate_client_id_str(bad).body == b'{"error":"Invalid client_id type"}'
+    emitted.update({"Invalid endpoint type", "Invalid client_id type"})
+
+    emitted.add(_error(client, "POST", "/api/push/test", json={"endpoint": "https://evil.example/x"}))
+    emitted.add(_error(client, "POST", "/api/push/test", json={
+        "endpoint": "https://fcm.googleapis.com:/x"}))
+    emitted.add(_error(client, "POST", "/api/push/test", json={
+        "endpoint": "https://" + "a" * 2100}))
+    emitted.add(_error(client, "POST", "/api/push/test", json={
+        "endpoint": "https://fcm.googleapis.com/x\x00y"}))
+    emitted.add(_error(client, "POST", "/api/push/test", json={
+        "endpoint": "https://fcm.googleapis.com/\u2028"}))
+    emitted.add(_error(client, "POST", "/api/push/test", json={"endpoint": good_endpoint}))
+
+    emitted.add(_error(client, "DELETE", "/api/push/subscribe", json={}))
+    emitted.add(_error(client, "DELETE", "/api/push/subscribe", json={
+        "client_id": big_client, "endpoint": good_endpoint}))
+    emitted.add(_error(client, "PUT", "/api/push/preferences", json={"prefs": {}}))
+    emitted.add(_error(client, "PUT", "/api/push/preferences", json={
+        "client_id": big_client, "endpoint": good_endpoint, "prefs": {}}))
+
+    emitted.add(_error(client, "POST", "/api/push/subscribe", json={
+        "endpoint": "http://x/y", "keys": keys, "client_id": "c_00000001"}))
+    emitted.add(_error(client, "POST", "/api/push/subscribe", json={
+        "endpoint": good_endpoint, "keys": {"p256dh": "", "auth": "bad"},
+        "client_id": "c_00000001"}))
+    emitted.add(_error(client, "POST", "/api/push/subscribe", json={
+        "endpoint": good_endpoint, "keys": {"p256dh": p256dh, "auth": "!!!"},
+        "client_id": "c_00000001"}))
+    emitted.add(_error(client, "POST", "/api/push/subscribe", json={
+        "endpoint": good_endpoint, "keys": keys, "client_id": ""}))
+
+    # Key causes that only the key validator produces. The published table is a
+    # mirror of validation.validate_push_key's wording, so drive every branch
+    # of the real validator instead of trusting the mirror.
+    from backend.validation import validate_push_key
+
+    for label, expected_bytes in (("p256dh", 65), ("auth", 16)):
+        emitted.add(validate_push_key("", expected_bytes, label))
+        emitted.add(validate_push_key("A" * 257, expected_bytes, label))
+        emitted.add(validate_push_key("!!!", expected_bytes, label))
+        emitted.add(validate_push_key(_b64url(b"abc"), expected_bytes, label))
+    emitted.add(validate_push_key(_b64url(b"\x00" + b"\x00" * 64), 65, "p256dh"))
+    emitted.add(validate_push_key(_b64url(b"\x04" + b"\x00" * 64), 65, "p256dh"))
+    assert None not in emitted
+    return emitted
+
+
+def _push_documented(message: str) -> bool:
+    section = _section("### Push request validation")
+    if message in section:
+        return True
+    # The key family is documented with a <label> placeholder for p256dh/auth.
+    normalized = message.replace("p256dh", "<label>").replace("auth", "<label>")
+    return f"`{normalized}`" in section
+
+
+def test_push_400_causes_are_published_and_documented(fresh_db, monkeypatch):
+    from backend.push_routes import PUSH_REQUEST_ERRORS
+
+    emitted = _drive_push_causes(fresh_db, monkeypatch)
+    assert emitted, "the cause driver found no branch"
+    assert emitted <= PUSH_REQUEST_ERRORS, (
+        f"undocumented handler messages: {sorted(emitted - PUSH_REQUEST_ERRORS)}")
+    missing = sorted(message for message in PUSH_REQUEST_ERRORS
+                     if not _push_documented(message))
+    assert not missing, f"docs/API.md does not document these causes: {missing}"
+
+
+def test_push_cause_contract_has_a_negative_control():
+    from backend.push_routes import PUSH_REQUEST_ERRORS
+
+    fabricated = "Invalid frobnicator"
+    assert fabricated not in PUSH_REQUEST_ERRORS
+    assert not _push_documented(fabricated)
+    assert not _push_documented("invalid push endpoint origin")
+
+
+# ── Transport limits are published and owned by the middleware ──────────────
+
+
+def test_transport_limits_section_documents_the_enforced_values():
+    from backend import middleware
+    from backend.state import MAX_REQUEST_BODY_BYTES
+
+    section = _section("### Transport limits")
+    assert MAX_REQUEST_BODY_BYTES == 1_048_576
+    for token in ("413", "Request body too large", "1,048,576", "1,048,577",
+                  "503", "Server overloaded", "/livez", "exempt"):
+        assert token in section, token
+
+    assert b"Request body too large" in middleware._BODY_TOO_LARGE.body
+    assert "Server overloaded - too many concurrent connections" in (
+        (ROOT / "backend" / "middleware.py").read_text(encoding="utf-8"))
+    assert "LIVENESS_PATH" in (ROOT / "backend" / "middleware.py").read_text(encoding="utf-8")
+
+
+def test_transport_section_is_in_the_table_of_contents():
+    text = API_DOC.read_text(encoding="utf-8")
+    assert "[Transport limits](#transport-limits)" in text
+    assert "### Transport limits" in text
+
+
+# ── Response-shape claims: archived providers and the provider-name grammar ─
+
+
+def test_all_archived_provider_omission_is_documented():
+    flat = _flat(API_DOC)
+    assert "A provider with no live (non-archived) models is **omitted from this map**" in flat
+    assert "/api/providers` remains the full registry" in flat
+
+
+def test_provider_name_contract_documents_the_separator_and_padding():
+    flat = _flat(CONFIG_DOC)
+    assert "`::` is rejected because it is the model-key separator" in flat
+    assert "leading or trailing whitespace is rejected" in flat
+    assert "Model ids themselves may contain `::`" in flat
+
+
+def test_documented_conditional_get_contract():
+    flat = _flat(API_DOC)
+    for phrase in ("weak comparison", "If-None-Match", "repeated `If-None-Match` field lines",
+                   "an empty body"):
+        assert phrase in flat, phrase
+
+
+@pytest.mark.parametrize("path", ["/api/providers", "/frontend/js/app.js"])
+def test_documented_304_has_no_body(path):
+    client = _client()
+    first = client.get(path, headers={"Accept-Encoding": "identity"})
+    assert first.status_code == 200
+    second = client.get(path, headers={"If-None-Match": first.headers["etag"]})
+    assert second.status_code == 304
+    assert second.content == b""

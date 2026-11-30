@@ -16,8 +16,22 @@ import pytest
 
 from backend import db, migrations
 from backend.config import reload_config
-from backend.metrics import make_cache_entry
+from backend.metrics import ensure_model, make_cache_entry
 from backend.state import model_cache
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _loaded_config():
+    """Runtime config is a precondition for the DB functions this module drives.
+
+    ``_recompute_model_state`` reads ``c.uptime_window``, the history helpers
+    read the configured windows, and intervals are read by the archive tests.
+    Without the load, a test only passed because an earlier test in the file
+    happened to call ``reload_config()`` first - the failure moved with test
+    order and a lone ``pytest -k`` run raised AttributeError before its own
+    injected failure.
+    """
+    reload_config()
 
 
 def _state_kwargs(status="online", total_tests=1, total_success=1):
@@ -1081,46 +1095,47 @@ def test_manual_directive_on_archived_model_updates_owner_without_pruning(fresh_
         st._archived_model_keys.pop(key, None)
 
 
-def test_failed_archive_prune_leaves_the_model_unarchived_and_retryable(fresh_db, monkeypatch):
-    """A prune failure before the flag is persisted defers the archive.
+def test_failed_archive_persist_leaves_history_and_flag_untouched(fresh_db, monkeypatch):
+    """A failed archive must not leave the prune committed on its own.
 
-    It used to archive first and log the prune failure, so the next run saw the
-    model as already archived, skipped the prune, and the trailing failure was
-    permanent.
+    Pre-fix the prune and the flag were two transactions. A persist failure (or
+    a cancellation delivered between them) deleted the trailing failures, left
+    ``archived = 0``, and still logged "nothing archived". One transaction now
+    owns both effects, so a forced failure rolls the prune back too and the next
+    attempt archives atomically.
     """
     reload_config()
     from backend import state as st
 
     monkeypatch.setattr(st, "_archived_model_keys", {})
-    key = "P::prune-retry"
+    key = "P::archive-atomic"
     now = time.time()
-    db.insert_result(key, _record(now - 10))
+    db.insert_result(key, _record(now - 20))
+    db.insert_result(key, _record(now - 10, available=False, success=False))
     db.insert_result(key, _record(now, available=False, success=False))
-    db.upsert_model_state(key, _state_kwargs("error", 2, 1))
+    db.upsert_model_state(key, _state_kwargs("error", 3, 1))
     db.commit()
 
     monkeypatch.setattr(db, "write_batcher", None)
-    real_prune = db.prune_trailing_failures
-    attempts: list[set[str]] = []
+    real_set_archived = db._set_archived_locked
 
-    def flaky_prune(keys):
-        attempts.append(set(keys))
-        if len(attempts) == 1:
-            raise RuntimeError("simulated prune failure")
-        return real_prune(keys)
+    def fail_persist(*_args, **_kwargs):
+        raise RuntimeError("simulated archived-state persist failure")
 
-    monkeypatch.setattr(db, "prune_trailing_failures", flaky_prune)
+    monkeypatch.setattr(db, "_set_archived_locked", fail_persist)
 
     assert asyncio.run(db.archive_models({key}, "manual")) == set()
-    assert db.load_all_archived() == {}, "a failed prune must leave the model retryable"
-    assert db.is_archiving(key) is False, "a failed prune must release the reservation"
-    assert _table_count(fresh_db._db_path, "test_results") == 2
+    assert db.load_all_archived() == {}, "the flag must not be left archived alone"
+    assert db.is_archiving(key) is False, "a failed archive must release the reservation"
+    assert st._archived_model_keys == {}, "memory must not publish an archive that failed"
+    assert _table_count(fresh_db._db_path, "test_results") == 3, \
+        "the prune committed without its archived flag"
 
+    monkeypatch.setattr(db, "_set_archived_locked", real_set_archived)
     assert asyncio.run(db.archive_models({key}, "manual")) == {key}
     assert db.load_all_archived() == {key: "manual"}
     assert db.is_archiving(key) is False
     assert _table_count(fresh_db._db_path, "test_results") == 1
-    assert len(attempts) == 2
 
 
 def test_archive_reservation_blocks_dispatch_until_the_prune_finishes(fresh_db, monkeypatch):
@@ -1144,14 +1159,14 @@ def test_archive_reservation_blocks_dispatch_until_the_prune_finishes(fresh_db, 
     monkeypatch.setattr(db, "write_batcher", None)
 
     entered, release = threading.Event(), threading.Event()
-    real_prune = db.prune_trailing_failures
+    real_archive = db.prune_trailing_failures_and_set_archived
 
-    def gated_prune(keys):
+    def gated_archive(keys, source):
         entered.set()
         assert release.wait(10), "test release timed out"
-        return real_prune(keys)
+        return real_archive(keys, source)
 
-    monkeypatch.setattr(db, "prune_trailing_failures", gated_prune)
+    monkeypatch.setattr(db, "prune_trailing_failures_and_set_archived", gated_archive)
     monkeypatch.setattr(st, "model_registry",
                         [{"id": key, "provider": "P", "model_id": "reserve", "name": "reserve"}])
     for name in ("running_tests", "running_health", "running_audit", "running_probe"):
@@ -1189,6 +1204,129 @@ def test_archive_reservation_blocks_dispatch_until_the_prune_finishes(fresh_db, 
         stored = db.get_all_model_states()[key]
         ce = model_cache[key]
         assert (ce["total_tests"], ce["status"]) == (stored["total_tests"], stored["status"])
+    finally:
+        release.set()
+        model_cache.pop(key, None)
+
+
+def test_cancelled_archive_drains_the_worker_and_publishes_before_raising(fresh_db, monkeypatch):
+    """Cancellation waits for the durable unit and never leaves DB/memory split.
+
+    Pre-fix the prune ran in one ``to_thread`` await and the flag write in a
+    second. A cancellation delivered between them deleted history and never
+    archived, and released the reservation while the worker kept running. One
+    drained call now commits (or rolls back) both effects before the
+    reservation is released, and the archived projection is published before
+    the ``CancelledError`` propagates (NF-3).
+    """
+    reload_config()
+    from backend import state as st
+
+    monkeypatch.setattr(st, "_archived_model_keys", {})
+    key = "P::cancel-archive"
+    now = time.time()
+    db.insert_result(key, _record(now - 20))
+    db.insert_result(key, _record(now, available=False, success=False))
+    db.upsert_model_state(key, _state_kwargs("error", 2, 1))
+    db.commit()
+    monkeypatch.setattr(db, "write_batcher", None)
+
+    entered, release = threading.Event(), threading.Event()
+    real_archive = db.prune_trailing_failures_and_set_archived
+
+    def gated(keys, source):
+        entered.set()
+        assert release.wait(10), "test release timed out"
+        return real_archive(keys, source)
+
+    monkeypatch.setattr(db, "prune_trailing_failures_and_set_archived", gated)
+
+    async def scenario():
+        task = asyncio.create_task(db.archive_models({key}, "manual"))
+        assert await asyncio.to_thread(entered.wait, 10), "archive never reached the worker"
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert db.is_archiving(key) is True, \
+            "the reservation was released while the worker was still pending"
+        assert st._archived_model_keys.get(key) is None
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    try:
+        asyncio.run(scenario())
+        assert db.load_all_archived() == {key: "manual"}, \
+            "a drained archive must commit both effects"
+        assert st._archived_model_keys == {key: "manual"}, \
+            "memory must be published before the cancellation propagates"
+        assert _table_count(fresh_db._db_path, "test_results") == 1
+        assert db.is_archiving(key) is False
+    finally:
+        release.set()
+        st._archived_model_keys.pop(key, None)
+        model_cache.pop(key, None)
+
+
+def test_cancelled_archive_that_cannot_persist_keeps_the_raced_record(fresh_db, monkeypatch):
+    """A result written during a cancelled archive survives a failed persist.
+
+    Direct-write path only: the scheduler never dispatches a reserved key, so
+    this is the write path a shutdown-drain or an in-flight test could still
+    reach. Pre-fix the prune committed alone (5 rows -> 2, archived 0) while
+    the reservation had already been released. The single transaction rolls
+    back the prune as well, so the raced row and the flag stay truthful.
+    """
+    reload_config()
+    from backend import state as st
+
+    monkeypatch.setattr(st, "_archived_model_keys", {})
+    key = "P::cancel-raced"
+    now = time.time()
+    db.insert_result(key, _record(now - 30))
+    db.insert_result(key, _record(now - 10, available=False, success=False))
+    db.upsert_model_state(key, _state_kwargs("error", 2, 1))
+    db.commit()
+    monkeypatch.setattr(db, "write_batcher", None)
+
+    entered, release = threading.Event(), threading.Event()
+    real_archive = db.prune_trailing_failures_and_set_archived
+
+    def gated(keys, source):
+        entered.set()
+        assert release.wait(10), "test release timed out"
+        return real_archive(keys, source)
+
+    monkeypatch.setattr(db, "prune_trailing_failures_and_set_archived", gated)
+
+    def fail_persist(*_args, **_kwargs):
+        raise RuntimeError("simulated archived-state persist failure")
+
+    monkeypatch.setattr(db, "_set_archived_locked", fail_persist)
+    model_cache[key] = make_cache_entry(
+        status="error", total_tests=2, total_success=1, first_ts_epoch=now - 30,
+    )
+
+    async def scenario():
+        task = asyncio.create_task(db.archive_models({key}, "auto"))
+        assert await asyncio.to_thread(entered.wait, 10), "archive never reached the worker"
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert db.is_archiving(key) is True
+        await db.record_result_async(
+            key, _record(now, available=False, success=False), False, model_cache
+        )
+        assert _table_count(fresh_db._db_path, "test_results") == 3
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    try:
+        asyncio.run(scenario())
+        assert _table_count(fresh_db._db_path, "test_results") == 3, \
+            "the failed transaction deleted the raced row"
+        assert db.load_all_archived() == {}
+        assert st._archived_model_keys == {}
+        assert db.is_archiving(key) is False
     finally:
         release.set()
         model_cache.pop(key, None)
@@ -1437,6 +1575,85 @@ def test_cancelled_failed_write_rolls_cache_counters_back(fresh_db, monkeypatch)
         model_cache.pop(key, None)
 
 
+def test_failed_write_compensation_preserves_a_concurrent_retention_update(
+    fresh_db, monkeypatch
+):
+    """A failed write must undo only its own keys, not a committed purge.
+
+    Pre-fix a whole-entry restore rewound ``first_ts_epoch`` to a start that
+    named a deleted row and moved ``_scores_version`` backwards, so the range
+    memos advertised data retention had removed. The staged compare-and-restore
+    leaves the purge's start and memo version alone while counters, history and
+    the writer sequence still roll back.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    now = time.time()
+    key = "P::compensation"
+    model_cache.pop(key, None)
+    history = [_record(now - 3 * 3600), _record(now - 2 * 3600), _record(now - 60)]
+    model_cache[key] = make_cache_entry(
+        status="online", total_tests=8, total_success=8,
+        first_ts_epoch=now - 20 * 86400, recent_history=list(history),
+    )
+    with db._write_lock, db._write_transaction():
+        for ts in (now - 20 * 86400, now - 10 * 86400):
+            db._write_conn.execute(
+                db._INSERT_SQL, db._record_to_row(key, _record(ts))
+            )
+        for record in history:
+            db._write_conn.execute(db._INSERT_SQL, db._record_to_row(key, record))
+        db._write_conn.execute(
+            "INSERT INTO model_state (model_key, status, total_tests, total_success,"
+            " first_ts_epoch, archived, write_seq, updated_at)"
+            " VALUES (?, 'online', 8, 8, ?, 0, 0, ?)",
+            (key, now - 20 * 86400, now),
+        )
+    db.commit()
+
+    gate = asyncio.Event()
+
+    async def gated_failed_persist(*_args, **_kwargs):
+        await gate.wait()
+        return False
+
+    monkeypatch.setattr(db, "_persist_record", gated_failed_persist)
+
+    async def scenario():
+        task = asyncio.ensure_future(db.record_result_async(
+            key, _record(now, available=False, success=False), False, model_cache,
+        ))
+        await asyncio.sleep(0.05)
+        # Retention commits while the write is awaiting its durable outcome.
+        await asyncio.to_thread(db.delete_old_results, now - 15 * 86400)
+        purged = {
+            "first_ts_epoch": model_cache[key]["first_ts_epoch"],
+            "scores_version": model_cache[key]["_scores_version"],
+        }
+        gate.set()
+        await task
+        return purged
+
+    try:
+        purged = asyncio.run(scenario())
+        entry = model_cache[key]
+        assert purged["first_ts_epoch"] == pytest.approx(now - 10 * 86400)
+        assert purged["scores_version"] >= 1
+        assert entry["first_ts_epoch"] == pytest.approx(purged["first_ts_epoch"]), \
+            "the rollback reintroduced a start that names no surviving row"
+        assert entry["_scores_version"] >= purged["scores_version"], \
+            "the rollback moved the memo version backwards"
+        assert (entry["total_tests"], entry["total_success"]) == (8, 8)
+        assert entry["status"] == "online"
+        assert entry["_write_seq"] == 0
+        assert entry["recent_history"] == history, "the appended record survived the rollback"
+        assert entry["first_ts_epoch"] == pytest.approx(
+            db.get_all_model_states()[key]["first_ts_epoch"]
+        )
+    finally:
+        model_cache.pop(key, None)
+
+
 def test_close_refuses_reentrancy_and_bounds_a_wedged_writer(fresh_db, monkeypatch):
     """RLock let a lock-holding thread close mid-transaction and hang shutdown."""
     db._write_lock.acquire()
@@ -1507,13 +1724,13 @@ def test_retry_as_first_record_persists_a_real_first_ts(fresh_db, monkeypatch):
 def test_recreated_cache_entry_adopts_the_durable_state(fresh_db, monkeypatch):
     """A mid-process re-created entry must not freeze at write_seq 0.
 
-    ``_seed_write_seq`` consumes the startup snapshot once; an entry created
-    later (cache cleanup, reload, fixture) starts at 0 while its model_state row
-    can be far ahead. Restoring only the sequence would let the write through
-    but stamp the row with the recreated entry's lifetime counters (0 + 1) and
-    status ("unknown"), shrinking the recorded totals and losing the outage the
-    transition is measured from. The entry adopts the durable projection, and a
-    genuinely new model still starts at 0 and writes normally.
+    ``main._startup`` stamps ``_write_seq`` when it builds an entry; an entry
+    created later (cache cleanup, reload, fixture) has no marker and adopts its
+    durable row on the first write. Restoring only the sequence would let the
+    write through but stamp the row with the recreated entry's lifetime counters
+    (0 + 1) and status ("unknown"), shrinking the recorded totals and losing the
+    outage the transition is measured from. The entry adopts the durable
+    projection, and a genuinely new model still starts at 0 and writes normally.
     """
     monkeypatch.setattr(db, "write_batcher", None)
     reload_config()
@@ -1586,6 +1803,126 @@ def test_recreated_cache_entry_adopts_the_durable_state(fresh_db, monkeypatch):
     finally:
         model_cache.pop(key, None)
         model_cache.pop("Durability::brand-new", None)
+
+
+def test_unconsumed_startup_snapshot_entry_still_adopts(fresh_db, monkeypatch):
+    """A recreated entry adopts its row even when the startup snapshot is unused.
+
+    ``get_all_model_states()`` is not a side channel anymore: the startup
+    loader stamps ``_write_seq`` when it BUILDS the entry, and an entry without
+    that marker reads its durable row before writing. Pre-fix the global
+    snapshot was consumed exactly once, so a model popped and recreated (a
+    reload whose orphan purge failed, then re-added) wrote 1/0/"error" over
+    500/480/"degraded" and reset the outage start to now.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    now = time.time()
+    key = "Durability::unconsumed"
+    since = now - 3600
+    model_cache.pop(key, None)
+    with db._write_lock, db._write_transaction():
+        db._write_conn.execute(
+            "INSERT OR REPLACE INTO model_state (model_key, status, degraded_source, "
+            "degraded_since, uptime_pct, total_tests, total_success, first_ts_epoch, "
+            "archived, write_seq, updated_at) "
+            "VALUES (?, 'degraded', 'benchmark', ?, 96.0, 500, 480, ?, 0, 500, ?)",
+            (key, since, now - 10 * 86400, now),
+        )
+    db.commit()
+
+    assert db.get_all_model_states()[key]["write_seq"] == 500
+    model_cache.pop(key, None)
+    ensure_model(key)
+    assert "_write_seq" not in model_cache[key], "the entry must not claim a projection"
+
+    asyncio.run(db.record_result_async(
+        key, _record(now, available=False, success=False), False, model_cache,
+    ))
+
+    conn = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        stored = conn.execute(
+            "SELECT status, degraded_source, degraded_since, total_tests, "
+            "total_success, write_seq, first_ts_epoch "
+            "FROM model_state WHERE model_key = ?", (key,),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert stored[0] == "error"
+    assert stored[1] is None
+    assert stored[2] == pytest.approx(since), "the outage start was reset to now"
+    assert (stored[3], stored[4]) == (501, 480), "lifetime counters were overwritten"
+    assert stored[5] == 501
+    assert stored[6] == pytest.approx(now - 10 * 86400, abs=2)
+    model_cache.pop(key, None)
+
+
+def test_adoption_read_failure_fails_the_write_and_the_next_write_adopts(
+    fresh_db, monkeypatch
+):
+    """A read that cannot be established must fail the write, not report success.
+
+    Pre-fix the exception was logged and swallowed; the write staged 1/0,
+    reported a success tuple, and inserted its result row while the ordering
+    guard silently dropped every ``model_state`` update. The durable row froze
+    at 500/480 until the cache climbed past it. Now the read is retried once,
+    then the write fails before staging: no row and no cache claim; the next
+    write adopts 500 and lands 501/481.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    now = time.time()
+    key = "Durability::read-failure"
+    with db._write_lock, db._write_transaction():
+        db._write_conn.execute(
+            "INSERT INTO model_state (model_key, status, degraded_source, degraded_since, "
+            "total_tests, total_success, first_ts_epoch, archived, write_seq, updated_at) "
+            "VALUES (?, 'degraded', 'benchmark', ?, 500, 480, ?, 0, 500, ?)",
+            (key, now - 100, now - 9000, now),
+        )
+        db._write_conn.execute(db._INSERT_SQL, db._record_to_row(
+            key, _record(now - 50, available=True, success=True)))
+    db.commit()
+
+    model_cache.pop(key, None)
+    ensure_model(key)
+    calls = {"n": 0}
+    real_read = db.get_persisted_state
+
+    def broken_read(_key):
+        calls["n"] += 1
+        raise OSError("simulated read failure")
+
+    monkeypatch.setattr(db, "get_persisted_state", broken_read)
+    try:
+        out = asyncio.run(db.record_result_async(
+            key, _record(now, available=False, success=False), False, model_cache,
+        ))
+    finally:
+        monkeypatch.setattr(db, "get_persisted_state", real_read)
+
+    assert out == (None, None, None, None), f"write claimed success: {out}"
+    assert calls["n"] == 2, "the adoption read was not retried exactly once"
+    stored = db.get_all_model_states()[key]
+    assert (stored["total_tests"], stored["total_success"], stored["write_seq"]) == (
+        500, 480, 500,
+    ), "durable state changed without an adopted write"
+    assert model_cache[key].get("_write_seq", 0) == 0, \
+        "the cache kept a sequence the DB never accepted"
+    assert _table_count(fresh_db._db_path, "test_results") == 1, \
+        "a rejected result row was still inserted"
+
+    out = asyncio.run(db.record_result_async(
+        key, _record(now + 1, available=True, success=True), True, model_cache,
+    ))
+    assert out is not None
+    stored = db.get_all_model_states()[key]
+    assert (stored["total_tests"], stored["total_success"], stored["write_seq"]) == (
+        501, 481, 501,
+    ), "the next write did not adopt the durable 500"
+    assert _table_count(fresh_db._db_path, "test_results") == 2
+    model_cache.pop(key, None)
 
 
 def test_legacy_zero_first_ts_is_repaired_and_reloads_ranges(fresh_db):
@@ -1794,6 +2131,57 @@ def test_init_switches_paths_and_closes_the_previous_database(tmp_path):
         assert db.get_provider("OnlyInA") is None
     finally:
         db.close()
+
+
+def test_page_size_change_vacuums_once_and_reports_the_actual_value(tmp_path, caplog):
+    """A WAL database converges on the page size without a VACUUM per boot.
+
+    ``PRAGMA page_size`` and the ``VACUUM`` that applies it are both no-ops
+    while the file is in WAL mode, so the old code re-ran a no-op VACUUM and
+    logged the constant on every boot. The converging path gets one VACUUM on
+    a 4 KiB WAL file, and the startup line reports the size actually in use.
+    """
+    path = tmp_path / "pages.db"
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA page_size = 4096")
+        conn.execute("CREATE TABLE marker (x INTEGER NOT NULL)")
+        conn.execute("INSERT INTO marker VALUES (1)")
+        conn.commit()
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 4096
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        conn.close()
+
+    db.close()
+    try:
+        with caplog.at_level(logging.INFO, logger="modelwatcher"):
+            db.init(path)
+            assert db._write_conn.execute("PRAGMA page_size").fetchone()[0] == 16384
+            db.init(path)
+    finally:
+        db.close()
+
+    vacuum_logs = [
+        r for r in caplog.records
+        if "VACUUMed database to apply page_size" in r.getMessage()
+    ]
+    init_logs = [
+        r for r in caplog.records if "Database initialized" in r.getMessage()
+    ]
+    assert len(vacuum_logs) == 1, "a converged database must not be VACUUMed again"
+    assert len(init_logs) == 2
+    assert all("page_size=16384" in r.getMessage() for r in init_logs), \
+        "the startup line must report the actual page size"
+
+    conn = sqlite3.connect(str(path))
+    try:
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 16384
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("SELECT COUNT(*) FROM marker").fetchone()[0] == 1
+    finally:
+        conn.close()
 
 
 def test_read_conn_reports_a_connect_failure_not_an_unbound_local(monkeypatch, caplog):
@@ -2006,7 +2394,7 @@ def test_latest_audit_selection_reads_suites_once_per_model(fresh_db, monkeypatc
     """
     from backend import db_probe
 
-    payload = "x" * 40_000
+    payload = "x" * 4000
     models = 5
     history = 20
     for m in range(models):
@@ -2065,9 +2453,12 @@ def test_card_view_sql_metrics_are_derived_from_stats(fresh_db, monkeypatch):
     ))
     db.commit()
 
-    base = {"bucket_ts", "ts", "available_rate", "degraded_rate", "count"}
+    base = {"bucket_ts", "ts", "available_rate", "degraded_rate", "count",
+            "failure_count", "degraded_count"}
     for view, fields in stats.CARD_VIEW_METRICS.items():
         bucket = db.query_bucketed_history(key, 0.0, 3600.0, view=view)[0]
+        # The shared population fields (rates, count, exact marker counts) are
+        # not view metrics; everything else must come from the stats map.
         metrics = {
             key_.removesuffix("_band_low").removesuffix("_band_high")
             for key_ in bucket if key_ not in base
@@ -2345,3 +2736,262 @@ def test_null_archived_key_cannot_disable_all_retention(fresh_db):
         db_probe.delete_old_probe_results,
     ):
         assert "NOT_ARCHIVED_SQL" in inspect.getsource(fn)
+
+
+# ── A3-4/A3-5: one 4-column type index, declared by SCHEMA_SQL ─────────────
+
+
+def test_type_index_has_the_id_tiebreak_and_serves_both_plans(fresh_db):
+    """The per-type index must serve (ts_epoch DESC, id DESC), not fall back."""
+    for i in range(200):
+        fresh_db.insert_result("P::m", _record(1000.0 + i, test_type="benchmark"))
+        fresh_db.insert_result("P::m", _record(1000.0 + i * 0.5, test_type="health"))
+    fresh_db.commit()
+
+    assert fresh_db.type_index_columns(fresh_db._write_conn) == fresh_db.TYPE_INDEX_COLUMNS
+    assert fresh_db.type_index_matches(fresh_db._write_conn)
+
+    latest = fresh_db._write_conn.execute(
+        "EXPLAIN QUERY PLAN SELECT * FROM test_results "
+        "WHERE model_key = ? AND test_type = ? ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+        ("P::m", "benchmark"),
+    ).fetchall()
+    detail = " ".join(row[-1] for row in latest)
+    assert db.TYPE_INDEX_NAME in detail, detail
+    assert "TEMP B-TREE" not in detail.upper(), detail
+
+    page = fresh_db._write_conn.execute(
+        "EXPLAIN QUERY PLAN SELECT * FROM test_results "
+        "WHERE model_key = ? AND test_type = ? AND retry_attempt IS NULL AND ts_epoch >= ? "
+        "ORDER BY ts_epoch DESC, id DESC LIMIT 2000",
+        ("P::m", "benchmark", 0.0),
+    ).fetchall()
+    detail = " ".join(row[-1] for row in page)
+    assert db.TYPE_INDEX_NAME in detail, detail
+    assert "TEMP B-TREE" not in detail.upper(), detail
+
+
+def test_v37_type_index_migrates_to_the_tiebreak_shape(fresh_db, tmp_path):
+    """A database that recorded v37 (3-column index) converges on boot."""
+    for i in range(20):
+        fresh_db.insert_result("P::m", _record(1000.0 + i))
+    fresh_db.commit()
+    conn = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        conn.execute(f"DROP INDEX IF EXISTS {db.TYPE_INDEX_NAME}")
+        conn.execute(
+            "CREATE INDEX idx_results_model_type_ts ON test_results "
+            "(model_key, test_type, ts_epoch DESC)"
+        )
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 38")
+        conn.execute("ALTER TABLE model_state DROP COLUMN last_result_id")
+        conn.commit()
+        assert db.type_index_columns(conn) == (
+            ("model_key", 0), ("test_type", 0), ("ts_epoch", 1),
+        )
+    finally:
+        conn.close()
+
+    db.close()
+    db.init(fresh_db._db_path)
+    assert db.type_index_matches(db._write_conn)
+    conn = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        versions = {
+            row[0] for row in conn.execute("SELECT version FROM schema_migrations")
+        }
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(model_state)")}
+    finally:
+        conn.close()
+    assert {38, 39} <= versions
+    assert "last_result_id" in cols
+
+
+def test_generated_schema_indexes_match_a_booted_database(fresh_db, tmp_path):
+    """SCHEMA_SQL alone (the scale generator) must own the query indexes."""
+    generated = tmp_path / "generated.db"
+    conn = sqlite3.connect(str(generated))
+    try:
+        conn.executescript(db.SCHEMA_SQL)
+        db.drop_unused_indexes(conn)
+        db.ensure_type_index(conn)
+        conn.commit()
+        generated_indexes = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='test_results'"
+            )
+        }
+        # The generated file plans the per-type read with the type index.
+        for i in range(50):
+            conn.execute(
+                "INSERT INTO test_results (model_key, provider, ts_epoch, timestamp, "
+                "available, success, test_type) VALUES (?, ?, ?, ?, 1, 1, ?)",
+                ("P::m", "P", 1000.0 + i, "x", "benchmark"),
+            )
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM test_results "
+            "WHERE model_key = ? AND test_type = ? ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+            ("P::m", "benchmark"),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    booted = sqlite3.connect(str(fresh_db._db_path))
+    try:
+        booted_indexes = {
+            row[0] for row in booted.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='test_results'"
+            )
+        }
+    finally:
+        booted.close()
+    assert generated_indexes == booted_indexes
+    detail = " ".join(row[-1] for row in plan)
+    assert db.TYPE_INDEX_NAME in detail, detail
+
+
+def test_migrations_define_each_callable_exactly_once():
+    """Guard the duplicate-definition class (F811-class), independent of ruff."""
+    import ast
+    from pathlib import Path
+
+    source = Path(migrations.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    names = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)]
+    duplicates = {name for name in names if names.count(name) > 1}
+    assert duplicates == set(), duplicates
+    for _, _, fn in migrations._MIGRATIONS:
+        assert names.count(fn.__name__) == 1, fn.__name__
+    assert [version for version, _, _ in migrations._MIGRATIONS] == sorted(
+        version for version, _, _ in migrations._MIGRATIONS
+    )
+
+
+# ── A3-6: the replay watermark ─────────────────────────────────────────────
+
+
+def _watermark(model_key):
+    with db._ReadConn() as conn:
+        row = conn.execute(
+            "SELECT last_result_id FROM model_state WHERE model_key = ?", (model_key,)
+        ).fetchone()
+    return row["last_result_id"] if row else None
+
+
+def _latest_id(model_key):
+    with db._ReadConn() as conn:
+        row = conn.execute(
+            "SELECT id FROM test_results WHERE model_key = ? "
+            "ORDER BY ts_epoch DESC, id DESC LIMIT 1", (model_key,)
+        ).fetchone()
+    return row["id"] if row else None
+
+
+def test_write_watermark_matches_the_newest_result(fresh_db):
+    key = "Watermark::write"
+    model_cache[key] = make_cache_entry()
+    try:
+        for i in range(3):
+            asyncio.run(db.record_result_async(
+                key, _record(1000.0 + i), True, model_cache,
+            ))
+        assert _watermark(key) == _latest_id(key)
+        assert _watermark(key) is not None
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_reconcile_replays_only_models_whose_watermark_moved(fresh_db, monkeypatch):
+    """Trusted state stays; a corrupted/stale model is repaired on its own."""
+    now = time.time()
+    trusted = "Watermark::trusted"
+    stale = "Watermark::stale"
+    for i in range(30):
+        fresh_db.insert_result(trusted, _record(now - 3600 + i * 10))
+        fresh_db.insert_result(stale, _record(now - 3600 + i * 10))
+    fresh_db.commit()
+    fresh_db.reconcile_model_state()  # creates both rows + watermarks
+
+    # Corrupt one model's status and move only its watermark: exactly that
+    # model must be replayed. The trusted model keeps a marker status no
+    # replay could derive.
+    with fresh_db._write_lock, fresh_db._write_transaction():
+        fresh_db._write_conn.execute(
+            "UPDATE model_state SET status = 'degraded', last_result_id = 0 "
+            "WHERE model_key = ?", (stale,),
+        )
+        fresh_db._write_conn.execute(
+            "UPDATE model_state SET status = 'error' WHERE model_key = ?", (trusted,),
+        )
+
+    calls = []
+    real_read_conn = db._ReadConn
+
+    class _TracingConnection:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, params=()):
+            if "FROM test_results WHERE model_key = ? ORDER BY ts_epoch ASC, id ASC" in sql:
+                calls.append(params[0])
+            return self._conn.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    class _TracingReadConn:
+        def __enter__(self):
+            self._ctx = real_read_conn()
+            return _TracingConnection(self._ctx.__enter__())
+
+        def __exit__(self, *exc):
+            return self._ctx.__exit__(*exc)
+
+    monkeypatch.setattr(db, "_ReadConn", _TracingReadConn)
+    fresh_db.reconcile_model_state()
+
+    assert calls == [stale], calls
+    with fresh_db._ReadConn() as conn:
+        statuses = dict(conn.execute(
+            "SELECT model_key, status FROM model_state WHERE model_key IN (?, ?)",
+            (trusted, stale),
+        ).fetchall())
+    assert statuses[trusted] == "error", "a trusted model was replayed"
+    assert statuses[stale] == "online", "the flagged model was not repaired"
+
+
+def test_reconcile_full_flag_repairs_every_model(fresh_db):
+    key = "Watermark::full"
+    for i in range(5):
+        fresh_db.insert_result(key, _record(1000.0 + i))
+    fresh_db.commit()
+    fresh_db.reconcile_model_state()
+    with fresh_db._write_lock, fresh_db._write_transaction():
+        fresh_db._write_conn.execute(
+            "UPDATE model_state SET status = 'error' WHERE model_key = ?", (key,),
+        )
+    fresh_db.reconcile_model_state()  # watermark matches: trusted
+    with fresh_db._ReadConn() as conn:
+        assert conn.execute(
+            "SELECT status FROM model_state WHERE model_key = ?", (key,)
+        ).fetchone()[0] == "error"
+    fresh_db.reconcile_model_state(full=True)
+    with fresh_db._ReadConn() as conn:
+        assert conn.execute(
+            "SELECT status FROM model_state WHERE model_key = ?", (key,)
+        ).fetchone()[0] == "online"
+
+
+def test_reconcile_empty_uptime_window_is_none(fresh_db):
+    key = "Watermark::old"
+    old = time.time() - 10 * 86400
+    for i in range(5):
+        fresh_db.insert_result(key, _record(old + i))
+    fresh_db.commit()
+    fresh_db.reconcile_model_state()
+    with fresh_db._ReadConn() as conn:
+        row = conn.execute(
+            "SELECT uptime_pct, first_ts_epoch FROM model_state WHERE model_key = ?", (key,)
+        ).fetchone()
+    assert row["uptime_pct"] is None
+    assert row["first_ts_epoch"] == pytest.approx(old, abs=1)

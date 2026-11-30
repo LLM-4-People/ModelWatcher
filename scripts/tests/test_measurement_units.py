@@ -609,20 +609,21 @@ def _trend(direction, change, unit="pts"):
     "trends, direction, change",
     [
         # The reported defect: mean of signed deltas was +3.4 with a
-        # majority-vote degrading arrow. The median is -1.0 (degrading).
+        # majority-vote degrading arrow. The median is -1.0, below the
+        # 5-point threshold every model uses, so the aggregate has no trend
+        # and reads stable beside the median it reports.
         ([_trend("improving", 10.0), _trend("improving", 10.0),
           _trend("degrading", -1.0), _trend("degrading", -1.0),
-          _trend("degrading", -1.0)], "degrading", -1.0),
+          _trend("degrading", -1.0)], "stable", -1.0),
         ([_trend("improving", 1.0), _trend("improving", 2.0),
-          _trend("improving", 4.0)], "improving", 2.0),
+          _trend("improving", 4.0)], "stable", 2.0),
         ([_trend("degrading", -1.0), _trend("degrading", -3.0),
-          _trend("degrading", -5.0)], "degrading", -3.0),
+          _trend("degrading", -5.0)], "stable", -3.0),
         # A zero median is stable, and its signed change is zero.
         ([_trend("degrading", -2.0), _trend("improving", 2.0)], "stable", 0.0),
-        # Sub-unit deltas round to a zero integer change: direction is derived
-        # from the reported 0, not the raw negative median. Reporting
-        # "degrading" beside "0" was an arrow/number contradiction.
-        ([_trend("stable", -0.1), _trend("stable", -0.2)], "stable", 0.0),
+        # Sub-threshold deltas keep their 1-dp signed median: integer rounding
+        # printed a threshold-sized "5" for a 4.6 movement.
+        ([_trend("stable", -0.1), _trend("stable", -0.2)], "stable", -0.2),
     ],
 )
 def test_provider_signed_trend_is_the_median_and_agrees_with_its_arrow(
@@ -631,24 +632,28 @@ def test_provider_signed_trend_is_the_median_and_agrees_with_its_arrow(
     out = _median_trend(trends, signed=True)
     assert out["direction"] == direction
     assert out["change"] == change
-    # The one invariant the UI relies on: the arrow never contradicts the
-    # printed number.
-    expected_sign = 1 if out["direction"] == "improving" else (-1 if out["direction"] == "degrading" else 0)
-    actual_sign = (out["change"] > 0) - (out["change"] < 0)
-    assert actual_sign == expected_sign
+    # The invariant the UI relies on: a trend arrow needs a threshold-sized
+    # change on its side; a stable reading carries only a sub-threshold value.
+    if out["direction"] == "improving":
+        assert out["change"] >= 5.0
+    elif out["direction"] == "degrading":
+        assert out["change"] <= -5.0
+    else:
+        assert abs(out["change"]) < 5.0
 
 
 def test_provider_magnitude_trend_keeps_the_majority_direction_and_mean_size():
     """Reliability ships a distance, not a sign; it must stay magnitude-based."""
     out = _median_trend([
-        _trend("improving", 2.0),
-        _trend("improving", 4.0),
+        _trend("improving", 6.0),
+        _trend("improving", 8.0),
         _trend("degrading", 10.0),
     ], signed=False)
     assert out["direction"] == "improving"
-    # "pts" is an integer unit, so the mean magnitude keeps the existing
-    # integer display precision.
-    assert out["change"] == 5.0
+    # "pts" and "pp" print at one decimal (the frontend's trendDelta), so the
+    # mean magnitude keeps that precision instead of an integer that can cross
+    # the threshold on its own.
+    assert out["change"] == 8.0
 
 
 # ── Availability is reachability, not benchmark success ────────────────────
@@ -756,3 +761,153 @@ def test_reasoning_only_result_does_not_persist_as_an_outage(fresh_db):
         assert rows[0]["success"] is False
     finally:
         model_cache.pop(key, None)
+
+
+# ── A7-02: a health write owns R and the R trend too ───────────────────────
+
+
+def test_health_write_persists_reliability_and_its_trend(fresh_db):
+    """12 benchmarks + 30 failing health checks: R 14.3 on every face.
+
+    ``reliability_score`` and ``entry_trends`` used to be recomputed only in
+    the benchmark branch, so a health-only write moved the badge (live cache
+    read) while the persisted score, the WS arrow and ``model_state`` stayed
+    at the last benchmark's 100.0. The recompute now runs after the
+    type-specific branch in both write functions, over the all-check scope R
+    owns.
+    """
+    reload_config()
+    key = "P::health-r"
+    model_cache[key] = make_cache_entry()
+    now = time.time()
+    try:
+        async def write_benchmarks():
+            for i in range(12):
+                ts = now - 7200 + i * 300
+                await db.record_result_async(
+                    key,
+                    {
+                        "ts_epoch": ts,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+                        "test_type": "benchmark", "available": True, "success": True,
+                        "tps": 50.0, "ttft_ms": 100.0,
+                    },
+                    True, model_cache,
+                )
+
+        asyncio.run(write_benchmarks())
+        entry = model_cache[key]
+        assert entry["reliability_score"] == 100.0
+        cs_before = entry["trends"].get("consistency_score")
+        ss_before = entry["trends"].get("speed_score")
+
+        async def write_health():
+            for i in range(30):
+                ts = now - 1800 + i * 10
+                await db.record_result_async(
+                    key,
+                    {
+                        "ts_epoch": ts,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+                        "test_type": "health", "available": False, "success": False,
+                        "error": "connection refused",
+                    },
+                    False, model_cache,
+                )
+
+        started = time.perf_counter()
+        asyncio.run(write_health())
+        per_write_ms = (time.perf_counter() - started) * 1000 / 30
+
+        # Persisted and live values agree with the independent formula
+        # (12 available of 42 finals; no degraded checks).
+        assert entry["reliability_score"] == 14.3
+        assert cached_range_scores(entry)["reliability"] == 14.3
+        trend = entry["trends"]["reliability_score"]
+        assert trend["direction"] == "degrading"
+        assert trend["change"] == pytest.approx(19.4, abs=0.1)
+        assert trend["data_points"] == 11
+        # C/S describe benchmark windows only; the health writes cannot move
+        # them.
+        assert entry["trends"].get("consistency_score") == cs_before
+        assert entry["trends"].get("speed_score") == ss_before
+
+        with db._ReadConn() as conn:
+            row = conn.execute(
+                "SELECT reliability_score, trends_json FROM model_state WHERE model_key = ?",
+                (key,),
+            ).fetchone()
+        assert row["reliability_score"] == 14.3
+        assert '"reliability_score"' in (row["trends_json"] or "")
+        # Cost: the all-check recompute is bounded by recent_history; the
+        # recheck measured 0.14-0.62 ms, so a whole health write stays in the
+        # low-millisecond range.
+        assert per_write_ms < 25.0, per_write_ms
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_score_config_refresh_recomputes_and_persists(fresh_db):
+    """A threshold/weight change must invalidate the memos AND the persisted R."""
+    reload_config()
+    key = "P::score-config"
+    now = time.time()
+    history = [
+        {
+            "ts_epoch": now - 3000 + i * 60,
+            "test_type": "benchmark",
+            "available": i % 3 != 0,   # 20 of 30 available
+            "degraded": i % 6 == 0,    # 5 degraded
+            "tps": 50.0, "ttft_ms": 100.0,
+            "stall_count": 1, "raw_p99_itl_ms": 50.0,
+            "consistency_score": 80.0, "speed_score": 90.0,
+        }
+        for i in range(30)
+    ]
+    saved = dict(model_cache)
+    model_cache.clear()
+    model_cache[key] = make_cache_entry(recent_history=history, first_ts_epoch=history[0]["ts_epoch"])
+    # A state row so the persistence half is observable.
+    db.insert_result(key, {**history[-1], "timestamp": "x", "success": True})
+    db.upsert_model_state(key, {
+        "status": "degraded", "degraded_source": None, "uptime_pct": 66.7,
+        "total_tests": 30, "total_success": 20, "first_ts_epoch": history[0]["ts_epoch"],
+        "reliability_score": None, "trends_json": None, "write_seq": 1,
+    })
+    db.commit()
+    old_thresholds = c.color_thresholds
+    old_avail_w = c.scores_reliability_avail_weight
+    old_qual_w = c.scores_reliability_quality_weight
+    try:
+        entry = model_cache[key]
+        before = cached_range_scores(entry)
+        assert cached_card_buckets(entry) is not None
+        version_before = entry["_scores_version"]
+
+        c.color_thresholds = {
+            **old_thresholds,
+            "uptime": {**old_thresholds["uptime"], "thresholds": [100, 97, 92, 70, 0]},
+        }
+        c.scores_reliability_avail_weight = 0.5
+        c.scores_reliability_quality_weight = 0.5
+
+        assert db.refresh_score_caches() >= 1
+
+        assert entry["_scores_version"] > version_before
+        fresh = cached_range_scores(entry)
+        assert fresh == entry["_cached_scores"]
+        assert fresh["reliability"] != before["reliability"]
+        # The persisted face follows the same config in the same request.
+        with db._ReadConn() as conn:
+            stored = conn.execute(
+                "SELECT reliability_score, trends_json FROM model_state WHERE model_key = ?",
+                (key,),
+            ).fetchone()
+        assert stored["reliability_score"] == fresh["reliability"]
+        assert entry["trends"]["reliability_score"] == db.entry_trends(entry)["reliability_score"]
+    finally:
+        c.color_thresholds = old_thresholds
+        c.scores_reliability_avail_weight = old_avail_w
+        c.scores_reliability_quality_weight = old_qual_w
+        model_cache.clear()
+        model_cache.update(saved)

@@ -650,6 +650,36 @@ def _migration_write_seq(conn: sqlite3.Connection):
                      [("write_seq", "INTEGER NOT NULL DEFAULT 0")])
 
 
+def _migration_type_index_tiebreak(conn: sqlite3.Connection):
+    """Give the per-type index the ``id DESC`` cursor tiebreak.
+
+    v32 created ``(model_key, test_type, ts_epoch DESC)``; ``id`` was then the
+    ascending implicit rowid, so SQLite could not serve the history cursor
+    ``(ts_epoch DESC, id DESC)`` and fell back to the mixed index, reading every
+    row of the other test type. The end-state owner (``db.ensure_type_index``)
+    drops and recreates only when the shape differs, so a fresh database whose
+    SCHEMA_SQL already created the 4-column index is not rebuilt.
+    """
+    from backend import db as db_module
+
+    db_module.ensure_type_index(conn)
+
+
+def _migration_last_result_id(conn: sqlite3.Connection):
+    """Exact per-model replay watermark for the startup reconciler.
+
+    ``updated_at`` is a wall-clock heuristic that a same-second write or a
+    manual edit makes ambiguous. ``last_result_id`` is written in the same
+    transaction as the result row and its state upsert, so the reconciler can
+    trust the persisted status/degradation for a model whose watermark names
+    the newest result and replay only the models that actually changed. A
+    database migrated here has no watermark yet, so the first post-migration
+    boot reconciles every model once (the full-repair path), which is exactly
+    what the old unconditional replay did.
+    """
+    _migrate_columns(conn, "model_state", [("last_result_id", "INTEGER")])
+
+
 def _migration_drop_unused_indexes_final(conn: sqlite3.Connection):
     """Drop every index the query plans never choose.
 
@@ -774,6 +804,8 @@ _MIGRATIONS: list[tuple[int, str, object]] = [
     (35, "degraded_since",              _migration_degraded_since),
     (36, "write_seq",                   _migration_write_seq),
     (37, "drop_unused_indexes_final",   _migration_drop_unused_indexes_final),
+    (38, "type_index_tiebreak",         _migration_type_index_tiebreak),
+    (39, "last_result_id",              _migration_last_result_id),
 ]
 
 _LATEST_VERSION = _MIGRATIONS[-1][0]

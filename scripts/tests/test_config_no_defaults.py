@@ -234,6 +234,28 @@ def test_notifications_module_has_no_cooldown_literals():
     assert "c.notif_status_cooldown_seconds" in src
 
 
+# ── Archived-row retention is configured, not defaulted ─────────────────────
+# Archived models are exempt from retention_days, so their rows need their own
+# bound. A code fallback would silently choose a cutoff for every deployment
+# that never configured one; ``null`` (keep forever) is a decision that must be
+# written down in app.yaml.
+
+
+def test_archived_retention_days_is_configured_not_defaulted():
+    """The template owns the value and ``reload_config`` maps it onto ``c``."""
+    from backend import state as st
+    from backend.config import reload_config
+
+    cfg = _app_cfg()
+    assert "archived_retention_days" in cfg["metrics"], "the template must carry the setting"
+    assert cfg["metrics"]["archived_retention_days"] is None
+
+    reload_config()
+
+    assert "archived_retention_days" in vars(st.c), "reload_config() did not map the setting onto c"
+    assert st.c.archived_retention_days is None
+
+
 # ── audits.yaml follows the same fail-fast policy as app.yaml/models.yaml ────
 # Regression: a present-but-invalid audits file was caught by a broad
 # `except Exception`, logged, and downgraded to "audits disabled". A typo in

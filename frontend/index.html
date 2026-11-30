@@ -44,7 +44,6 @@
   [id^="chart-ph-"] { color: var(--color-text-muted); font-size: 11px; }
   @keyframes fade-in { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
   .fade-in { animation: fade-in .3s ease-out; }
-  .fade-in-once { animation: fade-in .3s ease-out forwards; }
   @keyframes border-angle { to { --border-angle: 360deg } }
   @keyframes pulse-dot { 0%,100%{opacity:1} 50%{opacity:.4} }
   .ws-dot-pulse { animation: pulse-dot 1.5s ease-in-out infinite; }
@@ -83,9 +82,6 @@
   @media (max-width: 639px) { .badge-caps { font-size: 10px; padding: 2px 6px; } .test-line { font-size: 10px; padding: 2px 6px; gap: 3px; } .last-ok { display: none; } }
   .score-sep { width: 1px; align-self: stretch; margin: 2px 1px; background: var(--color-border-default); }
   .score-trend { display: inline-block; min-width: 0.7em; font-size: 11px; margin-left: 1px; text-align: center; }
-  .score-trend:not(.text-text-muted) { animation: trend-breathe 1.8s ease-in-out infinite; }
-  @keyframes trend-breathe { 0%, 100% { opacity: 1; transform: translateY(0); } 40% { opacity: 0.6; transform: translateY(-1px); } 60% { opacity: 0.6; transform: translateY(1px); } }
-  @media (prefers-reduced-motion: reduce) { .score-trend { animation: none; } }
   .card-hover { box-shadow: var(--shadow-card); transition: transform .2s ease, box-shadow .2s ease; }
   @media (hover: hover) { .card-hover:hover { transform: translateY(-2px); box-shadow: var(--shadow-card-hover); position: relative; z-index: 10; } .card-hover:active { transform: translateY(-1px) scale(.985); } }
   @media (hover: none) { .card-hover:active { transform: scale(.98); box-shadow: var(--shadow-card-hover); } }
@@ -112,6 +108,15 @@
      The UA `auto` ring is a 1 px near-black line that is invisible on the
      panel's dark surface. The scrolling tier track keeps the shared inset rule
      below because its `overflow-x: auto` would clip an outside ring. */
+  /* Skip link: first focusable in <body>, off-screen until focused. Tokens
+     only - no new Tailwind utility that a stale compiled bundle would miss. */
+  .skip-link {
+    position: fixed; left: 8px; top: -64px; z-index: 200;
+    padding: 8px 12px; border-radius: 8px;
+    background: var(--color-selected-bg); color: var(--color-selected-text);
+    font-size: 13px; font-weight: 600; text-decoration: none;
+  }
+  .skip-link:focus { top: 8px; }
   [data-tip]:focus-visible, [data-tip-id]:focus-visible,
   #notif-panel :is(button, a, [role="button"]):not(.tier-seg-opt):focus-visible {
     outline: 2px solid var(--color-focus-ring);
@@ -171,6 +176,10 @@
     cursor: pointer; touch-action: manipulation;
   }
   .provider-header:hover { color: var(--color-text-secondary); }
+  /* The provider name is a real h2 (document outline); it must not add heading
+     margins or a second font size on top of the link's own type classes. */
+  .provider-heading { margin: 0; font: inherit; font-weight: inherit; min-width: 0; display: flex; align-items: center; }
+  .card-title { margin: 0; font: inherit; font-weight: inherit; min-width: 0; }
   .provider-toggle {
     background: transparent; border: none; padding: 2px;
     cursor: pointer; display: flex; align-items: center; justify-content: center;
@@ -243,7 +252,7 @@
     .card-hover, .card-hover:hover { transition: none; transform: none; }
     .date-range-popover, .chart-view-pill.range-changed { animation: none; }
     .ws-dot-pulse, .ws-dot-connecting { animation: none; }
-    .fade-in, .fade-in-once { animation: none; }
+    .fade-in { animation: none; }
     html.theme-transitioning,
     html.theme-transitioning *,
     html.theme-transitioning *::before,
@@ -274,7 +283,6 @@
     .load-more-btn { padding: 8px 12px; font-size: 12px; min-height: 32px; }
     .notif-link-btn { padding: 8px 0; }
     .toast-dismiss { padding: 6px; }
-    .cal-day { width: 38px; height: 38px; }
   }
   .hist-wrap { background: var(--color-raised); }
   .hist-window-notice { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; color: var(--color-text-muted); }
@@ -337,6 +345,8 @@
   .cal-nav { width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; border-radius: 6px; border: none; background: transparent; color: var(--color-text-muted); font-size: 18px; cursor: pointer; line-height: 1; }
   .cal-nav:hover { background: var(--color-overlay); color: var(--color-text-primary); }
   .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; text-align: center; }
+  .cal-row { display: contents; }
+  .cal-blank { display: block; }
   .cal-dow { font-size: 10px; color: var(--color-text-faint); padding: 2px 0; font-weight: 500; }
   .cal-day { position: relative; width: 30px; height: 30px; border: none; border-radius: 8px; background: transparent; color: var(--color-text-primary); font-size: 12px; cursor: pointer; display: flex; align-items: center; justify-content: center; margin: 0 auto; font-family: inherit; }
   .cal-day:hover { background: var(--color-overlay); }
@@ -348,6 +358,11 @@
   .cal-day.cal-range-start.cal-range-end { border-radius: 8px; }
   .cal-day.cal-range-start:hover, .cal-day.cal-range-end:hover { background: var(--color-selected-bg); color: var(--color-selected-text); }
   .cal-day.cal-in-range { background: var(--color-overlay); border-radius: 0; }
+  /* Mobile day size comes AFTER the base rule: the earlier override sat before
+     it at equal specificity and never applied (every viewport measured 30x30). */
+  @media (max-width: 639px) {
+    .cal-day { width: 38px; height: 38px; }
+  }
   @media (max-width: 639px) {
     @keyframes cal-in-mobile { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
   }
@@ -645,8 +660,7 @@
   }
   .notif-toggle:active { transform: scale(.95); }
   .notif-toggle:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }
-  .notif-toggle.on { background: var(--color-accent-500); }
-  .dark .notif-toggle.on { background: var(--color-accent-600); }
+  .notif-toggle.on { background: var(--color-toggle-on); }
   .notif-toggle::after {
     content: ''; position: absolute; top: 2px; left: 2px;
     width: 18px; height: 18px; border-radius: 50%; background: white;
@@ -947,11 +961,13 @@
 </head>
 <body class="bg-base text-text-primary min-h-screen">
 
+<a href="#provider-sections" class="skip-link">Skip to models</a>
+
 <header class="float-bar border-b border-border-default top-0">
   <div class="float-bar-inner">
     <div class="flex flex-col">
       <div class="flex items-center gap-3">
-        <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" alt="" class="app-logo w-8 h-8 rounded-lg" width="32" height="32"></a>
+        <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" id="repo-link" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" alt="" class="app-logo w-8 h-8 rounded-lg" width="32" height="32"></a>
         <a href="/" class="no-underline"><h1 class="text-lg font-semibold tracking-tight">__APP_NAME__</h1></a>
         <span id="ws-status" class="ml-2 inline-block w-2.5 h-2.5 rounded-full bg-warn-400" role="status" data-tip="ws_connecting" tabindex="0" aria-label="connecting"></span>
       </div>
@@ -983,7 +999,8 @@
   </div>
 </header>
 
-<div id="backend-down-banner" class="hidden bg-danger-700/20 border-b border-danger-700 text-center text-xs py-2">Server unreachable - retrying automatically</div>
+<div id="backend-status-live" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="backend-down-banner" class="hidden bg-danger-700/20 border-b border-danger-700 text-center text-xs py-2" aria-hidden="true"></div>
 
 <main class="w-full px-0 sm:px-6 pr-1.5 pb-2 pt-2">
 
@@ -1043,7 +1060,7 @@
       <button type="button" id="filter-clear" class="filter-clear">Clear all</button>
     </div>
   </div>
-  <div id="provider-sections">
+  <div id="provider-sections" tabindex="-1" role="region" aria-label="Models">
      <div id="skeleton"></div>
   </div>
   <div id="filter-empty" class="text-center py-14" role="status" hidden>

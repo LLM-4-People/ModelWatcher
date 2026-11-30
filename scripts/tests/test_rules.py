@@ -280,7 +280,8 @@ def test_bucket_and_limit_constants_have_one_owner():
         "MAX_PROVIDER_TEXT_LEN = 4096",
     ):
         assert declaration in state, declaration
-    assert "from backend.state import CARD_BUCKETS" in stats
+    # The constant must come from its owner (state), never a second module.
+    assert "from backend.state import (" in stats and "\n    CARD_BUCKETS,\n" in stats
     assert "from backend.http_utils import CARD_BUCKETS" not in stats
     assert 'compute_bucketed_history(bench, CARD_BUCKETS, "card", "all")' in stats
     assert "_bucket_params(min(bench_ts), max(bench_ts), CARD_BUCKETS)" in stats

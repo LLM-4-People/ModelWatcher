@@ -11,6 +11,8 @@ This guide covers deploying ModelWatcher with Docker Compose, including nginx re
   - [3. pull and run](#3-pull-and-run) - Start the container
   - [4. check status](#4-check-status) - Monitor startup
 - [Volume mounts](#volume-mounts) - Read-write config and data
+  - [The data/ directory must be owned by uid 1000](#the-data-directory-must-be-owned-by-uid-1000) - Bind-mount ownership prerequisite
+  - [Database backups and the live file](#database-backups-and-the-live-file) - WAL-safe copy and restore rules
 - [Environment variables](#environment-variables) - Server bind, API keys, overrides
   - [Changing environment variables](#changing-environment-variables) - Requires container recreate
   - [Required config keys and hot reload](#required-config-keys-and-hot-reload) - Add new required keys before pulling
@@ -126,6 +128,26 @@ sudo chown 1000:1000 data
 If you cannot chown the host directory (e.g. a root-squashed NFS share), run the
 container as a user that can write there with `user: "<uid>:<gid>"` in a compose
 override, and make the mount path writable by that uid instead.
+
+### Database backups and the live file
+
+`data/metrics.db` is a WAL-mode SQLite database with one writer process. Never
+open the live file with a second process (a shell `sqlite3`, a backup script, a
+second app instance): a direct client that renames or deletes the `-wal`/`-shm`
+pair leaves the running process holding the old files while new connections
+short-read through the stale shared-memory header, and the app then answers
+`SQLITE_IOERR "disk I/O error"` until it recovers. The server detects the
+replacement by file identity and heals itself (checkpoint, close every
+connection, reopen one fresh generation), but the safe workflow is not to
+replace the files at all:
+
+- take a consistent copy with SQLite's own mechanism — `VACUUM INTO '/path/copy.db'`
+  or the backup API from a process that opens the database read-only and closes
+  it promptly — rather than `cp` of a live `metrics.db` plus WAL;
+- stop the container before restoring a database file, and start it after;
+- keep uvicorn `--reload` to development hosts. A reload supervisor can open a
+  second writer against the same file, which is exactly the replacement the
+  guard has to recover from.
 
 ## Environment variables
 
@@ -322,6 +344,163 @@ docker compose -f compose.modelwatcher.yaml pull
 docker compose -f compose.modelwatcher.yaml up -d
 ```
 
+### Zero-touch updates (systemd timer)
+
+`scripts/deploy/update.sh` + `scripts/deploy/install.sh` turn the two commands
+above into a reversible host timer. Both shipped compose files set
+`stop_grace_period: 60s` (and the updater stops with the same `-t 60`), so the
+lifespan has time to drain the write batcher, close SQLite, and checkpoint the
+WAL before Docker escalates. The installer writes the units, enables the
+timer, and runs the first update synchronously (so the switch is visible) unless
+`--no-first-run` is passed. `OnActiveSec=2min` schedules the first tick two
+minutes after the timer is activated — not two minutes after boot — so
+installing on a host that has been up for hours still gets the delay
+`--no-first-run` promises. After that, `OnUnitActiveSec` repeats every
+`--interval` (default `5min`, 30 s jitter). Re-running the installer restarts
+the timer, so the two-minute delay is measured from that install rather than
+from an earlier activation. The timer is monotonic: there is no
+`OnCalendar` and no `Persistent=true`, so a tick missed while the host was down
+is not caught up; the next activation starts a fresh two-minute delay. Build
+mode only acts when `origin/main` has moved or the previous attempt did not
+finish; image mode pulls every tick and acts only when the image digest
+changes.
+
+```bash
+sudo scripts/deploy/install.sh \
+  --compose-file /path/to/compose.modelwatcher.yml \
+  --project jadorais \
+  --service modelwatcher
+```
+
+The service runs as the deploying user (with the `docker` group), not root, so
+git objects and build files keep their owner. No extra container and no
+`docker.sock` mount are involved. Every preflight command runs as that user with
+`sudo -H` (that user's `HOME`, not root's), `GIT_TERMINAL_PROMPT=0` and the
+askpass helpers disabled, under a 30 s timeout — a private remote therefore
+fails with an actionable credential message instead of waiting at a username
+prompt. The updater holds `.git/modelwatcher-update.lock` for its whole run; a
+second tick exits 0 with "another update is already running; skipping". The
+default lock is never in `/tmp`, and a pre-created symlink is refused rather
+than followed.
+
+What one tick does in build mode (the default), in order:
+
+1. Resolve the compose file read-only with `compose config --quiet`. A missing
+   `env_file`, an unreadable `.env`, or broken YAML exits 1 here, before any git
+   mutation.
+2. Fetch `origin/<branch>` (skipped under `MW_DRY_RUN=1`) and compare the
+   fetched commit with the success marker in
+   `.git/modelwatcher-update.deployed`. The marker is trusted only when `HEAD`
+   is also that commit: a local commit, a reset onto an unrelated commit, or a
+   rewritten origin is refused with `HEAD ... is not an ancestor of origin/...`
+   (exit 1, no restart) instead of being reported as already deployed. A failed
+   build or start leaves the marker behind, so the next tick retries.
+3. Refuse modified tracked files, even when the marker matches: with a bind
+   mount those edits are live, and with a build they were baked into the
+   running release. Config files are gitignored and never block it.
+4. CI gate. With a GitHub origin (or `--github-repo`), only a `success`
+   conclusion deploys. `cancelled`, `failure`, `timed_out`, `neutral`,
+   `skipped`, `action_required`, a missing run, a pending run, and an
+   unreadable API response all print "waiting for the next tick" and exit 0
+   without merging or building. The gate reads the GitHub Actions API
+   (`actions/workflows/<MW_CI_WORKFLOW>/runs?head_sha=<commit>&per_page=1`);
+   **a Gitea or other non-GitHub origin cannot provide it**, so the installer
+   detects that and disables the gate with a warning. `--no-ci-gate` disables
+   it explicitly.
+5. `git merge --ff-only`. An untracked file that the incoming commit would
+   overwrite fails the merge loudly; the marker stays behind and nothing is
+   built or restarted.
+6. `docker compose build`. A failure leaves the running container untouched.
+7. Snapshot the service's own running image (from `compose images -q <service>`
+   plus the container's `Config.Image`; `config --images` without a service
+   would pick the first service in the project). Stop with `-t 60` so the
+   lifespan drains the write batcher and closes SQLite (checkpointing the WAL),
+   then `up -d --no-deps --wait`. A stop failure is a warning, not a failed
+   update.
+8. On a failed start **or health check**, retag and restart the snapshot. With
+   no prior image the rollback is a logged no-op. The marker is written only
+   after a successful start and health check; a rollback keeps the previous
+   marker, so the next tick retries the release.
+
+The health URL defaults to `http://127.0.0.1:8080/livez`; `--health-url none`
+disables the check.
+
+#### Image mode (published image, no git)
+
+`--mode image` deploys the digest of the compose service's `image:` instead of a
+commit. The updater pulls on every tick, compares
+`docker image inspect --format '{{index .RepoDigests 0}}' <service image>` with
+the marker, and:
+
+- **unchanged digest** — logs `already deployed <digest>` and exits 0 without
+  stopping or recreating the container;
+- **changed digest** — snapshots the running image for rollback, stops with the
+  same 60 s grace, starts with `up --wait`, runs the health check, and writes the
+  digest to `.git/modelwatcher-update.deployed`.
+
+No `git fetch`, merge, dirty-tree, or CI check runs in this mode; the deployed
+identity is the image digest. `MW_BRANCH` must be `-` (the updater refuses a
+branch with a configuration error). The installer sets it automatically and
+warns if `--branch` is passed. A failed pull leaves the running container and
+marker untouched; a failed start or health check rolls back the previous image
+and keeps the old marker, so the next tick retries.
+
+Image mode requires a **registry-backed** identity: the service's `image:` must
+resolve after the pull to an image with a `RepoDigests` entry. A build-only
+service (no `image:`), a local-only tag whose inspect returns no `RepoDigests`,
+or a `docker compose pull` that reports `Skipped` / `No image to be pulled` is
+refused with exit 2 — naming the compose file and service — before anything is
+stopped, tagged, or started. A local build belongs in `--mode build`.
+
+The image must be rebuilt and republished for the `exec uvicorn` CMD fix. With
+`sh -c` as PID 1, `sh` does not forward SIGTERM, so Docker waits the full 60 s
+stop grace and sends SIGKILL; the lifespan never drains the write batcher,
+closes SQLite, or checkpoints the WAL. A container still running an image built
+before that change keeps hitting the 60 s SIGKILL until the new image is
+deployed. The current `Dockerfile` ends with
+`CMD ["sh", "-c", "exec uvicorn ..."]` and no `--reload`.
+
+```bash
+sudo scripts/deploy/install.sh \
+  --compose-file /path/to/compose.modelwatcher.yml \
+  --project jadorais \
+  --service modelwatcher \
+  --mode image
+```
+
+The compose service must use `image:` (not `build:`) and mount only the state it
+needs. The shipped `compose.modelwatcher.yaml` is the reference:
+
+```yaml
+services:
+  modelwatcher:
+    image: ghcr.io/llm-4-people/modelwatcher:latest
+    env_file: .env
+    volumes:
+      - "./config:/app/config:rw"
+      - "./data:/app/data:rw"
+```
+
+Do **not** bind-mount the whole checkout over `/app` in image mode: it would
+shadow the image's code with the (possibly older) checkout. Config and data are
+the only writable state. Use `latest` to follow every publish, or a `sha-*` tag
+to pin a release. The package is public, so an anonymous `docker pull` needs no
+registry credentials; image mode runs no git command, so a checkout without
+working git credentials is enough. The timer still runs from the checkout that
+holds the deploy scripts and the marker/lock (`.git/`).
+
+`MW_DRY_RUN=1` in either mode prints every mutating command with a `DRY-RUN:`
+prefix and performs no fetch, pull, merge, build, tag, stop, start, or health
+request. In build mode it reports on the already-fetched `origin/<branch>`
+(a dry run does not fetch; run `git fetch` first to preview an unpulled commit).
+`MW_FORCE=1` rebuilds/recreates even when the identity already matches.
+
+```bash
+journalctl -u modelwatcher-update.service -f     # logs
+systemctl disable --now modelwatcher-update.timer  # pause
+sudo scripts/deploy/install.sh --uninstall        # remove the units
+```
+
 ### Required config keys and hot reload
 
 `config/app.yaml` is validated as a whole and every key is required — the code
@@ -353,24 +532,9 @@ PY
 A missing or invalid key aborts startup with a message naming the key, so the
 failure is visible in the container logs rather than degrading silently.
 
-Recent releases added one required key, `metrics.write_batch_max_pending` (the
-hard cap for buffered plus in-flight SQLite writes, which must be `>=`
-`metrics.write_batch_max_buffer`), in round 5. Add it to a deployment's
-`config/app.yaml` before pulling a release that requires it (round 6 and later
-do).
+Recent releases added two required keys. Round 5 added `metrics.write_batch_max_pending` (the hard cap for buffered plus in-flight SQLite writes, which must be `>=` `metrics.write_batch_max_buffer`); round 8 adds `metrics.archived_retention_days`, the bound on archived-model history (`null` keeps it forever, which is the round-7 behavior, and a positive day count prunes it). Add both to a deployment's `config/app.yaml` before pulling a release that requires them.
 
-A schema migration runs inside `db.init()` at process start, so it does not
-apply on a hot reload: round 5's v35 (`model_state.degraded_since`) is additive
-and nullable, takes effect on the next server start, and startup derives the
-value for legacy NULL rows. Round 7 adds v36 (`model_state.write_seq`, the
-write-ordering guard) and v37 (`drop_unused_indexes_final`), and `db.init()`
-also enforces the unused-index end state (`db.UNUSED_INDEXES`) on every boot
-after migrations, so a database that once recreated `idx_results_provider_ts` or
-`idx_results_model_ts` converges without waiting for a new ledger version. The
-boot is intentionally fail-loud: if the `write_seq` column or a `DROP INDEX`
-cannot be applied (a read-only, locked, or corrupt database), the process
-refuses to start instead of running without the guard. Until the restart the
-new code runs against the older schema only as far as it explicitly does.
+A schema migration runs inside `db.init()` at process start, so it does not apply on a hot reload: the additive, nullable ones take effect on the next server start, and startup derives any legacy values. Round 5 added v35 (`model_state.degraded_since`). Round 7 added v36 (`model_state.write_seq`, the write-ordering guard) and v37 (`drop_unused_indexes_final`), and `db.init()` also enforces the unused-index end state (`db.UNUSED_INDEXES`) on every boot after migrations, so a database that once recreated `idx_results_provider_ts` or `idx_results_model_ts` converges without waiting for a new ledger version. Round 8 adds v38 (`type_index_tiebreak`, converging `idx_results_model_type_ts` on `(model_key, test_type, ts_epoch DESC, id DESC)`; `db.ensure_type_index()` re-checks the shape on every boot) and v39 (`last_result_id`, the nullable `model_state` watermark that lets startup trust a matching state row instead of replaying every retained row; the first boot after v39 replays once because every watermark is NULL). The boot is intentionally fail-loud: if the `write_seq` column or a `DROP INDEX`/index rebuild cannot be applied (a read-only, locked, or corrupt database), the process refuses to start instead of running without the guard. Until the restart the new code runs against the older schema only as far as it explicitly does.
 
 ### Image tags
 
@@ -382,17 +546,19 @@ otherwise), not from the default-branch head at run time, and applies
 | Trigger | Tags pushed |
 |---------|-------------|
 | CI success on `main` (`workflow_run`) **and that commit is still the remote `main` head** | `latest`, `sha-<commit>` |
-| `v*.*.*` release tag push | `<tag>` (e.g. `v1.4.0`), `sha-<commit>` |
+| `v*.*.*` release tag push, after `release.yml` runs the full CI workflow | `<tag>` (e.g. `v1.4.0`), `sha-<commit>` |
 | manual dispatch on `refs/heads/main` at the current head | `latest`, `sha-<commit>` |
 | manual dispatch on any other ref, or a stale CI re-run | `sha-<commit>` (plus `<tag>` for a tag ref) |
 
 `latest` is pushed only when the ref is exactly `refs/heads/main` *and*
 `SOURCE_SHA` equals the current remote `main` head; otherwise the run still
 publishes its `sha-` tag and records the skipped `latest` in the job summary, so
-a re-run of an old CI run can never move `latest` backwards. Release-tag builds
-and manual dispatches do not wait for CI. Tag pushes bypass CI by design, so a
-release tag must be cut from a commit whose CI run is already green - verify the
-run for that SHA on the Actions tab before tagging. Pin a deployment with
+a re-run of an old CI run can never move `latest` backwards. A tag push triggers
+`.github/workflows/release.yml`, whose `verify` job calls the same CI workflow a
+`main` push runs; the GitHub release and the image publish (through the reusable
+`docker-publish.yml`) wait for it, so a tag cannot publish without the
+python/lock/CSS checks. A manual dispatch remains an operator-controlled
+rebuild and does not wait for CI. Pin a deployment with
 `image: ghcr.io/llm-4-people/modelwatcher:v1.4.0` or a `sha-<commit>` tag when
 you need the exact tested commit.
 
@@ -413,7 +579,7 @@ cp compose.modelwatcher.build.yaml compose.modelwatcher.yaml
 docker compose -f compose.modelwatcher.yaml up -d --build
 ```
 
-The build-based compose mounts the full source tree read-only and enables uvicorn `--reload` for backend code changes. Config changes in `./config/` are hot-reloaded by `watchfiles` without container restart.
+The build-based compose is for development: it mounts the full source tree read-only and enables uvicorn `--reload` for backend code changes (development only — the published image has no `--reload`). Config changes in `./config/` are hot-reloaded by `watchfiles` without container restart.
 
 ## Running without Docker (bare metal)
 

@@ -6,9 +6,20 @@ import { logError, logDebug, logWarn, logInfo, logTag } from './utils.js';
 
 const _FAIL_THRESHOLD = 3;
 
+// The live region is always rendered (visually hidden), and only its text
+// changes on the transition: a status region that is display:none at load and
+// becomes visible with the message is not reliably announced.
+const _DOWN_BANNER_TEXT = 'Server unreachable - retrying automatically';
+
 function _updateBackendUI() {
   const banner = document.getElementById('backend-down-banner');
-  if (banner) banner.classList.toggle('hidden', !state._backendDown);
+  const live = document.getElementById('backend-status-live');
+  const text = state._backendDown ? _DOWN_BANNER_TEXT : '';
+  if (banner) {
+    banner.classList.toggle('hidden', !state._backendDown);
+    if (banner.textContent !== text) banner.textContent = text;
+  }
+  if (live && live.textContent !== text) live.textContent = text;
   if (state._backendDown) {
     const dot = document.getElementById('ws-status');
     if (dot) {

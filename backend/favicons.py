@@ -27,13 +27,20 @@ import httpx
 
 import backend.db as db
 import backend.state as st
-from backend.security import single_line
+from backend.security import bound_provider_text, safe_url, single_line
 
 FAVICON_DIR = st.DATA_DIR / "favicons"
 FAVICON_DIR.mkdir(exist_ok=True)
 
 _MAX_ICON_BYTES = 500_000
 _MAX_HTML_BYTES = 500_000
+# Decoded pixel ceiling, checked from the header before `convert`. The deployed
+# container limit is 512 MB and Pillow's own MAX_IMAGE_PIXELS (89M px) is far too
+# generous: a 202 KB 8000×8000 PNG peaked at +732 MB, i.e. an OOM kill.
+_MAX_ICON_PIXELS = 4_000_000
+# Stored-SVG ceiling (A3-7). The download cap is a different fact: a 460 KB SVG
+# fit under _MAX_ICON_BYTES and became a ~614 KB data URI in every response.
+_MAX_STORED_SVG_BYTES = 64 * 1024
 _FETCH_TIMEOUT = 15
 _CONCURRENCY = 2
 _LOGO_SIZE = 32
@@ -302,26 +309,43 @@ def _is_svg(content: bytes) -> bool:
 
 
 def _process_raster(content: bytes) -> bytes | None:
-    """Composite a raster icon onto white matte, resize to 32×32, export PNG.
+    """Composite a raster icon onto a white matte, resize to 32×32, export PNG.
 
-    Returns None if Pillow is unavailable or processing fails.
+    The pixel count is checked from the header before ``convert``: decoding is
+    what allocates, so a cap afterwards is too late. Every caller runs this in
+    ``asyncio.to_thread`` (a large allowed icon otherwise stalls the loop).
     """
     if not st.pillow_available:
         return None
+    img = None
     try:
-        img = st.Image.open(BytesIO(content))
-        img = img.convert("RGBA")
+        with st.Image.open(BytesIO(content)) as src:
+            width, height = src.size
+            if width * height > _MAX_ICON_PIXELS:
+                st.log.info("Favicon: raster rejected (%dx%d pixels, limit %d)",
+                            width, height, _MAX_ICON_PIXELS)
+                return None
+            img = src.convert("RGBA")
         bg = st.Image.new("RGBA", img.size, (*_MATTE_COLOR, 255))
         bg.paste(img, mask=img.split()[3])
+        img.close()
         img = bg
         if img.size != (_LOGO_SIZE, _LOGO_SIZE):
-            img = img.resize((_LOGO_SIZE, _LOGO_SIZE), st.Image.LANCZOS)
+            resized = img.resize((_LOGO_SIZE, _LOGO_SIZE), st.Image.LANCZOS)
+            img.close()
+            img = resized
         buf = BytesIO()
         img.save(buf, "PNG", optimize=True)
         return buf.getvalue()
+    except st.Image.DecompressionBombError as e:
+        st.log.info("Favicon: raster rejected as a decompression bomb (%s)", type(e).__name__)
+        return None
     except Exception as e:
         st.log_error("Favicon: raster processing failed", e)
         return None
+    finally:
+        if img is not None:
+            img.close()
 
 
 def _process_svg(content: bytes) -> bytes:
@@ -362,7 +386,7 @@ def _icon_priority(tag: str, href: str) -> int:
             # loses its ranking hint, not favicon detection.
             st.log.debug(
                 "Favicon: malformed icon sizes attribute (href path %s)",
-                single_line((urlparse(href).path or "?")[:120]),
+                safe_url(urlparse(href).path or "?"),
             )
     if ext in (".png", ".webp"):
         return 50
@@ -370,12 +394,10 @@ def _icon_priority(tag: str, href: str) -> int:
 
 
 def _extract_title(html: str) -> str | None:
-    """Extract and clean the <title> text from HTML.
+    """Extract the <title> text, unescaped and under the provider-text rule.
 
-    Unescapes HTML entities, strips whitespace, and bounds the result at
-    metadata ingestion: a provider page can ship a 400 KB ``<title>``, and the
-    stored value is served to every dashboard client through /api/providers.
-    Returns None if missing or empty.
+    Bounding alone was not enough: Cc/Cf/Zl/Zp characters (ESC, bidi overrides,
+    U+2028) survived into stored and served text. Returns None if empty.
     """
     m = _TITLE_RE.search(html)
     if not m:
@@ -384,7 +406,7 @@ def _extract_title(html: str) -> str | None:
     title = unescape(m.group(1)).strip()
     if not title:
         return None
-    return title[:st.MAX_PROVIDER_TEXT_LEN]
+    return bound_provider_text(title, st.MAX_PROVIDER_TEXT_LEN) or None
 
 
 def _extract_icon_url(html: str, base_url: str) -> str | None:
@@ -473,7 +495,7 @@ async def _fetch_bounded(client, url: str, allowed_hosts, timeout, max_bytes: in
     for _hop in range(_MAX_REDIRECTS + 1):
         addresses, reason = await asyncio.to_thread(_outbound_addresses, current, allowed_hosts)
         if reason:
-            st.log.debug("Favicon: refused %s - %s", single_line(current), single_line(reason))
+            st.log.debug("Favicon: refused %s - %s", safe_url(current), single_line(reason))
             return None, reason
         host = _ascii_host(urlparse(current).hostname or "")
         result, reason = await _request_pinned(client, current, host, addresses,
@@ -505,7 +527,7 @@ async def _fetch_homepage(client: httpx.AsyncClient, domain: str, timeout: httpx
         resp, reason = await _fetch_bounded(client, domain, allowed_hosts, timeout, _MAX_HTML_BYTES,
                                             headers={"Accept": "text/html"})
         if resp is None:
-            st.log.debug("Favicon: homepage %s refused - %s", single_line(domain), single_line(reason or ""))
+            st.log.debug("Favicon: homepage %s refused - %s", safe_url(domain), single_line(reason or ""))
             return None, None
         if resp.status_code != 200:
             return None, None
@@ -514,7 +536,7 @@ async def _fetch_homepage(client: httpx.AsyncClient, domain: str, timeout: httpx
             return None, None
         return resp.content.decode("utf-8", errors="replace"), resp.url
     except Exception as e:
-        st.log_error(f"Favicon: homepage fetch failed for {single_line(domain)}", e)
+        st.log_error(f"Favicon: homepage fetch failed for {safe_url(domain)}", e)
         return None, None
 
 
@@ -597,7 +619,7 @@ async def _fetch_icon(client: httpx.AsyncClient, domain: str, timeout: httpx.Tim
             if resp is not None and _looks_like_icon(resp):
                 return resp, icon_url, title
             st.log.debug("Favicon: %s - HTML <link rel=icon> %s not usable (%s)",
-                         provider_name, single_line(icon_url),
+                         provider_name, safe_url(icon_url),
                          _icon_rejection_detail(resp, reason))
 
     # Fall back to the standard /favicon.ico convention
@@ -723,17 +745,24 @@ async def fetch_provider_favicon(provider_name: str, base_url: str) -> str | Non
         filepath = None
         if is_svg:
             processed = _process_svg(content)
+            if len(processed) > _MAX_STORED_SVG_BYTES:
+                st.log.info("Favicon: %s SVG too large to store (%d bytes, limit %d)", provider_name,
+                            len(processed), _MAX_STORED_SVG_BYTES)
+                await _save_title(provider_name, base_url, title, mark_fetched=True)
+                return None
             filepath = _favicon_path(slug, ".svg")
             filepath.write_bytes(processed)
             st.log.debug("Favicon: saved %s (svg, %d bytes)%s", provider_name, len(processed),
-                         "" if icon_url == f"{domain}/favicon.ico" else f" [from {single_line(icon_url or '')}]")
+                         "" if icon_url == f"{domain}/favicon.ico" else f" [from {safe_url(icon_url or '')}]")
         else:
-            processed = _process_raster(content)
+            # Decode/downscale off the event loop: a 4000×4000 icon took 0.29 s
+            # of synchronous Pillow work, which froze every dashboard update.
+            processed = await asyncio.to_thread(_process_raster, content)
             if processed:
                 filepath = _favicon_path(slug, ".png")
                 filepath.write_bytes(processed)
                 st.log.debug("Favicon: saved %s (png, %d→%d bytes)%s", provider_name, len(content), len(processed),
-                             "" if icon_url == f"{domain}/favicon.ico" else f" [from {single_line(icon_url or '')}]")
+                             "" if icon_url == f"{domain}/favicon.ico" else f" [from {safe_url(icon_url or '')}]")
             else:
                 st.log.warning("Favicon: %s - Pillow unavailable or processing failed, skipping", provider_name)
                 await _save_title(provider_name, base_url, title, mark_fetched=True)

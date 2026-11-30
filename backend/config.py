@@ -139,6 +139,15 @@ def reload_config(log_changes: bool = False) -> dict:
     # Snapshot current values for change detection
     old_c = {k: v for k, v in c.__dict__.items() if not k.startswith("_")} if log_changes else None
     old_recent_history_seconds = getattr(c, 'recent_history_seconds', None)
+    # Every input that decides a cached score answer: the thresholds and the
+    # weight maps/weights. Captured before the mutation below.
+    old_score_config = (
+        getattr(c, "color_thresholds", None),
+        getattr(c, "scores_consistency_weights", None),
+        getattr(c, "scores_speed_weights", None),
+        getattr(c, "scores_reliability_avail_weight", None),
+        getattr(c, "scores_reliability_quality_weight", None),
+    )
     old_model_ids = {e["id"] for e in model_registry} if model_registry else set()
     old_model_names = {e["id"]: e["name"] for e in model_registry} if model_registry else {}
     old_provider_names = {e.get("name") for e in models_cfg.get("providers", [])} if models_cfg else set()
@@ -244,6 +253,8 @@ def reload_config(log_changes: bool = False) -> dict:
     c.probe_max_tokens = probe_cfg["max_tokens"]
 
     c.retention_days = metrics_cfg["retention_days"]
+    # Days to keep an archived model's rows; None keeps them forever.
+    c.archived_retention_days = metrics_cfg["archived_retention_days"]
     c.uptime_window = metrics_cfg["uptime_window"]
     rh_cfg = metrics_cfg["recent_history"]
     c.recent_history_seconds = parse_duration(rh_cfg)
@@ -394,28 +405,11 @@ def reload_config(log_changes: bool = False) -> dict:
         if log_changes or not old_model_ids:
             log.info("Cleaned up metrics for removed models: %s", stale)
 
-    # Invalidate per-model score caches when history retention changes
-    if c.recent_history_seconds != old_recent_history_seconds and model_cache:
-        from backend.db import _effective_history_cap
-        from backend.stats import entry_trends
-        cap = _effective_history_cap()
-        cutoff = time.time() - c.recent_history_seconds
-        for entry in model_cache.values():
-            entry["_scores_version"] = entry.get("_scores_version", 0) + 1
-            entry["_cached_scores"] = None
-            rh = entry.get("recent_history")
-            if rh:
-                if cap and len(rh) > cap:
-                    rh = rh[-cap:]
-                # Trim records older than the configured window
-                rh = [r for r in rh if (r.get("ts_epoch") or r.get("_ts_epoch") or 0) >= cutoff]
-                entry["recent_history"] = rh
-                # Recompute trends from the trimmed history with the same
-                # all-check R scope the write path uses.
-                new_trends = entry_trends(entry)
-                if new_trends is not None:
-                    entry["trends"] = new_trends
-        st.invalidate_metrics_cache()
+    # A score-config change (color thresholds or score weights) and a
+    # retention-window change both invalidate answers computed from the old
+    # settings; the helper owns every entry refresh, the durable write and the
+    # one collection-cache invalidation.
+    _refresh_cached_analysis(old_score_config, old_recent_history_seconds)
 
     if log_changes:
         parts = []
@@ -443,6 +437,55 @@ def reload_config(log_changes: bool = False) -> dict:
 
     current_provider_names = {e.get("name") for e in models_cfg.get("providers", [])}
     return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys}
+
+
+def _refresh_cached_analysis(old_score_config: tuple, old_recent_history_seconds) -> None:
+    """Refresh cached scores after a score-config or retention-window change.
+
+    ``reload_config()`` calls this once, after the new document is applied.
+    Both branches share ``stats.refresh_entry_analysis`` (the one per-entry
+    owner); this function only owns the retention trim, the durable half
+    (``persist_trends``) and the single collection-cache invalidation. A
+    reload that changes neither input touches no memo, and an invalid document
+    never reaches here because validation runs before any mutation.
+    """
+    now = time.time()
+    old_thresholds, old_consistency, old_speed, old_avail, old_quality = old_score_config
+    score_config_changed = (
+        c.color_thresholds != old_thresholds
+        or c.scores_consistency_weights != old_consistency
+        or c.scores_speed_weights != old_speed
+        or c.scores_reliability_avail_weight != old_avail
+        or c.scores_reliability_quality_weight != old_quality
+    )
+    history_window_changed = c.recent_history_seconds != old_recent_history_seconds
+    if not (score_config_changed or history_window_changed) or not model_cache:
+        return
+    from backend.db import _effective_history_cap, _serialize_trends, persist_trends
+    from backend.stats import refresh_entry_analysis
+
+    cap = _effective_history_cap() if history_window_changed else None
+    cutoff = now - c.recent_history_seconds
+    trends_map: dict[str, str] = {}
+    reliability_map: dict[str, float] = {}
+    for model_key, entry in list(model_cache.items()):
+        if history_window_changed:
+            rh = entry.get("recent_history")
+            if rh:
+                if cap and len(rh) > cap:
+                    rh = rh[-cap:]
+                # Trim records older than the configured window.
+                rh = [r for r in rh
+                      if (r.get("ts_epoch") or r.get("_ts_epoch") or 0) >= cutoff]
+                entry["recent_history"] = rh
+        refresh_entry_analysis(entry)
+        serialized = _serialize_trends(entry.get("trends"))
+        if serialized is not None:
+            trends_map[model_key] = serialized
+        if entry.get("reliability_score") is not None:
+            reliability_map[model_key] = entry["reliability_score"]
+    persist_trends(trends_map, reliability_map)
+    st.invalidate_metrics_cache()
 
 
 def _yaml_filter(change: Change, path: str) -> bool:

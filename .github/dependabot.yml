@@ -9,6 +9,9 @@ updates:
         patterns:
           - "*"
 
+  # Dependabot changes requirements.txt only. requirements.lock is generated,
+  # so a human must run scripts/util/regen_requirements_lock.py in the same
+  # pull request or the CI lock job stays red.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:

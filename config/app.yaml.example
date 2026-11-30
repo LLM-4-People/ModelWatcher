@@ -94,6 +94,10 @@ testing:
 metrics:
   # How many days of test results to retain in SQLite (older results are deleted periodically by cleanup_interval)
   retention_days: 90
+  # How many days to keep an archived model's test results. Archived models are
+  # exempt from retention_days, so this is the only bound on their rows.
+  # null = keep archived rows forever (the pre-pruning behaviour).
+  archived_retention_days: null
   # Uptime calculation window in seconds
   uptime_window: 86400  # 24 hours
   # Duration of recent_history kept in memory (number + s/m/h/d/w/mo, e.g. 2h, 3d, 1w, 1mo)

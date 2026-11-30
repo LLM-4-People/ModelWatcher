@@ -16,7 +16,7 @@ import math
 import time
 
 import backend.state as st
-from backend.security import safe_url
+from backend.security import bound_provider_text, safe_url
 from backend.state import MAX_PROBE_META_LEN, log_error, parse_fingerprint
 
 _VISION_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAIAAACRXR/mAAACh0lEQVR4nO2WPWvyUBSAb8TFoVWKtGNHhYJCSmoMWCxqBd0cRIqCP8AWRUQcXEs7ZOwg/gJRQXAKloKD34KKdLFUEBdXP7CI2vMOF0KhCl544X2H+0znnHvPzZPkBMIAAPr/UPxrgd1QLRKoFglUiwSqRQLVImGHlkql8nq9cur3+1UqFUIoGAxms1lcNBqNkUgEx+FwOJfL+Xw+q9VqtVoFQdBqtQghSZI8Hg/e8/7+fnV1td1uD/WCX6jVaoPBsNlsAOD7+5vnebVaDQCpVCoWiwHAbDZjWdZsNuP9PM9PJhO5PZ1OJ5NJHLvd7nK5DAAOh6NWq/2+1j52v0SWZVutFkKo2+0aDAZcFASh3W4jhOr1usvlWi6Xq9VqvV4vl8uzszP5Jl9eXkKhEE5FUYzH4/l8/vz8nOf5Qx/VvtlyOp2SJCGEJElyOp24eHFxMRwOAaBarVoslsvLy06n0+12OY6TG4vFIsdxp6enONXpdCaTKRKJPD09He60V+v29vb19RUh9Pb2ZrfbcZFhGL1ePxgMms2m2WwWBKFerzcajevra7lRFMVoNPrzqNlsplQqF4vFX9A6OTlRKBTj8RghdHx8LNcFQWg2m19fX0dHR7KWxWLBq41GQ6PR6HQ6eX+lUplOp6lU6uHhgUhr98gDwOPjYyAQeH5+lisAUCqVbDbb/f09/hpYlr25uZEbPR4PHnDMer3mOO7z8xMvFQqFw0d+r1av12MYpt/v/9Saz+dKpTKTyeDU7Xbf3d3h+OPjg+f5n+eIophIJHA8Go30ev1isThQiwH6L384VIsEqkUC1SKBapFAtUigWiRQLRKoFglUiwSqRQLVIoFqkUC1SKBaJPwBQwUAFsynccUAAAAASUVORK5CYII="
@@ -100,13 +100,33 @@ def _provider_for(model_key: str) -> dict | None:
 
 
 async def _probe_request(client, url: str, headers: dict, body: dict, timeout: float) -> tuple[dict | None, int | None]:
+    """Send one probe request and read its body under the shared byte cap.
+
+    The response is streamed through ``state.read_capped_body``: a non-streaming
+    ``client.post()`` buffered whatever a provider sent (64 MB of body cost
+    +128 MB of resident memory, and three overlapping probes are an OOM risk
+    under the deployed 512 MB limit). A body over the cap, invalid JSON, or
+    undecodable bytes is a failed probe with a returned status, so the caller
+    records an ordinary failure and the schedule advances.
+    """
+    status = None
     try:
-        resp = await client.post(url, headers=headers, json=body, timeout=timeout)
-        if resp.status_code == 200:
-            return resp.json(), 200
-        return None, resp.status_code
+        async with client.stream("POST", url, headers=headers, json=body, timeout=timeout) as resp:
+            status = resp.status_code
+            if status != 200:
+                return None, status
+            raw = await st.read_capped_body(resp, st.MAX_METADATA_BODY_BYTES)
+        return json.loads(raw), status
     except asyncio.CancelledError:
         raise
+    except st.BodyTooLargeError as e:
+        log_error(f"Probe response too large for {safe_url(url)}", e)
+        return None, status
+    except (ValueError, TypeError) as e:
+        # ValueError covers invalid JSON and undecodable UTF-8 in a 200 body:
+        # the provider answered with something this parser cannot read.
+        log_error(f"Probe response unreadable for {safe_url(url)}", e)
+        return None, status
     except Exception as e:
         log_error(f"Probe request failed for {safe_url(url)}", e)
         return None, None
@@ -160,8 +180,14 @@ def _reasoning_tokens_observed(value: object) -> bool:
 
 
 def _cap_meta(value: str) -> str:
-    """Bound one provider-controlled metadata string at extraction time."""
-    return value[:MAX_PROBE_META_LEN]
+    """Bound and sanitize one provider-controlled metadata string at extraction.
+
+    The stored value is served on every history response and is also logged by
+    the scheduler, so the same single-line rule applies at both sinks: a
+    newline, ESC, U+2028, or lone surrogate cannot forge a record or make the
+    value unstorable.
+    """
+    return bound_provider_text(value, MAX_PROBE_META_LEN)
 
 
 def _response_exposes_reasoning_fields(resp: dict, is_anthropic: bool) -> bool:

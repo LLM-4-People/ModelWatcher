@@ -248,10 +248,18 @@ def _validate_metrics_section(metrics: dict) -> None:
         "min_data_points_trend", "history_query_limit", "provider_fetch_ttl",
         "cleanup_interval",
         "write_batch_interval", "write_batch_max_buffer", "write_batch_max_pending",
+        "archived_retention_days",
     ):
         if key not in metrics:
             raise ValueError(f"app.yaml: metrics.{key} is required")
     _validate_int("metrics.retention_days", metrics["retention_days"], min_value=1)
+    # Archived models are exempt from retention_days, so this is the only bound
+    # on their rows. ``null`` is the sole opt-out (keep them forever); any other
+    # value is a positive number of days. Zero/negative would delete the row the
+    # archive just preserved, so they are rejected rather than clamped.
+    archived_days = metrics["archived_retention_days"]
+    if archived_days is not None:
+        _validate_number("metrics.archived_retention_days", archived_days, min_value=0, inclusive=False)
     _validate_number("metrics.uptime_window", metrics["uptime_window"], min_value=0, inclusive=False)
     _validate_int("metrics.min_data_points_score", metrics["min_data_points_score"], min_value=1)
     _validate_int("metrics.min_data_points_trend", metrics["min_data_points_trend"], min_value=1)
@@ -618,11 +626,22 @@ def _validate_provider_name(idx: int, name: str) -> None:
 
     A provider name is a filename stem and a wire-protocol token: it is used
     in the comma-separated ``?providers=`` filter and in the favicon cache
-    filename. Rejecting here (instead of rewriting) keeps the configured name,
-    the model keys, and the cache identity identical.
+    filename. Every model key is ``provider + "::" + model_id``, so the name is
+    also one half of a primary key. Rejecting here (instead of rewriting) keeps
+    the configured name, the model keys, and the cache identity identical.
     """
     if not name.strip():
         raise _provider_name_error(idx, "non-empty", "provider names must not be blank")
+    if "::" in name:
+        # With "::" in a provider name, ``A`` + ``B::m`` and ``A::B`` + ``m``
+        # both compose ``A::B::m``: the registry, model_cache, model_info and
+        # the scheduler collapse two entries into one id. Forbidding the
+        # separator here makes the first-separator split exact, so model ids
+        # that contain "::" stay legal.
+        raise _provider_name_error(
+            idx, "no model-key separator",
+            "'::' separates the provider from the model id in every model key",
+        )
     if "," in name:
         raise _provider_name_error(
             idx, "no comma",
@@ -634,6 +653,12 @@ def _validate_provider_name(idx: int, name: str) -> None:
                 idx, "no control characters",
                 "control/format/line-separator characters are not allowed",
             )
+    if name != name.strip():
+        # ``?providers=`` trims tokens, so a padded name can never be selected.
+        raise _provider_name_error(
+            idx, "no surrounding whitespace",
+            "leading/trailing whitespace would make the name unaddressable through ?providers=",
+        )
     for ch in name:
         if ch in _PROVIDER_NAME_PATH_SEPARATORS:
             raise _provider_name_error(idx, "no path separators", "'/' and '\\' are not allowed")

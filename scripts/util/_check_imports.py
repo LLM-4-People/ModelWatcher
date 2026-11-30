@@ -9,12 +9,13 @@ Checks, in order:
    every module can depend on them without creating a cycle.
 3. Nothing imports the composition root (``main``).
 4. Domain modules never import a transport module at load time (an HTTP adapter
-   ``*_routes``/``routes``, the shared ``http_utils`` helper, or the ASGI
-   ``middleware``). Dependencies point inward: a route module adapts a domain
-   service to HTTP, never the reverse. A domain module that needs a limit
-   imports it from ``state``; sanitisation comes from ``security``. A
-   function-local import is reported (it is a deliberate cycle breaker, like the
-   lazy edges in the cycle rule) but not fatal.
+   ``*_routes``/``routes``, the shared ``http_utils`` helper, the shared
+   response-cache serialiser ``http_cache``, or the ASGI ``middleware``).
+   Dependencies point inward: a route module adapts a domain service to HTTP,
+   never the reverse. A domain module that needs a limit imports it from
+   ``state``; sanitisation comes from ``security``. A function-local import is
+   reported (it is a deliberate cycle breaker, like the lazy edges in the cycle
+   rule) but not fatal.
 5. Route modules (``routes``, ``push_routes``) do not import each other. Shared
    helpers belong in ``http_utils``, which both import.
 
@@ -59,13 +60,14 @@ ROUTE_MODULES = frozenset(
     m for m in MODULES if m.endswith("_routes") or m == "routes"
 )
 # Transport modules are the HTTP edge: the route adapters, the shared
-# request/response helper every adapter imports, and the ASGI middleware that
-# applies the same policies to the wire. Domain modules must not import any of
-# them - a domain service that needs a constant or a text rule imports it from
-# its real owner (state for limits, security for sanitisation), never from the
-# transport layer. This set used to be ROUTE_MODULES alone, so
+# request/response helpers every adapter imports (``http_utils`` for ETags and
+# negotiation, ``http_cache`` for cached response representations), and the ASGI
+# middleware that applies the same policies to the wire. Domain modules must not
+# import any of them - a domain service that needs a constant or a text rule
+# imports it from its real owner (state for limits, security for sanitisation),
+# never from the transport layer. This set used to be ROUTE_MODULES alone, so
 # `domain -> http_utils` (for constants and `single_line`) passed unnoticed.
-TRANSPORT_MODULES = ROUTE_MODULES | {"http_utils", "middleware"}
+TRANSPORT_MODULES = ROUTE_MODULES | {"http_utils", "http_cache", "middleware"}
 DOMAIN_MODULES = [
     m for m in MODULES if m not in TRANSPORT_MODULES and m != ROOT_MODULE
 ]

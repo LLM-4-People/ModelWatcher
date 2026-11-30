@@ -47,10 +47,17 @@ function _open() {
     req.onsuccess = e => {
       const db = e.target.result;
       // A later tab may need a version bump. Release this connection instead of
-      // blocking it forever; the next call reopens at the new version.
+      // blocking it forever. The memoized `_openPromise` resolves with THIS
+      // connection, so it must be cleared too: leaving it in place made every
+      // later cache call reject for the tab's lifetime (no reopen was ever
+      // attempted). The sequence bump keeps a newer attempt's slot intact.
       db.onversionchange = () => {
         db.close();
         if (_db === db) _db = null;
+        if (_openSeq === seq) {
+          _openSeq++;
+          _openPromise = null;
+        }
         logWarn(logTag('Cache', '\u2190', 'Close', 'VersionChange'));
       };
       _db = db;
@@ -74,39 +81,67 @@ function _open() {
   return _openPromise;
 }
 
+// `db.transaction()` throws when the connection is closing. Creating it inside
+// an async function's `try` does not help: the throw happens inside the Promise
+// executor, whose rejection the `return new Promise(...)` adopts, so the outer
+// catch never sees it and the caller gets a rejection. Every executor body
+// therefore constructs its transaction inside its own try and settles a cache
+// miss / no-op instead.
 export async function cacheGet(key) {
-  try {
-    const db = await _open();
-    return new Promise((resolve) => {
+  let db;
+  try { db = await _open(); }
+  catch (e) { logError(logTag('Cache', '←', 'Error', 'Get'), e); return null; }
+  return new Promise((resolve) => {
+    let done = false;
+    const settle = (value) => { if (!done) { done = true; resolve(value); } };
+    try {
       const tx = db.transaction(_STORE, 'readonly');
       const req = tx.objectStore(_STORE).get(key);
       req.onsuccess = () => {
         const entry = req.result;
-        if (!entry) return resolve(null);
+        if (!entry) return settle(null);
         if (entry.expires && Date.now() > entry.expires) {
-          const tx2 = db.transaction(_STORE, 'readwrite');
-          tx2.objectStore(_STORE).delete(key);
-          return resolve(null);
+          // Expiry cleanup is best effort. It must never decide the read: a
+          // throwing delete used to leave this promise pending forever, which
+          // hangs `init()`'s Phase 1 instead of producing a cache miss.
+          try {
+            const tx2 = db.transaction(_STORE, 'readwrite');
+            tx2.objectStore(_STORE).delete(key);
+            tx2.onabort = () => logWarn(logTag('Cache', '←', 'Warn', 'ExpiryDelete'), tx2.error);
+          } catch (e) { logWarn(logTag('Cache', '←', 'Warn', 'ExpiryDelete'), e); }
+          return settle(null);
         }
-        resolve(entry.data);
+        settle(entry.data);
       };
-      req.onerror = () => resolve(null);
-    });
-  } catch (e) { logError(logTag('Cache', '←', 'Error', 'Get'), e); return null; }
+      req.onerror = () => settle(null);
+      tx.onabort = () => { logWarn(logTag('Cache', '←', 'Warn', 'GetAbort'), tx.error); settle(null); };
+    } catch (e) {
+      logError(logTag('Cache', '←', 'Error', 'Get'), e);
+      settle(null);
+    }
+  });
 }
 
 export async function cacheSet(key, data, ttlSeconds = 300) {
-  try {
-    const db = await _open();
-    return new Promise((resolve) => {
+  let db;
+  try { db = await _open(); }
+  catch (e) { logError(logTag('Cache', '←', 'Error', 'Set'), e); return; }
+  return new Promise((resolve) => {
+    let done = false;
+    const settle = () => { if (!done) { done = true; resolve(); } };
+    try {
       const tx = db.transaction(_STORE, 'readwrite');
       tx.objectStore(_STORE).put({
         key,
         data,
         expires: ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : null,
       });
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => { logError(logTag('Cache', '←', 'Error', 'Set'), tx.error); resolve(); };
-    });
-  } catch (e) { logError(logTag('Cache', '←', 'Error', 'Set'), e); }
+      tx.oncomplete = () => settle();
+      tx.onerror = () => { logError(logTag('Cache', '←', 'Error', 'Set'), tx.error); settle(); };
+      tx.onabort = () => { logWarn(logTag('Cache', '←', 'Warn', 'SetAbort'), tx.error); settle(); };
+    } catch (e) {
+      logError(logTag('Cache', '←', 'Error', 'Set'), e);
+      settle();
+    }
+  });
 }

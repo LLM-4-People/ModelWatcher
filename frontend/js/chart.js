@@ -88,26 +88,61 @@ export function reportChartLoadFailure(canvasId, err) {
 
 // "Build when ready" has one owner: `initChart` queues the request here while
 // the vendored bundle is still loading, and the single loader promise replays
-// them once `Chart` exists. A caller that replays its own bucket list (the old
-// modal.js health/benchmark branch) inevitably covers one view and misses
-// another, so no caller may do it.
+// them once BOTH vendor scripts have run. A caller that replays its own bucket
+// list (the old modal.js health/benchmark branch) inevitably covers one view and
+// misses another, so no caller may do it.
+//
+// Readiness is not `typeof Chart`: the date adapter is a second script, and a
+// chart built between the two registered the time scale's methods and threw.
+// `_vendorReady` flips in the adapter's own onload, which is the only point
+// where both files are known to have executed.
+let _vendorReady = typeof Chart !== 'undefined';
+let _loadSeq = 0;
 const _pendingBuilds = new Map();
+// A queued build belongs to the canvas *and* to the owner that was current when
+// it was requested. openModal/closeModal replace or hide that canvas, so they
+// cancel: the entry is dropped and the generation bumped, which also rejects a
+// build whose flush is already scheduled (a stale model must never paint into
+// the next modal's canvas).
+const _canvasGen = new Map();
+
+export function cancelPendingChart(canvasId) {
+  _pendingBuilds.delete(canvasId);
+  _canvasGen.set(canvasId, (_canvasGen.get(canvasId) || 0) + 1);
+  _staleInitRequeues.delete(canvasId);
+}
 
 function _flushPendingBuilds() {
-  if (typeof Chart === 'undefined') return;
+  if (!_vendorReady) return;
   const pending = [..._pendingBuilds.values()];
   _pendingBuilds.clear();
-  for (const p of pending) initChart(p.canvasId, p.buckets, p.full, p.view, p.modelId, p.size);
+  for (const p of pending) {
+    if ((p.gen || 0) !== (_canvasGen.get(p.canvasId) || 0)) continue;
+    try {
+      initChart(p.canvasId, p.buckets, p.full, p.view, p.modelId, p.size);
+    } catch (err) {
+      // The build existed only because the vendor was late; a construction that
+      // still fails is reported once instead of looping forever.
+      const canvas = document.getElementById(p.canvasId);
+      if (canvas) _releaseOrphanedChart(canvas);
+      reportChartLoadFailure(p.canvasId, err);
+    }
+  }
 }
 
 export function _loadChartJS() {
   if (_chartReady) return _chartReady;
   if (typeof Chart !== 'undefined') {
+    // The bundle is already on the page and this loader did not put it there, so
+    // there is no adapter step left to wait for. Queued builds are replayed
+    // before this returns, like the resolved path below.
     const p = Promise.resolve();
     setChartReady(p);
+    _vendorReady = true;
     _flushPendingBuilds();
     return p;
   }
+  const seq = ++_loadSeq;
   const prefix = window.__STATIC_PREFIX__;
   const promise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
@@ -128,7 +163,19 @@ export function _loadChartJS() {
   setChartReady(promise);
   // The replay point. Registered before any caller's continuation, so the
   // queued charts exist by the time a caller inspects `state.charts`.
-  promise.then(_flushPendingBuilds, () => { _pendingBuilds.clear(); });
+  promise.then(() => {
+    if (seq !== _loadSeq) return;
+    _vendorReady = true;
+    _flushPendingBuilds();
+  }, () => {
+    if (seq !== _loadSeq) return;
+    // A rejected vendor chain must not stay memoized: without this, every later
+    // initChart awaited a permanently rejected promise and never retried. The
+    // queued canvases get their failure placeholder from initChart's own catch.
+    _pendingBuilds.clear();
+    _vendorReady = false;
+    setChartReady(null);
+  });
   return promise;
 }
 
@@ -151,7 +198,7 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
   const phId = _phId(canvasId);
   const phEl = document.getElementById(phId);
   if (buckets.length < 2) {
-    if (typeof Chart === 'undefined') {
+    if (!_vendorReady) {
       // No points and no library: the placeholder is already the whole state.
       _pendingBuilds.delete(canvasId);
       if (phEl && phEl !== canvas) phEl.classList.remove('hidden');
@@ -164,10 +211,14 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
     if (phEl && phEl !== canvas) phEl.classList.remove('hidden');
     return;
   }
-  if (typeof Chart === 'undefined') {
-    // The fetch can win the race against the vendor bundle. Queue it; the
-    // loader promise replays every queued canvas exactly once.
-    _pendingBuilds.set(canvasId, { canvasId, buckets, full, view, modelId, size });
+  if (!_vendorReady) {
+    // The fetch can win the race against the vendor bundle, and the bundle is
+    // not the only file: `Chart` exists before the date adapter has registered.
+    // Queue it; the loader promise replays every queued canvas exactly once.
+    _pendingBuilds.set(canvasId, {
+      canvasId, buckets, full, view, modelId, size,
+      gen: _canvasGen.get(canvasId) || 0,
+    });
     logDebug(logTag('Chart', '\u2190', 'Defer', modelId || canvasId, view));
     // Starting the loader here is a side effect; a rejection must still reach
     // the placeholder owner for THIS canvas (one reporting path for every
@@ -625,7 +676,9 @@ export function switchCardView(view) {
 
 function updateCardViewUI(view) {
   document.querySelectorAll('[data-card-view]').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.cardView === view);
+    const on = btn.dataset.cardView === view;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', String(on));
   });
 }
 

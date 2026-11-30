@@ -6,6 +6,7 @@ backend.push_service. This module owns metric degradation/recovery detection
 history, and WebSocket broadcast.
 """
 
+import asyncio
 import collections
 import hmac
 import time
@@ -17,7 +18,7 @@ import backend.db_push as db_push
 import backend.state as st
 from backend.models import _registry_by_id
 from backend.push_service import provider_matches, push_subscribers, send_push, should_notify
-from backend.security import single_line
+from backend.security import safe_url, single_line
 from backend.state import (
     EVENT_LABELS,
     METRIC_LABELS,
@@ -64,13 +65,31 @@ def should_notify_model(webhook_cfg: dict, model_key: str) -> bool:
 
 # ── Webhook sending ──────────────────────────────────────────────────────────
 
+# Webhook responses are provider text: only the bounded prefix is ever read and
+# logged, so a 32 MB error page cannot become a 32 MB allocation or log line.
+_MAX_WEBHOOK_BODY_BYTES = 64 * 1024
+
+
 async def send_webhook(webhook_cfg: dict, payload: dict):
     """Send a notification to a single webhook endpoint. Fire-and-forget with error logging.
 
     The endpoint name, the response body, and the exception text are external:
     each is collapsed to one bounded line before it is formatted into the log.
+    When no name is configured, the URL itself is the label - and a webhook URL
+    is a bearer capability (Slack/Discord paths carry the token), so it is
+    rendered through ``safe_url`` (no userinfo, no query, no control
+    characters) rather than a raw prefix.
+
+    The response is streamed: a non-2xx body is read through the shared
+    ``state.read_capped_body`` under ``_MAX_WEBHOOK_BODY_BYTES`` (truncating
+    mode), decoded with replacement, and only the first 200 characters are
+    logged. A success body is never read. The per-read timeout is the configured
+    webhook timeout, so a peer that sends headers and then no body still fails
+    within that budget; the response is closed on success, non-2xx, a read
+    failure, and cancellation.
     """
     from backend.state import get_http_client
+    resp = None
     try:
         url = webhook_cfg.get("url", "")
         if not url:
@@ -84,17 +103,35 @@ async def send_webhook(webhook_cfg: dict, payload: dict):
         if secret:
             sig = hmac.new(secret.encode(), body_bytes, "sha256").hexdigest()
             headers["X-ModelWatcher-Signature"] = f"sha256={sig}"
-        name = single_line(str(webhook_cfg.get("name", "") or url[:40]))
+        name = single_line(str(webhook_cfg.get("name", "") or safe_url(url)))
         client = get_http_client()
-        resp = await client.post(url, content=body_bytes, headers=headers, timeout=float(c.notif_webhook_timeout))
-        if resp.status_code >= 400:
-            log.warning("Webhook %s returned %d: %s", name, resp.status_code,
-                        single_line((resp.text or "")[:200]))
-        else:
-            log.info("Webhook %s delivered (%d)", name, resp.status_code)
+        timeout = float(c.notif_webhook_timeout)
+        # The httpx timeout is per socket read; this outer deadline bounds the
+        # whole request, response read, and context-manager close. A peer that
+        # drips one byte under the read timeout therefore cannot hold the task.
+        async with asyncio.timeout(timeout):
+            async with client.stream("POST", url, content=body_bytes, headers=headers,
+                                     timeout=timeout) as resp:
+                if resp.status_code >= 400:
+                    raw = await st.read_capped_body(
+                        resp, _MAX_WEBHOOK_BODY_BYTES, truncate=True)
+                    text = raw.decode("utf-8", errors="replace")
+                    log.warning("Webhook %s returned %d: %s", name, resp.status_code,
+                                single_line(text[:200]))
+                else:
+                    log.info("Webhook %s delivered (%d)", name, resp.status_code)
+    except TimeoutError:
+        log.warning("Webhook %s exceeded its %gs budget", name, timeout)
     except Exception as e:
         log.warning("Webhook %s failed: %s",
-                    single_line(str(webhook_cfg.get("name", "?"))), single_line(str(e))[:200])
+                    single_line(str(webhook_cfg.get("name", "") or safe_url(webhook_cfg.get("url", "")))),
+                    single_line(str(e))[:200])
+    finally:
+        # ``async with`` closes on every path it owns; the explicit close also
+        # covers cancellation while the context manager is exiting. httpx
+        # ``aclose`` is idempotent.
+        if resp is not None:
+            await resp.aclose()
 
 
 # ── Degradation detection ───────────────────────────────────────────────────

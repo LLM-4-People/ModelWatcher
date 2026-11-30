@@ -20,15 +20,37 @@ class WSManager:
     def __init__(self):
         self.connections: list[WebSocket] = []
         self._prefs: dict[WebSocket, dict] = {}  # per-connection notification prefs (ephemeral)
-        self._lock = asyncio.Lock()
+        # Slots claimed by connects that are still inside accept(). No lock is
+        # needed: the cap check plus reservation, and the append plus release,
+        # are synchronous sections on the one event loop that owns WebSocket
+        # upgrades. Counting reservations is what keeps the cap honest while an
+        # accept is in flight; holding a lock across accept() would stall every
+        # other new connection behind one slow handshake.
+        self._reservations = 0
 
     async def connect(self, ws: WebSocket):
-        async with self._lock:
-            if len(self.connections) >= c.max_connections:
-                return None
+        if len(self.connections) + self._reservations >= c.max_connections:
+            return None
+        self._reservations += 1
+        try:
             await ws.accept()
-            self.connections.append(ws)
-            return ws
+        except BaseException:
+            self._reservations -= 1
+            # accept() can raise after the 101 left the server (a transport
+            # error, or a cancellation inside its send). Such a socket is open
+            # but unregistered: close it instead of orphaning the capability.
+            if getattr(getattr(ws, "client_state", None), "name", "") == "CONNECTED":
+                try:
+                    await ws.close(code=1011, reason="connection not registered")
+                except Exception as e:
+                    log.warning("WS close after a failed accept failed: %s", e)
+            raise
+        # accept() returned and nothing yields between here and the append, so
+        # this connection cannot be left accepted-but-unregistered by a
+        # cancellation. A cancelled accept above has released its slot.
+        self.connections.append(ws)
+        self._reservations -= 1
+        return ws
 
     def disconnect(self, ws: WebSocket):
         try:

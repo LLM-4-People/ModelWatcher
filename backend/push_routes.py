@@ -40,6 +40,46 @@ _push_test_times: dict[str, list[float]] = {}
 _subscribe_times: dict[str, list[float]] = {}
 _unsubscribe_times: dict[str, list[float]] = {}
 
+# Every 400 cause the push adapter can emit, in one table. The endpoint-grammar
+# half is owned by push_service; this half is the adapter's own field checks.
+# main.py's OpenAPI 400 descriptions and docs/API.md quote the published union,
+# and the reachability test asserts no branch invents a message outside it.
+ERR_ENDPOINT_TYPE = "Invalid endpoint type"
+ERR_ENDPOINT_TOO_LONG = "Endpoint too long"
+ERR_NULL_BYTES = "Null bytes not allowed"
+ERR_CLIENT_ID_TYPE = "Invalid client_id type"
+ERR_MISSING_CLIENT_ID = "Missing client_id"
+ERR_CLIENT_ID_TOO_LONG = "client_id too long"
+ERR_CLIENT_ID_CHARS = "Invalid client_id characters"
+ERR_MISSING_TARGET = "Missing endpoint and client_id"
+ERR_NO_MATCHING_SUB = "No matching push subscription - please re-enable notifications"
+
+# The key wording is owned by validation.validate_push_key; this mirror is
+# checked against its real returns by the reachability test, so a reworded
+# validator cannot leave the published cause list stale.
+_PUSH_KEY_LABELS = ("p256dh", "auth")
+_KEY_ERRORS = frozenset(
+    message
+    for label in _PUSH_KEY_LABELS
+    for message in (f"Missing {label} key", f"{label} key too long",
+                    f"Invalid {label} key encoding", f"Invalid {label} key length")
+) | frozenset({
+    "Invalid p256dh key - not an uncompressed P-256 point",
+    "Invalid p256dh key - point not on P-256 curve",
+})
+
+PUSH_REQUEST_ERRORS = frozenset({
+    ERR_ENDPOINT_TYPE,
+    ERR_ENDPOINT_TOO_LONG,
+    ERR_NULL_BYTES,
+    ERR_CLIENT_ID_TYPE,
+    ERR_MISSING_CLIENT_ID,
+    ERR_CLIENT_ID_TOO_LONG,
+    ERR_CLIENT_ID_CHARS,
+    ERR_MISSING_TARGET,
+    ERR_NO_MATCHING_SUB,
+}) | push_service.PUSH_ENDPOINT_ERRORS | _KEY_ERRORS
+
 
 def _has_null(s: str) -> bool:
     return "\x00" in s
@@ -47,33 +87,48 @@ def _has_null(s: str) -> bool:
 
 def _validate_endpoint_str(endpoint):
     if not isinstance(endpoint, str):
-        return error_response("Invalid endpoint type", 400)
+        return error_response(ERR_ENDPOINT_TYPE, 400)
     # The cheap length bound runs before any character scan: a ~1 MB endpoint
     # used to be scanned for nulls/unsafe categories (~40 ms of event-loop CPU)
     # before this line rejected it.
     if len(endpoint) > MAX_ENDPOINT_LEN:
-        return error_response("Endpoint too long", 400)
+        return error_response(ERR_ENDPOINT_TOO_LONG, 400)
     if _has_null(endpoint):
-        return error_response("Null bytes not allowed", 400)
+        return error_response(ERR_NULL_BYTES, 400)
     if has_unsafe_text(endpoint):
         # Cc/Cf/Zl/Zp cannot be part of a legitimate endpoint and would forge a
         # log record if stored and later rendered.
-        return error_response("Invalid endpoint characters", 400)
+        return error_response(push_service.ERR_ENDPOINT_CHARS, 400)
     ep_err = push_service.validate_push_endpoint(endpoint)
     if ep_err:
         return error_response(ep_err, 400)
     return None
 
 
-def _validate_client_id_str(client_id, required=False, check_len=True):
+def _validate_client_id_str(client_id, required=False):
+    """Validate a supplied client_id, including its length, always.
+
+    A caller that supplies a field must not have it ignored just because
+    another field was also supplied (an oversized client_id next to a valid
+    endpoint used to reach the endpoint branch and return 200). Length is
+    enforced here, before any branch, so every route validates the same field.
+
+    The character rule is ``security.has_unsafe_text`` (Cc/Cf/Cs/Zl/Zp), the
+    same predicate the endpoint path uses: an unvalidated ``Cs`` client_id
+    reached sqlite3 and turned an unauthenticated request into a 500, and a
+    newline in a client id could forge a stored or logged record. The cheap
+    length bound runs first so a hostile megabyte is rejected without a scan.
+    """
     if not isinstance(client_id, str):
-        return error_response("Invalid client_id type", 400)
+        return error_response(ERR_CLIENT_ID_TYPE, 400)
     if required and not client_id:
-        return error_response("Missing client_id", 400)
+        return error_response(ERR_MISSING_CLIENT_ID, 400)
     if _has_null(client_id):
-        return error_response("Null bytes not allowed", 400)
-    if check_len and client_id and len(client_id) > MAX_CLIENT_ID_LEN:
-        return error_response("client_id too long", 400)
+        return error_response(ERR_NULL_BYTES, 400)
+    if client_id and len(client_id) > MAX_CLIENT_ID_LEN:
+        return error_response(ERR_CLIENT_ID_TOO_LONG, 400)
+    if client_id and has_unsafe_text(client_id):
+        return error_response(ERR_CLIENT_ID_CHARS, 400)
     return None
 
 
@@ -161,15 +216,17 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
         return rl
     client_id = body.client_id or ""
     endpoint = body.endpoint or ""
+    # Validate every supplied field before choosing a branch: an oversized
+    # client_id next to a valid endpoint must be rejected, not ignored.
     if client_id:
-        err = _validate_client_id_str(client_id, check_len=False)
+        err = _validate_client_id_str(client_id)
         if err:
             return err
     if endpoint:
         err = _validate_endpoint_str(endpoint)
         if err:
             return err
-    if client_id and len(client_id) <= MAX_CLIENT_ID_LEN:
+    if client_id:
         auth, auth_err = canonical_b64url(body.auth or "", 16, "auth")
         if auth_err:
             return error_response(auth_err, 400)
@@ -180,10 +237,8 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
         deleted = await asyncio.to_thread(db_push.delete_push_sub, endpoint)
         if deleted > 0:
             log.info("Push subscription removed: %s", push_service.ep_origin(endpoint))
-    elif client_id and len(client_id) > MAX_CLIENT_ID_LEN:
-        return error_response("client_id too long", 400)
     else:
-        return error_response("Missing endpoint and client_id", 400)
+        return error_response(ERR_MISSING_TARGET, 400)
     # Constant response: reporting whether anything was deleted turned this into
     # an unauthenticated existence oracle.
     return orjson_response({"ok": True})
@@ -206,29 +261,29 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
     # mistyped key means "unchanged" - never "reset to the default".
     prefs_delta = sanitize_prefs(body.prefs)
     client_id = body.client_id or ""
+    endpoint = body.endpoint or ""
     now = time.time()
+    # Every supplied field is validated first (see the unsubscribe handler): a
+    # valid endpoint must not hide an oversized client_id.
     if client_id:
-        err = _validate_client_id_str(client_id, check_len=False)
+        err = _validate_client_id_str(client_id)
         if err:
             return err
-    if client_id and len(client_id) <= MAX_CLIENT_ID_LEN:
+    if endpoint:
+        err = _validate_endpoint_str(endpoint)
+        if err:
+            return err
+    if client_id:
         auth, auth_err = canonical_b64url(body.auth or "", 16, "auth")
         if auth_err:
             return error_response(auth_err, 400)
         await asyncio.to_thread(
             db_push.update_all_push_sub_prefs_by_client, client_id, auth, prefs_delta, now
         )
-    else:
-        endpoint = body.endpoint or ""
-        if endpoint:
-            err = _validate_endpoint_str(endpoint)
-            if err:
-                return err
-        if not endpoint:
-            if client_id and len(client_id) > MAX_CLIENT_ID_LEN:
-                return error_response("client_id too long", 400)
-            return error_response("Missing endpoint and client_id", 400)
+    elif endpoint:
         await asyncio.to_thread(db_push.update_push_sub_prefs, endpoint, prefs_delta, now)
+    else:
+        return error_response(ERR_MISSING_TARGET, 400)
     # Constant response: an "updated" count or a 404 made this an
     # unauthenticated existence oracle and leaked subscription ownership.
     return orjson_response({"ok": True})
@@ -248,7 +303,7 @@ async def handle_push_test(request: Request, body: PushTestBody):
             return verr
     sub = await asyncio.to_thread(db_push.get_push_sub_on_write, endpoint) if endpoint else None
     if not endpoint or not sub:
-        return error_response("No matching push subscription - please re-enable notifications", 400)
+        return error_response(ERR_NO_MATCHING_SUB, 400)
     payload = orjson.dumps({"title": f"{c.app_name} test", "body": "Push notifications are working!", "tag": "mw-test", "url": c.site_url}).decode()
     from backend.state import webpush
     claims = {"sub": c.vapid_email}
@@ -280,7 +335,9 @@ async def handle_push_validate(request: Request, client_id: str = ""):
     messages delivered to that browser. It must never travel in a query string
     (proxies, CDNs, access logs, and browser history record those), so this
     route answers from ``client_id`` alone. Every non-match returns the same
-    ``{"valid": false}`` so the route cannot enumerate registrations.
+    ``{"valid": false}`` so the route cannot enumerate registrations; a
+    malformed ``client_id`` is rejected with the shared 400 cause instead of
+    reaching SQLite (a lone surrogate used to answer 500).
     """
     if not push_available:
         return {"valid": False}
@@ -289,6 +346,11 @@ async def handle_push_validate(request: Request, client_id: str = ""):
         return rl
     if not client_id:
         return {"valid": False}
+    # A malformed client_id is a 400, not a lookup: a lone surrogate reaches
+    # sqlite3 as an unencodable value and used to answer this route with a 500.
+    err = _validate_client_id_str(client_id)
+    if err:
+        return err
     sub = await asyncio.to_thread(db_push.get_push_sub_by_client, client_id)
     return {"valid": True} if sub else {"valid": False}
 

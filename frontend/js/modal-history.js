@@ -1,12 +1,12 @@
 // Modal history table: sortable columns, day separators, load-more pagination,
 // and mobile accordion view. Benchmark and health tabs share rendering but
 // use different column sets (BENCH_COLS vs HEALTH_COLS).
-import { esc, setHTML, logError, logTag, withPreservedFocus } from './utils.js';
+import { esc, plainText, setHTML, logError, logTag, withPreservedFocus, _localDateISO } from './utils.js';
 import { LS } from './state.js';
 import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtTps, fmtTail, fmtBatching, fmtMsCompact, STATUS_TEXT, recordErrorText, degradedDescHTML } from './format.js';
 import { registerTip } from './tooltips.js';
 import { fetchHistory, HISTORY_PAGE_SIZE } from './api.js';
-import { _localDateISO, _updateHistRangeLabel, getHistSince, getHistUntil, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
+import { _updateHistRangeLabel, getHistSince, getHistUntil, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
 
 let _sortCol = 'time';
 let _sortDir = 'desc';
@@ -24,7 +24,14 @@ let _historyTab = 'benchmark';
 let _theadRO = null;
 let _okTipSeq = 0;
 const _collapsedDays = new Set();
+// Mobile accordion expansion is a render input, not DOM state: a live result
+// re-renders the accordion and used to collapse every open row. Keys are the
+// same identity `data-focus-key` uses (`row_id ?? timestamp`), and the set is
+// cleared per open/close so a fresh modal starts collapsed.
+const _expandedRows = new Set();
 let _openModelKey = null;
+
+export function _rowKey(h) { return String(h.row_id ?? h.timestamp ?? ''); }
 
 export function setOpenModelKey(key) { _openModelKey = key; _setOpenModelKey(key); }
 
@@ -49,9 +56,13 @@ function _okCell(h) {
 function _okTipCell(h, symbol, tipContent, copyable) {
   const id = `ok-${++_okTipSeq}`;
   const rid = h.request_id ? `<br><span class="text-text-muted">req: ${esc(h.request_id)}</span>` : '';
-  registerTip(id, tipContent + rid);
+  const full = tipContent + rid;
+  registerTip(id, full);
   const copyAttr = copyable ? ' data-copy-tip' : '';
-  return `<span data-tip-id="${id}" tabindex="0"${copyAttr}>${symbol}</span>`;
+  // A read-only status icon is not a tab stop. The reason travels as the cell's
+  // text alternative instead, so assistive tech gets it without a focus stop
+  // whose only content was a tooltip.
+  return `<span data-tip-id="${id}" role="img" aria-label="${esc(plainText(full))}"${copyAttr}>${symbol}</span>`;
 }
 
 function _accMessageHTML(h) {
@@ -195,9 +206,10 @@ function _hdrHTML(c) {
     const indicator = `<span class="sort-ind" aria-hidden="true">${_sortIndicator(c.sort)}</span>`;
     return `<th class="${cls.join(' ')}" data-sort="${c.sort}" data-sort-label="${c.label.replace(/\u00a0/g, ' ')}" aria-sort="none"><button type="button" class="hist-sort-btn" data-focus-key="sort:${c.sort}"${tip}>${c.label}${indicator}</button></th>`;
   }
-  const attrs = [];
-  if (c.tip) attrs.push(`data-tip="${c.tip}"`, 'tabindex="0"');
-  return `<th class="${cls.join(' ')}"${attrs.length ? ' ' + attrs.join(' ') : ''}>${c.label}</th>`;
+  // The header text is its own name; the tooltip is an enhancement, not a
+  // reason to add a second tab stop beside the sortable columns' buttons.
+  const tipAttr = c.tip ? ` data-tip="${c.tip}"` : '';
+  return `<th class="${cls.join(' ')}"${tipAttr}>${c.label}</th>`;
 }
 
 function _cellHTML(c, h) {
@@ -284,16 +296,18 @@ export function _accordionItems(history) {
         return `<span class="${cls}">${_stripHtml(c.cell(h))}</span>`;
       }).join('');
     const hasDetail = msgHTML.length > 0 || detailHTML.length > 0;
-    const chevron = hasDetail ? '<svg class="w-3 h-3 text-text-faint transition-transform" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>' : '';
+    const rowKey = _rowKey(h);
+    const expanded = hasDetail && _expandedRows.has(rowKey);
+    const chevron = hasDetail ? `<svg class="w-3 h-3 text-text-faint transition-transform${expanded ? ' rotate-180' : ''}" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>` : '';
     return html + `
     <div class="acc-item ${borderCls}" data-acc-row>
-      <button class="w-full flex items-center justify-between px-2 py-2 text-left" data-focus-key="row:acc:${esc(h.row_id ?? h.timestamp ?? '')}"${hasDetail ? ' data-acc-toggle aria-expanded="false"' : ''}>
+      <button class="w-full flex items-center justify-between px-2 py-2 text-left" data-focus-key="row:acc:${esc(rowKey)}"${hasDetail ? ` data-acc-toggle data-acc-key="${esc(rowKey)}" aria-expanded="${expanded}"` : ''}>
         <div class="grid items-center text-xs" style="${gridCols};flex:1;min-width:0">
           ${summaryCols}
         </div>
         ${chevron}
       </button>
-      ${hasDetail ? `<div class="hidden px-2 pb-2 text-[11px]" data-acc-detail>` : '<div class="hidden">'}
+      ${hasDetail ? `<div class="${expanded ? 'px-2 pb-2 text-[11px]' : 'hidden px-2 pb-2 text-[11px]'}" data-acc-detail>` : '<div class="hidden">'}
         ${detailHTML ? `<div class="grid grid-cols-2 gap-x-4 gap-y-1">${detailHTML}</div>` : ''}
         ${msgHTML}
       </div>
@@ -446,6 +460,21 @@ export function _setHistoryTab(tab) {
 export function getBenchmarkHistory() { return _benchmarkHistory; }
 export function getHealthTableRows() { return _healthTableRows; }
 
+// The final Load more page removes the focused control itself, so the key lookup
+// finds nothing and focus would fall to <body> while the dialog is still open.
+// The survivor is surface-local: the table's Time header, or the accordion's
+// last row (the page that was just appended, which is where the user was).
+function _focusSurvivor(root, key) {
+  if (key === 'load:table') {
+    return root.querySelector('#history-grid th[data-sort="time"] button[data-focus-key]');
+  }
+  if (key === 'load:acc') {
+    const rows = root.querySelectorAll('#history-accordion [data-focus-key^="row:acc:"]');
+    return rows.length ? rows[rows.length - 1] : null;
+  }
+  return null;
+}
+
 export function _renderSortedData(preserveScroll = false) {
   const modal = document.getElementById('modal');
   // Every rebuild replaces both surfaces, so the focused sort header, day
@@ -467,7 +496,7 @@ export function _renderSortedData(preserveScroll = false) {
     _measureTheadHeight();
     if (preserveScroll && ms && savedScroll > 0) ms.scrollTop = savedScroll;
     _updateHistRangeLabel(history);
-  });
+  }, _focusSurvivor);
 }
 
 export function _loadMoreHTML(tag) {
@@ -534,6 +563,11 @@ export function _bindAccordionToggles() {
     btn.addEventListener('click', () => {
       const expanded = btn.getAttribute('aria-expanded') === 'true';
       btn.setAttribute('aria-expanded', String(!expanded));
+      const key = btn.dataset.accKey;
+      if (key != null) {
+        if (expanded) _expandedRows.delete(key);
+        else _expandedRows.add(key);
+      }
       const detail = btn.nextElementSibling;
       if (detail) detail.classList.toggle('hidden', expanded);
       const svg = btn.querySelector('svg');
@@ -681,6 +715,7 @@ export function resetHistoryState() {
   _tier2Visible = null;
   _okTipSeq = 0;
   _collapsedDays.clear();
+  _expandedRows.clear();
   _sortCol = 'time';
   _sortDir = 'desc';
   _rowsSort = { benchmark: null, health: null };
@@ -698,4 +733,5 @@ export function resetHistoryForOpen() {
   _historyTab = 'benchmark';
   _tier2Visible = null;
   _rowsSort = { benchmark: null, health: null };
+  _expandedRows.clear();
 }

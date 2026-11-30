@@ -20,6 +20,9 @@ services:
     ports:
       - '127.0.0.1:${PORT}:${PORT}'
     restart: "${restart}"
+    # Give the lifespan shutdown time to drain the write batcher and close
+    # SQLite (which checkpoints WAL); the default 10 s can SIGKILL it.
+    stop_grace_period: 60s
     ulimits:
       nofile:
         soft: 65536

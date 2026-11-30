@@ -103,7 +103,8 @@ def test_import_gate_forbids_http_utils_and_prints_its_rule(tmp_path):
     )
     assert result.returncode == 1, result.stdout[-4000:]
     assert "validation imports transport module http_utils" in result.stdout, result.stdout[-4000:]
-    assert "rule  domain -> {http_utils, middleware, push_routes, routes} is forbidden" in result.stdout
+    assert ("rule  domain -> {http_cache, http_utils, middleware, push_routes, routes} "
+            "is forbidden") in result.stdout
 
 
 @pytest.mark.parametrize("spelling", [

@@ -2,7 +2,7 @@
 // transforms. Card charts normalize 0-1; modal charts use raw values with dual
 // Y-axes. Bucket transforms handle both dedup (shared) and legacy array formats.
 import { state, CC, LS } from './state.js';
-import { esc, BP_SM, isTouchDevice, logWarn } from './utils.js';
+import { esc, isTouchDevice, isMobileViewport, logWarn } from './utils.js';
 import { fmtMsCompactPlain, fmtScore, metricLabel, metricTitle, metricUnit, displayValue } from './format.js';
 import { showTip, hideTip } from './tooltips.js';
 import { chartColors as _chartColors } from './theme.js';
@@ -433,8 +433,16 @@ export function externalTooltip(context) {
   const idx = tooltip.dataPoints?.[0]?.dataIndex;
   const bucket = chart_._buckets?.[idx];
   let bucketInfo = '';
-  if (chart_._bucketed && bucket && bucket.count > 1) {
-    bucketInfo = `<div style="color:var(--color-chart-tooltip-info);font-size:10px;margin-bottom:2px">${bucket.count} tests in period</div>`;
+  // The scores view plots two populations: C/S from benchmark samples and R
+  // from every final check in the cell. `count` stays the plotted series count
+  // (the bucket identity); the population line must describe the R population,
+  // or "1 tests in period" sits beside an R derived from six checks.
+  const population = chart_._view === 'scores'
+    ? (Number.isFinite(bucket?.check_count) ? bucket.check_count : bucket?.count)
+    : bucket?.count;
+  if (chart_._bucketed && bucket && population > 1) {
+    const noun = chart_._view === 'scores' ? 'checks' : 'tests';
+    bucketInfo = `<div style="color:var(--color-chart-tooltip-info);font-size:10px;margin-bottom:2px">${population} ${noun} in period</div>`;
   }
 
   const view = chart_._view;
@@ -482,7 +490,7 @@ export const _TOOLTIP_FILTER = (item) => {
 };
 
 export function chartOptions(full, view, axisRanges, expanded, chartW, chartH) {
-  const isMobile = window.innerWidth < BP_SM;
+  const isMobile = isMobileViewport();
   const ranges = axisRanges || {};
   const baseH = 300, baseW = 900;
   const h = chartH || (full ? 300 : 100);
@@ -677,6 +685,43 @@ function _bucketRows(rows) {
   return (Array.isArray(rows) ? rows : []).filter(b => _bucketTs(b) != null);
 }
 
+// Exact marker counts. The server publishes `failure_count`/`degraded_count`
+// from the same counts that own the rates; the 3-dp rates are a lossy transport
+// (1/2501 rounds to 1.0, so a failure vanishes above 2000 finals). Prefer the
+// integer and keep the rate reconstruction as the fallback for older payloads.
+function _exactCount(bucket, key) {
+  const v = bucket?.[key];
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+}
+
+function _failureCount(bucket, hasData) {
+  if (!hasData) return 0;
+  const exact = _exactCount(bucket, 'failure_count');
+  if (exact != null) return exact;
+  if (bucket.available_rate != null) return Math.round((1 - bucket.available_rate) * bucket.count);
+  return bucket.available === false ? 1 : 0;
+}
+
+function _degradedCount(bucket, hasData) {
+  if (!hasData) return 0;
+  const exact = _exactCount(bucket, 'degraded_count');
+  if (exact != null) return exact;
+  return bucket.degraded_rate != null ? Math.round(bucket.degraded_rate * bucket.count) : 0;
+}
+
+// The scores view's second population (every final check in the cell). `count`
+// must stay the benchmark series count: it is the bucket identity and feeds the
+// marker reconstruction; overwriting it broke RAM/SQL parity.
+function _checkPopulation(target, src) {
+  const count = _exactCount(src, 'check_count');
+  const failures = _exactCount(src, 'check_failure_count');
+  const degraded = _exactCount(src, 'check_degraded_count');
+  if (count == null && failures == null && degraded == null) return;
+  target.check_count = count;
+  target.check_failure_count = failures;
+  target.check_degraded_count = degraded;
+}
+
 export function _transformCardBuckets(serverBuckets, view = 'speed') {
   const isDedup = serverBuckets && !Array.isArray(serverBuckets) && serverBuckets.shared;
   if (isDedup) {
@@ -687,9 +732,6 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
       if (_bucketTs(s) == null) return;
       const v = viewData[i] || {};
       const hasData = s.count > 0;
-      const ar = s.available_rate;
-      const failureCount = hasData ? (ar != null ? Math.round((1 - ar) * s.count) : 0) : 0;
-      const degradedCount = hasData && s.degraded_rate != null ? Math.round(s.degraded_rate * s.count) : 0;
       const ts = _bucketTs(s);
       const base = {
         _ts: ts,
@@ -697,8 +739,8 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
         ttft_estimated: !!v.ttft_ms_estimated,
         p99_estimated: !!v.raw_p99_itl_ms_estimated,
         batch_estimated: !!v.chunk_token_ratio_estimated,
-        failure_count: failureCount,
-        degraded_count: degradedCount,
+        failure_count: _failureCount(s, hasData),
+        degraded_count: _degradedCount(s, hasData),
         count: s.count,
       };
       if (view === 'speed') {
@@ -711,6 +753,7 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
         base.cs = _finiteMetric(v.consistency_score);
         base.ss = _finiteMetric(v.speed_score);
         base.rs = _finiteMetric(v.reliability_score);
+        _checkPopulation(base, v);
       } else if (view === 'health') {
         base.ttft = _finiteMetric(v.ttft_ms); base.ttft_lo = _finiteMetric(v.ttft_ms_band_low ?? v.ttft_ms); base.ttft_hi = _finiteMetric(v.ttft_ms_band_high ?? v.ttft_ms);
       }
@@ -720,14 +763,6 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
   }
   return _bucketRows(serverBuckets).map(b => {
     const hasData = b.count > 0;
-    const failureCount = hasData
-      ? (b.available_rate != null
-          ? Math.round((1 - b.available_rate) * b.count)
-          : (b.available === false ? 1 : 0))
-      : 0;
-    const degradedCount = hasData && b.degraded_rate != null
-      ? Math.round(b.degraded_rate * b.count)
-      : 0;
     const ts = _bucketTs(b);
     const base = {
       _ts: ts,
@@ -735,8 +770,8 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
       ttft_estimated: !!b.ttft_ms_estimated,
       p99_estimated: !!b.raw_p99_itl_ms_estimated,
       batch_estimated: !!b.chunk_token_ratio_estimated,
-      failure_count: failureCount,
-      degraded_count: degradedCount,
+      failure_count: _failureCount(b, hasData),
+      degraded_count: _degradedCount(b, hasData),
       count: b.count,
     };
     if (view === 'speed') {
@@ -749,6 +784,7 @@ export function _transformCardBuckets(serverBuckets, view = 'speed') {
       base.cs = _finiteMetric(b.consistency_score);
       base.ss = _finiteMetric(b.speed_score);
       base.rs = _finiteMetric(b.reliability_score);
+      _checkPopulation(base, b);
     } else if (view === 'health') {
       base.ttft = _finiteMetric(b.ttft_ms); base.ttft_lo = _finiteMetric(b.ttft_ms_band_low ?? b.ttft_ms); base.ttft_hi = _finiteMetric(b.ttft_ms_band_high ?? b.ttft_ms);
     }
@@ -764,13 +800,7 @@ export function _transformModalBuckets(serverBuckets) {
     const batch = _finiteMetric(b.chunk_token_ratio);
     const ts = _bucketTs(b);
     const hasData = b.count > 0;
-    const failureCount = hasData && b.available_rate != null
-      ? Math.round((1 - b.available_rate) * b.count)
-      : (hasData && b.available === false ? 1 : 0);
-    const degradedCount = hasData && b.degraded_rate != null
-      ? Math.round(b.degraded_rate * b.count)
-      : 0;
-    return {
+    const row = {
       _ts: ts,
       timestamp: new Date(ts * 1000).toISOString(),
       tps, tps_lo: _finiteMetric(b.tps, 'band_low'), tps_hi: _finiteMetric(b.tps, 'band_high'),
@@ -783,10 +813,12 @@ export function _transformModalBuckets(serverBuckets) {
       ttft_estimated: !!b.ttft_ms_estimated,
       p99_estimated: !!b.raw_p99_itl_ms_estimated,
       batch_estimated: !!b.chunk_token_ratio_estimated,
-      failure_count: failureCount,
-      degraded_count: degradedCount,
+      failure_count: _failureCount(b, hasData),
+      degraded_count: _degradedCount(b, hasData),
       count: b.count,
     };
+    _checkPopulation(row, b);
+    return row;
   });
 }
 

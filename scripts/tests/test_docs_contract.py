@@ -565,7 +565,9 @@ def test_write_seq_and_unused_index_end_state_match_the_schema_and_docs():
     assert "write_seq" in db.SCHEMA_SQL
     assert db.UNUSED_INDEXES == ("idx_results_provider_ts", "idx_results_model_ts")
     for name in db.UNUSED_INDEXES:
-        assert f"CREATE INDEX IF NOT EXISTS {name}" not in db.SCHEMA_SQL
+        # Exact identifier, not a prefix: idx_results_model_ts_asc is a
+        # different index and must not satisfy (or trip) this check.
+        assert f"CREATE INDEX IF NOT EXISTS {name}\n" not in db.SCHEMA_SQL
 
     versions = {version: name for version, name, _ in migrations._MIGRATIONS}
     assert versions.get(36) == "write_seq"
@@ -647,8 +649,12 @@ def test_verification_followup_owners_match_the_code():
     assert "final_checks" in inspect.getsource(stats.entry_trends)
     for fn in (db.record_result_async, db.record_retry_async):
         assert "entry_trends" in inspect.getsource(fn)
-    for path in (BACKEND / "main.py", BACKEND / "config.py"):
-        assert "entry_trends" in _text(path)
+    # Startup recomputes through entry_trends directly; a reload goes through
+    # stats.refresh_entry_analysis, which owns the memo clear + R recompute and
+    # calls entry_trends itself. Both paths must reach the one trend owner.
+    assert "entry_trends" in _text(BACKEND / "main.py")
+    assert "entry_trends" in inspect.getsource(stats.refresh_entry_analysis)
+    assert "refresh_entry_analysis" in _text(BACKEND / "config.py")
 
     chart = inspect.getsource(stats.build_chart_response)
     assert "query_range_reliability" in chart and "_reliability_from_counts" in chart

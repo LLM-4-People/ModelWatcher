@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 import orjson
 
 import backend.db_push as db_push
-from backend.security import has_unsafe_text, single_line
+from backend.security import MAX_LOG_URL_LEN, has_unsafe_text, single_line
 from backend.state import (
     VALID_PUSH_HOSTS,
     VALID_PUSH_SUFFIXES,
@@ -59,21 +59,55 @@ def is_dead_push_sub(exc: Exception) -> bool:
     return bool(any(k in msg for k in ("invalid p256dh", "missing keys", "missing endpoint")))
 
 
-def sub_hash(identifier: str) -> str:
-    """Short anonymized hash for logging - first 8 hex chars of SHA-256."""
-    return hashlib.sha256(identifier.encode()).hexdigest()[:8]
+# Stable stand-ins for a value that cannot be rendered. A log helper runs on
+# the error path, where the value it describes is exactly the malformed one;
+# it must never raise a second exception or invent a second failing branch.
+_INVALID_HASH = "invalid"
+_INVALID_ORIGIN = "invalid-endpoint"
 
 
-def ep_origin(endpoint: str) -> str:
-    """Extract scheme://netloc from a push endpoint URL, safe for one log line.
+def sub_hash(identifier) -> str:
+    """Short anonymized hash for logging - first 8 hex chars of SHA-256.
 
-    The netloc is client-supplied: a raw U+2028/VT/FF in the host reaches the
-    log formatter unchanged and forges a second record. Rendering through
-    ``single_line`` at this owner means every caller (subscribe, unsubscribe,
-    delivery errors, startup maintenance) gets the same safe origin.
+    Never raises. A legacy row or a client-supplied value can be a non-string
+    or carry a lone surrogate, which ``str.encode`` rejects; those return the
+    ``_INVALID_HASH`` sentinel and the caller decides whether to log it. Keep
+    this helper pure: an identifier that cannot be hashed must not make the
+    caller's error handling fail too.
     """
-    p = urlparse(endpoint)
-    return single_line(f"{p.scheme}://{p.netloc}")
+    if not isinstance(identifier, str):
+        return _INVALID_HASH
+    try:
+        return hashlib.sha256(identifier.encode()).hexdigest()[:8]
+    except UnicodeEncodeError:
+        return _INVALID_HASH
+
+
+def ep_origin(endpoint) -> str:
+    """Render scheme://host[:port] for one log line; never raises.
+
+    Only the origin identity is kept: userinfo (``user:pass@``) is a credential
+    and must not enter a log, an exception message, or a stored diagnostic, and
+    the client-supplied host can carry U+2028/VT/FF that would forge a second
+    record. Control/format characters are removed through ``single_line`` and
+    the result is bounded by ``MAX_LOG_URL_LEN``. A value that is not a URL -
+    including a malformed IPv6 authority such as ``https://[::1`` - returns a
+    stable placeholder instead of raising on the error path.
+    """
+    if not isinstance(endpoint, str) or not endpoint:
+        return _INVALID_ORIGIN
+    try:
+        parsed = urlparse(endpoint)
+        host = parsed.hostname
+        port = parsed.port
+    except (TypeError, ValueError):
+        return _INVALID_ORIGIN
+    if not parsed.scheme or not host:
+        return _INVALID_ORIGIN
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority = f"{authority}:{port}"
+    return single_line(f"{parsed.scheme}://{authority}", MAX_LOG_URL_LEN) or _INVALID_ORIGIN
 
 
 def remove_dead_sub(endpoint: str):
@@ -94,45 +128,71 @@ def log_push_error(endpoint: str, e: Exception, prefix: str = "Push failed"):
     log.warning("%s for %s status=%s body=%s", prefix, ep_origin(endpoint), status, body)
 
 
+ERR_ENDPOINT_MISSING = "Missing endpoint"
+ERR_ENDPOINT_CHARS = "Invalid endpoint characters"
+ERR_ENDPOINT_URL = "Invalid endpoint URL"
+ERR_ENDPOINT_ORIGIN = "Invalid push endpoint origin"
+ERR_ENDPOINT_PORT = "Invalid endpoint port"
+ERR_ENDPOINT_USERINFO = "Invalid endpoint credentials"
+
+# One table for the endpoint grammar this module owns. push_routes adds the
+# adapter's own causes to the same published set, and docs/API.md documents
+# every member; a reachability test asserts no return invents a new string.
+PUSH_ENDPOINT_ERRORS = frozenset({
+    ERR_ENDPOINT_MISSING,
+    ERR_ENDPOINT_CHARS,
+    ERR_ENDPOINT_URL,
+    ERR_ENDPOINT_ORIGIN,
+    ERR_ENDPOINT_PORT,
+    ERR_ENDPOINT_USERINFO,
+})
+
+
 def validate_push_endpoint(endpoint: str) -> str | None:
     """Validate push endpoint origin using proper URL parsing.
-    Returns error message string if invalid, None if valid."""
+    Returns a member of ``PUSH_ENDPOINT_ERRORS`` if invalid, None if valid."""
     if not endpoint:
-        return "Missing endpoint"
+        return ERR_ENDPOINT_MISSING
     # A URL that needs sanitising before it can be logged is not a valid push
     # endpoint: reject it at the boundary instead of storing it and rewriting
     # every log line it touches.
     if has_unsafe_text(endpoint):
-        return "Invalid endpoint characters"
+        return ERR_ENDPOINT_CHARS
     try:
         parsed = urlparse(endpoint)
     except Exception:
         log.debug("Push endpoint URL parse failed: %s", sub_hash(endpoint))
-        return "Invalid endpoint URL"
+        return ERR_ENDPOINT_URL
     if parsed.scheme != "https":
-        return "Invalid push endpoint origin"
+        return ERR_ENDPOINT_ORIGIN
+    if parsed.username is not None or parsed.password is not None:
+        # ``https://user:pass@host/...`` parses and would deliver, but the
+        # credentials are a client capability: storing them puts them into
+        # every log line, exception message, and stored diagnostic that renders
+        # the endpoint. A browser-generated push endpoint never carries them.
+        return ERR_ENDPOINT_USERINFO
     host = parsed.hostname
     if not host:
-        return "Invalid push endpoint origin"
+        return ERR_ENDPOINT_ORIGIN
     try:
         port = parsed.port
     except ValueError:
         # A malformed authority (``host:``, ``host:-1``) is undeliverable; the
         # old check never read the port, so it was stored and failed forever.
         log.debug("Push endpoint port invalid: %s", sub_hash(endpoint))
-        return "Invalid endpoint port"
+        return ERR_ENDPOINT_PORT
     if port is not None and not 1 <= port <= 65535:
-        return "Invalid endpoint port"
+        return ERR_ENDPOINT_PORT
     # urlparse reports an empty port (``host:``) as None, indistinguishable
     # from no port at all, so the empty authority suffix is rejected here.
     if parsed.netloc.rpartition("@")[2].endswith(":"):
-        return "Invalid endpoint port"
+        return ERR_ENDPOINT_PORT
     host = host.lower()
     if host in VALID_PUSH_HOSTS:
         return None
     if any(host.endswith(s) for s in VALID_PUSH_SUFFIXES):
         return None
-    return "Invalid push endpoint origin"
+    return ERR_ENDPOINT_ORIGIN
 
 
 # ── VAPID init ───────────────────────────────────────────────────────────────
@@ -190,6 +250,31 @@ def init_vapid():
     log.info("Generated new VAPID key pair at %s", VAPID_KEY_FILE)
 
 
+def _stored_endpoint_target(endpoint) -> str | None:
+    """The endpoint a legacy row should be stored as, or None when unusable.
+
+    Only an embedded userinfo is rewritten: everything else (path, query, port)
+    is the delivery capability and is preserved verbatim. A value that is not a
+    parseable URL returns ``None`` so startup maintenance drops it instead of
+    keeping credentials that cannot be removed.
+    """
+    if not isinstance(endpoint, str) or not endpoint:
+        return None
+    try:
+        parsed = urlparse(endpoint)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    if parsed.username is None and parsed.password is None:
+        return endpoint
+    authority = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    if port is not None:
+        authority = f"{authority}:{port}"
+    return parsed._replace(netloc=authority).geturl()
+
+
 def cleanup_invalid_push_subs():
     """Remove invalid push subscriptions and canonicalize stored keys.
 
@@ -198,15 +283,26 @@ def cleanup_invalid_push_subs():
     Stored key material is also rewritten to its canonical base64url spelling:
     every comparison uses the canonical form, so a row persisted with optional
     padding would otherwise never match its own client again.
+
+    A legacy endpoint that still carries userinfo is rewritten without it (the
+    path is the delivery capability, so the row keeps working) instead of
+    leaving a credential in every log line that renders it; an endpoint whose
+    credentials cannot be removed is deleted.
     """
     subs = db_push.all_push_subs()
     removed = 0
     normalized = 0
+    stripped = 0
     for sub in subs:
-        endpoint = sub.get("endpoint", "")
+        stored = sub.get("endpoint", "")
+        endpoint = _stored_endpoint_target(stored)
+        if endpoint is None:
+            db_push.delete_push_sub(stored)
+            removed += 1
+            continue
         err_msg = validate_push_endpoint(endpoint)
         if err_msg:
-            db_push.delete_push_sub(endpoint)
+            db_push.delete_push_sub(stored)
             removed += 1
             continue
         p256dh = sub.get("keys", {}).get("p256dh", "")
@@ -214,18 +310,34 @@ def cleanup_invalid_push_subs():
         canon_p256dh, p256dh_err = canonical_b64url(p256dh, 65, "p256dh")
         canon_auth, auth_err = canonical_b64url(auth, 16, "auth")
         if p256dh_err or auth_err:
-            db_push.delete_push_sub(endpoint)
+            db_push.delete_push_sub(stored)
             removed += 1
             continue
-        if canon_p256dh != p256dh or canon_auth != auth:
-            db_push.upsert_push_sub(endpoint, canon_p256dh, canon_auth,
-                                    sub.get("client_id", ""), sub.get("prefs") or {},
-                                    sub.get("created_at") or 0.0, sub.get("last_active") or 0.0)
-            normalized += 1
+        credentials_stripped = endpoint != stored
+        if canon_p256dh != p256dh or canon_auth != auth or credentials_stripped:
+            written = db_push.upsert_push_sub(
+                endpoint, canon_p256dh, canon_auth,
+                sub.get("client_id", ""), sub.get("prefs") or {},
+                sub.get("created_at") or 0.0, sub.get("last_active") or 0.0)
+            if credentials_stripped:
+                if not written:
+                    log_error("Push endpoint credential strip failed for a stored subscription")
+                    continue
+                # The old row is keyed by the credentialed URL; delete it only
+                # after the credential-free row exists, so a failed write never
+                # loses the subscription.
+                db_push.delete_push_sub(stored)
+                stripped += 1
+                log.warning("Stripped credentials from a stored push endpoint: %s",
+                            ep_origin(endpoint))
+            else:
+                normalized += 1
     if removed:
         log.info("Cleaned up %d invalid push subscription(s)", removed)
     if normalized:
         log.info("Canonicalized keys for %d push subscription(s)", normalized)
+    if stripped:
+        log.info("Removed embedded credentials from %d push endpoint(s)", stripped)
 
 
 # ── Subscriber preference policy ─────────────────────────────────────────────

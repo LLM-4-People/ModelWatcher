@@ -125,7 +125,13 @@ export function displayValue(metric, raw, dec = null) {
   // Sub-millisecond ITL/TTFT keep their 2-3 decimal signal (0.02ms is real).
   if (spec.subMs && n !== 0 && Math.abs(n) < 1) return n;
   const scale = 10 ** d;
-  let rounded = Math.round(n * scale) / scale;
+  const scaled = n * scale;
+  // A finite input can still overflow the scaling (1e308 x 10 = Infinity), and
+  // the old return was +/-Infinity: not finite, not JSON, and `toFixed` on it
+  // printed "Infinity". Keep the raw finite value instead, which is what the
+  // backend mirror (stats.display_value) returns for the same input.
+  if (!Number.isFinite(scaled)) return n;
+  let rounded = Math.round(scaled) / scale;
   if (spec.unitAt && rounded >= spec.unitAt && n < spec.unitAt) {
     rounded = spec.unitAt - 1 / scale;
   }
@@ -579,7 +585,10 @@ export function metricCellHTML({ label, tipKey, colorVar, valueCls, valueHTML, i
   const labelCls = `text-[10px] uppercase tracking-wider ${labelSpacing} tip-label`;
   const colorStyle = colorVar ? `style="color:var(--chart-label-cc-${colorVar}, ${_LABEL_COLORS[colorVar] || ''})"` : '';
   const idAttr = id ? ` id="${id}"` : '';
-  return `<div class="${wrapperCls}" data-tip="${tipKey}" tabindex="0">
+  // A metric tile is a readout, not a control. Its tooltip stays available to
+  // pointer users, but the card's name button is the single keyboard stop and
+  // carries the same facts in its accessible description.
+  return `<div class="${wrapperCls}" data-tip="${tipKey}">
     <div class="${labelCls}" ${colorStyle}>${label}${extra}</div>
     <div${idAttr} class="${valSizeCls} font-bold ${valueCls}">${valueHTML}</div>
   </div>`;

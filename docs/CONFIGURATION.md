@@ -75,7 +75,7 @@ app:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `max_connections` | int | (required) | Max concurrent HTTP connections (excess returns 503). Safety net - nginx is the primary limiter. |
-| `http_connect_timeout` | int | (required) | HTTP connect timeout in seconds for outbound API requests to providers. The same value is the per-request budget for every provider-metadata fetch (model listing, per-model detail, Ollama `/api/show`, HuggingFace) through `_metadata_timeout()` — there is no separate metadata timeout. |
+| `http_connect_timeout` | int | (required) | HTTP connect timeout in seconds for outbound API requests to providers. The same value is the budget for every provider-metadata fetch as a whole - every redirect hop and the capped body read (model listing, per-model detail, Ollama `/api/show`, HuggingFace) - through `_metadata_timeout()`, not a per-socket-read timeout; there is no separate metadata timeout. |
 | `http_pool_max` | int | (required) | Max connections in the httpx connection pool. |
 
 ### `testing` - test scheduling and execution
@@ -125,7 +125,8 @@ Probes detect: vision, tools, structured output, cache support, and thinking/rea
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `retention_days` | int | (required) | Days of live-model test results to retain in SQLite (older deleted by `cleanup_interval`). Archived models are exempt; see [Eligible ranges](#eligible-ranges). |
+| `retention_days` | int | (required) | Days of live-model test results to retain in SQLite (older deleted by `cleanup_interval`). Archived models are exempt from this window; `archived_retention_days` is their bound. See [Eligible ranges](#eligible-ranges). |
+| `archived_retention_days` | int\|float\|null | (required) | Days of **archived**-model history to retain. Archived models are exempt from `retention_days` (archiving preserves history), so this is the only bound on their test, audit, and probe rows. `null` (the only opt-out) keeps every archived row forever; a positive number prunes rows older than that many days during `cleanup_interval`. Zero, negative, and non-finite values are rejected at load (a zero-day bound would delete the row the archive just preserved). Hot-reloadable. |
 | `uptime_window` | int | (required) | Uptime calculation window in seconds. |
 | `recent_history` | duration | (required) | Duration of recent history kept in memory (e.g. `2d`, `2h`, `1w`). Cap is dynamically computed. |
 | `min_data_points_score` | int | (required) | Minimum data points needed to compute composite scores. |
@@ -168,7 +169,7 @@ Archived models stop being tested but remain visible in the UI. Auto-archived mo
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | (required) | Master toggle for all notification delivery (push, webhook, in-app). |
-| `webhook_timeout` | int | (required) | HTTP timeout for webhook delivery (seconds). |
+| `webhook_timeout` | int | (required) | Total wall-clock budget for one webhook delivery (seconds), also passed to httpx as its per-read timeout. Covers connect, headers, the capped non-2xx body read, and response close; a peer that drips bytes under the per-read timeout still fails at this total budget. |
 | `push_ttl` | int | (required) | Push notification TTL (seconds). |
 | `events` | object | (required) | Which events trigger notifications (see below). |
 | `degraded_tps_tier` | int | (required) | Tier index (`0` to `tiers.length - 1`) that triggers TPS degradation alerts. |
@@ -307,6 +308,8 @@ Each score is a weighted average of metric tiers (0-1 normalized).
 
 Each weight key must be one of the result keys that scoring actually reads, and every one of those keys must be present: config validation compares the set against `stats._CONSISTENCY_METRICS` / `stats._SPEED_METRICS` and fails with `scores.<section>.weights.<key>` for a missing or unknown key (the old spelling `ttft` instead of `ttft_ms` used to validate and then contribute nothing, collapsing the score). Weights in each `weights` object should sum to 1.0. The reliability `availability_weight + quality_weight` should sum to 1.0.
 
+Editing `color_thresholds` or any `scores.*` value is a hot-reload, not a restart: `reload_config()` snapshots the old values, and when they changed it refreshes every cached model's derived analysis (scores, card/range memos, R, and the trend map through `stats.refresh_entry_analysis()`), persists the refreshed scores/trends to `model_state`, and invalidates `/api/metrics` once. The badge, chart line, and persisted state therefore describe the new config immediately rather than waiting for the next test result.
+
 ```yaml
 scores:
   consistency:
@@ -369,7 +372,7 @@ The server appends the semantic key `"max"` to the end of both lists whenever th
 
 **History tables use a different rule.** The chart floor exists because a plot needs several points; a history table needs only a window that contains records. The server therefore ships a second list (`history_ranges`) where a range is eligible when the model has data and its latest activity (benchmark **or** health check) falls inside the window — no 4× interval floor, no data-span test, and one row is enough. This is what lets `default_history_mobile: 4h` take effect even when `testing.benchmark.interval` is 4 h or longer, and what makes a saved or default range resolvable for a model that has only one recent check. The modal selects the configured history default from `history_ranges` and the chart default from `available_ranges`.
 
-**Retention exempts archived models.** `metrics.retention_days` purges only live models' rows; archived models keep their test, audit, and probe history (see `auto_archive`). A live model whose last row is purged loses its `first_ts_epoch` rather than advertising ranges for data that no longer exists.
+**Retention exempts archived models, up to their own bound.** `metrics.retention_days` purges only live models' rows; archived models keep their test, audit, and probe history (see `auto_archive`) and are pruned only by `metrics.archived_retention_days` when that is configured (with `null` they are kept forever). A live or archived model whose last row is purged loses its `first_ts_epoch` rather than advertising ranges for data that no longer exists, and the served `available_ranges`/`history_ranges` follow the purge immediately.
 
 ---
 
@@ -381,7 +384,7 @@ Defines LLM providers and their models. API keys reference environment variables
 
 | Field | Required | Type | Description |
 |-------|----------|------|-------------|
-| `name` | yes | string | Provider display name (used in model keys: `"ProviderName::model_id"`, must be unique). May contain spaces, dots, accents and CJK. A comma is rejected (it is the wire separator of `?providers=A,B`), as are control characters, path separators, `..`, and glob metacharacters (`*?[]`) — the name is also the cached-favicon filename stem. |
+| `name` | yes | string | Provider display name (used in model keys: `"ProviderName::model_id"`, must be unique). May contain spaces, dots, accents and CJK. A comma is rejected (it is the wire separator of `?providers=A,B`); `::` is rejected because it is the model-key separator (`A` + model `B::m` and `A::B` + model `m` would both compose `A::B::m`, collapsing two registry entries into one id); leading or trailing whitespace is rejected because `?providers=` trims tokens and could never select the padded name. Control characters, path separators, `..`, and glob metacharacters (`*?[]`) are rejected too — the name is also the cached-favicon filename stem. Model ids themselves may contain `::`; with no `::` in any provider name, splitting a key at its first separator recovers the provider and the complete id. |
 | `api_url` | yes | string | Base API URL. `"anthropic"` in the URL triggers the Anthropic streaming path. `https://` added if missing. |
 | `api_key` | no | string | API key via `${VAR_NAME}` env var (unresolved vars stay as literal `${...}` strings). Optional, but providers that require authentication fail without it. |
 | `models` | yes | list | Non-empty list of model objects |

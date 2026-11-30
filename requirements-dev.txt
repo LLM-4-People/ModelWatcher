@@ -1,6 +1,20 @@
-# Development dependencies - not installed in the production Docker image.
-# Install locally: pip install -r requirements-dev.txt
--r requirements.txt
-pytest
-pytest-timeout
-ruff
+# Development tools only - not installed in the production Docker image.
+#
+# Runtime packages are deliberately NOT listed here. Install the hashed runtime
+# lock first, then these tools, so a tool install can never upgrade a runtime
+# package the image ships:
+#
+#   python3 -m pip install --require-hashes -r requirements.lock
+#   python3 -m pip install -r requirements-dev.txt
+#
+# A `-r requirements.lock` include here would not work: the --hash lines turn
+# pip's hash-checking mode on and these unhashed tools fail.
+pytest==9.0.3
+pytest-timeout==2.4.0
+ruff==0.15.16
+# Brand composer + regeneration gate (build-time only; the app does not use them).
+fonttools==4.66.1
+brotli==1.2.0
+numpy==2.5.0
+# Platform-marker evaluation for scripts/util/check_runtime_lock.py.
+packaging==25.0

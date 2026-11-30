@@ -195,7 +195,10 @@ function _scoreGroupHTML(items, tipLines, tipId, headerLine) {
   if (!items.length) return '';
   const content = (headerLine ? headerLine + '<div class="mb-0.5"></div>' : '') + tipLines.join('<br>');
   registerTip(tipId, content);
-  return `<span class="score-group" data-tip-id="${tipId}" tabindex="0">${items.join(_SEP)}</span>`;
+  // The score group is a readout, not a control: its tooltip is a visual
+  // enhancement of values the card's name button already describes. Keeping it
+  // out of the tab order removed one of the ~200 tooltip-only stops.
+  return `<span class="score-group" data-tip-id="${tipId}">${items.join(_SEP)}</span>`;
 }
 
 function _trendSinceLine(data) {
@@ -225,22 +228,38 @@ function scoreBadges(data) {
 }
 
 
+const _CAP_DEFS = [
+  { key: 'thinking', label: 'Thinking', desc: 'chain-of-thought reasoning' },
+  { key: 'supports_vision', label: 'Vision', desc: 'image understanding' },
+  { key: 'supports_tools', label: 'Tools', desc: 'function/tool calling' },
+  { key: 'supports_cache', label: 'Cache', desc: 'prompt caching' },
+  { key: 'supports_structured_output', label: 'JSON', desc: 'structured output' },
+];
+
 function capabilitiesBadge(entry) {
-  const allCaps = [
-    { key: 'thinking', label: 'Thinking', desc: 'chain-of-thought reasoning' },
-    { key: 'supports_vision', label: 'Vision', desc: 'image understanding' },
-    { key: 'supports_tools', label: 'Tools', desc: 'function/tool calling' },
-    { key: 'supports_cache', label: 'Cache', desc: 'prompt caching' },
-    { key: 'supports_structured_output', label: 'JSON', desc: 'structured output' },
-  ];
-  const caps = allCaps.filter(c => entry[c.key]);
+  const caps = _CAP_DEFS.filter(c => entry[c.key]);
   if (!caps.length) return '';
   // Stable per-model id: updateCardDOM re-registers on every result, so a counter
   // would churn the tooltip cache and evict entries live nodes still reference.
   const tipId = `caps-${slug(entry.id)}`;
   const tipHTML = `Model capabilities:<br>` + caps.map(c => `\u2022 ${c.label} \u2014 ${c.desc}`).join('<br>');
   registerTip(tipId, tipHTML);
-  return `<span class="badge-chip badge-caps" data-tip-id="${tipId}" tabindex="0"><span class="text-text-secondary">${caps.map(c => c.label).join(', ')}</span></span>`;
+  return `<span class="badge-chip badge-caps" data-tip-id="${tipId}"><span class="text-text-secondary">${caps.map(c => c.label).join(', ')}</span></span>`;
+}
+
+// The card's name button is the one tab stop inside a card. Its accessible
+// description carries the facts the visual tooltips used to require their own
+// focus stop for: provider, status, capabilities and the current
+// degradation/error reason. Referenced through aria-describedby on the button.
+const _STATUS_WORD = { online: 'online', degraded: 'degraded', error: 'offline', unknown: 'not tested yet', testing: 'testing' };
+
+function _cardDescription(entry, data, lt) {
+  const parts = [`${entry.provider} ${entry.name}. Status: ${_STATUS_WORD[data.status] || 'unknown'}`];
+  const caps = _CAP_DEFS.filter(c => entry[c.key]).map(c => c.label);
+  if (caps.length) parts.push(`Capabilities: ${caps.join(', ')}`);
+  const msg = _statusMessage(data, lt);
+  if (msg) parts.push(msg);
+  return parts.join('. ');
 }
 
 
@@ -252,7 +271,7 @@ function offlineBadge(lt, status, data, entry) {
   const tsStr = eventTs ? fmtEventTime(eventTs) : '';
   const tipText = tsStr ? `${tsStr} · ${errText}` : errText;
   registerTextTip(tipId, tipText);
-  return `<span class="badge-chip" data-tip="offline" data-tip-id="${tipId}" tabindex="0"><span class="text-text-muted">\u2717</span><span class="${STATUS_TEXT.error}">Offline</span></span>`;
+  return `<span class="badge-chip" data-tip="offline" data-tip-id="${tipId}"><span class="text-text-muted">\u2717</span><span class="${STATUS_TEXT.error}">Offline</span></span>`;
 }
 
 function degradedBadge(lt, status, entry) {
@@ -262,12 +281,12 @@ function degradedBadge(lt, status, entry) {
   const tsStr = lt.timestamp ? fmtEventTime(lt.timestamp) : '';
   const tip = tsStr ? `<span class="text-text-muted">${esc(tsStr)}</span><br>${desc}` : desc;
   registerTip(tipId, tip);
-  return `<span class="badge-chip" data-tip="degraded" data-tip-id="${tipId}" tabindex="0"><span class="text-text-muted">\u26a0</span><span class="${STATUS_TEXT.degraded}">Degraded</span></span>`;
+  return `<span class="badge-chip" data-tip="degraded" data-tip-id="${tipId}"><span class="text-text-muted">\u26a0</span><span class="${STATUS_TEXT.degraded}">Degraded</span></span>`;
 }
 
 function _archivedBadgeHTML(source) {
   const tip = source === 'manual' ? 'archivedManual' : source === 'auto' ? 'archivedAuto' : 'archived';
-  return `<span class="badge-chip badge-archived" data-tip="${tip}" tabindex="0"><span class="text-text-muted">\u2139</span><span class="text-text-faint">Archived</span></span>`;
+  return `<span class="badge-chip badge-archived" data-tip="${tip}"><span class="text-text-muted">\u2139</span><span class="text-text-faint">Archived</span></span>`;
 }
 
 function archivedBadge(entry) {
@@ -303,7 +322,9 @@ export function reliableIndicator(reliable, compact, lt, tipKey = 'itlReliable')
   if (lt && (lt.degraded || lt.success === false)) return '';
   if (lt && lt.burst_arrival_pct != null && lt.burst_arrival_pct >= 30) return '';
   const cls = compact ? 'text-[10px]' : 'text-xs';
-  return `<span class="${cls} text-tier-success" data-tip="${tipKey}" tabindex="0"><span class="tip-label">✓</span></span>`;
+  // The tick is decoration; the hidden text is what assistive tech reads, so
+  // the information is not carried only by a glyph and a visual tooltip.
+  return `<span class="${cls} text-tier-success" data-tip="${tipKey}" aria-hidden="true"><span class="tip-label">✓</span></span><span class="visually-hidden">ITL measurements are reliable</span>`;
 }
 
 // ── Check status line (single chip with inline last-OK) ─────────────────
@@ -417,19 +438,20 @@ function buildCardDOM(entry, data) {
   const safeId = slug(entry.id);
   const { isD, isE, isUnknown, isArchived, isBenchmarkTesting } = statusDecorState(data);
   const glowCls = (isBenchmarkTesting ? ' testing-pulse' : '') + (isArchived ? ' archived-glow' : isD ? ' degraded-glow' : isE ? ' error-glow' : isUnknown ? '' : ' online-glow');
-  const nameTag = `<button type="button" class="card-open font-semibold text-sm transition-colors truncate">${esc(entry.name)}</button>`;
+  const descId = `card-desc-${safeId}`;
+  const nameTag = `<button type="button" class="card-open font-semibold text-sm transition-colors truncate" aria-describedby="${descId}">${esc(entry.name)}</button>`;
   const ttftVal = _latestTTFT(data, lt);
   const p99Val = lt.raw_p99_itl_ms;
   const scoreHTML = scoreBadges(data);
   if (entry.description) registerTextTip(`mi-${safeId}`, entry.description);
   return `
-  <div id="card-${safeId}" class="min-w-0 bg-raised rounded-xl card-hover fade-in-once cursor-pointer px-3 pt-3 pb-0 ${glowCls}" data-model-key="${esc(entry.id)}" role="group" aria-label="${esc(entry.name)} metrics">
+  <div id="card-${safeId}" class="min-w-0 bg-raised rounded-xl card-hover cursor-pointer px-3 pt-3 pb-0 ${glowCls}" data-model-key="${esc(entry.id)}" role="group" aria-label="${esc(entry.name)} metrics">
      <div class="flex items-start justify-between shrink-0">
-      <div class="flex flex-col min-w-0 overflow-hidden"${entry.description ? ` data-tip-id="mi-${safeId}" tabindex="0"` : ''}>
-        <div class="flex items-center gap-2">
+      <div class="flex flex-col min-w-0 overflow-hidden"${entry.description ? ` data-tip-id="mi-${safeId}"` : ''}>
+        <h3 class="card-title flex items-center gap-2">
           ${nameTag}
-          <span id="testing-label-${safeId}" class="testing-label ${isBenchmarkTesting ? 'inline' : 'hidden'}" data-tip="testing" tabindex="0">Testing</span>
-        </div>
+          <span id="testing-label-${safeId}" class="testing-label ${isBenchmarkTesting ? 'inline' : 'hidden'}" data-tip="testing">Testing</span>
+        </h3>
          <div class="text-xs font-mono text-text-muted ml-0 truncate">${esc(entry.model_id)}</div>
         ${_modelInfoLine(entry, safeId)}
       </div>
@@ -437,6 +459,7 @@ function buildCardDOM(entry, data) {
         ${topBadges(lt, data.status, data, entry)}
       </div>
     </div>
+    <span id="${descId}" class="visually-hidden">${esc(_cardDescription(entry, data, lt))}</span>
     <div id="scores-${safeId}" class="${scoreHTML ? 'flex justify-center mb-1 mt-1' : 'mb-1'}">${scoreHTML || ''}</div>
     <div class="grid grid-cols-4 gap-2 text-center">
       ${metricCellHTML({ label: 'TTFT', tipKey: 'ttft', colorVar: 'ttft', valueCls: ttftVal != null ? ttftColor(ttftVal) : 'text-text-faint', valueHTML: ttftVal != null ? fmtCritical('ttft', ttftVal, fmtTTFT(ttftVal)) : '&mdash;', id: `ttft-${safeId}` })}
@@ -463,6 +486,8 @@ export function updateCardDOM(modelId) {
 
   const testingLabel = document.getElementById(`testing-label-${safeId}`);
   if (testingLabel) { testingLabel.classList.toggle('hidden', !isBenchmarkTesting); testingLabel.classList.toggle('inline', isBenchmarkTesting); }
+
+  setText(document.getElementById(`card-desc-${safeId}`), _cardDescription(entry, data, lt));
 
   setHTML(document.getElementById(`badges-${safeId}`), topBadges(lt, data.status, data, entry));
 
@@ -706,10 +731,24 @@ function applyProviderCollapse() {
   const el = document.getElementById('provider-toggles');
   if (el) {
     const total = document.querySelectorAll('.provider-section').length;
-    if (total < 2) { el.innerHTML = ''; }
-    else if (collapsed.length >= total) { el.innerHTML = '<button class="provider-toggle-all" data-action="expand-all">Expand all</button>'; }
-    else if (collapsed.length === 0) { el.innerHTML = '<button class="provider-toggle-all" data-action="collapse-all">Collapse all</button>'; }
-    else { el.innerHTML = '<button class="provider-toggle-all" data-action="expand-all">Expand all</button><button class="provider-toggle-all" data-action="collapse-all">Collapse all</button>'; }
+    if (total < 2) { setHTML(el, ''); return; }
+    // One persistent control: the same node flips its label and action in
+    // place. Replacing innerHTML between "Collapse all" and "Expand all"
+    // destroyed the focused button and dropped focus to <body>. It carries no
+    // aria-expanded: it is a bulk action, not one disclosure, and in the mixed
+    // state "expanded" would be false for the providers that are collapsed.
+    let btn = el.querySelector('.provider-toggle-all');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'provider-toggle-all';
+      btn.setAttribute('aria-controls', 'provider-sections');
+      el.appendChild(btn);
+    }
+    const allCollapsed = collapsed.length >= total;
+    const action = allCollapsed ? 'expand-all' : 'collapse-all';
+    if (btn.dataset.action !== action) btn.dataset.action = action;
+    setText(btn, allCollapsed ? 'Expand all' : 'Collapse all');
   }
 }
 
@@ -717,9 +756,11 @@ function renderChartViewPills() {
   const el = document.getElementById('chart-view-pills');
   if (!el) return;
   const current = getCardView();
-  el.innerHTML = CARD_VIEWS.map(v =>
-    `<button class="chart-view-pill${v.key === current ? ' active' : ''}" data-card-view="${v.key}" data-tip="${v.tip}" tabindex="0">${v.label}</button>`
-  ).join('');
+  setHTML(el, CARD_VIEWS.map(v =>
+    `<button type="button" class="chart-view-pill${v.key === current ? ' active' : ''}" data-card-view="${v.key}" data-tip="${v.tip}" tabindex="0" aria-pressed="${v.key === current}">${v.label}</button>`
+  ).join(''));
+  el.setAttribute('role', 'group');
+  el.setAttribute('aria-label', 'Card chart view');
   el.querySelectorAll('[data-card-view]').forEach(btn => {
     btn.addEventListener('click', e => {
       e.stopPropagation();
@@ -754,7 +795,7 @@ function _providerSectionHTML(provider, entries, m, collapsed) {
       <button class="provider-toggle" aria-expanded="${!isCollapsed}" aria-controls="content-${providerSlug}" aria-label="Toggle ${esc(provider)} models" tabindex="0">
         ${chevronSVG('provider-chevron', 16)}
       </button>
-      ${providerName(provider, url, 'text-sm font-semibold text-text-secondary uppercase tracking-wider', state.providerLogos[provider], state.providerTitles[provider])}
+      <h2 class="provider-heading">${providerName(provider, url, 'text-sm font-semibold text-text-secondary uppercase tracking-wider', state.providerLogos[provider], state.providerTitles[provider])}</h2>
       ${allArchived ? _archivedBadgeHTML(_providerArchivedSource(entries)) : ''}
       ${providerCountBadges(counts, total, providerSlug, provider, allArchived)}
     </div>

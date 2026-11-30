@@ -2,7 +2,7 @@
 // are the single enforcement point; client-side handleNotification applies
 // partial defense-in-depth (master toggle + popups + recovery grounding).
 import { state, _NOTIF_OPTS, LS } from './state.js';
-import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, BP_SM, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn } from './utils.js';
+import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, isMobileViewport, watchBreakpoint, setBodyLock, restoreFocusIfInside } from './utils.js';
 import { TIER_TEXT, TIER_BG, timeAgo } from './format.js';
 import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -452,29 +452,54 @@ function _setPanelModal(open) {
   else panel.removeAttribute('aria-modal');
 }
 
+// One owner for the panel's presentation mode. `sheet` is a full-width modal
+// dialog with a backdrop and a locked page; `popover` is anchored to its
+// trigger and is not modal. It runs on open and again on every breakpoint
+// crossing, so the mode always describes the viewport that is on screen.
+const _NOTIF_LOCK_OWNER = 'notif-panel';
+
+function _applyNotifPanelMode() {
+  const panel = document.getElementById('notif-panel');
+  const backdrop = document.getElementById('notif-backdrop');
+  if (!panel || !panel.classList.contains('open')) return;
+  const trigger = document.getElementById(_panelOpenTrigger) || document.getElementById('notify-btn');
+  // The opener can disappear while the panel is open (provider rebuild, config
+  // reload). A popover anchored to nothing must close instead of floating at
+  // stale coordinates. `=== false` only treats a definitively detached node as
+  // gone, so a stub without the property still behaves like a live element.
+  if (!trigger || trigger.isConnected === false) { closeNotifPanel(); return; }
+  const isSheet = isMobileViewport();
+  if (isSheet) {
+    // The sheet's box belongs to CSS. Leaving the inline popover coordinates in
+    // place after a desktop -> mobile crossing keeps the sheet clipped off the
+    // left edge (measured x = -96).
+    panel.style.top = '';
+    panel.style.left = '';
+    panel.style.right = '';
+    panel.style.bottom = '';
+  } else {
+    const r = trigger.getBoundingClientRect();
+    panel.style.top = (r.bottom + 8) + 'px';
+    panel.style.left = 'auto';
+    panel.style.right = (window.innerWidth - r.right) + 'px';
+    panel.style.bottom = 'auto';
+  }
+  if (backdrop) backdrop.classList.toggle('open', isSheet);
+  _setPanelModal(!!(backdrop && isSheet));
+  setBodyLock(_NOTIF_LOCK_OWNER, isSheet);
+}
+
 function _openNotifPanel(forceView, triggerId) {
   _panelOpenTrigger = triggerId || 'notify-btn';
   const panel = document.getElementById('notif-panel');
   const backdrop = document.getElementById('notif-backdrop');
   if (!panel) return;
   if (_closeHelpPanelFn) _closeHelpPanelFn();
-  if (window.innerWidth >= BP_SM) {
-    const btn = document.getElementById(_panelOpenTrigger) || document.getElementById('notify-btn');
-    if (btn) {
-      const r = btn.getBoundingClientRect();
-      panel.style.top = (r.bottom + 8) + 'px';
-      panel.style.left = 'auto';
-      panel.style.right = (window.innerWidth - r.right) + 'px';
-      panel.style.bottom = 'auto';
-    }
-  }
   panel.classList.add('open');
   _setPanelExpanded(true);
   // The mobile sheet covers the page behind a backdrop, so it is a real modal
   // dialog and Tab must stay inside it. The desktop popover is not modal.
-  const isSheet = window.innerWidth < BP_SM;
-  if (backdrop && isSheet) backdrop.classList.add('open');
-  _setPanelModal(!!(backdrop && isSheet));
+  _applyNotifPanelMode();
   const view = forceView || (state._notifSettings.enabled ? 'list' : 'settings');
   _switchPanelView(view);
   renderNotifDropdownList();
@@ -491,6 +516,11 @@ export function closeNotifPanel() {
   const backdrop = document.getElementById('notif-backdrop');
   if (!panel) return;
   const wasOpen = panel.classList.contains('open');
+  const trigger = document.getElementById(_panelOpenTrigger) || document.getElementById('notify-btn');
+  // Containment rule (shared with help/filter/date popover): a keyboard or
+  // backdrop close left focus inside the panel, so it returns to the opener; an
+  // outside click already moved focus to the control the user chose.
+  if (wasOpen) restoreFocusIfInside(panel, trigger);
   panel.classList.remove('open');
   _setPanelExpanded(false);
   panel.style.top = '';
@@ -501,10 +531,7 @@ export function closeNotifPanel() {
   panel.style.transition = '';
   if (backdrop) backdrop.classList.remove('open');
   _setPanelModal(false);
-  if (wasOpen) {
-    const trigger = document.getElementById(_panelOpenTrigger) || document.getElementById('notify-btn');
-    if (trigger) { try { trigger.focus({ preventScroll: true }); } catch (e) { logWarn(logTag('Notif', '\u2190', 'Focus'), e); } }
-  }
+  setBodyLock(_NOTIF_LOCK_OWNER, false);
 }
 
 // The mobile sheet publishes aria-modal, so its focus is contained the same way
@@ -970,6 +997,9 @@ export function initNotifSystem() {
   _loadNotifSettings();
   if (state._notifSettings.enabled) _loadNotifHistory();
   syncWSPrefs();
+  // A crossing while the panel is open re-applies the mode it currently owns
+  // (sheet vs popover, backdrop, aria-modal, body lock).
+  watchBreakpoint(() => _applyNotifPanelMode());
 
   const btn = document.getElementById('notify-btn');
   const backdrop = document.getElementById('notif-backdrop');
@@ -1138,7 +1168,7 @@ export async function initPush() {
             try { await sub.unsubscribe(); } catch (e) { logError(logTag('Push', '←', 'Error', 'Unsubscribe'), e); }
             sub = null;
             window._pushSub = null;
-            if (deadEndpoint) try { await api('/api/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint: deadEndpoint }) }); } catch (e) { logDebug(logTag('Push', '←', 'DeleteDead'), e); }
+            if (deadEndpoint) try { await api('/api/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint: deadEndpoint }) }); } catch (e) { logWarn(logTag('Push', '←', 'DeleteDead'), e); }
             _updateBellIcon();
           } else {
             logInfo(logTag('Push', '←', 'Validate', 'unknown - keeping subscription'));
@@ -1148,7 +1178,7 @@ export async function initPush() {
           const subJSON = sub.toJSON();
           try {
             await fetch('/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...subJSON, client_id: _getClientId(), prefs: buildNotifPrefs() }) });
-          } catch (e) { logDebug(logTag('Push', '←', 'Resync'), e); }
+          } catch (e) { logWarn(logTag('Push', '←', 'Resync'), e); }
         }
       }
       window._pushSub = sub;
@@ -1215,11 +1245,13 @@ export async function initPush() {
         sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKey });
         const saveResRaw = await fetch('/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...sub.toJSON(), client_id: _getClientId(), prefs: buildNotifPrefs() }) });
         let saveRes = null;
-        try { if (saveResRaw.ok) saveRes = await saveResRaw.json(); } catch (e) { logDebug(logTag('Push', '\u2190', 'Parse', 'subscribe-response'), e); }
-        if (!saveRes || saveRes.error) {
-          if (saveResRaw.status === 409) logWarn(logTag('Push', '←', 'Conflict', 'Subscribe', 'Endpoint already registered'));
-          await sub.unsubscribe(); sub = null;
-        } else {
+        try { if (saveResRaw.ok) saveRes = await saveResRaw.json(); } catch (e) { logError(logTag('Push', '\u2190', 'Error', 'Parse', 'subscribe-response'), e); }
+        // A 2xx means the server stored the subscription (the auto-resub path
+        // above trusts `ok` for the same reason). A body we cannot parse is a
+        // lost diagnostic, never a reason to destroy a valid browser
+        // subscription: the old branch unsubscribed on a malformed 200 with no
+        // trace above debug level.
+        if (saveResRaw.ok && !saveRes?.error) {
           state._pushExpired = false;
           setLocal(false);
           window._pushSub = sub;
@@ -1227,6 +1259,8 @@ export async function initPush() {
           syncNotifSettingsUI();
           return true;
         }
+        if (saveResRaw.status === 409) logWarn(logTag('Push', '←', 'Conflict', 'Subscribe', 'Endpoint already registered'));
+        await sub.unsubscribe(); sub = null;
       } catch (e) { logError(logTag('Push', '←', 'Error', 'Subscribe'), e); sub = null; }
     }
     setLocal(true);
@@ -1289,7 +1323,7 @@ export async function initPush() {
         const deadEndpoint = sub.endpoint;
         try { await sub.unsubscribe(); } catch (e) { logError(logTag('Push', '←', 'Error', 'Unsubscribe'), e); }
         sub = null; window._pushSub = null;
-        if (deadEndpoint) try { await api('/api/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint: deadEndpoint }) }); } catch (e) { logDebug(logTag('Push', '←', 'DeleteDead'), e); }
+        if (deadEndpoint) try { await api('/api/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint: deadEndpoint }) }); } catch (e) { logWarn(logTag('Push', '←', 'DeleteDead'), e); }
         syncNotifSettingsUI();
         _updateBellIcon();
         return false;
@@ -1297,7 +1331,7 @@ export async function initPush() {
       const subJSON = sub.toJSON();
       try {
         await fetch('/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...subJSON, client_id: _getClientId(), prefs: buildNotifPrefs() }) });
-      } catch (e) { logDebug(logTag('Push', '←', 'Resync'), e); }
+      } catch (e) { logWarn(logTag('Push', '←', 'Resync'), e); }
     } catch (e) { logError(logTag('Push', '←', 'Error', 'Validation'), e); return false; }
     return true;
     } catch (e) { logError(logTag('Push', '←', 'Error', 'ActiveCheck'), e); return false; }

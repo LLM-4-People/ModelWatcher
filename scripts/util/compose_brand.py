@@ -99,9 +99,9 @@ def _almond(cx: float, cy: float, width: float, height: float, steps: int = 160)
     return top + bottom[1:]
 
 
-def prepare_master() -> Image.Image:
+def prepare_master(source: Path = SOURCE, master: Path = MASTER) -> Image.Image:
     """Key the navy field out of the generated source, thicken, crop, save."""
-    src = Image.open(SOURCE).convert("RGB")
+    src = Image.open(source).convert("RGB")
     import numpy as np
 
     pixels = np.asarray(src).astype(np.float32)
@@ -126,8 +126,8 @@ def prepare_master() -> Image.Image:
     info.add_text("Software", "scripts/util/compose_brand.py")
     info.add_text("Source", "docs/assets/mark-source.png")
     info.add_text("Palette", f"{_hex(CYAN)} -> {_hex(AQUA)} on {_hex(FIELD)}")
-    MASTER.parent.mkdir(parents=True, exist_ok=True)
-    mark.save(MASTER, pnginfo=info)
+    master.parent.mkdir(parents=True, exist_ok=True)
+    mark.save(master, pnginfo=info)
     return mark
 
 
@@ -202,17 +202,17 @@ def _maskable_width(master: Image.Image) -> int:
     return width
 
 
-def build_icons(master: Image.Image) -> None:
+def build_icons(master: Image.Image, frontend: Path = FRONTEND) -> None:
     master512 = _tile(512)
     _paste_mark(master512, master, round(512 * MARK_WIDTH_RATIO))
-    master512.save(FRONTEND / "icon-512.png", optimize=True)
-    master512.resize((192, 192), Image.LANCZOS).save(FRONTEND / "icon-192.png", optimize=True)
+    master512.save(frontend / "icon-512.png", optimize=True)
+    master512.resize((192, 192), Image.LANCZOS).save(frontend / "icon-192.png", optimize=True)
     for size in (32, 48):
-        _small_mark(size).save(FRONTEND / f"icon-{size}.png", optimize=True)
+        _small_mark(size).save(frontend / f"icon-{size}.png", optimize=True)
 
     maskable = _tile(512, opaque=True)
     _paste_mark(maskable, master, _maskable_width(master))
-    maskable.convert("RGB").save(FRONTEND / "icon-maskable-512.png", optimize=True)
+    maskable.convert("RGB").save(frontend / "icon-maskable-512.png", optimize=True)
 
     badge = Image.new("L", (96 * 4, 96 * 4), 0)
     draw = ImageDraw.Draw(badge)
@@ -223,7 +223,7 @@ def build_icons(master: Image.Image) -> None:
     badge = badge.resize((96, 96), Image.LANCZOS)
     white = Image.new("RGBA", (96, 96), (255, 255, 255, 0))
     white.putalpha(badge)
-    white.save(FRONTEND / "badge-96.png", optimize=True)
+    white.save(frontend / "badge-96.png", optimize=True)
 
 
 def _fonts() -> dict[int, Path]:
@@ -359,26 +359,26 @@ def _lockup(size: tuple[int, int], master: Image.Image, *, mark_width: int,
     return canvas.convert("RGB").resize(size, Image.LANCZOS)
 
 
-def build_og(master: Image.Image) -> None:
+def build_og(master: Image.Image, frontend: Path = FRONTEND) -> None:
     card = _lockup((1200, 630), master, mark_width=200,
                    radar_center=(1055, 315), radar_radii=[80, 150, 220, 290],
                    text_x=296, baseline=300, word_size=64, description_size=25)
-    card.save(FRONTEND / "og-image.jpg", quality=92, optimize=True, progressive=True)
+    card.save(frontend / "og-image.jpg", quality=92, optimize=True, progressive=True)
 
 
-def build_banner(master: Image.Image) -> None:
+def build_banner(master: Image.Image, assets: Path = ASSETS) -> None:
     card = _lockup((1280, 400), master, mark_width=180,
                    radar_center=(1140, 200), radar_radii=[50, 110, 170, 230],
                    text_x=270, baseline=195, word_size=52, description_size=20)
-    card.save(ASSETS / "readme-banner.png", optimize=True)
+    card.save(assets / "readme-banner.png", optimize=True)
 
 
-def build_social(master: Image.Image) -> None:
+def build_social(master: Image.Image, assets: Path = ASSETS) -> None:
     """GitHub's repository social preview is uploaded at 1280x640."""
     card = _lockup((1280, 640), master, mark_width=210,
                    radar_center=(1110, 320), radar_radii=[80, 150, 220, 290],
                    text_x=316, baseline=300, word_size=68, description_size=26)
-    card.save(ASSETS / "github-social.png", optimize=True)
+    card.save(assets / "github-social.png", optimize=True)
 
 
 def main() -> int:

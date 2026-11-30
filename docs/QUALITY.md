@@ -13,6 +13,7 @@ defect-free.
 - [Findings](#findings) - Derived counts per domain
   - [Round 6 follow-up](#round-6-follow-up) - The follow-up audit's count and themes
   - [Round 7 follow-up](#round-7-follow-up) - The second follow-up audit, its counts, and the history/retention work
+  - [Round 8 follow-up](#round-8-follow-up) - Eight angles, a production incident, and the transport/durability work
 - [Status by domain](#status-by-domain) - What was fixed and what remains tracked
 - [Fix approach](#fix-approach) - Owner-level fixes, not symptom masks
 - [Verification gate](#verification-gate) - Commands that must pass
@@ -158,17 +159,63 @@ function is gone), the pure rules moved to `backend/config_validation.py`, the
 validation order and every error string are unchanged (a 190-case matrix), and the
 structure allowlist entries for the old shape were deleted rather than re-pinned.
 
+### Round 8 follow-up
+
+Eight independent read-only angles ran over commit `6911292` (plus the `14e57f5`
+CI fixes): **A1** security and trust boundaries, **A2** durability and crash
+consistency, **A3** performance and resources, **A4** API contract, **A5**
+frontend runtime and state, **A6** UX, accessibility, and identity, **A7**
+measurement accuracy, and **A8** cross-cutting tooling and CI. A production
+incident (**O1**) was investigated live alongside them: two concurrent DB-backed
+per-model GETs returned one `200` and one `500`, three returned one `200` and two
+`500`s, while collection endpoints were fine. Every finding required an executed
+probe (a throwaway SQLite database through the real `db.init()`/scheduler, raw
+ASGI scopes or `TestClient`, real frontend modules under Node, or GET/HEAD-only
+requests against the deployed site). Across the eight angle reports the audits
+produced more than 80 findings, plus the O1 incident as a P1. That total is
+deliberately not presented as a deduplicated count: the angle reports overlap (a
+finding that was rechecked and expanded stays one owner, not two), and the
+rechecks added N-series findings at the same owners (page-size convergence, cache
+publication, focus restore, score-cache refresh, and others) which are recorded in
+the audit records rather than re-counted here. The per-angle numbers in the table
+are each angle report's own count. One sub-claim was refuted: A8-10's "declared
+twice" is a light/dark token pair, while the dead-token half was confirmed and
+removed.
+
+| Angle (audit) | Angle-report findings | What changed |
+|---------------|----------|--------------|
+| A1 security and trust | 13 | A canonical result validator at `make_result()` (finite/int64 numeric bounds, `single_line` on provider text) plus `WriteBatcher` and `BroadcastBatcher` per-record isolation stops one provider response from wedging the writer, the broadcast, and `/api/metrics`; `Cs` joins the unsafe-text categories, so a lone surrogate can no longer 500 a push route or re-dispatch a probe forever; malformed provider chunks are recorded as provider failures instead of dropped internal errors; probe/error/webhook bodies are capped and the metadata budget covers the whole request; favicon rasters are bounded by pixel count and SVG by stored bytes; URL sinks strip credentials, query, fragment, and control characters. |
+| A2 durability and crash consistency | 7 | A WAL replacement guard detects `-wal`/`-shm` identity changes, drains readers (bounded), checkpoints the orphaned WAL, and reopens one tagged generation; page-size convergence uses a rollback-journal `VACUUM` and logs the value it actually applied; the archive prune and the archived flag are one transaction with a cancellation drain that publishes the durable result before re-raising; `write_seq` adoption is keyed on the presence marker and a failed adoption read refuses the write. |
+| A3 performance and resources | 7 | Archived history gets its own retention bound (`metrics.archived_retention_days`) instead of scanning forever; the exact R split is a two-step indexed read rather than a window sort; the `/api/metrics` rebuild compresses only the stripped body eagerly and fills the full-body coding lazily (`backend/http_cache.py`); the per-type index carries `id DESC`; `SCHEMA_SQL` owns the v32 end-state indexes; startup reconcile trusts a `last_result_id` watermark instead of replaying every retained row. |
+| A4 API contract | 11 | One HEAD shim serves every GET resource with the GET's status and headers and no body (including docs, 500, 304, and static files); a 405 `Allow` is the sorted union of every route on the path; conditional GETs use RFC 9110 weak comparison over every received `If-None-Match` line; collection mode rejects model-only parameters by presence and enforces `card_buckets=1`/`detail_providers` bounds; every handler 400 cause is published in OpenAPI and `docs/API.md` from the validator tables. |
+| A5 frontend runtime | 8 | A persisted auto-archive is announced with a WS `archive` event; a history response that beats the deferred slot is replayed; `card_buckets`/modal caches are keyed by generation; `cacheGet()` settles instead of rejecting/hanging; a queued full chart does not build in a closed modal; a missing/undefined saved range no longer overwrites a real one. |
+| A6 UX and accessibility | 17 | The notification panel and date-range popover re-lay out when the viewport crosses the 640 px breakpoint; focus returns to a real control after filter tabs, Escape, collapse-all, and the final load-more page; selection is exposed with `aria-pressed`/`aria-selected` on every toggle family; provider/model labels and line-height are named; the date picker is its own module. |
+| A7 measurement | 9 | `stats._testing_type()` is the one in-flight owner (benchmark > health > audit > probe) and the provider count reads only visible types; health-only writes recompute and persist R/trends; the trend is gated by all final checks; provider signed-trend direction comes from the unrounded median against the configured threshold; buckets publish exact `failure_count`/`degraded_count` and the scores view publishes its all-check `check_*` triple beside the benchmark `count`; health buckets carry degraded markers; display parity holds at the float extremes. |
+| A8 cross-cutting tooling | 10 | CI installs the hashed runtime lock and proves runtime parity; every action is pinned to a 40-hex SHA with a version comment and only the release job writes contents; the release workflow calls the full CI workflow before publishing; the CSS gate extracts classes by selector shape (including multi-class map values and digit-leading selectors) and `MW_RELEASE=1` fails on a missing bundle; vocabulary contracts pin sort keys, chart views, prefs, and the history schema; the brand gate regenerates pixels; the local gate documents the CSS build/check. |
+| O1 production incident | 1 | The concurrent-read 500 was reproduced live (one coherent connection, the rest short-read through a stale WAL index) and fixed by the WAL replacement guard plus a deterministic replacement test, rather than by a retry. |
+
 The fixes are pinned by the suites named in `docs/DEVELOPMENT.md`:
-`test_measurement_parity.py` (printed value/tier through the Node-executed display contract, cell grid, overlay, R scope),
-`test_history_retention.py` (archived retention, `first_ts_epoch`, terminal `max`),
-`test_http_contract.py` (405 `Allow`, filter normaliser, gzip/Vary, built CSS),
-`test_external_bounds.py` (capped bodies, text bounds, safe URLs, push order),
-`test_notification_dispatch.py` (fire-and-forget push, pool rebuild),
-`test_migrations.py` (v36/v37, boot-time index end state), with the frontend work
-covered by `test_frontend_runtime.py`, `test_frontend_api_contract.py`, and
-`test_design_tokens.py`. `V5` independently reproduced audit-6 items 31–36 from a
-clean archive of the base commit, so those pre-fix failures are evidence rather
-than assertion.
+`test_trust_boundaries.py` and `test_resource_boundaries.py` (trust bounds, capped
+bodies, log sinks), `test_db_wal_replacement.py` and `test_db_performance.py`
+(replacement healing, page-size convergence, reconcile/query shape),
+`test_routes_compression.py`, `test_routes_cache_publication.py`,
+`test_head_contract.py`, `test_api_docs_contract.py`,
+`test_config_archived_retention.py`, `test_trend_contract.py`,
+`test_vocabulary_contracts.py`, `test_release_tooling.py`, `test_deploy_update.py`,
+`test_result_validation.py`, `test_config_validation.py`,
+`test_score_config_reload.py` (a threshold/weight edit refreshes the memos and
+persisted scores through a real `reload_config()`),
+`test_measurement_parity.py` (printed value/tier through the Node-executed display
+contract, cell grid, overlay, R scope), `test_history_retention.py` (archived
+retention, `first_ts_epoch`, terminal `max`), `test_http_contract.py` (405
+`Allow`, filter normaliser, gzip/Vary, built CSS), `test_external_bounds.py`
+(capped bodies, text bounds, safe URLs, push order),
+`test_notification_dispatch.py` (fire-and-forget push, pool rebuild), and
+`test_migrations.py` (v36/v37, boot-time index end state); the frontend work is
+covered by `test_frontend_runtime.py`, `test_frontend_api_contract.py`,
+`test_frontend_ui_contract.py`, and `test_design_tokens.py`. `V5` independently
+reproduced audit-6 items 31–36 from a clean archive of the base commit, so those
+pre-fix failures are evidence rather than assertion.
 
 ## Status by domain
 
@@ -177,7 +224,7 @@ than assertion.
 | Lifecycle | **Closed** | The scheduler's wait is unconditional and floored (`_MIN_LOOP_WAIT`), so a due-but-undispatchable test type cannot spin the loop; `_test_type_available()` owns dispatchability for both `_due_tests()` and `_next_due_in()`. `run_test()` re-resolves the registry after the gates, so a model removed while queued cannot run or write rows. `app.static_url_prefix` is startup-only. `degraded_since` is persisted and replayed instead of re-derived from the last benchmark. |
 | Persistence | **Closed** | Batched writes are bounded and three-state (`buffered` / `flush_now` / `rejected`); a rejected row writes synchronously and a failed durable write rolls the cache snapshot back. Snapshot order is enforced by `model_state.write_seq`, a recreated entry adopts any durable row (including a pre-v36 `write_seq = 0`), and archive candidates are reserved before the barrier flush. Audit/probe writes share the transactional boundary. `db.init()` is re-entrant. Counters are lifetime values owned by the write path. Migration v11/v13 assert their postconditions. `first_ts_epoch` no longer persists `0`, and `NOT_ARCHIVED_SQL` filters NULL keys so retention cannot be silently disabled by an archived NULL-key row. |
 | Performance | **Closed** | `WriteBatcher` has a hard `write_batch_max_pending` capacity and the scheduler stops dispatching while saturated. Cleanup computes the stale set in Python from indexed `DISTINCT model_key` scans instead of a wide `NOT IN` under the write lock. JS import rewriting resolves the tree mtime once per request. |
-| Measurement | **Closed** | One bucket grid (`_cell_index`) puts a record in exactly one cell on every path; the centre is the arithmetic mean and the band is observed min/max, and the cross-type overlay is bounded by the newest cell end. `display_value()` is the printed token the tier classifies, and a Node-executed parity test runs the real `displayValue` so the two cannot drift. Reliability is one all-check scope from exact counts, and the modal range recomputes it from exact SQL counts when the fetch hits `history_query_limit`; the persisted trend goes through one `entry_trends()` owner, so a restart or reload cannot store a benchmark-only R. Provider score trends use the median of signed deltas with the direction derived from the sign. A reasoning-only 200 remains `available` (reachable) without being a successful benchmark. |
+| Measurement | **Closed** | One bucket grid (`_cell_index`) puts a record in exactly one cell on every path; the centre is the arithmetic mean and the band is observed min/max, and the cross-type overlay is bounded by the newest cell end. `display_value()` is the printed token the tier classifies, and a Node-executed parity test runs the real `displayValue` so the two cannot drift. Reliability is one all-check scope from exact counts, and the modal range recomputes it from exact SQL counts when the fetch hits `history_query_limit`; the persisted trend goes through one `entry_trends()` owner, so a restart or reload cannot store a benchmark-only R. Provider score trends use the median of signed deltas, with the direction derived from the unrounded median against the configured threshold (a sub-threshold delta reads `stable`, and the printed magnitude is one decimal). A reasoning-only 200 remains `available` (reachable) without being a successful benchmark. |
 | API contracts | **Closed** | The published OpenAPI 422 uses `ErrorResponse`, matching the body the server returns. History pages use the composite `(before, before_id)` cursor. `view=health` requires `test_type=health`. REST and WS both project trends through `ui_trends()` to the three score trends plus `since_ts`, while the full per-metric map stays internal. Documented limits, 404s, and health-history support match the handlers. |
 | Frontend runtime | **Closed** | Push validation is tri-state: only a definitive `200 {"valid": false}` unsubscribes, and every transient/unknown outcome keeps the subscription. A modal chart survives a provider refresh (`chart._full`), removed models are pruned from client state, and `#modal-scroll` resets on open. A late Chart.js load replays every queued chart, focus survives a subtree rebuild, and a blocked IndexedDB upgrade settles instead of hanging `init()`. History uses a monotonic sequence plus a per-open generation. A superseded socket cannot write shared state. Deploy-version polling reloads on the first poll after an outage. |
 | Design and accessibility | **Closed** | The help panel is `hidden` + `inert` while closed and carries `aria-modal` only while open, with the WAI-ARIA tabs pattern and roving tabindex. Closed accordions are inert. The modal title is phrasing-only content. Rebuildable controls carry focus keys and restore focus, notification items are real buttons in lists, selection is exposed with `aria-pressed`, and the selected pairs, chips, banner text, and focus ring meet WCAG AA. The toast dismiss target is 24×24. `TAGLINE` owns the social-card copy. |
@@ -222,21 +269,56 @@ Run from the repository root. Every command exits non-zero on failure.
 ```bash
 set -euo pipefail
 
+# Python: the shipped runtime set, then the tools, then prove parity
+python3 -m pip install --require-hashes -r requirements.lock
+python3 -m pip install -r requirements-dev.txt
+python3 scripts/util/check_runtime_lock.py
+
 # Python: lint, byte-compile, import graph, full deterministic suite
 ruff check backend scripts
 python3 -m compileall -q backend
 python3 scripts/util/_check_imports.py
-python3 -m pytest scripts/tests/ -q -p no:warnings   # includes the size ratchet (test_structure.py)
+npm run build:css
+python3 scripts/util/check_built_css.py frontend/tailwind.min.css
+MW_RELEASE=1 python3 -m pytest scripts/tests/ -q -p no:warnings   # includes the size ratchet (test_structure.py)
 
 # Frontend: syntax and the chart regression fixture
 for f in frontend/js/*.js frontend/js/vendor/*.js frontend/sw.js; do node --check "$f"; done
 node scripts/tests/test_chart_normalization.mjs
 
-# Generated assets and patch hygiene
+# Generated assets and patch hygiene (the brand gate regenerates and compares pixels)
 python3 scripts/util/check_brand_assets.py
 python3 scripts/util/scale_test_db.py --help
 git diff --check
 ```
+
+The size ratchet is generated, not hand-copied: `scripts/util/pin_structure.py
+--check` proves every pinned measurement equals the tree, and `--write` re-pins
+both allowlists after a reviewed change. Twenty-one files and thirty-four
+functions are currently above their caps; the largest are `backend/db.py`
+(3,698 lines against a 900 cap) and `backend/config.py::reload_config`
+(346 lines against an 80 cap). Every entry is a recorded debt with an exact
+measurement, and a change that makes any of them larger fails the gate.
+
+The round-8 gates are part of that suite rather than separate commands:
+`test_db_wal_replacement.py` (a replaced WAL/SHM pair heals instead of answering
+one 200 and N-1 500s), `test_db_performance.py` (startup reconcile and the R
+split stay O(models)/indexed; page-size convergence and the 4-column index serve
+their queries), `test_head_contract.py` (HEAD/GET parity at the ASGI boundary and
+the sorted `Allow` union), `test_routes_compression.py` (eager stripped gzip,
+lazy full gzip, one identity ETag/`Vary`), `test_routes_cache_publication.py`
+(locked cache publication), `test_config_archived_retention.py` (the archived
+bound and its validation), `test_config_validation.py` (provider-name grammar
+before mutation), `test_score_config_reload.py` (a color-threshold or score-weight
+edit refreshes cached and persisted R/trends through a real `reload_config()`),
+`test_api_docs_contract.py` (every 400 cause published),
+`test_trend_contract.py` and `test_vocabulary_contracts.py` (owner-derived
+measurement/vocabulary contracts), `test_release_tooling.py` and
+`test_deploy_update.py` (lock-first CI, action pins, release ordering, and the
+host updater with a fake `docker`), `test_result_validation.py` (provider result
+fields normalized before storage), `test_trust_boundaries.py` and
+`test_resource_boundaries.py` (external text/bodies/pixels/log sinks), and the
+brand/`test_brand_assets.py` pixel regeneration gate.
 
 The documentation-specific subset is useful while editing docs:
 
@@ -250,11 +332,15 @@ python3 -m pytest \
   -q -p no:warnings
 ```
 
-CI runs the same gates in `.github/workflows/ci.yml`: the Python job (ruff,
-byte-compile, import graph, pytest), the dependency-lock job (regenerate, diff,
-hashed install), the frontend job (ES-module syntax, harness `--help`, Tailwind
-build), and the Docker job (build and smoke-run). A deployment is not ready to ship
-until those jobs are green for the exact commit.
+CI runs the same gates in `.github/workflows/ci.yml`: the Python job (hashed lock
+install, runtime-parity check, ruff, byte-compile, import graph, pytest in
+`MW_RELEASE=1` mode with the built CSS), the dependency-lock job (regenerate,
+diff, hashed install; a freshness canary), the frontend job (ES-module syntax,
+harness `--help`, Tailwind build, `check_built_css.py`), and the Docker job
+(build and smoke-run). A tag push runs the same workflow through `release.yml`
+before it publishes a GitHub release or image, so tag publishing does not bypass
+the gate. A deployment is not ready to ship until those jobs are green for the
+exact commit.
 
 ## How to reproduce
 
@@ -289,7 +375,7 @@ liveness harness. Their docstrings state the defect each one locks.
 
 ## Tracked residual work
 
-These are known, non-blocking items from the audits that remain after rounds 5, 6, and 7.
+These are known, non-blocking items from the audits that remain after rounds 5, 6, and 7, and round 8.
 They are tracked here so they are not silently rediscovered as new findings.
 
 | Item | Domain | Why it is not release-blocking |
@@ -298,13 +384,15 @@ They are tracked here so they are not silently rediscovered as new findings.
 | `AGENTS.md` is deliberately untracked (`.gitignore` comment plus `test_repo_hygiene.py`). It contains local host paths and the private-remote procedure, and the GitHub mirror is public. | Delivery | Accepted by decision; `docs/ARCHITECTURE.md` carries the public architecture contract. |
 | The documented staging instance can be down (502), so harness commands that target it are not always runnable. | Delivery | Environment availability, not a code defect; the deterministic suite uses no network. |
 | A manual archive (`archived: true` in `models.yaml`) for a model that is running a test is deferred: `db.archive_models()` excludes busy keys and persists nothing for them, so the archive takes effect at the next config reload rather than mid-test. | Persistence | Deliberate: archiving mid-test would prune rows before that test's result lands and leave the trailing failure permanently unpruned. The directive stays in the file, so the next reload re-applies it. |
-| The deployed Tailwind bundle can be older than the source until an operator rebuilds it. `routes.built_css()` logs one stale-bundle warning per mtime pair, `scripts/util/check_built_css.py` fails on missing classes or a banner/lock mismatch (including `--url` against the served file), and `test_css_release.py` skips when no artifact exists. | Delivery | The artifact is a release input, not source; the gate makes the mismatch visible instead of serving it silently. A rebuild is the documented operator action. |
+| The deployed Tailwind bundle can be older than the source until an operator rebuilds it. `routes.built_css()` logs one stale-bundle warning per `(artifact mtime, newest source mtime)` pair, `scripts/util/check_built_css.py` fails on missing classes or a banner/lock mismatch (including `--url` against the served file), and `test_css_release.py` skips only in a developer checkout: `MW_RELEASE=1` (CI and the verification gate) fails when no artifact exists. | Delivery | The artifact is a release input, not source; the gate makes the mismatch visible instead of serving it silently. The warning is evaluated at request time and deduplicated per mtime pair rather than by a background timer, so a stale bundle is first reported when a client next requests it. A rebuild is the documented operator action. |
 | `stats.CELL_SNAP` is the one owner of the bucket-grid tolerance, but the grid is implemented twice: `stats._cell_index()` in Python and `db._SQL_CELL` in SQL. | Measurement | One constant and RAM==SQL equality tests pin the behavior; a second owner of the formula is a design cost, not a known mismatch. |
-| A process that has not restarted since the round-6 middleware change can still emit the same `Vary: Accept-Encoding` token twice (Starlette's `add_vary_header` appends). | Delivery | Repeated `Vary` field values are valid HTTP; `middleware._merge_vary()` collapses them on every response once the new build is running. |
 | A provider/HuggingFace metadata document above `MAX_METADATA_BODY_BYTES` (2 MB) is rejected in parser mode, so that model keeps no provider metadata rather than parsing a silently truncated document. | External bounds | Deliberate fail-closed bound; metadata is optional and the model still tests and charts. |
 | `withPreservedFocus()` restores the first node matching the captured `data-focus-key` if a rebuild creates duplicates. | Frontend | Every current key is unique within the dialog; the helper falls back silently rather than throwing when the node is gone. |
 | A saved chart **custom** absolute range is revalidated through the named-preset rule at open, so it resolves to the smallest eligible named range and that key is persisted. The history table's custom pair is preserved verbatim. | Frontend | The chart needs a window with plottable resolution; the custom dates were already an absolute pair the user can re-enter, and the resolved key is truthful about what is shown. |
-| `_persisted_write_seq` is a startup snapshot consumed once per cache entry. A cache entry recreated mid-process while its durable `model_state` row still exists (a failed `delete_removed_entries` or manual cache surgery) would start below the durable sequence and its writes would be ignored until it caught up. | Persistence | Model removal deletes the row, so production has no such path; a durable read at entry creation would add an event-loop I/O wait. |
+| `metrics.archived_retention_days: null` (the shipped default) keeps archived rows forever, so an archived model's All-time chart still scales with its total rows. A deployment that wants a bound sets a positive day count; the pruning is linear in the number of rows past the cutoff. | Performance | Round 7's contract was "archiving preserves history"; the key makes the trade-off explicit and hot-reloadable instead of forcing one policy. Without a configured bound the cost is the documented cost of keeping history, and the archived-retention gate covers the pruning path. |
+| `state.RESPONSE_CACHE_LOCK` is one process-wide lock shared by the `/api/metrics`, `/api/providers`, and `/api/model-info` publication paths (and by `invalidate_cache()`). | Performance | The critical sections are short field/flag updates (plus a snapshot copy); one lock is what guarantees an invalidation can never be overwritten by a superseded publish. Per-cache locks would be a second correctness surface for no measured gain, and the worst case is a brief publication serialization across endpoints. |
+| HEAD runs the same handler as GET: it builds or serves the cached body (a static file is read server-side), applies the same rate limits, and then drops the content frames. | API contract | This is the only way for status and every header to match GET, which RFC 9110 requires. The shim is outside `ServerErrorMiddleware`, so even a 500 answers HEAD correctly, and the GET work was already performed for the GET a HEAD mirrors. |
+| The deploy updater's image mode identifies a release by `docker image inspect --format '{{index .RepoDigests 0}}'`. A compose service without `image:` (or a local-only tag with no `RepoDigests`) is refused rather than deployed, so a build-only host must stay in `--mode build`. | Delivery | A digest is the registry-backed identity that actually changes on a publish; a local tag has no stable identity to compare against the marker. The refusal names the compose file and service before anything is stopped. |
 
 Everything else in the ten domains has a landed fix and a gate entry. Any future
 finding should be added to the relevant domain's record, fixed at its owner, and

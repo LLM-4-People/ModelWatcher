@@ -119,12 +119,19 @@ python3 scripts/util/compose_brand.py --only icons    # one group
 It keys the navy field out of the source (alpha from the field distance), applies
 one modest dilation to restore the stroke weight, crops to the mark, writes the
 master with a provenance text chunk, then derives the tiles, the maskable scale,
-the badge, the card, and the banner. It needs Pillow; the card additionally needs
-`fontTools` + `brotli` to instantiate the WOFF2 (build-time only; the app does not
-depend on them).
+the badge, the card, and the banner. It uses Pillow for raster work and `numpy`
+for the keying/maskable maths; the card additionally needs `fontTools` +
+`brotli` to instantiate the WOFF2. `numpy`, `fontTools`, and `brotli` are
+build/test-only and live in `requirements-dev.txt`; Pillow is a runtime
+dependency (`requirements.txt`) because the favicon pipeline also uses it, so the
+composer and the checker run wherever the app itself can.
 
-The checker is the gate. There is no script that rewrites these files silently
-outside the composer, and no hand-edited PNG ships.
+The checker is the gate. `check_brand_assets.py` (also executed by
+`scripts/tests/test_brand_assets.py`) regenerates every derived asset from the
+source into a temporary tree and compares **decoded pixels**, not just size,
+format, or file presence, so a recoloured or hand-edited image fails even when
+its metadata and references are valid. There is no script that rewrites these
+files silently outside the composer, and no hand-edited PNG ships.
 
 ## Using the mark
 

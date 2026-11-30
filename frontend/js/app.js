@@ -99,7 +99,7 @@ document.addEventListener('click', e => {
 // Cards open on pointer click. Keyboard activation is the model-name button
 // inside the card, so no document-level Enter/Space handler is needed.
 
-document.addEventListener('animationend', e => { if (e.animationName === 'fade-in') e.target.classList.remove('fade-in-once', 'fade-in'); });
+document.addEventListener('animationend', e => { if (e.animationName === 'fade-in') e.target.classList.remove('fade-in'); });
 
 
 function _measureClientRTT() {
@@ -158,10 +158,18 @@ async function init() {
   try { state.collapsedProviders = JSON.parse(localStorage.getItem(LS.COLLAPSED) || '[]'); }
   catch (e) { logError(logTag('App', '\u2190', 'Error', 'CollapsedProviders'), e); state.collapsedProviders = []; }
 
-  // Phase 1: render from cache (instant on revisit)
-  const [cachedProviders, cachedConfig, cachedMetrics, cachedCaps] = await Promise.all([
+  // Phase 1: render from cache (instant on revisit). `cacheGet` resolves a miss
+  // by contract, but a cache failure must still not skip Phase 2: `allSettled`
+  // keeps one rejected read from aborting the whole phase.
+  const cached = await Promise.allSettled([
     cacheGet('providers_full'), cacheGet('config'), cacheGet('metrics_initial'), cacheGet('model_info_caps'),
   ]);
+  const [cachedProviders, cachedConfig, cachedMetrics, cachedCaps] = cached.map(r => (
+    r.status === 'fulfilled' ? r.value : null
+  ));
+  for (const r of cached) {
+    if (r.status === 'rejected') logWarn(logTag('App', '←', 'Warn', 'CacheRead'), r.reason);
+  }
   let renderedFromCache = false;
   if (cachedConfig) { _applyCfg(cachedConfig); }
   if (cachedProviders) {

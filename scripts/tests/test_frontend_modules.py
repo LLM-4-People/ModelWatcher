@@ -132,3 +132,34 @@ def test_frontend_has_no_silent_catches():
                 continue
             offenders.append((path.name, src[:match.start()].count("\n") + 1, "empty catch"))
     assert not offenders, f"silent catches: {offenders}"
+
+
+def test_date_picker_is_a_standalone_control():
+    """The picker reports through callbacks and never reaches into range state.
+
+    Regression guard for the split: datepicker.js must not import modal-ranges
+    (that would be a cycle), and modal-ranges.js must not keep a second copy of
+    the calendar/popover it no longer owns.
+    """
+    picker = _read("datepicker.js")
+    ranges = _read("modal-ranges.js")
+    assert "from './modal-ranges.js'" not in picker
+    assert "from './state.js'" not in picker
+    assert "from './api.js'" not in picker
+    for surface in (
+        "export function openDatePicker(",
+        "export function toggleDatePicker(",
+        "export function closeDatePicker(",
+        "export function isDatePickerOpen(",
+        "export function getDatePickerElement(",
+        "export function _calendarDayCellHTML(",
+        "export function _dateNavTarget(",
+        "export function _datePopoverPlacement(",
+    ):
+        assert surface in picker, f"datepicker.js lost {surface}"
+    assert "_calendarDayCellHTML" not in ranges
+    assert "date-range-popover" not in ranges
+    assert "from './datepicker.js'" in ranges
+    modal = _read("modal.js")
+    assert "toggleDatePicker({" in modal, "the modal must open through the picker owner"
+    assert "openDatePicker(" not in modal, "the modal bypassed toggleDatePicker"

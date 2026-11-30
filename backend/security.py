@@ -24,20 +24,30 @@ _TRACE_KEYS = ("stack_trace", "trace", "stack")
 # instead of the other way round.
 MAX_SINGLE_LINE_LEN = 512
 
+# An error trace is multi-line by nature and is stored as diagnostic text, so it
+# has its own budget. One owner: the scrubber truncates to it and the result
+# validator applies the same bound to a trace that arrived another way.
+MAX_ERROR_TRACE_LEN = 2000
+
 # Characters in these Unicode categories can split a log line (Zl/Zp), hide or
-# reorder text (Cf), or drive a terminal (Cc: ESC, NUL, C1).
-UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+# reorder text (Cf), drive a terminal (Cc: ESC, NUL, C1), or make the value
+# unstorable/unserialisable (Cs: a lone surrogate, which ``json.loads`` accepts
+# but sqlite3 and orjson reject).
+UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
-def single_line(text: str) -> str:
+def single_line(text: str, limit: int = MAX_SINGLE_LINE_LEN) -> str:
     """Collapse externally supplied text into exactly one bounded log line.
 
     Replaces whitespace controls with spaces and drops every character in
-    ``UNSAFE_TEXT_CATEGORIES`` (Cc/Cf/Zl/Zp) so U+2028, U+2029, NUL, ESC and C1
-    controls cannot forge extra lines or drive a terminal.
+    ``UNSAFE_TEXT_CATEGORIES`` (Cc/Cf/Cs/Zl/Zp) so U+2028, U+2029, NUL, ESC, a
+    lone surrogate, and C1 controls cannot forge extra lines, drive a terminal,
+    or reach a storage layer that rejects them. ``limit`` bounds the scan (and
+    therefore the result) for callers whose field has its own smaller or larger
+    budget; the default is ``MAX_SINGLE_LINE_LEN``.
     """
     out = []
-    for ch in text[:MAX_SINGLE_LINE_LEN]:
+    for ch in text[:limit]:
         if ch in "\r\n\t":
             out.append(" ")
         elif unicodedata.category(ch) not in UNSAFE_TEXT_CATEGORIES:
@@ -54,6 +64,19 @@ def has_unsafe_text(text: str) -> bool:
     """
     return any(unicodedata.category(ch) in UNSAFE_TEXT_CATEGORIES for ch in text)
 
+
+def bound_provider_text(value: object, limit: int) -> object:
+    """One bounded, single-line rendering of provider-controlled text.
+
+    Every provider-supplied string that is stored, served, or logged passes
+    through here, so ``single_line``'s category rule and the caller's length
+    budget cannot drift apart at one sink. Non-strings are returned unchanged:
+    their own validator owns the type, and this rule is about text.
+    """
+    if not isinstance(value, str):
+        return value
+    return single_line(value, limit)
+
 # A log line never needs the full request URL: scheme + host + path is enough
 # to identify the endpoint, and the bound keeps a hostile URL from flooding
 # the log. Credentials and query strings are stripped entirely.
@@ -65,7 +88,10 @@ def safe_url(url: object) -> str:
 
     Provider URLs can carry API keys in the query (``?key=SECRET``) and
     userinfo (``https://user:pass@host``). Neither may reach a log line, error
-    report, or support bundle. The result is bounded by ``MAX_LOG_URL_LEN``.
+    report, or support bundle. ``urlsplit`` only removes the ASCII newline
+    controls, so the surviving path can still carry ESC, BEL, U+2028, or a
+    bidi override; the rendered value therefore passes through the shared
+    single-line rule and is bounded by ``MAX_LOG_URL_LEN``.
     """
     if not isinstance(url, str) or not url:
         return ""
@@ -79,7 +105,7 @@ def safe_url(url: object) -> str:
         rendered = f"{parts.scheme}://{netloc}{path}" if parts.scheme else f"{netloc}{path}"
     else:
         rendered = path or url.split("?", 1)[0].split("#", 1)[0]
-    return rendered[:MAX_LOG_URL_LEN]
+    return single_line(rendered, MAX_LOG_URL_LEN)
 
 # Defense-in-depth PII scrubbing for stack traces and httpx/Python exception
 # messages. NOT used for provider error.message (template messages replace those).
@@ -185,9 +211,9 @@ _STATUS_MESSAGES = {
 
 
 def _extract_and_scrub_trace(err_obj) -> str | None:
-    """Extract a trace/stack from an error object, scrub PII, and truncate to 2000 chars."""
+    """Extract a trace/stack from an error object, scrub PII, and bound it."""
     raw = next((err_obj.get(k) for k in _TRACE_KEYS if err_obj.get(k)), None)
-    return scrub_pii(str(raw))[:2000] if raw else None
+    return scrub_pii(str(raw))[:MAX_ERROR_TRACE_LEN] if raw else None
 
 
 def _safe_error_msg(status_code: int | None, err: dict) -> str:
@@ -320,6 +346,13 @@ _KNOWN_EXCEPTION_MESSAGES = {
     "OSError": "Network error",
     # domain
     "StreamStalledError": "Stream stalled",
+    # provider protocol/data - a body or chunk this system cannot decode is a
+    # provider failure, not a bug in our code. Caught at the streaming call
+    # site (A1-3), where it becomes a durable failure record.
+    "DecodingError": "Malformed response",
+    "UnicodeDecodeError": "Malformed response",
+    "UnicodeError": "Malformed response",
+    "ProviderProtocolError": "Malformed response",
 }
 
 

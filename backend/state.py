@@ -7,6 +7,7 @@ All domain modules import from here.
 import asyncio
 import logging
 import sys
+import threading
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
@@ -206,15 +207,18 @@ def get_http_client() -> httpx.AsyncClient:
     max_keepalive_connections=0 ensures connections are closed after each request.
     """
     global _http_client
+    # Shutdown must still deliver the final batcher flush's webhooks. The
+    # shared client is closed after that drain, so an already-open client is
+    # reused; only CREATING one during shutdown is refused (nothing would ever
+    # close it).
+    if _http_client is not None and not _http_client.is_closed:
+        return _http_client
     if _shutting_down:
-        # Recreating the client during shutdown would leak it: nothing closes a
-        # client created after _shutdown closed the shared one.
         raise RuntimeError("HTTP client is unavailable during shutdown")
-    if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0, connect=float(c.http_connect_timeout)),
-            limits=httpx.Limits(max_connections=c.http_pool_max, max_keepalive_connections=0),
-        )
+    _http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0, connect=float(c.http_connect_timeout)),
+        limits=httpx.Limits(max_connections=c.http_pool_max, max_keepalive_connections=0),
+    )
     return _http_client
 
 
@@ -264,6 +268,16 @@ _shutting_down: bool = False
 
 # ── Response caches (ETag-based) ─────────────────────────────────────────────
 
+# One publication/invalidation lock for every ``response_cache()`` instance.
+# A rebuild publishes several fields plus the dirty flag from a worker thread;
+# an invalidator bumps ``version`` and sets ``dirty`` from another thread. Both
+# must be one critical section or a publisher can overwrite an invalidation that
+# landed inside its window. Readers that only need a consistent generation take
+# this lock (or read under the publisher's snapshot); ``invalidate_cache()``
+# bumps ``version`` and sets ``dirty`` while holding it. Re-entrant so a
+# publisher's own nested invalidation (and tests) cannot self-deadlock.
+RESPONSE_CACHE_LOCK = threading.RLock()
+
 
 def response_cache() -> dict:
     """Create one response-level ETag cache with the canonical key set.
@@ -298,10 +312,15 @@ def invalidate_cache(cache: dict) -> None:
     """Mark one response cache dirty and advance its version.
 
     The single invalidation primitive: bumping the version is what tells in-flight
-    rebuilds that the body they are about to publish is already superseded.
+    rebuilds that the body they are about to publish is already superseded. The
+    dirty flag and the version bump are one critical section under
+    ``RESPONSE_CACHE_LOCK``, the same lock a publisher holds while it derives and
+    stores ``dirty``, so an invalidation cannot be overwritten by a superseded
+    publish.
     """
-    cache["dirty"] = True
-    cache["version"] += 1
+    with RESPONSE_CACHE_LOCK:
+        cache["dirty"] = True
+        cache["version"] += 1
 
 
 metrics_cache: dict = response_cache()

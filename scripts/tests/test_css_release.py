@@ -13,6 +13,7 @@ below still run.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 from pathlib import Path
 
@@ -21,6 +22,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER_PATH = ROOT / "scripts" / "util" / "check_built_css.py"
 ARTIFACT = ROOT / "frontend" / "tailwind.min.css"
+
+# The release gate is not optional: CI builds the CSS, downloads it into the
+# python job, and runs the suite with MW_RELEASE=1. A developer run without an
+# artifact still skips, so `pytest scripts/tests/` works in a fresh checkout.
+RELEASE_ENV = "MW_RELEASE"
 
 
 def _checker():
@@ -56,11 +62,30 @@ def _complete_css(checker, *, version: str | None = None, omit: set[str] | None 
     return banner + "".join(rules)
 
 
-def test_built_artifact_is_current():
-    if not ARTIFACT.exists():
-        pytest.skip(f"no built CSS at {ARTIFACT.relative_to(ROOT)} (run npm run build:css)")
+def _assert_artifact_current(artifact: Path, *, release: bool) -> None:
+    if not artifact.exists():
+        message = f"no built CSS at {artifact} (run npm run build:css)"
+        if release:
+            pytest.fail(message)
+        pytest.skip(message)
     checker = _checker()
-    assert checker.check_css_text(ARTIFACT.read_text(encoding="utf-8"), source=str(ARTIFACT)) == []
+    assert checker.check_css_text(artifact.read_text(encoding="utf-8"), source=str(artifact)) == []
+
+
+def test_built_artifact_is_current():
+    _assert_artifact_current(ARTIFACT, release=os.environ.get(RELEASE_ENV) == "1")
+
+
+def test_release_mode_fails_when_the_artifact_is_missing(tmp_path, monkeypatch):
+    """MW_RELEASE=1 is the release gate; a missing artifact is a failure, not a skip."""
+    monkeypatch.setenv(RELEASE_ENV, "1")
+    with pytest.raises(pytest.fail.Exception):
+        _assert_artifact_current(tmp_path / "missing.css", release=True)
+
+
+def test_developer_mode_still_skips_a_missing_artifact(tmp_path):
+    with pytest.raises(pytest.skip.Exception):
+        _assert_artifact_current(tmp_path / "missing.css", release=False)
 
 
 def test_complete_bundle_passes():
@@ -114,6 +139,94 @@ def test_behaviour_hooks_are_not_utility_literals():
         assert checker.is_utility(utility), utility
 
 
+FABRICATED_CLASS_SOURCES = {
+    "frontend/js/fabricated.js": r'''
+const _SIZE = { 2: 'w-2 h-2', 3: 'w-3 h-3' };
+const wrapperCls = override || _baseWrapperCls;
+const _baseWrapperCls = isCard ? '' : 'bg-raised p-2 border border-border-subtle';
+const BELL = { on: 'text-tier-accent fill-current', off: 'text-notif-offline fill-none' };
+const _SYM = { ok: { ch: '\u25cf', cls: 'text-tier-success' } };
+const HELP = { status: 'Model status: online', color: '#06b6d4' };
+const STATUS = [{ key: 'a', dot: 'bg-surface-400' }];
+const html = `<span class="${_SIZE[2]} ${cond ? 'inline' : 'hidden'} ${wrapperCls}">x</span>`;
+btn.classList.add(BELL.on.split(' ')[0]);
+''',
+}
+
+# Fixed expectations, independent of the extractor: multi-class values are
+# split, identifiers referenced from a class position are followed, and a
+# `${...}` literal inside a class attribute is a candidate.
+FABRICATED_EXPECTED = {
+    "w-2", "h-2", "w-3", "h-3",
+    "bg-raised", "p-2", "border", "border-border-subtle",
+    "text-tier-accent", "fill-current", "text-notif-offline", "fill-none",
+    "text-tier-success", "bg-surface-400", "inline", "hidden",
+}
+
+
+def test_extraction_uses_class_shapes_and_references_not_names():
+    checker = _checker()
+    used = checker.extract_from_sources(FABRICATED_CLASS_SOURCES)
+    assert set(used) == FABRICATED_EXPECTED
+    # Multi-class map values keep their source label, not the whole value.
+    assert "frontend/js/fabricated.js (BELL)" in used["fill-current"]
+    assert "frontend/js/fabricated.js (_baseWrapperCls)" in used["border-border-subtle"]
+
+
+def test_referenced_map_values_with_behaviour_hooks_are_followed():
+    """`ws.js` maps status to classes, including the non-utility ws-dot hook."""
+    checker = _checker()
+    source = {
+        "frontend/js/fabricated.js": """
+const c = { connected: 'bg-success-400', connecting: 'ws-dot-connecting' };
+el.className = `ml-2 ${c[state] || c.connecting}`;
+""",
+    }
+    used = checker.extract_from_sources(source)
+    assert {"bg-success-400", "ws-dot-connecting", "ml-2"} <= set(used)
+
+
+def test_prose_and_hex_are_not_class_candidates():
+    """Shape discovery must not mistake HELP prose or a colour for a class list."""
+    checker = _checker()
+    used = checker.extract_from_sources(FABRICATED_CLASS_SOURCES)
+    for fragment in ("Model", "status:", "online", "#06b6d4"):
+        assert fragment not in used
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "fill-current",        # multi-class BELL_STATE_CLASSES value
+        "text-notif-offline",  # custom palette utility in the same map
+        "w-2",                 # _DOT_SIZE object value
+        "p-2",                 # _baseWrapperCls via wrapperCls
+        "border-border-subtle",  # same declaration, second token
+        "bg-surface-400",      # STATUS_DEFS `dot:` role value
+    ],
+)
+def test_each_discovered_map_token_is_required_in_the_bundle(token):
+    """Omitting a token the old extractor could not see must fail the gate."""
+    checker = _checker()
+    failures = checker.check_css_text(_complete_css(checker, omit={token}), source="synthetic")
+    assert len(failures) == 1, failures
+    assert f"missing utility class {token!r}" in failures[0]
+
+
+def test_real_sources_expose_the_previously_blind_tokens():
+    checker = _checker()
+    used = checker.extract_used_classes()
+    for token in ("fill-current", "text-notif-offline", "w-2", "p-2",
+                  "border-border-subtle", "bg-surface-400"):
+        assert token in used, f"{token} is used in a class position but was not extracted"
+
+
+def test_digit_leading_variant_selector_is_not_a_decimal():
+    checker = _checker()
+    assert checker.css_selectors(r".2xl\:flex{display:flex}") == {"2xl:flex"}
+    assert checker.css_selectors(".x{font-size:.5rem}") == {"x"}
+
+
 @pytest.mark.parametrize(
     "css,expected",
     [
@@ -122,6 +235,7 @@ def test_behaviour_hooks_are_not_utility_literals():
         (r".md\:flex.md\:flex-col:hover{display:flex}", {"md:flex", "md:flex-col"}),
         (r".group:hover .group-hover\:block::before{display:block}", {"group", "group-hover:block"}),
         (r".pb-0:first-child{padding-bottom:0}", {"pb-0"}),
+        (r".2xl\:flex{display:flex}", {"2xl:flex"}),
     ],
 )
 def test_selector_parser_drops_pseudo_and_combinator_suffixes(css, expected):

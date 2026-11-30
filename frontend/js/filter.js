@@ -3,7 +3,7 @@
 // visibility is derived from the data model, not DOM presence, so collapsed
 // providers (skeleton placeholders) are handled correctly.
 import { state, LS } from './state.js';
-import { slug, esc, logError, logInfo, logTag, dotHTML, setHTML, setText } from './utils.js';
+import { slug, esc, logError, logInfo, logTag, dotHTML, setHTML, setText, withPreservedFocus, restoreFocusIfInside } from './utils.js';
 import { refreshVisibleCharts } from './chart.js';
 import { STATUS_DOT, TIER_TEXT, TIER_BG, scoreTiers, fmtScoreValue, displayScore, SCORE_UNIT } from './format.js';
 
@@ -383,7 +383,10 @@ export function _renderContextOptions() {
 function _renderScoreSegments() {
   const panel = document.getElementById('filter-score-panel');
   if (!panel) return;
-  // Metric tabs + single shared range selector (8 elements instead of 18)
+  // Metric tabs + single shared range selector (8 elements instead of 18).
+  // The panel write replaces the tab that was just activated, so the render is
+  // wrapped in the shared focus-preservation owner: the newly selected tab (or
+  // the range button) carries a stable data-focus-key and regains focus.
   const tabs = SCORE_METRICS.map((m, i) => {
     const hasFilter = filter[m.key] !== 'all';
     const cls = [
@@ -391,7 +394,7 @@ function _renderScoreSegments() {
       i === _activeScoreTab ? 'active' : '',
       hasFilter ? 'has-filter' : '',
     ].filter(Boolean).join(' ');
-    return `<button type="button" class="${cls}" data-score-tab="${i}" aria-pressed="${i === _activeScoreTab}" aria-label="${m.label}${hasFilter ? ', 1 filter active' : ''}">${m.label}</button>`;
+    return `<button type="button" class="${cls}" data-score-tab="${i}" data-focus-key="score-tab:${i}" aria-pressed="${i === _activeScoreTab}" aria-label="${m.label}${hasFilter ? ', 1 filter active' : ''}">${m.label}</button>`;
   }).join('');
   const current = filter[SCORE_METRICS[_activeScoreTab].key];
   const rangeBtns = scoreDefs().map(d => {
@@ -401,11 +404,13 @@ function _renderScoreSegments() {
       d.tierKey ? TIER_TEXT[d.tierKey] : (isActive ? 'text-text-primary' : 'text-text-muted'),
       isActive && d.tierKey ? TIER_BG[d.tierKey] : '',
     ].filter(Boolean).join(' ');
-    return `<button type="button" data-score="${d.key}" class="${classes}" aria-pressed="${isActive}">${d.label}</button>`;
+    return `<button type="button" data-score="${d.key}" data-focus-key="score-range:${d.key}" class="${classes}" aria-pressed="${isActive}">${d.label}</button>`;
   }).join('');
-  setHTML(panel,
-    `<div class="filter-score-tabs" role="group" aria-label="Score metric">${tabs}</div>` +
-    `<div id="filter-score-range" class="filter-seg" role="group" aria-label="Filter by ${SCORE_METRICS[_activeScoreTab].label.toLowerCase()} score">${rangeBtns}</div>`);
+  withPreservedFocus(panel, () => {
+    setHTML(panel,
+      `<div class="filter-score-tabs" role="group" aria-label="Score metric">${tabs}</div>` +
+      `<div id="filter-score-range" class="filter-seg" role="group" aria-label="Filter by ${SCORE_METRICS[_activeScoreTab].label.toLowerCase()} score">${rangeBtns}</div>`);
+  });
 }
 
 // ── UI sync: button active states from filter state ───────────────────────
@@ -726,6 +731,18 @@ function _commit() {
   _save();
 }
 
+// ── Focus landings after a control that removes itself ────────────────────
+// Clear-all, the empty-state CTA and the footer button all hide themselves. The
+// results region is the meaningful destination: it is the named, focusable
+// container the skip link targets, not a card that may still be re-rendering.
+function _focusResults() {
+  const results = document.getElementById('provider-sections');
+  const search = document.getElementById('filter-search');
+  const hasModels = !!(results && results.querySelector('.provider-section'));
+  const target = hasModels ? results : (search || results);
+  if (target && typeof target.focus === 'function') target.focus();
+}
+
 function _clearAll() {
   filter.search = '';
   filter.status = 'all';
@@ -736,15 +753,27 @@ function _clearAll() {
   filter.paramSize = 'all';
   filter.caps.clear();
   _commit();
+  _focusResults();
   logInfo(logTag('Filter', '\u2192', 'Clear'));
 }
 
-function _clearChipType(type) {
+function _clearChipType(type, chipEl = null) {
+  const container = document.getElementById('filter-chips');
+  const before = chipEl && container ? [...container.querySelectorAll('.filter-chip')] : [];
+  const idx = chipEl ? before.indexOf(chipEl) : -1;
   if (type === 'search')       filter.search = '';
   else if (type === 'status')  filter.status = 'all';
   else if (type in filter)     filter[type] = 'all';  // score ranges + context + paramSize
   else if (type.startsWith('cap:')) filter.caps.delete(type.slice(4));
   _commit();
+  if (idx < 0) return;
+  // The activated chip is gone. Keep focus in the chip row (the next chip, else
+  // the previous one); when that was the last filter, land on the results
+  // region instead of dropping focus to <body>.
+  const after = container ? [...container.querySelectorAll('.filter-chip')] : [];
+  const next = after[idx] || after[idx - 1] || null;
+  if (next && typeof next.focus === 'function') next.focus();
+  else _focusResults();
 }
 
 // ── Shared panel toggle (used by score, status, and specs buttons) ─────────
@@ -772,7 +801,18 @@ function _togglePanel(panelId) {
   if (panel) _setPanel(panelId, panel.hidden);
 }
 
-function _closeAllPanels() { for (const { panel } of PANELS) _setPanel(panel, false); }
+function _closeAllPanels({ restoreFocus = true } = {}) {
+  for (const { panel, btn } of PANELS) {
+    const el = document.getElementById(panel);
+    if (!el || el.hidden) continue;
+    const trigger = document.getElementById(btn);
+    // Containment rule: Escape or a backdrop-like dismissal leaves focus inside
+    // the panel, so the toggle it belongs to regains it. A click on an outside
+    // control already moved focus there and that choice is kept.
+    if (restoreFocus) restoreFocusIfInside(el, trigger);
+    _setPanel(panel, false);
+  }
+}
 function _anyPanelOpen() { return PANELS.some(({ panel }) => { const p = document.getElementById(panel); return p && !p.hidden; }); }
 
 // ── Event wiring ──────────────────────────────────────────────────────────
@@ -825,7 +865,7 @@ function _wireEvents() {
     if (e.target.closest('#filter-clear')) { _clearAll(); return; }
 
     const chip = e.target.closest('[data-clear]');
-    if (chip) { _clearChipType(chip.dataset.clear); return; }
+    if (chip) { _clearChipType(chip.dataset.clear, chip); return; }
 
     const statusBtn = e.target.closest('[data-status]');
     if (statusBtn) { filter.status = statusBtn.dataset.status; _commit(); return; }

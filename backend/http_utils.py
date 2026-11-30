@@ -9,6 +9,7 @@ in ``security``.
 """
 
 import hashlib
+import re
 import time
 
 import orjson
@@ -25,6 +26,13 @@ RATE_LIMIT_MAX_KEYS = 1_000
 # Bucket-wide limits use this key. They are stored outside the per-key dict so a
 # flood of distinct client keys can never evict the shared bucket.
 GLOBAL_RATE_LIMIT_KEY = "_g"
+
+# The one compression level for every response body the app serves. Every body
+# the app compresses uses it: the pre-compressed cache codings read it here, and
+# the GZipMiddleware wiring must pass it (one owner, not a literal per site), so
+# the cached bytes and the middleware's stream cannot drift apart. The level is
+# a wire-format choice, not a per-route tuning knob.
+GZIP_COMPRESS_LEVEL = 6
 
 
 def short_hash(data: bytes) -> str:
@@ -70,9 +78,62 @@ def accepts_gzip(accept_encoding: str) -> bool:
     return False
 
 
+# entity-tag = [ weak ] opaque-tag. ``weak`` is case-sensitive (RFC 9110
+# §8.8.1 defines it as the literal ``W/``), so lowercase ``w/`` is invalid.
+_ETAG_RE = re.compile(r'^(?:W/)?"[^"]*"$')
+
+
+def _etag_list_parts(value: str) -> list[str]:
+    """Split an If-None-Match value on commas outside quoted opaque tags.
+
+    ``etagc`` includes the comma, so a quoted tag may legally contain one and a
+    plain ``split(",")`` would break a valid member in half.
+    """
+    parts, start, quoted = [], 0, False
+    for index, char in enumerate(value):
+        if char == '"':
+            quoted = not quoted
+        elif char == "," and not quoted:
+            parts.append(value[start:index])
+            start = index + 1
+    parts.append(value[start:])
+    return parts
+
+
+def etag_matches(header_value: str, etag: str) -> bool:
+    """True when an ``If-None-Match`` value selects ``etag`` (RFC 9110 §13.1.2).
+
+    If-None-Match must use the **weak** comparison function (§13.1.2): ``W/``
+    markers are ignored on either side, because a weak tag is equivalent when
+    its opaque tag matches. The value is ``*`` or a comma-separated list;
+    members that are not a valid entity-tag are ignored rather than failing the
+    whole field, which is what §13.1.2 asks a recipient to do with a value it
+    cannot use. The caller joins every received field line (a header may legally
+    repeat) before calling.
+    """
+    if not header_value or not etag:
+        return False
+    value = header_value.strip()
+    if value == "*":
+        return True
+    target = etag.strip()
+    if target.startswith("W/"):
+        target = target[2:]
+    for part in _etag_list_parts(value):
+        candidate = part.strip()
+        if not _ETAG_RE.match(candidate):
+            continue
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == target:
+            return True
+    return False
+
+
 def etag_response(request: Request, data=None, *, body=None, etag=None,
-                  gzip_body: bytes | None = None) -> Response:
-    """Return a JSON response with an ETag, or 304 when If-None-Match matches.
+                  gzip_body: bytes | None = None,
+                  media_type: str = "application/json") -> Response:
+    """Return a JSON (or ``media_type``) response with an ETag, or 304 on a match.
 
     Simple usage: ``etag_response(request, data_dict)``
     Cached usage: ``etag_response(request, body=bytes, etag=string)``
@@ -80,26 +141,30 @@ def etag_response(request: Request, data=None, *, body=None, etag=None,
     -- ``gzip_body`` lets a cache owner serve bytes compressed once instead of
     paying GZipMiddleware's compression on every request. The ETag always
     describes the identity entity, so ``If-None-Match`` works for both codings.
+    Script responses pass ``media_type="application/javascript"`` so the 200 and
+    the 304 have one content type.
 
-    Every representation (200 identity, 200 gzip, 304) carries
-    ``Vary: Accept-Encoding``: a cache that keyed only on the URL would
-    otherwise replay a gzip body to a client that declined it, or store a 304
-    with no notion that the coding was negotiated. Starlette's
-    ``add_vary_header`` concatenates rather than deduplicating, so
-    ``middleware.apply_security_headers`` normalises the outgoing value to a
-    single token.
+    Conditional GETs are decided by ``etag_matches`` (weak comparison, lists,
+    ``*``, repeated field lines), and every representation (200 identity, 200
+    gzip, 304) carries ``Vary: Accept-Encoding``: a cache that keyed only on the
+    URL would otherwise replay a gzip body to a client that declined it, or
+    store a 304 with no notion that the coding was negotiated (§15.4.5 requires
+    Vary on the 304). Starlette's ``add_vary_header`` concatenates rather than
+    deduplicating, so ``middleware.apply_security_headers`` normalises the
+    outgoing value to a single token.
     """
     if body is None:
         body = orjson.dumps(data)
     if etag is None:
         etag = compute_etag(body)
     vary = {"Vary": "Accept-Encoding"}
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, **vary})
+    if etag_matches(", ".join(request.headers.getlist("if-none-match")), etag):
+        return Response(status_code=304, media_type=media_type,
+                        headers={"ETag": etag, **vary})
     if gzip_body is not None and accepts_gzip(request.headers.get("accept-encoding", "")):
-        return Response(content=gzip_body, media_type="application/json",
+        return Response(content=gzip_body, media_type=media_type,
                         headers={"ETag": etag, "Content-Encoding": "gzip", **vary})
-    return Response(content=body, media_type="application/json",
+    return Response(content=body, media_type=media_type,
                     headers={"ETag": etag, **vary})
 
 

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  # Called by the release workflow for a tag push, so a tag cannot publish an
+  # image or a GitHub release without the same checks a main commit gets.
+  workflow_call:
 
 permissions:
   contents: read
@@ -20,20 +23,41 @@ env:
 jobs:
   python:
     name: Python tests and lint
+    # The frontend job builds the CSS this job tests in release mode; the
+    # artifact is the same file the image serves, not a second build.
+    needs: frontend
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: |
-            requirements.txt
+            requirements.lock
             requirements-dev.txt
 
-      - name: Install dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+      # The image installs only the hashed lock. Install the same set here so a
+      # locked-version incompatibility cannot pass CI against newer ranges.
+      - name: Install the locked runtime
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --require-hashes -r requirements.lock
+
+      # Tools only: requirements-dev.txt deliberately has no runtime include,
+      # and the next step proves this install moved no runtime version.
+      - name: Install dev tools
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Verify runtime parity with the shipped lock
+        run: python scripts/util/check_runtime_lock.py
+
+      - name: Download the built CSS for the release-mode test
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: built-css
+          path: frontend
 
       # config/app.yaml and config/models.yaml are deployment-specific and not
       # tracked. Tests import backend.main, which loads config at import time,
@@ -53,6 +77,10 @@ jobs:
         run: python scripts/util/_check_imports.py
 
       - name: Unit, contract, and invariant tests
+        env:
+          # The artifact is present (downloaded above), so a missing/stale
+          # bundle fails instead of skipping.
+          MW_RELEASE: "1"
         run: python -m pytest scripts/tests/ -v --timeout=60
 
   lock:
@@ -61,15 +89,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
       # Pinned to the release that generated the committed lock, so a uv
       # output-format change cannot masquerade as a dependency change.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.11.17"
           enable-cache: false
@@ -98,9 +126,9 @@ jobs:
     name: Frontend syntax and CSS build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
 
@@ -131,17 +159,28 @@ jobs:
       - name: Verify the built CSS covers every used utility
         run: python3 scripts/util/check_built_css.py frontend/tailwind.min.css
 
+      # The python job runs `test_css_release.py` with MW_RELEASE=1 against the
+      # exact bundle this job built, so the CSS gate is part of the required
+      # suite rather than a separate opt-in.
+      - name: Upload the built CSS for the release-mode test
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: built-css
+          path: frontend/tailwind.min.css
+          if-no-files-found: error
+          retention-days: 1
+
   docker:
     name: Docker image builds
     runs-on: ubuntu-latest
     needs: [python, frontend, lock]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build image (no push)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false

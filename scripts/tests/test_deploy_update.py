@@ -1,0 +1,690 @@
+"""Contract tests for scripts/deploy/update.sh and install.sh.
+
+The shared harness builds a real temporary git origin + clone and installs fake
+docker/curl/git/sudo/systemd/chown stubs, so every mutating decision is asserted
+from recorded argv. No test touches the real daemon, systemd, or service.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+from _deploy_harness import (
+    INSTALL,
+    ROOT,
+    UPDATE,
+    calls,
+    env,
+    head,
+    ilog,
+    install,
+    make_world,
+    marker,
+    mutating,
+    popen_update,
+    push,
+    run_update,
+)
+
+IMAGE = "ghcr.io/llm-4-people/modelwatcher:latest"
+DIGEST_A = f"{IMAGE}@sha256:aaa"
+DIGEST_B = f"{IMAGE}@sha256:bbb"
+
+
+@pytest.fixture()
+def world(tmp_path: Path):
+    return make_world(tmp_path)
+
+
+def _image(**overrides) -> dict:
+    base = {
+        "MW_MODE": "image", "MW_BRANCH": "-",
+        "FAKE_IMAGES": IMAGE, "FAKE_CONTAINER_IMAGE": IMAGE,
+    }
+    base.update(overrides)
+    return base
+
+
+def _no_stop_up_tag(call_list: list[str]) -> bool:
+    return not any(re.search(r" (stop|up|tag)( |$)", f" {c} ") for c in call_list)
+
+
+@pytest.mark.parametrize("script", [UPDATE, INSTALL])
+def test_scripts_parse_and_are_strict(script: Path):
+    result = subprocess.run(
+        ["bash", "-n", str(script)], text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "set -euo pipefail" in script.read_text().splitlines()
+
+
+def test_install_help_lists_the_contract():
+    result = subprocess.run(
+        ["bash", str(INSTALL), "--help"], text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    for flag in (
+        "--compose-file", "--project", "--service", "--mode", "--interval",
+        "--health-url", "--github-repo", "--no-ci-gate", "--no-first-run",
+        "--uninstall",
+    ):
+        assert flag in result.stdout
+
+
+def test_update_requires_repo():
+    result = subprocess.run(
+        ["bash", str(UPDATE)], env={"PATH": os.environ["PATH"]},
+        text=True, capture_output=True, check=False,
+    )
+    assert result.returncode != 0 and "MW_REPO is required" in result.stderr
+
+
+def test_first_run_builds_then_fast_forwards_a_new_commit(world):
+    result = run_update(world)
+    assert result.returncode == 0, result.stderr
+    calls_ = [c for c in calls(world) if " config --quiet" not in c]
+    assert any(" build " in f" {c} " for c in calls_), calls_
+    assert any(" stop -t 60 " in f" {c} " for c in calls_), calls_
+    assert any(" up -d --no-deps --wait " in f" {c} " for c in calls_), calls_
+    assert marker(world).read_text().strip() == head(world)
+    new_rev = push(world, "two\n", "two")
+    result = run_update(world)
+    assert result.returncode == 0, result.stderr
+    assert (world["repo"] / "app.txt").read_text() == "two\n"
+    assert head(world) == new_rev
+    assert marker(world).read_text().strip() == new_rev
+
+
+def test_second_run_is_a_noop_but_a_dirty_tree_is_refused(world):
+    assert run_update(world).returncode == 0
+    before = len(calls(world))
+    result = run_update(world)
+    assert result.returncode == 0, result.stderr
+    assert "already deployed" in result.stdout
+    assert not mutating(calls(world)[before:])
+    (world["repo"] / "app.txt").write_text("local edit\n")
+    before = len(calls(world))
+    result = run_update(world)
+    assert result.returncode == 1
+    assert "tracked files are modified" in result.stderr
+    assert "already deployed" not in result.stdout
+    assert not mutating(calls(world)[before:])
+
+
+def test_diverged_local_commit_is_refused(world):
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    (world["repo"] / "app.txt").write_text("local\n")
+    subprocess.run(["git", "commit", "-am", "local"], cwd=world["repo"], check=True,
+                   text=True, capture_output=True)
+    before = len(calls(world))
+    result = run_update(world)
+    assert result.returncode == 1
+    assert "is not an ancestor" in result.stderr and "refusing to update" in result.stderr
+    assert mutating(calls(world)[before:]) == []
+    assert marker(world).read_text().strip() == deployed
+
+
+def test_marker_matches_but_head_behind_recovers(world):
+    assert run_update(world).returncode == 0
+    older = head(world)
+    new_rev = push(world, "two\n", "two")
+    assert run_update(world).returncode == 0
+    subprocess.run(["git", "reset", "--hard", older], cwd=world["repo"],
+                   check=True, text=True, capture_output=True)
+    before = len(calls(world))
+    result = run_update(world)
+    assert result.returncode == 0, result.stderr
+    assert head(world) == new_rev
+    assert any(" build " in f" {c} " for c in calls(world)[before:])
+    assert marker(world).read_text().strip() == new_rev
+
+
+def test_failed_build_is_retried_on_the_next_tick(world):
+    result = run_update(world, FAKE_DOCKER_FAIL_BUILD="1")
+    assert result.returncode == 1 and "build failed" in result.stderr
+    assert not marker(world).exists()
+    assert not any(" stop " in f" {c} " for c in calls(world))
+    result = run_update(world)
+    assert result.returncode == 0, result.stderr
+    assert "retrying deployment" in result.stdout and marker(world).exists()
+
+
+def test_dirty_tree_is_checked_before_the_ci_gate(world):
+    push(world, "two\n", "two")
+    (world["repo"] / "app.txt").write_text("local edit\n")
+    result = run_update(
+        world, MW_REQUIRE_CI="1", MW_GITHUB_REPO="owner/repo",
+        FAKE_CI_JSON='{"workflow_runs":[{"conclusion":"failure"}]}',
+    )
+    assert result.returncode == 1
+    assert "tracked files are modified" in result.stderr
+    assert "waiting for the next tick" not in result.stdout
+    assert calls(world, "curl_log") == []
+
+
+def test_untracked_overwrite_fails_loudly_and_keeps_marker(world):
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    new_rev = push(world, "origin\n", "add", name="newfile.txt")
+    (world["repo"] / "newfile.txt").write_text("untracked local\n")
+    before = len(calls(world))
+    result = run_update(world)
+    assert result.returncode == 1
+    assert "fast-forward" in result.stderr and "refusing to deploy" in result.stderr
+    assert (world["repo"] / "newfile.txt").read_text() == "untracked local\n"
+    assert head(world) != new_rev
+    assert marker(world).read_text().strip() == deployed
+    assert not any(" build " in f" {c} " for c in calls(world)[before:])
+
+
+def test_dry_run_is_pure_and_does_not_fetch(world):
+    result = run_update(world, MW_DRY_RUN="1")
+    assert result.returncode == 0, result.stderr
+    assert "dry-run complete" in result.stdout
+    assert not marker(world).exists()
+    calls_ = calls(world)
+    assert any(" config --quiet" in c for c in calls_), calls_
+    assert mutating(calls_) == [], calls_
+    assert any(line.startswith("DRY-RUN: docker compose") for line in result.stdout.splitlines())
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    push(world, "two\n", "two")
+    ref, head_ = head(world, "origin/main"), head(world)
+    result = run_update(world, MW_DRY_RUN="1")
+    assert result.returncode == 0, result.stderr
+    assert head(world, "origin/main") == ref and head(world) == head_
+    assert "already deployed" in result.stdout
+    assert marker(world).read_text().strip() == deployed
+
+
+@pytest.mark.parametrize(
+    ("images", "container_image"),
+    [
+        ("testproj-modelwatcher", "testproj-modelwatcher"),
+        ("sidecar-image\ntestproj-modelwatcher", "testproj-modelwatcher"),
+    ],
+)
+def test_rollback_uses_the_service_image(world, images, container_image):
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    result = run_update(
+        world, FAKE_IMAGES=images, FAKE_CONTAINER_IMAGE=container_image,
+        FAKE_UP_FAIL_TIMES="1",
+    )
+    assert result.returncode == 1 and "start failed" in result.stderr
+    calls_ = calls(world)[before:]
+    assert "tag sha256:0123456789abcdef testproj-modelwatcher:rollback" in calls_
+    assert "tag testproj-modelwatcher:rollback testproj-modelwatcher" in calls_
+    assert not any("sidecar-image" in c for c in calls_ if " tag " in f" {c} "), calls_
+    assert sum(1 for c in calls_ if " up " in f" {c} ") == 2
+    assert marker(world).read_text().strip() == deployed
+
+
+@pytest.mark.parametrize(
+    ("prior", "fail_times", "needle", "expected_ups"),
+    [
+        (False, "1", "no rollback image available", 1),
+        (True, "99", "rollback also failed", 2),
+    ],
+)
+def test_failed_start_without_a_usable_rollback(world, prior, fail_times, needle, expected_ups):
+    deployed = ""
+    if prior:
+        assert run_update(world).returncode == 0
+        deployed = marker(world).read_text().strip()
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    extra = {} if prior else {"FAKE_IMAGE_ID": "", "FAKE_CONTAINER_ID": ""}
+    result = run_update(world, FAKE_UP_FAIL_TIMES=fail_times, **extra)
+    assert result.returncode == 1 and needle in result.stderr
+    assert sum(1 for c in calls(world)[before:] if " up " in f" {c} ") == expected_ups
+    if prior:
+        assert marker(world).read_text().strip() == deployed
+    else:
+        assert not marker(world).exists()
+
+
+def test_stop_failure_warns_and_start_continues(world):
+    result = run_update(world, FAKE_DOCKER_FAIL_STOP="1")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: stop failed" in result.stderr
+    assert any(" up " in f" {c} " for c in calls(world))
+    assert marker(world).read_text().strip() == head(world)
+
+
+@pytest.mark.parametrize("prior_image", [True, False])
+def test_health_failure_never_writes_the_marker(world, prior_image):
+    deployed = ""
+    extra = {"FAKE_IMAGE_ID": "", "FAKE_CONTAINER_ID": ""} if not prior_image else {}
+    if prior_image:
+        assert run_update(world).returncode == 0
+        deployed = marker(world).read_text().strip()
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    result = run_update(
+        world, MW_HEALTH_URL="http://127.0.0.1:9/livez", FAKE_HEALTH_FAIL="1", **extra
+    )
+    assert result.returncode == 1 and "health check failed" in result.stderr
+    calls_ = calls(world)[before:]
+    if prior_image:
+        assert "tag testproj-modelwatcher:rollback testproj-modelwatcher" in calls_
+        assert sum(1 for c in calls_ if " up " in f" {c} ") == 2
+        assert marker(world).read_text().strip() == deployed
+    else:
+        assert "no rollback image available" in result.stderr
+        assert sum(1 for c in calls_ if " up " in f" {c} ") == 1
+        assert not marker(world).exists()
+
+
+def test_compose_preflight_failure_precedes_git_mutation(world):
+    push(world, "two\n", "two")
+    ref, head_ = head(world, "origin/main"), head(world)
+    result = run_update(world, FAKE_COMPOSE_BAD="1")
+    assert result.returncode == 1
+    assert "compose file does not resolve" in result.stderr
+    assert head(world, "origin/main") == ref and head(world) == head_
+    assert not any(" build " in f" {c} " for c in calls(world))
+    assert not marker(world).exists()
+
+
+def test_lock_refuses_a_symlink_then_serializes_two_ticks(world):
+    victim = world["tmp"] / "victim.txt"
+    victim.write_text("IMPORTANT DATA\n")
+    lock = world["tmp"] / "symlink.lock"
+    os.symlink(victim, lock)
+    result = run_update(world, MW_LOCK_FILE=str(lock))
+    assert result.returncode == 2 and "symlinked lock file" in result.stderr
+    assert victim.read_text() == "IMPORTANT DATA\n"
+    assert not marker(world).exists()
+    assert not any(" build " in f" {c} " for c in calls(world))
+    started = world["tmp"] / "build.started"
+    first = popen_update(world, FAKE_BUILD_STARTED=str(started), FAKE_BUILD_SLEEP="3")
+    deadline = time.monotonic() + 10
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert started.exists(), "the first tick never reached the build"
+    second = run_update(world)
+    assert second.returncode == 0, second.stderr
+    assert "another update is already running; skipping" in second.stdout
+    _, stderr = first.communicate(timeout=30)
+    assert first.returncode == 0, stderr
+    assert marker(world).exists()
+
+
+def test_default_paths_and_relative_repo_resolve_once(world):
+    result = run_update(world, MW_LOCK_FILE="", MW_STATE_FILE="")
+    assert result.returncode == 0, result.stderr
+    assert (world["repo"] / ".git" / "modelwatcher-update.lock").exists()
+    default_marker = world["repo"] / ".git" / "modelwatcher-update.deployed"
+    assert default_marker.read_text().strip() == head(world)
+    default_marker.unlink()
+    result = subprocess.run(
+        ["bash", str(UPDATE)], cwd=world["tmp"],
+        env=env(world, MW_REPO="repo", MW_COMPOSE_FILE="deploy/compose.yml",
+                MW_LOCK_FILE="", MW_STATE_FILE=""),
+        text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert default_marker.read_text().strip() == head(world)
+    assert not (world["repo"] / "repo").exists()
+
+
+@pytest.mark.parametrize(
+    "conclusion",
+    ["cancelled", "failure", "timed_out", "neutral", "skipped", "action_required"],
+)
+def test_ci_non_success_conclusions_wait_without_merging(world, conclusion):
+    head_ = head(world)
+    push(world, "two\n", "two")
+    result = run_update(
+        world, MW_REQUIRE_CI="1", MW_GITHUB_REPO="owner/repo",
+        FAKE_CI_JSON=f'{{"workflow_runs":[{{"conclusion":"{conclusion}"}}]}}',
+    )
+    assert result.returncode == 0, result.stderr
+    assert "waiting for the next tick" in result.stdout
+    assert head(world) == head_
+    assert not any(" build " in f" {c} " for c in calls(world))
+    assert not marker(world).exists()
+
+
+@pytest.mark.parametrize(
+    ("ci_json", "curl_fail", "needle"),
+    [
+        ('{"workflow_runs":[{"status":"in_progress","conclusion":null}]}', "0", "in_progress"),
+        ('{"workflow_runs":[]}', "0", "not found"),
+        ("", "1", "CI status unavailable"),
+        ("{not json", "0", "unreadable"),
+    ],
+)
+def test_ci_pending_missing_and_unreadable_responses_wait(world, ci_json, curl_fail, needle):
+    head_ = head(world)
+    push(world, "two\n", "two")
+    result = run_update(
+        world, MW_REQUIRE_CI="1", MW_GITHUB_REPO="owner/repo",
+        FAKE_CI_JSON=ci_json, FAKE_CURL_FAIL=curl_fail,
+    )
+    assert result.returncode == 0, result.stderr
+    assert needle in result.stdout and "waiting for the next tick" in result.stdout
+    assert "Traceback" not in result.stderr
+    assert head(world) == head_
+    assert not any(" build " in f" {c} " for c in calls(world))
+    assert not marker(world).exists()
+
+
+def test_ci_success_deploys_and_queries_the_commit(world):
+    new_rev = push(world, "two\n", "two")
+    result = run_update(world, MW_REQUIRE_CI="1", MW_GITHUB_REPO="owner/repo")
+    assert result.returncode == 0, result.stderr
+    calls_ = calls(world, "curl_log")
+    assert len(calls_) == 1, calls_
+    assert f"head_sha={new_rev}" in calls_[0]
+    assert "per_page=1" in calls_[0] and "workflows/ci.yml/runs" in calls_[0]
+    assert any(" build " in f" {c} " for c in calls(world))
+    assert marker(world).read_text().strip() == new_rev
+
+
+@pytest.mark.parametrize(
+    ("require_ci", "github_repo", "branch"),
+    [("0", "owner/repo", "main"), ("1", "", "main"), ("1", "owner/repo", "-")],
+)
+def test_ci_gate_is_skipped_exactly_when_not_applicable(world, require_ci, github_repo, branch):
+    if branch != "-":
+        push(world, "two\n", "two")
+    result = run_update(
+        world, MW_REQUIRE_CI=require_ci, MW_GITHUB_REPO=github_repo,
+        MW_BRANCH=branch, FAKE_CURL_FAIL="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert calls(world, "curl_log") == []
+    assert any(" build " in f" {c} " for c in calls(world))
+    assert marker(world).read_text().strip() == head(world)
+
+
+# ---------------------------------------------------------------------------
+# Image mode: the digest is the deployed identity, and no git command runs.
+# ---------------------------------------------------------------------------
+
+
+def test_image_mode_deploys_by_digest_and_restarts_only_on_change(world):
+    first = _image(FAKE_DIGEST=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="")
+    result = run_update(world, **first)
+    assert result.returncode == 0, result.stderr
+    assert marker(world).read_text().strip() == DIGEST_A
+    assert any(" pull " in f" {c} " for c in calls(world))
+    assert calls(world, "git_log") == []
+
+    before = len(calls(world))
+    result = run_update(world, **_image(FAKE_DIGEST=DIGEST_A))
+    assert result.returncode == 0, result.stderr
+    assert f"already deployed {DIGEST_A}" in result.stdout
+    assert _no_stop_up_tag(calls(world)[before:])
+    assert calls(world, "git_log") == []
+
+    before = len(calls(world))
+    result = run_update(world, **_image(FAKE_DIGEST=DIGEST_B))
+    assert result.returncode == 0, result.stderr
+    calls_ = calls(world)[before:]
+    assert sum(1 for c in calls_ if " stop " in f" {c} ") == 1
+    assert sum(1 for c in calls_ if " up " in f" {c} ") == 1
+    assert "tag sha256:0123456789abcdef testproj-modelwatcher:rollback" in calls_
+    assert marker(world).read_text().strip() == DIGEST_B
+    assert calls(world, "git_log") == []
+
+
+def test_image_mode_requires_a_branchless_configuration(world):
+    result = run_update(world, MW_MODE="image", MW_BRANCH="main")
+    assert result.returncode == 2
+    assert "requires MW_BRANCH=-" in result.stderr
+    assert calls(world) == [] and not marker(world).exists()
+
+
+@pytest.mark.parametrize(
+    ("digest", "pull_output", "needle"),
+    [
+        ("", "", "no RepoDigests"),
+        (DIGEST_A, "modelwatcher Skipped No image to be pulled", "No image to be pulled"),
+    ],
+)
+def test_image_mode_refuses_a_local_only_identity(world, digest, pull_output, needle):
+    assert run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID=""
+    )).returncode == 0
+    deployed = marker(world).read_text().strip()
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=digest, FAKE_PULL_OUTPUT=pull_output,
+        FAKE_IMAGE_ID="sha256:0123456789abcdef", FAKE_CONTAINER_ID="container123",
+    ))
+    assert result.returncode == 2
+    assert needle in result.stderr
+    assert str(world["compose"]) in result.stderr and "modelwatcher" in result.stderr
+    assert "image: registry/repo:tag" in result.stderr and "--mode build" in result.stderr
+    assert _no_stop_up_tag(calls(world)[before:])
+    assert marker(world).read_text().strip() == deployed
+
+
+def test_image_mode_failures_keep_the_old_marker(world):
+    assert run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID=""
+    )).returncode == 0
+    deployed = marker(world).read_text().strip()
+    before = len(calls(world))
+    result = run_update(world, **_image(FAKE_DIGEST=DIGEST_B, FAKE_DOCKER_FAIL_PULL="1"))
+    assert result.returncode == 1 and "pull failed" in result.stderr
+    assert _no_stop_up_tag(calls(world)[before:])
+    assert marker(world).read_text().strip() == deployed
+
+    before = len(calls(world))
+    result = run_update(world, **_image(FAKE_DIGEST=DIGEST_B, FAKE_UP_FAIL_TIMES="1"))
+    assert result.returncode == 1 and "start failed" in result.stderr
+    calls_ = calls(world)[before:]
+    assert f"tag testproj-modelwatcher:rollback {IMAGE}" in calls_
+    assert sum(1 for c in calls_ if " up " in f" {c} ") == 2
+    assert marker(world).read_text().strip() == deployed
+
+
+# ---------------------------------------------------------------------------
+# install.sh
+# ---------------------------------------------------------------------------
+
+
+def test_install_generates_units_with_exact_environment(world):
+    result = install(world, "--no-first-run")
+    assert result.returncode == 0, result.stderr
+    service = (world["units"] / "modelwatcher-update.service").read_text()
+    timer = (world["units"] / "modelwatcher-update.timer").read_text()
+    repo, compose = world["repo"], world["compose"]
+    assert [line for line in service.splitlines() if line.startswith("Environment=")] == [
+        f'Environment="MW_REPO={repo}"',
+        f'Environment="MW_COMPOSE_FILE={compose}"',
+        'Environment="MW_PROJECT=testproj"',
+        'Environment="MW_SERVICE=modelwatcher"',
+        'Environment="MW_MODE=build"',
+        'Environment="MW_BRANCH=main"',
+        'Environment="MW_HEALTH_URL="',
+        'Environment="MW_REQUIRE_CI=0"',
+        'Environment="MW_GITHUB_REPO="',
+    ]
+    assert "MW_LOCK_FILE" not in service
+    assert f"WorkingDirectory={repo}" in service
+    assert f'ExecStart="{repo}/scripts/deploy/update.sh"' in service
+    assert "User=testuser" in service and "SupplementaryGroups=docker" in service
+    assert "OnActiveSec=2min" in timer
+    assert "OnBootSec" not in timer
+    assert "OnUnitActiveSec=5min" in timer
+    assert "Persistent" not in timer
+    assert "Unit=modelwatcher-update.service" in timer
+    assert "WantedBy=timers.target" in timer
+    systemctl = ilog(world, "systemctl.log")
+    assert "daemon-reload" in systemctl
+    assert "enable modelwatcher-update.timer" in systemctl
+    assert "restart modelwatcher-update.timer" in systemctl
+    assert "start modelwatcher-update.service" not in systemctl
+    assert "first update skipped" in result.stdout
+
+
+def test_install_no_first_run_never_calls_systemctl_start(world):
+    result = install(world, "--no-first-run")
+    assert result.returncode == 0, result.stderr
+    assert not any(line.startswith("start ") for line in ilog(world, "systemctl.log"))
+
+
+def test_install_runs_the_first_update_by_default(world):
+    result = install(world)
+    assert result.returncode == 0, result.stderr
+    systemctl = ilog(world, "systemctl.log")
+    assert "start modelwatcher-update.service" in systemctl
+    assert "--no-pager --lines=20 status modelwatcher-update.service" in systemctl
+    assert "journalctl -u modelwatcher-update.service -f" in result.stdout
+
+
+def test_install_is_idempotent(world):
+    assert install(world, "--no-first-run").returncode == 0
+    names = ("modelwatcher-update.service", "modelwatcher-update.timer")
+    before = [(world["units"] / name).read_bytes() for name in names]
+    assert install(world, "--no-first-run").returncode == 0
+    assert [(world["units"] / name).read_bytes() for name in names] == before
+
+
+@pytest.mark.parametrize(
+    ("overrides", "compose", "needle"),
+    [
+        ({"FAKE_UID": "1000"}, None, "sudo"),
+        ({}, "missing", "compose file not found"),
+        ({"MW_UNIT_DIR": "missing"}, None, "unit directory does not exist"),
+    ],
+)
+def test_install_rejects_bad_preflight(world, overrides, compose, needle):
+    env_ = env(world, **overrides)
+    if overrides.get("MW_UNIT_DIR"):
+        env_["MW_UNIT_DIR"] = str(world["tmp"] / "missing-units")
+    compose_path = world["compose"]
+    if compose == "missing":
+        compose_path = world["tmp"] / "missing.yml"
+    result = subprocess.run(
+        [
+            "bash", str(world["repo"] / "scripts" / "deploy" / "install.sh"),
+            "--repo", str(world["repo"]), "--compose-file", str(compose_path),
+            "--project", "testproj", "--user", "testuser", "--no-first-run",
+        ],
+        env=env_, text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 2 and needle in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+def test_install_chowns_only_the_top_level_env(world):
+    envfile = world["compose"].parent / ".env"
+    envfile.write_text("A=1\n")
+    other = world["compose"].parent / "other.txt"
+    other.write_text("keep\n")
+    other.chmod(0o644)
+    result = install(world, "--no-first-run", FAKE_ENV_UNREADABLE="1")
+    assert result.returncode == 0, result.stderr
+    assert ilog(world, "chown.log") == [f"testuser:testuser {envfile}"]
+    assert f"made {envfile} readable by testuser" in result.stdout
+    assert (envfile.stat().st_mode & 0o777) == 0o600
+    assert (other.stat().st_mode & 0o777) == 0o644
+
+
+def test_install_propagates_interval_mode_and_health_url(world):
+    result = install(
+        world, "--no-first-run", "--interval", "10min", "--mode", "image",
+        "--health-url", "http://127.0.0.1:9090/livez",
+    )
+    assert result.returncode == 0, result.stderr
+    service = (world["units"] / "modelwatcher-update.service").read_text()
+    timer = (world["units"] / "modelwatcher-update.timer").read_text()
+    assert 'Environment="MW_MODE=image"' in service
+    assert 'Environment="MW_HEALTH_URL=http://127.0.0.1:9090/livez"' in service
+    assert "OnUnitActiveSec=10min" in timer
+
+
+@pytest.mark.parametrize(
+    ("args", "require_ci", "repo", "warning"),
+    [
+        ((), "0", "", True),
+        (("--github-repo", "owner/repo"), "1", "owner/repo", False),
+    ],
+)
+def test_install_ci_gate_configuration(world, args, require_ci, repo, warning):
+    result = install(world, "--no-first-run", *args)
+    assert result.returncode == 0, result.stderr
+    assert ("CI gate disabled" in result.stdout) is warning
+    service = (world["units"] / "modelwatcher-update.service").read_text()
+    assert f'Environment="MW_REQUIRE_CI={require_ci}"' in service
+    assert f'Environment="MW_GITHUB_REPO={repo}"' in service
+
+
+def test_install_image_mode_defaults_branch_dash_and_skips_git(world):
+    result = install(world, "--no-first-run", "--mode", "image")
+    assert result.returncode == 0, result.stderr
+    service = (world["units"] / "modelwatcher-update.service").read_text()
+    assert 'Environment="MW_MODE=image"' in service
+    assert 'Environment="MW_BRANCH=-"' in service
+    assert 'Environment="MW_REQUIRE_CI=0"' in service
+    assert "identity: image digest" in result.stdout
+    assert calls(world, "git_log") == []
+
+
+def test_install_image_mode_warns_when_a_branch_is_passed(world):
+    result = install(world, "--no-first-run", "--mode", "image", "--branch", "main")
+    assert result.returncode == 0, result.stderr
+    assert "ignored in image mode" in result.stdout
+    service = (world["units"] / "modelwatcher-update.service").read_text()
+    assert 'Environment="MW_BRANCH=-"' in service
+
+
+def test_install_preflight_pins_user_home_and_disables_prompts(world):
+    result = install(world, "--no-first-run")
+    assert result.returncode == 0, result.stderr
+    sudo_lines = ilog(world, "sudo.log")
+    assert sudo_lines and all(" -H " in f" {line} " for line in sudo_lines), sudo_lines
+    git_env = ilog(world, "git-env.log")
+    remote = [line for line in git_env if "ls-remote" in line]
+    assert remote, git_env
+    assert "PROMPT=0" in remote[-1]
+    assert "ASKPASS=/bin/true" in remote[-1] and "SSH=/bin/true" in remote[-1]
+
+
+def test_install_preflight_times_out_instead_of_prompting(world):
+    started = time.monotonic()
+    result = install(
+        world, "--no-first-run", _timeout=20,
+        FAKE_GIT_SLEEP="30", MW_PREFLIGHT_TIMEOUT="1",
+    )
+    assert time.monotonic() - started < 15
+    assert result.returncode == 2
+    assert "cannot read origin/main" in result.stderr
+    assert "sudo -u testuser -H" in result.stderr
+
+
+def test_install_rejects_quote_injection(world):
+    result = install(world, "--no-first-run", "--project", 'a"b')
+    assert result.returncode == 2
+    assert "double quote or newline" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+def test_install_uninstall_removes_the_units(world):
+    assert install(world, "--no-first-run").returncode == 0
+    assert len(list(world["units"].iterdir())) == 2
+    result = install(world, "--uninstall")
+    assert result.returncode == 0, result.stderr
+    assert list(world["units"].iterdir()) == []
+    systemctl = ilog(world, "systemctl.log")
+    assert "disable --now modelwatcher-update.timer" in systemctl
+    assert "daemon-reload" in systemctl
+
+
+def test_compose_files_allow_a_graceful_shutdown():
+    for name in ("compose.modelwatcher.yaml", "compose.modelwatcher.build.yaml"):
+        assert "stop_grace_period: 60s" in (ROOT / name).read_text(), name

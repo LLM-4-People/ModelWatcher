@@ -5,12 +5,59 @@ self-contained concern. Imports the shared write connection and lock
 from backend.db.
 """
 
+import math
 import time
 
 import orjson
 
 import backend.db as db
-from backend.state import MAX_PROBE_META_LEN, log
+from backend.security import bound_provider_text, single_line
+from backend.state import MAX_PROBE_META_LEN, MAX_PROVIDER_TEXT_LEN, log
+
+# One rule for the shape of a stored audit/probe payload: only JSON scalars and
+# containers may reach SQLite/orjson, strings are bounded and single-lined, and
+# a hostile nesting depth cannot turn a write into an unbounded recursion.
+_JSON_MAX_DEPTH = 8
+_JSON_KEY_LEN = 64
+# orjson refuses an integer outside SQLite's signed 64-bit range. A provider
+# JSON value can carry arbitrary precision, so one unusable scalar is dropped
+# instead of losing the whole row.
+_JSON_INT_MAX = 2**63 - 1
+
+# A value that cannot be serialised/stored is row-specific: log it and let the
+# caller's schedule advance (one unreadable audit must not re-dispatch every
+# cycle). sqlite3 errors - locked, disk full, read-only - are environmental and
+# must propagate so the scheduler retries instead of silently losing the row.
+_DATA_SHAPED_EXCEPTIONS = (TypeError, ValueError, UnicodeError, OverflowError)
+
+
+def _sanitize_json_text(value, limit: int = MAX_PROVIDER_TEXT_LEN, depth: int = 0):
+    """Make one JSON-shaped provider payload storable and safe to serve.
+
+    Strings lose line-splitting/format characters and are bounded; non-finite
+    floats become ``None`` (orjson writes them as null but a NaN in a numeric
+    column is not a measurement); anything that is not a JSON value is dropped.
+    """
+    if isinstance(value, str):
+        return single_line(value, limit)
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, int) and not (-_JSON_INT_MAX - 1 <= value <= _JSON_INT_MAX):
+            return None
+        return value
+    if depth >= _JSON_MAX_DEPTH:
+        return None
+    if isinstance(value, dict):
+        return {
+            single_line(str(k), _JSON_KEY_LEN): _sanitize_json_text(v, limit, depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_text(v, limit, depth + 1) for v in value]
+    return None
 
 # ── Audit results ────────────────────────────────────────────────────────────
 
@@ -24,26 +71,45 @@ _AUDIT_SUMMARY_COLUMNS = (
 _AUDIT_SUMMARY_SELECT = ", ".join(_AUDIT_SUMMARY_COLUMNS)
 
 
-def insert_audit_result(model_key: str, result: dict):
+def insert_audit_result(model_key: str, result: dict) -> bool:
     """Insert an audit result row. Called via asyncio.to_thread.
 
     Uses the shared write transaction so a failed statement or commit cannot
     leave the connection's transaction open for the next unrelated writer to
     publish or discard these rows.
+
+    ``suites`` carries provider-controlled eval response text. It is normalized
+    in place before the write because the scheduler publishes this same dict to
+    the WebSocket and the in-memory cache immediately after this call: the
+    stored and served payload must be one sanitized object, not two spellings.
+
+    Returns False for a row-specific failure (the payload itself could not be
+    serialised) after logging it, so the caller's schedule still advances;
+    environmental sqlite errors propagate so the run is retried.
     """
     if db._write_conn is None:
         log.error("insert_audit_result: DB write connection is None - result DROPPED for %s", model_key)
-        return
-    suites_json = orjson.dumps(result.get("suites", [])).decode()
-    with db._write_lock, db._write_transaction():
-        db._execute_write(
-            "INSERT INTO audit_results (model_key, ts_epoch, passed, total, pass_rate, success, duration_ms, error, suites_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (model_key, result["ts_epoch"],
-             result.get("passed", 0), result.get("total", 0), result.get("pass_rate", 0.0),
-             1 if result.get("success", False) else 0,
-             result.get("duration_ms"), result.get("error"), suites_json),
-        )
+        return False
+    suites = _sanitize_json_text(result.get("suites", []))
+    result["suites"] = suites
+    raw_error = result.get("error")
+    error = single_line(raw_error, MAX_PROVIDER_TEXT_LEN) if isinstance(raw_error, str) else None
+    try:
+        suites_json = orjson.dumps(suites).decode()
+        with db._write_lock, db._write_transaction():
+            db._execute_write(
+                "INSERT INTO audit_results (model_key, ts_epoch, passed, total, pass_rate, success, duration_ms, error, suites_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (model_key, result["ts_epoch"],
+                 result.get("passed", 0), result.get("total", 0), result.get("pass_rate", 0.0),
+                 1 if result.get("success", False) else 0,
+                 result.get("duration_ms"), error, suites_json),
+            )
+    except _DATA_SHAPED_EXCEPTIONS as e:
+        log.error("insert_audit_result: %s payload is unstorable - row dropped (%s)",
+                  model_key, type(e).__name__)
+        return False
+    return True
 
 
 def get_audit_history(model_key: str, limit: int = 50, since: float | None = None) -> list[dict]:
@@ -99,20 +165,33 @@ def get_latest_audit_results() -> dict[str, dict]:
         return {r["model_key"]: _audit_row_to_dict(r) for r in rows}
 
 
-def delete_old_audit_results(cutoff_epoch: float) -> int:
-    """Delete live models' audit results older than cutoff. Returns count deleted.
+def delete_old_audit_results(cutoff_epoch: float,
+                             archived_cutoff_epoch: float | None = None) -> int:
+    """Delete live models' audit rows older than cutoff. Returns count deleted.
 
-    Archived models are retained history (db.NOT_ARCHIVED_SQL): the same
-    exemption the test-result retention uses, so archiving preserves the whole
-    record, not only one table.
+    Archived models are retained history (db.NOT_ARCHIVED_SQL) only up to
+    ``metrics.archived_retention_days``: the same policy owner
+    ``db.archived_retention_cutoff()`` supplies for test results, so an
+    archived model's audit table cannot outlive its bound either. ``None``
+    (the default) keeps every archived row.
     """
     if db._write_conn is None:
         return 0
+    if archived_cutoff_epoch is None:
+        archived_cutoff_epoch = db.archived_retention_cutoff()
     with db._write_lock, db._write_transaction():
-        return db._execute_write(
+        deleted = db._execute_write(
             f"DELETE FROM audit_results WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL}",
             (cutoff_epoch,),
         ).rowcount
+        if archived_cutoff_epoch is not None:
+            deleted += db._execute_write(
+                "DELETE FROM audit_results WHERE ts_epoch < ? AND model_key IN ("
+                "  SELECT model_key FROM model_state "
+                "  WHERE archived = 1 AND model_key IS NOT NULL)",
+                (archived_cutoff_epoch,),
+            ).rowcount
+        return deleted
 
 
 def _audit_row_to_dict(row) -> dict:
@@ -130,59 +209,70 @@ def _audit_row_to_dict(row) -> dict:
 # ── Probe results ──────────────────────────────────────────────────────────────
 
 def _cap_meta(value):
-    """Bound a provider-controlled string again at the persistence boundary.
+    """Bound and sanitize a provider-controlled string at the persistence boundary.
 
-    Probe extraction already truncates, but ``insert_probe_result`` is also
+    Probe extraction already does this, but ``insert_probe_result`` is also
     called directly (startup replay, tests, future callers). A direct caller
-    must not be able to store an unbounded provider string: it is retained for
-    the whole retention window and repeated in every history response.
+    must not be able to store an unbounded or unstorable provider string: it is
+    retained for the whole retention window, repeated in every history
+    response, and would make sqlite3/orjson raise for every later write.
     """
-    return value[:MAX_PROBE_META_LEN] if isinstance(value, str) else value
+    return bound_provider_text(value, MAX_PROBE_META_LEN)
 
 
-def _cap_meta_dict(meta):
-    if not isinstance(meta, dict):
-        return meta
-    return {k: _cap_meta(v) for k, v in meta.items()}
-
-
-def insert_probe_result(model_key: str, result: dict):
+def insert_probe_result(model_key: str, result: dict) -> bool:
     """Insert a probe result row. Called via asyncio.to_thread.
 
     Uses the shared write transaction so a failed statement or commit cannot
     leave the connection's transaction open for the next unrelated writer to
     publish or discard this row.
+
+    Returns False for a row-specific failure (the payload itself could not be
+    serialised) after logging it, so the caller's schedule still advances and
+    the probe is not re-dispatched on every scheduler tick; environmental
+    sqlite errors propagate so the run is retried.
     """
     if db._write_conn is None:
         log.error("insert_probe_result: DB write connection is None - result DROPPED for %s", model_key)
-        return
+        return False
     rm = result.get("response_meta")
-    rm_json = orjson.dumps(_cap_meta_dict(rm)).decode() if rm else None
-    with db._write_lock, db._write_transaction():
-        db._execute_write(
-            "INSERT INTO probe_results "
-            "(model_key, ts_epoch, provider, success, supports_vision, supports_tools, "
-            "supports_structured_output, supports_cache, thinking, reasoning_field, "
-            "system_fingerprint, served_by, engine_version, tensor_parallel, served_model, "
-            "quantization, fp_server, fp_features, "
-            "error, duration_ms, response_meta) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (model_key, result.get("ts_epoch", time.time()),
-             _cap_meta(result.get("provider", "")),
-             1 if result.get("success") else 0,
-             1 if result.get("supports_vision") else (0 if result.get("supports_vision") is False else None),
-             1 if result.get("supports_tools") else (0 if result.get("supports_tools") is False else None),
-             1 if result.get("supports_structured_output") else (0 if result.get("supports_structured_output") is False else None),
-             1 if result.get("supports_cache") else (0 if result.get("supports_cache") is False else None),
-             1 if result.get("thinking") else (0 if result.get("thinking") is False else None),
-             _cap_meta(result.get("reasoning_field")),
-             _cap_meta(result.get("system_fingerprint")), _cap_meta(result.get("served_by")),
-             _cap_meta(result.get("engine_version")), _cap_meta(result.get("tensor_parallel")),
-             _cap_meta(result.get("served_model")),
-             _cap_meta(result.get("quantization")), _cap_meta(result.get("fp_server")),
-             _cap_meta(result.get("fp_features")),
-             _cap_meta(result.get("error")), result.get("duration_ms"), rm_json),
-        )
+    try:
+        # The same recursive shape rule as audit suites: response_meta is a
+        # provider-controlled JSON object, so a nested surrogate or an
+        # over-deep branch must not reach the TEXT column (orjson would raise
+        # and the row would be lost).
+        rm_json = (orjson.dumps(_sanitize_json_text(rm, MAX_PROBE_META_LEN)).decode()
+                   if rm else None)
+        with db._write_lock, db._write_transaction():
+            db._execute_write(
+                "INSERT INTO probe_results "
+                "(model_key, ts_epoch, provider, success, supports_vision, supports_tools, "
+                "supports_structured_output, supports_cache, thinking, reasoning_field, "
+                "system_fingerprint, served_by, engine_version, tensor_parallel, served_model, "
+                "quantization, fp_server, fp_features, "
+                "error, duration_ms, response_meta) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (model_key, result.get("ts_epoch", time.time()),
+                 _cap_meta(result.get("provider", "")),
+                 1 if result.get("success") else 0,
+                 1 if result.get("supports_vision") else (0 if result.get("supports_vision") is False else None),
+                 1 if result.get("supports_tools") else (0 if result.get("supports_tools") is False else None),
+                 1 if result.get("supports_structured_output") else (0 if result.get("supports_structured_output") is False else None),
+                 1 if result.get("supports_cache") else (0 if result.get("supports_cache") is False else None),
+                 1 if result.get("thinking") else (0 if result.get("thinking") is False else None),
+                 _cap_meta(result.get("reasoning_field")),
+                 _cap_meta(result.get("system_fingerprint")), _cap_meta(result.get("served_by")),
+                 _cap_meta(result.get("engine_version")), _cap_meta(result.get("tensor_parallel")),
+                 _cap_meta(result.get("served_model")),
+                 _cap_meta(result.get("quantization")), _cap_meta(result.get("fp_server")),
+                 _cap_meta(result.get("fp_features")),
+                 _cap_meta(result.get("error")), result.get("duration_ms"), rm_json),
+            )
+    except _DATA_SHAPED_EXCEPTIONS as e:
+        log.error("insert_probe_result: %s payload is unstorable - row dropped (%s)",
+                  model_key, type(e).__name__)
+        return False
+    return True
 
 
 def get_latest_probe_results() -> dict[str, dict]:
@@ -218,18 +308,31 @@ def get_probe_history(model_key: str, limit: int = 20, since: float | None = Non
         return [_probe_row_to_dict(r) for r in rows]
 
 
-def delete_old_probe_results(cutoff_epoch: float) -> int:
-    """Delete live models' probe results older than cutoff. Returns count deleted.
+def delete_old_probe_results(cutoff_epoch: float,
+                             archived_cutoff_epoch: float | None = None) -> int:
+    """Delete live models' probe rows older than cutoff. Returns count deleted.
 
-    Archived models keep their probe history too (db.NOT_ARCHIVED_SQL).
+    Archived models keep their probe history up to the configured
+    ``metrics.archived_retention_days`` bound (resolved by
+    ``db.archived_retention_cutoff()``); ``None`` keeps every archived row.
     """
     if db._write_conn is None:
         return 0
+    if archived_cutoff_epoch is None:
+        archived_cutoff_epoch = db.archived_retention_cutoff()
     with db._write_lock, db._write_transaction():
-        return db._execute_write(
+        deleted = db._execute_write(
             f"DELETE FROM probe_results WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL}",
             (cutoff_epoch,),
         ).rowcount
+        if archived_cutoff_epoch is not None:
+            deleted += db._execute_write(
+                "DELETE FROM probe_results WHERE ts_epoch < ? AND model_key IN ("
+                "  SELECT model_key FROM model_state "
+                "  WHERE archived = 1 AND model_key IS NOT NULL)",
+                (archived_cutoff_epoch,),
+            ).rowcount
+        return deleted
 
 
 def _probe_row_to_dict(row) -> dict:

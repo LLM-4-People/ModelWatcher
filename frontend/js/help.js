@@ -1,6 +1,6 @@
 // Help/reference panel with Legend + Glossary tabs. Uses callback pattern
 // (setCloseNotifPanel) instead of importing notifications.js to avoid a cycle.
-import { HELP, esc, initSheetDrag, BP_SM, collapsibleHTML, setHTML, dotHTML, trapTabIn, toggleCollapsible } from './utils.js';
+import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, toggleCollapsible, isMobileViewport, watchBreakpoint, setBodyLock, restoreFocusIfInside } from './utils.js';
 import { tierScaleHTML, FRESHNESS_TIERS, TIER_DOT_BG, STATUS_DOT } from './format.js';
 import { state, _NOTIF_OPTS } from './state.js';
 
@@ -117,6 +117,19 @@ const _CLOSE_FALLBACK_MS = 320;
 
 function _panelEl() { return document.getElementById('help-panel'); }
 
+// The help panel's scrim is a compact-layout affordance, not a property of the
+// panel. One applier owns it and runs on open plus every breakpoint crossing;
+// the old open-time snapshot left a full-page scrim behind the 400 px desktop
+// panel after a mobile -> desktop crossing.
+const _HELP_LOCK_OWNER = 'help-panel';
+
+function _applyHelpScrimMode() {
+  if (!_open) return;
+  const backdrop = document.getElementById('help-backdrop');
+  if (!backdrop) return;
+  backdrop.classList.toggle('open', isMobileViewport());
+}
+
 // The closed panel must not publish dialog semantics and must not keep its
 // controls in the tab order. `inert` + `aria-hidden` are applied at the start
 // of the close (correct tab order during the slide); `hidden` is applied after
@@ -151,8 +164,8 @@ function openHelpPanel() {
   // hidden element was never laid out at translateX(100%).
   void panel.offsetWidth;
   panel.classList.add('open');
-  if (backdrop && window.innerWidth < BP_SM) backdrop.classList.add('open');
-  document.body.classList.add('overflow-hidden');
+  _applyHelpScrimMode();
+  setBodyLock(_HELP_LOCK_OWNER, true);
   const closeBtn = panel.querySelector('.help-close-btn');
   const target = closeBtn && closeBtn.offsetParent !== null ? closeBtn : panel.querySelector('.help-tab');
   if (target) target.focus();
@@ -170,11 +183,15 @@ export function closeHelpPanel() {
   _open = false;
   const panel = _panelEl();
   const backdrop = document.getElementById('help-backdrop');
+  const btn = document.getElementById('help-btn');
+  // Containment rule (shared with the notification sheet, filter panels and
+  // date popover): Escape / the close button / the scrim leave focus inside the
+  // panel and it returns to the opener; a click on a real outside control has
+  // already moved focus there and must keep it.
+  restoreFocusIfInside(panel, btn);
   if (panel) panel.classList.remove('open');
   if (backdrop) backdrop.classList.remove('open');
-  document.body.classList.remove('overflow-hidden');
-  const btn = document.getElementById('help-btn');
-  if (btn) btn.focus();
+  setBodyLock(_HELP_LOCK_OWNER, false);
   if (panel) {
     panel.removeAttribute('aria-modal');
     panel.setAttribute('inert', '');
@@ -327,6 +344,7 @@ export function initHelpPanel() {
   });
 
   initSheetDrag({ handleSelector: '.help-drag-handle', panelId: 'help-panel', closeFn: closeHelpPanel, snapMs: 200 });
+  watchBreakpoint(() => _applyHelpScrimMode());
   // The markup ships the initial tab state; syncing it from `_activeTab` keeps
   // aria-selected / tabindex / [hidden] owned by the same code after any rebuild.
   _switchTab(_activeTab);

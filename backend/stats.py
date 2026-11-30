@@ -9,7 +9,18 @@ here since they aggregate the same statistical primitives.
 import math
 import time
 
-from backend.state import CARD_BUCKETS, CHART_VIEWS, c, log, normalize_thinking, parse_model_key
+from backend.state import (
+    CARD_BUCKETS,
+    CHART_VIEWS,
+    TEST_AUDIT,
+    TEST_BENCHMARK,
+    TEST_HEALTH,
+    TEST_PROBE,
+    c,
+    log,
+    normalize_thinking,
+    parse_model_key,
+)
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -106,7 +117,14 @@ def display_value(metric: str, raw, dec: int | None = None):
     if spec.get("sub_ms") and n != 0 and abs(n) < 1:
         return n
     scale = 10 ** digits
-    rounded = math.floor(n * scale + 0.5) / scale
+    scaled = n * scale
+    if not math.isfinite(scaled):
+        # A finite value too large to scale must pass through unchanged instead
+        # of raising OverflowError from math.floor(inf). The frontend's
+        # format.js::displayValue carries the matching guard, so both sides
+        # print the raw finite value for the same input.
+        return n
+    rounded = math.floor(scaled + 0.5) / scale
     unit_at = spec.get("unit_at")
     if unit_at is not None and rounded >= unit_at and n < unit_at:
         rounded = unit_at - 1 / scale
@@ -385,6 +403,20 @@ def _availability_rate(records: list[dict]) -> float | None:
     return sum(1 for r in records if r.get("available")) / len(records)
 
 
+def entry_reliability(entry: dict, color_thresholds: dict | None = None) -> float | None:
+    """R for one cache entry from its current history.
+
+    The single scalar owner for the write path, the startup analysis, and the
+    config refresh. Scope is every final check (``final_checks``): benchmark
+    and health, availability and quality from the same list.
+    """
+    ct = color_thresholds or c.color_thresholds
+    history = final_checks(entry.get("recent_history", []))
+    if len(history) < c.min_data_points_score:
+        return None
+    return compute_range_reliability(history, color_thresholds=ct)
+
+
 def compute_reliability_score(model_key: str, color_thresholds: dict | None = None) -> float | None:
     """Compute reliability score (0-100) for a model from its recent history.
 
@@ -394,19 +426,19 @@ def compute_reliability_score(model_key: str, color_thresholds: dict | None = No
     describe the same list: every final check (benchmark + health) in the card
     window. The old implementation paired all-check availability with a
     benchmark-only quality, so the score disagreed with its own chart line.
+
+    Delegates the formula to ``entry_reliability`` so this lookup and
+    ``refresh_entry_analysis`` cannot compute two different scalars for the
+    same entry.
     """
     from backend.state import model_cache
-    ct = color_thresholds or c.color_thresholds
     entry = model_cache.get(model_key)
     if not entry:
         return None
 
-    history = final_checks(entry.get("recent_history", []))
-    if len(history) < c.min_data_points_score:
-        return None
-
-    result = compute_range_reliability(history, color_thresholds=ct)
+    result = entry_reliability(entry, color_thresholds)
     if result is not None:
+        history = final_checks(entry.get("recent_history", []))
         degraded_count = sum(1 for r in history if r.get("degraded"))
         log.debug("reliability: %s avail=%.4f quality=%.3f degraded=%d/%d -> %.1f",
                   model_key, _availability_rate(history), 1 - degraded_count / len(history),
@@ -565,6 +597,14 @@ def _sliding_medianCompare(baseline: list[float], recent: list[float],
     return {"direction": direction, "change": round(delta, 2)}
 
 
+def _first_epoch(records: list[dict]) -> float | None:
+    """First timestamp of an oldest-first record list (None for an empty list)."""
+    if not records:
+        return None
+    first = records[0]
+    return first.get("_ts_epoch") or first.get("ts_epoch")
+
+
 def compute_trends(records: list[dict], color_thresholds: dict | None = None,
                    *, reliability_records: list[dict] | None = None) -> dict[str, dict]:
     """Compute trend direction and absolute change using 75/25 sliding median.
@@ -576,34 +616,78 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None,
     is the all-check list for the R trend (benchmark + health); the R halves are
     split independently over that list so its share of health checks cannot
     distort the benchmark metric windows. Defaults to ``records`` for callers
-    that only have one list.
+    that only have one list. Each list must be oldest-first.
+
+    R is gated by its own (all-check) sample counts, not by the benchmark count:
+    C/S describe benchmark windows, R describes every final check, so a model
+    with a handful of benchmarks still has a reliability trend when its check
+    halves support one. The map may therefore carry ``reliability_score`` alone.
 
     Returns {metric: {"direction": "improving"|"degrading"|"stable",
                        "change": float, "unit": str, "data_points": int}}
-    Plus "since_ts" = timestamp of first record in the range.
+    Plus "since_ts" = start of the records behind the map: the first benchmark,
+    or the earlier first check when an R trend is present (its data starts
+    there). A map with no trend carries no since_ts.
     """
     min_pts = c.min_data_points_trend
+    # The configured minimum applies per window; keep a floor of 2 so a single
+    # sample can never masquerade as a trend.
+    min_recent = max(2, int(c.min_data_points_trend))
     n = len(records)
-    if n < min_pts:
-        return {}
+    rel_records = records if reliability_records is None else reliability_records
 
-    first_ts = (records[0].get("_ts_epoch") or records[0].get("ts_epoch")) if records else None
-    since_ts = first_ts
+    first_bench = _first_epoch(records)
+    first_check = _first_epoch(rel_records)
+
+    trends: dict[str, dict] = {}
+
+    # Reliability is a model_state aggregate, not a test_results column, so it
+    # cannot participate in the column-driven loop below (selecting it from
+    # test_results raised "no such column"). Its gate is the all-check list, and
+    # its halves split that list independently, so the health share cannot
+    # distort the benchmark metric windows.
+    if len(rel_records) >= min_pts:
+        rel_split = max(1, int(len(rel_records) * 0.75))
+        bl_r_recs = rel_records[:rel_split]
+        rc_r_recs = rel_records[rel_split:]
+        bl_r = (
+            compute_range_reliability(bl_r_recs, color_thresholds=color_thresholds,
+                                      min_points=min_recent)
+            if len(bl_r_recs) >= min_recent else None
+        )
+        rc_r = (
+            compute_range_reliability(rc_r_recs, color_thresholds=color_thresholds,
+                                      min_points=min_recent)
+            if len(rc_r_recs) >= min_recent else None
+        )
+        if bl_r is not None and rc_r is not None:
+            trends["reliability_score"] = _score_trend_entry(
+                "reliability_score", bl_r, rc_r, len(rc_r_recs),
+            )
+
+    # The "Since ..." line describes the data behind the arrows: an R trend
+    # starts at the first check, which can precede the first benchmark.
+    if "reliability_score" in trends and first_check is not None:
+        stamps = [t for t in (first_bench, first_check) if t is not None]
+        since_ts = min(stamps)
+    else:
+        since_ts = first_bench
 
     split = max(1, int(n * 0.75))
     baseline_recs = records[:split]
     recent_recs = records[split:]
 
-    # The configured minimum applies per window; keep a floor of 2 so a single
-    # sample can never masquerade as a trend.
-    min_recent = max(2, int(c.min_data_points_trend))
-    if len(baseline_recs) < min_recent or len(recent_recs) < min_recent:
-        return {}
+    if n < min_pts or len(baseline_recs) < min_recent or len(recent_recs) < min_recent:
+        # Too few benchmark samples for the metric windows; R (computed above
+        # from its own list) may still stand. A lone since_ts with no arrow
+        # would render a "Since ..." line under an empty badge, so it is only
+        # attached when the map carries a trend.
+        if trends and since_ts is not None:
+            trends["since_ts"] = since_ts
+        return trends
 
     log.debug("trends: n=%d split=%d/%d since=%s", n, len(baseline_recs), len(recent_recs),
               (since_ts and time.strftime("%Y-%m-%d %H:%M", time.gmtime(since_ts))) or "?")
-
-    trends = {}
 
     for metric in _TREND_METRICS:
         threshold = _TREND_THRESHOLDS.get(metric, 5.0)
@@ -646,33 +730,6 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None,
             "data_points": len(rc_vals),
         }
 
-    # Reliability is a model_state aggregate, not a test_results column, so it
-    # cannot participate in the column-driven loop above (selecting it from
-    # test_results raised "no such column"). The branch only needs the record
-    # windows, which is why it is computed here. Trend windows use the trend
-    # floor (not the scoring floor) so all three score arrows appear together.
-    # R is scoped to every final check; the benchmark metric windows above are
-    # untouched because the R halves split their own list.
-    rel_records = records if reliability_records is None else reliability_records
-    if len(rel_records) >= min_pts:
-        rel_split = max(1, int(len(rel_records) * 0.75))
-        bl_r_recs = rel_records[:rel_split]
-        rc_r_recs = rel_records[rel_split:]
-        bl_r = (
-            compute_range_reliability(bl_r_recs, color_thresholds=color_thresholds,
-                                      min_points=min_recent)
-            if len(bl_r_recs) >= min_recent else None
-        )
-        rc_r = (
-            compute_range_reliability(rc_r_recs, color_thresholds=color_thresholds,
-                                      min_points=min_recent)
-            if len(rc_r_recs) >= min_recent else None
-        )
-        if bl_r is not None and rc_r is not None:
-            trends["reliability_score"] = _score_trend_entry(
-                "reliability_score", bl_r, rc_r, len(rc_r_recs),
-            )
-
     if since_ts is not None:
         trends["since_ts"] = since_ts
 
@@ -691,15 +748,44 @@ def entry_trends(entry: dict) -> dict | None:
     startup load, and a retention-window reload - goes through this helper, so
     the persisted R trend can never be benchmark-only at one of them.
 
-    Returns ``None`` when there is no benchmark final (the caller keeps the
-    trend map it already had); an empty dict is a real answer for a benchmark
-    window too small to describe.
+    Returns ``None`` when the entry has no record at all (the caller keeps the
+    trend map it already had). A model with only health checks returns an
+    R-only map when its check halves support a trend, because R's scope is
+    every final check; an empty dict is a real answer for a window too small
+    to describe.
     """
     history = entry.get("recent_history", [])
     bench = bench_only(history)
-    if not bench:
+    checks = final_checks(history)
+    if not bench and not checks:
         return None
-    return compute_trends(bench, reliability_records=final_checks(history))
+    return compute_trends(bench, reliability_records=checks)
+
+
+def refresh_entry_analysis(entry: dict) -> None:
+    """Recompute one entry's score analysis after a score-config change.
+
+    ``config.reload_config()`` is the only writer of ``color_thresholds`` and
+    the score weights. The score/card/range memos are keyed by
+    ``_scores_version``, which a config edit does not touch, and the persisted
+    R/trends are threshold-dependent - so the reload path calls this one owner
+    instead of leaving the dashboard on the old config until the next result.
+
+    It bumps the memo version, drops every cached derived answer (scores and
+    card buckets), recomputes R through ``entry_reliability``, and replaces the
+    trend map only when ``entry_trends`` produces one (a model with no records
+    keeps the map it had, exactly like the write path). The recent-history trim
+    stays with the caller: this helper answers "same records, new config".
+    """
+    entry["_scores_version"] = entry.get("_scores_version", 0) + 1
+    entry["_cached_scores"] = None
+    entry["_cached_scores_version"] = None
+    entry["_card_buckets"] = None
+    entry["_card_buckets_version"] = None
+    entry["reliability_score"] = entry_reliability(entry)
+    trends = entry_trends(entry)
+    if trends is not None:
+        entry["trends"] = trends
 
 
 # ── Bucketed history aggregation ───────────────────────────────────────────
@@ -728,9 +814,30 @@ def round_bucket_rate(value: float | None) -> float | None:
     Only the emitted rate is rounded. Reliability is derived from the exact
     counts on both the RAM and SQL paths, so rounding the rate before the score
     formula (as the RAM path used to) shifted R by a tenth of a point and made
-    the two paths disagree for the same records.
+    the two paths disagree for the same records. The exact marker counts ship
+    beside the rate (see ``_publish_exact_counts``): a 3-dp ratio cannot carry a
+    count once a cell holds more than 2000 finals.
     """
     return None if value is None else round(value, 3)
+
+
+def _publish_exact_counts(bucket: dict, available_rate: float | None,
+                          degraded_rate: float | None) -> None:
+    """Give a SQL bucket the exact integer marker counts beside its rates.
+
+    Pass the reader's **exact** (pre-rounding) rates. The native
+    ``failure_count``/``degraded_count`` fields win when the reader provides
+    them; otherwise the count is recovered from ``available / count``, which is
+    lossless for any realistic cell. The published 3-dp rate is never the
+    source - it is the rounded value this function exists to compensate for.
+    """
+    count = int(bucket.get("count") or 0)
+    if count <= 0:
+        return
+    if bucket.get("failure_count") is None and available_rate is not None:
+        bucket["failure_count"] = count - round(available_rate * count)
+    if bucket.get("degraded_count") is None and degraded_rate is not None:
+        bucket["degraded_count"] = round(degraded_rate * count)
 
 
 def _bucket_stats(vals: list[float]) -> dict | None:
@@ -778,6 +885,11 @@ def _aggregate_card_bucket(records: list[dict], bucket_start: float,
         "available_rate": round_bucket_rate(available_rate),
         "degraded_rate": round_bucket_rate(degraded_rate),
         "count": n,
+        # Exact marker counts. The 3-dp rate cannot carry a count once a cell
+        # holds more than 2000 finals (1/2501 publishes 1.0), so the integers
+        # own the marker derivation and the rate is only a wire value.
+        "failure_count": n - avail_count,
+        "degraded_count": degraded_count,
     }
 
     views = CARD_VIEW_METRICS if view == "all" else {view: CARD_VIEW_METRICS.get(view, CARD_VIEW_METRICS["speed"])}
@@ -841,6 +953,51 @@ def _reliability_from_counts(counts: dict, min_points: int | None = None) -> flo
     return _bucket_reliability(counts["available"] / n, counts["degraded"] / n)
 
 
+def _exact_reliability_trend(counts: dict, trends: dict) -> dict:
+    """Add the exact all-check R trend to a modal chart's ``trends``.
+
+    The benchmark record fetch is capped at ``history_query_limit``; this split
+    describes every final check, so R's arrow does not shrink with the cap. A
+    window too small for the trend floor contributes no arrow: the old capped
+    fallback could not produce one either (an empty recent half means a single
+    final check). ``since_ts`` names the oldest final check when R has a trend.
+    """
+    floor = max(2, int(c.min_data_points_trend))
+    baseline = _reliability_from_counts(counts["baseline"], floor)
+    recent = _reliability_from_counts(counts["recent"], floor)
+    if baseline is None or recent is None:
+        return trends
+    trends = dict(trends or {})
+    trends["reliability_score"] = _score_trend_entry(
+        "reliability_score", baseline, recent, counts["recent"]["count"],
+    )
+    stamps = [t for t in (trends.get("since_ts"), counts.get("first_ts")) if t is not None]
+    if stamps:
+        trends["since_ts"] = min(stamps)
+    return trends
+
+
+def _finalize_sql_buckets(bucket_data: list[dict], detail: str, view: str) -> list[dict]:
+    """Publish exact marker counts and one rounded rate for SQL buckets.
+
+    R is computed from the exact rates before rounding, so the SQL and RAM
+    paths agree. A card bucket publishes R only in the scores view (the RAM
+    aggregator's per-view field set); the modal carries it in its shared shape.
+    """
+    for b in bucket_data:
+        exact_ar = b.get("available_rate")
+        exact_dr = b.get("degraded_rate")
+        _publish_exact_counts(b, exact_ar, exact_dr)
+        rv = _bucket_reliability(exact_ar, exact_dr or 0) if exact_ar is not None else None
+        b["available_rate"] = round_bucket_rate(exact_ar)
+        b["degraded_rate"] = round_bucket_rate(exact_dr)
+        if detail == "modal":
+            b["reliability_score"] = {"avg": rv} if rv is not None else None
+        elif view == "scores":
+            b["reliability_score"] = rv
+    return bucket_data
+
+
 def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
                             view: str = "speed") -> dict:
     """Nested metrics with mean/min/max for modal full charts.
@@ -870,6 +1027,8 @@ def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
         "available_rate": round_bucket_rate(available_rate),
         "degraded_rate": round_bucket_rate(degraded_rate),
         "count": n,
+        "failure_count": n - avail_count,
+        "degraded_count": degraded_count,
     }
 
     base["tps"] = _pstats("tps")
@@ -982,9 +1141,10 @@ def _filter_no_primary(bucket_data: list[dict]) -> list[dict]:
 def _merge_marker_counts(bucket: dict, failure_count: int, degraded_count: int) -> None:
     """Fold cross-type failure/degraded counts into one bucket in-place.
 
-    Adjusts count, available_rate, and degraded_rate so the frontend computes
-    marker counts from the standard fields (no extra_* keys). Degraded results
-    count as available.
+    Adjusts count, the rates, and the exact integer counts. Degraded results
+    count as available. The existing counts are read from the exact published
+    integers when present; the rate reconstruction is only a fallback for a
+    partial fixture, because a 3-dp rate loses a count above 2000 finals.
     """
     if failure_count <= 0 and degraded_count <= 0:
         return
@@ -993,12 +1153,19 @@ def _merge_marker_counts(bucket: dict, failure_count: int, degraded_count: int) 
     old_degr_rate = bucket.get("degraded_rate") or 0.0
     if old_count == 0 or old_avail is None:
         old_avail = 1.0
-    old_success = round(old_avail * old_count)
-    old_degraded = round(old_degr_rate * old_count)
+    old_failure = bucket.get("failure_count")
+    if old_failure is None:
+        old_failure = round((1 - old_avail) * old_count)
+    old_degraded = bucket.get("degraded_count")
+    if old_degraded is None:
+        old_degraded = round(old_degr_rate * old_count)
+    old_success = old_count - old_failure
     new_count = old_count + failure_count + degraded_count
     new_success = old_success + degraded_count  # degraded results ARE available
     new_degraded = old_degraded + degraded_count
     bucket["count"] = new_count
+    bucket["failure_count"] = old_failure + failure_count
+    bucket["degraded_count"] = new_degraded
     bucket["available_rate"] = min(new_success / new_count, 1.0) if new_count > 0 else 0.0
     bucket["degraded_rate"] = min(new_degraded / new_count, 1.0) if new_count > 0 else 0.0
 
@@ -1088,11 +1255,17 @@ def _cell_check_counts(records: list[dict], bucket_width: float) -> dict[int, tu
 def _apply_scores_reliability(bucket_data: list[dict],
                               cell_counts: dict[int, tuple[int, int, int]],
                               bucket_width: float, detail: str) -> None:
-    """Publish the scores view's per-cell R from all-check counts.
+    """Publish the scores view's per-cell R and its all-check population.
 
     ``cell_counts`` is the exact count map for the cell grid; a bucket without
-    an entry keeps whatever its primary records produced. The shape follows the
-    bucket detail (flat for cards, nested avg for the modal).
+    an entry keeps whatever its primary records produced. The scores view plots
+    two populations on one grid: its C/S points come from benchmark records,
+    while R covers every final check in the same cell. The R population is
+    published as explicit ``check_*`` integers so ``count`` keeps its one
+    meaning ("records in the plotted series") on every view, and the payload is
+    exactly reconcilable: R == ``_bucket_reliability`` of the check counts.
+    The shape follows the bucket detail (flat for cards, nested avg for the
+    modal).
     """
     for bucket in bucket_data:
         counts = cell_counts.get(_cell_index(_bucket_start(bucket, bucket_width), bucket_width))
@@ -1100,16 +1273,24 @@ def _apply_scores_reliability(bucket_data: list[dict],
             continue
         count, available, degraded = counts
         reliability = _bucket_reliability(available / count, degraded / count)
+        checks = {
+            "check_count": count,
+            "check_failure_count": count - available,
+            "check_degraded_count": degraded,
+        }
         if detail == "card":
             # The all-views precomputation nests each view under its name; the
             # single-view builder uses flat fields.
             scores_view = bucket.get("scores")
             if isinstance(scores_view, dict):
                 scores_view["reliability_score"] = reliability
+                scores_view.update(checks)
             else:
                 bucket["reliability_score"] = reliability
+                bucket.update(checks)
         else:
             bucket["reliability_score"] = {"avg": reliability} if reliability is not None else None
+            bucket.update(checks)
 
 
 def _attach_markers(bucket_data: list[dict], markers: list[dict],
@@ -1253,6 +1434,14 @@ def compute_bucketed_history(records: list[dict], buckets: int,
     or "modal" (nested ``{avg, band_low, band_high}``).
     view: "speed", "consistency", "scores", or "health" - controls which
     metrics are aggregated. Returns buckets trimmed of leading/trailing empties.
+
+    Population contract: a bucket's ``count``/rates/marker counts describe the
+    records passed in (benchmarks for every card view). The scores view is the
+    one exception: its R and ``check_*`` counts describe every final check in
+    the same cell, published through ``_apply_scores_reliability``. R points
+    therefore exist only at cells that carry the passed-in records; a cell with
+    checks but no benchmark is not emitted (residual N2), and the range badge is
+    all-check while this line is benchmark-cell-only.
     """
     if not records or buckets <= 0:
         return []
@@ -1402,7 +1591,8 @@ def cached_range_scores(entry: dict) -> dict:
     )
 
 
-_SHARED_KEYS = frozenset(("ts", "available_rate", "degraded_rate", "count"))
+_SHARED_KEYS = frozenset(("ts", "available_rate", "degraded_rate", "count",
+                          "failure_count", "degraded_count"))
 # Card charts are benchmark-only: the card views are the chart-view vocabulary
 # minus the modal-only health dataset. Ordered and derived from the one owner
 # (state.CHART_VIEWS) so a view cannot be named here that routes rejects.
@@ -1436,15 +1626,21 @@ def cached_card_buckets(entry: dict) -> dict:
 
     Returns deduplicated {shared: [...], speed: [...], consistency: [...],
     scores: [...]} for the three card chart views.
-    Shared fields (ts, available_rate, degraded_rate, count) appear once
-    in the "shared" array; per-view metrics appear under each view key.
-    Card charts are benchmark-only, so no health key is emitted.
+    Shared fields (ts, available_rate, degraded_rate, count, failure_count,
+    degraded_count) appear once in the "shared" array; per-view metrics appear
+    under each view key. Card charts are benchmark-only, so no health key is
+    emitted. ``shared`` keeps that benchmark-only population in every view;
+    ``count`` always means "records in the plotted series".
 
-    The scores view is the one exception: its bucket availability/degraded
-    rates are recomputed from every check in the cell (benchmark + health) on
-    the same absolute grid, because the R badge is scoped to all checks. A
-    benchmark-only rate left the R line at 100 while the badge said 25. TPS,
-    TTFT, and consistency stay benchmark-only.
+    The scores view plots two populations on one grid: C/S from the benchmark
+    records, R from every final check in the same cell. R's population is
+    published inside the scores view as the exact ``check_count`` /
+    ``check_failure_count`` / ``check_degraded_count`` integers, so
+    R == ``_bucket_reliability`` of those counts and the shared rates are not
+    repurposed. R points exist only at benchmark-bearing cells: a health-only
+    cell is not emitted, and a benchmark cell with no check in it keeps the R
+    of its benchmark records (residual N2: the badge is all-check, the line is
+    benchmark-cell-only).
     """
     return _versioned_memo(
         entry,
@@ -1523,7 +1719,8 @@ def find_critical_metrics(result: dict, color_thresholds: dict | None = None) ->
     return critical
 
 
-def _median_trend(trends: list[dict], *, signed: bool) -> dict | None:
+def _median_trend(trends: list[dict], *, signed: bool,
+                  metric: str | None = None) -> dict | None:
     """Aggregate per-model trend dicts into one provider-level trend.
 
     Two conventions exist in ``compute_trends`` and this is the one place that
@@ -1532,18 +1729,20 @@ def _median_trend(trends: list[dict], *, signed: bool) -> dict | None:
     - ``signed`` metrics (consistency/speed, from the sliding-median compare)
       carry a sign-aware ``change``: negative always means degrading. The
       aggregate reports the MEDIAN of those signed deltas and derives
-      ``direction`` from its sign, so the arrow and the printed number cannot
-      describe opposite movements. Averaging signed deltas while majority-voting
-      the direction printed the magnitude of a net improvement with a minus
-      arrow.
+      ``direction`` by comparing it with the same configured trend threshold a
+      single model uses, so a median every model calls stable cannot become an
+      improving arrow through rounding. The printed magnitude keeps one decimal
+      (the per-model precision), so a sub-threshold median never prints as a
+      threshold-sized integer.
     - magnitude metrics (reliability) carry a distance only. The aggregate keeps
-      the majority direction and reports the mean magnitude; the frontend takes
-      the sign from the direction for both paths, so they agree by construction.
+      the majority direction and reports the mean magnitude; a mean below the
+      threshold describes no trend and reads stable. The frontend takes the sign
+      from the direction for this path, so the arrow and the number agree by
+      construction.
 
-    ``data_points`` is the summed sample count of the contributing trend
-    windows, the same unit as the per-model field.
-
-    Returns None when no usable trend remains.
+    ``metric`` selects the threshold from ``_TREND_THRESHOLDS`` (the sub-unit
+    score default without it); ``data_points`` is the summed sample count of the
+    windows, the same unit as the per-model field. None when no usable trend.
     """
     if not trends:
         return None
@@ -1566,31 +1765,36 @@ def _median_trend(trends: list[dict], *, signed: bool) -> dict | None:
         samples += int(t.get("data_points") or 0)
     if not valid:
         return None
-    is_int = unit in ("pts", "pp")
 
-    def _tidy(value: float) -> float:
-        return round(value) if is_int else round(value, 1)
+    threshold = _TREND_THRESHOLDS.get(metric, 5.0) if metric else 5.0
 
     if signed:
         median = _median(changes)
-        # Direction comes from the number that is reported, not the raw median:
-        # two sub-unit deltas tie at 0.0 after integer rounding and must read
-        # stable instead of "degrading, change 0".
-        change = _tidy(median)
-        if change > 0:
+        # The direction must agree with what a single model reporting this
+        # median would say. Per-model score trends compare the delta with the
+        # configured trend threshold, so a sub-threshold median is stable; an
+        # improving arrow from a +4.6 median that every model calls stable is
+        # the defect this rule removes. Only the displayed magnitude is rounded.
+        if median >= threshold:
             direction = "improving"
-        elif change < 0:
+        elif median <= -threshold:
             direction = "degrading"
         else:
             direction = "stable"
+        change = round(median, 1)
     else:
+        mean = _mean([abs(c) for c in changes])
         if improving > degrading:
             direction = "improving"
         elif degrading > improving:
             direction = "degrading"
         else:
             direction = "stable"
-        change = _tidy(_mean([abs(c) for c in changes]))
+        if mean < threshold:
+            # A sub-threshold mean describes no movement, whatever the majority
+            # vote says; rounding it up printed "stable, ±5" for a 4.6 delta.
+            direction = "stable"
+        change = round(mean, 1)
     # data_points is a sample count at both levels: the provider aggregate
     # carries the sum of the per-model trend windows behind it, never the
     # number of contributing models (which has its own field, ``total``).
@@ -1604,6 +1808,28 @@ _SIGNED_TREND_METRICS = frozenset(("consistency_score", "speed_score"))
 
 _PROVIDER_SCORE_TRENDS = ("consistency_score", "speed_score", "reliability_score")
 
+# The test types whose in-flight state is visible on a card, in precedence
+# order. Health checks are deliberately absent: the UI never pulses, badges, or
+# counts a health run (``testing && testing_type !== 'health'``), because health
+# checks are frequent, tiny, and would make the fleet look permanently busy.
+_TESTING_PRECEDENCE = (TEST_BENCHMARK, TEST_HEALTH, TEST_AUDIT, TEST_PROBE)
+_VISIBLE_TESTING_TYPES = frozenset((TEST_BENCHMARK, TEST_AUDIT, TEST_PROBE))
+
+
+def _testing_type(entry: dict) -> str | None:
+    """The test type this entry is currently running, or None.
+
+    The single owner of "which test type is this model running" for the API:
+    ``build_summary_response`` publishes it as ``testing_type`` and
+    ``compute_provider_summaries`` counts it. Precedence follows the documented
+    order (benchmark > health > audit > probe), so a model running two types
+    reports the one the UI must show first.
+    """
+    for test_type in _TESTING_PRECEDENCE:
+        if entry.get(f"testing_{test_type}"):
+            return test_type
+    return None
+
 
 def compute_provider_summaries(
     providers: list[str] | None = None,
@@ -1616,7 +1842,9 @@ def compute_provider_summaries(
     per-model score trends (see ``_median_trend``: median of signed deltas for
     consistency/speed, majority direction with mean magnitude for reliability);
     since_ts is the earliest trend window start across models; counts are
-    {online, degraded, error}; total is the model count.
+    {online, degraded, error, testing}; total is the model count. ``testing``
+    counts the models the UI shows as testing - a benchmark, audit, or probe in
+    flight, health checks excluded - through ``_testing_type``.
 
     pre_accumulated: if provided (from build_summary_response's main loop),
     skip iterating model_cache and use this data instead.
@@ -1650,7 +1878,7 @@ def compute_provider_summaries(
                 degraded += 1
             elif status == "error":
                 error += 1
-            if entry.get("testing_benchmark"):
+            if _testing_type(entry) in _VISIBLE_TESTING_TYPES:
                 testing += 1
             if scores:
                 if scores.get("consistency") is not None:
@@ -1678,7 +1906,7 @@ def compute_provider_summaries(
 
         agg_trends = {}
         for key, arr in zip(_PROVIDER_SCORE_TRENDS, (ct, st_t, rt), strict=False):
-            mt = _median_trend(arr, signed=key in _SIGNED_TREND_METRICS)
+            mt = _median_trend(arr, signed=key in _SIGNED_TREND_METRICS, metric=key)
             if mt:
                 agg_trends[key] = mt
 
@@ -1870,7 +2098,7 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
     detail_providers=[] for summaries-only (no per-model data at all).
     last_success_test is excluded - not used by cards or modal.
     """
-    from backend.state import TEST_AUDIT, TEST_BENCHMARK, TEST_HEALTH, TEST_PROBE, model_cache
+    from backend.state import model_cache
 
     safe = {}
     model_filter = detail_providers if detail_providers is not None else providers
@@ -1890,9 +2118,10 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
         lt = entry.get("last_test") or {}
         if is_archived:
             lt = {k: v for k, v in lt.items() if k != "degraded"}
+        testing_type = _testing_type(entry)
         d = {
             "status": projection["status"],
-            "testing": False if is_archived else bool(entry.get("testing_benchmark") or entry.get("testing_health") or entry.get("testing_audit") or entry.get("testing_probe")),
+            "testing": False if is_archived else testing_type is not None,
             "uptime_pct": entry.get("uptime_pct"),
             "last_benchmark_epoch": entry.get("last_benchmark_epoch"),
             "last_success_epoch": entry.get("last_success_epoch"),
@@ -1928,9 +2157,8 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
         ttftds = entry.get("ttft_degraded_since")
         if ttftds is not None and not is_archived:
             d["ttft_degraded_since"] = ttftds
-        tt = TEST_BENCHMARK if entry.get("testing_benchmark") else TEST_HEALTH if entry.get("testing_health") else TEST_AUDIT if entry.get("testing_audit") else TEST_PROBE if entry.get("testing_probe") else None
-        if tt is not None and not is_archived:
-            d["testing_type"] = tt
+        if testing_type is not None and not is_archived:
+            d["testing_type"] = testing_type
         if include_card_buckets:
             d["card_buckets"] = cached_card_buckets(entry)
         safe[k] = d
@@ -1996,6 +2224,14 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         health_range = db.query_time_range(model_key, "health", since, until)
         _, _, bucket_width = _bucket_params(*health_range, buckets) if health_range else (0, 0, 1)
         bucket_data = db.query_bucketed_health(model_key, since, bucket_width, flat=(detail == "card"), until=until)
+        # Same wire shape as the benchmark buckets: rates rounded once and the
+        # exact marker counts published beside them, from the reader's exact
+        # (pre-rounding) ratio.
+        for b in bucket_data:
+            _publish_exact_counts(b, b.get("available_rate"), b.get("degraded_rate"))
+            b["available_rate"] = round_bucket_rate(b.get("available_rate"))
+            if b.get("degraded_rate") is not None:
+                b["degraded_rate"] = round_bucket_rate(b["degraded_rate"])
         bucket_data = _trim_empty_buckets(bucket_data)
         scores = cached_range_scores(entry)
         trends = entry.get("trends", {})
@@ -2005,8 +2241,12 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         # RAM-based bucketing (data-range-aware)
         ts_vals = [r.get("_ts_epoch") or r.get("ts_epoch") or 0 for r in range_records
                    if r.get("_ts_epoch") or r.get("ts_epoch")]
-        # Don't create more buckets than we have data points
-        effective_buckets = min(buckets, max(len(range_records), 1))
+        # The requested count is the grid's cell count, not a hint: capping it
+        # at the record count changed every cell width and made the RAM path
+        # disagree with SQL on ts/count/bands/R for buckets > records. Both
+        # paths honour the request; empty cells are omitted by the shared
+        # filters, so a 20-bucket chart with 3 records still plots 3 points.
+        effective_buckets = max(buckets, 1)
         if ts_vals:
             _, _, bucket_width = _bucket_params(min(ts_vals), max(ts_vals), effective_buckets)
             data_until = max(ts_vals)
@@ -2025,56 +2265,31 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         bucket_data = db.query_bucketed_history(model_key, since, bucket_width, test_type, detail, view, until=until)
         bucket_data = _trim_empty_buckets(bucket_data)
         # Published rates are rounded once; reliability is computed from the
-        # exact SQL rates so the RAM and SQL paths agree on R. (See
-        # round_bucket_rate.) A card bucket publishes R only in the scores view
-        # (the RAM aggregator's per-view field set); the modal carries it in
-        # every view's shared shape.
-        for b in bucket_data:
-            exact_ar = b.get("available_rate")
-            exact_dr = b.get("degraded_rate")
-            rv = _bucket_reliability(exact_ar, exact_dr or 0) if exact_ar is not None else None
-            b["available_rate"] = round_bucket_rate(exact_ar)
-            b["degraded_rate"] = round_bucket_rate(exact_dr)
-            if detail == "modal":
-                b["reliability_score"] = {"avg": rv} if rv is not None else None
-            elif view == "scores":
-                b["reliability_score"] = rv
-        # Also load raw records for range-aware scoring. The computation window
-        # is the newest `history_query_limit` finals in the range (2000 by
-        # default); an ascending LIMIT would describe the oldest rows of a long
-        # range and silently drop the newest ones. Request newest-first, then
-        # reverse for the chronological order compute_trends/range_scores need.
+        # exact SQL rates so the RAM and SQL paths agree on R.
+        _finalize_sql_buckets(bucket_data, detail, view)
+        # Also load raw benchmark records for C/S. That fetch is capped at
+        # `history_query_limit`, but R's scope is every final check in the
+        # range, so R and its trend come from the exact two-step count read
+        # below (never from a same-size all-check record fetch that would be
+        # discarded). The window is the newest finals; an ascending LIMIT
+        # would describe the oldest rows of a long range.
         cap = c.history_query_limit
         range_records = db.get_model_history(
             model_key, cap, test_type="benchmark", since=since, until=until,
             columns=_RANGE_RECORD_COLUMNS, sort="-time", finals_only=True,
         )
         range_records.reverse()
-        # R's scope is every final check in the same range; one extra indexed
-        # read feeds the range badge and the R trend.
-        all_records = db.get_model_history(
-            model_key, cap, test_type=None, since=since, until=until,
-            columns=_RANGE_RECORD_COLUMNS, sort="-time", finals_only=True,
-        )
-        all_records.reverse()
-        scores = range_scores(range_records, reliability_records=all_records)
-        trends = compute_trends(range_records, reliability_records=all_records) if detail == "modal" and range_records else entry.get("trends", {})
-        if len(all_records) >= cap:
-            # The record fetch is capped at `history_query_limit`, so the lists
-            # above describe the newest rows only. The response-level R (and its
-            # trend) must describe every final check in the range: one exact
-            # count read supplies the badge and the two trend windows, while
-            # C/S stay on the capped benchmark list.
-            counts = db.query_range_reliability(model_key, since, until)
-            scores["reliability"] = _reliability_from_counts(counts)
-            if detail == "modal" and "reliability_score" in trends:
-                trend_floor = max(2, int(c.min_data_points_trend))
-                bl_r = _reliability_from_counts(counts["baseline"], trend_floor)
-                rc_r = _reliability_from_counts(counts["recent"], trend_floor)
-                if bl_r is not None and rc_r is not None:
-                    trends["reliability_score"] = _score_trend_entry(
-                        "reliability_score", bl_r, rc_r, counts["recent"]["count"],
-                    )
+        counts = db.query_range_reliability(model_key, since, until)
+        scores = range_scores(range_records, reliability_records=range_records)
+        scores["reliability"] = _reliability_from_counts(counts)
+        trends = compute_trends(range_records, reliability_records=[]) if detail == "modal" and range_records else entry.get("trends", {})
+        if detail == "modal":
+            # The R trend splits the exact all-check windows, so it describes
+            # the complete range even when the benchmark list is capped or
+            # absent. A window too small for the trend floor contributes no
+            # arrow (the capped-list fallback could not have produced one
+            # either: an empty recent window means a single final check).
+            trends = _exact_reliability_trend(counts, trends)
         if bench_range:
             data_until = bench_range[1]
         if view == "scores" and bucket_width > 0:

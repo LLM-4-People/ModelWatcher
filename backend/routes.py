@@ -1,7 +1,6 @@
 """API route handlers (non-notification) and static file serving."""
 
 import asyncio
-import gzip
 import hashlib
 import re
 import time
@@ -12,6 +11,7 @@ from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
 import backend.state as st
+from backend import http_cache
 from backend.db import sort_keys
 from backend.http_utils import (
     check_client_id_lookup,
@@ -39,19 +39,17 @@ from backend.stats import (
 # ── Shared utilities (used by push_routes, notifications, etc.) ────────────
 
 _client_error_times: dict[str, list[float]] = {}
-# /api/notifications resolves a client_id to a push subscription exactly like
-# /api/push/validate, so both consume the one per-IP lookup budget owned by
-# http_utils.check_client_id_lookup.
+# /api/notifications resolves a client_id exactly like /api/push/validate:
+# both spend the one per-IP lookup budget owned by http_utils.
 _metrics_rebuild_lock = asyncio.Lock()
 _model_info_rebuild_lock = asyncio.Lock()
 _config_cache: dict = {"raw": None, "etag": None, "expires": 0.0}
-# Filtered /api/metrics responses: serialising and hashing the filtered body on
-# every poll (including 304s) cost ~5 ms. Keyed by filter shape + cache version.
+# Filtered /api/metrics bodies, keyed by filter shape + cache version:
+# re-serialising on every poll (including 304s) cost ~5 ms.
 _FILTERED_METRICS_MAX = 8
 _filtered_metrics_cache: dict[tuple, tuple[int, bytes, str]] = {}
-# The version whose bodies the filtered cache holds. Version changes are
-# observed here, at the single reader, so writers only signal `dirty`
-# (invalidate_metrics_cache) and never have to remember to clear this cache.
+# Version changes are observed here, at the single reader, so writers only
+# signal `dirty` and never have to remember to clear this cache.
 _filtered_metrics_version = -1
 
 
@@ -61,6 +59,18 @@ def _observe_metrics_version(version: int) -> None:
     if version != _filtered_metrics_version:
         _filtered_metrics_cache.clear()
         _filtered_metrics_version = version
+
+
+def _build_metrics_body(version: int) -> None:
+    """Worker-thread rebuild: build the summary, publish its representations.
+
+    Build, both serialisations, both ETag hashes, and the eagerly compressed
+    stripped coding stay in this one ``asyncio.to_thread`` hop; re-entering the
+    event loop between them was the cost A3-3 removed. ``http_cache`` owns the
+    representation work, so the full body's gzip coding is left lazy.
+    """
+    data = build_summary_response(include_card_buckets=True)
+    http_cache.rebuild_metrics_body(st.metrics_cache, data, version=version)
 
 
 def _all_provider_names(data: dict) -> set[str]:
@@ -138,19 +148,11 @@ def _asset_fingerprint() -> str:
 
 
 def _file_version(path_suffix: str, js_mtime: float | None = None) -> str:
-    """Content-based version hash for a frontend file, cached by mtime.
+    """Content-based version hash for a frontend file, cached by mtime, else global mtime.
 
-    Returns a short SHA1 hex digest that changes only when the file's
-    content changes, enabling effective browser caching via ?v= params.
-    Falls back to global mtime for missing files.
-
-    For JS files under js/, the hash also incorporates _js_max_mtime()
-    so that when ANY JS file changes, ALL JS ?v= values change in the
-    HTML. This prevents stale browser ES module caches: without it, a
-    file like app.js whose own content didn't change keeps its old ?v=,
-    and the browser reuses its cached module which contains outdated
-    import rewrite hashes (e.g. from './modal.js?v=old' despite modal.js
-    having changed).
+    A JS hash also incorporates ``_js_max_mtime()``: an unchanged app.js must
+    get a new ``?v=`` when any module changes, or the browser reuses a cached
+    module whose rewritten child imports point at superseded URLs.
     """
     f = st.FRONTEND_DIR / path_suffix
     if not f.is_file() and path_suffix == "tailwind.min.css":
@@ -214,33 +216,24 @@ def _scan_js_tree() -> float:
 def _js_max_mtime() -> float:
     """Newest mtime in ``frontend/js``, scanned once per request.
 
-    Every JS ``?v=`` hash incorporates this value, so a structural change (file
-    added or removed) and an in-place content edit both refresh every module
-    URL. It is deliberately NOT memoized across requests: a directory-mtime key
-    cannot see an in-place rewrite, so the memo left a parent module's URL (and
-    the child import URLs inside the cached rewrite) immutable for a year
-    while the edited module never got fetched. Callers resolve it once and
-    thread it through ``_rewrite_js_imports``/``_file_version``, so one request
-    still costs exactly one walk regardless of how many imports it rewrites.
+    Deliberately NOT memoized across requests: a directory-mtime key cannot see
+    an in-place rewrite, so the memo left a parent module's URL (and the child
+    imports inside the cached rewrite) immutable for a year. Callers resolve it
+    once and thread it through, so a request walks the tree exactly once.
     """
     return _scan_js_tree()
 
 
 def _rewrite_js_imports(content: bytes, path_suffix: str, js_mtime: float) -> bytes:
-    """Rewrite ES module import specifiers to add ?v= content-hash params.
+    """Rewrite relative ES module imports to add each target's own ``?v=`` hash.
 
-    Transforms e.g. `from './chart.js'` → `from './chart.js?v=abc123'`.
-    This ensures that when any transitive dependency changes, the browser
-    fetches the new version instead of serving the stale module from its
-    ES module cache. ``js_mtime`` is resolved once by the caller and threaded
-    through, so a module with many imports costs no tree walks.
+    ``js_mtime`` is resolved once by the caller and threaded through, so a
+    module with many imports costs no extra tree walks.
     """
     file_dir = (st.FRONTEND_DIR / path_suffix).parent
 
     def _replacer(m):
-        prefix = m.group(1)
-        quote = m.group(2)
-        specifier = m.group(3)
+        prefix, quote, specifier = m.group(1), m.group(2), m.group(3)
         target = (file_dir / specifier).resolve()
         try:
             rel = target.relative_to(st.FRONTEND_DIR)
@@ -259,8 +252,8 @@ def _rewrite_js_imports(content: bytes, path_suffix: str, js_mtime: float) -> by
 def serve_js(request: Request, path_suffix: str) -> Response:
     """Serve a JS file with ?v= params added to ES module import specifiers.
 
-    Cache key is (file_mtime, js_max_mtime) - any JS file change on disk
-    invalidates all cached rewrites so import ?v= hashes stay fresh.
+    Cache key is (file_mtime, js_max_mtime), so any JS change invalidates every
+    rewrite. ``etag_response`` owns the conditional GET and the 304 headers.
     """
     f = _safe_frontend_file(
         path_suffix,
@@ -281,10 +274,7 @@ def serve_js(request: Request, path_suffix: str) -> Response:
         body = _rewrite_js_imports(f.read_bytes(), path_suffix, jmt)
         _js_rewrite_cache[path_suffix] = (mt, jmt, body)
 
-    etag = compute_etag(body)
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
-    return Response(content=body, media_type="application/javascript", headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return etag_response(request, body=body, media_type="application/javascript")
 
 
 _CACHE_VER_PLACEHOLDER = '__CACHE_VERSION__'
@@ -315,17 +305,42 @@ _CHART_VIEWS = frozenset(st.CHART_VIEWS)
 _SORT_KEYS = frozenset(sort_keys())
 
 
+# Every 400 cause this module's query rules can emit, in one table. main.py's
+# OpenAPI 400 descriptions and docs/API.md quote these causes, and the
+# reachability test drives each branch and asserts nothing outside the table
+# can reach a client.
+_QUERY_ERRORS = {
+    "type": "Invalid type",
+    "type_mode": "type parameter requires model parameter",
+    "test_type": "Invalid test_type",
+    "view": "Invalid view",
+    "range": "Invalid time range",
+    "card_health": "card charts are benchmark-only; use type=modal for health",
+    "health_view": "view=health requires test_type=health",
+    "sort": "Invalid sort",
+    "model": "Invalid model",
+    "card_buckets": "Invalid card_buckets",
+    "detail_providers": "Invalid detail_providers",
+}
+# Single-model-only parameters. Presence decides, not value: several have
+# non-None defaults, and a silently ignored collection filter looks like data.
+_MODEL_ONLY_PARAMS = ("since", "until", "before", "before_id", "buckets",
+                      "limit", "sort", "view", "test_type")
+METRICS_PARAM_ERRORS = frozenset(_QUERY_ERRORS.values()) | frozenset(
+    f"{name} parameter requires model parameter" for name in _MODEL_ONLY_PARAMS)
+_ERR_SINCE_REQUIRES_MODEL = "since parameter requires model parameter"
+AUDIT_PARAM_ERRORS = frozenset({_QUERY_ERRORS["model"], _ERR_SINCE_REQUIRES_MODEL})
+
+
 def _query_error(message: str) -> JSONResponse:
     return error_response(message)
 
 
 def _model_result_response(result):
-    """Map a single-model builder result to a JSON HTTP response.
+    """Map a single-model builder result (payload or ``(body, status)``) to HTTP.
 
-    Builders return either a payload or ``(body, status)``. A missing model is
-    constructed through the shared error helper with the literal 404 so the
-    served OpenAPI document and the handler-code contract gate can both see the
-    status the handler really returns.
+    A missing model is built through the shared error helper with the literal
+    404, so the served OpenAPI document and the code-contract gate see it.
     """
     if not isinstance(result, tuple):
         return orjson_response(result)
@@ -340,42 +355,58 @@ def _validate_model_key(model_key: str | None) -> JSONResponse | None:
     if model_key is None:
         return None
     if not model_key or len(model_key) > st.MAX_MODEL_KEY_LEN:
-        return _query_error("Invalid model")
+        return _query_error(_QUERY_ERRORS["model"])
     return None
 
 
-def _validate_metrics_query(type_: str, test_type: str, view: str,
+def _validate_metrics_query(type_: str | None, test_type: str, view: str,
                             since: float | None, until: float | None,
-                            sort: str | None) -> JSONResponse | None:
-    """Enum and cross-field rules for a single-model metrics request.
+                            sort: str | None, *, model_present: bool,
+                            present: frozenset[str] = frozenset(),
+                            card_buckets: str | None = None,
+                            detail_providers: str | None = None) -> JSONResponse | None:
+    """Enum, mode and cross-field rules for both /api/metrics modes.
 
-    FastAPI owns numeric parsing and bounds (422); this owns only the
-    vocabulary and combination rules, which are 400 with the shared error
-    shape. It never reads the request.
+    FastAPI owns numeric parsing and bounds (422); this owns the vocabulary,
+    mode and combination rules (400, shared body) and never reads the request:
+    ``present`` is the set of query parameter names the caller saw.
     """
-    if type_ not in _METRICS_RESPONSE_TYPES:
-        return _query_error("Invalid type")
+    if type_ is not None and type_ not in _METRICS_RESPONSE_TYPES:
+        return _query_error(_QUERY_ERRORS["type"])
+    if not model_present:
+        if type_ is not None:
+            return _query_error(_QUERY_ERRORS["type_mode"])
+        for name in _MODEL_ONLY_PARAMS:
+            if name in present:
+                return _query_error(f"{name} parameter requires model parameter")
+        # card_buckets is a documented enum (`1`); it used to be a
+        # documentation-only schema hint, so `2`/`true`/`01` silently returned
+        # the stripped body a caller asked to have buckets in.
+        if card_buckets is not None and card_buckets != "1":
+            return _query_error(_QUERY_ERRORS["card_buckets"])
+        if detail_providers is not None and len(detail_providers) > st.MAX_PROVIDER_FILTER_LEN:
+            return _query_error(_QUERY_ERRORS["detail_providers"])
+        return None
     if test_type not in _TEST_TYPES:
-        return _query_error("Invalid test_type")
+        return _query_error(_QUERY_ERRORS["test_type"])
     if view not in _CHART_VIEWS:
-        return _query_error("Invalid view")
+        return _query_error(_QUERY_ERRORS["view"])
     if since is not None and until is not None and since > until:
-        return _query_error("Invalid time range")
-    # Card charts aggregate benchmark history only; health is a modal view
-    # and card buckets have no health series. Reject the combination here,
-    # before any cache/DB work, instead of returning empty buckets.
-    # Acceptance matrix (mirrored in docs/API.md): `card` is benchmark-only;
-    # `modal` and `history` accept both test types; the health view is the
-    # health dataset and cannot be served from a benchmark series.
+        return _query_error(_QUERY_ERRORS["range"])
+    # Card charts aggregate benchmark history only; health is a modal view and
+    # card buckets have no health series. Reject the combination before any
+    # cache/DB work instead of returning empty buckets. Acceptance matrix
+    # (mirrored in docs/API.md): `card` is benchmark-only; `modal` and
+    # `history` accept both test types; the health view is the health dataset.
     if type_ == "card" and (test_type == st.TEST_HEALTH or view == "health"):
-        return _query_error("card charts are benchmark-only; use type=modal for health")
+        return _query_error(_QUERY_ERRORS["card_health"])
     if view == "health" and test_type != st.TEST_HEALTH:
-        return _query_error("view=health requires test_type=health")
+        return _query_error(_QUERY_ERRORS["health_view"])
     if type_ == "history" and sort:
         for part in sort.split(","):
             key = part.strip().lstrip("-")
             if key and key not in _SORT_KEYS:
-                return _query_error("Invalid sort")
+                return _query_error(_QUERY_ERRORS["sort"])
     return None
 
 
@@ -502,11 +533,16 @@ async def list_providers(request: Request, providers: str | None = None):
             cache_version = st.providers_cache.get("version", 0)
             data = await asyncio.to_thread(get_providers_grouped)
             body = orjson.dumps(data)
-            st.providers_cache["data"] = data
-            st.providers_cache["etag"] = compute_etag(body)
-            st.providers_cache["raw"] = body
-            st.providers_cache["dirty"] = st.providers_cache.get("version", 0) != cache_version
-        return etag_response(request, body=st.providers_cache["raw"], etag=st.providers_cache["etag"])
+            etag = compute_etag(body)
+            # One publication generation under the shared lock, like the metrics
+            # rebuild: the dirty flag is derived against the captured version
+            # inside the lock, so an invalidation cannot land between them.
+            with st.RESPONSE_CACHE_LOCK:
+                st.providers_cache.update({"data": data, "etag": etag, "raw": body})
+                st.providers_cache["dirty"] = st.providers_cache.get("version", 0) != cache_version
+        with st.RESPONSE_CACHE_LOCK:
+            body, etag = st.providers_cache["raw"], st.providers_cache["etag"]
+        return etag_response(request, body=body, etag=etag)
     return orjson_response(await asyncio.to_thread(get_providers_grouped, prov_set))
 
 
@@ -523,22 +559,21 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
                       sort: str | None):
     """Handle /api/metrics in collection mode (all models) or single-model mode.
 
-    Collection mode: ETag-cached, rebuilt from model_cache when dirty. Supports
-    providers/detail_providers filters and card_buckets=1 for pre-computed chart data.
-    Single-model mode (model=): returns chart data (type=card|modal), history
-    (type=history), filtered by test_type and view.
-
+    Collection mode: ETag-cached, rebuilt from model_cache when dirty, with the
+    providers/detail_providers filters and card_buckets=1. Single-model mode
+    (model=): chart data (type=card|modal) or history (type=history).
     Numeric parameters arrive already parsed and bounded by the FastAPI route
-    (422 on violation); this handler keeps only the enum/cross-field rules that
-    answer 400 with the shared ``{"error": ...}`` shape.
+    (422 on violation); this handler keeps only the 400 rules.
     """
+    present = frozenset(request.query_params)
     if model is not None:
         err = _validate_model_key(model)
         if err:
             return err
         # Single-model mode
         type_ = type_ or "card"
-        err = _validate_metrics_query(type_, test_type, view, since, until, sort)
+        err = _validate_metrics_query(type_, test_type, view, since, until, sort,
+                                      model_present=True, present=present)
         if err:
             return err
         if type_ == "history":
@@ -546,11 +581,12 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
             return _model_result_response(result)
         result = await asyncio.to_thread(build_chart_response, model, since, buckets, type_, test_type, view, until)
         return _model_result_response(result)
-    # Collection mode
-    if type_ is not None:
-        if type_ not in _METRICS_RESPONSE_TYPES:
-            return _query_error("Invalid type")
-        return _query_error("type parameter requires model parameter")
+    # Collection mode: the same validator owns the collection-only rules.
+    err = _validate_metrics_query(type_, test_type, view, since, until, sort,
+                                  model_present=False, present=present,
+                                  card_buckets=card_buckets, detail_providers=detail_providers)
+    if err:
+        return err
     # models.parse_provider_filter trims tokens and drops empties for both
     # parameters. No tokens means all for `providers`; an explicitly empty
     # `detail_providers` keeps its summaries-only contract.
@@ -562,31 +598,13 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
     # hot path. Rebuild the full response first when it is dirty: filtering a
     # cold cache meant every conditional poll re-ran build_summary_response and
     # re-serialized ~1 MB only to compare ETags and discard the body.
-    if st.metrics_cache["dirty"] or st.metrics_cache["data"] is None:
+    if st.metrics_cache.get("dirty", True) or st.metrics_cache.get("data") is None:
         async with _metrics_rebuild_lock:
-            if st.metrics_cache["dirty"] or st.metrics_cache["data"] is None:
+            if st.metrics_cache.get("dirty", True) or st.metrics_cache.get("data") is None:
                 # Cache keys are owned by state.response_cache(); writers only
                 # populate them, never invent a parallel shape.
                 cache_version = st.metrics_cache.get("version", 0)
-                data = await asyncio.to_thread(build_summary_response, include_card_buckets=True)
-                body = orjson.dumps(data)
-                st.metrics_cache["data"] = data
-                st.metrics_cache["etag"] = compute_etag(body)
-                st.metrics_cache["raw"] = body
-                stripped = {}
-                for k, v in data.items():
-                    if k == "providers":
-                        stripped[k] = v
-                    else:
-                        stripped[k] = {mk: mv for mk, mv in v.items() if mk != "card_buckets"}
-                stripped_body = orjson.dumps(stripped)
-                st.metrics_cache["stripped_raw"] = stripped_body
-                st.metrics_cache["stripped_etag"] = compute_etag(stripped_body)
-                # Compress once here rather than letting GZipMiddleware redo it
-                # synchronously on every poll (level 6 matches the middleware).
-                st.metrics_cache["gzip_raw"] = gzip.compress(body, 6)
-                st.metrics_cache["gzip_stripped"] = gzip.compress(stripped_body, 6)
-                st.metrics_cache["dirty"] = st.metrics_cache.get("version", 0) != cache_version
+                await asyncio.to_thread(_build_metrics_body, cache_version)
     version = st.metrics_cache.get("version", 0)
     _observe_metrics_version(version)
     # Filtered requests: filter the cached full response.
@@ -607,12 +625,9 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
         )
         if covers_every_provider:
             if include_card_buckets:
-                return etag_response(request, body=st.metrics_cache["raw"],
-                                     etag=st.metrics_cache["etag"],
-                                     gzip_body=st.metrics_cache.get("gzip_raw"))
-            return etag_response(request, body=st.metrics_cache["stripped_raw"],
-                                 etag=st.metrics_cache["stripped_etag"],
-                                 gzip_body=st.metrics_cache.get("gzip_stripped"))
+                return await http_cache.full_body_response(
+                    request, st.metrics_cache, _metrics_rebuild_lock)
+            return http_cache.stripped_response(request, st.metrics_cache)
         model_filter_set = set(detail_selected) if detail_selected is not None else provider_set
         skip_models = detail_selected is not None and not detail_selected
         filtered = {}
@@ -653,12 +668,9 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
         _filtered_metrics_cache[cache_key] = (version, body, etag)
         return etag_response(request, body=body, etag=etag)
     if not include_card_buckets:
-        return etag_response(request, body=st.metrics_cache["stripped_raw"],
-                             etag=st.metrics_cache["stripped_etag"],
-                             gzip_body=st.metrics_cache.get("gzip_stripped"))
-    return etag_response(request, body=st.metrics_cache["raw"],
-                         etag=st.metrics_cache["etag"],
-                         gzip_body=st.metrics_cache.get("gzip_raw"))
+        return http_cache.stripped_response(request, st.metrics_cache)
+    return await http_cache.full_body_response(
+        request, st.metrics_cache, _metrics_rebuild_lock)
 
 
 def get_config(request: Request):
@@ -703,40 +715,35 @@ def health_check():
     healthy = alive and models_total > 0 and models_ok > 0
     if not healthy:
         st.log.warning("Health check failing: scheduler_running=%s, models_ok=%d, models_total=%d", alive, models_ok, models_total)
-    return JSONResponse(
-        status_code=200 if healthy else 503,
-        content={"status": "healthy" if healthy else "degraded"},
-    )
+    return JSONResponse(status_code=200 if healthy else 503, content={"status": "healthy" if healthy else "degraded"})
 
 
 def liveness_check():
     """Return 200 while the process can serve requests; 503 once shutting down.
 
-    Liveness must never depend on provider state: an orchestrator that restarts the
-    container because every upstream is down would turn an outage into a crash loop.
-    Readiness (are models answering?) is ``/health``.
+    Never depends on provider state: an orchestrator that restarts on a failed
+    probe would turn an upstream outage into a crash loop. Readiness is ``/health``.
     """
     alive = not st._shutting_down
-    return JSONResponse(
-        status_code=200 if alive else 503,
-        content={"status": "alive" if alive else "shutting_down"},
-    )
+    return JSONResponse(status_code=200 if alive else 503, content={"status": "alive" if alive else "shutting_down"})
 
 
 async def get_audit(request: Request, model: str | None, limit: int,
                     since: float | None):
     """GET /api/audit - Audit test results for models.
 
-    Without ?model= returns all models' latest results.
-    With ?model= returns the latest result (with suites) plus a bounded,
-    suites-less history for that model.
-
-    ``limit``/``since`` arrive parsed and bounded from the FastAPI route.
+    Without ``model``: every model's latest result. With ``model``: that
+    model's latest result (full suites, from ``model_cache``) plus a bounded,
+    suites-less history. ``since`` is single-model-only; without ``model`` it is
+    a 400. ``limit`` defaults to 50, so its presence cannot be known and it is
+    ignored where there is no history to bound.
     """
     import backend.db_probe as db_probe
     # Bound the query by the operator's history budget instead of rejecting a
     # limit the documented API accepts.
     limit = min(limit, st.c.history_query_limit)
+    if since is not None and model is None:
+        return _query_error(_ERR_SINCE_REQUIRES_MODEL)
     if model is not None:
         err = _validate_model_key(model)
         if err:
@@ -758,11 +765,9 @@ async def get_model_info(request: Request, model: str | None, history: int):
     """GET /api/model-info - Model capability and metadata.
 
     No params: lightweight capability summary for all models (ETag-cached).
-    ?model=X: full model_info detail for a single model.
-    ?model=X&history=1: same + probe history.
-    An explicitly empty `model` is invalid, exactly like /api/metrics and
-    /api/audit: a client that interpolates an empty variable gets the error it
-    handles instead of the whole collection.
+    ``model`` selects full detail (``history=1`` adds probe history); an
+    explicitly empty ``model`` is a 400, exactly like /api/metrics and
+    /api/audit, so an interpolated empty variable never returns the collection.
     """
     if model is not None:
         err = _validate_model_key(model)
@@ -775,14 +780,10 @@ async def get_model_info(request: Request, model: str | None, history: int):
         if history:
             import backend.db_probe as db_probe
             probe_history = await asyncio.to_thread(db_probe.get_probe_history, model, 50)
-            # Probe history is raw observation data: keep thinking as the
-            # tri-state boolean it was recorded as (True = reasoning observed,
-            # False = a parsed response was inspected and had none, absent =
-            # no opinion). Only the merged summary/detail expose the canonical
-            # "enabled"/rich display string. Collapsing False to absent here
-            # would erase the one positive no-reasoning verdict.
-            history = [st.strip_internal(r) for r in probe_history]
-            response_data["history"] = history
+            # Keep thinking as the recorded tri-state (True/False/absent): only
+            # the merged summary exposes the canonical "enabled" display string,
+            # and collapsing False to absent would erase the no-reasoning verdict.
+            response_data["history"] = [st.strip_internal(r) for r in probe_history]
         return orjson_response(response_data)
     if st.model_info_response_cache["dirty"] or st.model_info_response_cache["data"] is None:
         async with _model_info_rebuild_lock:
@@ -790,11 +791,16 @@ async def get_model_info(request: Request, model: str | None, history: int):
                 cache_version = st.model_info_response_cache.get("version", 0)
                 data = build_model_info_summary()
                 body = orjson.dumps(data)
-                st.model_info_response_cache["data"] = data
-                st.model_info_response_cache["etag"] = compute_etag(body)
-                st.model_info_response_cache["raw"] = body
-                st.model_info_response_cache["dirty"] = st.model_info_response_cache.get("version", 0) != cache_version
-    return etag_response(request, body=st.model_info_response_cache["raw"], etag=st.model_info_response_cache["etag"])
+                etag = compute_etag(body)
+                # Same locked publication contract as the metrics rebuild.
+                with st.RESPONSE_CACHE_LOCK:
+                    st.model_info_response_cache.update(
+                        {"data": data, "etag": etag, "raw": body})
+                    st.model_info_response_cache["dirty"] = (
+                        st.model_info_response_cache.get("version", 0) != cache_version)
+    with st.RESPONSE_CACHE_LOCK:
+        body, etag = st.model_info_response_cache["raw"], st.model_info_response_cache["etag"]
+    return etag_response(request, body=body, etag=etag)
 
 # Newer inputs than the artifact mean the served CSS no longer describes the markup.
 _CSS_SOURCE_FILES = ("index.html", "input.css", "tokens.css")
@@ -832,10 +838,9 @@ def _warn_if_css_stale(path) -> None:
 def built_css():
     """Serve the compiled Tailwind bundle, or 404 when it was never built.
 
-    ``BUILT_CSS_PATH`` (the production image) is resolved first, then the
-    in-repo ``frontend/tailwind.min.css`` from npm run build:css. A missing
-    artifact is a 404 for a static asset, not an unhandled FileNotFoundError on
-    every page view; a stale one warns once per mtime pair.
+    ``BUILT_CSS_PATH`` (the image) is tried first, then the in-repo
+    ``frontend/tailwind.min.css``; a missing artifact is a 404, not an unhandled
+    FileNotFoundError on every page view, and a stale one warns once.
     """
     path = st.BUILT_CSS_PATH
     if not path.is_file():
@@ -847,11 +852,7 @@ def built_css():
 
 
 async def handle_client_error(request: Request, body: ClientErrorBody):
-    """POST /api/client-error - Receive client-side error reports.
-
-    Rate limited per-IP (10/min). Logs the error with context for server-side
-    observability.
-    """
+    """POST /api/client-error - Receive client-side error reports (rate-limited per IP)."""
     rl = check_rate_limit(_client_error_times, client_ip(request), 60, st.c.notif_rate_limit_client_error)
     if rl:
         return rl
@@ -880,14 +881,10 @@ async def handle_client_error(request: Request, body: ClientErrorBody):
 def get_notifications(request: Request, since: str | None = None, client_id: str | None = None):
     """GET /api/notifications - history + config, rate-limited per IP.
 
-    Resolving ``client_id`` consumes the shared client-id lookup budget owned by
-    ``http_utils.check_client_id_lookup`` (the same budget and configured ceiling
-    as ``/api/push/validate``): alternating between history polling and a
-    subscription check cannot double the per-IP allowance.
-
-    ``notifications.build_notifications_payload`` owns the domain answer (which
-    entries an instant selects) and returns a plain dict; this adapter owns the
-    HTTP mapping, so the domain module never imports a transport helper.
+    Resolving ``client_id`` spends the shared client-id lookup budget owned by
+    ``http_utils.check_client_id_lookup`` (the same ceiling as
+    ``/api/push/validate``). ``notifications.build_notifications_payload`` owns
+    the domain answer; this adapter owns only the HTTP mapping.
     """
     rl = check_client_id_lookup(request, st.c.notif_rate_limit_validate)
     if rl:

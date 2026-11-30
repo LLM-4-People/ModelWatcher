@@ -1,7 +1,7 @@
 // Tooltip system: hover (desktop), long-press (touch), and focus support.
 // Single shared #help-tip div with content from three resolution paths:
 // data-tip-id (registered tip), data-tip (HELP dict + tier scale), or raw text.
-import { HELP, isRecentTouch, wasTouchMove, isTouchDevice, logWarn, logTag } from './utils.js';
+import { HELP, plainText, isRecentTouch, wasTouchMove, isTouchDevice, logWarn, logTag } from './utils.js';
 import { tierScaleHTML } from './format.js';
 
 // Registered tooltips are keyed by a stable id (provider/model) so repeated
@@ -59,8 +59,11 @@ function _setContent(entry) {
 
 function _plainText(entry) {
   if (!entry) return '';
+  // Plain-text entries are already text: only collapse whitespace, so a literal
+  // `<` in copied content is not mistaken for a tag. Registered HTML goes
+  // through the one HTML->text owner shared with the static descriptions.
   if (entry.kind === 'text') return String(entry.value).replace(/\s+/g, ' ').trim();
-  return new DOMParser().parseFromString(entry.value, 'text/html').body.textContent.replace(/\s+/g, ' ').trim();
+  return plainText(entry.value);
 }
 
 
@@ -108,6 +111,33 @@ export function hideTip() {
 
 let _copiedTimer = 0;
 
+// Static tooltips also get a real accessible description. HELP is the one owner
+// of the text; the hidden span is generated from it (never restated in markup)
+// and referenced with aria-describedby, so the information is not carried only
+// by a visual, aria-hidden tooltip.
+const _STATIC_TIP_TARGETS = [
+  ['theme-btn', 'themeToggle'],
+  ['notify-btn', 'notifyToggle'],
+  ['notif-settings-btn', 'notifSettings'],
+  ['help-btn', 'helpToggle'],
+  ['repo-link', 'githubRepo'],
+];
+
+function _wireStaticDescriptions() {
+  for (const [elId, key] of _STATIC_TIP_TARGETS) {
+    const el = document.getElementById(elId);
+    if (!el || document.getElementById(`desc-${elId}`)) continue;
+    const text = plainText(HELP[key]);
+    if (!text) continue;
+    const span = document.createElement('span');
+    span.id = `desc-${elId}`;
+    span.className = 'visually-hidden';
+    span.textContent = text;
+    document.body.appendChild(span);
+    el.setAttribute('aria-describedby', span.id);
+  }
+}
+
 function copyTipText(el) {
   const content = _resolveContent(el);
   const plain = _plainText(content);
@@ -125,8 +155,13 @@ function copyTipText(el) {
 export function initTooltips() {
   _tip = document.createElement('div');
   _tip.id = 'help-tip';
+  // The visual tooltip is a duplicate of the accessible description carried by
+  // the owning control's aria-describedby, so it is hidden from assistive tech
+  // while still being a tooltip element for role-aware consumers.
+  _tip.setAttribute('role', 'tooltip');
   _tip.setAttribute('aria-hidden', 'true');
   document.body.appendChild(_tip);
+  _wireStaticDescriptions();
 
   function findTipTarget(el) {
     if (el.closest('.notif-toggle')) return null;

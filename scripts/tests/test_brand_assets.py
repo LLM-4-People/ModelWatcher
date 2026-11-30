@@ -126,6 +126,33 @@ def test_manifest_field_colour_must_match_the_token_owner(brand_tree):
     assert "--color-surface-900" in errors
 
 
+def test_every_derived_asset_matches_a_regeneration():
+    """The committed tree is reproducible from docs/assets/mark-source.png.
+
+    This is the positive control for `test_recoloured_icon_is_reported`: the
+    comparison is only meaningful while a correct tree passes exactly.
+    """
+    assert CHECK._regeneration_errors(FRONTEND) == []
+
+
+def test_recoloured_icon_is_reported(brand_tree):
+    """A structurally valid but hand-edited icon must fail the brand gate."""
+    path = brand_tree / "icon-192.png"
+    with Image.open(path) as source:
+        red, green, blue, alpha = source.convert("RGBA").split()
+    recoloured = Image.merge("RGBA", (
+        red.point(lambda value: min(255, value + 80)),
+        green.point(lambda value: max(0, value - 60)),
+        blue.point(lambda value: min(255, value + 120)),
+        alpha,
+    ))
+    recoloured.save(path)
+
+    errors = "\n".join(CHECK.check(brand_tree))
+    assert "icon-192.png" in errors
+    assert "regeneration" in errors
+
+
 def test_manifest_must_declare_a_maskable_icon(brand_tree):
     _edit_icons(brand_tree, lambda icons: [icon.update(purpose="any") for icon in icons])
 

@@ -6,8 +6,8 @@ export const HELP = {
   testing: 'Models currently running a benchmark.<br>Tests run sequentially within each provider.',
   errors: 'Models that failed their most recent test.<br>Click a card for error details.',
   offline: 'Model is offline - the most recent test failed to get a response.<br>Hover for the error message.',
-  degraded: 'Model is degraded - performance below acceptable thresholds.<br>Causes:<br>\u2022 Critical tier \u2014 one or more metrics at worst level<br>\u2022 Stream error \u2014 stream interrupted after tokens<br>\u2022 Insufficient output \u2014 too few tokens for reliable metrics',
-  degraded_critical_tier: 'One or more metrics reached the Critical (worst) tier, indicating severely degraded performance.<br>Look for the underlined values.',
+  degraded: 'Model is degraded - performance below acceptable thresholds.<br>Causes:<br>\u2022 Critical tier \u2014 two or more metrics at the worst level<br>\u2022 Stream error \u2014 stream interrupted after tokens<br>\u2022 Insufficient output \u2014 too few tokens for reliable metrics',
+  degraded_critical_tier: 'Two or more metrics reached the Critical (worst) tier, indicating severely degraded performance.<br>Look for the underlined values.',
   degraded_stream_error: 'The stream was interrupted by an error after tokens were received.<br>Metrics are computed from the partial output.',
   degraded_insufficient_output: 'The model produced output but below the minimum threshold for reliable metrics.<br>The stream completed but with too few tokens or chunks.',
   ws_connected: 'Connected - receiving live updates.<br>Results appear instantly when tests complete.',
@@ -55,7 +55,7 @@ export const HELP = {
   statusLegend: 'Current health of monitored models. Counts update live as tests complete.',
   performanceLegend: 'Metric tier color scale. Higher tiers (top) = better performance.',
   freshnessLegend: 'How recently the model was tested. Based on time since last check.',
-  scores: 'Composite performance scores based on consistency, speed, and reliability trends.<br>C = Consistency (ITL tail, batching, stalls)<br>S = Speed (TPS trend)<br>R = Reliability (uptime trend)<br>↑↓ = direction since the shown timeframe.',
+  scores: 'Composite scores. C and S score benchmark samples; R scores every final check (benchmarks and health checks).<br>C = Consistency (ITL tail, batching, stalls)<br>S = Speed (TPS trend)<br>R = Reliability (availability weighted with degradation quality across all final checks)<br>↑↓ = trend direction over the shown timeframe.',
   chartSpeed: 'Speed view - TPS (tokens/second) and TTFT (time to first token) over time.',
   chartConsistency: 'Consistency view - P99 ITL (raw, worst regular gap) and batching ratio over time.',
   chartScores: 'Score view - Consistency, Speed, and Reliability composite scores (0-100) over time.',
@@ -160,7 +160,11 @@ export function focusKeyOf(el) {
   return holder ? holder.getAttribute('data-focus-key') : null;
 }
 
-export function withPreservedFocus(root, render) {
+// `fallback(root, capturedKey)` names a survivor for the case where the render
+// removed the focused control itself (the final Load more page). Without it the
+// dialog keeps focus on <body> until the next Tab; a generic "first key" fallback
+// would be worse than none because it jumps to a day separator or a row.
+export function withPreservedFocus(root, render, fallback = null) {
   const active = typeof document !== 'undefined' ? document.activeElement : null;
   const key = active && root && typeof root.contains === 'function' && root.contains(active)
     ? focusKeyOf(active)
@@ -171,7 +175,10 @@ export function withPreservedFocus(root, render) {
   if (active && active.isConnected && root.contains(active)) return;
   const next = [...root.querySelectorAll('[data-focus-key]')]
     .find(el => el.getAttribute('data-focus-key') === key);
-  if (next && typeof next.focus === 'function') next.focus();
+  if (next && typeof next.focus === 'function') { next.focus(); return; }
+  if (typeof fallback !== 'function') return;
+  const survivor = fallback(root, key);
+  if (survivor && survivor.isConnected && typeof survivor.focus === 'function') survivor.focus();
 }
 
 export function logTag(comp, dir, type, ...rest) {
@@ -209,6 +216,21 @@ const _escRe = /[&<>"']/g;
 export function esc(s) {
   if (s == null) return '';
   return String(s).replace(_escRe, c => _escMap[c]);
+}
+
+// Tooltip bodies are authored as small HTML fragments (`<br>`, colour dots).
+// Accessible descriptions must be plain text, so the same fragment source feeds
+// both surfaces through one converter instead of a second hand-rolled strip.
+export function plainText(html) {
+  return String(html ?? '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 let _recentTouch = false;
@@ -249,6 +271,81 @@ export function initSheetDrag({ handleSelector, panelId, closeFn, threshold = 60
 }
 
 export const BP_SM = 640;
+// One query string for "compact layout", derived from the one breakpoint. The
+// read and the watch below both use it, so they cannot disagree at the edge.
+const _MOBILE_MQ = `(max-width: ${BP_SM - 1}px)`;
+
+// ── One viewport-mode owner ─────────────────────────────────────────────────
+// Every overlay (notification sheet, date popover, help scrim) must react when
+// the viewport crosses the compact breakpoint *while it is open*. A snapshot at
+// open time leaves a desktop popover clipped or a mobile sheet modal over a
+// desktop page. `matchMedia` fires exactly on the crossing; a resize poll would
+// re-run layout work on every pixel.
+export function isMobileViewport() {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    try {
+      const mq = window.matchMedia(_MOBILE_MQ);
+      return !!(mq && mq.matches);
+    } catch (e) {
+      logWarn('matchMedia failed; using innerWidth', e);
+    }
+  }
+  return window.innerWidth < BP_SM;
+}
+
+// One local calendar-day key (`YYYY-MM-DD`). The picker, range state and the
+// history day separators all bucket by the user's local day, so the timezone
+// conversion lives once here rather than in each caller.
+export function _localDateISO(val) {
+  const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Subscribe to compact/expanded crossings. `fn(isMobile)` runs on each change,
+ * never on subscribe. Returns an unsubscribe function (a no-op where the
+ * browser has no matchMedia, e.g. the Node contract harness).
+ */
+export function watchBreakpoint(fn) {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
+  const mq = window.matchMedia(_MOBILE_MQ);
+  const handler = (e) => fn(!!e.matches);
+  if (typeof mq.addEventListener === 'function') mq.addEventListener('change', handler);
+  else if (typeof mq.addListener === 'function') mq.addListener(handler);
+  return () => {
+    if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', handler);
+    else if (typeof mq.removeListener === 'function') mq.removeListener(handler);
+  };
+}
+
+// ── Body scroll lock (shared by every sheet) ────────────────────────────────
+// The notification sheet and the help sheet both own the viewport while open.
+// A boolean per caller would let one close unlock the other, so the class is
+// present while ANY owner is registered.
+const _bodyLocks = new Set();
+
+export function setBodyLock(owner, locked) {
+  if (!owner) return;
+  if (locked) _bodyLocks.add(owner);
+  else _bodyLocks.delete(owner);
+  const body = typeof document !== 'undefined' ? document.body : null;
+  if (body && body.classList) body.classList.toggle('overflow-hidden', _bodyLocks.size > 0);
+}
+
+// ── One containment-based focus-restore rule ────────────────────────────────
+// A panel that closes must not steal focus from the control the user just
+// clicked (an outside click moved focus there), but a keyboard close or a
+// backdrop click leaves focus inside the panel, which is about to be hidden.
+// Both cases are one question: was focus inside the closing scope? Call this
+// BEFORE the scope is hidden so `contains` still sees the live control.
+export function restoreFocusIfInside(scope, target) {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!scope || !active || typeof scope.contains !== 'function' || !scope.contains(active)) return false;
+  if (!target || target.isConnected === false || typeof target.focus !== 'function') return false;
+  try { target.focus({ preventScroll: true }); } catch (e) { logWarn('Focus restore failed', e); return false; }
+  return true;
+}
 
 const _CHEVRON_PATH = 'M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z';
 

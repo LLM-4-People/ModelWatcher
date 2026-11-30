@@ -2,7 +2,7 @@
 // backoff (3s→60s); backend-down backoff clamped to min 15s. Staleness detection
 // force-reconnects if no message in 5 min. Routes result/audit/probe/notification
 // messages to the appropriate state mutations and UI scheduling.
-import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult } from './state.js';
+import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral } from './utils.js';
 import { api, fetchProviderMetrics, recoverBackend, probeBackend, trackFail } from './api.js';
 import { refreshModelList, renderSchedule } from './dom.js';
@@ -11,7 +11,7 @@ import { handleNotification, refreshNotifHistory, syncNotifSettingsUI } from './
 import { syncWSPrefs } from './prefs.js';
 import { scheduleUI } from './frame.js';
 import { clearModelChartCache, getCardView } from './chart.js';
-import { refreshScoreRanges } from './filter.js';
+import { refreshScoreRanges, invalidateFilterCache } from './filter.js';
 import { cacheSet } from './cache.js';
 
 const _STALE_MS = 5 * 60 * 1000;
@@ -49,7 +49,19 @@ export function refreshCardBuckets(force) {
         updated.push(key);
       }
     }
-    if (updated.length) scheduleUI({ models: updated });
+    // This is the only collection fetch a WS-connected page makes (the 30 s
+    // poll returns while the socket is live), so it is also the reconciliation
+    // path for an archive the page never heard about: a bucket-only copy left
+    // the card on Offline and counted in the fleet total.
+    const archived = {};
+    for (const [key, data] of Object.entries(metrics)) {
+      archived[key] = data.archived ? (data.archived_by ?? true) : false;
+    }
+    const projected = applyArchivedProjection(archived);
+    if (projected.length) invalidateFilterCache();
+    if (updated.length || projected.length) {
+      scheduleUI({ models: updated.length ? updated : projected, summary: true, providers: true });
+    }
   }).catch(e => logError(logTag('API', '←', 'Error', 'CardBucketRefresh'), e));
 }
 
@@ -175,6 +187,10 @@ function handleWS(msg) {
         state.metrics[msg.model].last_benchmark_epoch = _tsEpoch(msg.record);
         adjustCount(msg.model, prevStatus, nextStatus, prevTesting, false);
       }
+      // An archived model's envelope ships `archived` and no degradation fields.
+      // Project both owners so the badge, Archived filter, counts, and provider
+      // header follow the result without a reload.
+      if (msg.archived) applyArchivedProjection({ [msg.model]: msg.archived_by ?? true });
       if (msg.scores != null) state.metrics[msg.model].scores = msg.scores;
       if (msg.trends != null) state.metrics[msg.model].trends = msg.trends;
       clearModelChartCache(msg.model, getCardView());
@@ -191,7 +207,20 @@ function handleWS(msg) {
       const rmsg = results[mk];
       // Reconstruct as individual result message and process
       handleWS({ type: 'result', model: mk, record: rmsg.record, uptime_pct: rmsg.uptime_pct,
-        test_type: rmsg.test_type, status: rmsg.status, degraded_source: rmsg.degraded_source ?? null, scores: rmsg.scores, trends: rmsg.trends });
+        test_type: rmsg.test_type, status: rmsg.status, degraded_source: rmsg.degraded_source ?? null,
+        archived: rmsg.archived, archived_by: rmsg.archived_by, scores: rmsg.scores, trends: rmsg.trends });
+    }
+    return;
+  }
+  if (msg.type === 'archive') {
+    // `{type:"archive", models:{key:"auto"|"manual"}}` is emitted by the server's
+    // archive sequence once per persisted batch (manual archives reach the page
+    // through `config_updated` instead). It is the only delivery path for a
+    // runtime auto-archive: the 30 s poll is skipped while the socket is live.
+    const keys = applyArchivedProjection(msg.models);
+    if (keys.length) {
+      invalidateFilterCache();
+      scheduleUI({ models: keys, summary: true, providers: true });
     }
     return;
   }

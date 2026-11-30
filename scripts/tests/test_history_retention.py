@@ -18,7 +18,7 @@ from backend import db, db_probe
 from backend import stats as stats_mod
 from backend.config import reload_config
 from backend.metrics import make_cache_entry
-from backend.state import model_cache
+from backend.state import c, model_cache
 from backend.stats import (
     _compute_available_ranges_uncached,
     _compute_history_ranges_uncached,
@@ -305,3 +305,104 @@ def test_old_data_keeps_the_card_and_modal_response_shape(fresh_db):
         assert card["buckets"] == [] or all("bucket_ts" not in b for b in card["buckets"])
     finally:
         model_cache.pop(key, None)
+
+
+# ── A3-1: archived retention is bounded by its own key ─────────────────────
+
+def test_archived_retention_cutoff_contract(monkeypatch):
+    """``null`` keeps forever; extreme values cannot prune everything."""
+    reload_config()
+    saved = c.archived_retention_days
+    try:
+        c.archived_retention_days = None
+        assert db.archived_retention_cutoff() is None
+        c.archived_retention_days = 30
+        cutoff = db.archived_retention_cutoff(now=1_000_000.0)
+        assert cutoff == pytest.approx(1_000_000.0 - 30 * DAY)
+        # A huge finite day count overflows the epoch cutoff; treating that as
+        # -inf would delete every archived row, so it must mean "keep".
+        for value in (1e308, 1.7e308, 0, -5, float("nan"), float("inf"), "bogus"):
+            c.archived_retention_days = value
+            assert db.archived_retention_cutoff(now=1_000_000.0) is None, value
+    finally:
+        c.archived_retention_days = saved
+
+
+def test_archived_retention_cutoff_has_no_hidden_default(monkeypatch):
+    """The key is required config: a missing attribute must fail, not hide."""
+    reload_config()
+    monkeypatch.delattr(c, "archived_retention_days")
+    with pytest.raises(AttributeError):
+        db.archived_retention_cutoff()
+
+
+def test_configured_archived_retention_prunes_only_old_archived_rows(
+    fresh_db, monkeypatch,
+):
+    reload_config()
+    now = time.time()
+    archived = "Retention::bounded-archived"
+    live = "Retention::bounded-live"
+
+    for off in (700, 200, 30):
+        db.insert_result(archived, _record(now - off * DAY))
+    _state(archived, now - 700 * DAY, total=3)
+    db.set_archived({archived}, True, "manual")
+    for off in (700, 30, 10):
+        db.insert_result(live, _record(now - off * DAY))
+    _state(live, now - 700 * DAY, total=3)
+    for table, insert in (
+        ("audit_results", lambda ts: db_probe.insert_audit_result(archived, {"ts_epoch": ts, "suites": []})),
+        ("probe_results", lambda ts: db_probe.insert_probe_result(archived, {"ts_epoch": ts})),
+    ):
+        insert(now - 700 * DAY)
+        insert(now - 100 * DAY)
+        assert table  # both tables covered below
+    db.commit()
+
+    _install(archived, first_ts=now - 700 * DAY, last_bench=now - 100 * DAY)
+    _install(live, first_ts=now - 700 * DAY, last_bench=now - 10 * DAY)
+
+    monkeypatch.setattr(c, "archived_retention_days", 365)
+    try:
+        db.delete_old_results(now - 90 * DAY)
+        assert _ages(archived) == [200.0, 30.0]
+        # The archived start follows the oldest surviving row, so its range
+        # eligibility no longer advertises history that was pruned.
+        assert _first_ts(archived) == pytest.approx(now - 200 * DAY, abs=2)
+        assert model_cache[archived]["first_ts_epoch"] == pytest.approx(now - 200 * DAY, abs=2)
+        # Live retention is unchanged by the archived bound.
+        assert _ages(live) == [30.0, 10.0]
+        assert _first_ts(live) == pytest.approx(now - 30 * DAY, abs=2)
+
+        db_probe.delete_old_audit_results(now - 90 * DAY)
+        db_probe.delete_old_probe_results(now - 90 * DAY)
+        with db._ReadConn() as conn:
+            for table in ("audit_results", "probe_results"):
+                rows = conn.execute(
+                    f"SELECT ts_epoch FROM {table} WHERE model_key = ? ORDER BY ts_epoch",
+                    (archived,),
+                ).fetchall()
+                assert len(rows) == 1, (table, rows)
+                assert now - rows[0]["ts_epoch"] == pytest.approx(100 * DAY, abs=2)
+    finally:
+        monkeypatch.undo()
+
+
+def test_null_archived_retention_keeps_every_archived_row(fresh_db):
+    reload_config()
+    assert c.archived_retention_days is None
+    now = time.time()
+    key = "Retention::unbounded-archived"
+    for off in (900, 500, 200):
+        db.insert_result(key, _record(now - off * DAY))
+    _state(key, now - 900 * DAY, total=3)
+    db.set_archived({key}, True, "auto")
+    db.commit()
+    _install(key, first_ts=now - 900 * DAY, last_bench=now - 200 * DAY)
+
+    db.delete_old_results(now - 90 * DAY)
+
+    assert _ages(key) == [900.0, 500.0, 200.0]
+    assert _first_ts(key) == pytest.approx(now - 900 * DAY, abs=2)
+    assert _compute_available_ranges_uncached(model_cache[key]) == ["max"]

@@ -255,6 +255,7 @@ export const CC = {
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
 export const BP_SM = 640;
+export const isMobileViewport = () => false;
 export const isTouchDevice = () => false;
 export const logWarn = () => {};
 """,
@@ -302,8 +303,8 @@ export const fmtScore = (score) => (score == null
   : Math.round(score) + '<span class="text-xs">pts</span>');
 """,
     "tooltips.mjs": """
-export function showTip() {}
-export function hideTip() {}
+export function showTip(html) { globalThis.__tip = html; }
+export function hideTip() { globalThis.__tip = ''; }
 """,
     "theme.mjs": "export const chartColors = () => ({ failure: '#ef4444', degraded: '#f59e0b', tick: '#999' });\n",
     "chart-plugins.mjs": """
@@ -585,7 +586,13 @@ export const LS = {
     "utils.mjs": """
 export const logError = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
-export const BP_SM = 640;
+export const esc = (v) => String(v ?? '');
+export const isMobileViewport = () => window.innerWidth < 640;
+export const watchBreakpoint = () => () => {};
+export const _localDateISO = (val) => {
+  const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 """,
     "api.mjs": """
 export const fetchChartData = async () => null;
@@ -607,7 +614,10 @@ def _write_range_harness(tmp_path: Path) -> None:
     src = _read("modal-ranges.js")
     for target in ("state", "utils", "api", "chart"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./datepicker.js'", "'./datepicker.mjs'")
     (tmp_path / "modal-ranges.mjs").write_text(src, encoding="utf-8")
+    picker = _read("datepicker.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "datepicker.mjs").write_text(picker, encoding="utf-8")
 
 
 def test_history_default_is_wired_to_history_ranges_not_available_ranges():
@@ -808,6 +818,7 @@ export const setMetrics = () => {};
 export const adjustCount = () => {};
 export const applyConfig = () => {};
 export const carryFullAuditResult = (prev, next) => next ?? prev;
+export const applyArchivedProjection = () => [];
 """,
     "utils.mjs": """
 export const isOK = () => true;
@@ -837,7 +848,7 @@ export const syncNotifSettingsUI = () => {};
     "prefs.mjs": "export const syncWSPrefs = () => {};\n",
     "frame.mjs": "export const scheduleUI = () => {};\n",
     "chart.mjs": "export const clearModelChartCache = () => {};\nexport const getCardView = () => 'speed';\n",
-    "filter.mjs": "export const refreshScoreRanges = () => {};\n",
+    "filter.mjs": "export const refreshScoreRanges = () => {};\nexport const invalidateFilterCache = () => {};\n",
     "cache.mjs": "export const cacheSet = () => {};\n",
 }
 
@@ -1538,3 +1549,970 @@ def test_every_view_builds_when_the_vendor_bundle_arrives_late(tmp_path):
             f"{view}: cold-view harness failed:\n{proc.stderr}\n{proc.stdout}"
         )
         assert f"cold chart ok: {view}" in proc.stdout
+
+
+# ── A5-3: the date adapter is part of vendor readiness ─────────────────────
+# Regression: `initChart` queued only when `typeof Chart === 'undefined'`. The
+# bundle's onload defines `Chart` and then appends the date-adapter script, so a
+# chart built in that window constructed a time scale with no adapter and threw
+# "This method is not implemented: Check that a complete date adapter is
+# provided." All four views failed, nothing replayed, and the canvas kept an
+# instance that `state.charts` never learned about.
+
+_ADAPTER_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const canvases = {};
+const placeholders = {};
+const scripts = [];
+const canvasFor = (id) => (canvases[id] ||= {
+  id, width: 0, height: 0, style: {},
+  getContext: () => ({ canvas: canvases[id], clearRect() {} }),
+  classList: { add() {}, remove() {} },
+});
+const placeholderFor = (id) => (placeholders[id] ||= {
+  innerHTML: '',
+  classList: {
+    hidden: false,
+    add() { this.hidden = true; },
+    remove() { this.hidden = false; },
+    contains(c) { return c === 'hidden' ? this.hidden : false; },
+  },
+});
+globalThis.document = {
+  getElementById: (id) => (id.startsWith('ph-') ? placeholderFor(id) : canvasFor(id)),
+  createElement: () => ({ tagName: 'SCRIPT', src: '', onload: null, onerror: null }),
+  head: { appendChild: (s) => { if (s.tagName === 'SCRIPT') scripts.push(s); } },
+  querySelectorAll: () => [],
+};
+globalThis.window = { __STATIC_PREFIX__: '', addEventListener() {}, removeEventListener() {} };
+globalThis.requestAnimationFrame = (cb) => cb();
+globalThis.cancelAnimationFrame = () => {};
+const tick = () => new Promise(r => setImmediate(r));
+const constructions = [];
+const makeChart = (label) => class FakeChart {
+  static registry = new Map();
+  static LogarithmicScale = {};
+  static register() {}
+  static getChart(cv) { return FakeChart.registry.get(cv); }
+  constructor(ctx, cfg) {
+    this.label = label;
+    this.canvas = ctx.canvas;
+    this.data = cfg.data;
+    this.options = cfg.options;
+    this.destroyed = false;
+    constructions.push(this);
+    FakeChart.registry.set(this.canvas, this);
+  }
+  update() {}
+  resize() {}
+  destroy() { this.destroyed = true; FakeChart.registry.delete(this.canvas); }
+};
+globalThis._scripts = scripts;
+globalThis._constructions = constructions;
+globalThis._canvases = canvases;
+globalThis._placeholders = placeholders;
+globalThis._makeChart = makeChart;
+"""
+
+_ADAPTER_VIEWS = ("speed", "consistency", "scores", "health")
+
+
+def _write_adapter_harness(tmp_path: Path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _CHART_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("chart.js")
+    for target in ("state", "utils", "chart-plugins", "chart-helpers"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "chart.mjs").write_text(src, encoding="utf-8")
+
+
+def test_every_view_waits_for_the_date_adapter_not_only_the_bundle(tmp_path):
+    """Chart defined + adapter pending: queue, then build exactly once."""
+    _write_adapter_harness(tmp_path)
+    for view in _ADAPTER_VIEWS:
+        if not _NODE:
+            pytest.skip("node is required for the executable frontend contracts")
+        out = _run_node(tmp_path, _ADAPTER_PRELUDE + rf"""
+const view = {view!r};
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+const buckets = [
+  {{ timestamp: '2026-01-01T00:00:00.000Z', count: 2, tps: 40, ttft_ms: 420,
+    raw_p99_itl_ms: 30, chunk_token_ratio: 1.2, consistency_score: 80, speed_score: 70, reliability_score: 99 }},
+  {{ timestamp: '2026-01-01T00:01:00.000Z', count: 2, tps: 42, ttft_ms: 440,
+    raw_p99_itl_ms: 31, chunk_token_ratio: 1.3, consistency_score: 81, speed_score: 71, reliability_score: 99 }},
+];
+C.initChart('modal-chart', buckets, true, view, 'P::m');
+assert.equal(scripts.length, 1, 'the loader did not start');
+assert.equal(_constructions.length, 0);
+
+// The bundle executes: Chart exists, the adapter request is now in flight.
+globalThis.Chart = _makeChart('vendor');
+scripts[0].onload();
+assert.equal(scripts.length, 2, 'the adapter script was not appended');
+assert.equal(typeof globalThis.Chart, 'function');
+assert.equal(_constructions.length, 0, 'a chart was built before the date adapter loaded');
+
+// A second request in the window replaces the queued one; no second loader and
+// no build.
+C.initChart('modal-chart', buckets, true, view, 'P::m');
+assert.equal(scripts.length, 2);
+assert.equal(_constructions.length, 0);
+
+// The adapter executes: both scripts are ready, so the queue replays once.
+scripts[1].onload();
+await tick();
+await tick();
+assert.equal(_constructions.length, 1, 'expected exactly one construction after both vendors');
+const chart = S.state.charts['modal-chart'];
+assert.ok(chart, 'the queued chart was never registered');
+assert.equal(chart._view, view, 'built the wrong view');
+assert.equal(chart._full, true);
+assert.equal(_placeholders['ph-modal-chart'].classList.hidden, true,
+  'the placeholder stayed visible over a live chart');
+console.log('adapter window ok: ' + view);
+""")
+        assert f"adapter window ok: {view}" in out
+
+
+def test_a_rejected_adapter_is_reported_and_a_later_init_retries(tmp_path):
+    """A rejected vendor chain must clear the memoized readiness and the UI
+    must say the library failed; the next initChart retries instead of awaiting
+    a permanently rejected promise."""
+    _write_adapter_harness(tmp_path)
+    _run_node(tmp_path, _ADAPTER_PRELUDE + r"""
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+const buckets = [
+  { timestamp: '2026-01-01T00:00:00.000Z', count: 2, tps: 40, ttft_ms: 420,
+    raw_p99_itl_ms: 30, chunk_token_ratio: 1.2 },
+  { timestamp: '2026-01-01T00:01:00.000Z', count: 2, tps: 42, ttft_ms: 440,
+    raw_p99_itl_ms: 31, chunk_token_ratio: 1.3 },
+];
+C.initChart('modal-chart', buckets, true, 'speed', 'P::m');
+globalThis.Chart = _makeChart('rejected');
+scripts[0].onload();
+scripts[1].onerror(new Error('HTTP 404 adapter'));
+await tick();
+await tick();
+assert.equal(_constructions.length, 0, 'a chart was built from a rejected vendor chain');
+assert.equal(S._chartReady, null, 'the rejected loader promise stayed memoized');
+assert.ok(_placeholders['ph-modal-chart'].innerHTML.includes('Chart library failed to load'),
+  'the placeholder did not report the vendor failure: ' + _placeholders['ph-modal-chart'].innerHTML);
+
+// The retry sees Chart already present, so it needs no script: it becomes ready
+// and replays the queued build.
+C.initChart('modal-chart', buckets, true, 'speed', 'P::m');
+await tick();
+assert.equal(_constructions.length, 1, 'the retry did not build the queued chart');
+assert.ok(S.state.charts['modal-chart']);
+assert.equal(S.state.charts['modal-chart']._view, 'speed');
+assert.ok(S._chartReady, 'the successful retry did not memoize readiness');
+console.log('adapter retry ok');
+""")
+
+
+# ── A5-8 / N1: a queued build belongs to one canvas owner ──────────────────
+
+def test_cancelled_pending_build_never_paints_another_owners_canvas(tmp_path):
+    """Regression: `_pendingBuilds` was keyed by canvas id only and the modal
+    canvas id is constant, so a build queued for model A replayed into model B's
+    canvas (and a build queued before closeModal built a chart in the hidden
+    dialog). One fresh module per scenario: the loader memo is process-wide."""
+    _write_adapter_harness(tmp_path)
+
+    _run_node(tmp_path, _ADAPTER_PRELUDE + r"""
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+const a = [
+  { timestamp: '2026-01-01T00:00:00.000Z', count: 2, tps: 11 },
+  { timestamp: '2026-01-01T00:01:00.000Z', count: 2, tps: 12 },
+];
+// A queued, then close: nothing may be constructed in the hidden dialog.
+C.initChart('modal-chart', a, true, 'speed', 'P::a');
+C.cancelPendingChart('modal-chart');       // closeModal
+globalThis.Chart = _makeChart('vendor');
+scripts[0].onload();
+scripts[1].onload();
+await tick();
+await tick();
+assert.equal(_constructions.length, 0, 'a closed modal still built its queued chart');
+assert.equal(S.state.charts['modal-chart'], undefined);
+console.log('close cancel ok');
+""")
+
+    _run_node(tmp_path, _ADAPTER_PRELUDE + r"""
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+const a = [
+  { timestamp: '2026-01-01T00:00:00.000Z', count: 2, tps: 11 },
+  { timestamp: '2026-01-01T00:01:00.000Z', count: 2, tps: 12 },
+];
+const b = [
+  { timestamp: '2026-01-01T00:02:00.000Z', count: 2, tps: 77 },
+  { timestamp: '2026-01-01T00:03:00.000Z', count: 2, tps: 78 },
+];
+// A queued, then B opens and queues its own: only B may be painted.
+C.initChart('modal-chart', a, true, 'speed', 'P::a');
+assert.equal(_constructions.length, 0);
+C.cancelPendingChart('modal-chart');       // openModal(B)
+C.initChart('modal-chart', b, true, 'speed', 'P::b');
+assert.equal(_constructions.length, 0, 'B must wait for the same vendor load');
+globalThis.Chart = _makeChart('vendor');
+scripts[0].onload();
+scripts[1].onload();
+await tick();
+await tick();
+const chart = S.state.charts['modal-chart'];
+assert.ok(chart, 'the replacement build never ran');
+assert.equal(_constructions.length, 1, 'exactly one chart may be constructed, not one per owner');
+assert.equal(chart._modelId, 'P::b');
+assert.equal(chart._buckets[0].tps, 77, 'model A data painted model B canvas');
+console.log('pending ownership ok');
+""")
+
+
+def test_pending_build_is_dropped_when_the_loader_settles_after_a_cancel(tmp_path):
+    """The cancel can land after the loader promise resolves but before its
+    replay microtask runs; the generation rejects the stale entry."""
+    _write_adapter_harness(tmp_path)
+    _run_node(tmp_path, _ADAPTER_PRELUDE + r"""
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+const buckets = [
+  { timestamp: '2026-01-01T00:00:00.000Z', count: 2, tps: 11 },
+  { timestamp: '2026-01-01T00:01:00.000Z', count: 2, tps: 12 },
+];
+C.initChart('modal-chart', buckets, true, 'speed', 'P::a');
+globalThis.Chart = _makeChart('vendor');
+scripts[0].onload();
+scripts[1].onload();      // resolves; the replay is queued as a microtask
+C.cancelPendingChart('modal-chart');
+await tick();
+await tick();
+assert.equal(_constructions.length, 0, 'a build queued before the cancel replayed');
+assert.equal(S.state.charts['modal-chart'], undefined);
+console.log('late cancel ok');
+""")
+
+
+# ── A5-7 / N2 / N3: a cache failure is a miss, never a rejection or a hang ──
+# Regression: `db.transaction()` was created inside the Promise executor, so its
+# throw rejected the inner promise and the async function's outer `try/catch`
+# never saw it. `init()`'s `Promise.all` then aborted Phase 2. The versionchange
+# handler closed the connection but left the memoized `_openPromise` resolved
+# with it, so every later cache call rejected for the tab's lifetime, and the
+# expired-entry cleanup opened a second transaction with no catch, which could
+# leave `cacheGet()` pending forever.
+
+def _write_cache_harness(tmp_path: Path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "utils.mjs").write_text(
+        "export const logs = [];\n"
+        "export const logError = (tag, err) => logs.push(['error', String(tag), String(err && err.message || err)]);\n"
+        "export const logWarn = (tag, err) => logs.push(['warn', String(tag), String(err && err.message || err)]);\n"
+        "export const logTag = (...a) => a.filter(Boolean).join(' ');\n",
+        encoding="utf-8",
+    )
+    src = _read("cache.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "cache.mjs").write_text(src, encoding="utf-8")
+
+
+_CACHE_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const store = new Map();
+const dbs = [];
+let opens = 0;
+globalThis.__failAllTx = false;
+globalThis.__failWriteTx = false;
+function makeDB() {
+  const db = {
+    closed: false, onversionchange: null,
+    objectStoreNames: { contains: () => true },
+    close() { db.closed = true; },
+    transaction(name, mode) {
+      if (globalThis.__failAllTx) throw new Error('The database connection is closing.');
+      if (mode === 'readwrite' && globalThis.__failWriteTx) throw new Error('The database connection is closing.');
+      const tx = {
+        error: null, oncomplete: null, onerror: null, onabort: null,
+        objectStore() {
+          return {
+            get(k) {
+              const req = { result: undefined, error: null };
+              setImmediate(() => { req.result = store.get(k); if (req.onsuccess) req.onsuccess(); });
+              return req;
+            },
+            put(v) {
+              store.set(v.key, v);
+              setImmediate(() => { if (tx.oncomplete) tx.oncomplete(); });
+            },
+            delete(k) { store.delete(k); },
+          };
+        },
+      };
+      return tx;
+    },
+  };
+  dbs.push(db);
+  return db;
+}
+globalThis.indexedDB = {
+  open() {
+    opens++;
+    const req = { result: null, error: null, onsuccess: null, onupgradeneeded: null, onerror: null, onblocked: null };
+    setImmediate(() => { req.result = makeDB(); if (req.onsuccess) req.onsuccess({ target: req }); });
+    return req;
+  },
+};
+const withTimeout = (promise, ms, label) => Promise.race([
+  promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error(label + ' hung for ' + ms + 'ms')), ms)),
+]);
+"""
+
+
+def test_cache_transaction_throws_resolves_as_a_miss(tmp_path):
+    """The executor hole: a closing connection must become a logged miss."""
+    _write_cache_harness(tmp_path)
+    _run_node(tmp_path, _CACHE_PRELUDE + r"""
+const C = await import('./cache.mjs');
+const U = await import('./stubs/utils.mjs');
+store.set('k', { key: 'k', data: { n: 1 }, expires: null });
+assert.deepEqual(await withTimeout(C.cacheGet('k'), 1000, 'cacheGet'), { n: 1 });
+
+globalThis.__failAllTx = true;
+assert.equal(await withTimeout(C.cacheGet('k'), 1000, 'cacheGet(closed)'), null,
+  'a throwing transaction rejected cacheGet');
+await withTimeout(C.cacheSet('k2', { n: 2 }), 1000, 'cacheSet(closed)');
+assert.ok(U.logs.some(l => l[0] === 'error' && l[1].includes('Get')),
+  'the closed-connection get was not logged: ' + JSON.stringify(U.logs));
+assert.ok(U.logs.some(l => l[0] === 'error' && l[1].includes('Set')),
+  'the closed-connection set was not logged');
+
+// The failed set wrote nothing.
+globalThis.__failAllTx = false;
+assert.equal(await withTimeout(C.cacheGet('k2'), 1000, 'cacheGet(k2)'), null,
+  'a failed set stored data');
+assert.equal(store.has('k2'), false);
+console.log('cache miss ok');
+""")
+
+
+def test_cache_reopens_after_a_versionchange(tmp_path):
+    """N2: the memoized promise resolved with the closed connection, so the
+    tab's cache was dead until reload (`reopenAttempts: 0`)."""
+    _write_cache_harness(tmp_path)
+    _run_node(tmp_path, _CACHE_PRELUDE + r"""
+const C = await import('./cache.mjs');
+const U = await import('./stubs/utils.mjs');
+store.set('k', { key: 'k', data: { n: 1 }, expires: null });
+assert.deepEqual(await withTimeout(C.cacheGet('k'), 1000, 'first get'), { n: 1 });
+assert.equal(opens, 1);
+
+// A second tab bumps the version: this connection is released.
+dbs[0].onversionchange();
+assert.equal(dbs[0].closed, true, 'the versionchange connection was not closed');
+const reopenedBefore = opens;
+assert.deepEqual(await withTimeout(C.cacheGet('k'), 1000, 'post-versionchange get'), { n: 1 },
+  'the cache never recovered after a versionchange');
+assert.ok(opens > reopenedBefore, 'no reopen was attempted: the closed connection stayed memoized');
+await withTimeout(C.cacheSet('k3', { n: 3 }), 1000, 'post-versionchange set');
+assert.deepEqual(await withTimeout(C.cacheGet('k3'), 1000, 'post-versionchange get k3'), { n: 3 });
+assert.ok(U.logs.some(l => l[0] === 'warn' && l[1].includes('VersionChange')),
+  'the versionchange close was not logged');
+console.log('cache reopen ok');
+""")
+
+
+def test_cache_expired_entry_cleanup_cannot_hang_the_read(tmp_path):
+    """N3: the cleanup transaction inside `req.onsuccess` had no catch, so a
+    closing connection left `cacheGet()` pending forever."""
+    _write_cache_harness(tmp_path)
+    _run_node(tmp_path, _CACHE_PRELUDE + r"""
+const C = await import('./cache.mjs');
+const U = await import('./stubs/utils.mjs');
+store.set('expired', { key: 'expired', data: { n: 1 }, expires: Date.now() - 1000 });
+globalThis.__failWriteTx = true;
+const value = await withTimeout(C.cacheGet('expired'), 1000, 'expired read');
+assert.equal(value, null, 'an expired entry must read as a miss');
+assert.ok(U.logs.some(l => l[0] === 'warn' && l[1].includes('ExpiryDelete')),
+  'the failed expiry cleanup was not logged: ' + JSON.stringify(U.logs));
+console.log('cache expiry ok');
+""")
+
+
+# ── A5-2: a runtime auto-archive reaches a WS-connected page ───────────────
+# Regression: `apply_auto_archive` persisted the flag and invalidated caches but
+# broadcast nothing. With the socket connected the 30 s metrics poll returns
+# early, and the 5 min bucket refresh copied only `card_buckets`, so the card
+# stayed Offline, the fleet/provider counts kept the error, and the Archived
+# filter stayed empty until a reload. Manual archives already reach clients
+# through `config_updated`; the runtime one needs its own event.
+
+_A5_2_STUBS = {
+    "api.mjs": """
+export const api = async () => null;
+export function fetchProviderMetrics(...a) { return globalThis.__fetchProviderMetrics(...a); }
+export function recoverBackend() { globalThis.__recovered = true; }
+export const probeBackend = async () => false;
+export function trackFail() { globalThis.__tracked = true; }
+""",
+    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\n",
+    "help.mjs": "export const renderHelpLegends = () => {};\n",
+    "notifications.mjs": """
+export const handleNotification = () => {};
+export const refreshNotifHistory = () => {};
+export const syncNotifSettingsUI = () => {};
+""",
+    "prefs.mjs": "export const syncWSPrefs = () => {};\n",
+    "frame.mjs": "export const scheduleUI = (d) => { (globalThis.__scheduled ||= []).push(d); };\n",
+    "chart.mjs": "export const clearModelChartCache = () => {};\nexport const getCardView = () => 'speed';\n",
+    "filter.mjs": """
+export const refreshScoreRanges = () => {};
+export const invalidateFilterCache = () => { globalThis.__filterInvalidations = (globalThis.__filterInvalidations || 0) + 1; };
+""",
+    "cache.mjs": "export const cacheSet = () => {};\n",
+}
+
+
+def _write_archive_ws_harness(tmp_path: Path) -> None:
+    """Real state.js + real ws.js; only the transport-adjacent leaves are stubbed."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _A5_2_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    state_src = _read("state.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "state.mjs").write_text(state_src, encoding="utf-8")
+    src = _read("ws.js")
+    src = src.replace("'./state.js'", "'./state.mjs'")
+    for target in ("utils", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
+
+
+_A5_2_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const logs = [];
+console.debug = (...a) => logs.push(a.map(String).join(' '));
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+globalThis.setInterval = () => 0;
+globalThis.clearInterval = () => {};
+globalThis.location = { protocol: 'https:', host: 'stats.example' };
+const sockets = [];
+globalThis.WebSocket = class {
+  constructor(url) { this.url = url; sockets.push(this); }
+  close() {}
+};
+globalThis.document = { addEventListener() {}, getElementById: () => null };
+globalThis.window = {
+  innerWidth: 1280, __APP_NAME__: 'test', __LOG_LEVEL__: 0,
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+};
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+const tick = () => new Promise(r => setImmediate(r));
+"""
+
+
+def test_archive_event_projects_both_owners_and_the_provider_summary(tmp_path):
+    """One projection: registry entry, metrics status/degradation, counts,
+    Archived filter, and a truthful zero-live provider header."""
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+S.state.models = [a, b];
+S.state._modelMap = { 'P::a': a, 'P::b': b };
+S.state.metrics = {
+  'P::a': { status: 'error', degraded_source: 'benchmark', degraded_since: 10,
+            tps_degraded_since: 11, ttft_degraded_since: 12, testing: true, testing_type: 'benchmark' },
+  'P::b': { status: 'online' },
+};
+S.state.providerSummaries = { P: {
+  counts: { online: 1, degraded: 0, error: 1, testing: 1 }, total: 2,
+  scores: { consistency: 1 }, trends: {}, since_ts: 1,
+} };
+S.recalcCounts();
+assert.deepEqual(S.state._counts, { online: 1, degraded: 0, error: 1, testing: 1 });
+
+send({ type: 'archive', models: { 'P::a': 'auto' } });
+assert.equal(a.archived, true, 'the registry entry did not learn it was archived');
+assert.equal(a.archived_by, 'auto');
+const m = S.state.metrics['P::a'];
+assert.equal(m.archived, true);
+assert.equal(m.status, 'unknown', 'the metrics object still reported a live status');
+assert.equal(m.testing, false, 'an archived model still reported a running test');
+for (const f of ['degraded_source', 'degraded_since', 'tps_degraded_since', 'ttft_degraded_since']) {
+  assert.equal(f in m, false, f + ' survived the archived projection');
+}
+assert.deepEqual(S.state._counts, { online: 1, degraded: 0, error: 0, testing: 0 },
+  'the fleet counts still include the archived model');
+assert.equal(S.state.providerSummaries.P.total, 1);
+assert.ok(globalThis.__filterInvalidations >= 1, 'the Archived filter cache was not invalidated');
+assert.ok(globalThis.__scheduled.some(d => (d.models || []).includes('P::a')),
+  'no UI refresh was scheduled for the archived model');
+
+// Archiving the last live model must zero the provider header, not keep its
+// last live counts: the server omits such a provider entirely.
+send({ type: 'archive', models: { 'P::b': 'auto' } });
+assert.deepEqual(S.state.providerSummaries.P.counts, { online: 0, degraded: 0, error: 0, testing: 0 });
+assert.equal(S.state.providerSummaries.P.total, 0, 'an all-archived provider kept a live total');
+assert.equal('scores' in S.state.providerSummaries.P, false);
+assert.equal('trends' in S.state.providerSummaries.P, false);
+
+// Batched results carry the same fields as single results.
+const c = { id: 'P::c', provider: 'P', model_id: 'c', name: 'C' };
+S.state.models.push(c);
+S.state._modelMap['P::c'] = c;
+S.state.metrics['P::c'] = { status: 'online' };
+send({ type: 'result_batch', results: { 'P::c': {
+  record: { test_type: 'benchmark', available: true, success: true, timestamp: '2026-01-01T00:00:00.000Z' },
+  uptime_pct: 99, test_type: 'benchmark', status: 'unknown', archived: true, archived_by: 'auto',
+} } });
+assert.equal(c.archived, true, 'the batch reconstruction dropped archived');
+assert.equal(c.archived_by, 'auto');
+assert.equal(S.state.metrics['P::c'].status, 'unknown');
+
+// A single archived result does too.
+delete c.archived; delete c.archived_by;
+S.state.metrics['P::c'] = { status: 'online' };
+send({ type: 'result', model: 'P::c', test_type: 'benchmark', status: 'unknown',
+  archived: true, archived_by: 'manual',
+  record: { test_type: 'benchmark', available: true, success: true, timestamp: '2026-01-01T00:00:01.000Z' } });
+assert.equal(c.archived_by, 'manual');
+assert.equal(S.state.metrics['P::c'].status, 'unknown');
+
+// The 5 min bucket refresh is the only collection fetch a WS page makes: a
+// bucket-only copy left the card archived-invisible, so it reconciles too.
+const d = { id: 'P::d', provider: 'P', model_id: 'd', name: 'D' };
+S.state.models.push(d);
+S.state._modelMap['P::d'] = d;
+S.state.providerOrder = ['P'];
+S.state.metrics['P::d'] = { status: 'error', degraded_source: 'health', degraded_since: 5 };
+globalThis.__fetchProviderMetrics = async () => ({
+  'P::d': { archived: true, archived_by: 'auto', card_buckets: { speed: [] } },
+});
+W.refreshCardBuckets(true);
+await tick();
+assert.equal(d.archived, true, 'the bucket refresh did not reconcile archived state');
+assert.equal(S.state.metrics['P::d'].status, 'unknown');
+assert.equal('degraded_since' in S.state.metrics['P::d'], false);
+console.log('archive ws projection ok');
+""")
+
+
+def test_auto_archive_broadcasts_one_event_per_persisted_batch(monkeypatch):
+    """The server half: one event carrying the keys actually archived, and
+    nothing when `archive_models` defers (flush/prune failure or busy model)."""
+    import asyncio
+    import time
+
+    import backend.scheduler as sch
+    import backend.state as st
+    from backend.metrics import make_cache_entry
+
+    key = "P::offline"
+    now = time.time()
+    monkeypatch.setattr(st, "model_registry", [
+        {"id": key, "provider": "P", "model_id": "offline", "name": "offline"},
+    ])
+    monkeypatch.setattr(st, "model_cache", {
+        key: make_cache_entry(status="error", degraded_since=now - 1000),
+    })
+    monkeypatch.setattr(st, "_archived_model_keys", {})
+    for name in ("running_tests", "running_health", "running_audit", "running_probe"):
+        monkeypatch.setattr(st, name, set())
+    monkeypatch.setattr(st.c, "auto_archive_enabled", True, raising=False)
+    monkeypatch.setattr(st.c, "auto_archive_offline_duration", 60, raising=False)
+
+    sent = []
+
+    async def fake_broadcast(msg, *args, **kwargs):
+        sent.append(msg)
+
+    monkeypatch.setattr(sch.ws_mgr, "broadcast", fake_broadcast)
+
+    async def archive_all(keys, source):
+        assert source == "auto"
+        return set(keys)
+
+    monkeypatch.setattr(sch.db, "archive_models", archive_all)
+    asyncio.run(sch.apply_auto_archive())
+    events = [m for m in sent if m.get("type") == "archive"]
+    assert len(events) == 1, f"expected exactly one archive event, got {events}"
+    assert events[0]["models"] == {key: "auto"}
+    assert sent.count(events[0]) == 1
+
+    # A deferred archive persists nothing, so it announces nothing.
+    monkeypatch.setattr(st, "_archived_model_keys", {})
+    sent.clear()
+
+    async def archive_none(keys, source):
+        return set()
+
+    monkeypatch.setattr(sch.db, "archive_models", archive_none)
+    asyncio.run(sch.apply_auto_archive())
+    assert [m for m in sent if m.get("type") == "archive"] == []
+
+
+# ── A7-06 (frontend half): displayValue never overflows a finite input ──────
+# Regression: the rounding path computed `n * 10**dec`, so a finite 1e308 became
+# `Infinity` and `displayValue` returned it. That value is not JSON, prints as
+# "Infinity", and the backend mirror raises OverflowError for the same input
+# (1.8e307 * 10 overflows a double). The guard returns the raw finite value.
+
+_FORMAT_STUBS = {
+    "state.mjs": "export const state = { colorThresholds: {} };\n",
+    "utils.mjs": "export const esc = (v) => String(v ?? '');\n",
+}
+
+
+def _write_format_harness(tmp_path: Path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _FORMAT_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("format.js")
+    for target in ("state", "utils"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "format.mjs").write_text(src, encoding="utf-8")
+
+
+def test_display_value_returns_a_finite_value_for_finite_extremes(tmp_path):
+    _write_format_harness(tmp_path)
+    out = _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const F = await import('./format.mjs');
+
+const extremes = [1e308, -1e308, 1.8e307, -1.8e307, 1.7e308, -1.7e308, Infinity, -Infinity, NaN];
+const extremeMetrics = ['tps', 'uptime', 'ttft', 'raw_p99_itl_ms'];
+const parity = [
+  ['ttft', 999.96], ['ttft', 999.6], ['ttft', 4996.0], ['ttft', 2999.6],
+  ['ttft', 0.0], ['ttft', -1.0],
+  ['tps', 29.97], ['tps', 29.9], ['tps', 99.96], ['tps', 0.0], ['tps', -0.4],
+  ['raw_p99_itl_ms', 0.02], ['raw_p99_itl_ms', 0.4], ['raw_p99_itl_ms', 0.999],
+  ['raw_p99_itl_ms', 999.96], ['raw_p99_itl_ms', -0.5],
+  ['stall_count', 2.5], ['stall_count', -0.4],
+  ['chunk_token_ratio', 1.45], ['effective_itl_tail_ratio', 2.05],
+];
+const rows = [];
+const run = (metric, value) => {
+  let first;
+  assert.doesNotThrow(() => { first = F.displayValue(metric, value); }, metric + ' ' + value + ' threw');
+  const second = F.displayValue(metric, value);
+  assert.equal(String(first), String(second), 'displayValue is not stable for ' + metric + ' ' + value);
+  assert.notEqual(typeof first, 'undefined', 'displayValue returned undefined');
+  // A finite input must stay finite: the old path returned +/-Infinity.
+  if (Number.isFinite(value)) {
+    assert.ok(Number.isFinite(first), 'finite ' + value + ' became ' + first);
+  }
+  const row = { metric, input: String(value), shown: String(first), type: typeof first };
+  rows.push(row);
+  return first;
+};
+for (const metric of extremeMetrics) for (const v of extremes) run(metric, v);
+for (const [metric, value] of parity) run(metric, value);
+for (const metric of extremeMetrics) {
+  assert.equal(Number(run(metric, 1e308)), 1e308, metric + ' lost a finite 1e308');
+  assert.equal(Number(run(metric, -1e308)), -1e308, metric + ' lost a finite -1e308');
+  assert.equal(Number(run(metric, 1.8e307)), 1.8e307, metric + ' lost a finite 1.8e307');
+  assert.equal(Number(run(metric, -1.8e307)), -1.8e307, metric + ' lost a finite -1.8e307');
+  assert.equal(Number(run(metric, 1.7e308)), 1.7e308, metric + ' lost a finite 1.7e308');
+  assert.equal(Number(run(metric, -1.7e308)), -1.7e308, metric + ' lost a finite -1.7e308');
+}
+console.log('DISPLAY_EXTREMES ' + JSON.stringify(rows));
+""")
+    marker = next(ln for ln in out.splitlines() if ln.startswith("DISPLAY_EXTREMES "))
+    rows = json.loads(marker[len("DISPLAY_EXTREMES "):])
+    # The recorded contract the backend mirror must agree with.
+    by_input = {(r["metric"], r["input"]): r["shown"] for r in rows}
+    for metric in ("tps", "uptime", "ttft", "raw_p99_itl_ms"):
+        assert by_input[(metric, "1e+308")] == "1e+308"
+        assert by_input[(metric, "-1e+308")] == "-1e+308"
+        assert by_input[(metric, "1.8e+307")] == "1.8e+307"
+        assert by_input[(metric, "1.7e+308")] == "1.7e+308"
+    # Non-finite inputs keep the pre-existing pass-through, which stringifies.
+    assert by_input[("tps", "Infinity")] == "Infinity"
+    assert by_input[("tps", "-Infinity")] == "-Infinity"
+    assert by_input[("tps", "NaN")] == "NaN"
+
+
+# ── A7-05/08/09: exact populations on the chart payloads ────────────────────
+
+def test_exact_marker_counts_beat_rounded_rates(tmp_path):
+    """The published rates are rounded to 3 dp. In a 2,501-final cell one
+    failure (1/2501 = 1.0 after rounding) vanished and two degraded finals
+    reconstructed as three. The exact integer counts are the unrounded transport."""
+    _write_helper_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const H = await import('./chart-helpers.mjs');
+
+const [big] = H._transformModalBuckets([{
+  ts: 1000, count: 2501, available_rate: 1.0, degraded_rate: 0.001,
+  failure_count: 1, degraded_count: 2,
+}]);
+assert.equal(big.count, 2501);
+assert.equal(big.failure_count, 1, 'the exact failure count was rounded away');
+assert.equal(big.degraded_count, 2, 'the exact degraded count was reconstructed from a rate');
+
+// Legacy payload: no integer counts, so the rate reconstruction still applies.
+const [legacy] = H._transformModalBuckets([
+  { ts: 1000, count: 2501, available_rate: 1.0, degraded_rate: 0.001 },
+]);
+assert.equal(legacy.failure_count, 0);
+assert.equal(legacy.degraded_count, 3);
+
+// Two failures round the published rate to 0.999; the integer is authoritative.
+const [two] = H._transformModalBuckets([
+  { ts: 1000, count: 2501, available_rate: 0.999, failure_count: 2 },
+]);
+assert.equal(two.failure_count, 2);
+
+// The card transform shares the same boundary.
+const [card] = H._transformCardBuckets([
+  { ts: 1000, count: 2501, available_rate: 1.0, failure_count: 1, degraded_count: 2 },
+], 'speed');
+assert.equal(card.failure_count, 1);
+assert.equal(card.degraded_count, 2);
+console.log('exact marker counts ok');
+""")
+
+
+def test_scores_bucket_carries_both_populations(tmp_path):
+    """The scores view plots C/S from benchmarks and R from every final check.
+    `count` stays the benchmark series; the R population travels separately."""
+    _write_helper_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const H = await import('./chart-helpers.mjs');
+
+const shared = [{
+  ts: 1000, count: 1, available_rate: 1.0, degraded_rate: 0.0,
+  failure_count: 0, degraded_count: 0,
+}];
+const scores = [{
+  consistency_score: 90, speed_score: 80, reliability_score: 8.3,
+  check_count: 6, check_failure_count: 5, check_degraded_count: 0,
+}];
+const [card] = H._transformCardBuckets({ shared, scores }, 'scores');
+assert.equal(card.count, 1, 'the benchmark series count was overwritten');
+assert.equal(card.check_count, 6, 'the all-check population was lost');
+assert.equal(card.check_failure_count, 5);
+assert.equal(card.check_degraded_count, 0);
+assert.equal(card.rs, 8.3);
+
+const [modal] = H._transformModalBuckets([{
+  ts: 1000, count: 1, consistency_score: 90, speed_score: 80, reliability_score: 8.3,
+  check_count: 6, check_failure_count: 5, check_degraded_count: 0,
+}]);
+assert.equal(modal.count, 1);
+assert.equal(modal.check_count, 6);
+assert.equal(modal.check_failure_count, 5);
+
+// The tooltip's population line follows the R population in the scores view.
+const chart = {
+  canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0 }) },
+  chartArea: null, _buckets: [modal], _view: 'scores', _bucketed: true,
+};
+const dataPoint = { dataIndex: 0, chart, dataset: { label: 'Reliability', _metricKey: 'reliability', _bucketKey: 'rs' } };
+globalThis.__tip = '';
+H.externalTooltip({
+  chart,
+  tooltip: {
+    opacity: 1, caretX: 1, caretY: 1, title: [],
+    body: [{ lines: ['Reliability'] }], labelColors: [{ borderColor: '#0f0' }],
+    dataPoints: [dataPoint],
+  },
+});
+assert.ok(globalThis.__tip.includes('6 checks in period'),
+  'the scores tooltip did not describe the check population: ' + globalThis.__tip);
+assert.ok(!globalThis.__tip.includes('1 tests in period'),
+  'the scores tooltip printed the benchmark count beside the all-check R: ' + globalThis.__tip);
+
+// A non-scores view still counts its own plotted samples.
+const [speed] = H._transformModalBuckets([{ ts: 1000, count: 3, tps: 10, ttft_ms: 200 }]);
+chart._buckets = [speed];
+chart._view = 'speed';
+H.externalTooltip({
+  chart,
+  tooltip: {
+    opacity: 1, caretX: 1, caretY: 1, title: [], body: [],
+    dataPoints: [{ dataIndex: 0, chart, dataset: { label: 'TPS', _metricKey: 'tps', _bucketKey: 'tps' } }],
+  },
+});
+assert.ok(globalThis.__tip.includes('3 tests in period'), globalThis.__tip);
+console.log('scores populations ok');
+""")
+
+
+def test_health_view_can_show_a_degraded_check(tmp_path):
+    """The health SQL bucket carried only failures, so a degraded health check
+    was invisible while the badge's R counted it."""
+    _write_helper_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const H = await import('./chart-helpers.mjs');
+
+// 9 clean + 1 degraded health finals.
+const [degraded] = H._transformModalBuckets([
+  { ts: 1000, count: 10, available_rate: 1.0, degraded_rate: 0.1 },
+]);
+assert.equal(degraded.degraded_count, 1, 'the degraded health check was dropped');
+assert.equal(degraded.failure_count, 0);
+
+const datasets = H._buildDatasets([degraded], true, 'health');
+const markers = datasets.find((d) => d.label === 'Degraded');
+assert.ok(markers, 'the health degraded marker dataset is missing');
+assert.equal(markers.data.filter((v) => v != null).length, 1,
+  'the health view drew no degraded marker');
+const failures = datasets.find((d) => d.label === 'Failure');
+assert.equal(failures.data.filter((v) => v != null).length, 0);
+
+// Exact integer counts are preferred when the server sends them.
+const [exact] = H._transformModalBuckets([
+  { ts: 1000, count: 10, available_rate: 1.0, degraded_rate: 0.1, degraded_count: 1, failure_count: 0 },
+]);
+assert.equal(exact.degraded_count, 1);
+
+// A failed health final still reconstructs from the rate (legacy payload).
+const [failed] = H._transformModalBuckets([
+  { ts: 1000, count: 10, available_rate: 0.9 },
+]);
+assert.equal(failed.failure_count, 1);
+console.log('health degraded markers ok');
+""")
+
+
+def test_date_picker_reports_apply_and_clear_through_callbacks(tmp_path):
+    """The split's boundary: the calendar hands back a window, not a range key.
+
+    Apply must report local-day start and end-of-day, then close and restore
+    focus; Clear must run the caller's default-range rule (the picker has none).
+    """
+    _write_range_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const mk = (name) => ({
+  name, handlers: {}, classList: { contains: () => false },
+  addEventListener(t, fn) { this.handlers[t] = fn; },
+  focus() {}, contains() { return false; },
+  setAttribute() {}, getAttribute() { return null; },
+});
+const applyBtn = mk('apply');
+const clearBtn = mk('clear');
+const prevBtn = mk('prev');
+const grid = mk('grid');
+const pop = {
+  className: '', innerHTML: '', style: {}, offsetHeight: 0, isConnected: true,
+  setAttribute() {}, remove() { this.isConnected = false; },
+  contains() { return false; },
+  addEventListener() {},
+  querySelector(sel) {
+    if (sel === '.drp-apply' || sel === '.drp-apply:not([disabled])') return applyBtn;
+    if (sel === '.drp-clear') return clearBtn;
+    if (sel === '.cal-grid') return grid;
+    if (sel === '[data-cal-dir="-1"]') return prevBtn;
+    return null;
+  },
+  querySelectorAll() { return []; },
+  getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0, bottom: 0 }; },
+};
+const trigger = {
+  attributes: {}, focused: false, isConnected: true, offsetParent: {},
+  setAttribute(k, v) { this.attributes[k] = String(v); },
+  focus() { this.focused = true; }, contains() { return false; },
+  getBoundingClientRect() { return { top: 0, left: 0, width: 20, height: 20, bottom: 20 }; },
+};
+globalThis.document = {
+  createElement: () => pop, body: { appendChild() {} },
+  addEventListener() {}, removeEventListener() {},
+  getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+  activeElement: null,
+};
+globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+const D = await import('./datepicker.mjs');
+
+let applied = null;
+D.openDatePicker({
+  anchor: trigger,
+  initial: {
+    since: new Date(2026, 2, 10).getTime() / 1000,
+    until: new Date(2026, 2, 20).getTime() / 1000,
+  },
+  onApply: (s, u) => { applied = { s, u }; },
+  onClear: () => {},
+});
+applyBtn.handlers.click({ stopPropagation() {} });
+assert.ok(applied, 'Apply never called onApply');
+assert.equal(applied.s, new Date(2026, 2, 10).getTime() / 1000);
+assert.equal(applied.u, new Date(2026, 2, 20, 23, 59, 59).getTime() / 1000);
+assert.equal(D.isDatePickerOpen(), false, 'Apply left the popover open');
+assert.equal(trigger.focused, true, 'Apply did not restore focus to the trigger');
+
+let cleared = 0;
+D.openDatePicker({
+  anchor: trigger, initial: {},
+  onApply() {}, onClear: () => { cleared += 1; },
+});
+assert.equal(D.isDatePickerOpen(), true);
+clearBtn.handlers.click({ stopPropagation() {} });
+assert.equal(cleared, 1, 'Clear did not call onClear');
+assert.equal(D.isDatePickerOpen(), false, 'Clear left the popover open');
+console.log('picker callbacks ok');
+""")
+
+
+def test_date_popover_placement_is_one_rule_for_both_viewports(tmp_path):
+    """Placement was inline math computed once at open. The pure rule is now
+    re-applied on every breakpoint crossing; this locks its matrix (clamp,
+    flip, narrow shrink, sheet)."""
+    _write_range_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const D = await import('./datepicker.mjs');
+const desktop = { width: 1280, height: 800 };
+const anchor = (top, left) => ({ top, bottom: top + 20, left, width: 20 });
+
+const atLeft = D._datePopoverPlacement(anchor(40, 0), desktop, false, 300);
+assert.equal(atLeft.mode, 'popover');
+assert.equal(atLeft.left, 8, 'a left-edge trigger pushed the panel off-screen');
+assert.equal(atLeft.width, 268);
+
+const atRight = D._datePopoverPlacement(anchor(40, 1260), desktop, false, 300);
+assert.equal(atRight.left, 1280 - 268 - 8, 'a right-edge trigger pushed the panel off-screen');
+
+const flipped = D._datePopoverPlacement(anchor(600, 600), { width: 1280, height: 700 }, false, 300);
+assert.equal(flipped.top, 600 - 300 - 6, 'the panel did not flip above the trigger');
+
+const clamped = D._datePopoverPlacement(anchor(10, 600), { width: 1280, height: 120 }, false, 400);
+assert.equal(clamped.top, 8, 'a flipped panel above the viewport was not clamped');
+
+const narrow = D._datePopoverPlacement(anchor(10, 0), { width: 260, height: 700 }, false, 200);
+assert.equal(narrow.width, 244, 'the panel did not shrink to a narrow viewport');
+assert.equal(narrow.left, 8);
+
+const sheet = D._datePopoverPlacement(anchor(10, 200), { width: 375, height: 700 }, true, 300);
+assert.deepEqual(sheet, { mode: 'sheet', cssText: 'position:fixed;bottom:0;left:0;right:0;' },
+  'the compact mode is not the CSS sheet');
+
+const source = (await import('node:fs')).readFileSync('./datepicker.mjs', 'utf8');
+assert.ok(source.includes('watchBreakpoint(() => _applyDatePopoverMode())'),
+  'the popover mode is not re-applied on a breakpoint crossing');
+assert.ok(source.includes('if (_watchUnwatch) { _watchUnwatch(); _watchUnwatch = null; }'),
+  'closing the popover leaves its breakpoint watcher registered');
+console.log('popover placement ok');
+""")

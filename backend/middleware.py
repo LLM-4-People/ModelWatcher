@@ -1,4 +1,5 @@
-"""Custom ASGI middleware: connection limiting, request size limiting, security headers.
+"""Custom ASGI middleware: HEAD support, compression negotiation, connection
+limiting, request size limiting, and security headers.
 
 SecurityHeadersMiddleware also sets per-path cache policies and injects
 CSP with a per-request nonce for HTML/SW responses.
@@ -172,6 +173,34 @@ class ConnectionLimiterMiddleware:
             raise
         finally:
             self._active -= 1
+
+
+# RFC 9110 §9.1 requires HEAD for every GET resource and §9.3.2 requires the GET
+# header fields. A route-level HEAD declaration does not make the response
+# HEAD-aware, and the static mount would shadow the templated /frontend GETs, so
+# this owner rewrites the method to GET and empties every content frame. It
+# wraps the whole app: user middleware sits inside ServerErrorMiddleware, whose
+# unhandled-500 body would otherwise still be sent (measured 33 bytes).
+class HeadMethodMiddleware:
+    """Serve HEAD by running the GET handler and dropping its content."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") != "HEAD":
+            await self.app(scope, receive, send)
+            return
+        # Copy the scope: the outer one still names HEAD for the access log.
+        inner_scope = {**scope, "method": "GET"}
+
+        async def send_without_content(message):
+            if message["type"] in ("http.response.body", "http.response.pathsend"):
+                message = {"type": "http.response.body", "body": b"",
+                           "more_body": message.get("more_body", False)}
+            await send(message)
+
+        await self.app(inner_scope, receive, send_without_content)
 
 
 # ── Response headers: the single owner ──────────────────────────────────────

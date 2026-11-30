@@ -18,7 +18,7 @@ import time
 import httpx
 
 import backend.state as st
-from backend.security import safe_url, single_line
+from backend.security import bound_provider_text, safe_url, single_line
 from backend.state import MODEL_INFO_FIELDS as _METADATA_FIELDS
 from backend.state import log, log_error
 
@@ -44,18 +44,19 @@ _METADATA_IDENTITY_FIELDS = frozenset({"model_key", "provider", "model_id"})
 
 
 def _bound_text_fields(info: dict) -> dict:
-    """Truncate every free-text canonical field to MAX_PROVIDER_TEXT_LEN.
+    """Apply the one bounded provider-text rule to every free-text field.
 
     The bounded set is derived from the schema (``MODEL_INFO_FIELDS``) instead
     of restated: every string-valued canonical field except the identity
-    columns is persisted and served to every client until retention. Non-string
-    values are left to their own canonical validators.
+    columns is persisted and served to every client until retention. The rule is
+    ``security.bound_provider_text`` on *every* string, not only the ones over
+    the limit: a short value could still carry ESC, a bidi override, U+2028, or
+    a lone surrogate, which sqlite3/orjson reject and which forged log lines.
     """
     for key, value in info.items():
         if (key in _METADATA_FIELDS and key not in _METADATA_IDENTITY_FIELDS
-                and isinstance(value, str)
-                and len(value) > st.MAX_PROVIDER_TEXT_LEN):
-            info[key] = value[:st.MAX_PROVIDER_TEXT_LEN]
+                and isinstance(value, str)):
+            info[key] = bound_provider_text(value, st.MAX_PROVIDER_TEXT_LEN)
     return info
 
 
@@ -684,26 +685,42 @@ async def _metadata_request(client, method: str, url: str, timeout: float,
     ``MAX_METADATA_BODY_BYTES`` instead of buffering whatever a provider or
     HuggingFace sends. Redirects are followed here one hop at a time, so httpx
     never buffers a redirect body on our behalf.
+
+    ``timeout`` is the budget for the *whole* call - every redirect hop and the
+    body read - not just each individual socket read. httpx applies its timeout
+    per operation, so a provider sending one byte every 9 s kept a fetch slot
+    for 72 s with a 10 s budget (``_FETCH_CONCURRENCY`` slots, so six drips
+    starved metadata entirely). The per-read timeout stays in place; the outer
+    deadline bounds the loop that repeats it.
     """
     follow_redirects = kwargs.pop("follow_redirects", False)
     request = client.build_request(method, url, timeout=timeout, **kwargs)
     hops = 0
-    while True:
-        resp = await client.send(request, stream=True, follow_redirects=False)
-        if not (follow_redirects and resp.has_redirect_location
-                and resp.next_request is not None):
-            break
-        await resp.aclose()
-        request = resp.next_request
-        hops += 1
-        if hops > client.max_redirects:
-            raise httpx.TooManyRedirects(
-                "Exceeded maximum allowed redirects.", request=request)
+    resp = None
     try:
-        body = await st.read_capped_body(
-            resp, st.MAX_METADATA_BODY_BYTES, truncate=truncate)
+        async with asyncio.timeout(timeout):
+            while True:
+                resp = await client.send(request, stream=True, follow_redirects=False)
+                if not (follow_redirects and resp.has_redirect_location
+                        and resp.next_request is not None):
+                    break
+                # Read the next request before closing the response it belongs
+                # to, then release this hop's body without buffering it.
+                next_request = resp.next_request
+                await resp.aclose()
+                resp = None
+                request = next_request
+                hops += 1
+                if hops > client.max_redirects:
+                    raise httpx.TooManyRedirects(
+                        "Exceeded maximum allowed redirects.", request=request)
+            body = await st.read_capped_body(
+                resp, st.MAX_METADATA_BODY_BYTES, truncate=truncate)
     finally:
-        await resp.aclose()
+        # Closing happens outside the timeout scope: an await inside an
+        # expired `asyncio.timeout` block would be racing the cancellation.
+        if resp is not None:
+            await resp.aclose()
     # The streamed bytes are already decoded: forwarding the wire encoding
     # headers would make a consumer decode twice or trust a stale length.
     headers = {
@@ -847,7 +864,7 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
         try:
             parsed = parse_model_object(raw)
         except Exception as e:
-            log_error(f"Model info: failed to parse listing for {provider_name}/{model_id}", e)
+            log_error(f"Model info: failed to parse listing for {provider_name}/{single_line(model_id)}", e)
             continue
         if parsed:
             result[model_id] = parsed
@@ -891,7 +908,7 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
                                     existing[k] = v
                             result[model_id] = existing
             except Exception as e:
-                log_error(f"Model info: Ollama show endpoint failed for {provider_name}/{model_id}", e)
+                log_error(f"Model info: Ollama show endpoint failed for {provider_name}/{single_line(model_id)}", e)
 
     await _fetch_per_model_details(client, base_url, headers, timeout,
                                     provider_name, result)
@@ -928,7 +945,7 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
             try:
                 parsed = parse_model_object(match)
             except Exception as e:
-                log_error(f"Model info: failed to parse fallback listing for {provider_name}/{model_id}", e)
+                log_error(f"Model info: failed to parse fallback listing for {provider_name}/{single_line(model_id)}", e)
                 continue
             if parsed:
                 result[model_id] = parsed
@@ -975,7 +992,7 @@ async def _fetch_per_model_details(client, base_url: str, headers: dict,
             else:
                 result[model_id] = detail
         except Exception as e:
-            log_error(f"Model info: per-model detail fetch failed for {provider_name}/{model_id}", e)
+            log_error(f"Model info: per-model detail fetch failed for {provider_name}/{single_line(model_id)}", e)
 
     await asyncio.gather(*[_fetch_one(mid) for mid in registered_ids])
 
@@ -1000,7 +1017,7 @@ async def _fetch_model_detail(provider_cfg: dict, model_id: str, timeout: float)
             return None
         return parse_model_object(data)
     except Exception as e:
-        log_error(f"Model info: model detail fetch failed for {model_id}", e)
+        log_error(f"Model info: model detail fetch failed for {single_line(model_id)}", e)
         return None
 
 
@@ -1246,7 +1263,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
                 cfg = resp.json()
                 return cfg if isinstance(cfg, dict) else None
             except Exception as e:
-                log_error(f"Model info: HF config.json fetch/parse failed for {model_id}", e)
+                log_error(f"Model info: HF config.json fetch/parse failed for {single_line(model_id)}", e)
                 return None
 
         async def _fetch_tokenizer():
@@ -1262,7 +1279,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
                 tok_cfg = resp.json()
                 return tok_cfg if isinstance(tok_cfg, dict) else None
             except Exception as e:
-                log_error(f"Model info: HF tokenizer_config.json fetch/parse failed for {model_id}", e)
+                log_error(f"Model info: HF tokenizer_config.json fetch/parse failed for {single_line(model_id)}", e)
                 return None
 
         async def _fetch_readme():
@@ -1275,7 +1292,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
                     return None
                 return _extract_readme_description(resp.text)
             except Exception as e:
-                log_error(f"Model info: HF README fetch/parse failed for {model_id}", e)
+                log_error(f"Model info: HF README fetch/parse failed for {single_line(model_id)}", e)
                 return None
 
         cfg, tok_cfg, readme_desc = await asyncio.gather(
@@ -1319,7 +1336,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
                     _hf_prefix_hint[base] = prefix
         return result if result else None
     except Exception as e:
-        log_error(f"Model info: HF model fetch failed for {model_id}", e)
+        log_error(f"Model info: HF model fetch failed for {single_line(model_id)}", e)
         return None
 
 
@@ -1358,7 +1375,7 @@ async def _search_hf_models(model_id: str, timeout: float) -> str | None:
 
         return best_id
     except Exception as e:
-        log_error(f"Model info: HF model search failed for {model_id}", e)
+        log_error(f"Model info: HF model search failed for {single_line(model_id)}", e)
         return None
 
 
@@ -1452,6 +1469,23 @@ async def _write_model_info(model_id: str, data: dict, overwrite: bool):
     st.model_info_cache.setdefault(model_id, {}).update(data)
 
 
+async def _write_model_info_guarded(model_id: str, data: dict, overwrite: bool) -> bool:
+    """Persist one model's metadata without letting it abort the whole pass.
+
+    ``_write_model_info`` is awaited in plain loops. One value that sqlite3 or
+    orjson rejects (a lone surrogate in a description) raised out of
+    ``fetch_model_info_for_keys``/``fetch_all_model_info`` and lost every later
+    model's update until the next reload. The failure is per model: log it and
+    keep going.
+    """
+    try:
+        await _write_model_info(model_id, data, overwrite)
+        return True
+    except (TypeError, ValueError, UnicodeError, OverflowError) as e:
+        log_error(f"Model info: {single_line(model_id)} metadata is unstorable - skipped", e)
+        return False
+
+
 async def _enrich_hf(entries: list[dict], fields: frozenset) -> int:
     """Run HuggingFace enrichment for registry entries, filling only missing fields.
 
@@ -1459,7 +1493,6 @@ async def _enrich_hf(entries: list[dict], fields: frozenset) -> int:
     only fields that are absent from the existing cache entry. Returns the
     count of entries that received new data.
     """
-    import backend.db as db
     sem = asyncio.Semaphore(_FETCH_CONCURRENCY)
     timeout = _metadata_timeout()
 
@@ -1491,8 +1524,8 @@ async def _enrich_hf(entries: list[dict], fields: frozenset) -> int:
         fill_only = {k: v for k, v in hf_info.items() if cached.get(k) is None}
         if not fill_only:
             continue
-        await asyncio.to_thread(db.update_model_info, entry["id"], fill_only, False)
-        st.model_info_cache.setdefault(entry["id"], {}).update(fill_only)
+        if not await _write_model_info_guarded(entry["id"], fill_only, False):
+            continue
         updated += 1
     return updated
 
@@ -1517,7 +1550,6 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
     that get a useless blog-link description from HF while the base model has a
     real description from a provider.
     """
-    import backend.db as db
     base_to_entries: dict[str, list[dict]] = {}
     for entry in entries:
         mid = entry.get("model_id", "")
@@ -1553,8 +1585,8 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
                     fill[k] = best_source_cache[k]
             if not fill:
                 continue
-            await asyncio.to_thread(db.update_model_info, entry["id"], fill, False)
-            st.model_info_cache.setdefault(entry["id"], {}).update(fill)
+            if not await _write_model_info_guarded(entry["id"], fill, False):
+                continue
             updated += 1
     for entry in entries:
         cached = st.model_info_cache.get(entry["id"], {})
@@ -1585,8 +1617,8 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
                     fill[k] = source[k]
             if not fill:
                 continue
-            await asyncio.to_thread(db.update_model_info, entry["id"], fill, False)
-            st.model_info_cache.setdefault(entry["id"], {}).update(fill)
+            if not await _write_model_info_guarded(entry["id"], fill, False):
+                continue
             updated += 1
             break
     return updated
@@ -1663,7 +1695,8 @@ async def fetch_model_info_for_keys(model_keys: list[str]) -> int:
                 info_to_write = {k: v for k, v in info.items() if k in _METADATA_FIELDS and v is not None}
                 if not info_to_write:
                     continue
-                await _write_model_info(entry["id"], info_to_write, True)
+                if not await _write_model_info_guarded(entry["id"], info_to_write, True):
+                    continue
                 total_updated += 1
 
     # HuggingFace enrichment for new models only
@@ -1726,7 +1759,8 @@ async def fetch_all_model_info() -> int:
             cached = st.model_info_cache.get(entry["id"])
             if cached and not _info_changed(info_to_write, cached):
                 continue
-            await _write_model_info(entry["id"], info_to_write, True)
+            if not await _write_model_info_guarded(entry["id"], info_to_write, True):
+                continue
             total_updated += 1
 
     hf_updated = await _enrich_hf(st.model_registry, _HF_FIELDS)

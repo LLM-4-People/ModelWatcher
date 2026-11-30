@@ -55,6 +55,12 @@ class _Resp:
     async def aclose(self):
         pass
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
 
 class _Request:
     """Stand-in for httpx.Request as its owner uses it (url + build kwargs)."""
@@ -69,7 +75,9 @@ class _FakeClient:
     """Stand-in for the shared httpx client used by metadata and probe tests.
 
     Metadata requests stream through ``build_request``/``send`` so the real
-    ``read_capped_body`` path is exercised; probe tests still call ``post``.
+    ``read_capped_body`` path is exercised; probes use ``stream`` for the same
+    reason (the probe body must never be buffered unbounded), and ``_Resp`` is
+    its own context manager.
     """
 
     max_redirects = 20
@@ -81,6 +89,9 @@ class _FakeClient:
         return self._handler(url, kwargs)
 
     async def get(self, url, **kwargs):
+        return self._handler(url, kwargs)
+
+    def stream(self, method, url, **kwargs):
         return self._handler(url, kwargs)
 
     def build_request(self, method, url, **kwargs):

@@ -191,11 +191,15 @@
 
   /* Misc (derived from neutral / brand bases) */
   --color-hover-bg: color-mix(in srgb, var(--color-neutral) 6%, transparent);
-  --color-hover-bg-strong: color-mix(in srgb, var(--color-neutral) 10%, transparent);
   --color-active-bg: color-mix(in srgb, var(--color-neutral) 12%, transparent);
   --color-brand-hover-bg: color-mix(in srgb, var(--color-brand) 8%, transparent);
   --color-brand-active-bg: color-mix(in srgb, var(--color-brand) 15%, transparent);
-  --color-toggle-track: #cbd5e1;
+  /* Switch paint. One value per state for both themes, chosen so every painted
+     pair clears 3:1 (WCAG 1.4.11): off track vs the panel (3.52 light / 4.16
+     dark), white knob vs the off track (3.52), on track vs the panel (3.68 light
+     / 3.98 dark) and knob vs the on track (3.68). */
+  --color-toggle-track: #7c8a9c;
+  --color-toggle-on: #3b82f6;
   --color-chip-bg: #e2e8f0;
   --color-chip-text: #55606f;
   --color-float-bar-bg: rgba(248, 250, 252, .85);
@@ -322,9 +326,9 @@
 
   /* Misc */
   --color-hover-bg: color-mix(in srgb, var(--color-neutral) 8%, transparent);
-  --color-hover-bg-strong: color-mix(in srgb, var(--color-neutral) 12%, transparent);
   --color-active-bg: color-mix(in srgb, var(--color-neutral) 12%, transparent);
-  --color-toggle-track: #475569;
+  /* --color-toggle-track / --color-toggle-on are theme-independent, so they
+     stay in :root only. A dark copy is a second owner for the same fact. */
   --color-chip-bg: #334155;
   --color-chip-text: #a3b0c2;
   --color-float-bar-bg: rgba(12, 18, 32, .8);

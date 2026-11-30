@@ -43,9 +43,9 @@ def test_clear_filters_button_has_a_reachable_handler():
 
 def test_date_picker_escape_runs_in_capture_phase():
     """Regression: the document-level Escape handler closed the whole modal first."""
-    ranges = _read("modal-ranges.js")
-    assert "document.addEventListener('keydown', _dateRangeEscHandler, true)" in ranges
-    assert "document.removeEventListener('keydown', _dateRangeEscHandler, true)" in ranges
+    picker = _read("datepicker.js")
+    assert "document.addEventListener('keydown', _datePickerEscHandler, true)" in picker
+    assert "document.removeEventListener('keydown', _datePickerEscHandler, true)" in picker
 
 
 def test_range_loading_state_is_visible_on_the_range_pills():
@@ -123,26 +123,30 @@ def test_modal_focus_trap_covers_open_date_range_popover(tmp_path):
     assert "!container.contains(document.activeElement)" not in utils
 
     modal = _read("modal.js")
-    assert "trapTabIn(modal, e, isDateRangePopoverOpen() ? [getDateRangePopover()] : [])" in modal
+    assert "trapTabIn(modal, e, isDatePickerOpen() ? [getDatePickerElement()] : [])" in modal
     ranges_imports = re.search(r"import \{([^}]*)\} from './modal-ranges.js'", modal, re.S).group(1)
     assert "trapTabIn" not in ranges_imports, "trapTabIn lives in utils.js, not modal-ranges.js"
     assert "trapTabIn" in re.search(r"import \{([^}]*)\} from './utils.js'", modal, re.S).group(1)
-    ranges = _read("modal-ranges.js")
-    assert "export function isDateRangePopoverOpen()" in ranges
-    assert "export function getDateRangePopover()" in ranges
+    picker_imports = re.search(r"import \{([^}]*)\} from './datepicker.js'", modal, re.S).group(1)
+    assert "isDatePickerOpen" in picker_imports and "getDatePickerElement" in picker_imports
+    picker = _read("datepicker.js")
+    assert "export function isDatePickerOpen()" in picker
+    assert "export function getDatePickerElement()" in picker
 
     _run_node(tmp_path, r"""
-const R = await import('./modal-ranges.mjs');
+const D = await import('./datepicker.mjs');
 const base = '2026-03-15';
 const d0 = new Date(2026, 2, 15);
-assert.equal(R._dateNavTarget(base, 'ArrowLeft'), isoOf(new Date(2026, 2, 14)));
-assert.equal(R._dateNavTarget(base, 'ArrowRight'), isoOf(new Date(2026, 2, 16)));
-assert.equal(R._dateNavTarget(base, 'ArrowUp'), isoOf(new Date(2026, 2, 8)));
-assert.equal(R._dateNavTarget(base, 'ArrowDown'), isoOf(new Date(2026, 2, 22)));
-assert.equal(R._dateNavTarget(base, 'Home'), isoOf(new Date(2026, 2, 15 - d0.getDay())));
-assert.equal(R._dateNavTarget(base, 'End'), isoOf(new Date(2026, 2, 15 + (6 - d0.getDay()))));
-assert.equal(R._dateNavTarget('2026-03-31', 'ArrowRight'), '2026-04-01');
-assert.equal(R._dateNavTarget(base, 'PageUp'), null);
+assert.equal(D._dateNavTarget(base, 'ArrowLeft'), isoOf(new Date(2026, 2, 14)));
+assert.equal(D._dateNavTarget(base, 'ArrowRight'), isoOf(new Date(2026, 2, 16)));
+assert.equal(D._dateNavTarget(base, 'ArrowUp'), isoOf(new Date(2026, 2, 8)));
+assert.equal(D._dateNavTarget(base, 'ArrowDown'), isoOf(new Date(2026, 2, 22)));
+assert.equal(D._dateNavTarget(base, 'Home'), isoOf(new Date(2026, 2, 15 - d0.getDay())));
+assert.equal(D._dateNavTarget(base, 'End'), isoOf(new Date(2026, 2, 15 + (6 - d0.getDay()))));
+assert.equal(D._dateNavTarget('2026-03-31', 'ArrowRight'), '2026-04-01');
+assert.equal(D._dateNavTarget(base, 'PageUp'), isoOf(new Date(2026, 1, 15)));
+assert.equal(D._dateNavTarget(base, 'PageDown'), isoOf(new Date(2026, 3, 15)));
+assert.equal(D._dateNavTarget('2026-03-31', 'PageUp'), '2026-02-28', 'PageUp overflowed into March');
 console.log('nav ok');
 """)
 
@@ -150,21 +154,21 @@ console.log('nav ok');
 def test_date_range_popover_restores_focus_and_expanded_state():
     """Regression: closing the popover dropped focus on <body>, and month
     navigation discarded the focused control because only a date was restored."""
-    ranges = _read("modal-ranges.js")
-    assert "let _dateRangeTrigger = null;" in ranges
-    assert "_dateRangeTrigger = anchorEl;" in ranges
-    assert "anchorEl.setAttribute('aria-haspopup', 'dialog')" in ranges
-    assert "_setExpanded(anchorEl, true);" in ranges
-    assert "_setExpanded(trigger, false);" in ranges
-    assert 'data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false"' in _read("modal.js")
-    assert "if (wasOpen && restoreFocus && trigger && trigger.isConnected) trigger.focus();" in ranges
-    assert "function renderFocusKey()" in ranges
-    assert "function restorePopoverFocus(key)" in ranges
-    assert "const restoreFocusKey = renderFocusKey();" in ranges
-    assert "restorePopoverFocus(restoreFocusKey);" in ranges
-    assert "focusedIso" not in ranges
+    picker = _read("datepicker.js")
+    assert "let _trigger = null;" in picker
+    assert "_trigger = anchor;" in picker
+    assert "anchor.setAttribute('aria-haspopup', 'dialog')" in picker
+    assert "_setExpanded(anchor, true);" in picker
+    assert "_setExpanded(trigger, false);" in picker
+    assert 'data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false"' in _read("modal-ranges.js")
+    assert "if (wasOpen && restoreFocus && trigger && trigger.isConnected) trigger.focus();" in picker
+    assert "function renderFocusKey()" in picker
+    assert "function restorePopoverFocus(key)" in picker
+    assert "const restoreFocusKey = renderFocusKey();" in picker
+    assert "restorePopoverFocus(restoreFocusKey);" in picker
+    assert "focusedIso" not in picker
     # Modal teardown must not pull focus back into a dialog that is closing.
-    assert "_closeDateRangePopover({ restoreFocus: false });" in _read("modal-ranges.js")
+    assert "closeDatePicker({ restoreFocus: false });" in _read("modal-ranges.js")
 
 
 def test_slug_is_injective_and_model_lookup_is_exact(tmp_path):
@@ -245,24 +249,24 @@ def test_date_range_outside_click_dismissal_is_not_one_shot(tmp_path):
     """Regression: `{ once: true }` made the *first* document click consume the
     dismissal handler, so an inside click (status line, month label, empty cell)
     left the popover open to outside clicks until Escape/Apply/Clear."""
-    ranges = _read("modal-ranges.js")
-    assert "export function _dateRangeOutsideClickCloses(popover, target, trigger)" in ranges
-    assert "document.addEventListener('click', _dateRangeClickHandler);" in ranges
-    assert "document.removeEventListener('click', _dateRangeClickHandler);" in ranges
-    assert "once: true" not in ranges, "the dismissal listener must not be one-shot"
+    picker = _read("datepicker.js")
+    assert "export function _dateRangeOutsideClickCloses(popover, target, trigger)" in picker
+    assert "document.addEventListener('click', _outsideClickHandler);" in picker
+    assert "document.removeEventListener('click', _outsideClickHandler);" in picker
+    assert "once: true" not in picker, "the dismissal listener must not be one-shot"
 
     _run_node(tmp_path, r"""
-const R = await import('./modal-ranges.mjs');
+const D = await import('./datepicker.mjs');
 const inside = { id: 'inside' };
 const outside = { id: 'outside' };
 const trigger = { id: 'trigger' };
 const pop = { contains: (t) => t === inside };
-assert.equal(R._dateRangeOutsideClickCloses(pop, inside, trigger), false, 'inside click closed it');
-assert.equal(R._dateRangeOutsideClickCloses(pop, outside, trigger), true, 'outside click did not close it');
-assert.equal(R._dateRangeOutsideClickCloses(pop, trigger, trigger), false, 'trigger click closed it');
-assert.equal(R._dateRangeOutsideClickCloses(null, outside, trigger), false, 'no popover to close');
+assert.equal(D._dateRangeOutsideClickCloses(pop, inside, trigger), false, 'inside click closed it');
+assert.equal(D._dateRangeOutsideClickCloses(pop, outside, trigger), true, 'outside click did not close it');
+assert.equal(D._dateRangeOutsideClickCloses(pop, trigger, trigger), false, 'trigger click closed it');
+assert.equal(D._dateRangeOutsideClickCloses(null, outside, trigger), false, 'no popover to close');
 // Neither judgement consumes the rule: an inside click followed by an outside click closes.
-const decisions = [inside, outside].map(t => R._dateRangeOutsideClickCloses(pop, t, trigger));
+const decisions = [inside, outside].map(t => D._dateRangeOutsideClickCloses(pop, t, trigger));
 assert.deepEqual(decisions, [false, true]);
 console.log('dismissal ok');
 """)
@@ -567,20 +571,25 @@ console.log('history prepend + sort cursor ok');
 
 
 # ── Date-range trigger is a toggle; the modal recovers a missing chart ───────
-# Regression: `_openDateRangePicker` always closed first, so a second trigger
+# Regression: opening the picker always closed first, so a second trigger
 # click closed and re-opened in one event (aria-expanded true→false→true) and
 # dropped a half-made selection. A click on the trigger's own SVG counted as
 # outside, closing the popover it had just opened.
 
 def test_date_range_trigger_toggles_and_never_reopens_in_one_click(tmp_path):
-    ranges = _read("modal-ranges.js")
+    picker = _read("datepicker.js")
     modal = _read("modal.js")
-    assert "export function _toggleDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')" in ranges
-    assert "if (isDateRangePopoverOpen() && _dateRangeTrigger === anchorEl) {" in ranges
-    assert "typeof trigger.contains === 'function' && trigger.contains(target)" in ranges
-    assert "_toggleDateRangePicker(histCustomBtn, dataStartEpoch, 'history')" in modal
-    assert "_toggleDateRangePicker(btn, dataStartEpoch, 'chart')" in modal
-    assert "_openDateRangePicker(" not in modal, "the modal must not bypass the toggle owner"
+    assert "export function toggleDatePicker(options)" in picker
+    assert "if (_popover && _trigger === options?.anchor) {" in picker
+    assert "typeof trigger.contains === 'function' && trigger.contains(target)" in picker
+    assert "_togglePicker(histCustomBtn, dataStartEpoch, 'history')" in modal
+    assert "_togglePicker(btn, dataStartEpoch, 'chart')" in modal
+    assert "toggleDatePicker({" in modal
+    assert "openDatePicker(" not in modal, "the modal must not bypass the toggle owner"
+    # The Apply callback writes through the range owner; the split's import list
+    # must carry it, or the live click throws ReferenceError.
+    ranges_imports = re.search(r"import \{([^}]*)\} from './modal-ranges.js'", modal, re.S).group(1)
+    assert "_applyCustomRange" in ranges_imports
 
     _write_ranges_harness(tmp_path)
     _run_plain_node(tmp_path, r"""
@@ -626,57 +635,58 @@ globalThis.document = {
 globalThis.window = { innerWidth: 1280, innerHeight: 900 };
 globalThis.__fetchChartData = () => Promise.resolve({ buckets: [] });
 
-const R = await import('./modal-ranges.mjs');
+const D = await import('./datepicker.mjs');
 const trigger = makeEl();
 const child = makeEl();          // the trigger's own SVG <rect>
 const inside = makeEl();
 const outside = makeEl();
 trigger.contains = (t) => t === child;
+const opts = (anchor) => ({ anchor, initial: {}, onApply() {} });
 
 // First click opens; aria-expanded tracks it.
-R._toggleDateRangePicker(trigger, null, 'chart');
-assert.equal(R.isDateRangePopoverOpen(), true, 'the first trigger click did not open');
+D.toggleDatePicker(opts(trigger));
+assert.equal(D.isDatePickerOpen(), true, 'the first trigger click did not open');
 assert.equal(trigger.attributes['aria-expanded'], 'true');
 assert.equal(trigger.attributes['aria-haspopup'], 'dialog');
-const pop = R.getDateRangePopover();
+const pop = D.getDatePickerElement();
 assert.ok(pop, 'no popover was created');
 
 // A click on the trigger subtree is inside; a real outside click closes.
-assert.equal(R._dateRangeOutsideClickCloses(pop, child, trigger), false, 'the trigger SVG counted as outside');
-assert.equal(R._dateRangeOutsideClickCloses(pop, outside, trigger), true);
+assert.equal(D._dateRangeOutsideClickCloses(pop, child, trigger), false, 'the trigger SVG counted as outside');
+assert.equal(D._dateRangeOutsideClickCloses(pop, outside, trigger), true);
 pop.contains = (t) => t === inside;
 await new Promise((r) => setTimeout(r, 0));
 assert.equal(listeners.click.length, 1, 'the persistent outside-click listener was not armed');
 listeners.click[0]({ target: child });
-assert.equal(R.isDateRangePopoverOpen(), true, 'a trigger-subtree click closed the popover');
+assert.equal(D.isDatePickerOpen(), true, 'a trigger-subtree click closed the popover');
 listeners.click[0]({ target: outside });
-assert.equal(R.isDateRangePopoverOpen(), false, 'an outside click did not close it');
+assert.equal(D.isDatePickerOpen(), false, 'an outside click did not close it');
 assert.equal(trigger.attributes['aria-expanded'], 'false', 'aria-expanded did not follow the close');
 
 // A second trigger click closes instead of closing and re-opening.
 trigger.focused = false;
-R._toggleDateRangePicker(trigger, null, 'chart');
-assert.equal(R.isDateRangePopoverOpen(), true);
-R._toggleDateRangePicker(trigger, null, 'chart');
-assert.equal(R.isDateRangePopoverOpen(), false, 'the trigger click re-opened the popover');
+D.toggleDatePicker(opts(trigger));
+assert.equal(D.isDatePickerOpen(), true);
+D.toggleDatePicker(opts(trigger));
+assert.equal(D.isDatePickerOpen(), false, 'the trigger click re-opened the popover');
 assert.equal(trigger.attributes['aria-expanded'], 'false');
 assert.equal(trigger.focused, true, 'focus did not return to the trigger');
 
 // Escape closes only the popover and stops before the modal's handler.
 let stopped = false;
-R._toggleDateRangePicker(trigger, null, 'chart');
-R._dateRangeEscHandler({ key: 'Escape', stopPropagation: () => { stopped = true; } });
-assert.equal(R.isDateRangePopoverOpen(), false);
+D.toggleDatePicker(opts(trigger));
+D._datePickerEscHandler({ key: 'Escape', stopPropagation: () => { stopped = true; } });
+assert.equal(D.isDatePickerOpen(), false);
 assert.equal(trigger.attributes['aria-expanded'], 'false');
 assert.equal(stopped, true, 'Escape would also close the whole modal');
 assert.equal(trigger.attributes['aria-expanded'], 'false');
 
 // A different trigger switches the popover rather than only closing it.
 const other = makeEl();
-R._toggleDateRangePicker(other, null, 'history');
-assert.equal(R.isDateRangePopoverOpen(), true, 'a second trigger did not switch the popover');
+D.toggleDatePicker(opts(other));
+assert.equal(D.isDatePickerOpen(), true, 'a second trigger did not switch the popover');
 assert.equal(other.attributes['aria-expanded'], 'true');
-R._closeDateRangePopover();
+D.closeDatePicker();
 assert.equal(other.attributes['aria-expanded'], 'false');
 console.log('date range toggle ok');
 """)
@@ -692,15 +702,22 @@ def test_modal_chart_reinitializes_once_the_loader_is_ready():
     chart = _read("chart.js")
     assert "_pendingBuilds" in chart
     assert "_loadChartJS().then" in chart
-    assert "_pendingBuilds.set(canvasId, { canvasId, buckets, full, view, modelId, size });" in chart
-    assert "promise.then(_flushPendingBuilds" in chart
+    assert ("_pendingBuilds.set(canvasId, {\n"
+            "      canvasId, buckets, full, view, modelId, size,\n"
+            "      gen: _canvasGen.get(canvasId) || 0,\n"
+            "    });") in chart
+    assert "promise.then(() => {" in chart and "_flushPendingBuilds();" in chart
+    assert "promise.then(_flushPendingBuilds" not in chart, (
+        "the replay must run after _vendorReady (both vendor scripts), not on the bare promise"
+    )
     modal = _read("modal.js")
     assert "if (!state.charts['modal-chart'] && _modalBuckets.length > 1)" not in modal, (
         "modal.js still owns a second loader-ready replay"
     )
     assert "initChart('modal-chart', _modalBuckets, true, view, '', false);" not in modal
-    # Dead imports the linker flagged: neither is used by this module.
-    assert "_applyCustomRange" not in modal
+    # Dead import the linker flagged: the modal logs through the modules it
+    # calls, not directly. (_applyCustomRange is now live: the date picker's
+    # Apply callback owns that write.)
     assert "logError" not in modal
 
 
@@ -736,7 +753,7 @@ export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const chevronSVG = () => '';
 export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
 export const setClass = () => {};
-export const setText = () => {};
+export const setText = (el, v) => { if (el) el.textContent = v; };
 """,
     "format.mjs": """
 const s = (v) => String(v ?? '');
@@ -1180,7 +1197,19 @@ globalThis.document = {
   body: { classList: makeClassList(), appendChild() {} },
   activeElement: null,
 };
-globalThis.window = { innerWidth: 1280, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+const helpMqHandlers = [];
+globalThis.__setViewport = (w) => {
+  globalThis.window.innerWidth = w;
+  for (const h of helpMqHandlers) h({ matches: w < 640 });
+};
+globalThis.window = {
+  innerWidth: 1280, addEventListener() {},
+  matchMedia: () => ({
+    get matches() { return globalThis.window.innerWidth < 640; },
+    addEventListener(t, h) { if (t === 'change') helpMqHandlers.push(h); },
+    removeEventListener() {},
+  }),
+};
 Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
 globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
 """
@@ -1453,6 +1482,7 @@ export const LS = {};
     "utils.mjs": """
 export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
 export const esc = (v) => String(v ?? '');
+export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
 export const HELP = { customDateRange: 'Select a custom date range.' };
 export const logWarn = () => {}; export const logDebug = () => {}; export const logTag = (...a) => a.join(' ');
 export const collapsibleHTML = () => ''; export const toggleCollapsible = () => true;
@@ -1476,7 +1506,7 @@ export const metricCellHTML = () => ''; export const moeDetail = () => '';
     "chart.mjs": """
 export const _loadChartJS = () => Promise.resolve(); export const initChart = () => {}; export const updateChartView = () => {};
 export const CHART_VIEWS = []; export const clearModelChartCache = () => {}; export const chartPhHTML = () => '';
-export const reportChartLoadFailure = () => {};
+export const reportChartLoadFailure = () => {}; export const cancelPendingChart = () => {};
 """,
     "dom.mjs": """
 export const cardBadges = () => ''; export const reliableIndicator = () => ''; export const modalCheckLineHTML = () => '';
@@ -1492,18 +1522,23 @@ export const HISTORY_PAGE_SIZE = 50;
     "modal-ranges.mjs": """
 export const _sinceForRange = () => null; export const _rangeLabel = () => ''; export const _updateRangeUI = () => {};
 export const _rangePillsHTML = () => ''; export const _applyChartRange = () => {}; export const _applyHistRange = () => {};
+export const _applyCustomRange = () => {};
 export const _fetchForRange = () => {}; export const _fetchHealthForRange = () => {}; export const _updateChartViewUI = () => {};
-export const _toggleDateRangePicker = () => {}; export const _isRangeEligible = () => true;
-export const _isHistoryRangeEligible = () => true; export const isDateRangePopoverOpen = () => false;
-export const getDateRangePopover = () => null;
+export const _isRangeEligible = () => true;
+export const _isHistoryRangeEligible = () => true;
 export const setHistFetchFn = () => {}; export const setModalBucketsFn = () => {}; export const setModalInfoHTMLFn = () => {};
 export const setOpenModelKey = () => {}; export const setHealthBuckets = () => {};
 export const getHealthBuckets = () => null; export const getHistSince = () => null; export const getHistUntil = () => null;
-export const getChartSince = () => null; export const getTimeRange = () => '1h';
+export const getChartSince = () => null; export const getChartUntil = () => null; export const getTimeRange = () => '1h';
 export const resetRangeState = () => {}; export const initRangeStateForOpen = () => ({ histRangeKey: '1h' });
 export const defaultRangeKeys = () => ({});
 export const resolveRangeKey = (key) => key;
 export const _histAllControlHTML = () => '';
+export const _updateHistRangeLabel = () => {};
+""",
+    "datepicker.mjs": """
+export const toggleDatePicker = () => {}; export const isDatePickerOpen = () => false;
+export const getDatePickerElement = () => null;
 """,
     "modal-history.mjs": """
 export const _historyRowsHTML = () => ''; export const _renderSortedData = () => {}; export const _bindSortHeaders = () => {};
@@ -1517,7 +1552,7 @@ export const getBenchmarkHistory = () => []; export const getHealthTableRows = (
 """,
 }
 
-_MODAL_TARGETS = ("state", "utils", "format", "chart", "dom", "api", "tooltips", "modal-ranges", "modal-history")
+_MODAL_TARGETS = ("state", "utils", "format", "chart", "dom", "api", "tooltips", "modal-ranges", "datepicker", "modal-history")
 
 
 def _write_modal_harness(tmp_path) -> None:
@@ -1608,6 +1643,8 @@ def _write_modal_audit_harness(tmp_path) -> None:
     src = _read("modal.js").replace("'./state.js'", "'./state.mjs'")
     for target in ("format", "chart", "dom", "api", "tooltips", "modal-ranges", "modal-history"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    # The picker uses the real module and the real utils chain, like state.js.
+    (tmp_path / "datepicker.js").write_text(_read("datepicker.js"), encoding="utf-8")
     (tmp_path / "modal.mjs").write_text(src, encoding="utf-8")
 
 
@@ -1730,7 +1767,7 @@ console.log('history keyboard controls ok');
 def test_every_modal_button_has_an_accessible_name(tmp_path):
     """The two icon-only date-range buttons announced nothing but their SVG."""
     failures = []
-    for name in ("modal.js", "modal-ranges.js"):
+    for name in ("modal.js", "modal-ranges.js", "datepicker.js"):
         source = _read(name)
         for tag_attrs, body in re.findall(r"<button\b([^>]*)>(.*?)</button>", source, re.S):
             if re.search(r'aria-label="[^"]+"', tag_attrs) or "aria-labelledby=" in tag_attrs:
@@ -1902,9 +1939,22 @@ globalThis.document = {
   body: { classList: makeClassList(), appendChild() {} },
   activeElement: null,
 };
+const mqHandlers = [];
+const setViewport = (w) => {
+  globalThis.window.innerWidth = w;
+  for (const h of mqHandlers) h({ matches: w < 640 });
+};
+globalThis.__setViewport = setViewport;
 globalThis.window = {
   innerWidth: 360, addEventListener() {}, removeEventListener() {},
-  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  // The compact read is matchMedia-backed, so the double must answer from the
+  // viewport the test sets rather than a fixed desktop answer, and expose the
+  // change listener so a crossing can be fired the way a browser fires it.
+  matchMedia: () => ({
+    get matches() { return globalThis.window.innerWidth < 640; },
+    addEventListener(t, h) { if (t === 'change') mqHandlers.push(h); },
+    removeEventListener() {},
+  }),
 };
 Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
 const store = new Map();
@@ -2029,9 +2079,16 @@ def _write_archived_harness(tmp_path) -> None:
 
 def test_archived_projection_reaches_the_registry_and_counts(tmp_path):
     state_src = _read("state.js")
+    assert "export function applyArchivedProjection(models)" in state_src
     assert "entry.archived = true" in state_src
     assert "delete entry.archived" in state_src
-    assert "_reconcileProviderSummaries(metrics)" in state_src
+    assert "m.status = 'unknown';" in state_src
+    assert "delete m.degraded_source;" in state_src
+    assert "applyArchivedProjection(archived)" in state_src, "setMetrics must use the one projection"
+    assert "_reconcileProviderSummaries" not in state_src, (
+        "the zero-live rule must live in recalcCounts (one owner), not a payload-absence helper"
+    )
+    assert "if (!entries.length && state.models.some(e => e.provider === provider)) {" in state_src
     assert "entry.archived" in _read("filter.js"), "the Archived filter must read the registry projection"
     assert '${archivedCount} archived' in _read("dom.js"), "the provider header must label an archived count"
 
@@ -2183,7 +2240,7 @@ console.log('newer audit epoch ok');
 def test_history_and_modal_rebuilds_preserve_keyboard_focus(tmp_path):
     utils = _read("utils.js")
     assert "export function focusKeyOf(el)" in utils
-    assert "export function withPreservedFocus(root, render)" in utils
+    assert "export function withPreservedFocus(root, render, fallback = null)" in utils
     assert "el.closest('[data-focus-key]')" in utils
     assert "[...root.querySelectorAll('[data-focus-key]')]" in utils
 
@@ -2256,7 +2313,7 @@ def test_every_filter_toggle_announces_aria_pressed():
     checks = {
         "status": ('aria-pressed="${isActive}"', "btn.setAttribute('aria-pressed', String(active));"),
         "score tabs": ('aria-pressed="${i === _activeScoreTab}"', "tab.setAttribute('aria-pressed', String(i === _activeScoreTab));"),
-        "score ranges": ('data-score="${d.key}" class="${classes}" aria-pressed="${isActive}"', "btn.setAttribute('aria-pressed', String(isActive));"),
+        "score ranges": ('data-score="${d.key}" data-focus-key="score-range:${d.key}" class="${classes}" aria-pressed="${isActive}"', "btn.setAttribute('aria-pressed', String(isActive));"),
         "capabilities": ("btn.setAttribute('aria-pressed', String(on));",),
         "context/parameter": ("btn.setAttribute('aria-pressed', String(active));",),
     }
@@ -2366,3 +2423,892 @@ def test_notification_item_focus_ring_is_independent_of_unread_tint():
     # Room for a 2 px ring + 2 px offset inside the scrolling list.
     list_rule = re.search(r"\.notif-dropdown-list \{([^}]*)\}", html)
     assert list_rule and "padding: 4px 6px" in list_rule.group(1)
+
+
+# ── A5-1: a history response that wins the race renders into a real slot ────
+# Regression: `openModal` captured `_activeHistory()` before the deferred slot
+# existed and rendered that captured list one frame later. A response arriving
+# first wrote into a missing `#history-grid` (setHTML is a no-op for null) and
+# the frame then rendered the captured empty list, so the table stayed blank and
+# the "Earlier records exist" notice never appeared until a sort click.
+
+_MODAL_RUNTIME_STUBS = {
+    "state.mjs": """
+export const state = {
+  charts: {}, metrics: {}, _modelMap: {}, models: [],
+  timeRanges: [], timeRangeDefaults: {},
+  providerLogos: {}, providerUrls: {}, providerTitles: {},
+  colorThresholds: { tiers: [] }, auditEnabled: false,
+  _backendDown: false, clientRTT: null,
+};
+export const LS = {
+  CHART_VIEW: 'mw_chart_view', CHART_RANGE: 'mw_chart_range',
+  CHART_SINCE: 'mw_chart_since', CHART_UNTIL: 'mw_chart_until',
+  HIST_RANGE: 'mw_hist_range', HIST_SINCE: 'mw_hist_since', HIST_UNTIL: 'mw_hist_until',
+  TABLE_COLS: 'mw_table_cols', ACC_COLLAPSED: 'mw_acc_collapsed',
+};
+""",
+    "format.mjs": """
+const s = (v) => String(v ?? '');
+export const _tierColor = () => ''; export const tpsColor = () => ''; export const ttftColor = () => '';
+export const uptimeColor = () => ''; export const p99ItlColor = () => ''; export const tailColor = () => '';
+export const batchingColor = () => ''; export const stallColor = () => '';
+export const fmtNum = s; export const fmtTps = s; export const fmtTTFT = s; export const fmtUptime = s;
+export const fmtTail = s; export const fmtBatching = s; export const fmtLatency = s;
+export const fmtCritical = (m, v, t) => t;
+export const fmtMsCompact = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
+export const fmtEventTime = s; export const timeAgo = s;
+export const STATUS_TEXT = { online: '', degraded: '', error: '' };
+export const recordErrorText = () => ''; export const degradedDescHTML = () => '';
+export const metricCellHTML = () => ''; export const moeDetail = () => '';
+""",
+    "tooltips.mjs": "export const registerTip = () => {}; export const registerTextTip = () => {}; export const clearTips = () => {};\n",
+    "chart.mjs": """
+export const _loadChartJS = () => Promise.resolve();
+export const initChart = () => {};
+export const updateChartView = () => false;
+export const CHART_VIEWS = [];
+export const clearModelChartCache = () => {};
+export const chartPhHTML = () => '';
+export const reportChartLoadFailure = () => {};
+export const cancelPendingChart = () => {};
+export const _transformModalBuckets = (b) => b;
+export const _calculateBuckets = () => 10;
+""",
+    "dom.mjs": """
+export const cardBadges = () => ''; export const reliableIndicator = () => '';
+export const modalCheckLineHTML = () => ''; export const providerName = (p) => '<span>' + p + '</span>';
+export const _statusMessage = () => ''; export const _eventTimestamp = () => null;
+export const _healthErrorIfNewer = () => null; export const statusDecorState = () => ({ isD: false });
+export const applyStatusDecor = () => {};
+""",
+    "api.mjs": """
+export const api = () => Promise.resolve(null);
+export const fetchModelInfoDetail = () => Promise.resolve(null);
+export const fetchChartData = () => Promise.resolve(null);
+export const fetchHistory = (...a) => globalThis.__fetchHistory(...a);
+export const HISTORY_PAGE_SIZE = 50;
+""",
+}
+
+
+def _write_modal_runtime_harness(tmp_path) -> None:
+    """Real modal.js + modal-history.js + modal-ranges.js + utils.js.
+
+    Everything else is a leaf stub, which is what the DOM-harness pattern needs:
+    the race, the focus owner, and the accordion writer all live in the real
+    modules.
+    """
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _MODAL_RUNTIME_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    ranges = _read("modal-ranges.js")
+    for target in ("state", "utils", "api", "chart"):
+        ranges = ranges.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    ranges = ranges.replace("'./datepicker.js'", "'./datepicker.mjs'")
+    (tmp_path / "modal-ranges.mjs").write_text(ranges, encoding="utf-8")
+    picker = _read("datepicker.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "datepicker.mjs").write_text(picker, encoding="utf-8")
+    history = _read("modal-history.js")
+    for target in ("state", "utils", "format", "tooltips"):
+        history = history.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    history = history.replace("'./api.js'", "'./stubs/api.mjs'")
+    history = history.replace("'./modal-ranges.js'", "'./modal-ranges.mjs'")
+    (tmp_path / "modal-history.mjs").write_text(history, encoding="utf-8")
+    modal = _read("modal.js")
+    for target in ("state", "utils", "format", "chart", "dom", "api", "tooltips"):
+        modal = modal.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    modal = modal.replace("'./modal-ranges.js'", "'./modal-ranges.mjs'")
+    modal = modal.replace("'./datepicker.js'", "'./datepicker.mjs'")
+    modal = modal.replace("'./modal-history.js'", "'./modal-history.mjs'")
+    (tmp_path / "modal.mjs").write_text(modal, encoding="utf-8")
+
+
+_MODAL_DOM_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const byId = new Map();
+const frames = [];
+const focusNodes = () => [...(byId.get('history-grid')?._nodes || []),
+                          ...(byId.get('history-accordion')?._nodes || [])];
+function makeEl(id) {
+  const el = {
+    id, _html: '', _nodes: [], textContent: '', title: '', hidden: false, disabled: false,
+    dataset: {}, style: {}, isConnected: true,
+    classList: (() => {
+      const s = new Set();
+      return { add: (c) => s.add(c), remove: (c) => s.delete(c),
+               toggle: (c, on) => (on === undefined ? (s.has(c) ? s.delete(c) : s.add(c)) : (on ? s.add(c) : s.delete(c))),
+               contains: (c) => s.has(c) };
+    })(),
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+    getAttribute() { return null; }, focus() { document.activeElement = el; },
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    closest() { return null; }, appendChild() {},
+    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0, bottom: 0 }; },
+  };
+  const register = (html) => {
+    for (const m of String(html).matchAll(/id="([^"]+)"/g)) {
+      if (!byId.has(m[1])) byId.set(m[1], makeEl(m[1]));
+    }
+  };
+  const parseFocusKeys = (html) => {
+    for (const n of el._nodes) n.isConnected = false;
+    el._nodes = [...String(html).matchAll(/data-focus-key="([^"]+)"/g)].map((m) => {
+      const node = {
+        key: m[1], isConnected: true,
+        getAttribute(n) { return n === 'data-focus-key' ? node.key : null; },
+        closest(sel) { return sel === '[data-focus-key]' ? node : null; },
+        focus() { document.activeElement = node; },
+        querySelector() { return null; },
+        addEventListener() {},
+        classList: { add() {}, remove() {}, toggle() {} },
+      };
+      return node;
+    });
+  };
+  Object.defineProperty(el, 'innerHTML', {
+    get() { return el._html; },
+    set(html) { el._html = String(html); register(el._html); parseFocusKeys(el._html); },
+  });
+  Object.defineProperty(el, 'outerHTML', {
+    get() { return el._html; },
+    set(html) { el._html = String(html); el.isConnected = false; register(el._html); },
+  });
+  return el;
+}
+for (const id of ['modal', 'modal-body', 'modal-scroll', 'modal-title', 'modal-chk', 'modal-badges', 'modal-decor', 'modal-close']) {
+  byId.set(id, makeEl(id));
+}
+const modal = byId.get('modal');
+modal.contains = (node) => focusNodes().includes(node);
+modal.querySelectorAll = (sel) => {
+  if (sel === '[data-focus-key]') return focusNodes();
+  if (sel.includes('row:acc:')) {
+    return (byId.get('history-accordion')?._nodes || []).filter((n) => n.key.startsWith('row:acc:'));
+  }
+  return [];
+};
+modal.querySelector = (sel) => {
+  if (sel.includes('data-sort="time"')) return focusNodes().find((n) => n.key === 'sort:time') || null;
+  if (sel.includes('row:acc:')) return focusNodes().filter((n) => n.key.startsWith('row:acc:')).pop() || null;
+  return null;
+};
+globalThis.document = {
+  activeElement: null,
+  addEventListener() {}, removeEventListener() {},
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: () => null, querySelectorAll: () => [],
+  createElement: () => makeEl('tmp'),
+  body: { appendChild() {} },
+};
+globalThis.window = {
+  innerWidth: 1280, __APP_NAME__: 'test', __LOG_LEVEL__: 0,
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+};
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.HTMLElement = class HTMLElement {};
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+  clear: () => store.clear(),
+};
+globalThis.requestAnimationFrame = (cb) => { frames.push(cb); return frames.length; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setTimeout = (cb) => { cb(); return 0; };
+const flushFrames = () => { let guard = 0; while (frames.length && guard++ < 20) frames.shift()(); };
+const tick = () => new Promise((r) => setImmediate(r));
+globalThis.__byId = byId;
+globalThis.__flushFrames = flushFrames;
+globalThis.__tick = tick;
+
+const NOW = Math.floor(Date.now() / 1000);
+const row = (i, tps) => ({
+  row_id: String(20000 + i), ts_epoch: NOW - 10 * 86400 + i,
+  timestamp: new Date((NOW - 10 * 86400 + i) * 1000).toISOString(),
+  success: true, available: true, degraded: false,
+  tps, ttft_ms: 7000 + i, raw_p99_itl_ms: 20, stall_count: 0,
+  chunk_token_ratio: 1.1, effective_itl_tail_ratio: 1.5, network_jitter_ms: 1,
+});
+globalThis.__calls = [];
+globalThis.__benchRows = [row(1, 4242), row(2, 4243)];
+globalThis.__healthRows = [row(3, 5252)];
+globalThis.__fetchHistory = (modelId, before, limit, testType) => {
+  globalThis.__calls.push({ modelId, before, limit, testType });
+  const rows = testType === 'health' ? globalThis.__healthRows : globalThis.__benchRows;
+  const history = before == null ? rows : globalThis.__nextPage || [];
+  return Promise.resolve({ history, has_more: before == null ? !!globalThis.__hasMore : false });
+};
+
+const S = await import('./stubs/state.mjs');
+S.state.timeRanges = [{ key: '3d', seconds: 259200 }, { key: 'max', seconds: null }];
+S.state.timeRangeDefaults = { chart: '3d', chart_mobile: '3d', history: '3d', history_mobile: '3d' };
+const entry = { id: 'P::m', provider: 'P', model_id: 'm', name: 'M' };
+S.state.models = [entry];
+S.state._modelMap = { 'P::m': entry };
+S.state.metrics = {
+  'P::m': {
+    status: 'online', available_ranges: ['3d', 'max'], history_ranges: ['3d', 'max'],
+    data_start_epoch: NOW - 30 * 86400,
+    last_test: { tps: 42, ttft_ms: 300, success: true, available: true },
+  },
+};
+const M = await import('./modal.mjs');
+const H = await import('./modal-history.mjs');
+"""
+
+
+def test_fast_history_response_renders_once_the_slot_exists(tmp_path):
+    """The response wins the race: rows and the window notice, one GET."""
+    _write_modal_runtime_harness(tmp_path)
+    _run_plain_node(tmp_path, _MODAL_DOM_PRELUDE + r"""
+M.openModal('P::m');
+await tick();
+assert.equal(globalThis.__byId.has('history-grid'), false,
+  'the fixture no longer represents the race: the grid existed before the frame');
+assert.equal(globalThis.__calls.length, 1, 'the open did not issue exactly one history GET');
+assert.equal(globalThis.__calls[0].testType, 'benchmark');
+
+globalThis.__flushFrames();
+const grid = globalThis.__byId.get('history-grid');
+assert.ok(grid, 'the deferred slot never created #history-grid');
+// The slot markup is the first frame's table; a real browser parses it into
+// #history-grid's children, which this DOM stub does not model.
+const slotHtml = globalThis.__byId.get('modal-deferred')._html;
+assert.ok(slotHtml.includes('4242') && slotHtml.includes('4243'),
+  'the rows that arrived first were not rendered: ' + slotHtml.slice(0, 400));
+assert.ok(slotHtml.includes('<tbody>'), 'the table body was not rebuilt');
+const notice = globalThis.__byId.get('hist-window-notice');
+assert.ok(notice, 'the notice slot is missing');
+assert.equal(notice.hidden, false, 'the "earlier records" notice stayed hidden');
+assert.ok(notice.innerHTML.includes('Earlier records exist'), notice.innerHTML);
+assert.equal(globalThis.__calls.length, 1, 'the fix added a second history GET');
+console.log('fast history ok');
+""")
+
+
+def test_fast_history_response_renders_the_health_list_too(tmp_path):
+    """The same ordering with the health tab's list: the frame must read live
+    `_activeHistory()`, not a pre-slot capture of the benchmark list."""
+    _write_modal_runtime_harness(tmp_path)
+    _run_plain_node(tmp_path, _MODAL_DOM_PRELUDE + r"""
+M.openModal('P::m');
+// The health activation lands before the first frame, exactly like a benchmark
+// response that wins the race (both writes precede the slot build).
+H._setHistoryTab('health');
+H._fetchInitialHistory('P::m');
+await tick();
+assert.equal(globalThis.__byId.has('history-grid'), false);
+assert.equal(globalThis.__calls.length, 2, 'one GET per tab activation');
+
+globalThis.__flushFrames();
+const slotHtml = globalThis.__byId.get('modal-deferred')._html;
+assert.ok(slotHtml.includes('7003'), 'the health rows did not render: ' + slotHtml.slice(0, 400));
+assert.ok(!slotHtml.includes('4242'), 'the benchmark list was rendered under the health tab');
+const notice = globalThis.__byId.get('hist-window-notice');
+assert.equal(notice.hidden, false, 'the health window notice stayed hidden');
+assert.ok(globalThis.__calls[1].testType === 'health');
+console.log('fast health history ok');
+""")
+
+
+# ── A5-5: the final Load more page keeps focus inside the dialog ────────────
+# Regression: the last page removes the focused Load more control, so
+# `withPreservedFocus` found no replacement and focus fell to <body> while the
+# modal stayed open. The render call site now names a surface-local survivor.
+
+def test_final_load_more_page_keeps_focus_inside_the_modal(tmp_path):
+    _write_modal_runtime_harness(tmp_path)
+    _run_plain_node(tmp_path, _MODAL_DOM_PRELUDE + r"""
+globalThis.__hasMore = true;
+M.openModal('P::m');
+globalThis.__flushFrames();
+// Any later render (a sort click, a refresh) writes the table itself; that is
+// where the Load more control lives.
+H._fetchInitialHistory('P::m');
+await tick();
+const grid = globalThis.__byId.get('history-grid');
+const load = grid._nodes.find((n) => n.key === 'load:table');
+assert.ok(load, 'the first page did not offer Load more');
+load.focus();
+assert.equal(globalThis.document.activeElement, load);
+
+// The final page has no cursor, so the control disappears.
+globalThis.__nextPage = [row(9, 4343)];
+H._loadMoreHistory();
+await tick();
+assert.equal(grid._nodes.some((n) => n.key === 'load:table'), false, 'the final page kept Load more');
+const active = globalThis.document.activeElement;
+assert.ok(active, 'focus was dropped to <body>');
+assert.notEqual(active, load, 'focus stayed on a detached node');
+assert.equal(active.isConnected, true, 'focus landed on a detached node');
+assert.ok(globalThis.__byId.get('modal').contains(active), 'focus left the open dialog');
+assert.equal(active.key, 'sort:time', 'the fallback is not the table-local survivor');
+console.log('load more focus ok');
+""")
+
+
+def test_final_accordion_page_keeps_focus_inside_the_modal(tmp_path):
+    """The mobile surface's Load more key is `load:acc`; its survivor is the
+    last appended row, which is where the user was reading."""
+    _write_modal_runtime_harness(tmp_path)
+    _run_plain_node(tmp_path, _MODAL_DOM_PRELUDE + r"""
+globalThis.__hasMore = true;
+M.openModal('P::m');
+globalThis.__flushFrames();
+H._fetchInitialHistory('P::m');
+await tick();
+const acc = globalThis.__byId.get('history-accordion');
+const load = acc._nodes.find((n) => n.key === 'load:acc');
+assert.ok(load, 'the accordion did not offer Load more');
+load.focus();
+
+globalThis.__nextPage = [row(10, 4444)];
+H._loadMoreHistory();
+await tick();
+assert.equal(acc._nodes.some((n) => n.key === 'load:acc'), false);
+const active = globalThis.document.activeElement;
+assert.ok(active, 'focus was dropped to <body>');
+assert.equal(active.isConnected, true);
+assert.ok(globalThis.__byId.get('modal').contains(active), 'focus left the open dialog');
+assert.ok(active.key.startsWith('row:acc:'), 'the accordion fallback is not a row: ' + active.key);
+assert.ok(active.key.endsWith('20010'), 'the fallback is not the page that was just appended: ' + active.key);
+console.log('accordion load more focus ok');
+""")
+
+
+# ── A5-6: accordion expansion is a render input, not DOM state ──────────────
+# Regression: `_accordionItems` always wrote aria-expanded="false" and a hidden
+# detail; the click handler only mutated the DOM. A live result re-rendered the
+# accordion and collapsed every open row.
+
+def test_accordion_expansion_survives_a_live_refresh(tmp_path):
+    _write_modal_runtime_harness(tmp_path)
+    _run_plain_node(tmp_path, _MODAL_DOM_PRELUDE + r"""
+const detail = { hidden: true, classList: {
+  toggle(c, on) { if (c !== 'hidden') return; detail.hidden = on === undefined ? !detail.hidden : on; },
+} };
+const btn = {
+  dataset: { accKey: '20005' }, attrs: { 'aria-expanded': 'false' },
+  handlers: {},
+  getAttribute(n) { return this.attrs[n]; },
+  setAttribute(n, v) { this.attrs[n] = v; },
+  addEventListener(t, h) { this.handlers[t] = h; },
+  nextElementSibling: detail,
+  querySelector() { return null; },
+};
+document.querySelectorAll = (sel) => (sel === '[data-acc-toggle]' ? [btn] : []);
+H._bindAccordionToggles();
+btn.handlers.click();
+assert.equal(btn.attrs['aria-expanded'], 'true');
+assert.equal(detail.hidden, false);
+
+// The render input remembers it: a rebuilt accordion (a live result) reads the
+// same key and keeps the row open.
+const rows = [{ row_id: '20005', ts_epoch: 1800000000, timestamp: '2027-01-15T00:00:00.000Z',
+  success: false, available: true, error: 'HTTP 500' }];
+const html = H._accordionItems(rows);
+assert.ok(html.includes('data-focus-key="row:acc:20005"'));
+assert.ok(html.includes('aria-expanded="true"'), 'the rebuilt row is collapsed: ' + html);
+assert.ok(!/data-acc-detail/.test(html) || !html.includes('hidden px-2'), 'the detail was hidden on rebuild');
+
+// A fresh open starts collapsed.
+H.resetHistoryForOpen();
+const fresh = H._accordionItems(rows);
+assert.ok(fresh.includes('aria-expanded="false"'), 'a fresh open inherited the previous expansion: ' + fresh);
+console.log('accordion state ok');
+""")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Round 8 A6 — viewport ownership, focus landings, and exposed semantics
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+# ── A6-01/N2: an open overlay re-applies its mode on a breakpoint crossing ──
+
+def test_breakpoint_crossing_reapplies_notification_panel_mode(tmp_path):
+    """The sheet/popover choice was a snapshot of window.innerWidth at open:
+    a desktop->compact crossing left desktop coordinates on a full-width sheet
+    (x = -96) and a compact->desktop crossing left the full-page scrim behind a
+    380 px popover. The mode must follow the viewport while the panel is open."""
+    notif = _read("notifications.js")
+    assert "watchBreakpoint(() => _applyNotifPanelMode())" in notif
+    assert "function _applyNotifPanelMode()" in notif
+    assert "setBodyLock(_NOTIF_LOCK_OWNER, isSheet);" in notif
+
+    _write_notif_harness(tmp_path)
+    _run_plain_node(tmp_path, _NOTIF_PRELUDE + r"""
+const N = await import('./notifications.mjs');
+N.initNotifSystem();
+
+globalThis.__setViewport(1280);
+fire(notifyBtn, 'click');
+assert.ok(panel.classList.contains('open'), 'the bell did not open the panel');
+assert.equal(backdrop.classList.contains('open'), false, 'the desktop popover showed the sheet scrim');
+assert.equal(panel.getAttribute('aria-modal'), null, 'the desktop popover was marked modal');
+assert.ok(panel.style.top, 'the desktop popover was not anchored to its trigger');
+assert.equal(document.body.classList.contains('overflow-hidden'), false,
+  'the desktop popover locked the page');
+
+// Desktop -> compact: the sheet owns the box, the scrim, modality and the lock.
+globalThis.__setViewport(375);
+assert.equal(backdrop.classList.contains('open'), true, 'the compact sheet has no scrim');
+assert.equal(panel.getAttribute('aria-modal'), 'true', 'the compact sheet is not modal');
+assert.equal(panel.style.top, '', 'the compact sheet kept a desktop top coordinate');
+assert.equal(panel.style.right, '', 'the compact sheet kept a desktop right coordinate');
+assert.equal(document.body.classList.contains('overflow-hidden'), true,
+  'the compact sheet does not lock the page');
+
+// Compact -> desktop: every compact-only property is removed again.
+globalThis.__setViewport(1280);
+assert.equal(backdrop.classList.contains('open'), false, 'a full-page scrim survived the crossing');
+assert.equal(panel.getAttribute('aria-modal'), null, 'aria-modal survived the crossing');
+assert.ok(panel.style.top, 'the popover did not regain its anchor');
+assert.equal(document.body.classList.contains('overflow-hidden'), false,
+  'the page stayed locked under a popover');
+
+N.closeNotifPanel();
+assert.equal(document.body.classList.contains('overflow-hidden'), false,
+  'a closed panel left the page locked');
+console.log('notif breakpoint mode ok');
+""")
+
+
+def test_breakpoint_crossing_reapplies_help_scrim_mode(tmp_path):
+    """The help backdrop was shown only when innerWidth < BP_SM at open time."""
+    help = _read("help.js")
+    assert "watchBreakpoint(() => _applyHelpScrimMode())" in help
+    assert "function _applyHelpScrimMode()" in help
+
+    _write_help_harness(tmp_path)
+    _run_plain_node(tmp_path, _HELP_PRELUDE + r"""
+const H = await import('./help.mjs');
+H.initHelpPanel();
+globalThis.__setViewport(1280);
+fire(helpBtn, 'click');
+assert.equal(H.isHelpPanelOpen(), true);
+assert.equal(backdrop.classList.contains('open'), false, 'the desktop panel showed the scrim');
+
+globalThis.__setViewport(375);
+assert.equal(backdrop.classList.contains('open'), true, 'the compact sheet has no scrim');
+assert.equal(document.body.classList.contains('overflow-hidden'), true);
+
+globalThis.__setViewport(1280);
+assert.equal(backdrop.classList.contains('open'), false, 'a full-page scrim survived the crossing');
+assert.equal(document.body.classList.contains('overflow-hidden'), true,
+  'the open panel lost its body lock');
+H.closeHelpPanel();
+assert.equal(document.body.classList.contains('overflow-hidden'), false,
+  'a closed help panel left the page locked');
+console.log('help breakpoint scrim ok');
+""")
+
+
+# ── A6-04/15/17/N1: one body-lock owner and one containment rule ────────────
+
+_BODY_LOCK_HARNESS = r"""
+import assert from 'node:assert/strict';
+const classes = new Set();
+globalThis.window = { addEventListener() {}, removeEventListener() {} };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {},
+  body: { classList: {
+    toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
+    contains(name) { return classes.has(name); },
+  } },
+};
+const U = await import('./utils.js');
+
+U.setBodyLock('notif-panel', true);
+assert.equal(classes.has('overflow-hidden'), true, 'opening a sheet did not lock the page');
+U.setBodyLock('help-panel', true);
+U.setBodyLock('notif-panel', false);
+assert.equal(classes.has('overflow-hidden'), true,
+  'closing one overlay unlocked the page under another open overlay');
+U.setBodyLock('help-panel', false);
+assert.equal(classes.has('overflow-hidden'), false, 'the last close did not unlock the page');
+console.log('body lock ownership ok');
+"""
+
+
+def test_body_lock_is_owned_by_every_open_overlay(tmp_path):
+    (tmp_path / "utils.js").write_text(_read("utils.js"), encoding="utf-8")
+    _run_plain_node(tmp_path, _BODY_LOCK_HARNESS)
+
+
+_CONTAINMENT_HARNESS = r"""
+import assert from 'node:assert/strict';
+const target = { isConnected: true, focused: false, focus() { this.focused = true; } };
+const inside = { id: 'inside' };
+const scope = { contains: (node) => node === inside };
+globalThis.window = { addEventListener() {}, removeEventListener() {} };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.document = { activeElement: inside, addEventListener() {}, removeEventListener() {} };
+const U = await import('./utils.js');
+
+assert.equal(U.restoreFocusIfInside(scope, target), true, 'focus inside was not restored');
+assert.equal(target.focused, true);
+
+// An outside click already moved focus to the control the user chose.
+target.focused = false;
+document.activeElement = { id: 'outside' };
+assert.equal(U.restoreFocusIfInside(scope, target), false, 'focus was stolen from an outside control');
+assert.equal(target.focused, false);
+
+// The opener may have been removed while the overlay was open.
+document.activeElement = inside;
+const gone = { isConnected: false, focus() { throw new Error('focused a detached opener'); } };
+assert.equal(U.restoreFocusIfInside(scope, gone), false, 'a detached opener was focused');
+
+// A double without isConnected is still a live element.
+const stub = { focus() { this.focused = true; } };
+document.activeElement = inside;
+assert.equal(U.restoreFocusIfInside(scope, stub), true, 'a stub opener was treated as detached');
+console.log('containment restore ok');
+"""
+
+
+def test_focus_restore_uses_containment_not_call_site_flags(tmp_path):
+    notif = _read("notifications.js")
+    help = _read("help.js")
+    filt = _read("filter.js")
+    assert "restoreFocusIfInside(panel, trigger);" in notif
+    assert "restoreFocusIfInside(panel, btn);" in help
+    assert "restoreFocusIfInside(el, trigger);" in filt
+    # The chip and clear paths land somewhere named instead of <body>.
+    assert "function _focusResults()" in filt
+    assert "_focusResults();" in filt
+    assert "after[idx] || after[idx - 1]" in filt
+    assert "chip.dataset.clear" in filt and "_clearChipType(chip.dataset.clear, chip)" in filt
+    (tmp_path / "utils.js").write_text(_read("utils.js"), encoding="utf-8")
+    _run_plain_node(tmp_path, _CONTAINMENT_HARNESS)
+
+
+# ── A6-05: one persistent bulk collapse control ─────────────────────────────
+
+def test_provider_bulk_toggle_is_one_persistent_control(tmp_path):
+    """The three innerHTML branches destroyed the focused button and replaced
+    'Collapse all' with 'Expand all' (or two buttons) on every mixed state."""
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+
+const attrsFor = () => {
+  const attrs = {};
+  return { attrs, setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return k in attrs ? attrs[k] : null; } };
+};
+const makeToggle = (slugId) => {
+  const a = attrsFor();
+  return { dataset: {}, setAttribute: a.setAttribute, getAttribute: (k) => (k === 'aria-controls' ? `content-${slugId}` : a.getAttribute(k)) };
+};
+const btnA = makeToggle('a');
+const btnB = makeToggle('b');
+const section = (slugId, btn) => ({
+  dataset: { providerSlug: slugId },
+  querySelector: (sel) => (sel === '.provider-toggle' ? btn : null),
+});
+const fakeSections = [section('a', btnA), section('b', btnB)];
+
+let bulk = null;
+const togglesEl = {
+  appendChild(el) { bulk = el; },
+  querySelector(sel) { return sel === '.provider-toggle-all' ? bulk : null; },
+};
+let created = null;
+globalThis.document.createElement = () => {
+  created = {
+    className: '', dataset: {}, textContent: '', _attrs: {},
+    setAttribute(k, v) { this._attrs[k] = String(v); },
+  };
+  return created;
+};
+globalThis.document.getElementById = (id) => (id === 'provider-toggles' ? togglesEl : null);
+globalThis.document.querySelectorAll = (sel) => {
+  if (sel === '.provider-section') return fakeSections;
+  if (sel === '.provider-toggle[aria-controls]') return [btnA, btnB];
+  return [];
+};
+S.state.providerOrder = ['a', 'b'];
+S.state._modelCaps = {};
+S.state.fetchedProviders = new Set(['a', 'b']);
+
+D.toggleAllProviders('collapse-all');
+const node = bulk;
+assert.ok(node, 'the bulk control was not created');
+assert.equal(created, node, 'the control was not the persistent node');
+assert.equal(node.textContent, 'Expand all', 'all collapsed but the action is not Expand');
+assert.equal(node.dataset.action, 'expand-all');
+assert.equal(node._attrs['aria-controls'], 'provider-sections');
+assert.equal('aria-expanded' in node._attrs, false,
+  'a bulk action publishes a single aria-expanded for a mixed region');
+
+D.toggleAllProviders('expand-all');
+assert.equal(bulk, node, 'expanding all replaced the focused control');
+assert.equal(node.textContent, 'Collapse all');
+assert.equal(node.dataset.action, 'collapse-all');
+
+// Mixed state: one provider collapsed, one expanded.
+D.toggleProvider('a');
+assert.equal(bulk, node, 'a mixed state replaced the focused control');
+assert.equal(node.textContent, 'Collapse all', 'a mixed state lost the collapse action');
+assert.equal(node.dataset.action, 'collapse-all');
+console.log('persistent bulk control ok');
+""")
+
+
+# ── A6-10/11: one heading outline, one card tab stop, described tooltips ────
+
+def test_card_has_one_tab_stop_and_one_description(tmp_path):
+    dom = _read("dom.js")
+    assert '<h2 class="provider-heading">' in dom, 'the provider name is not a heading'
+    assert '<h3 class="card-title' in dom, 'the card name is not a heading'
+    assert 'aria-describedby="${descId}"' in dom
+    assert '<span id="${descId}" class="visually-hidden">' in dom
+
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+globalThis.__sections([]);
+
+const model = { id: 'P::m', provider: 'P', model_id: 'm', name: 'M', supports_tools: true };
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [model] } });
+S.state.metrics = { 'P::m': { status: 'online', last_test: { success: true, tps: 10 } } };
+S.state._modelCaps = {};
+S.state.fetchedProviders = new Set(['P']);
+S.state._providerDataAt = { P: 1 };
+D.buildProviderSections();
+
+const html = container.innerHTML;
+assert.ok(html.includes('<h2 class="provider-heading">'), 'no provider heading in the render');
+assert.ok(html.includes('<h3 class="card-title'), 'no card heading in the render');
+assert.ok(html.includes('aria-describedby="card-desc-P__m"'), 'the card name has no description');
+assert.ok(html.includes('id="card-desc-P__m" class="visually-hidden"'), 'the description node is missing');
+const desc = /id="card-desc-P__m"[^>]*>([^<]*)</.exec(html);
+assert.ok(desc, 'the description text is missing');
+assert.ok(desc[1].includes('Status: online'), 'the description omits the status: ' + desc[1]);
+assert.ok(desc[1].includes('Capabilities: Tools'), 'the description omits the capabilities: ' + desc[1]);
+const start = html.indexOf('id="card-P__m"');
+const card = html.slice(start, html.indexOf('id="scores-P__m"', start));
+assert.ok(!card.includes('tabindex'), 'a card readout is still in the tab order: ' + card);
+console.log('card heading and description ok');
+""")
+
+    # A non-control tooltip target must not be a tab stop anywhere in the app.
+    offenders = []
+    for path in sorted((ROOT / "frontend" / "js").glob("*.js")):
+        source = path.read_text(encoding="utf-8")
+        for tag, attrs in re.findall(r"<([a-zA-Z][\w-]*)([^>]*)>", source):
+            if tag.lower() in {"button", "a", "input", "select", "textarea"}:
+                continue
+            if ("data-tip=" in attrs or "data-tip-id=" in attrs) and 'tabindex="0"' in attrs:
+                offenders.append(f"{path.name}: <{tag}{attrs[:70]}")
+    assert not offenders, "tooltip-only tab stops are back:\n" + "\n".join(offenders)
+
+
+def test_tooltips_have_a_role_and_describe_their_controls(tmp_path):
+    assert "setAttribute('role', 'tooltip')" in _read("tooltips.js")
+    assert "_wireStaticDescriptions();" in _read("tooltips.js")
+
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "format.mjs").write_text("export const tierScaleHTML = () => '';\n", encoding="utf-8")
+    (tmp_path / "utils.js").write_text(_read("utils.js"), encoding="utf-8")
+    source = _read("tooltips.js").replace("'./format.js'", "'./stubs/format.mjs'")
+    (tmp_path / "tooltips.mjs").write_text(source, encoding="utf-8")
+
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const appended = [];
+const makeEl = (id = '') => {
+  const attrs = {};
+  return {
+    id, className: '', textContent: '', style: {}, _attrs: attrs,
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    appendChild() {}, addEventListener() {}, removeEventListener() {},
+  };
+};
+const byId = new Map();
+for (const id of ['theme-btn', 'notify-btn', 'notif-settings-btn', 'help-btn', 'repo-link']) {
+  byId.set(id, makeEl(id));
+}
+globalThis.document = {
+  createElement: () => makeEl(),
+  body: { appendChild(el) { appended.push(el); } },
+  getElementById: (id) => byId.get(id) ?? null,
+  addEventListener() {}, removeEventListener() {},
+  documentElement: { classList: { add() {}, remove() {} }, style: { setProperty() {} } },
+  head: { appendChild() {} },
+};
+globalThis.window = {
+  innerWidth: 1280, addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+};
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+const T = await import('./tooltips.mjs');
+T.initTooltips();
+
+const tip = appended.find((el) => el.id === 'help-tip');
+assert.ok(tip, 'the shared tooltip element was not created');
+assert.equal(tip.getAttribute('role'), 'tooltip', 'the tooltip has no role');
+assert.equal(tip.getAttribute('aria-hidden'), 'true', 'the visual tooltip must stay out of the a11y tree');
+
+for (const [id, label] of [
+  ['theme-btn', 'theme toggle'],
+  ['notify-btn', 'notification bell'],
+  ['notif-settings-btn', 'notification settings'],
+  ['help-btn', 'help button'],
+  ['repo-link', 'repository link'],
+]) {
+  const el = byId.get(id);
+  const descId = el.getAttribute('aria-describedby');
+  assert.ok(descId, label + ' has no aria-describedby');
+  const desc = appended.find((node) => node.id === descId);
+  assert.ok(desc, label + ' references a missing description');
+  assert.ok(desc.className.includes('visually-hidden'), label + ' description is visible');
+  assert.ok(desc.textContent.length > 10, label + ' description is empty: ' + descId);
+}
+console.log('tooltip descriptions ok');
+""")
+
+
+# ── A6-06: every pill group announces its pressed state ─────────────────────
+
+def test_every_chart_and_history_pill_group_announces_aria_pressed():
+    dom = _read("dom.js")
+    chart = _read("chart.js")
+    modal = _read("modal.js")
+    ranges = _read("modal-ranges.js")
+    assert 'aria-pressed="${v.key === current}"' in dom
+    assert "el.setAttribute('role', 'group');" in dom
+    assert "el.setAttribute('aria-label', 'Card chart view');" in dom
+    assert "btn.setAttribute('aria-pressed', String(on));" in chart
+    assert 'aria-pressed="${view === v.key}"' in modal
+    assert 'role="group" aria-label="Chart view"' in modal
+    assert 'aria-pressed="${getHistoryTab() === \'health\'}"' in modal
+    assert 'aria-pressed="${getHistoryTab() === \'benchmark\'}"' in modal
+    assert 'aria-pressed="${_showTier2()}"' in modal
+    assert 'role="group" aria-label="History test type"' in modal
+    assert 'role="group" aria-label="History time range"' in modal
+    assert "toggleBtn.setAttribute('aria-pressed', String(show));" in modal
+    assert "histTabHealth.setAttribute('aria-pressed', 'true');" in modal
+    assert "histTabBenchmark?.setAttribute('aria-pressed', 'false');" in modal
+    assert 'aria-pressed="${active}"' in ranges
+    assert "if (!btn.hasAttribute('aria-haspopup')) btn.setAttribute('aria-pressed', String(on));" in ranges
+    assert "btn.setAttribute('aria-pressed', String(on));" in ranges
+
+
+# ── A6-03/04/17: score tabs keep focus; clears land on a named region ───────
+
+def test_score_tab_render_preserves_the_activated_tab():
+    filt = _read("filter.js")
+    assert "withPreservedFocus(panel, () => {" in filt, "the score panel render replaced the focused tab"
+    assert 'data-focus-key="score-tab:${i}"' in filt
+    assert 'data-focus-key="score-range:${d.key}"' in filt
+    # The panel render is the only path that replaces the tab the user clicked.
+    assert "_renderScoreSegments();" in filt
+
+
+# ── A6-07: the calendar is a labelled grid with one roving tab stop ─────────
+
+def test_calendar_is_a_labelled_grid_with_one_roving_tab_stop():
+    ranges = _read("datepicker.js")
+    assert 'role="grid" aria-labelledby="cal-month-label"' in ranges
+    assert 'role="row" class="cal-row"' in ranges
+    assert 'role="columnheader"' in ranges
+    assert 'role="gridcell"' in ranges  # the day-cell contract in _calendarDayCellHTML
+    assert "const tabbable = rovingInView();" in ranges
+    assert "tabbable: iso === tabbable" in ranges
+    assert "rovingISO = targetIso;" in ranges
+    assert "rovingISO = iso;" in ranges
+    assert "if (target == null)" not in ranges
+
+
+# ── A6-16: the backend-down transition is announced, not only revealed ──────
+
+def test_backend_down_has_an_always_rendered_live_region():
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    live = re.search(r'<div id="backend-status-live"[^>]*>', index)
+    assert live, "the always-rendered status region is missing"
+    tag = live.group(0)
+    for attr in ('role="status"', 'aria-live="polite"', 'aria-atomic="true"'):
+        assert attr in tag, f"the live region lost {attr}"
+    assert "visually-hidden" in tag, "the live region is not visually hidden"
+    banner = re.search(r'<div id="backend-down-banner"[^>]*>', index).group(0)
+    assert 'aria-hidden="true"' in banner, "the visible banner double-announces the status"
+
+    api = _read("api.js")
+    assert "const _DOWN_BANNER_TEXT = 'Server unreachable - retrying automatically';" in api
+    assert "const live = document.getElementById('backend-status-live');" in api
+    assert "if (live && live.textContent !== text) live.textContent = text;" in api
+
+
+# ── A6-14: the help copy states the backend's actual critical threshold ─────
+
+def test_help_copy_matches_the_critical_metric_threshold():
+    scheduler = (ROOT / "backend" / "scheduler.py").read_text(encoding="utf-8")
+    threshold = re.search(r"len\(critical\)\s*>=\s*(\d+)", scheduler)
+    assert threshold, "the critical-metric threshold moved out of scheduler.py"
+    count = int(threshold.group(1))
+    assert count == 2, f"the backend threshold changed to {count}; update the help copy and this test"
+
+    utils = _read("utils.js")
+    assert "two or more metrics at the worst level" in utils or f"{count} or more metrics at the worst level" in utils
+    assert "Two or more metrics reached the Critical" in utils
+    assert "one or more metrics" not in utils.lower(), "the old 'one or more' critical copy is back"
+
+    scores = re.search(r"scores: '([^']+)'", utils)
+    assert scores, "the scores help entry is missing"
+    copy = scores.group(1)
+    assert "every final check" in copy, "R's population is not stated"
+    assert "availability" in copy, "R's availability weight is not stated"
+    assert "uptime trend" not in copy, "R is still described as an uptime trend"
+
+
+# ── A6-10: the skip link lands on a real, focusable results region ──────────
+
+def test_skip_link_targets_the_focusable_results_region():
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    link = re.search(r'<a href="#provider-sections" class="skip-link">([^<]+)</a>', index)
+    assert link, "the skip link is missing or does not point at the results region"
+    assert link.group(1).strip(), "the skip link has no text"
+    assert index.index('class="skip-link"') < index.index("<header"), (
+        "the skip link must be the first focusable element in <body>"
+    )
+    region = re.search(r'<div id="provider-sections"[^>]*>', index)
+    assert region, "the results region is missing"
+    tag = region.group(0)
+    for attr in ('tabindex="-1"', 'role="region"', 'aria-label="Models"'):
+        assert attr in tag, f"the results region lost {attr}"
+    rule_match = re.search(r"\.skip-link\s*\{([^}]*)\}", index)
+    assert rule_match, "the skip link has no paint rule"
+    rule = rule_match.group(1)
+    assert "position: fixed" in rule and "top: -64px" in rule, (
+        "the skip link is not off-screen until focused"
+    )
+    assert "--color-selected-bg" in rule and "--color-selected-text" in rule, (
+        "the skip link does not use the one selected pair"
+    )
+    focus_match = re.search(r"\.skip-link:focus\s*\{([^}]*)\}", index)
+    assert focus_match and "top: 8px" in focus_match.group(1), (
+        "the focused skip link does not appear"
+    )

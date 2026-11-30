@@ -32,8 +32,9 @@ This guide covers local setup, project structure, testing, and conventions for c
 ### Install dependencies
 
 ```bash
-# Python dependencies (runtime + dev; resolves the declared ranges)
-python3 -m pip install -r requirements.txt -r requirements-dev.txt
+# Python: the exact runtime set the image ships, then the dev tools.
+python3 -m pip install --require-hashes -r requirements.lock
+python3 -m pip install -r requirements-dev.txt
 
 # Node.js dependencies (Tailwind CSS, SynBad, perf test tools)
 npm ci
@@ -41,7 +42,7 @@ npm ci
 
 Use `npm install` instead of `npm ci` only when you are intentionally changing dependencies (it updates `package-lock.json`, which is tracked and used by CI and the Docker build).
 
-`requirements.txt` is the human-editable source: it declares compatible ranges (`>=x,<y`), not exact pins. `requirements.lock` is the generated resolution of that file for Python 3.13 on every platform (`--universal`, so markers such as uvloop's Windows exclusion are preserved), with a SHA-256 hash for every artifact. The Docker image installs only the lock with `pip install --require-hashes`, so an image build cannot resolve a different set. `requirements-dev.txt` adds `pytest`, `pytest-timeout`, and `ruff` for local tooling and is not installed in the production image; local development resolves the ranges directly.
+`requirements.txt` is the human-editable source: it declares compatible ranges (`>=x,<y`), not exact pins. `requirements.lock` is the generated resolution of that file for Python 3.13 on every platform (`--universal`, so markers such as uvloop's Windows exclusion are preserved), with a SHA-256 hash for every artifact. The Docker image installs only the lock with `pip install --require-hashes`, so an image build cannot resolve a different set. `requirements-dev.txt` is **tools only** (`pytest`, `pytest-timeout`, `ruff`, and the build-time `fonttools`/`brotli`/`numpy` used by the brand generator and gate), exact-pinned for reproducible lint/test behavior; it deliberately does not include either requirements file, because a `-r requirements.lock` include turns on pip's hash mode and fails the unhashed tools. Install the lock first, as above: CI does the same and then runs `python3 scripts/util/check_runtime_lock.py`, which fails if the tool install moved a runtime package. Local development therefore tests the same versions the image contains.
 
 After changing `requirements.txt`, regenerate the lock and commit both files:
 
@@ -49,7 +50,9 @@ After changing `requirements.txt`, regenerate the lock and commit both files:
 python3 scripts/util/regen_requirements_lock.py
 ```
 
-The helper requires `uv` and runs `uv pip compile --generate-hashes --universal --python-version 3.13 requirements.txt -o requirements.lock`. CI regenerates the lock with the same helper and fails when the committed file differs, then dry-runs a `--require-hashes` install on Linux. Do not edit `requirements.lock` by hand.
+The helper requires `uv` and runs `uv pip compile --generate-hashes --universal --python-version 3.13 requirements.txt -o requirements.lock`. CI regenerates the lock with the same helper and fails when the committed file differs, then dry-runs a `--require-hashes` install on Linux. That job is a **freshness canary, not a hermetic test**: it re-resolves the declared ranges against the live index, so a new upstream release turns it red with no repository change. When that happens, refresh the lock with the helper and commit it; do not widen the ranges to make the job pass. Do not edit `requirements.lock` by hand.
+
+Dependabot's pip updates change `requirements.txt` but cannot regenerate `requirements.lock`; a human must run the helper and commit the refreshed lock in the same pull request, or the lock job stays red.
 
 Starlette is declared directly as `starlette>=1.10,<2`: `backend/http_utils.py`, `backend/routes.py`, and `backend/main.py` import it directly, and the range must stay compatible with the FastAPI version selected in the lock (FastAPI owns the effective floor).
 
@@ -58,6 +61,9 @@ Starlette is declared directly as `starlette>=1.10,<2`: `backend/http_utils.py`,
 ```bash
 npm run build:css    # one-time build → frontend/tailwind.min.css
 npm run watch:css    # auto-rebuild on file change (development)
+
+# Release gate: the artifact defines every class the sources use.
+python3 scripts/util/check_built_css.py frontend/tailwind.min.css
 ```
 
 Tailwind v4 uses CSS-native configuration (`@theme`, `@source`, `@custom-variant` in `frontend/input.css`). No `tailwind.config.js` is needed. Source paths include `./index.html` and `./js/*.js` so Tailwind scans both HTML and JS modules for class names.
@@ -97,7 +103,7 @@ The dashboard is available at `http://localhost:8080`.
 
 ```
 ModelWatcher/
-├── backend/                     # Python backend package (30 functional modules + __init__.py)
+├── backend/                     # Python backend package (31 functional modules + __init__.py)
 │   ├── __init__.py
 │   ├── state.py                 # Shared mutable state, paths, constants, logging, canonical labels
 │   ├── security.py              # PII-safe error messages, single-line text bounds, stream error extraction
@@ -120,7 +126,8 @@ ModelWatcher/
 │   ├── notifications.py       # Degradation detection, notification construction/dispatch
 │   ├── push_service.py        # VAPID lifecycle, push delivery, subscriber filter
 │   ├── push_routes.py         # Push HTTP adapter (validation, limits, status codes)
-│   ├── http_utils.py           # Transport helpers: responses, ETags, rate limits, client IP
+│   ├── http_utils.py           # Transport helpers: responses, ETags, rate limits, gzip level, client IP
+│   ├── http_cache.py           # /api/metrics representation cache: serialise, ETag, eager/lazy gzip, publish lock
 │   ├── stats.py                 # Composite scores, tiers, trends, chart data
 │   ├── middleware.py           # Connection/size limit, gzip negotiation, security headers
 │   ├── scheduler.py            # Test scheduling (benchmark, health, audit, probe)
@@ -146,11 +153,11 @@ ModelWatcher/
 ├── data/                        # SQLite DB, VAPID keys, favicons (gitignored)
 ├── scripts/
 │   ├── tests/                   # Pytest suites (+ conftest.py)
-│   └── util/                    # _check_imports.py (CI gate), check_brand_assets.py, scale_test_db.py
+│   └── util/                    # gates (imports, built CSS, runtime lock, brand) + generators
 ├── tests/                       # Performance/stress harness (Node.js)
 │   └── lib/                     # Shared harness modules (config, messages, report, profile, stress)
 ├── requirements.txt             # Python runtime deps
-├── requirements-dev.txt         # Python dev deps (adds pytest + ruff)
+├── requirements-dev.txt         # Python dev tools only (pytest, ruff, brand build deps)
 ├── pyproject.toml              # pytest + ruff configuration (single owner)
 ├── package.json                 # Node deps (Tailwind, SynBad, perf tools)
 ├── Dockerfile                   # Multi-stage: node CSS builder + python runtime
@@ -164,22 +171,36 @@ ModelWatcher/
 
 ```bash
 npm test    # or: python3 -m pytest scripts/tests/ -v
+
+# Release-mode gate (what CI runs): build the bundle, then require it.
+npm run build:css && MW_RELEASE=1 python3 -m pytest scripts/tests/ -q
 ```
+
+`MW_RELEASE=1` makes `test_css_release.py` fail when the built artifact is
+missing instead of skipping it, so a local run without `npm run build:css` is a
+developer convenience, not a release gate. CI downloads the bundle the
+frontend job built and runs the suite in release mode.
 
 The suite lives in `scripts/tests/`; the command above owns the current test count. `conftest.py` holds the shared fixtures. The suite is deterministic: no API keys, no network, and no writes to the production database. `conftest.py` points `MW_DATA_DIR` at a temporary directory, so each run uses an isolated SQLite database, VAPID key pair, and favicon cache. "Unit test" here means isolated, not database-free: `fresh_db` opens a real temporary SQLite database through `db.init()`. `test_api_errors.py` drives the FastAPI app in-process through Starlette's `TestClient`, so error-shape contracts are verified without a running deployment. `test_startup_smoke.py` runs the full startup and shutdown path with tests disabled. `test_structure.py` is the size ratchet: production files may not exceed 900 lines, test files 700, and production Python functions 80, and every current violation is pinned in an exact allowlist so a new violation, growth of an allowed one, or a fixed entry left behind all fail. The 900-line production-file cap covers shipped JavaScript as well (`frontend/js/*.js` modules excluding `vendor/`, plus `frontend/sw.js`); JavaScript function length is not measured, because the ratchet parses Python with `ast` rather than adding a second parser. Set `MW_INTEGRATION_URL` (and use a dedicated integration test file) when you intentionally want to exercise an external instance.
 
 | Test file | What it covers |
 |-----------|---------------|
+| `test_api_docs_contract.py` | Every 400 cause the handlers emit is documented (and vice versa) for metrics, audit, and push routes; the published table is reachable; transport limits (body cap, connection cap, `/livez` exemption) and archive/provider wording are pinned |
 | `test_api_errors.py` | API error responses are uniform (`{"error": "..."}`) across all routes, in-process; client-error endpoint regression |
 | `test_audit_process.py` | Audit child-process lifecycle: cancellation reaps the SynBad child, no double reap, result ratio, error boundary |
-| `test_brand_assets.py` | Brand assets referenced by `index.html`, `manifest.json`, and `sw.js` exist and match their declared size/format |
+| `test_brand_assets.py` | Every derived brand asset equals a fresh regeneration from `docs/assets/mark-source.png` (decoded pixels, not just size/format), plus the manifest/reference and maskable-safe-circle contracts |
 | `test_chart_normalization.py` | Runs the Node chart regression suite (`test_chart_normalization.mjs`) inside the pytest gate |
 | `test_chart_pipeline.py` | Chart bucketing: bucket existence, origin, bounds, pagination, and the cross-type overlay |
+| `test_config_archived_retention.py` | `metrics.archived_retention_days` is the separate bound on archived rows: `null` keeps them forever, a positive day count prunes them, zero/negative/NaN/inf/non-numeric values are rejected at load, and the value lands on `st.c` verbatim (no code default) |
 | `test_config_no_defaults.py` | Config has no defaults in code - config is the sole source of truth; also pins the audits fail-fast policy (only a missing file disables auditing) |
+| `test_config_validation.py` | Provider/model/range validator contracts: the provider-name grammar cannot compose two registry entries into one model key, padded names are rejected, the boot path validates before mutation, and every published provider is selectable |
 | `test_contract_gates.py` | Boundary contracts: import graph, column selection, `request_id` type, log-injection guard, rate-limit pruning, ETag 304, filtered-metrics cache, prefs bounds, audit payload trimming, range memoization |
-| `test_css_release.py` | Release gate: the built/served Tailwind bundle defines every utility the frontend uses, and its banner version equals `package-lock.json`'s resolved `tailwindcss` |
+| `test_css_release.py` | Release gate: the built/served Tailwind bundle defines every utility the frontend uses (including multi-class map values, referenced maps, and `${...}` literals), its banner version equals `package-lock.json`, and `MW_RELEASE=1` fails rather than skips when no artifact exists |
 | `test_db_integrity.py` | Persistence invariants: transaction boundaries, cancellation-safe writes, close ordering, counter parity, deterministic latest row, atomic migrations, index shape |
+| `test_db_performance.py` | Expensive database paths keep their shape: startup reconcile reads O(models) rows (10× history does not multiply it), range reliability is a two-step indexed split rather than a window sort, and the per-type index serves the `(ts_epoch DESC, id DESC)` cursor with no temp B-tree |
 | `test_db_split.py` | `db_push` and `db_probe` use the live binding for `db._write_conn` (no stale `None` capture) |
+| `test_db_wal_replacement.py` | A WAL/SHM pair replaced under a live process heals the read pool instead of returning one 200 and N-1 disk I/O 500s; a failed read's exit also recovers |
+| `test_deploy_update.py` | Host updater contract: fast-forward from a real temporary origin, dirty-tree refusal, CI gate, retry after a failed build, image mode, and the 60 s stop grace; a fake `docker` records argv, so the real daemon is never touched |
 | `test_design_tokens.py` | `frontend/tokens.css` is the only token owner; runtime light/dark values match it and stay WCAG-safe |
 | `test_docs_config_contract.py` | Config contracts and doc claims: an enabled audit needs an enabled suite, invalid hot reload exits without partial application, `request_options`/`headers` match the consumer, `reset_epoch` rewrites the loaded override, AGENTS exports, documented defaults, transport list, release-note phrasing, and the `time_ranges` `max` range |
 | `test_docs_contract.py` | Documentation figures match the tree: backend/frontend module counts and package listings, suite table coverage, CI job rows and uv pin, deploy health/restart wording, harness target, API trend/`until`/404/400 rows, WebSocket message table, bucket and archive wording, the round-5/6 record, structure ratchet, and `scripts/README.md` |
@@ -191,6 +212,7 @@ The suite lives in `scripts/tests/`; the command above owns the current test cou
 | `test_frontend_storage.py` | `state.js` is the sole localStorage key owner: frozen spellings, consumer coverage, FOUC bootstrap subset, IndexedDB exception |
 | `test_frontend_ui_contract.py` | Browser-only UI guards: stable tooltip/element ids, focus containment and date picker, filter labels/buckets, live history placement, document same-origin/CSP |
 | `test_github_sync.py` | The public mirror matches `main`'s tree byte-for-byte, deletions included |
+| `test_head_contract.py` | HEAD is served on every GET resource with the GET's status and headers and an empty body at the raw-ASGI boundary (including docs routes, a 500, a 304, and static files), and a 405 `Allow` is the sorted union of every route on the path |
 | `test_history_retention.py` | Archived models keep their history through every retention purge (test/audit/probe), a dead `first_ts_epoch` is cleared or repaired, and old/archived data still offers the terminal `max` range |
 | `test_http_contract.py` | HTTP edge contracts: 405 carries `Allow`, the shared `providers` filter normaliser, case-insensitive gzip negotiation with one `Vary`, and the built-CSS 404/fresh/stale-warning paths |
 | `test_lifecycle.py` | Shutdown invariants: a cancelled flush neither drops nor replays a batch, and a cancelled test leaks no concurrency permit |
@@ -203,32 +225,41 @@ The suite lives in `scripts/tests/`; the command above owns the current test cou
 | `test_probe_metadata.py` | Probe, audit, favicon, and metadata parsing against injected fakes - no network |
 | `test_rate_limits.py` | All rate limits come from config, none hardcoded; 1000-key bound, hot-key survival under a flood, global bucket isolation |
 | `test_repo_hygiene.py` | Generated artifacts stay ignored and untracked; tracked-doc set, core-dump patterns, Docker context size budget, CODEOWNERS owners |
+| `test_resource_boundaries.py` | Provider-controlled resources and log sinks stay bounded: favicon decompression/pixel bombs, stored-SVG amplification, a total metadata deadline, and URL/text log sinks that cannot leak credentials or forge a record |
+| `test_result_validation.py` | Provider-controlled result fields (reasoning tokens, finish/stop reason) are normalized before storage: huge ints, lone surrogates, and oversized strings cannot wedge SQLite, break orjson, or discard a healthy result |
+| `test_routes_cache_publication.py` | `/api/providers` and `/api/model-info` publish `data`/`etag`/`raw`/`dirty` under `state.RESPONSE_CACHE_LOCK`; a concurrent invalidation during repeated rebuilds cannot be overwritten, and the served pair matches the cached identity body |
+| `test_routes_compression.py` | `/api/metrics` rebuild compresses only the stripped body eagerly, fills the full-body coding lazily on the first `card_buckets=1` gzip request and reuses it, clears it on rebuild, and keeps one identity ETag/`Vary`/empty-304/`gzip;q=0` contract for both representations |
 | `test_rules.py` | `extract_model_info()` rules: context window, output context, capabilities, thinking, modalities, Ollama suffixes, two real-world fixtures |
 | `test_scale_test_db.py` | `scripts/util/scale_test_db.py` resolves the repository root, writes only into its `--data-dir`/`--config-dir`, and runs end to end |
 | `test_scheduler_lifecycle.py` | Scheduler-loop liveness: no zero-wait spin on an undispatchable test type, no resurrection of a model removed while queued, startup-only `static_url_prefix`, `concurrent_models` validation |
 | `test_schemas.py` | Pydantic body models match handler field expectations (no drift) |
+| `test_score_config_reload.py` | A real `reload_config()` against a temporary YAML: a color-threshold or score-weight edit bumps `_scores_version`, clears cached scores/card buckets, recomputes and persists R/trends, and invalidates `/api/metrics`; unchanged config leaves the memos untouched; a failed reload touches nothing |
 | `test_security_boundaries.py` | Security boundaries: subscription ownership proof, audit payload trimming, log-line injection, stored-pref and request-body bounds, rate-limit bucket isolation |
 | `test_ssoT_labels.py` | Single source of truth for labels - `state.py` owns, `/api/config` exposes, the frontend does not redefine |
 | `test_startup_smoke.py` | Full application startup and shutdown completes with `MW_DISABLE_TESTS=1` and an isolated data directory |
 | `test_structure.py` | Module/function size ratchet: production files (Python or shipped JavaScript) <=900 lines, test files <=700, production Python functions <=80, with an exact allowlist for current violations |
 | `test_toc_anchors.py` | Every internal markdown anchor link points to an existing heading |
-| `test_workflow_pipelines.py` | Workflow shell never closes a pipe under `pipefail`: a response body is captured before `grep` |
+| `test_trend_contract.py` | Trend contract: R is gated by every final check (not the benchmark count), the provider median derives its direction from the signed/rounded value it reports, and `since_ts` is the first R-relevant check |
+| `test_trust_boundaries.py` | A1 trust boundaries: lone surrogates in stored provider text, malformed chunks classified as provider failures (not internal bugs), bounded probe/error bodies, a favicon decompression bomb, a total metadata budget, and log sinks that cannot leak credentials or forge a record |
+| `test_release_tooling.py` | The python job installs the hashed runtime before the dev tools, `check_runtime_lock.py` runs after them, the pip cache key covers the lock, dev tools are exact-pinned and tools-only, and parity fails on a wrong/missing version but skips a platform-excluded marker |
+| `test_vocabulary_contracts.py` | The JS consumers and Python owners agree for history sort keys and `field:` mappings (`db.sort_keys()`), chart views (`state.CHART_VIEWS`), notification prefs (`state.VALID_PREFS`), and the history record schema; fabricated drift fails |
+| `test_workflow_pipelines.py` | Workflow contracts: no pipe closes early under `pipefail`, every action is pinned to a 40-hex SHA with a version comment, only the release job writes contents, and every CI gate command is documented |
 | `test_write_batcher.py` | `WriteBatcher` drain contract: a failed flush re-queues each row exactly once, ahead of rows added while it was in flight |
 
 The table is checked against the tree by `test_docs_contract.py`: a tracked suite with no row fails, and a row naming a deleted file fails. Each test file includes a docstring describing the defect it locks.
 
 ### Continuous integration
 
-`.github/workflows/ci.yml` runs four jobs on every push to `main`, every pull request targeting `main`, and manual dispatch:
+`.github/workflows/ci.yml` runs four jobs on every push to `main`, every pull request targeting `main`, manual dispatch, and when the release workflow calls it for a tag push:
 
 | Job | Gates |
 |-----|-------|
-| `python` | Bootstraps `config/app.yaml` + `config/models.yaml` from the tracked examples, then four gates: `ruff check backend scripts`, `python -m compileall -q backend`, `python scripts/util/_check_imports.py` (no circular imports, including `from backend import x` forms), and `python -m pytest scripts/tests/ -v --timeout=60` (with `MW_DISABLE_TESTS=1`) |
-| `lock` | Regenerates `requirements.lock` with the pinned uv release (`0.11.17`, via `astral-sh/setup-uv`), fails when the file is untracked or differs from the committed lock, then dry-runs `pip install --require-hashes` against it on Linux. The Docker job depends on this one, so a stale or untracked lock cannot produce an image |
-| `frontend` | `npm ci`, `node --check` on every ES module, the service worker, and the `tests/` harness (`.mjs` files including `tests/lib/`), a `--help` smoke of the perf and stress CLIs (no Playwright or network required), then `npm run build:css` to validate the Tailwind `@source`/`@theme` config |
+| `python` | Installs `requirements.lock` with `--require-hashes`, then the exact-pinned dev tools, then runs `python scripts/util/check_runtime_lock.py` to prove the tools moved no runtime package. Downloads the CSS the frontend job built, bootstraps `config/app.yaml` + `config/models.yaml` from the tracked examples, and runs `ruff check backend scripts`, `python -m compileall -q backend`, `python scripts/util/_check_imports.py` (no circular imports, including `from backend import x` forms), and `python -m pytest scripts/tests/ -v --timeout=60` with `MW_DISABLE_TESTS=1` and `MW_RELEASE=1` |
+| `lock` | Regenerates `requirements.lock` with the pinned uv release (`0.11.17`, via `astral-sh/setup-uv`), fails when the file is untracked or differs from the committed lock, then dry-runs `pip install --require-hashes` against it on Linux. This is a freshness canary (it re-resolves the ranges against the live index), not a hermetic test; an upstream release means refresh the lock. The Docker job depends on this one, so a stale or untracked lock cannot produce an image |
+| `frontend` | `npm ci`, `node --check` on every ES module, the service worker, and the `tests/` harness (`.mjs` files including `tests/lib/`), a `--help` smoke of `tests/perf-test.mjs` and `tests/stress-ui.mjs` (no Playwright or network required), then `npm run build:css` to validate the Tailwind `@source`/`@theme` config, `python3 scripts/util/check_built_css.py frontend/tailwind.min.css` to require every used utility in the bundle, and uploads the bundle for the python job's `MW_RELEASE=1` run |
 | `docker` | Full multi-stage image build (no push) with GitHub Actions layer cache, then a smoke run that asserts the image user is `appuser`, `/api/config` + `/` serve the app, the built Tailwind bundle is served and non-trivial, `/health` returns its JSON status, `/livez` returns 200 from inside the container, the `HEALTHCHECK` reaches `healthy` within a bounded poll, and the SynBad audit runtime is installed and loadable |
 
-The Docker publish workflow (`.github/workflows/docker-publish.yml`) triggers on `workflow_run` after the CI workflow completes successfully on `main`, on a `v*.*.*` tag push, and on manual dispatch. Every build checks out `github.event.workflow_run.head_sha || github.sha` - the commit CI verified - and tags that same commit with `sha-<commit>`. `latest` is only pushed when the ref is exactly `refs/heads/main` **and** that commit is still the remote head at publish time; a stale CI re-run or a dispatch from any other ref publishes only its `sha-` (and, for tags, version) tag and records the skip in the job summary. Tag builds do not run CI first (see [DEPLOYMENT.md](DEPLOYMENT.md#image-tags)). A red CI run is unfinished work: fix the root cause, rerun the full local gate, and push the fix.
+The Docker publish workflow (`.github/workflows/docker-publish.yml`) triggers on `workflow_run` after the CI workflow completes successfully on `main`, as a reusable `workflow_call` from the release workflow, and on manual dispatch. Every build checks out `github.event.workflow_run.head_sha || github.sha` - the commit CI verified - and tags that same commit with `sha-<commit>`. `latest` is only pushed when the ref is exactly `refs/heads/main` **and** that commit is still the remote head at publish time; a stale CI re-run or a dispatch from any other ref publishes only its `sha-` (and, for tags, version) tag and records the skip in the job summary. A tag push now runs `.github/workflows/release.yml`: its `verify` job calls the full CI workflow, and only then do the release and image-publish jobs run, so a tag cannot publish without the python/lock/CSS checks. All actions are pinned to 40-hex commit SHAs with a `# vX.Y.Z` comment; Dependabot's `github-actions` updater rewrites both the SHA and the comment, so pinned actions still receive weekly updates. A red CI run is unfinished work: fix the root cause, rerun the full local gate, and push the fix.
 
 ## Frontend conventions
 
@@ -328,8 +359,13 @@ Config is mutated in-place so all modules holding references see the update imme
 | Script | Purpose | Run command |
 |--------|---------|-------------|
 | `scripts/util/_check_imports.py` | Scans `backend/` for lazy imports and reports the no-circular-imports invariant (CI gate). Accepts an optional backend directory so tests can run it against a throwaway copy. | `python3 scripts/util/_check_imports.py [backend-dir]` |
-| `scripts/util/check_brand_assets.py` | Verifies the icon set and social card exist at the expected sizes and that `index.html`, `manifest.json`, and `sw.js` reference them; also enforces the `__OG_IMAGE_URL__` / `__SITE_URL__` absolute-URL contract (run by `test_brand_assets.py` and as a standalone gate) | `python3 scripts/util/check_brand_assets.py` |
+| `scripts/util/check_brand_assets.py` | Verifies the icon set and social card exist at the expected sizes/references, then regenerates every derived asset from `docs/assets/mark-source.png` in a temporary tree and compares decoded pixels, so a recoloured or hand-edited image fails. Needs the dev tooling (`numpy`, `fonttools`, `brotli`) | `python3 scripts/util/check_brand_assets.py` |
+| `scripts/util/check_built_css.py` | Release gate: the built/served Tailwind bundle defines every utility the frontend uses and its banner version equals `package-lock.json`'s resolved `tailwindcss`. `--url` checks the exact file a deployment serves | `python3 scripts/util/check_built_css.py [path]` or `--url URL` |
+| `scripts/util/check_runtime_lock.py` | Proves every applicable `requirements.lock` entry is installed at the locked version; the CI python job runs it after installing the dev tools so a tool install cannot silently change the tested runtime | `python3 scripts/util/check_runtime_lock.py` |
+| `scripts/util/compose_brand.py` | Regenerates the master mark, icons, maskable icon, push badge, social card, GitHub card, and README banner from `docs/assets/mark-source.png` | `python3 scripts/util/compose_brand.py [--only master,icons,og,banner,social]` |
+| `scripts/util/regen_requirements_lock.py` | Regenerates `requirements.lock` from `requirements.txt` with the pinned uv resolution; a human runs it after any range edit or Dependabot pip PR | `python3 scripts/util/regen_requirements_lock.py` |
 | `scripts/util/scale_test_db.py` | Generates a synthetic SQLite database with configurable provider/model counts and history depth, plus the matching `config/*-scale-test.yaml`. `--data-dir` / `--config-dir` keep a run out of the deployment tree | `python3 scripts/util/scale_test_db.py --help` |
+| `scripts/util/sync_github_tree.sh` | Rebuilds the public mirror's orphan branch from `main`'s tree, deletions included, in a throwaway worktree | `scripts/util/sync_github_tree.sh [--dry-run] ["commit message"]` |
 
 ## Performance/stress test scripts
 

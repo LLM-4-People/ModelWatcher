@@ -4,22 +4,22 @@
 import { state, LS } from './state.js';
 import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn, withPreservedFocus, HELP } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
-import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
+import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure, cancelPendingChart } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
 import { api, fetchModelInfoDetail, HISTORY_PAGE_SIZE } from './api.js';
 import { registerTextTip, clearTips } from './tooltips.js';
 import {
   _sinceForRange, _rangeLabel, _updateRangeUI,
-  _rangePillsHTML, _applyChartRange, _applyHistRange,
+  _rangePillsHTML, _applyChartRange, _applyHistRange, _applyCustomRange,
   _fetchForRange, _fetchHealthForRange, _updateChartViewUI,
-  _toggleDateRangePicker,
-  _isRangeEligible, _isHistoryRangeEligible, isDateRangePopoverOpen, getDateRangePopover,
+  _isRangeEligible, _isHistoryRangeEligible,
   setHistFetchFn, setModalBucketsFn, setModalInfoHTMLFn,
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
-  getHealthBuckets, getHistSince, getHistUntil, getChartSince, getTimeRange,
+  getHealthBuckets, getHistSince, getHistUntil, getChartSince, getChartUntil, getTimeRange,
   resetRangeState, initRangeStateForOpen, defaultRangeKeys, resolveRangeKey,
-  _histAllControlHTML,
+  _histAllControlHTML, _updateHistRangeLabel,
 } from './modal-ranges.js';
+import { toggleDatePicker, isDatePickerOpen, getDatePickerElement } from './datepicker.js';
 import {
   _historyRowsHTML, _renderSortedData, _bindSortHeaders, _updateSortHeaders,
   _fetchInitialHistory, _bindAccordionToggles,
@@ -34,6 +34,26 @@ import {
 setHistFetchFn(_fetchInitialHistory);
 setModalBucketsFn(b => { _modalBuckets = b; });
 setModalInfoHTMLFn((entry, data) => _modalInfoHTML(entry, data));
+
+// The picker owns its calendar; the modal supplies the current window and maps
+// Apply/Clear back onto the range owner (chart or history).
+function _togglePicker(anchor, minEpoch, target) {
+  const history = target === 'history';
+  toggleDatePicker({
+    anchor,
+    initial: {
+      since: history ? getHistSince() : getChartSince(),
+      until: history ? getHistUntil() : getChartUntil(),
+    },
+    minEpoch,
+    onApply: (since, until) => _applyCustomRange(since, until, target),
+    onClear: () => {
+      const defaults = defaultRangeKeys();
+      if (history) _applyHistRange(defaults.history);
+      else _applyChartRange(defaults.chart);
+    },
+  });
+}
 
 // The h2's content must be phrasing content only: a <div> is invalid inside a
 // heading, and with no separator the accessible name ran the display name and
@@ -423,6 +443,10 @@ function _resetModalScroll() {
 
 export function openModal(key) {
   logDebug(logTag('Modal', '→', 'Open', key));
+  // A build queued for the previous model would paint its series into this
+  // modal's canvas (the id is constant). Cancel before anything replaces the
+  // body; the generation bump also rejects a build whose flush is scheduled.
+  cancelPendingChart('modal-chart');
   _returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const entry = state._modelMap[key] || state.models.find(m => m.id === key);
   if (!entry) return;
@@ -476,7 +500,6 @@ export function openModal(key) {
   requestAnimationFrame(() => { document.getElementById('modal-close')?.focus(); });
 
   _modalBuckets = [];
-  const history = _activeHistory();
 
   const savedView = (localStorage.getItem(LS.CHART_VIEW) || '').trim();
   const view = (savedView === 'speed' || savedView === 'consistency' || savedView === 'scores' || savedView === 'health') ? savedView : 'speed';
@@ -486,11 +509,11 @@ export function openModal(key) {
   const bodyEl = document.getElementById('modal-body');
   if (bodyEl) bodyEl.innerHTML = `
     <div id="modal-info" class="shrink-0">${_modalInfoHTML(entry, data)}</div>
-    <div class="flex items-center gap-1.5 mb-2 shrink-0">
+    <div class="flex items-center gap-1.5 mb-2 shrink-0" role="group" aria-label="Chart time range">
       ${rangePillsHTML}
     </div>
-    <div class="flex items-center gap-1.5 mb-2 shrink-0">
-      ${CHART_VIEWS.map(v => `<button id="chart-view-${v.key}" class="chart-view-pill${view === v.key ? ' active' : ''}" data-view="${v.key}" data-tip="${v.tip}" tabindex="0">${v.label}</button>`).join('')}
+    <div class="flex items-center gap-1.5 mb-2 shrink-0" role="group" aria-label="Chart view">
+      ${CHART_VIEWS.map(v => `<button type="button" id="chart-view-${v.key}" class="chart-view-pill${view === v.key ? ' active' : ''}" data-view="${v.key}" data-tip="${v.tip}" tabindex="0" aria-pressed="${view === v.key}">${v.label}</button>`).join('')}
     </div>
     <div class="mb-5 relative shrink-0 h-[300px]"><canvas id="modal-chart" class="w-full h-full"></canvas>${chartPhHTML('modal-chart')}</div>
     <div id="modal-deferred"></div>
@@ -502,15 +525,20 @@ export function openModal(key) {
     if (_openModelKey !== openId) return;
     const slot = document.getElementById('modal-deferred');
     if (!slot) return;
+    // Read the live history state now that the slot exists. A response that won
+    // the race against this frame already wrote the cached rows (its render was
+    // a no-op for the missing #history-grid), so the captured list this frame
+    // used to render was empty and the table stayed blank until a sort click.
+    const history = _activeHistory();
     slot.outerHTML = `
-    <div class="flex items-center gap-2 mb-2 shrink-0">
+    <div class="flex items-center gap-2 mb-2 shrink-0" role="group" aria-label="History test type">
       <span class="text-xs font-medium text-text-primary">History</span>
-      <button id="hist-tab-health" class="chart-view-pill${getHistoryTab() === 'health' ? ' active' : ''}" data-hist-tab="health">Health</button>
-      <button id="hist-tab-benchmark" class="chart-view-pill${getHistoryTab() === 'benchmark' ? ' active' : ''}" data-hist-tab="benchmark">Bench</button>
-        <button id="toggle-cols" class="chart-view-pill${_showTier2() ? ' active' : ''}${BENCH_COLS.some(c => c.tier2) && getHistoryTab() === 'benchmark' ? '' : ' hidden'}" data-tip="toggleColumns">+ Columns</button>
+      <button type="button" id="hist-tab-health" class="chart-view-pill${getHistoryTab() === 'health' ? ' active' : ''}" data-hist-tab="health" aria-pressed="${getHistoryTab() === 'health'}">Health</button>
+      <button type="button" id="hist-tab-benchmark" class="chart-view-pill${getHistoryTab() === 'benchmark' ? ' active' : ''}" data-hist-tab="benchmark" aria-pressed="${getHistoryTab() === 'benchmark'}">Bench</button>
+        <button type="button" id="toggle-cols" class="chart-view-pill${_showTier2() ? ' active' : ''}${BENCH_COLS.some(c => c.tier2) && getHistoryTab() === 'benchmark' ? '' : ' hidden'}" data-tip="toggleColumns" aria-pressed="${_showTier2()}">+ Columns</button>
      </div>
-     <div class="flex items-center gap-2 mb-2 shrink-0">
-       <button class="chart-view-pill" id="hist-custom-range" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false" aria-label="${esc(HELP.customDateRange)}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>
+     <div class="flex items-center gap-2 mb-2 shrink-0" role="group" aria-label="History time range">
+       <button type="button" class="chart-view-pill" id="hist-custom-range" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false" aria-label="${esc(HELP.customDateRange)}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>
        <span class="text-[10px] text-text-muted" id="hist-range-label">${_rangeLabel(getHistSince(), getHistUntil())}</span>
        ${_histAllControlHTML(historyRanges, initialHistRange)}
        <span id="hist-window-notice" class="hist-window-notice" hidden></span>
@@ -544,6 +572,7 @@ export function openModal(key) {
         if (_syncHistoryOrder()) _fetchInitialHistory(openId);
         else _renderSortedData(true);
         toggleBtn.classList.toggle('active', show);
+        toggleBtn.setAttribute('aria-pressed', String(show));
       });
     }
     if (histTabBenchmark) {
@@ -551,8 +580,10 @@ export function openModal(key) {
         if (getHistoryTab() === 'benchmark') return;
         _setHistoryTab('benchmark');
         histTabBenchmark.classList.add('active');
+        histTabBenchmark.setAttribute('aria-pressed', 'true');
         histTabHealth?.classList.remove('active');
-        if (toggleBtn) { toggleBtn.classList.remove('hidden'); toggleBtn.classList.toggle('active', _showTier2()); }
+        histTabHealth?.setAttribute('aria-pressed', 'false');
+        if (toggleBtn) { toggleBtn.classList.remove('hidden'); toggleBtn.classList.toggle('active', _showTier2()); toggleBtn.setAttribute('aria-pressed', String(_showTier2())); }
         // Cached rows keep the sort they were fetched with; an incomplete set
         // cannot be re-ordered into a valid cursor, so it is refetched.
         if (getBenchmarkHistory().length === 0 || _syncHistoryOrder('benchmark')) {
@@ -567,7 +598,9 @@ export function openModal(key) {
         if (getHistoryTab() === 'health') return;
         _setHistoryTab('health');
         histTabHealth.classList.add('active');
+        histTabHealth.setAttribute('aria-pressed', 'true');
         histTabBenchmark?.classList.remove('active');
+        histTabBenchmark?.setAttribute('aria-pressed', 'false');
         if (toggleBtn) toggleBtn.classList.add('hidden');
         if (getHealthTableRows() === null || getHealthTableRows().length === 0 || _syncHistoryOrder('health')) {
           _fetchInitialHistory(openId);
@@ -581,7 +614,7 @@ export function openModal(key) {
     if (histCustomBtn) {
       histCustomBtn.addEventListener('click', () => {
         // A second click closes; the opener would close-then-reopen in one click.
-        _toggleDateRangePicker(histCustomBtn, dataStartEpoch, 'history');
+        _togglePicker(histCustomBtn, dataStartEpoch, 'history');
       });
     }
 
@@ -597,6 +630,10 @@ export function openModal(key) {
     _bindDaySepClicks();
     _updateSortHeaders();
     _bindSortHeaders();
+    // The shared label/notice/empty-note render runs after the slot is in the
+    // document: when the response won the race, this is the only call that can
+    // show "Earlier records exist…" (its own render had no nodes to write).
+    _updateHistRangeLabel(history);
     const ms = document.getElementById('modal-scroll');
     if (ms && !ms._modelInfoBound) { ms.addEventListener('click', e => { const btn = e.target.closest('[data-section="model-info"] > .acc-btn, [data-section="raw-measurements"] > .acc-btn, [data-section="audit-results"] > .acc-btn'); if (btn) _toggleCollapsible(btn); const errLink = e.target.closest('[data-expand-err]'); if (errLink) { const el = document.getElementById(errLink.dataset.expandErr); if (el) el.classList.toggle('hidden'); e.preventDefault(); } }); ms._modelInfoBound = true; }
     // The deferred history slot replaced content after the first reset; the
@@ -615,7 +652,7 @@ export function openModal(key) {
         const newRange = btn.dataset.range;
         if (newRange === 'custom') {
           // Toggle: a second click closes and keeps any half-made selection.
-          _toggleDateRangePicker(btn, dataStartEpoch, 'chart');
+          _togglePicker(btn, dataStartEpoch, 'chart');
           return;
         }
         if (!newRange || newRange === getTimeRange()) return;
@@ -670,6 +707,9 @@ export function closeModal() {
   _modalBuckets = [];
   clearTips('ok-');
   if (key) clearModelChartCache(key);
+  // A queued build must not construct a chart while the dialog is hidden, and
+  // opening the next model must not inherit it.
+  cancelPendingChart('modal-chart');
   const modalEl = document.getElementById('modal');
   const decor = document.getElementById('modal-decor');
   if (decor) decor.classList.remove('fade-in');
@@ -688,7 +728,7 @@ export function closeModal() {
 document.addEventListener('keydown', e => {
   const modal = document.getElementById('modal');
   if (!modal || modal.classList.contains('hidden')) return;
-  trapTabIn(modal, e, isDateRangePopoverOpen() ? [getDateRangePopover()] : []);
+  trapTabIn(modal, e, isDatePickerOpen() ? [getDatePickerElement()] : []);
 });
 
 export function updateModalIfNeeded(modelId, { record, testType } = {}) {

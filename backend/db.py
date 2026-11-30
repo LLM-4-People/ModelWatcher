@@ -6,6 +6,7 @@ No other module should import sqlite3 directly.
 
 import asyncio
 import contextlib
+import math
 import os
 import sqlite3
 import threading
@@ -27,6 +28,7 @@ from backend.state import (
     log,
     log_error,
     model_cache,
+    model_registry,
     parse_model_key,
     strip_internal,
     update_healthy_model_count,
@@ -185,6 +187,23 @@ _INSERT_SQL = (
 )
 
 
+def _normalized_record(record: dict) -> dict:
+    """Apply the canonical result validator before publishing one record.
+
+    The streaming path builds results through ``make_result()`` (which already
+    normalizes), but a retry record, an exception-built failure, and any future
+    caller reach the writer directly. The validator is the one owner of the
+    storable/serialisable contract: a provider-controlled integer outside the
+    int64 range wedged SQLite and every later batch flush, a lone surrogate
+    wedged orjson and made ``/api/metrics`` answer 500 for every client, and a
+    20 MB string was stored and re-served. The import is local so ``db`` keeps
+    its documented module dependencies.
+    """
+    from backend.streaming import normalize_result
+
+    return normalize_result(record)
+
+
 def _record_to_row(model_key: str, record: dict) -> tuple:
     """Convert a result dict to a row tuple matching _RESULT_COLUMNS.
 
@@ -320,6 +339,18 @@ CREATE TABLE IF NOT EXISTS test_results (
 );
 
 CREATE INDEX IF NOT EXISTS idx_results_epoch ON test_results (ts_epoch);
+-- Query indexes are the migration v32 end state, owned here so a database
+-- generated from SCHEMA_SQL (scripts/util/scale_test_db.py) plans exactly like
+-- a booted one without running migrations. idx_results_model_type_ts carries
+-- the (ts_epoch, id) cursor tiebreak (v38): the old 3-column shape left `id`
+-- as the ascending implicit rowid, so SQLite could not serve the per-type
+-- latest/history ORDER BY and fell back to the mixed index, reading and
+-- discarding every row of the other test type.
+CREATE INDEX IF NOT EXISTS idx_results_model_type_ts
+    ON test_results (model_key, test_type, ts_epoch DESC, id DESC);
+-- Serves the ascending replay/scan for one model without a temp B-tree.
+CREATE INDEX IF NOT EXISTS idx_results_model_ts_asc
+    ON test_results (model_key, ts_epoch);
 
 CREATE TABLE IF NOT EXISTS model_state (
     model_key       TEXT PRIMARY KEY,
@@ -335,6 +366,7 @@ CREATE TABLE IF NOT EXISTS model_state (
     archived        INTEGER NOT NULL DEFAULT 0,
     archived_by     TEXT,
     write_seq       INTEGER NOT NULL DEFAULT 0,
+    last_result_id  INTEGER,
     updated_at      REAL
 );
 
@@ -475,11 +507,54 @@ def drop_unused_indexes(conn: sqlite3.Connection) -> None:
         conn.execute(f"DROP INDEX IF EXISTS {name}")
 
 
-# Durable per-model writer sequence, published by ``get_all_model_states()``
-# (the startup loader that populates the cached model_state fields). A cache
-# entry seeds its counter from this once, so a restart never restarts the
-# ordering guard at 0 - the first post-restart write would be rejected by it.
-_persisted_write_seq: dict[str, int] = {}
+# The per-type index end state: ``id DESC`` is the last key so the history
+# cursor order ``(ts_epoch DESC, id DESC)`` is fully served by the index.
+# Without it, `id` is the ascending implicit rowid, SQLite cannot serve the
+# tiebreak, and every per-type read falls back to the mixed model/ts index,
+# reading (and discarding) every row of the other test type.
+TYPE_INDEX_NAME = "idx_results_model_type_ts"
+TYPE_INDEX_COLUMNS = (
+    ("model_key", 0),
+    ("test_type", 0),
+    ("ts_epoch", 1),
+    ("id", 1),
+)
+_TYPE_INDEX_SQL = (
+    f"CREATE INDEX {TYPE_INDEX_NAME} ON test_results "
+    "(model_key, test_type, ts_epoch DESC, id DESC)"
+)
+
+
+def type_index_columns(conn: sqlite3.Connection) -> tuple[tuple[str, int], ...]:
+    """Key columns of ``TYPE_INDEX_NAME`` as ``(name, desc)`` (empty if absent).
+
+    ``PRAGMA index_xinfo`` row: seqno, cid, name, desc, coll, key. Only
+    ``key = 1`` rows are the declared keys; the trailing rowid entry is the
+    implicit auxiliary column, not part of the shape.
+    """
+    rows = conn.execute(f"PRAGMA index_xinfo({TYPE_INDEX_NAME})").fetchall()
+    return tuple((row[2], row[3]) for row in rows if row[5])
+
+
+def type_index_matches(conn: sqlite3.Connection) -> bool:
+    return type_index_columns(conn) == TYPE_INDEX_COLUMNS
+
+
+def ensure_type_index(conn: sqlite3.Connection) -> bool:
+    """Converge ``idx_results_model_type_ts`` on the 4-column end state.
+
+    Idempotent and cheap when the shape is already right (one PRAGMA), so the
+    boot path never rebuilds the index SCHEMA_SQL or migration v38 just
+    created. It exists because a recorded migration is one-shot: a database
+    that recorded v38 while the old 3-column index was recreated by an older
+    boot (or a manual rebuild) must converge on the next start. Returns True
+    when the index was rebuilt.
+    """
+    if type_index_matches(conn):
+        return False
+    conn.execute(f"DROP INDEX IF EXISTS {TYPE_INDEX_NAME}")
+    conn.execute(_TYPE_INDEX_SQL)
+    return True
 
 
 # ── Connection management ───────────────────────────────────────────────────
@@ -492,6 +567,34 @@ _read_pool_lock = threading.Lock()
 # Shutdown must stay bounded even if a writer is wedged. A lock wait longer
 # than this is a bug, not a normal slow write.
 _CLOSE_LOCK_TIMEOUT_SECS = 5.0
+
+# ── WAL replacement guard ───────────────────────────────────────────────────
+# SQLite keeps one WAL-index node per database file per *process* and frees it
+# only when the last connection closes. If another process renames/deletes the
+# -wal/-shm files (a direct DB client, a backup/restore, an out-of-namespace
+# tool), existing connections keep reading the old files while every NEW
+# connection in this process opens the new (empty) WAL through the stale shm
+# header and short-reads frames: SQLITE_IOERR "disk I/O error". The pool then
+# serves one coherent connection and fails every other read forever.
+# Detect the replacement by file identity, checkpoint the orphaned WAL through
+# the still-valid writer, then close every connection (so SQLite drops the
+# stale node) and open one fresh generation.
+_db_open_lock = threading.Lock()
+_read_active = 0
+_read_idle = threading.Condition(_read_pool_lock)
+_recycling = False
+_wal_identity: tuple | None = None
+_pool_generation = 0
+
+
+def _open_write_conn():
+    """Open the one long-lived writer. The caller owns ``_write_lock``."""
+    global _write_conn, _wal_identity
+    conn = sqlite3.connect(str(_db_path), check_same_thread=False)
+    _apply_pragmas(conn)
+    conn.row_factory = sqlite3.Row
+    _write_conn = conn
+    _wal_identity = _wal_files_identity()
 
 
 def _apply_pragmas(conn: sqlite3.Connection, *, read_only: bool = False, reduced: bool = False):
@@ -521,56 +624,216 @@ def _apply_pragmas(conn: sqlite3.Connection, *, read_only: bool = False, reduced
             log.warning("PRAGMA failed (reduced=%s): %s", reduced, sql)
 
 
+def _wal_files_identity() -> tuple:
+    """(st_dev, st_ino) of the WAL and its shared-memory index per file.
+
+    ``None`` means the file does not exist yet (the WAL is created on the
+    first write), which is initialization, not replacement.
+    """
+    ident = []
+    for suffix in ("-wal", "-shm"):
+        try:
+            st = os.stat(str(_db_path) + suffix)
+            ident.append((st.st_dev, st.st_ino))
+        except FileNotFoundError:
+            ident.append(None)
+    return tuple(ident)
+
+
+def _wal_identity_changed(before: tuple | None, now: tuple) -> bool:
+    """True when a file this process opened was replaced or removed.
+
+    A file that appears for the first time is adopted: the WAL and its index
+    are created lazily, so a missing-to-present transition is normal.
+    """
+    if before is None:
+        return False
+    return any(
+        old is not None and new != old
+        for old, new in zip(before, now, strict=True)
+    )
+
+
+def _merge_wal_identity(before: tuple | None, now: tuple) -> tuple:
+    if before is None:
+        return now
+    return tuple(
+        new if new is not None else old
+        for old, new in zip(before, now, strict=True)
+    )
+
+
+def _reopen_after_wal_replacement():
+    """Recover from -wal/-shm files replaced under the running process.
+
+    Drains checked-out readers (SQLite frees its process-wide WAL-index node
+    only at zero connections), checkpoints the orphaned WAL through the writer
+    that still has it open, then closes every connection and opens one fresh
+    generation. Bounded: a stuck reader defers recovery instead of blocking
+    shutdown or a request forever.
+    """
+    global _wal_identity, _recycling, _pool_generation, _write_conn
+    with _db_open_lock:
+        now = _wal_files_identity()
+        if not _wal_identity_changed(_wal_identity, now):
+            _wal_identity = _merge_wal_identity(_wal_identity, now)
+            return
+        old_identity = _wal_identity
+        _recycling = True
+        try:
+            with _read_pool_lock:
+                deadline = time.monotonic() + _CLOSE_LOCK_TIMEOUT_SECS
+                while _read_active:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        log.error(
+                            "DB WAL files replaced but %d read connection(s) are still "
+                            "checked out - recovery deferred", _read_active)
+                        return
+                    _read_idle.wait(remaining)
+                while _read_pool:
+                    conn = _read_pool.pop()
+                    try:
+                        conn.close()
+                    except Exception as e:
+                        log_error("Failed to close read connection during WAL recovery", e)
+            with _write_lock:
+                if _write_conn is None:
+                    # close() won the race: never resurrect a writer for a
+                    # database the process is shutting down.
+                    return
+                # The writer still holds the orphaned WAL: checkpoint it before
+                # closing so results recorded after the replacement are kept.
+                try:
+                    _write_conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                except sqlite3.Error as e:
+                    log.error("DB WAL checkpoint during recovery failed: %s", e)
+                try:
+                    _write_conn.close()
+                except Exception as e:
+                    log_error("Failed to close writer during WAL recovery", e)
+                _write_conn = None
+                _open_write_conn()
+            _wal_identity = None
+            _pool_generation += 1
+            log.error(
+                "DB WAL/SHM files were replaced by another process (was %r, now %r); "
+                "checkpointed the orphaned WAL and reopened every connection",
+                old_identity, now)
+        finally:
+            with _read_pool_lock:
+                _recycling = False
+                _read_idle.notify_all()
+
+
+def _recover_if_wal_replaced():
+    """Cheap checkout-time guard: recover when the WAL files changed identity."""
+    global _wal_identity
+    now = _wal_files_identity()
+    before = _wal_identity
+    if before is None:
+        _wal_identity = now
+        return
+    if not _wal_identity_changed(before, now):
+        _wal_identity = _merge_wal_identity(before, now)
+        return
+    _reopen_after_wal_replacement()
+
+
 def init(db_path: Path | None = None):
     """Open the database, set PRAGMAs, create tables. Call once at startup.
 
     Re-entrant by contract: a second call releases the previous database
     first. Without that, the old write connection leaked and every pooled
     reader kept serving the old file while writes went to the new one.
+
+    Holds ``_db_open_lock`` for the whole body, exactly like WAL recovery: the
+    two are the only paths that replace the connection generation, and a
+    reader that observed a replaced WAL during a re-init must not close and
+    reopen the writer underneath it.
     """
-    global _write_conn, _db_path
+    global _write_conn, _db_path, _wal_identity, _pool_generation
     from backend import migrations
 
-    path = db_path or SQLITE_PATH
-    if _write_conn is not None or _read_pool:
-        close()
-    _db_path = path
-    # A fresh database (or a test's re-init) must not inherit reservations or
-    # writer-sequence seeds from the previous file.
-    with _archiving_lock:
-        _archiving_keys.clear()
-    _persisted_write_seq.clear()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    with _db_open_lock:
+        path = db_path or SQLITE_PATH
+        if _write_conn is not None or _read_pool:
+            close()
+        _db_path = path
+        _wal_identity = None
+        _pool_generation += 1
+        # A fresh database (or a test's re-init) must not inherit archive
+        # reservations from the previous file.
+        with _archiving_lock:
+            _archiving_keys.clear()
+        path.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp = sqlite3.connect(str(path))
-    cur = tmp.execute("PRAGMA page_size")
-    current_ps = cur.fetchone()[0]
-    if current_ps != _PAGE_SIZE:
-        tmp.execute(f"PRAGMA page_size = {_PAGE_SIZE}")
-        tmp.execute("VACUUM")
-        log.info("VACUUMed database to apply page_size change: %d -> %d", current_ps, _PAGE_SIZE)
-    _apply_pragmas(tmp)
+        tmp = sqlite3.connect(str(path))
+        current_ps = _apply_page_size(tmp)
+        _apply_pragmas(tmp)
 
-    tmp.executescript(SCHEMA_SQL)
-    migrations.run_migrations(tmp)
-    # The write-ordering guard is unconditional in upsert_model_state: running
-    # without the column would make every model_state write fail (or, worse,
-    # tempt a silent fallback that keeps the race). Fail the boot instead.
-    if "write_seq" not in migrations.table_columns(tmp, "model_state"):
+        tmp.executescript(SCHEMA_SQL)
+        migrations.run_migrations(tmp)
+        # The write-ordering guard is unconditional in upsert_model_state:
+        # running without the column would make every model_state write fail
+        # (or, worse, tempt a silent fallback that keeps the race). Fail the
+        # boot instead.
+        if "write_seq" not in migrations.table_columns(tmp, "model_state"):
+            raise RuntimeError(
+                "model_state.write_seq is missing after migrations - the write-ordering guard cannot run")
+        # The drop migrations are one-shot; enforce the unused-index end state
+        # on every boot so a database that recorded v33/v34 (or later recreated
+        # one) converges without waiting for a new ledger version.
+        drop_unused_indexes(tmp)
+        # Same contract for the query indexes: the v38 ledger entry is
+        # one-shot, and an older boot/manual rebuild can leave the 3-column
+        # type index behind. One PRAGMA when the shape is right.
+        if ensure_type_index(tmp):
+            log.info("Rebuilt %s to the 4-column (ts_epoch DESC, id DESC) shape",
+                     TYPE_INDEX_NAME)
+        tmp.commit()
+        tmp.execute("PRAGMA optimize")
+        tmp.close()
+
+        with _write_lock:
+            _open_write_conn()
+    log.info("Database initialized: %s (page_size=%d)", path, current_ps)
+
+
+def _apply_page_size(conn: sqlite3.Connection) -> int:
+    """Converge a database file on ``_PAGE_SIZE``; return the resulting value.
+
+    ``page_size`` is only honoured before the first table is created or by the
+    ``VACUUM`` that follows it, and SQLite ignores both while the file is in
+    WAL mode. A database created by an older build is WAL on disk, so the old
+    code re-ran a no-op ``VACUUM`` and logged the constant on every boot.
+    Switch to the rollback journal, apply the size, vacuum, and let
+    ``_apply_pragmas`` restore WAL. A second boot sees the target size and does
+    nothing. A size that still does not apply is a boot failure, not a warning:
+    every page-size assumption downstream would be false.
+    """
+    current = conn.execute("PRAGMA page_size").fetchone()[0]
+    if current == _PAGE_SIZE:
+        return current
+    if conn.execute("PRAGMA page_count").fetchone()[0] > 0:
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute(f"PRAGMA page_size = {_PAGE_SIZE}")
+        conn.execute("VACUUM")
+        vacuumed = True
+    else:
+        # Empty file: the pragma takes effect for the schema created next.
+        conn.execute(f"PRAGMA page_size = {_PAGE_SIZE}")
+        vacuumed = False
+    applied = conn.execute("PRAGMA page_size").fetchone()[0]
+    if applied != _PAGE_SIZE:
         raise RuntimeError(
-            "model_state.write_seq is missing after migrations - the write-ordering guard cannot run")
-    # The drop migrations are one-shot; enforce the unused-index end state on
-    # every boot so a database that recorded v33/v34 (or later recreated one)
-    # converges without waiting for a new ledger version.
-    drop_unused_indexes(tmp)
-    tmp.commit()
-    tmp.execute("PRAGMA optimize")
-    tmp.close()
-
-    _write_conn = sqlite3.connect(str(path), check_same_thread=False)
-    _apply_pragmas(_write_conn)
-    _write_conn.row_factory = sqlite3.Row
-    log.info("Database initialized: %s (page_size=%d)", path, _PAGE_SIZE)
+            f"database page_size is {applied}; refusing to run with {_PAGE_SIZE} expected"
+        )
+    if vacuumed:
+        log.info("VACUUMed database to apply page_size change: %d -> %d", current, applied)
+    else:
+        log.info("Database page_size set for a new database: %d -> %d", current, applied)
+    return applied
 
 
 def close():
@@ -581,7 +844,7 @@ def close():
     otherwise let that thread close the connection mid-transaction and lose
     the pending writes.
     """
-    global _write_conn
+    global _write_conn, _wal_identity, _pool_generation
     is_owned = getattr(_write_lock, "_is_owned", None)
     if callable(is_owned) and is_owned():
         log_error("db.close: called while the write lock is already held by this thread - refusing to close mid-transaction")
@@ -606,6 +869,10 @@ def close():
                 conn.close()
             except Exception as e:
                 log_error("DB read connection close failed", e)
+        # A connection checked out before this close belongs to the old
+        # generation: _return_read_conn closes it instead of pooling it.
+        _wal_identity = None
+        _pool_generation += 1
 
 
 def _read_conn() -> sqlite3.Connection:
@@ -615,14 +882,18 @@ def _read_conn() -> sqlite3.Connection:
     block writers and vice versa. Each connection gets a fresh snapshot by
     beginning a new transaction on first use after checkout.
 
-    Validates pooled connections with a lightweight PRAGMA before returning
-    them - broken connections (from disk I/O errors, etc.) are discarded
-    and a fresh one is created.
+    Before checkout, detects -wal/-shm files replaced by another process and
+    reopens the whole generation (see _reopen_after_wal_replacement). The
+    ``SELECT 1`` validation cannot see that condition: it never touches the
+    database or the WAL.
 
     On I/O errors during new connection creation, retries once with reduced
     PRAGMA settings (smaller cache/mmap) to handle transient resource pressure.
     """
+    _recover_if_wal_replaced()
     with _read_pool_lock:
+        while _recycling:
+            _read_idle.wait()
         while _read_pool:
             conn = _read_pool.pop()
             try:
@@ -634,69 +905,94 @@ def _read_conn() -> sqlite3.Connection:
                 except Exception as e:
                     log_error("Failed to close broken read connection", e)
                 continue
-    for attempt in range(2):
-        reduced = attempt > 0
-        conn = None
-        try:
-            conn = sqlite3.connect(str(_db_path), check_same_thread=False)
-            _apply_pragmas(conn, read_only=True, reduced=reduced)
-            conn.row_factory = sqlite3.Row
-            return conn
-        except sqlite3.OperationalError:
-            # conn is unbound when connect() itself raised; closing it blindly
-            # masked the real "unable to open database file" with an
-            # UnboundLocalError, so operators saw a syntax-level failure.
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception as e:
-                    log_error("Failed to close failed read connection", e)
-            if reduced:
-                raise
-            log.warning("Read connection failed with default PRAGMAs, retrying reduced")
-    raise sqlite3.OperationalError("Read connection failed with reduced PRAGMAs")
+        for attempt in range(2):
+            reduced = attempt > 0
+            conn = None
+            try:
+                conn = sqlite3.connect(str(_db_path), check_same_thread=False)
+                _apply_pragmas(conn, read_only=True, reduced=reduced)
+                conn.row_factory = sqlite3.Row
+                return conn
+            except sqlite3.OperationalError:
+                # conn is unbound when connect() itself raised; closing it blindly
+                # masked the real "unable to open database file" with an
+                # UnboundLocalError, so operators saw a syntax-level failure.
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception as e:
+                        log_error("Failed to close failed read connection", e)
+                if reduced:
+                    raise
+                log.warning("Read connection failed with default PRAGMAs, retrying reduced")
+        raise sqlite3.OperationalError("Read connection failed with reduced PRAGMAs")
 
 
 def _return_read_conn(conn: sqlite3.Connection | None, *, discard: bool = False):
     """Return a read connection to the pool.
 
-    If *discard* is True (or conn is None), the connection is closed instead
-    of pooled - used when the connection hit an error and may be in a bad state.
-    After ``close()`` (``_write_conn is None``) nothing is pooled either: a
-    connection returned late would otherwise be served to the next ``init()``.
+    If *discard* is True, ``_recycling`` is in progress, or conn is None, the
+    connection is closed instead of pooled - used when the connection hit an
+    error and may be in a bad state, or when a WAL recovery must free every
+    process-wide node. After ``close()`` (``_write_conn is None``) nothing is
+    pooled either: a connection returned late would otherwise be served to the
+    next ``init()``. A connection checked out before a reopen is discarded by
+    ``_ReadConn`` through its generation tag.
     """
     if conn is None:
         return
-    if discard:
-        try:
-            conn.close()
-        except Exception as e:
-            log_error("Failed to close discarded read connection", e)
-        return
     with _read_pool_lock:
-        if _write_conn is not None and len(_read_pool) < _READ_POOL_SIZE:
+        if (not discard and not _recycling and _write_conn is not None
+                and len(_read_pool) < _READ_POOL_SIZE):
             _read_pool.append(conn)
             return
-    conn.close()
+    try:
+        conn.close()
+    except Exception as e:
+        log_error("Failed to close discarded read connection", e)
 
 
 class _ReadConn:
     """Context manager for pooled read connections. Replaces try/finally boilerplate."""
 
-    __slots__ = ("_conn", "_discard")
+    __slots__ = ("_conn", "_discard", "_gen")
 
     def __init__(self, discard: bool = False):
         self._conn: sqlite3.Connection | None = None
         self._discard = discard
+        self._gen = 0
 
     def __enter__(self) -> sqlite3.Connection:
+        # Capture the generation BEFORE checkout: a recovery that runs during
+        # the checkout makes this connection belong to the old generation even
+        # though it was just opened, and it must not be pooled into the new one.
+        self._gen = _pool_generation
         self._conn = _read_conn()
+        global _read_active
+        with _read_pool_lock:
+            _read_active += 1
         return self._conn
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        discard = self._discard or exc_type is not None
-        _return_read_conn(self._conn, discard=discard)
-        self._conn = None
+        # A reopen while this connection was checked out makes it part of the
+        # old generation: close it instead of pooling it into the new one.
+        global _read_active
+        discard = self._discard or exc_type is not None or self._gen != _pool_generation
+        conn, self._conn = self._conn, None
+        with _read_pool_lock:
+            if _read_active > 0:
+                _read_active -= 1
+            _read_idle.notify_all()
+        _return_read_conn(conn, discard=discard)
+        if (isinstance(exc_val, sqlite3.OperationalError)
+                and "disk I/O error" in str(exc_val)):
+            # A replacement can land between the checkout identity check and
+            # the query. Recover now so the next read is coherent; this one
+            # still reports the error (the connection is already returned).
+            try:
+                _recover_if_wal_replaced()
+            except Exception as e:
+                log_error("WAL replacement recovery failed", e)
         return False
 
 
@@ -717,6 +1013,26 @@ def _execute_write(sql: str, params=()) -> sqlite3.Cursor:
     except BaseException:
         _write_conn.rollback()
         raise
+
+
+def _is_row_storage_error(exc: BaseException) -> bool:
+    """True when one result row's values cannot be stored, not the store itself.
+
+    The batch flusher isolates these (log + drop the row) and re-raises the
+    rest, so an ``OperationalError``/closed-connection/failed-commit restores
+    the whole batch for retry while a poisoned row cannot stop every later
+    flush. sqlite3 reports an unusable bound value as ``InterfaceError``, a
+    plain ``ProgrammingError`` ("Error binding parameter N"), ``DataError``, or
+    a Python ``OverflowError`` for an integer outside int64.
+    """
+    if isinstance(exc, sqlite3.OperationalError):
+        return False
+    if isinstance(exc, sqlite3.ProgrammingError):
+        return "binding parameter" in str(exc).lower()
+    return isinstance(exc, (
+        OverflowError, ValueError, TypeError, UnicodeError,
+        sqlite3.InterfaceError, sqlite3.DataError, sqlite3.IntegrityError,
+    ))
 
 
 @contextlib.contextmanager
@@ -792,25 +1108,86 @@ class _WriteFailedCancelled(Exception):
     """A durable write failed while the caller was being cancelled."""
 
 
+# The cache keys a result write owns. A failed write compensates only these:
+# ``first_ts_epoch`` and ``_scores_version`` are also written by retention, a
+# config reload trims history, and audits/probes own their epochs, so a
+# whole-entry restore would revert work that committed while the write awaited.
+_WRITE_OWNED_KEYS = frozenset({
+    "_write_seq",
+    "status",
+    "degraded_source",
+    "degraded_since",
+    "total_tests",
+    "total_success",
+    "uptime_pct",
+    "first_ts_epoch",
+    "testing_health",
+    "testing_benchmark",
+    "last_test",
+    "last_benchmark_epoch",
+    "last_success_test",
+    "last_success_epoch",
+    "reliability_score",
+    "trends",
+    "last_health_epoch",
+    "last_health_success",
+    "last_health_error",
+    "last_health_ttft_ms",
+    "last_health_request_id",
+    "last_health_success_epoch",
+})
+
+
 def _snapshot_cache_entry(entry: dict) -> dict:
-    """Snapshot per-result cache state so a rejected durable write can be undone.
-
-    The shallow copy plus a copied recent_history is enough: record_result_async
-    / record_retry_async only mutate the entry's own keys and append to the list.
-    """
-    snapshot = dict(entry)
-    snapshot["recent_history"] = list(entry.get("recent_history", []))
-    return snapshot
+    """Capture the entry's pre-write view before staging a result."""
+    return dict(entry)
 
 
-def _restore_cache_entry(entry: dict, snapshot: dict):
-    """Roll the cache entry back to a pre-write snapshot.
+def _staged_cache_entry(entry: dict) -> dict:
+    """Capture the write-owned values after staging and before the await."""
+    return {key: entry.get(key) for key in _WRITE_OWNED_KEYS}
+
+
+def _compensate_cache_entry(entry: dict, snapshot: dict, staged: dict, appended):
+    """Undo this write's changes, per key, without clobbering other owners.
 
     Invariant: durable state is authoritative. If SQLite rejected the result,
-    the cache must not keep counters/status/history that claim it was recorded.
+    the cache must not keep counters/status/history claiming it was recorded.
+    A whole-entry restore also reverts keys another owner changed while this
+    write awaited (retention re-derives ``first_ts_epoch``/``_scores_version``,
+    a reload trims history), so each write-owned key is restored only when this
+    write changed it and its staged value is still current. The appended
+    history record is removed by identity, preserving a concurrent append or
+    trim. ``_scores_version`` never decreases: a memo-busting bump is harmless,
+    a rewind would serve an answer computed from data that is gone.
     """
-    entry.clear()
-    entry.update(snapshot)
+    for key in _WRITE_OWNED_KEYS:
+        old = snapshot.get(key)
+        staged_value = staged.get(key)
+        if staged_value == old:
+            continue
+        if entry.get(key) != staged_value:
+            continue
+        entry[key] = old
+    if appended is not None:
+        entry["recent_history"] = [
+            record for record in entry.get("recent_history", []) if record is not appended
+        ]
+    entry["_cached_scores"] = None
+    entry["_card_buckets"] = None
+
+
+def _rollback_failed_write(entry, snapshot, staged, appended, test_type):
+    """Compensate a write the durable store rejected and end its test state.
+
+    Shared by both record paths (immediate failure and a cancellation whose
+    drain reported failure) so the compensation, the testing flag, and the
+    cache/healthy-count invalidation cannot drift between them.
+    """
+    _compensate_cache_entry(entry, snapshot, staged, appended)
+    entry["testing_health" if test_type == TEST_HEALTH else "testing_benchmark"] = False
+    invalidate_metrics_cache()
+    update_healthy_model_count()
 
 
 def _bump_entry_versions(entry: dict):
@@ -828,17 +1205,20 @@ def _bump_entry_versions(entry: dict):
 
 # ── Test results: write ────────────────────────────────────────────────────
 
-def insert_result(model_key: str, record: dict):
-    """Insert a test result row. Must be called from thread executor.
+def insert_result(model_key: str, record: dict) -> int:
+    """Insert a test result row and return its id. Must run in thread executor.
 
     A failure rolls back the statement's transaction and re-raises: a result
     the caller was told failed must never be left for a later commit to publish.
+    The returned row id is the model's exact replay watermark (stored in the
+    same transaction by ``upsert_model_state``).
     """
     if _write_conn is None:
         log_error(f"insert_result: DB write connection is None - result DROPPED for {model_key}")
         raise sqlite3.ProgrammingError("database write connection is closed")
     with _write_lock:
-        _execute_write(_INSERT_SQL, _record_to_row(model_key, record))
+        cur = _execute_write(_INSERT_SQL, _record_to_row(model_key, record))
+        return int(cur.lastrowid)
 
 
 def upsert_model_state(model_key: str, state_kwargs: dict):
@@ -861,10 +1241,11 @@ def upsert_model_state(model_key: str, state_kwargs: dict):
     tt = state_kwargs.get("total_tests", 0)
     ts_ok = state_kwargs.get("total_success", 0)
     seq = state_kwargs.get("write_seq", 0)
+    last_result_id = state_kwargs.get("last_result_id")
     with _write_lock:
         _execute_write(
-            "INSERT INTO model_state (model_key, status, degraded_source, degraded_since, uptime_pct, total_tests, total_success, first_ts_epoch, reliability_score, trends_json, archived, write_seq, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) "
+            "INSERT INTO model_state (model_key, status, degraded_source, degraded_since, uptime_pct, total_tests, total_success, first_ts_epoch, reliability_score, trends_json, archived, write_seq, last_result_id, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?) "
             "ON CONFLICT (model_key) DO UPDATE SET "
             "status = excluded.status, degraded_source = excluded.degraded_source, "
             "degraded_since = excluded.degraded_since, uptime_pct = excluded.uptime_pct, "
@@ -874,12 +1255,13 @@ def upsert_model_state(model_key: str, state_kwargs: dict):
             "ELSE model_state.first_ts_epoch END, "
             "reliability_score = COALESCE(excluded.reliability_score, model_state.reliability_score), "
             "trends_json = COALESCE(excluded.trends_json, model_state.trends_json), "
+            "last_result_id = COALESCE(excluded.last_result_id, model_state.last_result_id), "
             "write_seq = excluded.write_seq, updated_at = excluded.updated_at "
             "WHERE excluded.write_seq >= model_state.write_seq",
             (model_key, state_kwargs["status"], state_kwargs.get("degraded_source"),
              state_kwargs.get("degraded_since"), state_kwargs.get("uptime_pct"), tt, ts_ok,
              state_kwargs.get("first_ts_epoch"), state_kwargs.get("reliability_score"),
-             state_kwargs.get("trends_json"), seq, now),
+             state_kwargs.get("trends_json"), seq, last_result_id, now),
         )
 
 
@@ -892,31 +1274,26 @@ def set_archived(model_keys: set[str], archived: bool, source: str | None = None
     regardless of the ``source`` argument.
 
     Creates model_state rows if they don't exist (with default status='unknown').
-    Must be called from thread executor.
+    Must be called from thread executor. The archive sequence itself uses
+    ``prune_trailing_failures_and_set_archived`` so the flag shares the prune's
+    transaction.
     """
     if not model_keys or _write_conn is None:
         return
+    with _write_lock, _write_transaction():
+        _set_archived_locked(model_keys, archived, source, _write_conn)
+
+
+def _set_archived_locked(model_keys, archived: bool, source: str | None, conn):
+    """Write the archived flag on a caller-owned transaction."""
     val = 1 if archived else 0
     src = source if archived else None
-    with _write_lock, _write_transaction():
-        _write_conn.executemany(
-            "INSERT INTO model_state (model_key, archived, archived_by) VALUES (?, ?, ?) "
-            "ON CONFLICT (model_key) DO UPDATE SET archived = excluded.archived, "
-            "archived_by = excluded.archived_by",
-            [(k, val, src) for k in model_keys],
-        )
-
-
-def load_all_archived() -> dict[str, str | None]:
-    """Return {model_key: archived_by} for all archived=1 rows.
-
-    ``archived_by`` is 'manual', 'auto', or None (rows archived before the
-    source-tracking migration).  Must be called from thread executor.
-    """
-    with _ReadConn() as conn:
-        return {r["model_key"]: r["archived_by"] for r in conn.execute(
-            "SELECT model_key, archived_by FROM model_state WHERE archived = 1"
-        ).fetchall()}
+    conn.executemany(
+        "INSERT INTO model_state (model_key, archived, archived_by) VALUES (?, ?, ?) "
+        "ON CONFLICT (model_key) DO UPDATE SET archived = excluded.archived, "
+        "archived_by = excluded.archived_by",
+        [(k, val, src) for k in model_keys],
+    )
 
 
 def prune_trailing_failures(model_keys: set[str]) -> dict[str, int]:
@@ -936,35 +1313,94 @@ def prune_trailing_failures(model_keys: set[str]) -> dict[str, int]:
     """
     if not model_keys or _write_conn is None:
         return {}
+    with _write_lock, _write_transaction():
+        deleted, cutoffs, recompute = _prune_trailing_failures_locked(
+            model_keys, _write_conn
+        )
+    _sync_after_prune(deleted, cutoffs, recompute)
+    return deleted
+
+
+def prune_trailing_failures_and_set_archived(model_keys, source: str) -> dict[str, int]:
+    """Prune trailing failures and archive the same models in ONE transaction.
+
+    Archiving is a durable decision with two effects: the trailing failures are
+    replaced by the last success, and the model is marked archived. Two
+    transactions let a failed or cancelled second step leave the first one
+    committed - history deleted, model never archived - so the archive path
+    spends one lock hold and one commit on both. The cache sync runs after the
+    commit (it reads history and computes scores) and only when the whole unit
+    succeeded. Must be called from the thread executor.
+    """
+    if not model_keys:
+        return {}
+    if _write_conn is None:
+        # A no-op here would look like "nothing to prune" and let the caller
+        # publish an archived projection the database never accepted.
+        raise sqlite3.ProgrammingError("database write connection is closed")
+    with _write_lock, _write_transaction():
+        deleted, cutoffs, recompute = _prune_trailing_failures_locked(
+            model_keys, _write_conn
+        )
+        _set_archived_locked(model_keys, True, source, _write_conn)
+    _sync_after_prune(deleted, cutoffs, recompute)
+    return deleted
+
+
+def _prune_trailing_failures_locked(model_keys, conn) -> tuple[dict, dict, dict]:
+    """Delete trailing failures and recompute state on a caller-owned transaction."""
     deleted: dict[str, int] = {}
     cutoffs: dict[str, float] = {}
     recompute: dict[str, tuple] = {}
-    with _write_lock, _write_transaction():
-        for mk in model_keys:
-            row = _write_conn.execute(
-                "SELECT MAX(ts_epoch) AS last_ts FROM test_results "
-                "WHERE model_key = ? AND available = 1 AND success = 1",
-                (mk,),
-            ).fetchone()
-            last_ts = row["last_ts"] if row else None
-            if last_ts is None:
-                continue
-            cur = _write_conn.execute(
-                "DELETE FROM test_results WHERE model_key = ? AND ts_epoch > ?",
-                (mk, last_ts),
-            )
-            n = cur.rowcount
-            if n:
-                deleted[mk] = n
-                cutoffs[mk] = last_ts
-        if deleted:
-            for mk in deleted:
-                recompute[mk] = _recompute_model_state(mk, _write_conn)
-    # Sync in-memory cache (safe: archived models have no concurrent writers)
+    for mk in model_keys:
+        row = conn.execute(
+            "SELECT MAX(ts_epoch) AS last_ts FROM test_results "
+            "WHERE model_key = ? AND available = 1 AND success = 1",
+            (mk,),
+        ).fetchone()
+        last_ts = row["last_ts"] if row else None
+        if last_ts is None:
+            continue
+        cur = conn.execute(
+            "DELETE FROM test_results WHERE model_key = ? AND ts_epoch > ?",
+            (mk, last_ts),
+        )
+        n = cur.rowcount
+        if n:
+            deleted[mk] = n
+            cutoffs[mk] = last_ts
+    for mk in deleted:
+        recompute[mk] = _recompute_model_state(mk, conn)
+    return deleted, cutoffs, recompute
+
+
+def _sync_after_prune(deleted, cutoffs, recompute):
+    """Sync in-memory cache after a committed prune (safe: archived models
+    have no concurrent writers).
+
+    A sync failure must not turn a committed prune+flag into "nothing
+    archived": the durable decision already exists, and the next reload
+    reconciles the cache. Each model is isolated and logged.
+    """
     for mk, last_ts in cutoffs.items():
-        _sync_cache_after_prune(mk, last_ts, recompute.get(mk))
+        try:
+            _sync_cache_after_prune(mk, last_ts, recompute.get(mk))
+        except Exception as e:
+            log_error(f"Cache sync after pruning archived model {mk} failed", e)
+            continue
         log.info("Pruned %d trailing failure(s) for archived model %s", deleted[mk], mk)
-    return deleted
+
+
+def load_all_archived() -> dict[str, str | None]:
+    """Return {model_key: archived_by} for all archived=1 rows.
+
+    ``archived_by`` is 'manual', 'auto', or None (rows archived before the
+    source-tracking migration).  Must be called from thread executor.
+    """
+    with _ReadConn() as conn:
+        return {r["model_key"]: r["archived_by"] for r in conn.execute(
+            "SELECT model_key, archived_by FROM model_state WHERE archived = 1"
+        ).fetchall()}
 
 
 def _running_model_keys() -> set[str]:
@@ -1012,14 +1448,14 @@ def _release_archiving(model_keys: set[str]) -> None:
 
 
 async def archive_models(model_keys, source: str) -> set[str]:
-    """Archive models in one durable sequence: reserve, flush, prune, persist.
+    """Archive models in one durable sequence: reserve, flush, prune+persist.
 
     The prune is a read-modify-write over durable rows, so every result
     accepted before this decision must be on disk first; a row still buffered
-    lands afterwards with pre-prune counters. The prune also runs *before*
-    ``set_archived``: if it fails, nothing is archived, so the next reload or
-    scheduler cycle retries instead of leaving an archived-but-unpruned model
-    whose trailing failures can never be removed.
+    lands afterwards with pre-prune counters. Pruning and persisting the flag
+    are one transaction (``prune_trailing_failures_and_set_archived``): a
+    failure or cancellation cannot leave the trailing failures deleted while
+    the model stays live, so the next reload or scheduler cycle simply retries.
 
     A test in flight is not a candidate: its result would land after the prune
     and never be re-pruned. The keys are therefore reserved *synchronously*
@@ -1028,6 +1464,12 @@ async def archive_models(model_keys, source: str) -> set[str]:
     against live ``running_*`` sets. Re-checking only after the flush was the
     round-6 bug: a test dispatched inside that window was never seen. Deferring
     persists nothing, so a later call retries.
+
+    The durable call is drained with ``_await_write``: a cancellation waits
+    for the transaction's commit or rollback before the reservation is released
+    and before the cancellation propagates, so the worker can never outlive the
+    in-memory "being archived" marker. The archived projection is published as
+    soon as the commit is known and before the cancellation is re-raised.
 
     Returns the keys that were archived (the caller updates in-memory state
     only for those).
@@ -1050,24 +1492,31 @@ async def archive_models(model_keys, source: str) -> set[str]:
             keys -= deferred
         if not keys:
             return set()
-        try:
-            await asyncio.to_thread(prune_trailing_failures, keys)
-        except Exception as e:
-            st.log_error(f"{source}-archive: trailing-failure prune failed; nothing archived", e)
-            return set()
-        try:
-            await asyncio.to_thread(set_archived, keys, True, source)
-        except Exception as e:
-            st.log_error(f"{source}-archive: failed to persist archived state; nothing archived", e)
+        result, cancelled = await _await_write(
+            prune_trailing_failures_and_set_archived, keys, source
+        )
+        if result is False:
+            # _await_write already logged the exception. Nothing durable
+            # changed: the transaction rolled back both effects.
+            st.log_error(
+                f"{source}-archive: trailing-failure prune / archived-state persist "
+                "failed; nothing archived"
+            )
+            if cancelled:
+                raise asyncio.CancelledError from None
             return set()
         # Publish the archived projection only now that the durable flag exists,
         # and still before the reservation is released: the scheduler must never
-        # see a window where the key is neither reserved nor archived. The
-        # caller's own map update is idempotent.
+        # see a window where the key is neither reserved nor archived. A
+        # cancellation delivered after the commit must not leave DB archived
+        # and memory unset, so this runs before the cancellation is re-raised.
         st._archived_model_keys.update(dict.fromkeys(sorted(keys), source))
+        if cancelled:
+            raise asyncio.CancelledError from None
         return keys
     finally:
-        # Every exit - deferral, failure, cancellation - hands the keys back.
+        # Every exit - deferral, failure, cancellation - hands the keys back,
+        # and only after _await_write has drained any in-flight worker.
         _release_archiving(keys)
 
 
@@ -1094,8 +1543,9 @@ def _recompute_model_state(model_key: str, conn) -> tuple:
     ok = stored[1] if stored else 0
     status, degraded_source = "unknown", None
     degraded_since = None
+    last_result_id = None
     for r in conn.execute(
-        "SELECT test_type, available, degraded, retry_attempt, ts_epoch FROM test_results "
+        "SELECT id, test_type, available, degraded, retry_attempt, ts_epoch FROM test_results "
         "WHERE model_key = ? ORDER BY ts_epoch ASC, id ASC",
         (model_key,),
     ):
@@ -1108,6 +1558,7 @@ def _recompute_model_state(model_key: str, conn) -> tuple:
         degraded_since = _replay_degraded_since(
             degraded_since, old_status, status, r["ts_epoch"]
         )
+        last_result_id = r["id"]
     w = c.uptime_window
     cutoff = time.time() - w
     urow = conn.execute(
@@ -1124,6 +1575,9 @@ def _recompute_model_state(model_key: str, conn) -> tuple:
     if "degraded_since" in table_columns(conn, "model_state"):
         sets.append("degraded_since = ?")
         params.append(degraded_since)
+    if "last_result_id" in table_columns(conn, "model_state"):
+        sets.append("last_result_id = ?")
+        params.append(last_result_id)
     params.append(model_key)
     conn.execute(
         f"UPDATE model_state SET {', '.join(sets)} WHERE model_key = ?",
@@ -1210,7 +1664,7 @@ def persist_trends(trends_map: dict[str, str], reliability_map: dict[str, float]
     reliability_map: {model_key: reliability_score} (optional)
     Must be called from thread executor.
     """
-    if _write_conn is None or not trends_map:
+    if _write_conn is None or not (trends_map or reliability_map):
         return
     with _write_lock, _write_transaction():
         for mk, tj in trends_map.items():
@@ -1224,6 +1678,39 @@ def persist_trends(trends_map: dict[str, str], reliability_map: dict[str, float]
                     "UPDATE model_state SET reliability_score = ? WHERE model_key = ?",
                     (rs, mk),
                 )
+
+
+def refresh_score_caches() -> int:
+    """Recompute every cached model's scores after a score-config change.
+
+    ``config.reload_config()`` is the only writer of ``c.color_thresholds``
+    and the score weights. ``stats.refresh_entry_analysis`` is the one owner
+    of the per-entry refresh; this function adds the durable half (persist the
+    fresh R/trends) and one collection-cache invalidation. Invalidation alone
+    leaves the badge, the chart line, and ``model_state`` describing different
+    configs until the next result write.
+
+    Returns the number of cache entries refreshed (0 when the cache is empty,
+    e.g. the module-level ``reload_config()`` before startup).
+    """
+    if not model_cache:
+        return 0
+    from backend.stats import refresh_entry_analysis
+
+    trends_map: dict[str, str] = {}
+    reliability_map: dict[str, float] = {}
+    for model_key, entry in list(model_cache.items()):
+        # One owner for the per-entry analysis refresh; this function only adds
+        # the durable half and the collection cache invalidation.
+        refresh_entry_analysis(entry)
+        serialized = _serialize_trends(entry.get("trends"))
+        if serialized is not None:
+            trends_map[model_key] = serialized
+        if entry.get("reliability_score") is not None:
+            reliability_map[model_key] = entry["reliability_score"]
+    persist_trends(trends_map, reliability_map)
+    invalidate_metrics_cache()
+    return len(model_cache)
 
 
 # ── Test results: read ─────────────────────────────────────────────────────
@@ -1282,8 +1769,11 @@ def get_model_history(model_key: str, limit: int = 500,
     ``before_id`` its row id. Rows sharing a timestamp are ordered by id, so
     ``(ts_epoch, id)`` is the only cursor that can paginate them without
     skipping or repeating. When only ``before`` is supplied the historical
-    timestamp-only filter is kept. The predicate follows the time direction of
-    ``sort`` so ascending and descending walks both work.
+    timestamp-only filter is kept. ``before`` is direction-relative: it means
+    *older than* for a descending (``-time``) page and *newer than* for an
+    ascending (``time``) page, following the order the cursor was read in. The
+    predicate follows the time direction of ``sort`` so ascending and
+    descending walks both work.
     columns selects specific columns; sort applies whitelist-validated ordering
     (dash-prefix for descending, e.g. '-tps'). finals_only excludes retry
     attempts - scores/trends/charts use it so partial retries cannot bias them;
@@ -1378,6 +1868,19 @@ def _sql_bucket_stats(row, prefix: str) -> dict | None:
 # ``stats.CELL_SNAP`` (owned next to ``stats._cell_index``), not a second copy.
 _SQL_CELL = "FLOOR(ts_epoch / ? + ?) * ?"
 
+# One bucket projection shared by the card and modal statements: the cell
+# centre, the rate denominators, and the exact marker counts published beside
+# the rounded rates (the marker numerator is the pre-rounding count, so a
+# 1-in-2501 failure cannot vanish).
+_BUCKET_RATE_COLS = f"""
+                {_SQL_CELL} AS bucket_ts,
+                AVG(ts_epoch) AS ts,
+                SUM(CASE WHEN available THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS available_rate,
+                SUM(CASE WHEN degraded THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS degraded_rate,
+                SUM(CASE WHEN available THEN 0 ELSE 1 END) AS failure_count,
+                SUM(CASE WHEN degraded THEN 1 ELSE 0 END) AS degraded_count,
+                COUNT(*) AS count"""
+
 
 def _cell_params(bucket_width: float) -> tuple[float, float, float]:
     """Parameters for ``_SQL_CELL``: width, the shared snap tolerance, width."""
@@ -1422,12 +1925,7 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
     until_args: tuple = (until,) if until else ()
     with _ReadConn() as conn:
         if detail == "card":
-            base_cols = f"""
-                {_SQL_CELL} AS bucket_ts,
-                AVG(ts_epoch) AS ts,
-                SUM(CASE WHEN available THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS available_rate,
-                SUM(CASE WHEN degraded THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS degraded_rate,
-                COUNT(*) AS count"""
+            base_cols = _BUCKET_RATE_COLS
             # Same field list, same band rule as the RAM aggregator: scores are
             # a single composite value (no observed min/max band).
             fields = _card_view_fields(view)
@@ -1456,6 +1954,8 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                 b = {"bucket_ts": r["bucket_ts"], "ts": r["ts"],
                      "available_rate": r["available_rate"],
                      "degraded_rate": r["degraded_rate"],
+                     "failure_count": r["failure_count"],
+                     "degraded_count": r["degraded_count"],
                      "count": r["count"]}
                 for alias in aliases:
                     b[alias] = round_bucket_value(r[alias])
@@ -1464,8 +1964,7 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
         else:  # modal
             rows = conn.execute(f"""
                 SELECT
-                    {_SQL_CELL} AS bucket_ts,
-                    AVG(ts_epoch) AS ts,
+                    {_BUCKET_RATE_COLS},
                     AVG(tps) AS tps_avg, MIN(tps) AS tps_band_low, MAX(tps) AS tps_band_high,
                     AVG(ttft_ms) AS ttft_ms_avg, MIN(ttft_ms) AS ttft_ms_band_low, MAX(ttft_ms) AS ttft_ms_band_high,
                     AVG(raw_p99_itl_ms) AS raw_p99_itl_ms_avg, MIN(raw_p99_itl_ms) AS raw_p99_itl_ms_band_low, MAX(raw_p99_itl_ms) AS raw_p99_itl_ms_band_high,
@@ -1480,8 +1979,6 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                     MAX(effective_itl_tail_ratio) AS effective_itl_tail_ratio_band_high,
                     AVG(consistency_score) AS consistency_score_avg,
                     AVG(speed_score) AS speed_score_avg,
-                    SUM(CASE WHEN available THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS available_rate,
-                    SUM(CASE WHEN degraded THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS degraded_rate,
                     COUNT(*) AS count
                 FROM test_results
                 WHERE model_key = ? AND ts_epoch >= ? AND test_type = ? AND retry_attempt IS NULL
@@ -1504,6 +2001,8 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                     "speed_score": {"avg": round_bucket_value(r["speed_score_avg"])} if r["speed_score_avg"] is not None else None,
                     "available_rate": r["available_rate"],
                     "degraded_rate": r["degraded_rate"],
+                    "failure_count": r["failure_count"],
+                    "degraded_count": r["degraded_count"],
                     "count": r["count"],
                 }
                 result.append(bucket)
@@ -1535,6 +2034,9 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
                     MIN(ttft_ms) AS ttft_ms_band_low,
                     MAX(ttft_ms) AS ttft_ms_band_high,
                     SUM(CASE WHEN available THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS available_rate,
+                    SUM(CASE WHEN degraded THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS degraded_rate,
+                    SUM(CASE WHEN available THEN 0 ELSE 1 END) AS failure_count,
+                    SUM(CASE WHEN degraded THEN 1 ELSE 0 END) AS degraded_count,
                     COUNT(*) AS count
                 FROM test_results
                 WHERE model_key = ? AND ts_epoch >= ? AND test_type = 'health' AND retry_attempt IS NULL
@@ -1547,7 +2049,11 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
                  "ttft_ms": round_bucket_value(r["ttft_ms"]),
                  "ttft_ms_band_low": round_bucket_value(r["ttft_ms_band_low"]),
                  "ttft_ms_band_high": round_bucket_value(r["ttft_ms_band_high"]),
-                 "available_rate": r["available_rate"], "count": r["count"]}
+                 "available_rate": r["available_rate"],
+                 "degraded_rate": r["degraded_rate"],
+                 "failure_count": r["failure_count"],
+                 "degraded_count": r["degraded_count"],
+                 "count": r["count"]}
                 for r in rows
             ]
         rows = conn.execute(f"""
@@ -1558,6 +2064,9 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
                 MIN(ttft_ms) AS ttft_ms_band_low,
                 MAX(ttft_ms) AS ttft_ms_band_high,
                 SUM(CASE WHEN available THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS available_rate,
+                SUM(CASE WHEN degraded THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS degraded_rate,
+                SUM(CASE WHEN available THEN 0 ELSE 1 END) AS failure_count,
+                SUM(CASE WHEN degraded THEN 1 ELSE 0 END) AS degraded_count,
                 COUNT(*) AS count
             FROM test_results
             WHERE model_key = ? AND ts_epoch >= ? AND test_type = 'health' AND retry_attempt IS NULL
@@ -1573,6 +2082,9 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
                  "band_high": round_bucket_value(r["ttft_ms_band_high"]),
              } if r["ttft_ms_avg"] is not None else None,
              "available_rate": r["available_rate"],
+             "degraded_rate": r["degraded_rate"],
+             "failure_count": r["failure_count"],
+             "degraded_count": r["degraded_count"],
              "count": r["count"]}
             for r in rows
         ]
@@ -1630,6 +2142,39 @@ def query_bucketed_reliability(model_key: str, since: float, bucket_width: float
         return [dict(r) for r in rows]
 
 
+def _baseline_counts(conn, where: str, params: tuple, n: int, totals) -> dict:
+    """Counts for the first ``max(1, n*3//4)`` finals in (ts_epoch, id) order.
+
+    The trend's baseline window: the 75% split ``stats.compute_trends`` applies
+    (including its floor of one). One boundary seek names the last baseline row,
+    then one conditional aggregate counts the baseline; a window that is all
+    baseline (n == 1) reuses the totals instead of reading the boundary.
+    """
+    k = max(1, n * 3 // 4)
+    if k >= n:
+        return {
+            "count": n,
+            "available": int(totals["available"]),
+            "degraded": int(totals["degraded"]),
+        }
+    boundary = conn.execute(f"""
+        SELECT ts_epoch, id FROM test_results {where}
+        ORDER BY ts_epoch ASC, id ASC LIMIT 1 OFFSET ?
+    """, (*params, k - 1)).fetchone()
+    agg = conn.execute(f"""
+        SELECT COUNT(*) AS count,
+               COALESCE(SUM(CASE WHEN available THEN 1 ELSE 0 END), 0) AS available,
+               COALESCE(SUM(CASE WHEN degraded THEN 1 ELSE 0 END), 0) AS degraded
+        FROM test_results {where}
+          AND (ts_epoch < ? OR (ts_epoch = ? AND id <= ?))
+    """, (*params, boundary["ts_epoch"], boundary["ts_epoch"], boundary["id"])).fetchone()
+    return {
+        "count": int(agg["count"]),
+        "available": int(agg["available"]),
+        "degraded": int(agg["degraded"]),
+    }
+
+
 def query_range_reliability(model_key: str, since: float,
                             until: float | None = None) -> dict:
     """Exact all-final counts for a range and the trend's 75/25 split.
@@ -1637,52 +2182,58 @@ def query_range_reliability(model_key: str, since: float,
     The response-level reliability score and its trend must describe every
     final check in the requested range. The record fetch behind the modal is
     capped at ``metrics.history_query_limit`` rows, so R used to be computed
-    from the newest cap only (2600 finals scored as the newest 2000). One
-    indexed scan returns the totals plus the two windows a trend needs, split
-    by row number exactly like ``stats.compute_trends`` (first
-    ``max(1, int(n * 3 / 4))`` rows, ordered by ``(ts_epoch, id)``).
+    from the newest cap only (2600 finals scored as the newest 2000).
 
-    Returns ``{count, available, degraded, baseline: {...}, recent: {...}}``
-    with integer counts; the caller owns the score formula.
+    Two-step exact computation instead of ``ROW_NUMBER()`` over every row
+    (which forced SQLite to sort the whole window through a temp B-tree - 19 ms
+    at 18k finals, 82 ms at 76k):
+
+    1. one aggregate over the indexed window gives the exact totals and the
+       75/25 boundary row number ``k = max(1, n*3//4)``;
+    2. the boundary row is read with ``ORDER BY (ts_epoch, id) LIMIT 1
+       OFFSET k-1`` (one index seek), and the baseline is one conditional
+       aggregate over ``(ts_epoch, id) <= boundary``. The recent window is
+       totals - baseline.
+
+    The ``(ts_epoch, id)`` tiebreak is the same order ``stats.compute_trends``
+    uses, so a tie group straddling the boundary splits at exactly the row that
+    order names. Counts are byte-identical to the window query (verified over
+    tie/NULL/odd/all-fail fixtures), and unavailable/degraded records are
+    counted, never filtered.
+
+    Returns ``{count, available, degraded, first_ts, baseline: {...},
+    recent: {...}}`` with integer counts; the caller owns the score formula.
     """
     until_clause = "AND ts_epoch <= ?" if until is not None else ""
     until_args: tuple = (until,) if until is not None else ()
+    where = (
+        "WHERE model_key = ? AND ts_epoch >= ? AND retry_attempt IS NULL "
+        f"{until_clause}"
+    )
+    params = (model_key, since, *until_args)
     with _ReadConn() as conn:
-        row = conn.execute(f"""
-            WITH finals AS (
-                SELECT COALESCE(available, 0) AS available,
-                       COALESCE(degraded, 0) AS degraded,
-                       ROW_NUMBER() OVER (ORDER BY ts_epoch ASC, id ASC) AS rn,
-                       COUNT(*) OVER () AS n
-                FROM test_results
-                WHERE model_key = ? AND ts_epoch >= ? AND retry_attempt IS NULL
-                    {until_clause}
-            )
-            SELECT
-                COUNT(*) AS count,
-                COALESCE(SUM(available), 0) AS available,
-                COALESCE(SUM(degraded), 0) AS degraded,
-                COALESCE(SUM(CASE WHEN rn <= MAX(1, n * 3 / 4) THEN 1 ELSE 0 END), 0) AS baseline_count,
-                COALESCE(SUM(CASE WHEN rn <= MAX(1, n * 3 / 4) AND available THEN 1 ELSE 0 END), 0) AS baseline_available,
-                COALESCE(SUM(CASE WHEN rn <= MAX(1, n * 3 / 4) AND degraded THEN 1 ELSE 0 END), 0) AS baseline_degraded,
-                COALESCE(SUM(CASE WHEN rn > MAX(1, n * 3 / 4) THEN 1 ELSE 0 END), 0) AS recent_count,
-                COALESCE(SUM(CASE WHEN rn > MAX(1, n * 3 / 4) AND available THEN 1 ELSE 0 END), 0) AS recent_available,
-                COALESCE(SUM(CASE WHEN rn > MAX(1, n * 3 / 4) AND degraded THEN 1 ELSE 0 END), 0) AS recent_degraded
-            FROM finals
-        """, (model_key, since, *until_args)).fetchone()
+        totals = conn.execute(f"""
+            SELECT COUNT(*) AS count,
+                   COALESCE(SUM(CASE WHEN available THEN 1 ELSE 0 END), 0) AS available,
+                   COALESCE(SUM(CASE WHEN degraded THEN 1 ELSE 0 END), 0) AS degraded,
+                   MIN(ts_epoch) AS first_ts
+            FROM test_results {where}
+        """, params).fetchone()
+        n = int(totals["count"])
+        baseline = (
+            _baseline_counts(conn, where, params, n, totals)
+            if n else {"count": 0, "available": 0, "degraded": 0}
+        )
     return {
-        "count": int(row["count"]),
-        "available": int(row["available"]),
-        "degraded": int(row["degraded"]),
-        "baseline": {
-            "count": int(row["baseline_count"]),
-            "available": int(row["baseline_available"]),
-            "degraded": int(row["baseline_degraded"]),
-        },
+        "count": n,
+        "available": int(totals["available"]),
+        "degraded": int(totals["degraded"]),
+        "first_ts": totals["first_ts"],
+        "baseline": baseline,
         "recent": {
-            "count": int(row["recent_count"]),
-            "available": int(row["recent_available"]),
-            "degraded": int(row["recent_degraded"]),
+            "count": n - baseline["count"],
+            "available": int(totals["available"]) - baseline["available"],
+            "degraded": int(totals["degraded"]) - baseline["degraded"],
         },
     }
 
@@ -1852,19 +2403,15 @@ def update_model_info(model_key: str, info: dict, overwrite: bool = False):
 def get_all_model_states() -> dict[str, dict]:
     """Get all model states as {model_key: {status, uptime_pct, ...}}.
 
-    Also publishes each row's durable ``write_seq`` for the cache entries the
-    startup loader builds next: a writer seeds its counter from it exactly once
-    (``_seed_write_seq``), so the ordering guard survives a restart instead of
-    rejecting the first post-restart result.
+    The startup loader that builds cache entries from this map is also the
+    owner of their ``_write_seq`` projection: it stamps the durable sequence
+    onto each entry, so the ordering guard survives a restart. An entry built
+    outside that loader stays unprojected and adopts the row on its first
+    write (``_seed_entry_from_db``).
     """
     with _ReadConn() as conn:
         rows = conn.execute("SELECT * FROM model_state").fetchall()
-        states = {r["model_key"]: dict(r) for r in rows}
-    _persisted_write_seq.clear()
-    _persisted_write_seq.update(
-        {mk: int(row.get("write_seq") or 0) for mk, row in states.items()}
-    )
-    return states
+        return {r["model_key"]: dict(r) for r in rows}
 
 
 # ── Startup bulk load ──────────────────────────────────────────────────────
@@ -1993,44 +2540,116 @@ NOT_ARCHIVED_SQL = (
 )
 
 
-def delete_old_results(cutoff_epoch: float) -> int:
-    """Delete live models' test results older than cutoff. Returns count deleted.
+# One warning per process for an unusable archived-retention value (see
+# archived_retention_cutoff); the scheduler calls it hourly.
+_archived_retention_warned = False
 
-    Archived models are exempt: archiving exists to preserve their history, and
-    purging it after ``metrics.retention_days`` defeated that. The authoritative
-    ``model_state.archived`` predicate is used, not the in-memory dict, so a
-    restart or an in-flight archive cannot change the answer.
+
+def archived_retention_cutoff(now: float | None = None) -> float | None:
+    """Epoch before which archived rows may be pruned, or None to keep them.
+
+    ``metrics.archived_retention_days`` is the one policy for archived history:
+    round 7 exempted archived models from ``retention_days`` (archiving exists
+    to preserve history) but left the exemption unbounded, so an archived
+    model's "All time" chart scanned forever. ``null`` (the default) keeps the
+    round-7 behaviour; a positive day count bounds it. The key is required in
+    ``app.yaml`` (``reload_config()`` always sets ``c.archived_retention_days``),
+    so it is read directly - a missing attribute is a config bug that must fail
+    loudly, not a silent "keep forever" default.
+
+    A value whose day count or computed cutoff is not finite is treated as
+    "keep forever" with one warning: ``1e308 * 86400`` overflows to ``inf`` and
+    a ``-inf`` cutoff would prune *every* archived row, which is the one
+    failure mode a retention bound must never have. A non-positive count is
+    likewise ignored (a 0-day bound would mean "delete history").
+    """
+    global _archived_retention_warned
+    days = c.archived_retention_days
+    if days is None:
+        return None
+    try:
+        days = float(days)
+    except (TypeError, ValueError):
+        if not _archived_retention_warned:
+            _archived_retention_warned = True
+            log.warning(
+                "archived_retention_days is not a number (%r) - keeping archived history",
+                days,
+            )
+        return None
+    if not math.isfinite(days) or days <= 0:
+        if not _archived_retention_warned:
+            _archived_retention_warned = True
+            log.warning(
+                "archived_retention_days=%r is not a positive finite day count - "
+                "keeping archived history", days,
+            )
+        return None
+    cutoff = (time.time() if now is None else now) - days * 86400
+    if not math.isfinite(cutoff):
+        if not _archived_retention_warned:
+            _archived_retention_warned = True
+            log.warning(
+                "archived_retention_days=%r overflows the epoch cutoff - "
+                "keeping archived history", days,
+            )
+        return None
+    return cutoff
+
+
+def delete_old_results(cutoff_epoch: float,
+                       archived_cutoff_epoch: float | None = None) -> int:
+    """Delete live results older than cutoff, and archived rows past their bound.
+
+    Live models keep ``metrics.retention_days``. Archived models are exempt
+    from that window (archiving preserves history), but only up to
+    ``metrics.archived_retention_days`` when it is configured; with the key
+    unset/``null`` every archived row is retained, exactly as round 7 shipped.
+    ``archived_cutoff_epoch`` overrides the configured cutoff for callers that
+    already resolved one (tests); ``None`` resolves it here.
 
     The durable rows own a model's start timestamp, so the in-memory projection
     is reconciled here: ``build_summary_response`` serves ``first_ts_epoch`` as
     ``data_start_epoch`` and both range helpers memoize from it, so a stale
     cached start kept offering ranges the retained rows no longer span until the
-    next restart. A live model whose last row is purged gets ``first_ts_epoch =
-    NULL`` instead of keeping a start that names no row; an archived model's
-    oldest row survives, so its value is never rewritten.
+    next restart. A model whose oldest surviving row moved gets the new
+    ``MIN(ts_epoch)``; a model with no rows left gets ``NULL`` instead of a start
+    that names nothing.
     """
     if _write_conn is None:
         return 0
+    if archived_cutoff_epoch is None:
+        archived_cutoff_epoch = archived_retention_cutoff()
     with _write_lock, _write_transaction():
         cur = _write_conn.execute(
             f"DELETE FROM test_results WHERE ts_epoch < ? AND {NOT_ARCHIVED_SQL}",
             (cutoff_epoch,),
         )
+        deleted = cur.rowcount
+        if archived_cutoff_epoch is not None:
+            cur = _write_conn.execute(
+                "DELETE FROM test_results WHERE ts_epoch < ? AND model_key IN ("
+                "  SELECT model_key FROM model_state "
+                "  WHERE archived = 1 AND model_key IS NOT NULL)",
+                (archived_cutoff_epoch,),
+            )
+            deleted += cur.rowcount
         before = {r["model_key"]: r["first_ts_epoch"] for r in _write_conn.execute(
             "SELECT model_key, first_ts_epoch FROM model_state"
         ).fetchall()}
-        # Re-derive first_ts_epoch from the oldest surviving result. The
-        # ``<= 0`` arm repairs the legacy sentinel: an old writer stored 0 when
-        # the start was unknown, and 0 reads as 1970 (every chart/history range
-        # then fails its data_start check). Archived rows keep their oldest row,
-        # so they are excluded from the rewrite.
+        # Re-derive the start from the oldest surviving result for EVERY model
+        # whose value no longer names one - including an archived model whose
+        # rows just crossed its retention bound. The ``<= 0`` arm repairs the
+        # legacy sentinel: an old writer stored 0 when the start was unknown,
+        # and 0 reads as 1970 (every chart/history range then fails its
+        # data_start check).
         _write_conn.execute(
-            "UPDATE model_state SET first_ts_epoch = ("
-            "  SELECT MIN(ts_epoch) FROM test_results WHERE model_key = model_state.model_key"
-            ") WHERE archived = 0"
-            "  AND (first_ts_epoch IS NULL OR first_ts_epoch <= 0 OR first_ts_epoch < ?)"
-            "  AND EXISTS (SELECT 1 FROM test_results WHERE model_key = model_state.model_key)",
-            (cutoff_epoch,),
+            "UPDATE model_state SET first_ts_epoch = sub.min_ts "
+            "FROM (SELECT model_key, MIN(ts_epoch) AS min_ts FROM test_results "
+            "      GROUP BY model_key) sub "
+            "WHERE model_state.model_key = sub.model_key "
+            "AND (model_state.first_ts_epoch IS NULL OR model_state.first_ts_epoch <= 0 "
+            "     OR model_state.first_ts_epoch != sub.min_ts)"
         )
         # A model with no surviving rows has no data start. Leaving the old
         # value advertised ranges for data that no longer exists (an empty
@@ -2043,7 +2662,6 @@ def delete_old_results(cutoff_epoch: float) -> int:
         starts = {r["model_key"]: r["first_ts_epoch"] for r in _write_conn.execute(
             "SELECT model_key, first_ts_epoch FROM model_state"
         ).fetchall()}
-        deleted = cur.rowcount
     changed = {mk: start for mk, start in starts.items() if before.get(mk) != start}
     synced = 0
     for mk, start in starts.items():
@@ -2108,66 +2726,133 @@ def delete_removed_entries(registered_model_keys: set[str], registered_provider_
         return {"models": model_count, "results": result_count, "providers": provider_count, "model_info": info_count}
 
 
-def reconcile_model_state():
-    """Derive model_state status and degradation state from actual test_results.
+def _replay_model_state(conn, model_key: str) -> tuple[str, str | None, float | None, int, int]:
+    """Derive one model's status, source, outage start, and counters from rows.
 
-    Replays retained results in timestamp/id order so retry and
-    degradation-source rules match runtime behavior exactly. The replay streams
-    the cursor and retains only per-model derived state (constant memory).
-
-    ``total_tests``/``total_success`` are lifetime counters owned by the write
-    path: an existing row keeps its stored values, because retention deleting
-    old rows must not shrink the model's recorded history. They are computed
-    from the replay only when a model has results but no state row yet (the
-    row is then created). ``degraded_since`` is replayed from the same rows so
-    a restart cannot reinterpret an old successful benchmark as the outage
-    start.
-    Called at startup to prevent stale statuses from appearing.
+    The exact runtime rules in ``(ts_epoch, id)`` order: retry attempts set
+    degradation with the retry type as source, a later final result resolves it,
+    and ``degraded_since`` is replayed so a restart cannot reinterpret an old
+    successful benchmark as the outage start.
     """
-    if _write_conn is None:
-        return
+    status, degraded_source = "unknown", None
+    degraded_since = None
+    total = success = 0
+    for result in conn.execute(
+        "SELECT test_type, available, degraded, retry_attempt, ts_epoch "
+        "FROM test_results WHERE model_key = ? "
+        "ORDER BY ts_epoch ASC, id ASC",
+        (model_key,),
+    ):
+        old_status = status
+        status, degraded_source = _derive_status_from_result(
+            degraded_source,
+            result["test_type"],
+            bool(result["available"]),
+            bool(result["degraded"]),
+            result["retry_attempt"],
+        )
+        degraded_since = _replay_degraded_since(
+            degraded_since, old_status, status, result["ts_epoch"],
+        )
+        inc_tests, inc_success = _counter_increments(
+            result["retry_attempt"], bool(result["available"])
+        )
+        total += inc_tests
+        success += inc_success
+    return status, degraded_source, degraded_since, total, success
 
-    # Replay is read-only: do it on a pooled reader, outside the write lock,
-    # so startup does not block requests or writes while it runs. The write
-    # lock is taken only for the model_state updates below.
-    status_by_model: dict[str, tuple[str, str | None]] = {}
-    degraded_since_by_model: dict[str, float | None] = {}
-    totals_by_model: dict[str, tuple[int, int]] = {}
-    with _ReadConn() as conn:
-        for result in conn.execute("""
-            SELECT model_key, test_type, available, degraded, retry_attempt, ts_epoch
-            FROM test_results
-            ORDER BY model_key ASC, ts_epoch ASC, id ASC
-        """):
-            model_key = result["model_key"]
-            old_status, old_source = status_by_model.get(model_key, ("unknown", None))
-            new_status, new_source = _derive_status_from_result(
-                old_source,
-                result["test_type"],
-                bool(result["available"]),
-                bool(result["degraded"]),
-                result["retry_attempt"],
-            )
-            status_by_model[model_key] = (new_status, new_source)
-            degraded_since_by_model[model_key] = _replay_degraded_since(
-                degraded_since_by_model.get(model_key),
-                old_status,
-                new_status,
-                result["ts_epoch"],
-            )
-            inc_tests, inc_success = _counter_increments(
-                result["retry_attempt"], bool(result["available"])
-            )
-            total, success = totals_by_model.get(model_key, (0, 0))
-            totals_by_model[model_key] = (total + inc_tests, success + inc_success)
 
+def _reconcile_read(conn, full: bool):
+    """Read phase: decide trust, replay only models whose watermark moved.
+
+    Returns ``(persisted, result_models, replay, starts, uptimes)``.
+    Candidates are O(models): every state row plus every registered model. A
+    model with results but no state row is a repair case (the write path stamps
+    both in one transaction), so its discovery scan runs only for an explicit
+    full repair or the first boot after migration v39 (no watermark anywhere).
+    """
+    replay: dict[str, tuple] = {}
+    starts: dict[str, float] = {}
+    uptimes: dict[str, float | None] = {}
+    persisted: dict[str, dict] = {}
+    result_models: list[str] = []
+    for row in conn.execute(
+        "SELECT model_key, last_result_id, first_ts_epoch, uptime_pct FROM model_state"
+    ):
+        persisted[row["model_key"]] = {
+            "last_result_id": row["last_result_id"],
+            "first_ts_epoch": row["first_ts_epoch"],
+            "uptime_pct": row["uptime_pct"],
+        }
+    candidates = set(persisted)
+    candidates.update(entry["id"] for entry in model_registry if entry.get("id"))
+    repair_discovery = full or not any(
+        state["last_result_id"] is not None for state in persisted.values()
+    )
+    if repair_discovery:
+        for row in conn.execute("SELECT DISTINCT model_key FROM test_results"):
+            candidates.add(row["model_key"])
+    for model_key in candidates:
+        latest = conn.execute(
+            "SELECT id FROM test_results WHERE model_key = ? "
+            "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+            (model_key,),
+        ).fetchone()
+        if latest is None:
+            # No retained results: nothing to replay or measure. A state row
+            # for this model is treated as orphaned below.
+            continue
+        result_models.append(model_key)
+        latest_id = latest["id"]
+        state = persisted.get(model_key)
+        stored_id = state["last_result_id"] if state else None
+        stale = (
+            full
+            or state is None
+            or stored_id is None
+            or int(stored_id) != int(latest_id)
+        )
+        if stale:
+            status, degraded_source, degraded_since, total, success = (
+                _replay_model_state(conn, model_key)
+            )
+            replay[model_key] = (
+                status, degraded_source, degraded_since, total, success, latest_id,
+            )
+        first = conn.execute(
+            "SELECT MIN(ts_epoch) AS mn FROM test_results WHERE model_key = ?",
+            (model_key,),
+        ).fetchone()
+        if first and first["mn"] is not None:
+            starts[model_key] = first["mn"]
+        uptimes[model_key] = calc_uptime_pct(model_key, conn=conn)
+    return persisted, result_models, replay, starts, uptimes
+
+
+def _reconcile_write(persisted, result_models, replay, starts, uptimes):
+    """Write phase: one transaction for orphans, replays, creates, refreshes.
+
+    Existing rows keep their stored lifetime counters (the write path owns
+    them); counters are derived from the replay only when a row is created.
+    ``write_seq`` is not repaired here and is never claimed to be.
+    """
+    result_model_set = set(result_models)
     with _write_lock, _write_transaction():
-        cur = _write_conn.execute("""
-            UPDATE model_state SET status = 'unknown', degraded_source = NULL,
-                                   degraded_since = NULL, uptime_pct = NULL
-            WHERE model_key NOT IN (SELECT DISTINCT model_key FROM test_results)
-        """)
-        orphaned = cur.rowcount
+        orphaned = 0
+        for model_key, state in persisted.items():
+            if model_key in result_model_set:
+                continue
+            if (state["last_result_id"] is None
+                    and state["first_ts_epoch"] is None
+                    and state["uptime_pct"] is None):
+                continue
+            cur = _write_conn.execute(
+                "UPDATE model_state SET status = 'unknown', degraded_source = NULL, "
+                "degraded_since = NULL, uptime_pct = NULL, last_result_id = NULL "
+                "WHERE model_key = ?",
+                (model_key,),
+            )
+            orphaned += cur.rowcount
 
         existing = {
             row["model_key"]
@@ -2175,43 +2860,46 @@ def reconcile_model_state():
         }
         reconciled = 0
         created = 0
-        for model_key, (status, degraded_source) in status_by_model.items():
-            degraded_since = degraded_since_by_model.get(model_key)
-            uptime_pct = calc_uptime_pct(model_key, conn=_write_conn)
-            if model_key in existing:
-                cur = _write_conn.execute(
-                    "UPDATE model_state SET status = ?, degraded_source = ?, degraded_since = ?, "
-                    "uptime_pct = ? WHERE model_key = ?",
-                    (status, degraded_source, degraded_since, uptime_pct, model_key),
-                )
-                reconciled += cur.rowcount
-            else:
-                # A model with results but no state row: the only case where
-                # the counters are derived here instead of owned by the write
-                # path. first_ts_epoch is filled by the backfill below.
-                total, success = totals_by_model[model_key]
+        trusted = 0
+        for model_key in result_models:
+            state = persisted.get(model_key)
+            start = starts.get(model_key)
+            uptime_pct = uptimes.get(model_key)
+            if model_key not in existing:
+                status, degraded_source, degraded_since, total, success, latest_id = replay[model_key]
                 _write_conn.execute(
                     "INSERT INTO model_state (model_key, status, degraded_source, degraded_since, "
-                    "uptime_pct, total_tests, total_success, first_ts_epoch, archived, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)",
+                    "uptime_pct, total_tests, total_success, first_ts_epoch, last_result_id, "
+                    "archived, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
                     (model_key, status, degraded_source, degraded_since, uptime_pct,
-                     total, success, time.time()),
+                     total, success, start, latest_id, time.time()),
                 )
                 created += 1
-
-        # Backfill the start timestamp. The durable rows own it, so this is a
-        # repair, not an append-only fill: a value that names no surviving row
-        # (a purge that ran before the start was reconciled, or the legacy 0
-        # sentinel) converges on MIN(ts_epoch), and a model with no rows loses
-        # its start instead of advertising ranges for data that is gone.
-        cur = _write_conn.execute(
-            "UPDATE model_state SET first_ts_epoch = sub.min_ts "
-            "FROM (SELECT model_key, MIN(ts_epoch) AS min_ts FROM test_results GROUP BY model_key) sub "
-            "WHERE model_state.model_key = sub.model_key "
-            "AND (model_state.first_ts_epoch IS NULL OR model_state.first_ts_epoch != sub.min_ts)"
-        )
-        if cur.rowcount:
-            log.info("Backfilled first_ts_epoch for %d models", cur.rowcount)
+                continue
+            if model_key in replay:
+                status, degraded_source, degraded_since, _, _, latest_id = replay[model_key]
+                _write_conn.execute(
+                    "UPDATE model_state SET status = ?, degraded_source = ?, degraded_since = ?, "
+                    "uptime_pct = ?, first_ts_epoch = ?, last_result_id = ? WHERE model_key = ?",
+                    (status, degraded_source, degraded_since, uptime_pct, start,
+                     latest_id, model_key),
+                )
+                reconciled += 1
+                continue
+            # Trusted watermark: keep the persisted status/source/outage start
+            # (the write path owns them) and refresh only the bounded values
+            # that move with the clock/retention.
+            trusted += 1
+            if (state is None
+                    or state["uptime_pct"] != uptime_pct
+                    or state["first_ts_epoch"] != start):
+                _write_conn.execute(
+                    "UPDATE model_state SET uptime_pct = ?, first_ts_epoch = ? "
+                    "WHERE model_key = ?",
+                    (uptime_pct, start, model_key),
+                )
+        # A model with no retained rows has no data start/summary either.
         cur = _write_conn.execute(
             "UPDATE model_state SET first_ts_epoch = NULL "
             "WHERE first_ts_epoch IS NOT NULL "
@@ -2219,10 +2907,46 @@ def reconcile_model_state():
         )
         if cur.rowcount:
             log.info("Cleared first_ts_epoch for %d models with no retained rows", cur.rowcount)
+    return orphaned, reconciled, created, trusted
+
+
+def reconcile_model_state(full: bool = False):
+    """Bring model_state status/degradation in line with actual test_results.
+
+    The write path persists status, ``degraded_since``, uptime and a
+    ``last_result_id`` watermark in the same transaction as every result, so
+    an unconditional replay of the whole table on every boot was redundancy
+    proportional to retained rows: 8 s at 200 models / 3.6M rows, ~3.5 min at
+    the documented 5,000-model scale, before readiness.
+
+    A model is replayed only when its durable state may be stale: no state
+    row, no watermark (a database migrated to v39), or a watermark that does
+    not name the newest ``(ts_epoch, id)`` result. Trusted models keep their
+    persisted status/degraded_since; bounded uptime and ``first_ts_epoch`` are
+    still re-derived for every model from the surviving rows (both are indexed
+    reads, not a replay). ``full=True`` forces the replay for every model (the
+    repair path; migration v39's first boot runs it implicitly because every
+    watermark is NULL).
+
+    Reads use a pooled reader (no write lock) and the write phase is one
+    transaction, so startup neither blocks requests nor leaves a half-applied
+    repair.
+    """
+    if _write_conn is None:
+        return
+    with _ReadConn() as conn:
+        persisted, result_models, replay, starts, uptimes = _reconcile_read(conn, full)
+    orphaned, reconciled, created, trusted = _reconcile_write(
+        persisted, result_models, replay, starts, uptimes,
+    )
     total = orphaned + reconciled + created
-    if total:
-        log.info("Reconciled %d model_state rows (%d orphaned, %d replayed, %d created)",
-                 total, orphaned, reconciled, created)
+    if total or trusted:
+        log.info(
+            "Reconciled %d model_state rows (%d orphaned, %d replayed, %d created, "
+            "%d trusted by watermark%s)",
+            total, orphaned, reconciled, created, trusted,
+            "" if not full else ", full repair",
+        )
 
 
 # ── Provider metadata ──────────────────────────────────────────────────────
@@ -2418,19 +3142,6 @@ def _known_ts(value) -> float | None:
     return ts if ts > 0 else None
 
 
-def _seed_write_seq(model_key: str, entry: dict) -> None:
-    """Seed the cache entry's writer sequence from the durable value, once.
-
-    ``get_all_model_states()`` publishes the persisted ``model_state.write_seq``;
-    consuming it here keeps a restart from resetting the counter to 0, which
-    would make the first post-restart result fail the ordering guard and be
-    silently discarded by ``upsert_model_state``. A model added at runtime has
-    no persisted row and legitimately starts at 0.
-    """
-    if "_write_seq" not in entry:
-        entry["_write_seq"] = _persisted_write_seq.pop(model_key, 0)
-
-
 def get_persisted_state(model_key: str) -> dict | None:
     """Read one model's durable state projection (None when no row exists).
 
@@ -2450,30 +3161,47 @@ def get_persisted_state(model_key: str) -> dict | None:
     return dict(row) if row else None
 
 
-async def _seed_entry_from_db(model_key: str, entry: dict) -> None:
-    """Adopt the durable state row for a cache entry recreated mid-process.
+async def _seed_entry_from_db(model_key: str, entry: dict) -> bool:
+    """Adopt the durable state row before a cache entry's first write.
 
-    ``_seed_write_seq`` consumes the startup snapshot exactly once. An entry
-    created later (cache cleanup, a registry reload, a test fixture) starts at
-    0 while its ``model_state`` row can be far ahead. Restoring the sequence
-    alone would let the next write through but stamp it with the recreated
-    entry's lifetime counters (0 + 1, shrinking durable totals) and status
-    ("unknown", losing the previous status the transition is measured from and
-    the outage start). The row owns all of it, so the entry adopts the row
-    before the write snapshot is stamped. Only the entry's zero sequence pays
-    for the one indexed read; a genuinely new model has no row and still starts
-    at 0. A row written before migration v36 has ``write_seq = 0`` and is still
-    a real row: the sequence simply starts at 1 on this write.
+    The presence of ``_write_seq`` is the projection marker. ``main._startup``
+    stamps it from ``model_state`` when it builds the entry, and every entry
+    this function adopts keeps it. An entry created later (cache cleanup, a
+    registry reload, a test fixture) has no marker, so it reads the row before
+    its first write: restoring only the sequence would let the write through
+    but stamp the row with the recreated entry's lifetime counters (0 + 1,
+    shrinking durable totals), status ("unknown"), and lost outage start. The
+    row owns all of it.
+
+    Returns False when the read could not be established after one retry. The
+    caller must then fail the write before staging: a snapshot stamped without
+    adoption is silently dropped by the ordering guard for as many writes as
+    it takes the cache to catch up, so reporting success would be a lie. An
+    absent row is a successful adoption of nothing: the entry starts at
+    write_seq = 0 and its first write lands normally.
     """
-    if int(entry.get("_write_seq") or 0) != 0 or _write_conn is None:
-        return
-    try:
-        persisted = await asyncio.to_thread(get_persisted_state, model_key)
-    except Exception as e:
-        log_error(f"_seed_entry_from_db: read failed for {model_key}", e)
-        return
+    if "_write_seq" in entry:
+        return True
+    persisted = None
+    for attempt in range(2):
+        try:
+            persisted = await asyncio.to_thread(get_persisted_state, model_key)
+            break
+        except Exception as e:
+            if attempt == 0:
+                log_error(
+                    f"_seed_entry_from_db: read failed for {model_key} - retrying", e
+                )
+            else:
+                log_error(
+                    f"_seed_entry_from_db: adoption read failed for {model_key}; "
+                    "write refused",
+                    e,
+                )
+                return False
     if not persisted:
-        return
+        entry["_write_seq"] = 0
+        return True
     entry["_write_seq"] = int(persisted.get("write_seq") or 0)
     # Counters are lifetime values owned by the write path: a row can only be
     # ahead of an entry that has not written since it was created, and the
@@ -2490,6 +3218,7 @@ async def _seed_entry_from_db(model_key: str, entry: dict) -> None:
     start = _known_ts(persisted.get("first_ts_epoch"))
     if start is not None:
         entry["first_ts_epoch"] = start
+    return True
 
 
 def _next_write_seq(entry: dict) -> int:
@@ -2548,7 +3277,9 @@ async def _persist_record(model_key: str, record: dict, state_kwargs: dict):
         return False
     def _write():
         with _write_lock, _write_transaction():
-            insert_result(model_key, record)
+            rid = insert_result(model_key, record)
+            if rid is not None:
+                state_kwargs["last_result_id"] = rid
             upsert_model_state(model_key, state_kwargs)
         return True
     try:
@@ -2610,10 +3341,24 @@ class WriteBatcher(PeriodicBatcher):
 
         Returns ``flush_now`` when the buffer reached ``max_buffer``,
         ``buffered`` when it was accepted below the trigger, and ``rejected``
-        when appending would exceed ``max_pending`` (nothing is appended).
-        Thread-safe: protected by _buf_lock.
+        when the row cannot be built or appending would exceed ``max_pending``
+        (nothing is appended). Thread-safe: protected by _buf_lock.
+
+        ``_record_to_row`` runs before the lock and can raise for a
+        provider-controlled value it cannot serialise (``critical_metrics`` is
+        JSON-encoded here). A raise must not propagate out of ``add()``: the
+        cache was already published, and the caller's only correct answer is
+        the synchronous fallback, which fails the result and rolls the cache
+        back instead of wedging every later flush with the same row.
         """
-        row = _record_to_row(model_key, record)
+        try:
+            row = _record_to_row(model_key, record)
+        except (TypeError, ValueError, OverflowError, UnicodeError) as e:
+            log_error(
+                f"WriteBatcher: result for {model_key} cannot be converted to a row "
+                f"({type(e).__name__}) - rejected"
+            )
+            return "rejected"
         with self._buf_lock:
             pending = len(self._rows) + self._in_flight
             if pending >= self._max_pending:
@@ -2708,15 +3453,43 @@ class WriteBatcher(PeriodicBatcher):
                              self._consecutive_failures, len(self._rows))
 
     def _flush_batch(self, batch: list[tuple[str, tuple, dict]]) -> bool:
-        """Execute batched writes under _write_lock. Must run in thread executor."""
+        """Execute batched writes under _write_lock. Must run in thread executor.
+
+        Row isolation: one permanently unstorable row (a poisoned
+        provider-controlled value that survived validation) is logged and
+        dropped instead of failing the whole batch forever. A connection-level
+        error (``OperationalError``, a closed database, a failed commit) still
+        escapes to the ``except`` below, so the batch is restored and retried -
+        only the row's own values can make a row unstoreable.
+        """
         if _write_conn is None:
             log_error("WriteBatcher._flush_batch: DB write connection is None")
             return False
+        dropped = 0
         try:
             with _write_lock, _write_transaction():
-                _write_conn.executemany(_INSERT_SQL, [row for _, row, _ in batch])
-                for model_key, _, skw in batch:
+                for model_key, row, skw in batch:
+                    try:
+                        cur = _write_conn.execute(_INSERT_SQL, row)
+                    except BaseException as e:
+                        if not _is_row_storage_error(e):
+                            raise
+                        dropped += 1
+                        log_error(
+                            f"WriteBatcher: dropped unstorable result for {model_key} "
+                            f"({type(e).__name__}): {e}"
+                        )
+                        continue
+                    # The watermark and the result row land in one transaction,
+                    # so the startup reconciler can trust this model's state.
+                    if cur.lastrowid is not None:
+                        skw["last_result_id"] = int(cur.lastrowid)
                     upsert_model_state(model_key, skw)
+            if dropped:
+                log_error(
+                    f"WriteBatcher: {dropped} unstorable result(s) dropped in one flush; "
+                    f"{len(batch) - dropped} healthy row(s) persisted"
+                )
             return True
         except Exception as e:
             log_error("WriteBatcher._flush_batch error", e)
@@ -2737,11 +3510,21 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     if not entry:
         log.warning("record_result_async: %s not in cache - result dropped", model_key)
         return None, None, None, None
-    _seed_write_seq(model_key, entry)
-    # An entry recreated after the startup load starts at 0 while its durable
-    # row may be ahead; adopt it before the write snapshot is stamped, so a
-    # failed write rolls back to the seeded value rather than to zero.
-    await _seed_entry_from_db(model_key, entry)
+    # Normalize before the cache publish: the cache and the batched write are
+    # two sinks for the same record, and a provider-controlled value that
+    # SQLite/orjson cannot store (a 10**30 integer, a lone surrogate, a 20 MB
+    # string) used to poison every later flush and every /api/metrics response.
+    record = _normalized_record(record)
+    # An entry recreated after the startup load is behind its durable row;
+    # adopt it before the write snapshot is stamped, so a failed write rolls
+    # back to the seeded value rather than to zero. A read that cannot be
+    # established fails the write before staging: the ordering guard would
+    # silently drop the state for every write until the cache caught up.
+    if not await _seed_entry_from_db(model_key, entry):
+        log_error(
+            f"record_result_async {model_key}: durable adoption failed; result not recorded"
+        )
+        return None, None, None, None
     cache_snapshot = _snapshot_cache_entry(entry)
 
     old_status = entry["status"]
@@ -2783,8 +3566,6 @@ async def record_result_async(model_key: str, record: dict, available: bool,
         if available and record.get("success", False):
             entry["last_success_test"] = stripped
             entry["last_success_epoch"] = ts
-        entry["reliability_score"] = compute_reliability_score(model_key)
-        entry["trends"] = entry_trends(entry) or {}
     else:
         entry["last_health_epoch"] = ts
         entry["last_health_success"] = available and record.get("success", False)
@@ -2793,6 +3574,16 @@ async def record_result_async(model_key: str, record: dict, available: bool,
         entry["last_health_request_id"] = record.get("request_id")
         if available and record.get("success", False):
             entry["last_health_success_epoch"] = ts
+
+    # R's scope is every final check (benchmark + health) and the R trend
+    # splits that same list, so the recompute runs for BOTH test types - after
+    # the branch above, which owns the type-specific last-run fields. A
+    # health-only write used to leave the persisted score and the arrow at the
+    # last benchmark's values while the badge showed the live 14.3.
+    entry["reliability_score"] = compute_reliability_score(model_key)
+    fresh_trends = entry_trends(entry)
+    if fresh_trends is not None:
+        entry["trends"] = fresh_trends
 
     _lt = entry.get("last_test") or {}
     if new_status == "error" and _lt.get("degraded"):
@@ -2806,21 +3597,16 @@ async def record_result_async(model_key: str, record: dict, available: bool,
         update_healthy_model_count()
 
     state_kwargs = _build_state_kwargs(entry, new_status, degraded_source, uptime_pct, first_ts_epoch=ts)
+    staged = _staged_cache_entry(entry)
 
     try:
         persisted = await _persist_record(model_key, record, state_kwargs)
     except _WriteFailedCancelled:
-        _restore_cache_entry(entry, cache_snapshot)
-        entry["testing_health" if test_type == TEST_HEALTH else "testing_benchmark"] = False
-        invalidate_metrics_cache()
-        update_healthy_model_count()
+        _rollback_failed_write(entry, cache_snapshot, staged, stripped, test_type)
         log_error(f"record_result_async {model_key}: write failed during cancellation, cache rolled back")
         raise asyncio.CancelledError from None
     if not persisted:
-        _restore_cache_entry(entry, cache_snapshot)
-        entry["testing_health" if test_type == TEST_HEALTH else "testing_benchmark"] = False
-        invalidate_metrics_cache()
-        update_healthy_model_count()
+        _rollback_failed_write(entry, cache_snapshot, staged, stripped, test_type)
         log_error(f"record_result_async {model_key}: write failed, cache rolled back")
         return None, None, None, None
 
@@ -2834,11 +3620,16 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     if not entry:
         log.warning("record_retry_async: %s not in cache", model_key)
         return None, None, None, None
-    _seed_write_seq(model_key, entry)
-    # An entry recreated after the startup load starts at 0 while its durable
-    # row may be ahead; adopt it before the write snapshot is stamped, so a
-    # failed write rolls back to the seeded value rather than to zero.
-    await _seed_entry_from_db(model_key, entry)
+    # Same normalization contract as record_result_async: a retry record is
+    # published to the cache and buffered for SQLite too.
+    record = _normalized_record(record)
+    # Same adoption contract as record_result_async: the durable row owns the
+    # counters/status/outage start and is read before the snapshot is stamped.
+    if not await _seed_entry_from_db(model_key, entry):
+        log_error(
+            f"record_retry_async {model_key}: durable adoption failed; record not recorded"
+        )
+        return None, None, None, None
     cache_snapshot = _snapshot_cache_entry(entry)
 
     old_status = entry["status"]
@@ -2886,21 +3677,16 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
         update_healthy_model_count()
 
     state_kwargs = _build_state_kwargs(entry, new_status, degraded_source, uptime_pct)
+    staged = _staged_cache_entry(entry)
 
     try:
         persisted = await _persist_record(model_key, rec, state_kwargs)
     except _WriteFailedCancelled:
-        _restore_cache_entry(entry, cache_snapshot)
-        entry["testing_health" if test_type == TEST_HEALTH else "testing_benchmark"] = False
-        invalidate_metrics_cache()
-        update_healthy_model_count()
+        _rollback_failed_write(entry, cache_snapshot, staged, stripped, test_type)
         log_error(f"record_retry_async {model_key}: write failed during cancellation, cache rolled back")
         raise asyncio.CancelledError from None
     if not persisted:
-        _restore_cache_entry(entry, cache_snapshot)
-        entry["testing_health" if test_type == TEST_HEALTH else "testing_benchmark"] = False
-        invalidate_metrics_cache()
-        update_healthy_model_count()
+        _rollback_failed_write(entry, cache_snapshot, staged, stripped, test_type)
         log_error(f"record_retry_async {model_key}: write failed, cache rolled back")
         return None, None, None, None
 
