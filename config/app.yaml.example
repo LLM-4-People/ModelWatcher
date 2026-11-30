@@ -166,6 +166,14 @@ notifications:
   # Tier index that triggers degraded notifications (0=Excellent, 1=Good, 2=OK, 3=Bad, 4=Critical)
   degraded_tps_tier: 2   # OK = tier 2
   degraded_ttft_tier: 2  # OK = tier 2
+  # Cooldown for repeated "initial" metric-degradation notifications (seconds, per model+metric).
+  # 0 disables the cooldown entirely; "further" and "recovery" transitions always fire.
+  metric_cooldown_seconds: 300
+  # Hard bound on each in-memory cooldown map, metric and status (oldest evicted first).
+  cooldown_max_entries: 100
+  # Cooldown for repeated status-change notifications per model (seconds).
+  # 0 disables the cooldown entirely; offline events are never cooled down.
+  status_cooldown_seconds: 120
   # In-app toast notifications in the dashboard
   in_app:
     enabled: true           # true/false - enables in-app toast notifications in the dashboard
@@ -294,13 +302,19 @@ scores:
 
 # Time ranges for modal chart views
 # Client uses these for range pills; server uses for bucketed aggregation
-# key: duration identifier (number + s/m/h/d/w/mo, e.g. "12h", "7d", "30d")
+# key: duration identifier (number + s/m/h/d/w/mo, e.g. "4h", "7d", "30d")
 # label: display text shown on range pills
 # seconds is auto-computed from key by config.py
+# default_chart / default_chart_mobile: initial chart range (desktop / mobile)
+# default_history / default_history_mobile: initial history range (desktop / mobile)
+# Exactly one entry must set each default flag; config.py resolves them into
+# /api/config time_range_defaults.
 time_ranges:
+  - { key: "4h", label: "4h", default_history_mobile: true }
   - { key: "12h", label: "12h" }
-  - { key: "24h", label: "24h" }
-  - { key: "3d", label: "3d" }
-  - { key: "7d", label: "7d" }
+  - { key: "24h", label: "24h", default_chart_mobile: true }
+  - { key: "3d", label: "3d", default_history: true }
+  - { key: "7d", label: "7d", default_chart: true }
   - { key: "14d", label: "14d" }
   - { key: "30d", label: "30d" }
+  - { key: "90d", label: "90d" }

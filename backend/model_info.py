@@ -1608,15 +1608,6 @@ async def fetch_all_model_info() -> int:
     return total_updated
 
 
-async def model_info_fetch_loop():
-    """Deprecated no-op stub - kept for backward compatibility during the transition.
-
-    The scheduler's probe test dispatching now handles periodic model_info
-    fetching. Callers should use start_model_info_fetch() or the probe system.
-    """
-    log.warning("model_info_fetch_loop() is deprecated - use probe test type instead")
-
-
 _model_info_task: asyncio.Task | None = None
 
 

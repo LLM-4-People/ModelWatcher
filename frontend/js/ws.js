@@ -11,6 +11,7 @@ import { handleNotification, refreshNotifHistory, syncNotifSettingsUI } from './
 import { syncWSPrefs } from './prefs.js';
 import { scheduleUI } from './frame.js';
 import { clearModelChartCache, getCardView } from './chart.js';
+import { refreshScoreRanges } from './filter.js';
 import { cacheSet } from './cache.js';
 
 const _STALE_MS = 5 * 60 * 1000;
@@ -230,7 +231,7 @@ function handleWS(msg) {
       if (!cfg) return;
       cacheSet('config', cfg, 3600);
       applyConfig(cfg);
-      if (cfg.color_thresholds) { renderHelpLegends(); syncNotifSettingsUI(); }
+      if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
       renderSchedule();
     }).catch(e => logError(logTag('API', '←', 'Error', 'Config'), e));
     refreshNotifHistory();

@@ -7,7 +7,7 @@ Catches bug family #10: _EVENT_LABELS (backend) vs _TYPE_LABELS (frontend)
 were maintained independently with no contract test.
 """
 
-from backend.state import CHART_VIEWS, EVENT_LABELS, METRIC_LABELS, STATUS_VALUES, TEST_TYPES
+from backend.state import CHART_VIEWS, EVENT_LABELS, METRIC_LABELS
 
 
 def test_event_labels_is_complete():
@@ -42,16 +42,6 @@ def test_metric_labels_values_are_strings():
     """All label values are non-empty strings."""
     for key, val in METRIC_LABELS.items():
         assert isinstance(val, str) and val, f"METRIC_LABELS[{key}] is not a non-empty string"
-
-
-def test_status_values():
-    """STATUS_VALUES has exactly the 4 status values."""
-    assert STATUS_VALUES == ("online", "degraded", "error", "unknown")
-
-
-def test_test_types():
-    """TEST_TYPES has exactly the 4 test types."""
-    assert TEST_TYPES == ("benchmark", "health", "audit", "probe")
 
 
 def test_chart_views():

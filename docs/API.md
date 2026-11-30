@@ -61,8 +61,8 @@ Get model metrics and chart data. Operates in two modes:
 | `before` | number | no | - | - | Unix epoch (float) - history pagination cursor (return rows before this timestamp). |
 | `before_id` | integer | no | - | - | Row id of the last row on the previous history page (its `row_id`), used with `before` so rows sharing a timestamp never skip or repeat. Pagination requires a time-ordered `sort`; any other sort with a cursor returns 400. |
 | `buckets` | integer | no | 20 | 1-500 | Number of chart buckets for `card`/`modal` types (single-model mode). Values outside 1-500 return 422. |
-| `test_type` | string | no | `benchmark` | `benchmark`, `health` | Filter chart data by test type. |
-| `view` | string | no | `speed` | `speed`, `consistency`, `scores`, `health` | Chart view for `card`/`modal` types. Card charts support only `speed`, `consistency`, and `scores`; `health` is modal-only. |
+| `test_type` | string | no | `benchmark` | `benchmark`, `health` | Filter chart data by test type. `type=card` supports `benchmark` only; `test_type=health` requires `type=modal` (otherwise 400). |
+| `view` | string | no | `speed` | `speed`, `consistency`, `scores`, `health` | Chart view for `card`/`modal` types. Card charts support only `speed`, `consistency`, and `scores`; `health` is modal-only (otherwise 400). |
 | `providers` | string | no | - | - | Comma-separated provider names to filter collection-mode results. Max 512 chars. |
 | `detail_providers` | string | no | - | - | Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only. |
 | `card_buckets` | string | no | - | `1` | Set to `1` to include pre-computed card chart buckets in collection-mode response. |
@@ -71,7 +71,7 @@ Get model metrics and chart data. Operates in two modes:
 
 **Responses**:
 - `200`: Collection mode returns per-model objects keyed by model key plus a `providers` sibling (see below); single-model mode returns a single model object or history array.
-- `400`: Invalid parameter (bad type, bad time range, `type` without `model`).
+- `400`: Invalid parameter (bad type, bad time range, `type` without `model`, or `type=card` combined with `test_type=health`/`view=health` — card charts are benchmark-only, so use `type=modal` for health).
 - `422`: Validation error.
 
 **Example - collection mode**:
@@ -88,6 +88,7 @@ curl http://localhost:8080/api/metrics
     "last_success_epoch": 1785545522.8,
     "data_start_epoch": 1784000000.0,
     "available_ranges": ["24h", "7d", "30d"],
+    "history_ranges": ["4h", "12h", "24h", "7d", "30d"],
     "health_enabled": true,
     "health_ts_epoch": 1785545900.0,
     "health_success": true,
@@ -130,7 +131,8 @@ curl http://localhost:8080/api/metrics
 | `last_benchmark_epoch` | number\|null | Unix epoch of the most recent benchmark. |
 | `last_success_epoch` | number\|null | Unix epoch of the most recent successful benchmark. |
 | `data_start_epoch` | number\|null | Unix epoch of the model's oldest retained result. |
-| `available_ranges` | array[string] | Time-range keys eligible for this model (enough span and at least two benchmark samples). |
+| `available_ranges` | array[string] | Time-range keys eligible for the model's **charts**: the range spans at least 4× the benchmark interval and holds at least two benchmark samples inside `recent_history`. |
+| `history_ranges` | array[string] | Time-range keys eligible for the modal's **history table**: data reaches back over the range and the latest activity (benchmark or health) falls inside it. It deliberately omits the chart's 4× interval floor and its two-sample rule, because a 4h window with one benchmark is a complete table but a one-point chart. The modal picks `default_history_mobile` from this list. |
 | `health_enabled` | boolean | Global `testing.health_check.enabled` setting. |
 | `health_ts_epoch` | number\|null | Unix epoch of the latest health check. |
 | `health_success` | boolean\|null | Whether the latest health check succeeded. |
@@ -232,16 +234,16 @@ curl http://localhost:8080/api/config
   "last_run_ago_seconds": 13,
   "next_run_in_seconds": 1,
   "color_thresholds": {"tiers": [...], "uptime": {...}, "tps": {...}},
-  "time_ranges": [{"key": "12h", "label": "12h"}, ...],
-  "status_values": ["online", "degraded", "error", "unknown"],
-  "test_types": ["benchmark", "health", "audit", "probe"],
-  "chart_views": ["speed", "consistency", "scores", "health"],
+  "time_ranges": [{"key": "12h", "label": "12h", "seconds": 43200}, ...],
+  "time_range_defaults": {"chart": "7d", "chart_mobile": "24h", "history": "3d", "history_mobile": "4h"},
   "event_labels": {"offline": "Offline", "recovered": "Recovered", "...": "..."},
   "metric_labels": {"tps": "TPS", "ttft": "TTFT", "...": "..."}
 }
 ```
 
-`status_values`, `test_types`, `chart_views`, `event_labels`, and `metric_labels` are the canonical vocabularies owned by `backend/state.py`. The frontend reads labels from this response instead of hardcoding its own.
+`event_labels` and `metric_labels` are the canonical vocabularies owned by `backend/state.py`. The frontend reads labels from this response instead of hardcoding its own.
+
+`time_range_defaults` is the resolved initial range for each slot: `chart`/`chart_mobile` (chart range on desktop/mobile) and `history`/`history_mobile` (history-table range on desktop/mobile). Every value is the `key` of an entry in `time_ranges`. The per-entry `default_chart`, `default_chart_mobile`, `default_history`, and `default_history_mobile` flags in `config/app.yaml` are consumed by the backend resolver and are not shipped inside `time_ranges`, so the frontend has exactly one source for its initial ranges.
 
 ### GET /api/deploy-version
 

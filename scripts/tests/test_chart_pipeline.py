@@ -21,6 +21,7 @@ from backend.state import model_cache
 from backend.stats import (
     build_chart_response,
     build_history_response,
+    build_summary_response,
     cached_card_buckets,
     cached_range_scores,
 )
@@ -395,3 +396,101 @@ def test_composite_cursor_keeps_before_since_and_until_together(fresh_db):
         assert len(seen) == 5
     finally:
         model_cache.pop(key, None)
+
+
+# ── History ranges: a table window is not a chart window ────────────────────
+
+_RANGE_FIXTURE = [
+    {"key": "4h", "label": "4h", "seconds": 4 * 3600},
+    {"key": "12h", "label": "12h", "seconds": 12 * 3600},
+    {"key": "24h", "label": "24h", "seconds": 24 * 3600},
+    {"key": "3d", "label": "3d", "seconds": 3 * 86400},
+]
+
+
+def _range_entry(now, *, last_activity_ago):
+    """3 days of data, two benchmarks inside 24h, last activity ``last_activity_ago``."""
+    return {
+        "first_ts_epoch": now - 3 * 86400,
+        "last_benchmark_epoch": now - last_activity_ago,
+        "last_health_epoch": now - last_activity_ago,
+        "recent_history": [
+            {"ts_epoch": now - last_activity_ago, "test_type": "benchmark"},
+            {"ts_epoch": now - last_activity_ago - 600, "test_type": "benchmark"},
+        ],
+        "_scores_version": 1,
+    }
+
+
+def test_history_ranges_do_not_inherit_the_chart_resolution_floor(monkeypatch):
+    """Regression: the modal fed one list to chart pills and the history default,
+    so the chart floor (4 x benchmark interval) rejected the configured 4h
+    mobile history default whenever the interval was 4h or longer."""
+    from backend import stats
+
+    now = time.time()
+    monkeypatch.setattr(stats.c, "time_ranges", _RANGE_FIXTURE)
+    monkeypatch.setattr(stats.c, "benchmark_interval", 4 * 3600)
+    monkeypatch.setattr(stats.c, "recent_history_seconds", 2 * 86400)
+
+    recent = _range_entry(now, last_activity_ago=600)
+    assert stats._compute_history_ranges_uncached(recent) == ["4h", "12h", "24h", "3d"]
+
+    chart = stats._compute_available_ranges_uncached(recent)
+    assert "4h" not in chart and "12h" not in chart, chart
+    assert "24h" in chart, chart
+
+    stale = _range_entry(now, last_activity_ago=5 * 3600)
+    history = stats._compute_history_ranges_uncached(stale)
+    assert "4h" not in history, history
+    assert "12h" in history and "24h" in history, history
+
+
+def test_history_ranges_are_memoized_independently(monkeypatch):
+    """One cache slot per question: the chart answer must never stand in for the
+    history answer, and each is reused only for its own version+bucket."""
+    from backend import stats
+
+    calls = {"chart": 0, "history": 0}
+
+    def fake_chart(entry):
+        calls["chart"] += 1
+        return ["24h"]
+
+    def fake_history(entry):
+        calls["history"] += 1
+        return ["4h"]
+
+    monkeypatch.setattr(stats, "_compute_available_ranges_uncached", fake_chart)
+    monkeypatch.setattr(stats, "_compute_history_ranges_uncached", fake_history)
+    entry = {"_scores_version": 1}
+
+    assert stats._compute_history_ranges(entry) == ["4h"]
+    assert stats._compute_history_ranges(entry) == ["4h"]
+    assert calls["history"] == 1
+    assert stats._compute_available_ranges(entry) == ["24h"]
+    assert stats._compute_available_ranges(entry) == ["24h"]
+    assert calls["chart"] == 1, "history calls must not populate the chart cache"
+    assert entry["_history_ranges_cache"] == ["4h"]
+    assert entry["_ranges_cache"] == ["24h"]
+
+    entry["_scores_version"] = 2
+    assert stats._compute_history_ranges(entry) == ["4h"]
+    assert calls["history"] == 2, "a new score version must recompute history ranges"
+
+
+def test_metrics_ships_history_ranges_alongside_available_ranges(monkeypatch):
+    """The frontend cannot choose a table window from the chart list alone."""
+    from backend import state as st
+
+    monkeypatch.setattr(st.c, "time_ranges", _RANGE_FIXTURE)
+    monkeypatch.setattr(st.c, "benchmark_interval", 4 * 3600)
+    monkeypatch.setattr(st.c, "recent_history_seconds", 2 * 86400)
+    key = "Chart::ranges"
+    st.model_cache[key] = make_cache_entry(**_range_entry(time.time(), last_activity_ago=600))
+    try:
+        body = build_summary_response()
+        assert body[key]["history_ranges"] == ["4h", "12h", "24h", "3d"]
+        assert "4h" not in body[key]["available_ranges"]
+    finally:
+        st.model_cache.pop(key, None)

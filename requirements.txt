@@ -15,7 +15,7 @@ pyyaml>=6,<7
 watchfiles>=0.22,<2
 orjson>=3.10,<4
 pywebpush>=1.14,<2
-# Imported directly by backend/push_routes.py for VAPID key handling; pywebpush
+# Imported directly by backend/push_service.py for VAPID key handling; pywebpush
 # only guarantees it transitively, so declare the contract we rely on.
 py-vapid>=1.7,<2
 cryptography>=42,<50

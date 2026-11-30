@@ -719,3 +719,29 @@ def test_disabled_filter_option_stays_readable() -> None:
     js = FILTER_JS_PATH.read_text()
     assert "aria-disabled" in js, "filter.js must announce the disabled state"
     assert "filter-disabled" in js, "filter.js must own the visual disabled class"
+
+
+def test_fouc_paint_and_theme_colour_match_the_token_owner() -> None:
+    """The pre-paint literals are copies; they must equal tokens.css values.
+
+    `index.html` paints the page background/text before tokens.css and JS load,
+    and the routes bootstrap updates `<meta name="theme-color">` for the active
+    theme. Those values cannot reference CSS variables at parse time, so they
+    are gated here instead of drifting silently from the token owner.
+    """
+    light, dark = _theme_tokens()
+    html = INDEX_PATH.read_text(encoding="utf-8")
+    expected_light = (
+        f"html{{background:{light['--color-surface-50']};"
+        f"color:{light['--color-text-primary']};"
+    )
+    expected_dark = (
+        f"html.dark{{background:{dark['--color-surface-900']};"
+        f"color:{dark['--color-text-primary']}"
+    )
+    assert expected_light in html, "index.html pre-paint light values drifted from tokens.css"
+    assert expected_dark in html, "index.html pre-paint dark values drifted from tokens.css"
+
+    routes = (ROOT / "backend" / "routes.py").read_text(encoding="utf-8")
+    theme_color = f'd?"{dark["--color-surface-900"]}":"{light["--color-surface-50"]}"'
+    assert theme_color in routes, "routes bootstrap theme-color drifted from tokens.css"

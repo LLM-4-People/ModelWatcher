@@ -1,8 +1,8 @@
 // Modal time-range state + date-range picker. Manages chart and history range
 // independently, persists to localStorage, and provides the shared fetch
 // functions (_fetchForRange, _fetchHealthForRange) with a race-guard counter.
-import { state } from './state.js';
-import { logError, logTag } from './utils.js';
+import { state, LS } from './state.js';
+import { logError, logTag, BP_SM } from './utils.js';
 import { fetchChartData } from './api.js';
 import { _transformModalBuckets, _calculateBuckets, initChart, updateChartView } from './chart.js';
 
@@ -36,6 +36,19 @@ export function getHistUntil() { return _histUntil; }
 export function getChartSince() { return _chartSince; }
 export function getTimeRange() { return _timeRange; }
 
+// Initial chart/history ranges come from the backend's resolved map
+// (app.yaml time_range defaults -> /api/config time_range_defaults), so a
+// reconfigured time_ranges list can never select a key that does not exist.
+// Paths here (modal open, date-range Clear) share this one resolution.
+export function defaultRangeKeys() {
+  const defaults = state.timeRangeDefaults;
+  const mobile = window.innerWidth < BP_SM;
+  return {
+    chart: mobile ? defaults.chart_mobile : defaults.chart,
+    history: mobile ? defaults.history_mobile : defaults.history,
+  };
+}
+
 // ── Fetch sequencing ────────────────────────────────────────────────────────
 // One owner for "which fetch may still render". Every network entry point calls
 // beginFetch() exactly once and settles it with endFetch() on every exit path.
@@ -44,7 +57,7 @@ export function getTimeRange() { return _timeRange; }
 // resolve time. The counter is monotonic across modal opens, so a close/reopen
 // can never make an old response look current.
 function _selectedView() {
-  const v = (localStorage.getItem('mw_chart_view') || '').trim();
+  const v = (localStorage.getItem(LS.CHART_VIEW) || '').trim();
   return (v === 'health' || v === 'consistency' || v === 'scores') ? v : 'speed';
 }
 export function beginFetch() {
@@ -81,6 +94,13 @@ export function _localDateISO(val) {
 export function _isRangeEligible(r, availableRanges) {
   if (r.key === 'max') return true;
   return availableRanges.includes(r.key);
+}
+
+// History eligibility comes from its own server list. A 4h window holding one
+// benchmark is a useful table but a one-point chart, so the chart's resolution
+// floor must not reject the configured history default.
+export function _isHistoryRangeEligible(r, historyRanges) {
+  return _isRangeEligible(r, historyRanges);
 }
 
 export function _sinceForRange(rangeKey) {
@@ -169,9 +189,9 @@ export function _applyChartRange(rangeKey) {
   _chartSince = since;
   _chartUntil = null;
   if (rangeKey !== 'custom') {
-    localStorage.setItem('mw_chart_range', rangeKey);
-    localStorage.removeItem('mw_chart_since');
-    localStorage.removeItem('mw_chart_until');
+    localStorage.setItem(LS.CHART_RANGE, rangeKey);
+    localStorage.removeItem(LS.CHART_SINCE);
+    localStorage.removeItem(LS.CHART_UNTIL);
   }
   _updatePillUI('range', rangeKey);
   _fetchForRange(_openModelKey, rangeKey);
@@ -184,11 +204,11 @@ export function _applyHistRange(rangeKey) {
   const [since, until] = _rangeSinceUntil(rangeKey);
   if (rangeKey === _histRangeKey && since === _histSince && until === _histUntil) return;
   _histRangeKey = rangeKey;
-  localStorage.setItem('mw_hist_range', rangeKey);
+  localStorage.setItem(LS.HIST_RANGE, rangeKey);
   _histSince = since;
   _histUntil = until;
-  _lsSetOrRemove('mw_hist_since', _histSince);
-  _lsSetOrRemove('mw_hist_until', _histUntil);
+  _lsSetOrRemove(LS.HIST_SINCE, _histSince);
+  _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
   const label = document.getElementById('hist-range-label');
   if (label) { label.textContent = _rangeLabel(_histSince, _histUntil); label.title = ''; }
   const histBtn = document.getElementById('hist-custom-range');
@@ -206,19 +226,19 @@ export function _applyCustomRange(since, until, target = 'chart') {
     _chartSince = since;
     _chartUntil = until;
     _timeRange = 'custom';
-    localStorage.setItem('mw_chart_range', 'custom');
-    _lsSetOrRemove('mw_chart_since', since);
-    _lsSetOrRemove('mw_chart_until', until);
+    localStorage.setItem(LS.CHART_RANGE, 'custom');
+    _lsSetOrRemove(LS.CHART_SINCE, since);
+    _lsSetOrRemove(LS.CHART_UNTIL, until);
     _updatePillUI('range', 'custom');
     _fetchForRange(_openModelKey, 'custom');
   }
   if (target === 'history') {
     _histRangeKey = 'custom';
-    localStorage.setItem('mw_hist_range', 'custom');
+    localStorage.setItem(LS.HIST_RANGE, 'custom');
     _histSince = since;
     _histUntil = until;
-    _lsSetOrRemove('mw_hist_since', since);
-    _lsSetOrRemove('mw_hist_until', until);
+    _lsSetOrRemove(LS.HIST_SINCE, since);
+    _lsSetOrRemove(LS.HIST_UNTIL, until);
     const label = document.getElementById('hist-range-label');
     if (label) label.textContent = _rangeLabel(_histSince, _histUntil);
     const histBtn = document.getElementById('hist-custom-range');
@@ -523,9 +543,9 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
 
     pop.querySelector('.drp-clear')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const _isMobile = window.innerWidth < 640;
-      if (target === 'history') _applyHistRange(_isMobile ? '4h' : '3d');
-      else _applyChartRange(_isMobile ? '24h' : '7d');
+      const { chart, history } = defaultRangeKeys();
+      if (target === 'history') _applyHistRange(history);
+      else _applyChartRange(chart);
       _closeDateRangePopover();
     });
   }
@@ -594,35 +614,35 @@ export function resetRangeState() {
   _healthBuckets = null;
 }
 
-export function initRangeStateForOpen(rangeKey, ranges, availableRanges, isEligible, DEFAULT_HIST_RANGE) {
+export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultHistRange) {
   _timeRange = rangeKey;
   if (rangeKey === 'custom') {
-    const savedSince = localStorage.getItem('mw_chart_since');
-    const savedUntil = localStorage.getItem('mw_chart_until');
+    const savedSince = localStorage.getItem(LS.CHART_SINCE);
+    const savedUntil = localStorage.getItem(LS.CHART_UNTIL);
     _chartSince = savedSince ? Number(savedSince) : null;
     _chartUntil = savedUntil ? Number(savedUntil) : null;
   } else {
     [_chartSince, _chartUntil] = _rangeSinceUntil(rangeKey);
   }
-  const savedHistRange = localStorage.getItem('mw_hist_range');
-  const savedHistSince = localStorage.getItem('mw_hist_since');
-  const savedHistUntil = localStorage.getItem('mw_hist_until');
+  const savedHistRange = localStorage.getItem(LS.HIST_RANGE);
+  const savedHistSince = localStorage.getItem(LS.HIST_SINCE);
+  const savedHistUntil = localStorage.getItem(LS.HIST_UNTIL);
   _histSince = savedHistSince ? Number(savedHistSince) : null;
   _histUntil = savedHistUntil ? Number(savedHistUntil) : null;
   if (!_histSince && !_histUntil) {
-    let histRange = DEFAULT_HIST_RANGE;
+    let histRange = defaultHistRange;
     const histR = ranges.find(r => r.key === histRange);
-    if (histR && !isEligible(histR)) {
-      const candidates = ranges.filter(r => isEligible(r) && r.key !== 'max').sort((a, b) => a.seconds - b.seconds);
+    if (histR && !isHistEligible(histR)) {
+      const candidates = ranges.filter(r => isHistEligible(r) && r.key !== 'max').sort((a, b) => a.seconds - b.seconds);
       histRange = candidates.length > 0 ? candidates[0].key : 'max';
     }
     _histRangeKey = histRange;
-    localStorage.setItem('mw_hist_range', histRange);
+    localStorage.setItem(LS.HIST_RANGE, histRange);
     const [histSince, histUntil] = _rangeSinceUntil(histRange);
     _histSince = histSince;
     _histUntil = histUntil;
-    _lsSetOrRemove('mw_hist_since', _histSince);
-    _lsSetOrRemove('mw_hist_until', _histUntil);
+    _lsSetOrRemove(LS.HIST_SINCE, _histSince);
+    _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
   } else {
     _histRangeKey = savedHistRange || 'custom';
   }

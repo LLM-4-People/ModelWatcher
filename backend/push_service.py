@@ -1,0 +1,422 @@
+"""Web-push service: VAPID lifecycle, delivery, and subscriber preference policy.
+
+Owns every push concern that is not HTTP: VAPID key material, delivery with a
+bounded fan-out, dead-subscription removal, startup subscription maintenance,
+and the subscriber preference filter shared by every delivery channel (push,
+WebSocket broadcast, in-app history).
+
+The preference filter lives here because push delivery is where subscriber
+prefs are stored (``push_subscriptions``) and applied. The HTTP adapter
+(``push_routes``) parses and validates requests and maps outcomes to status
+codes; it owns no delivery state and this module never imports it.
+"""
+
+import asyncio
+import concurrent.futures
+import hashlib
+import time
+from datetime import UTC, datetime
+from urllib.parse import urlparse
+
+import orjson
+
+import backend.db_push as db_push
+from backend.state import (
+    VALID_PUSH_HOSTS,
+    VALID_PUSH_SUFFIXES,
+    VAPID_KEY_FILE,
+    VAPID_PUB_FILE,
+    c,
+    log,
+    log_error,
+    parse_model_key,
+    push_available,
+)
+from backend.validation import canonical_b64url
+
+# ── VAPID state ──────────────────────────────────────────────────────────────
+
+# Live VAPID key material; populated by init_vapid() at startup.
+vapid_private: str | None = None
+vapid_public: str | None = None
+
+# HTTP statuses that indicate a subscription is permanently dead and should be removed.
+_DEAD_HTTP_STATUSES = {410, 404, 403, 401}
+
+
+def is_dead_push_sub(exc: Exception) -> bool:
+    """Check if a push exception indicates a dead/expired subscription."""
+    resp = getattr(exc, 'response', None)
+    if resp is not None:
+        status = getattr(resp, 'status_code', None) or getattr(resp, 'status', None)
+        if status in _DEAD_HTTP_STATUSES:
+            return True
+    msg = str(exc).lower()
+    return bool(any(k in msg for k in ("invalid p256dh", "missing keys", "missing endpoint")))
+
+
+def sub_hash(identifier: str) -> str:
+    """Short anonymized hash for logging - first 8 hex chars of SHA-256."""
+    return hashlib.sha256(identifier.encode()).hexdigest()[:8]
+
+
+def ep_origin(endpoint: str) -> str:
+    """Extract scheme://netloc from a push endpoint URL to avoid logging subscription tokens."""
+    p = urlparse(endpoint)
+    return f"{p.scheme}://{p.netloc}"
+
+
+def remove_dead_sub(endpoint: str):
+    """Remove a dead push subscription from SQLite."""
+    db_push.delete_push_sub(endpoint)
+
+
+def log_push_error(endpoint: str, e: Exception, prefix: str = "Push failed"):
+    """Log a push delivery error with endpoint origin, HTTP status, and response body."""
+    resp = getattr(e, 'response', None)
+    status = getattr(resp, 'status_code', '?') if resp else '?'
+    body = getattr(resp, 'text', '')[:200] if resp else ''
+    log.warning("%s for %s status=%s body=%s", prefix, ep_origin(endpoint), status, body[:100])
+
+
+def validate_push_endpoint(endpoint: str) -> str | None:
+    """Validate push endpoint origin using proper URL parsing.
+    Returns error message string if invalid, None if valid."""
+    if not endpoint:
+        return "Missing endpoint"
+    try:
+        parsed = urlparse(endpoint)
+    except Exception:
+        log.debug("Push endpoint URL parse failed: %s", sub_hash(endpoint))
+        return "Invalid endpoint URL"
+    if parsed.scheme != "https":
+        return "Invalid push endpoint origin"
+    host = parsed.hostname
+    if not host:
+        return "Invalid push endpoint origin"
+    host = host.lower()
+    if host in VALID_PUSH_HOSTS:
+        return None
+    if any(host.endswith(s) for s in VALID_PUSH_SUFFIXES):
+        return None
+    return "Invalid push endpoint origin"
+
+
+# ── VAPID init ───────────────────────────────────────────────────────────────
+
+def init_vapid():
+    """Load or generate VAPID key pair for web push."""
+    global vapid_private, vapid_public
+    if not push_available:
+        return
+    if VAPID_KEY_FILE.exists():
+        vapid_private = str(VAPID_KEY_FILE)
+        vapid_public = VAPID_PUB_FILE.read_text().strip()
+        log.info("Loaded VAPID key from %s", VAPID_KEY_FILE)
+        return
+    from py_vapid import Vapid
+    v = Vapid()
+    v.generate_keys()
+    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+    from py_vapid import b64urlencode
+    pub_bytes = v.public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    vapid_public = b64urlencode(pub_bytes)
+    pem = v.private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    VAPID_KEY_FILE.write_bytes(pem)
+    VAPID_PUB_FILE.write_text(vapid_public)
+    vapid_private = str(VAPID_KEY_FILE)
+    log.info("Generated new VAPID key pair at %s", VAPID_KEY_FILE)
+
+
+def cleanup_invalid_push_subs():
+    """Remove invalid push subscriptions and canonicalize stored keys.
+
+    Called at startup to purge subscriptions that predate endpoint-origin
+    validation and P-256 key checks (SSRF bypass, missing key validation).
+    Stored key material is also rewritten to its canonical base64url spelling:
+    every comparison uses the canonical form, so a row persisted with optional
+    padding would otherwise never match its own client again.
+    """
+    subs = db_push.all_push_subs()
+    removed = 0
+    normalized = 0
+    for sub in subs:
+        endpoint = sub.get("endpoint", "")
+        err_msg = validate_push_endpoint(endpoint)
+        if err_msg:
+            db_push.delete_push_sub(endpoint)
+            removed += 1
+            continue
+        p256dh = sub.get("keys", {}).get("p256dh", "")
+        auth = sub.get("keys", {}).get("auth", "")
+        canon_p256dh, p256dh_err = canonical_b64url(p256dh, 65, "p256dh")
+        canon_auth, auth_err = canonical_b64url(auth, 16, "auth")
+        if p256dh_err or auth_err:
+            db_push.delete_push_sub(endpoint)
+            removed += 1
+            continue
+        if canon_p256dh != p256dh or canon_auth != auth:
+            db_push.upsert_push_sub(endpoint, canon_p256dh, canon_auth,
+                                    sub.get("client_id", ""), sub.get("prefs") or {},
+                                    sub.get("created_at") or 0.0, sub.get("last_active") or 0.0)
+            normalized += 1
+    if removed:
+        log.info("Cleaned up %d invalid push subscription(s)", removed)
+    if normalized:
+        log.info("Canonicalized keys for %d push subscription(s)", normalized)
+
+
+# ── Subscriber preference policy ─────────────────────────────────────────────
+
+def provider_matches(allowed_providers: list, model_key: str) -> bool:
+    """Check if the model's provider is in the allowed list. Returns True if list is empty."""
+    if not allowed_providers:
+        return True
+    provider, _ = parse_model_key(model_key)
+    return not provider or provider in allowed_providers
+
+
+def _tier_allows_notification(prefs: dict, event_type: str, degradation: dict | None) -> bool:
+    if not degradation or event_type not in ("degraded_tps", "degraded_ttft", "recovered_tps", "recovered_ttft"):
+        return True
+    current_tier = degradation.get("current_tier")
+    pref_tier = prefs.get(f"degraded_{event_type.split('_')[1]}_tier")
+    if pref_tier is None:
+        return True
+    try:
+        pref_tier = int(pref_tier)
+    except (ValueError, TypeError):
+        log.debug("Invalid pref_tier: %r", prefs.get(f"degraded_{event_type.split('_')[1]}_tier"))
+        return True
+    if event_type.startswith("degraded") and current_tier is not None and current_tier < pref_tier:
+        log.debug("Tier filter: current=%d < pref=%d event=%s", current_tier, pref_tier, event_type)
+        return False
+    if event_type.startswith("recovered") and current_tier is not None:
+        if current_tier >= pref_tier:
+            log.debug("Recovery tier: current=%d >= pref=%d event=%s", current_tier, pref_tier, event_type)
+            return False
+        prev_tier = degradation.get("prev_tier")
+        if prev_tier is not None and prev_tier < pref_tier:
+            log.debug("Recovery prev: %d < pref=%d event=%s", prev_tier, pref_tier, event_type)
+            return False
+    return True
+
+
+_DEGRADED_METRIC_EVENTS = frozenset({"degraded_tps", "degraded_ttft", "recovered_tps", "recovered_ttft"})
+
+_RECOVERY_EVENT_MAP = {
+    "recovered_offline": "recovered_offline",
+    "recovered_degraded": "recovered_degraded",
+    "partially_recovered": "recovered_degraded",
+}
+
+
+def should_notify(prefs: dict | None, event_type: str, model_key: str, degradation: dict | None = None) -> bool:
+    """Single filter for ALL delivery channels (push, WS, in-app history).
+
+    Returns True if this subscriber should receive this notification. None
+    prefs (not yet synced from client) means accept all - the client filters
+    as defense-in-depth. Applies master toggle, per-event-type toggles,
+    provider filters, tier-based degradation filtering, and recovery grounding.
+    """
+    if prefs is None:
+        return True
+    if not prefs.get("enabled", True):
+        log.debug("should_notify=False: enabled=false event=%s model=%s", event_type, model_key)
+        return False
+    if event_type in _DEGRADED_METRIC_EVENTS and not prefs.get("degraded", True):
+        log.debug("should_notify=False: degraded parent gate event=%s model=%s", event_type, model_key)
+        return False
+    mapped = _RECOVERY_EVENT_MAP.get(event_type)
+    if mapped:
+        pref_val = prefs.get(mapped)
+        if pref_val is None:
+            pref_val = prefs.get("recovered", True)
+        if not pref_val:
+            log.debug("should_notify=False: %s/recovered disabled event=%s model=%s", mapped, event_type, model_key)
+            return False
+    else:
+        if not prefs.get(event_type, True):
+            log.debug("should_notify=False: event_type=%s disabled model=%s", event_type, model_key)
+            return False
+    providers = prefs.get("providers", [])
+    if not isinstance(providers, list):
+        providers = []
+    if providers and not provider_matches(providers, model_key):
+        log.debug("should_notify=False: provider filter event=%s model=%s", event_type, model_key)
+        return False
+    if not _tier_allows_notification(prefs, event_type, degradation):
+        log.debug("should_notify=False: tier filter event=%s model=%s", event_type, model_key)
+        return False
+    if event_type in ("recovered", "recovered_offline", "recovered_degraded", "partially_recovered", "recovered_tps", "recovered_ttft"):
+        degraded_since = (degradation or {}).get("degraded_since")
+        enabled_at = prefs.get("enabled_at")
+        if degraded_since and enabled_at:
+            try:
+                enabled_epoch = datetime.fromisoformat(enabled_at.replace("Z", "+00:00")).timestamp()
+                if enabled_epoch > degraded_since:
+                    log.debug("should_notify=False: recovery grounding enabled_at=%s > degraded_since=%s event=%s model=%s", enabled_at, degraded_since, event_type, model_key)
+                    return False
+            except (ValueError, TypeError):
+                log.debug("Recovery grounding: invalid enabled_at=%s for model=%s", enabled_at, model_key)
+    return True
+
+
+# ── Subscriber snapshot cache ────────────────────────────────────────────────
+
+_push_subs_cache: list[dict] | None = None
+_push_subs_cache_time: float = 0.0
+
+
+def push_subscribers() -> list[dict]:
+    """Get all push subscriptions, cached for the current dispatch cycle.
+
+    1s TTL avoids redundant DB queries when push and webhooks both need the
+    subscriber list within the same dispatch.
+    """
+    global _push_subs_cache, _push_subs_cache_time
+    now = time.monotonic()
+    if _push_subs_cache is None or (now - _push_subs_cache_time) > 1.0:
+        _push_subs_cache = db_push.all_push_subs()
+        _push_subs_cache_time = now
+    return _push_subs_cache
+
+
+def invalidate_push_subs_cache():
+    """Invalidate the push subscriptions cache (call after dead sub removal)."""
+    global _push_subs_cache
+    _push_subs_cache = None
+
+
+# ── Push sending ─────────────────────────────────────────────────────────────
+
+# One bounded executor for every push fan-out. A per-event executor leaked a
+# thread pool per notification and its non-daemon workers were joined at
+# interpreter exit, so a hung 30 s webpush call outlived db.close(). The pool is
+# rebuilt only when notifications.push.dispatch_concurrency changes.
+_push_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_push_executor_workers = 0
+
+
+def _push_executor_for(workers: int) -> concurrent.futures.ThreadPoolExecutor:
+    """Return the shared push executor, rebuilding it if the configured size changed."""
+    global _push_executor, _push_executor_workers
+    if _push_executor is None or _push_executor_workers != workers:
+        if _push_executor is not None:
+            _push_executor.shutdown(wait=False, cancel_futures=True)
+        _push_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="push")
+        _push_executor_workers = workers
+    return _push_executor
+
+
+def shutdown_push_executor() -> None:
+    """Cancel queued push sends and drop the shared executor.
+
+    Called from app shutdown before db.close(). ``wait=False`` keeps shutdown
+    bounded; in-flight sends are already bounded by the webpush timeout.
+    """
+    global _push_executor, _push_executor_workers
+    executor = _push_executor
+    _push_executor = None
+    _push_executor_workers = 0
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):
+    """Send a push notification to matching subscribers with bounded fan-out.
+
+    The subscriber list is snapshotted once. Sends run on the shared
+    ``notifications.push.dispatch_concurrency`` pool under one
+    ``dispatch_timeout`` budget, so a status change can never wait on thousands
+    of sequential 30s-bounded HTTP calls.
+    """
+    if not push_available or not vapid_private:
+        return
+    from backend.state import webpush
+    subs = push_subscribers()
+    if not subs:
+        return
+    payload = orjson.dumps({"title": title, "body": body, "tag": tag, "url": c.site_url}).decode()
+    skipped = 0
+    targets = []
+    for sub in subs:
+        prefs = sub.get("prefs")
+        # Fall back to created_at when enabled_at is absent so recovery grounding still works.
+        if prefs and "enabled_at" not in prefs and sub.get("created_at"):
+            try:
+                prefs = {**prefs, "enabled_at": datetime.fromtimestamp(sub["created_at"], tz=UTC).isoformat()}
+            except (ValueError, TypeError, OSError):
+                log.debug("Recovery grounding: invalid created_at for fallback enabled_at")
+        if not should_notify(prefs, event_type, model_key, degradation):
+            skipped += 1
+            log.debug("Push skipped for %s: event=%s model=%s",
+                      sub_hash(sub["endpoint"]), event_type, model_key)
+            continue
+        targets.append(sub)
+    if not targets:
+        log.debug("Push: 0 sent, %d skipped, 0 failed of %d subs event=%s model=%s",
+                  skipped, len(subs), event_type, model_key)
+        return
+
+    def deliver(sub):
+        try:
+            webpush(
+                subscription_info=sub,
+                data=payload,
+                vapid_private_key=vapid_private,
+                vapid_claims={"sub": c.vapid_email},
+                ttl=c.notif_push_ttl,
+                timeout=30,
+            )
+            return True
+        except Exception as e:
+            log_push_error(sub["endpoint"], e)
+            try:
+                return None if is_dead_push_sub(e) else False
+            except Exception as check_err:
+                log_error("Push dead-subscription check failed", check_err)
+                return False
+
+    sent = 0
+    failed = 0
+    dead = []
+    workers = max(1, int(c.notif_push_dispatch_concurrency))
+    budget = max(0.0, float(c.notif_push_dispatch_timeout))
+    executor = _push_executor_for(workers)
+    futures = {executor.submit(deliver, sub): sub for sub in targets}
+    pending = set(futures)
+    try:
+        for fut in concurrent.futures.as_completed(futures, timeout=budget):
+            pending.discard(fut)
+            outcome = fut.result()
+            if outcome is None:
+                failed += 1
+                dead.append(futures[fut]["endpoint"])
+            elif outcome:
+                sent += 1
+            else:
+                failed += 1
+    except concurrent.futures.TimeoutError:
+        log.warning("Push dispatch budget %.1fs exhausted: %d sent, %d skipped, %d failed, "
+                    "%d unfinished of %d targets (event=%s model=%s)",
+                    budget, sent, skipped, failed, len(pending), len(targets), event_type, model_key)
+    finally:
+        # Cancel work this event queued but that never started; the shared
+        # executor stays alive for the next notification. Running sends are
+        # bounded by the webpush timeout.
+        for fut in pending:
+            fut.cancel()
+    if dead:
+        for ep in dead:
+            remove_dead_sub(ep)
+        invalidate_push_subs_cache()
+        log.info("Removed %d expired push subscription(s)", len(dead))
+    log.debug("Push: %d sent, %d skipped, %d failed of %d subs event=%s model=%s",
+              sent, skipped, failed, len(subs), event_type, model_key)
+
+
+async def send_push(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):
+    """Send a push notification to subscribers whose prefs match (non-blocking wrapper)."""
+    await asyncio.to_thread(_send_push_sync, title, body, tag, event_type, model_key, degradation)

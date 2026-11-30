@@ -5,12 +5,12 @@ Pipeline
 --------
 ``docs/assets/mark-source.png`` is the raw image-model output (navy field).
 ``docs/assets/mark-master.png`` is the keyed, dilated, cropped mark (RGBA).
-The icons, maskable icon, push badge, social card and README banner are all
-derived from that master or drawn from the same geometry, so a change to the
-mark is one command rather than seven hand edits.
+The icons, maskable icon, push badge, Open Graph card, GitHub social card and
+README banner are all derived from that master or drawn from the same geometry,
+so a change to the mark is one command rather than eight hand edits.
 
 Run ``python3 scripts/util/compose_brand.py`` (all outputs) or
-``--only master,icons,og,banner``.  Needs Pillow and, for the social card's
+``--only master,icons,og,banner,social``.  Needs Pillow and, for the card's
 Inter setting, fontTools + brotli (build-time only; the app does not need them).
 
 Text is always typeset, never generated: the social card uses the self-hosted
@@ -31,7 +31,19 @@ ASSETS = ROOT / "docs" / "assets"
 SOURCE = ASSETS / "mark-source.png"
 MASTER = ASSETS / "mark-master.png"
 
-FIELD = (12, 18, 32)
+def _token_hex(name: str) -> tuple[int, int, int]:
+    """Read one colour from the design-token owner (frontend/tokens.css)."""
+    import re
+
+    text = (FRONTEND / "tokens.css").read_text(encoding="utf-8")
+    match = re.search(rf"{re.escape(name)}:\s*#([0-9a-fA-F]{{6}})\b", text)
+    if not match:
+        raise SystemExit(f"compose_brand: {name} is not defined in frontend/tokens.css")
+    raw = match.group(1)
+    return tuple(int(raw[i:i + 2], 16) for i in (0, 2, 4))
+
+
+FIELD = _token_hex("--color-surface-900")
 FIELD_TUPLE = (*FIELD, 255)
 CYAN = (34, 211, 238)
 AQUA = (45, 212, 191)
@@ -305,7 +317,7 @@ def _radar(canvas: Image.Image, center: tuple[float, float], radii: list[float],
 
 
 def _wordmark(canvas: Image.Image, x: float, baseline: float, size: float,
-              unit: float, fonts: dict[int, Path]) -> None:
+              description_size: float, unit: float, fonts: dict[int, Path]) -> None:
     draw = ImageDraw.Draw(canvas)
     draw.text((x, baseline), WORDMARK, font=ImageFont.truetype(fonts[700], size),
               fill=(*TEXT, 255), anchor="ls")
@@ -313,54 +325,62 @@ def _wordmark(canvas: Image.Image, x: float, baseline: float, size: float,
     draw.rectangle([x, rule_y, x + 120 * unit, rule_y + 2 * unit],
                    fill=(*CYAN, 170))
     draw.text((x, baseline + 60 * unit), DESCRIPTION,
-              font=ImageFont.truetype(fonts[400], 25 * unit),
+              font=ImageFont.truetype(fonts[400], description_size),
               fill=(*MUTED, 255), anchor="ls")
+
+
+def _lockup(size: tuple[int, int], master: Image.Image, *, mark_width: int,
+            radar_center: tuple[float, float], radar_radii: list[float],
+            text_x: float, baseline: float, word_size: int,
+            description_size: int) -> Image.Image:
+    """One composition for every card: mark, wordmark, and radar field.
+
+    Coordinates are in final pixels; the 2x supersampling factor lives here so a
+    new card is a parameter change, not a copied drawing.
+    """
+    unit = 2
+    width, height = size
+    canvas = Image.new("RGBA", (width * unit, height * unit), FIELD_TUPLE)
+    cx, cy = radar_center[0] * unit, radar_center[1] * unit
+    canvas.alpha_composite(_radial_glow(canvas.size, (cx, cy),
+                                        radar_radii[-1] * 1.9 * unit, 22))
+    _grid(canvas, 40 * unit, 16)
+    _radar(canvas, (cx, cy), [r * unit for r in radar_radii], 250.0, unit)
+    mark = master.resize((mark_width * unit,
+                          round(master.height * mark_width * unit / master.width)),
+                         Image.LANCZOS)
+    canvas.alpha_composite(mark, (72 * unit, round(cy - mark.height / 2)))
+    _wordmark(canvas, text_x * unit, baseline * unit, word_size * unit,
+              description_size * unit, unit, _fonts())
+    return canvas.convert("RGB").resize(size, Image.LANCZOS)
 
 
 def build_og(master: Image.Image) -> None:
-    unit = 2
-    canvas = Image.new("RGBA", (1200 * unit, 630 * unit), FIELD_TUPLE)
-    canvas.alpha_composite(_radial_glow(canvas.size, (1055 * unit, 315 * unit),
-                                        560 * unit, 22))
-    _grid(canvas, 40 * unit, 16)
-    _radar(canvas, (1055 * unit, 315 * unit),
-           [80 * unit, 150 * unit, 220 * unit, 290 * unit], 250.0, unit)
-    mark = master.resize((200 * unit, round(master.height * 200 * unit / master.width)),
-                         Image.LANCZOS)
-    canvas.alpha_composite(mark, (72 * unit, round(315 * unit - mark.height / 2)))
-    _wordmark(canvas, 296 * unit, 300 * unit, 64 * unit, unit, _fonts())
-    canvas = canvas.convert("RGB").resize((1200, 630), Image.LANCZOS)
-    canvas.save(FRONTEND / "og-image.jpg", quality=92, optimize=True, progressive=True)
+    card = _lockup((1200, 630), master, mark_width=200,
+                   radar_center=(1055, 315), radar_radii=[80, 150, 220, 290],
+                   text_x=296, baseline=300, word_size=64, description_size=25)
+    card.save(FRONTEND / "og-image.jpg", quality=92, optimize=True, progressive=True)
 
 
 def build_banner(master: Image.Image) -> None:
-    unit = 2
-    canvas = Image.new("RGBA", (1280 * unit, 400 * unit), FIELD_TUPLE)
-    canvas.alpha_composite(_radial_glow(canvas.size, (1140 * unit, 200 * unit),
-                                        420 * unit, 20))
-    _grid(canvas, 40 * unit, 14)
-    _radar(canvas, (1140 * unit, 200 * unit),
-           [50 * unit, 110 * unit, 170 * unit, 230 * unit], 250.0, unit)
-    mark = master.resize((180 * unit, round(master.height * 180 * unit / master.width)),
-                         Image.LANCZOS)
-    canvas.alpha_composite(mark, (64 * unit, round(200 * unit - mark.height / 2)))
-    draw = ImageDraw.Draw(canvas)
-    fonts = _fonts()
-    draw.text((270 * unit, 195 * unit), WORDMARK,
-              font=ImageFont.truetype(fonts[700], 52 * unit),
-              fill=(*TEXT, 255), anchor="ls")
-    draw.rectangle([270 * unit, 211 * unit, 366 * unit, 213 * unit], fill=(*CYAN, 170))
-    draw.text((270 * unit, 240 * unit), DESCRIPTION,
-              font=ImageFont.truetype(fonts[400], 20 * unit),
-              fill=(*MUTED, 255), anchor="ls")
-    canvas.convert("RGB").resize((1280, 400), Image.LANCZOS).save(
-        ASSETS / "readme-banner.png", optimize=True)
+    card = _lockup((1280, 400), master, mark_width=180,
+                   radar_center=(1140, 200), radar_radii=[50, 110, 170, 230],
+                   text_x=270, baseline=195, word_size=52, description_size=20)
+    card.save(ASSETS / "readme-banner.png", optimize=True)
+
+
+def build_social(master: Image.Image) -> None:
+    """GitHub's repository social preview is uploaded at 1280x640."""
+    card = _lockup((1280, 640), master, mark_width=210,
+                   radar_center=(1110, 320), radar_radii=[80, 150, 220, 290],
+                   text_x=316, baseline=300, word_size=68, description_size=26)
+    card.save(ASSETS / "github-social.png", optimize=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", default="master,icons,og,banner",
-                        help="comma-separated: master,icons,og,banner")
+    parser.add_argument("--only", default="master,icons,og,banner,social",
+                        help="comma-separated: master,icons,og,banner,social")
     args = parser.parse_args()
     wanted = {part.strip() for part in args.only.split(",") if part.strip()}
     master = prepare_master() if "master" in wanted else Image.open(MASTER)
@@ -370,6 +390,8 @@ def main() -> int:
         build_og(master)
     if "banner" in wanted:
         build_banner(master)
+    if "social" in wanted:
+        build_social(master)
     print(f"brand assets composed: {', '.join(sorted(wanted))}")
     return 0
 

@@ -170,8 +170,11 @@ Archived models stop being tested but remain visible in the UI. Auto-archived mo
 | `webhook_timeout` | int | (required) | HTTP timeout for webhook delivery (seconds). |
 | `push_ttl` | int | (required) | Push notification TTL (seconds). |
 | `events` | object | (required) | Which events trigger notifications (see below). |
-| `degraded_tps_tier` | int | (required) | Tier index (0-4) that triggers TPS degradation alerts. |
-| `degraded_ttft_tier` | int | (required) | Tier index (0-4) that triggers TTFT degradation alerts. |
+| `degraded_tps_tier` | int | (required) | Tier index (`0` to `tiers.length - 1`) that triggers TPS degradation alerts. |
+| `degraded_ttft_tier` | int | (required) | Tier index (`0` to `tiers.length - 1`) that triggers TTFT degradation alerts. |
+| `metric_cooldown_seconds` | int | (required) | Cooldown for repeated "initial" metric-degradation notifications per model+metric, in seconds. `0` disables the cooldown; "further" and "recovery" transitions always fire. |
+| `cooldown_max_entries` | int | (required) | Hard bound on each in-memory cooldown map (metric and status). Stale entries are pruned first; a burst beyond the bound evicts the oldest entries. |
+| `status_cooldown_seconds` | int | (required) | Cooldown for repeated status-change notifications per model, in seconds. `0` disables the cooldown; offline events bypass it. |
 | `in_app` | object | (required) | In-app toast notification settings (see below). |
 | `push` | object | (required) | Push subscription storage and dispatch bounds (see below). |
 | `rate_limits` | object | (required) | Rate limits for API endpoints (requests per minute, see below). |
@@ -249,11 +252,11 @@ webhooks:
 
 ### `color_thresholds` - tier system
 
-Defines the five quality tiers and per-metric thresholds. All metric thresholds reference the shared tier palette by position.
+Defines the quality tiers and per-metric thresholds. All metric thresholds reference the shared tier palette by position. The number of tiers is configured here, not in code: every consumer derives its count from `tiers.length` — the backend's score bands and critical-tier boundary, and the frontend's score colours, chart tier bands, and score-range filter chips.
 
 #### `color_thresholds.tiers`
 
-Five tiers, best to worst:
+The shipped configuration declares five tiers, best to worst (any count works as long as every metric's threshold list has one entry per tier):
 
 | Index | Label | Color class |
 |-------|-------|-------------|
@@ -263,6 +266,8 @@ Five tiers, best to worst:
 | 3 | Bad | `danger-400` |
 | 4 | Critical | `danger-700` |
 
+Score ranges follow the tier count. Composite scores are 0–100, so the frontend's filter chips project the configured tier list evenly onto that scale: with N tiers the bands start at `100 - 100/N`, then `100 - 200/N`, and so on down to `<100/N`. Each chip is half-open `[min, max)` and carries its tier's colour. The shipped five tiers therefore read `≥80 pts`, `60–<80 pts`, `40–<60 pts`, `20–<40 pts`, `<20 pts`; a four-tier schema reads `≥75 pts`, `50–<75 pts`, `25–<50 pts`, `<25 pts`. Boundaries print at the same one-decimal precision as score badges.
+
 #### `color_thresholds.<metric>`
 
 Each metric entry:
@@ -270,7 +275,7 @@ Each metric entry:
 | Field | Type | Description |
 |-------|------|-------------|
 | `higher_is_better` | bool | `true` = higher is better (e.g. TPS); `false` = lower is better (e.g. TTFT) |
-| `thresholds` | list[5] | Five threshold values matching the five tiers. For `higher_is_better: true`, `>=` each threshold. For `false`, `<` each threshold. |
+| `thresholds` | list[N] | One threshold per configured tier. For `higher_is_better: true`, `>=` each threshold. For `false`, `<` each threshold. |
 
 Metrics with thresholds:
 
@@ -320,22 +325,29 @@ A list of time range definitions for modal chart views. The client uses these fo
 |-------|------|-------------|
 | `key` | duration | Duration identifier (e.g. `"12h"`, `"7d"`, `"30d"`) |
 | `label` | string | Display text shown on range pills |
+| `default_chart` | bool | Initial chart range on desktop screens; exactly one entry must set it |
+| `default_chart_mobile` | bool | Initial chart range on mobile screens; exactly one entry must set it |
+| `default_history` | bool | Initial history-table range on desktop screens; exactly one entry must set it |
+| `default_history_mobile` | bool | Initial history-table range on mobile screens; exactly one entry must set it |
 
 `seconds` is auto-computed from `key` by `config.py`.
 
+The four `default_*` flags are optional per entry, but **exactly one entry must set each flag**: zero owners or more than one owner is a startup/hot-reload configuration error, and a non-boolean value (for example a quoted `"true"`) is rejected. `config.py` resolves the owners once into `c.time_range_defaults` (`{"chart": key, "chart_mobile": key, "history": key, "history_mobile": key}`), which `/api/config` ships as `time_range_defaults`; the frontend reads its initial chart and history ranges from that field and never hardcodes a range key.
+
 ```yaml
 time_ranges:
+  - { key: "4h", label: "4h", default_history_mobile: true }
   - { key: "12h", label: "12h" }
-  - { key: "24h", label: "24h" }
-  - { key: "3d", label: "3d" }
-  - { key: "7d", label: "7d" }
+  - { key: "24h", label: "24h", default_chart_mobile: true }
+  - { key: "3d", label: "3d", default_history: true }
+  - { key: "7d", label: "7d", default_chart: true }
   - { key: "14d", label: "14d" }
   - { key: "30d", label: "30d" }
 ```
 
 #### Eligible ranges
 
-A configured range only lights up when it is usable for that model. A range is eligible when **all** of these hold:
+A configured range only lights up for **charts** when it is usable for that model. A range is eligible when **all** of these hold:
 
 - Its duration is at least **4× `testing.benchmark.interval`** — below that a pill holds too few benchmark samples to resolve anything.
 - The model's data spans the full range (`now - first result >= range duration`).
@@ -343,6 +355,8 @@ A configured range only lights up when it is usable for that model. A range is e
 - For ranges inside `metrics.recent_history`, at least 2 benchmark records fall in the window.
 
 Eligibility is evaluated per model, so different models can show different pills. With the example `testing.benchmark.interval: 7200` (2 h), the minimum eligible range is `8h`; a `4h` entry could never activate. Keep every configured range within `metrics.retention_days`, since older data is purged and the span test will fail — with `retention_days: 90`, a `90d` range can never be fully spanned.
+
+**History tables use a different rule.** The chart floor exists because a plot needs several points; a history table needs only a window that contains records. The server therefore ships a second list (`history_ranges`) where a range is eligible when the model's data spans the range and its latest activity (benchmark **or** health check) falls inside the window — no 4× interval floor and no two-sample requirement. This is what lets `default_history_mobile: 4h` take effect even when `testing.benchmark.interval` is 4 h or longer. The modal selects the configured history default from `history_ranges` and the chart default from `available_ranges`.
 
 ---
 
@@ -439,6 +453,8 @@ Audit test timeout uses `testing.timeout` from `app.yaml` (no per-audit timeout 
 
 **Requirement**: the SynBad CLI (`@syntheticlab/synbad` npm package) must be installed - it is included in the Docker image and installed by `npm install` for bare-metal setups. Without it, audits are silently skipped and a warning is logged once per hour.
 
+The runner passes the provider key to the SynBad child process as `MW_AUDIT_API_KEY`. That variable is an internal child-process contract, not an application setting; do not put it in `.env` or `models.yaml`.
+
 ```yaml
 audit:
   enabled: true
@@ -512,13 +528,13 @@ Names must match the `${VAR_NAME}` references in your `models.yaml`. These are e
 ## Cross-file relationships
 
 - **Scores weights must sum to 1.0** - Each `scores.<type>.weights` object is a weighted average; `consistency.weights` and `speed.weights` should each sum to 1.0. Reliability `availability_weight + quality_weight` should sum to 1.0.
-- **Tier indices reference `color_thresholds.tiers`** - `notifications.degraded_tps_tier` and `degraded_ttft_tier` are 0-indexed tier positions (0=Excellent through 4=Critical) referencing the `color_thresholds.tiers` list.
-- **Metric thresholds reference `color_thresholds.tiers`** - Each `color_thresholds.<metric>.thresholds` list has exactly 5 entries, one per tier.
+- **Tier indices reference `color_thresholds.tiers`** - `notifications.degraded_tps_tier` and `degraded_ttft_tier` are 0-indexed positions in the `color_thresholds.tiers` list (with the shipped five: 0=Excellent through 4=Critical).
+- **Metric thresholds reference `color_thresholds.tiers`** - Each `color_thresholds.<metric>.thresholds` list has exactly one entry per configured tier; config validation rejects a mismatch.
 - **`models.yaml` API keys reference env vars** - The `${VAR_NAME}` syntax in `api_key` fields is resolved from the process environment at load time.
 - **`audits.yaml` suite `skip_reasoning` auto-detects from `model_info_cache`** - The `thinking` field (populated by probes and model metadata fetch) determines whether reasoning evals run.
 - **`testing.timeout` is shared** - Used by benchmark, health, audit, and probe tests. Audit tests have no per-audit timeout field.
 - **`metrics.uptime_window` and `recent_history`** - `uptime_window` (seconds) is the rolling window for uptime percentage. `recent_history` (duration) is the in-memory history cap, dynamically sized to cover both test intervals with a 1.2x buffer.
 - **`stalls.visible_threshold_ms` feeds `c.stall_visible_ms`** - Used in `compute_stream_metrics()` for ITL classification, jitter-adjusted at runtime.
-- **`time_ranges` is a list (not a mapping)** - Unlike other config sections which are mappings, `time_ranges` is a non-empty list of `{key, label}` objects.
+- **`time_ranges` is a list (not a mapping)** - Unlike other config sections which are mappings, `time_ranges` is a non-empty list of `{key, label}` objects, optionally carrying one `default_*` flag each; each of the four flags must be set by exactly one entry.
 - **`reset_epoch` is stripped in-place** - When `reset_epoch: true` is set in `models.yaml`, `config.py` rewrites the file to remove the line after processing. This requires write access to `config/` (the `:rw` volume mount in the compose file).
 - **Environment variables are resolved at config load time** - `${VAR_NAME}` references in `models.yaml` are replaced with `os.environ.get(VAR_NAME)` when the config is loaded. If a variable is not set, the literal `${...}` string is kept (the provider will fail with an auth error). Changing env vars requires recreating the Docker container; changing config YAMLs hot-reloads.

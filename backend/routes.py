@@ -411,7 +411,7 @@ def index(request: Request):
             'var np=typeof Notification!=="undefined"&&Notification.permission==="granted";'
             'document.documentElement.classList.add((nl||np)?"bell-fouc-active":"bell-fouc-on");'
             '}'
-            'try{localStorage.removeItem("mw_dh");localStorage.removeItem("mw_pf")}catch(e){}'
+            'try{localStorage.removeItem("mw_dh");localStorage.removeItem("mw_pf")}catch(e){console.warn("[ModelWatcher]","legacy-key cleanup",e)}'
             '}catch(e){console.error("[ModelWatcher]","fouc",e)}'
             '})()</script>'
         )
@@ -497,6 +497,11 @@ async def get_metrics(request: Request):
         view, err = _query_choice(request, "view", "speed", _CHART_VIEWS)
         if err:
             return err
+        # Card charts aggregate benchmark history only; health is a modal view
+        # and card buckets have no health series. Reject the combination here,
+        # before any cache/DB work, instead of returning empty buckets.
+        if type_ == "card" and (test_type == st.TEST_HEALTH or view == "health"):
+            return _query_error("card charts are benchmark-only; use type=modal for health")
         if type_ == "history":
             before, err = _query_float(request, "before")
             if err:
@@ -646,9 +651,7 @@ def get_config(request: Request):
             "next_run_in_seconds": max(next_in, 0) if next_in is not None else None,
             "color_thresholds": st.c.color_thresholds,
             "time_ranges": st.c.time_ranges,
-            "status_values": st.STATUS_VALUES,
-            "test_types": st.TEST_TYPES,
-            "chart_views": st.CHART_VIEWS,
+            "time_range_defaults": st.c.time_range_defaults,
             "event_labels": st.EVENT_LABELS,
             "metric_labels": st.METRIC_LABELS,
         })
@@ -808,6 +811,6 @@ async def handle_client_error(request: Request, body: ClientErrorBody):
 
 
 def get_notifications(since: str | None = None, client_id: str | None = None):
-    """GET /api/notifications - delegate to notifications module (owns history + should_notify)."""
+    """GET /api/notifications - delegate to notifications (owns history; filter is push_service.should_notify)."""
     from backend.notifications import handle_get_notifications
     return handle_get_notifications(since, client_id)

@@ -2,6 +2,7 @@
 // and mobile accordion view. Benchmark and health tabs share rendering but
 // use different column sets (BENCH_COLS vs HEALTH_COLS).
 import { esc, setHTML, logError, logTag } from './utils.js';
+import { LS } from './state.js';
 import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtTps, fmtTail, fmtBatching, fmtMsCompact, STATUS_TEXT, recordErrorText, degradedDescHTML } from './format.js';
 import { registerTip } from './tooltips.js';
 import { fetchHistory, HISTORY_PAGE_SIZE } from './api.js';
@@ -148,7 +149,7 @@ const _HEALTH_ACC_SUMMARY = new Set(HEALTH_COLS.filter(c => !c.tier2).map(c => c
 const _HEALTH_ACC_DETAIL = HEALTH_COLS.filter(c => c.tier2);
 
 function _tier2VisibleNow() {
-  return _historyTab === 'health' || localStorage.getItem('mw_table_cols') === '1';
+  return _historyTab === 'health' || localStorage.getItem(LS.TABLE_COLS) === '1';
 }
 function _colsFor(tab, showTier2) {
   const cols = tab === 'health' ? HEALTH_COLS : BENCH_COLS;

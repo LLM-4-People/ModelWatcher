@@ -155,6 +155,7 @@ def _documentation_errors() -> list[str]:
         "mark-source.png": ((1024, 1024), "RGB"),
         "mark-master.png": (None, "RGBA"),
         "readme-banner.png": ((1280, 400), "RGB"),
+        "github-social.png": ((1280, 640), "RGB"),
     }
     for name, (size, mode) in expected.items():
         path = DOCS / name
@@ -211,6 +212,22 @@ def check(frontend: Path = FRONTEND) -> list[str]:
     # Every declared icon must exist at the declared size, and a maskable one
     # must survive the launcher's mask without clipping or letterboxing.
     manifest = json.loads((frontend / "manifest.json").read_text(encoding="utf-8"))
+
+    # The install chrome must use the token owner's field colour, not a second
+    # hand-copied hex. `--color-surface-900` is the app field in both themes.
+    tokens = (frontend / "tokens.css").read_text(encoding="utf-8")
+    field_match = re.search(r"--color-surface-900:\s*(#[0-9a-fA-F]{6})\b", tokens)
+    if not field_match:
+        errors.append("tokens.css: --color-surface-900 is not defined")
+    else:
+        field = field_match.group(1).lower()
+        for key in ("background_color", "theme_color"):
+            if str(manifest.get(key, "")).lower() != field:
+                errors.append(
+                    f"manifest.json: {key} {manifest.get(key)!r} != tokens.css "
+                    f"--color-surface-900 {field}"
+                )
+
     icons = [icon for icon in manifest.get("icons", []) if isinstance(icon, dict)]
     for icon in icons:
         errors += _manifest_icon_errors(frontend, icon)

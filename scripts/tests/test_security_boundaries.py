@@ -22,6 +22,7 @@ from starlette.testclient import TestClient
 import backend.db_probe as db_probe
 import backend.db_push as db_push
 import backend.push_routes as push_routes
+import backend.push_service as push_service
 from backend.config import reload_config
 from backend.schemas import (
     MAX_CLIENT_ERROR_TEXT_LEN,
@@ -202,8 +203,8 @@ def test_a_410_delivery_also_removes_the_stale_row(push_db):
     class _Gone(Exception):
         response = _Response()
 
-    assert push_routes._is_dead_push_sub(_Gone())
-    push_routes._remove_dead_sub(ENDPOINT)
+    assert push_service.is_dead_push_sub(_Gone())
+    push_service.remove_dead_sub(ENDPOINT)
     assert _endpoints() == set()
 
 
@@ -329,7 +330,7 @@ def test_subscribe_stores_the_canonical_spelling(push_db):
 def test_startup_cleanup_canonicalizes_a_legacy_padded_row(push_db):
     """Rows stored before canonicalization must converge, not become unusable."""
     db_push.upsert_push_sub(ENDPOINT, _valid_p256dh(), AUTH + "==", "c_victim", {}, 1.0, 1.0)
-    push_routes.cleanup_invalid_push_subs()
+    push_service.cleanup_invalid_push_subs()
 
     assert db_push.get_push_sub_by_client("c_victim")["keys"]["auth"] == AUTH
     assert _update_prefs(client_id="c_victim", auth=AUTH).status_code == 200
@@ -635,3 +636,20 @@ def test_rate_limit_global_bucket_survives_a_distinct_key_flood(monkeypatch):
         buckets, http_utils.GLOBAL_RATE_LIMIT_KEY, 60, 1)
     assert blocked is not None, "the global limit was bypassed by bucket eviction"
     assert blocked.status_code == 429
+
+
+@pytest.mark.parametrize("count,value,expected", [
+    (4, 99, 3),
+    (6, 4, 4),
+    (6, -5, 0),
+    (5, 3, 3),
+])
+def test_tier_prefs_clamp_to_the_configured_tier_count(monkeypatch, count, value, expected):
+    """The tier ceiling is the schema, not a five-tier literal."""
+    from backend import state as st
+
+    tiers = [{"label": f"T{i}", "color": "accent-400"} for i in range(count)]
+    monkeypatch.setattr(st.c, "color_thresholds", {"tiers": tiers}, raising=False)
+    assert st.sanitize_prefs({"degraded_tps_tier": value}) == {
+        "degraded_tps_tier": expected
+    }

@@ -1,7 +1,7 @@
 // Chart.js lifecycle: lazy loading, lazy init via IntersectionObserver, cleanup
 // of offscreen charts, and card view switching. Chart instances store _buckets,
 // _view, _full, _modelId as the source of truth for updates.
-import { state, _chartReady, setChartReady } from './state.js';
+import { state, _chartReady, setChartReady, LS } from './state.js';
 import { slug, logError, logDebug, logTag } from './utils.js';
 import {
   evenTimeTicksPlugin, dayBoundaryPlugin, thresholdPlugin,
@@ -64,12 +64,12 @@ export const CARD_VIEWS = [
 ];
 
 export function getCardView() {
-  const saved = localStorage.getItem('mw_card_view');
+  const saved = localStorage.getItem(LS.CARD_VIEW);
   return CARD_VIEWS.some(v => v.key === saved) ? saved : 'speed';
 }
 
 function setCardView(view) {
-  localStorage.setItem('mw_card_view', view);
+  localStorage.setItem(LS.CARD_VIEW, view);
 }
 
 // Single owner for "the vendored Chart.js bundle did not load". Callers must

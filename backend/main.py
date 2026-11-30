@@ -16,6 +16,7 @@ from starlette.staticfiles import StaticFiles
 import backend.db as db
 import backend.db_probe as db_probe
 import backend.db_push
+import backend.push_service as push_service
 import backend.state as st
 from backend import favicons, push_routes, routes
 from backend.config import apply_db_changes, config_watcher, reload_config
@@ -30,7 +31,7 @@ from backend.schemas import (
     PushUnsubscribeBody,
     PushUpdatePrefsBody,
 )
-from backend.state import MAX_CLIENT_ID_LEN, MAX_MODEL_KEY_LEN, TEST_BENCHMARK
+from backend.state import MAX_CLIENT_ID_LEN, MAX_MODEL_KEY_LEN, MAX_PROVIDER_FILTER_LEN, TEST_BENCHMARK
 from backend.stats import bench_only, compute_reliability_score, compute_trends
 from backend.websocket import websocket_endpoint, ws_mgr
 
@@ -212,9 +213,9 @@ async def _startup():
     st.model_info_cache.update(all_model_info)
     st.log.info("Loaded model info for %d models", len(all_model_info))
 
-    push_routes.init_vapid()
+    push_service.init_vapid()
 
-    await asyncio.to_thread(push_routes.cleanup_invalid_push_subs)
+    await asyncio.to_thread(push_service.cleanup_invalid_push_subs)
 
     stale_push_subs = await asyncio.to_thread(
         backend.db_push.delete_stale_push_subs, st.c.notif_push_retention_days)
@@ -225,7 +226,7 @@ async def _startup():
     push_subs = await asyncio.to_thread(backend.db_push.all_push_subs)
     if push_subs:
         for ps in push_subs:
-            st.log.debug("Push sub: hash=%s prefs=%s created=%s", push_routes._sub_hash(ps.get("endpoint", "")), ps.get("prefs", {}), ps.get("created_at"))
+            st.log.debug("Push sub: hash=%s prefs=%s created=%s", push_service.sub_hash(ps.get("endpoint", "")), ps.get("prefs", {}), ps.get("created_at"))
 
     if not st.c.allowed_ws_origins:
         st.log.warning("allowed_ws_origins is empty - all WebSocket origins accepted")
@@ -316,8 +317,7 @@ async def _shutdown():
             await st._http_client.aclose()
 
     async def _stop_push_executor():
-        from backend.notifications import shutdown_push_executor
-        shutdown_push_executor()
+        push_service.shutdown_push_executor()
 
     try:
         await step("ws shutdown notify", _notify_clients)
@@ -441,12 +441,12 @@ def _service_worker():
 
 @app.get("/api/providers", tags=["Providers"], summary="List providers and models",
          description="Returns all providers with their models. Optional `providers` filter to limit results to specific providers. ETag-cached when unfiltered.")
-async def _list_providers(request: Request, providers: str = Query(default=None, max_length=512, description="Comma-separated provider name filter")):
+async def _list_providers(request: Request, providers: str = Query(default=None, max_length=MAX_PROVIDER_FILTER_LEN, description="Comma-separated provider name filter")):
     return await routes.list_providers(request, providers)
 
 
 @app.get("/api/config", tags=["Config"], summary="Get runtime configuration",
-         description="Returns color thresholds, time ranges, intervals, labels, and chart view definitions.")
+         description="Returns color thresholds, time ranges and their defaults, intervals, and labels.")
 def _get_config(request: Request):
     return routes.get_config(request)
 
@@ -485,7 +485,7 @@ async def _get_metrics(request: Request,
                       buckets: int = Query(default=20, ge=1, le=MAX_BUCKETS, description="Number of chart buckets for `card`/`modal` types (single-model mode)."),
                       test_type: str = Query(default="benchmark", description="Filter chart data by test type.", json_schema_extra={"enum": ["benchmark", "health"]}),
                       view: str = Query(default="speed", description="Chart view for `card`/`modal` types.", json_schema_extra={"enum": ["speed", "consistency", "scores", "health"]}),
-                      providers: str = Query(default=None, max_length=512, description="Comma-separated provider names to filter collection-mode results."),
+                      providers: str = Query(default=None, max_length=MAX_PROVIDER_FILTER_LEN, description="Comma-separated provider names to filter collection-mode results."),
                       detail_providers: str = Query(default=None, description="Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only."),
                       card_buckets: str = Query(default=None, description="Set to `1` to include pre-computed card chart buckets in collection-mode response.", json_schema_extra={"enum": ["1"]}),
                       limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (`type=history` only)."),

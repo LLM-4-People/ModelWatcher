@@ -30,7 +30,7 @@ Live instance: <https://stats.ai4fun.dev>
 - **Probes** - Capability detection tests for vision, tool use, structured output, cache support, and thinking/reasoning
 - **WebSocket live updates** - Push-based real-time updates with no polling required for active connections
 - **Push notifications** - Web Push API (VAPID) for offline and degraded alerts; webhook delivery with HMAC signing
-- **Tier system** - Five quality tiers (Excellent / Good / OK / Bad / Critical) with per-metric thresholds and composite C/S/R scores
+- **Tier system** - Configurable quality tiers (five shipped: Excellent / Good / OK / Bad / Critical) with per-metric thresholds and composite C/S/R scores
 - **Charts** - Chart.js time-scale charts with four views (speed, consistency, scores, health) and bucketed server-side aggregation
 - **Hot-reload** - Configuration changes (providers, intervals, thresholds) take effect without a server restart
 - **PWA** - Installable progressive web app with background push notifications and service-worker-based auto-update. The service worker is push-only (no fetch handler), so it never caches page content

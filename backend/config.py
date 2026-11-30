@@ -30,6 +30,17 @@ from backend.websocket import ws_mgr
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "mo": 2592000}
 _DURATION_RE = re.compile(r"^(\d+)\s*(s|m|h|d|w|mo)$", re.IGNORECASE)
 
+# time_ranges default slots: slot name in c.time_range_defaults -> YAML flag.
+# Each flag is optional on an entry but exactly one entry must set it, so every
+# slot always resolves to a configured range key.
+_TIME_RANGE_DEFAULT_FLAGS = {
+    "chart": "default_chart",
+    "chart_mobile": "default_chart_mobile",
+    "history": "default_history",
+    "history_mobile": "default_history_mobile",
+}
+
+
 
 def _parse_duration(value: str | int, *, raise_on_invalid: bool = True) -> int | None:
     """Parse a duration string (e.g. '2d', '3h', '1w', '1mo') to seconds.
@@ -293,6 +304,12 @@ def _validate_config(cfg: dict):
         if key not in notif:
             raise ValueError(f"app.yaml: notifications.{key} is required")
         _validate_int(f"notifications.{key}", notif[key], min_value=0)
+    for key in ("metric_cooldown_seconds", "status_cooldown_seconds", "cooldown_max_entries"):
+        if key not in notif:
+            raise ValueError(f"app.yaml: notifications.{key} is required")
+    _validate_int("notifications.metric_cooldown_seconds", notif["metric_cooldown_seconds"], min_value=0)
+    _validate_int("notifications.cooldown_max_entries", notif["cooldown_max_entries"], min_value=1)
+    _validate_int("notifications.status_cooldown_seconds", notif["status_cooldown_seconds"], min_value=0)
     in_app = notif["in_app"]
     _validate_mapping("notifications.in_app", in_app)
     for key in ("enabled", "toast_duration_ms", "history_size", "retention_days", "api_response_cap"):
@@ -409,6 +426,16 @@ def _validate_config(cfg: dict):
             raise ValueError(f"app.yaml: time_ranges[{idx}].key must be a positive duration")
         if "seconds" in entry and entry["seconds"] is not None:
             _validate_int(f"time_ranges[{idx}].seconds", entry["seconds"], min_value=1)
+        for flag in _TIME_RANGE_DEFAULT_FLAGS.values():
+            if flag in entry:
+                _validate_bool(f"time_ranges[{idx}].{flag}", entry[flag])
+    for flag in _TIME_RANGE_DEFAULT_FLAGS.values():
+        owners = [entry["key"] for entry in time_ranges if entry.get(flag) is True]
+        if len(owners) != 1:
+            raise ValueError(
+                f"app.yaml: time_ranges must set {flag} on exactly one entry "
+                f"(found {len(owners)}: {', '.join(owners) or 'none'})"
+            )
 
 
 def _validate_audits_cfg(cfg: dict):
@@ -727,6 +754,9 @@ def reload_config(log_changes: bool = False) -> dict:
     }
     c.notif_degraded_tps_tier = notif["degraded_tps_tier"]
     c.notif_degraded_ttft_tier = notif["degraded_ttft_tier"]
+    c.notif_metric_cooldown_seconds = notif["metric_cooldown_seconds"]
+    c.notif_cooldown_max_entries = notif["cooldown_max_entries"]
+    c.notif_status_cooldown_seconds = notif["status_cooldown_seconds"]
     in_app = notif["in_app"]
     c.notif_in_app_enabled = in_app["enabled"]
     c.notif_in_app_toast_ms = in_app["toast_duration_ms"]
@@ -759,14 +789,22 @@ def reload_config(log_changes: bool = False) -> dict:
     c.scores_reliability_avail_weight = reliability["availability_weight"]
     c.scores_reliability_quality_weight = reliability["quality_weight"]
 
-    # Time ranges for modal chart views - auto-compute seconds from key
+    # Time ranges for modal chart views - auto-compute seconds from key.
+    # The four default flags are resolved into one map (and dropped from the
+    # per-entry payload) so the frontend has a single source for its initial
+    # chart/history range instead of hardcoded key literals.
     raw_ranges = new_app_cfg["time_ranges"]
+    default_flags = set(_TIME_RANGE_DEFAULT_FLAGS.values())
     c.time_ranges = []
     for r in raw_ranges:
-        entry = dict(r)
+        entry = {k: v for k, v in r.items() if k not in default_flags}
         if 'seconds' not in entry or entry.get('seconds') is None:
             entry['seconds'] = _parse_duration(entry['key'], raise_on_invalid=False)
         c.time_ranges.append(entry)
+    c.time_range_defaults = {
+        slot: next(r["key"] for r in raw_ranges if r.get(flag) is True)
+        for slot, flag in _TIME_RANGE_DEFAULT_FLAGS.items()
+    }
 
     model_registry.clear()
     model_registry.extend(build_model_registry())

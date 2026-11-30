@@ -285,6 +285,10 @@ def update_healthy_model_count():
 MAX_ENDPOINT_LEN = 2048
 MAX_CLIENT_ID_LEN = 64
 MAX_MODEL_KEY_LEN = 256
+# Comma-separated provider-filter query values (`providers`, `/api/providers`
+# and collection-mode `/api/metrics`). One bound for the FastAPI Query schema
+# and any handler that reads the raw query value.
+MAX_PROVIDER_FILTER_LEN = 512
 MAX_REQUEST_BODY_BYTES = 1_048_576
 # Single owner for provider-controlled probe metadata strings (fingerprint,
 # served model, finish_reason, ...). They are stored, returned by the API, and
@@ -322,7 +326,9 @@ _PREF_LIST_KEYS = frozenset({"providers"})
 _PREF_STR_KEYS = frozenset({"enabled_at"})
 # Derive VALID_PREFS from type sets - single source of truth
 VALID_PREFS = _PREF_BOOL_KEYS | _PREF_TIER_KEYS | _PREF_LIST_KEYS | _PREF_STR_KEYS
-_TIER_MAX = 4
+def _tier_max() -> int:
+    """Highest valid tier index, from the configured tier schema."""
+    return max(0, len(c.color_thresholds["tiers"]) - 1)
 # Explicit wire allowance for booleans rendered as strings. Anything else is
 # dropped: bool("false") is True, which silently enabled notifications.
 _PREF_BOOL_WIRE = {"true": True, "false": False}
@@ -351,7 +357,7 @@ def sanitize_prefs(prefs: dict) -> dict:
             if v is None:
                 continue
             try:
-                result[k] = max(0, min(int(v), _TIER_MAX))
+                result[k] = max(0, min(int(v), _tier_max()))
             except (ValueError, TypeError):
                 continue
         elif k in _PREF_LIST_KEYS:
@@ -418,12 +424,11 @@ def test_type_allows_status(test_type: str, status: str | None) -> bool:
     return status != "error" or test_type == TEST_HEALTH
 
 
-# ── Canonical label / value dicts - single source of truth ──────────────────
-# Consumed by notifications.py (notification bodies), routes.py (/api/config),
-# and the frontend (via /api/config → state). Do NOT duplicate these elsewhere.
+# ── Canonical label / view vocabularies - single source of truth ────────────
+# EVENT_LABELS/METRIC_LABELS are consumed by notifications.py and shipped to the
+# frontend via /api/config; CHART_VIEWS is the one owner of the chart-view keys
+# (routes.py validation, stats.py aggregation, /api/config). Do not duplicate.
 
-STATUS_VALUES = ("online", "degraded", "error", "unknown")
-TEST_TYPES = (TEST_BENCHMARK, TEST_HEALTH, TEST_AUDIT, TEST_PROBE)
 CHART_VIEWS = ("speed", "consistency", "scores", "health")
 
 EVENT_LABELS = {

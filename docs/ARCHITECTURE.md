@@ -12,7 +12,7 @@ ModelWatcher is a real-time LLM API monitoring dashboard. This document covers t
 - [Data flow](#data-flow) - Config to WebSocket broadcast
   - [Key data structures](#key-data-structures) - model_registry, model_cache, recent_history, metrics_cache
 - [Module dependency graph](#module-dependency-graph) - Backend and frontend import structure
-  - [Backend](#backend-backend---28-modules) - 28 modules, strictly unidirectional imports
+  - [Backend](#backend-backend---29-modules) - 29 modules, strictly unidirectional imports
   - [Frontend](#frontend-frontendjs---22-modules) - 22 ES modules, no bundler, no build step
 - [Single-source-of-truth principle](#single-source-of-truth-principle) - Config, labels, tiers, error format
 - [Error handling - the 3-net model](#error-handling---the-3-net-model)
@@ -197,16 +197,16 @@ scheduler()  dispatches due tests per model per test type
 
 ## Module dependency graph
 
-### Backend (`backend/` - 28 modules)
+### Backend (`backend/` - 29 modules)
 
-There are 28 Python files: 27 functional modules plus `__init__.py`.
+There are 30 Python files: 29 functional modules plus `__init__.py`.
 
 Strictly unidirectional, no circular imports:
 
 ```
 state.py ← security.py, prompts.py, websocket.py, metrics.py, middleware.py, stats.py, model_info.py
           ← validation.py, favicons.py, models.py, db.py, db_push.py, db_probe.py, migrations.py
-          ← streaming.py, routes.py, push_routes.py, notifications.py, audit.py, probe.py
+          ← push_service.py, streaming.py, routes.py, push_routes.py, notifications.py, audit.py, probe.py
           ← scheduler.py, config.py ← main.py
 batch.py (zero backend deps, imported by db.py and scheduler.py)
 http_utils.py (zero backend deps, imported by routes.py, push_routes.py, notifications.py)
@@ -215,6 +215,7 @@ schemas.py (zero backend deps, imported by routes.py, push_routes.py, main.py)
 
 - `state.py` is the root - no imports from other backend modules. All domain modules import from here. Key exports: `c` (config namespace), `model_cache`, `model_registry`, `log`, `log_error`, HTTP client, paths, constants.
 - `db_push.py` and `db_probe.py` import the shared `_write_conn`/`_write_lock` from `db.py` to persist push subscriptions and audit/probe results.
+- `push_service.py` owns VAPID state, web-push delivery with its bounded fan-out, dead-subscription removal, startup subscription maintenance, and the subscriber preference filter (`should_notify`). It depends on `state.py`, `db_push.py`, and `validation.py` only; `push_routes.py` is the HTTP adapter over it and imports no delivery state of its own. Domain modules never import a `*_routes` module (enforced by `scripts/util/_check_imports.py`).
 - `http_utils.py` owns the shared route helpers (`orjson_response`, `error_response`, `etag_response`, `check_rate_limit`, `client_ip`, `single_line`, `compute_etag`), so route modules import it instead of each other.
 - `config.py` uses lazy imports (inside function bodies) for `db.py`, `scheduler.py`, `stats.py`, `favicons.py`, `model_info.py`, `notifications.py` to avoid circular dependencies.
 - Modules that **mutate** shared state use `import backend.state as st` and access via `st.variable` (avoids value-copying from `from ... import` for rebound primitives).
@@ -252,7 +253,7 @@ ModelWatcher enforces a strict single-source-of-truth discipline:
 - **Config is the sole source of truth** - The `c` namespace in `state.py` starts empty (no defaults). `reload_config()` populates it from YAML. The codebase has no `getattr(c, "field", default)` patterns - a regression test (`test_config_no_defaults.py`) enforces this. If config is missing or invalid, the app fails fast.
 - **Labels owned by `state.py`** - Metric labels and notification event labels live in `state.py` and are exposed via `/api/config`. The frontend reads them from the API response, never hardcoding its own. A regression test (`test_ssoT_labels.py`) enforces that the frontend does not define its own metric/event labels.
 - **Tier resolution is shared** - `tier_idx()` in `stats.py` is the single tier resolution function, used by both `find_critical_metrics()` (Critical→Degraded detection) and notification TPS/TTFT degradation detection.
-- **One notification filter function** - `should_notify()` in `notifications.py` is the single source of truth for all delivery channels (push, WS broadcast, history).
+- **One notification filter function** - `should_notify()` in `push_service.py` is the single source of truth for all delivery channels (push, WS broadcast, history). Notification construction (webhooks, in-app history) stays in `notifications.py`, which imports the filter from the service.
 - **Per-file content-hash cache busting** - `?v=` params on asset URLs use per-file SHA1 hashes, so changing one file only invalidates that file's browser cache.
 
 ## Error handling - the 3-net model

@@ -8,7 +8,10 @@ Checks, in order:
 2. The shared leaf modules never import another backend module at load time, so
    every module can depend on them without creating a cycle.
 3. Nothing imports the composition root (``main``).
-4. Route modules (``routes``, ``push_routes``) do not import each other. Shared
+4. Domain modules never import an HTTP route module (``*_routes``). Dependencies
+   point inward: a route module adapts a domain service to HTTP, never the
+   reverse.
+5. Route modules (``routes``, ``push_routes``) do not import each other. Shared
    helpers belong in ``http_utils``, which both import.
 
 ``from backend import a, b`` binds ``backend.a`` and ``backend.b``, so those
@@ -43,7 +46,12 @@ MODULES = sorted(
 
 LEAF_MODULES = frozenset({"state", "batch", "http_utils"})
 ROOT_MODULE = "main"
-ROUTE_MODULES = frozenset({"routes", "push_routes"})
+# Any module named `<transport>_routes` is an HTTP adapter; deriving the set
+# keeps a new adapter covered without editing this gate.
+ROUTE_MODULES = frozenset(m for m in MODULES if m.endswith("_routes"))
+DOMAIN_MODULES = [
+    m for m in MODULES if m not in ROUTE_MODULES and m != ROOT_MODULE
+]
 
 
 def _parent_function(tree, target_node):
@@ -180,6 +188,22 @@ def main():
         failures.extend(f"{m} imports {ROOT_MODULE}" for m in importers)
     else:
         print(f"  ok    nothing imports {ROOT_MODULE}")
+
+    print("\nDOMAIN MODULES DO NOT IMPORT TRANSPORT")
+    print("-" * 78)
+    domain_violations = []
+    for mod in DOMAIN_MODULES:
+        imports = [(target, "top-level") for _, target in top_by_module[mod]]
+        imports += [(target, f"lazy in {func}()") for _, func, target in lazy_by_module[mod]]
+        for target, how in imports:
+            if target in ROUTE_MODULES:
+                domain_violations.append((mod, target, how))
+    if domain_violations:
+        for mod, target, how in domain_violations:
+            print(f"  FAIL  {mod} -> {target} ({how})")
+            failures.append(f"{mod} imports transport module {target}")
+    else:
+        print("  ok    no domain-to-route imports")
 
     print("\nROUTE MODULES ARE INDEPENDENT")
     print("-" * 78)

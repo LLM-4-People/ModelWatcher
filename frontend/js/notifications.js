@@ -67,37 +67,37 @@ function _iterOptsFlat() {
 
 function _loadNotifSettings() {
   try {
-    const s = JSON.parse(localStorage.getItem('mw_notif_settings'));
+    const s = JSON.parse(localStorage.getItem(LS.NOTIF_SETTINGS));
     if (s) {
       // Clean up legacy `recovered` field - derived in prefs.js from recovered_offline||recovered_degraded
       delete s.recovered;
       Object.assign(state._notifSettings, s);
     }
-    const enabledAt = localStorage.getItem('mw_notif_enabled_at');
+    const enabledAt = localStorage.getItem(LS.NOTIF_ENABLED_AT);
     if (enabledAt) state._notifEnabledAt = enabledAt;
-    if (localStorage.getItem('mw_notif_local') === '1' && _HAS_NOTIFICATION && _notifPermission() === 'granted') state._notifyLocal = true;
+    if (localStorage.getItem(LS.NOTIF_LOCAL) === '1' && _HAS_NOTIFICATION && _notifPermission() === 'granted') state._notifyLocal = true;
   } catch (e) { logError(logTag('Notif', '←', 'Error', 'SettingsLoad'), e); }
 }
 
 function _saveNotifSettings() {
-  localStorage.setItem('mw_notif_settings', JSON.stringify(state._notifSettings));
+  localStorage.setItem(LS.NOTIF_SETTINGS, JSON.stringify(state._notifSettings));
   syncWSPrefs();
   _syncPushPrefs().catch(e => { logError(logTag('Push', '←', 'Error', 'PrefsSync'), e); });
 }
 
 function _saveNotifyLocal() {
-  localStorage.setItem('mw_notif_local', state._notifyLocal ? '1' : '0');
+  localStorage.setItem(LS.NOTIF_LOCAL, state._notifyLocal ? '1' : '0');
 }
 
 function _saveNotifHistory() {
   try {
-    localStorage.setItem('mw_notif_history', JSON.stringify(state._notifHistory));
+    localStorage.setItem(LS.NOTIF_HISTORY, JSON.stringify(state._notifHistory));
   } catch (e) { logError(logTag('Notif', '←', 'Error', 'HistorySave'), e); }
 }
 
 function _loadNotifHistory() {
   try {
-    const stored = JSON.parse(localStorage.getItem('mw_notif_history'));
+    const stored = JSON.parse(localStorage.getItem(LS.NOTIF_HISTORY));
     if (Array.isArray(stored) && stored.length) {
       const enabledAt = state._notifEnabledAt;
       state._notifHistory = enabledAt ? stored.filter(n => n.timestamp > enabledAt) : stored;
@@ -153,11 +153,11 @@ function _clearNotifHistory() {
 function _markNotifRead(id) {
   if (!id) return;
   try {
-    const ids = JSON.parse(localStorage.getItem('mw_notif_read_ids') || '[]');
+    const ids = JSON.parse(localStorage.getItem(LS.NOTIF_READ_IDS) || '[]');
     if (!ids.includes(id)) {
       ids.push(id);
       if (ids.length > _MAX_READ_IDS) ids.splice(0, ids.length - _MAX_READ_IDS);
-      localStorage.setItem('mw_notif_read_ids', JSON.stringify(ids));
+      localStorage.setItem(LS.NOTIF_READ_IDS, JSON.stringify(ids));
     }
   } catch (e) { logError(logTag('Notif', '←', 'Error', 'ReadIdsSave'), e); }
 }
@@ -830,19 +830,19 @@ async function _handleToggleClick(opt, el) {
   if (isMaster) {
     if (newVal) {
       state._notifEnabledAt = new Date().toISOString();
-      localStorage.setItem('mw_notif_enabled_at', state._notifEnabledAt);
+      localStorage.setItem(LS.NOTIF_ENABLED_AT, state._notifEnabledAt);
     } else {
       state._notifEnabledAt = null;
-      localStorage.removeItem('mw_notif_enabled_at');
+      localStorage.removeItem(LS.NOTIF_ENABLED_AT);
     }
   }
   _setToggle(el.id, newVal);
 
   try {
     if (isSlow) { await window._pushInitPromise; await window._disablePush?.(); }
-    if (isMaster && newVal && opt.onFirstEnable && !localStorage.getItem('mw_notif_enabled_once')) {
+    if (isMaster && newVal && opt.onFirstEnable && !localStorage.getItem(LS.NOTIF_ENABLED_ONCE)) {
       for (const k of opt.onFirstEnable) state._notifSettings[k] = true;
-      localStorage.setItem('mw_notif_enabled_once', '1');
+      localStorage.setItem(LS.NOTIF_ENABLED_ONCE, '1');
     }
     _saveNotifSettings();
     syncNotifSettingsUI();
@@ -850,11 +850,11 @@ async function _handleToggleClick(opt, el) {
       _clearNotifHistory();
     } else if (isMaster && newVal) {
       refreshNotifHistory();
-      if (_notifPermission() !== 'denied' && !window._pushSub && !localStorage.getItem('mw_push_opt_out')) {
+      if (_notifPermission() !== 'denied' && !window._pushSub && !localStorage.getItem(LS.PUSH_OPT_OUT)) {
         logInfo(logTag('Push', '→', 'AutoEnable', 'master toggle on - requesting push permission'));
         window._pushInitPromise.then(() => window._requestPushPermission?.()).then(() => syncNotifSettingsUI()).catch(e => logError(logTag('Push', '←', 'Error', 'PermissionRequest'), e));
       } else {
-        logDebug(logTag('Push', '→', 'AutoEnable', `skipped - perm=${_notifPermission()} hasSub=${!!window._pushSub} optOut=${localStorage.getItem('mw_push_opt_out') === '1'}`));
+        logDebug(logTag('Push', '→', 'AutoEnable', `skipped - perm=${_notifPermission()} hasSub=${!!window._pushSub} optOut=${localStorage.getItem(LS.PUSH_OPT_OUT) === '1'}`));
       }
     }
   } catch (e) {
@@ -863,8 +863,8 @@ async function _handleToggleClick(opt, el) {
     else { s[opt.key] = prevVal; }
     if (isMaster) {
       state._notifEnabledAt = prevEnabledAt;
-      if (prevEnabledAt) localStorage.setItem('mw_notif_enabled_at', prevEnabledAt);
-      else localStorage.removeItem('mw_notif_enabled_at');
+      if (prevEnabledAt) localStorage.setItem(LS.NOTIF_ENABLED_AT, prevEnabledAt);
+      else localStorage.removeItem(LS.NOTIF_ENABLED_AT);
     }
     _setToggle(el.id, !newVal);
     logError(logTag('Notif', '←', 'Error', 'Toggle'), e);
@@ -917,7 +917,7 @@ export function refreshNotifHistory() {
     if (!cfg) return;
     state._notifServerConfig = cfg;
     const serverHistory = cfg.history || [];
-    const readIds = new Set(JSON.parse(localStorage.getItem('mw_notif_read_ids') || '[]'));
+    const readIds = new Set(JSON.parse(localStorage.getItem(LS.NOTIF_READ_IDS) || '[]'));
     const serverItems = serverHistory.filter(n => {
       if (!n || !n.id) return false;
       if (readIds.has(n.id)) return false;
@@ -1067,7 +1067,7 @@ export async function initPush() {
   if (!_HAS_NOTIFICATION) { logInfo(logTag('Push', '←', 'Unavailable')); document.documentElement.classList.remove('bell-fouc-on', 'bell-fouc-active'); _updateBellIcon(); return; }
   const perm = _notifPermission();
   const canPush = 'serviceWorker' in navigator && 'PushManager' in window;
-  const optOut = localStorage.getItem('mw_push_opt_out') === '1';
+  const optOut = localStorage.getItem(LS.PUSH_OPT_OUT) === '1';
   logInfo(logTag('Push', '→', 'Init', `perm=${perm} canPush=${canPush} optOut=${optOut} clientId=${_getClientId()}`));
   if (perm === 'denied') {
     logInfo(logTag('Push', '←', 'Denied'));
@@ -1084,10 +1084,10 @@ export async function initPush() {
         reg = await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
         await navigator.serviceWorker.ready;
         logDebug(logTag('Push', '←', 'SW', 'registered'));
-        if (!localStorage.getItem('mw_sw_cleanup_done')) {
+        if (!localStorage.getItem(LS.SW_CLEANUP)) {
           const oldRegs = await navigator.serviceWorker.getRegistrations();
           for (const r of oldRegs) { if (r.scope.includes('/static/') || r.scope.includes(window.__STATIC_PREFIX__ + '/')) await r.unregister(); }
-          localStorage.setItem('mw_sw_cleanup_done', '1');
+          localStorage.setItem(LS.SW_CLEANUP, '1');
         }
         try { sub = await reg.pushManager.getSubscription(); } catch (e) { logError(logTag('Push', '←', 'Error', 'GetSubscription'), e); }
         logDebug(logTag('Push', '←', 'GetSub', sub ? `found ${sub.endpoint.slice(0, 40)}…` : 'null (no subscription)'));
@@ -1138,7 +1138,7 @@ export async function initPush() {
   }
 
   if (!sub) {
-    const savedLocal = localStorage.getItem('mw_notif_local');
+    const savedLocal = localStorage.getItem(LS.NOTIF_LOCAL);
     logDebug(logTag('Push', '←', 'NoSub', `local=${savedLocal} perm=${_notifPermission()} optOut=${optOut}`));
     if (savedLocal === '1' && _notifPermission() === 'granted') {
       state._notifyLocal = true;
@@ -1152,7 +1152,7 @@ export async function initPush() {
         const saveResRaw = await fetch('/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...sub.toJSON(), client_id: _getClientId(), prefs: buildNotifPrefs() }) });
         if (saveResRaw.ok) {
           window._pushSub = sub;
-          localStorage.removeItem('mw_push_opt_out');
+          localStorage.removeItem(LS.PUSH_OPT_OUT);
           setLocal(false);
           syncNotifSettingsUI();
           _syncPushPrefs();
@@ -1177,7 +1177,7 @@ export async function initPush() {
       if (perm !== 'granted') return false;
     } catch (e) { logError(logTag('Push', '←', 'Error', 'Permission'), e); return false; }
     state._pushExpired = false;
-    if (sub) { localStorage.removeItem('mw_push_opt_out'); setLocal(false); syncNotifSettingsUI(); _syncPushPrefs(); return true; }
+    if (sub) { localStorage.removeItem(LS.PUSH_OPT_OUT); setLocal(false); syncNotifSettingsUI(); _syncPushPrefs(); return true; }
     if (canPush && reg && vapidKey) {
       try {
         sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKey });
@@ -1191,7 +1191,7 @@ export async function initPush() {
           state._pushExpired = false;
           setLocal(false);
           window._pushSub = sub;
-          localStorage.removeItem('mw_push_opt_out');
+          localStorage.removeItem(LS.PUSH_OPT_OUT);
           syncNotifSettingsUI();
           return true;
         }
@@ -1203,7 +1203,7 @@ export async function initPush() {
   };
   window._disablePush = async () => {
     logInfo(logTag('Push', '→', 'Disable', `hasSub=${!!sub} hasPushSub=${!!window._pushSub}`));
-    localStorage.setItem('mw_push_opt_out', '1');
+    localStorage.setItem(LS.PUSH_OPT_OUT, '1');
     if (!sub && !window._pushSub) {
       setLocal(false);
       syncNotifSettingsUI();

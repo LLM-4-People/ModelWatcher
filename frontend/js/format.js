@@ -72,12 +72,13 @@ function _tierIdx(metric, value) {
   const ts = cfg.thresholds;
   const tm = cfg.tier_map;
   const ge = cfg.higher_is_better;
+  const count = tierCount();
 
   for (let i = 0; i < ts.length; i++) {
     const hit = ge ? (value >= ts[i]) : (value < ts[i]);
     if (hit) return tm ? (tm[i] ?? -1) : i;
   }
-  return tm ? (tm[ts.length] ?? -1) : (ts.length > 0 ? ts.length - 1 : -1);
+  return tm ? (tm[ts.length] ?? -1) : (count > 0 ? count - 1 : -1);
 }
 
 export function _tierColor(metric, value) {
@@ -134,18 +135,38 @@ export function tailColor(r) { return _tierColor('effective_itl_tail_ratio', r);
 export function batchingColor(r) { return _tierColor('chunk_token_ratio', r); }
 export function stallColor(n) { return _tierColor('stall_count', n); }
 
-export const SCORE_TIERS = [
-  { min: 80, key: 'accent-400', label: 'Excellent' },
-  { min: 60, key: 'success-400', label: 'Good' },
-  { min: 40, key: 'warn-400', label: 'OK' },
-  { min: 20, key: 'danger-400', label: 'Bad' },
-  { min: 0, key: 'danger-700', label: 'Critical' },
-];
+// ── Score bands (derived from the configured tier schema) ──────────────────
+//
+// state.colorThresholds.tiers is the sole owner of the tier count, labels, and
+// colours (/api/config ships it). A composite score is 0-100, so its bands are
+// the same ordered tier list projected evenly onto that scale: tier i starts at
+// 100 - (i + 1) * (100 / count). The shipped five tiers therefore still produce
+// exactly 80/60/40/20/0, while a four- or six-tier schema moves every boundary
+// with it. Score colours, chart bands, and the filter's score-range chips all
+// derive from this list; no fixed tier array exists anywhere.
+export function tierCount() {
+  return state.colorThresholds?.tiers?.length ?? 0;
+}
+
+export function scoreTiers() {
+  const tiers = state.colorThresholds?.tiers;
+  if (!tiers?.length) return [];
+  const step = 100 / tiers.length;
+  return tiers.map((t, i) => ({
+    // One decimal is the score's display precision (fmtScore). Rounding the
+    // boundary here keeps "≥83.3 pts" and the predicate that reads it the same
+    // number: a score shown as 83.3 can never fall below a band labelled 83.3.
+    min: Math.round((100 - step * (i + 1)) * 10) / 10,
+    key: t.color,
+    label: t.label,
+  }));
+}
 
 function scoreTierKey(score) {
   if (score == null) return null;
-  for (const t of SCORE_TIERS) if (score >= t.min) return t.key;
-  return 'danger-700';
+  const bands = scoreTiers();
+  for (const t of bands) if (score >= t.min) return t.key;
+  return bands.length ? bands[bands.length - 1].key : null;
 }
 
 export function scoreColor(score) {
@@ -250,11 +271,17 @@ export const SCORE_UNIT = 'pts';
 // Scores arrive with 1 decimal. Printing an integer rounded 79.6 up to "80"
 // while the colour and the filter bucket both classified 79.6 as Good, so the
 // badge disagreed with its own colour and bucket. Keep one decimal, trim a
-// trailing ".0" so a whole score still reads "80pts".
+// trailing ".0" so a whole score still reads "80pts". The filter's derived
+// range boundaries print through the same rule, so a chip edge and a badge
+// never spell the same score differently.
+export function fmtScoreValue(score, dec = 1) {
+  if (score == null) return '--';
+  return fmtNum(score, dec).replace(/\.0$/, '');
+}
+
 export function fmtScore(score, dec = 1) {
   if (score == null) return '--';
-  const n = fmtNum(score, dec).replace(/\.0$/, '');
-  return `${n}<span class="text-xs font-normal text-text-faint">${SCORE_UNIT}</span>`;
+  return `${fmtScoreValue(score, dec)}<span class="text-xs font-normal text-text-faint">${SCORE_UNIT}</span>`;
 }
 
 function fmtTpsPlain(val) {

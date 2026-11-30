@@ -1,7 +1,7 @@
 // Chart dataset builders, axis configuration, tooltip rendering, and bucket
 // transforms. Card charts normalize 0-1; modal charts use raw values with dual
 // Y-axes. Bucket transforms handle both dedup (shared) and legacy array formats.
-import { state, CC } from './state.js';
+import { state, CC, LS } from './state.js';
 import { esc, BP_SM, isTouchDevice, logWarn } from './utils.js';
 import { fmtMsCompactPlain, fmtScore } from './format.js';
 import { showTip, hideTip } from './tooltips.js';
@@ -784,8 +784,7 @@ export function _transformModalBuckets(serverBuckets) {
 // the bounds. Card charts are served pre-computed `card_buckets`, so the legacy
 // 'card' density branch and its mw_buckets2_card/mw_buckets_card keys are gone.
 // The first parameter stays for existing call sites (modal-ranges.js passes
-// 'modal'); there is only one cache entry now.
-const _BUCKET_CACHE_KEY = 'mw_buckets2_modal';
+// 'modal'); there is only one cache entry now, keyed by LS.BUCKET_CACHE.
 const _BUCKET_MIN = 10;
 const _BUCKET_MAX = 500;           // backend routes.py _MAX_BUCKETS
 const _BUCKET_WIDTH_RATIO = 0.8;
@@ -794,7 +793,7 @@ const _BUCKET_PX_PER_POINT = 12;
 
 function _readBucketCache() {
   try {
-    const raw = localStorage.getItem(_BUCKET_CACHE_KEY);
+    const raw = localStorage.getItem(LS.BUCKET_CACHE);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     const n = parsed?.n;
@@ -810,7 +809,7 @@ function _readBucketCache() {
 
 function _writeBucketCache(width, count) {
   try {
-    localStorage.setItem(_BUCKET_CACHE_KEY, JSON.stringify({ w: width, n: count }));
+    localStorage.setItem(LS.BUCKET_CACHE, JSON.stringify({ w: width, n: count }));
   } catch (e) {
     logWarn('Chart: bucket cache write failed: %s', e?.message || e);
   }

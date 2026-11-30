@@ -6,6 +6,9 @@
 // singleton, mutated by the tests exactly as /api/config would populate it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
 const _storage = new Map();
 globalThis.localStorage = {
@@ -47,8 +50,12 @@ const {
   normalizeCardSeries, _buildDatasets, _transformModalBuckets, formatTooltipItem, _calculateBuckets,
 } = await import('../../frontend/js/chart-helpers.js');
 const {
-  trendDelta, fmtScore, fmtMsCompact, fmtMsCompactPlain, fmtLatency, fmtTTFT, SCORE_TIERS,
+  trendDelta, fmtScore, fmtScoreValue, fmtMsCompact, fmtMsCompactPlain, fmtLatency, fmtTTFT,
+  scoreTiers, tierCount, scoreColor,
 } = await import('../../frontend/js/format.js');
+const {
+  filter, scoreDefs, invalidateScoreDefs, scoreBucketFor, refreshScoreRanges,
+} = await import('../../frontend/js/filter.js');
 
 // Mirrors config/app.yaml color_thresholds (the shape /api/config ships).
 state.colorThresholds = {
@@ -64,6 +71,18 @@ state.colorThresholds = {
   raw_p99_itl_ms: { higher_is_better: false, thresholds: [30, 80, 200, 500, 0] },
   chunk_token_ratio: { higher_is_better: false, thresholds: [1.5, 3.0, 5.0, 8.0, 0] },
 };
+
+const SHIPPED_CONFIG = state.colorThresholds;
+const SHIPPED_TIERS = SHIPPED_CONFIG.tiers;
+
+// Swap only the tier schema; metric configs are irrelevant to score bands.
+function withTiers(tiers) {
+  state.colorThresholds = { ...SHIPPED_CONFIG, tiers };
+}
+
+function restoreShippedTiers() {
+  state.colorThresholds = SHIPPED_CONFIG;
+}
 
 function tierIndex(cfg, value) {
   for (let i = 0; i < cfg.thresholds.length; i++) {
@@ -284,6 +303,10 @@ test('fmtScore: composite scores keep the decimal their tier was read from', () 
   assert.ok(fmtScore(71).startsWith('71<'), fmtScore(71));
   assert.ok(fmtScore(0).startsWith('0<'), fmtScore(0));
   assert.equal(fmtScore(null), '--');
+  // Same spelling rule for a bare value (the filter's chip boundaries use it).
+  assert.equal(fmtScoreValue(79.6), '79.6');
+  assert.equal(fmtScoreValue(80), '80');
+  assert.equal(fmtScoreValue(null), '--');
 });
 
 test('sub-millisecond formatting keeps nonzero precision', () => {
@@ -360,14 +383,325 @@ test('dayBoundary separators stay on local midnight across a DST change', () => 
   }
 });
 
-test('score tier bands read their thresholds from SCORE_TIERS', () => {
-  assert.deepEqual(_SCORE_THRESHOLDS.thresholds, SCORE_TIERS.map(t => t.min));
+test('shipped five-tier score bands are byte-identical to the legacy output', () => {
+  // The literal below is the old fixed array: boundaries, colours, and labels.
+  // The derived bands must not change one byte of the shipped output.
+  const bands = scoreTiers();
+  assert.deepEqual(bands, [
+    { min: 80, key: 'accent-400', label: 'Excellent' },
+    { min: 60, key: 'success-400', label: 'Good' },
+    { min: 40, key: 'warn-400', label: 'OK' },
+    { min: 20, key: 'danger-400', label: 'Bad' },
+    { min: 0, key: 'danger-700', label: 'Critical' },
+  ]);
+  assert.equal(tierCount(), 5);
+  assert.deepEqual(_SCORE_THRESHOLDS.thresholds, [80, 60, 40, 20, 0]);
   assert.equal(_SCORE_THRESHOLDS.higher_is_better, true);
-  // A band change must come from the one owner: the first boundary is the
-  // normalized SCORE_TIERS[0].min, not a second hardcoded list.
+  const colors = [
+    'text-tier-accent', 'text-tier-success', 'text-tier-warn',
+    'text-tier-danger', 'text-tier-danger-dark',
+  ];
+  bands.forEach((band, i) => {
+    assert.equal(scoreColor(band.min), colors[i], `tier ${i} starts with its own colour`);
+    assert.equal(scoreColor(band.min + 0.01), colors[i], `tier ${i} keeps its colour above the boundary`);
+    if (i < bands.length - 1) {
+      assert.equal(scoreColor(band.min - 0.01), colors[i + 1],
+        `tier ${i + 1} starts just below the ${band.min} boundary`);
+    }
+  });
+  assert.equal(scoreColor(80), 'text-tier-accent');
+  assert.equal(scoreColor(79.9), 'text-tier-success');
+  assert.equal(scoreColor(0), 'text-tier-danger-dark');
   const bounds = cardZoneBounds(_SCORE_THRESHOLDS, 0, 100);
-  assert.equal(bounds.length, SCORE_TIERS.length);
-  assert.equal(bounds[0].lower, normalizeCardValue(SCORE_TIERS[0].min, 0, 100, true));
+  assert.equal(bounds.length, 5);
+  assert.equal(bounds[0].lower, normalizeCardValue(80, 0, 100, true));
+});
+
+test('four configured tiers move every score band, colour, and zone boundary', () => {
+  withTiers([
+    { label: 'Best', color: 'accent-400' },
+    { label: 'Fine', color: 'success-400' },
+    { label: 'Meh', color: 'warn-400' },
+    { label: 'Awful', color: 'danger-700' },
+  ]);
+  try {
+    // 76 was Good under the fixed five-tier 80 cutoff. With four tiers the best
+    // band starts at 75, so it must be Excellent and its painted zone too.
+    assert.equal(_SCORE_THRESHOLDS.thresholds.length, 4);
+    assert.equal(scoreColor(76), 'text-tier-accent');
+    assert.equal(tierCount(), 4);
+    assert.deepEqual(scoreTiers(), [
+      { min: 75, key: 'accent-400', label: 'Best' },
+      { min: 50, key: 'success-400', label: 'Fine' },
+      { min: 25, key: 'warn-400', label: 'Meh' },
+      { min: 0, key: 'danger-700', label: 'Awful' },
+    ]);
+    assert.deepEqual(_SCORE_THRESHOLDS.thresholds, [75, 50, 25, 0]);
+    assert.equal(cardZoneBounds(_SCORE_THRESHOLDS, 0, 100).length, 4);
+    assert.equal(scoreColor(75), 'text-tier-accent');
+    assert.equal(scoreColor(74.9), 'text-tier-success');
+    assert.equal(scoreColor(0), 'text-tier-danger-dark');
+  } finally {
+    restoreShippedTiers();
+  }
+});
+
+test('six configured tiers move every score band, colour, and zone boundary', () => {
+  withTiers([
+    { label: 'A', color: 'accent-400' },
+    { label: 'B', color: 'success-400' },
+    { label: 'C', color: 'warn-400' },
+    { label: 'D', color: 'danger-400' },
+    { label: 'E', color: 'danger-700' },
+    { label: 'F', color: 'teal-400' },
+  ]);
+  try {
+    // 81 was Excellent under the fixed five-tier 80 cutoff; six tiers put it in B.
+    assert.equal(_SCORE_THRESHOLDS.thresholds.length, 6);
+    assert.equal(scoreColor(81), 'text-tier-success');
+    assert.equal(tierCount(), 6);
+    const bands = scoreTiers();
+    assert.deepEqual(bands.map(b => b.label), ['A', 'B', 'C', 'D', 'E', 'F']);
+    assert.deepEqual(bands.map(b => b.key),
+      ['accent-400', 'success-400', 'warn-400', 'danger-400', 'danger-700', 'teal-400']);
+    for (let i = 0; i < 6; i++) closeTo(bands[i].min, Math.round((100 - ((i + 1) * 100) / 6) * 10) / 10);
+    for (let i = 1; i < 6; i++) assert.ok(bands[i].min < bands[i - 1].min, 'bands must stay ordered');
+    assert.deepEqual(_SCORE_THRESHOLDS.thresholds, bands.map(b => b.min));
+    assert.equal(cardZoneBounds(_SCORE_THRESHOLDS, 0, 100).length, 6);
+    assert.equal(scoreColor(83.4), 'text-tier-accent');
+    assert.equal(scoreColor(17), 'text-tier-danger-dark');
+    assert.equal(scoreColor(16), 'text-tier-teal');
+  } finally {
+    restoreShippedTiers();
+  }
+});
+
+test('a score displayed at a band edge is inside that band', () => {
+  withTiers([
+    { label: 'A', color: 'accent-400' },
+    { label: 'B', color: 'success-400' },
+    { label: 'C', color: 'warn-400' },
+    { label: 'D', color: 'danger-400' },
+    { label: 'E', color: 'danger-700' },
+    { label: 'F', color: 'teal-400' },
+  ]);
+  try {
+    invalidateScoreDefs();
+    const defs = scoreDefs().filter(d => d.min != null);
+    for (const def of defs) {
+      assert.equal(scoreBucketFor(def.min), def,
+        `the displayed boundary ${def.label} must satisfy its own predicate`);
+      assert.equal(scoreBucketFor(Number(fmtScoreValue(def.min))), def,
+        `the rendered label ${fmtScoreValue(def.min)} must satisfy its own predicate`);
+    }
+  } finally {
+    restoreShippedTiers();
+    invalidateScoreDefs();
+  }
+});
+
+test('filter score ranges: shipped five bands are byte-identical', () => {
+  restoreShippedTiers();
+  invalidateScoreDefs();
+  const defs = scoreDefs();
+  assert.deepEqual(defs.map(d => d.label), [
+    'All',
+    '\u226580 pts',
+    '60\u2013<80 pts',
+    '40\u2013<60 pts',
+    '20\u2013<40 pts',
+    '<20 pts',
+  ]);
+  assert.deepEqual(defs.map(d => d.key), ['all', '80', '60', '40', '20', '0']);
+  assert.deepEqual(defs.map(d => d.tierKey),
+    [null, 'accent-400', 'success-400', 'warn-400', 'danger-400', 'danger-700']);
+  // Half-open buckets: the 79.6 regression plus every exact boundary.
+  assert.equal(scoreBucketFor(79.6).label, '60\u2013<80 pts');
+  assert.equal(scoreBucketFor(80).label, '\u226580 pts');
+  assert.equal(scoreBucketFor(60).label, '60\u2013<80 pts');
+  assert.equal(scoreBucketFor(20).label, '20\u2013<40 pts');
+  assert.equal(scoreBucketFor(19.999).label, '<20 pts');
+  assert.equal(scoreBucketFor(0).label, '<20 pts');
+  assert.equal(scoreBucketFor(100).label, '\u226580 pts');
+  assert.equal(scoreBucketFor(-0.1), null, 'values below the 0-100 contract never match');
+  assert.equal(scoreBucketFor(null), null);
+  assert.equal(scoreBucketFor(Number.NaN), null);
+  assert.equal(scoreBucketFor('80'), null);
+});
+
+test('filter score ranges follow a four-tier schema after invalidation', () => {
+  withTiers([
+    { label: 'Best', color: 'accent-400' },
+    { label: 'Fine', color: 'success-400' },
+    { label: 'Meh', color: 'warn-400' },
+    { label: 'Awful', color: 'danger-700' },
+  ]);
+  try {
+    invalidateScoreDefs();
+    const defs = scoreDefs();
+    assert.deepEqual(defs.map(d => d.label), [
+      'All', '\u226575 pts', '50\u2013<75 pts', '25\u2013<50 pts', '<25 pts',
+    ]);
+    assert.deepEqual(defs.map(d => d.key), ['all', '75', '50', '25', '0']);
+    assert.deepEqual(defs.map(d => d.tierKey),
+      [null, 'accent-400', 'success-400', 'warn-400', 'danger-700']);
+    // [value, band index] pairs: one representative inside each band and at each
+    // exact boundary. Band 0 is the best, so defs[band + 1] owns it.
+    const cases = [
+      [100, 0], [90, 0], [75, 0], [74.9, 1], [50, 1], [49.9, 2],
+      [25, 2], [24.9, 3], [0, 3],
+    ];
+    for (const [value, band] of cases) {
+      assert.equal(scoreBucketFor(value), defs[band + 1], `score ${value}`);
+    }
+    assert.equal(scoreBucketFor(-0.1), null);
+  } finally {
+    restoreShippedTiers();
+    invalidateScoreDefs();
+  }
+});
+
+test('filter score ranges follow a six-tier schema after invalidation', () => {
+  withTiers([
+    { label: 'A', color: 'accent-400' },
+    { label: 'B', color: 'success-400' },
+    { label: 'C', color: 'warn-400' },
+    { label: 'D', color: 'danger-400' },
+    { label: 'E', color: 'danger-700' },
+    { label: 'F', color: 'teal-400' },
+  ]);
+  try {
+    invalidateScoreDefs();
+    const defs = scoreDefs();
+    const bands = scoreTiers();
+    assert.equal(defs.length, 7, 'All + one chip per configured tier');
+    // Labels print at fmtScore precision (1 decimal, trailing .0 trimmed); the
+    // buckets themselves use the exact derived boundaries below.
+    assert.deepEqual(defs.map(d => d.label), [
+      'All',
+      '\u226583.3 pts',
+      '66.7\u2013<83.3 pts',
+      '50\u2013<66.7 pts',
+      '33.3\u2013<50 pts',
+      '16.7\u2013<33.3 pts',
+      '<16.7 pts',
+    ]);
+    assert.deepEqual(defs.slice(1).map(d => d.key), bands.map(b => String(b.min)));
+    assert.deepEqual(defs.slice(1).map(d => d.tierKey), bands.map(b => b.key));
+    const cases = [[100, 0], [90, 0], [75, 1], [60, 2], [40, 3], [25, 4], [10, 5], [0, 5]];
+    for (const [value, band] of cases) {
+      assert.equal(scoreBucketFor(value), defs[band + 1], `score ${value}`);
+    }
+    // Exact half-open edges come from scoreTiers(), not from the rounded label.
+    for (let i = 0; i < bands.length; i++) {
+      assert.equal(scoreBucketFor(bands[i].min), defs[i + 1], `lower edge ${bands[i].min}`);
+      if (i < bands.length - 1) assert.equal(scoreBucketFor(bands[i].min - 0.001), defs[i + 2],
+        `just below ${bands[i].min} belongs to the next band`);
+    }
+    assert.equal(scoreBucketFor(-0.001), null, 'the lowest band still starts at 0');  } finally {
+    restoreShippedTiers();
+    invalidateScoreDefs();
+  }
+});
+
+test('a cached score-range set is replaced only by invalidation', () => {
+  restoreShippedTiers();
+  invalidateScoreDefs();
+  const shipped = scoreDefs();
+  assert.equal(shipped[1].label, '\u226580 pts');
+  withTiers([
+    { label: 'Best', color: 'accent-400' },
+    { label: 'Fine', color: 'success-400' },
+    { label: 'Meh', color: 'warn-400' },
+    { label: 'Awful', color: 'danger-700' },
+  ]);
+  try {
+    // The cache is the whole point: state changes alone must not rebuild, or a
+    // module-load snapshot would silently disagree with the tier schema again.
+    assert.equal(scoreDefs(), shipped, 'reads reuse the cached definitions');
+    assert.equal(scoreDefs()[1].label, '\u226580 pts');
+    invalidateScoreDefs();
+    const rebuilt = scoreDefs();
+    assert.notEqual(rebuilt, shipped, 'invalidation must replace the cached array');
+    assert.equal(rebuilt.length, 5);
+    assert.equal(rebuilt[1].label, '\u226575 pts');
+    assert.equal(scoreBucketFor(74.9).label, '50\u2013<75 pts');
+  } finally {
+    restoreShippedTiers();
+    invalidateScoreDefs();
+  }
+});
+
+test('refreshScoreRanges re-renders the range chips for the new tier count', () => {
+  const panel = { innerHTML: '' };
+  const prevGet = document.getElementById;
+  document.getElementById = (id) => (id === 'filter-score-panel' ? panel : null);
+  try {
+    withTiers([
+      { label: 'A', color: 'accent-400' },
+      { label: 'B', color: 'success-400' },
+      { label: 'C', color: 'warn-400' },
+      { label: 'D', color: 'danger-400' },
+      { label: 'E', color: 'danger-700' },
+      { label: 'F', color: 'teal-400' },
+    ]);
+    refreshScoreRanges();
+    const rendered = [...panel.innerHTML.matchAll(/data-score="([^"]+)"[^>]*>([\s\S]*?)<\/button>/g)]
+      .map(m => [m[1], m[2].replace(/<[^>]+>/g, '')]);
+    assert.deepEqual(rendered.map(m => m[0]),
+      ['all', ...scoreTiers().map(b => String(b.min))]);
+    assert.deepEqual(rendered.map(m => m[1]), [
+      'All', '\u226583.3 pts', '66.7\u2013<83.3 pts', '50\u2013<66.7 pts',
+      '33.3\u2013<50 pts', '16.7\u2013<33.3 pts', '<16.7 pts',
+    ]);
+  } finally {
+    document.getElementById = prevGet;
+    restoreShippedTiers();
+    invalidateScoreDefs();
+  }
+});
+
+test('no production module references the removed SCORE_TIERS export', () => {
+  const dir = fileURLToPath(new URL('../../frontend/js/', import.meta.url));
+  const offenders = readdirSync(dir)
+    .filter(name => name.endsWith('.js'))
+    .filter(name => /\bSCORE_TIERS\b/.test(readFileSync(join(dir, name), 'utf8')));
+  assert.deepEqual(offenders, [], 'score bands must be read through scoreTiers()/scoreDefs()');
+});
+
+test('score bands are derived from the tier schema at read time', () => {
+  withTiers([
+    { label: 'Best', color: 'accent-400' },
+    { label: 'Good', color: 'success-400' },
+    { label: 'Bad', color: 'danger-700' },
+  ]);
+  try {
+    assert.equal(scoreTiers().length, 3);
+    assert.deepEqual(scoreTiers().map(t => Math.round(t.min)), [67, 33, 0]);
+  } finally {
+    restoreShippedTiers();
+  }
+});
+
+test('no tier schema means no score bands and no fallback colours', () => {
+  state.colorThresholds = {};
+  try {
+    assert.equal(tierCount(), 0);
+    assert.deepEqual(scoreTiers(), []);
+    assert.equal(scoreColor(100), 'text-text-muted');
+    invalidateScoreDefs();
+    assert.deepEqual(scoreDefs(), [{ key: 'all', label: 'All', min: null, max: null, tierKey: null }]);
+    assert.equal(scoreBucketFor(50), null);
+    // Before /api/config lands there is no schema to validate against, so a
+    // saved range must survive init instead of being pruned against nothing.
+    filter.speedRange = '80';
+    refreshScoreRanges();
+    assert.equal(filter.speedRange, '80');
+    filter.speedRange = 'all';
+  } finally {
+    restoreShippedTiers();
+    invalidateScoreDefs();
+  }
 });
 
 test('card bands name the primary metric on the canvas', () => {

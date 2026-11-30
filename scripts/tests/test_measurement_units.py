@@ -14,7 +14,7 @@ from backend import db
 from backend.config import reload_config
 from backend.metrics import make_cache_entry
 from backend.notifications import _fmt_metric_value
-from backend.state import THINK_END, model_cache, strip_internal
+from backend.state import THINK_END, c, model_cache, strip_internal
 from backend.stats import (
     CARD_VIEW_METRICS,
     _merge_declared_and_probe,
@@ -24,6 +24,7 @@ from backend.stats import (
     cached_range_scores,
     compute_bucketed_history,
     compute_trends,
+    find_critical_metrics,
     tier_idx,
 )
 from backend.streaming import _compute_itl_statistics, _TokenCounts, extract_completion_tokens, split_thinking
@@ -481,3 +482,86 @@ def test_validate_push_key_length_and_prefix():
     assert validate_push_key(_b64(b"A" * 15), 16, "auth") is not None
     # A 65-byte blob that does not start with 0x04 is not an uncompressed point.
     assert validate_push_key(_b64(b"\x05" + b"A" * 64), 65, "p256dh") is not None
+
+
+# ── Tier schema count ──────────────────────────────────────────────────────
+#
+# color_thresholds.tiers owns the number of quality tiers; config validation
+# requires every metric's threshold list to carry one entry per tier. Score
+# resolution, the critical-tier index, and the frontend score bands must derive
+# that count instead of assuming the shipped five.
+
+def _tier_schema(count: int) -> dict:
+    return {
+        "tiers": [
+            {"label": f"T{i}", "color": "accent-400"} for i in range(count)
+        ],
+        "tps": {
+            "higher_is_better": True,
+            "thresholds": [round(100 - i * 100 / (count - 1), 2) for i in range(count)],
+        },
+    }
+
+
+@pytest.mark.parametrize("count", [4, 6])
+def test_tier_count_drives_score_resolution(count):
+    """The score denominator is the configured tier count, not a literal five.
+
+    The new ``count`` argument is what makes the owner explicit: the old
+    signature accepted only the threshold list, so this call is a TypeError
+    there (and ``tier_count`` does not exist at all).
+    """
+    from backend.stats import tier_continuous_score, tier_count
+
+    ct = _tier_schema(count)
+    thresholds = ct["tps"]["thresholds"]
+
+    assert tier_count(ct) == count
+    assert tier_continuous_score(thresholds[0], thresholds, True, count=count) == 1.0
+    assert tier_continuous_score(0, thresholds, True, count=count) == 0.0
+    # One boundary below the best tier is exactly one tier step down.
+    assert tier_continuous_score(
+        thresholds[1], thresholds, True, count=count,
+    ) == round(1 - 1 / (count - 1), 4)
+
+
+def test_tier_count_reads_the_configured_schema():
+    from backend.stats import tier_count
+
+    reload_config()
+    assert tier_count() == len(c.color_thresholds["tiers"])
+
+
+@pytest.mark.parametrize("count", [4, 6])
+def test_critical_tier_is_the_last_configured_tier(count):
+    ct = _tier_schema(count)
+    thresholds = ct["tps"]["thresholds"]
+
+    assert find_critical_metrics(
+        {"success": True, "degraded": False, "tps": 0.0}, ct,
+    ) == ["tps"]
+    assert find_critical_metrics(
+        {"success": True, "degraded": False, "tps": thresholds[0]}, ct,
+    ) == []
+
+
+def test_critical_tier_ignores_a_threshold_list_shorter_than_the_schema():
+    """The critical index comes from tiers, not len(thresholds).
+
+    Config validation normally rejects this shape, but the resolver must not
+    call a metric-critical result at index 3 when the schema's last tier is 4.
+    """
+    ct = {
+        "tiers": [{"label": f"T{i}", "color": "accent-400"} for i in range(5)],
+        "tps": {"higher_is_better": True, "thresholds": [100, 50, 30, 0]},
+    }
+    assert find_critical_metrics(
+        {"success": True, "degraded": False, "tps": 0.0}, ct,
+    ) == []
+
+
+def test_tier_continuous_score_rejects_a_mismatched_count():
+    from backend.stats import tier_continuous_score
+
+    with pytest.raises(ValueError):
+        tier_continuous_score(50, [100, 50, 0], True, count=4)

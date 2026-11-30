@@ -2,17 +2,17 @@
 // hide/show (preserves chart instances) rather than DOM rebuild. Section
 // visibility is derived from the data model, not DOM presence, so collapsed
 // providers (skeleton placeholders) are handled correctly.
-import { state } from './state.js';
+import { state, LS } from './state.js';
 import { slug, esc, logError, logInfo, logTag, dotHTML, setHTML, setText } from './utils.js';
 import { refreshVisibleCharts } from './chart.js';
-import { STATUS_DOT, TIER_TEXT, TIER_BG, SCORE_TIERS, SCORE_UNIT } from './format.js';
+import { STATUS_DOT, TIER_TEXT, TIER_BG, scoreTiers, fmtScoreValue, SCORE_UNIT } from './format.js';
 
 // ── Filter state ──────────────────────────────────────────────────────────
 
 export const filter = {
   search: '',             // lowercase search query
   status: 'all',          // 'all' | 'online' | 'degraded' | 'offline' | 'archived'
-  consistencyRange: 'all', // 'all' | SCORE_TIERS key (e.g. '80', '60', '40', '20', '0')
+  consistencyRange: 'all', // 'all' | score-range key (a band's lower bound, e.g. '80')
   speedRange: 'all',
   reliabilityRange: 'all',
   context: 'all',         // 'all' | CONTEXT_DEFS key ('0-64k' | ... | 'gte1m')
@@ -20,7 +20,6 @@ export const filter = {
   caps: new Set(),        // empty = no filter; entries are capability keys
 };
 
-const STORAGE_KEY = 'mw_filters';
 const SEARCH_DEBOUNCE_MS = 150;
 
 // Filter definitions - used for both rendering and chip labels
@@ -31,28 +30,71 @@ const STATUS_DEFS = [
   { key: 'offline',  label: 'Offline',  dot: STATUS_DOT.error },
   { key: 'archived', label: 'Archived', dot: 'bg-surface-400' },
 ];
-// Score range options derived from SCORE_TIERS - the same list scoreColor() walks
-// to pick the card colour. Buckets are half-open [min, max): the upper edge is
-// the next tier's min, so a fractional score (e.g. 79.6) lands in exactly one
-// bucket - the one whose colour it already shows. Inclusive integer bounds
-// (`nextMin - 1`) left a gap: 79.6 matched neither 60-79 nor 80-100.
-export const SCORE_DEFS = [
-  { key: 'all', label: 'All', min: null, max: null, tierKey: null },
-  ...SCORE_TIERS.map((t, i) => {
-    const max = i > 0 ? SCORE_TIERS[i - 1].min : Infinity;
-    const label = i === 0
-      ? `\u2265${t.min} ${SCORE_UNIT}`
-      : (t.min === 0 ? `<${max} ${SCORE_UNIT}` : `${t.min}\u2013<${max} ${SCORE_UNIT}`);
-    return { key: String(t.min), label, min: t.min, max, tierKey: t.key };
-  }),
-];
-const _SCORE_DEF_BY_KEY = new Map(SCORE_DEFS.map(d => [d.key, d]));
+// Score range options derive from state.colorThresholds.tiers through
+// scoreTiers() - the same ordered list scoreColor() walks to pick a card's
+// colour. They are built on first use, not at module load, because /api/config
+// (the tier schema's owner) arrives after this module is imported: a snapshot
+// here kept five chips while badges and chart bands followed 4 or 6 tiers.
+// Buckets are half-open [min, max): the upper edge is the next tier's min, so a
+// fractional score (e.g. 79.6) lands in exactly one bucket - the one whose
+// colour it already shows. Inclusive integer bounds (`nextMin - 1`) left a gap:
+// 79.6 matched neither 60-79 nor 80-100.
+let _scoreDefs = null;
+let _scoreDefByKey = null;
+
+// The single public accessor: definitions are derived once per tier schema and
+// every render/match path reads them through here.
+export function scoreDefs() {
+  if (_scoreDefs) return _scoreDefs;
+  const tiers = scoreTiers();
+  _scoreDefs = [
+    { key: 'all', label: 'All', min: null, max: null, tierKey: null },
+    ...tiers.map((t, i) => {
+      const max = i > 0 ? tiers[i - 1].min : Infinity;
+      const label = i === 0
+        ? `\u2265${fmtScoreValue(t.min)} ${SCORE_UNIT}`
+        : (i === tiers.length - 1
+          ? `<${fmtScoreValue(max)} ${SCORE_UNIT}`
+          : `${fmtScoreValue(t.min)}\u2013<${fmtScoreValue(max)} ${SCORE_UNIT}`);
+      return { key: String(t.min), label, min: t.min, max, tierKey: t.key };
+    }),
+  ];
+  _scoreDefByKey = new Map(_scoreDefs.map(d => [d.key, d]));
+  return _scoreDefs;
+}
+
+function _scoreDef(key) {
+  scoreDefs(); // also builds the by-key index on first use
+  return _scoreDefByKey.get(key);
+}
+
+// Drop the cached definitions so the next read re-derives them from the current
+// tier schema. Memoized option counts embed the range keys, so they go too.
+export function invalidateScoreDefs() {
+  _scoreDefs = null;
+  _scoreDefByKey = null;
+  _optionCountsCache.clear();
+}
+
+// A range key identifies a band by its lower bound. A key saved under a
+// previous tier schema names no current band, so it is dropped instead of
+// lingering as a filter chip that matches every model. Before /api/config lands
+// there is no schema at all, so the saved selection is left untouched and
+// re-validated when the tiers arrive.
+function _pruneScoreRanges() {
+  const defs = scoreDefs();
+  if (defs.length < 2) return;
+  const keys = new Set(defs.map(d => d.key));
+  for (const m of SCORE_METRICS) {
+    if (filter[m.key] !== 'all' && !keys.has(filter[m.key])) filter[m.key] = 'all';
+  }
+}
 
 // The single bucket lookup shared by matching and (via tierKey) colour. Returns
 // null for values outside the 0-100 contract so they never match a range filter.
 export function scoreBucketFor(value) {
   if (value == null || typeof value !== 'number' || !Number.isFinite(value)) return null;
-  for (const def of SCORE_DEFS) {
+  for (const def of scoreDefs()) {
     if (def.min == null) continue;
     if (value >= def.min && value < def.max) return def;
   }
@@ -133,7 +175,7 @@ function _matchesStatus(entry, metrics) {
 
 function _matchesScoreRange(metrics, scoreKey, rangeKey) {
   if (rangeKey === 'all') return true;
-  const def = _SCORE_DEF_BY_KEY.get(rangeKey);
+  const def = _scoreDef(rangeKey);
   if (!def || def.min == null) return true; // unknown legacy key - ignore, don't hide
   // Bucket identity is the predicate: scoreBucketFor() partitions the range, so
   // a value can satisfy at most one score option (and it is the colour's tier).
@@ -277,7 +319,7 @@ export function applyFilter() {
 
 function _save() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    localStorage.setItem(LS.FILTERS, JSON.stringify({
       search: filter.search,
       status: filter.status,
       consistencyRange: filter.consistencyRange,
@@ -292,7 +334,7 @@ function _save() {
 
 function _load() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(LS.FILTERS);
     if (!raw) return;
     const s = JSON.parse(raw);
     filter.search    = s.search    || '';
@@ -348,7 +390,7 @@ function _renderScoreSegments() {
     return `<button type="button" class="${cls}" data-score-tab="${i}" aria-label="${m.label}${hasFilter ? ', 1 filter active' : ''}">${m.label}</button>`;
   }).join('');
   const current = filter[SCORE_METRICS[_activeScoreTab].key];
-  const rangeBtns = SCORE_DEFS.map(d => {
+  const rangeBtns = scoreDefs().map(d => {
     const isActive = d.key === current;
     const classes = [
       isActive ? 'active' : '',
@@ -380,7 +422,7 @@ function _syncUI() {
   const activeMetric = SCORE_METRICS[_activeScoreTab];
   document.querySelectorAll('#filter-score-range [data-score]').forEach(btn => {
     const isActive = btn.dataset.score === filter[activeMetric.key];
-    const def = SCORE_DEFS.find(d => d.key === btn.dataset.score);
+    const def = _scoreDef(btn.dataset.score);
     btn.classList.toggle('active', isActive);
     if (def?.tierKey) btn.classList.toggle(TIER_BG[def.tierKey], isActive);
   });
@@ -469,7 +511,7 @@ function _updateChips() {
   }
   for (const m of SCORE_METRICS) {
     if (filter[m.key] !== 'all') {
-      const d = SCORE_DEFS.find(s => s.key === filter[m.key]);
+      const d = _scoreDef(filter[m.key]);
       chips.push({ label: `${m.label} ${d?.label || filter[m.key]}`, clear: m.key });
     }
   }
@@ -551,7 +593,7 @@ function _dimensionOptions(dimId) {
   if (dimId === 'context')   return CONTEXT_DEFS.map(d => d.key).filter(k => k !== 'all');
   if (dimId === 'paramSize') return PARAM_DEFS.map(d => d.key).filter(k => k !== 'all');
   if (dimId === 'caps')      return CAP_DEFS.map(d => d.key);
-  return SCORE_DEFS.map(d => d.key).filter(k => k !== 'all'); // score metric dimension
+  return scoreDefs().map(d => d.key).filter(k => k !== 'all'); // score metric dimension
 }
 
 function _matchesExcept(entry, dimId) {
@@ -626,7 +668,7 @@ function _updateDisabledOptions() {
 
   // Score: check the active tab's range options
   const activeMetric = SCORE_METRICS[_activeScoreTab];
-  for (const d of SCORE_DEFS) {
+  for (const d of scoreDefs()) {
     if (d.key === 'all' || d.key === filter[activeMetric.key]) continue;
     _setBtnDisabled(
       document.querySelector(`#filter-score-range [data-score="${d.key}"]`),
@@ -836,6 +878,8 @@ export function initFilter() {
   if (!bar) return;
   _initialized = true;
   _load();
+  // A persisted range key from another tier schema names no current band.
+  _pruneScoreRanges();
   _renderStatusOptions();
   _renderContextOptions();
   _renderScoreSegments();
@@ -849,10 +893,24 @@ export function initFilter() {
   logInfo(logTag('Filter', '\u2192', 'Init'));
 }
 
+// Public: adopt a new tier schema. applyConfig() cannot call into this module
+// (state.js must not depend on the UI), so the two config paths (app.js startup
+// and ws.js config_updated) call this right after applyConfig() lands the new
+// color_thresholds. The range buttons are re-rendered because their labels,
+// keys, colours, and disabled states all derive from the new bands.
+export function refreshScoreRanges() {
+  invalidateScoreDefs();
+  _pruneScoreRanges();
+  _renderScoreSegments();
+  _syncUI();
+  applyFilter();
+}
+
 // Invalidate derived caches when the model list changes (called from dom.js).
-// This is the single clearing point for the search haystacks and the memoized
-// option counts; the counts also key on the data version, so a metrics update
-// invalidates them without another path.
+// This clears the search haystacks and the memoized option counts; the counts
+// also key on the data version, so a metrics update invalidates them without
+// another path. A tier-schema change clears the counts from
+// invalidateScoreDefs(), because the range keys are part of their cache key.
 export function invalidateFilterCache() {
   _haystacks = null;
   _optionCountsCache.clear();

@@ -52,6 +52,81 @@ def test_import_gate_detects_package_level_from_import(tmp_path):
     assert "routes" in result.stdout and "stats" in result.stdout
 
 
+def test_import_gate_rejects_domain_module_importing_transport(tmp_path):
+    """Domain modules must not depend on an HTTP adapter.
+
+    ``middleware`` imports only ``state``, so adding ``push_routes`` creates no
+    cycle - only the domain-to-transport rule can catch it.
+    """
+    target = tmp_path / "backend"
+    shutil.copytree(
+        ROOT / "backend", target,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    middleware_py = target / "middleware.py"
+    middleware_py.write_text(
+        "import backend.push_routes\n" + middleware_py.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "util" / "_check_imports.py"), str(target)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 1, result.stdout[-4000:]
+    assert "middleware imports transport module push_routes" in result.stdout, result.stdout[-4000:]
+    assert "FAIL  cycle:" not in result.stdout, "this fixture must fail only the transport rule"
+
+
+def test_push_delivery_applies_subscriber_prefs_and_removes_only_the_dead_endpoint(fresh_db, monkeypatch):
+    """Delivery is a service concern: it filters prefs and prunes dead rows.
+
+    The HTTP adapter used to own both, so neither could be exercised without a
+    request. This drives the fan-out directly: a subscriber that disabled
+    offline alerts must never be attempted, and a 410 removes exactly that
+    endpoint.
+    """
+    import backend.db_push as db_push
+    from backend import push_service
+    from backend import state as st
+    from backend.config import reload_config
+
+    reload_config()
+    alive = "https://fcm.googleapis.com/fcm/send/alive"
+    muted = "https://fcm.googleapis.com/fcm/send/muted"
+    db_push.upsert_push_sub(alive, "p256dh-placeholder", "auth-placeholder",
+                            "c_alive", {"enabled": True}, 1.0, 1.0)
+    db_push.upsert_push_sub(muted, "p256dh-placeholder", "auth-placeholder",
+                            "c_muted", {"enabled": True, "offline": False}, 1.0, 1.0)
+
+    class _Response:
+        status_code = 410
+
+    class _Gone(Exception):
+        response = _Response()
+
+    attempted = []
+
+    def fake_webpush(**kwargs):
+        endpoint = kwargs["subscription_info"]["endpoint"]
+        attempted.append(endpoint)
+        if endpoint == alive:
+            raise _Gone()
+
+    monkeypatch.setattr(st, "webpush", fake_webpush, raising=False)
+    monkeypatch.setattr(push_service, "push_available", True)
+    monkeypatch.setattr(push_service, "vapid_private", "private-key")
+    push_service.invalidate_push_subs_cache()
+    try:
+        push_service._send_push_sync("t", "b", event_type="offline", model_key="P::m")
+    finally:
+        push_service.shutdown_push_executor()
+
+    assert attempted == [alive], "a subscriber that disabled offline alerts was delivered to"
+    assert {s["endpoint"] for s in db_push.all_push_subs()} == {muted}, \
+        "dead-subscription removal must delete exactly the failing endpoint"
+
+
 def test_selected_result_columns_exist(fresh_db):
     """`_RANGE_RECORD_COLUMNS` must be selectable from test_results.
 
@@ -620,3 +695,267 @@ def test_audit_rejects_a_bad_limit_without_raising(bad):
     # own clamp must still never see a None. Either way: a 4xx, never a 500.
     assert 400 <= response.status_code < 500, response.text
     assert response.json().get("error")
+
+
+# ── Metric-notification cooldown ────────────────────────────────────────────
+# The cooldown (300 s) and its 100-entry prune threshold were code literals.
+# These exercise the configured behavior directly, without dispatch.
+
+
+def _metric_cooldown_env(monkeypatch, *, seconds, max_entries, keys=("P::m",)):
+    from backend import notifications as notif
+    from backend import state as st
+
+    monkeypatch.setattr(st, "model_cache", {
+        key: {"recent_history": [
+            {"success": True, "test_type": "benchmark", "tps": 200.0},
+        ]}
+        for key in keys
+    })
+    monkeypatch.setattr(st.c, "color_thresholds", {
+        "tps": {"higher_is_better": True, "thresholds": [100, 50, 30, 15, 0]},
+    }, raising=False)
+    monkeypatch.setattr(st.c, "notif_events", {"degraded_tps": True, "recovered_tps": True}, raising=False)
+    monkeypatch.setattr(st.c, "notif_degraded_tps_tier", 2, raising=False)
+    monkeypatch.setattr(st.c, "notif_metric_cooldown_seconds", seconds, raising=False)
+    monkeypatch.setattr(st.c, "notif_cooldown_max_entries", max_entries, raising=False)
+    notif._METRIC_NOTIF_COOLDOWN.clear()
+    return st, notif
+
+
+def test_metric_cooldown_zero_never_suppresses(monkeypatch):
+    """0 is an explicit "no cooldown", not a fallback to 300 s."""
+    _, notif = _metric_cooldown_env(monkeypatch, seconds=0, max_entries=100)
+    try:
+        first = notif.check_tps_degradation("P::m", 10.0)
+        second = notif.check_tps_degradation("P::m", 10.0)
+        assert first is not None and first["event_type"] == "degraded_tps"
+        assert second is not None and second["event_type"] == "degraded_tps"
+        assert notif._METRIC_NOTIF_COOLDOWN == {}, "a disabled cooldown must not remember keys"
+    finally:
+        notif._METRIC_NOTIF_COOLDOWN.clear()
+
+
+def test_metric_cooldown_suppresses_repeat_initial(monkeypatch):
+    _, notif = _metric_cooldown_env(monkeypatch, seconds=300, max_entries=100)
+    try:
+        assert notif.check_tps_degradation("P::m", 10.0) is not None
+        assert notif.check_tps_degradation("P::m", 10.0) is None
+        assert "P::m:tps" in notif._METRIC_NOTIF_COOLDOWN
+    finally:
+        notif._METRIC_NOTIF_COOLDOWN.clear()
+
+
+def test_cooldown_max_entries_bounds_the_metric_map(monkeypatch):
+    """A burst must not grow past cooldown_max_entries (was literal 100)."""
+    keys = tuple(f"P::m{i}" for i in range(5))
+    _, notif = _metric_cooldown_env(monkeypatch, seconds=60, max_entries=2, keys=keys)
+    try:
+        for key in keys:
+            assert notif.check_tps_degradation(key, 10.0) is not None
+            assert len(notif._METRIC_NOTIF_COOLDOWN) <= 2
+    finally:
+        notif._METRIC_NOTIF_COOLDOWN.clear()
+
+
+def test_cooldown_max_entries_bounds_the_status_map(monkeypatch):
+    """The same configured bound governs the status-change cooldown map."""
+    from backend import notifications as notif
+    from backend import state as st
+
+    monkeypatch.setattr(st.c, "notif_status_cooldown_seconds", 60, raising=False)
+    monkeypatch.setattr(st.c, "notif_cooldown_max_entries", 2, raising=False)
+    notif._STATUS_NOTIF_COOLDOWN.clear()
+    try:
+        for i in range(5):
+            assert notif._status_cooldown_allows(f"P::m{i}") is True
+            assert len(notif._STATUS_NOTIF_COOLDOWN) <= 2
+    finally:
+        notif._STATUS_NOTIF_COOLDOWN.clear()
+
+
+@pytest.mark.parametrize("prev_tps, current_tps, event", [
+    (20.0, 10.0, "degraded_tps"),   # OK tier -> Critical tier: further degradation
+    (10.0, 200.0, "recovered_tps"),  # Critical tier -> Excellent tier: recovery
+])
+def test_metric_cooldown_never_blocks_further_or_recovery(monkeypatch, prev_tps, current_tps, event):
+    """Only "initial" transitions are rate-limited, even while a key is cooling down."""
+    import time
+
+    st, notif = _metric_cooldown_env(monkeypatch, seconds=300, max_entries=100)
+    # record_result_async() appends the current result before the check runs.
+    st.model_cache["P::m"]["recent_history"] = [
+        {"success": True, "test_type": "benchmark", "tps": prev_tps},
+        {"success": True, "test_type": "benchmark", "tps": current_tps},
+    ]
+    notif._METRIC_NOTIF_COOLDOWN["P::m:tps"] = time.time()
+    try:
+        result = notif.check_tps_degradation("P::m", current_tps)
+        assert result is not None and result["event_type"] == event
+    finally:
+        notif._METRIC_NOTIF_COOLDOWN.clear()
+
+
+# ── Status-change notification cooldown ─────────────────────────────────────
+
+
+def _drive_status_notification(monkeypatch, model_key="P::m", event_type="recovered"):
+    """Run one status notification with every delivery channel faked.
+
+    Returns the channels that were actually dispatched for this call, so the
+    cooldown gate is observed without push, webhook, history, or WS state.
+    """
+    import asyncio
+
+    from backend import notifications as notif
+    from backend import state as st
+
+    delivered = []
+
+    async def fake_send_push(*args, **kwargs):
+        delivered.append("push")
+
+    async def fake_broadcast(*args, **kwargs):
+        delivered.append("ws")
+
+    monkeypatch.setattr(st.c, "notif_enabled", True, raising=False)
+    monkeypatch.setattr(st.c, "notif_events", {"recovered": True}, raising=False)
+    monkeypatch.setattr(st.c, "color_thresholds", {"tiers": []}, raising=False)
+    monkeypatch.setattr(notif, "push_subscribers", list)
+    monkeypatch.setattr(notif, "send_push", fake_send_push)
+    monkeypatch.setattr(notif, "_dispatch_webhooks", lambda *a, **k: None)
+    monkeypatch.setattr(notif, "_record_in_app_history", lambda *a, **k: {})
+    monkeypatch.setattr(notif, "_broadcast_ws_notification", fake_broadcast)
+    asyncio.run(notif.notify_status_change(model_key, event_type))
+    return delivered
+
+
+def test_status_cooldown_zero_never_suppresses(monkeypatch):
+    """0 is an explicit "no cooldown", not a fallback to 120 s."""
+    from backend import notifications as notif
+    from backend import state as st
+
+    monkeypatch.setattr(st.c, "notif_status_cooldown_seconds", 0, raising=False)
+    notif._STATUS_NOTIF_COOLDOWN.clear()
+    try:
+        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+        assert notif._STATUS_NOTIF_COOLDOWN == {}, "a disabled cooldown must not remember keys"
+    finally:
+        notif._STATUS_NOTIF_COOLDOWN.clear()
+
+
+def test_status_cooldown_uses_the_configured_seconds(monkeypatch):
+    """A 1 s cooldown must let a transition 1.5 s later through (the old literal was 120 s)."""
+    from backend import notifications as notif
+    from backend import state as st
+
+    clock = [1000.0]
+
+    class _Clock:
+        @staticmethod
+        def time():
+            return clock[0]
+
+    monkeypatch.setattr(notif, "time", _Clock)
+    monkeypatch.setattr(st.c, "notif_status_cooldown_seconds", 1, raising=False)
+    notif._STATUS_NOTIF_COOLDOWN.clear()
+    try:
+        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+        clock[0] = 1001.5
+        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+    finally:
+        notif._STATUS_NOTIF_COOLDOWN.clear()
+
+
+def test_status_cooldown_suppresses_repeat_transition(monkeypatch):
+    from backend import notifications as notif
+    from backend import state as st
+
+    monkeypatch.setattr(st.c, "notif_status_cooldown_seconds", 120, raising=False)
+    notif._STATUS_NOTIF_COOLDOWN.clear()
+    try:
+        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+        assert _drive_status_notification(monkeypatch) == []
+        assert "P::m" in notif._STATUS_NOTIF_COOLDOWN
+    finally:
+        notif._STATUS_NOTIF_COOLDOWN.clear()
+
+
+# ── Provider-filter bound ───────────────────────────────────────────────────
+
+
+def test_provider_filter_bound_has_one_owner(monkeypatch):
+    """The 512-char cap is named once, and 512 reaches the handler while 513 is rejected."""
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    seen = []
+
+    async def fake_list_providers(request, providers):
+        seen.append(providers)
+        return {"ok": True}
+
+    monkeypatch.setattr(routes, "list_providers", fake_list_providers)
+    client = TestClient(backend_main.app)
+
+    accepted = client.get("/api/providers?providers=" + "P" * st.MAX_PROVIDER_FILTER_LEN)
+    assert accepted.status_code == 200
+    assert seen == ["P" * st.MAX_PROVIDER_FILTER_LEN], "the max-length value must reach the handler"
+
+    rejected = client.get("/api/providers?providers=" + "P" * (st.MAX_PROVIDER_FILTER_LEN + 1))
+    assert rejected.status_code == 422
+    assert seen == ["P" * st.MAX_PROVIDER_FILTER_LEN], "an over-bound filter must not reach the handler"
+
+    src = (ROOT / "backend" / "main.py").read_text()
+    assert "max_length=512" not in src
+    assert src.count("max_length=MAX_PROVIDER_FILTER_LEN") == 2
+
+
+# ── Card charts are benchmark-only ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize("query", [
+    "type=card&test_type=health",
+    "type=card&test_type=health&view=health",
+    "type=card&test_type=benchmark&view=health",
+])
+def test_card_chart_health_combinations_are_rejected_before_data_work(monkeypatch, query):
+    """Empty health card buckets were a 200; they are an explicit 400 now."""
+    from backend import main as backend_main
+    from backend import routes
+
+    calls = []
+
+    def fake_chart(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"buckets": []}
+
+    monkeypatch.setattr(routes, "build_chart_response", fake_chart)
+    client = TestClient(backend_main.app)
+    response = client.get(f"/api/metrics?model=P::m&{query}")
+    assert response.status_code == 400
+    assert response.json()["error"] == "card charts are benchmark-only; use type=modal for health"
+    assert calls == [], "rejection must happen before any chart/DB work"
+
+
+@pytest.mark.parametrize("query, expected", [
+    ("type=card&test_type=benchmark&view=speed", ("card", "benchmark", "speed")),
+    ("type=modal&test_type=health&view=health", ("modal", "health", "health")),
+])
+def test_supported_chart_combinations_reach_the_builder(monkeypatch, query, expected):
+    from backend import main as backend_main
+    from backend import routes
+
+    calls = []
+
+    def fake_chart(model_key, since, buckets, detail, test_type, view, until):
+        calls.append((detail, test_type, view))
+        return {"model_key": model_key, "buckets": []}
+
+    monkeypatch.setattr(routes, "build_chart_response", fake_chart)
+    client = TestClient(backend_main.app)
+    response = client.get(f"/api/metrics?model=P::m&{query}")
+    assert response.status_code == 200, response.text
+    assert calls == [expected]

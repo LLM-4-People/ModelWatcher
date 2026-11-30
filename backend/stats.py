@@ -85,13 +85,30 @@ def tier_idx(value: float, thresholds: list, higher_is_better: bool) -> int:
     return len(thresholds) - 1
 
 
-def tier_continuous_score(value: float, thresholds: list, higher_is_better: bool) -> float | None:
+def tier_count(color_thresholds: dict | None = None) -> int:
+    """Number of configured quality tiers.
+
+    ``color_thresholds.tiers`` is the sole owner of the schema count. Config
+    validation requires every metric's threshold list to carry exactly one entry
+    per tier, so tier indices and score denominators derive from this count
+    instead of a fixed literal or a metric's own list length.
+    """
+    ct = color_thresholds or c.color_thresholds
+    return len(ct.get("tiers", ()))
+
+
+def tier_continuous_score(value: float, thresholds: list, higher_is_better: bool,
+                          count: int) -> float | None:
     """Continuous [0,1] score from piecewise linear interpolation over tier breakpoints.
 
-    1.0 = best possible value, 0.0 = worst possible.
-    Each threshold[i] maps to score = 1.0 - i/(n-1) for hib, or 1.0 - (i+1)/(n-1)
-    for lib (since lib tier_idx at threshold[i] is i+1). Values between thresholds
-    are linearly interpolated. Values beyond range are clamped.
+    1.0 = best possible value, 0.0 = worst possible. Each threshold[i] maps to
+    score = 1.0 - i/(count-1) for hib, or 1.0 - (i+1)/(count-1) for lib (since
+    lib tier_idx at threshold[i] is i+1), where ``count`` is the configured tier
+    count. Values between thresholds are linearly interpolated. Values beyond
+    range are clamped.
+
+    ``count`` is the configured tier count from the schema owner; a mismatch
+    with the metric's threshold list is a configuration error and raises.
 
     Boundary semantics match tier_idx: >= for hib, < for lib.
     For lower_is_better, a sentinel 0 in the last position (e.g. TTFT
@@ -102,7 +119,9 @@ def tier_continuous_score(value: float, thresholds: list, higher_is_better: bool
         return None
 
     n = len(thresholds)
-    denom = n - 1
+    if count != n:
+        raise ValueError(f"tier count {count} does not match {n} thresholds")
+    denom = count - 1
 
     def _lerp(lo_score, hi_score, frac):
         return round(lo_score + frac * (hi_score - lo_score), 4)
@@ -213,6 +232,7 @@ def _weighted_tier_score(record: dict, metrics_map: dict[str, str],
     Returns None if fewer than 2 components have valid data.
     """
     ct = color_thresholds or c.color_thresholds
+    count = tier_count(ct)
 
     weighted_sum = 0.0
     weight_sum = 0.0
@@ -228,7 +248,7 @@ def _weighted_tier_score(record: dict, metrics_map: dict[str, str],
         cfg = ct.get(metric_name, {})
         thresholds = cfg.get("thresholds", [])
         hib = cfg.get("higher_is_better", True)
-        score = tier_continuous_score(value, thresholds, hib)
+        score = tier_continuous_score(value, thresholds, hib, count)
         if score is None:
             continue
         weighted_sum += w * score
@@ -324,7 +344,7 @@ def compute_reliability_score(model_key: str, color_thresholds: dict | None = No
     uptime_cfg = ct.get("uptime", {})
     thresholds = uptime_cfg.get("thresholds", [])
     hib = uptime_cfg.get("higher_is_better", True)
-    avail_score = tier_continuous_score(uptime_pct, thresholds, hib)
+    avail_score = tier_continuous_score(uptime_pct, thresholds, hib, tier_count(ct))
     if avail_score is None:
         return None
 
@@ -362,7 +382,7 @@ def compute_range_reliability(records: list[dict], *, uptime_pct: float | None,
     uptime_cfg = ct.get("uptime", {})
     thresholds = uptime_cfg.get("thresholds", [])
     hib = uptime_cfg.get("higher_is_better", True)
-    avail_score = tier_continuous_score(uptime_pct, thresholds, hib)
+    avail_score = tier_continuous_score(uptime_pct, thresholds, hib, tier_count(ct))
     if avail_score is None:
         return None
 
@@ -641,7 +661,7 @@ def _bucket_reliability(available_rate: float, degraded_rate: float,
     uptime_cfg = ct.get("uptime", {})
     thresholds = uptime_cfg.get("thresholds", [])
     hib = uptime_cfg.get("higher_is_better", True)
-    avail_score = tier_continuous_score(uptime_pct, thresholds, hib)
+    avail_score = tier_continuous_score(uptime_pct, thresholds, hib, tier_count(ct))
     if avail_score is None:
         return None
     quality = 1.0 - degraded_rate
@@ -1167,12 +1187,15 @@ def find_critical_metrics(result: dict, color_thresholds: dict | None = None) ->
     Only checks successful results that are not already degraded -
     critical-tier results represent real measurements, not transient errors.
     Returns a list of metric names (e.g., ["tps", "stall_count"]) at the
-    last tier index; empty list means no critical metrics.
+    last configured tier index; empty list means no critical metrics.
     """
     if not result.get("success") or result.get("degraded"):
         return []
     ct = color_thresholds or c.color_thresholds
     if not ct:
+        return []
+    last_tier = tier_count(ct) - 1
+    if last_tier < 0:
         return []
     critical = []
     for rkey, metric_name in RESULT_KEY_TO_THRESHOLD.items():
@@ -1185,7 +1208,7 @@ def find_critical_metrics(result: dict, color_thresholds: dict | None = None) ->
             continue
         hib = metric_cfg.get("higher_is_better", _DEFAULT_HIB.get(metric_name, True))
         idx = tier_idx(value, thresholds, hib)
-        if idx == len(thresholds) - 1:
+        if idx == last_tier:
             critical.append(metric_name)
     return critical
 
@@ -1393,6 +1416,64 @@ def _compute_available_ranges_uncached(entry: dict) -> list[str]:
     return result
 
 
+def _compute_history_ranges(entry: dict) -> list[str]:
+    """Return the eligible history ranges, memoized per score version and minute.
+
+    Separate cache from ``_compute_available_ranges``: chart eligibility and
+    history eligibility answer different questions, so one model can legitimately
+    have a range in one list and not the other. Same version+bucket discipline so
+    a rebuild or a passing minute refreshes the answer without rescanning.
+    """
+    bucket = int(time.time() // 60)
+    if (entry.get("_history_ranges_version") == entry.get("_scores_version")
+            and entry.get("_history_ranges_bucket") == bucket
+            and "_history_ranges_cache" in entry):
+        return entry["_history_ranges_cache"]
+    result = _compute_history_ranges_uncached(entry)
+    entry["_history_ranges_cache"] = result
+    entry["_history_ranges_version"] = entry.get("_scores_version")
+    entry["_history_ranges_bucket"] = bucket
+    return result
+
+
+def _compute_history_ranges_uncached(entry: dict) -> list[str]:
+    """Compute which time ranges can hold a useful history table for this model.
+
+    History is a table, not a plot: a 4h window holding one benchmark is a
+    complete answer, while a chart of that window has one point. So this
+    deliberately drops the chart's resolution floor (>= 4 benchmark intervals)
+    and its multi-sample requirement; gating history on them made the
+    configured ``default_history_mobile`` (4h) impossible to select whenever
+    the benchmark interval was 4h or more.
+
+    A range is eligible when:
+    - Data reaches back at least the range duration (data_start_epoch check)
+    - The latest activity (benchmark or health, so the Health tab is covered)
+      falls inside the window
+    """
+    ranges = c.time_ranges
+    if not ranges:
+        return []
+    data_start = entry.get("first_ts_epoch")
+    if not data_start:
+        return []
+    now = time.time()
+    last_activity = max(entry.get("last_benchmark_epoch") or 0,
+                        entry.get("last_health_epoch") or 0)
+    data_age = now - data_start
+    result = []
+    for r in ranges:
+        secs = r.get("seconds", 0)
+        if not secs:
+            continue
+        if data_age < secs:
+            continue
+        if (now - last_activity) >= secs:
+            continue
+        result.append(r["key"])
+    return result
+
+
 def build_summary_response(providers: list[str] | None = None, detail_providers: list[str] | None = None, include_card_buckets: bool = False) -> dict:
     """Build collection-mode metrics response (no history arrays).
 
@@ -1434,6 +1515,7 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
             "last_success_epoch": entry.get("last_success_epoch"),
             "data_start_epoch": entry.get("first_ts_epoch"),
             "available_ranges": _compute_available_ranges(entry),
+            "history_ranges": _compute_history_ranges(entry),
             "health_enabled": c.health_enabled,
             "health_ts_epoch": entry.get("last_health_epoch"),
             "health_success": entry.get("last_health_success"),

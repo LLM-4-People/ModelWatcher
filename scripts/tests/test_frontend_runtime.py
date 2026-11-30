@@ -5,6 +5,7 @@ Chart.js construction, malformed server bucket rows that blanked the pane, a
 score tooltip without its unit, a swallowed service-worker resubscribe, and any
 catch block that neither logs nor re-throws.
 """
+import json
 import re
 import shutil
 import subprocess
@@ -40,6 +41,7 @@ _CHART_STUBS = {
     "state.mjs": """
 export const state = { charts: {}, metrics: {}, _modelMap: {}, colorThresholds: null };
 export const _chartReady = null;
+export const LS = { CARD_VIEW: 'mw_card_view' };
 export function setChartReady() {}
 """,
     "utils.mjs": """
@@ -196,6 +198,7 @@ console.log('cold-cache recovery ok');
 _HELPER_STUBS = {
     "state.mjs": """
 export const state = { colorThresholds: null, metrics: {}, _modelMap: {} };
+export const LS = { BUCKET_CACHE: 'mw_buckets2_modal' };
 export const CC = {
   tps: '#0ff', ttft: '#a0f', uptime: '#fa0', tails: '#f0a',
   batching: '#0aa', scoreC: '#1', scoreS: '#2', scoreR: '#3',
@@ -474,3 +477,111 @@ def test_empty_catch_allowlist_is_gone():
     assert "already registered" not in chart
     assert "try { Chart.register(Chart.LogarithmicScale); }" not in chart
     assert "Chart.register(Chart.LogarithmicScale);" in chart
+
+
+# ── History default: a table window, not a chart window ─────────────────────
+
+_RANGE_STUBS = {
+    "state.mjs": """
+export const state = { timeRanges: [], timeRangeDefaults: {} };
+export const LS = {
+  CHART_RANGE: 'mw_chart_range', CHART_SINCE: 'mw_chart_since', CHART_UNTIL: 'mw_chart_until',
+  HIST_RANGE: 'mw_hist_range', HIST_SINCE: 'mw_hist_since', HIST_UNTIL: 'mw_hist_until',
+  CHART_VIEW: 'mw_chart_view',
+};
+""",
+    "utils.mjs": """
+export const logError = () => {};
+export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const BP_SM = 640;
+""",
+    "api.mjs": """
+export const fetchChartData = async () => null;
+""",
+    "chart.mjs": """
+export const _transformModalBuckets = () => [];
+export const _calculateBuckets = () => 10;
+export const initChart = () => {};
+export const updateChartView = () => false;
+""",
+}
+
+
+def _write_range_harness(tmp_path: Path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _RANGE_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("modal-ranges.js")
+    for target in ("state", "utils", "api", "chart"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "modal-ranges.mjs").write_text(src, encoding="utf-8")
+
+
+def test_history_default_is_wired_to_history_ranges_not_available_ranges():
+    """Regression: openModal built one predicate from available_ranges and used it
+    for chart pills, the chart default, and the history default. With a 4h
+    benchmark interval the chart floor is 16h, so the configured 4h mobile
+    history default could never be selected."""
+    modal = _read("modal.js")
+    assert "const historyRanges = data.history_ranges || [];" in modal
+    assert "const isHistoryEligible = (r) => _isHistoryRangeEligible(r, historyRanges);" in modal
+    # Chart resolution keeps its own list; the two questions are not merged.
+    assert "const isChartEligible = (r) => _isRangeEligible(r, availableRanges);" in modal
+    assert "_rangePillsHTML(ranges, rangeKey, availableRanges, 'range')" in modal
+
+
+def test_configured_mobile_history_default_survives_the_chart_floor(tmp_path):
+    """Executable fixture: chart list rejects 4h/12h, history list accepts them,
+    and the shipped default_history_mobile (4h) is what the modal selects."""
+    from backend import state as st
+    from backend.config import reload_config
+
+    reload_config()
+    assert st.c.time_range_defaults["history_mobile"] == "4h", "shipped mobile history default moved"
+    ranges = [{"key": r["key"], "label": r["label"], "seconds": r["seconds"]} for r in st.c.time_ranges]
+    defaults = st.c.time_range_defaults
+
+    _write_range_harness(tmp_path)
+    source = r"""
+import assert from 'node:assert/strict';
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+globalThis.window = { innerWidth: 390 };
+
+const R = await import('./modal-ranges.mjs');
+const S = await import('./stubs/state.mjs');
+
+const ranges = __RANGES__;
+S.state.timeRanges = ranges;
+S.state.timeRangeDefaults = __DEFAULTS__;
+
+// Server payload for a model benchmarked 1h ago with 3 days of data and a 4h
+// benchmark interval: the chart floor (16h) excludes 4h and 12h.
+const availableRanges = ranges.filter(r => r.seconds >= 24 * 3600).map(r => r.key);
+const historyRanges = ranges.map(r => r.key);
+
+const picked = R.defaultRangeKeys();
+assert.equal(picked.history, '4h', 'fixture no longer carries the 4h mobile default');
+assert.equal(picked.chart, S.state.timeRangeDefaults.chart_mobile);
+
+const chartEligible = (r) => R._isRangeEligible(r, availableRanges);
+const historyEligible = (r) => R._isHistoryRangeEligible(r, historyRanges);
+for (const key of ['4h', '12h']) {
+  const r = ranges.find((x) => x.key === key);
+  assert.equal(chartEligible(r), false, 'chart list must still reject ' + key);
+  assert.equal(historyEligible(r), true, 'history list must accept ' + key);
+}
+
+const before = Date.now() / 1000;
+const state = R.initRangeStateForOpen(picked.chart, ranges, historyEligible, picked.history);
+assert.equal(state.histRangeKey, '4h', 'history default was replaced by the chart floor');
+assert.ok(Math.abs(state.histSince - (before - 4 * 3600)) < 5, 'history since is not the 4h window');
+console.log('history default ok');
+"""
+    source = source.replace("__RANGES__", json.dumps(ranges)).replace("__DEFAULTS__", json.dumps(defaults))
+    _run_node(tmp_path, source)

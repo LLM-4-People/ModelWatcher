@@ -16,11 +16,11 @@ import { connectWS, updateWSStatus, refreshCardBuckets } from './ws.js';
 import { initTheme } from './theme.js';
 import { scheduleUI } from './frame.js';
 import { cacheGet, cacheSet } from './cache.js';
-import { initFilter } from './filter.js';
+import { initFilter, refreshScoreRanges } from './filter.js';
 
 function _applyCfg(cfg) {
   applyConfig(cfg);
-  if (cfg.color_thresholds) { renderHelpLegends(); syncNotifSettingsUI(); }
+  if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
   renderSchedule();
 }
 
@@ -136,7 +136,6 @@ async function init() {
 
   try { state.collapsedProviders = JSON.parse(localStorage.getItem(LS.COLLAPSED) || '[]'); }
   catch (e) { logError(logTag('App', '\u2190', 'Error', 'CollapsedProviders'), e); state.collapsedProviders = []; }
-  localStorage.removeItem('mw_show_archived'); // setting removed; cleanup stale key
 
   // Phase 1: render from cache (instant on revisit)
   const [cachedProviders, cachedConfig, cachedMetrics, cachedCaps] = await Promise.all([

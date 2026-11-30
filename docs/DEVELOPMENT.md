@@ -105,8 +105,9 @@ ModelWatcher/
 │   ├── favicons.py             # Provider favicon extraction and caching
 │   ├── config.py                # YAML loading, hot-reload, config watcher
 │   ├── streaming.py            # SSE parsing, streaming tests, metrics computation
-│   ├── notifications.py       # Degradation detection, notification dispatch
-│   ├── push_routes.py         # Push subscription API routes, VAPID management
+│   ├── notifications.py       # Degradation detection, notification construction/dispatch
+│   ├── push_service.py        # VAPID lifecycle, push delivery, subscriber filter
+│   ├── push_routes.py         # Push HTTP adapter (validation, limits, status codes)
 │   ├── stats.py                 # Composite scores, tiers, trends, chart data
 │   ├── middleware.py           # Connection/size limit, security headers
 │   ├── scheduler.py            # Test scheduling (benchmark, health, audit, probe)
@@ -162,7 +163,10 @@ The suite lives in `scripts/tests/`; the command above owns the current test cou
 | `test_db_split.py` | `db_push` and `db_probe` modules use live binding for `db._write_conn` (no stale `None` capture) |
 | `test_design_tokens.py` | Runtime light-mode tokens in `index.html` match the design-system source in `frontend/input.css` |
 | `test_error_logging.py` | No silent exception swallows in backend (no `except: pass`) |
-| `test_frontend_contract.py` | Browser-only guards: tooltip ID stability, clear-filters handler, capture-phase Escape, card view exclusion, shared normalization, dialog tab trap |
+| `test_frontend_modules.py` | Module graph and shared ownership: one vendor-failure reporter, no silent catches, shared chart normalization, one dialog focus trap |
+| `test_frontend_storage.py` | `state.js` is the sole localStorage key owner: frozen spellings, consumer coverage, FOUC bootstrap subset, IndexedDB exception, injected-drift fixtures |
+| `test_frontend_api_contract.py` | `/api/config` time-range defaults, no hardcoded range keys, stale-range response guards, history pagination bounds and composite cursor |
+| `test_frontend_ui_contract.py` | Browser-only UI guards: stable tooltip/element ids, focus containment and date picker, filter labels/buckets, live history placement, document same-origin/CSP |
 | `test_max_tokens_override.py` | `request_options.max_tokens` overrides apply to health, benchmark, and probe requests |
 | `test_measurement_units.py` | Measurement semantics: tier boundaries, trend direction, status ownership, token validation, units, and sorting |
 | `test_migrations.py` | A fresh database reaches the latest schema version, creates the query indexes, and is idempotent; also asserts a recorded drop migration (v33/v34, `idx_results_provider_ts`) is re-asserted when schema creation reintroduces the index |

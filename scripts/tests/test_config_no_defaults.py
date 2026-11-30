@@ -4,13 +4,24 @@ Catches bug family #1: getattr(c, "field", default) in stats.py hid drifted
 values (reliability weights 0.5/0.5 vs config 0.75/0.25).
 """
 import ast
+import copy
 import pathlib
 
+import pytest
+
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
+DEFAULT_FLAGS = ("default_chart", "default_chart_mobile", "default_history", "default_history_mobile")
 
 
 def _python_files():
     return list(BACKEND.glob("*.py"))
+
+
+def _app_cfg() -> dict:
+    """Load the tracked app.yaml template exactly as the app does."""
+    from backend.config import _load_yaml
+
+    return _load_yaml("app.yaml")
 
 
 def test_no_getattr_with_non_none_default():
@@ -71,3 +82,128 @@ def test_config_loads_all_rate_limits():
                   "notif_rate_limit_subscribe", "notif_rate_limit_validate",
                   "notif_rate_limit_client_error"):
         assert f"c.{field}" in src, f"config.py missing c.{field} assignment"
+
+
+# ── Time-range default flags ────────────────────────────────────────────────
+# The frontend used to hardcode its initial chart/history ranges ('7d', '24h',
+# '3d', '4h'), so a reconfigured time_ranges list could select a nonexistent
+# key. Each slot is now owned by exactly one configured entry.
+
+
+def test_time_ranges_ship_one_default_per_slot():
+    """The tracked template is valid and names one owner for each slot."""
+    from backend.config import _validate_config
+
+    cfg = _app_cfg()
+    _validate_config(cfg)
+    for flag in DEFAULT_FLAGS:
+        owners = [e["key"] for e in cfg["time_ranges"] if e.get(flag) is True]
+        assert len(owners) == 1, f"{flag} owners: {owners}"
+
+
+def test_time_range_default_flag_is_required():
+    """Zero owners for a slot is a config error, not a JS fallback."""
+    from backend.config import _validate_config
+
+    cfg = _app_cfg()
+    for entry in cfg["time_ranges"]:
+        entry.pop("default_chart", None)
+    with pytest.raises(ValueError, match=r"time_ranges.*default_chart"):
+        _validate_config(cfg)
+
+
+def test_time_range_default_flag_must_be_unique():
+    """Two entries claiming the same slot is ambiguous and rejected."""
+    from backend.config import _validate_config
+
+    cfg = _app_cfg()
+    entries = cfg["time_ranges"]
+    for entry in entries:
+        entry.pop("default_chart", None)
+    entries[0]["default_chart"] = True
+    entries[1]["default_chart"] = True
+    with pytest.raises(ValueError, match=r"time_ranges.*default_chart"):
+        _validate_config(cfg)
+
+
+def test_time_range_default_flag_must_be_a_bool():
+    """A stringy 'true' from YAML quoting is rejected instead of coerced."""
+    from backend.config import _validate_config
+
+    cfg = _app_cfg()
+    owner = next(e for e in cfg["time_ranges"] if e.get("default_chart") is True)
+    owner["default_chart"] = "true"
+    with pytest.raises(ValueError, match=r"time_ranges\[\d+\]\.default_chart must be true or false"):
+        _validate_config(cfg)
+
+
+# ── Metric-notification cooldown config ─────────────────────────────────────
+# The cooldown and its entry cap were code literals (300 s / 100 entries), so
+# changing delivery behavior required editing Python. They are config now.
+
+
+def test_metric_cooldown_keys_are_required_and_bounded():
+    from backend.config import _validate_config
+
+    cfg = _app_cfg()
+    _validate_config(cfg)
+    notif = cfg["notifications"]
+    for key in ("metric_cooldown_seconds", "cooldown_max_entries", "status_cooldown_seconds"):
+        assert key in notif, f"app.yaml template missing notifications.{key}"
+        assert isinstance(notif[key], int)
+
+    for key in ("metric_cooldown_seconds", "cooldown_max_entries", "status_cooldown_seconds"):
+        broken = copy.deepcopy(cfg)
+        broken["notifications"].pop(key)
+        with pytest.raises(ValueError, match=key):
+            _validate_config(broken)
+
+    broken = copy.deepcopy(cfg)
+    broken["notifications"]["metric_cooldown_seconds"] = -1
+    with pytest.raises(ValueError, match="metric_cooldown_seconds"):
+        _validate_config(broken)
+
+    broken = copy.deepcopy(cfg)
+    broken["notifications"]["cooldown_max_entries"] = 0
+    with pytest.raises(ValueError, match="cooldown_max_entries"):
+        _validate_config(broken)
+
+
+def test_status_cooldown_key_is_required_and_bounded():
+    from backend.config import _validate_config
+
+    cfg = _app_cfg()
+    _validate_config(cfg)
+    assert isinstance(cfg["notifications"]["status_cooldown_seconds"], int)
+    assert cfg["notifications"]["status_cooldown_seconds"] >= 0
+
+    broken = copy.deepcopy(cfg)
+    broken["notifications"].pop("status_cooldown_seconds")
+    with pytest.raises(ValueError, match="status_cooldown_seconds"):
+        _validate_config(broken)
+
+    broken = copy.deepcopy(cfg)
+    broken["notifications"]["status_cooldown_seconds"] = -1
+    with pytest.raises(ValueError, match="status_cooldown_seconds"):
+        _validate_config(broken)
+
+
+def test_metric_cooldown_values_land_on_c():
+    """The config keys are the only source of the cooldowns and their bound."""
+    from backend import state as st
+    from backend.config import reload_config
+
+    cfg = _app_cfg()
+    reload_config()
+    assert st.c.notif_metric_cooldown_seconds == cfg["notifications"]["metric_cooldown_seconds"]
+    assert st.c.notif_cooldown_max_entries == cfg["notifications"]["cooldown_max_entries"]
+    assert st.c.notif_status_cooldown_seconds == cfg["notifications"]["status_cooldown_seconds"]
+
+
+def test_notifications_module_has_no_cooldown_literals():
+    src = (BACKEND / "notifications.py").read_text()
+    assert "_METRIC_NOTIF_COOLDOWN_SECS" not in src
+    assert "_STATUS_NOTIF_COOLDOWN_SECS" not in src
+    assert "c.notif_metric_cooldown_seconds" in src
+    assert "c.notif_cooldown_max_entries" in src
+    assert "c.notif_status_cooldown_seconds" in src

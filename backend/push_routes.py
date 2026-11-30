@@ -1,30 +1,24 @@
-"""Push subscription API routes and push delivery helpers.
+"""Push subscription HTTP adapter.
 
-Split from notifications.py: push routes and push internals are a
-self-contained concern that does not belong in the notification dispatch module.
-Holds VAPID key lifecycle, subscription CRUD, prefs sync, and rate-limited
-test-push delivery.
+Parses and validates request bodies, applies per-IP/global rate limits, maps
+outcomes to status codes, and returns JSON. Every delivery or subscription
+domain concern (VAPID keys, fan-out, dead-subscription removal, startup
+maintenance, subscriber preference policy) lives in ``backend.push_service``.
 """
 
 import asyncio
-import hashlib
 import time
-from urllib.parse import urlparse
 
 import orjson
 from fastapi import Request
-from fastapi.responses import JSONResponse
 
 import backend.db_push as db_push
+import backend.push_service as push_service
 from backend.http_utils import check_rate_limit, client_ip, error_response, orjson_response
 from backend.schemas import PushSubscribeBody, PushTestBody, PushUnsubscribeBody, PushUpdatePrefsBody
 from backend.state import (
     MAX_CLIENT_ID_LEN,
     MAX_ENDPOINT_LEN,
-    VALID_PUSH_HOSTS,
-    VALID_PUSH_SUFFIXES,
-    VAPID_KEY_FILE,
-    VAPID_PUB_FILE,
     c,
     log,
     log_error,
@@ -33,15 +27,6 @@ from backend.state import (
 )
 from backend.validation import canonical_b64url
 
-# ── Push state ───────────────────────────────────────────────────────────────
-
-# Live VAPID key material; populated by init_vapid() at startup.
-vapid_private: str | None = None
-vapid_public: str | None = None
-
-# HTTP statuses that indicate a subscription is permanently dead and should be removed.
-_DEAD_HTTP_STATUSES = {410, 404, 403, 401}
-
 _prefs_update_times: dict[str, list[float]] = {}
 _push_test_times: dict[str, list[float]] = {}
 _subscribe_times: dict[str, list[float]] = {}
@@ -49,82 +34,24 @@ _validate_times: dict[str, list[float]] = {}
 _unsubscribe_times: dict[str, list[float]] = {}
 
 
-def _is_dead_push_sub(exc: Exception) -> bool:
-    """Check if a push exception indicates a dead/expired subscription."""
-    resp = getattr(exc, 'response', None)
-    if resp is not None:
-        status = getattr(resp, 'status_code', None) or getattr(resp, 'status', None)
-        if status in _DEAD_HTTP_STATUSES:
-            return True
-    msg = str(exc).lower()
-    return bool(any(k in msg for k in ("invalid p256dh", "missing keys", "missing endpoint")))
-
-
-def _sub_hash(identifier: str) -> str:
-    """Short anonymized hash for logging - first 8 hex chars of SHA-256."""
-    return hashlib.sha256(identifier.encode()).hexdigest()[:8]
-
-
-def _ep_origin(endpoint: str) -> str:
-    """Extract scheme://netloc from a push endpoint URL to avoid logging subscription tokens."""
-    p = urlparse(endpoint)
-    return f"{p.scheme}://{p.netloc}"
-
-
-def _remove_dead_sub(endpoint: str):
-    """Remove a dead push subscription from SQLite."""
-    db_push.delete_push_sub(endpoint)
-
-
-def _log_push_error(endpoint: str, e: Exception, prefix: str = "Push failed"):
-    """Log a push delivery error with endpoint origin, HTTP status, and response body."""
-    resp = getattr(e, 'response', None)
-    status = getattr(resp, 'status_code', '?') if resp else '?'
-    body = getattr(resp, 'text', '')[:200] if resp else ''
-    log.warning("%s for %s status=%s body=%s", prefix, _ep_origin(endpoint), status, body[:100])
-
-
 def _has_null(s: str) -> bool:
     return "\x00" in s
 
 
-def _validate_push_endpoint(endpoint: str) -> str | None:
-    """Validate push endpoint origin using proper URL parsing.
-    Returns error message string if invalid, None if valid."""
-    if not endpoint:
-        return "Missing endpoint"
-    try:
-        parsed = urlparse(endpoint)
-    except Exception:
-        log.debug("Push endpoint URL parse failed: %s", _sub_hash(endpoint))
-        return "Invalid endpoint URL"
-    if parsed.scheme != "https":
-        return "Invalid push endpoint origin"
-    host = parsed.hostname
-    if not host:
-        return "Invalid push endpoint origin"
-    host = host.lower()
-    if host in VALID_PUSH_HOSTS:
-        return None
-    if any(host.endswith(s) for s in VALID_PUSH_SUFFIXES):
-        return None
-    return "Invalid push endpoint origin"
-
-
-def _validate_endpoint_str(endpoint) -> JSONResponse | None:
+def _validate_endpoint_str(endpoint):
     if not isinstance(endpoint, str):
         return error_response("Invalid endpoint type", 400)
     if _has_null(endpoint):
         return error_response("Null bytes not allowed", 400)
     if len(endpoint) > MAX_ENDPOINT_LEN:
         return error_response("Endpoint too long", 400)
-    ep_err = _validate_push_endpoint(endpoint)
+    ep_err = push_service.validate_push_endpoint(endpoint)
     if ep_err:
         return error_response(ep_err, 400)
     return None
 
 
-def _validate_client_id_str(client_id, required=False, check_len=True) -> JSONResponse | None:
+def _validate_client_id_str(client_id, required=False, check_len=True):
     if not isinstance(client_id, str):
         return error_response("Invalid client_id type", 400)
     if required and not client_id:
@@ -142,70 +69,6 @@ def _canonical_key_matches(stored: str, canonical: str, expected_bytes: int, lab
         return False
     stored_canonical, err = canonical_b64url(stored, expected_bytes, label)
     return err is None and stored_canonical == canonical
-
-
-# ── VAPID init ───────────────────────────────────────────────────────────────
-
-def init_vapid():
-    """Load or generate VAPID key pair for web push."""
-    global vapid_private, vapid_public
-    if not push_available:
-        return
-    if VAPID_KEY_FILE.exists():
-        vapid_private = str(VAPID_KEY_FILE)
-        vapid_public = VAPID_PUB_FILE.read_text().strip()
-        log.info("Loaded VAPID key from %s", VAPID_KEY_FILE)
-        return
-    from py_vapid import Vapid
-    v = Vapid()
-    v.generate_keys()
-    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
-    from py_vapid import b64urlencode
-    pub_bytes = v.public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
-    vapid_public = b64urlencode(pub_bytes)
-    pem = v.private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-    VAPID_KEY_FILE.write_bytes(pem)
-    VAPID_PUB_FILE.write_text(vapid_public)
-    vapid_private = str(VAPID_KEY_FILE)
-    log.info("Generated new VAPID key pair at %s", VAPID_KEY_FILE)
-
-
-def cleanup_invalid_push_subs():
-    """Remove invalid push subscriptions and canonicalize stored keys.
-
-    Called at startup to purge subscriptions that predate endpoint-origin
-    validation and P-256 key checks (SSRF bypass, missing key validation).
-    Stored key material is also rewritten to its canonical base64url spelling:
-    every comparison uses the canonical form, so a row persisted with optional
-    padding would otherwise never match its own client again.
-    """
-    subs = db_push.all_push_subs()
-    removed = 0
-    normalized = 0
-    for sub in subs:
-        endpoint = sub.get("endpoint", "")
-        err_msg = _validate_push_endpoint(endpoint)
-        if err_msg:
-            db_push.delete_push_sub(endpoint)
-            removed += 1
-            continue
-        p256dh = sub.get("keys", {}).get("p256dh", "")
-        auth = sub.get("keys", {}).get("auth", "")
-        canon_p256dh, p256dh_err = canonical_b64url(p256dh, 65, "p256dh")
-        canon_auth, auth_err = canonical_b64url(auth, 16, "auth")
-        if p256dh_err or auth_err:
-            db_push.delete_push_sub(endpoint)
-            removed += 1
-            continue
-        if canon_p256dh != p256dh or canon_auth != auth:
-            db_push.upsert_push_sub(endpoint, canon_p256dh, canon_auth,
-                                    sub.get("client_id", ""), sub.get("prefs") or {},
-                                    sub.get("created_at") or 0.0, sub.get("last_active") or 0.0)
-            normalized += 1
-    if removed:
-        log.info("Cleaned up %d invalid push subscription(s)", removed)
-    if normalized:
-        log.info("Canonicalized keys for %d push subscription(s)", normalized)
 
 
 # ── Push API route handlers ──────────────────────────────────────────────────
@@ -248,7 +111,8 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
         if (_canonical_key_matches(existing_keys.get("p256dh", ""), p256dh, 65, "p256dh")
                 and _canonical_key_matches(existing_keys.get("auth", ""), auth, 16, "auth")):
             log.info("Push subscription client_id reclaimed: %s -> %s for %s",
-                     _sub_hash(existing.get("client_id", "")), _sub_hash(client_id), _ep_origin(endpoint))
+                     push_service.sub_hash(existing.get("client_id", "")), push_service.sub_hash(client_id),
+                     push_service.ep_origin(endpoint))
         else:
             return error_response("Endpoint already registered to another client", 409)
     created_at = existing.get("created_at", now) if existing else now
@@ -262,7 +126,8 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
         return error_response("Failed to save subscription", 500)
     if status == db_push.PUSH_SUBSCRIBE_FULL:
         return error_response("Push subscription limit reached", 503)
-    log.info("Push subscription added: %s (client %s)", _ep_origin(endpoint), _sub_hash(client_id))
+    log.info("Push subscription added: %s (client %s)",
+             push_service.ep_origin(endpoint), push_service.sub_hash(client_id))
     return orjson_response({"ok": True})
 
 
@@ -296,11 +161,11 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
             return error_response(auth_err, 400)
         deleted = await asyncio.to_thread(db_push.delete_push_subs_by_client, client_id, auth)
         if deleted > 0:
-            log.info("Push subscription(s) removed: %d for client %s", deleted, _sub_hash(client_id))
+            log.info("Push subscription(s) removed: %d for client %s", deleted, push_service.sub_hash(client_id))
     elif endpoint:
         deleted = await asyncio.to_thread(db_push.delete_push_sub, endpoint)
         if deleted > 0:
-            log.info("Push subscription removed: %s", _ep_origin(endpoint))
+            log.info("Push subscription removed: %s", push_service.ep_origin(endpoint))
     elif client_id and len(client_id) > MAX_CLIENT_ID_LEN:
         return error_response("client_id too long", 400)
     else:
@@ -357,7 +222,7 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
 
 async def handle_push_test(request: Request, body: PushTestBody):
     """POST /api/push/test - Send a test push notification. Rate limited globally."""
-    if not push_available or not vapid_private:
+    if not push_available or not push_service.vapid_private:
         return error_response("Push not available", 503)
     rl = check_rate_limit(_push_test_times, "_g", 60, c.notif_rate_limit_push_test, "Rate limited - max test pushes per minute exceeded")
     if rl:
@@ -373,11 +238,11 @@ async def handle_push_test(request: Request, body: PushTestBody):
     payload = orjson.dumps({"title": f"{c.app_name} test", "body": "Push notifications are working!", "tag": "mw-test", "url": c.site_url}).decode()
     from backend.state import webpush
     claims = {"sub": c.vapid_email}
-    log.debug("Push test: %s", _sub_hash(endpoint))
+    log.debug("Push test: %s", push_service.sub_hash(endpoint))
     try:
         resp = await asyncio.to_thread(
             webpush, subscription_info=sub, data=payload,
-            vapid_private_key=vapid_private,
+            vapid_private_key=push_service.vapid_private,
             vapid_claims=claims, ttl=c.notif_push_ttl,
             timeout=30,
         )
@@ -386,12 +251,11 @@ async def handle_push_test(request: Request, body: PushTestBody):
         log.debug("Push test response: status=%s body=%s", status, body_text)
         return orjson_response({"ok": True})
     except Exception as e:
-        _log_push_error(endpoint, e, "Push test failed")
-        if _is_dead_push_sub(e):
-            await asyncio.to_thread(_remove_dead_sub, endpoint)
-            from backend.notifications import invalidate_push_subs_cache
-            invalidate_push_subs_cache()
-            log.info("Removed expired push subscription during test: %s", _sub_hash(endpoint))
+        push_service.log_push_error(endpoint, e, "Push test failed")
+        if push_service.is_dead_push_sub(e):
+            await asyncio.to_thread(push_service.remove_dead_sub, endpoint)
+            push_service.invalidate_push_subs_cache()
+            log.info("Removed expired push subscription during test: %s", push_service.sub_hash(endpoint))
         return error_response("Push delivery failed", 502)
 
 
@@ -417,6 +281,6 @@ async def handle_push_validate(request: Request, client_id: str = ""):
 
 def handle_vapid_key():
     """GET /api/vapid-key - Return VAPID public key for web push."""
-    if not push_available or not vapid_public:
+    if not push_available or not push_service.vapid_public:
         return error_response("Push not available", 503)
-    return {"public_key": vapid_public}
+    return {"public_key": push_service.vapid_public}

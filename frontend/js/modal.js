@@ -1,7 +1,7 @@
 // Detail modal: full metrics grid, four chart views, fullscreen chart, history
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
-import { state } from './state.js';
+import { state, LS } from './state.js';
 import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
@@ -13,11 +13,11 @@ import {
   _rangePillsHTML, _applyChartRange,
   _fetchForRange, _fetchHealthForRange, _updateChartViewUI,
   _toggleDateRangePicker,
-  _isRangeEligible, isDateRangePopoverOpen, getDateRangePopover,
+  _isRangeEligible, _isHistoryRangeEligible, isDateRangePopoverOpen, getDateRangePopover,
   setHistFetchFn, setModalBucketsFn, setModalInfoHTMLFn,
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
   getHealthBuckets, getHistSince, getHistUntil, getChartSince, getTimeRange,
-  resetRangeState, initRangeStateForOpen,
+  resetRangeState, initRangeStateForOpen, defaultRangeKeys,
 } from './modal-ranges.js';
 import {
   _historyRowsHTML, _renderSortedData, _bindSortHeaders, _updateSortHeaders,
@@ -259,14 +259,13 @@ id: 'audit-results', title: 'LAST AUDITS',
 
 // ── Modal info section (DRY: shared by openModal + updateModalIfNeeded) ───
 
-const _MW_ACC_COLLAPSED = 'mw_acc_collapsed';
 function _accState(id) {
-  try { return JSON.parse(localStorage.getItem(_MW_ACC_COLLAPSED) || '{}'); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); return {}; }
+  try { return JSON.parse(localStorage.getItem(LS.ACC_COLLAPSED) || '{}'); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); return {}; }
 }
 function _setAccCollapsed(id, closed) {
   const s = _accState();
   s[id] = closed;
-  try { localStorage.setItem(_MW_ACC_COLLAPSED, JSON.stringify(s)); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); }
+  try { localStorage.setItem(LS.ACC_COLLAPSED, JSON.stringify(s)); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); }
 }
 function _isAccOpen(id, fallback) {
   const s = _accState();
@@ -405,32 +404,35 @@ export function openModal(key) {
 
   const ranges = state.timeRanges;
 
-  const _isMobile = window.innerWidth < BP_SM;
-  const DEFAULT_CHART_RANGE = _isMobile ? '24h' : '7d';
-  const DEFAULT_HIST_RANGE = _isMobile ? '4h' : '3d';
-  const savedRange = localStorage.getItem('mw_chart_range') || '';
+  const { chart: defaultChartRange, history: defaultHistRange } = defaultRangeKeys();
+  const savedRange = localStorage.getItem(LS.CHART_RANGE) || '';
   const eligibleKeys = new Set(ranges.map(r => r.key));
   const availableRanges = data.available_ranges || [];
-
-  const isEligible = (r) => _isRangeEligible(r, availableRanges);
+  // Chart eligibility needs enough resolution to plot several points; a history
+  // table needs only a window with records. The backend ships both lists so the
+  // configured history default (default_history_mobile) is never gated by the
+  // chart's rule.
+  const historyRanges = data.history_ranges || [];
+  const isChartEligible = (r) => _isRangeEligible(r, availableRanges);
+  const isHistoryEligible = (r) => _isHistoryRangeEligible(r, historyRanges);
 
   let rangeKey;
   const isFreshOpen = !savedRange;
   if (eligibleKeys.has(savedRange)) {
     const savedR = ranges.find(r => r.key === savedRange);
-    if (savedR && isEligible(savedR)) {
+    if (savedR && isChartEligible(savedR)) {
       rangeKey = savedRange;
     }
   }
   if (!rangeKey) {
-    const defaultR = ranges.find(r => r.key === DEFAULT_CHART_RANGE);
-    if (isFreshOpen && defaultR && isEligible(defaultR)) {
-      rangeKey = DEFAULT_CHART_RANGE;
+    const defaultR = ranges.find(r => r.key === defaultChartRange);
+    if (isFreshOpen && defaultR && isChartEligible(defaultR)) {
+      rangeKey = defaultChartRange;
     }
   }
   if (!rangeKey) {
     const savedSec = ranges.find(r => r.key === savedRange)?.seconds || 0;
-    const candidates = ranges.filter(r => isEligible(r) && r.key !== 'max');
+    const candidates = ranges.filter(r => isChartEligible(r) && r.key !== 'max');
     const under = savedSec > 0
       ? candidates.filter(r => r.seconds <= savedSec).sort((a, b) => b.seconds - a.seconds)
       : [];
@@ -441,7 +443,7 @@ export function openModal(key) {
       ? under[0].key
       : (over.length > 0 ? over[0].key : 'max');
   }
-  initRangeStateForOpen(rangeKey, ranges, availableRanges, isEligible, DEFAULT_HIST_RANGE);
+  initRangeStateForOpen(rangeKey, ranges, isHistoryEligible, defaultHistRange);
   const dataStartEpoch = data.data_start_epoch;
   _dataAgeSec = dataStartEpoch ? (Date.now() / 1000 - dataStartEpoch) : 0;
 
@@ -462,7 +464,7 @@ export function openModal(key) {
   _modalBuckets = [];
   const history = _activeHistory();
 
-  const savedView = (localStorage.getItem('mw_chart_view') || '').trim();
+  const savedView = (localStorage.getItem(LS.CHART_VIEW) || '').trim();
   const view = (savedView === 'speed' || savedView === 'consistency' || savedView === 'scores' || savedView === 'health') ? savedView : 'speed';
 
   const rangePillsHTML = _rangePillsHTML(ranges, rangeKey, availableRanges, 'range');
@@ -517,8 +519,8 @@ export function openModal(key) {
     if (toggleBtn) {
       toggleBtn.classList.toggle('active', _showTier2());
       toggleBtn.addEventListener('click', () => {
-        const show = localStorage.getItem('mw_table_cols') !== '1';
-        localStorage.setItem('mw_table_cols', show ? '1' : '0');
+        const show = localStorage.getItem(LS.TABLE_COLS) !== '1';
+        localStorage.setItem(LS.TABLE_COLS, show ? '1' : '0');
         // Hiding the sorted tier-2 column resets the sort inside the history
         // owner, so the cached order may no longer match the header.
         if (_syncHistoryOrder()) _fetchInitialHistory(openId);
@@ -596,9 +598,9 @@ export function openModal(key) {
       btn.addEventListener('click', () => {
         const newView = btn.dataset.view;
         if (!newView) return;
-        const current = localStorage.getItem('mw_chart_view') || 'speed';
+        const current = localStorage.getItem(LS.CHART_VIEW) || 'speed';
         if (newView === current) return;
-        localStorage.setItem('mw_chart_view', newView);
+        localStorage.setItem(LS.CHART_VIEW, newView);
         const since = getTimeRange() === 'custom' ? getChartSince() : _sinceForRange(getTimeRange());
         if (newView === 'health' && getHealthBuckets() === null) {
           // The fetch owns the sequence; it invalidates any benchmark response

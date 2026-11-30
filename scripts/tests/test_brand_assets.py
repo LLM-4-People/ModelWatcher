@@ -22,7 +22,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts" / "util" / "check_brand_assets.py"
 FRONTEND = ROOT / "frontend"
-COPY_SUFFIXES = (".html", ".json", ".js", ".png", ".jpg")
+COPY_SUFFIXES = (".html", ".json", ".js", ".css", ".png", ".jpg")
 
 
 def _load_checker():
@@ -112,6 +112,18 @@ def test_maskable_icon_must_be_opaque(brand_tree):
 
     errors = "\n".join(CHECK.check(brand_tree))
     assert "maskable icon must be fully opaque" in errors
+
+
+def test_manifest_field_colour_must_match_the_token_owner(brand_tree):
+    """The install chrome cannot carry a second hand-copied field colour."""
+    path = brand_tree / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["background_color"] = "#123456"
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    errors = "\n".join(CHECK.check(brand_tree))
+    assert "background_color" in errors
+    assert "--color-surface-900" in errors
 
 
 def test_manifest_must_declare_a_maskable_icon(brand_tree):

@@ -3,6 +3,11 @@
 // primitive `let` exports use setter functions (e.g. setChartReady).
 import { _EPHEMERAL } from './utils.js';
 
+// Sole owner of every localStorage key. Modules must import this map; the only
+// literal spellings left are the render-blocking bootstrap in backend/routes.py
+// (it cannot import ES modules) and the legacy keys it deletes. Both are held to
+// this map by scripts/tests/test_frontend_storage.py. cache.js's `mw_cache` is
+// an IndexedDB database name, not a localStorage key.
 export const LS = {
   CLIENT_ID: 'mw_client_id',
   COLLAPSED: 'mw_collapsed',
@@ -16,8 +21,17 @@ export const LS = {
   SW_CLEANUP: 'mw_sw_cleanup_done',
   PUSH_OPT_OUT: 'mw_push_opt_out',
   CHART_RANGE: 'mw_chart_range',
+  CHART_VIEW: 'mw_chart_view',
+  CHART_SINCE: 'mw_chart_since',
+  CHART_UNTIL: 'mw_chart_until',
+  HIST_RANGE: 'mw_hist_range',
+  HIST_SINCE: 'mw_hist_since',
+  HIST_UNTIL: 'mw_hist_until',
+  TABLE_COLS: 'mw_table_cols',
   CARD_VIEW: 'mw_card_view',
   ACC_COLLAPSED: 'mw_acc_collapsed',
+  FILTERS: 'mw_filters',
+  BUCKET_CACHE: 'mw_buckets2_modal',
 };
 
 export const state = {
@@ -28,6 +42,7 @@ export const state = {
   providerOrder: [],
   collapsedProviders: [],
   timeRanges: [],
+  timeRangeDefaults: {},
   clientRTT: null,
   healthInterval: 60,
   healthEnabled: true,
@@ -40,9 +55,7 @@ export const state = {
   colorThresholds: {},
   eventLabels: {},
   metricLabels: {},
-  statusValues: ['online', 'degraded', 'error', 'unknown'],
-  testTypes: ['benchmark', 'health', 'audit', 'probe'],
-  chartViews: ['speed', 'consistency', 'scores', 'health'],
+
   _lastWsMsg: 0,
   _modelMap: {},
   _deployVersion: null,
@@ -221,9 +234,7 @@ export function applyConfig(cfg) {
   if (cfg.color_thresholds) state.colorThresholds = cfg.color_thresholds;
   if (cfg.event_labels) state.eventLabels = cfg.event_labels;
   if (cfg.metric_labels) state.metricLabels = cfg.metric_labels;
-  if (cfg.status_values) state.statusValues = cfg.status_values;
-  if (cfg.test_types) state.testTypes = cfg.test_types;
-  if (cfg.chart_views) state.chartViews = cfg.chart_views;
+
   if (cfg.benchmark_interval_seconds != null) state.benchmarkInterval = cfg.benchmark_interval_seconds;
   if (cfg.health_interval_seconds != null) state.healthInterval = cfg.health_interval_seconds;
   if (cfg.health_enabled != null) state.healthEnabled = cfg.health_enabled;
@@ -232,5 +243,6 @@ export function applyConfig(cfg) {
   if (cfg.probe_enabled != null) state.probeEnabled = cfg.probe_enabled;
   if (cfg.probe_interval_seconds != null) state.probeInterval = cfg.probe_interval_seconds;
   if (cfg.time_ranges) state.timeRanges = cfg.time_ranges;
+  if (cfg.time_range_defaults) state.timeRangeDefaults = cfg.time_range_defaults;
   if (cfg.audit_suites) state.auditSuites = cfg.audit_suites;
 }

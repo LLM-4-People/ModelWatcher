@@ -38,6 +38,7 @@ pupil) without the dial, because the ticks turn to noise below 96 px.
 | `docs/assets/mark-source.png` | 1024×1024 | Raw image-model output (navy field) | Ideogram V4.5 |
 | `docs/assets/mark-master.png` | 752×414 | Keyed, dilated, transparent mark | Composer |
 | `docs/assets/readme-banner.png` | 1280×400 | README banner | Composer |
+| `docs/assets/github-social.png` | 1280×640 | GitHub repository social preview | Composer |
 
 `icon-512.png` is the canonical install tile, composed from the master. The two
 `docs/assets` marks are the source and the transparent master; they are not served
@@ -91,6 +92,15 @@ installed app no longer reads as the same object as the header.
 
 - 1280×400 PNG, same lockup and radar field, used at the top of `README.md`.
 - It is documentation, not an app asset; the app never serves it.
+
+## GitHub social preview
+
+- 1280×640 PNG (`docs/assets/github-social.png`), the size GitHub uses for the
+  repository social card. Same lockup, taller field.
+- Upload it once under **Settings → General → Social preview**; GitHub has no API
+  for this setting. Re-upload after regenerating the mark.
+- The Open Graph card (`og-image.jpg`) remains the one crawlers fetch from the
+  site; the GitHub card is only for repository links.
 
 ## Regenerating
 

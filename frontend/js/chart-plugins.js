@@ -2,7 +2,7 @@
 // dayBoundary (midnight separators), threshold (dashed TPS tier lines),
 // cardZones (colored tier backgrounds), gradientFill, and glow.
 import { state } from './state.js';
-import { fmtMsCompactPlain, SCORE_TIERS } from './format.js';
+import { fmtMsCompactPlain, scoreTiers } from './format.js';
 import { chartColors as _chartColors } from './theme.js';
 
 
@@ -81,10 +81,14 @@ export const _ZONE_METRIC_MAP = {
   scores: { cfg: '__scores', bucket: 'cs', normFn: normalizeCardScore, label: 'Scores' },
 };
 
-// The score bands' thresholds have one owner: SCORE_TIERS in format.js is the
-// same list scoreColor() walks, so the band a point sits in and the colour it
-// carries cannot drift apart.
-export const _SCORE_THRESHOLDS = { higher_is_better: true, thresholds: SCORE_TIERS.map(t => t.min) };
+// The score bands' thresholds have one owner: state.colorThresholds.tiers via
+// scoreTiers() in format.js. The getter re-derives them on every render, so the
+// band a point sits in, its colour, and its painted zone all follow a config
+// change to a different tier count instead of a five-entry literal.
+export const _SCORE_THRESHOLDS = {
+  higher_is_better: true,
+  get thresholds() { return scoreTiers().map(t => t.min); },
+};
 
 // A card paints tier bands for one metric, but the speed view plots TPS and
 // TTFT on independent axes. Naming the owning metric on the canvas stops a

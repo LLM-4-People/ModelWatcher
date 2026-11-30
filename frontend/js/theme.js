@@ -1,13 +1,12 @@
 // Light/dark theme toggle. Chart colors are read from CSS custom properties
 // so they stay in sync with the active theme without hardcoding hex values.
-import { state, CC } from './state.js';
+import { state, CC, LS } from './state.js';
 
-const STORAGE_KEY = 'mw_theme';
 const _systemMql = window.matchMedia('(prefers-color-scheme: dark)');
 const _CHART_BATCH = 5;
 
 function isDark() {
-  const stored = localStorage.getItem(STORAGE_KEY);
+  const stored = localStorage.getItem(LS.THEME);
   if (stored === 'dark') return true;
   if (stored === 'light') return false;
   return _systemMql.matches;
@@ -134,7 +133,7 @@ function _transitionTheme() {
 }
 
 function toggleTheme() {
-  localStorage.setItem(STORAGE_KEY, isDark() ? 'light' : 'dark');
+  localStorage.setItem(LS.THEME, isDark() ? 'light' : 'dark');
   _transitionTheme();
 }
 
@@ -142,7 +141,7 @@ function initTheme() {
   applyTheme();
 
   _systemMql.addEventListener('change', () => {
-    if (!localStorage.getItem(STORAGE_KEY)) _transitionTheme();
+    if (!localStorage.getItem(LS.THEME)) _transitionTheme();
   });
 
   const btn = document.getElementById('theme-btn');
