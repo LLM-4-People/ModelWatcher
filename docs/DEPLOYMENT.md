@@ -21,6 +21,7 @@ This guide covers deploying ModelWatcher with Docker Compose, including nginx re
   - [Config overrides](#config-overrides) - MW_MODELS_YAML, MW_APP_YAML, etc.
 - [Nginx reverse proxy](#nginx-reverse-proxy) - HTTPS termination and WebSocket proxying
 - [Health check](#health-check) - Docker HEALTHCHECK polls /livez (liveness); /health is readiness, never a restart trigger
+  - [Verify the served CSS after a deploy](#verify-the-served-css-after-a-deploy) - Check the exact file the server serves
 - [PWA and push notifications](#pwa-and-push-notifications) - VAPID, HTTPS, installation, push flow
   - [VAPID keys](#vapid-keys) - Auto-generated on first run
   - [HTTPS requirement](#https-requirement) - Required for web push
@@ -262,6 +263,25 @@ Check container health:
 docker inspect --format='{{.State.Health.Status}}' modelwatcher
 ```
 
+### Verify the served CSS after a deploy
+
+`routes.built_css()` serves the file named by `MW_BUILT_CSS_PATH` (the image
+builds it to `/opt/frontend/tailwind.min.css`), not the copy in the source tree.
+A stale image therefore serves CSS that is missing classes the current
+`index.html`/JS uses, and the page renders incorrectly with no server error.
+Check the exact bytes the deployment serves after every release:
+
+```bash
+python3 scripts/util/check_built_css.py --url https://your-domain.example.com/frontend/tailwind.min.css
+```
+
+The checker compares the banner version with `package-lock.json`'s resolved
+`tailwindcss` version and fails (exit 1) listing every utility literal the app
+uses (`frontend/index.html` and `frontend/js`, excluding vendored libraries)
+that the served CSS does not define. CI runs the same check against the freshly
+built `frontend/tailwind.min.css` after `npm run build:css`, so a release image
+cannot ship the artifact this catches.
+
 ## PWA and push notifications
 
 ModelWatcher is an installable progressive web app (PWA). Push notifications require HTTPS and a valid VAPID configuration.
@@ -306,10 +326,13 @@ docker compose -f compose.modelwatcher.yaml up -d
 
 `config/app.yaml` is validated as a whole and every key is required — the code
 has no silent defaults. Because the config watcher hot-reloads on save, a release
-that adds a required key will make the running server refuse the new config (and
-stop serving) until that key exists. Before updating a deployment that keeps its
-own `config/` directory, diff it against the tracked template and add new keys
-first:
+that adds a required key will make the running server refuse the new config: the
+watcher logs the validation error and exits with `FATAL: invalid config`, and the
+container keeps restarting into the same failure until that key exists. The
+previous config is not partially applied. Before updating a deployment that keeps
+its own `config/` directory, diff it against the tracked template and add new keys
+first (the validation contract is documented in
+[CONFIGURATION.md](CONFIGURATION.md#auditsyaml) and the rest of that reference):
 
 ```bash
 python3 - <<'PY'
@@ -330,16 +353,24 @@ PY
 A missing or invalid key aborts startup with a message naming the key, so the
 failure is visible in the container logs rather than degrading silently.
 
-This release adds one required key, `metrics.write_batch_max_pending` (the hard
-cap for buffered plus in-flight SQLite writes, which must be `>=`
-`metrics.write_batch_max_buffer`). Add it to a deployment's `config/app.yaml`
-before pulling.
+Recent releases added one required key, `metrics.write_batch_max_pending` (the
+hard cap for buffered plus in-flight SQLite writes, which must be `>=`
+`metrics.write_batch_max_buffer`), in round 5. Add it to a deployment's
+`config/app.yaml` before pulling a release that requires it (round 6 and later
+do).
 
 A schema migration runs inside `db.init()` at process start, so it does not
-apply on a hot reload: this release's v35 (`model_state.degraded_since`) is
-additive and nullable, takes effect on the next server start, and startup
-derives the value for legacy NULL rows. Until that restart the new code runs
-against the older schema only as far as it explicitly does.
+apply on a hot reload: round 5's v35 (`model_state.degraded_since`) is additive
+and nullable, takes effect on the next server start, and startup derives the
+value for legacy NULL rows. Round 7 adds v36 (`model_state.write_seq`, the
+write-ordering guard) and v37 (`drop_unused_indexes_final`), and `db.init()`
+also enforces the unused-index end state (`db.UNUSED_INDEXES`) on every boot
+after migrations, so a database that once recreated `idx_results_provider_ts` or
+`idx_results_model_ts` converges without waiting for a new ledger version. The
+boot is intentionally fail-loud: if the `write_seq` column or a `DROP INDEX`
+cannot be applied (a read-only, locked, or corrupt database), the process
+refuses to start instead of running without the guard. Until the restart the
+new code runs against the older schema only as far as it explicitly does.
 
 ### Image tags
 

@@ -126,6 +126,84 @@ export function _rangeLabel(since, until) {
   return `${from} \u2192 ${to}`;
 }
 
+// One pure rule for "the selected window does not reach the model's first
+// record". A bounded window over much older data returns zero rows (or a
+// partial page), and before this notice the table looked like "no history".
+// `data_start_epoch` is already shipped per model; nothing extra is requested.
+export function _histWindowNotice(dataStartEpoch, histSince) {
+  if (histSince == null || dataStartEpoch == null) return null;
+  if (!(dataStartEpoch < histSince)) return null;
+  return {
+    text: 'Earlier records exist outside this window.',
+    action: 'Show all time',
+    rangeKey: 'max',
+  };
+}
+
+// The history row has no range pills, so all-time needs its own compact
+// control. It exists only when the model's history list names `max` (the
+// chart's list is a different permission and cannot stand in for it). The
+// label is the visible word; the aria-label spells out the action.
+export function _histAllControlHTML(historyRanges, activeKey) {
+  if (!Array.isArray(historyRanges) || !historyRanges.includes('max')) return '';
+  const active = activeKey === 'max' ? ' active' : '';
+  return `<button type="button" id="hist-all-range" class="chart-view-pill${active}" data-hist-range="max" aria-label="Show all history">All</button>`;
+}
+
+function _renderHistWindowNotice() {
+  const el = document.getElementById('hist-window-notice');
+  if (!el) return;
+  const dataStart = state.metrics[_openModelKey]?.data_start_epoch;
+  const notice = _histWindowNotice(dataStart, _histSince);
+  if (!notice) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML = `<span>${notice.text}</span><button type="button" class="chart-view-pill hist-show-all">${notice.action}</button>`;
+  const btn = el.querySelector('.hist-show-all');
+  if (btn) btn.addEventListener('click', () => _applyHistRange(notice.rangeKey));
+}
+
+// A bounded window can legitimately hold zero rows without older data existing
+// outside it (a gap between runs). In that case the notice never fires and the
+// table rendered as an unexplained blank; this is the one remaining signal.
+// The notice is the better explanation, so this line yields to it.
+function _renderHistEmptyNote(count) {
+  const el = document.getElementById('hist-empty-note');
+  if (!el) return;
+  const dataStart = state.metrics[_openModelKey]?.data_start_epoch;
+  const show = count === 0 && !_histWindowNotice(dataStart, _histSince);
+  el.hidden = !show;
+  el.textContent = show ? 'No records in this window.' : '';
+}
+
+// The saved named preset -> eligible key. One owner for the chart and history
+// paths: the chart's order is largest eligible at or below the saved duration,
+// else the smallest eligible above it, else `max`. A saved key that no longer
+// exists (renamed range) resolves like a zero-duration one, i.e. the largest
+// eligible window. `max` is always eligible (all time).
+export function resolveRangeKey(savedKey, ranges, isEligible) {
+  // `max` is a semantic all-time key: it must survive even when this config's
+  // range list does not name it (the backend may add it later, or a user saved
+  // it under a build that offered it).
+  if (savedKey === 'max') return 'max';
+  const savedR = ranges.find(r => r.key === savedKey);
+  if (savedR && isEligible(savedR)) return savedKey;
+  const savedSec = savedR?.seconds || 0;
+  const candidates = ranges.filter(r => r.key !== 'max' && isEligible(r));
+  const under = savedSec > 0
+    ? candidates.filter(r => r.seconds <= savedSec).sort((a, b) => b.seconds - a.seconds)
+    : [];
+  const over = savedSec > 0
+    ? candidates.filter(r => r.seconds > savedSec).sort((a, b) => a.seconds - b.seconds)
+    : candidates.slice().sort((a, b) => b.seconds - a.seconds);
+  if (under.length > 0) return under[0].key;
+  if (over.length > 0) return over[0].key;
+  return 'max';
+}
+
 export function _updateHistRangeLabel(history) {
   // Data extent is display information, never a filter. Writing it into
   // _histSince pinned "Max" to the first page's oldest row and persisted the
@@ -139,11 +217,14 @@ export function _updateHistRangeLabel(history) {
   }
   _histDataStart = earliest;
   const label = document.getElementById('hist-range-label');
-  if (!label) return;
-  label.textContent = _rangeLabel(_histSince, _histUntil);
-  label.title = (_histSince == null && _histUntil == null && _histDataStart != null)
-    ? `Earliest loaded record: ${new Date(_histDataStart * 1000).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}`
-    : '';
+  if (label) {
+    label.textContent = _rangeLabel(_histSince, _histUntil);
+    label.title = (_histSince == null && _histUntil == null && _histDataStart != null)
+      ? `Earliest loaded record: ${new Date(_histDataStart * 1000).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}`
+      : '';
+  }
+  _renderHistWindowNotice();
+  _renderHistEmptyNote(history ? history.length : 0);
 }
 
 export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, customLabel, showCustom = true) {
@@ -209,6 +290,8 @@ export function _applyHistRange(rangeKey) {
   _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
   const label = document.getElementById('hist-range-label');
   if (label) { label.textContent = _rangeLabel(_histSince, _histUntil); label.title = ''; }
+  _renderHistWindowNotice();
+  _updatePillUI('hist-range', rangeKey);
   const histBtn = document.getElementById('hist-custom-range');
   if (histBtn) histBtn.classList.remove('active');
   if (_histFetchFn) _histFetchFn(_openModelKey);
@@ -239,6 +322,7 @@ export function _applyCustomRange(since, until, target = 'chart') {
     _lsSetOrRemove(LS.HIST_UNTIL, until);
     const label = document.getElementById('hist-range-label');
     if (label) label.textContent = _rangeLabel(_histSince, _histUntil);
+    _updatePillUI('hist-range', 'custom');
     const histBtn = document.getElementById('hist-custom-range');
     if (histBtn) histBtn.classList.add('active');
     if (_histFetchFn) _histFetchFn(_openModelKey);
@@ -369,6 +453,29 @@ export function _toggleDateRangePicker(anchorEl, dataStartEpoch, target = 'chart
   _openDateRangePicker(anchorEl, dataStartEpoch, target);
 }
 
+// One owner for "this calendar day is outside the selectable range": before the
+// model's first data day or after today. Out-of-range days are disabled
+// controls (WCAG 1.4.3 inactive-component exemption), so the day-cell builder
+// and the keyboard-navigation guard both ask this predicate.
+export function _calendarDayOutOfRange(iso, todayISO, minISO) {
+  return Boolean((minISO && iso < minISO) || iso > todayISO);
+}
+
+// One day cell's markup. The class and the `disabled` attribute are written
+// together here, from the same predicate, so a cal-empty cell can never stay
+// focusable and a focusable cell can never be dimmed as inactive.
+export function _calendarDayCellHTML(iso, day, { todayISO, minISO, isStart = false, isEnd = false, isInRange = false } = {}) {
+  const outOfRange = _calendarDayOutOfRange(iso, todayISO, minISO);
+  let cls = 'cal-day';
+  if (iso === todayISO) cls += ' cal-today';
+  if (outOfRange) cls += ' cal-empty';
+  if (isStart) cls += ' cal-range-start';
+  if (isEnd) cls += ' cal-range-end';
+  if (isInRange) cls += ' cal-in-range';
+  const selected = isStart || isEnd ? ' aria-pressed="true"' : '';
+  return `<button class="${cls}" data-drp-date="${iso}"${selected} ${outOfRange ? 'disabled' : ''}>${day}</button>`;
+}
+
 export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart') {
   _closeDateRangePopover({ restoreFocus: false });
 
@@ -422,7 +529,7 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
   function moveDayFocus(fromIso, key) {
     const targetIso = _dateNavTarget(fromIso, key);
     if (!targetIso) return false;
-    if ((minISO && targetIso < minISO) || targetIso > todayISO) return false;
+    if (_calendarDayOutOfRange(targetIso, todayISO, minISO)) return false;
     const [ty, tm] = targetIso.split('-').map(Number);
     if (ty !== viewYear || tm - 1 !== viewMonth) {
       viewYear = ty;
@@ -446,22 +553,14 @@ export function _openDateRangePicker(anchorEl, dataStartEpoch, target = 'chart')
     for (let i = 0; i < firstDay; i++) grid += '<span></span>';
     for (let d = 1; d <= daysInMonth; d++) {
       const iso = `${viewYear}-${String(viewMonth + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-      const isToday = iso === todayISO;
-      const isOutOfRange = (minISO && iso < minISO) || iso > todayISO;
       const dayMs = new Date(iso + 'T00:00:00').getTime();
-      const isStart = iso === selStart;
-      const isEnd = iso === selEnd;
-      const isInRange = selStart && selEnd && dayMs > selStartMs && dayMs < selEndMs;
-
-      let cls = 'cal-day';
-      if (isToday) cls += ' cal-today';
-      if (isOutOfRange) cls += ' cal-empty';
-      if (isStart) cls += ' cal-range-start';
-      if (isEnd) cls += ' cal-range-end';
-      if (isInRange) cls += ' cal-in-range';
-
-      const selected = isStart || isEnd ? ' aria-pressed="true"' : '';
-      grid += `<button class="${cls}" data-drp-date="${iso}"${selected} ${isOutOfRange ? 'disabled' : ''}>${d}</button>`;
+      grid += _calendarDayCellHTML(iso, d, {
+        todayISO,
+        minISO,
+        isStart: iso === selStart,
+        isEnd: iso === selEnd,
+        isInRange: Boolean(selStart && selEnd && dayMs > selStartMs && dayMs < selEndMs),
+      });
     }
 
     // One owner for "what had focus": read the live control before the grid is
@@ -622,12 +721,36 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
   } else {
     [_chartSince, _chartUntil] = _rangeSinceUntil(rangeKey);
   }
+  // A named preset always means "this window from now"; a stored absolute
+  // `since` is the day it was saved, not the window the user picked. Persist
+  // the resolved key (the caller may have rolled an ineligible saved range) so
+  // the stored preference names what is actually shown. `custom` keeps its
+  // absolute pair verbatim.
+  if (rangeKey !== 'custom') {
+    if (localStorage.getItem(LS.CHART_RANGE) !== rangeKey) localStorage.setItem(LS.CHART_RANGE, rangeKey);
+    localStorage.removeItem(LS.CHART_SINCE);
+    localStorage.removeItem(LS.CHART_UNTIL);
+  }
+
   const savedHistRange = localStorage.getItem(LS.HIST_RANGE);
   const savedHistSince = localStorage.getItem(LS.HIST_SINCE);
   const savedHistUntil = localStorage.getItem(LS.HIST_UNTIL);
-  _histSince = savedHistSince ? Number(savedHistSince) : null;
-  _histUntil = savedHistUntil ? Number(savedHistUntil) : null;
-  if (!_histSince && !_histUntil) {
+  if (savedHistRange && savedHistRange !== 'custom') {
+    // Saved named preset: discard the frozen absolute pair, revalidate the key
+    // against this model's eligibility, and recompute the window at open time.
+    // A saved `max` stays `max` with since=null.
+    const key = resolveRangeKey(savedHistRange, ranges, isHistEligible);
+    _histRangeKey = key;
+    [_histSince, _histUntil] = _rangeSinceUntil(key);
+    localStorage.setItem(LS.HIST_RANGE, key);
+    _lsSetOrRemove(LS.HIST_SINCE, _histSince);
+    _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
+  } else if (savedHistRange === 'custom' || savedHistSince || savedHistUntil) {
+    // A custom pair is the one thing an absolute window means verbatim.
+    _histRangeKey = 'custom';
+    _histSince = savedHistSince ? Number(savedHistSince) : null;
+    _histUntil = savedHistUntil ? Number(savedHistUntil) : null;
+  } else {
     let histRange = defaultHistRange;
     const histR = ranges.find(r => r.key === histRange);
     if (histR && !isHistEligible(histR)) {
@@ -641,8 +764,6 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
     _histUntil = histUntil;
     _lsSetOrRemove(LS.HIST_SINCE, _histSince);
     _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
-  } else {
-    _histRangeKey = savedHistRange || 'custom';
   }
   return { chartSince: _chartSince, chartUntil: _chartUntil, histSince: _histSince, histUntil: _histUntil, histRangeKey: _histRangeKey };
 }

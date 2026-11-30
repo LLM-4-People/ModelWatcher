@@ -27,6 +27,24 @@ function _applyCfg(cfg) {
   renderSchedule();
 }
 
+// One deploy-poll pass: read the deployed static version and apply the single
+// decision owner's answer (api.js). The collaborators are injected so the Node
+// harness executes the reload side effect instead of matching source text.
+export function pollDeployVersion(api, state, loc, deployVersionAction) {
+  return api('/api/deploy-version').then(d => {
+    if (!d || !d.version) return;
+    // A changed version always reloads, even on the first poll after an outage,
+    // so a deploy that landed while the API was down is never adopted silently
+    // onto an old bundle.
+    const action = deployVersionAction(state._deployVersion, d.version);
+    state._deployVersion = d.version;
+    if (action === 'reload') {
+      logInfo(logTag('App', '←', 'Deploy', 'Changed'));
+      loc.reload();
+    }
+  });
+}
+
 window.onerror = (msg, src, line, col, err) => { logError(logTag('App', 'Err'), err || new Error(msg)); reportClientError({ message: String(msg), source: src || '', line, col, stack: err?.stack || '', type: 'error', url: location.href, ua: navigator.userAgent }); return true; };
 window.addEventListener('unhandledrejection', e => { e.preventDefault(); const r = e.reason; logError(logTag('App', 'Rej'), r); reportClientError({ message: String(r?.message || r), stack: r?.stack || '', type: 'rejection', url: location.href, ua: navigator.userAgent }); });
 
@@ -233,18 +251,8 @@ async function init() {
   setInterval(() => refreshCardBuckets(), 5 * 60 * 1000);
 
   setInterval(() => {
-    api('/api/deploy-version').then(d => {
-      if (!d || !d.version) return;
-      // One decision owner (api.js): a changed version always reloads, even on
-      // the first poll after an outage, so a deploy that landed while the API
-      // was down is never adopted silently onto an old bundle.
-      const action = deployVersionAction(state._deployVersion, d.version);
-      state._deployVersion = d.version;
-      if (action === 'reload') {
-        logInfo(logTag('App', '←', 'Deploy', 'Changed'));
-        location.reload();
-      }
-    }).catch(e => logError(logTag('App', '←', 'Error', 'VersionPoll'), e));
+    pollDeployVersion(api, state, location, deployVersionAction)
+      .catch(e => logError(logTag('App', '←', 'Error', 'VersionPoll'), e));
   }, 60000);
 
   // Defer non-critical UI initialization until browser is idle

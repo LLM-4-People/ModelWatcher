@@ -46,33 +46,93 @@ def test_migrations_are_idempotent(fresh_db):
         conn.close()
 
 
-def test_recorded_drop_migration_is_reasserted(fresh_db):
-    """A schema change that recreates a dropped index must be repaired.
-
-    Regression: v33 dropped idx_results_provider_ts while the schema still
-    created it, so the next boot recreated the index even though v33 was
-    already recorded. A later migration must re-assert the end state for those
-    databases.
-    """
-    conn = sqlite3.connect(fresh_db._db_path)
+def _test_result_index_names(path) -> set[str]:
+    conn = sqlite3.connect(str(path))
     try:
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_results_provider_ts "
-                     "ON test_results (provider, ts_epoch DESC)")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 34")
-        conn.commit()
-        migrations.run_migrations(conn)
-        names = {
+        return {
             row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='test_results'"
             )
         }
-        versions = {
-            row[0] for row in conn.execute("SELECT version FROM schema_migrations")
-        }
     finally:
         conn.close()
+
+
+def test_fresh_schema_omits_unused_indexes(fresh_db):
+    """The schema must not recreate an index production deliberately drops.
+
+    ``idx_results_model_ts`` cost 6.8 MiB on the live copy and no query chose
+    it; keeping it in ``SCHEMA_SQL`` meant every fresh database (and every
+    scale-test database) started with the cost back.
+    """
+    names = _test_result_index_names(fresh_db._db_path)
+    assert "idx_results_model_ts" not in names
     assert "idx_results_provider_ts" not in names
-    assert 34 in versions
+    assert "idx_results_model_type_ts" in names
+    assert "idx_results_model_ts_asc" in names
+
+
+@pytest.mark.parametrize("recorded_through", [33, 34, 37])
+def test_boot_drops_unused_indexes_whatever_the_ledger_records(tmp_path, recorded_through):
+    """Absence is enforced every boot, not only by the one-shot drop migrations.
+
+    A database that recorded the drop while the schema still recreated the
+    index carries it forever (the live copy did). The ledger is truncated at
+    each interesting version, the index is recreated, and the next ``db.init``
+    must converge.
+    """
+    from backend import db
+
+    path = tmp_path / f"ledger-{recorded_through}.db"
+    db.init(path)
+    try:
+        with db._write_lock, db._write_transaction():
+            db._write_conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_results_provider_ts "
+                "ON test_results (provider, ts_epoch DESC)")
+            db._write_conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_results_model_ts "
+                "ON test_results (model_key, ts_epoch DESC)")
+            db._write_conn.execute(
+                "DELETE FROM schema_migrations WHERE version > ?", (recorded_through,))
+    finally:
+        db.close()
+
+    db.init(path)
+    try:
+        names = _test_result_index_names(path)
+        versions = {
+            row[0] for row in db._write_conn.execute(
+                "SELECT version FROM schema_migrations").fetchall()
+        }
+    finally:
+        db.close()
+
+    assert "idx_results_model_ts" not in names
+    assert "idx_results_provider_ts" not in names
+    assert migrations._LATEST_VERSION in versions
+
+
+def test_unused_indexes_stay_absent_across_repeated_boots(tmp_path):
+    """A re-entrant init re-asserts the end state, not just the first boot."""
+    from backend import db
+
+    path = tmp_path / "boot-twice.db"
+    db.init(path)
+    try:
+        with db._write_lock, db._write_transaction():
+            db._write_conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_results_model_ts "
+                "ON test_results (model_key, ts_epoch DESC)")
+    finally:
+        db.close()
+
+    for _ in range(2):
+        db.init(path)
+        try:
+            assert "idx_results_model_ts" not in _test_result_index_names(path)
+        finally:
+            db.close()
 
 
 def test_v27_preserves_a_legitimate_enabled_thinking_value(fresh_db):
@@ -119,7 +179,7 @@ def _migrated_conn(tmp_path, name="legacy.db"):
     from backend import db
 
     conn = sqlite3.connect(str(tmp_path / name))
-    conn.executescript(db._SCHEMA_SQL)
+    conn.executescript(db.SCHEMA_SQL)
     migrations.run_migrations(conn)
     return conn
 
@@ -191,6 +251,56 @@ def test_v35_adds_degraded_since_to_a_legacy_schema(tmp_path):
         ).fetchone()[0] == 1
     finally:
         conn.close()
+
+
+def test_v36_adds_write_seq_to_a_legacy_schema(tmp_path):
+    """The ordering guard needs its column; a failed ALTER must fail the boot.
+
+    ``upsert_model_state`` names the column unconditionally, so recording v36
+    without it would leave every model_state write failing at runtime. The
+    migration is probe-guarded (idempotent) and its absence fails loudly.
+    """
+    conn = _migrated_conn(tmp_path, "write_seq.db")
+    try:
+        conn.execute("ALTER TABLE model_state DROP COLUMN write_seq")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 36")
+        conn.commit()
+
+        migrations.run_migrations(conn)
+
+        assert "write_seq" in migrations.table_columns(conn, "model_state")
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 36"
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_db_init_upgrades_a_v35_database_to_write_seq(tmp_path):
+    """The deployment is at v35; db.init must add the column before serving."""
+    from backend import db
+
+    path = tmp_path / "v35.db"
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.executescript(db.SCHEMA_SQL)
+        migrations.run_migrations(conn)
+        conn.execute("ALTER TABLE model_state DROP COLUMN write_seq")
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 36")
+        conn.commit()
+    finally:
+        conn.close()
+
+    db.init(path)
+    try:
+        assert "write_seq" in migrations.table_columns(db._write_conn, "model_state")
+        versions = {
+            row[0] for row in db._write_conn.execute(
+                "SELECT version FROM schema_migrations").fetchall()
+        }
+    finally:
+        db.close()
+    assert {36, 37} <= versions
 
 
 def test_v30_recompute_tolerates_a_pre_v35_schema(tmp_path):

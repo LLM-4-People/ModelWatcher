@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 import yaml
+from _frontend_harness import _run_node
 
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "frontend"
@@ -757,6 +758,13 @@ def test_no_text_is_dimmed_by_opacity() -> None:
 
 _ALPHA_TEXT_RE = re.compile(r"\btext-[a-z][\w-]*/\d+\b")
 
+# The markup that renders a request ID: the nearest preceding `<`/following `>`
+# around `req:` gives the tag whose class names its colour token. `text-…`
+# utilities that name one of the project's text tokens (never an arbitrary
+# `text-[10px]` size) are the only ones measured.
+_REQUEST_ID_RE = re.compile(r"req:")
+_TEXT_UTILITY_RE = re.compile(r"(?<![\w-])text-(text-[a-z][\w-]*)(?:/(\d{1,3}))?(?![\w-])")
+
 
 def _alpha_text_offenders(texts: dict[str, str] | None = None) -> list[str]:
     texts = texts if texts is not None else _frontend_texts()
@@ -786,49 +794,102 @@ def test_alpha_text_utilities_are_decorative_only() -> None:
     assert _alpha_text_offenders(decorative) == []
 
 
-def _request_id_contrast_rows() -> tuple[list[str], list[str]]:
-    """(old failing rows, new failing rows) for request-ID text.
+def _request_id_text_utilities(
+    texts: dict[str, str] | None = None,
+) -> list[tuple[str, str, float]]:
+    """(source, colour token, alpha) for the classes that style a `req:` value.
 
-    The old request ID was `text-text-muted/60`; it paints on the panel surface
-    and inside the degraded/error boxes (a 10% danger/warn tint). The tooltip
-    copy uses the chart tooltip surface.
+    The templates are the owner of which token a request ID paints with, so the
+    gate reads the class of the tag that renders `req:` instead of restating a
+    fixed token here. A utility with no alpha paints at 1.0; `text-<token>/60`
+    paints at 0.60. The token name resolves through the same `@theme inline`
+    map Tailwind uses, so an unmapped utility fails instead of being skipped.
+    """
+    texts = texts if texts is not None else _frontend_texts()
+    found: list[tuple[str, str, float]] = []
+    for source, text in texts.items():
+        for match in _REQUEST_ID_RE.finditer(text):
+            start = text.rfind("<", 0, match.start())
+            end = text.find(">", match.end())
+            tag = text[start:end + 1] if start >= 0 and end >= 0 else ""
+            cls = re.search(r'class="([^"]*)"', tag)
+            assert cls, f"{source}: the markup rendering `req:` has no class attribute"
+            utilities = list(_TEXT_UTILITY_RE.finditer(cls.group(1)))
+            assert utilities, (
+                f"{source}: the tag rendering `req:` names no text-<token> colour; "
+                f"class={cls.group(1)!r}"
+            )
+            for utility in utilities:
+                alpha = int(utility.group(2)) / 100 if utility.group(2) else 1.0
+                found.append((source, f"--color-{utility.group(1)}", alpha))
+    return found
+
+
+def _request_id_contrast_rows() -> tuple[list[str], list[str]]:
+    """(retired 60%-alpha rows below AA, current markup rows below AA).
+
+    Every (token, alpha) pair comes from the `req:` templates. Each is painted
+    on the modal surfaces, on a 10% danger/warn tint (the degraded/error box),
+    and on the chart-tooltip surface the compact copy uses. The retired 60%
+    alpha is re-measured for the same token as a negative proof that the math
+    discriminates; it is not itself a markup input.
     """
     light, dark = _theme_tokens()
+    mapping = _inline_theme_mapping(INPUT_PATH.read_text())
+    utilities = _request_id_text_utilities()
+    assert utilities, "no markup renders `req:`; the request-ID gate cannot read a token"
     surfaces = (*SURFACES, "chart-tooltip-bg")
-    old_failing: list[str] = []
-    new_failing: list[str] = []
-    for theme, tokens in (("light", light), ("dark", dark)):
-        fg = _parse_hex(tokens["--color-text-muted"])
-        for surface in surfaces:
-            base = _parse_hex(_surface_value(tokens, surface))
-            for layer in ("--color-danger-500", "--color-warn-500"):
-                bg = _flatten(_parse_hex(tokens[layer]), 0.10, base)
-                old = _rgb_contrast(_flatten(fg, 0.60, bg), bg)
-                new = _rgb_contrast(fg, bg)
-                row = f"{theme:5s} | text-muted | {layer} over {surface:16s}"
-                if old < AA_NORMAL:
-                    old_failing.append(f"{row} | old {old:5.2f}:1")
-                if new < AA_NORMAL:
-                    new_failing.append(f"{row} | new {new:5.2f}:1")
-    return old_failing, new_failing
+    retired_failing: list[str] = []
+    current_failing: list[str] = []
+    for source, token, alpha in utilities:
+        assert token in mapping, (
+            f"{source}: {token} has no @theme inline mapping, so the utility "
+            "does not exist"
+        )
+        for theme, tokens in (("light", light), ("dark", dark)):
+            assert token in tokens, f"{token} missing from tokens.css"
+            fg = _parse_hex(tokens[token])
+            for surface in surfaces:
+                base = _parse_hex(_surface_value(tokens, surface))
+                layers = [("surface", base)] + [
+                    (layer, _flatten(_parse_hex(tokens[layer]), 0.10, base))
+                    for layer in ("--color-danger-500", "--color-warn-500")
+                ]
+                for layer, bg in layers:
+                    row = (
+                        f"{theme:5s} | {source}:{token}@{alpha:g} | "
+                        f"{layer} over {surface}"
+                    )
+                    fresh = _rgb_contrast(_flatten(fg, alpha, bg), bg)
+                    retired = _rgb_contrast(_flatten(fg, 0.60, bg), bg)
+                    if fresh < AA_NORMAL:
+                        current_failing.append(f"{row} | {fresh:5.2f}:1")
+                    if retired < AA_NORMAL:
+                        retired_failing.append(f"{row} | 60% {retired:5.2f}:1")
+    return retired_failing, current_failing
 
 
 def test_request_id_text_reaches_aa_on_its_surfaces() -> None:
-    old_failing, new_failing = _request_id_contrast_rows()
-    assert not new_failing, (
-        "Text-muted at full alpha is below AA on a request-ID surface:\n"
-        + "\n".join(new_failing)
+    retired_failing, current_failing = _request_id_contrast_rows()
+    assert not current_failing, (
+        "the request-ID colour/alpha read from the templates is below AA on a "
+        "surface it paints on:\n" + "\n".join(current_failing)
     )
-    assert old_failing, (
+    assert retired_failing, (
         "the retired 60%-alpha request-ID pairing no longer fails AA; "
         "re-check the gate before removing this proof"
     )
-    print("\nRetired 60%-alpha request ID (measured below AA):\n" + "\n".join(old_failing))
+    print("\nRetired 60%-alpha request ID (measured below AA):\n" + "\n".join(retired_failing))
 
 
-def test_calendar_empty_cells_are_disabled_controls() -> None:
+def test_calendar_empty_cells_are_disabled_controls(tmp_path) -> None:
     """The dimmed calendar cell renders its day number, so its 0.35 opacity is
-    the inactive-control exemption, not 'no text content'."""
+    the inactive-control exemption, not 'no text content'.
+
+    The classifier and the control markup are executed, not grepped: every day
+    before `minISO` or after today must produce a `cal-empty` button carrying
+    the `disabled` attribute, while today and in-range days stay selectable.
+    """
     rules = [
         body
         for _context, selector, body in _style_rules(INDEX_PATH.read_text())
@@ -836,17 +897,52 @@ def test_calendar_empty_cells_are_disabled_controls() -> None:
     ]
     assert rules, "the disabled calendar cell rule must select its disabled state"
     assert OPACITY_ALLOWLIST[".cal-day.cal-empty[disabled]"][1] == "disabled-control"
-    ranges = (FRONTEND / "js" / "modal-ranges.js").read_text(encoding="utf-8")
-    assert "if (isOutOfRange) cls += ' cal-empty';" in ranges
-    assert "${isOutOfRange ? 'disabled' : ''}" in ranges, (
-        "a cal-empty cell is not rendered as a disabled control"
-    )
     live = [
         body
         for _context, selector, body in _style_rules(INDEX_PATH.read_text())
         if selector == ".cal-day.cal-empty"
     ]
     assert not live, "a cal-empty rule without [disabled] would dim a live control"
+
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const today = '2026-11-30';
+const min = '2026-11-01';
+const cases = [
+  { iso: '2026-10-31', out: true, label: 'the day before minISO' },
+  { iso: min, out: false, label: 'the minISO day itself' },
+  { iso: '2026-11-15', out: false, label: 'a day inside the range' },
+  { iso: today, out: false, label: 'today' },
+  { iso: '2026-12-01', out: true, label: 'the day after today' },
+];
+for (const c of cases) {
+  assert.equal(R._calendarDayOutOfRange(c.iso, today, min), c.out,
+    `${c.label} was classified ${c.out ? 'in' : 'out of'} range`);
+  const html = R._calendarDayCellHTML(c.iso, 9, { todayISO: today, minISO: min });
+  assert.equal(html.includes('cal-empty'), c.out,
+    `${c.label}: cal-empty should be ${c.out ? 'present' : 'absent'}: ${html}`);
+  assert.equal(html.includes(' disabled'), c.out,
+    `${c.label}: disabled should be ${c.out ? 'present' : 'absent'}: ${html}`);
+  assert.ok(html.includes(`data-drp-date="${c.iso}"`), `${c.label}: lost its date attribute`);
+  assert.ok(html.includes('>9</button>'), `${c.label}: lost its day number`);
+}
+// Today is marked, and an absent minISO leaves every past day selectable.
+const todayCell = R._calendarDayCellHTML(today, 30, { todayISO: today, minISO: min });
+assert.ok(todayCell.includes('cal-today'), 'today lost cal-today: ' + todayCell);
+assert.equal(R._calendarDayOutOfRange('1999-01-01', today, ''), false,
+  'an absent minISO marked a past day out of range');
+assert.equal(R._calendarDayOutOfRange('1999-01-01', today, null), false,
+  'a null minISO marked a past day out of range');
+// The range classes and the pressed state still render together.
+const sel = R._calendarDayCellHTML('2026-11-15', 15, {
+  todayISO: today, minISO: min, isStart: true, isEnd: true, isInRange: true,
+});
+for (const cls of ['cal-range-start', 'cal-range-end', 'cal-in-range']) {
+  assert.ok(sel.includes(cls), `a selected cell lost ${cls}: ${sel}`);
+}
+assert.ok(sel.includes('aria-pressed="true"'), 'a selected cell lost aria-pressed');
+console.log('calendar classifier ok');
+""")
 
 
 # Scale entries that a single rule owns: frontmatter key -> (selector, property).
@@ -1034,3 +1130,349 @@ def test_fouc_paint_and_theme_colour_match_the_token_owner() -> None:
     routes = (ROOT / "backend" / "routes.py").read_text(encoding="utf-8")
     theme_color = f'd?"{dark["--color-surface-900"]}":"{light["--color-surface-50"]}"'
     assert theme_color in routes, "routes bootstrap theme-color drifted from tokens.css"
+
+
+# ── Painted-pair table ──────────────────────────────────────────────────────
+# The contrast tables above measure a *text token on a surface*. These rows are
+# the paint of one live control where the background is its own token or tint:
+# (label, fg token, bg token, bg alpha %, surface it composites over, minimum).
+# `_composite()` resolves the tint, so the measured colour is what the browser
+# paints, not the flat surface behind it.
+PAINTED_PAIRS: tuple[tuple[str, str, str, int | None, str, float], ...] = (
+    # 39: selected calendar endpoints (and every inverted surface-on-brand pair).
+    ("39 selected endpoints", "--color-selected-text", "--color-selected-bg", None, "panel-bg", AA_NORMAL),
+    ("39 selected endpoints on raised", "--color-selected-text", "--color-selected-bg", None, "raised", AA_NORMAL),
+    # 40: degraded-tooltip timestamp.
+    ("40 tooltip timestamp", "--color-text-muted", "--color-chart-tooltip-bg", None, "panel-bg", AA_NORMAL),
+    # 41: the default (all-on) provider / capability chip.
+    ("41 default provider chip", "--color-text-primary", "--color-accent-500", 20, "raised", AA_NORMAL),
+    ("41 default provider chip on panel", "--color-text-primary", "--color-accent-500", 20, "panel-bg", AA_NORMAL),
+    # 44: the offline banner.
+    ("44 offline banner", "--color-text-primary", "--color-danger-700", 20, "base", AA_NORMAL),
+)
+
+
+def _painted_pair_rows(light: dict[str, str], dark: dict[str, str]):
+    passing, failing = [], []
+    for theme, tokens in (("light", light), ("dark", dark)):
+        for label, fg, bg, alpha, surface, need in PAINTED_PAIRS:
+            assert fg in tokens and bg in tokens, f"{label}: token missing from tokens.css"
+            base = _parse_hex(_surface_value(tokens, surface))
+            layer = _parse_hex(tokens[bg])
+            bg_rgb = _flatten(layer, (alpha or 100) / 100, base)
+            ratio = _rgb_contrast(_parse_hex(tokens[fg]), bg_rgb)
+            row = f"{theme:5s} | {label:32s} | {ratio:5.2f}:1 (need {need}:1)"
+            (passing if ratio >= need else failing).append(row)
+    return passing, failing
+
+
+def test_painted_control_pairs_reach_their_minimum() -> None:
+    passing, failing = _painted_pair_rows(*_theme_tokens())
+    print("\nPainted control pairs\n" + "\n".join(passing + failing))
+    assert not failing, "Painted control pairs below their minimum:\n" + "\n".join(failing)
+
+
+def test_selected_pair_is_one_theme_owned_pair() -> None:
+    light, dark = _theme_tokens()
+    assert "--color-selected-bg" in light and "--color-selected-text" in light
+    # One pair for both themes: the inverted surface does not need a second value
+    # to stay AA, so a theme-specific copy would be a second owner.
+    assert dark["--color-selected-bg"] == light["--color-selected-bg"]
+    assert dark["--color-selected-text"] == light["--color-selected-text"]
+
+
+def _calendar_selected_rules() -> dict[str, str]:
+    rules: dict[str, str] = {}
+    for _context, selector, body in _style_rules(INDEX_PATH.read_text()):
+        if ".cal-day" in selector and ("cal-range-start" in selector or "cal-range-end" in selector):
+            rules[selector] = body
+    return rules
+
+
+def test_calendar_endpoints_paint_the_selected_pair() -> None:
+    rules = _calendar_selected_rules()
+    base_sel = ".cal-day.cal-range-start, .cal-day.cal-range-end"
+    assert base_sel in rules, "the calendar endpoint rule is missing"
+    assert re.search(r"background:\s*var\(--color-selected-bg\)", rules[base_sel]), (
+        "calendar endpoints must paint --color-selected-bg"
+    )
+    assert re.search(r"color:\s*var\(--color-selected-text\)", rules[base_sel]), (
+        "calendar endpoints must paint --color-selected-text"
+    )
+    # V6: the hover and combined start/end rules are part of the contract.
+    hover_sel = ".cal-day.cal-range-start:hover, .cal-day.cal-range-end:hover"
+    assert hover_sel in rules, "the calendar endpoint hover rule is missing"
+    assert re.search(r"background:\s*var\(--color-selected-bg\)", rules[hover_sel])
+    combined = ".cal-day.cal-range-start.cal-range-end"
+    assert combined in rules, "the combined start/end rule is missing"
+    assert not re.search(r"(?:^|[;{])\s*(?:color|background)\s*:", rules[combined]), (
+        "the combined start/end rule must inherit the selected pair, not restate it"
+    )
+    # No endpoint rule may fall back to the old surface-on-brand literal.
+    for selector, body in rules.items():
+        assert "color-panel-bg" not in body, f"{selector} still paints --color-panel-bg"
+        assert not re.search(r"color:\s*(?:white|#fff\b|#ffffff\b)", body), (
+            f"{selector} still names a literal white text colour"
+        )
+
+
+def test_no_inverted_brand_surface_names_a_literal_white() -> None:
+    """Every brand-surface text pair comes from the selected pair."""
+    html = INDEX_PATH.read_text()
+    offenders = []
+    for _context, selector, body in _style_rules(html):
+        if not re.search(r"background(?:-color)?:\s*var\(--color-(?:accent|brand|selected)", body):
+            continue
+        if re.search(r"color:\s*(?:white|#fff\b|#ffffff\b)", body):
+            offenders.append(selector)
+    assert not offenders, (
+        "brand surfaces paint a literal white label; use --color-selected-text: "
+        + ", ".join(offenders)
+    )
+
+
+def test_default_provider_chip_uses_primary_text() -> None:
+    rule = None
+    for _context, selector, body in _style_rules(INDEX_PATH.read_text()):
+        if selector == ".notif-chip.on":
+            rule = body
+    assert rule, ".notif-chip.on rule is missing"
+    assert re.search(r"color:\s*var\(--color-text-primary\)", rule), (
+        "the default (all-on) provider chip label must use --color-text-primary"
+    )
+    assert "--color-accent-500" in rule and "border-color" in rule, (
+        "the tint and accent border must carry the selected state"
+    )
+    assert "--color-tier-accent" not in rule, (
+        "the label still uses the 4.10:1 tier-accent-on-tint pairing"
+    )
+
+
+def test_offline_banner_label_is_primary_text() -> None:
+    html = INDEX_PATH.read_text()
+    banner = re.search(r'<div id="backend-down-banner"[^>]*>', html)
+    assert banner, "the offline banner markup is missing"
+    tag = banner.group(0)
+    assert "text-tier-danger" not in tag, "the banner label still uses the 4.39:1 danger text class"
+    # Severity stays visible through the tint and the border.
+    assert "bg-danger-700/20" in tag and "border-danger-700" in tag
+    rule = None
+    for _context, selector, body in _style_rules(html):
+        if selector == "#backend-down-banner":
+            rule = body
+    assert rule and re.search(r"color:\s*var\(--color-text-primary\)", rule), (
+        "the banner rule must paint --color-text-primary"
+    )
+
+
+# ── 40: class-based opacity is the same defect as CSS opacity ────────────────
+_OPACITY_UTILITY_RE = re.compile(r"(?<![\w-])opacity-(\d{1,3})(?![\w-])")
+
+
+def _opacity_utility_offenders(texts: dict[str, str] | None = None) -> list[str]:
+    """`opacity-<n>` utilities on foreground text outside an aria-hidden tag.
+
+    The CSS gate in test_no_text_is_dimmed_by_opacity only reads style rules, and
+    the alpha-text gate only reads `text-<token>/<n>` utilities; a Tailwind
+    `opacity-60` on a span slipped through both.
+    """
+    texts = texts if texts is not None else _frontend_texts()
+    offenders: list[str] = []
+    for source, text in texts.items():
+        for match in _OPACITY_UTILITY_RE.finditer(text):
+            if int(match.group(1)) >= 100:
+                continue
+            start = text.rfind("<", 0, match.start())
+            end = text.find(">", match.end())
+            tag = text[start:end + 1] if start >= 0 and end >= 0 else ""
+            if 'aria-hidden="true"' not in tag:
+                offenders.append(f"{source}: {match.group(0)} outside an aria-hidden tag")
+    return offenders
+
+
+def test_opacity_utilities_are_decorative_only() -> None:
+    offenders = _opacity_utility_offenders()
+    assert not offenders, (
+        "class-based opacity dims readable text below AA; use a muted token, and "
+        "keep opacity utilities only on aria-hidden decorations:\n" + "\n".join(offenders)
+    )
+    # Negative proof: the pre-fix degraded-tooltip timestamp must be caught.
+    assert _opacity_utility_offenders(
+        {"dom.js": '<span class="opacity-60">Jun 9 3:45 PM</span><br>desc'}
+    ) == ["dom.js: opacity-60 outside an aria-hidden tag"]
+    assert _opacity_utility_offenders(
+        {"x.js": '<span class="opacity-60" aria-hidden="true">/</span>'}
+    ) == []
+
+
+def test_tooltip_timestamp_paints_a_text_token() -> None:
+    dom = (FRONTEND / "js" / "dom.js").read_text()
+    assert 'class="opacity-60"' not in dom, "the tooltip timestamp still uses opacity-60"
+    assert 'class="text-text-muted"' in dom, "the tooltip timestamp lost its muted text token"
+
+
+# ── 45: one inset focus ring, >= 3:1 on every surface it is painted on ──────
+_FOCUS_MIN = 3.0
+
+
+def _focus_ring_rows(light: dict[str, str], dark: dict[str, str]):
+    passing, failing = [], []
+    tier_layers = tuple(f"--color-tier-{key}-bg" for key in ("accent", "success", "warn", "danger", "danger-dark", "teal"))
+    for theme, tokens in (("light", light), ("dark", dark)):
+        ring = _parse_hex(tokens["--color-focus-ring"])
+        cases: list[tuple[str, tuple[int, int, int]]] = []
+        for surface in SURFACES:
+            cases.append((f"--color-chip-bg over {surface}", _composite(tokens, "--color-chip-bg", surface)))
+            cases.append((f"--color-active-bg over {surface}", _composite(tokens, "--color-active-bg", surface)))
+            cases.append((f"{surface} (transparent control)", _parse_hex(_surface_value(tokens, surface))))
+            for layer in tier_layers:
+                cases.append((f"{layer} over {surface}", _composite(tokens, layer, surface)))
+        for label, bg in cases:
+            ratio = _rgb_contrast(ring, bg)
+            row = f"{theme:5s} | {label:44s} | {ratio:5.2f}:1"
+            (passing if ratio >= _FOCUS_MIN else failing).append(row)
+    return passing, failing
+
+
+def test_focus_ring_reaches_three_to_one_on_every_control_surface() -> None:
+    passing, failing = _focus_ring_rows(*_theme_tokens())
+    print("\nFocus-ring contrast (>= 3:1)\n" + "\n".join(passing + failing))
+    assert not failing, (
+        "focus ring below 3:1 on a surface it is painted on:\n" + "\n".join(failing)
+    )
+
+
+def test_segmented_controls_share_one_focus_rule() -> None:
+    html = INDEX_PATH.read_text()
+    rule = None
+    for _context, selector, body in _style_rules(html):
+        if ".tier-seg-opt:focus-visible" in selector:
+            rule = (selector, body)
+    assert rule, "the segmented-control focus rule is missing"
+    selector, body = rule
+    for owner in (".filter-seg button:focus-visible", ".filter-score-tab:focus-visible"):
+        assert owner in selector, f"{owner} is not covered by the one focus rule"
+    assert re.search(r"outline:\s*2px solid var\(--color-focus-ring\)", body)
+    assert re.search(r"outline-offset:\s*-2px", body), (
+        "the scrolling segmented track clips an outside ring; keep it inset"
+    )
+    # No segmented control may keep a private focus rule.
+    for _context, other, other_body in _style_rules(html):
+        if other in (".filter-seg button:focus-visible", ".filter-score-tab:focus-visible"):
+            raise AssertionError(f"{other} still declares its own focus rule: {other_body}")
+
+
+# Every interactive control the notification panel renders. Static markup owns
+# the close button and "Mark all read"; notifications.js owns the list items,
+# empty-state CTA, toggles, provider chips, push test link and tier options;
+# utils.collapsibleHTML owns the settings group headers.
+_NOTIF_PANEL_CONTROLS = (
+    ".notif-close-btn",
+    ".notif-link-btn",
+    ".notif-dropdown-item",
+    ".notif-empty-cta",
+    ".notif-toggle",
+    ".notif-chip",
+    ".acc-btn",
+    ".tier-seg-opt",
+)
+
+
+def _selector_parts(selector: str) -> list[str]:
+    """Split a selector list on top-level commas only (`:is(a, b)` stays one)."""
+    parts, depth, start = [], 0, 0
+    for i, char in enumerate(selector):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif char == "," and depth == 0:
+            parts.append(selector[start:i].strip())
+            start = i + 1
+    parts.append(selector[start:].strip())
+    return [part for part in parts if part]
+
+
+def _panel_focus_rules(control: str, html: str) -> list[tuple[tuple[str, ...], str, str]]:
+    """Rules that resolve the control's :focus-visible state, in source order."""
+    matches = []
+    for context, selector, body in _style_rules(html):
+        if ":focus-visible" not in selector:
+            continue
+        for part in _selector_parts(selector):
+            # The segmented track keeps its shared inset rule instead of the
+            # panel-wide outside ring (its overflow would clip it), and a
+            # `:not(.tier-seg-opt)` exclusion is not coverage for it.
+            covered = control in part and f":not({control})" not in part
+            if covered or (
+                control != ".tier-seg-opt"
+                and "#notif-panel" in part
+                and ":is(button" in part
+            ):
+                matches.append((context, selector, body))
+                break
+    return matches
+
+
+def test_notification_panel_controls_share_the_focus_ring_token() -> None:
+    html = INDEX_PATH.read_text()
+    markup = (
+        html
+        + (FRONTEND / "js" / "notifications.js").read_text()
+        + (FRONTEND / "js" / "utils.js").read_text()
+    )
+    light, dark = _theme_tokens()
+    # The ring token is themed twice; every panel control paints that same
+    # token, not the UA `auto` ring the live verifier measured.
+    for theme, tokens in (("light", light), ("dark", dark)):
+        ring = tokens.get("--color-focus-ring", "")
+        assert re.fullmatch(r"#[0-9a-fA-F]{6}", ring), f"{theme} focus-ring token is not a hex colour"
+        ratio = _rgb_contrast(_parse_hex(ring), _parse_hex(_surface_value(tokens, "panel-bg")))
+        assert ratio >= _FOCUS_MIN, f"{theme} ring is {ratio:.2f}:1 on the panel background"
+    for control in _NOTIF_PANEL_CONTROLS:
+        assert control in markup, f"{control} is missing from the notification panel markup"
+        rules = _panel_focus_rules(control, html)
+        assert rules, f"{control} has no :focus-visible rule and falls back to the UA auto ring"
+        context, _selector, body = rules[-1]
+        assert context == (), f"{control} only has a conditional focus rule: {context}"
+        assert re.search(r"outline:\s*2px solid var\(--color-focus-ring\)", body), (
+            f"{control} does not paint the shared ring token: {body}"
+        )
+        offset = re.search(r"outline-offset:\s*(-?\d+)px", body)
+        assert offset and abs(int(offset.group(1))) >= 2, (
+            f"{control} has no 2 px focus offset: {body}"
+        )
+        assert "auto" not in body, f"{control} still uses the UA auto outline: {body}"
+
+
+# ── 46: the DESIGN.md prose is documentation of the token owner ─────────────
+_HEX_RE = re.compile(r"#[0-9a-fA-F]{6}\b")
+
+
+def _unmatched_prose_hexes(text: str) -> list[str]:
+    """Hex literals in the DESIGN.md prose that no token or frontmatter owns."""
+    block = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    assert block, "DESIGN.md must start with YAML frontmatter"
+    prose = text[block.end():]
+    light, dark = _theme_tokens()
+    known = {
+        value.strip().lower()
+        for value in list(light.values()) + list(dark.values())
+        if _HEX_RE.fullmatch(value.strip())
+    }
+    frontmatter = yaml.safe_load(block.group(1))
+    known |= {str(value).strip().lower() for value in frontmatter["colors"].values()}
+    return sorted({h.lower() for h in _HEX_RE.findall(prose)} - known)
+
+
+def test_design_prose_hexes_are_current_token_values() -> None:
+    text = DESIGN_PATH.read_text()
+    unmatched = _unmatched_prose_hexes(text)
+    assert not unmatched, (
+        "DESIGN.md prose documents hex values no token (or frontmatter) owns: "
+        + ", ".join(unmatched)
+    )
+    # Negative proof: the retired dark faint is rejected by the same gate. Only
+    # the prose occurrence changes; the frontmatter keeps documenting #93a2b5.
+    stale = text.replace("`#93a2b5` dark", "`#8896a8` dark")
+    assert _unmatched_prose_hexes(stale) == ["#8896a8"]

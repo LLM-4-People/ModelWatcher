@@ -2,7 +2,7 @@
 // backoff (3s→60s); backend-down backoff clamped to min 15s. Staleness detection
 // force-reconnects if no message in 5 min. Routes result/audit/probe/notification
 // messages to the appropriate state mutations and UI scheduling.
-import { state, setMetrics, adjustCount, applyConfig } from './state.js';
+import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral } from './utils.js';
 import { api, fetchProviderMetrics, recoverBackend, probeBackend, trackFail } from './api.js';
 import { refreshModelList, renderSchedule } from './dom.js';
@@ -27,10 +27,13 @@ function _tsEpoch(record) {
 
 // Reachability (`isOK`) answers "did the endpoint reply"; `last_success_*` means
 // "the last benchmark completed". A reasoning-only 200 is available but not a
-// success, so it must never advance the success slot. One owner for both the
-// state write and the log tag.
+// success, so it must never advance the success slot. The server owns the same
+// rule: `db.record_result_async` and `load_all_last_successful_benchmarks` use
+// `available && success`, so a degraded benchmark that completed advances both
+// the server epoch and this slot, and `_wsLogTag` still reports it Degraded.
+// One owner for both the state write and the log tag.
 function _isSuccessfulResult(record) {
-  return !!record.success && !record.degraded && record.available !== false;
+  return !!record.success && record.available !== false;
 }
 
 export function refreshCardBuckets(force) {
@@ -199,13 +202,11 @@ function handleWS(msg) {
     if (!msg.model || !state.metrics[msg.model]) return;
     const ar = msg.result;
     if (ar) {
-      // Don't overwrite a full cached result (with suites+evals, fetched via
-      // /api/audit) with a payload that has no suites, or the modal's
-      // "LAST AUDITS" section disappears on the next re-render.
-      const prev = state.metrics[msg.model].last_audit_result;
-      if (ar.suites != null || !prev || prev.suites == null) {
-        state.metrics[msg.model].last_audit_result = ar;
-      }
+      // Same carry rule as the poll merge: keep a full cached result (suites +
+      // evals, fetched via /api/audit) only while the incoming record describes
+      // the same run. A newer broadcast must not inherit the older full result.
+      state.metrics[msg.model].last_audit_result =
+        carryFullAuditResult(state.metrics[msg.model].last_audit_result, ar);
       state.metrics[msg.model].last_audit_epoch = ar.ts_epoch;
       state.metrics[msg.model].testing_audit = false;
       scheduleUI({ models: [msg.model], modal: { modelId: msg.model } });

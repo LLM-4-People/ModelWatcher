@@ -53,6 +53,33 @@ def pytest_sessionfinish(session, exitstatus):
     shutil.rmtree(_TMP_ROOT, ignore_errors=True)
 
 
+# Process globals a startup/shutdown test mutates. `main._shutdown()` sets
+# `_shutting_down` and the scheduler creates its task/event handles, so a test
+# that ran either path left the next test reading a shutting-down process: the
+# liveness route answered 503 and `run_test` broke before its first stream.
+# The values are snapshotted before the test and restored after it, never reset
+# before it, so a test that deliberately asserts shutdown behaviour still sees
+# the state its own code produced.
+_PROCESS_GLOBALS = (
+    "_shutting_down",
+    "_scheduler_task",
+    "_config_watcher_task",
+    "config_changed",
+    "_wake_event",
+)
+
+
+@pytest.fixture(autouse=True)
+def isolate_process_globals():
+    """Restore the process-wide startup/shutdown globals around every test."""
+    from backend import state as st
+
+    saved = {name: getattr(st, name) for name in _PROCESS_GLOBALS}
+    yield
+    for name, value in saved.items():
+        setattr(st, name, value)
+
+
 @pytest.fixture
 def fresh_db(tmp_path):
     """Initialize the global DB singleton on a throwaway file, then close it."""

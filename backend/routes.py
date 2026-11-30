@@ -23,7 +23,7 @@ from backend.http_utils import (
     orjson_response,
     short_hash,
 )
-from backend.models import get_providers_grouped
+from backend.models import get_providers_grouped, parse_provider_filter
 from backend.schemas import ClientErrorBody
 from backend.security import single_line
 from backend.stats import (
@@ -493,7 +493,10 @@ def manifest():
 
 
 async def list_providers(request: Request, providers: str | None = None):
-    prov_set = set(providers.split(",")) if providers else None
+    # One parser for both routes that accept this filter: trim tokens, ignore
+    # empty ones, and treat a filter with no tokens as "all providers".
+    selected = parse_provider_filter(providers)
+    prov_set = set(selected) if selected else None
     if prov_set is None:
         if st.providers_cache["dirty"] or st.providers_cache["data"] is None:
             cache_version = st.providers_cache.get("version", 0)
@@ -548,10 +551,12 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
         if type_ not in _METRICS_RESPONSE_TYPES:
             return _query_error("Invalid type")
         return _query_error("type parameter requires model parameter")
-    providers = [p.strip() for p in providers.split(",") if p.strip()] if providers else None
-    # detail_providers=None means "not specified" (inherit from providers)
-    # detail_providers=[] means "explicitly empty" (summaries only, no per-model data)
-    detail_providers = [p.strip() for p in detail_providers.split(",") if p.strip()] if detail_providers is not None else None
+    # models.parse_provider_filter trims tokens and drops empties for both
+    # parameters. No tokens means all for `providers`; an explicitly empty
+    # `detail_providers` keeps its summaries-only contract.
+    selected = parse_provider_filter(providers)
+    provider_set = set(selected) if selected else None
+    detail_selected = parse_provider_filter(detail_providers)
     include_card_buckets = card_buckets == "1"
     # The frontend always polls with ?providers=..., so the filtered path is the
     # hot path. Rebuild the full response first when it is dirty: filtering a
@@ -585,9 +590,8 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
     version = st.metrics_cache.get("version", 0)
     _observe_metrics_version(version)
     # Filtered requests: filter the cached full response.
-    if providers is not None or detail_providers is not None:
+    if provider_set is not None or detail_selected is not None:
         cached_data = st.metrics_cache["data"]
-        provider_set = set(providers) if providers else None
         # Any shape whose provider/detail filter covers EVERY provider produces
         # the same object as the unfiltered body: the summaries map and the
         # per-model map are both complete, so there is nothing to remove. That
@@ -598,8 +602,8 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
         all_providers = _all_provider_names(cached_data)
         covers_every_provider = (
             (provider_set is None or provider_set >= all_providers)
-            and (detail_providers is None
-                 or (bool(detail_providers) and set(detail_providers) >= all_providers))
+            and (detail_selected is None
+                 or (bool(detail_selected) and set(detail_selected) >= all_providers))
         )
         if covers_every_provider:
             if include_card_buckets:
@@ -609,8 +613,8 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
             return etag_response(request, body=st.metrics_cache["stripped_raw"],
                                  etag=st.metrics_cache["stripped_etag"],
                                  gzip_body=st.metrics_cache.get("gzip_stripped"))
-        model_filter_set = set(detail_providers) if detail_providers is not None else provider_set
-        skip_models = detail_providers is not None and not detail_providers
+        model_filter_set = set(detail_selected) if detail_selected is not None else provider_set
+        skip_models = detail_selected is not None and not detail_selected
         filtered = {}
         for k, v in cached_data.items():
             if k == "providers":
@@ -792,16 +796,53 @@ async def get_model_info(request: Request, model: str | None, history: int):
                 st.model_info_response_cache["dirty"] = st.model_info_response_cache.get("version", 0) != cache_version
     return etag_response(request, body=st.model_info_response_cache["raw"], etag=st.model_info_response_cache["etag"])
 
-def built_css():
-    """Serve the compiled Tailwind bundle.
+# Newer inputs than the artifact mean the served CSS no longer describes the markup.
+_CSS_SOURCE_FILES = ("index.html", "input.css", "tokens.css")
+_css_stale_key: tuple[float, float] | None = None
 
-    Production images write it to ``BUILT_CSS_PATH`` (/opt/frontend). Bare-metal
-    development writes it to ``frontend/tailwind.min.css`` via npm run build:css,
-    so resolve the configured path first and fall back to the in-repo build.
+
+def _css_source_mtime() -> float:
+    """Newest mtime among the files the CSS bundle is built from."""
+    newest = 0.0
+    sources = [st.FRONTEND_DIR / rel for rel in _CSS_SOURCE_FILES]
+    sources += list((st.FRONTEND_DIR / "js").rglob("*.js"))
+    for f in sources:
+        try:
+            newest = max(newest, f.stat().st_mtime)
+        except OSError as e:
+            st.log.debug("CSS source stat skipped %s: %s", f.name, e)
+    return newest
+
+
+def _warn_if_css_stale(path) -> None:
+    """Log one WARNING per observed (artifact, sources) mtime pair when stale."""
+    global _css_stale_key
+    try:
+        key = (path.stat().st_mtime, _css_source_mtime())
+    except OSError as e:
+        st.log.debug("CSS artifact stat skipped %s: %s", path.name, e)
+        return
+    if key != _css_stale_key and key[0] < key[1]:
+        st.log.warning(
+            "Built CSS %s is older than its frontend sources - serving stale "
+            "styles; rebuild with `npm run build:css`", path.name)
+    _css_stale_key = key
+
+
+def built_css():
+    """Serve the compiled Tailwind bundle, or 404 when it was never built.
+
+    ``BUILT_CSS_PATH`` (the production image) is resolved first, then the
+    in-repo ``frontend/tailwind.min.css`` from npm run build:css. A missing
+    artifact is a 404 for a static asset, not an unhandled FileNotFoundError on
+    every page view; a stale one warns once per mtime pair.
     """
     path = st.BUILT_CSS_PATH
-    if not path.exists():
+    if not path.is_file():
         path = st.FRONTEND_DIR / "tailwind.min.css"
+    if not path.is_file():
+        return error_response("Built CSS not found", 404)
+    _warn_if_css_stale(path)
     return Response(content=path.read_bytes(), media_type="text/css")
 
 

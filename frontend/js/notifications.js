@@ -366,7 +366,7 @@ function _emptyStateHTML() {
     ? "We'll let you know when models go offline, degrade, or recover."
     : 'Enable notifications to receive alerts when models change.';
   const cta = enabled ? 'Notification settings' : 'Open settings';
-  return `<div class="notif-empty"><div class="notif-empty-icon">${_BELL_SVG}</div><div class="notif-empty-title">${esc(title)}</div><div class="notif-empty-body">${esc(body)}</div><button type="button" class="notif-empty-cta" data-action="switch-settings">${esc(cta)}</button></div>`;
+  return `<li class="notif-empty"><div class="notif-empty-icon">${_BELL_SVG}</div><div class="notif-empty-title">${esc(title)}</div><div class="notif-empty-body">${esc(body)}</div><button type="button" class="notif-empty-cta" data-action="switch-settings">${esc(cta)}</button></li>`;
 }
 
 // --- Dropdown list ---
@@ -397,13 +397,15 @@ function renderNotifDropdownList() {
     const { icon, className, severity } = _notifIconInfo(n.event_type, n.action);
     const { provider } = parseModelKey(n.model_key);
     const model = _displayName(n.model_key);
-    return `<div class="notif-dropdown-item unread ni-${severity}" role="listitem" tabindex="0" data-model="${esc(n.model_key)}" data-notif-id="${esc(n.id || '')}"><div class="notif-list-icon ${className} sev-${severity}" aria-hidden="true">${icon}</div><div class="notif-item-content"><div class="notif-item-row"><span class="notif-item-type t-${severity}">${esc(_notifTypeLabel(n.event_type, n.action))}</span><span class="notif-item-time" data-ts="${n.timestamp || ''}">${timeAgo(n.timestamp)}</span></div>${provider ? `<div class="notif-item-provider">${esc(provider)}</div>` : ''}<div class="notif-item-model">${esc(model)}</div>${n.body ? `<div class="notif-item-body">${esc(n.body)}</div>` : ''}</div></div>`;
+    // A real <button> inside a list item: the list owns the semantics, the
+    // button owns activation (Enter/Space come for free) and the focus ring.
+    return `<li><button type="button" class="notif-dropdown-item unread ni-${severity}" data-model="${esc(n.model_key)}" data-notif-id="${esc(n.id || '')}"><div class="notif-list-icon ${className} sev-${severity}" aria-hidden="true">${icon}</div><div class="notif-item-content"><div class="notif-item-row"><span class="notif-item-type t-${severity}">${esc(_notifTypeLabel(n.event_type, n.action))}</span><span class="notif-item-time" data-ts="${n.timestamp || ''}">${timeAgo(n.timestamp)}</span></div>${provider ? `<div class="notif-item-provider">${esc(provider)}</div>` : ''}<div class="notif-item-model">${esc(model)}</div>${n.body ? `<div class="notif-item-body">${esc(n.body)}</div>` : ''}</div></button></li>`;
   }).join(''));
   list.querySelectorAll('.notif-dropdown-item').forEach(item => {
     item.addEventListener('click', () => _activateNotifItem(item));
     item.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _activateNotifItem(item); }
-      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      // Enter/Space are the button's native activation; only roving focus is ours.
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const items = [...list.querySelectorAll('.notif-dropdown-item')];
         const idx = items.indexOf(item);
@@ -718,11 +720,13 @@ function renderProviderFilters() {
   const selected = state._notifSettings.providers || [];
   setHTML(container, providers.map(p => {
     const on = selected.length === 0 || selected.includes(p);
-    return `<button class="notif-chip${on ? ' on' : ''}" data-provider="${esc(p)}">${esc(p)}</button>`;
+    return `<button type="button" class="notif-chip${on ? ' on' : ''}" data-provider="${esc(p)}" aria-pressed="${on}">${esc(p)}</button>`;
   }).join(''));
   container.querySelectorAll('.notif-chip').forEach(btn => {
     btn.addEventListener('click', () => {
-      btn.classList.toggle('on');
+      const on = !btn.classList.contains('on');
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', String(on));
       const allChips = [...container.querySelectorAll('.notif-chip')];
       const onVals = allChips.filter(c => c.classList.contains('on')).map(c => c.dataset.provider);
       state._notifSettings.providers = onVals.length === providers.length ? [] : onVals;

@@ -325,3 +325,6 @@ time_ranges:
   - { key: "14d", label: "14d" }
   - { key: "30d", label: "30d" }
   - { key: "90d", label: "90d" }
+  # Open-ended "All time" range (optional, at most one): no `seconds`, because
+  # there is no window to measure. The frontend sends no `since` for it.
+  - { key: "max", label: "All" }

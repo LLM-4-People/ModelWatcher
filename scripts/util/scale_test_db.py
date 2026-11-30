@@ -127,138 +127,21 @@ RESULT_COLUMNS = [
 
 RESULT_INSERT_SQL = f"INSERT INTO test_results ({', '.join(RESULT_COLUMNS)}) VALUES ({', '.join(['?'] * len(RESULT_COLUMNS))})"
 
-SCHEMA_SQL = """\
-CREATE TABLE IF NOT EXISTS test_results (
-    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-    model_key               TEXT NOT NULL,
-    provider                TEXT NOT NULL,
-    ts_epoch                REAL NOT NULL,
-    timestamp               TEXT NOT NULL,
-    available               INTEGER NOT NULL,
-    success                 INTEGER NOT NULL,
-    ttft_ms                 REAL,
-    tps                     REAL,
-    itl_reliable            INTEGER DEFAULT 0,
-    tpot_ms                 REAL,
-    total_latency_ms        REAL,
-    token_count             INTEGER,
-    completion_tokens       INTEGER,
-    reasoning_tokens        INTEGER,
-    chunk_token_ratio       REAL,
-    chunk_token_cv          REAL,
-    chunk_token_max         INTEGER,
-    finish_reason           TEXT,
-    stall_count             INTEGER,
-    hiccup_count            INTEGER,
-    raw_max_itl_ms          REAL,
-    raw_median_itl_ms       REAL,
-    raw_avg_itl_ms          REAL,
-    raw_p99_itl_ms          REAL,
-    effective_median_itl_ms  REAL,
-    effective_avg_itl_ms    REAL,
-    effective_p99_itl_ms    REAL,
-    effective_itl_tail_ratio REAL,
-    effective_itl_tail_ratio_estimated INTEGER DEFAULT 0,
-    network_rtt_ms          REAL,
-    thinking_duration_ms    REAL,
-    degraded                INTEGER DEFAULT 0,
-    degraded_reason         TEXT,
-    critical_metrics        TEXT,
-    retry_attempt           INTEGER,
-    retry_total             INTEGER,
-    retry_count             INTEGER,
-    error                   TEXT,
-    error_trace             TEXT,
-    test_type               TEXT DEFAULT 'benchmark',
-    consistency_score       REAL,
-    speed_score             REAL,
-    stall_first_pct         REAL,
-    stall_last_pct          REAL,
-    stall_clusters          INTEGER DEFAULT 0,
-    stall_ratio             REAL,
-    network_jitter_ms       REAL,
-    burst_arrivals          INTEGER,
-    burst_arrival_pct       REAL,
-    shrinkage_factor        REAL,
-    frame_batch_pct          REAL,
-    request_id              TEXT
-);
 
-CREATE INDEX IF NOT EXISTS idx_results_model_ts ON test_results (model_key, ts_epoch DESC);
-CREATE INDEX IF NOT EXISTS idx_results_epoch ON test_results (ts_epoch);
-CREATE INDEX IF NOT EXISTS idx_results_provider_ts ON test_results (provider, ts_epoch DESC);
+def _shared_schema():
+    """The database schema and index end state, owned by the backend package.
 
-CREATE TABLE IF NOT EXISTS model_state (
-    model_key       TEXT PRIMARY KEY,
-    status          TEXT NOT NULL DEFAULT 'unknown',
-    degraded_source TEXT,
-    uptime_pct      REAL,
-    total_tests     INTEGER NOT NULL DEFAULT 0,
-    total_success   INTEGER NOT NULL DEFAULT 0,
-    first_ts_epoch  REAL,
-    reliability_score REAL,
-    trends_json     TEXT,
-    updated_at      REAL
-);
+    The generator used to carry its own copy, which drifted: it still created
+    ``idx_results_model_ts``/``idx_results_provider_ts`` after production
+    stopped, and it was missing every column migration. Importing the owner
+    keeps a generated scale database structurally identical to a real one.
+    """
+    root = project_root()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from backend.db import SCHEMA_SQL, drop_unused_indexes
 
-CREATE TABLE IF NOT EXISTS providers (
-    name            TEXT PRIMARY KEY,
-    api_url         TEXT,
-    page_title      TEXT,
-    logo_path       TEXT,
-    last_fetched_at REAL,
-    extra           TEXT
-);
-
-CREATE TABLE IF NOT EXISTS model_info (
-    model_key       TEXT PRIMARY KEY,
-    provider        TEXT NOT NULL,
-    model_id        TEXT NOT NULL,
-    display_name    TEXT,
-    context_window  INTEGER,
-    output_context  INTEGER,
-    supports_cache  INTEGER,
-    supports_vision INTEGER,
-    supports_tools  INTEGER,
-    supports_structured_output INTEGER,
-    input_price     REAL,
-    output_price    REAL,
-    cache_price     REAL,
-    description     TEXT,
-    modalities      TEXT,
-    tokenizer       TEXT,
-    reasoning_price REAL,
-    image_price     REAL,
-    created         REAL,
-    owner           TEXT,
-    license         TEXT,
-    thinking        TEXT,
-    quantization    TEXT,
-    served_by       TEXT,
-    architecture    TEXT,
-    param_count     TEXT,
-    num_experts     INTEGER,
-    num_experts_per_tok INTEGER,
-    num_shared_experts  INTEGER,
-    moe_intermediate_size INTEGER,
-    last_fetched_at REAL,
-    updated_at      REAL
-);
-
-CREATE INDEX IF NOT EXISTS idx_model_info_provider ON model_info (provider);
-
-CREATE TABLE IF NOT EXISTS push_subscriptions (
-    endpoint        TEXT PRIMARY KEY,
-    p256dh          TEXT NOT NULL,
-    auth            TEXT NOT NULL,
-    client_id       TEXT NOT NULL,
-    prefs           TEXT NOT NULL,
-    created_at      REAL NOT NULL,
-    last_active     REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_push_client ON push_subscriptions (client_id);
-"""
+    return SCHEMA_SQL, drop_unused_indexes
 
 
 def _tuple(d):
@@ -454,7 +337,12 @@ def main(argv=None) -> int:
         print(f"Removed existing {db_file}")
 
     conn = sqlite3.connect(str(db_file))
-    conn.executescript(SCHEMA_SQL)
+    schema_sql, drop_unused_indexes = _shared_schema()
+    conn.executescript(schema_sql)
+    # One owner for the unused-index end state: a generated database must not
+    # carry an index production deliberately drops (it did, and cost 6.8 MiB).
+    drop_unused_indexes(conn)
+    conn.commit()
 
     for p in [
         "PRAGMA journal_mode=WAL",

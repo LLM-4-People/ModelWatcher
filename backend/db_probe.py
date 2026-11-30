@@ -100,12 +100,18 @@ def get_latest_audit_results() -> dict[str, dict]:
 
 
 def delete_old_audit_results(cutoff_epoch: float) -> int:
-    """Delete audit results older than cutoff. Returns count deleted."""
+    """Delete live models' audit results older than cutoff. Returns count deleted.
+
+    Archived models are retained history (db.NOT_ARCHIVED_SQL): the same
+    exemption the test-result retention uses, so archiving preserves the whole
+    record, not only one table.
+    """
     if db._write_conn is None:
         return 0
     with db._write_lock, db._write_transaction():
         return db._execute_write(
-            "DELETE FROM audit_results WHERE ts_epoch < ?", (cutoff_epoch,)
+            f"DELETE FROM audit_results WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL}",
+            (cutoff_epoch,),
         ).rowcount
 
 
@@ -213,12 +219,16 @@ def get_probe_history(model_key: str, limit: int = 20, since: float | None = Non
 
 
 def delete_old_probe_results(cutoff_epoch: float) -> int:
-    """Delete probe results older than cutoff. Returns count deleted."""
+    """Delete live models' probe results older than cutoff. Returns count deleted.
+
+    Archived models keep their probe history too (db.NOT_ARCHIVED_SQL).
+    """
     if db._write_conn is None:
         return 0
     with db._write_lock, db._write_transaction():
         return db._execute_write(
-            "DELETE FROM probe_results WHERE ts_epoch < ?", (cutoff_epoch,)
+            f"DELETE FROM probe_results WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL}",
+            (cutoff_epoch,),
         ).rowcount
 
 

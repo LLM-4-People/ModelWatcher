@@ -510,6 +510,75 @@ def test_successful_benchmarks_require_success(fresh_db):
     assert latest["request_id"] == "older-success"
 
 
+@pytest.mark.parametrize("test_type", ["benchmark", "health"])
+def test_successful_loaders_select_final_rows_only(fresh_db, monkeypatch, test_type):
+    """A retry row must never win the startup success slot.
+
+    Runtime advances ``last_success_test``/``last_success_epoch`` and
+    ``last_health_success_epoch`` from final records only (``record_retry_async``
+    treats a retry as a diagnostic), but the loaders filtered only
+    ``available = 1 AND success = 1``. An available+successful retry newer than
+    the final degraded-but-completed success then became ``last_success_test``
+    after a restart - a slot the running process could never have set. A model
+    whose only success is a retry must not appear at all.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    now = time.time()
+    final_ts = now - 200
+    retry_ts = now - 100
+    seeded = f"Loader::{test_type}-seeded"
+    retry_only = f"Loader::{test_type}-retry-only"
+
+    def row(ts, request_id, *, retry=None, degraded=False):
+        return _record(ts, test_type=test_type, available=True, success=True,
+                       retry_attempt=retry, degraded=degraded,
+                       request_id=request_id)
+
+    # (b) a final degraded-but-completed success, then (a) a newer retry success.
+    db.insert_result(seeded, row(final_ts, "final", degraded=True))
+    db.insert_result(seeded, row(retry_ts, "retry", retry=1))
+    # (c) a model whose only success is a retry.
+    db.insert_result(retry_only, row(retry_ts, "retry-only", retry=1))
+    db.commit()
+
+    loader = (db.load_all_last_successful_benchmarks if test_type == "benchmark"
+              else db.load_all_last_successful_health_results)
+    loaded = loader()
+    assert set(loaded) == {seeded}
+    assert loaded[seeded]["request_id"] == "final"
+    assert loaded[seeded].get("retry_attempt") is None
+    assert loaded[seeded]["ts_epoch"] == pytest.approx(final_ts)
+
+    # The runtime path, same sequence: the final record owns the success slot,
+    # the retry never advances it, and a retry-only model has no slot at all.
+    model_cache[seeded] = make_cache_entry()
+    model_cache[retry_only] = make_cache_entry()
+    try:
+        asyncio.run(db.record_result_async(
+            seeded, row(final_ts, "final", degraded=True), True, model_cache,
+        ))
+        asyncio.run(db.record_retry_async(
+            seeded, row(retry_ts, "retry", retry=1), model_cache,
+        ))
+        asyncio.run(db.record_retry_async(
+            retry_only, row(retry_ts, "retry-only", retry=1), model_cache,
+        ))
+
+        entry = model_cache[seeded]
+        if test_type == "benchmark":
+            assert entry["last_success_test"]["request_id"] == "final"
+            assert entry["last_success_epoch"] == pytest.approx(loaded[seeded]["ts_epoch"])
+            assert model_cache[retry_only]["last_success_test"] is None
+            assert model_cache[retry_only]["last_success_epoch"] is None
+        else:
+            assert entry["last_health_success_epoch"] == pytest.approx(loaded[seeded]["ts_epoch"])
+            assert model_cache[retry_only]["last_health_success_epoch"] is None
+    finally:
+        model_cache.pop(seeded, None)
+        model_cache.pop(retry_only, None)
+
+
 def test_latest_row_tie_breaks_by_newest_id(fresh_db):
     """Equal timestamps resolve to the row inserted last, deterministically."""
     db.insert_result("P::m", _record(1000.0, available=True, success=True,
@@ -546,7 +615,7 @@ def test_recent_history_is_bounded_and_oldest_first(fresh_db):
 
 def _fresh_schema_conn(path):
     conn = sqlite3.connect(str(path))
-    conn.executescript(db._SCHEMA_SQL)
+    conn.executescript(db.SCHEMA_SQL)
     return conn
 
 
@@ -732,10 +801,13 @@ class _PartialExecutemanyConnection:
         raise sqlite3.OperationalError("simulated disk I/O error")
 
 
-def _table_count(path, table):
+def _table_count(path, table, where="", params=()):
+    sql = f"SELECT COUNT(*) FROM {table}"
+    if where:
+        sql += f" WHERE {where}"
     conn = sqlite3.connect(str(path))
     try:
-        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        return conn.execute(sql, params).fetchone()[0]
     finally:
         conn.close()
 
@@ -1017,6 +1089,9 @@ def test_failed_archive_prune_leaves_the_model_unarchived_and_retryable(fresh_db
     permanent.
     """
     reload_config()
+    from backend import state as st
+
+    monkeypatch.setattr(st, "_archived_model_keys", {})
     key = "P::prune-retry"
     now = time.time()
     db.insert_result(key, _record(now - 10))
@@ -1038,12 +1113,165 @@ def test_failed_archive_prune_leaves_the_model_unarchived_and_retryable(fresh_db
 
     assert asyncio.run(db.archive_models({key}, "manual")) == set()
     assert db.load_all_archived() == {}, "a failed prune must leave the model retryable"
+    assert db.is_archiving(key) is False, "a failed prune must release the reservation"
     assert _table_count(fresh_db._db_path, "test_results") == 2
 
     assert asyncio.run(db.archive_models({key}, "manual")) == {key}
     assert db.load_all_archived() == {key: "manual"}
+    assert db.is_archiving(key) is False
     assert _table_count(fresh_db._db_path, "test_results") == 1
     assert len(attempts) == 2
+
+
+def test_archive_reservation_blocks_dispatch_until_the_prune_finishes(fresh_db, monkeypatch):
+    """The reservation is taken before the barrier flush and the prune.
+
+    Pre-fix the busy check ran before the flush and the archived map was only
+    updated at the end, so a model that became due inside the prune window was
+    dispatched; its failing result landed after the prune and survived the
+    archive forever, while the prune's cache sync then disagreed with the DB.
+    """
+    from backend import scheduler
+    from backend import state as st
+
+    reload_config()
+    key = "P::reserve"
+    now = time.time()
+    db.insert_result(key, _record(now - 10))
+    db.insert_result(key, _record(now, available=False, success=False))
+    db.upsert_model_state(key, _state_kwargs("error", 2, 1))
+    db.commit()
+    monkeypatch.setattr(db, "write_batcher", None)
+
+    entered, release = threading.Event(), threading.Event()
+    real_prune = db.prune_trailing_failures
+
+    def gated_prune(keys):
+        entered.set()
+        assert release.wait(10), "test release timed out"
+        return real_prune(keys)
+
+    monkeypatch.setattr(db, "prune_trailing_failures", gated_prune)
+    monkeypatch.setattr(st, "model_registry",
+                        [{"id": key, "provider": "P", "model_id": "reserve", "name": "reserve"}])
+    for name in ("running_tests", "running_health", "running_audit", "running_probe"):
+        monkeypatch.setattr(st, name, set())
+    monkeypatch.setattr(st, "_archived_model_keys", {})
+    model_cache[key] = make_cache_entry(
+        status="error", total_tests=2, total_success=1,
+        first_ts_epoch=now - 10,
+        recent_history=[_record(now - 10), _record(now, available=False, success=False)],
+    )
+
+    async def scenario():
+        task = asyncio.create_task(db.archive_models({key}, "manual"))
+        assert await asyncio.to_thread(entered.wait, 10), "archive never reached the prune"
+        assert db.is_archiving(key) is True
+        # A reservation is not an archive: the projection stays live until the
+        # durable flag exists.
+        assert key not in st._archived_model_keys
+        assert key not in scheduler._iter_undispatched_models()
+        assert key not in scheduler._due_tests("health")
+        # A due list computed before the reservation is also skipped.
+        assert scheduler._dispatch_due([key]) == 0
+        assert key not in st.running_health and key not in st.running_tests
+        release.set()
+        return await task
+
+    try:
+        assert asyncio.run(scenario()) == {key}
+        assert db.is_archiving(key) is False
+        assert db.load_all_archived() == {key: "manual"}
+        assert st._archived_model_keys == {key: "manual"}, \
+            "the projection must be published with the durable flag, before release"
+        assert _table_count(fresh_db._db_path, "test_results") == 1, \
+            "no result may land after the prune for a reserved key"
+        stored = db.get_all_model_states()[key]
+        ce = model_cache[key]
+        assert (ce["total_tests"], ce["status"]) == (stored["total_tests"], stored["status"])
+    finally:
+        release.set()
+        model_cache.pop(key, None)
+
+
+def test_running_test_defers_the_archive_and_survives_the_barrier(fresh_db, monkeypatch):
+    """A test in flight when the archive starts is deferred, not pruned under.
+
+    Pre-fix the barrier flush came first and the busy check second: a result
+    recorded during the flush for a key already in ``running_*`` was persisted,
+    the prune then ran over it, and the archive flag was set anyway (or the
+    cache sync raced the buffered write). The reservation subtracts every
+    running key synchronously, so that key is deferred before the flush while
+    the other candidates still archive normally.
+    """
+    from backend import state as st
+
+    reload_config()
+    busy, steady = "P::busy", "P::steady"
+    now = time.time()
+    for key in (busy, steady):
+        db.insert_result(key, _record(now - 120))
+        db.insert_result(key, _record(now - 60, available=False, success=False))
+        db.upsert_model_state(key, _state_kwargs("error", 2, 1))
+    db.commit()
+
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=100)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+    real_flush = db.WriteBatcher._flush_batch.__get__(batcher, db.WriteBatcher)
+    entered, release = threading.Event(), threading.Event()
+
+    def gated_flush(batch):
+        entered.set()
+        assert release.wait(10), "test release timed out"
+        return real_flush(batch)
+
+    batcher._flush_batch = gated_flush
+    monkeypatch.setattr(st, "running_health", {busy})
+    monkeypatch.setattr(st, "_archived_model_keys", {})
+    for key in (busy, steady):
+        model_cache[key] = make_cache_entry(
+            status="error", total_tests=2, total_success=1, first_ts_epoch=now - 120,
+            recent_history=[_record(now - 120), _record(now - 60, available=False, success=False)],
+        )
+
+    async def scenario():
+        # A result the in-flight steady model already recorded, still buffered
+        # when the archive starts: the barrier flush has something to deliver.
+        await db.record_result_async(
+            steady, _record(now - 30, test_type="health", available=False, success=False),
+            False, model_cache)
+        task = asyncio.create_task(db.archive_models({busy, steady}, "manual"))
+        assert await asyncio.to_thread(entered.wait, 10), "barrier flush never entered"
+        # The busy test completes during the barrier flush.
+        await db.record_result_async(
+            busy, _record(now - 30, test_type="health", available=False, success=False),
+            False, model_cache)
+        st.running_health.discard(busy)
+        release.set()
+        archived = await task
+        await batcher.flush()
+        return archived
+
+    try:
+        assert asyncio.run(scenario()) == {steady}, "the running key must be deferred"
+        assert db.load_all_archived() == {steady: "manual"}
+        assert st._archived_model_keys == {steady: "manual"}, \
+            "only the archived candidate is published"
+        assert db.is_archiving(busy) is False and db.is_archiving(steady) is False
+        assert _table_count(fresh_db._db_path, "test_results", "model_key = ?", (busy,)) == 3, \
+            "the deferred model keeps every result (it is not archived)"
+        assert _table_count(fresh_db._db_path, "test_results", "model_key = ?", (steady,)) == 1, \
+            "the archived candidate's trailing failures are pruned"
+        stored = db.get_all_model_states()
+        for key in (busy, steady):
+            ce = model_cache[key]
+            assert (ce["total_tests"], ce["status"]) == (
+                stored[key]["total_tests"], stored[key]["status"]), key
+        assert model_cache[busy]["total_tests"] == 3
+    finally:
+        release.set()
+        for key in (busy, steady):
+            model_cache.pop(key, None)
 
 
 # ── Startup bulk-load shape ────────────────────────────────────────────────
@@ -1137,7 +1365,7 @@ def test_recent_history_row_shape_satisfies_every_consumer(fresh_db):
     finals = bench_only(rows)
     assert [r.get("request_id") for r in finals] == [f"fin{i}" for i in range(8)]
     assert compute_trends(finals)["tps"]["direction"] == "improving"
-    assert range_scores(finals, uptime_pct=100.0)["consistency"] == 83.5
+    assert range_scores(finals, reliability_records=finals)["consistency"] == 83.5
 
     entry = make_cache_entry(recent_history=rows, _scores_version=1)
     buckets = cached_card_buckets(entry)
@@ -1274,6 +1502,90 @@ def test_retry_as_first_record_persists_a_real_first_ts(fresh_db, monkeypatch):
         assert model_cache[key]["first_ts_epoch"] == pytest.approx(ts)
     finally:
         model_cache.pop(key, None)
+
+
+def test_recreated_cache_entry_adopts_the_durable_state(fresh_db, monkeypatch):
+    """A mid-process re-created entry must not freeze at write_seq 0.
+
+    ``_seed_write_seq`` consumes the startup snapshot once; an entry created
+    later (cache cleanup, reload, fixture) starts at 0 while its model_state row
+    can be far ahead. Restoring only the sequence would let the write through
+    but stamp the row with the recreated entry's lifetime counters (0 + 1) and
+    status ("unknown"), shrinking the recorded totals and losing the outage the
+    transition is measured from. The entry adopts the durable projection, and a
+    genuinely new model still starts at 0 and writes normally.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    now = time.time()
+    key = "Durability::recreated"
+    since = now - 3600
+    model_cache.pop(key, None)
+    with db._write_lock, db._write_transaction():
+        db._write_conn.execute(
+            "INSERT OR REPLACE INTO model_state (model_key, status, degraded_source, "
+            "degraded_since, uptime_pct, total_tests, total_success, first_ts_epoch, "
+            "archived, write_seq, updated_at) "
+            "VALUES (?, 'degraded', 'benchmark', ?, 96.0, 100, 100, ?, 0, 100, ?)",
+            (key, since, now - 10 * 86400, now),
+        )
+    db.commit()
+    try:
+        persisted = db.get_persisted_state(key)
+        assert persisted["write_seq"] == 100
+        model_cache[key] = make_cache_entry()  # re-created: no _write_seq
+        # A clean health success cannot clear benchmark-owned degradation, so the
+        # seeded previous status is what keeps the model degraded and grounded.
+        asyncio.run(db.record_result_async(
+            key, _record(now, test_type="health", available=True, success=True),
+            True, model_cache,
+        ))
+
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            stored = conn.execute(
+                "SELECT status, degraded_source, degraded_since, total_tests, "
+                "total_success, write_seq, first_ts_epoch "
+                "FROM model_state WHERE model_key = ?", (key,),
+            ).fetchone()
+            rows = conn.execute(
+                "SELECT COUNT(*) FROM test_results WHERE model_key = ?", (key,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert rows == 1
+        assert model_cache[key]["_write_seq"] == 101
+        assert stored[5] == 101, "the state update was rejected by the ordering guard"
+        assert stored[0] == model_cache[key]["status"] == "degraded"
+        assert stored[1] == "benchmark"
+        assert stored[2] == since
+        assert (stored[3], stored[4]) == (
+            model_cache[key]["total_tests"], model_cache[key]["total_success"],
+        ) == (101, 101), "lifetime counters shrank to the recreated entry's count"
+        assert stored[6] == pytest.approx(now - 10 * 86400, abs=2)
+
+        # A genuinely new model has no durable row: it starts at 0, the read
+        # returns nothing, and the first write lands normally.
+        fresh = "Durability::brand-new"
+        model_cache.pop(fresh, None)
+        assert db.get_persisted_state(fresh) is None
+        model_cache[fresh] = make_cache_entry()
+        asyncio.run(db.record_result_async(
+            fresh, _record(now, available=True, success=True), True, model_cache,
+        ))
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            fresh_row = conn.execute(
+                "SELECT status, total_tests, total_success, write_seq FROM model_state "
+                "WHERE model_key = ?", (fresh,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert fresh_row == ("online", 1, 1, 1)
+        assert model_cache[fresh]["_write_seq"] == 1
+    finally:
+        model_cache.pop(key, None)
+        model_cache.pop("Durability::brand-new", None)
 
 
 def test_legacy_zero_first_ts_is_repaired_and_reloads_ranges(fresh_db):
@@ -1886,3 +2198,150 @@ def test_sql_cell_index_snaps_like_the_ram_grid(fresh_db):
             (width, width, key),
         ).fetchone()[0]
     assert old_cell == ram_ts - width
+
+
+# ── legacy seq-0 durability ─────────────────────────────────────────────────
+
+
+def test_seq_zero_durable_row_is_still_adopted(fresh_db, monkeypatch):
+    """A pre-v36 ``write_seq = 0`` row is durable, not absent.
+
+    The seeding guard used to require a positive durable sequence, so a model
+    whose row predates migration v36 was recreated at 0/0, "unknown", and no
+    outage start - then the first write stamped those values over 750 recorded
+    tests. The row owns the counters, status, degradation and start; only the
+    sequence starts at 1 because 0 is the migration default, not a number that
+    ever described a write.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    now = time.time()
+    key = "Durability::seq-zero"
+    since = now - 3600
+    model_cache.pop(key, None)
+    with db._write_lock, db._write_transaction():
+        db._write_conn.execute(
+            "INSERT OR REPLACE INTO model_state (model_key, status, degraded_source, "
+            "degraded_since, uptime_pct, total_tests, total_success, first_ts_epoch, "
+            "archived, write_seq, updated_at) "
+            "VALUES (?, 'degraded', 'benchmark', ?, 97.5, 750, 700, ?, 0, 0, ?)",
+            (key, since, now - 10 * 86400, now),
+        )
+    db.commit()
+    try:
+        model_cache[key] = make_cache_entry()  # re-created: no _write_seq
+        asyncio.run(db.record_result_async(
+            key, _record(now, test_type="health", available=True, success=True),
+            True, model_cache,
+        ))
+
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            stored = conn.execute(
+                "SELECT status, degraded_source, degraded_since, total_tests, "
+                "total_success, write_seq, first_ts_epoch "
+                "FROM model_state WHERE model_key = ?", (key,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert stored[0] == model_cache[key]["status"] == "degraded"
+        assert stored[1] == "benchmark"
+        assert stored[2] == pytest.approx(since)
+        assert (stored[3], stored[4]) == (751, 701)
+        assert (model_cache[key]["total_tests"], model_cache[key]["total_success"]) == (751, 701)
+        assert stored[5] == model_cache[key]["_write_seq"] == 1, (
+            "a seq-0 row must advance to 1, not stay at the migration default"
+        )
+        assert stored[6] == pytest.approx(now - 10 * 86400, abs=2)
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── NULL-safe archived retention ────────────────────────────────────────────
+
+
+def test_null_archived_key_cannot_disable_all_retention(fresh_db):
+    """``NOT IN`` is NULL-sensitive: one NULL archived key nulls the predicate.
+
+    A ``model_state`` row with ``model_key IS NULL`` and ``archived = 1`` (a
+    pre-v36 row that an old migration left behind) made
+    ``model_key NOT IN (SELECT model_key ...)`` evaluate to NULL for every row,
+    so no live row was ever purged again. Excluding NULL keys from the subquery
+    makes the same predicate total, and the test/audit/probe purges all share
+    it.
+    """
+    import inspect
+
+    from backend import db_probe
+
+    reload_config()
+    now = time.time()
+    live, archived = "Retention::live", "Retention::archived"
+    day = 86400.0
+    for key, ages in ((live, (200, 10)), (archived, (200, 100))):
+        for age in ages:
+            db.insert_result(key, _record(now - age * day))
+        state = _state_kwargs(total_tests=len(ages), total_success=len(ages))
+        state["first_ts_epoch"] = min(now - age * day for age in ages)
+        db.upsert_model_state(key, state)
+        db_probe.insert_audit_result(key, {
+            "ts_epoch": now - 200 * day, "passed": 1, "total": 1,
+            "pass_rate": 1.0, "success": True, "duration_ms": 5, "error": None,
+        })
+        db_probe.insert_probe_result(key, {
+            "ts_epoch": now - 200 * day, "provider": "P",
+            "success": True, "duration_ms": 5,
+        })
+    db.commit()
+    db.set_archived({archived}, True, "manual")
+    with db._write_lock, db._write_transaction():
+        db._write_conn.execute(
+            "INSERT INTO model_state (model_key, archived, write_seq) VALUES (NULL, 1, 0)"
+        )
+    db.commit()
+
+    cutoff = now - 90 * day
+    plan = None
+    with db._ReadConn() as conn:
+        plan = " ".join(
+            str(r[3]) for r in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM test_results "
+                f"WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL}", (cutoff,),
+            ).fetchall()
+        )
+    assert "idx_results_epoch" in plan, plan
+
+    assert db.delete_old_results(cutoff) == 1
+    assert db_probe.delete_old_audit_results(cutoff) == 1
+    assert db_probe.delete_old_probe_results(cutoff) == 1
+
+    with db._ReadConn() as conn:
+        ages = {
+            key: sorted(
+                round((now - r["ts_epoch"]) / day) for r in conn.execute(
+                    "SELECT ts_epoch FROM test_results WHERE model_key = ?", (key,),
+                ).fetchall()
+            )
+            for key in (live, archived)
+        }
+        audit = conn.execute(
+            "SELECT COUNT(*) FROM audit_results WHERE model_key = ?", (archived,)
+        ).fetchone()[0]
+        probe = conn.execute(
+            "SELECT COUNT(*) FROM probe_results WHERE model_key = ?", (archived,)
+        ).fetchone()[0]
+        start = conn.execute(
+            "SELECT first_ts_epoch FROM model_state WHERE model_key = ?", (live,)
+        ).fetchone()[0]
+    assert ages == {live: [10.0], archived: [100.0, 200.0]}
+    assert (audit, probe) == (1, 1), "archived retention covers every per-model table"
+    assert start == pytest.approx(now - 10 * day, abs=2)
+
+    # One owner: all three age purges read the same predicate.
+    assert "model_key IS NOT NULL" in db.NOT_ARCHIVED_SQL
+    for fn in (
+        db.delete_old_results,
+        db_probe.delete_old_audit_results,
+        db_probe.delete_old_probe_results,
+    ):
+        assert "NOT_ARCHIVED_SQL" in inspect.getsource(fn)

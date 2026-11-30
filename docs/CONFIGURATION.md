@@ -125,7 +125,7 @@ Probes detect: vision, tools, structured output, cache support, and thinking/rea
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `retention_days` | int | (required) | Days of test results to retain in SQLite (older deleted by `cleanup_interval`). |
+| `retention_days` | int | (required) | Days of live-model test results to retain in SQLite (older deleted by `cleanup_interval`). Archived models are exempt; see [Eligible ranges](#eligible-ranges). |
 | `uptime_window` | int | (required) | Uptime calculation window in seconds. |
 | `recent_history` | duration | (required) | Duration of recent history kept in memory (e.g. `2d`, `2h`, `1w`). Cap is dynamically computed. |
 | `min_data_points_score` | int | (required) | Minimum data points needed to compute composite scores. |
@@ -219,11 +219,11 @@ Archived models stop being tested but remain visible in the UI. Auto-archived mo
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_per_client` | int | `5` | Max stored subscriptions per `client_id`. Older rows are trimmed on subscribe, in the same transaction. |
-| `max_total` | int | `1000` | Max stored subscriptions across all clients. |
-| `retention_days` | int | `30` | Rows with `last_active` older than this are purged by the periodic cleanup and at startup. When the table is full, only rows this stale are evicted to admit a new subscriber; if none are, the subscribe is rejected with 503. |
-| `dispatch_concurrency` | int | `8` | Parallel outbound push calls per notification. |
-| `dispatch_timeout` | number | `20` | Overall time budget (seconds) for one notification's push fan-out. Unfinished sends are cancelled and a warning logs sent/skipped/failed counts. |
+| `max_per_client` | int | (required) | Max stored subscriptions per `client_id`. Older rows are trimmed on subscribe, in the same transaction. |
+| `max_total` | int | (required) | Max stored subscriptions across all clients. |
+| `retention_days` | int | (required) | Rows with `last_active` older than this are purged by the periodic cleanup and at startup. When the table is full, only rows this stale are evicted to admit a new subscriber; if none are, the subscribe is rejected with 503. |
+| `dispatch_concurrency` | int | (required) | Parallel outbound push calls per notification. |
+| `dispatch_timeout` | number | (required) | Overall time budget (seconds) for one notification's push fan-out. Unfinished sends are cancelled and a warning logs sent/skipped/failed counts. |
 
 #### `notifications.webhooks`
 
@@ -324,14 +324,20 @@ A list of time range definitions for modal chart views. The client uses these fo
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `key` | duration | Duration identifier (e.g. `"12h"`, `"7d"`, `"30d"`) |
-| `label` | string | Display text shown on range pills |
+| `key` | duration or `"max"` | Duration identifier (e.g. `"12h"`, `"7d"`, `"30d"`), or the open-ended `"max"` range (optional, at most one) |
+| `label` | string | Display text shown on range pills (e.g. `"All"`) |
 | `default_chart` | bool | Initial chart range on desktop screens; exactly one entry must set it |
 | `default_chart_mobile` | bool | Initial chart range on mobile screens; exactly one entry must set it |
 | `default_history` | bool | Initial history-table range on desktop screens; exactly one entry must set it |
 | `default_history_mobile` | bool | Initial history-table range on mobile screens; exactly one entry must set it |
 
-`seconds` is auto-computed from `key` by `config.py`.
+For a duration entry `seconds` is auto-computed from `key` by the loader (`config.py`, through `config_validation.parse_duration()`). The
+open-ended range uses the literal key `"max"` (conventionally labelled `"All"`):
+its `seconds` must be absent or `null` because there is no window to measure,
+and the frontend sends no `since` for it. A positive `seconds` on the `max`
+entry is rejected, and a second `max` entry is rejected. It is an optional
+addition to the list - a configuration without it keeps working - and it may
+own a `default_*` flag like any other entry.
 
 The four `default_*` flags are optional per entry, but **exactly one entry must set each flag**: zero owners or more than one owner is a startup/hot-reload configuration error, and a non-boolean value (for example a quoted `"true"`) is rejected. `config.py` resolves the owners once into `c.time_range_defaults` (`{"chart": key, "chart_mobile": key, "history": key, "history_mobile": key}`), which `/api/config` ships as `time_range_defaults`; the frontend reads its initial chart and history ranges from that field and never hardcodes a range key.
 
@@ -344,20 +350,26 @@ time_ranges:
   - { key: "7d", label: "7d", default_chart: true }
   - { key: "14d", label: "14d" }
   - { key: "30d", label: "30d" }
+  - { key: "max", label: "All" }
 ```
 
 #### Eligible ranges
 
 A configured range only lights up for **charts** when it is usable for that model. A range is eligible when **all** of these hold:
 
+- A benchmark exists for the model (a model with no benchmark has no chart range at all).
+- The range window reaches the most recent benchmark (`now - last benchmark < range duration`).
 - Its duration is at least **4× `testing.benchmark.interval`** — below that a pill holds too few benchmark samples to resolve anything.
 - The model's data spans the full range (`now - first result >= range duration`).
-- The range window reaches the most recent benchmark (`now - last benchmark < range duration`).
 - For ranges inside `metrics.recent_history`, at least 2 benchmark records fall in the window.
 
-Eligibility is evaluated per model, so different models can show different pills. With the example `testing.benchmark.interval: 7200` (2 h), the minimum eligible range is `8h`; a `4h` entry could never activate. Keep every configured range within `metrics.retention_days`, since older data is purged and the span test will fail — with `retention_days: 90`, a `90d` range can never be fully spanned.
+Eligibility is evaluated per model, so different models can show different pills. With the example `testing.benchmark.interval: 7200` (2 h), the minimum eligible range is `8h`; a `4h` entry could never activate. Keep every configured range within `metrics.retention_days`, since older data is purged and the span test will fail — with `retention_days: 90`, a `90d` range can never be fully spanned for a live model.
 
-**History tables use a different rule.** The chart floor exists because a plot needs several points; a history table needs only a window that contains records. The server therefore ships a second list (`history_ranges`) where a range is eligible when the model's data spans the range and its latest activity (benchmark **or** health check) falls inside the window — no 4× interval floor and no two-sample requirement. This is what lets `default_history_mobile: 4h` take effect even when `testing.benchmark.interval` is 4 h or longer. The modal selects the configured history default from `history_ranges` and the chart default from `available_ranges`.
+The server appends the semantic key `"max"` to the end of both lists whenever the model has data (and, for charts, a benchmark), even when this configuration does not name a `max` entry. That is what keeps an old or archived model's All-time view reachable.
+
+**History tables use a different rule.** The chart floor exists because a plot needs several points; a history table needs only a window that contains records. The server therefore ships a second list (`history_ranges`) where a range is eligible when the model has data and its latest activity (benchmark **or** health check) falls inside the window — no 4× interval floor, no data-span test, and one row is enough. This is what lets `default_history_mobile: 4h` take effect even when `testing.benchmark.interval` is 4 h or longer, and what makes a saved or default range resolvable for a model that has only one recent check. The modal selects the configured history default from `history_ranges` and the chart default from `available_ranges`.
+
+**Retention exempts archived models.** `metrics.retention_days` purges only live models' rows; archived models keep their test, audit, and probe history (see `auto_archive`). A live model whose last row is purged loses its `first_ts_epoch` rather than advertising ranges for data that no longer exists.
 
 ---
 
@@ -430,7 +442,7 @@ providers:
 
 Defines automated compliance test suites that run against monitored LLM endpoints. Currently, the only compatible suite is [SynBad](https://github.com/synthetic-lab/synbad). The suite system is designed to be extensible - additional suite providers will be added in the future.
 
-**The file is optional, but not forgiving.** Only a *missing* `audits.yaml` disables auditing (`audit_enabled: false`, `audit_interval: null`, no suites) without an error. A file that exists must validate: an empty file or an explicit `audit: null` means "not configured", but a malformed document, a non-empty root without an `audit` key, or any invalid field raises a `ValueError` naming the file and path. That fails startup before any config is mutated; on a hot reload the previous config stays in force and the watcher exits with `FATAL: invalid config`.
+**The file is optional, but not forgiving.** Only a *missing* `audits.yaml` disables auditing (`audit_enabled: false`, `audit_interval: null`, no suites) without an error. A file that exists must validate: an empty file or an explicit `audit: null` means "not configured", but a malformed document, a non-empty root without an `audit` key, or any invalid field raises a `ValueError` naming the file and path. That fails startup before any config is mutated. On a hot reload the previous config is **not** partially applied: the watcher logs the validation error and the process exits with `FATAL: invalid config`. See [Required config keys and hot reload](DEPLOYMENT.md#required-config-keys-and-hot-reload).
 
 ### Top-level fields
 
@@ -438,7 +450,7 @@ Defines automated compliance test suites that run against monitored LLM endpoint
 |-------|----------|------|-------------|
 | `enabled` | yes | bool | Master toggle for audit tests |
 | `interval` | yes | int | How often to run audit tests, in integer seconds (validated as an integer >= 60; duration strings such as `6h` are not accepted here) |
-| `suites` | yes | object | Dict of suite configurations (keyed by suite name) |
+| `suites` | yes when `enabled` is true | object | Dict of suite configurations (keyed by suite name). An enabled audit must name at least one suite whose `enabled` is `true`; an empty dict or an all-disabled set is rejected. With `enabled: false`, `suites` may be omitted. |
 
 ### Suite fields
 
@@ -538,6 +550,6 @@ Names must match the `${VAR_NAME}` references in your `models.yaml`. These are e
 - **`testing.timeout` is shared** - Used by benchmark, health, audit, and probe tests. Audit tests have no per-audit timeout field.
 - **`metrics.uptime_window` and `recent_history`** - `uptime_window` (seconds) is the rolling window for uptime percentage. `recent_history` (duration) is the in-memory history cap, dynamically sized to cover both test intervals with a 1.2x buffer.
 - **`stalls.visible_threshold_ms` feeds `c.stall_visible_ms`** - Used in `compute_stream_metrics()` for ITL classification, jitter-adjusted at runtime.
-- **`time_ranges` is a list (not a mapping)** - Unlike other config sections which are mappings, `time_ranges` is a non-empty list of `{key, label}` objects, optionally carrying one `default_*` flag each; each of the four flags must be set by exactly one entry.
-- **`reset_epoch` is stripped in-place** - When `reset_epoch: true` is set in `models.yaml`, `config.py` rewrites the file to remove the line after processing. This requires write access to `config/` (the `:rw` volume mount in the compose file).
+- **`time_ranges` is a list (not a mapping)** - Unlike other config sections which are mappings, `time_ranges` is a non-empty list of `{key, label}` objects, optionally carrying one `default_*` flag each; each of the four flags must be set by exactly one entry. At most one entry may use the open-ended `max` key (with `seconds: null`), which is optional.
+- **`reset_epoch` is stripped in-place** - When `reset_epoch: true` is set in the loaded `models.yaml` (`MW_MODELS_YAML` when set, otherwise `config/models.yaml`), `config.py` rewrites that same file to remove the line after processing. This requires write access to it (the `:rw` volume mount in the compose file).
 - **Environment variables are resolved at config load time** - `${VAR_NAME}` references in `models.yaml` are replaced with `os.environ.get(VAR_NAME)` when the config is loaded. If a variable is not set, the literal `${...}` string is kept (the provider will fail with an auth error). Changing env vars requires recreating the Docker container; changing config YAMLs hot-reloads.

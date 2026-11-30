@@ -2,7 +2,7 @@
 
 Each migration is a numbered step that runs exactly once. The
 ``schema_migrations`` table records applied versions. On a fresh
-database the full schema (``db._SCHEMA_SQL``) already contains all
+database the full schema (``db.SCHEMA_SQL``) already contains all
 current columns, so the probe-based column helpers silently skip the
 ALTERs - only the version record is inserted.
 
@@ -16,7 +16,7 @@ migration first ran.
 To add a new migration:
     1. Append a ``(version, name, callable)`` entry to ``_MIGRATIONS``.
     2. If the migration adds columns, also add them to
-       ``db._SCHEMA_SQL`` (for fresh-DB creation) and
+       ``db.SCHEMA_SQL`` (for fresh-DB creation) and
        ``db._RESULT_COLUMNS`` (for test_results INSERT) as needed.
     3. That's it - ``run_migrations()`` picks it up automatically.
     4. Migrations must not call ``conn.commit()``; ``run_migrations()``
@@ -637,6 +637,31 @@ def _migration_degraded_since(conn: sqlite3.Connection):
                      [("degraded_since", "REAL")])
 
 
+def _migration_write_seq(conn: sqlite3.Connection):
+    """Add the monotonic per-model writer sequence to model_state.
+
+    ``upsert_model_state`` uses it to reject a stale snapshot that commits after
+    a newer one (the batcher's capacity fallback used to invert that order).
+    Existing rows start at 0; the cache seeds from the stored value at startup.
+    The ALTER raises if it cannot be applied, which fails ``db.init`` loudly
+    instead of running without the guard.
+    """
+    _migrate_columns(conn, "model_state",
+                     [("write_seq", "INTEGER NOT NULL DEFAULT 0")])
+
+
+def _migration_drop_unused_indexes_final(conn: sqlite3.Connection):
+    """Drop every index the query plans never choose.
+
+    The shared end-state set lives in ``db.UNUSED_INDEXES`` (also enforced on
+    every boot by ``db.init``); this ledger entry records the drop so an older
+    database converges even if a later boot is skipped.
+    """
+    from backend import db as db_module
+
+    db_module.drop_unused_indexes(conn)
+
+
 def _migration_prune_archived_trailing(conn: sqlite3.Connection):
     """One-shot: prune trailing failed test_results for already-archived models.
 
@@ -742,11 +767,13 @@ _MIGRATIONS: list[tuple[int, str, object]] = [
     (31, "archived_by",                 _migration_archived_by),
     (32, "query_indexes",               _migration_query_indexes),
     (33, "drop_unused_indexes",         _migration_drop_unused_indexes),
-    # v33 was shipped while _SCHEMA_SQL still created the index on the next
+    # v33 was shipped while SCHEMA_SQL still created the index on the next
     # boot, so a database that recorded v33 can carry the index again. This
     # re-asserts the end state for those databases; it is idempotent.
     (34, "drop_unused_indexes_again",   _migration_drop_unused_indexes),
     (35, "degraded_since",              _migration_degraded_since),
+    (36, "write_seq",                   _migration_write_seq),
+    (37, "drop_unused_indexes_final",   _migration_drop_unused_indexes_final),
 ]
 
 _LATEST_VERSION = _MIGRATIONS[-1][0]
@@ -755,7 +782,7 @@ _LATEST_VERSION = _MIGRATIONS[-1][0]
 def run_migrations(conn: sqlite3.Connection):
     """Run all pending schema migrations in version order.
 
-    Called from db.init() on the setup connection after _SCHEMA_SQL has
+    Called from db.init() on the setup connection after SCHEMA_SQL has
     executed, so all tables/indexes exist (possibly without all columns
     on upgraded databases). Each migration and its schema_migrations row run
     in one BEGIN IMMEDIATE transaction: a crash can never apply the DML

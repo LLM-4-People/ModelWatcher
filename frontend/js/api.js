@@ -139,16 +139,20 @@ const _inFlightMetrics = new Map();
 
 export function fetchProviderMetrics(providerNames, options) {
   if (state._backendDown || !providerNames.length) return Promise.resolve(null);
-  const dp = options?.detailProviders !== undefined ? `&detail_providers=${options.detailProviders.join(',')}` : '';
-  const cb = options?.cardBuckets ? '&card_buckets=1' : '';
-  const params = `?providers=${providerNames.join(',')}${dp}${cb}`;
-  const existing = _inFlightMetrics.get(params);
+  // Provider names are user config, not a URL grammar: `&`, `#`, `+` and `%`
+  // must be percent-encoded or the query truncates (`A&B` sends `providers=A`
+  // and an extra `B` parameter) and every poll for that provider is wrong.
+  const params = new URLSearchParams({ providers: providerNames.join(',') });
+  if (options?.detailProviders !== undefined) params.set('detail_providers', options.detailProviders.join(','));
+  if (options?.cardBuckets) params.set('card_buckets', '1');
+  const qs = params.toString();
+  const existing = _inFlightMetrics.get(qs);
   if (existing) return existing;
-  const url = `/api/metrics${params}`;
+  const url = `/api/metrics?${qs}`;
   const promise = (async () => {
     try {
       const headers = {};
-      const etagKey = '/api/metrics' + params;
+      const etagKey = `/api/metrics?${qs}`;
       if (_etags[etagKey]) headers['If-None-Match'] = _etags[etagKey];
       const res = await fetch(url, { headers });
       const etag = res.headers.get('ETag');
@@ -162,10 +166,10 @@ export function fetchProviderMetrics(providerNames, options) {
       _onApiResult(false);
       return null;
     } finally {
-      _inFlightMetrics.delete(params);
+      _inFlightMetrics.delete(qs);
     }
   })();
-  _inFlightMetrics.set(params, promise);
+  _inFlightMetrics.set(qs, promise);
   return promise;
 }
 

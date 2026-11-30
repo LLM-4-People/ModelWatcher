@@ -16,6 +16,7 @@ import concurrent.futures
 import functools
 import hashlib
 import os
+import threading
 import time
 from datetime import UTC, datetime
 from urllib.parse import urlparse
@@ -113,6 +114,19 @@ def validate_push_endpoint(endpoint: str) -> str | None:
     host = parsed.hostname
     if not host:
         return "Invalid push endpoint origin"
+    try:
+        port = parsed.port
+    except ValueError:
+        # A malformed authority (``host:``, ``host:-1``) is undeliverable; the
+        # old check never read the port, so it was stored and failed forever.
+        log.debug("Push endpoint port invalid: %s", sub_hash(endpoint))
+        return "Invalid endpoint port"
+    if port is not None and not 1 <= port <= 65535:
+        return "Invalid endpoint port"
+    # urlparse reports an empty port (``host:``) as None, indistinguishable
+    # from no port at all, so the empty authority suffix is rejected here.
+    if parsed.netloc.rpartition("@")[2].endswith(":"):
+        return "Invalid endpoint port"
     host = host.lower()
     if host in VALID_PUSH_HOSTS:
         return None
@@ -342,62 +356,88 @@ def invalidate_push_subs_cache():
 # thread pool per notification and its non-daemon workers were joined at
 # interpreter exit, so a hung 30 s webpush call outlived db.close(). The pool is
 # rebuilt only when notifications.push.dispatch_concurrency changes.
-_push_executor: concurrent.futures.ThreadPoolExecutor | None = None
-_push_executor_workers = 0
-
+#
 # The outer call (one notification) is blocking: `_send_push_sync` waits for its
 # fan-out under the dispatch budget. Running it on the default executor occupied
 # a worker reserved for DB writes and metrics builds for the whole budget, and
 # `run_test` held the provider gate until it returned. A dedicated pool keeps
-# that wait off the shared pool; it is a SECOND pool because the inner
-# `_push_executor` does the deliveries - hosting the outer wait there would
-# deadlock as soon as dispatch_concurrency is 1.
-_dispatch_executor: concurrent.futures.ThreadPoolExecutor | None = None
-_dispatch_executor_workers = 0
+# that wait off the shared pool; it is a SECOND pool because the inner delivery
+# pool does the sends - hosting the outer wait there would deadlock as soon as
+# dispatch_concurrency is 1.
+class _PushPools:
+    """Owns both push pools and every submission to them.
+
+    A rebuild (configured concurrency changed) creates the new pool first,
+    swaps the pointer under one lock, and retires the previous pool with
+    ``cancel_futures=False`` so its queued work drains. Callers never hold a
+    ``ThreadPoolExecutor``: every submission goes through this holder under the
+    same lock, so a live fan-out can neither be handed a shut-down executor nor
+    have its queued deliveries cancelled by an unrelated notification.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pools: dict[str, tuple[concurrent.futures.ThreadPoolExecutor | None, int]] = {
+            "delivery": (None, 0),
+            "dispatch": (None, 0),
+        }
+
+    @staticmethod
+    def _workers() -> int:
+        return max(1, int(c.notif_push_dispatch_concurrency))
+
+    def _pool_locked(self, kind: str, workers: int) -> concurrent.futures.ThreadPoolExecutor:
+        pool, current = self._pools[kind]
+        if pool is not None and current == workers:
+            return pool
+        prefix = "push" if kind == "delivery" else "push-dispatch"
+        new_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix=prefix)
+        self._pools[kind] = (new_pool, workers)
+        if pool is not None:
+            # Retire, do not cancel: the previous pool's queued deliveries
+            # belong to fan-outs already in flight and must still run.
+            pool.shutdown(wait=False, cancel_futures=False)
+        return new_pool
+
+    def submit(self, fn, *args, **kwargs) -> concurrent.futures.Future:
+        """Submit one delivery to the (possibly rebuilt) delivery pool."""
+        workers = self._workers()
+        with self._lock:
+            return self._pool_locked("delivery", workers).submit(fn, *args, **kwargs)
+
+    def run_in_executor(self, loop, fn, *args) -> asyncio.Future:
+        """Submit one notification dispatch to the dedicated dispatch pool.
+
+        ``loop.run_in_executor`` submits synchronously, so doing it under the
+        lock orders the submission with a concurrent rebuild: the work lands on
+        a pool that is either the new one or an old one that keeps draining.
+        """
+        workers = self._workers()
+        with self._lock:
+            return loop.run_in_executor(self._pool_locked("dispatch", workers), fn, *args)
+
+    def shutdown(self) -> None:
+        """Cancel queued work and drop both pools (process shutdown only)."""
+        with self._lock:
+            pools = [pool for pool, _ in self._pools.values() if pool is not None]
+            for kind in self._pools:
+                self._pools[kind] = (None, 0)
+        for pool in pools:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
-def _push_executor_for(workers: int) -> concurrent.futures.ThreadPoolExecutor:
-    """Return the shared push executor, rebuilding it if the configured size changed."""
-    global _push_executor, _push_executor_workers
-    if _push_executor is None or _push_executor_workers != workers:
-        if _push_executor is not None:
-            _push_executor.shutdown(wait=False, cancel_futures=True)
-        _push_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix="push")
-        _push_executor_workers = workers
-    return _push_executor
-
-
-def _dispatch_executor_for(workers: int) -> concurrent.futures.ThreadPoolExecutor:
-    """Return the dedicated notification-dispatch pool (never the default one)."""
-    global _dispatch_executor, _dispatch_executor_workers
-    if _dispatch_executor is None or _dispatch_executor_workers != workers:
-        if _dispatch_executor is not None:
-            _dispatch_executor.shutdown(wait=False, cancel_futures=True)
-        _dispatch_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix="push-dispatch")
-        _dispatch_executor_workers = workers
-    return _dispatch_executor
+_push_pools = _PushPools()
 
 
 def shutdown_push_executor() -> None:
     """Cancel queued work and drop both push pools.
 
-    Called from app shutdown before db.close(). ``wait=False`` keeps shutdown
-    bounded; in-flight sends are already bounded by the webpush timeout.
+    Called from app shutdown before db.close(). This is the only intentional
+    cancel path; ``wait=False`` keeps shutdown bounded, and in-flight sends are
+    already bounded by the webpush timeout.
     """
-    global _push_executor, _push_executor_workers
-    global _dispatch_executor, _dispatch_executor_workers
-    executor = _push_executor
-    _push_executor = None
-    _push_executor_workers = 0
-    dispatch_executor = _dispatch_executor
-    _dispatch_executor = None
-    _dispatch_executor_workers = 0
-    if executor is not None:
-        executor.shutdown(wait=False, cancel_futures=True)
-    if dispatch_executor is not None:
-        dispatch_executor.shutdown(wait=False, cancel_futures=True)
+    _push_pools.shutdown()
 
 
 def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):
@@ -458,10 +498,8 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
     sent = 0
     failed = 0
     dead = []
-    workers = max(1, int(c.notif_push_dispatch_concurrency))
     budget = max(0.0, float(c.notif_push_dispatch_timeout))
-    executor = _push_executor_for(workers)
-    futures = {executor.submit(deliver, sub): sub for sub in targets}
+    futures = {_push_pools.submit(deliver, sub): sub for sub in targets}
     pending = set(futures)
     try:
         for fut in concurrent.futures.as_completed(futures, timeout=budget):
@@ -500,9 +538,8 @@ async def send_push(title: str, body: str, tag: str = "mw-event", event_type: st
     executor: the default pool is shared with DB writes and metrics builds, and
     an outer call can occupy a worker for the whole dispatch budget.
     """
-    workers = max(1, int(c.notif_push_dispatch_concurrency))
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(
-        _dispatch_executor_for(workers),
+    await _push_pools.run_in_executor(
+        loop,
         functools.partial(_send_push_sync, title, body, tag, event_type, model_key, degradation),
     )

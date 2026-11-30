@@ -6,9 +6,11 @@ tests drive the parser or a fake subprocess directly.
 """
 
 import asyncio
+import json
 import pathlib
 import re
 import time
+import unicodedata
 from urllib.parse import urlparse
 
 import httpx
@@ -31,15 +33,47 @@ class _Resp:
         self.status_code = status_code
         self._payload = payload
         self.text = text
-        self.content = text.encode()
+        if text:
+            self.content = text.encode()
+        elif payload is not None:
+            self.content = json.dumps(payload).encode()
+        else:
+            self.content = b""
+        self.headers = {}
+        self.has_redirect_location = False
+        self.next_request = None
 
     def json(self):
         if self._payload is None:
             raise ValueError("no json payload")
         return self._payload
 
+    async def aiter_bytes(self):
+        if self.content:
+            yield self.content
+
+    async def aclose(self):
+        pass
+
+
+class _Request:
+    """Stand-in for httpx.Request as its owner uses it (url + build kwargs)."""
+
+    def __init__(self, method, url, kwargs):
+        self.method = method
+        self.url = url
+        self.kwargs = kwargs
+
 
 class _FakeClient:
+    """Stand-in for the shared httpx client used by metadata and probe tests.
+
+    Metadata requests stream through ``build_request``/``send`` so the real
+    ``read_capped_body`` path is exercised; probe tests still call ``post``.
+    """
+
+    max_redirects = 20
+
     def __init__(self, handler):
         self._handler = handler
 
@@ -48,6 +82,12 @@ class _FakeClient:
 
     async def get(self, url, **kwargs):
         return self._handler(url, kwargs)
+
+    def build_request(self, method, url, **kwargs):
+        return _Request(method, url, kwargs)
+
+    async def send(self, request, **kwargs):
+        return self._handler(str(request.url), request.kwargs)
 
 
 class _SilentWS:
@@ -281,9 +321,163 @@ def test_model_info_has_no_hardcoded_request_timeout():
     source = pathlib.Path(model_info.__file__).read_text(encoding="utf-8")
     assert not re.search(r"timeout\s*=\s*[0-9]", source), \
         "a metadata request hardcodes its timeout instead of spending the configured budget"
-    # One helper per HTTP verb owns `timeout=`; no call site can set its own.
-    assert source.count("client.get(") == 1, "a GET bypasses the timeout-owning helper"
-    assert source.count("client.post(") == 1, "a POST bypasses the timeout-owning helper"
+    # One bounded request path owns `timeout=`, the body cap, and the response
+    # rebuild; no call site issues its own client.get/post.
+    assert source.count("client.build_request(") == 1, "a request bypasses the timeout owner"
+    assert source.count("client.send(") == 1, "a request bypasses the streaming owner"
+    assert "client.get(" not in source, "a GET bypasses the bounded request path"
+    assert "client.post(" not in source, "a POST bypasses the bounded request path"
+
+
+# ── Metadata bodies are bounded before they are buffered ────────────────────
+#
+# `_metadata_get`/`_metadata_post` returned `client.get/post(...)`, which
+# buffers any body: a 14 MB provider listing cost ~130 MB of peak RSS and the
+# POST paths (Ollama show, model_info_url) had the same hole. One streaming
+# reader now refuses (JSON parser mode) or truncates (bounded text) at the cap.
+
+
+class _CountingStream(httpx.AsyncByteStream):
+    """Streaming body that records how many bytes the reader actually pulled."""
+
+    def __init__(self, payload: bytes, chunk: int = 8 * 1024):
+        self.payload = payload
+        self._chunk = chunk
+        self.yielded = 0
+
+    async def __aiter__(self):
+        for offset in range(0, len(self.payload), self._chunk):
+            piece = self.payload[offset:offset + self._chunk]
+            self.yielded += len(piece)
+            yield piece
+
+
+class _CappedTransport(httpx.MockTransport):
+    """Mock transport that hands each request a fresh counting stream."""
+
+    def __init__(self, payload: bytes, chunk: int = 8 * 1024):
+        self.payload = payload
+        self.chunk = chunk
+        self.streams = []
+        super().__init__(self._handle)
+
+    def _handle(self, request):
+        stream = _CountingStream(self.payload, self.chunk)
+        self.streams.append(stream)
+        return httpx.Response(
+            200, stream=stream,
+            headers={
+                "content-type": "application/json",
+                "content-length": str(len(self.payload)),
+                "transfer-encoding": "chunked",
+            },
+        )
+
+
+def test_metadata_get_refuses_an_oversized_json_body():
+    payload = (b'{"data":[{"id":"m","description":"'
+               + b"D" * (st.MAX_METADATA_BODY_BYTES + 1_000_000) + b'"}]}')
+
+    async def scenario():
+        transport = _CappedTransport(payload)
+        async with httpx.AsyncClient(transport=transport) as client:
+            models = await model_info._fetch_list_endpoint(client, "https://p/models", {}, 5)
+        return models, transport
+
+    models, transport = asyncio.run(scenario())
+
+    assert models == []
+    assert transport.streams[0].yielded < len(payload), (
+        "the oversized body was fully consumed")
+
+
+def test_metadata_post_refuses_an_oversized_body():
+    payload = (b'{"model":"m","description":"'
+               + b"D" * (st.MAX_METADATA_BODY_BYTES + 1_000_000) + b'"}')
+
+    async def scenario():
+        transport = _CappedTransport(payload)
+        async with httpx.AsyncClient(transport=transport) as client:
+            with pytest.raises(st.BodyTooLargeError):
+                await model_info._metadata_post(client, "https://p/show", 5,
+                                                json={"model": "m"})
+        return transport
+
+    transport = asyncio.run(scenario())
+
+    assert transport.streams[0].yielded < len(payload), (
+        "the oversized body was fully consumed")
+
+
+def test_metadata_bounded_text_mode_returns_at_most_the_cap():
+    """The HF README consumes ``resp.text``; it gets a bounded prefix, not a raise."""
+    payload = b"R" * (st.MAX_METADATA_BODY_BYTES + 1_000_000)
+
+    async def scenario():
+        transport = _CappedTransport(payload)
+        async with httpx.AsyncClient(transport=transport) as client:
+            resp = await model_info._metadata_get(
+                client, "https://p/readme", 5, truncate=True)
+        return resp, transport
+
+    resp, transport = asyncio.run(scenario())
+
+    assert len(resp.content) == st.MAX_METADATA_BODY_BYTES
+    assert len(resp.text) == st.MAX_METADATA_BODY_BYTES
+    assert transport.streams[0].yielded < len(payload)
+    # The streamed bytes are already decoded: the wire-encoding headers are
+    # dropped, and the rebuilt response states its real (capped) length.
+    assert resp.headers["content-length"] == str(st.MAX_METADATA_BODY_BYTES)
+    assert "transfer-encoding" not in resp.headers
+    assert resp.headers["content-type"] == "application/json"
+
+
+def test_metadata_normal_body_still_parses_through_the_capped_reader():
+    payload = b'{"data":[{"id":"ok","name":"OK"}]}'
+
+    async def scenario():
+        transport = _CappedTransport(payload)
+        async with httpx.AsyncClient(transport=transport) as client:
+            models = await model_info._fetch_list_endpoint(client, "https://p/models", {}, 5)
+            resp = await model_info._metadata_post(client, "https://p/show", 5,
+                                                   json={"model": "ok"})
+        return models, resp, transport
+
+    models, resp, transport = asyncio.run(scenario())
+
+    assert [m["id"] for m in models] == ["ok"]
+    assert resp.json() == {"data": [{"id": "ok", "name": "OK"}]}
+    assert [stream.yielded for stream in transport.streams] == [len(payload)] * 2, (
+        "a small body must be read in full")
+
+
+def test_metadata_follows_redirects_without_buffering_the_redirect_body():
+    """HF listing/README URLs redirect; httpx's own follower calls aread()."""
+    final = b'{"id":"org/model","license":"mit"}'
+    streams = []
+
+    def handler(request):
+        if str(request.url).endswith("/api/models/org/model"):
+            redirect_stream = _CountingStream(b"X" * 1_000_000)
+            streams.append(redirect_stream)
+            return httpx.Response(
+                302, headers={"location": "https://hf.example/final"},
+                stream=redirect_stream)
+        final_stream = _CountingStream(final)
+        streams.append(final_stream)
+        return httpx.Response(200, stream=final_stream)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await model_info._metadata_get(
+                client, "https://hf.example/api/models/org/model", 5,
+                follow_redirects=True)
+
+    resp = asyncio.run(scenario())
+
+    assert resp.json() == {"id": "org/model", "license": "mit"}
+    assert streams[0].yielded == 0, "the redirect body was buffered"
+    assert streams[-1].yielded == len(final)
 
 
 # ── FIX 5: boolean parsing matrix has an unknown state ───────────────────────
@@ -498,6 +692,45 @@ def test_model_id_from_obj_never_coerces_non_strings():
     assert model_info._model_id_from_obj({"name": ["a"]}) == ""
     assert model_info._model_id_from_obj({"id": None, "name": "ok"}) == "ok"
     assert model_info._model_id_from_obj({"id": "models/m"}) == "m"
+
+
+def test_provider_model_id_is_bounded_and_safe_in_the_fallback_log(monkeypatch):
+    """A hostile listing id must not reach a log line or a result key raw.
+
+    The per-model fallback logged `_model_id_from_obj(match)` verbatim; the id
+    also becomes a result/registry key and is served back to clients.
+    """
+    hostile = "evil\x1b[2J\x07\x85\u2028id-" + "X" * 5000
+    records = []
+
+    def handler(url, kwargs):
+        if url.endswith("/only/models"):
+            return _Resp(200, [{"id": hostile, "name": "Model"}])
+        return _Resp(404, {})
+
+    monkeypatch.setattr(st, "get_http_client", lambda: _FakeClient(handler))
+    monkeypatch.setattr(st.c, "http_connect_timeout", 5, raising=False)
+    monkeypatch.setattr(st, "model_registry", [{
+        "id": "P::m", "provider": "P", "model_id": "m", "name": "m",
+        "api_url": "https://sub.example.com/only",
+    }])
+    monkeypatch.setattr(
+        model_info.log, "debug",
+        lambda *a, **k: records.append(a[0] % a[1:] if len(a) > 1 else a[0]))
+
+    result = asyncio.run(model_info.fetch_provider_models(
+        "P", {"api_url": "https://api.example.com/v1", "api_key": "k"}))
+
+    fallback = [r for r in records if "Per-model fallback" in r]
+    assert len(fallback) == 1, records
+    unsafe = [ch for ch in fallback[0]
+              if unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}]
+    assert not unsafe, f"the fallback log carries unsafe characters: {unsafe!r}"
+    assert len(fallback[0]) <= security.MAX_SINGLE_LINE_LEN
+
+    assert len(model_info._model_id_from_obj({"id": hostile})) <= st.MAX_MODEL_KEY_LEN
+    assert result, "the sibling model must still be parsed"
+    assert all(len(key) <= st.MAX_MODEL_KEY_LEN for key in result)
 
 
 # ── FIX 10: probe history tie-break is newest-id at the limit ────────────────
@@ -1157,6 +1390,12 @@ def test_enrich_hf_second_run_makes_zero_requests(monkeypatch):
         first = asyncio.run(model_info._enrich_hf(entries, model_info._HF_FIELDS))
         first_calls = len(calls)
         assert first == 0
+        assert first_calls >= 1, (
+            "the first run made no request at all - a zero-request test proves nothing")
+        miss_key = model_info._normalize_hf_key(entries[0]["model_id"])
+        assert miss_key in model_info._hf_miss_cache, (
+            "the resolved 404 was not remembered; the second run's 'zero calls' "
+            "would only mean enrichment did nothing")
         assert first_calls <= model_info._HF_MAX_CANDIDATES + 1, (
             f"one model probed {first_calls} URLs")
 
@@ -1192,7 +1431,12 @@ def test_hf_miss_cache_expires(monkeypatch):
 def test_hf_budget_timeout_is_not_cached_as_a_miss(monkeypatch):
     """A timeout is transient; only a completed miss may be remembered."""
     class _StalledClient:
-        async def get(self, url, **kwargs):
+        max_redirects = 20
+
+        def build_request(self, method, url, **kwargs):
+            return _Request(method, url, kwargs)
+
+        async def send(self, request, **kwargs):
             await asyncio.sleep(30)
 
     monkeypatch.setattr(st, "get_http_client", lambda: _StalledClient())
@@ -1209,7 +1453,12 @@ def test_hf_budget_timeout_is_not_cached_as_a_miss(monkeypatch):
 def test_hf_candidate_loop_has_a_total_budget(monkeypatch):
     """The per-request timeout does not bound a client that ignores it."""
     class _StalledClient:
-        async def get(self, url, **kwargs):
+        max_redirects = 20
+
+        def build_request(self, method, url, **kwargs):
+            return _Request(method, url, kwargs)
+
+        async def send(self, request, **kwargs):
             await asyncio.sleep(30)
 
     monkeypatch.setattr(st, "get_http_client", lambda: _StalledClient())
@@ -1260,5 +1509,105 @@ def test_provider_text_is_truncated_at_metadata_ingestion(fresh_db):
         payload = json.dumps(detail)
         assert len(detail["description"]) <= st.MAX_PROVIDER_TEXT_LEN
         assert "D" * (st.MAX_PROVIDER_TEXT_LEN + 1) not in payload
+    finally:
+        st.model_info_cache.pop(key, None)
+
+
+# ── Every free-text metadata field is bounded, not just description ─────────
+#
+# Only description/display_name were bounded: owner, license, tokenizer,
+# served_by, architecture, modalities, and quantization reached SQLite and every
+# API response at 200 KB. The bounded set is now derived from the schema, so a
+# new string field is covered without editing a second list.
+
+_NAMED_TEXT_FIELDS = frozenset({
+    "architecture", "license", "modalities", "owner", "quantization",
+    "served_by", "tokenizer",
+})
+
+
+def _text_rule_paths():
+    """(canonical, provider path) for every text-producing metadata rule."""
+    numeric = set(model_info._CANONICAL_NUMERIC_BOUNDS)
+    boolean = set(st.MODEL_INFO_BOOL_FIELDS)
+    return [
+        (rule.canonical, rule.pattern)
+        for rule in model_info._RULES + model_info._SUFFIX_RULES
+        if rule.canonical in st.MODEL_INFO_FIELDS
+        and rule.canonical not in numeric
+        and rule.canonical not in boolean
+    ]
+
+
+_TEXT_RULE_PATHS = _text_rule_paths()
+
+
+def _nested(path: str, value):
+    node = value
+    for part in reversed(path.split(".")):
+        node = {part: node}
+    return node
+
+
+def test_text_rule_set_covers_every_field_that_used_to_survive():
+    assert {canonical for canonical, _ in _TEXT_RULE_PATHS} >= _NAMED_TEXT_FIELDS
+
+
+@pytest.mark.parametrize(
+    ("canonical", "path"), _TEXT_RULE_PATHS,
+    ids=[f"{c}:{p}" for c, p in _TEXT_RULE_PATHS])
+def test_every_text_metadata_rule_is_bounded(canonical, path):
+    info = model_info.parse_model_object(_nested(path, "X" * 200_000))
+    value = info.get(canonical)
+    assert value is None or (
+        isinstance(value, str) and len(value) <= st.MAX_PROVIDER_TEXT_LEN
+    ), f"{canonical} from {path} escaped the producer bound"
+
+
+@pytest.mark.parametrize("canonical", sorted(_NAMED_TEXT_FIELDS))
+def test_named_text_metadata_field_is_truncated_to_the_cap(canonical):
+    path = next(p for c, p in _TEXT_RULE_PATHS if c == canonical)
+    info = model_info.parse_model_object(_nested(path, "X" * 200_000))
+    assert len(info[canonical]) == st.MAX_PROVIDER_TEXT_LEN
+
+
+def test_bounded_free_text_reaches_sqlite_and_every_served_shape(fresh_db):
+    """The producer bound holds through persistence and both API shapes."""
+    from backend import db, stats
+
+    big = "X" * 200_000
+    raw = {}
+    for _canonical, path in _TEXT_RULE_PATHS:
+        raw.update(_nested(path, big))
+    info = model_info.parse_model_object(raw)
+    for field in _NAMED_TEXT_FIELDS | {"description", "display_name"}:
+        assert field in info, f"{field} was not produced by the rule set"
+        assert len(info[field]) <= st.MAX_PROVIDER_TEXT_LEN
+    # `thinking` accepts any non-boolean string (normalize_thinking), so the
+    # producer bound must cover it even though no FieldRule path emits one.
+    assert len(model_info._bound_text_fields({"thinking": big})["thinking"]) == (
+        st.MAX_PROVIDER_TEXT_LEN)
+
+    key = "TestProv::bounded-free-text"
+    asyncio.run(asyncio.to_thread(db.update_model_info, key, info, True))
+    stored = asyncio.run(asyncio.to_thread(db.load_all_model_info))[key]
+    for name, value in stored.items():
+        if isinstance(value, str):
+            assert len(value) <= st.MAX_PROVIDER_TEXT_LEN, name
+
+    st.model_info_cache[key] = stored
+    try:
+        summary = stats.build_model_info_summary()[key]
+        for name, value in summary.items():
+            if isinstance(value, str):
+                assert len(value) <= st.MAX_PROVIDER_TEXT_LEN, name
+        assert len(summary["quantization"]) == st.MAX_PROVIDER_TEXT_LEN
+
+        detail = stats.build_model_info_detail(key)
+        assert detail is not None
+        for name, value in detail.items():
+            if isinstance(value, str):
+                assert len(value) <= st.MAX_PROVIDER_TEXT_LEN, name
+        assert len(detail["served_by"]) == st.MAX_PROVIDER_TEXT_LEN
     finally:
         st.model_info_cache.pop(key, None)

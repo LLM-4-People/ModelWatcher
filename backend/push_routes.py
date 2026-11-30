@@ -14,7 +14,14 @@ from fastapi import Request
 
 import backend.db_push as db_push
 import backend.push_service as push_service
-from backend.http_utils import check_client_id_lookup, check_rate_limit, client_ip, error_response, orjson_response
+from backend.http_utils import (
+    GLOBAL_RATE_LIMIT_KEY,
+    check_client_id_lookup,
+    check_rate_limit,
+    client_ip,
+    error_response,
+    orjson_response,
+)
 from backend.schemas import PushSubscribeBody, PushTestBody, PushUnsubscribeBody, PushUpdatePrefsBody
 from backend.security import has_unsafe_text, single_line
 from backend.state import (
@@ -41,14 +48,17 @@ def _has_null(s: str) -> bool:
 def _validate_endpoint_str(endpoint):
     if not isinstance(endpoint, str):
         return error_response("Invalid endpoint type", 400)
+    # The cheap length bound runs before any character scan: a ~1 MB endpoint
+    # used to be scanned for nulls/unsafe categories (~40 ms of event-loop CPU)
+    # before this line rejected it.
+    if len(endpoint) > MAX_ENDPOINT_LEN:
+        return error_response("Endpoint too long", 400)
     if _has_null(endpoint):
         return error_response("Null bytes not allowed", 400)
     if has_unsafe_text(endpoint):
         # Cc/Cf/Zl/Zp cannot be part of a legitimate endpoint and would forge a
         # log record if stored and later rendered.
         return error_response("Invalid endpoint characters", 400)
-    if len(endpoint) > MAX_ENDPOINT_LEN:
-        return error_response("Endpoint too long", 400)
     ep_err = push_service.validate_push_endpoint(endpoint)
     if ep_err:
         return error_response(ep_err, 400)
@@ -228,7 +238,7 @@ async def handle_push_test(request: Request, body: PushTestBody):
     """POST /api/push/test - Send a test push notification. Rate limited globally."""
     if not push_available or not push_service.vapid_private:
         return error_response("Push not available", 503)
-    rl = check_rate_limit(_push_test_times, "_g", 60, c.notif_rate_limit_push_test, "Rate limited - max test pushes per minute exceeded")
+    rl = check_rate_limit(_push_test_times, GLOBAL_RATE_LIMIT_KEY, 60, c.notif_rate_limit_push_test, "Rate limited - max test pushes per minute exceeded")
     if rl:
         return rl
     endpoint = body.endpoint

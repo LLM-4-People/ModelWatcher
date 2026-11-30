@@ -107,13 +107,23 @@
   button, a, [role="button"], .chart-view-pill, .notif-toggle, .notif-chip, .tier-seg-opt, .toast, .notif-close-btn, .notif-icon-btn, .notif-dropdown-item, .notif-link-btn, .notif-empty-cta, .help-close-btn, .help-tab, #modal-close, [data-sort], [data-acc-toggle] { touch-action: manipulation; }
   [data-tip], [data-tip-id] { cursor: help; touch-action: manipulation; }
   button[data-tip], button[data-tip-id], a[data-tip], a[data-tip-id] { cursor: pointer; }
-  [data-tip]:focus-visible, [data-tip-id]:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }
+  /* One outside focus ring for every control that is not inside a clipped
+     track: tooltips, and every interactive control in the notification panel.
+     The UA `auto` ring is a 1 px near-black line that is invisible on the
+     panel's dark surface. The scrolling tier track keeps the shared inset rule
+     below because its `overflow-x: auto` would clip an outside ring. */
+  [data-tip]:focus-visible, [data-tip-id]:focus-visible,
+  #notif-panel :is(button, a, [role="button"]):not(.tier-seg-opt):focus-visible {
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: 2px;
+  }
   [data-sort]:focus:not(:focus-visible) { outline: none; }
   [data-sort]:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; border-radius: 4px; }
   .sort-ind { font-size: 0.65em; opacity: 0.4; margin-left: 2px; letter-spacing: -0.05em; }
   [aria-sort] > .sort-ind { opacity: 0.8; }
   #ws-status:focus { border-radius: 50%; }
   .tip-label { border-bottom: 1px dotted var(--color-border-default); }
+  #backend-down-banner { color: var(--color-text-primary); }
   #help-tip {
     position: fixed; z-index: 100; pointer-events: none;
     max-width: 280px; padding: 8px 12px;
@@ -267,6 +277,9 @@
     .cal-day { width: 38px; height: 38px; }
   }
   .hist-wrap { background: var(--color-raised); }
+  .hist-window-notice { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; color: var(--color-text-muted); }
+  .hist-window-notice[hidden] { display: none; }
+  .hist-window-notice .chart-view-pill { padding: 2px 8px; font-size: 10px; }
   .hist-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
   .hist-table th { padding: 10px 8px; font-size: 10px; font-weight: 700; color: var(--color-text-faint); white-space: normal; text-transform: uppercase; letter-spacing: .06em; text-align: center; background: var(--color-overlay); position: sticky; top: 0; z-index: 3; }
   .hist-table th.sortable { cursor: pointer; user-select: none; transition: color .15s; }
@@ -329,11 +342,11 @@
   .cal-day:hover { background: var(--color-overlay); }
   .cal-day.cal-today { font-weight: 700; color: var(--color-tier-accent); }
   .cal-day.cal-empty[disabled] { color: var(--color-text-faint); opacity: .35; cursor: default; pointer-events: none; }
-  .cal-day.cal-range-start, .cal-day.cal-range-end { background: var(--color-accent-400); color: var(--color-panel-bg); font-weight: 600; }
+  .cal-day.cal-range-start, .cal-day.cal-range-end { background: var(--color-selected-bg); color: var(--color-selected-text); font-weight: 600; }
   .cal-day.cal-range-start { border-radius: 8px 0 0 8px; }
   .cal-day.cal-range-end { border-radius: 0 8px 8px 0; }
   .cal-day.cal-range-start.cal-range-end { border-radius: 8px; }
-  .cal-day.cal-range-start:hover, .cal-day.cal-range-end:hover { background: var(--color-accent-400); }
+  .cal-day.cal-range-start:hover, .cal-day.cal-range-end:hover { background: var(--color-selected-bg); color: var(--color-selected-text); }
   .cal-day.cal-in-range { background: var(--color-overlay); border-radius: 0; }
   @media (max-width: 639px) {
     @keyframes cal-in-mobile { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
@@ -533,7 +546,7 @@
   #notif-view-settings { overflow-y: auto; overscroll-behavior-y: contain; }
 
   /* Dropdown list */
-  .notif-dropdown-list { flex: 1; overflow-y: auto; overscroll-behavior-y: contain; padding: 4px 0; }
+  .notif-dropdown-list { flex: 1; overflow-y: auto; overscroll-behavior-y: contain; padding: 4px 6px; list-style: none; margin: 0; }
 
   /* Empty state */
   .notif-empty {
@@ -550,7 +563,7 @@
   .notif-empty-body { font-size: 12px; color: var(--color-text-faint); line-height: 1.5; max-width: 230px; }
   .notif-empty-cta {
     margin-top: 12px; padding: 6px 16px; border-radius: 8px;
-    background: var(--color-accent-600); color: white;
+    background: var(--color-selected-bg); color: var(--color-selected-text);
     font-size: 12px; font-weight: 600; cursor: pointer; border: none;
     transition: filter .15s;
   }
@@ -560,10 +573,18 @@
   .notif-dropdown-item {
     padding: 10px 12px 10px 14px; border-bottom: 1px solid var(--color-border-default);
     cursor: pointer; display: flex; align-items: flex-start; gap: 10px;
-    border-left: 3px solid transparent; outline: none;
+    border-left: 3px solid transparent; border-top: 0; border-right: 0;
+    outline: none; background: transparent; width: 100%; text-align: left;
+    font: inherit; color: inherit;
   }
   .notif-dropdown-item:last-child { border-bottom: none; }
-  .notif-dropdown-item:focus-visible { background: var(--color-hover-bg); }
+  /* The ring is the focus indicator; the unread tint only changes background and
+     must never be the whole signal (1.00:1 focused vs unfocused before this). */
+  .notif-dropdown-item:focus-visible {
+    background: var(--color-hover-bg);
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: 2px;
+  }
   .notif-dropdown-item.unread { background: color-mix(in srgb, var(--color-accent-500) 5%, transparent); }
   .dark .notif-dropdown-item.unread { background: color-mix(in srgb, var(--color-accent-600) 5%, transparent); }
   .notif-dropdown-item.ni-offline { border-left-color: var(--color-notif-offline); }
@@ -605,7 +626,7 @@
   .notif-badge {
     position: absolute; top: 2px; right: 2px;
     min-width: 16px; height: 16px; padding: 0 4px;
-    border-radius: 8px; background: var(--color-accent-600); color: white;
+    border-radius: 8px; background: var(--color-selected-bg); color: var(--color-selected-text);
     font-size: 10px; font-weight: 700; line-height: 16px;
     text-align: center; display: none;
   }
@@ -649,7 +670,7 @@
     background: var(--color-chip-bg); color: var(--color-chip-text); border: 1px solid var(--color-chip-border-default);
     cursor: pointer; transition: all .15s; white-space: nowrap;
   }
-  .notif-chip.on { background: color-mix(in srgb, var(--color-accent-500) 20%, transparent); color: var(--color-tier-accent); border-color: var(--color-accent-500); }
+  .notif-chip.on { background: color-mix(in srgb, var(--color-accent-500) 20%, transparent); color: var(--color-text-primary); border-color: var(--color-accent-500); }
 
   /* Segmented tier picker (replaces tier-chip) */
   .tier-seg {
@@ -668,8 +689,18 @@
     background: var(--color-chip-bg); color: var(--color-chip-text);
   }
   .tier-seg-opt:last-child { border-right: none; }
-  .tier-seg-opt:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; z-index: 1; }
   .tier-seg-opt.active { font-weight: 700; }
+  /* One focus rule for every segmented control. The ring is inset because the
+     track scrolls (overflow-x: auto) and would clip an outside ring; the ring
+     token is dark enough to clear 3:1 on --color-chip-bg and on every selected
+     tier tint (see test_design_tokens.py's focus-ring table). */
+  .tier-seg-opt:focus-visible,
+  .filter-seg button:focus-visible,
+  .filter-score-tab:focus-visible {
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: -2px;
+    z-index: 1;
+  }
 
   /* Selected tier / score-range chip. The label is painted in the readable
      primary text colour, never in the tier colour on top of the same tier's
@@ -784,7 +815,6 @@
   .filter-seg button.active {
     background: var(--color-active-bg); font-weight: 600;
   }
-  .filter-seg button:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; }
   /* Score metric tabs */
   .filter-score-tabs { display: flex; gap: 0; margin-bottom: 8px; }
   .filter-score-tab {
@@ -802,7 +832,6 @@
     border-radius: 50%; background: var(--color-accent-500);
     margin-left: 5px; vertical-align: middle;
   }
-  .filter-score-tab:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; z-index: 1; }
   /* Status options with colored dots */
   .filter-status-opts { display: flex; flex-wrap: wrap; gap: 4px; }
   .filter-status-opts button {
@@ -845,7 +874,7 @@
     display: inline-flex; align-items: center; justify-content: center;
     min-width: 16px; height: 16px; padding: 0 4px;
     font-size: 10px; font-weight: 700; line-height: 1;
-    background: var(--color-accent-600); color: #fff;
+    background: var(--color-selected-bg); color: var(--color-selected-text);
     border-radius: 999px; margin-left: 4px; flex-shrink: 0;
   }
   .filter-specs-btn:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 1px; }
@@ -954,7 +983,7 @@
   </div>
 </header>
 
-<div id="backend-down-banner" class="hidden bg-danger-700/20 border-b border-danger-700 text-tier-danger text-center text-xs py-2">Server unreachable - retrying automatically</div>
+<div id="backend-down-banner" class="hidden bg-danger-700/20 border-b border-danger-700 text-center text-xs py-2">Server unreachable - retrying automatically</div>
 
 <main class="w-full px-0 sm:px-6 pr-1.5 pb-2 pt-2">
 
@@ -980,31 +1009,31 @@
       <div class="filter-group">
         <span class="filter-label">Context</span>
         <div id="filter-ctx" class="filter-seg" role="group" aria-label="Filter by context window">
-          <button type="button" data-ctx="all" class="active text-text-primary">All</button>
-          <button type="button" data-ctx="0-64k" class="text-text-muted">&le;64K</button>
-          <button type="button" data-ctx="64k-262k" class="text-text-muted">64K&ndash;262K</button>
-          <button type="button" data-ctx="262k-1m" class="text-text-muted">262K&ndash;1M</button>
-          <button type="button" data-ctx="gte1m" class="text-text-muted">&ge;1M</button>
+          <button type="button" data-ctx="all" class="active text-text-primary" aria-pressed="true">All</button>
+          <button type="button" data-ctx="0-64k" class="text-text-muted" aria-pressed="false">&le;64K</button>
+          <button type="button" data-ctx="64k-262k" class="text-text-muted" aria-pressed="false">64K&ndash;262K</button>
+          <button type="button" data-ctx="262k-1m" class="text-text-muted" aria-pressed="false">262K&ndash;1M</button>
+          <button type="button" data-ctx="gte1m" class="text-text-muted" aria-pressed="false">&ge;1M</button>
         </div>
       </div>
       <div class="filter-group">
         <span class="filter-label">Params</span>
         <div id="filter-param" class="filter-seg" role="group" aria-label="Filter by parameter count">
-          <button type="button" data-param="all" class="active text-text-primary">All</button>
-          <button type="button" data-param="lt70" class="text-text-muted">&lt;70B</button>
-          <button type="button" data-param="70-235" class="text-text-muted">70&ndash;235B</button>
-          <button type="button" data-param="235-500" class="text-text-muted">235&ndash;500B</button>
-          <button type="button" data-param="gt500" class="text-text-muted">&gt;500B</button>
+          <button type="button" data-param="all" class="active text-text-primary" aria-pressed="true">All</button>
+          <button type="button" data-param="lt70" class="text-text-muted" aria-pressed="false">&lt;70B</button>
+          <button type="button" data-param="70-235" class="text-text-muted" aria-pressed="false">70&ndash;235B</button>
+          <button type="button" data-param="235-500" class="text-text-muted" aria-pressed="false">235&ndash;500B</button>
+          <button type="button" data-param="gt500" class="text-text-muted" aria-pressed="false">&gt;500B</button>
         </div>
       </div>
       <div class="filter-group">
         <span class="filter-label">Capabilities</span>
         <div id="filter-caps" class="filter-caps" role="group" aria-label="Filter by capabilities">
-          <button type="button" class="notif-chip" data-cap="supports_vision">Vision</button>
-          <button type="button" class="notif-chip" data-cap="supports_tools">Tools</button>
-          <button type="button" class="notif-chip" data-cap="thinking">Reasoning</button>
-          <button type="button" class="notif-chip" data-cap="supports_cache">Cache</button>
-          <button type="button" class="notif-chip" data-cap="supports_structured_output">Structured Output</button>
+          <button type="button" class="notif-chip" aria-pressed="false" data-cap="supports_vision">Vision</button>
+          <button type="button" class="notif-chip" aria-pressed="false" data-cap="supports_tools">Tools</button>
+          <button type="button" class="notif-chip" aria-pressed="false" data-cap="thinking">Reasoning</button>
+          <button type="button" class="notif-chip" aria-pressed="false" data-cap="supports_cache">Cache</button>
+          <button type="button" class="notif-chip" aria-pressed="false" data-cap="supports_structured_output">Structured Output</button>
         </div>
       </div>
     </div>
@@ -1086,7 +1115,7 @@
   </div>
 
   <div id="notif-view-list" class="notif-view notif-view-active">
-    <div id="notif-dropdown-list" class="notif-dropdown-list" role="list" aria-label="Recent notifications"></div>
+    <ul id="notif-dropdown-list" class="notif-dropdown-list" role="list" aria-label="Recent notifications"></ul>
     <div class="notif-dropdown-footer">
       <button id="notif-mark-read" class="notif-link-btn">Mark all read</button>
     </div>

@@ -45,7 +45,7 @@ from backend.state import (
     MAX_PROVIDER_FILTER_LEN,
     TEST_BENCHMARK,
 )
-from backend.stats import bench_only, compute_reliability_score, compute_trends
+from backend.stats import compute_reliability_score, entry_trends
 from backend.websocket import websocket_endpoint, ws_mgr
 
 # Load config at import time so st.c is populated before module-level
@@ -92,6 +92,33 @@ def _probe_epoch_from_row(lpr):
     return probe_epoch_for_attempt(lpr.get("ts_epoch"), lpr.get("success") is not False)
 
 
+async def _persist_startup_analysis():
+    """Recompute and persist trends + reliability for the loaded cache.
+
+    A restart must persist the same trend map the write path would: the metric
+    windows are benchmark finals and the R trend splits every final check, so
+    the stored reliability arrow cannot disagree with the badge after a
+    restart. Extracted from ``_startup`` so the restart computation is directly
+    testable.
+    """
+    trends_to_persist = {}
+    reliability_to_persist = {}
+    for mk, entry in st.model_cache.items():
+        new_trends = entry_trends(entry)
+        if new_trends is not None:
+            entry["trends"] = new_trends
+        trends = entry.get("trends")
+        if trends:
+            trends_to_persist[mk] = orjson.dumps(trends).decode()
+        rs = compute_reliability_score(mk)
+        if rs is not None:
+            entry["reliability_score"] = rs
+            reliability_to_persist[mk] = rs
+
+    if trends_to_persist:
+        await asyncio.to_thread(db.persist_trends, trends_to_persist, reliability_to_persist)
+
+
 async def _startup():
     """Initialize DB, populate caches, start background tasks.
 
@@ -107,6 +134,15 @@ async def _startup():
     st._shutting_down = False
 
     result = reload_config()
+
+    # A build artifact may legitimately be absent in bare-metal development;
+    # say so once at startup instead of failing the first page view (the serving
+    # route answers 404) or serving an unstyled dashboard silently.
+    if not st.BUILT_CSS_PATH.is_file() and not (st.FRONTEND_DIR / "tailwind.min.css").is_file():
+        st.log.warning(
+            "Built CSS is missing (checked BUILT_CSS_PATH and frontend/tailwind.min.css) - "
+            "pages will load without styles; rebuild with `npm run build:css`"
+        )
 
     await asyncio.to_thread(db.init)
     await apply_db_changes(result)
@@ -224,23 +260,7 @@ async def _startup():
         from backend.config import apply_reset_epochs
         apply_reset_epochs(pending_reset_keys)
 
-    trends_to_persist = {}
-    reliability_to_persist = {}
-    for mk, entry in st.model_cache.items():
-        rh = entry.get("recent_history", [])
-        bench_rh = bench_only(rh)
-        if bench_rh:
-            entry["trends"] = compute_trends(bench_rh)
-        trends = entry.get("trends")
-        if trends:
-            trends_to_persist[mk] = orjson.dumps(trends).decode()
-        rs = compute_reliability_score(mk)
-        if rs is not None:
-            entry["reliability_score"] = rs
-            reliability_to_persist[mk] = rs
-
-    if trends_to_persist:
-        await asyncio.to_thread(db.persist_trends, trends_to_persist, reliability_to_persist)
+    await _persist_startup_analysis()
 
     st.invalidate_metrics_cache()
 
@@ -487,7 +507,11 @@ async def _global_exception_handler(request: Request, exc: Exception):
 
 @app.exception_handler(StarletteHTTPException)
 async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
-    return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
+    # Forward the raise site's headers: RFC 9110 requires Allow on a 405, and
+    # Starlette's partial route match already sets it there. The old handler
+    # built a fresh response and dropped exc.headers entirely.
+    headers = dict(exc.headers) if exc.headers else None
+    return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)}, headers=headers)
 
 
 @app.exception_handler(RequestValidationError)
@@ -597,8 +621,8 @@ async def _get_metrics(request: Request,
                       buckets: int = Query(default=CARD_BUCKETS, ge=1, le=MAX_BUCKETS, description="Number of chart buckets for `card`/`modal` types (single-model mode)."),
                       test_type: str = Query(default="benchmark", description="Filter chart data by test type. `type=card` is benchmark-only; `modal` and `history` accept both.", json_schema_extra={"enum": ["benchmark", "health"]}),
                       view: str = Query(default="speed", description="Chart view for `card`/`modal` types. `health` requires `test_type=health`.", json_schema_extra={"enum": _CHART_VIEW_ENUM}),
-                      providers: str = Query(default=None, max_length=MAX_PROVIDER_FILTER_LEN, description="Comma-separated provider names to filter collection-mode results."),
-                      detail_providers: str = Query(default=None, description="Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only."),
+                      providers: str = Query(default=None, max_length=MAX_PROVIDER_FILTER_LEN, description="Comma-separated provider names to filter collection-mode results. Tokens are trimmed; an empty filter means all providers."),
+                      detail_providers: str = Query(default=None, description="Comma-separated provider names for per-model detail filtering (collection mode). Tokens are trimmed; an empty value means summaries only."),
                       card_buckets: str = Query(default=None, description="Set to `1` to include pre-computed card chart buckets in collection-mode response.", json_schema_extra={"enum": ["1"]}),
                       limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT, description="Maximum history rows to return (`type=history` only). Values above `metrics.history_query_limit` are clamped to it; `has_more` reports that more rows remain."),
                       sort: str = Query(default=None, description=_HISTORY_SORT_DESCRIPTION)):
@@ -669,7 +693,7 @@ def _vapid_key():
              409: {"description": "Endpoint already registered to another client"},
              429: {"description": "Rate limited"},
              500: {"description": "Failed to save subscription"},
-             503: {"description": "Push not available"},
+             503: {"description": "Push not available, or the subscription table is at `notifications.push.max_total` with no stale row old enough to evict"},
          })
 async def _push_subscribe(request: Request, body: PushSubscribeBody):
     return await push_routes.handle_push_subscribe(request, body)
@@ -694,7 +718,7 @@ async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
                      "Unknown subscriptions and mismatched credentials get the same `{\"ok\": true}` response, "
                      "so this route is not an existence oracle and never returns 404.",
          responses={
-             400: {"description": "Invalid prefs values, invalid auth, or missing endpoint/client_id (a non-object `prefs` is rejected by request validation with 422)"},
+             400: {"description": "Missing or invalid `auth` with `client_id`, or neither `endpoint` nor `client_id` supplied. Preference values are clamped or dropped by `sanitize_prefs`, never rejected; a non-object `prefs` is rejected by request validation with 422"},
              429: {"description": "Rate limited"},
          })
 async def _push_update_prefs(request: Request, body: PushUpdatePrefsBody):

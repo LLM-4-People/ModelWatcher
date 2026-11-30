@@ -104,17 +104,29 @@ function _providerScoreBadges(provider) {
   return groupHTML || '';
 }
 
-function providerCountBadges(counts, total, slugStr, providerName) {
+function providerCountBadges(counts, total, slugStr, providerName, archivedOnly = false) {
   const idAttr = slugStr ? ` id="phealth-${slugStr}"` : '';
   const hasAny = _STATUS_ORDER.some(k => counts[k] > 0);
   const scoreHTML = providerName ? _providerScoreBadges(providerName) : '';
   const sep = scoreHTML ? '<span class="provider-score-sep"></span>' : '';
   const archivedCount = providerName ? state.models.filter(e => e.provider === providerName && e.archived).length : 0;
-  const archivedBadge = archivedCount > 0 ? `<span class="text-text-faint">${archivedCount}</span>` : '';
+  // A bare count says nothing about what it counts. Every archived count is
+  // labelled in the visible text and name, so the header cannot read "2" beside
+  // two cards that are not live models.
+  const archivedBadge = archivedCount > 0 ? `<span class="text-text-faint">${archivedCount} archived</span>` : '';
   if (!hasAny) {
+    // A provider with no live models is omitted from the server summary, so the
+    // only truthful label is the archived count itself.
+    if (archivedOnly && archivedCount > 0) {
+      return `<span class="text-xs ml-auto flex items-center gap-2"${idAttr} role="group" aria-label="${archivedCount} archived"><span class="text-text-faint">${archivedCount} archived</span></span>`;
+    }
     if (total === 0 && !scoreHTML && archivedCount === 0) return '';
     const tail = total || '';
-    return `<span class="text-xs ml-auto flex items-center gap-2"${idAttr}>${scoreHTML}${tail ? sep : ''}${tail}${archivedBadge}</span>`;
+    const ariaParts = [];
+    if (total) ariaParts.push(`${total} model${total === 1 ? '' : 's'}`);
+    if (archivedCount > 0) ariaParts.push(`${archivedCount} archived`);
+    const aria = ariaParts.length ? ` role="group" aria-label="${ariaParts.join(', ')}"` : '';
+    return `<span class="text-xs ml-auto flex items-center gap-2"${aria}${idAttr}>${scoreHTML}${tail ? sep : ''}${tail}${archivedBadge}</span>`;
   }
   const badges = _STATUS_ORDER
     .filter(k => counts[k] > 0)
@@ -248,7 +260,7 @@ function degradedBadge(lt, status, entry) {
   const tipId = `deg-${slug(entry.id)}`;
   const desc = degradedDescHTML(lt);
   const tsStr = lt.timestamp ? fmtEventTime(lt.timestamp) : '';
-  const tip = tsStr ? `<span class="opacity-60">${esc(tsStr)}</span><br>${desc}` : desc;
+  const tip = tsStr ? `<span class="text-text-muted">${esc(tsStr)}</span><br>${desc}` : desc;
   registerTip(tipId, tip);
   return `<span class="badge-chip" data-tip="degraded" data-tip-id="${tipId}" tabindex="0"><span class="text-text-muted">\u26a0</span><span class="${STATUS_TEXT.degraded}">Degraded</span></span>`;
 }
@@ -724,7 +736,12 @@ function _providerSectionHTML(provider, entries, m, collapsed) {
   const isDeferred = isCollapsed || !isFetched;
   const ps = state.providerSummaries[provider];
   const counts = ps?.counts || { online: 0, degraded: 0, error: 0, testing: 0 };
-  const total = ps?.total ?? entries.filter(e => !e.archived).length;
+  // No summary means "not measured yet" (or a provider the server omits because
+  // every model is archived). Fall back to the live count; for an all-archived
+  // provider that is zero, so use the registry size instead of printing "0"
+  // beside two cards.
+  const liveTotal = entries.filter(e => !e.archived).length;
+  const total = ps?.total ?? (liveTotal || entries.length);
   const gridContent = isDeferred
     ? deferredCardsHTML(entries.length)
     : entries.map(entry => buildCardDOM(entry, m[entry.id] || {})).join('');
@@ -739,7 +756,7 @@ function _providerSectionHTML(provider, entries, m, collapsed) {
       </button>
       ${providerName(provider, url, 'text-sm font-semibold text-text-secondary uppercase tracking-wider', state.providerLogos[provider], state.providerTitles[provider])}
       ${allArchived ? _archivedBadgeHTML(_providerArchivedSource(entries)) : ''}
-      ${providerCountBadges(counts, total, providerSlug, provider)}
+      ${providerCountBadges(counts, total, providerSlug, provider, allArchived)}
     </div>
     <div id="content-${providerSlug}" class="provider-content${isCollapsed ? ' collapsed' : ''}" role="region" aria-labelledby="header-${providerSlug}">
       <div class="provider-inner">
@@ -825,7 +842,8 @@ export function updateProviderCounts(changedModelId) {
     if (!ps) continue;
     const counts = ps.counts || { online: 0, degraded: 0, error: 0, testing: 0 };
     const providerSlug = slug(provider);
-    const html = providerCountBadges(counts, ps.total || 0, providerSlug, provider);
+    const archivedOnly = _allArchived(state.models.filter(e => e.provider === provider));
+    const html = providerCountBadges(counts, ps.total || 0, providerSlug, provider, archivedOnly);
     if (!html) { const el = document.getElementById(`phealth-${providerSlug}`); el?.remove(); delete _phealthCache[providerSlug]; continue; }
     if (html !== _phealthCache[providerSlug]) {
       _phealthCache[providerSlug] = html;

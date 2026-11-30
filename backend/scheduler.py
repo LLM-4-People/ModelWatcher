@@ -650,9 +650,26 @@ def _test_type_available(test_type: str) -> bool:
     return True
 
 
+def _is_dispatchable(model_key: str) -> bool:
+    """One owner of "this model may start a test right now".
+
+    Excludes a test already running for any type, an archived model, and a
+    model whose archive sequence holds a reservation (``db.is_archiving``):
+    a result accepted during the prune would land after it and never be pruned.
+    """
+    return (
+        model_key not in st.running_tests
+        and model_key not in st.running_health
+        and model_key not in st.running_audit
+        and model_key not in st.running_probe
+        and model_key not in st._archived_model_keys
+        and not db.is_archiving(model_key)
+    )
+
+
 def _iter_undispatched_models() -> list[str]:
-    """Return model keys not currently in any running_* set, excluding archived models."""
-    return [e["id"] for e in st.model_registry if e["id"] not in st.running_tests and e["id"] not in st.running_health and e["id"] not in st.running_audit and e["id"] not in st.running_probe and e["id"] not in st._archived_model_keys]
+    """Return model keys not running, archived, or being archived."""
+    return [e["id"] for e in st.model_registry if _is_dispatchable(e["id"])]
 
 
 # ── Auto-archive ───────────────────────────────────────────────────────────────
@@ -892,7 +909,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in health_due:
         if global_slots <= 0:
             break
-        if mk in st.running_tests or mk in st.running_health or mk in st.running_audit or mk in st.running_probe:
+        if not _is_dispatchable(mk):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)
@@ -907,7 +924,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in bench_due:
         if global_slots <= 0:
             break
-        if mk in st.running_tests or mk in st.running_health or mk in st.running_audit or mk in st.running_probe:
+        if not _is_dispatchable(mk):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)
@@ -922,7 +939,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in probe_due:
         if global_slots <= 0:
             break
-        if mk in st.running_tests or mk in st.running_health or mk in st.running_audit or mk in st.running_probe:
+        if not _is_dispatchable(mk):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)
@@ -937,7 +954,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in audit_due:
         if global_slots <= 0:
             break
-        if mk in st.running_tests or mk in st.running_health or mk in st.running_audit or mk in st.running_probe:
+        if not _is_dispatchable(mk):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)

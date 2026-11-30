@@ -27,6 +27,21 @@ def _find_provider(name: str) -> dict | None:
     return _provider_by_name.get(name)
 
 
+def parse_provider_filter(raw: str | None) -> list[str] | None:
+    """Normalise a comma-separated provider filter into stripped tokens.
+
+    ``None`` means the parameter was absent. Tokens are stripped and empty
+    tokens dropped, so ``"A, B"`` and ``"A,B"`` select the same providers and
+    ``","`` carries no selection. The callers own what an empty selection
+    means: the ``providers`` filter reads it as "all providers", while
+    ``detail_providers`` keeps its documented "summaries only" meaning for a
+    parameter that is present but names no provider.
+    """
+    if raw is None:
+        return None
+    return [token.strip() for token in raw.split(",") if token.strip()]
+
+
 def build_model_registry() -> list:
     """Build the flat model registry from models.yaml, sorted by provider then model name.
 

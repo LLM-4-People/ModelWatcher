@@ -63,8 +63,8 @@ Get model metrics and chart data. Operates in two modes:
 | `buckets` | integer | no | 20 | 1-500 | Number of chart buckets for `card`/`modal` types (single-model mode). Values outside 1-500 return 422. |
 | `test_type` | string | no | `benchmark` | `benchmark`, `health` | Filter chart/history data by test type. `type=card` supports `benchmark` only; `modal` and `history` accept both (the modal Health tab reads health history). |
 | `view` | string | no | `speed` | `speed`, `consistency`, `scores`, `health` | Chart view for `card`/`modal` types. Card charts support only `speed`, `consistency`, and `scores`; `health` is modal-only and requires `test_type=health` (otherwise 400). |
-| `providers` | string | no | - | - | Comma-separated provider names to filter collection-mode results. Max 512 chars. |
-| `detail_providers` | string | no | - | - | Comma-separated provider names for per-model detail filtering (collection mode). Use empty value for summaries only. |
+| `providers` | string | no | - | - | Comma-separated provider names to filter collection-mode results. Max 512 chars. Tokens are trimmed and empty tokens ignored; an empty filter selects all providers. |
+| `detail_providers` | string | no | - | - | Comma-separated provider names for per-model detail filtering (collection mode). Tokens are trimmed and empty tokens ignored; an explicitly empty value means summaries only (no per-model data). |
 | `card_buckets` | string | no | - | `1` | Set to `1` to include pre-computed card chart buckets in collection-mode response. |
 | `limit` | integer | no | 50 | 1-5000 | Maximum history rows to return (`type=history` only). Values outside 1-5000 return 422; a value above `metrics.history_query_limit` is silently clamped to it, and `has_more` in the response reports that more rows remain (the same clamp `/api/audit` applies). |
 | `sort` | string | no | - | - | Comma-separated sort keys for `type=history`. The accepted set is generated from `db.sort_keys()` and published in this endpoint's OpenAPI `sort` parameter description; it is not repeated here. Prefix with `-` for descending. |
@@ -88,8 +88,8 @@ curl http://localhost:8080/api/metrics
     "last_benchmark_epoch": 1785545522.8,
     "last_success_epoch": 1785545522.8,
     "data_start_epoch": 1784000000.0,
-    "available_ranges": ["24h", "7d", "30d"],
-    "history_ranges": ["4h", "12h", "24h", "7d", "30d"],
+    "available_ranges": ["24h", "7d", "30d", "max"],
+    "history_ranges": ["4h", "12h", "24h", "7d", "30d", "max"],
     "health_enabled": true,
     "health_ts_epoch": 1785545900.0,
     "health_success": true,
@@ -130,17 +130,17 @@ curl http://localhost:8080/api/metrics
 | `testing_type` | string | Present only while testing: `benchmark`, `health`, `audit`, or `probe`. |
 | `uptime_pct` | number\|null | Rolling uptime percentage. |
 | `last_benchmark_epoch` | number\|null | Unix epoch of the most recent benchmark. |
-| `last_success_epoch` | number\|null | Unix epoch of the most recent successful benchmark. |
+| `last_success_epoch` | number\|null | Unix epoch of the most recent successful benchmark. "Successful" is the server rule `available AND success`, so a completed benchmark that was flagged degraded still advances it. |
 | `data_start_epoch` | number\|null | Unix epoch of the model's oldest retained result. |
-| `available_ranges` | array[string] | Time-range keys eligible for the model's **charts**: the range spans at least 4× the benchmark interval and holds at least two benchmark samples inside `recent_history`. |
-| `history_ranges` | array[string] | Time-range keys eligible for the modal's **history table**: data reaches back over the range and the latest activity (benchmark or health) falls inside it. It deliberately omits the chart's 4× interval floor and its two-sample rule, because a 4h window with one benchmark is a complete table but a one-point chart. The modal picks `default_history_mobile` from this list. |
+| `available_ranges` | array[string] | Time-range keys eligible for the model's **charts**: a benchmark exists and its epoch falls inside the range, the range is at least 4× the benchmark interval, the data spans the range, and at least two benchmark samples fall inside `recent_history` when the range is within it. Always ends with the semantic key `"max"` once the model has both data and a benchmark. |
+| `history_ranges` | array[string] | Time-range keys eligible for the modal's **history table**: the model has data and its latest activity (benchmark or health) falls inside the window — no 4× floor, no span test, and one row is enough, so a 4h window with one benchmark is table-eligible while remaining chart-ineligible. Always ends with `"max"` once the model has data. The modal picks `default_history_mobile` from this list. |
 | `health_enabled` | boolean | Global `testing.health_check.enabled` setting. |
 | `health_ts_epoch` | number\|null | Unix epoch of the latest health check. |
 | `health_success` | boolean\|null | Whether the latest health check succeeded. |
 | `health_ttft_ms` | number\|null | TTFT from the latest health check. |
 | `health_request_id` | string\|null | Provider request id from the latest health check. |
 | `health_success_epoch` | number\|null | Unix epoch of the latest successful health check. |
-| `scores` | object | `{consistency, speed, reliability}` on a 0-100 scale; each value is number\|null when there are too few data points. |
+| `scores` | object | `{consistency, speed, reliability}` on a 0-100 scale; each value is number\|null when there are too few data points. `consistency`/`speed` are benchmark-only; `reliability` is scoped to every final check (benchmark + health) in the card window, from the exact `available/total` and degraded counts, so the badge and the scores chart line describe the same records. |
 | `trends` | object | Score trends only (see below); `{}` when there is insufficient data. |
 | `last_test` | object | Most recent benchmark record (stripped); `{}` when the model has never been benchmarked. |
 | `last_audit_result` | object\|null | Latest audit result with `suites` stripped in collection mode. |
@@ -166,14 +166,14 @@ curl http://localhost:8080/api/metrics
 | `trends` | object | Present only when at least one model has score trends; same four-key score shape as the per-model `trends` objects (`direction`, `change`, `unit`, `data_points`). `data_points` is the summed sample count behind the aggregate, not the number of models. Unlike the per-model object, `since_ts` is emitted as a sibling field, not inside it. |
 | `since_ts` | number | Present only when a trend window start is known. |
 
-**Chart bucket shape** (`type=card` and `type=modal`): one aggregation policy for every bucketed path. The plotted centre is the arithmetic mean of the records in the time cell and `band_low`/`band_high` are the observed minimum/maximum, all rounded to one decimal. A record belongs to a cell by integer cell index, so RAM aggregation and the SQL readers put it in exactly one bucket; `backend/stats.py` owns the grid (`_cell_index`, `CELL_SNAP`) and `backend/db.py` imports that tolerance for its SQL cell expression. Benchmark bucket `available_rate`/`degraded_rate` are published at 3 decimals, while `reliability_score` is derived from the exact counts before that rounding so both paths agree. There is no `band_kind` discriminator and no p10/p90 band.
+**Chart bucket shape** (`type=card` and `type=modal`): one aggregation policy for every bucketed path. The plotted centre is the arithmetic mean of the records in the time cell and `band_low`/`band_high` are the observed minimum/maximum, all rounded to one decimal. A record belongs to a cell by integer cell index (`stats._cell_index` is `floor(q + CELL_SNAP)`; `backend/db.py` imports that tolerance for its SQL cell expression), so RAM aggregation and the SQL readers put it in exactly one bucket. Cross-type overlays are read up to the end of the newest plotted cell (capped by a user `until`), so a health TTFT or benchmark failure inside the last cell is included. Benchmark bucket `available_rate`/`degraded_rate` are published at 3 decimals, while the scores view's `reliability_score` is derived from the exact counts of every final check in the cell (benchmark + health, same grid on both paths) before that rounding, so both paths and the range badge agree. When the modal record fetch reaches `metrics.history_query_limit`, the response-level `reliability_score` and its trend are recomputed from `db.query_range_reliability()` exact totals with the same 75/25 `(ts_epoch, id)` split — the cap bounds the plotted benchmark series and C/S, never R's denominator or trend. There is no `band_kind` discriminator and no p10/p90 band.
 
-- **Card buckets** are flat. Every bucket has `ts` (mean timestamp), `bucket_ts` (cell start), `available_rate`, `degraded_rate`, and `count`. The selected view adds scalar metrics plus their observed band:
+- **Card buckets** are flat. Every bucket has `ts` (mean timestamp), `available_rate`, `degraded_rate`, and `count`. The selected view adds scalar metrics plus their observed band:
   - `speed`: `tps`, `ttft_ms`, and `tps_band_low`/`tps_band_high`, `ttft_ms_band_low`/`ttft_ms_band_high`.
   - `consistency`: `raw_p99_itl_ms`, `chunk_token_ratio` and their `_band_low`/`_band_high` fields.
   - `scores`: `consistency_score`, `speed_score`, `reliability_score` (no band; these are already 0-100 aggregates).
   - `health` is not a card view (card charts are benchmark-only).
-- **Modal buckets** nest each metric as `{"avg", "band_low", "band_high"}` for `tps`, `ttft_ms`, `raw_p99_itl_ms`, `chunk_token_ratio`, `stall_count`, and `effective_itl_tail_ratio`; `consistency_score`, `speed_score`, and `reliability_score` are `{"avg"}` (no band). `ts`, `bucket_ts`, `available_rate`, `degraded_rate`, and `count` stay scalar. The field set is identical whether the range was served from RAM or SQL. The modal `health` view carries a nested `ttft_ms` only (plus the shared scalar fields).
+- **Modal buckets** nest each metric as `{"avg", "band_low", "band_high"}` for `tps`, `ttft_ms`, `raw_p99_itl_ms`, `chunk_token_ratio`, `stall_count`, and `effective_itl_tail_ratio`; `consistency_score`, `speed_score`, and `reliability_score` are `{"avg"}` (no band). `ts`, `available_rate`, `degraded_rate`, and `count` stay scalar. The field set is identical whether the range was served from RAM or SQL. The modal `health` view carries a nested `ttft_ms` only (plus the shared scalar fields).
 
 **Archived models (single-model shapes)**: an archived key reports `status: "unknown"` and `archived: true` (plus `archived_by` when known) in `type=card`, `type=modal`, and `type=history`, exactly like the collection. No `degraded_source`, `degraded_since`, `tps_degraded_since`, `ttft_degraded_since`, or `health_error` is emitted for it. The history **rows** remain untouched historical measurements; only the envelope carries the projection.
 
@@ -182,7 +182,7 @@ curl http://localhost:8080/api/metrics
 curl "http://localhost:8080/api/metrics?model=DeepSeek::deepseek-v4-flash&type=history&limit=10"
 ```
 
-**`type=history` response**: `{"provider": string|null, "has_more": boolean, "history": [...]}`. Each row is the stored record and includes `available` (endpoint reachable), `success` (benchmark completed), and `degraded` (performance flagged), alongside `test_type`, `ts_epoch`, `row_id`, and the metric fields. `status`/`archived`/`archived_by` are added to the envelope only for an archived model. `limit` is validated as 1-5000 and then clamped to `metrics.history_query_limit`, so a larger `limit` returns at most that many rows and sets `has_more: true` when the tail was cut. Continue paging with the composite cursor: send the last row's `ts_epoch` as `before` and its `row_id` as `before_id`.
+**`type=history` response**: `{"provider": string|null, "has_more": boolean, "history": [...]}`. Each row is the stored record and includes `available` (endpoint reachable), `success` (benchmark completed), and `degraded` (performance flagged), alongside `test_type`, `ts_epoch`, `row_id`, and the metric fields. `status`/`archived`/`archived_by` are added to the envelope only for an archived model. `limit` is validated as 1-5000 and then clamped to `metrics.history_query_limit`, so a larger `limit` returns at most that many rows and sets `has_more: true` when the tail was cut. Continue paging with the composite cursor: send the last row's `ts_epoch` as `before` and its `row_id` as `before_id`. The pair is the only sound cursor: a lone `before_id` without `before`, or a cursor combined with a multi-key `sort`, returns 400.
 
 ---
 
@@ -194,7 +194,7 @@ List providers and their models. Logos are base64 data URIs (e.g. `data:image/pn
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `providers` | string | no | - | Comma-separated provider name filter. Max 512 chars. |
+| `providers` | string | no | - | Comma-separated provider name filter. Max 512 chars. Tokens are trimmed and empty tokens ignored; an empty filter selects all providers. |
 
 **Responses**:
 - `200`: Object keyed by provider name, each with `models` (list), `api_url` (string\|null), `logo` (data URI\|null), `title` (string\|null).
@@ -499,7 +499,7 @@ the same `{"ok": true}` body; the route is not an existence oracle.
 
 **Responses**:
 - `200`: `{"ok": true}` - constant on success, wrong `auth`, and unknown subscription.
-- `400`: Invalid prefs *values* (e.g. an out-of-range tier), missing/invalid `auth` with `client_id`, or missing endpoint/client_id. A non-object `prefs` payload is rejected by `PushUpdatePrefsBody` with 422.
+- `400`: Missing or invalid `auth` with `client_id`, or neither `endpoint` nor `client_id` supplied. Preference values are clamped or dropped by `sanitize_prefs`, never rejected; a non-object `prefs` payload is rejected by `PushUpdatePrefsBody` with 422.
 - `429`: Rate limited.
 - `422`: Validation error.
 

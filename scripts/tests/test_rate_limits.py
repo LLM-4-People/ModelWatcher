@@ -169,6 +169,44 @@ def test_client_id_lookup_budget_has_one_owner():
     assert not hasattr(routes, "_notifications_times")
 
 
+def test_global_rate_limit_key_has_one_owner(monkeypatch):
+    """`http_utils.GLOBAL_RATE_LIMIT_KEY` owns the bucket-wide key spelling.
+
+    Regression: `handle_push_test` passed the literal `"_g"` while the owner
+    defined the same name, so the two spellings could drift.
+    """
+    import asyncio
+
+    from backend import http_utils, push_routes
+    from backend.schemas import PushTestBody
+
+    src = (BACKEND / "push_routes.py").read_text()
+    assert '"_g"' not in src, "the global-bucket spelling is restated in push_routes.py"
+    assert "GLOBAL_RATE_LIMIT_KEY" in src, "push_routes does not import the owner constant"
+
+    monkeypatch.setattr(push_routes, "push_available", True)
+    monkeypatch.setattr(push_routes.push_service, "vapid_private", "test-key")
+    monkeypatch.setattr(push_routes.c, "notif_rate_limit_push_test", 2)
+    buckets: dict[str, list[float]] = {}
+    monkeypatch.setattr(push_routes, "_push_test_times", buckets)
+
+    def call():
+        return asyncio.run(push_routes.handle_push_test(None, PushTestBody(endpoint="")))
+
+    try:
+        # Calls 1-2 pass the limiter and fail later (no endpoint/subscription).
+        assert call().status_code == 400
+        assert call().status_code == 400
+        limited = call()
+        assert limited.status_code == 429
+        assert limited.body == b'{"error":"Rate limited - max test pushes per minute exceeded"}'
+        # The limiter spent the bucket-wide store, not a per-key entry.
+        assert id(buckets) in http_utils._global_buckets
+        assert buckets == {}
+    finally:
+        http_utils._global_buckets.pop(id(buckets), None)
+
+
 # ── Push fan-out has its own executor ──────────────────────────────────────
 #
 # `send_push` awaited `asyncio.to_thread(_send_push_sync)`, so the whole dispatch
@@ -177,8 +215,15 @@ def test_client_id_lookup_budget_has_one_owner():
 
 
 def test_push_dispatch_does_not_occupy_the_default_executor(monkeypatch):
-    """24 slow notifications must not delay an unrelated `asyncio.to_thread` job."""
+    """24 slow notifications must not delay an unrelated `asyncio.to_thread` job.
+
+    The default pool is pinned to two workers and the test waits until all 24
+    deliveries are actually running: on a host with >= 24 default workers (or
+    with a no-op delivery) the previous version passed without proving anything.
+    """
     import asyncio
+    import concurrent.futures
+    import threading
     import time
 
     from backend import push_service
@@ -187,7 +232,7 @@ def test_push_dispatch_does_not_occupy_the_default_executor(monkeypatch):
 
     reload_config()
     monkeypatch.setattr(st.c, "notif_push_dispatch_concurrency", 24)
-    monkeypatch.setattr(st.c, "notif_push_dispatch_timeout", 3)
+    monkeypatch.setattr(st.c, "notif_push_dispatch_timeout", 10)
     monkeypatch.setattr(push_service, "push_available", True)
     monkeypatch.setattr(push_service, "vapid_private", "test-key")
     monkeypatch.setattr(push_service, "push_subscribers", lambda: [{
@@ -196,26 +241,49 @@ def test_push_dispatch_does_not_occupy_the_default_executor(monkeypatch):
         "prefs": None,
     }])
 
+    total_pushes = 24
+    delivered = 0
+    started = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+
     def slow_webpush(**kwargs):
-        time.sleep(2.5)
+        nonlocal delivered
+        with lock:
+            delivered += 1
+            if delivered == total_pushes:
+                started.set()
+        assert release.wait(10), "the test never released the deliveries"
         return True
 
     monkeypatch.setattr(st, "webpush", slow_webpush, raising=False)
 
     async def scenario():
-        pushes = [asyncio.create_task(push_service.send_push("t", "b"))
-                  for _ in range(24)]
-        await asyncio.sleep(0.05)
-        started = time.monotonic()
-        await asyncio.to_thread(lambda: None)
-        elapsed = time.monotonic() - started
-        await asyncio.gather(*pushes)
-        return elapsed
+        loop = asyncio.get_running_loop()
+        default_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        loop.set_default_executor(default_pool)
+        try:
+            pushes = [asyncio.create_task(push_service.send_push("t", "b"))
+                      for _ in range(total_pushes)]
+            all_started = await asyncio.wait_for(
+                asyncio.to_thread(started.wait, 2), timeout=3)
+            assert all_started, f"only {delivered} of {total_pushes} deliveries started"
+            began = time.monotonic()
+            await asyncio.wait_for(asyncio.to_thread(lambda: None), timeout=2)
+            elapsed = time.monotonic() - began
+            release.set()
+            await asyncio.gather(*pushes)
+            return elapsed
+        finally:
+            release.set()
+            default_pool.shutdown(wait=False, cancel_futures=True)
 
     try:
         elapsed = asyncio.run(scenario())
     finally:
         push_service.shutdown_push_executor()
 
-    assert elapsed < 0.1, (
+    assert delivered == total_pushes, (
+        f"only {delivered} of {total_pushes} pushes were delivered")
+    assert elapsed < 0.15, (
         f"a default-executor job waited {elapsed * 1000:.0f} ms while pushes ran")

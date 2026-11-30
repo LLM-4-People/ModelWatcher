@@ -97,7 +97,7 @@ The dashboard is available at `http://localhost:8080`.
 
 ```
 ModelWatcher/
-├── backend/                     # Python backend package (29 functional modules + __init__.py)
+├── backend/                     # Python backend package (30 functional modules + __init__.py)
 │   ├── __init__.py
 │   ├── state.py                 # Shared mutable state, paths, constants, logging, canonical labels
 │   ├── security.py              # PII-safe error messages, single-line text bounds, stream error extraction
@@ -114,7 +114,8 @@ ModelWatcher/
 │   ├── model_info.py            # Provider/HuggingFace model metadata fetch
 │   ├── models.py                # Model registry, provider lookup, grouping
 │   ├── favicons.py             # Provider favicon extraction and caching
-│   ├── config.py                # YAML loading, hot-reload, config watcher
+│   ├── config.py                # YAML loading, hot-reload, config watcher, DB-sync/reset-epoch path
+│   ├── config_validation.py     # Pure validators for app.yaml/models.yaml/audits.yaml
 │   ├── streaming.py            # SSE parsing, streaming tests, metrics computation
 │   ├── notifications.py       # Degradation detection, notification construction/dispatch
 │   ├── push_service.py        # VAPID lifecycle, push delivery, subscriber filter
@@ -176,21 +177,28 @@ The suite lives in `scripts/tests/`; the command above owns the current test cou
 | `test_chart_pipeline.py` | Chart bucketing: bucket existence, origin, bounds, pagination, and the cross-type overlay |
 | `test_config_no_defaults.py` | Config has no defaults in code - config is the sole source of truth; also pins the audits fail-fast policy (only a missing file disables auditing) |
 | `test_contract_gates.py` | Boundary contracts: import graph, column selection, `request_id` type, log-injection guard, rate-limit pruning, ETag 304, filtered-metrics cache, prefs bounds, audit payload trimming, range memoization |
+| `test_css_release.py` | Release gate: the built/served Tailwind bundle defines every utility the frontend uses, and its banner version equals `package-lock.json`'s resolved `tailwindcss` |
 | `test_db_integrity.py` | Persistence invariants: transaction boundaries, cancellation-safe writes, close ordering, counter parity, deterministic latest row, atomic migrations, index shape |
 | `test_db_split.py` | `db_push` and `db_probe` use the live binding for `db._write_conn` (no stale `None` capture) |
 | `test_design_tokens.py` | `frontend/tokens.css` is the only token owner; runtime light/dark values match it and stay WCAG-safe |
+| `test_docs_config_contract.py` | Config contracts and doc claims: an enabled audit needs an enabled suite, invalid hot reload exits without partial application, `request_options`/`headers` match the consumer, `reset_epoch` rewrites the loaded override, AGENTS exports, documented defaults, transport list, release-note phrasing, and the `time_ranges` `max` range |
 | `test_docs_contract.py` | Documentation figures match the tree: backend/frontend module counts and package listings, suite table coverage, CI job rows and uv pin, deploy health/restart wording, harness target, API trend/`until`/404/400 rows, WebSocket message table, bucket and archive wording, the round-5/6 record, structure ratchet, and `scripts/README.md` |
 | `test_error_logging.py` | No silent exception swallows in the backend or the frontend |
+| `test_external_bounds.py` | External input bounds and log safety: capped metadata/error bodies, a bounded provider model id, credential-free URL logs, WS-origin sanitisation, the full provider-text bound, relative-import rejection, and the push endpoint's length-before-scan order |
 | `test_frontend_api_contract.py` | `/api/config` time-range defaults, no hardcoded range keys, stale-range response guards, history pagination bounds and composite cursor |
 | `test_frontend_modules.py` | Frontend module graph and shared ownership: one vendor-failure reporter, no silent catches, one chart normalization, one dialog focus trap |
 | `test_frontend_runtime.py` | Executable chart and service-worker failures: poisoned canvas, malformed bucket rows, missing tooltip unit, swallowed resubscribe, unlogged catch |
 | `test_frontend_storage.py` | `state.js` is the sole localStorage key owner: frozen spellings, consumer coverage, FOUC bootstrap subset, IndexedDB exception |
 | `test_frontend_ui_contract.py` | Browser-only UI guards: stable tooltip/element ids, focus containment and date picker, filter labels/buckets, live history placement, document same-origin/CSP |
 | `test_github_sync.py` | The public mirror matches `main`'s tree byte-for-byte, deletions included |
+| `test_history_retention.py` | Archived models keep their history through every retention purge (test/audit/probe), a dead `first_ts_epoch` is cleared or repaired, and old/archived data still offers the terminal `max` range |
+| `test_http_contract.py` | HTTP edge contracts: 405 carries `Allow`, the shared `providers` filter normaliser, case-insensitive gzip negotiation with one `Vary`, and the built-CSS 404/fresh/stale-warning paths |
 | `test_lifecycle.py` | Shutdown invariants: a cancelled flush neither drops nor replays a batch, and a cancelled test leaks no concurrency permit |
 | `test_max_tokens_override.py` | `request_options.max_tokens` overrides apply to health, benchmark, and probe requests |
+| `test_measurement_parity.py` | Measurement parity: the printed value reclassifies into its own tier, `_cell_index` matches the SQL grid, the cross-type overlay includes the last cell and honours `until`, and the range badge/card line/cell share one exact all-check R scope |
 | `test_measurement_units.py` | Measurement semantics: tier boundaries, trend direction, status ownership, token validation, units, and sorting |
-| `test_migrations.py` | A fresh database reaches the latest schema version, creates the query indexes, and is idempotent; a recorded index drop is re-asserted when schema creation reintroduces the index |
+| `test_migrations.py` | A fresh database reaches the latest schema version, creates the query indexes, and is idempotent; a recorded index drop is re-asserted when schema creation reintroduces the index; a `write_seq`-less database upgrades on `db.init`, and the unused-index end state survives repeated boots |
+| `test_notification_dispatch.py` | Push is dispatched fire-and-forget (a blocked fan-out delays neither `BroadcastBatcher.flush` nor a test's concurrency gates), and a pool rebuild retires the old pool without cancelling live deliveries or queued dispatch work |
 | `test_pricing.py` | `extract_model_info()` pricing normalization (per-token, per-million, cents-per-million) and source priority |
 | `test_probe_metadata.py` | Probe, audit, favicon, and metadata parsing against injected fakes - no network |
 | `test_rate_limits.py` | All rate limits come from config, none hardcoded; 1000-key bound, hot-key survival under a flood, global bucket isolation |
@@ -298,7 +306,7 @@ To add a fifth test type alongside benchmark/health/audit/probe:
 4. Add dispatch logic in `_dispatch_due()` (health first, then benchmarks, then probes, then audits).
 5. Implement the test runner function (e.g., `run_newtype_test()`).
 6. Add a `testing.newtype` section in `config/app.yaml` with `enabled`, `interval`, and any type-specific settings.
-7. Add the new type to `_validate_config()` in `config.py`.
+7. Add the new type to `validate_app_config()` in `backend/config_validation.py` (one section validator; keep the documented section order).
 8. Add WS message handling for the new type in `frontend/js/ws.js`.
 9. Update the scheduler's `_iter_undispatched_models()` to check the new `running_newtype` set.
 

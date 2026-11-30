@@ -27,7 +27,7 @@ from backend.state import (
     parse_model_key,
     utc_now_iso,
 )
-from backend.stats import tier_idx
+from backend.stats import display_value, tier_idx
 from backend.websocket import ws_mgr
 
 # ── Shared helpers ───────────────────────────────────────────────────────────
@@ -191,7 +191,7 @@ def _check_metric_degradation(
     # missing key must raise instead of silently assuming "higher is better".
     higher_is_better = metric_cfg["higher_is_better"]
 
-    current_tier = tier_idx(current_value, thresholds, higher_is_better)
+    current_tier = tier_idx(current_value, thresholds, higher_is_better, metric=metric)
 
     mc = st.model_cache.get(model_key, {})
     history = mc.get("recent_history", [])
@@ -213,7 +213,7 @@ def _check_metric_degradation(
             break
 
     prev_val = prev_record.get(metric_key) if prev_record else None
-    prev_tier = tier_idx(prev_val, thresholds, higher_is_better) if prev_record else 0
+    prev_tier = tier_idx(prev_val, thresholds, higher_is_better, metric=metric) if prev_record else 0
 
     # A metric enters the degraded tier when it crosses the boundary BETWEEN
     # degraded_tier-1 and degraded_tier. Reporting thresholds[degraded_tier]
@@ -271,13 +271,51 @@ _METRIC_LABELS = METRIC_LABELS
 
 
 def _fmt_tps(val):
-    return f"{val:.1f} t/s"
+    """TPS as the console prints it: display_precision, one decimal."""
+    return f"{display_value('tps', val):.1f} t/s"
+
+
+def _fmt_ms_number(v: float) -> str:
+    """Millisecond text with sub-millisecond signal, mirroring the frontend.
+
+    At or above 1 ms the value is already at display precision (0.1 ms); below
+    it, the raw 2-3 decimal signal is kept (0.02 ms is real), and a positive
+    value below resolution never collapses to "0".
+    """
+    if v < 0:
+        return "--"
+    if v == 0:
+        return "0"
+    if v >= 1:
+        rounded = round(v, 1)
+        return str(int(rounded)) if float(rounded).is_integer() else f"{rounded:.1f}"
+    if v < 0.001:
+        return "<0.001"
+    trimmed = f"{v:.3f}".rstrip("0").rstrip(".")
+    decimals = len(trimmed.split(".")[1]) if "." in trimmed else 0
+    return trimmed if decimals >= 2 else f"{v:.2f}"
+
+
+def _fmt_seconds(seconds: float) -> str:
+    """Seconds at the classified value's own resolution (four decimals, trimmed).
+
+    Four decimals round-trip the 0.1 ms display resolution, so 4996 ms prints
+    "4.996", not "5.00": the reader's number still classifies as the tier the
+    label names. Trailing zeros are trimmed but at least two decimals stay.
+    """
+    trimmed = f"{seconds:.4f}".rstrip("0").rstrip(".")
+    decimals = len(trimmed.split(".")[1]) if "." in trimmed else 0
+    return trimmed if decimals >= 2 else f"{seconds:.2f}"
 
 
 def _fmt_ttft(ms):
+    """TTFT as the console prints it, at a precision that keeps its tier."""
     if ms is None:
         return None
-    return f"{ms/1000:.1f}s" if ms >= 1000 else f"{ms:.0f}ms"
+    value = display_value("ttft", ms)
+    if value < 1000:
+        return f"{_fmt_ms_number(value)}ms"
+    return f"{_fmt_seconds(value / 1000)}s"
 
 
 def _fmt_metric_value(metric: str, value) -> str:
@@ -289,7 +327,7 @@ def _fmt_metric_value(metric: str, value) -> str:
         formatted = _fmt_ttft(value)
         return f"{label}: {formatted}" if formatted else label
     if metric in ("effective_itl_tail_ratio", "chunk_token_ratio"):
-        return f"{label}: {value:.1f}×"
+        return f"{label}: {display_value(metric, value):.1f}×"
     if metric == "burst_arrival_pct":
         return f"{label}: {value:.1f}%"
     if metric.endswith("_ms"):
@@ -454,6 +492,25 @@ def _dispatch_webhooks(event_type: str, model_key: str, provider_name: str, mode
         st.create_task(send_webhook(wh, payload), name=f"webhook:{wh.get('name','?')}")
 
 
+def _dispatch_push(title: str, body: str, tag: str, event_type: str,
+                   model_key: str, degradation: dict | None) -> None:
+    """Schedule one push fan-out without blocking the result pipeline.
+
+    Push is the only notification channel with a network budget
+    (``notifications.push.dispatch_timeout``). Awaiting it inside
+    ``BroadcastBatcher.flush`` made the next ``result_batch`` wait behind five
+    changed models' deliveries, and awaiting it inside ``run_test`` held the
+    global + provider gates for the whole budget. It follows the webhook
+    channel's contract: fire-and-forget through the tracked task set, so
+    shutdown drains it before the push pools close.
+    """
+    st.create_task(
+        send_push(title, body, tag=tag, event_type=event_type,
+                  model_key=model_key, degradation=degradation),
+        name=f"push:{model_key}",
+    )
+
+
 def _record_in_app_history(notif_id: str, event_type: str, model_key: str, title: str, body: str, degradation: dict | None) -> dict:
     entry = {
         "id": notif_id,
@@ -531,7 +588,8 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
         title = _build_notif_title(provider_name, model_name, split_event)
         body = _build_notif_body(split_event, degradation, tier_labels)
 
-        await send_push(title, body, tag=f"mw-{model_key}", event_type=split_event, model_key=model_key, degradation=degradation)
+        _dispatch_push(title, body, tag=f"mw-{model_key}", event_type=split_event,
+                       model_key=model_key, degradation=degradation)
         _dispatch_webhooks(split_event, model_key, provider_name, model_name, uptime_pct, degradation)
         entry = _record_in_app_history(notif_id, split_event, model_key, title, body, degradation)
         await _broadcast_ws_notification(split_event, model_key, degradation, entry)
@@ -562,7 +620,8 @@ async def _dispatch_registry_notification(
     body = _build_notif_body(event_type, degradation, tier_labels)
     tag = f"mw-{model_key}-{action}"
     log.info("Notification: %s(%s) %s", event_type, action, model_key)
-    await send_push(title, body, tag=tag, event_type=event_type, model_key=model_key, degradation=degradation)
+    _dispatch_push(title, body, tag=tag, event_type=event_type,
+                   model_key=model_key, degradation=degradation)
     _dispatch_webhooks(event_type, model_key, provider, model_name, None, degradation)
     entry = _record_in_app_history(notif_id, event_type, model_key, title, body, degradation)
     await _broadcast_ws_notification(event_type, model_key, degradation, entry)

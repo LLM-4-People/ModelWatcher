@@ -459,17 +459,19 @@ _SUITE_CHECKS["synbad"] = _synbad_available
 
 
 _audit_unavailable_logged = 0.0
+_audit_no_suites_logged = 0.0
 
 
 def audit_available() -> bool:
     """Check whether at least one enabled audit suite has its dependency installed.
 
     Returns False when audit is disabled or no suite runner is ready. Logs a
-    warning when audit is enabled but no suite is available. The warning is
-    re-logged at most once per hour so a broken install stays visible in the
-    logs without flooding them.
+    warning when audit is enabled but no suite is enabled, and another when a
+    suite is enabled but its dependency is missing. Each warning is re-logged at
+    most once per hour so a broken install stays visible in the logs without
+    flooding them.
     """
-    global _audit_unavailable_logged
+    global _audit_no_suites_logged, _audit_unavailable_logged
     if not st.c.audit_enabled:
         return False
     any_enabled = False
@@ -477,12 +479,24 @@ def audit_available() -> bool:
         if not suite_cfg.get("enabled", False):
             continue
         any_enabled = True
+        _audit_no_suites_logged = 0.0
         check = _SUITE_CHECKS.get(suite_name)
         if check and check():
             # Reset throttling when the suite becomes available again
             _audit_unavailable_logged = 0.0
             return True
-    if any_enabled and (time.time() - _audit_unavailable_logged) >= 3600:
+    if not any_enabled:
+        # Validation requires one enabled suite, so this is defense in depth:
+        # a runtime state forced past the validator must still say why nothing
+        # dispatches instead of reporting enabled + interval with no work.
+        if (time.time() - _audit_no_suites_logged) >= 3600:
+            st.log.warning(
+                "Audit enabled but no suite is enabled in audits.yaml - audits will NOT run. "
+                "Set enabled: true on at least one suite (or audit.enabled: false)."
+            )
+            _audit_no_suites_logged = time.time()
+        return False
+    if (time.time() - _audit_unavailable_logged) >= 3600:
         st.log.warning(
             "Audit enabled but synbad binary not found at %s. Audits will NOT run. "
             "Fix: run 'npm install --omit=dev' in the app directory (or set SYNBAD_BIN).",

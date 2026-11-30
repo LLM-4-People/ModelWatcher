@@ -54,6 +54,7 @@ globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
   setItem: (k, v) => store.set(k, String(v)),
   removeItem: (k) => store.delete(k),
+  clear: () => store.clear(),
 };
 globalThis.window = { innerWidth: 1280 };
 const tick = () => new Promise(r => setImmediate(r));
@@ -184,6 +185,7 @@ export const LS = { TABLE_COLS: 'mw_table_cols' };
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
 export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
+export const withPreservedFocus = (root, render) => render();
 export const logError = () => {};
 export const logDebug = () => {};
 export const logWarn = () => {};

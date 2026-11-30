@@ -81,9 +81,17 @@
   --color-border-strong: #cbd5e1;
 
   /* Focus / brand */
-  --color-focus-ring: #3b82f6;
+  --color-focus-ring: #2563eb;
   --color-brand: #3b82f6;
   --color-neutral: #94a3b8;
+
+  /* Selected / inverted surface-on-brand pair. Used wherever a brand-coloured
+     surface paints text on it (calendar range ends, primary buttons, badges).
+     The pair is AA in both themes: #ffffff on #2563eb is 5.17:1. It replaced the
+     white-on-accent-400 calendar endpoints (2.54:1) and lets every such pair
+     come from one owner instead of per-rule `white`/`#fff` literals. */
+  --color-selected-bg: #2563eb;
+  --color-selected-text: #ffffff;
 
   /* Scrollbar */
   --color-scrollbar-track: #f1f5f9;

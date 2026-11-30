@@ -15,8 +15,10 @@ import math
 import re
 import time
 
+import httpx
+
 import backend.state as st
-from backend.security import safe_url
+from backend.security import safe_url, single_line
 from backend.state import MODEL_INFO_FIELDS as _METADATA_FIELDS
 from backend.state import log, log_error
 
@@ -35,18 +37,24 @@ _HF_FIELDS = frozenset((
     "quantization", "param_count", "tokenizer", "created",
 ))
 
-# Free-text metadata that is stored and served to every dashboard client. Both
-# metadata paths (provider API extraction and HuggingFace enrichment) truncate
-# these at ingestion, so a 300 KB provider description or a 400 KB page title
-# can never enter SQLite, an ETag body, or a push notification payload.
-_BOUNDED_TEXT_FIELDS = ("description", "display_name")
+# Identity columns name the row, not its content: a provider/model id is
+# validated and bounded at its own trust boundary (registry / MAX_MODEL_KEY_LEN)
+# and must never be shortened by the free-text metadata bound.
+_METADATA_IDENTITY_FIELDS = frozenset({"model_key", "provider", "model_id"})
 
 
 def _bound_text_fields(info: dict) -> dict:
-    """Truncate every free-text metadata field to MAX_PROVIDER_TEXT_LEN."""
-    for key in _BOUNDED_TEXT_FIELDS:
-        value = info.get(key)
-        if isinstance(value, str) and len(value) > st.MAX_PROVIDER_TEXT_LEN:
+    """Truncate every free-text canonical field to MAX_PROVIDER_TEXT_LEN.
+
+    The bounded set is derived from the schema (``MODEL_INFO_FIELDS``) instead
+    of restated: every string-valued canonical field except the identity
+    columns is persisted and served to every client until retention. Non-string
+    values are left to their own canonical validators.
+    """
+    for key, value in info.items():
+        if (key in _METADATA_FIELDS and key not in _METADATA_IDENTITY_FIELDS
+                and isinstance(value, str)
+                and len(value) > st.MAX_PROVIDER_TEXT_LEN):
             info[key] = value[:st.MAX_PROVIDER_TEXT_LEN]
     return info
 
@@ -659,14 +667,61 @@ def _metadata_timeout() -> float:
     return st.c.http_connect_timeout
 
 
+# Headers that described the wire encoding of the streamed body. The rebuilt
+# response carries the already-decoded bytes, so forwarding them would make a
+# consumer decode twice or trust a stale length.
+_REBUILT_RESPONSE_HEADERS = frozenset({
+    "content-encoding", "content-length", "transfer-encoding",
+})
+
+
+async def _metadata_request(client, method: str, url: str, timeout: float,
+                            *, truncate: bool = False, **kwargs):
+    """Issue one bounded metadata request and return a materialised response.
+
+    The response is streamed so ``state.read_capped_body`` can refuse (parser
+    mode: ``truncate=False``) or truncate (bounded-text mode) a body at
+    ``MAX_METADATA_BODY_BYTES`` instead of buffering whatever a provider or
+    HuggingFace sends. Redirects are followed here one hop at a time, so httpx
+    never buffers a redirect body on our behalf.
+    """
+    follow_redirects = kwargs.pop("follow_redirects", False)
+    request = client.build_request(method, url, timeout=timeout, **kwargs)
+    hops = 0
+    while True:
+        resp = await client.send(request, stream=True, follow_redirects=False)
+        if not (follow_redirects and resp.has_redirect_location
+                and resp.next_request is not None):
+            break
+        await resp.aclose()
+        request = resp.next_request
+        hops += 1
+        if hops > client.max_redirects:
+            raise httpx.TooManyRedirects(
+                "Exceeded maximum allowed redirects.", request=request)
+    try:
+        body = await st.read_capped_body(
+            resp, st.MAX_METADATA_BODY_BYTES, truncate=truncate)
+    finally:
+        await resp.aclose()
+    # The streamed bytes are already decoded: forwarding the wire encoding
+    # headers would make a consumer decode twice or trust a stale length.
+    headers = {
+        key: value for key, value in resp.headers.items()
+        if key.lower() not in _REBUILT_RESPONSE_HEADERS
+    }
+    return httpx.Response(
+        resp.status_code, headers=headers, content=body, request=request)
+
+
 async def _metadata_get(client, url: str, timeout: float, **kwargs):
     """The only place a metadata GET sets its timeout."""
-    return await client.get(url, timeout=timeout, **kwargs)
+    return await _metadata_request(client, "GET", url, timeout, **kwargs)
 
 
 async def _metadata_post(client, url: str, timeout: float, **kwargs):
     """The only place a metadata POST sets its timeout."""
-    return await client.post(url, timeout=timeout, **kwargs)
+    return await _metadata_request(client, "POST", url, timeout, **kwargs)
 
 
 _ALT_LIST_ENDPOINTS = {
@@ -716,7 +771,9 @@ def _model_id_from_obj(m: dict) -> str:
         return ""
     if model_id.startswith("models/"):
         model_id = model_id[len("models/"):]
-    return model_id
+    # The id becomes a registry/result key and is served back, so it spends the
+    # same bound as any other model key component.
+    return model_id[:st.MAX_MODEL_KEY_LEN]
 
 
 async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[str, dict]:
@@ -866,7 +923,7 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
         if match is None and len(fetched) == 1:
             match = fetched[0]
             log.debug('Per-model fallback %s/%s: accepting single-model listing (id=%s)',
-                      provider_name, model_id, _model_id_from_obj(match))
+                      provider_name, model_id, single_line(_model_id_from_obj(match)) or "none")
         if match:
             try:
                 parsed = parse_model_object(match)
@@ -1213,7 +1270,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
                 resp = await _metadata_get(
                     client,
                     _HF_README_URL.format(model_id=model_id),
-                    timeout, follow_redirects=True)
+                    timeout, follow_redirects=True, truncate=True)
                 if resp.status_code != 200:
                     return None
                 return _extract_readme_description(resp.text)

@@ -683,10 +683,22 @@ console.log('date range toggle ok');
 
 
 def test_modal_chart_reinitializes_once_the_loader_is_ready():
-    """Regression: a fetch resolving before the date adapter left no chart."""
+    """Regression: a fetch resolving before the date adapter left no chart.
+
+    The replay moved into `initChart` (one pending request per canvas), so the
+    modal no longer keeps a second, view-blind retry that only read
+    `_modalBuckets` and could never build the health view.
+    """
+    chart = _read("chart.js")
+    assert "_pendingBuilds" in chart
+    assert "_loadChartJS().then" in chart
+    assert "_pendingBuilds.set(canvasId, { canvasId, buckets, full, view, modelId, size });" in chart
+    assert "promise.then(_flushPendingBuilds" in chart
     modal = _read("modal.js")
-    assert "if (!state.charts['modal-chart'] && _modalBuckets.length > 1)" in modal
-    assert "initChart('modal-chart', _modalBuckets, true, view, '', false);" in modal
+    assert "if (!state.charts['modal-chart'] && _modalBuckets.length > 1)" not in modal, (
+        "modal.js still owns a second loader-ready replay"
+    )
+    assert "initChart('modal-chart', _modalBuckets, true, view, '', false);" not in modal
     # Dead imports the linker flagged: neither is used by this module.
     assert "_applyCustomRange" not in modal
     assert "logError" not in modal
@@ -1447,6 +1459,7 @@ export const collapsibleHTML = () => ''; export const toggleCollapsible = () => 
 export const BP_SM = 640; export const kvRow = () => ''; export const kvSep = () => ''; export const kvGrids = () => '';
 export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
 export const trapTabIn = () => false;
+export const withPreservedFocus = (root, render) => render();
 """,
     "format.mjs": """
 const s = (v) => String(v ?? '');
@@ -1478,7 +1491,7 @@ export const HISTORY_PAGE_SIZE = 50;
     "tooltips.mjs": "export const registerTextTip = () => {}; export const clearTips = () => {};\n",
     "modal-ranges.mjs": """
 export const _sinceForRange = () => null; export const _rangeLabel = () => ''; export const _updateRangeUI = () => {};
-export const _rangePillsHTML = () => ''; export const _applyChartRange = () => {};
+export const _rangePillsHTML = () => ''; export const _applyChartRange = () => {}; export const _applyHistRange = () => {};
 export const _fetchForRange = () => {}; export const _fetchHealthForRange = () => {}; export const _updateChartViewUI = () => {};
 export const _toggleDateRangePicker = () => {}; export const _isRangeEligible = () => true;
 export const _isHistoryRangeEligible = () => true; export const isDateRangePopoverOpen = () => false;
@@ -1487,7 +1500,10 @@ export const setHistFetchFn = () => {}; export const setModalBucketsFn = () => {
 export const setOpenModelKey = () => {}; export const setHealthBuckets = () => {};
 export const getHealthBuckets = () => null; export const getHistSince = () => null; export const getHistUntil = () => null;
 export const getChartSince = () => null; export const getTimeRange = () => '1h';
-export const resetRangeState = () => {}; export const initRangeStateForOpen = () => {}; export const defaultRangeKeys = () => ({});
+export const resetRangeState = () => {}; export const initRangeStateForOpen = () => ({ histRangeKey: '1h' });
+export const defaultRangeKeys = () => ({});
+export const resolveRangeKey = (key) => key;
+export const _histAllControlHTML = () => '';
 """,
     "modal-history.mjs": """
 export const _historyRowsHTML = () => ''; export const _renderSortedData = () => {}; export const _bindSortHeaders = () => {};
@@ -1610,6 +1626,10 @@ globalThis.document = {
   body: { appendChild() {} },
 };
 globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.HTMLElement = class HTMLElement {};
+globalThis.IntersectionObserver = class { observe() {} disconnect() {} unobserve() {} };
+globalThis.requestAnimationFrame = (cb) => { cb(0); return 1; };
+globalThis.cancelAnimationFrame = () => {};
 
 const S = await import('./state.mjs');
 const M = await import('./modal.mjs');
@@ -1654,7 +1674,7 @@ def test_history_sort_headers_and_day_separators_are_keyboard_controls(tmp_path)
     assert '<button type="button" class="hist-sort-btn"' in history
     assert 'aria-sort="none"' in history
     assert "el.setAttribute('aria-sort', 'none')" in history
-    assert "data-day-toggle aria-expanded=\"true\"" in history
+    assert "data-day-toggle" in history and 'aria-expanded="true"' in history
     assert "toggle.setAttribute('aria-expanded', String(!collapsed))" in history
     assert "toggle.setAttribute('aria-expanded', 'false')" in history
 
@@ -1696,10 +1716,10 @@ for (const sort of ['ttft', 'tps', 'stalls', 'p99', 'batch', 'tail']) {
 
 const row = { timestamp: '2026-01-01T12:00:00.000Z', ts_epoch: 1767268800, success: true, tps: 1 };
 const rows = H._historyRowsHTML([row]);
-assert.match(rows, /<button type="button" class="hist-day-inner" data-day-toggle aria-expanded="true"/,
+assert.match(rows, /<button type="button" class="hist-day-inner" data-day-toggle [^>]*aria-expanded="true"/,
   'the table day separator is not a focusable control: ' + rows);
 const accordion = H._accordionItems([row]);
-assert.match(accordion, /<button type="button" class="day-sep-acc"[^>]*data-day-toggle aria-expanded="true"/,
+assert.match(accordion, /<button type="button" class="day-sep-acc"[^>]*data-day-toggle [^>]*aria-expanded="true"/,
   'the accordion day separator is not a focusable control: ' + accordion);
 console.log('history keyboard controls ok');
 """)
@@ -1746,6 +1766,48 @@ const custom = buttons.find(([, a]) => /data-range="custom"/.test(a));
 assert.ok(custom, 'the custom-range pill is missing');
 assert.match(custom[1], /aria-label="Select a custom date range"/);
 console.log('range pill names ok');
+""")
+
+
+# ── History exposes all-time directly, without waiting for the notice ───────
+# Regression: with data inside a bounded window there is no notice, and the
+# chart's All pill only writes `mw_chart_range`; history `max` was reachable
+# only through the notice or a previously saved max.
+
+def test_history_row_exposes_all_time_only_when_the_model_has_it(tmp_path):
+    modal = _read("modal.js")
+    ranges = _read("modal-ranges.js")
+    assert "${_histAllControlHTML(historyRanges, initialHistRange)}" in modal, (
+        "the history row never renders the all-time control"
+    )
+    assert "const { histRangeKey: initialHistRange } = initRangeStateForOpen(" in modal
+    assert "histAllBtn.addEventListener('click'" in modal
+    assert "_applyHistRange('max')" in modal
+    # Selecting any other range clears the control's active state.
+    assert "_updatePillUI('hist-range', rangeKey)" in ranges
+    assert "_updatePillUI('hist-range', 'custom')" in ranges
+    assert 'id="hist-empty-note"' in modal
+    assert "_renderHistEmptyNote(history ? history.length : 0)" in ranges
+
+    _write_ranges_harness(tmp_path)
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const R = await import('./modal-ranges.mjs');
+
+const withMax = R._histAllControlHTML(['4h', 'max'], '4h');
+assert.match(withMax, /data-hist-range="max"/, withMax);
+assert.match(withMax, /aria-label="Show all history"/, withMax);
+assert.match(withMax, />All</, withMax);
+assert.doesNotMatch(withMax, /\bactive\b/, 'a bounded range marked All active: ' + withMax);
+
+const active = R._histAllControlHTML(['4h', 'max'], 'max');
+assert.match(active, /class="chart-view-pill active"/, active);
+
+assert.equal(R._histAllControlHTML(['4h', '24h'], '24h'), '',
+  'a model without max in history_ranges got the control');
+assert.equal(R._histAllControlHTML(undefined, 'max'), '');
+assert.equal(R._histAllControlHTML([], 'max'), '');
+console.log('history all control ok');
 """)
 
 
@@ -1934,3 +1996,373 @@ assert.ok(push, 'the push switch is missing');
 assert.match(push[1], /aria-labelledby="push-status-label"/);
 console.log('notif switch names ok');
 """)
+
+
+# ── 34: archived projection reaches the registry and the provider header ─────
+# Regression: `setMetrics` landed `archived`/`archived_by` in `state.metrics`
+# only. The badge, Archived filter and provider counts read `_modelMap`, which
+# only `/api/providers` refreshes, so an auto-archived model still looked live
+# and an all-archived provider kept a stale `total`.
+
+_ARCHIVED_STUBS = {
+    **_DOM_STUBS,
+    "utils.mjs": _DOM_STUBS["utils.mjs"] + """
+export const _EPHEMERAL = ['testing', 'testing_type', 'retry_attempt', 'retry_total', 'last_audit_result', 'last_audit_epoch', 'last_success_test', 'last_success_epoch'];
+export const withPreservedFocus = (root, render) => render();
+""",
+}
+
+
+def _write_archived_harness(tmp_path) -> None:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _ARCHIVED_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    state_src = _read("state.js").replace("'./utils.js'", "'./utils.mjs'")
+    # state.js lives beside its utils stub; dom.js imports the same instance.
+    (stubs / "state.mjs").write_text(state_src, encoding="utf-8")
+    src = _read("dom.js")
+    for target in ("state", "utils", "format", "help", "chart", "api", "tooltips", "filter"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "dom.mjs").write_text(src, encoding="utf-8")
+
+
+def test_archived_projection_reaches_the_registry_and_counts(tmp_path):
+    state_src = _read("state.js")
+    assert "entry.archived = true" in state_src
+    assert "delete entry.archived" in state_src
+    assert "_reconcileProviderSummaries(metrics)" in state_src
+    assert "entry.archived" in _read("filter.js"), "the Archived filter must read the registry projection"
+    assert '${archivedCount} archived' in _read("dom.js"), "the provider header must label an archived count"
+
+    _write_archived_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+
+const entry = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state._modelMap = { 'P::a': entry };
+S.state.models = [entry];
+S.state.metrics = {};
+S.state.providerSummaries = { P: { counts: { online: 1, degraded: 0, error: 0, testing: 0 }, total: 1, scores: { c: 1 }, trends: {}, since_ts: 1 } };
+
+// The next poll says this model was auto-archived.
+S.setMetrics({ providers: {}, 'P::a': { status: 'unknown', archived: true, archived_by: 'auto' } });
+assert.equal(entry.archived, true, 'the registry entry never learned it was archived');
+assert.equal(entry.archived_by, 'auto', 'the archive source did not reach the registry entry');
+// The server omits an all-archived provider; its old summary must not survive.
+assert.deepEqual(S.state.providerSummaries.P.counts, { online: 0, degraded: 0, error: 0, testing: 0 });
+assert.equal(S.state.providerSummaries.P.total, 0, 'an all-archived provider kept a stale total');
+assert.equal('scores' in S.state.providerSummaries.P, false, 'stale provider scores survived');
+
+// A later unarchive clears both fields.
+S.setMetrics({ 'P::a': { status: 'online', available_ranges: [], history_ranges: [] } });
+assert.equal('archived' in entry, false, 'an unarchived model stayed archived in the registry');
+assert.equal('archived_by' in entry, false);
+
+// The rendered provider header names what the count counts.
+S.state._modelMap = { 'Q::a': { id: 'Q::a', provider: 'Q', model_id: 'a', name: 'A', archived: true, archived_by: 'auto' },
+                      'Q::b': { id: 'Q::b', provider: 'Q', model_id: 'b', name: 'B', archived: true, archived_by: 'auto' } };
+S.state.models = Object.values(S.state._modelMap);
+S.state.metrics = {};
+S.state.providerSummaries = {};
+S.state.providerOrder = ['Q'];
+S.state.fetchedProviders = new Set(['Q']);
+D.applyProvidersData({ Q: { api_url: 'https://q.test', models: Object.values(S.state._modelMap) } });
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+globalThis.__sections([]);
+D.buildProviderSections();
+assert.ok(container.innerHTML.includes('2 archived'), 'the archived-only provider header has no labelled count: ' + container.innerHTML.slice(0, 400));
+assert.ok(!/id="phealth-[^"]*"[^>]*>\s*<span[^>]*>2<\/span>/.test(container.innerHTML),
+  'the header still renders a bare "2"');
+console.log('archived projection ok');
+""")
+
+
+# ── 32: a newer stripped audit epoch invalidates the cached full result ──────
+# Regression: `setMetrics` kept the previous full `last_audit_result` whenever
+# the poll lacked `suites`, even when the poll's epoch was newer. The check line
+# then showed the new age with the old run's pass/fail and LAST AUDITS kept the
+# previous evals; `ws.js`'s audit_result branch had the same unconditional keep.
+
+def test_newer_stripped_audit_epoch_does_not_keep_the_old_full_result(tmp_path):
+    state_src = _read("state.js")
+    assert "export function carryFullAuditResult(prevAudit, nextAudit)" in state_src
+    assert "const sameRun = nextAudit.ts_epoch == null || prevAudit.ts_epoch === nextAudit.ts_epoch;" in state_src
+    ws = _read("ws.js")
+    assert "carryFullAuditResult(state.metrics[msg.model].last_audit_result, ar)" in ws, (
+        "ws.js still keeps the old full audit result unconditionally"
+    )
+    assert "if (epoch == null || (have != null && have >= epoch)) return;" in _read("modal.js"), (
+        "an open modal does not refetch when the summary epoch advances"
+    )
+
+    _write_modal_audit_harness(tmp_path)
+    (tmp_path / "stubs" / "api.mjs").write_text(
+        "export const calls = [];\n"
+        "export const api = (url) => { calls.push(url); return Promise.resolve(globalThis.__auditResponse); };\n"
+        "export const fetchModelInfoDetail = () => Promise.resolve(null);\n"
+        "export const HISTORY_PAGE_SIZE = 50;\n",
+        encoding="utf-8",
+    )
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.window = { innerWidth: 1280, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+const byId = new Map();
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {},
+  getElementById(id) { if (!byId.has(id)) byId.set(id, { id, innerHTML: '', className: '', style: {}, hidden: false, dataset: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, setAttribute() {}, removeAttribute() {}, addEventListener() {}, focus() {}, querySelector: () => null, querySelectorAll: () => [] }); return byId.get(id); },
+  querySelector: () => null, querySelectorAll: () => [],
+  createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, setAttribute() {} }),
+  body: { appendChild() {} },
+};
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.HTMLElement = class HTMLElement {};
+globalThis.IntersectionObserver = class { observe() {} disconnect() {} unobserve() {} };
+globalThis.requestAnimationFrame = (cb) => { cb(0); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+
+const S = await import('./state.mjs');
+const M = await import('./modal.mjs');
+const A = await import('./stubs/api.mjs');
+S.state.auditEnabled = true;
+const entry = { id: 'P::m', provider: 'P', name: 'M', model_id: 'm' };
+S.state._modelMap['P::m'] = entry;
+S.state.models = [entry];
+
+// The modal already holds the full run from epoch 100.
+S.setMetrics({ 'P::m': {
+  last_audit_epoch: 100,
+  last_audit_result: { ts_epoch: 100, suites: [{ suite: 'synbad', passed: 2, total: 2, pass_rate: 1, evals: [{ name: 'reasoning/tone', passed: true }] }] },
+} });
+
+// An audit ran during a WS outage: the next poll is epoch 200 without suites.
+S.setMetrics({ 'P::m': {
+  last_audit_epoch: 200,
+  last_audit_result: { ts_epoch: 200, passed: 1, total: 2, pass_rate: 0.5 },
+} });
+const kept = S.state.metrics['P::m'].last_audit_result;
+assert.equal(kept.ts_epoch, 200, 'a newer stripped epoch kept the older full result');
+assert.equal(kept.suites, undefined, 'the old run evals survived a newer epoch');
+const html = M._modalInfoHTML(entry, S.state.metrics['P::m']);
+assert.ok(!html.includes('reasoning/tone'), 'the old run evals were rendered for the newer run: ' + html);
+assert.ok(!html.includes('LAST AUDITS'), 'the old full section was rendered for the newer run');
+
+// The same epoch still keeps the full result (the poll cannot improve on it).
+S.setMetrics({ 'P::m': {
+  last_audit_epoch: 200,
+  last_audit_result: { ts_epoch: 200, passed: 1, total: 2, pass_rate: 0.5 },
+} });
+assert.equal(S.state.metrics['P::m'].last_audit_result.suites, undefined);
+
+// Opening the modal refetches /api/audit for the newer run and replaces the
+// stripped summary with the full record.
+globalThis.__auditResponse = {
+  latest: { ts_epoch: 200, passed: 1, total: 2, pass_rate: 0.5,
+            suites: [{ suite: 'synbad', passed: 1, total: 2, pass_rate: 0.5, evals: [{ name: 'reasoning/tone', passed: false }] }] },
+};
+S.state.metrics['P::m'].uptime_pct = 99;
+S.state.metrics['P::m'].history_ranges = [];
+S.state.metrics['P::m'].available_ranges = [];
+S.state.providerLogos = {}; S.state.providerUrls = {}; S.state.providerTitles = {};
+M.openModal('P::m');
+await new Promise(r => setImmediate(r));
+assert.ok(A.calls.some(u => u.includes('/api/audit?model=P%3A%3Am')), 'the modal did not refetch the audit record: ' + JSON.stringify(A.calls));
+assert.equal(S.state.metrics['P::m'].last_audit_result.ts_epoch, 200);
+assert.ok(S.state.metrics['P::m'].last_audit_result.suites[0].evals.length, 'the full audit record did not land');
+console.log('newer audit epoch ok');
+""")
+
+
+# ── 37: a history rebuild restores focus by stable key ──────────────────────
+# Regression: sorting and the ~5-minute live refresh replace `#history-grid`,
+# `#history-accordion` and `#modal-info`, dropping focus to <body> mid-task.
+
+def test_history_and_modal_rebuilds_preserve_keyboard_focus(tmp_path):
+    utils = _read("utils.js")
+    assert "export function focusKeyOf(el)" in utils
+    assert "export function withPreservedFocus(root, render)" in utils
+    assert "el.closest('[data-focus-key]')" in utils
+    assert "[...root.querySelectorAll('[data-focus-key]')]" in utils
+
+    history = _read("modal-history.js")
+    assert "withPreservedFocus(modal, () => {" in history
+    assert 'data-focus-key="sort:${c.sort}"' in history
+    assert 'data-focus-key="day:table:' in history and 'data-focus-key="day:acc:' in history
+    assert 'data-focus-key="row:acc:' in history
+    assert "'load:table'" in history and "'load:acc'" in history
+
+    modal = _read("modal.js")
+    assert "withPreservedFocus(document.getElementById('modal'), () => {" in modal
+    assert "withPreservedFocus" in re.search(r"import \{([^}]*)\} from './utils.js'", modal).group(1), (
+        "modal.js calls withPreservedFocus without importing it"
+    )
+    assert "setHTML(document.getElementById('modal-info'), _modalInfoHTML(entry, data));" in modal
+    assert 'data-focus-key="acc:${id}"' in utils, (
+        "collapsible sections must expose a stable key for the modal-info rebuild"
+    )
+
+    (tmp_path / "utils.js").write_text(utils, encoding="utf-8")
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const doc = { addEventListener() {}, activeElement: null };
+globalThis.document = doc;
+globalThis.window = globalThis;
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+const U = await import('./utils.js');
+
+const node = (key) => ({
+  focused: false,
+  getAttribute(n) { return n === 'data-focus-key' ? key : null; },
+  closest(sel) { return sel === '[data-focus-key]' ? this : null; },
+  focus() { this.focused = true; },
+});
+const root = { children: [], contains(el) { return this.children.includes(el); }, querySelectorAll() { return this.children; } };
+
+// A rebuilt control is detached, then re-created with the same key.
+const oldBtn = node('sort:ttft');
+oldBtn.isConnected = true;
+root.children = [oldBtn];
+doc.activeElement = oldBtn;
+const newBtn = node('sort:ttft');
+U.withPreservedFocus(root, () => { oldBtn.isConnected = false; root.children = [newBtn]; });
+assert.equal(newBtn.focused, true, 'the rebuilt TTFT header did not regain focus');
+assert.equal(oldBtn.focused, false);
+
+// A control that survives the render keeps focus and is not refocused.
+const kept = node('sort:tps');
+kept.isConnected = true;
+kept.focus = () => { kept.refocused = true; };
+root.children = [kept];
+doc.activeElement = kept;
+U.withPreservedFocus(root, () => {});
+assert.equal(kept.refocused, undefined, 'a surviving control was needlessly refocused');
+
+// Focus outside the dialog is never stolen.
+doc.activeElement = node('outside');
+root.children = [node('sort:ttft')];
+U.withPreservedFocus(root, () => { root.children = [node('sort:ttft')]; });
+assert.equal(root.children[0].focused, false, 'focus outside the dialog was pulled in');
+console.log('history focus ok');
+""")
+
+
+# ── 42: every toggle-style filter/provider control announces its state ──────
+
+def test_every_filter_toggle_announces_aria_pressed():
+    src = _read("filter.js")
+    checks = {
+        "status": ('aria-pressed="${isActive}"', "btn.setAttribute('aria-pressed', String(active));"),
+        "score tabs": ('aria-pressed="${i === _activeScoreTab}"', "tab.setAttribute('aria-pressed', String(i === _activeScoreTab));"),
+        "score ranges": ('data-score="${d.key}" class="${classes}" aria-pressed="${isActive}"', "btn.setAttribute('aria-pressed', String(isActive));"),
+        "capabilities": ("btn.setAttribute('aria-pressed', String(on));",),
+        "context/parameter": ("btn.setAttribute('aria-pressed', String(active));",),
+    }
+    for group, needles in checks.items():
+        for needle in needles:
+            assert needle in src, f"{group} lost its aria-pressed state: {needle}"
+
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    for attr, keys in (("data-ctx", ("all", "0-64k", "64k-262k", "262k-1m", "gte1m")),
+                       ("data-param", ("all", "lt70", "70-235", "235-500", "gt500")),
+                       ("data-cap", ("supports_vision", "supports_tools", "thinking", "supports_cache", "supports_structured_output"))):
+        for key in keys:
+            tag = re.search(rf'<button[^>]*{attr}="{re.escape(key)}"[^>]*>', index)
+            assert tag, f"the static {attr}={key} button is missing"
+            assert 'aria-pressed="' in tag.group(0), f"{attr}={key} has no aria-pressed"
+
+    notif = _read("notifications.js")
+    assert 'class="notif-chip${on ? \' on\' : \'\'}" data-provider="${esc(p)}" aria-pressed="${on}"' in notif
+    assert "btn.setAttribute('aria-pressed', String(on));" in notif
+
+
+def test_provider_chip_click_updates_aria_pressed(tmp_path):
+    _write_notif_harness(tmp_path)
+    _run_plain_node(tmp_path, _NOTIF_PRELUDE + r"""
+const N = await import('./notifications.mjs');
+const S = await import('./state.js');
+
+// The harness's generic elements do not parse children; give the provider
+// filter container a querySelectorAll that returns the chips it just rendered.
+const filters = document.getElementById('notif-provider-filters');
+let cachedHTML = null;
+let cachedChips = [];
+filters.querySelectorAll = (sel) => {
+  if (sel !== '.notif-chip') return [];
+  if (cachedHTML === filters.innerHTML) return cachedChips;
+  cachedHTML = filters.innerHTML;
+  const chips = [];
+  const re = /<button[^>]*class="([^"]*notif-chip[^"]*)"[^>]*data-provider="([^"]*)"[^>]*aria-pressed="([^"]*)"[^>]*>([^<]*)<\/button>/g;
+  for (const m of filters.innerHTML.matchAll(re)) {
+    const attrs = { 'aria-pressed': m[3] };
+    const classes = new Set(m[1].split(/\s+/).filter(Boolean));
+    const chip = {
+      dataset: { provider: m[2] }, textContent: m[4],
+      classList: { contains: (c) => classes.has(c), toggle: (c, on) => { if (on) classes.add(c); else classes.delete(c); } },
+      getAttribute: (k) => (k === 'aria-pressed' ? attrs[k] : null),
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      addEventListener: (t, h) => { if (t === 'click') chip.click = h; },
+      click: null,
+    };
+    chips.push(chip);
+  }
+  cachedChips = chips;
+  return chips;
+};
+
+S.state.providerOrder = ['A', 'B'];
+S.state._notifSettings.providers = [];
+N.initNotifSystem();
+const chips = filters.querySelectorAll('.notif-chip');
+assert.equal(chips.length, 2, 'the provider chips did not render: ' + filters.innerHTML);
+assert.deepEqual(chips.map((c) => c.getAttribute('aria-pressed')), ['true', 'true'],
+  'the default all-on chips do not announce pressed');
+
+assert.ok(chips[0].click, 'no click handler was bound to the first chip');
+chips[0].click();
+assert.equal(chips[0].getAttribute('aria-pressed'), 'false', 'the clicked chip still announces pressed');
+assert.equal(chips[0].classList.contains('on'), false, 'the clicked chip kept the on class');
+assert.deepEqual(S.state._notifSettings.providers, ['B'], 'the selection did not persist');
+chips[0].click();
+assert.equal(chips[0].getAttribute('aria-pressed'), 'true');
+console.log('provider chip aria ok');
+""")
+
+
+# ── 38: notification items are buttons in a list with a visible focus ring ──
+
+def test_notification_items_are_buttons_inside_a_list():
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert '<ul id="notif-dropdown-list" class="notif-dropdown-list" role="list"' in index
+    notif = _read("notifications.js")
+    assert '<li><button type="button" class="notif-dropdown-item' in notif
+    assert 'role="listitem" tabindex="0"' not in notif, "the item is still a non-interactive listitem"
+    assert '<div class="notif-dropdown-item' not in notif
+    # Both the items and the empty state are rendered into the same list.
+    assert '<li><button' in notif
+    assert '<li class="notif-empty">' in notif
+
+
+def test_notification_item_focus_ring_is_independent_of_unread_tint():
+    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    base = re.search(r"\.notif-dropdown-item \{([^}]*)\}", html)
+    assert base, "the notification item base rule is missing"
+    assert "outline: none" in base.group(1)
+    focus = re.search(r"\.notif-dropdown-item:focus-visible \{([^}]*)\}", html)
+    assert focus, "the notification item has no :focus-visible rule"
+    body = focus.group(1)
+    assert "outline: 2px solid var(--color-focus-ring)" in body
+    assert "outline-offset: 2px" in body
+    # The unread override may change the background only; an outline here would
+    # win by order and erase the ring (the 1.00:1 pair the finding measured).
+    unread = re.search(r"\.notif-dropdown-item\.unread \{([^}]*)\}", html)
+    assert unread and "outline" not in unread.group(1), (
+        "the unread rule overrides the focus ring"
+    )
+    dark = re.search(r"\.dark \.notif-dropdown-item\.unread \{([^}]*)\}", html)
+    assert dark and "outline" not in dark.group(1)
+    # Room for a 2 px ring + 2 px offset inside the scrolling list.
+    list_rule = re.search(r"\.notif-dropdown-list \{([^}]*)\}", html)
+    assert list_rule and "padding: 4px 6px" in list_rule.group(1)

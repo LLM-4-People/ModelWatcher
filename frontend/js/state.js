@@ -136,6 +136,39 @@ export const _NOTIF_OPTS = [
 
 export const _etags = {};
 
+// `/api/metrics` ships `last_audit_result` through stats.lightweight_audit(),
+// which deletes `suites`. The modal's full result came from /api/audit, so a
+// stripped poll must not erase it - but only while both records describe the
+// same run. A newer summary (an audit that ran while the WS was down) must not
+// inherit the older full record, or the check line's age and LAST AUDITS'
+// evals describe different runs.
+export function carryFullAuditResult(prevAudit, nextAudit) {
+  if (!nextAudit) return prevAudit;
+  if (nextAudit.suites?.length) return nextAudit;
+  if (!prevAudit?.suites?.length) return nextAudit;
+  const sameRun = nextAudit.ts_epoch == null || prevAudit.ts_epoch === nextAudit.ts_epoch;
+  return sameRun ? prevAudit : nextAudit;
+}
+
+// A provider whose every registry entry is archived has no live models, so the
+// server omits it from the payload. Keeping the previous summary left a stale
+// `total` (and scores) in the provider header; this writes the truthful
+// zero-live projection for providers the payload does not name.
+function _reconcileProviderSummaries(payload) {
+  for (const provider of Object.keys(state.providerSummaries)) {
+    if (Object.prototype.hasOwnProperty.call(payload, provider)) continue;
+    const registry = state.models.filter(e => e.provider === provider);
+    if (!registry.length || registry.some(e => !e.archived)) continue;
+    const ps = state.providerSummaries[provider];
+    if (!ps) continue;
+    ps.counts = { online: 0, degraded: 0, error: 0, testing: 0 };
+    ps.total = 0;
+    delete ps.scores;
+    delete ps.trends;
+    delete ps.since_ts;
+  }
+}
+
 export function setMetrics(metrics) {
   if (!metrics) return;
   const ps = metrics.providers;
@@ -151,14 +184,8 @@ export function setMetrics(metrics) {
         for (const e of _EPHEMERAL) {
           if (prev[e] !== undefined && incoming[e] === undefined) incoming[e] = prev[e];
         }
-        // `/api/metrics` always ships `last_audit_result` through
-        // stats.lightweight_audit(), which deletes `suites`; the modal's full
-        // result came from /api/audit and must survive the poll or LAST AUDITS
-        // disappears on the next re-render.
-        const prevAudit = prev.last_audit_result;
-        const nextAudit = incoming.last_audit_result;
-        if (prevAudit?.suites?.length && nextAudit && !nextAudit.suites?.length) {
-          incoming.last_audit_result = prevAudit;
+        if (incoming.last_audit_result !== undefined) {
+          incoming.last_audit_result = carryFullAuditResult(prev.last_audit_result, incoming.last_audit_result);
         }
         if (prev.card_buckets !== undefined && incoming.card_buckets === undefined) incoming.card_buckets = prev.card_buckets;
         // archived/archived_by are server-owned: the API omits them when a model is not archived
@@ -173,6 +200,24 @@ export function setMetrics(metrics) {
   } else {
     state.metrics = metrics;
   }
+  // The badge, Archived filter and counts read the registry entry, which only
+  // /api/providers refreshes. Auto-archive produces no provider refetch (and no
+  // WS message), so the poll's projection must land on both owners or the card
+  // and the filter disagree about the same model.
+  for (const k of Object.keys(metrics)) {
+    const entry = state._modelMap[k];
+    if (!entry) continue;
+    const m = metrics[k];
+    if (m.archived) {
+      entry.archived = true;
+      if (m.archived_by != null) entry.archived_by = m.archived_by;
+      else delete entry.archived_by;
+    } else {
+      delete entry.archived;
+      delete entry.archived_by;
+    }
+  }
+  if (ps) _reconcileProviderSummaries(metrics);
   recalcCounts();
 }
 

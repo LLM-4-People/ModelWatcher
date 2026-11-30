@@ -354,6 +354,41 @@ MAX_PROBE_META_LEN = 256
 # descriptions) is persisted and re-served until retention, so ingestion
 # truncates it to this bound instead of storing an unbounded document.
 MAX_PROVIDER_TEXT_LEN = 4096
+# Every provider/HuggingFace metadata body (GET or POST) is parsed into a
+# dict/list and never needs more than this. Unbounded, a 14 MB provider listing
+# cost ~130 MB of peak RSS. One capped reader serves every metadata call site.
+MAX_METADATA_BODY_BYTES = 2_000_000
+
+
+class BodyTooLargeError(ValueError):
+    """An HTTP response body exceeded the caller's byte cap."""
+
+
+async def read_capped_body(resp, limit: int, *, truncate: bool = False) -> bytes:
+    """Read a streaming response body, refusing or truncating at ``limit``.
+
+    ``truncate=False`` is the parser mode: a body over the cap raises
+    ``BodyTooLargeError`` instead of handing a silently shortened document to
+    ``resp.json()``. ``truncate=True`` is the bounded-text mode: iteration stops
+    at the cap and at most ``limit`` bytes are returned. The caller owns closing
+    the response; stopping early leaves the rest of the body unread.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in resp.aiter_bytes():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            if not truncate:
+                raise BodyTooLargeError(f"response body exceeds {limit} bytes")
+            room = limit - (total - len(chunk))
+            if room > 0:
+                chunks.append(chunk[:room])
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
 
 # Query bounds shared by the FastAPI parameter declarations in main.py (the
 # documented contract) and the request-side validators in routes.py (the

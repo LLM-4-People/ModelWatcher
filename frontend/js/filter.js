@@ -366,7 +366,7 @@ function _renderStatusOptions() {
   if (!container) return;
   setHTML(container, STATUS_DEFS.map(d => {
     const isActive = d.key === filter.status;
-    return `<button type="button" data-status="${d.key}"${isActive ? ' class="active"' : ''}>${dotHTML(d.dot)}${d.label}</button>`;
+    return `<button type="button" data-status="${d.key}"${isActive ? ' class="active"' : ''} aria-pressed="${isActive}">${dotHTML(d.dot)}${d.label}</button>`;
   }).join(''));
 }
 
@@ -391,7 +391,7 @@ function _renderScoreSegments() {
       i === _activeScoreTab ? 'active' : '',
       hasFilter ? 'has-filter' : '',
     ].filter(Boolean).join(' ');
-    return `<button type="button" class="${cls}" data-score-tab="${i}" aria-label="${m.label}${hasFilter ? ', 1 filter active' : ''}">${m.label}</button>`;
+    return `<button type="button" class="${cls}" data-score-tab="${i}" aria-pressed="${i === _activeScoreTab}" aria-label="${m.label}${hasFilter ? ', 1 filter active' : ''}">${m.label}</button>`;
   }).join('');
   const current = filter[SCORE_METRICS[_activeScoreTab].key];
   const rangeBtns = scoreDefs().map(d => {
@@ -401,7 +401,7 @@ function _renderScoreSegments() {
       d.tierKey ? TIER_TEXT[d.tierKey] : (isActive ? 'text-text-primary' : 'text-text-muted'),
       isActive && d.tierKey ? TIER_BG[d.tierKey] : '',
     ].filter(Boolean).join(' ');
-    return `<button type="button" data-score="${d.key}" class="${classes}">${d.label}</button>`;
+    return `<button type="button" data-score="${d.key}" class="${classes}" aria-pressed="${isActive}">${d.label}</button>`;
   }).join('');
   setHTML(panel,
     `<div class="filter-score-tabs" role="group" aria-label="Score metric">${tabs}</div>` +
@@ -416,18 +416,22 @@ function _syncUI() {
 
   // Status: toggle active on the matching button
   document.querySelectorAll('#filter-status [data-status]').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.status === filter.status);
+    const active = btn.dataset.status === filter.status;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   });
 
   // Score: sync tab has-filter dots + shared range selector
   document.querySelectorAll('.filter-score-tab').forEach((tab, i) => {
     tab.classList.toggle('has-filter', filter[SCORE_METRICS[i].key] !== 'all');
+    tab.setAttribute('aria-pressed', String(i === _activeScoreTab));
   });
   const activeMetric = SCORE_METRICS[_activeScoreTab];
   document.querySelectorAll('#filter-score-range [data-score]').forEach(btn => {
     const isActive = btn.dataset.score === filter[activeMetric.key];
     const def = _scoreDef(btn.dataset.score);
     btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', String(isActive));
     if (def?.tierKey) btn.classList.toggle(TIER_BG[def.tierKey], isActive);
   });
 
@@ -435,7 +439,9 @@ function _syncUI() {
   _syncSeg('#filter-param [data-param]', 'param', k => k === filter.paramSize);
 
   document.querySelectorAll('#filter-caps [data-cap]').forEach(btn => {
-    btn.classList.toggle('on', filter.caps.has(btn.dataset.cap));
+    const on = filter.caps.has(btn.dataset.cap);
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', String(on));
   });
 
   // Count active filters per dropdown and update badge + aria-label
@@ -474,6 +480,7 @@ function _syncSeg(selector, attr, isActive) {
     btn.classList.toggle('active', active);
     btn.classList.toggle('text-text-primary', active);
     btn.classList.toggle('text-text-muted', !active);
+    btn.setAttribute('aria-pressed', String(active));
   });
 }
 

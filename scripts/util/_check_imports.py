@@ -21,6 +21,9 @@ Checks, in order:
 ``from backend import a, b`` binds ``backend.a`` and ``backend.b``, so those
 aliases are expanded before the rules run; otherwise that form is invisible to
 every check even though it creates the same edges as ``import backend.a``.
+Relative imports are resolved the same way (``from .http_utils import x`` is
+``backend.http_utils``), and a relative import beyond this flat package fails
+instead of disappearing from every rule.
 
 Usage: ``python3 scripts/util/_check_imports.py [backend-dir]``. The optional
 directory lets tests run the gate against a throwaway copy of the package.
@@ -79,16 +82,39 @@ def _parent_function(tree, target_node):
 
 
 def extract_imports(module_name):
-    """Return (top_level, lazy) backend imports as (line, target[, function])."""
+    """Return (top_level, lazy, unresolvable) backend imports.
+
+    ``top_level``/``lazy`` entries are ``(line, target)`` / ``(line, function,
+    target)``. ``unresolvable`` holds relative imports deeper than the flat
+    ``backend`` package: ``from .. import x`` has no parent package here and can
+    never execute, so it is reported instead of silently dropped.
+    """
     filepath = os.path.join(BACKEND_DIR, module_name + ".py")
     with open(filepath, encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=filepath)
 
     top_level = []
     lazy = []
+    unresolvable = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             targets = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level:
+            # Relative imports resolve against the flat `backend` package, so
+            # `from .http_utils import x` and `from . import http_utils` are
+            # the same edge as `from backend.http_utils import x`. Level > 1
+            # names a parent package that does not exist.
+            if node.level > 1:
+                unresolvable.append((node.lineno, node.module or ""))
+                continue
+            if node.module:
+                targets = [f"backend.{node.module}"]
+            else:
+                targets = [
+                    f"backend.{alias.name}"
+                    for alias in node.names
+                    if alias.name != "*"
+                ]
         elif isinstance(node, ast.ImportFrom) and node.module == "backend":
             # `from backend import routes, stats` binds backend.routes and
             # backend.stats; skipping the aliases made these edges invisible.
@@ -112,7 +138,7 @@ def extract_imports(module_name):
                 lazy.append((node.lineno, parent, parts[1]))
             else:
                 top_level.append((node.lineno, parts[1]))
-    return top_level, lazy
+    return top_level, lazy, unresolvable
 
 
 def find_cycles(graph):
@@ -159,8 +185,11 @@ def main():
 
     top_by_module = {}
     lazy_by_module = {}
+    unresolvable_by_module = {}
     for mod in MODULES:
-        top_by_module[mod], lazy_by_module[mod] = extract_imports(mod)
+        top_by_module[mod], lazy_by_module[mod], unresolvable_by_module[mod] = (
+            extract_imports(mod)
+        )
 
     graph = {mod: [target for _, target in top_by_module[mod]] for mod in MODULES}
 
@@ -202,6 +231,22 @@ def main():
         failures.extend(f"{m} imports {ROOT_MODULE}" for m in importers)
     else:
         print(f"  ok    nothing imports {ROOT_MODULE}")
+
+    print("\nRELATIVE IMPORTS RESOLVE INSIDE THE PACKAGE")
+    print("-" * 78)
+    unresolvable = [
+        (mod, line, target)
+        for mod in MODULES
+        for line, target in unresolvable_by_module[mod]
+    ]
+    if unresolvable:
+        for mod, line, target in unresolvable:
+            detail = f"..{target}" if target else ".."
+            print(f"  FAIL  {mod} imports {detail} (line {line}) - beyond the "
+                  "backend package, cannot execute")
+            failures.append(f"{mod} has a relative import beyond the backend package")
+    else:
+        print("  ok    every relative import resolves to a backend module")
 
     print("\nDOMAIN MODULES DO NOT IMPORT TRANSPORT")
     print("-" * 78)

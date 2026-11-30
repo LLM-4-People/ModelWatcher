@@ -33,9 +33,8 @@ from backend.state import (
 )
 from backend.stats import (
     RESULT_KEY_TO_THRESHOLD,
-    bench_only,
     compute_reliability_score,
-    compute_trends,
+    entry_trends,
     round_bucket_value,
 )
 
@@ -155,6 +154,31 @@ def parse_sort(sort_param: str) -> str:
     clauses.append("id ASC" if ts_clause.endswith(" ASC") else "id DESC")
     return ", ".join(clauses)
 
+
+# The only orders whose cursor is ``(ts_epoch, id)``. ``parse_sort`` appends
+# secondary keys *before* the id tiebreak, so a multi-key time sort would page
+# on a tuple the SQL predicate does not compare.
+_CURSOR_ORDERS = frozenset((_DEFAULT_SORT, "ts_epoch ASC, id ASC"))
+
+
+def cursor_sort_error(sort: str | None, before: float | None,
+                      before_id: int | None) -> str | None:
+    """Return why a history cursor cannot be applied, or None when it can.
+
+    The single rule next to ``parse_sort``: a cursor may only page the timeline
+    order (``ts_epoch`` plus the id tiebreak, both directions), and ``before_id``
+    is meaningless without ``before``. A lone ``before`` keeps the historical
+    timestamp-only filter. The response builder maps a returned message to 400.
+    """
+    if before is None and before_id is None:
+        return None
+    if before_id is not None and before is None:
+        return "Pagination requires before with before_id"
+    order = parse_sort(sort) if sort else _DEFAULT_SORT
+    if order not in _CURSOR_ORDERS:
+        return "Pagination requires a time sort"
+    return None
+
 _INSERT_SQL = (
     f"INSERT INTO test_results ({','.join(_RESULT_COLUMNS)}) "
     f"VALUES ({','.join('?' for _ in _RESULT_COLUMNS)})"
@@ -238,7 +262,7 @@ def _counter_increments(retry_attempt, available) -> tuple[int, int]:
 
 # ── Schema ──────────────────────────────────────────────────────────────────
 
-_SCHEMA_SQL = """
+SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS test_results (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     model_key               TEXT NOT NULL,
@@ -295,7 +319,6 @@ CREATE TABLE IF NOT EXISTS test_results (
     request_id              TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_results_model_ts ON test_results (model_key, ts_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_results_epoch ON test_results (ts_epoch);
 
 CREATE TABLE IF NOT EXISTS model_state (
@@ -311,6 +334,7 @@ CREATE TABLE IF NOT EXISTS model_state (
     trends_json     TEXT,
     archived        INTEGER NOT NULL DEFAULT 0,
     archived_by     TEXT,
+    write_seq       INTEGER NOT NULL DEFAULT 0,
     updated_at      REAL
 );
 
@@ -429,6 +453,34 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 );
 """
 
+# Indexes no query plan chooses (V3 measured both against the live copy and the
+# read shapes this module issues): they cost writes and disk without serving a
+# plan. One declaration owns the end state; the boot repair, migration v37, and
+# the scale-test generator all consume it instead of restating the list.
+UNUSED_INDEXES = (
+    "idx_results_provider_ts",
+    "idx_results_model_ts",
+)
+
+
+def drop_unused_indexes(conn: sqlite3.Connection) -> None:
+    """Drop every index in ``UNUSED_INDEXES``. Idempotent; safe on every boot.
+
+    A recorded drop migration is one-shot, but an older schema (or a manual
+    rebuild) can recreate the index after the ledger says otherwise. Running
+    this on every boot and re-entrant init enforces the absence invariant, not
+    a particular query plan.
+    """
+    for name in UNUSED_INDEXES:
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
+
+
+# Durable per-model writer sequence, published by ``get_all_model_states()``
+# (the startup loader that populates the cached model_state fields). A cache
+# entry seeds its counter from this once, so a restart never restarts the
+# ordering guard at 0 - the first post-restart write would be rejected by it.
+_persisted_write_seq: dict[str, int] = {}
+
 
 # ── Connection management ───────────────────────────────────────────────────
 
@@ -483,6 +535,11 @@ def init(db_path: Path | None = None):
     if _write_conn is not None or _read_pool:
         close()
     _db_path = path
+    # A fresh database (or a test's re-init) must not inherit reservations or
+    # writer-sequence seeds from the previous file.
+    with _archiving_lock:
+        _archiving_keys.clear()
+    _persisted_write_seq.clear()
     path.parent.mkdir(parents=True, exist_ok=True)
 
     tmp = sqlite3.connect(str(path))
@@ -494,8 +551,19 @@ def init(db_path: Path | None = None):
         log.info("VACUUMed database to apply page_size change: %d -> %d", current_ps, _PAGE_SIZE)
     _apply_pragmas(tmp)
 
-    tmp.executescript(_SCHEMA_SQL)
+    tmp.executescript(SCHEMA_SQL)
     migrations.run_migrations(tmp)
+    # The write-ordering guard is unconditional in upsert_model_state: running
+    # without the column would make every model_state write fail (or, worse,
+    # tempt a silent fallback that keeps the race). Fail the boot instead.
+    if "write_seq" not in migrations.table_columns(tmp, "model_state"):
+        raise RuntimeError(
+            "model_state.write_seq is missing after migrations - the write-ordering guard cannot run")
+    # The drop migrations are one-shot; enforce the unused-index end state on
+    # every boot so a database that recorded v33/v34 (or later recreated one)
+    # converges without waiting for a new ledger version.
+    drop_unused_indexes(tmp)
+    tmp.commit()
     tmp.execute("PRAGMA optimize")
     tmp.close()
 
@@ -779,6 +847,12 @@ def upsert_model_state(model_key: str, state_kwargs: dict):
     The ``archived``/``archived_by`` columns are intentionally excluded from
     the ON CONFLICT UPDATE SET - they are managed exclusively by
     ``set_archived()`` so test-result writes never clobber the archive state.
+
+    ``write_seq`` is the per-model monotonic writer sequence (stamped by
+    ``_build_state_kwargs`` from the cache entry). The ``WHERE`` clause makes
+    the snapshot's sequence - not commit order - decide: a batch taken before a
+    newer record can never overwrite what that newer record wrote, whichever
+    transaction reaches SQLite first.
     """
     if _write_conn is None:
         log_error(f"upsert_model_state: DB write connection is None for {model_key}")
@@ -786,10 +860,11 @@ def upsert_model_state(model_key: str, state_kwargs: dict):
     now = time.time()
     tt = state_kwargs.get("total_tests", 0)
     ts_ok = state_kwargs.get("total_success", 0)
+    seq = state_kwargs.get("write_seq", 0)
     with _write_lock:
         _execute_write(
-            "INSERT INTO model_state (model_key, status, degraded_source, degraded_since, uptime_pct, total_tests, total_success, first_ts_epoch, reliability_score, trends_json, archived, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?) "
+            "INSERT INTO model_state (model_key, status, degraded_source, degraded_since, uptime_pct, total_tests, total_success, first_ts_epoch, reliability_score, trends_json, archived, write_seq, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) "
             "ON CONFLICT (model_key) DO UPDATE SET "
             "status = excluded.status, degraded_source = excluded.degraded_source, "
             "degraded_since = excluded.degraded_since, uptime_pct = excluded.uptime_pct, "
@@ -799,11 +874,12 @@ def upsert_model_state(model_key: str, state_kwargs: dict):
             "ELSE model_state.first_ts_epoch END, "
             "reliability_score = COALESCE(excluded.reliability_score, model_state.reliability_score), "
             "trends_json = COALESCE(excluded.trends_json, model_state.trends_json), "
-            "updated_at = excluded.updated_at",
+            "write_seq = excluded.write_seq, updated_at = excluded.updated_at "
+            "WHERE excluded.write_seq >= model_state.write_seq",
             (model_key, state_kwargs["status"], state_kwargs.get("degraded_source"),
              state_kwargs.get("degraded_since"), state_kwargs.get("uptime_pct"), tt, ts_ok,
              state_kwargs.get("first_ts_epoch"), state_kwargs.get("reliability_score"),
-             state_kwargs.get("trends_json"), now),
+             state_kwargs.get("trends_json"), seq, now),
         )
 
 
@@ -900,8 +976,43 @@ def _running_model_keys() -> set[str]:
     return st.running_tests | st.running_health | st.running_audit | st.running_probe
 
 
+# ── Archive reservations ───────────────────────────────────────────────────
+#
+# One in-memory owner for "this key is being archived". The reservation is
+# taken in a synchronous section *before* the barrier flush and cleared in
+# ``finally``, so the scheduler cannot dispatch a test whose result would land
+# after the prune. A reservation is not an archive: the archived projection is
+# only published once the durable flag exists (at the end of ``archive_models``).
+_archiving_keys: set[str] = set()
+_archiving_lock = threading.Lock()
+
+
+def is_archiving(model_key: str) -> bool:
+    """True while ``archive_models`` holds a reservation for this model."""
+    with _archiving_lock:
+        return model_key in _archiving_keys
+
+
+def _reserve_archiving(model_keys: set[str]) -> set[str]:
+    """Reserve every key not already reserved and not currently running.
+
+    Runs synchronously (no await) so the running-set check and the reservation
+    are one atomic decision against dispatch. A key already reserved by another
+    archive sequence is skipped: that sequence owns the outcome.
+    """
+    with _archiving_lock:
+        keys = model_keys - _running_model_keys() - _archiving_keys
+        _archiving_keys.update(keys)
+        return keys
+
+
+def _release_archiving(model_keys: set[str]) -> None:
+    with _archiving_lock:
+        _archiving_keys.difference_update(model_keys)
+
+
 async def archive_models(model_keys, source: str) -> set[str]:
-    """Archive models in one durable sequence: flush, prune, then persist.
+    """Archive models in one durable sequence: reserve, flush, prune, persist.
 
     The prune is a read-modify-write over durable rows, so every result
     accepted before this decision must be on disk first; a row still buffered
@@ -911,31 +1022,53 @@ async def archive_models(model_keys, source: str) -> set[str]:
     whose trailing failures can never be removed.
 
     A test in flight is not a candidate: its result would land after the prune
-    and never be re-pruned. Deferring persists nothing, so a later call retries.
+    and never be re-pruned. The keys are therefore reserved *synchronously*
+    before the barrier flush - a reserved key is excluded from dispatch
+    (``scheduler._iter_undispatched_models``) - and then the busy check runs
+    against live ``running_*`` sets. Re-checking only after the flush was the
+    round-6 bug: a test dispatched inside that window was never seen. Deferring
+    persists nothing, so a later call retries.
 
     Returns the keys that were archived (the caller updates in-memory state
     only for those).
     """
-    keys = set(model_keys)
-    if not keys:
+    if not model_keys:
         return set()
-    if write_batcher is not None and not await write_batcher.flush():
-        st.log.warning("%s-archive deferred: write batcher flush failed", source)
-        return set()
-    keys -= _running_model_keys()
+    keys = _reserve_archiving(set(model_keys))
     if not keys:
         return set()
     try:
-        await asyncio.to_thread(prune_trailing_failures, keys)
-    except Exception as e:
-        st.log_error(f"{source}-archive: trailing-failure prune failed; nothing archived", e)
-        return set()
-    try:
-        await asyncio.to_thread(set_archived, keys, True, source)
-    except Exception as e:
-        st.log_error(f"{source}-archive: failed to persist archived state; nothing archived", e)
-        return set()
-    return keys
+        if write_batcher is not None and not await write_batcher.flush():
+            st.log.warning("%s-archive deferred: write batcher flush failed", source)
+            return set()
+        # A direct ``run_test`` call (not the scheduler) can still start after
+        # the reservation. It is not a candidate for this sequence either: its
+        # result would land after the prune.
+        deferred = keys & _running_model_keys()
+        if deferred:
+            _release_archiving(deferred)
+            keys -= deferred
+        if not keys:
+            return set()
+        try:
+            await asyncio.to_thread(prune_trailing_failures, keys)
+        except Exception as e:
+            st.log_error(f"{source}-archive: trailing-failure prune failed; nothing archived", e)
+            return set()
+        try:
+            await asyncio.to_thread(set_archived, keys, True, source)
+        except Exception as e:
+            st.log_error(f"{source}-archive: failed to persist archived state; nothing archived", e)
+            return set()
+        # Publish the archived projection only now that the durable flag exists,
+        # and still before the reservation is released: the scheduler must never
+        # see a window where the key is neither reserved nor archived. The
+        # caller's own map update is idempotent.
+        st._archived_model_keys.update(dict.fromkeys(sorted(keys), source))
+        return keys
+    finally:
+        # Every exit - deferral, failure, cancellation - hands the keys back.
+        _release_archiving(keys)
 
 
 def _recompute_model_state(model_key: str, conn) -> tuple:
@@ -1054,9 +1187,9 @@ def _sync_cache_after_prune(model_key: str, cutoff_ts: float, recompute_info):
     # removed; the recompute does not model it, so it starts over.
     ce["tps_degraded_since"] = None
     ce["ttft_degraded_since"] = None
-    # Recompute trends + reliability from pruned history
-    bench_rh = bench_only(ce["recent_history"])
-    ce["trends"] = compute_trends(bench_rh) if bench_rh else {}
+    # Recompute trends + reliability from pruned history. R's scope is every
+    # final check that survived, the same list the persisted score uses.
+    ce["trends"] = entry_trends(ce) or {}
     ce["reliability_score"] = compute_reliability_score(model_key)
     _bump_entry_versions(ce)
 
@@ -1468,6 +1601,92 @@ def query_markers_bucketed(model_key: str, test_type: str, since: float,
         return [dict(r) for r in rows]
 
 
+def query_bucketed_reliability(model_key: str, since: float, bucket_width: float,
+                                until: float | None = None) -> list[dict]:
+    """Exact per-cell counts of every final check (benchmark + health).
+
+    The scores view's R is scoped to all final checks; this is the SQL half of
+    that cell map (the RAM half is ``stats._cell_check_counts``). Counts are
+    integers so reliability is computed from exact rates on both paths, and the
+    cell grid is the shared ``_SQL_CELL``. Returns
+    ``[{bucket_ts, count, available_count, degraded_count}]`` ordered by time.
+    """
+    if bucket_width <= 0:
+        return []
+    until_clause = "AND ts_epoch <= ?" if until else ""
+    until_args: tuple = (until,) if until else ()
+    with _ReadConn() as conn:
+        rows = conn.execute(f"""
+            SELECT {_SQL_CELL} AS bucket_ts,
+                   COUNT(*) AS count,
+                   SUM(CASE WHEN available THEN 1 ELSE 0 END) AS available_count,
+                   SUM(CASE WHEN degraded THEN 1 ELSE 0 END) AS degraded_count
+            FROM test_results
+            WHERE model_key = ? AND ts_epoch >= ? AND retry_attempt IS NULL
+                {until_clause}
+            GROUP BY bucket_ts
+            ORDER BY bucket_ts ASC
+        """, (*_cell_params(bucket_width), model_key, since, *until_args)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def query_range_reliability(model_key: str, since: float,
+                            until: float | None = None) -> dict:
+    """Exact all-final counts for a range and the trend's 75/25 split.
+
+    The response-level reliability score and its trend must describe every
+    final check in the requested range. The record fetch behind the modal is
+    capped at ``metrics.history_query_limit`` rows, so R used to be computed
+    from the newest cap only (2600 finals scored as the newest 2000). One
+    indexed scan returns the totals plus the two windows a trend needs, split
+    by row number exactly like ``stats.compute_trends`` (first
+    ``max(1, int(n * 3 / 4))`` rows, ordered by ``(ts_epoch, id)``).
+
+    Returns ``{count, available, degraded, baseline: {...}, recent: {...}}``
+    with integer counts; the caller owns the score formula.
+    """
+    until_clause = "AND ts_epoch <= ?" if until is not None else ""
+    until_args: tuple = (until,) if until is not None else ()
+    with _ReadConn() as conn:
+        row = conn.execute(f"""
+            WITH finals AS (
+                SELECT COALESCE(available, 0) AS available,
+                       COALESCE(degraded, 0) AS degraded,
+                       ROW_NUMBER() OVER (ORDER BY ts_epoch ASC, id ASC) AS rn,
+                       COUNT(*) OVER () AS n
+                FROM test_results
+                WHERE model_key = ? AND ts_epoch >= ? AND retry_attempt IS NULL
+                    {until_clause}
+            )
+            SELECT
+                COUNT(*) AS count,
+                COALESCE(SUM(available), 0) AS available,
+                COALESCE(SUM(degraded), 0) AS degraded,
+                COALESCE(SUM(CASE WHEN rn <= MAX(1, n * 3 / 4) THEN 1 ELSE 0 END), 0) AS baseline_count,
+                COALESCE(SUM(CASE WHEN rn <= MAX(1, n * 3 / 4) AND available THEN 1 ELSE 0 END), 0) AS baseline_available,
+                COALESCE(SUM(CASE WHEN rn <= MAX(1, n * 3 / 4) AND degraded THEN 1 ELSE 0 END), 0) AS baseline_degraded,
+                COALESCE(SUM(CASE WHEN rn > MAX(1, n * 3 / 4) THEN 1 ELSE 0 END), 0) AS recent_count,
+                COALESCE(SUM(CASE WHEN rn > MAX(1, n * 3 / 4) AND available THEN 1 ELSE 0 END), 0) AS recent_available,
+                COALESCE(SUM(CASE WHEN rn > MAX(1, n * 3 / 4) AND degraded THEN 1 ELSE 0 END), 0) AS recent_degraded
+            FROM finals
+        """, (model_key, since, *until_args)).fetchone()
+    return {
+        "count": int(row["count"]),
+        "available": int(row["available"]),
+        "degraded": int(row["degraded"]),
+        "baseline": {
+            "count": int(row["baseline_count"]),
+            "available": int(row["baseline_available"]),
+            "degraded": int(row["baseline_degraded"]),
+        },
+        "recent": {
+            "count": int(row["recent_count"]),
+            "available": int(row["recent_available"]),
+            "degraded": int(row["recent_degraded"]),
+        },
+    }
+
+
 def calc_uptime_pct(model_key: str, window: float | None = None, conn=None) -> float | None:
     """Compute rolling uptime percentage.
 
@@ -1631,10 +1850,21 @@ def update_model_info(model_key: str, info: dict, overwrite: bool = False):
 
 
 def get_all_model_states() -> dict[str, dict]:
-    """Get all model states as {model_key: {status, uptime_pct, ...}}."""
+    """Get all model states as {model_key: {status, uptime_pct, ...}}.
+
+    Also publishes each row's durable ``write_seq`` for the cache entries the
+    startup loader builds next: a writer seeds its counter from it exactly once
+    (``_seed_write_seq``), so the ordering guard survives a restart instead of
+    rejecting the first post-restart result.
+    """
     with _ReadConn() as conn:
         rows = conn.execute("SELECT * FROM model_state").fetchall()
-        return {r["model_key"]: dict(r) for r in rows}
+        states = {r["model_key"]: dict(r) for r in rows}
+    _persisted_write_seq.clear()
+    _persisted_write_seq.update(
+        {mk: int(row.get("write_seq") or 0) for mk, row in states.items()}
+    )
+    return states
 
 
 # ── Startup bulk load ──────────────────────────────────────────────────────
@@ -1695,17 +1925,30 @@ def load_all_last_benchmark_results() -> dict[str, dict]:
 
 
 def load_all_last_successful_benchmarks() -> dict[str, dict]:
-    """Get the most recent *successful* benchmark result per model.
+    """Get the most recent successful *final* benchmark per model.
 
     A benchmark is successful only when it was both reachable and completed;
-    reachability alone (available=1) is not enough.
+    reachability alone (available=1) is not enough. Retry attempts are
+    diagnostics, not results: the runtime success slot is advanced by the final
+    record only (``_should_retry``/``record_retry_async`` never touch it), so a
+    loader that let an available+successful retry win would seed a restart with
+    a ``last_success_test`` the running process could never produce.
     """
-    return _load_all_last("test_type = ? AND available = 1 AND success = 1", ('benchmark',))
+    return _load_all_last(
+        "test_type = ? AND available = 1 AND success = 1 AND retry_attempt IS NULL",
+        ('benchmark',),
+    )
 
 
 def load_all_last_successful_health_results() -> dict[str, dict]:
-    """Get the most recent successful health check result per model."""
-    return _load_all_last("test_type = ? AND available = 1 AND success = 1", ('health',))
+    """Get the most recent successful *final* health check per model.
+
+    Same contract as the benchmark success slot: retry attempts never win it.
+    """
+    return _load_all_last(
+        "test_type = ? AND available = 1 AND success = 1 AND retry_attempt IS NULL",
+        ('health',),
+    )
 
 
 def load_all_recent_history(limit: int | None = None) -> dict[str, list[dict]]:
@@ -1741,20 +1984,37 @@ def load_all_recent_history(limit: int | None = None) -> dict[str, list[dict]]:
 
 # ── Retention ──────────────────────────────────────────────────────────────
 
-def delete_old_results(cutoff_epoch: float) -> int:
-    """Delete test results older than cutoff. Returns count deleted.
+# Archived models are retained history, not a live measurement stream: every
+# age purge must skip them. One predicate, shared by the test/audit/probe
+# purges, so no table can quietly outlive the exemption.
+NOT_ARCHIVED_SQL = (
+    "model_key NOT IN (SELECT model_key FROM model_state "
+    "WHERE archived = 1 AND model_key IS NOT NULL)"
+)
 
-    The durable rows own a model's start timestamp, so the in-memory
-    projection is reconciled here: ``build_summary_response`` serves
-    ``first_ts_epoch`` as ``data_start_epoch`` and both range helpers memoize
-    from it, so a stale cached start kept offering ranges the retained rows no
-    longer span until the next restart.
+
+def delete_old_results(cutoff_epoch: float) -> int:
+    """Delete live models' test results older than cutoff. Returns count deleted.
+
+    Archived models are exempt: archiving exists to preserve their history, and
+    purging it after ``metrics.retention_days`` defeated that. The authoritative
+    ``model_state.archived`` predicate is used, not the in-memory dict, so a
+    restart or an in-flight archive cannot change the answer.
+
+    The durable rows own a model's start timestamp, so the in-memory projection
+    is reconciled here: ``build_summary_response`` serves ``first_ts_epoch`` as
+    ``data_start_epoch`` and both range helpers memoize from it, so a stale
+    cached start kept offering ranges the retained rows no longer span until the
+    next restart. A live model whose last row is purged gets ``first_ts_epoch =
+    NULL`` instead of keeping a start that names no row; an archived model's
+    oldest row survives, so its value is never rewritten.
     """
     if _write_conn is None:
         return 0
     with _write_lock, _write_transaction():
         cur = _write_conn.execute(
-            "DELETE FROM test_results WHERE ts_epoch < ?", (cutoff_epoch,)
+            f"DELETE FROM test_results WHERE ts_epoch < ? AND {NOT_ARCHIVED_SQL}",
+            (cutoff_epoch,),
         )
         before = {r["model_key"]: r["first_ts_epoch"] for r in _write_conn.execute(
             "SELECT model_key, first_ts_epoch FROM model_state"
@@ -1762,14 +2022,23 @@ def delete_old_results(cutoff_epoch: float) -> int:
         # Re-derive first_ts_epoch from the oldest surviving result. The
         # ``<= 0`` arm repairs the legacy sentinel: an old writer stored 0 when
         # the start was unknown, and 0 reads as 1970 (every chart/history range
-        # then fails its data_start check). Models with no rows left are left
-        # alone instead of being rewritten to NULL on every cleanup.
+        # then fails its data_start check). Archived rows keep their oldest row,
+        # so they are excluded from the rewrite.
         _write_conn.execute(
             "UPDATE model_state SET first_ts_epoch = ("
             "  SELECT MIN(ts_epoch) FROM test_results WHERE model_key = model_state.model_key"
-            ") WHERE (first_ts_epoch IS NULL OR first_ts_epoch <= 0 OR first_ts_epoch < ?)"
+            ") WHERE archived = 0"
+            "  AND (first_ts_epoch IS NULL OR first_ts_epoch <= 0 OR first_ts_epoch < ?)"
             "  AND EXISTS (SELECT 1 FROM test_results WHERE model_key = model_state.model_key)",
             (cutoff_epoch,),
+        )
+        # A model with no surviving rows has no data start. Leaving the old
+        # value advertised ranges for data that no longer exists (an empty
+        # model kept ``data_start_epoch`` from before its purge).
+        _write_conn.execute(
+            "UPDATE model_state SET first_ts_epoch = NULL"
+            " WHERE first_ts_epoch IS NOT NULL"
+            " AND NOT EXISTS (SELECT 1 FROM test_results WHERE model_key = model_state.model_key)"
         )
         starts = {r["model_key"]: r["first_ts_epoch"] for r in _write_conn.execute(
             "SELECT model_key, first_ts_epoch FROM model_state"
@@ -1930,16 +2199,26 @@ def reconcile_model_state():
                 )
                 created += 1
 
-        # Backfill the start timestamp, including repairing the legacy 0
-        # sentinel so an already-poisoned row converges on the real value.
+        # Backfill the start timestamp. The durable rows own it, so this is a
+        # repair, not an append-only fill: a value that names no surviving row
+        # (a purge that ran before the start was reconciled, or the legacy 0
+        # sentinel) converges on MIN(ts_epoch), and a model with no rows loses
+        # its start instead of advertising ranges for data that is gone.
         cur = _write_conn.execute(
             "UPDATE model_state SET first_ts_epoch = sub.min_ts "
             "FROM (SELECT model_key, MIN(ts_epoch) AS min_ts FROM test_results GROUP BY model_key) sub "
             "WHERE model_state.model_key = sub.model_key "
-            "AND (model_state.first_ts_epoch IS NULL OR model_state.first_ts_epoch <= 0)"
+            "AND (model_state.first_ts_epoch IS NULL OR model_state.first_ts_epoch != sub.min_ts)"
         )
         if cur.rowcount:
             log.info("Backfilled first_ts_epoch for %d models", cur.rowcount)
+        cur = _write_conn.execute(
+            "UPDATE model_state SET first_ts_epoch = NULL "
+            "WHERE first_ts_epoch IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM test_results WHERE model_key = model_state.model_key)"
+        )
+        if cur.rowcount:
+            log.info("Cleared first_ts_epoch for %d models with no retained rows", cur.rowcount)
     total = orphaned + reconciled + created
     if total:
         log.info("Reconciled %d model_state rows (%d orphaned, %d replayed, %d created)",
@@ -2139,6 +2418,88 @@ def _known_ts(value) -> float | None:
     return ts if ts > 0 else None
 
 
+def _seed_write_seq(model_key: str, entry: dict) -> None:
+    """Seed the cache entry's writer sequence from the durable value, once.
+
+    ``get_all_model_states()`` publishes the persisted ``model_state.write_seq``;
+    consuming it here keeps a restart from resetting the counter to 0, which
+    would make the first post-restart result fail the ordering guard and be
+    silently discarded by ``upsert_model_state``. A model added at runtime has
+    no persisted row and legitimately starts at 0.
+    """
+    if "_write_seq" not in entry:
+        entry["_write_seq"] = _persisted_write_seq.pop(model_key, 0)
+
+
+def get_persisted_state(model_key: str) -> dict | None:
+    """Read one model's durable state projection (None when no row exists).
+
+    These are exactly the fields ``_build_state_kwargs`` stamps, so a cache
+    entry that was recreated mid-process can adopt the row's view before it
+    writes. One indexed primary-key lookup.
+    """
+    if _write_conn is None:
+        return None
+    with _ReadConn() as conn:
+        row = conn.execute(
+            "SELECT write_seq, status, degraded_source, degraded_since, "
+            "total_tests, total_success, first_ts_epoch "
+            "FROM model_state WHERE model_key = ?",
+            (model_key,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+async def _seed_entry_from_db(model_key: str, entry: dict) -> None:
+    """Adopt the durable state row for a cache entry recreated mid-process.
+
+    ``_seed_write_seq`` consumes the startup snapshot exactly once. An entry
+    created later (cache cleanup, a registry reload, a test fixture) starts at
+    0 while its ``model_state`` row can be far ahead. Restoring the sequence
+    alone would let the next write through but stamp it with the recreated
+    entry's lifetime counters (0 + 1, shrinking durable totals) and status
+    ("unknown", losing the previous status the transition is measured from and
+    the outage start). The row owns all of it, so the entry adopts the row
+    before the write snapshot is stamped. Only the entry's zero sequence pays
+    for the one indexed read; a genuinely new model has no row and still starts
+    at 0. A row written before migration v36 has ``write_seq = 0`` and is still
+    a real row: the sequence simply starts at 1 on this write.
+    """
+    if int(entry.get("_write_seq") or 0) != 0 or _write_conn is None:
+        return
+    try:
+        persisted = await asyncio.to_thread(get_persisted_state, model_key)
+    except Exception as e:
+        log_error(f"_seed_entry_from_db: read failed for {model_key}", e)
+        return
+    if not persisted:
+        return
+    entry["_write_seq"] = int(persisted.get("write_seq") or 0)
+    # Counters are lifetime values owned by the write path: a row can only be
+    # ahead of an entry that has not written since it was created, and the
+    # recorded totals must never shrink.
+    entry["total_tests"] = max(
+        int(entry.get("total_tests") or 0), int(persisted.get("total_tests") or 0)
+    )
+    entry["total_success"] = max(
+        int(entry.get("total_success") or 0), int(persisted.get("total_success") or 0)
+    )
+    entry["status"] = persisted.get("status") or entry.get("status") or "unknown"
+    entry["degraded_source"] = persisted.get("degraded_source")
+    entry["degraded_since"] = persisted.get("degraded_since")
+    start = _known_ts(persisted.get("first_ts_epoch"))
+    if start is not None:
+        entry["first_ts_epoch"] = start
+
+
+def _next_write_seq(entry: dict) -> int:
+    """Advance the per-model writer sequence for one accepted record."""
+    seq = int(entry.get("_write_seq") or 0) + 1
+    entry["_write_seq"] = seq
+    return seq
+
+
+
 def _build_state_kwargs(entry: dict, new_status: str, degraded_source: str | None,
                          uptime_pct: float | None,
                          first_ts_epoch: float | None = None) -> dict:
@@ -2147,6 +2508,9 @@ def _build_state_kwargs(entry: dict, new_status: str, degraded_source: str | Non
     ``first_ts_epoch`` is the real timestamp or None - never a minted sentinel.
     ``upsert_model_state``'s COALESCE then keeps the existing real value and
     fills it on the next write when this one is unknown.
+
+    ``write_seq`` comes from the cache entry (advanced by ``_next_write_seq``)
+    and is restored with the entry if the durable write fails.
     """
     return {
         "status": new_status,
@@ -2158,6 +2522,7 @@ def _build_state_kwargs(entry: dict, new_status: str, degraded_source: str | Non
         "reliability_score": entry.get("reliability_score"),
         "trends_json": _serialize_trends(entry.get("trends")),
         "degraded_source": degraded_source,
+        "write_seq": int(entry.get("_write_seq") or 0),
     }
 
 
@@ -2372,6 +2737,11 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     if not entry:
         log.warning("record_result_async: %s not in cache - result dropped", model_key)
         return None, None, None, None
+    _seed_write_seq(model_key, entry)
+    # An entry recreated after the startup load starts at 0 while its durable
+    # row may be ahead; adopt it before the write snapshot is stamped, so a
+    # failed write rolls back to the seeded value rather than to zero.
+    await _seed_entry_from_db(model_key, entry)
     cache_snapshot = _snapshot_cache_entry(entry)
 
     old_status = entry["status"]
@@ -2391,6 +2761,7 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     record["ts_epoch"] = ts
     stripped = strip_internal(record)
     _append_history(entry, stripped)
+    _next_write_seq(entry)
     entry["status"] = new_status
     entry["degraded_source"] = degraded_source
     entry["total_tests"] = tt
@@ -2413,7 +2784,7 @@ async def record_result_async(model_key: str, record: dict, available: bool,
             entry["last_success_test"] = stripped
             entry["last_success_epoch"] = ts
         entry["reliability_score"] = compute_reliability_score(model_key)
-        entry["trends"] = compute_trends(bench_only(entry.get("recent_history", [])))
+        entry["trends"] = entry_trends(entry) or {}
     else:
         entry["last_health_epoch"] = ts
         entry["last_health_success"] = available and record.get("success", False)
@@ -2463,6 +2834,11 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     if not entry:
         log.warning("record_retry_async: %s not in cache", model_key)
         return None, None, None, None
+    _seed_write_seq(model_key, entry)
+    # An entry recreated after the startup load starts at 0 while its durable
+    # row may be ahead; adopt it before the write snapshot is stamped, so a
+    # failed write rolls back to the seeded value rather than to zero.
+    await _seed_entry_from_db(model_key, entry)
     cache_snapshot = _snapshot_cache_entry(entry)
 
     old_status = entry["status"]
@@ -2478,6 +2854,7 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     rec["ts_epoch"] = ts
     stripped = strip_internal(rec)
     _append_history(entry, stripped)
+    _next_write_seq(entry)
     entry["status"] = new_status
     entry["degraded_source"] = degraded_source
     inc_tests, inc_success = _counter_increments(rec.get("retry_attempt"), bool(rec.get("available")))
@@ -2493,7 +2870,7 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
         entry["last_test"] = stripped
         entry["last_benchmark_epoch"] = ts
         entry["reliability_score"] = compute_reliability_score(model_key)
-        entry["trends"] = compute_trends(bench_only(entry.get("recent_history", [])))
+        entry["trends"] = entry_trends(entry) or {}
     else:
         entry["last_health_epoch"] = ts
         entry["last_health_success"] = False

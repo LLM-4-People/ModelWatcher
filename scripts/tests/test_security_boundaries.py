@@ -1032,6 +1032,34 @@ def test_push_endpoint_with_control_characters_is_rejected():
         assert response is not None and response.status_code == 400
 
 
+@pytest.mark.parametrize("authority", [
+    "fcm.googleapis.com:0",
+    "fcm.googleapis.com:-1",
+    "fcm.googleapis.com:99999",
+    "fcm.googleapis.com:",
+])
+def test_push_endpoint_rejects_an_out_of_range_or_empty_port(authority):
+    """An undeliverable endpoint must be refused at subscribe, not stored.
+
+    The origin check never read ``parsed.port``, so ``:0``, ``:-1``, ``:99999``
+    and an empty ``:`` all passed and failed delivery forever (``:-1`` /
+    ``:99999`` also made any later ``.port`` read raise).
+    """
+    endpoint = f"https://{authority}/fcm/send/token"
+    assert push_service.validate_push_endpoint(endpoint) == "Invalid endpoint port"
+    response = push_routes._validate_endpoint_str(endpoint)
+    assert response is not None and response.status_code == 400
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://fcm.googleapis.com/fcm/send/token",
+    "https://fcm.googleapis.com:8443/fcm/send/token",
+])
+def test_push_endpoint_accepts_a_default_or_in_range_port(endpoint):
+    assert push_service.validate_push_endpoint(endpoint) is None
+    assert push_routes._validate_endpoint_str(endpoint) is None
+
+
 @pytest.mark.parametrize("char", _UNSAFE_LOG_INPUTS)
 def test_push_error_log_is_one_safe_line(char, caplog):
     class _Response:

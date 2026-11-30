@@ -12,16 +12,18 @@ import logging
 import threading
 import time
 
+import pytest
+
 from backend import db
 
 
-def _record(ts=1000.0, request_id="r"):
+def _record(ts=1000.0, request_id="r", *, available=True, success=True):
     return {
         "ts_epoch": ts,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
         "test_type": "benchmark",
-        "available": True,
-        "success": True,
+        "available": available,
+        "success": success,
         "degraded": False,
         "tps": 10.0,
         "ttft_ms": 100.0,
@@ -263,3 +265,199 @@ def test_overlapping_flushes_cannot_commit_out_of_order(fresh_db):
         ).fetchone()
     assert (row["status"], row["total_tests"]) == ("error", 2), \
         "the older flush overwrote the newer model_state"
+
+
+# ── The capacity fallback is ordered by write_seq, not commit order ─────────
+
+
+def _ordered_state(key):
+    with db._ReadConn() as conn:
+        return dict(conn.execute(
+            "SELECT status, total_tests, total_success, write_seq FROM model_state "
+            "WHERE model_key = ?", (key,)
+        ).fetchone())
+
+
+@pytest.mark.parametrize("gate", [True, False])
+def test_fourteen_records_keep_the_newest_state(fresh_db, monkeypatch, gate):
+    """13 accepted rows (many taken batches) + 1 rejected sync write.
+
+    The rejected producer writes synchronously while an older batch may still
+    be in flight. Whichever transaction reaches SQLite last, the winning
+    snapshot must be the newest record's: ``write_seq`` 14, totals 14, error.
+    The ``gate`` variant holds flush #1 before its transaction (the pre-fix
+    regression: the older batch committed last and left 13/online); the
+    ungated variant proves normal flushing is unaffected.
+    """
+    from backend.config import reload_config
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    reload_config()
+    key = f"P::fourteen-{int(gate)}"
+    model_cache[key] = make_cache_entry()
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=5, max_pending=13)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+    real_flush = db.WriteBatcher._flush_batch.__get__(batcher, db.WriteBatcher)
+    entered, release = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def gated_flush(batch):
+        calls["n"] += 1
+        if calls["n"] == 1 and gate:
+            entered.set()
+            assert release.wait(15), "test release timed out"
+        return real_flush(batch)
+
+    batcher._flush_batch = gated_flush
+
+    async def scenario():
+        for i in range(13):
+            await db.record_result_async(key, _record(1000.0 + i), True, model_cache)
+        if gate:
+            assert await asyncio.to_thread(entered.wait, 10), "flush #1 never entered"
+            assert batcher.pending_count() == 13
+        out = await db.record_result_async(
+            key, _record(2000.0, available=False, success=False), False, model_cache)
+        assert out[1] == "offline"
+        release.set()
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            if batcher.pending_count() == 0:
+                break
+        await batcher.flush()
+        return batcher.pending_count()
+
+    try:
+        assert asyncio.run(scenario()) == 0
+    finally:
+        release.set()
+        model_cache.pop(key, None)
+
+    assert _count_rows() == 14
+    stored = _ordered_state(key)
+    assert (stored["total_tests"], stored["total_success"], stored["status"]) == (14, 13, "error")
+    assert stored["write_seq"] == 14, "the newest accepted record must own the sequence"
+    # Startup reconcile preserves the lifetime counters it finds.
+    fresh_db.reconcile_model_state()
+    reconc = _ordered_state(key)
+    assert (reconc["total_tests"], reconc["status"]) == (14, "error")
+
+
+def test_shutdown_reference_flip_cannot_invert_the_final_flush(fresh_db, monkeypatch):
+    """A finishing test after ``db.write_batcher`` is cleared (main shutdown).
+
+    ``_stop_write_batcher`` clears the module reference before ``stop()`` so a
+    late result takes the synchronous path while the final flush is in flight.
+    That path must not be overtaken by the older batch's snapshot.
+    """
+    from backend.config import reload_config
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    reload_config()
+    key = "P::shutdown-order"
+    model_cache[key] = make_cache_entry()
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=5)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+    real_flush = db.WriteBatcher._flush_batch.__get__(batcher, db.WriteBatcher)
+    entered, release = threading.Event(), threading.Event()
+
+    def gated_flush(batch):
+        entered.set()
+        assert release.wait(15), "test release timed out"
+        return real_flush(batch)
+
+    batcher._flush_batch = gated_flush
+
+    async def scenario():
+        for i in range(5):
+            await db.record_result_async(key, _record(1000.0 + i), True, model_cache)
+        assert await asyncio.to_thread(entered.wait, 10), "the final flush never entered"
+        # main._stop_write_batcher: drop the reference, then the final flush
+        # completes while a finishing test records through the immediate path.
+        monkeypatch.setattr(db, "write_batcher", None)
+        await db.record_result_async(
+            key, _record(2000.0, available=False, success=False), False, model_cache)
+        release.set()
+        await batcher.flush()
+        return batcher.pending_count()
+
+    try:
+        assert asyncio.run(scenario()) == 0
+    finally:
+        release.set()
+        model_cache.pop(key, None)
+
+    assert _count_rows() == 6
+    stored = _ordered_state(key)
+    assert (stored["total_tests"], stored["status"]) == (6, "error"), \
+        "the in-flight flush overwrote the later synchronous write"
+
+
+def test_writer_sequence_is_seeded_from_the_persisted_row(fresh_db):
+    """A restart must not restart the per-model sequence at 0.
+
+    ``get_all_model_states()`` is the startup loader that publishes the durable
+    sequence; the first post-restart result then writes ``persisted + 1`` and
+    passes the ordering guard instead of being silently discarded.
+    """
+    from backend.config import reload_config
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    reload_config()
+    key = "P::seed"
+    db.insert_result(key, _record(1000.0))
+    db.upsert_model_state(key, {
+        "status": "online", "degraded_source": None, "degraded_since": None,
+        "uptime_pct": 100.0, "total_tests": 0, "total_success": 0,
+        "first_ts_epoch": 1000.0, "reliability_score": None, "trends_json": None,
+        "write_seq": 7,
+    })
+    db.commit()
+    assert db.get_all_model_states()[key]["write_seq"] == 7
+
+    model_cache[key] = make_cache_entry()
+    try:
+        asyncio.run(db.record_result_async(key, _record(1001.0), True, model_cache))
+        assert model_cache[key]["total_tests"] == 1
+        assert model_cache[key]["_write_seq"] == 8
+    finally:
+        model_cache.pop(key, None)
+
+    stored = _ordered_state(key)
+    assert (stored["write_seq"], stored["total_tests"], stored["status"]) == (8, 1, "online"), \
+        "the first post-restart write was rejected by the ordering guard"
+
+
+def test_failed_write_restores_the_writer_sequence(fresh_db, monkeypatch):
+    """A rolled-back record must not consume a sequence number."""
+    from backend.config import reload_config
+    from backend.metrics import make_cache_entry
+    from backend.state import model_cache
+
+    reload_config()
+    key = "P::seq-rollback"
+    model_cache[key] = make_cache_entry()
+    real_await_write = db._await_write
+
+    async def failed_write(fn, *args):
+        return False, False
+
+    try:
+        monkeypatch.setattr(db, "_await_write", failed_write)
+        result = asyncio.run(
+            db.record_result_async(key, _record(1000.0), True, model_cache)
+        )
+        assert result == (None, None, None, None)
+        assert model_cache[key]["_write_seq"] == 0
+        assert _count_rows() == 0
+
+        monkeypatch.setattr(db, "_await_write", real_await_write)
+        asyncio.run(db.record_result_async(key, _record(1001.0), True, model_cache))
+        assert model_cache[key]["_write_seq"] == 1
+    finally:
+        monkeypatch.setattr(db, "_await_write", real_await_write)
+        model_cache.pop(key, None)
+    assert _ordered_state(key)["write_seq"] == 1

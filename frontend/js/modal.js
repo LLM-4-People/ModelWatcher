@@ -2,7 +2,7 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state, LS } from './state.js';
-import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn, HELP } from './utils.js';
+import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn, withPreservedFocus, HELP } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
@@ -10,14 +10,15 @@ import { api, fetchModelInfoDetail, HISTORY_PAGE_SIZE } from './api.js';
 import { registerTextTip, clearTips } from './tooltips.js';
 import {
   _sinceForRange, _rangeLabel, _updateRangeUI,
-  _rangePillsHTML, _applyChartRange,
+  _rangePillsHTML, _applyChartRange, _applyHistRange,
   _fetchForRange, _fetchHealthForRange, _updateChartViewUI,
   _toggleDateRangePicker,
   _isRangeEligible, _isHistoryRangeEligible, isDateRangePopoverOpen, getDateRangePopover,
   setHistFetchFn, setModalBucketsFn, setModalInfoHTMLFn,
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
   getHealthBuckets, getHistSince, getHistUntil, getChartSince, getTimeRange,
-  resetRangeState, initRangeStateForOpen, defaultRangeKeys,
+  resetRangeState, initRangeStateForOpen, defaultRangeKeys, resolveRangeKey,
+  _histAllControlHTML,
 } from './modal-ranges.js';
 import {
   _historyRowsHTML, _renderSortedData, _bindSortHeaders, _updateSortHeaders,
@@ -67,6 +68,7 @@ let _openModelKey = null;
 let _auditFetchSeq = 0;
 let _modelInfoFetchSeq = 0;
 let _modelInfoOpen = null;
+let _auditFetchWanted = { key: null, epoch: null };
 
 function _fetchAuditEvals(modelId) {
   const md = state.metrics[modelId];
@@ -77,6 +79,10 @@ function _fetchAuditEvals(modelId) {
   api(`/api/audit?model=${encodeURIComponent(modelId)}`).then(data => {
     if (_auditFetchSeq !== seq || _openModelKey !== modelId || !data || !data.latest) return;
     const latest = data.latest;
+    // A summary epoch newer than this record means the record is a previous
+    // run; never resurrect it as the current one.
+    if (md.last_audit_epoch != null && latest.ts_epoch != null
+        && latest.ts_epoch < md.last_audit_epoch) return;
     if (latest.suites && latest.suites.length && latest.suites[0].evals) {
       md.last_audit_result = latest;
       const infoEl = document.getElementById('modal-info');
@@ -90,6 +96,19 @@ function _fetchAuditEvals(modelId) {
       }
     }
   }).catch(e => logWarn(logTag('Modal', '\u2190', 'Warn', 'AuditFetch'), e));
+}
+
+// An audit that ran while the WS was down arrives as a stripped summary in the
+// next poll; the cached full record still describes the previous run. Refetch it
+// once per (model, epoch) so a stable summary cannot poll /api/audit on every
+// live result.
+function _maybeFetchAuditEvals(modelId, data) {
+  const epoch = data.last_audit_epoch;
+  const have = data.last_audit_result?.ts_epoch;
+  if (epoch == null || (have != null && have >= epoch)) return;
+  if (_auditFetchWanted.key === modelId && _auditFetchWanted.epoch === epoch) return;
+  _auditFetchWanted = { key: modelId, epoch };
+  _fetchAuditEvals(modelId);
 }
 
 function _fetchModelInfoDetail(modelId) {
@@ -418,7 +437,6 @@ export function openModal(key) {
 
   const { chart: defaultChartRange, history: defaultHistRange } = defaultRangeKeys();
   const savedRange = localStorage.getItem(LS.CHART_RANGE) || '';
-  const eligibleKeys = new Set(ranges.map(r => r.key));
   const availableRanges = data.available_ranges || [];
   // Chart eligibility needs enough resolution to plot several points; a history
   // table needs only a window with records. The backend ships both lists so the
@@ -429,33 +447,17 @@ export function openModal(key) {
   const isHistoryEligible = (r) => _isHistoryRangeEligible(r, historyRanges);
 
   let rangeKey;
-  const isFreshOpen = !savedRange;
-  if (eligibleKeys.has(savedRange)) {
-    const savedR = ranges.find(r => r.key === savedRange);
-    if (savedR && isChartEligible(savedR)) {
-      rangeKey = savedRange;
-    }
-  }
-  if (!rangeKey) {
+  if (savedRange) {
+    // A saved named preset is revalidated against this model and recomputed at
+    // open time; an ineligible one rolls to the nearest eligible window (or max)
+    // instead of sending a `since` the model has no data for.
+    rangeKey = resolveRangeKey(savedRange, ranges, isChartEligible);
+  } else {
     const defaultR = ranges.find(r => r.key === defaultChartRange);
-    if (isFreshOpen && defaultR && isChartEligible(defaultR)) {
-      rangeKey = defaultChartRange;
-    }
+    if (defaultR && isChartEligible(defaultR)) rangeKey = defaultChartRange;
+    else rangeKey = resolveRangeKey('', ranges, isChartEligible);
   }
-  if (!rangeKey) {
-    const savedSec = ranges.find(r => r.key === savedRange)?.seconds || 0;
-    const candidates = ranges.filter(r => isChartEligible(r) && r.key !== 'max');
-    const under = savedSec > 0
-      ? candidates.filter(r => r.seconds <= savedSec).sort((a, b) => b.seconds - a.seconds)
-      : [];
-    const over = savedSec > 0
-      ? candidates.filter(r => r.seconds > savedSec).sort((a, b) => a.seconds - b.seconds)
-      : candidates.sort((a, b) => b.seconds - a.seconds);
-    rangeKey = under.length > 0
-      ? under[0].key
-      : (over.length > 0 ? over[0].key : 'max');
-  }
-  initRangeStateForOpen(rangeKey, ranges, isHistoryEligible, defaultHistRange);
+  const { histRangeKey: initialHistRange } = initRangeStateForOpen(rangeKey, ranges, isHistoryEligible, defaultHistRange);
   const dataStartEpoch = data.data_start_epoch;
   _dataAgeSec = dataStartEpoch ? (Date.now() / 1000 - dataStartEpoch) : 0;
 
@@ -510,6 +512,9 @@ export function openModal(key) {
      <div class="flex items-center gap-2 mb-2 shrink-0">
        <button class="chart-view-pill" id="hist-custom-range" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false" aria-label="${esc(HELP.customDateRange)}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>
        <span class="text-[10px] text-text-muted" id="hist-range-label">${_rangeLabel(getHistSince(), getHistUntil())}</span>
+       ${_histAllControlHTML(historyRanges, initialHistRange)}
+       <span id="hist-window-notice" class="hist-window-notice" hidden></span>
+       <span id="hist-empty-note" class="hist-window-notice" hidden></span>
       </div>
         <div class="hidden sm:block w-full">
          <div class="hist-wrap">
@@ -580,6 +585,14 @@ export function openModal(key) {
       });
     }
 
+    const histAllBtn = document.getElementById('hist-all-range');
+    if (histAllBtn) {
+      histAllBtn.addEventListener('click', () => {
+        if (histAllBtn.disabled) return;
+        _applyHistRange('max');
+      });
+    }
+
     _bindAccordionToggles();
     _bindDaySepClicks();
     _updateSortHeaders();
@@ -635,12 +648,10 @@ export function openModal(key) {
     });
 
     // The first range fetch can resolve before the vendored Chart.js/date-adapter
-    // bundle is ready, so initChart ran against a canvas it could not claim and
-    // never retried. Now that the loader is ready, build the missing chart once
-    // from the buckets that already arrived. Never rebuild a chart that exists.
-    if (!state.charts['modal-chart'] && _modalBuckets.length > 1) {
-      initChart('modal-chart', _modalBuckets, true, view, '', false);
-    }
+    // bundle is ready. `initChart()` owns that race: it queues the request and the
+    // loader replays it once the bundle exists, for every view. Nothing here may
+    // replay a bucket list of its own - the old health/benchmark branch covered
+    // one view and left the other blank.
   }).catch(e => reportChartLoadFailure('modal-chart', e));
 
   _fetchForRange(entry.id, rangeKey, view);
@@ -686,11 +697,16 @@ export function updateModalIfNeeded(modelId, { record, testType } = {}) {
   const entry = state._modelMap[modelId];
   if (!entry) return;
 
-  setHTML(document.getElementById('modal-title'), _modalTitleHTML(entry));
-  setHTML(document.getElementById('modal-chk'), modalCheckLineHTML(data));
-  setHTML(document.getElementById('modal-badges'), cardBadges(data.last_test || {}, data.status, data, entry));
-  applyStatusDecor(document.getElementById('modal-decor'), data);
-  setHTML(document.getElementById('modal-info'), _modalInfoHTML(entry, data));
+  // One capture around the whole modal-info rebuild (not per field): a live
+  // result replaces the subtree that owns the focused control.
+  withPreservedFocus(document.getElementById('modal'), () => {
+    setHTML(document.getElementById('modal-title'), _modalTitleHTML(entry));
+    setHTML(document.getElementById('modal-chk'), modalCheckLineHTML(data));
+    setHTML(document.getElementById('modal-badges'), cardBadges(data.last_test || {}, data.status, data, entry));
+    applyStatusDecor(document.getElementById('modal-decor'), data);
+    setHTML(document.getElementById('modal-info'), _modalInfoHTML(entry, data));
+  });
+  _maybeFetchAuditEvals(modelId, data);
 
   if (!record) return;
 

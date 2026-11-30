@@ -150,6 +150,10 @@ semantic status hues that are re-tuned per theme for contrast.
 ### Primary
 - **Console Blue** (`#3b82f6`, strong `#2563eb`): focus rings, links, primary buttons,
   selected states. Used sparingly so it always means "interactive".
+- **Selected pair** (`--color-selected-bg` / `--color-selected-text`, `#2563eb` /
+  `#ffffff`): every inverted surface-on-brand pair — calendar range endpoints,
+  primary buttons, unread/notification badges. Text on a brand surface never
+  names its own `white`; the pair is AA in both themes (5.17:1).
 
 ### Secondary
 - **Radar Cyan** (`#0891b2` light, `#06b6d4` dark): the TPS series, throughput labels,
@@ -166,7 +170,7 @@ semantic status hues that are re-tuned per theme for contrast.
   tiles, hover surfaces.
 - **Slate text ramp**: strong, secondary, muted, faint in both themes (`#0f172a` /
   `#334155` / `#55606f` / `#5b6676` light; `#e2e8f0` / `#cbd5e1` / `#94a3b8` /
-  `#8896a8` dark). Faint is for units and timestamps only, never for body copy.
+  `#93a2b5` dark). Faint is for units and timestamps only, never for body copy.
   Every step is at least 4.5:1 on all four surfaces in its own theme.
 - **Signal green / amber / red** (`#15803d`, `#b45309`, `#b91c1c` light; `#86efac`,
   `#fde68a`, `#fca5a5` dark): online, degraded, error. Critical severity uses
@@ -309,7 +313,10 @@ the 3 px provider rail. No clipping paths, no skewed panels, no nested card stac
   shifts hue.
 - **Ghost/secondary:** transparent with hairline border; hover uses the neutral tint.
 - **Focus:** 2 px focus ring in `--color-focus-ring` at 1–2 px offset, visible in both
-  themes and on every control including icon buttons.
+  themes and on every control including icon buttons. Segmented controls inset the
+  ring (`outline-offset: -2px`) because their track scrolls and would clip an
+  outside ring; the ring clears 3:1 on the chip surface and on every selected
+  tier tint in both themes.
 - **Mobile:** minimum 32 px height for pills, tabs, and load-more; 38 px calendar days.
 
 ### Inputs

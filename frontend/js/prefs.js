@@ -3,7 +3,7 @@
 import { state } from './state.js';
 import { logError, logTag } from './utils.js';
 
-// Maps client-side _notifSettings to the server prefs dict (14 fields).
+// Maps client-side _notifSettings to the server prefs dict (16 fields).
 export function buildNotifPrefs() {
   const s = state._notifSettings;
   return {

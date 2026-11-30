@@ -418,6 +418,38 @@ def test_queued_test_for_a_removed_model_is_abandoned(fresh_db, temp_configs, mo
     assert key not in summary, "the removed model was published by /api/metrics"
 
 
+def test_reserved_archive_key_is_skipped_from_a_stale_due_list(monkeypatch):
+    """A due list computed before the reservation must not dispatch the key.
+
+    ``db.archive_models`` reserves its candidates synchronously before the
+    barrier flush; ``_iter_undispatched_models`` excludes them, and
+    ``_dispatch_due`` must also skip them per key because the due list it was
+    handed may predate the reservation.
+    """
+    from backend import db
+
+    key = "Sched::reserved"
+    _wire_one_model(monkeypatch, key, make_cache_entry(status="online"))
+    monkeypatch.setattr(st.c, "max_concurrent_tests", 4)
+    monkeypatch.setattr(db, "_archiving_keys", {key})
+    created: list[str] = []
+
+    def fake_create_task(coro, name=None):
+        created.append(name)
+        coro.close()
+
+    monkeypatch.setattr(st, "create_task", fake_create_task)
+
+    assert sch._due_tests(TEST_HEALTH, [key]) == [key], "stale due list precondition"
+    assert sch._is_dispatchable(key) is False
+    assert sch._dispatch_due([key]) == 0
+    assert created == []
+    assert st.running_health == set() and st.running_tests == set()
+
+    db._release_archiving({key})
+    assert sch._is_dispatchable(key) is True
+
+
 # ── FIX 2: static_url_prefix is startup-only ────────────────────────────────
 
 

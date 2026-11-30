@@ -1,7 +1,7 @@
 // Modal history table: sortable columns, day separators, load-more pagination,
 // and mobile accordion view. Benchmark and health tabs share rendering but
 // use different column sets (BENCH_COLS vs HEALTH_COLS).
-import { esc, setHTML, logError, logTag } from './utils.js';
+import { esc, setHTML, logError, logTag, withPreservedFocus } from './utils.js';
 import { LS } from './state.js';
 import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtTps, fmtTail, fmtBatching, fmtMsCompact, STATUS_TEXT, recordErrorText, degradedDescHTML } from './format.js';
 import { registerTip } from './tooltips.js';
@@ -193,7 +193,7 @@ function _hdrHTML(c) {
     // header cell (that is where assistive tech reads it).
     const tip = c.tip ? ` data-tip="${c.tip}"` : '';
     const indicator = `<span class="sort-ind" aria-hidden="true">${_sortIndicator(c.sort)}</span>`;
-    return `<th class="${cls.join(' ')}" data-sort="${c.sort}" data-sort-label="${c.label.replace(/\u00a0/g, ' ')}" aria-sort="none"><button type="button" class="hist-sort-btn"${tip}>${c.label}${indicator}</button></th>`;
+    return `<th class="${cls.join(' ')}" data-sort="${c.sort}" data-sort-label="${c.label.replace(/\u00a0/g, ' ')}" aria-sort="none"><button type="button" class="hist-sort-btn" data-focus-key="sort:${c.sort}"${tip}>${c.label}${indicator}</button></th>`;
   }
   const attrs = [];
   if (c.tip) attrs.push(`data-tip="${c.tip}"`, 'tabindex="0"');
@@ -239,7 +239,7 @@ export function _historyRowsHTML(history) {
     if (dayKey && dayKey !== prevDay) {
       prevDay = dayKey;
       const iso = _localDateISO(h.timestamp);
-      parts.push(`<tr class="hist-day" data-date="${esc(iso)}"><td colspan="${span}"><button type="button" class="hist-day-inner" data-day-toggle aria-expanded="true"><span class="day-label">${_dayLabel(h.timestamp)}</span><span class="day-chevron" aria-hidden="true">▸</span></button></td></tr>`);
+      parts.push(`<tr class="hist-day" data-date="${esc(iso)}"><td colspan="${span}"><button type="button" class="hist-day-inner" data-day-toggle data-focus-key="day:table:${esc(iso)}" aria-expanded="true"><span class="day-label">${_dayLabel(h.timestamp)}</span><span class="day-chevron" aria-hidden="true">▸</span></button></td></tr>`);
     }
     let rowCls = '';
     if (h.retry_attempt) { rowCls = 'row-retry'; }
@@ -261,7 +261,7 @@ export function _accordionItems(history) {
     const dayKey = h.timestamp ? _rowDayKey(h.timestamp) : '';
     if (dayKey && dayKey !== prevDay) {
       prevDay = dayKey;
-      html += `<button type="button" class="day-sep-acc" data-date="${esc(_localDateISO(h.timestamp))}" data-day-toggle aria-expanded="true"><span class="day-chevron" aria-hidden="true">▸</span>${_dayLabel(h.timestamp)}</button>`;
+      html += `<button type="button" class="day-sep-acc" data-date="${esc(_localDateISO(h.timestamp))}" data-day-toggle data-focus-key="day:acc:${esc(_localDateISO(h.timestamp))}" aria-expanded="true"><span class="day-chevron" aria-hidden="true">▸</span>${_dayLabel(h.timestamp)}</button>`;
     }
     const borderCls = h.retry_attempt ? 'border-l-2 border-l-status-degraded border-border-default' : h.degraded ? 'border-l-2 border-l-status-degraded border-border-default' : !h.success ? 'border-l-2 border-l-status-error border-border-default' : 'border-border-default';
     const detailHTML = accDetail.map(c => {
@@ -287,7 +287,7 @@ export function _accordionItems(history) {
     const chevron = hasDetail ? '<svg class="w-3 h-3 text-text-faint transition-transform" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>' : '';
     return html + `
     <div class="acc-item ${borderCls}" data-acc-row>
-      <button class="w-full flex items-center justify-between px-2 py-2 text-left"${hasDetail ? ' data-acc-toggle aria-expanded="false"' : ''}>
+      <button class="w-full flex items-center justify-between px-2 py-2 text-left" data-focus-key="row:acc:${esc(h.row_id ?? h.timestamp ?? '')}"${hasDetail ? ' data-acc-toggle aria-expanded="false"' : ''}>
         <div class="grid items-center text-xs" style="${gridCols};flex:1;min-width:0">
           ${summaryCols}
         </div>
@@ -447,20 +447,27 @@ export function getBenchmarkHistory() { return _benchmarkHistory; }
 export function getHealthTableRows() { return _healthTableRows; }
 
 export function _renderSortedData(preserveScroll = false) {
-  const ms = document.getElementById('modal-scroll');
-  const savedScroll = preserveScroll && ms ? ms.scrollTop : 0;
-  const history = _activeHistory();
-  setHTML(document.getElementById('history-grid'), _headerHTML() + `<tbody>${_historyRowsHTML(history)}${_loadMoreHTML('tr')}</tbody>`);
-  setHTML(document.getElementById('history-accordion'), _accordionItems(history) + _loadMoreHTML('div'));
-  _restoreCollapsedDays();
-  _bindAccordionToggles();
-  _bindDaySepClicks();
-  _updateSortHeaders();
-  _bindSortHeaders();
-  _bindLoadMore();
-  _measureTheadHeight();
-  if (preserveScroll && ms && savedScroll > 0) ms.scrollTop = savedScroll;
-  _updateHistRangeLabel(history);
+  const modal = document.getElementById('modal');
+  // Every rebuild replaces both surfaces, so the focused sort header, day
+  // separator, accordion row or Load more button would otherwise drop focus to
+  // <body>. `withPreservedFocus` restores it by stable key after the render;
+  // keys are per-surface because the hidden surface is still in the DOM.
+  withPreservedFocus(modal, () => {
+    const ms = document.getElementById('modal-scroll');
+    const savedScroll = preserveScroll && ms ? ms.scrollTop : 0;
+    const history = _activeHistory();
+    setHTML(document.getElementById('history-grid'), _headerHTML() + `<tbody>${_historyRowsHTML(history)}${_loadMoreHTML('tr')}</tbody>`);
+    setHTML(document.getElementById('history-accordion'), _accordionItems(history) + _loadMoreHTML('div'));
+    _restoreCollapsedDays();
+    _bindAccordionToggles();
+    _bindDaySepClicks();
+    _updateSortHeaders();
+    _bindSortHeaders();
+    _bindLoadMore();
+    _measureTheadHeight();
+    if (preserveScroll && ms && savedScroll > 0) ms.scrollTop = savedScroll;
+    _updateHistRangeLabel(history);
+  });
 }
 
 export function _loadMoreHTML(tag) {
@@ -475,7 +482,8 @@ export function _loadMoreHTML(tag) {
     return `<div class="text-center py-3">${note}</div>`;
   }
   if (!hasMore) return '';
-  const btn = `<button class="chart-view-pill load-more-btn"${_loadingMore ? ' disabled' : ''}>Load more</button>`;
+  const focusKey = tag === 'tr' ? 'load:table' : 'load:acc';
+  const btn = `<button class="chart-view-pill load-more-btn" data-focus-key="${focusKey}"${_loadingMore ? ' disabled' : ''}>Load more</button>`;
   if (tag === 'tr') return `<tr class="load-more-row"><td colspan="${_colSpan()}" class="text-center py-3">${btn}</td></tr>`;
   return `<div class="load-more-row text-center py-3">${btn}</div>`;
 }

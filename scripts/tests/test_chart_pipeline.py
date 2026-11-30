@@ -607,6 +607,13 @@ def test_card_scores_availability_includes_health_checks(fresh_db):
 # ── J: a cursor requires a time-ordered sort ────────────────────────────────
 
 def test_history_rejects_a_cursor_with_a_non_time_sort(fresh_db):
+    """The cursor compares (ts_epoch, id); every other order must be refused.
+
+    ``parse_sort`` puts secondary keys before the id tiebreak, so ``time,-tps``
+    pages on a tuple the SQL predicate never compares: rows sharing a timestamp
+    are skipped/repeated and ``has_more`` lies. A lone ``before_id`` cannot say
+    which side of the page it points to and used to repeat page 1.
+    """
     reload_config()
     key = "Chart::cursor-sort"
     _install(key)
@@ -615,16 +622,26 @@ def test_history_rejects_a_cursor_with_a_non_time_sort(fresh_db):
         db.insert_result(key, _record(1100, request_id="b"))
         db.commit()
 
-        for cursor in ({"before": 1100.0}, {"before_id": 2}):
-            body = build_history_response(key, limit=10, sort="-tps", **cursor)
-            assert isinstance(body, tuple), body
-            assert body[1] == 400
-            assert "time sort" in body[0]["error"]
+        composite = {"before": 1100.0, "before_id": 2}
+        for sort in ("-tps", "time,-tps", "time,tps"):
+            for cursor in ({"before": 1100.0}, composite):
+                body = build_history_response(key, limit=10, sort=sort, **cursor)
+                assert isinstance(body, tuple), (sort, cursor, body)
+                assert body[1] == 400
+                assert "time sort" in body[0]["error"]
 
-        # Both time directions remain valid pagination sorts.
+        body = build_history_response(key, limit=10, before_id=2)
+        assert isinstance(body, tuple), body
+        assert body[1] == 400
+        assert "before" in body[0]["error"]
+
+        # A lone timestamp cursor is still the legacy timestamp-only filter, and
+        # both time directions remain valid composite pagination sorts.
         for sort in ("time", "-time"):
             body = build_history_response(key, before=1100.0, limit=10, sort=sort)
             assert isinstance(body, dict), body
+            body = build_history_response(key, limit=10, sort=sort, **composite)
+            assert isinstance(body, dict), (sort, body)
     finally:
         model_cache.pop(key, None)
 
@@ -754,7 +771,7 @@ def test_history_ranges_do_not_inherit_the_chart_resolution_floor(monkeypatch):
     monkeypatch.setattr(stats.c, "recent_history_seconds", 2 * 86400)
 
     recent = _range_entry(now, last_activity_ago=600)
-    assert stats._compute_history_ranges_uncached(recent) == ["4h", "12h", "24h", "3d"]
+    assert stats._compute_history_ranges_uncached(recent) == ["4h", "12h", "24h", "3d", "max"]
 
     chart = stats._compute_available_ranges_uncached(recent)
     assert "4h" not in chart and "12h" not in chart, chart
@@ -764,6 +781,7 @@ def test_history_ranges_do_not_inherit_the_chart_resolution_floor(monkeypatch):
     history = stats._compute_history_ranges_uncached(stale)
     assert "4h" not in history, history
     assert "12h" in history and "24h" in history, history
+    assert history[-1] == "max"
 
 
 def test_history_ranges_are_memoized_independently(monkeypatch):
@@ -810,7 +828,7 @@ def test_metrics_ships_history_ranges_alongside_available_ranges(monkeypatch):
     st.model_cache[key] = make_cache_entry(**_range_entry(time.time(), last_activity_ago=600))
     try:
         body = build_summary_response()
-        assert body[key]["history_ranges"] == ["4h", "12h", "24h", "3d"]
+        assert body[key]["history_ranges"] == ["4h", "12h", "24h", "3d", "max"]
         assert "4h" not in body[key]["available_ranges"]
     finally:
         st.model_cache.pop(key, None)
@@ -896,3 +914,113 @@ def test_archived_model_reports_unknown_in_every_metrics_shape(fresh_db):
     finally:
         st.model_cache.pop(key, None)
         st._archived_model_keys.pop(key, None)
+
+
+# ── Memo tags describe the inputs they were computed from ──────────────────
+
+
+_MEMO_SCENARIOS = (
+    "scores",
+    "card_buckets",
+    "available_ranges",
+    "history_ranges",
+)
+
+
+@pytest.mark.parametrize("name", _MEMO_SCENARIOS)
+def test_memo_store_cannot_absorb_a_concurrent_version_bump(name, monkeypatch):
+    """A bump during the compute must not be tagged onto the stale result.
+
+    All four memos used to read ``_scores_version`` *after* computing, so a
+    result recorded while the (worker-thread) rebuild ran bumped the version
+    and the stale value was stored under the new tag: the next read served
+    pre-write scores as current. The shared helper captures the version before
+    the input snapshot and skips the store when it changed.
+    """
+    import threading
+
+    reload_config()
+    now = time.time()
+    entry = make_cache_entry(
+        _scores_version=1,
+        uptime_pct=100.0,
+        first_ts_epoch=now - 3 * 86400,
+        last_benchmark_epoch=now - 60,
+        last_health_epoch=now - 60,
+        recent_history=[
+            _record(now - 120, tps=10.0, ttft=100.0, consistency_score=40.0, speed_score=50.0),
+            _record(now - 60, tps=20.0, ttft=90.0, consistency_score=60.0, speed_score=70.0),
+        ],
+    )
+    if name in ("available_ranges", "history_ranges"):
+        monkeypatch.setattr(stats_mod.c, "time_ranges", _RANGE_FIXTURE)
+        monkeypatch.setattr(stats_mod.c, "benchmark_interval", 3600)
+        monkeypatch.setattr(stats_mod.c, "recent_history_seconds", 2 * 86400)
+
+    spec = {
+        "scores": (
+            stats_mod.cached_range_scores,
+            "range_scores",
+            "_cached_scores_version",
+            lambda: stats_mod.range_scores(
+                stats_mod.bench_only(entry["recent_history"]),
+                reliability_records=stats_mod.final_checks(entry["recent_history"])),
+        ),
+        "card_buckets": (
+            stats_mod.cached_card_buckets,
+            "compute_bucketed_history",
+            "_card_buckets_version",
+            lambda: stats_mod._compute_card_buckets(entry),
+        ),
+        "available_ranges": (
+            stats_mod._compute_available_ranges,
+            "_compute_available_ranges_uncached",
+            "_ranges_version",
+            lambda: stats_mod._compute_available_ranges_uncached(entry),
+        ),
+        "history_ranges": (
+            stats_mod._compute_history_ranges,
+            "_compute_history_ranges_uncached",
+            "_history_ranges_version",
+            lambda: stats_mod._compute_history_ranges_uncached(entry),
+        ),
+    }[name]
+    memo, dependency, version_key, fresh = spec
+
+    real = getattr(stats_mod, dependency)
+    entered, release = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def gated(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            assert release.wait(10), "test release timed out"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stats_mod, dependency, gated)
+    result = {}
+
+    def worker():
+        result["value"] = memo(entry)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert entered.wait(5), "the memo never reached its computation"
+        db._bump_entry_versions(entry)
+        release.set()
+        thread.join(10)
+        assert not thread.is_alive()
+
+        assert entry.get(version_key) != entry["_scores_version"], \
+            "the pre-bump computation was published under the new version"
+
+        expected = fresh()
+        before = calls["n"]
+        second = memo(entry)
+        assert calls["n"] > before, "the next read accepted the stale memo"
+        assert second == expected
+        assert second == result["value"]
+    finally:
+        release.set()

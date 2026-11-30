@@ -86,9 +86,28 @@ export function reportChartLoadFailure(canvasId, err) {
   ph.innerHTML = chartLoadErrorHTML();
 }
 
+// "Build when ready" has one owner: `initChart` queues the request here while
+// the vendored bundle is still loading, and the single loader promise replays
+// them once `Chart` exists. A caller that replays its own bucket list (the old
+// modal.js health/benchmark branch) inevitably covers one view and misses
+// another, so no caller may do it.
+const _pendingBuilds = new Map();
+
+function _flushPendingBuilds() {
+  if (typeof Chart === 'undefined') return;
+  const pending = [..._pendingBuilds.values()];
+  _pendingBuilds.clear();
+  for (const p of pending) initChart(p.canvasId, p.buckets, p.full, p.view, p.modelId, p.size);
+}
+
 export function _loadChartJS() {
   if (_chartReady) return _chartReady;
-  if (typeof Chart !== 'undefined') { const p = Promise.resolve(); setChartReady(p); return p; }
+  if (typeof Chart !== 'undefined') {
+    const p = Promise.resolve();
+    setChartReady(p);
+    _flushPendingBuilds();
+    return p;
+  }
   const prefix = window.__STATIC_PREFIX__;
   const promise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
@@ -107,6 +126,9 @@ export function _loadChartJS() {
     document.head.appendChild(s);
   });
   setChartReady(promise);
+  // The replay point. Registered before any caller's continuation, so the
+  // queued charts exist by the time a caller inspects `state.charts`.
+  promise.then(_flushPendingBuilds, () => { _pendingBuilds.clear(); });
   return promise;
 }
 
@@ -117,7 +139,7 @@ export function _loadChartJS() {
 // orphan; a live chart that `state.charts` still owns is destroyed by the
 // caller before this runs.
 function _releaseOrphanedChart(canvas) {
-  if (typeof Chart.getChart !== 'function') return;
+  if (typeof Chart === 'undefined' || typeof Chart.getChart !== 'function') return;
   const orphan = Chart.getChart(canvas);
   if (orphan) orphan.destroy();
 }
@@ -125,15 +147,32 @@ function _releaseOrphanedChart(canvas) {
 export function initChart(canvasId, buckets, full, view = 'speed', modelId = '', size = null) {
   logDebug(logTag('Chart', '\u2192', 'Init', modelId || canvasId, full ? 'Full' : 'Card'));
   const canvas = document.getElementById(canvasId);
-  if (!canvas || typeof Chart === 'undefined') return;
+  if (!canvas) return;
   const phId = _phId(canvasId);
   const phEl = document.getElementById(phId);
   if (buckets.length < 2) {
+    if (typeof Chart === 'undefined') {
+      // No points and no library: the placeholder is already the whole state.
+      _pendingBuilds.delete(canvasId);
+      if (phEl && phEl !== canvas) phEl.classList.remove('hidden');
+      return;
+    }
     if (state.charts[canvasId]) { state.charts[canvasId].destroy(); delete state.charts[canvasId]; }
     _releaseOrphanedChart(canvas);
     const ctx = canvas.getContext('2d');
     if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (phEl && phEl !== canvas) phEl.classList.remove('hidden');
+    return;
+  }
+  if (typeof Chart === 'undefined') {
+    // The fetch can win the race against the vendor bundle. Queue it; the
+    // loader promise replays every queued canvas exactly once.
+    _pendingBuilds.set(canvasId, { canvasId, buckets, full, view, modelId, size });
+    logDebug(logTag('Chart', '\u2190', 'Defer', modelId || canvasId, view));
+    // Starting the loader here is a side effect; a rejection must still reach
+    // the placeholder owner for THIS canvas (one reporting path for every
+    // caller), not only the global rejection net.
+    _loadChartJS().catch(e => reportChartLoadFailure(canvasId, e));
     return;
   }
   const { w: pw, h: ph } = size || _readParentSize(canvas);

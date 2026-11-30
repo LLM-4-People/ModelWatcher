@@ -593,3 +593,80 @@ def test_notifications_since_compares_instants_not_spellings(monkeypatch):
         notifications._notif_history.clear()
     assert {tuple(value) for value in ids.values()} == {(2,)}, (
         f"one instant must select one set of entries, got {ids}")
+
+
+# ── Documented push status causes are the ones the handlers can produce ─────
+
+
+def test_push_preference_400_causes_are_the_handlers_real_ones(client):
+    """An out-of-range tier is clamped; the 400s are auth and target misses."""
+    clamped = client.put("/api/push/preferences", json={
+        "endpoint": "https://fcm.googleapis.com/fcm/send/contract",
+        "prefs": {"degraded_tps_tier": 99},
+    })
+    assert clamped.status_code == 200, clamped.text
+    assert clamped.json() == {"ok": True}
+
+    missing_auth = client.put("/api/push/preferences", json={
+        "client_id": "c_00000001", "prefs": {}})
+    assert missing_auth.status_code == 400
+    assert missing_auth.json() == {"error": "Missing auth key"}
+
+    invalid_auth = client.put("/api/push/preferences", json={
+        "client_id": "c_00000001", "auth": "!!!", "prefs": {}})
+    assert invalid_auth.status_code == 400
+    assert invalid_auth.json() == {"error": "Invalid auth key encoding"}
+
+    no_target = client.put("/api/push/preferences", json={"prefs": {}})
+    assert no_target.status_code == 400
+    assert no_target.json() == {"error": "Missing endpoint and client_id"}
+
+    description = client.get("/api/openapi.json").json()[
+        "paths"]["/api/push/preferences"]["put"]["responses"]["400"]["description"]
+    lowered = description.lower()
+    assert "auth" in lowered and "endpoint" in lowered and "client_id" in lowered
+    assert "out-of-range" not in lowered
+    assert "invalid prefs values" not in lowered
+
+
+def test_push_subscribe_503_names_the_table_full_cause(client, monkeypatch):
+    """The handler's second 503 (storage cap) must be declared."""
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from backend import db_push, push_routes
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    p256dh = base64.urlsafe_b64encode(
+        private_key.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint,
+        )
+    ).rstrip(b"=").decode()
+    auth = base64.urlsafe_b64encode(b"0123456789abcdef").rstrip(b"=").decode()
+
+    monkeypatch.setattr(db_push, "get_push_sub_on_write", lambda endpoint: None)
+    monkeypatch.setattr(
+        db_push, "upsert_push_sub_bounded",
+        lambda *args, **kwargs: db_push.PUSH_SUBSCRIBE_FULL,
+    )
+
+    body = {
+        "endpoint": "https://fcm.googleapis.com/fcm/send/contract",
+        "keys": {"p256dh": p256dh, "auth": auth},
+        "client_id": "c_00000002",
+    }
+    monkeypatch.setattr(push_routes, "push_available", False)
+    unavailable = client.post("/api/push/subscribe", json=body)
+    assert unavailable.status_code == 503
+    assert unavailable.json() == {"error": "Push not available"}
+
+    monkeypatch.setattr(push_routes, "push_available", True)
+    response = client.post("/api/push/subscribe", json=body)
+    assert response.status_code == 503
+    assert response.json() == {"error": "Push subscription limit reached"}
+
+    description = client.get("/api/openapi.json").json()[
+        "paths"]["/api/push/subscribe"]["post"]["responses"]["503"]["description"]
+    assert "max_total" in description or "table" in description.lower()

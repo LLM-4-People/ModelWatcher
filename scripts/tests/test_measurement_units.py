@@ -442,11 +442,14 @@ def test_all_three_score_trends_share_one_sample_floor(n):
     assert {"consistency_score", "speed_score", "reliability_score"} <= set(trends)
 
 
-def test_modal_range_reliability_uses_the_ranges_own_availability(fresh_db):
-    """A clean selected range scored R=25 because it borrowed the 24 h uptime=50.
+def test_range_score_and_bucket_share_one_exact_record_scope(fresh_db):
+    """One modal response used to carry two R values for the same records.
 
-    The modal paths must measure availability from the range's records; the
-    24 h card keeps the entry uptime.
+    The range badge read 1-dp availability (85.7) while the bucket read the
+    exact count (85.714...), and ``tier_continuous_score`` interpolates, so the
+    same cell published 51.7 and 51.8. Both now derive availability from the
+    exact record counts, and a stale 1-dp entry uptime cannot leak into the card
+    badge either.
     """
     from backend.stats import build_chart_response
 
@@ -458,19 +461,37 @@ def test_modal_range_reliability_uses_the_ranges_own_availability(fresh_db):
     key = "P::range"
     model_cache[key] = make_cache_entry(
         recent_history=records,
-        uptime_pct=50.0,
+        uptime_pct=50.0,  # a stale 24 h value: not part of this range's score
         first_ts_epoch=records[0]["ts_epoch"],
         _scores_version=1,
     )
     try:
         payload = build_chart_response(
-            key, since=now - 50, buckets=4, detail="modal",
+            key, since=now - 50, buckets=1, detail="modal",
             test_type="benchmark", view="scores",
         )
         assert payload["scores"]["reliability"] == 100.0
+        assert payload["buckets"][0]["reliability_score"]["avg"] == 100.0
 
+        # Every record is available, so the card's own window says 100 too. The
+        # old badge borrowed the entry's 1-dp uptime and said 25.
         card = cached_range_scores(model_cache[key])
-        assert card["reliability"] == 25.0  # uptime 50, quality 100 %
+        assert card["reliability"] == 100.0
+
+        # Exact counts, not a rounded percentage: 6/7 in one cell is 51.8 on
+        # both the range badge and the bucket.
+        records = _scored_records(7)
+        for i, record in enumerate(records):
+            record["ts_epoch"] = now - 50  # one cell: 7 checks, 6 available
+            record["available"] = i < 6
+        model_cache[key]["recent_history"] = records
+        model_cache[key]["_scores_version"] += 1
+        cell = build_chart_response(
+            key, since=now - 50, buckets=1, detail="modal",
+            test_type="benchmark", view="scores",
+        )
+        assert cell["scores"]["reliability"] == 51.8
+        assert cell["buckets"][0]["reliability_score"]["avg"] == 51.8
     finally:
         model_cache.pop(key, None)
 

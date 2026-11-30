@@ -367,9 +367,32 @@ def test_client_error_and_prefs_causes_keep_handler_and_schema_apart():
 
     prefs = _section(api, "### PUT /api/push/preferences", max_level=3)
     bad_request = _response_line(prefs, 400).lower().replace("*", "")
-    assert "invalid prefs values" in bad_request
-    assert "auth" in bad_request and "endpoint" in bad_request
+    assert "invalid prefs values" not in bad_request
+    assert "out-of-range tier" not in bad_request
+    assert "auth" in bad_request and "endpoint" in bad_request and "client_id" in bad_request
     assert "non-object" in bad_request and "422" in bad_request
+
+
+def test_push_prefs_and_subscribe_status_causes_match_the_handlers():
+    """OpenAPI and API.md name only causes the handlers can actually produce."""
+    api = _text(API)
+    spec = _openapi()
+
+    prefs_doc = _response_line(
+        _section(api, "### PUT /api/push/preferences", max_level=3), 400)
+    prefs_spec = spec["paths"]["/api/push/preferences"]["put"]["responses"]["400"]["description"]
+    for text in (prefs_doc, prefs_spec):
+        lowered = text.lower().replace("*", "")
+        assert "auth" in lowered, text
+        assert "endpoint" in lowered and "client_id" in lowered, text
+        assert "out-of-range tier" not in lowered, text
+        assert "invalid prefs values" not in lowered, text
+
+    subscribe_doc = _response_line(
+        _section(api, "### POST /api/push/subscribe", max_level=3), 503)
+    subscribe_spec = spec["paths"]["/api/push/subscribe"]["post"]["responses"]["503"]["description"]
+    for text in (subscribe_doc, subscribe_spec):
+        assert "max_total" in text or "table" in text.lower(), text
 
 
 # --- Measurement / persistence claims --------------------------------------
@@ -422,19 +445,27 @@ def test_archive_sequence_and_retention_reconcile_match_the_code():
     source = inspect.getsource(db.archive_models)
     body = source.split('"""', 2)[2]
     positions = [
+        body.index("_reserve_archiving"),
         body.index("write_batcher.flush"),
         body.index("prune_trailing_failures"),
         body.index("set_archived"),
     ]
-    assert positions == sorted(positions), "flush -> prune -> persist order changed"
+    assert positions == sorted(positions), "reserve -> flush -> prune -> persist order changed"
 
     architecture = _flat(ARCHITECTURE)
-    assert "flush the write batcher, re-check the `running_*` sets" in architecture
+    assert "reserves the candidates" in architecture
+    assert "flushes the write batcher, re-checks the `running_*` sets" in architecture
     assert "A failed flush or prune archives nothing" in architecture
 
     retention = inspect.getsource(db.delete_old_results)
     assert "first_ts_epoch" in retention and "_bump_entry_versions" in retention
+    assert "NOT_ARCHIVED_SQL" in retention
+    assert "model_key IS NOT NULL" in db.NOT_ARCHIVED_SQL
+    assert "filters `model_key IS NOT NULL`" in architecture
+    integrity = _text(TESTS / "test_db_integrity.py")
+    assert "VALUES (NULL, 1, 0)" in integrity and "delete_old_results(cutoff) == 1" in integrity
     assert "re-derives `model_state.first_ts_epoch`" in architecture
+    assert "archived models are retained history" in architecture
 
     quality = _flat(QUALITY)
     assert "A manual archive" in quality and "next config reload" in quality
@@ -475,7 +506,7 @@ def test_score_weight_keys_are_derived_from_the_scoring_tables():
     flat = _flat(CONFIGURATION)
     assert "stats._CONSISTENCY_METRICS" in flat and "stats._SPEED_METRICS" in flat
     assert "scores.<section>.weights.<key>" in flat
-    config_source = _text(BACKEND / "config.py")
+    config_source = _text(BACKEND / "config_validation.py")
     assert "_CONSISTENCY_METRICS" in config_source and "_SPEED_METRICS" in config_source
 
 
@@ -508,7 +539,7 @@ def test_http_edge_and_js_rewrite_claims_match_the_code():
     assert "accepts_gzip" in _text(BACKEND / "http_utils.py")
 
 
-def test_quality_record_keeps_round_five_and_round_six_separate():
+def test_quality_record_keeps_each_round_separate():
     text = _text(QUALITY)
     quality = _flat(QUALITY).replace("*", "")
     section = _section(text, "### Round 6 follow-up", max_level=3)
@@ -517,8 +548,126 @@ def test_quality_record_keeps_round_five_and_round_six_separate():
     assert "1 P0 · 23 P1 · 56 P2" in quality
     assert "51 findings: 0 P0 · 16 P1 · 35 P2" in section_flat
     assert "not folded into it" in quality
-    assert "after rounds 5 and 6" in quality
+    assert "after rounds 5, 6, and 7" in quality
     assert "[Round 6 follow-up](#round-6-follow-up)" in text
+
+    round7 = _section(text, "### Round 7 follow-up", max_level=3)
+    round7_flat = " ".join(round7.split())
+    assert "76 findings: 0 P0 · 3 P1 · 27 P2 · 46 P3" in round7_flat
+    assert "Verification follow-up (M)" in round7_flat
+    assert "[Round 7 follow-up](#round-7-follow-up)" in text
+    assert "config_validation.py" in round7_flat
+
+
+def test_write_seq_and_unused_index_end_state_match_the_schema_and_docs():
+    from backend import db, migrations
+
+    assert "write_seq" in db.SCHEMA_SQL
+    assert db.UNUSED_INDEXES == ("idx_results_provider_ts", "idx_results_model_ts")
+    for name in db.UNUSED_INDEXES:
+        assert f"CREATE INDEX IF NOT EXISTS {name}" not in db.SCHEMA_SQL
+
+    versions = {version: name for version, name, _ in migrations._MIGRATIONS}
+    assert versions.get(36) == "write_seq"
+    assert versions.get(37) == "drop_unused_indexes_final"
+
+    architecture = _flat(ARCHITECTURE)
+    quality = _flat(QUALITY)
+    for flat in (architecture, quality):
+        assert "write_seq" in flat
+    assert "v36" in architecture and "v37" in architecture
+    assert "db.drop_unused_indexes()" in architecture
+    assert "fails the boot" in architecture and "write_seq" in architecture
+
+    agents = _flat(AGENTS) if AGENTS.exists() else ""
+    if agents:
+        assert "v36 (`write_seq`)" in agents and "v37 (`drop_unused_indexes_final`)" in agents
+
+
+def test_schema_owner_is_named_schema_sql_and_validation_lives_in_config_validation():
+    from backend import config, config_validation, db
+
+    assert hasattr(db, "SCHEMA_SQL")
+    assert not hasattr(db, "_SCHEMA_SQL")
+    docs = " ".join(_flat(p) for p in DOCS.glob("*.md"))
+    assert "_SCHEMA_SQL" not in docs
+    assert "SCHEMA_SQL" in docs
+    if AGENTS.exists():
+        agents = _flat(AGENTS)
+        assert "_SCHEMA_SQL" not in agents
+        assert "SCHEMA_SQL" in agents
+        assert "config_validation.py" in agents
+
+    assert hasattr(config_validation, "validate_app_config")
+    assert "def validate_app_config" not in _text(BACKEND / "config.py")
+    assert config._validate_config is config_validation.validate_app_config
+    assert "config_validation.py" in _flat(ARCHITECTURE)
+
+
+def test_display_value_is_the_shared_printed_number_rule():
+    from backend import stats
+
+    assert stats.display_value("ttft", 999.96) == 999.9
+    assert stats.display_value("tps", 29.97) == 30.0
+    assert stats.display_value("raw_p99_itl_ms", 0.02) == 0.02
+    assert stats.display_value("tps", None) is None
+
+    stats_source = _text(BACKEND / "stats.py")
+    format_source = _text(ROOT / "frontend" / "js" / "format.js")
+    assert "frontend/js/format.js::displayValue" in stats_source
+    assert "export function displayValue(metric, raw, dec = null)" in format_source
+    architecture = _flat(ARCHITECTURE)
+    assert "display_value" in architecture and "displayValue" in architecture
+    assert "999.96" in architecture
+
+
+def test_terminal_max_and_history_eligibility_match_the_server_helpers():
+    from backend import stats
+
+    chart = inspect.getsource(stats._compute_available_ranges_uncached)
+    history = inspect.getsource(stats._compute_history_ranges_uncached)
+    assert "c.benchmark_interval * 4" in chart
+    assert "last_bench" in chart and "bench_count < 2" in chart
+    assert 'result.append("max")' in chart
+    assert "drops the chart's resolution floor" in history
+    assert "last_benchmark_epoch" in history and "last_health_epoch" in history
+    assert 'result.append("max")' in history
+
+    api = _flat(API)
+    configuration = _flat(CONFIGURATION)
+    assert "Always ends with the semantic key" in api
+    assert "one row is enough" in api and "one row is enough" in configuration
+    assert "terminal" in configuration.lower() or "semantic key" in configuration
+    assert "archived models keep their test, audit, and probe history" in configuration
+
+
+def test_verification_followup_owners_match_the_code():
+    from backend import db, stats
+
+    assert "final_checks" in inspect.getsource(stats.entry_trends)
+    for fn in (db.record_result_async, db.record_retry_async):
+        assert "entry_trends" in inspect.getsource(fn)
+    for path in (BACKEND / "main.py", BACKEND / "config.py"):
+        assert "entry_trends" in _text(path)
+
+    chart = inspect.getsource(stats.build_chart_response)
+    assert "query_range_reliability" in chart and "_reliability_from_counts" in chart
+    assert "write_seq = 0" in inspect.getsource(db._seed_entry_from_db)
+    assert "model_key IS NOT NULL" in db.NOT_ARCHIVED_SQL
+    assert not hasattr(stats, "_availability_pct")
+
+    architecture, api = _flat(ARCHITECTURE), _flat(API)
+    for phrase in ("stats.entry_trends(entry)", "query_range_reliability()",
+                   "write_seq = 0", "model_key IS NOT NULL"):
+        assert phrase in architecture, phrase
+    assert "query_range_reliability()" in api and "history_query_limit" in api
+    for doc in (ARCHITECTURE, API):
+        assert "_availability_pct" not in _flat(doc)
+    if AGENTS.exists():
+        assert "_availability_pct" not in _flat(AGENTS)
+
+    parity = _text(TESTS / "test_measurement_parity.py")
+    assert "_DISPLAY_HARNESS" in parity and '"node"' in parity and "displayValue" in parity
 
 
 def test_agents_briefing_matches_the_round_six_owners_when_present():

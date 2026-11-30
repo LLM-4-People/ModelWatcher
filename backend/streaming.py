@@ -403,6 +403,11 @@ def make_result(**overrides) -> dict:
     return base
 
 
+# A provider error body is only parsed for a template code and a request id;
+# 8 KiB is plenty for both, and anything beyond it is hostile noise (a 64 MB
+# body used to be buffered in full before the first 2 KB were used).
+_MAX_ERROR_BODY_BYTES = 8192
+
 # Fields kept for health check results (everything else is deleted by
 # strip_health_metrics - health checks with max_tokens=10 produce
 # unreliable TPS, ITL, stall, and batching metrics).
@@ -1395,7 +1400,7 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                     or resp.headers.get("x-stainless-request-id")
                 )
                 if status_code != 200:
-                    body_text = (await resp.aread()).decode()[:2000]
+                    body_text = (await st.read_capped_body(resp, _MAX_ERROR_BODY_BYTES, truncate=True)).decode()
                     error, error_trace = format_api_error(status_code, body_text)
                     if not _request_id:
                         _request_id = _extract_request_id(body_text)

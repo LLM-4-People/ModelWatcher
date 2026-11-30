@@ -24,14 +24,22 @@ LIVENESS_PATH = "/livez"
 
 
 class QValueGZipMiddleware(GZipMiddleware):
-    """GZipMiddleware that honours ``q=0``.
+    """GZipMiddleware that honours the shared q-value parser in both directions.
 
-    Starlette selects on the substring ``gzip`` in ``Accept-Encoding``, so a
-    client that sent ``gzip;q=0`` (an explicit refusal) still received a gzip
-    body it had told the server it could not decode. This subclass drops the
-    ``Accept-Encoding`` header before delegating when the shared q-value parser
-    (``http_utils.accepts_gzip``, the same one the pre-compressed cache path
-    uses) says gzip is not acceptable, so both agree on the negotiated coding.
+    Starlette selects on the case-sensitive substring ``gzip`` in
+    ``Accept-Encoding``, so a client that sent ``gzip;q=0`` (an explicit
+    refusal) still received a gzip body it had told the server it could not
+    decode. This subclass replaces the header before delegating, using the
+    shared parser (``http_utils.accepts_gzip``, the same one the pre-compressed
+    cache path uses), so both paths always agree:
+
+    - accepted: normalise to the one token the base class understands. Without
+      this, ``Accept-Encoding: GZIP`` got gzip from the pre-compressed
+      ``/api/metrics`` path (the parser is case-insensitive) and identity from
+      this middleware's path (the base class looks for lowercase ``gzip``).
+    - refused: remove the header so the base class selects its identity
+      responder.
+
     Non-HTTP scopes pass through unchanged.
     """
 
@@ -41,7 +49,18 @@ class QValueGZipMiddleware(GZipMiddleware):
             return
 
         headers = Headers(scope=scope)
-        if not accepts_gzip(headers.get("accept-encoding", "")):
+        if accepts_gzip(headers.get("accept-encoding", "")):
+            scope = dict(scope)
+            replaced = False
+            normalized = []
+            for name, value in scope["headers"]:
+                if name.lower() != b"accept-encoding":
+                    normalized.append((name, value))
+                elif not replaced:
+                    normalized.append((name, b"gzip"))
+                    replaced = True
+            scope["headers"] = normalized
+        else:
             # No supported coding is acceptable; remove the header so the base
             # class selects its identity responder. Copy the scope: it is
             # shared with the inner app and must not be mutated for them.

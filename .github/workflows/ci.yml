@@ -125,6 +125,12 @@ jobs:
       - name: Build Tailwind CSS (validates @source/@theme config)
         run: npm run build:css
 
+      # The image serves BUILT_CSS_PATH, not the source tree: a stale bundle
+      # renders a page with missing utilities and logs nothing. Check the
+      # artifact this job just built against the classes the sources use.
+      - name: Verify the built CSS covers every used utility
+        run: python3 scripts/util/check_built_css.py frontend/tailwind.min.css
+
   docker:
     name: Docker image builds
     runs-on: ubuntu-latest

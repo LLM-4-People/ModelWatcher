@@ -106,6 +106,62 @@ def test_import_gate_forbids_http_utils_and_prints_its_rule(tmp_path):
     assert "rule  domain -> {http_utils, middleware, push_routes, routes} is forbidden" in result.stdout
 
 
+@pytest.mark.parametrize("spelling", [
+    "from .http_utils import short_hash\n",
+    "from . import http_utils\n",
+])
+def test_import_gate_resolves_relative_transport_imports(tmp_path, spelling):
+    """`from .http_utils import x` is the same edge as `from backend.http_utils`.
+
+    Regression: ``ImportFrom(level>0)`` was dropped, so a domain module could
+    reach the transport layer through a relative import and the gate printed
+    PASS. The untouched copy is the positive control.
+    """
+    target = tmp_path / "backend"
+    shutil.copytree(
+        ROOT / "backend", target,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    stats_py = target / "stats.py"
+    clean = stats_py.read_text(encoding="utf-8")
+
+    clean_run = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "util" / "_check_imports.py"), str(target)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert clean_run.returncode == 0, clean_run.stdout[-4000:]
+
+    stats_py.write_text(spelling + clean, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "util" / "_check_imports.py"), str(target)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 1, result.stdout[-4000:]
+    assert "stats imports transport module http_utils" in result.stdout, result.stdout[-4000:]
+    assert "FAIL  cycle:" not in result.stdout, "this fixture must fail only the transport rule"
+
+
+def test_import_gate_rejects_a_relative_import_beyond_the_package(tmp_path):
+    """Level > 1 names a parent package this flat package does not have."""
+    target = tmp_path / "backend"
+    shutil.copytree(
+        ROOT / "backend", target,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    stats_py = target / "stats.py"
+    stats_py.write_text(
+        "from ..http_utils import short_hash\n" + stats_py.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "util" / "_check_imports.py"), str(target)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 1, result.stdout[-4000:]
+    assert "relative import beyond the backend package" in result.stdout, result.stdout[-4000:]
+
+
 def test_push_delivery_applies_subscriber_prefs_and_removes_only_the_dead_endpoint(fresh_db, monkeypatch):
     """Delivery is a service concern: it filters prefs and prunes dead rows.
 
@@ -953,7 +1009,19 @@ def _drive_status_notification(monkeypatch, model_key="P::m", event_type="recove
     monkeypatch.setattr(notif, "_dispatch_webhooks", lambda *a, **k: None)
     monkeypatch.setattr(notif, "_record_in_app_history", lambda *a, **k: {})
     monkeypatch.setattr(notif, "_broadcast_ws_notification", fake_broadcast)
-    asyncio.run(notif.notify_status_change(model_key, event_type))
+
+    async def run_and_drain():
+        await notif.notify_status_change(model_key, event_type)
+        # Push is fire-and-forget on the tracked task set; wait for it so the
+        # cooldown gate is observed on every channel, not just the awaited ones.
+        loop = asyncio.get_running_loop()
+        pending = [task for task in list(st._background_tasks)
+                   if not task.done() and task.get_loop() is loop]
+        if pending:
+            await asyncio.wait(pending, timeout=2)
+        return delivered
+
+    asyncio.run(run_and_drain())
     return delivered
 
 
@@ -965,8 +1033,8 @@ def test_status_cooldown_zero_never_suppresses(monkeypatch):
     monkeypatch.setattr(st.c, "notif_status_cooldown_seconds", 0, raising=False)
     notif._STATUS_NOTIF_COOLDOWN.clear()
     try:
-        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
-        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+        assert sorted(_drive_status_notification(monkeypatch)) == ["push", "ws"]
+        assert sorted(_drive_status_notification(monkeypatch)) == ["push", "ws"]
         assert notif._STATUS_NOTIF_COOLDOWN == {}, "a disabled cooldown must not remember keys"
     finally:
         notif._STATUS_NOTIF_COOLDOWN.clear()
@@ -988,9 +1056,9 @@ def test_status_cooldown_uses_the_configured_seconds(monkeypatch):
     monkeypatch.setattr(st.c, "notif_status_cooldown_seconds", 1, raising=False)
     notif._STATUS_NOTIF_COOLDOWN.clear()
     try:
-        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+        assert sorted(_drive_status_notification(monkeypatch)) == ["push", "ws"]
         clock[0] = 1001.5
-        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+        assert sorted(_drive_status_notification(monkeypatch)) == ["push", "ws"]
     finally:
         notif._STATUS_NOTIF_COOLDOWN.clear()
 
@@ -1002,7 +1070,7 @@ def test_status_cooldown_suppresses_repeat_transition(monkeypatch):
     monkeypatch.setattr(st.c, "notif_status_cooldown_seconds", 120, raising=False)
     notif._STATUS_NOTIF_COOLDOWN.clear()
     try:
-        assert _drive_status_notification(monkeypatch) == ["push", "ws"]
+        assert sorted(_drive_status_notification(monkeypatch)) == ["push", "ws"]
         assert _drive_status_notification(monkeypatch) == []
         assert "P::m" in notif._STATUS_NOTIF_COOLDOWN
     finally:

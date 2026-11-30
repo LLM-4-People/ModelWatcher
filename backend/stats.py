@@ -64,18 +64,76 @@ def percentile(sorted_vals: list[float], p: float) -> float | None:
     return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
+# ── Display precision (what is printed is what is classified) ──────────────
+#
+# The console prints every metric at a fixed precision and classifies that same
+# printed number (frontend/js/format.js::displayValue). A raw 999.6 ms printed
+# "1000ms" while the tier was read from 999.6, so a notification showed an
+# Excellent label above a Good number. This is the single backend owner of "the
+# number the console shows": notification text prints it and tier_idx reads it,
+# so the printed token and its tier cannot disagree.
+_DISPLAY_SPEC = {
+    "tps": {"dec": 1},
+    "uptime": {"dec": 1},
+    "raw_p99_itl_ms": {"dec": 1, "sub_ms": True, "unit_at": 1000.0},
+    "ttft": {"dec": 1, "sub_ms": True, "unit_at": 1000.0},
+    "chunk_token_ratio": {"dec": 1},
+    "effective_itl_tail_ratio": {"dec": 1},
+    "stall_count": {"dec": 0},
+}
+
+
+def display_value(metric: str, raw, dec: int | None = None):
+    """The number the console prints for ``metric`` (mirror of the frontend).
+
+    Rounding is half-up like JavaScript's ``Math.round`` (Python's built-in
+    ``round`` is half-even), so the two implementations print the same token.
+    Sub-millisecond ITL/TTFT keep their raw value (0.02 ms is real signal), and
+    a value just below a unit boundary is pinned below it instead of printing
+    the next unit (999.96 -> 999.9, never "1000.0").
+    """
+    if raw is None:
+        return None
+    n = float(raw)
+    if not math.isfinite(n):
+        return raw
+    spec = _DISPLAY_SPEC.get(metric, {})
+    digits = spec.get("dec") if dec is None else dec
+    if digits is None:
+        return n
+    if digits == 0:
+        return float(math.floor(n + 0.5))
+    if spec.get("sub_ms") and n != 0 and abs(n) < 1:
+        return n
+    scale = 10 ** digits
+    rounded = math.floor(n * scale + 0.5) / scale
+    unit_at = spec.get("unit_at")
+    if unit_at is not None and rounded >= unit_at and n < unit_at:
+        rounded = unit_at - 1 / scale
+    return rounded
+
+
 # ── Tier resolution (shared by metrics.py + notifications.py) ───────────────
 
-def tier_idx(value: float, thresholds: list, higher_is_better: bool) -> int:
+def tier_idx(value: float, thresholds: list, higher_is_better: bool,
+             metric: str | None = None) -> int:
     """Return the tier index for a value given thresholds and direction.
 
     Iterates thresholds; for higher_is_better, the first threshold where
     value >= threshold hits. For lower_is_better, the first where value < threshold.
     Falls through to len(thresholds) - 1 (worst tier) if nothing hits.
     Returns -1 for empty thresholds or None value.
+
+    ``metric`` names the configured metric (the color_thresholds key) and makes
+    the predicate read ``display_value`` - the number the console prints. Every
+    caller that classifies a configured metric passes it; omitting it means the
+    caller has no display spec (a generic threshold list) and the raw value is
+    classified unchanged.
     """
     if value is None or not thresholds:
         return -1
+    if metric is not None:
+        value = display_value(metric, value)
     for i, th in enumerate(thresholds):
         if higher_is_better and value >= th:
             return i
@@ -315,19 +373,27 @@ def _reliability_formula(avail_score: float, quality: float) -> float:
     return round(min(max(reliability, 0), 100), 1)
 
 
-def _availability_pct(records: list[dict]) -> float | None:
-    """Availability of exactly these records (0-100), or None when empty."""
+def _availability_rate(records: list[dict]) -> float | None:
+    """Exact available/total fraction for exactly these records (None empty).
+
+    Reliability is a continuous interpolation, so the exact ratio is the input;
+    the 1-dp percentage used to be fed in and a single cell could publish R 51.7
+    on the range badge while the same cell's line said 51.8.
+    """
     if not records:
         return None
-    return round(sum(1 for r in records if r.get("available")) / len(records) * 100, 1)
+    return sum(1 for r in records if r.get("available")) / len(records)
 
 
 def compute_reliability_score(model_key: str, color_thresholds: dict | None = None) -> float | None:
     """Compute reliability score (0-100) for a model from its recent history.
 
     reliability = avail_score × (avail_w + quality_w × quality) × 100
-    where avail_score is continuous interpolation of uptime within its tier band
-    and quality = 1 - degradation_rate
+    where avail_score is continuous interpolation of the exact availability
+    share within its tier band and quality = 1 - degradation_rate. Both terms
+    describe the same list: every final check (benchmark + health) in the card
+    window. The old implementation paired all-check availability with a
+    benchmark-only quality, so the score disagreed with its own chart line.
     """
     from backend.state import model_cache
     ct = color_thresholds or c.color_thresholds
@@ -335,53 +401,37 @@ def compute_reliability_score(model_key: str, color_thresholds: dict | None = No
     if not entry:
         return None
 
-    history = entry.get("recent_history", [])
-    min_pts = c.min_data_points_score
-    if len(history) < min_pts:
+    history = final_checks(entry.get("recent_history", []))
+    if len(history) < c.min_data_points_score:
         return None
 
-    uptime_pct = entry.get("uptime_pct")
-    if uptime_pct is None:
-        return None
-
-    uptime_cfg = ct.get("uptime", {})
-    thresholds = uptime_cfg.get("thresholds", [])
-    if not thresholds:
-        return None
-    hib = uptime_cfg["higher_is_better"]
-    avail_score = tier_continuous_score(uptime_pct, thresholds, hib, tier_count(ct))
-    if avail_score is None:
-        return None
-
-    bench_history = bench_only(history)
-    if not bench_history:
-        return None
-    degraded_count = sum(1 for r in bench_history if r.get("degraded"))
-    quality = 1.0 - (degraded_count / len(bench_history))
-
-    result = _reliability_formula(avail_score, quality)
-    log.debug("reliability: %s uptime=%.1f%% avail=%.3f quality=%.3f degraded=%d/%d → %.1f",
-              model_key, uptime_pct, avail_score, quality, degraded_count, len(bench_history), result)
+    result = compute_range_reliability(history, color_thresholds=ct)
+    if result is not None:
+        degraded_count = sum(1 for r in history if r.get("degraded"))
+        log.debug("reliability: %s avail=%.4f quality=%.3f degraded=%d/%d -> %.1f",
+                  model_key, _availability_rate(history), 1 - degraded_count / len(history),
+                  degraded_count, len(history), result)
     return result
 
 
-def compute_range_reliability(records: list[dict], *, uptime_pct: float | None,
+def compute_range_reliability(records: list[dict], *,
                               color_thresholds: dict | None = None,
                               min_points: int | None = None) -> float | None:
     """Reliability for exactly the record set passed in.
 
-    ``uptime_pct`` is required and owns the availability scope: range callers
-    derive it from ``records`` with ``_availability_pct``; the 24 h card passes
-    the model's hot-window uptime. The function never borrows one scope for the
-    other, so a clean range cannot be scored with an unrelated model-level
-    uptime (and the reliability arrow cannot disagree with the score).
+    The caller owns the window (24 h card, selected modal range, one bucket
+    cell, one trend half) and passes **every final check** in it: benchmark and
+    health, availability and quality from that one list. Availability is the
+    exact available/total count, never a rounded percentage, so this function
+    and ``_bucket_reliability`` return the same R for the same records.
 
     ``min_points`` overrides the scoring floor only for trend windows, which
     use the smaller trend minimum (see ``compute_trends``).
     """
     ct = color_thresholds or c.color_thresholds
     floor = c.min_data_points_score if min_points is None else min_points
-    if len(records) < floor or uptime_pct is None:
+    rate = _availability_rate(records)
+    if len(records) < floor or rate is None:
         return None
 
     uptime_cfg = ct.get("uptime", {})
@@ -389,20 +439,28 @@ def compute_range_reliability(records: list[dict], *, uptime_pct: float | None,
     if not thresholds:
         return None
     hib = uptime_cfg["higher_is_better"]
-    avail_score = tier_continuous_score(uptime_pct, thresholds, hib, tier_count(ct))
+    avail_score = tier_continuous_score(rate * 100, thresholds, hib, tier_count(ct))
     if avail_score is None:
         return None
 
-    bench_history = bench_only(records)
-    if not bench_history:
-        bench_history = records
-    degraded_count = sum(1 for r in bench_history if r.get("degraded"))
-    quality = 1.0 - (degraded_count / len(bench_history))
+    degraded_count = sum(1 for r in records if r.get("degraded"))
+    quality = 1.0 - (degraded_count / len(records))
 
     return _reliability_formula(avail_score, quality)
 
 
 # ── Trends (test-count-based) ───────────────────────────────────────────────
+
+def final_checks(records: list[dict]) -> list[dict]:
+    """Every final check (benchmark + health), no retry attempts.
+
+    The R-scope policy: reliability answers "did the endpoint serve usable
+    checks", so a clean health check is a success and a degraded health check
+    lowers quality exactly like a degraded benchmark. Charts and speed/consistency
+    stay benchmark-only through ``bench_only``.
+    """
+    return [r for r in records if r.get("retry_attempt") is None]
+
 
 def bench_only(records: list[dict]) -> list[dict]:
     """Filter to benchmark FINAL results only (no health checks, no retries).
@@ -455,6 +513,26 @@ _TREND_THRESHOLDS = {
 
 _TREND_BINARY = frozenset({"available"})
 
+
+def _score_trend_entry(metric: str, baseline: float, recent: float,
+                       data_points: int) -> dict:
+    """Build one trend entry from the two window values.
+
+    ``change`` is the magnitude; the direction carries the sign (the provider
+    aggregation expects that convention for the score trends).
+    """
+    delta = recent - baseline
+    threshold = _TREND_THRESHOLDS.get(metric, 5.0)
+    direction = "stable"
+    if abs(delta) >= threshold:
+        direction = "improving" if delta > 0 else "degrading"
+    return {
+        "direction": direction,
+        "change": round(abs(delta), 1),
+        "unit": _TREND_UNITS.get(metric, ""),
+        "data_points": data_points,
+    }
+
 # Columns needed by range_scores() + compute_trends(); keeps chart requests from
 # SELECT * (which pulled error text and unused metrics for up to 2000 rows).
 _RANGE_RECORD_COLUMNS = tuple(dict.fromkeys((
@@ -487,11 +565,18 @@ def _sliding_medianCompare(baseline: list[float], recent: list[float],
     return {"direction": direction, "change": round(delta, 2)}
 
 
-def compute_trends(records: list[dict], color_thresholds: dict | None = None) -> dict[str, dict]:
+def compute_trends(records: list[dict], color_thresholds: dict | None = None,
+                   *, reliability_records: list[dict] | None = None) -> dict[str, dict]:
     """Compute trend direction and absolute change using 75/25 sliding median.
 
     Splits records: first 75% = baseline (stable reference), last 25% = recent
     (current state). Compares median of each window per metric.
+
+    ``records`` are benchmark finals (the metric windows). ``reliability_records``
+    is the all-check list for the R trend (benchmark + health); the R halves are
+    split independently over that list so its share of health checks cannot
+    distort the benchmark metric windows. Defaults to ``records`` for callers
+    that only have one list.
 
     Returns {metric: {"direction": "improving"|"degrading"|"stable",
                        "change": float, "unit": str, "data_points": int}}
@@ -566,26 +651,27 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None) ->
     # test_results raised "no such column"). The branch only needs the record
     # windows, which is why it is computed here. Trend windows use the trend
     # floor (not the scoring floor) so all three score arrows appear together.
-    bl_r = compute_range_reliability(
-        baseline_recs, uptime_pct=_availability_pct(baseline_recs),
-        color_thresholds=color_thresholds, min_points=min_recent,
-    )
-    rc_r = compute_range_reliability(
-        recent_recs, uptime_pct=_availability_pct(recent_recs),
-        color_thresholds=color_thresholds, min_points=min_recent,
-    )
-    if bl_r is not None and rc_r is not None:
-        delta = rc_r - bl_r
-        threshold = _TREND_THRESHOLDS.get("reliability_score", 5.0)
-        direction = "stable"
-        if abs(delta) >= threshold:
-            direction = "improving" if delta > 0 else "degrading"
-        trends["reliability_score"] = {
-            "direction": direction,
-            "change": round(abs(delta), 1),
-            "unit": _TREND_UNITS.get("reliability_score", "pts"),
-            "data_points": len(recent_recs),
-        }
+    # R is scoped to every final check; the benchmark metric windows above are
+    # untouched because the R halves split their own list.
+    rel_records = records if reliability_records is None else reliability_records
+    if len(rel_records) >= min_pts:
+        rel_split = max(1, int(len(rel_records) * 0.75))
+        bl_r_recs = rel_records[:rel_split]
+        rc_r_recs = rel_records[rel_split:]
+        bl_r = (
+            compute_range_reliability(bl_r_recs, color_thresholds=color_thresholds,
+                                      min_points=min_recent)
+            if len(bl_r_recs) >= min_recent else None
+        )
+        rc_r = (
+            compute_range_reliability(rc_r_recs, color_thresholds=color_thresholds,
+                                      min_points=min_recent)
+            if len(rc_r_recs) >= min_recent else None
+        )
+        if bl_r is not None and rc_r is not None:
+            trends["reliability_score"] = _score_trend_entry(
+                "reliability_score", bl_r, rc_r, len(rc_r_recs),
+            )
 
     if since_ts is not None:
         trends["since_ts"] = since_ts
@@ -594,6 +680,26 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None) ->
               ", ".join(f"{k}={v['direction']}" for k, v in sorted(trends.items()) if k != "since_ts"))
 
     return trends
+
+
+def entry_trends(entry: dict) -> dict | None:
+    """Recompute one cache entry's trends from its own history, or None.
+
+    The metric windows are benchmark finals (``bench_only``); the reliability
+    trend splits the all-check list (``final_checks``) so a health check moves
+    R without distorting TPS/TTFT. Every recompute site - the write path, the
+    startup load, and a retention-window reload - goes through this helper, so
+    the persisted R trend can never be benchmark-only at one of them.
+
+    Returns ``None`` when there is no benchmark final (the caller keeps the
+    trend map it already had); an empty dict is a real answer for a benchmark
+    window too small to describe.
+    """
+    history = entry.get("recent_history", [])
+    bench = bench_only(history)
+    if not bench:
+        return None
+    return compute_trends(bench, reliability_records=final_checks(history))
 
 
 # ── Bucketed history aggregation ───────────────────────────────────────────
@@ -721,6 +827,20 @@ def _bucket_reliability(available_rate: float, degraded_rate: float,
     return _reliability_formula(avail_score, quality)
 
 
+def _reliability_from_counts(counts: dict, min_points: int | None = None) -> float | None:
+    """R from exact ``(count, available, degraded)`` totals.
+
+    The caller owns the record window; this only applies the score floor and
+    the shared formula, so a count read and a record list of the same checks
+    produce the same number.
+    """
+    n = int(counts.get("count") or 0)
+    floor = c.min_data_points_score if min_points is None else min_points
+    if n <= 0 or n < floor:
+        return None
+    return _bucket_reliability(counts["available"] / n, counts["degraded"] / n)
+
+
 def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
                             view: str = "speed") -> dict:
     """Nested metrics with mean/min/max for modal full charts.
@@ -787,22 +907,21 @@ def _cell_index(ts: float, bucket_width: float) -> int:
     """The absolute bucket-grid cell that owns ``ts``.
 
     The single owner of "which cell is this timestamp in" for every bucketed
-    path: RAM grouping, SQL ``FLOOR(ts_epoch / width)``, marker attachment, and
-    the cross-type TTFT join all compare these integer indices. Comparing
-    rounded floats instead put a SQL cell origin outside the RAM bucket built
-    from it, which silently dropped or shifted health TTFT points by one cell.
-
+    path: RAM grouping, SQL ``FLOOR(ts_epoch / width + CELL_SNAP)``, marker
+    attachment, and the cross-type TTFT join all compare these integer indices.
     A timestamp that is on a cell boundary belongs to the cell that starts
     there. Double arithmetic makes ``index * width / width`` land a few ulps
-    below the integer, so a value within a millionth of a cell of an integer is
-    snapped to it; that tolerance is orders of magnitude below any chart's
-    resolution and orders above the rounding error.
+    below the integer, so a value within ``CELL_SNAP`` of a cell origin snaps
+    to that cell. The boundary case (exactly one tolerance below the origin) is
+    excluded by the strict comparison above, so the fallback adds the same
+    tolerance before flooring; that is bit-for-bit the SQL expression
+    ``FLOOR(ts_epoch / ? + ?)``, which resolved the endpoint upward.
     """
     q = ts / bucket_width
     nearest = round(q)
     if abs(q - nearest) < CELL_SNAP:
         return int(nearest)
-    return math.floor(q)
+    return math.floor(q + CELL_SNAP)
 
 
 def _bucket_ts(ts: float, bucket_width: float) -> float:
@@ -922,6 +1041,75 @@ def _bucket_cell_map(bucket_data: list[dict], bucket_width: float) -> dict[int, 
         _cell_index(_bucket_start(bucket, bucket_width), bucket_width): bucket
         for bucket in bucket_data
     }
+
+
+def _overlay_until(data_until: float | None, bucket_width: float,
+                   until: float | None) -> float | None:
+    """Inclusive upper bound for cross-type reads: the newest primary cell end.
+
+    The overlay belongs to the plotted cells, not to the newest primary record:
+    a health TTFT or benchmark failure inside the last cell is part of that
+    cell even when it sits after the newest primary timestamp. The bound is the
+    end of the newest primary cell (exclusive) stepped one ulp back, because
+    every SQL reader compares ``ts_epoch <= ?`` and a record exactly at the next
+    cell's origin must not be pulled in. A user-selected ``until`` still caps it.
+    """
+    if not data_until or bucket_width <= 0:
+        return until
+    cell_end = (_cell_index(data_until, bucket_width) + 1) * bucket_width
+    bound = math.nextafter(cell_end, -math.inf)
+    return min(bound, until) if until is not None else bound
+
+
+def _cell_check_counts(records: list[dict], bucket_width: float) -> dict[int, tuple[int, int, int]]:
+    """Per-cell ``(count, available_count, degraded_count)`` for final checks.
+
+    The scores view's R is computed from every final check in the cell; this is
+    the RAM half of that count map, sharing the cell grid with the SQL reader
+    (``db.query_bucketed_reliability``) so both paths publish the same R.
+    """
+    counts: dict[int, list[int]] = {}
+    for record in records:
+        if record.get("retry_attempt") is not None:
+            continue
+        ts = record.get("_ts_epoch") or record.get("ts_epoch")
+        if not ts:
+            continue
+        cell = _cell_index(ts, bucket_width)
+        bucket = counts.setdefault(cell, [0, 0, 0])
+        bucket[0] += 1
+        if record.get("available"):
+            bucket[1] += 1
+        if record.get("degraded"):
+            bucket[2] += 1
+    return {cell: (values[0], values[1], values[2]) for cell, values in counts.items()}
+
+
+def _apply_scores_reliability(bucket_data: list[dict],
+                              cell_counts: dict[int, tuple[int, int, int]],
+                              bucket_width: float, detail: str) -> None:
+    """Publish the scores view's per-cell R from all-check counts.
+
+    ``cell_counts`` is the exact count map for the cell grid; a bucket without
+    an entry keeps whatever its primary records produced. The shape follows the
+    bucket detail (flat for cards, nested avg for the modal).
+    """
+    for bucket in bucket_data:
+        counts = cell_counts.get(_cell_index(_bucket_start(bucket, bucket_width), bucket_width))
+        if not counts or counts[0] <= 0:
+            continue
+        count, available, degraded = counts
+        reliability = _bucket_reliability(available / count, degraded / count)
+        if detail == "card":
+            # The all-views precomputation nests each view under its name; the
+            # single-view builder uses flat fields.
+            scores_view = bucket.get("scores")
+            if isinstance(scores_view, dict):
+                scores_view["reliability_score"] = reliability
+            else:
+                bucket["reliability_score"] = reliability
+        else:
+            bucket["reliability_score"] = {"avg": reliability} if reliability is not None else None
 
 
 def _attach_markers(bucket_data: list[dict], markers: list[dict],
@@ -1144,20 +1332,21 @@ def compute_bucketed_history(records: list[dict], buckets: int,
 
 # ── Score assembly helpers ──────────────────────────────────────────────────
 
-def range_scores(records: list[dict], *, uptime_pct: float | None) -> dict:
+def range_scores(records: list[dict], *, reliability_records: list[dict]) -> dict:
     """Compute scores from a range-specific set of records.
 
     consistency/speed come from median of per-test scores in range records.
-    ``uptime_pct`` is required at the call boundary and must describe the same
-    scope as ``records``: the modal passes availability recomputed from the
-    selected range, while the 24 h card passes the model's entry uptime. A
-    silent default let a clean range be scored with the model's 24 h uptime.
+    ``reliability_records`` owns the R scope and must describe the same window:
+    the card passes every final check in its window, the modal passes every
+    final check in the selected range. It is a required keyword so no caller can
+    silently fall back to a benchmark-only quality next to an all-check
+    availability (the incoherence finding 50 removed).
     """
     c_vals = [r["consistency_score"] for r in records if r.get("consistency_score") is not None] if records else []
     s_vals = [r["speed_score"] for r in records if r.get("speed_score") is not None] if records else []
     consistency = round(_median(c_vals), 1) if c_vals else None
     speed = round(_median(s_vals), 1) if s_vals else None
-    reliability = compute_range_reliability(records, uptime_pct=uptime_pct) if records else None
+    reliability = compute_range_reliability(reliability_records) if reliability_records else None
     return {
         "consistency": consistency,
         "speed": speed,
@@ -1165,19 +1354,52 @@ def range_scores(records: list[dict], *, uptime_pct: float | None) -> dict:
     }
 
 
+def _versioned_memo(entry: dict, *, version_key: str, value_key: str, compute,
+                    token_key: str | None = None, token=None):
+    """Serve a value memoized against ``_scores_version`` (and an optional token).
+
+    The version is captured **before** ``compute()`` reads the entry: a writer
+    that bumps ``_scores_version`` while the computation runs (every recorded
+    result, retention delete, prune) must not have its bump absorbed by a memo
+    tagged with the version read afterwards. When the version changed during
+    the compute the result is returned but not stored - the next read
+    recomputes from the current inputs.
+
+    ``token`` carries a second key component for the two range memos (the
+    wall-clock minute they were computed in), so the same discipline covers
+    every memo with one implementation.
+    """
+    version = entry.get("_scores_version", 0)
+    if (entry.get(version_key) == version
+            and (token_key is None or entry.get(token_key) == token)
+            and entry.get(value_key) is not None):
+        return entry[value_key]
+    result = compute()
+    if entry.get("_scores_version", 0) == version:
+        entry[value_key] = result
+        entry[version_key] = version
+        if token_key is not None:
+            entry[token_key] = token
+    return result
+
+
 def cached_range_scores(entry: dict) -> dict:
     """range_scores from recent_history with version-based caching.
 
     Returns cached scores when _scores_version matches, otherwise recomputes.
+    C/S stay benchmark-only; R is scoped to every final check in the card
+    window (see ``final_checks``), matching the scores line's cell formula.
     """
-    cached = entry.get("_cached_scores")
-    if cached is not None and entry.get("_cached_scores_version") == entry.get("_scores_version"):
-        return cached
-    rh = bench_only(entry.get("recent_history", []))
-    scores = range_scores(rh, uptime_pct=entry.get("uptime_pct"))
-    entry["_cached_scores"] = scores
-    entry["_cached_scores_version"] = entry.get("_scores_version", 0)
-    return scores
+    history = entry.get("recent_history", [])
+    return _versioned_memo(
+        entry,
+        version_key="_cached_scores_version",
+        value_key="_cached_scores",
+        compute=lambda: range_scores(
+            bench_only(history),
+            reliability_records=final_checks(history),
+        ),
+    )
 
 
 _SHARED_KEYS = frozenset(("ts", "available_rate", "degraded_rate", "count"))
@@ -1224,38 +1446,28 @@ def cached_card_buckets(entry: dict) -> dict:
     benchmark-only rate left the R line at 100 while the badge said 25. TPS,
     TTFT, and consistency stay benchmark-only.
     """
-    cached = entry.get("_card_buckets")
-    if cached is not None and entry.get("_card_buckets_version") == entry.get("_scores_version"):
-        return cached
+    return _versioned_memo(
+        entry,
+        version_key="_card_buckets_version",
+        value_key="_card_buckets",
+        compute=lambda: _compute_card_buckets(entry),
+    )
+
+
+def _compute_card_buckets(entry: dict) -> dict:
     history = entry.get("recent_history", [])
     bench = bench_only(history) if history else []
-    if bench:
-        combined = compute_bucketed_history(bench, CARD_BUCKETS, "card", "all")
-        combined = _filter_no_primary(combined)
+    if not bench:
+        return {}
+    combined = compute_bucketed_history(bench, CARD_BUCKETS, "card", "all")
+    combined = _filter_no_primary(combined)
 
-        bench_ts = [r.get("_ts_epoch") or r.get("ts_epoch") or 0 for r in bench]
-        bench_ts = [ts for ts in bench_ts if ts]
-        if bench_ts:
-            _, _, width = _bucket_params(min(bench_ts), max(bench_ts), CARD_BUCKETS)
-            cells: dict[int, list[dict]] = {}
-            for record in history:
-                if record.get("retry_attempt") is not None:
-                    continue
-                ts = record.get("_ts_epoch") or record.get("ts_epoch")
-                if not ts:
-                    continue
-                cells.setdefault(_cell_index(ts, width), []).append(record)
-            for bucket in combined:
-                cell = _cell_index(bucket["ts"], width)
-                recs = cells.get(cell)
-                if recs:
-                    bucket["scores"] = _aggregate_card_bucket(recs, cell * width, "all")["scores"]
-        cb = _split_card_buckets(combined)
-    else:
-        cb = {}
-    entry["_card_buckets"] = cb
-    entry["_card_buckets_version"] = entry.get("_scores_version", 0)
-    return cb
+    bench_ts = [r.get("_ts_epoch") or r.get("ts_epoch") or 0 for r in bench]
+    bench_ts = [ts for ts in bench_ts if ts]
+    if bench_ts:
+        _, _, width = _bucket_params(min(bench_ts), max(bench_ts), CARD_BUCKETS)
+        _apply_scores_reliability(combined, _cell_check_counts(history, width), width, "card")
+    return _split_card_buckets(combined)
 
 
 # ── Critical metrics detection ──────────────────────────────────────────────
@@ -1305,7 +1517,7 @@ def find_critical_metrics(result: dict, color_thresholds: dict | None = None) ->
         # direction, and a missing key must fail loudly instead of silently
         # classifying with the wrong one.
         hib = metric_cfg["higher_is_better"]
-        idx = tier_idx(value, thresholds, hib)
+        idx = tier_idx(value, thresholds, hib, metric=metric_name)
         if idx == last_tier:
             critical.append(metric_name)
     return critical
@@ -1506,16 +1718,14 @@ def _compute_available_ranges(entry: dict) -> list[str]:
     key carries both. Without this, every cache rebuild rescanned recent_history
     once per range for every model.
     """
-    bucket = int(time.time() // 60)
-    if (entry.get("_ranges_version") == entry.get("_scores_version")
-            and entry.get("_ranges_bucket") == bucket
-            and "_ranges_cache" in entry):
-        return entry["_ranges_cache"]
-    result = _compute_available_ranges_uncached(entry)
-    entry["_ranges_cache"] = result
-    entry["_ranges_version"] = entry.get("_scores_version")
-    entry["_ranges_bucket"] = bucket
-    return result
+    return _versioned_memo(
+        entry,
+        version_key="_ranges_version",
+        value_key="_ranges_cache",
+        compute=lambda: _compute_available_ranges_uncached(entry),
+        token_key="_ranges_bucket",
+        token=int(time.time() // 60),
+    )
 
 
 def _compute_available_ranges_uncached(entry: dict) -> list[str]:
@@ -1524,8 +1734,12 @@ def _compute_available_ranges_uncached(entry: dict) -> list[str]:
     Returns a list of range keys from c.time_ranges that are eligible:
     - Range duration >= 4× benchmark_interval (meaningful resolution)
     - Data spans at least the range duration (data_start_epoch check)
-    - Range window reaches the last data point (last_benchmark_epoch check)
+    - Range window reaches the last benchmark (a model with no benchmark has
+      no chart range at all: the old truthiness guard skipped this test and
+      advertised phantom 24h-90d pills for a model with zero benchmark rows)
     - At least 2 benchmark records in the window (for ranges within recent_history)
+    - The terminal "All" range whenever data and a benchmark exist: a full
+      history plot is legal even when it is old or has one point.
     """
     ranges = c.time_ranges
     if not ranges:
@@ -1542,12 +1756,16 @@ def _compute_available_ranges_uncached(entry: dict) -> list[str]:
     bench_rh = bench_only(rh) if rh else []
     result = []
     for r in ranges:
-        secs = r.get("seconds", 0)
+        secs = r.get("seconds")
+        if not secs:
+            # The open-ended "All" entry (seconds absent/null) has no window to
+            # measure; it is appended once below, after the data test.
+            continue
         if secs < min_sec:
             continue
         if data_age < secs:
             continue
-        if last_bench and (now - last_bench) >= secs:
+        if not last_bench or (now - last_bench) >= secs:
             continue
         if rh and rh_secs and secs <= rh_secs:
             range_start = now - secs
@@ -1555,6 +1773,8 @@ def _compute_available_ranges_uncached(entry: dict) -> list[str]:
             if bench_count < 2:
                 continue
         result.append(r["key"])
+    if last_bench is not None and "max" not in result:
+        result.append("max")
     return result
 
 
@@ -1566,16 +1786,14 @@ def _compute_history_ranges(entry: dict) -> list[str]:
     have a range in one list and not the other. Same version+bucket discipline so
     a rebuild or a passing minute refreshes the answer without rescanning.
     """
-    bucket = int(time.time() // 60)
-    if (entry.get("_history_ranges_version") == entry.get("_scores_version")
-            and entry.get("_history_ranges_bucket") == bucket
-            and "_history_ranges_cache" in entry):
-        return entry["_history_ranges_cache"]
-    result = _compute_history_ranges_uncached(entry)
-    entry["_history_ranges_cache"] = result
-    entry["_history_ranges_version"] = entry.get("_scores_version")
-    entry["_history_ranges_bucket"] = bucket
-    return result
+    return _versioned_memo(
+        entry,
+        version_key="_history_ranges_version",
+        value_key="_history_ranges_cache",
+        compute=lambda: _compute_history_ranges_uncached(entry),
+        token_key="_history_ranges_bucket",
+        token=int(time.time() // 60),
+    )
 
 
 def _compute_history_ranges_uncached(entry: dict) -> list[str]:
@@ -1583,15 +1801,16 @@ def _compute_history_ranges_uncached(entry: dict) -> list[str]:
 
     History is a table, not a plot: a 4h window holding one benchmark is a
     complete answer, while a chart of that window has one point. So this
-    deliberately drops the chart's resolution floor (>= 4 benchmark intervals)
-    and its multi-sample requirement; gating history on them made the
-    configured ``default_history_mobile`` (4h) impossible to select whenever
-    the benchmark interval was 4h or more.
+    deliberately drops the chart's resolution floor (>= 4 benchmark intervals),
+    its multi-sample requirement, and its full-span test. A window is valid as
+    long as it contains at least one row, which is exactly the activity rule
+    below: the latest activity (benchmark or health, so the Health tab is
+    covered) falls inside it. Gating on data age made a one-row, 2-day-old model
+    offer no window at all, and made a 3d window over 2d of data "ineligible"
+    even though its table is complete.
 
-    A range is eligible when:
-    - Data reaches back at least the range duration (data_start_epoch check)
-    - The latest activity (benchmark or health, so the Health tab is covered)
-      falls inside the window
+    The terminal "All" range is always offered once any data exists, so an
+    archived/old model can still show its retained history.
     """
     ranges = c.time_ranges
     if not ranges:
@@ -1602,17 +1821,17 @@ def _compute_history_ranges_uncached(entry: dict) -> list[str]:
     now = time.time()
     last_activity = max(entry.get("last_benchmark_epoch") or 0,
                         entry.get("last_health_epoch") or 0)
-    data_age = now - data_start
     result = []
     for r in ranges:
-        secs = r.get("seconds", 0)
+        secs = r.get("seconds")
         if not secs:
-            continue
-        if data_age < secs:
+            # Open-ended "All" entry; appended once below when data exists.
             continue
         if (now - last_activity) >= secs:
             continue
         result.append(r["key"])
+    if "max" not in result:
+        result.append("max")
     return result
 
 
@@ -1756,14 +1975,17 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
     history = entry.get("recent_history", [])
     history_covers = False
     range_records = []
+    all_records = []
 
     if history:
         oldest = history[0].get("ts_epoch", history[0].get("_ts_epoch", now))
         if oldest <= since:
             history_covers = True
-            range_records = bench_only([r for r in history
-                             if (r.get("_ts_epoch") or r.get("ts_epoch") or 0) >= since
-                             and (until is None or (r.get("_ts_epoch") or r.get("ts_epoch") or 0) <= until)])
+            in_range = [r for r in history
+                        if (r.get("_ts_epoch") or r.get("ts_epoch") or 0) >= since
+                        and (until is None or (r.get("_ts_epoch") or r.get("ts_epoch") or 0) <= until)]
+            range_records = bench_only(in_range)
+            all_records = final_checks(in_range)
 
     is_health_view = test_type == "health"
     data_until = 0  # Max timestamp in chart data, for bounding cross-type markers
@@ -1789,8 +2011,13 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
             _, _, bucket_width = _bucket_params(min(ts_vals), max(ts_vals), effective_buckets)
             data_until = max(ts_vals)
         bucket_data = compute_bucketed_history(range_records, effective_buckets, detail, view)
-        scores = range_scores(range_records, uptime_pct=_availability_pct(range_records))
-        trends = compute_trends(range_records) if detail == "modal" and range_records else entry.get("trends", {})
+        scores = range_scores(range_records, reliability_records=all_records)
+        trends = compute_trends(range_records, reliability_records=all_records) if detail == "modal" and range_records else entry.get("trends", {})
+        if view == "scores" and bucket_width > 0:
+            _apply_scores_reliability(
+                bucket_data, _cell_check_counts(all_records, bucket_width),
+                bucket_width, detail,
+            )
     else:
         # SQL-based bucketing - compute bucket width from actual data range
         bench_range = db.query_time_range(model_key, test_type or "benchmark", since, until)
@@ -1799,17 +2026,19 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         bucket_data = _trim_empty_buckets(bucket_data)
         # Published rates are rounded once; reliability is computed from the
         # exact SQL rates so the RAM and SQL paths agree on R. (See
-        # round_bucket_rate.)
+        # round_bucket_rate.) A card bucket publishes R only in the scores view
+        # (the RAM aggregator's per-view field set); the modal carries it in
+        # every view's shared shape.
         for b in bucket_data:
             exact_ar = b.get("available_rate")
             exact_dr = b.get("degraded_rate")
             rv = _bucket_reliability(exact_ar, exact_dr or 0) if exact_ar is not None else None
             b["available_rate"] = round_bucket_rate(exact_ar)
             b["degraded_rate"] = round_bucket_rate(exact_dr)
-            if detail == "card":
-                b["reliability_score"] = rv
-            elif detail == "modal":
+            if detail == "modal":
                 b["reliability_score"] = {"avg": rv} if rv is not None else None
+            elif view == "scores":
+                b["reliability_score"] = rv
         # Also load raw records for range-aware scoring. The computation window
         # is the newest `history_query_limit` finals in the range (2000 by
         # default); an ascending LIMIT would describe the oldest rows of a long
@@ -1821,20 +2050,58 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
             columns=_RANGE_RECORD_COLUMNS, sort="-time", finals_only=True,
         )
         range_records.reverse()
-        scores = range_scores(range_records, uptime_pct=_availability_pct(range_records))
-        trends = compute_trends(range_records) if detail == "modal" and range_records else entry.get("trends", {})
+        # R's scope is every final check in the same range; one extra indexed
+        # read feeds the range badge and the R trend.
+        all_records = db.get_model_history(
+            model_key, cap, test_type=None, since=since, until=until,
+            columns=_RANGE_RECORD_COLUMNS, sort="-time", finals_only=True,
+        )
+        all_records.reverse()
+        scores = range_scores(range_records, reliability_records=all_records)
+        trends = compute_trends(range_records, reliability_records=all_records) if detail == "modal" and range_records else entry.get("trends", {})
+        if len(all_records) >= cap:
+            # The record fetch is capped at `history_query_limit`, so the lists
+            # above describe the newest rows only. The response-level R (and its
+            # trend) must describe every final check in the range: one exact
+            # count read supplies the badge and the two trend windows, while
+            # C/S stay on the capped benchmark list.
+            counts = db.query_range_reliability(model_key, since, until)
+            scores["reliability"] = _reliability_from_counts(counts)
+            if detail == "modal" and "reliability_score" in trends:
+                trend_floor = max(2, int(c.min_data_points_trend))
+                bl_r = _reliability_from_counts(counts["baseline"], trend_floor)
+                rc_r = _reliability_from_counts(counts["recent"], trend_floor)
+                if bl_r is not None and rc_r is not None:
+                    trends["reliability_score"] = _score_trend_entry(
+                        "reliability_score", bl_r, rc_r, counts["recent"]["count"],
+                    )
         if bench_range:
             data_until = bench_range[1]
+        if view == "scores" and bucket_width > 0:
+            # All-check cell counts from SQLite: the SQL half of the same map
+            # ``_cell_check_counts`` builds for RAM.
+            cell_counts = {
+                row["bucket_ts"]: (row["count"], row["available_count"], row["degraded_count"])
+                for row in db.query_bucketed_reliability(model_key, since, bucket_width, until=until)
+            }
+            cell_counts = {
+                _cell_index(bucket_ts, bucket_width): counts
+                for bucket_ts, counts in cell_counts.items()
+            }
+            _apply_scores_reliability(bucket_data, cell_counts, bucket_width, detail)
 
-    # Attach cross-type overlay data (bounded to chart data range)
-    if bucket_data and data_until and bucket_width > 0:
+    # Attach cross-type overlay data, bounded by the newest plotted primary
+    # cell (not the newest primary record) so a cross-type check inside the last
+    # cell is included. A user-selected `until` still caps the bound.
+    overlay_until = _overlay_until(data_until, bucket_width, until)
+    if bucket_data and overlay_until and bucket_width > 0:
         since_val = since if since else 0
         if is_health_view:
-            bench_markers = db.query_markers_bucketed(model_key, "benchmark", since_val, data_until, bucket_width)
+            bench_markers = db.query_markers_bucketed(model_key, "benchmark", since_val, overlay_until, bucket_width)
             _attach_markers(bucket_data, bench_markers, bucket_width)
-            _attach_cross_ttft(bucket_data, model_key, since_val, data_until, bucket_width, detail, "benchmark", db)
+            _attach_cross_ttft(bucket_data, model_key, since_val, overlay_until, bucket_width, detail, "benchmark", db)
         elif view == "speed":
-            _attach_cross_ttft(bucket_data, model_key, since_val, data_until, bucket_width, detail, "health", db)
+            _attach_cross_ttft(bucket_data, model_key, since_val, overlay_until, bucket_width, detail, "health", db)
 
     # Remove buckets without the primary metric for this view
     bucket_data = _filter_no_primary(bucket_data)
@@ -1882,9 +2149,12 @@ def build_history_response(model_key: str, before: float | None = None,
     filtering. sort applies server-side ordering (dash-prefix format). Fetches
     cap+1 rows to detect has_more without a second query.
 
-    Pagination is a timeline operation: supplying before/before_id with a sort
-    that is not time-ordered (e.g. ``-tps``) is rejected with 400 rather than
-    silently ignoring the cursor or keying it by the sort column.
+    Pagination is a timeline operation: the cursor compares
+    ``(ts_epoch, id)``, so supplying a cursor with a sort that adds another key
+    (e.g. ``time,-tps``) is rejected with 400 rather than silently ignoring the
+    extra keys or keying the cursor by them. ``before_id`` without ``before`` is
+    also refused: on its own it cannot say which side of the page it points to.
+    ``db.cursor_sort_error`` is the one rule; this builder owns the HTTP mapping.
 
     ``test_results.id`` is a SQLite rowid that ``_row_to_dict()`` strips as a
     DB-internal field. Pagination needs a deterministic cursor for rows sharing
@@ -1894,10 +2164,9 @@ def build_history_response(model_key: str, before: float | None = None,
     from backend import db
     from backend.state import model_cache
 
-    if before is not None or before_id is not None:
-        order = db.parse_sort(sort) if sort else db._DEFAULT_SORT
-        if not order.startswith("ts_epoch "):
-            return {"error": "Pagination requires a time sort"}, 400
+    cursor_error = db.cursor_sort_error(sort, before, before_id)
+    if cursor_error:
+        return {"error": cursor_error}, 400
 
     entry = model_cache.get(model_key)
     if not entry:

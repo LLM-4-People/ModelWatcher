@@ -478,3 +478,156 @@ assert.equal(globalThis.__fetches.length, settled, 'a complete set was refetched
 assert.deepEqual(ts(), [1005, 1004], 'cached rows were not re-sorted into time/desc');
 console.log('history sort + cursor ok');
 """)
+
+
+# ── 36: provider names are data, not URL grammar ────────────────────────────
+# Regression: `fetchProviderMetrics` interpolated the comma-joined names into
+# the query. `AT&T` became two parameters, `#` truncated the query, `+` decoded
+# to a space, and `%xx` decoded as an escape; every poll for such a provider was
+# wrong (and `detail_providers=X&Y` silently dropped `card_buckets`).
+
+def test_provider_metrics_query_encodes_every_name(tmp_path):
+    api = _read("api.js")
+    assert "new URLSearchParams({ providers: providerNames.join(',') })" in api
+    assert "params.set('detail_providers', options.detailProviders.join(','))" in api
+    assert "_inFlightMetrics.get(qs)" in api and "_inFlightMetrics.set(qs, promise)" in api
+    assert "_inFlightMetrics.delete(qs)" in api
+    assert "`/api/metrics?${qs}`" in api
+    assert "const etagKey = `/api/metrics?${qs}`;" in api
+
+    (tmp_path / "api.mjs").write_text(
+        api.replace("'./state.js'", "'./stubs/state.mjs'")
+           .replace("'./utils.js'", "'./stubs/utils.mjs'"),
+        encoding="utf-8",
+    )
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "state.mjs").write_text(
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        encoding="utf-8",
+    )
+    (stubs / "utils.mjs").write_text(
+        "export const logError = () => {}; export const logDebug = () => {};\n"
+        "export const logWarn = () => {}; export const logInfo = () => {};\n"
+        "export const logTag = (...a) => a.filter(Boolean).join(' ');\n",
+        encoding="utf-8",
+    )
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const urls = [];
+globalThis.fetch = async (url) => {
+  urls.push(String(url));
+  return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ models: {} }) };
+};
+const A = await import('./api.mjs');
+await A.fetchProviderMetrics(['AT&T', 'A#B', 'A+B', 'A%26B'], { detailProviders: ['D&D'], cardBuckets: true });
+const parsed = new URL(urls[0], 'https://probe.invalid');
+assert.equal(parsed.searchParams.get('providers'), 'AT&T,A#B,A+B,A%26B');
+assert.equal(parsed.searchParams.get('detail_providers'), 'D&D');
+assert.equal(parsed.searchParams.get('card_buckets'), '1');
+assert.equal(parsed.searchParams.has('T'), false, 'a provider name leaked as a parameter');
+assert.ok(urls[0].includes('providers=AT%26T%2CA%23B%2CA%2BB%2CA%2526B'), urls[0]);
+console.log('encoded provider query ok');
+""")
+
+
+# ── Very-old / archived models: range revalidation, sticky max, notice ──────
+# Regression: `initRangeStateForOpen` restored a saved absolute `since` without
+# revalidating the named preset, so a saved `3d` over 200-day-old data returned
+# an empty table that looked like "no history"; a saved `max` was rewritten to
+# `3d`; the resolved chart key was not persisted, so a rolled window re-rolled
+# on every open; and a zero-row window gave no hint that older records exist.
+
+def test_history_range_presets_are_revalidated_and_max_is_sticky(tmp_path):
+    ranges = _read("modal-ranges.js")
+    assert "export function resolveRangeKey(savedKey, ranges, isEligible)" in ranges
+    assert "if (savedKey === 'max') return 'max';" in ranges
+    assert "const key = resolveRangeKey(savedHistRange, ranges, isHistEligible);" in ranges
+    assert "if (rangeKey !== 'custom') {" in ranges
+    assert "localStorage.setItem(LS.CHART_RANGE, rangeKey);" in ranges
+    assert "export function _histWindowNotice(dataStartEpoch, histSince)" in ranges
+    assert "rangeKey: 'max'" in ranges
+    assert "function _renderHistWindowNotice()" in ranges
+    assert "_renderHistWindowNotice();" in ranges
+    modal = _read("modal.js")
+    assert 'id="hist-window-notice"' in modal, "the history header has no notice slot"
+    assert "hist-show-all" in ranges, "the notice has no action button"
+
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const S = await import('./stubs/state.mjs');
+const all = [
+  { key: '4h', seconds: 14400 }, { key: '12h', seconds: 43200 },
+  { key: '24h', seconds: 86400 }, { key: '3d', seconds: 259200 },
+  { key: '7d', seconds: 604800 }, { key: '30d', seconds: 2592000 },
+  { key: 'max', seconds: null },
+];
+S.state.timeRanges = all;
+const eligible = (...keys) => (r) => keys.includes(r.key);
+
+// Largest eligible <= saved, else smallest eligible above, else max.
+assert.equal(R.resolveRangeKey('3d', all, eligible('3d', '30d')), '3d');
+assert.equal(R.resolveRangeKey('3d', all, eligible('30d', 'max')), '30d');
+assert.equal(R.resolveRangeKey('3d', all, eligible('4h', '12h')), '12h');
+assert.equal(R.resolveRangeKey('3d', all, eligible('max')), 'max');
+assert.equal(R.resolveRangeKey('4h', all, eligible('max')), 'max');
+assert.equal(R.resolveRangeKey('90d', all, eligible('4h', '30d')), '30d', 'a saved range above the config rolls down');
+assert.equal(R.resolveRangeKey('max', all, eligible('4h')), 'max', 'max is semantic and always sticky');
+assert.equal(R.resolveRangeKey('retired', all, eligible('4h', '30d')), '30d', 'an unknown key resolves like zero duration');
+
+// A saved max stays max and persists no absolute window.
+localStorage.clear();
+localStorage.setItem('mw_hist_range', 'max');
+localStorage.setItem('mw_hist_since', '123');
+R.setOpenModelKey('P::m');
+S.state.metrics['P::m'] = { data_start_epoch: 1 };
+let s = R.initRangeStateForOpen('7d', all, eligible('3d', 'max'), '3d');
+assert.equal(s.histRangeKey, 'max', 'saved max was rewritten: ' + s.histRangeKey);
+assert.equal(s.histSince, null, 'saved max kept a frozen since');
+assert.equal(localStorage.getItem('mw_hist_range'), 'max');
+assert.equal(localStorage.getItem('mw_hist_since'), null);
+
+// A saved named preset is recomputed at open time, not replayed verbatim.
+localStorage.clear();
+localStorage.setItem('mw_hist_range', '3d');
+localStorage.setItem('mw_hist_since', '111');
+s = R.initRangeStateForOpen('7d', all, eligible('3d'), '3d');
+assert.equal(s.histRangeKey, '3d');
+assert.ok(s.histSince > 111, 'the frozen absolute since was replayed');
+assert.equal(localStorage.getItem('mw_hist_since'), String(s.histSince));
+
+// A rolled chart key is what gets stored; the absolute pair is cleared.
+localStorage.clear();
+localStorage.setItem('mw_chart_since', '999');
+R.initRangeStateForOpen('30d', all, eligible('3d'), '3d');
+assert.equal(localStorage.getItem('mw_chart_range'), '30d');
+assert.equal(localStorage.getItem('mw_chart_since'), null);
+assert.equal(localStorage.getItem('mw_chart_until'), null);
+
+// A custom pair is the one thing an absolute window means verbatim.
+localStorage.clear();
+localStorage.setItem('mw_hist_range', 'custom');
+localStorage.setItem('mw_hist_since', '100');
+localStorage.setItem('mw_hist_until', '200');
+s = R.initRangeStateForOpen('7d', all, eligible('3d'), '3d');
+assert.equal(s.histRangeKey, 'custom');
+assert.equal(s.histSince, 100);
+assert.equal(s.histUntil, 200);
+
+// `max` is always offered and never disabled, even when no bounded window is
+// eligible: it is the escape hatch the notice points at.
+const pills = R._rangePillsHTML(all, '3d', [], 'range', 'Custom');
+assert.ok(pills.includes('data-range="max"'), 'the max pill is missing: ' + pills);
+assert.ok(!/data-range="max"[^>]*disabled/.test(pills), 'the max pill is disabled');
+
+// The notice fires only when the window genuinely starts after the data.
+assert.equal(R._histWindowNotice(100, null), null);
+assert.equal(R._histWindowNotice(null, 500), null);
+assert.equal(R._histWindowNotice(100, 50), null);
+assert.deepEqual(R._histWindowNotice(100, 500), {
+  text: 'Earlier records exist outside this window.',
+  action: 'Show all time',
+  rangeKey: 'max',
+});
+console.log('history range revalidation ok');
+""")

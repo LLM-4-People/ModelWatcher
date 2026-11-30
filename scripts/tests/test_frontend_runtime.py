@@ -6,6 +6,7 @@ score tooltip without its unit, a swallowed service-worker resubscribe, and any
 catch block that neither logs nor re-throws.
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ def _read(name: str) -> str:
     return (JS / name).read_text(encoding="utf-8")
 
 
-def _run_node(tmp_path: Path, source: str) -> None:
+def _run_node(tmp_path: Path, source: str) -> str:
     if not _NODE:
         pytest.skip("node is required for the executable frontend contracts")
     (tmp_path / "run.mjs").write_text(source, encoding="utf-8")
@@ -33,6 +34,7 @@ def _run_node(tmp_path: Path, source: str) -> None:
         cwd=tmp_path, capture_output=True, text=True, timeout=120,
     )
     assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
+    return proc.stdout
 
 
 # ── D2: a failed construction must not poison the canvas for the session ─────
@@ -40,13 +42,16 @@ def _run_node(tmp_path: Path, source: str) -> None:
 _CHART_STUBS = {
     "state.mjs": """
 export const state = { charts: {}, metrics: {}, _modelMap: {}, colorThresholds: null };
-export const _chartReady = null;
+// Live binding, like the real state.js: the loader memo must survive a second
+// call or every caller starts another vendor load.
+export let _chartReady = null;
 export const LS = { CARD_VIEW: 'mw_card_view' };
-export function setChartReady() {}
+export function setChartReady(promise) { _chartReady = promise; }
 """,
     "utils.mjs": """
 export const slug = (s) => String(s).replace(/[^a-zA-Z0-9]/g, '_');
 export const logError = () => {};
+export const logWarn = () => {};
 export const logDebug = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
 """,
@@ -802,6 +807,7 @@ export const state = {
 export const setMetrics = () => {};
 export const adjustCount = () => {};
 export const applyConfig = () => {};
+export const carryFullAuditResult = (prev, next) => next ?? prev;
 """,
     "utils.mjs": """
 export const isOK = () => true;
@@ -898,11 +904,40 @@ console.log('ws ownership ok');
 """)
 
 
-# ── Reachability is not success: a reasoning-only 200 is still a failure ────
+# ── The success slot follows the server's available && success rule ─────────
 # Regression: the benchmark branch advanced `last_success_test` /
 # `last_success_epoch` on `isOK(record)`, which only says the endpoint answered.
 # A reasoning-only 200 (available=true, success=false) overwrote the last real
-# success, and the card rendered "✗ Bench 0s · OK 0s". `_wsLogTag` reported OK.
+# success and the card rendered "✗ Bench 0s · OK 0s".
+#
+# The rule has two owners that must agree: `db.record_result_async` /
+# `db.load_all_last_successful_benchmarks` on the server and this WS predicate.
+# A degraded benchmark that completed (available && success) advances BOTH the
+# server epoch and the client slot; only `_wsLogTag` distinguishes it. The
+# matrix below is driven through the real ws.js AND through the real SQLite
+# loader, so a missing `available !== false` or an extra `!degraded` clause
+# fails here.
+
+_LAST_SUCCESS_MATRIX = (
+    {
+        "key": "P::degraded", "available": True, "success": True, "degraded": True,
+        "advances": True, "tag": "Degraded", "timestamp": "2026-01-02T00:00:00.000Z",
+    },
+    {
+        "key": "P::reachable-failure", "available": True, "success": False,
+        "degraded": False, "advances": False, "tag": "Fail",
+        "timestamp": "2026-01-03T00:00:00.000Z",
+    },
+    {
+        "key": "P::unreachable-success", "available": False, "success": True,
+        "degraded": False, "advances": False, "tag": "Fail",
+        "timestamp": "2026-01-04T00:00:00.000Z",
+    },
+    {
+        "key": "P::clean", "available": True, "success": True, "degraded": False,
+        "advances": True, "tag": "OK", "timestamp": "2026-01-05T00:00:00.000Z",
+    },
+)
 
 _WS_LAST_SUCCESS_STUBS = {
     **{name: body for name, body in _WS_STUBS.items() if name != "utils.mjs"},
@@ -933,12 +968,126 @@ globalThis.window = {
 };
 Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
 globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.__matrix = __MATRIX__;
+"""
+
+_WS_LAST_SUCCESS_BODY = r"""
+const W = await import('./ws.mjs');
+const S = await import('./stubs/state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+
+const previous = { tps: 42, timestamp: '2026-01-01T00:00:00.000Z' };
+const advanced = {};
+const perPath = {};
+for (const via of ['result', 'batch']) {
+  for (const c of globalThis.__matrix) {
+    const key = `${c.key}::${via}`;
+    S.state.metrics[key] = {
+      status: 'online',
+      last_test: previous,
+      last_success_test: previous,
+      last_success_epoch: 111,
+      last_benchmark_epoch: 111,
+    };
+    logs.length = 0;
+    const record = {
+      available: c.available, success: c.success, degraded: c.degraded,
+      timestamp: c.timestamp, test_type: 'benchmark',
+    };
+    if (!c.success) record.error = 'stopped without answering';
+    const message = {
+      type: 'result', model: key, test_type: 'benchmark',
+      status: c.advances ? 'online' : 'error', record,
+    };
+    if (via === 'batch') {
+      // Same record shipped through BroadcastBatcher: a stripped per-model
+      // envelope, not the single-result shape.
+      ws.onmessage({ data: JSON.stringify({
+        type: 'result_batch',
+        results: { [key]: {
+          record: message.record, uptime_pct: 99, test_type: 'benchmark',
+          status: message.status, degraded_source: null, scores: null, trends: null,
+        } },
+      }) });
+    } else {
+      ws.onmessage({ data: JSON.stringify(message) });
+    }
+
+    const m = S.state.metrics[key];
+    const epoch = Date.parse(c.timestamp) / 1000;
+    const advancedHere = m.last_success_epoch === epoch && m.last_success_test !== previous;
+    (perPath[c.key] ||= {})[via] = advancedHere;
+    assert.equal(advancedHere, c.advances,
+      `${key}: the success slot ${c.advances ? 'did not advance' : 'advanced'} for ` +
+      `available=${c.available} success=${c.success} degraded=${c.degraded}`);
+    if (c.advances) {
+      assert.equal(m.last_success_test.success, true, `${key}: a non-success record was stored as last_success_test`);
+      assert.equal(m.last_success_test.degraded, c.degraded, `${key}: the stored record lost its degraded flag`);
+      assert.equal(m.last_success_epoch, epoch, `${key}: wrong stored epoch`);
+    } else {
+      assert.equal(m.last_success_test, previous, `${key}: a non-success replaced last_success_test`);
+      assert.equal(m.last_success_epoch, 111, `${key}: a non-success advanced last_success_epoch`);
+    }
+    // `last_test` always holds the newest benchmark, and reachability alone still
+    // satisfies the Health slot.
+    assert.deepEqual(m.last_test, record, `${key}: last_test is not the newest benchmark`);
+    assert.equal(m.health_success, c.available, `${key}: the Health slot lost reachability`);
+
+    // The receive log is written once per WebSocket frame, so a single result
+    // owns its tag line while a batch frame logs the batch. The tag rules
+    // themselves (`_wsLogTag`) are shared by both paths.
+    if (via === 'batch') {
+      assert.ok(logs.some(l => l.includes('Result_batch') && l.includes('1 models')),
+        `${key}: the batch frame was not logged: ` + JSON.stringify(logs));
+    } else {
+      const line = logs.find(l => l.includes('Result') && l.includes(key));
+      assert.ok(line, `${key}: no result log line: ` + JSON.stringify(logs));
+      assert.ok(line.includes(c.tag), `${key}: log tag was not ${c.tag}: ` + line);
+      if (c.tag !== 'OK') {
+        assert.ok(!/\bOK\b/.test(line), `${key}: a non-success was logged as OK: ` + line);
+      }
+    }
+  }
+}
+
+// A retry record is an intermediate attempt: `record_retry_async` never advances
+// the server's success slot, so the WS retry branch must not either - even when
+// the attempt happens to be available + successful (a degraded success is
+// retried).
+const retryKey = 'P::retry';
+S.state.metrics[retryKey] = {
+  status: 'degraded', last_test: previous, last_success_test: previous,
+  last_success_epoch: 111, last_benchmark_epoch: 111, testing: true, testing_type: 'benchmark',
+};
+logs.length = 0;
+ws.onmessage({ data: JSON.stringify({
+  type: 'result', model: retryKey, test_type: 'benchmark', status: 'degraded',
+  record: {
+    retry_attempt: 1, retry_total: 2, available: true, success: true, degraded: true,
+    timestamp: '2026-01-06T00:00:00.000Z', test_type: 'benchmark',
+  },
+}) });
+const retry = S.state.metrics[retryKey];
+assert.equal(retry.last_success_epoch, 111, 'a retry advanced the success epoch');
+assert.equal(retry.last_success_test, previous, 'a retry replaced last_success_test');
+assert.equal(retry.retry_attempt, 1, 'the retry counters did not land');
+const retryLine = logs.find(l => l.includes('Result') && l.includes(retryKey));
+assert.ok(retryLine && retryLine.includes('Retry 1/2'), 'the retry log tag was lost: ' + JSON.stringify(logs));
+
+// Both delivery shapes must agree before the matrix is reported.
+for (const c of globalThis.__matrix) {
+  assert.equal(perPath[c.key].result, perPath[c.key].batch,
+    `${c.key}: single and batched delivery disagree`);
+  advanced[c.key] = perPath[c.key].result;
+}
+console.log('MATRIX_RESULT ' + JSON.stringify(advanced));
+console.log('ws last success ok');
 """
 
 
-def test_reachable_but_failed_benchmark_never_becomes_last_success(tmp_path):
-    """`last_success_*` gates on success && !degraded, while the Health slot
-    keeps reachability and the log tag reports Fail."""
+def _write_ws_last_success_harness(tmp_path: Path) -> None:
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     for name, body in _WS_LAST_SUCCESS_STUBS.items():
@@ -948,54 +1097,52 @@ def test_reachable_but_failed_benchmark_never_becomes_last_success(tmp_path):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
 
-    _run_node(tmp_path, _WS_LAST_SUCCESS_PRELUDE + r"""
-const W = await import('./ws.mjs');
-const S = await import('./stubs/state.mjs');
 
-const previous = { tps: 42, timestamp: '2026-01-01T00:00:00.000Z' };
-S.state.metrics['P::m'] = {
-  status: 'online',
-  last_test: previous,
-  last_success_test: previous,
-  last_success_epoch: 111,
-  last_benchmark_epoch: 111,
-};
-W.connectWS();
-const ws = sockets[0];
-ws.onopen({});
+def _run_ws_last_success_matrix(tmp_path: Path) -> dict[str, bool]:
+    """Drive the real WS handler over the matrix; return {model_key: advanced}."""
+    _write_ws_last_success_harness(tmp_path)
+    prelude = _WS_LAST_SUCCESS_PRELUDE.replace("__MATRIX__", json.dumps(_LAST_SUCCESS_MATRIX))
+    output = _run_node(tmp_path, prelude + _WS_LAST_SUCCESS_BODY)
+    line = next((ln for ln in output.splitlines() if ln.startswith("MATRIX_RESULT ")), None)
+    assert line, f"the WS harness did not report its matrix result:\n{output}"
+    return json.loads(line[len("MATRIX_RESULT "):])
 
-ws.onmessage({ data: JSON.stringify({
-  type: 'result', model: 'P::m', test_type: 'benchmark', status: 'error',
-  record: {
-    available: true, success: false, degraded: false,
-    timestamp: '2026-01-02T00:00:00.000Z', test_type: 'benchmark',
-    error: 'stopped without answering',
-  },
-}) });
 
-const m = S.state.metrics['P::m'];
-assert.equal(m.last_success_test, previous, 'a reachable failure replaced the last success record');
-assert.equal(m.last_success_epoch, 111, 'a reachable failure advanced last_success_epoch');
-assert.equal(m.last_test.success, false, 'the failed benchmark was not recorded as last_test');
-assert.equal(m.health_success, true, 'reachability must still satisfy the Health slot');
-assert.ok(logs.some((line) => line.includes('Result') && line.includes('P::m') && line.includes('Fail')),
-  'the result log line did not report Fail: ' + JSON.stringify(logs));
-assert.ok(!logs.some((line) => line.includes('P::m') && /\bOK\b/.test(line)),
-  'a reachable failure was logged as OK: ' + JSON.stringify(logs));
+def test_last_success_slot_matches_the_server_success_rule(tmp_path):
+    """available && success advances the slot - degraded or not; a reachable
+    failure and an unreachable success both leave it alone."""
+    advanced = _run_ws_last_success_matrix(tmp_path)
+    expected = {c["key"]: c["advances"] for c in _LAST_SUCCESS_MATRIX}
+    assert advanced == expected
 
-// A real success still advances both fields.
-ws.onmessage({ data: JSON.stringify({
-  type: 'result', model: 'P::m', test_type: 'benchmark', status: 'online',
-  record: {
-    available: true, success: true, degraded: false,
-    timestamp: '2026-01-03T00:00:00.000Z', test_type: 'benchmark', tps: 50,
-  },
-}) });
-assert.equal(m.last_success_test.success, true, 'a genuine success did not advance last_success_test');
-assert.equal(m.last_success_test.tps, 50);
-assert.equal(m.last_success_epoch, Date.parse('2026-01-03T00:00:00.000Z') / 1000);
-console.log('ws last success ok');
-""")
+
+def test_ws_success_slot_and_server_loader_agree(fresh_db, tmp_path):
+    """Cross-check the two owners on the same record matrix.
+
+    `db.load_all_last_successful_benchmarks` is the startup owner of the server
+    epoch (`available = 1 AND success = 1`); the WS predicate must select the
+    same rows. In particular a degraded benchmark that completed is a success
+    for both, and `available:false` is a failure for both.
+    """
+    advanced = _run_ws_last_success_matrix(tmp_path)
+    for c in _LAST_SUCCESS_MATRIX:
+        fresh_db.insert_result(c["key"], {
+            "test_type": "benchmark",
+            "timestamp": c["timestamp"],
+            "available": c["available"],
+            "success": c["success"],
+            "degraded": c["degraded"],
+        })
+    fresh_db.commit()
+    server_winners = set(fresh_db.load_all_last_successful_benchmarks())
+    ws_winners = {key for key, won in advanced.items() if won}
+    assert ws_winners == server_winners, (
+        "the WS success slot and the server loader disagree on the same records: "
+        f"ws={sorted(ws_winners)} server={sorted(server_winners)}"
+    )
+    assert server_winners == {
+        c["key"] for c in _LAST_SUCCESS_MATRIX if c["available"] and c["success"]
+    }
 
 
 # ── Escape on a fresh page must not evaluate the lazy modal module ──────────
@@ -1026,24 +1173,207 @@ console.log('lazy close ok');
 """)
 
 
-# ── The deploy poll stores the version once ─────────────────────────────────
+# ── The deploy poll executes its reload decision ────────────────────────────
+# Regression: the only guard on the 60 s poll matched source text, so deleting
+# `location.reload()` kept the suite green and a deploy that changed the static
+# version was adopted without reloading. The callback is now an exported
+# function with injected collaborators and is driven here for real.
 
-def test_deploy_poll_assigns_the_version_exactly_once():
-    """The poll wrote `state._deployVersion` before and after the reload branch;
-    one owner per fact means the duplicate assignment must stay gone."""
-    app = _read("app.js")
-    block = re.search(
-        r"api\('/api/deploy-version'\)\.then\(d => \{\s*\n\s*if \(!d \|\| !d\.version\) return;(.*?)\n    \}\)\.catch",
-        app,
-        re.S,
-    )
-    assert block, "the 60s deploy poll callback was not found"
-    body = block.group(1)
-    assert body.count("state._deployVersion = d.version;") == 1, (
-        "the deploy poll stores the same version more than once"
-    )
-    assert "deployVersionAction(state._deployVersion, d.version)" in body
-    assert "if (action === 'reload')" in body
+_APP_STUBS = {
+    "state.mjs": """
+export const state = {
+  providerOrder: [], metrics: {}, fetchedProviders: new Set(),
+  _deployVersion: null, _backendDown: false, clientRTT: null,
+};
+export function setMetrics() {}
+export function applyConfig() {}
+export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
+""",
+    "utils.mjs": """
+export const logError = () => {};
+export const logWarn = () => {};
+export const logInfo = () => {};
+export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const reportClientError = () => {};
+export const stripEphemeral = (x) => x;
+""",
+    "api.mjs": """
+export { deployVersionAction } from '../../api/api.mjs';
+export const api = (...args) => globalThis.__api(...args);
+export const probeBackend = async () => false;
+export const fetchProviderMetrics = async () => null;
+export const fetchProviders = async () => null;
+export const fetchModelInfoCapabilities = async () => null;
+""",
+    "tooltips.mjs": "export function initTooltips() {}\n",
+    "chart.mjs": """
+export function _resizeCharts() {}
+export function invalidateBucketCache() {}
+export function _fetchMetaClear() {}
+""",
+    "dom.mjs": """
+export function renderSchedule() {}
+export function toggleProvider() {}
+export function toggleAllProviders() {}
+export function applyProvidersData() {}
+export function modelKeys() { return new Set(); }
+export function buildProviderSections() {}
+export function setScheduleUI() {}
+export function mergeModelInfo() {}
+""",
+    "modal-loader.mjs": """
+export function openModal() {}
+export function closeModal() {}
+""",
+    "notifications.mjs": """
+export function closeNotifPanel() {}
+export function initNotifSystem() {}
+export function initPush() { return Promise.resolve(); }
+export function setCloseHelpPanel() {}
+export function syncNotifSettingsUI() {}
+""",
+    "prefs.mjs": "export function buildNotifPrefs() { return {}; }\n",
+    "help.mjs": """
+export function closeHelpPanel() {}
+export function initHelpPanel() {}
+export function isHelpPanelOpen() { return false; }
+export function setCloseNotifPanel() {}
+export function renderHelpLegends() {}
+""",
+    "ws.mjs": """
+export function connectWS() {}
+export function updateWSStatus() {}
+export function refreshCardBuckets() {}
+""",
+    "theme.mjs": "export function initTheme() {}\n",
+    "frame.mjs": "export function scheduleUI() {}\n",
+    "cache.mjs": """
+export async function cacheGet() { return null; }
+export async function cacheSet() {}
+""",
+    "filter.mjs": """
+export function initFilter() {}
+export function refreshScoreRanges() {}
+""",
+}
+
+_APP_PRELUDE = r"""
+import assert from 'node:assert/strict';
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+globalThis.__intervals = [];
+globalThis.setInterval = (cb, ms) => { globalThis.__intervals.push({ cb, ms }); return globalThis.__intervals.length; };
+globalThis.clearInterval = () => {};
+globalThis.location = { origin: 'https://stats.example', href: 'https://stats.example/', reloads: 0, reload() { this.reloads += 1; } };
+globalThis.performance = { getEntriesByType: () => [], now: () => 0 };
+globalThis.__api = async () => null;
+globalThis.fetch = async () => ({ ok: false });
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.document = { addEventListener() {}, getElementById: () => null };
+globalThis.window = {
+  __STATIC_PREFIX__: '', __APP_NAME__: 'test', __LOG_LEVEL__: 0,
+  addEventListener() {}, removeEventListener() {},
+  requestIdleCallback() {},
+};
+Object.defineProperty(globalThis, 'navigator', {
+  value: { userAgent: 'test', maxTouchPoints: 0 }, configurable: true,
+});
+"""
+
+
+def _write_app_harness(tmp_path: Path) -> None:
+    """The real app.js + api.js with their browser imports rewritten to stubs.
+
+    app.js's stubbed api module re-exports the real ``deployVersionAction`` so
+    the poll is driven through the production decision owner, not a copy.
+    """
+    api_dir = tmp_path / "api"
+    api_dir.mkdir()
+    _write_api_harness(api_dir)
+    app_dir = tmp_path / "app"
+    stubs = app_dir / "stubs"
+    stubs.mkdir(parents=True)
+    for name, body in _APP_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("app.js")
+    for target in (
+        "state", "utils", "api", "tooltips", "chart", "dom", "modal-loader",
+        "notifications", "prefs", "help", "ws", "theme", "frame", "cache", "filter",
+    ):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (app_dir / "app.mjs").write_text(src, encoding="utf-8")
+
+
+def test_deploy_poll_reloads_exactly_once_for_a_changed_version(tmp_path):
+    """A changed version reloads exactly once; unchanged and empty responses
+    never reload. Removing the production call fails this test."""
+    _write_app_harness(tmp_path)
+    _run_node(tmp_path, _APP_PRELUDE + r"""
+const A = await import('./app/app.mjs');
+const API = await import('./api/api.mjs');
+const S = await import('./app/stubs/state.mjs');
+const loc = { reloads: 0, reload() { this.reloads += 1; } };
+const candidate = { _deployVersion: null };
+let responses = [];
+let polled = 0;
+const api = (url) => {
+  assert.equal(url, '/api/deploy-version');
+  polled += 1;
+  return Promise.resolve(responses.shift());
+};
+const poll = () => A.pollDeployVersion(api, candidate, loc, API.deployVersionAction);
+
+// First observation (nothing remembered yet): adopt, no reload.
+responses = [{ version: 'v1' }];
+await poll();
+assert.equal(candidate._deployVersion, 'v1', 'the first version was not remembered');
+assert.equal(loc.reloads, 0, 'the first observation reloaded the page');
+
+// Unchanged version: still no reload.
+responses = [{ version: 'v1' }];
+await poll();
+assert.equal(candidate._deployVersion, 'v1');
+assert.equal(loc.reloads, 0, 'an unchanged version reloaded the page');
+
+// Changed version: exactly one reload, and the new version is remembered.
+responses = [{ version: 'v2' }];
+await poll();
+assert.equal(loc.reloads, 1, 'a changed version did not reload exactly once');
+assert.equal(candidate._deployVersion, 'v2');
+
+// Missing/empty responses cannot reload or move the remembered version.
+for (const body of [null, {}, { version: '' }]) {
+  responses = [body];
+  await poll();
+  assert.equal(loc.reloads, 1, 'an empty poll response reloaded the page: ' + JSON.stringify(body));
+  assert.equal(candidate._deployVersion, 'v2', 'an empty response changed the remembered version');
+}
+
+// A second change reloads again (one per change, not one per session).
+responses = [{ version: 'v3' }];
+await poll();
+assert.equal(loc.reloads, 2, 'the second changed version did not reload');
+assert.equal(polled, 7, 'the poll did not request the deploy version exactly once per pass');
+
+// The production interval is a thin wrapper around that function: drive the
+// 60 s callback app.js actually registered and observe the same reload.
+await new Promise(r => setImmediate(r));
+await new Promise(r => setImmediate(r));
+const tick = globalThis.__intervals.filter(i => i.ms === 60000);
+assert.equal(tick.length, 1, 'init() did not register exactly one 60 s deploy poll');
+S.state._deployVersion = 'v3';
+globalThis.location.reloads = 0;
+globalThis.__api = async (url) => (url === '/api/deploy-version' ? { version: 'v3' } : null);
+tick[0].cb();
+await new Promise(r => setImmediate(r));
+assert.equal(globalThis.location.reloads, 0, 'the production wrapper reloaded on an unchanged version');
+globalThis.__api = async (url) => (url === '/api/deploy-version' ? { version: 'v4' } : null);
+tick[0].cb();
+await new Promise(r => setImmediate(r));
+assert.equal(globalThis.location.reloads, 1, 'the production interval is not wired to the reload decision');
+assert.equal(S.state._deployVersion, 'v4');
+console.log('deploy poll executable ok');
+""")
 
 
 # ── A deploy during an outage must not be adopted silently ───────────────────
@@ -1075,3 +1405,136 @@ const d = await A.api('/api/deploy-version');
 assert.equal(A.deployVersionAction('v1', d.version), 'reload', 'post-outage poll accepted the new version');
 console.log('deploy poll ok');
 """)
+
+
+# ── Cold views: the loader replays every queued bucket list ─────────────────
+# Regression: `openModal()` starts the chart loader and the range fetch
+# concurrently. For the saved health view the buckets arrived while Chart was
+# undefined, `initChart()` returned silently, and modal.js's loader-ready retry
+# read only `_modalBuckets` (empty for health), so the placeholder stayed although
+# the data existed. `initChart` now owns the queue and `_loadChartJS` owns the one
+# replay, for every CHART_VIEWS entry.
+
+_COLD_CHART_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const canvases = {};
+const placeholders = {};
+const scripts = [];
+const canvasFor = (id) => (canvases[id] ||= {
+  id, width: 0, height: 0, style: {},
+  getContext: () => ({ canvas: canvases[id], clearRect() {} }),
+  classList: { add() {}, remove() {} },
+});
+const placeholderFor = (id) => (placeholders[id] ||= {
+  classList: {
+    hidden: false,
+    add() { this.hidden = true; },
+    remove() { this.hidden = false; },
+    contains(c) { return c === 'hidden' ? this.hidden : false; },
+  },
+});
+globalThis.document = {
+  getElementById: (id) => (id.startsWith('ph-') ? placeholderFor(id) : canvasFor(id)),
+  createElement: () => {
+    const s = { tagName: 'SCRIPT', src: '', onload: null, onerror: null };
+    return s;
+  },
+  head: { appendChild: (s) => { if (s.tagName === 'SCRIPT') scripts.push(s); } },
+  querySelectorAll: () => [],
+};
+globalThis.window = { __STATIC_PREFIX__: '', addEventListener() {}, removeEventListener() {} };
+globalThis.requestAnimationFrame = (cb) => cb();
+globalThis.cancelAnimationFrame = () => {};
+globalThis.__scripts = scripts;
+globalThis.__canvases = canvases;
+globalThis.__placeholders = placeholders;
+const tick = () => new Promise(r => setImmediate(r));
+"""
+
+_COLD_CHART_BODY = r"""
+const view = process.env.CHART_VIEW;
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+assert.equal(typeof Chart, 'undefined', 'the harness must start without Chart');
+
+let ctorCalls = 0;
+class FakeChart {
+  static registry = new Map();
+  static LogarithmicScale = {};
+  static register() {}
+  static getChart(cv) { return FakeChart.registry.get(cv); }
+  constructor(ctx, cfg) {
+    ctorCalls++;
+    this.canvas = ctx.canvas;
+    this.data = cfg.data;
+    this.options = cfg.options;
+    this.destroyed = false;
+    FakeChart.registry.set(this.canvas, this);
+  }
+  update() {}
+  resize() {}
+  destroy() { this.destroyed = true; FakeChart.registry.delete(this.canvas); }
+}
+
+// One bucket shape that carries every view's series.
+const buckets = [
+  { timestamp: '2026-01-01T00:00:00.000Z', count: 2, tps: 40, ttft_ms: 420,
+    raw_p99_itl_ms: 30, chunk_token_ratio: 1.2, consistency_score: 80, speed_score: 70, reliability_score: 99 },
+  { timestamp: '2026-01-01T00:01:00.000Z', count: 2, tps: 42, ttft_ms: 440,
+    raw_p99_itl_ms: 31, chunk_token_ratio: 1.3, consistency_score: 81, speed_score: 71, reliability_score: 99 },
+];
+C.initChart('modal-chart', buckets, true, view, 'P::m');
+assert.equal(ctorCalls, 0, `${view}: a chart was constructed before the bundle existed`);
+assert.equal(S.state.charts['modal-chart'], undefined);
+assert.equal(placeholders['ph-modal-chart'].classList.hidden, false,
+  `${view}: the placeholder was hidden before a chart existed`);
+assert.equal(scripts.length, 1, `${view}: initChart did not start the vendor loader`);
+
+// A second request for the same canvas (a range change before ready) replaces
+// the queued work instead of queueing two builds or starting a second loader.
+C.initChart('modal-chart', buckets, true, view, 'P::m');
+assert.equal(ctorCalls, 0, `${view}: a second queued request built before the bundle`);
+assert.equal(scripts.length, 1, `${view}: a second request started a second vendor loader`);
+
+// The real vendor-load chain: chart.umd -> date adapter. Iterate the live
+// array: the first script's onload appends the adapter script.
+globalThis.Chart = FakeChart;
+for (const s of scripts) {
+  if (typeof s.onload === 'function') s.onload();
+  await tick();
+}
+await tick();
+const chart = S.state.charts['modal-chart'];
+assert.ok(chart, `${view}: the queued chart was never built after the loader became ready`);
+assert.equal(ctorCalls, 1, `${view}: expected exactly one construction, got ${ctorCalls}`);
+assert.equal(chart._view, view, `${view}: built the wrong view`);
+assert.equal(chart._full, true);
+assert.equal(placeholders['ph-modal-chart'].classList.hidden, true,
+  `${view}: the placeholder stayed visible over a live chart`);
+console.log('cold chart ok: ' + view);
+"""
+
+
+def test_every_view_builds_when_the_vendor_bundle_arrives_late(tmp_path):
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _CHART_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("chart.js")
+    for target in ("state", "utils", "chart-plugins", "chart-helpers"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "chart.mjs").write_text(src, encoding="utf-8")
+
+    for view in ("speed", "consistency", "scores", "health"):
+        if not _NODE:
+            pytest.skip("node is required for the executable frontend contracts")
+        (tmp_path / "run.mjs").write_text(_COLD_CHART_PRELUDE + _COLD_CHART_BODY, encoding="utf-8")
+        proc = subprocess.run(
+            [_NODE, str(tmp_path / "run.mjs")],
+            cwd=tmp_path, capture_output=True, text=True, timeout=120,
+            env={**os.environ, "CHART_VIEW": view},
+        )
+        assert proc.returncode == 0, (
+            f"{view}: cold-view harness failed:\n{proc.stderr}\n{proc.stdout}"
+        )
+        assert f"cold chart ok: {view}" in proc.stdout

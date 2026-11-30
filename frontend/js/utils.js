@@ -150,6 +150,30 @@ export function setClass(el, cls) {
   if (el && el.className !== cls) el.className = cls;
 }
 
+// ── Focus preservation across a subtree rebuild ─────────────────────────────
+// A render that replaces `innerHTML` detaches the focused control and the browser
+// drops focus to <body>. Every rebuildable control carries a stable
+// `data-focus-key`; the renderer wraps its writes in `withPreservedFocus`, which
+// captures the key first and puts focus back on the same logical control.
+export function focusKeyOf(el) {
+  const holder = el && typeof el.closest === 'function' ? el.closest('[data-focus-key]') : null;
+  return holder ? holder.getAttribute('data-focus-key') : null;
+}
+
+export function withPreservedFocus(root, render) {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const key = active && root && typeof root.contains === 'function' && root.contains(active)
+    ? focusKeyOf(active)
+    : null;
+  render();
+  if (!key || !root || typeof root.querySelectorAll !== 'function') return;
+  // The rebuild did not detach the control: leave focus where it is.
+  if (active && active.isConnected && root.contains(active)) return;
+  const next = [...root.querySelectorAll('[data-focus-key]')]
+    .find(el => el.getAttribute('data-focus-key') === key);
+  if (next && typeof next.focus === 'function') next.focus();
+}
+
 export function logTag(comp, dir, type, ...rest) {
   return `${comp} ${dir} ${type}${rest.filter(Boolean).map(s => ' - ' + s).join('')}`;
 }
@@ -242,8 +266,9 @@ export function collapsibleHTML({ id, title, bodyHTML, open = false, tipKey, btn
   const closedAttr = open ? '' : ' aria-hidden="true" inert';
   const extraBtnCls = btnCls ? ` ${btnCls}` : '';
   const extraWrapCls = wrapperCls ? ` ${wrapperCls}` : '';
+  const focusAttr = id ? ` data-focus-key="acc:${id}"` : '';
   return `<div class="acc-section${extraWrapCls}"${id ? ` data-section="${id}"` : ''}>
-  <button class="acc-btn${extraBtnCls}"${id ? ` id="acc-${id}"` : ''} data-state="${stateAttr}" aria-expanded="${open}" tabindex="0"${tipAttr}>
+  <button class="acc-btn${extraBtnCls}"${id ? ` id="acc-${id}"` : ''} data-state="${stateAttr}" aria-expanded="${open}" tabindex="0"${tipAttr}${focusAttr}>
     ${chevronSVG()}<span>${esc(title)}</span>
   </button>
   <div class="acc-body" data-state="${stateAttr}"${closedAttr}${id ? ` role="region" aria-labelledby="acc-${id}"` : ''}><div>${bodyHTML}</div></div>
