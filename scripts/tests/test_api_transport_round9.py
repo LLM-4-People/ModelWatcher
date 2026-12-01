@@ -124,18 +124,31 @@ def test_static_asset_304_keeps_the_200_entity_headers(client):
     assert conditional.content == b"", "a 304 must carry no body"
 
 
-def test_static_asset_gzip_200_and_304_agree_on_the_representation(client):
+def test_static_asset_accept_encoding_keeps_one_representation(client):
+    """A file is one entity whichever coding the delivery layer chooses.
+
+    ``GZipMiddleware`` deliberately leaves ``http.response.pathsend`` alone,
+    and a static PNG is already compressed (gzip made it 1046 -> 1069 bytes).
+    Whether the ASGI server advertises that extension is a transport property,
+    so the contract is the shared ETag/Vary and an empty 304 - not a coding the
+    server must not apply. Dynamic-response gzip is covered separately.
+    """
     identity = client.get(STATIC_PATH, headers={"Accept-Encoding": "identity"})
-    gzipped = client.get(STATIC_PATH, headers={"Accept-Encoding": "gzip"})
-    assert gzipped.status_code == 200
-    assert gzipped.headers["content-encoding"] == "gzip"
-    assert gzipped.headers["etag"] == identity.headers["etag"], (
+    negotiated = client.get(STATIC_PATH, headers={"Accept-Encoding": "gzip"})
+    assert negotiated.status_code == 200
+    assert negotiated.headers["etag"] == identity.headers["etag"], (
         "gzip and identity are one entity, so they share one ETag")
+    assert negotiated.headers["vary"] == "Accept-Encoding"
+    if negotiated.headers.get("content-encoding") == "gzip":
+        assert len(negotiated.content) <= len(identity.content), (
+            "a coding that grows an already-compressed file is not a win")
     conditional = client.get(STATIC_PATH,
                              headers={"Accept-Encoding": "gzip",
                                       "If-None-Match": identity.headers["etag"]})
     assert conditional.status_code == 304
+    assert conditional.headers["etag"] == identity.headers["etag"]
     assert conditional.headers["vary"] == "Accept-Encoding"
+    assert conditional.content == b"", "a 304 must carry no body"
 
 
 def test_static_asset_non_match_returns_the_body(client):
