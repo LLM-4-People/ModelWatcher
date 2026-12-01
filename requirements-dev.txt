@@ -9,12 +9,12 @@
 #
 # A `-r requirements.lock` include here would not work: the --hash lines turn
 # pip's hash-checking mode on and these unhashed tools fail.
-pytest==9.0.3
+pytest==9.2.0
 pytest-timeout==2.4.0
-ruff==0.15.16
+ruff==0.17.6
 # Brand composer + regeneration gate (build-time only; the app does not use them).
-fonttools==4.66.1
-brotli==1.2.0
-numpy==2.5.0
+fonttools==4.69.1
+brotli==1.2.1
+numpy==2.5.5
 # Platform-marker evaluation for scripts/util/check_runtime_lock.py.
-packaging==25.0
+packaging==26.4
