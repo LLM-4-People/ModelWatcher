@@ -155,9 +155,6 @@ async function init() {
   initNotifSystem();
   connectWS();
 
-  try { state.collapsedProviders = JSON.parse(localStorage.getItem(LS.COLLAPSED) || '[]'); }
-  catch (e) { logError(logTag('App', '\u2190', 'Error', 'CollapsedProviders'), e); state.collapsedProviders = []; }
-
   // Phase 1: render from cache (instant on revisit). `cacheGet` resolves a miss
   // by contract, but a cache failure must still not skip Phase 2: `allSettled`
   // keeps one rejected read from aborting the whole phase.
@@ -171,6 +168,7 @@ async function init() {
     if (r.status === 'rejected') logWarn(logTag('App', '←', 'Warn', 'CacheRead'), r.reason);
   }
   let renderedFromCache = false;
+  let cachedKeys = null;
   if (cachedConfig) { _applyCfg(cachedConfig); }
   if (cachedProviders) {
     applyProvidersData(cachedProviders);
@@ -180,6 +178,11 @@ async function init() {
       for (const p of state.providerOrder) state.fetchedProviders.add(p);
     }
     buildProviderSections();
+    // The Phase-1 DOM mirrors this set, not the network registry that
+    // `applyProvidersData` installs below. Capture it here or the Phase-2
+    // comparison always sees the network set twice and never rebuilds a stale
+    // cached card into the live registry.
+    cachedKeys = modelKeys();
     if (cachedMetrics) {
       scheduleUI({ models: Object.keys(cachedMetrics), summary: true, providers: true });
     }
@@ -209,7 +212,7 @@ async function init() {
     if (d?.version) state._deployVersion = d.version;
   }).catch(e => logError(logTag('App', '←', 'Error', 'DeployVersion'), e));
 
-  const prevKeys = renderedFromCache ? modelKeys() : null;
+  const prevKeys = renderedFromCache ? cachedKeys : null;
 
   const metricsData = await fetchProviderMetrics(state.providerOrder, { cardBuckets: true });
   if (metricsData) {

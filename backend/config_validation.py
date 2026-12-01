@@ -1,21 +1,33 @@
 """Validation for the ModelWatcher config documents.
 
 ``app.yaml``, ``models.yaml`` and ``audits.yaml`` are validated here, before
-``backend.config`` mutates any runtime state. This module is deliberately pure:
-it reads no backend state and mutates nothing, so a broken document fails with
-the same ``ValueError`` whether it arrives at startup or at hot-reload.
+``backend.config`` mutates any runtime state. This module mutates nothing, so a
+broken document fails with the same ``ValueError`` whether it arrives at
+startup or at hot-reload. No backend module is imported at load time: the
+result-key vocabulary is looked up lazily from ``stats``, and the accepted
+log-level names are injected by the loader from their owner in ``state``, so a
+validator and its consumer cannot drift.
 
 Order is part of the contract: each document is checked top to bottom and the
 first problem raises, so a bad document always reports the same first error.
 
-Cross-module API: the three ``validate_*_config`` functions, the audit-suite
-normalizer, ``parse_duration`` and the ``TIME_RANGE_*`` constants (the loader
-resolves the same time-range facts the validator checks).
+Every document shape has one key-vocabulary table (``APP_KEYS``,
+``MODELS_ROOT_KEYS``/``PROVIDER_KEYS``/``MODEL_KEYS``, ``AUDIT_*``): the same
+table supplies the required keys and the allowed set, so a missing key and an
+unknown key cannot disagree, and a key nothing reads is rejected instead of
+being stored and silently ignored.
+
+Cross-module API: the three ``validate_*_config`` functions, the key-vocabulary
+tables, the injected log-level vocabulary check, the cross-document stagger
+check, the audit-suite normalizer, ``parse_duration`` and the
+``TIME_RANGE_*`` constants (the loader resolves the same time-range facts the
+validator checks).
 """
 
 import math
 import re
 import unicodedata
+from typing import NamedTuple
 
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "mo": 2592000}
 _DURATION_RE = re.compile(r"^(\d+)\s*(s|m|h|d|w|mo)$", re.IGNORECASE)
@@ -39,6 +51,172 @@ _REQUIRED_SECTIONS = {
     "notifications", "color_thresholds", "scores", "time_ranges",
     "auto_archive",
 }
+
+
+# ── Key vocabularies ───────────────────────────────────────────────────────
+#
+# One table per document shape. Each validator reads its table for both the
+# presence check and the unknown-key rejection, so the required set and the
+# accepted set have exactly one owner. A key belongs here only when a runtime
+# consumer reads it; ``scripts/tests/test_config_validation.py`` probes the
+# models shape behaviourally (every allowed key must reach the registry or the
+# resolved provider config).
+
+
+class KeySpec(NamedTuple):
+    """Required and optional keys of one document shape."""
+
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+
+    @property
+    def allowed(self) -> frozenset[str]:
+        return frozenset(self.required) | frozenset(self.optional)
+
+
+# color_thresholds is keyed by these result-level metrics (stats.tier_idx /
+# find_critical_metrics read each one through ``c.color_thresholds``).
+COLOR_METRIC_KEYS = (
+    "uptime", "tps", "ttft", "stall_count", "raw_p99_itl_ms",
+    "raw_median_itl_ms", "raw_max_itl_ms", "effective_itl_tail_ratio",
+    "chunk_token_ratio", "burst_arrival_pct", "chunk_token_cv",
+)
+
+# Metadata keys models.build_model_registry() copies into a registry entry
+# (its ``_META_KEYS`` is this set intersected with MODEL_INFO_FIELDS).
+MODEL_METADATA_KEYS = (
+    "context_window", "output_context", "supports_cache", "supports_vision",
+    "supports_tools", "supports_structured_output", "input_price",
+    "output_price", "cache_price",
+)
+
+APP_KEYS: dict[str, KeySpec] = {
+    "root": KeySpec(tuple(sorted(_REQUIRED_SECTIONS))),
+    "app": KeySpec((
+        "name", "site_url", "vapid_email", "log_level", "static_url_prefix",
+        "description", "debug",
+    )),
+    "server": KeySpec(("max_connections", "http_connect_timeout", "http_pool_max")),
+    "testing": KeySpec((
+        "max_retries", "initial_delay", "retry_delay", "stream_activity_timeout",
+        "timeout", "max_event_bytes", "max_concurrent_tests", "benchmark",
+        "health_check", "probe",
+    )),
+    "testing.benchmark": KeySpec(
+        ("interval", "target_total_tokens", "min_tokens", "min_chunks", "stagger", "prompts"),
+        ("anthropic_thinking_budget",),
+    ),
+    "testing.benchmark.prompts": KeySpec(("suffix",)),
+    "testing.health_check": KeySpec(("enabled", "interval", "max_tokens", "prompts")),
+    "testing.probe": KeySpec(("enabled", "interval", "retry_backoff", "max_tokens")),
+    "metrics": KeySpec((
+        "retention_days", "archived_retention_days", "uptime_window",
+        "recent_history", "min_data_points_score", "min_data_points_trend",
+        "history_query_limit", "provider_fetch_ttl", "cleanup_interval",
+        "vacuum_freelist_pct", "write_batch_interval", "write_batch_max_buffer",
+        "write_batch_max_pending",
+    )),
+    "stalls": KeySpec((
+        "visible_threshold_ms", "hiccup_threshold_ms", "hiccup_multiplier",
+        "batching_log_threshold",
+    )),
+    "auto_archive": KeySpec(("enabled", "offline_duration")),
+    "websocket": KeySpec(("allowed_origins",)),
+    "notifications": KeySpec((
+        "enabled", "webhook_timeout", "push_ttl", "events", "in_app", "push",
+        "rate_limits", "degraded_tps_tier", "degraded_ttft_tier",
+        "metric_cooldown_seconds", "status_cooldown_seconds",
+        "cooldown_max_entries", "webhooks",
+    )),
+    "notifications.events": KeySpec((
+        "offline", "recovered", "degraded", "degraded_tps", "degraded_ttft",
+        "recovered_tps", "recovered_ttft", "provider_changed", "model_changed",
+    )),
+    "notifications.in_app": KeySpec((
+        "enabled", "toast_duration_ms", "history_size", "retention_days",
+        "api_response_cap",
+    )),
+    "notifications.push": KeySpec((
+        "max_per_client", "max_total", "retention_days", "dispatch_concurrency",
+        "dispatch_timeout",
+    )),
+    "notifications.rate_limits": KeySpec((
+        "prefs_per_minute", "push_test_per_minute", "subscribe_per_minute",
+        "validate_per_minute", "client_error_per_minute",
+    )),
+    # notifications.py reads url/name/secret/headers; filters and events are
+    # checked below against their own vocabularies.
+    "notifications.webhooks": KeySpec(
+        ("url",), ("name", "secret", "headers", "filters", "events"),
+    ),
+    "notifications.webhooks.filters": KeySpec((), ("providers", "models")),
+    "color_thresholds": KeySpec(("tiers", *COLOR_METRIC_KEYS)),
+    "color_thresholds.tiers": KeySpec(("label", "color")),
+    "color_thresholds.metric": KeySpec(("higher_is_better", "thresholds")),
+    "scores": KeySpec(("consistency", "speed", "reliability")),
+    "scores.section": KeySpec(("weights",)),
+    "scores.reliability": KeySpec(("availability_weight", "quality_weight")),
+    "time_ranges": KeySpec(
+        ("key", "label"),
+        ("seconds", *TIME_RANGE_DEFAULT_FLAGS.values()),
+    ),
+}
+
+# models.yaml. Provider keys are read by models._rebuild_provider_index /
+# get_provider_for (api_url, provider_url, api_key, headers, request_options,
+# concurrent_models), favicons (provider_url, models_url, model_info_url),
+# model_info (models_url, model_info_url), config (reset_epoch) and
+# build_model_registry (archived, auto_archive). Model keys are read by
+# build_model_registry (name, hf_id, api_url, request_options, archived,
+# auto_archive, MODEL_METADATA_KEYS), favicons (api_url) and config
+# (reset_epoch).
+MODELS_ROOT_KEYS = KeySpec(("providers",))
+PROVIDER_KEYS = KeySpec(
+    ("name", "api_url", "models"),
+    (
+        "api_key", "provider_url", "models_url", "model_info_url",
+        "concurrent_models", "headers", "request_options", "archived",
+        "auto_archive", "reset_epoch",
+    ),
+)
+MODEL_KEYS = KeySpec(
+    ("id",),
+    (
+        "name", "hf_id", "api_url", "request_options", "archived",
+        "auto_archive", "reset_epoch", *MODEL_METADATA_KEYS,
+    ),
+)
+
+# audits.yaml. normalize_audit_suites() reads the suite keys directly.
+AUDIT_ROOT_KEYS = KeySpec(("audit",))
+AUDIT_KEYS = KeySpec(("enabled", "interval"), ("suites",))
+AUDIT_SUITE_KEYS = KeySpec(
+    ("url", "enabled", "stream", "count"),
+    ("skip_reasoning", "reasoning_effort", "only"),
+)
+
+
+def _join_key(path: str, key) -> str:
+    return f"{path}.{key}" if path else str(key)
+
+
+def _key_error(prefix: str, path: str, key) -> ValueError:
+    return ValueError(f"{prefix} unknown key {_join_key(path, key)!r}")
+
+
+def _reject_unknown_keys(prefix: str, path: str, mapping: dict, spec: KeySpec) -> None:
+    allowed = spec.allowed
+    for key in mapping:
+        if key not in allowed:
+            raise _key_error(prefix, path, key)
+
+
+def _check_keys(prefix: str, path: str, mapping: dict, spec: KeySpec) -> None:
+    """Require ``spec.required`` and reject any key outside ``spec.allowed``."""
+    for key in spec.required:
+        if key not in mapping:
+            raise ValueError(f"{prefix} {_join_key(path, key)} is required")
+    _reject_unknown_keys(prefix, path, mapping, spec)
 
 
 def parse_duration(value: str | int, *, raise_on_invalid: bool = True) -> int | None:
@@ -88,11 +266,14 @@ def _validate_number(path: str, value, *, min_value: float | None = None, inclus
             raise ValueError(f"{prefix} {path} must be {op} {min_value:g} (got {value})")
 
 
-def _validate_int(path: str, value, *, min_value: int | None = None, prefix: str = "app.yaml:"):
+def _validate_int(path: str, value, *, min_value: int | None = None,
+                  max_value: int | None = None, prefix: str = "app.yaml:"):
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{prefix} {path} must be an integer")
     if min_value is not None and value < min_value:
         raise ValueError(f"{prefix} {path} must be >= {min_value} (got {value})")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{prefix} {path} must be <= {max_value} (got {value})")
 
 
 def _validate_string_list(path: str, value, *, min_len: int = 0, prefix: str = "app.yaml:"):
@@ -142,12 +323,20 @@ def _score_weight_keys(section_name: str) -> tuple[str, ...]:
 def validate_app_config(cfg: dict):
     """Validate app.yaml structure - key presence, value types, and ranges.
 
+    The accepted ``app.log_level`` vocabulary belongs to ``state``, not this
+    module, so the loader composes this structural check with
+    ``validate_log_level(level, state.CONSOLE_LOG_LEVELS)``. Keeping the
+    vocabulary out of the pure document validator avoids a second owner.
+
     Raises ValueError with a descriptive message on the first problem found.
     Called after loading so the app fails fast with a clear error.
     """
+    if not isinstance(cfg, dict):
+        raise ValueError(f"app.yaml: root must be a mapping (got {type(cfg).__name__})")
     missing = _REQUIRED_SECTIONS - set(cfg)
     if missing:
         raise ValueError(f"app.yaml: missing required sections: {', '.join(sorted(missing))}")
+    _reject_unknown_keys("app.yaml:", "", cfg, APP_KEYS["root"])
     for section in _REQUIRED_SECTIONS - {"time_ranges"}:
         _validate_mapping(section, cfg[section])
 
@@ -165,9 +354,8 @@ def validate_app_config(cfg: dict):
 
 
 def _validate_app_section(app: dict) -> None:
-    for key in ("name", "site_url", "vapid_email", "log_level", "static_url_prefix", "description", "debug"):
-        if key not in app:
-            raise ValueError(f"app.yaml: app.{key} is required")
+    _check_keys("app.yaml:", "app", app, APP_KEYS["app"])
+    for key in APP_KEYS["app"].required:
         if key in ("description", "static_url_prefix"):
             _validate_string(f"app.{key}", app[key], allow_empty=True)
         elif key == "debug":
@@ -176,35 +364,40 @@ def _validate_app_section(app: dict) -> None:
             _validate_string(f"app.{key}", app[key])
 
 
+def validate_log_level(level: str, log_levels: dict[str, int]) -> None:
+    """Validate ``app.log_level`` against the owner-supplied vocabulary.
+
+    ``log_levels`` is ``state.CONSOLE_LOG_LEVELS`` passed by the loader. The
+    mapping is injected instead of imported so this module stays free of a
+    backend ``state`` edge while still validating against the single owner.
+    """
+    _validate_string("app.log_level", level)
+    accepted = tuple(log_levels)
+    if level.lower() not in accepted:
+        raise ValueError(f"app.yaml: app.log_level must be one of {', '.join(accepted)} (got {level!r})")
+
+
 def _validate_testing_section(testing: dict) -> None:
-    for key in ("max_retries", "initial_delay", "retry_delay", "stream_activity_timeout", "timeout", "max_concurrent_tests"):
-        if key not in testing:
-            raise ValueError(f"app.yaml: testing.{key} is required")
+    # The retired audit sub-key keeps its dedicated message instead of being
+    # reported as a generic unknown key: it moved to audits.yaml.
+    if "audit" in testing:
+        raise ValueError("app.yaml: testing.audit is no longer supported - move audit config to audits.yaml")
+    _check_keys("app.yaml:", "testing", testing, APP_KEYS["testing"])
     _validate_int("testing.max_retries", testing["max_retries"], min_value=0)
     _validate_number("testing.initial_delay", testing["initial_delay"], min_value=0)
     _validate_number("testing.retry_delay", testing["retry_delay"], min_value=0)
     _validate_number("testing.stream_activity_timeout", testing["stream_activity_timeout"], min_value=0, inclusive=False)
     _validate_number("testing.timeout", testing["timeout"], min_value=10)
+    _validate_int("testing.max_event_bytes", testing["max_event_bytes"], min_value=1024)
     _validate_int("testing.max_concurrent_tests", testing["max_concurrent_tests"], min_value=1)
-    if "benchmark" not in testing:
-        raise ValueError("app.yaml: testing.benchmark is required")
-    if "health_check" not in testing:
-        raise ValueError("app.yaml: testing.health_check is required")
     _validate_benchmark_section(testing["benchmark"])
     _validate_health_check_section(testing["health_check"])
-    if "probe" not in testing:
-        raise ValueError("app.yaml: testing.probe is required")
     _validate_probe_section(testing["probe"])
-    audit = testing.get("audit")
-    if audit is not None:
-        raise ValueError("app.yaml: testing.audit is no longer supported - move audit config to audits.yaml")
 
 
 def _validate_benchmark_section(bench) -> None:
     _validate_mapping("testing.benchmark", bench)
-    for key in ("interval", "target_total_tokens", "min_tokens", "min_chunks", "stagger", "prompts"):
-        if key not in bench:
-            raise ValueError(f"app.yaml: testing.benchmark.{key} is required")
+    _check_keys("app.yaml:", "testing.benchmark", bench, APP_KEYS["testing.benchmark"])
     _validate_int("testing.benchmark.interval", bench["interval"], min_value=60)
     _validate_int("testing.benchmark.target_total_tokens", bench["target_total_tokens"], min_value=1)
     _validate_int("testing.benchmark.min_tokens", bench["min_tokens"], min_value=0)
@@ -215,16 +408,13 @@ def _validate_benchmark_section(bench) -> None:
         _validate_int("testing.benchmark.anthropic_thinking_budget", thinking_budget, min_value=0)
     prompts = bench["prompts"]
     _validate_mapping("testing.benchmark.prompts", prompts)
-    if "suffix" not in prompts:
-        raise ValueError("app.yaml: testing.benchmark.prompts.suffix is required")
+    _check_keys("app.yaml:", "testing.benchmark.prompts", prompts, APP_KEYS["testing.benchmark.prompts"])
     _validate_string("testing.benchmark.prompts.suffix", prompts["suffix"], allow_empty=True)
 
 
 def _validate_health_check_section(health) -> None:
     _validate_mapping("testing.health_check", health)
-    for key in ("enabled", "interval", "max_tokens", "prompts"):
-        if key not in health:
-            raise ValueError(f"app.yaml: testing.health_check.{key} is required")
+    _check_keys("app.yaml:", "testing.health_check", health, APP_KEYS["testing.health_check"])
     _validate_bool("testing.health_check.enabled", health["enabled"])
     _validate_int("testing.health_check.interval", health["interval"], min_value=1)
     _validate_int("testing.health_check.max_tokens", health["max_tokens"], min_value=1)
@@ -233,9 +423,7 @@ def _validate_health_check_section(health) -> None:
 
 def _validate_probe_section(probe) -> None:
     _validate_mapping("testing.probe", probe)
-    for key in ("enabled", "interval", "retry_backoff", "max_tokens"):
-        if key not in probe:
-            raise ValueError(f"app.yaml: testing.probe.{key} is required")
+    _check_keys("app.yaml:", "testing.probe", probe, APP_KEYS["testing.probe"])
     _validate_bool("testing.probe.enabled", probe["enabled"])
     _validate_int("testing.probe.interval", probe["interval"], min_value=60)
     _validate_int("testing.probe.retry_backoff", probe["retry_backoff"], min_value=1)
@@ -243,16 +431,13 @@ def _validate_probe_section(probe) -> None:
 
 
 def _validate_metrics_section(metrics: dict) -> None:
-    for key in (
-        "retention_days", "uptime_window", "recent_history", "min_data_points_score",
-        "min_data_points_trend", "history_query_limit", "provider_fetch_ttl",
-        "cleanup_interval",
-        "write_batch_interval", "write_batch_max_buffer", "write_batch_max_pending",
-        "archived_retention_days",
-    ):
-        if key not in metrics:
-            raise ValueError(f"app.yaml: metrics.{key} is required")
+    _check_keys("app.yaml:", "metrics", metrics, APP_KEYS["metrics"])
     _validate_int("metrics.retention_days", metrics["retention_days"], min_value=1)
+    # Reclamation trigger and per-pass bound: percent of page_count that may be
+    # free before cleanup runs incremental_vacuum, and the maximum fraction of
+    # the file one pass may reclaim. 0 disables reclamation outright.
+    _validate_int("metrics.vacuum_freelist_pct", metrics["vacuum_freelist_pct"],
+                  min_value=0, max_value=100)
     # Archived models are exempt from retention_days, so this is the only bound
     # on their rows. ``null`` is the sole opt-out (keep them forever); any other
     # value is a positive number of days. Zero/negative would delete the row the
@@ -281,51 +466,38 @@ def _validate_metrics_section(metrics: dict) -> None:
 
 
 def _validate_stalls_section(stalls: dict) -> None:
-    for key in ("visible_threshold_ms", "hiccup_threshold_ms", "hiccup_multiplier", "batching_log_threshold"):
-        if key not in stalls:
-            raise ValueError(f"app.yaml: stalls.{key} is required")
+    _check_keys("app.yaml:", "stalls", stalls, APP_KEYS["stalls"])
+    for key in APP_KEYS["stalls"].required:
         _validate_number(f"stalls.{key}", stalls[key], min_value=0, inclusive=False)
 
 
 def _validate_auto_archive_section(auto_archive: dict) -> None:
     _validate_mapping("auto_archive", auto_archive)
-    for key in ("enabled", "offline_duration"):
-        if key not in auto_archive:
-            raise ValueError(f"app.yaml: auto_archive.{key} is required")
+    _check_keys("app.yaml:", "auto_archive", auto_archive, APP_KEYS["auto_archive"])
     _validate_bool("auto_archive.enabled", auto_archive["enabled"])
     _validate_positive_duration("auto_archive.offline_duration", auto_archive["offline_duration"])
 
 
 def _validate_server_section(server: dict) -> None:
-    for key in ("max_connections", "http_connect_timeout", "http_pool_max"):
-        if key not in server:
-            raise ValueError(f"app.yaml: server.{key} is required")
+    _check_keys("app.yaml:", "server", server, APP_KEYS["server"])
     _validate_int("server.max_connections", server["max_connections"], min_value=1)
     _validate_number("server.http_connect_timeout", server["http_connect_timeout"], min_value=0, inclusive=False)
     _validate_int("server.http_pool_max", server["http_pool_max"], min_value=1)
 
 
 def _validate_websocket_section(websocket: dict) -> None:
-    if "allowed_origins" not in websocket:
-        raise ValueError("app.yaml: websocket.allowed_origins is required")
+    _check_keys("app.yaml:", "websocket", websocket, APP_KEYS["websocket"])
     _validate_string_list("websocket.allowed_origins", websocket["allowed_origins"])
 
 
 def _validate_notifications_section(notif: dict) -> None:
-    for key in ("enabled", "webhook_timeout", "push_ttl", "events", "in_app", "push", "rate_limits"):
-        if key not in notif:
-            raise ValueError(f"app.yaml: notifications.{key} is required")
+    _check_keys("app.yaml:", "notifications", notif, APP_KEYS["notifications"])
     _validate_bool("notifications.enabled", notif["enabled"])
     _validate_number("notifications.webhook_timeout", notif["webhook_timeout"], min_value=0, inclusive=False)
     _validate_int("notifications.push_ttl", notif["push_ttl"], min_value=0)
     _validate_notification_events(notif["events"])
     for key in ("degraded_tps_tier", "degraded_ttft_tier"):
-        if key not in notif:
-            raise ValueError(f"app.yaml: notifications.{key} is required")
         _validate_int(f"notifications.{key}", notif[key], min_value=0)
-    for key in ("metric_cooldown_seconds", "status_cooldown_seconds", "cooldown_max_entries"):
-        if key not in notif:
-            raise ValueError(f"app.yaml: notifications.{key} is required")
     _validate_int("notifications.metric_cooldown_seconds", notif["metric_cooldown_seconds"], min_value=0)
     _validate_int("notifications.cooldown_max_entries", notif["cooldown_max_entries"], min_value=1)
     _validate_int("notifications.status_cooldown_seconds", notif["status_cooldown_seconds"], min_value=0)
@@ -337,17 +509,14 @@ def _validate_notifications_section(notif: dict) -> None:
 
 def _validate_notification_events(events) -> None:
     _validate_mapping("notifications.events", events)
-    for key in ("offline", "recovered", "degraded", "degraded_tps", "degraded_ttft", "recovered_tps", "recovered_ttft", "provider_changed", "model_changed"):
-        if key not in events:
-            raise ValueError(f"app.yaml: notifications.events.{key} is required")
+    _check_keys("app.yaml:", "notifications.events", events, APP_KEYS["notifications.events"])
+    for key in APP_KEYS["notifications.events"].required:
         _validate_bool(f"notifications.events.{key}", events[key])
 
 
 def _validate_notification_in_app(in_app) -> None:
     _validate_mapping("notifications.in_app", in_app)
-    for key in ("enabled", "toast_duration_ms", "history_size", "retention_days", "api_response_cap"):
-        if key not in in_app:
-            raise ValueError(f"app.yaml: notifications.in_app.{key} is required")
+    _check_keys("app.yaml:", "notifications.in_app", in_app, APP_KEYS["notifications.in_app"])
     _validate_bool("notifications.in_app.enabled", in_app["enabled"])
     _validate_int("notifications.in_app.toast_duration_ms", in_app["toast_duration_ms"], min_value=0)
     _validate_int("notifications.in_app.history_size", in_app["history_size"], min_value=1)
@@ -357,9 +526,7 @@ def _validate_notification_in_app(in_app) -> None:
 
 def _validate_notification_push(push_limits) -> None:
     _validate_mapping("notifications.push", push_limits)
-    for key in ("max_per_client", "max_total", "retention_days", "dispatch_concurrency", "dispatch_timeout"):
-        if key not in push_limits:
-            raise ValueError(f"app.yaml: notifications.push.{key} is required")
+    _check_keys("app.yaml:", "notifications.push", push_limits, APP_KEYS["notifications.push"])
     _validate_int("notifications.push.max_per_client", push_limits["max_per_client"], min_value=1)
     _validate_int("notifications.push.max_total", push_limits["max_total"], min_value=1)
     _validate_int("notifications.push.retention_days", push_limits["retention_days"], min_value=1)
@@ -369,60 +536,81 @@ def _validate_notification_push(push_limits) -> None:
 
 def _validate_notification_rate_limits(rate_limits) -> None:
     _validate_mapping("notifications.rate_limits", rate_limits)
-    for key in ("prefs_per_minute", "push_test_per_minute", "subscribe_per_minute", "validate_per_minute", "client_error_per_minute"):
-        if key not in rate_limits:
-            raise ValueError(f"app.yaml: notifications.rate_limits.{key} is required")
+    _check_keys("app.yaml:", "notifications.rate_limits", rate_limits, APP_KEYS["notifications.rate_limits"])
+    for key in APP_KEYS["notifications.rate_limits"].required:
         _validate_int(f"notifications.rate_limits.{key}", rate_limits[key], min_value=1)
 
 
 def _validate_notification_webhooks(notif: dict) -> None:
-    if "webhooks" not in notif:
-        raise ValueError("app.yaml: notifications.webhooks is required")
     webhooks = notif["webhooks"]
     if not isinstance(webhooks, list):
         raise ValueError("app.yaml: notifications.webhooks must be a list")
     for idx, webhook in enumerate(webhooks):
-        _validate_mapping(f"notifications.webhooks[{idx}]", webhook)
-        if "url" not in webhook:
-            raise ValueError(f"app.yaml: notifications.webhooks[{idx}].url is required")
-        _validate_string(f"notifications.webhooks[{idx}].url", webhook["url"])
+        path = f"notifications.webhooks[{idx}]"
+        _validate_mapping(path, webhook)
+        _check_keys("app.yaml:", path, webhook, APP_KEYS["notifications.webhooks"])
+        _validate_string(f"{path}.url", webhook["url"])
         if "name" in webhook:
-            _validate_string(f"notifications.webhooks[{idx}].name", webhook["name"])
+            _validate_string(f"{path}.name", webhook["name"])
         if "secret" in webhook:
-            _validate_string(f"notifications.webhooks[{idx}].secret", webhook["secret"], allow_empty=True)
+            _validate_string(f"{path}.secret", webhook["secret"], allow_empty=True)
+        if "filters" in webhook:
+            _validate_webhook_filters(idx, webhook["filters"])
+        if "events" in webhook:
+            _validate_webhook_events(idx, webhook["events"])
+
+
+def _validate_webhook_filters(idx: int, filters) -> None:
+    path = f"notifications.webhooks[{idx}].filters"
+    _validate_mapping(path, filters)
+    _check_keys("app.yaml:", path, filters, APP_KEYS["notifications.webhooks.filters"])
+    for key in APP_KEYS["notifications.webhooks.filters"].optional:
+        if key in filters:
+            _validate_string_list(f"{path}.{key}", filters[key])
+
+
+def _validate_webhook_events(idx: int, events) -> None:
+    """Validate a per-webhook event toggle map against the notification vocabulary.
+
+    ``notifications._dispatch_webhooks`` looks each key up by the runtime event
+    type, so the accepted names are ``state.EVENT_LABELS`` - the same owner the
+    payload and the frontend labels use. The import is lazy for the same reason
+    ``_score_weight_keys`` imports ``stats`` lazily: this module stays free of a
+    load-time backend edge.
+    """
+    from backend.state import EVENT_LABELS
+
+    path = f"notifications.webhooks[{idx}].events"
+    _validate_mapping(path, events)
+    for event_type, enabled in events.items():
+        _validate_string(f"{path} key", event_type)
+        if event_type not in EVENT_LABELS:
+            raise _key_error("app.yaml:", path, event_type)
+        _validate_bool(f"{path}.{event_type}", enabled)
 
 
 def _validate_color_thresholds_section(color_thresholds: dict, notif: dict) -> None:
-    if "tiers" not in color_thresholds:
-        raise ValueError("app.yaml: color_thresholds.tiers is required")
+    _check_keys("app.yaml:", "color_thresholds", color_thresholds, APP_KEYS["color_thresholds"])
     tiers = color_thresholds["tiers"]
     if not isinstance(tiers, list) or len(tiers) < 2:
         raise ValueError("app.yaml: color_thresholds.tiers must contain at least 2 tiers")
     for idx, tier in enumerate(tiers):
-        _validate_mapping(f"color_thresholds.tiers[{idx}]", tier)
-        for key in ("label", "color"):
-            if key not in tier:
-                raise ValueError(f"app.yaml: color_thresholds.tiers[{idx}].{key} is required")
-            _validate_string(f"color_thresholds.tiers[{idx}].{key}", tier[key])
+        path = f"color_thresholds.tiers[{idx}]"
+        _validate_mapping(path, tier)
+        _check_keys("app.yaml:", path, tier, APP_KEYS["color_thresholds.tiers"])
+        for key in APP_KEYS["color_thresholds.tiers"].required:
+            _validate_string(f"{path}.{key}", tier[key])
     max_tier_idx = len(tiers) - 1
     if notif["degraded_tps_tier"] > max_tier_idx or notif["degraded_ttft_tier"] > max_tier_idx:
         raise ValueError(f"app.yaml: notification degraded tier indexes must be between 0 and {max_tier_idx}")
-    for metric in (
-        "uptime", "tps", "ttft", "stall_count", "raw_p99_itl_ms", "raw_median_itl_ms",
-        "raw_max_itl_ms", "effective_itl_tail_ratio", "chunk_token_ratio", "burst_arrival_pct",
-        "chunk_token_cv",
-    ):
+    for metric in COLOR_METRIC_KEYS:
         _validate_color_metric(metric, color_thresholds, len(tiers))
 
 
 def _validate_color_metric(metric: str, color_thresholds: dict, tier_count: int) -> None:
-    if metric not in color_thresholds:
-        raise ValueError(f"app.yaml: color_thresholds.{metric} is required")
     metric_cfg = color_thresholds[metric]
     _validate_mapping(f"color_thresholds.{metric}", metric_cfg)
-    for key in ("higher_is_better", "thresholds"):
-        if key not in metric_cfg:
-            raise ValueError(f"app.yaml: color_thresholds.{metric}.{key} is required")
+    _check_keys("app.yaml:", f"color_thresholds.{metric}", metric_cfg, APP_KEYS["color_thresholds.metric"])
     _validate_bool(f"color_thresholds.{metric}.higher_is_better", metric_cfg["higher_is_better"])
     thresholds = metric_cfg["thresholds"]
     if not isinstance(thresholds, list) or len(thresholds) != tier_count:
@@ -433,19 +621,15 @@ def _validate_color_metric(metric: str, color_thresholds: dict, tier_count: int)
 
 def _validate_scores_section(scores: dict) -> None:
     _validate_mapping("scores", scores)
+    _check_keys("app.yaml:", "scores", scores, APP_KEYS["scores"])
     for section_name in ("consistency", "speed"):
-        if section_name not in scores:
-            raise ValueError(f"app.yaml: scores.{section_name} is required")
         _validate_score_weights(section_name, scores[section_name])
-    if "reliability" not in scores:
-        raise ValueError("app.yaml: scores.reliability is required")
     _validate_reliability_weights(scores["reliability"])
 
 
 def _validate_score_weights(section_name: str, section) -> None:
     _validate_mapping(f"scores.{section_name}", section)
-    if "weights" not in section:
-        raise ValueError(f"app.yaml: scores.{section_name}.weights is required")
+    _check_keys("app.yaml:", f"scores.{section_name}", section, APP_KEYS["scores.section"])
     weights = section["weights"]
     _validate_mapping(f"scores.{section_name}.weights", weights)
     if not weights:
@@ -463,16 +647,31 @@ def _validate_score_weights(section_name: str, section) -> None:
     for key, weight in weights.items():
         _validate_string(f"scores.{section_name}.weights key", key)
         _validate_number(f"scores.{section_name}.weights.{key}", weight, min_value=0)
+    total = sum(weights.values())
+    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-9):
+        # ``repr`` keeps the actual float: ``:g`` printed a 2e-9 violation as
+        # "(got 1)", hiding the value the operator needs to correct.
+        raise ValueError(
+            f"app.yaml: scores.{section_name}.weights must sum to 1.0 "
+            f"(got {total!r})"
+        )
 
 
 def _validate_reliability_weights(reliability) -> None:
     _validate_mapping("scores.reliability", reliability)
-    for key in ("availability_weight", "quality_weight"):
-        if key not in reliability:
-            raise ValueError(f"app.yaml: scores.reliability.{key} is required")
+    _check_keys("app.yaml:", "scores.reliability", reliability, APP_KEYS["scores.reliability"])
+    for key in APP_KEYS["scores.reliability"].required:
         _validate_number(f"scores.reliability.{key}", reliability[key], min_value=0)
-    if reliability["availability_weight"] + reliability["quality_weight"] <= 0:
-        raise ValueError("app.yaml: scores.reliability weights must sum to more than 0")
+        if reliability[key] > 1:
+            raise ValueError(
+                f"app.yaml: scores.reliability.{key} must be <= 1 (got {reliability[key]})"
+            )
+    total = reliability["availability_weight"] + reliability["quality_weight"]
+    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError(
+            f"app.yaml: scores.reliability.availability_weight + quality_weight "
+            f"must sum to 1.0 (got {total!r})"
+        )
 
 
 def _validate_time_ranges_section(time_ranges) -> None:
@@ -484,9 +683,8 @@ def _validate_time_ranges_section(time_ranges) -> None:
     max_ranges = 0
     for idx, entry in enumerate(time_ranges):
         _validate_mapping(f"time_ranges[{idx}]", entry)
-        for key in ("key", "label"):
-            if key not in entry:
-                raise ValueError(f"app.yaml: time_ranges[{idx}].{key} is required")
+        _check_keys("app.yaml:", f"time_ranges[{idx}]", entry, APP_KEYS["time_ranges"])
+        for key in APP_KEYS["time_ranges"].required:
             _validate_string(f"time_ranges[{idx}].{key}", entry[key])
         if entry["key"] == TIME_RANGE_MAX_KEY:
             max_ranges += 1
@@ -515,6 +713,11 @@ def _validate_duration_range(idx: int, entry) -> None:
         )
     if "seconds" in entry and entry["seconds"] is not None:
         _validate_int(f"time_ranges[{idx}].seconds", entry["seconds"], min_value=1)
+        if entry["seconds"] != seconds:
+            raise ValueError(
+                f"app.yaml: time_ranges[{idx}].seconds must equal the duration in "
+                f"key {entry['key']!r} ({seconds}s, got {entry['seconds']})"
+            )
 
 
 def _validate_time_range_flags(idx: int, entry) -> None:
@@ -543,23 +746,26 @@ def validate_audits_config(doc) -> dict:
     present document must be a mapping; an empty document or an explicit
     ``audit:`` null means "not configured". Anything else must match the
     documented structure, and every failure is a ValueError naming the file,
-    the same contract app.yaml/models.yaml follow.
+    the same contract app.yaml/models.yaml follow. Audits are the one optional
+    document, so a ``None`` root (empty file) is "not configured" rather than a
+    type error.
     """
-    if not doc:
+    if doc is None:
         return {}
     if not isinstance(doc, dict):
-        raise ValueError("audits.yaml: root must be a mapping")
+        raise ValueError(f"audits.yaml: root must be a mapping (got {type(doc).__name__})")
+    if not doc:
+        return {}
     if "audit" not in doc:
         raise ValueError("audits.yaml: audit section is required when the file is not empty")
+    _reject_unknown_keys("audits.yaml:", "", doc, AUDIT_ROOT_KEYS)
     cfg = doc["audit"]
     if cfg is None:
         return {}
     _validate_mapping("audit", cfg, prefix="audits.yaml:")
     if not cfg:
         return {}
-    for key in ("enabled", "interval"):
-        if key not in cfg:
-            raise ValueError(f"audits.yaml: audit.{key} is required when audit config is present")
+    _check_keys("audits.yaml:", "audit", cfg, AUDIT_KEYS)
     _validate_bool("audits.audit.enabled", cfg["enabled"], prefix="audits.yaml:")
     _validate_int("audits.audit.interval", cfg["interval"], min_value=60, prefix="audits.yaml:")
     _validate_audit_suites(cfg)
@@ -590,10 +796,9 @@ def _validate_audit_suites(cfg: dict) -> None:
 
 
 def _validate_audit_suite(suite_name: str, suite_cfg) -> None:
-    _validate_mapping(f"audits.audit.suites.{suite_name}", suite_cfg, prefix="audits.yaml:")
-    for key in ("enabled", "stream", "count", "url"):
-        if key not in suite_cfg:
-            raise ValueError(f"audits.audit.suites.{suite_name}.{key} is required")
+    path = f"audits.audit.suites.{suite_name}"
+    _validate_mapping(path, suite_cfg, prefix="audits.yaml:")
+    _check_keys("audits.yaml:", path, suite_cfg, AUDIT_SUITE_KEYS)
     _validate_bool(f"audits.audit.suites.{suite_name}.enabled", suite_cfg["enabled"], prefix="audits.yaml:")
     _validate_bool(f"audits.audit.suites.{suite_name}.stream", suite_cfg["stream"], prefix="audits.yaml:")
     _validate_int(f"audits.audit.suites.{suite_name}.count", suite_cfg["count"], min_value=1, prefix="audits.yaml:")
@@ -727,8 +932,9 @@ def _validate_request_options(path: str, options) -> None:
 def validate_models_config(cfg: dict) -> None:
     """Validate models.yaml structure - provider/model field presence, types, and uniqueness."""
     if not isinstance(cfg, dict):
-        raise ValueError("models.yaml: root must be a mapping")
-    providers = cfg.get("providers")
+        raise ValueError(f"models.yaml: root must be a mapping (got {type(cfg).__name__})")
+    _check_keys("models.yaml:", "", cfg, MODELS_ROOT_KEYS)
+    providers = cfg["providers"]
     if not isinstance(providers, list):
         raise ValueError("models.yaml: providers must be a list")
     if not providers:
@@ -738,12 +944,40 @@ def validate_models_config(cfg: dict) -> None:
         _validate_provider_entry(idx, provider, seen_provider_names)
 
 
+def validate_benchmark_stagger(app_cfg: dict, models_cfg: dict) -> None:
+    """Reject a stagger interval that cannot give every model its 2.5 minutes.
+
+    Runs before ``backend.config`` mutates ``c`` or the registry, so a rejected
+    reload cannot serve the new cadence. Archived models still count.
+    """
+    bench = app_cfg["testing"]["benchmark"]
+    if not bench["stagger"]:
+        return
+    n_models = sum(len(provider.get("models", [])) for provider in models_cfg.get("providers", []))
+    if not n_models:
+        return
+    min_interval = n_models * 150
+    if bench["interval"] < min_interval:
+        raise ValueError(
+            f"app.yaml: testing.benchmark.interval ({bench['interval']}s) too short for stagger "
+            f"with {n_models} models - need >= {min_interval}s "
+            f"({n_models} models × 2.5 min each). "
+            f"Increase testing.benchmark.interval or disable stagger."
+        )
+
+
 def _validate_provider_entry(idx: int, provider, seen_provider_names: set[str]) -> None:
     _validate_mapping(f"models.providers[{idx}]", provider, prefix="models.yaml:")
+    _check_keys("models.yaml:", f"providers[{idx}]", provider, PROVIDER_KEYS)
     for key in ("name", "api_url"):
-        if key not in provider:
-            raise ValueError(f"models.yaml: providers[{idx}].{key} is required")
         _validate_string(f"models.providers[{idx}].{key}", provider[key], prefix="models.yaml:")
+    # ``bool("false")`` is True: models.build_model_registry archives on
+    # truthiness, and config.apply_reset_epochs compares ``is True``. Only a
+    # real YAML boolean can express the directive, so a quoted/1/0 value is
+    # rejected instead of silently flipped or dropped.
+    for flag in ("archived", "auto_archive", "reset_epoch"):
+        if flag in provider:
+            _validate_bool(f"providers[{idx}].{flag}", provider[flag], prefix="models.yaml:")
     p_name = provider["name"]
     _validate_provider_name(idx, p_name)
     if p_name in seen_provider_names:
@@ -765,7 +999,7 @@ def _validate_provider_entry(idx: int, provider, seen_provider_names: set[str]) 
             min_value=1,
             prefix="models.yaml:",
         )
-    models = provider.get("models")
+    models = provider["models"]
     if not isinstance(models, list) or not models:
         raise ValueError(f"models.yaml: providers[{idx}].models must be a non-empty list")
     seen_model_ids: set[str] = set()
@@ -774,9 +1008,9 @@ def _validate_provider_entry(idx: int, provider, seen_provider_names: set[str]) 
 
 
 def _validate_model_entry(idx: int, midx: int, model, provider_name: str, seen_model_ids: set[str]) -> None:
+    path = f"providers[{idx}].models[{midx}]"
     _validate_mapping(f"models.providers[{idx}].models[{midx}]", model, prefix="models.yaml:")
-    if "id" not in model:
-        raise ValueError(f"models.yaml: providers[{idx}].models[{midx}].id is required")
+    _check_keys("models.yaml:", path, model, MODEL_KEYS)
     _validate_string(f"models.providers[{idx}].models[{midx}].id", model["id"], prefix="models.yaml:")
     m_id = model["id"]
     if m_id in seen_model_ids:
@@ -784,6 +1018,9 @@ def _validate_model_entry(idx: int, midx: int, model, provider_name: str, seen_m
     seen_model_ids.add(m_id)
     if "name" in model:
         _validate_string(f"models.providers[{idx}].models[{midx}].name", model["name"], prefix="models.yaml:")
+    for flag in ("archived", "auto_archive", "reset_epoch"):
+        if flag in model:
+            _validate_bool(f"{path}.{flag}", model[flag], prefix="models.yaml:")
     if "request_options" in model:
         _validate_request_options(
             f"models.providers[{idx}].models[{midx}].request_options",

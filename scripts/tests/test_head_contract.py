@@ -17,10 +17,14 @@ spin.
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from fastapi.routing import APIRoute
+from starlette.routing import Mount
+from starlette.staticfiles import StaticFiles
 
 from backend import http_utils, push_routes, routes
 from backend.main import app
@@ -30,12 +34,15 @@ ROOT = Path(__file__).resolve().parents[2]
 MAIN_SOURCE = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
 
 # One representation, two methods: every header that describes the entity or
-# its transfer. `content-security-policy` is excluded because its nonce is
-# per-request by design.
+# its transfer. `content-security-policy` is included because HEAD must publish
+# the same policy; only the per-request nonce is erased before comparison
+# (`_representation`), so a policy change cannot hide behind the nonce.
 COMPARED_HEADERS = (
     "content-type", "etag", "vary", "cache-control",
     "content-encoding", "content-length",
 )
+_CSP_HEADER = "content-security-policy"
+_CSP_NONCE_RE = re.compile(r"'nonce-[^']*'")
 
 PUSH_OPERATIONS = (
     ("/api/push/subscribe", "post"),
@@ -55,7 +62,10 @@ async def _request(method, path, *, headers=None, content_length=None,
     """
     raw_path, _, query = path.partition("?")
     request_headers = [(b"host", b"testserver")]
-    for name, value in (headers or {}).items():
+    # A dict sends one field line; a sequence of pairs can repeat a field, which
+    # RFC 9110 permits and `If-None-Match` must join.
+    items = headers.items() if isinstance(headers, dict) else (headers or ())
+    for name, value in items:
         request_headers.append((name.lower().encode(), value.encode()))
     if content_length is not None:
         request_headers.append((b"content-length", str(content_length).encode()))
@@ -115,6 +125,30 @@ def _assert_head_is_content_free(head):
         assert body == b"", "a HEAD body frame carried content"
 
 
+def _representation(response):
+    """The headers one entity must publish identically for GET and HEAD."""
+    values = {name: response["headers"].get(name) for name in COMPARED_HEADERS}
+    policy = response["headers"].get(_CSP_HEADER)
+    values[_CSP_HEADER] = _CSP_NONCE_RE.sub("'nonce-*'", policy) if policy else None
+    return values
+
+
+def _representation_diffs(get, head):
+    left, right = _representation(get), _representation(head)
+    return [name for name in left if left[name] != right[name]]
+
+
+def _assert_same_representation(get, head, path=""):
+    """GET and HEAD agree on status and representation, and HEAD has no content."""
+    assert get["status"] == head["status"], (
+        f"{path}: GET {get['status']} HEAD {head['status']}")
+    diffs = _representation_diffs(get, head)
+    assert not diffs, (
+        f"{path}: header diffs {diffs}: "
+        f"GET {_representation(get)} HEAD {_representation(head)}")
+    _assert_head_is_content_free(head)
+
+
 @pytest.fixture
 def built_css(tmp_path, monkeypatch):
     """Point the CSS route at a real artifact; the deployment path may be absent."""
@@ -128,6 +162,10 @@ def built_css(tmp_path, monkeypatch):
 
 # ── Every GET surface answers HEAD with the GET representation ──────────────
 
+# One probe per GET-serving pattern in the built app; the coverage test below
+# fails until a new GET route is listed. The contract is parity, not success, so
+# a probe may legitimately answer non-200 in the test app (`/health` is 503
+# while the scheduler is idle, `/api/vapid-key` 503 until VAPID keys exist).
 MATRIX = (
     "/",
     "/sw.js",
@@ -135,6 +173,13 @@ MATRIX = (
     "/api/config",
     "/api/providers",
     "/api/model-info",
+    "/api/audit",
+    "/api/deploy-version",
+    "/api/notifications",
+    "/api/push/validate",
+    "/api/vapid-key",
+    "/health",
+    "/livez",
     "/frontend/js/app.js",
     "/frontend/manifest.json",
     "/frontend/tailwind.min.css",
@@ -142,22 +187,84 @@ MATRIX = (
     "/api/docs",
     "/api/openapi.json",
     "/api/redoc",
+    "/docs/oauth2-redirect",
 )
 
+# Only a pattern that cannot be requested literally needs a concrete probe: a
+# literal path is its own probe, so there is no second hand-kept list to drift.
+_PROBE_PATHS = {
+    # `{filepath:path}` names a module under frontend/js; any real module works.
+    "/frontend/js/{filepath:path}": "/frontend/js/app.js",
+    # A mount serves its whole subtree; probe an asset it actually holds.
+    "/frontend": "/frontend/icon-32.png",
+}
 
-def test_head_matches_get_on_every_get_surface(fresh_db, built_css):
+
+def _get_surface_probes() -> dict[str, str | None]:
+    """Map every GET-serving route pattern to the probe MATRIX must carry.
+
+    A ``Mount`` has no ``methods``; the only mount this app may add is a
+    static-file subtree, which serves GET/HEAD for every file under it. Any
+    other mount is reported as unmapped, so a new sub-application cannot slip
+    past the coverage gate without a decision about how to probe it.
+    """
+    probes: dict[str, str | None] = {}
+    for route in app.router.routes:
+        if isinstance(route, Mount):
+            probes[route.path] = (
+                _PROBE_PATHS.get(route.path)
+                if isinstance(route.app, StaticFiles) else None
+            )
+        elif "GET" in (getattr(route, "methods", None) or ()):
+            pattern = route.path
+            # A literal path is its own probe; a templated pattern must name a
+            # concrete request, or the probe would request the braces literally
+            # and compare two responses that never exercise the handler.
+            probes[pattern] = (
+                _PROBE_PATHS.get(pattern) if "{" in pattern else pattern
+            )
+    return probes
+
+
+def test_matrix_covers_every_get_route_in_the_app():
+    """Every GET pattern is exercised, and every probe names a real route.
+
+    The route set is derived from ``app.router.routes`` (never hand-kept), so a
+    new GET route fails this test until its probe is in MATRIX. The reverse
+    check rejects a stale or misspelled MATRIX entry, which would otherwise
+    compare two 404s and pass while testing nothing.
+    """
+    probes = _get_surface_probes()
+    listed = set(MATRIX)
+    exercised = {probe for probe in probes.values() if probe is not None}
+    unmapped = sorted(pattern for pattern, probe in probes.items() if probe is None)
+    missing = sorted(
+        f"{pattern} -> {probe}" for pattern, probe in probes.items()
+        if probe is not None and probe not in listed
+    )
+    stale = sorted(listed - exercised)
+    assert not unmapped, (
+        "no probe path for these GET patterns; add one to _PROBE_PATHS: "
+        + ", ".join(unmapped)
+    )
+    assert not missing, (
+        "GET route(s) serve HEAD with no MATRIX entry: " + "; ".join(missing)
+    )
+    assert not stale, (
+        "MATRIX probes that name no GET route pattern: " + ", ".join(stale)
+    )
+
+
+@pytest.mark.parametrize("path", MATRIX)
+def test_head_matches_get_on_every_get_surface(path, fresh_db, built_css):
     """HEAD == GET in status and representation headers, with zero content."""
-    problems = []
-    for path in MATRIX:
-        get, head = _pair(path)
-        diffs = [name for name in COMPARED_HEADERS
-                 if get["headers"].get(name) != head["headers"].get(name)]
-        if get["status"] != head["status"] or diffs or head["body"] != b"":
-            problems.append(
-                f"{path}: GET {get['status']}/{len(get['body'])}B "
-                f"HEAD {head['status']}/{len(head['body'])}B header-diffs={diffs}")
-        _assert_head_is_content_free(head)
-    assert not problems, "\n".join(problems)
+    get, head = _pair(path)
+    assert get["status"] == head["status"], (
+        f"{path}: GET {get['status']} HEAD {head['status']}")
+    diffs = _representation_diffs(get, head)
+    assert not diffs, (
+        f"{path}: GET {_representation(get)} HEAD {_representation(head)}")
+    _assert_head_is_content_free(head)
 
 
 def test_get_is_not_changed_by_the_head_owner(fresh_db, built_css):
@@ -178,9 +285,7 @@ def test_404_head_matches_get(fresh_db):
                  "/frontend/js/no-such-module.js"):
         get, head = _pair(path)
         assert get["status"] == head["status"] == 404, path
-        for name in COMPARED_HEADERS:
-            assert get["headers"].get(name) == head["headers"].get(name), (path, name)
-        assert head["body"] == b"", path
+        _assert_same_representation(get, head, path)
 
 
 def test_explicit_conditional_head_returns_the_get_status(fresh_db):
@@ -191,10 +296,128 @@ def test_explicit_conditional_head_returns_the_get_status(fresh_db):
         get_304 = _call("GET", path, headers={"If-None-Match": etag})
         head_304 = _call("HEAD", path, headers={"If-None-Match": etag})
         assert get_304["status"] == head_304["status"] == 304, path
-        for name in ("etag", "vary", "cache-control", "content-type"):
-            assert get_304["headers"].get(name) == head_304["headers"].get(name), (path, name)
-        assert head_304["body"] == b"", path
-        _assert_head_is_content_free(head_304)
+        assert get_304["body"] == b"", path
+        _assert_same_representation(get_304, head_304, path)
+
+
+# ── A parameterized route: HEAD mirrors every status, not just 200 ─────────
+
+
+@pytest.fixture
+def cached_model(fresh_db):
+    """A registered model with an empty cache entry, for single-model reads.
+
+    ``ensure_model`` only touches the in-memory cache: no provider request is
+    made, so the probe is deterministic and in-process.
+    """
+    import backend.state as st
+    from backend.metrics import ensure_model
+
+    key = st.model_registry[0]["id"]
+    previous = st.model_cache.get(key)
+    ensure_model(key)
+    try:
+        yield key
+    finally:
+        if previous is None:
+            st.model_cache.pop(key, None)
+        else:
+            st.model_cache[key] = previous
+
+
+def test_parameterized_route_head_mirrors_get_at_every_status(cached_model):
+    """One route, every outcome: HEAD keeps the status, headers, and no body.
+
+    ``type=history`` is the stable single-model representation: card/modal
+    compute ``range_start`` from wall-clock time, so two GETs (let alone GET and
+    HEAD) are not byte-identical and content-length parity cannot be asserted.
+    """
+    import backend.state as st
+
+    model = quote(cached_model, safe="")
+    cases = (
+        (f"/api/metrics?model={model}&type=history", 200),
+        ("/api/metrics?model=Missing::model", 404),
+        ("/api/metrics?buckets=0", 422),
+        ("/api/metrics?type=card", 400),
+        ("/api/push/validate?client_id=" + "x" * (st.MAX_CLIENT_ID_LEN + 1), 422),
+    )
+    for path, expected in cases:
+        get, head = _pair(path)
+        assert get["status"] == head["status"] == expected, path
+        _assert_same_representation(get, head, path)
+
+
+# ── Conditional GET: one predicate, every selector shape, both methods ─────
+
+
+CONDITIONAL_SURFACES = (
+    "/api/providers",          # etag_response (cached JSON)
+    "/frontend/js/app.js",     # etag_response (rewritten module)
+    "/frontend/icon-32.png",   # ConditionalStaticFiles mount
+)
+
+
+def test_conditional_head_matches_get_for_each_selector_shape(fresh_db):
+    """A repeated field line and ``*`` select the entity for HEAD exactly as GET."""
+    for path in CONDITIONAL_SURFACES:
+        first = _call("GET", path)
+        assert first["status"] == 200, path
+        etag = first["headers"]["etag"]
+        vectors = (
+            ("single", [("If-None-Match", etag)], 304),
+            ("weak", [("If-None-Match", f"W/{etag}")], 304),
+            ("repeated-match-second",
+             [("If-None-Match", '"deadbeef"'), ("If-None-Match", etag)], 304),
+            ("repeated-match-first",
+             [("If-None-Match", etag), ("If-None-Match", '"deadbeef"')], 304),
+            ("star", [("If-None-Match", "*")], 304),
+            ("non-match", [("If-None-Match", '"deadbeef"')], 200),
+        )
+        for label, headers, expected in vectors:
+            get = _call("GET", path, headers=headers)
+            head = _call("HEAD", path, headers=headers)
+            assert get["status"] == head["status"] == expected, (path, label)
+            if expected == 304:
+                assert get["body"] == b"", (path, label)
+            _assert_same_representation(get, head, f"{path} {label}")
+
+
+# ── Compression negotiation: HEAD mirrors the negotiated representation ────
+
+
+GZIP_SURFACES = (
+    "/api/metrics",        # pre-compressed cache path (gzip_body)
+    "/api/providers",      # shared etag_response + GZipMiddleware
+    "/api/config",         # shared etag_response + GZipMiddleware
+    "/frontend/js/app.js", # file-backed response compressed by middleware
+)
+
+
+def test_head_gzip_matches_get_and_q_zero_keeps_identity(fresh_db):
+    """HEAD carries the coding GET negotiated; ``gzip;q=0`` stays identity."""
+    for path in GZIP_SURFACES:
+        identity = _call("GET", path, headers={"Accept-Encoding": "identity"})
+        assert identity["status"] == 200, path
+        assert identity["headers"].get("content-encoding") is None, path
+        assert identity["headers"]["content-length"] == str(len(identity["body"])), path
+
+        gzip_get = _call("GET", path, headers={"Accept-Encoding": "gzip"})
+        gzip_head = _call("HEAD", path, headers={"Accept-Encoding": "gzip"})
+        assert gzip_get["status"] == gzip_head["status"] == 200, path
+        assert gzip_get["headers"].get("content-encoding") == "gzip", path
+        assert gzip_get["headers"]["content-length"] == str(len(gzip_get["body"])), path
+        assert gzip_get["headers"]["etag"] == identity["headers"]["etag"], path
+        _assert_same_representation(gzip_get, gzip_head, path)
+
+        declined_get = _call("GET", path, headers={"Accept-Encoding": "gzip;q=0"})
+        declined_head = _call("HEAD", path, headers={"Accept-Encoding": "gzip;q=0"})
+        assert declined_get["status"] == declined_head["status"] == 200, path
+        assert declined_get["headers"].get("content-encoding") is None, path
+        assert declined_get["headers"].get("content-length") == (
+            identity["headers"].get("content-length")), path
+        assert declined_get["headers"]["etag"] == identity["headers"]["etag"], path
+        _assert_same_representation(declined_get, declined_head, path)
 
 
 # ── 405 Allow: every sibling route, deterministic order ─────────────────────
@@ -213,9 +436,11 @@ def test_405_allow_is_the_union_of_sibling_routes():
     assert _allow("PATCH", "/api/push/subscribe")[0] == "DELETE, POST"
     assert _allow("GET", "/api/push/preferences")[0] == "PUT"
     assert _allow("GET", "/api/push/test")[0] == "POST"
-    allow, response = _allow("HEAD", "/api/push/subscribe")
-    assert allow == "DELETE, POST", "HEAD is rewritten to GET; the union still applies"
-    _assert_head_is_content_free(response)
+    get_allow, get_405 = _allow("GET", "/api/push/subscribe")
+    head_allow, head_405 = _allow("HEAD", "/api/push/subscribe")
+    assert head_allow == get_allow == "DELETE, POST", (
+        "HEAD is rewritten to GET; the union still applies")
+    _assert_same_representation(get_405, head_405, "405 /api/push/subscribe")
 
 
 def test_405_allow_reports_head_for_a_get_resource():
@@ -260,9 +485,7 @@ def test_head_413_and_503_keep_the_middleware_status_without_content(monkeypatch
         assert oversized["headers"]["content-type"].startswith("application/json")
     get_413 = response("GET", "/api/client-error", content_length=2 * 1024 * 1024)
     head_413 = response("HEAD", "/api/client-error", content_length=2 * 1024 * 1024)
-    for name in COMPARED_HEADERS:
-        assert get_413["headers"].get(name) == head_413["headers"].get(name), name
-    _assert_head_is_content_free(head_413)
+    _assert_same_representation(get_413, head_413, "413")
 
     import backend.state as st
 
@@ -270,9 +493,7 @@ def test_head_413_and_503_keep_the_middleware_status_without_content(monkeypatch
     get_503 = response("GET", "/health")
     head_503 = response("HEAD", "/health")
     assert get_503["status"] == head_503["status"] == 503
-    for name in COMPARED_HEADERS:
-        assert get_503["headers"].get(name) == head_503["headers"].get(name), name
-    _assert_head_is_content_free(head_503)
+    _assert_same_representation(get_503, head_503, "503")
     # The liveness exemption is independent of the method.
     assert response("HEAD", "/livez")["status"] == 200
 
@@ -294,9 +515,7 @@ def test_head_500_has_no_body_because_the_owner_is_outside_server_error():
     assert get["status"] == head["status"] == 500
     assert get["body"] == b'{"error":"Internal Server Error"}'
     assert get["raised"] is True and head["raised"] is True
-    for name in COMPARED_HEADERS:
-        assert get["headers"].get(name) == head["headers"].get(name), name
-    _assert_head_is_content_free(head)
+    _assert_same_representation(get, head, "500")
 
 
 # ── The shim itself ─────────────────────────────────────────────────────────

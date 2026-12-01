@@ -200,13 +200,16 @@ def test_prose_and_hex_are_not_class_candidates():
         "fill-current",        # multi-class BELL_STATE_CLASSES value
         "text-notif-offline",  # custom palette utility in the same map
         "w-2",                 # _DOT_SIZE object value
-        "p-2",                 # _baseWrapperCls via wrapperCls
-        "border-border-subtle",  # same declaration, second token
         "bg-surface-400",      # STATUS_DEFS `dot:` role value
     ],
 )
 def test_each_discovered_map_token_is_required_in_the_bundle(token):
-    """Omitting a token the old extractor could not see must fail the gate."""
+    """Omitting a token the old extractor could not see must fail the gate.
+
+    `p-2` and `border-border-subtle` are fabricated-source tokens (see
+    `test_extraction_uses_class_shapes_and_references_not_names`); keeping them
+    here would assert against real sources that no longer use them.
+    """
     checker = _checker()
     failures = checker.check_css_text(_complete_css(checker, omit={token}), source="synthetic")
     assert len(failures) == 1, failures
@@ -216,8 +219,7 @@ def test_each_discovered_map_token_is_required_in_the_bundle(token):
 def test_real_sources_expose_the_previously_blind_tokens():
     checker = _checker()
     used = checker.extract_used_classes()
-    for token in ("fill-current", "text-notif-offline", "w-2", "p-2",
-                  "border-border-subtle", "bg-surface-400"):
+    for token in ("fill-current", "text-notif-offline", "w-2", "bg-surface-400"):
         assert token in used, f"{token} is used in a class position but was not extracted"
 
 

@@ -59,6 +59,15 @@ ENV UVICORN_WS_PING_INTERVAL=30 UVICORN_WS_PING_TIMEOUT=90
 COPY requirements.txt requirements.lock ./
 RUN pip install --no-cache-dir --require-hashes -r /app/requirements.lock
 
+# Pre-seed the o200k_base encoding at build time. tiktoken fetches an uncached
+# encoding with no timeout, so a container that starts offline (or air-gapped)
+# would otherwise hang or fail at import. The env var is authoritative at
+# runtime; this image therefore never downloads the encoding.
+ENV TIKTOKEN_CACHE_DIR=/opt/tiktoken
+RUN mkdir -p /opt/tiktoken && chown appuser:appuser /opt/tiktoken \
+    && python -c "import tiktoken; tiktoken.get_encoding('o200k_base')" \
+    && test -n "$(ls -A /opt/tiktoken)"
+
 # Install Node.js production dependencies (only @syntheticlab/synbad)
 WORKDIR /opt
 COPY package.json package-lock.json ./
@@ -69,6 +78,16 @@ WORKDIR /app
 COPY backend/ backend/
 COPY frontend/ frontend/
 COPY --from=css-builder /tmp/frontend/tailwind.min.css /opt/frontend/tailwind.min.css
+
+# Release gate for the stale-CSS family (finding 43): a bundle that predates the
+# sources, or was built by a different Tailwind than package-lock.json resolves,
+# renders wrong and logs nothing at runtime. Fail the image build here instead,
+# using the artifact the css-builder stage just produced. The checker derives
+# ROOT from its own path (parents[2]) and reads the lock, index.html, js/, and
+# the two CSS sources from there, so it and both manifests live under /app.
+COPY package.json package-lock.json ./
+COPY scripts/util/check_built_css.py scripts/util/check_built_css.py
+RUN python3 scripts/util/check_built_css.py /opt/frontend/tailwind.min.css
 
 # The data dir must be writable by the runtime user before it is switched. Importing
 # backend.state creates the directory, so a bare `docker run` without a mount would
@@ -85,6 +104,22 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 USER appuser
 
 EXPOSE 8080
+
+# OCI provenance. The publish workflow and the no-push CI build override these
+# through buildx's `labels:` input, whose values are owned once by
+# scripts/util/docker_oci_labels.sh. A plain local build keeps these defaults;
+# an empty revision/version/source means "unknown", never an invented value.
+ARG OCI_TITLE="ModelWatcher"
+ARG OCI_DESCRIPTION="Real-time LLM API monitoring dashboard"
+ARG OCI_SOURCE=""
+ARG OCI_VERSION=""
+ARG OCI_REVISION=""
+LABEL org.opencontainers.image.title="${OCI_TITLE}" \
+      org.opencontainers.image.description="${OCI_DESCRIPTION}" \
+      org.opencontainers.image.source="${OCI_SOURCE}" \
+      org.opencontainers.image.version="${OCI_VERSION}" \
+      org.opencontainers.image.revision="${OCI_REVISION}"
+
 # Production: no --reload (config hot-reload handled by watchfiles on config dir).
 # `exec` makes uvicorn PID 1; without it `sh` stays PID 1, does not forward
 # SIGTERM, and Docker SIGKILLs the container after the 60 s stop grace, so the

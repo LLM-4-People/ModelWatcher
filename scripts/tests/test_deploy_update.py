@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -34,6 +37,8 @@ from _deploy_harness import (
 IMAGE = "ghcr.io/llm-4-people/modelwatcher:latest"
 DIGEST_A = f"{IMAGE}@sha256:aaa"
 DIGEST_B = f"{IMAGE}@sha256:bbb"
+DIGEST_C = f"{IMAGE}@sha256:ccc"
+OCI_REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 
 @pytest.fixture()
@@ -54,6 +59,30 @@ def _no_stop_up_tag(call_list: list[str]) -> bool:
     return not any(re.search(r" (stop|up|tag)( |$)", f" {c} ") for c in call_list)
 
 
+def _rollback_record(world) -> Path:
+    return Path(world["env"]["MW_STATE_FILE"] + ".rollback")
+
+
+def _marker_record(path: Path) -> Path:
+    return Path(str(path) + ".rollback")
+
+
+def _assert_marker_refused_before_docker(world, result, needle: str) -> None:
+    assert result.returncode == 2, result.stderr
+    assert needle in result.stderr
+    assert calls(world) == [], calls(world)
+    assert not any(" stop " in f" {c} " for c in calls(world))
+
+
+def _first_image_deploy(world, digest: str = DIGEST_A) -> str:
+    result = run_update(world, **_image(
+        FAKE_DIGEST=digest, FAKE_IMAGES=digest,
+        FAKE_CONTAINER_IMAGE=digest, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+    ))
+    assert result.returncode == 0, result.stderr
+    return marker(world).read_text().strip()
+
+
 @pytest.mark.parametrize("script", [UPDATE, INSTALL])
 def test_scripts_parse_and_are_strict(script: Path):
     result = subprocess.run(
@@ -71,9 +100,13 @@ def test_install_help_lists_the_contract():
     for flag in (
         "--compose-file", "--project", "--service", "--mode", "--interval",
         "--health-url", "--github-repo", "--no-ci-gate", "--no-first-run",
-        "--uninstall",
+        "--uninstall", "--schedule", "--log",
     ):
         assert flag in result.stdout
+    assert "systemd (default) or cron" in result.stdout
+    assert "no sudo" in result.stdout
+    assert "whole minutes" in result.stdout
+    assert "update.log" in result.stdout
 
 
 def test_update_requires_repo():
@@ -319,6 +352,161 @@ def test_lock_refuses_a_symlink_then_serializes_two_ticks(world):
     assert marker(world).exists()
 
 
+def test_marker_preflight_refuses_a_symlink_before_a_failing_deploy(world):
+    """A symlinked marker is refused before docker, not read into the record."""
+    victim = world["tmp"] / "marker-target.txt"
+    victim.write_text("TARGET-SECRET-LINE\n")
+    os.symlink(victim, marker(world))
+
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_CONTAINER_ID="container-prior",
+        FAKE_IMAGE_ID="sha256:0123456789abcdef", FAKE_UP_FAIL_TIMES="1",
+    ))
+
+    _assert_marker_refused_before_docker(
+        world, result, "refusing symlinked deploy marker"
+    )
+    assert marker(world).is_symlink()
+    assert victim.read_text() == "TARGET-SECRET-LINE\n"
+    assert "TARGET-SECRET-LINE" not in result.stdout + result.stderr
+    assert not _marker_record(marker(world)).exists()
+
+
+def test_marker_preflight_refuses_a_directory_before_any_docker(world):
+    marker(world).mkdir()
+    args = _image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_CONTAINER_ID="", FAKE_IMAGE_ID="",
+    )
+    result = run_update(world, **args)
+    _assert_marker_refused_before_docker(
+        world, result, "deploy marker path is not a regular file"
+    )
+    assert "modelwatcher-update: deployed " not in result.stdout
+    assert marker(world).is_dir()
+    assert list(marker(world).iterdir()) == []
+
+    # A second tick is refused identically: no repeat stop/start loop and no
+    # temp file moved inside the directory.
+    again = run_update(world, **args)
+    assert again.returncode == 2
+    assert calls(world) == []
+    assert list(marker(world).iterdir()) == []
+
+
+def test_marker_preflight_refuses_a_fifo_without_blocking(world):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo is required")
+    os.mkfifo(marker(world))
+    try:
+        result = subprocess.run(
+            ["bash", str(UPDATE)],
+            env=env(world, **_image(FAKE_DIGEST=DIGEST_A)),
+            text=True, capture_output=True, check=False, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the updater blocked on a FIFO deploy marker")
+    _assert_marker_refused_before_docker(
+        world, result, "deploy marker path is not a regular file"
+    )
+    assert stat.S_ISFIFO(marker(world).stat().st_mode)
+
+
+@pytest.mark.parametrize("kind", ["missing", "unwritable"])
+def test_marker_preflight_refuses_an_unusable_parent(world, kind):
+    if kind == "missing":
+        parent = world["tmp"] / "absent-marker-dir"
+        state = parent / "deployed"
+        needle = "deploy marker directory does not exist"
+        restore = None
+    else:
+        if not hasattr(os, "geteuid") or os.geteuid() == 0:
+            pytest.skip("root bypasses directory write permissions")
+        parent = world["tmp"] / "readonly-marker-dir"
+        parent.mkdir()
+        parent.chmod(0o555)
+        state = parent / "deployed"
+        needle = "deploy marker directory is not writable"
+        restore = parent
+    try:
+        result = run_update(
+            world,
+            **_image(FAKE_DIGEST=DIGEST_A, FAKE_CONTAINER_ID="", FAKE_IMAGE_ID=""),
+            MW_STATE_FILE=str(state),
+        )
+        _assert_marker_refused_before_docker(world, result, needle)
+        assert str(parent) in result.stderr
+        assert str(state) in result.stderr
+        assert not state.exists()
+        assert not _marker_record(state).exists()
+    finally:
+        if restore is not None:
+            restore.chmod(0o755)
+
+
+def _install_mv_logger(world) -> Path:
+    real_mv = shutil.which("mv")
+    assert real_mv, "mv is required"
+    log = world["tmp"] / "mv.log"
+    stub = world["tmp"] / "bin" / "mv"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+        f"exec {shlex.quote(real_mv)} \"$@\"\n"
+    )
+    stub.chmod(0o755)
+    return log
+
+
+def test_marker_preflight_happy_path_writes_and_moves_the_marker_once(world):
+    mv_log = _install_mv_logger(world)
+    args = _image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_CONTAINER_ID="", FAKE_IMAGE_ID="",
+    )
+    first = run_update(world, **args)
+    assert first.returncode == 0, first.stderr
+    assert marker(world).read_text().strip() == DIGEST_A
+    moves = [
+        line for line in mv_log.read_text().splitlines()
+        if line.split()[-1] == str(marker(world))
+    ]
+    assert len(moves) == 1, moves
+    assert not _marker_record(marker(world)).exists()
+    assert not list(marker(world).parent.glob(marker(world).name + ".*"))
+
+    # The unchanged tick takes the already-deployed path and does not rewrite it.
+    second = run_update(world, **args)
+    assert second.returncode == 0, second.stderr
+    assert "already deployed" in second.stdout
+    moves = [
+        line for line in mv_log.read_text().splitlines()
+        if line.split()[-1] == str(marker(world))
+    ]
+    assert len(moves) == 1, moves
+
+
+def test_marker_preflight_is_the_gate_before_the_first_stop(world):
+    """Negative control: the same deploy stops only once the marker path is valid."""
+    marker(world).mkdir()
+    args = _image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_CONTAINER_ID="", FAKE_IMAGE_ID="",
+    )
+    blocked = run_update(world, **args)
+    _assert_marker_refused_before_docker(
+        world, blocked, "deploy marker path is not a regular file"
+    )
+    assert not any(" stop " in f" {c} " for c in calls(world))
+
+    marker(world).rmdir()
+    allowed = run_update(world, **args)
+    assert allowed.returncode == 0, allowed.stderr
+    assert sum(1 for c in calls(world) if " stop " in f" {c} ") == 1
+    assert marker(world).read_text().strip() == DIGEST_A
+
+
 def test_default_paths_and_relative_repo_resolve_once(world):
     result = run_update(world, MW_LOCK_FILE="", MW_STATE_FILE="")
     assert result.returncode == 0, result.stderr
@@ -434,9 +622,67 @@ def test_image_mode_deploys_by_digest_and_restarts_only_on_change(world):
     calls_ = calls(world)[before:]
     assert sum(1 for c in calls_ if " stop " in f" {c} ") == 1
     assert sum(1 for c in calls_ if " up " in f" {c} ") == 1
-    assert "tag sha256:0123456789abcdef testproj-modelwatcher:rollback" in calls_
+    # A successful deploy needs no rollback tag: the target is captured and
+    # recorded, then the record is removed after the marker moves.
+    assert not any(" tag " in f" {c} " for c in calls_)
     assert marker(world).read_text().strip() == DIGEST_B
+    assert not _rollback_record(world).exists()
     assert calls(world, "git_log") == []
+
+
+def test_image_deploy_logs_the_oci_revision_once_from_the_identity_inspect(world):
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+        FAKE_REVISION=OCI_REVISION,
+    ))
+    assert result.returncode == 0, result.stderr
+    assert f"deployed {DIGEST_A} (image, revision {OCI_REVISION})" in result.stdout
+    inspects = [c for c in calls(world) if " image inspect " in f" {c} "]
+    assert len(inspects) == 1, inspects
+
+
+def test_image_rollback_logs_the_previous_images_revision(world):
+    assert run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_REVISION=OCI_REVISION,
+    )).returncode == 0
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        FAKE_REVISION=OCI_REVISION,
+    ))
+    assert result.returncode == 1
+    assert f"rolled back to {DIGEST_A} from {DIGEST_B}" in result.stderr
+    assert f"revision {OCI_REVISION}" in result.stderr
+
+
+def test_absent_oci_revision_label_is_reported_as_unknown(world):
+    first = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+        FAKE_REVISION="",
+    ))
+    assert first.returncode == 0, first.stderr
+    assert f"deployed {DIGEST_A} (image, revision unknown)" in first.stdout
+    second = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1", FAKE_REVISION="",
+    ))
+    assert second.returncode == 1
+    assert "revision unknown" in second.stderr
+
+
+def test_already_deployed_cleans_a_stale_rollback_record(world):
+    _first_image_deploy(world)
+    record = _rollback_record(world)
+    record.write_text("stale\n")
+    before = len(calls(world))
+    result = run_update(world, **_image(FAKE_DIGEST=DIGEST_A))
+    assert result.returncode == 0, result.stderr
+    assert "already deployed" in result.stdout
+    assert not record.exists()
+    assert _no_stop_up_tag(calls(world)[before:])
 
 
 def test_image_mode_requires_a_branchless_configuration(world):
@@ -486,9 +732,176 @@ def test_image_mode_failures_keep_the_old_marker(world):
     result = run_update(world, **_image(FAKE_DIGEST=DIGEST_B, FAKE_UP_FAIL_TIMES="1"))
     assert result.returncode == 1 and "start failed" in result.stderr
     calls_ = calls(world)[before:]
-    assert f"tag testproj-modelwatcher:rollback {IMAGE}" in calls_
+    assert f"image tag sha256:0123456789abcdef {IMAGE}" in calls_
     assert sum(1 for c in calls_ if " up " in f" {c} ") == 2
     assert marker(world).read_text().strip() == deployed
+
+
+def test_digest_pinned_start_failure_restores_the_previous_image(world):
+    """The probe's case: a digest reference cannot be retagged, so the restore
+    uses the captured image id under a one-run compose override."""
+    deployed = _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+    ))
+    assert result.returncode == 1
+    assert f"ERROR: start failed for {DIGEST_B}" in result.stderr
+    assert f"rolled back to {DIGEST_A} from {DIGEST_B}" in result.stderr
+    calls_ = calls(world)[before:]
+    assert [c for c in calls_ if " tag " in f" {c} "] == [
+        "image tag sha256:0123456789abcdef testproj-modelwatcher:rollback"
+    ]
+    ups = [c for c in calls_ if " up " in f" {c} "]
+    assert len(ups) == 2
+    assert "--force-recreate" not in ups[0]
+    assert "--force-recreate" in ups[1] and ".rollback.compose." in ups[1]
+    assert marker(world).read_text().strip() == deployed
+    record = _rollback_record(world).read_text()
+    assert "previous_image_id=sha256:0123456789abcdef" in record
+    assert f"previous_digest={DIGEST_A}" in record
+    assert f"new_digest={DIGEST_B}" in record
+    assert f"previously_deployed={DIGEST_A}" in record
+    assert list(_rollback_record(world).parent.glob("deployed.rollback.compose.*")) == []
+
+
+def test_tag_reference_start_failure_restores_the_compose_tag(world):
+    deployed = _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_UP_FAIL_TIMES="1",
+    ))
+    assert result.returncode == 1
+    assert "start failed" in result.stderr and "rolled back" in result.stderr
+    assert DIGEST_A in result.stderr and DIGEST_B in result.stderr
+    calls_ = calls(world)[before:]
+    assert f"image tag sha256:0123456789abcdef {IMAGE}" in calls_
+    ups = [c for c in calls_ if " up " in f" {c} "]
+    assert len(ups) == 2
+    assert "--force-recreate" not in ups[0]
+    assert "--force-recreate" in ups[1]
+    assert not any(".rollback.compose." in c for c in calls_)
+    assert marker(world).read_text().strip() == deployed
+
+
+def test_health_failure_restores_the_previous_image(world):
+    deployed = _first_image_deploy(world)
+    health_bin = world["tmp"] / "health-bin"
+    health_bin.mkdir()
+    count = world["tmp"] / "health.count"
+    curl_log = shlex.quote(str(world["curl_log"]))
+    count_path = shlex.quote(str(count))
+    curl = health_bin / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$*\" >> {curl_log}\n"
+        f"n=\"$(cat {count_path} 2>/dev/null || echo 0)\"\n"
+        "n=$((n + 1))\n"
+        f"printf '%s\\n' \"$n\" > {count_path}\n"
+        "[ \"$n\" -le 1 ] && exit 22\n"
+        "exit 0\n"
+    )
+    curl.chmod(0o755)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        MW_HEALTH_URL="http://health.test/livez",
+        PATH=f"{health_bin}:{world['env']['PATH']}",
+    ))
+    assert result.returncode == 1
+    assert "health check failed" in result.stderr
+    assert f"rolled back to {DIGEST_A} from {DIGEST_B}" in result.stderr
+    assert len(calls(world, "curl_log")) == 2
+    ups = [c for c in calls(world)[before:] if " up " in f" {c} "]
+    assert len(ups) == 2 and "--force-recreate" in ups[1]
+    assert marker(world).read_text().strip() == deployed
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_ups", "needle"),
+    [
+        ({"FAKE_UP_FAIL_TIMES": "99"}, 2, "could not recreate"),
+        ({"FAKE_UP_FAIL_TIMES": "1", "FAKE_DOCKER_FAIL_TAG": "1"}, 1,
+         "could not tag previous image"),
+    ],
+)
+def test_failed_rollback_names_both_digests_and_keeps_the_marker(
+    world, overrides, expected_ups, needle
+):
+    deployed = _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, **overrides,
+    ))
+    assert result.returncode == 1
+    assert needle in result.stderr
+    assert f"rollback to {DIGEST_A} failed for {DIGEST_B}" in result.stderr
+    assert sum(1 for c in calls(world)[before:] if " up " in f" {c} ") == expected_ups
+    assert marker(world).read_text().strip() == deployed
+    assert _rollback_record(world).exists()
+
+
+def test_image_mode_recovers_on_the_next_tick_after_a_rollback(world):
+    deployed = _first_image_deploy(world)
+    failed = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+    ))
+    assert failed.returncode == 1
+    assert marker(world).read_text().strip() == deployed
+    assert _rollback_record(world).exists()
+
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_C, FAKE_IMAGES=DIGEST_C,
+        FAKE_CONTAINER_IMAGE=DIGEST_A,
+    ))
+    assert result.returncode == 0, result.stderr
+    assert marker(world).read_text().strip() == DIGEST_C
+    assert not _rollback_record(world).exists()
+    assert sum(1 for c in calls(world)[before:] if " up " in f" {c} ") == 1
+
+
+def test_image_failure_without_a_previous_container_does_not_fake_a_rollback(world):
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+        FAKE_UP_FAIL_TIMES="1",
+    ))
+    assert result.returncode == 1
+    assert "no previous running image" in result.stdout
+    assert "no previous image is available" in result.stderr
+    assert not any(" tag " in f" {c} " for c in calls(world))
+    assert sum(1 for c in calls(world) if " up " in f" {c} ") == 1
+    assert not marker(world).exists() and not _rollback_record(world).exists()
+
+
+def test_image_dry_run_does_not_record_or_mutate(world):
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_CONTAINER_IMAGE=DIGEST_A, MW_DRY_RUN="1",
+    ))
+    assert result.returncode == 0, result.stderr
+    assert "dry-run complete" in result.stdout
+    assert "DRY-RUN: docker compose" in result.stdout
+    assert not marker(world).exists() and not _rollback_record(world).exists()
+    assert not any(" tag " in f" {c} " for c in calls(world))
+    assert not any(" stop " in f" {c} " for c in calls(world))
+    assert not any(" up " in f" {c} " for c in calls(world))
+
+
+def test_deploy_harness_never_reaches_a_real_docker_daemon(world):
+    fake = world["tmp"] / "bin" / "docker"
+    assert shutil.which("docker", path=world["env"]["PATH"]) == str(fake)
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+        DOCKER_HOST="unix:///nonexistent/modelwatcher-test.sock",
+    ))
+    assert result.returncode == 0, result.stderr
+    docker_calls = calls(world)
+    assert any(" pull " in f" {c} " for c in docker_calls)
+    assert any(" up " in f" {c} " for c in docker_calls)
+    assert "no previous running image" not in result.stderr
 
 
 # ---------------------------------------------------------------------------

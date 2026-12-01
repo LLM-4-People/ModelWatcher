@@ -560,6 +560,10 @@ def _seed_audited_model(monkeypatch, key=MODEL):
                              last_audit_result=dict(OLD_RESULT))
     monkeypatch.setattr(st, "model_cache", {key: entry})
     monkeypatch.setattr(st, "running_audit", set())
+    # _run_audit_managed() records a no-progress backoff through the config-owned
+    # interval. This module does not import backend.main, so seed the one field
+    # the audit schedule reads instead of depending on another test's import.
+    monkeypatch.setattr(st.c, "audit_interval", 3600, raising=False)
     return key, entry
 
 
@@ -1065,6 +1069,59 @@ def test_run_test_respects_reload_limits(reload_limits, monkeypatch):
 
 
 # ── Lifespan re-entry and shutdown isolation ─────────────────────────────
+
+
+def test_startup_aborts_when_the_registry_sync_fails(monkeypatch, caplog):
+    """A boot-time sync failure must not serve a registry SQLite disagrees with.
+
+    ``apply_db_changes()`` logs the cause and returns False. Startup adds the
+    decision only (one cause-free ERROR) and raises before any scheduler or
+    batcher task starts, so uvicorn exits nonzero instead of publishing
+    providers/models the durable store does not know about.
+    """
+    import backend.main as main
+
+    sync_results = []
+
+    async def fail_sync(result):
+        sync_results.append(result)
+        return False
+
+    monkeypatch.setattr(main, "reload_config", dict)
+    monkeypatch.setattr(main, "apply_db_changes", fail_sync)
+    monkeypatch.setattr(main.db, "init", lambda: None)
+    monkeypatch.setattr(
+        main.db, "reconcile_model_state",
+        lambda: pytest.fail("startup continued past the failed registry sync"),
+    )
+    monkeypatch.setattr(
+        st, "create_task",
+        lambda *a, **k: pytest.fail("a background task started before the sync gate"),
+    )
+    monkeypatch.setattr(
+        main.db, "WriteBatcher",
+        lambda *a, **k: pytest.fail("the write batcher started before the sync gate"),
+    )
+    monkeypatch.setattr(
+        sch, "BroadcastBatcher",
+        lambda *a, **k: pytest.fail("the broadcast batcher started before the sync gate"),
+    )
+    close_calls = []
+    monkeypatch.setattr(main.db, "close", lambda: close_calls.append(1))
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"), \
+            pytest.raises(SystemExit) as excinfo:
+        asyncio.run(main._startup())
+
+    assert str(excinfo.value) == "FATAL: database registry sync failed at startup"
+    assert [record.getMessage() for record in caplog.records
+            if record.levelno == logging.ERROR] == [
+        "FATAL: database registry sync failed at startup - refusing to serve a "
+        "registry that disagrees with SQLite",
+    ]
+    assert sync_results == [{}]
+    assert len(close_calls) <= 1, "the DB was closed more than once"
 
 
 def test_second_startup_after_shutdown_can_create_a_client_and_serve(monkeypatch):

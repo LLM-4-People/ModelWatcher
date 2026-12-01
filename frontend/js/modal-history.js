@@ -3,7 +3,7 @@
 // use different column sets (BENCH_COLS vs HEALTH_COLS).
 import { esc, plainText, setHTML, logError, logTag, withPreservedFocus, _localDateISO } from './utils.js';
 import { LS } from './state.js';
-import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtTps, fmtTail, fmtBatching, fmtMsCompact, STATUS_TEXT, recordErrorText, degradedDescHTML } from './format.js';
+import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtTps, fmtTail, fmtBatching, fmtMsCompact, STATUS_TEXT, recordErrorText, degradedDescHTML, metricLabel } from './format.js';
 import { registerTip } from './tooltips.js';
 import { fetchHistory, HISTORY_PAGE_SIZE } from './api.js';
 import { _updateHistRangeLabel, getHistSince, getHistUntil, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
@@ -22,16 +22,36 @@ let _loadingMore = false;
 let _loadMoreObserver = null;
 let _historyTab = 'benchmark';
 let _theadRO = null;
-let _okTipSeq = 0;
 const _collapsedDays = new Set();
 // Mobile accordion expansion is a render input, not DOM state: a live result
 // re-renders the accordion and used to collapse every open row. Keys are the
-// same identity `data-focus-key` uses (`row_id ?? timestamp`), and the set is
-// cleared per open/close so a fresh modal starts collapsed.
+// same identity `data-focus-key` uses (`row_id`, else the row's measurement
+// identity), and the set is cleared per open/close so a fresh modal starts
+// collapsed.
 const _expandedRows = new Set();
 let _openModelKey = null;
 
-export function _rowKey(h) { return String(h.row_id ?? h.timestamp ?? ''); }
+// One identity for a history row, derived only from the row itself. The
+// timestamp is the full-precision ISO value (or the epoch when a legacy row has
+// no timestamp); request_id discriminates rows sharing a timestamp; retry_attempt
+// and test_type discriminate retries. request_id/test_type are URI-encoded so a
+// provider-supplied separator cannot merge two identities, and the result is
+// attribute-safe (no quotes, spaces, or newlines). No counter, row position, or
+// page participates.
+export function _rowIdentity(h) {
+  const ts = h.timestamp ?? h.ts_epoch ?? '';
+  const rid = h.request_id == null ? '' : encodeURIComponent(String(h.request_id));
+  const retry = h.retry_attempt == null ? '' : String(h.retry_attempt);
+  const type = h.test_type == null ? '' : encodeURIComponent(String(h.test_type));
+  return `${ts}|${rid}|${retry}|${type}`;
+}
+
+// Focus keys keep the SQLite rowid when the server supplied one; cached/live
+// rows may not have it, and a bare timestamp can be shared by two rows, so the
+// fallback is the same measurement identity the OK tip uses.
+export function _rowKey(h) {
+  return h.row_id != null ? String(h.row_id) : _rowIdentity(h);
+}
 
 export function setOpenModelKey(key) { _openModelKey = key; _setOpenModelKey(key); }
 
@@ -54,7 +74,7 @@ function _okCell(h) {
 }
 
 function _okTipCell(h, symbol, tipContent, copyable) {
-  const id = `ok-${++_okTipSeq}`;
+  const id = `ok-${_rowIdentity(h)}`;
   const rid = h.request_id ? `<br><span class="text-text-muted">req: ${esc(h.request_id)}</span>` : '';
   const full = tipContent + rid;
   registerTip(id, full);
@@ -62,7 +82,7 @@ function _okTipCell(h, symbol, tipContent, copyable) {
   // A read-only status icon is not a tab stop. The reason travels as the cell's
   // text alternative instead, so assistive tech gets it without a focus stop
   // whose only content was a tooltip.
-  return `<span data-tip-id="${id}" role="img" aria-label="${esc(plainText(full))}"${copyAttr}>${symbol}</span>`;
+  return `<span data-tip-id="${esc(id)}" role="img" aria-label="${esc(plainText(full))}"${copyAttr}>${symbol}</span>`;
 }
 
 function _accMessageHTML(h) {
@@ -88,38 +108,38 @@ export const BENCH_COLS = [
     cell(h) { return h.timestamp ? new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'; },
   },
   {
-    id: 'ttft', label: 'TTFT', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
+    id: 'ttft', metric: 'ttft', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
     tdCls: h => ttftColor(h.ttft_ms),
     cell(h) { return fmtLatency(h.ttft_ms); },
   },
   {
-    id: 'tps', label: 'TPS', sort: 'tps', field: 'tps', tip: 'tps',
+    id: 'tps', metric: 'tps', sort: 'tps', field: 'tps', tip: 'tps',
     tdCls: h => tpsColor(h.tps),
     cell(h) { return fmtTps(h.tps); },
   },
   {
-    id: 'stalls', label: 'Stalls', sort: 'stalls', field: 'stall_count', tip: 'stall',
+    id: 'stalls', metric: 'stall_count', sort: 'stalls', field: 'stall_count', tip: 'stall',
     tdCls: h => stallColor(h.stall_count),
     cell(h) { return h.stall_count != null ? h.stall_count : '--'; },
   },
   {
-    id: 'p99', label: 'P99\u00a0ITL (raw)', sort: 'p99', field: 'raw_p99_itl_ms', tier2: true, tip: 'p99Itl',
+    id: 'p99', metric: 'raw_p99_itl_ms', sort: 'p99', field: 'raw_p99_itl_ms', tier2: true, tip: 'p99Itl',
     tdCls: h => p99ItlColor(h.raw_p99_itl_ms),
     cell(h) { return h.raw_p99_itl_ms != null ? fmtLatency(h.raw_p99_itl_ms) : '--'; },
   },
   {
-    id: 'batch', label: 'Batch', sort: 'batch', field: 'chunk_token_ratio', tier2: true, tip: 'batching',
+    id: 'batch', metric: 'chunk_token_ratio', sort: 'batch', field: 'chunk_token_ratio', tier2: true, tip: 'batching',
     tdCls: h => batchingColor(h.chunk_token_ratio),
     cell(h) { return fmtBatching(h.chunk_token_ratio); },
   },
   {
-    id: 'tail', label: 'Tail (eff.)', sort: 'tail', field: 'effective_itl_tail_ratio', tier2: true, tip: 'itlTailRatio',
+    id: 'tail', metric: 'effective_itl_tail_ratio', sort: 'tail', field: 'effective_itl_tail_ratio', tier2: true, tip: 'itlTailRatio',
     tdCls: h => tailColor(h.effective_itl_tail_ratio),
     cell(h) { return h.effective_itl_tail_ratio != null ? fmtTail(h.effective_itl_tail_ratio) : '--'; },
   },
 
   {
-    id: 'jitter', label: 'Jitter', tier2: true, tip: 'networkJitter',
+    id: 'jitter', metric: 'network_jitter_ms', tier2: true, tip: 'networkJitter',
     cell(h) { return h.network_jitter_ms != null ? fmtMsCompact(h.network_jitter_ms) : '--'; },
   },
 
@@ -138,7 +158,7 @@ export const HEALTH_COLS = [
     cell(h) { return h.timestamp ? new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'; },
   },
   {
-    id: 'ttft', label: 'TTFT', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
+    id: 'ttft', metric: 'ttft', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
     tdCls: h => ttftColor(h.ttft_ms),
     cell(h) { return fmtLatency(h.ttft_ms); },
   },
@@ -194,8 +214,13 @@ function _activeCols() {
 }
 function _colSpan() { return _activeCols().length; }
 
+// Column headers are metric labels: one owner (backend/state.py METRIC_LABELS
+// via /api/config). "Time" and "OK" are structural headers, not metrics.
+function _colLabel(c) { return c.metric ? metricLabel(c.metric) : c.label; }
+
 function _hdrHTML(c) {
   const cls = [];
+  const label = _colLabel(c);
   if (c.sort) cls.push('sortable');
   if (c.tip) cls.push('tip-label');
   if (c.sort) {
@@ -204,12 +229,12 @@ function _hdrHTML(c) {
     // header cell (that is where assistive tech reads it).
     const tip = c.tip ? ` data-tip="${c.tip}"` : '';
     const indicator = `<span class="sort-ind" aria-hidden="true">${_sortIndicator(c.sort)}</span>`;
-    return `<th class="${cls.join(' ')}" data-sort="${c.sort}" data-sort-label="${c.label.replace(/\u00a0/g, ' ')}" aria-sort="none"><button type="button" class="hist-sort-btn" data-focus-key="sort:${c.sort}"${tip}>${c.label}${indicator}</button></th>`;
+    return `<th class="${cls.join(' ')}" data-sort="${c.sort}" data-sort-label="${label.replace(/\u00a0/g, ' ')}" aria-sort="none"><button type="button" class="hist-sort-btn" data-focus-key="sort:${c.sort}"${tip}>${label}${indicator}</button></th>`;
   }
   // The header text is its own name; the tooltip is an enhancement, not a
   // reason to add a second tab stop beside the sortable columns' buttons.
   const tipAttr = c.tip ? ` data-tip="${c.tip}"` : '';
-  return `<th class="${cls.join(' ')}"${tipAttr}>${c.label}</th>`;
+  return `<th class="${cls.join(' ')}"${tipAttr}>${label}</th>`;
 }
 
 function _cellHTML(c, h) {
@@ -281,7 +306,7 @@ export function _accordionItems(history) {
       if (!val && c.id === 'error') return '';
       const dyn = c.tdCls ? c.tdCls(h) : '';
       const cls = dyn ? ` ${dyn}` : '';
-      const label = c.label.replace(/\u00a0/g, ' ');
+      const label = _colLabel(c).replace(/\u00a0/g, ' ');
       return `<div>${label} <span class="font-mono${cls}">${val}</span></div>`;
     }).join('');
     const msgHTML = _accMessageHTML(h);
@@ -713,7 +738,6 @@ export function resetHistoryState() {
   _loadingMore = false;
   _historyTab = 'benchmark';
   _tier2Visible = null;
-  _okTipSeq = 0;
   _collapsedDays.clear();
   _expandedRows.clear();
   _sortCol = 'time';

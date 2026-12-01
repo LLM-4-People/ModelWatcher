@@ -111,10 +111,23 @@ export function _calendarDayCellHTML(iso, day, { todayISO, minISO, isStart = fal
 }
 
 // ── Date popover placement (one pure rule, two viewports) ───────────────────
-// Desktop: a 268 px panel centred on its trigger, clamped in the viewport and
-// flipped above when needed. Compact: the CSS bottom sheet. Pure so the
-// placement matrix is testable without a DOM.
-export const _DATE_POPOVER_W = 268;
+// Desktop: a panel centred on its trigger, clamped in the viewport and flipped
+// above when needed. Compact: the CSS bottom sheet. Pure so the placement
+// matrix is testable without a DOM.
+//
+// The width is owned by `--date-popover-w` in index.html (`:root`), which the
+// popover's own `width:` rule also reads, so the placement math and the painted
+// box cannot drift. Read locally because this module stays importable without
+// the app's utility layer; the fallback applies only when the property is
+// absent, and the layout contract test keeps it equal to the CSS declaration.
+const _POPOVER_FALLBACK_W = 268;
+function _popoverWidth() {
+  if (typeof document === 'undefined' || !document.documentElement
+    || typeof getComputedStyle !== 'function') return _POPOVER_FALLBACK_W;
+  const px = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--date-popover-w'));
+  return Number.isFinite(px) && px > 0 ? px : _POPOVER_FALLBACK_W;
+}
+export const _DATE_POPOVER_W = _popoverWidth();
 const _DATE_POPOVER_PAD = 8;
 
 export function _datePopoverPlacement(anchorRect, viewport, mobile, popHeight = 0) {

@@ -18,13 +18,12 @@ import hashlib
 import os
 import threading
 import time
-from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 import orjson
 
 import backend.db_push as db_push
-from backend.security import MAX_LOG_URL_LEN, has_unsafe_text, single_line
+from backend.security import has_unsafe_text, scrub_urls, url_origin
 from backend.state import (
     VALID_PUSH_HOSTS,
     VALID_PUSH_SUFFIXES,
@@ -33,6 +32,7 @@ from backend.state import (
     c,
     log,
     log_error,
+    parse_instant,
     parse_model_key,
     push_available,
 )
@@ -49,12 +49,19 @@ _DEAD_HTTP_STATUSES = {410, 404, 403, 401}
 
 
 def is_dead_push_sub(exc: Exception) -> bool:
-    """Check if a push exception indicates a dead/expired subscription."""
+    """Check if a push exception indicates a dead/expired subscription.
+
+    When the push service answered, its HTTP status is the only evidence: the
+    dead statuses mean the subscription can never deliver again, and anything
+    else (500, 429, a timeout) is transient. Scanning the message as well let a
+    500/429 whose text happened to contain "missing keys" or "invalid p256dh"
+    delete a healthy subscription. Those key-material phrases are only
+    meaningful without a response - local validation of stored key material.
+    """
     resp = getattr(exc, 'response', None)
     if resp is not None:
         status = getattr(resp, 'status_code', None) or getattr(resp, 'status', None)
-        if status in _DEAD_HTTP_STATUSES:
-            return True
+        return status in _DEAD_HTTP_STATUSES
     msg = str(exc).lower()
     return bool(any(k in msg for k in ("invalid p256dh", "missing keys", "missing endpoint")))
 
@@ -86,28 +93,14 @@ def sub_hash(identifier) -> str:
 def ep_origin(endpoint) -> str:
     """Render scheme://host[:port] for one log line; never raises.
 
-    Only the origin identity is kept: userinfo (``user:pass@``) is a credential
-    and must not enter a log, an exception message, or a stored diagnostic, and
-    the client-supplied host can carry U+2028/VT/FF that would forge a second
-    record. Control/format characters are removed through ``single_line`` and
-    the result is bounded by ``MAX_LOG_URL_LEN``. A value that is not a URL -
-    including a malformed IPv6 authority such as ``https://[::1`` - returns a
-    stable placeholder instead of raising on the error path.
+    Delegates to ``security.url_origin``, the one origin renderer: only the
+    origin identity is kept, because userinfo (``user:pass@``) is a credential
+    and the path/query of a push endpoint is a bearer capability. A value that
+    is not a URL - including a malformed IPv6 authority such as
+    ``https://[::1`` - returns this module's stable placeholder instead of
+    raising on the error path.
     """
-    if not isinstance(endpoint, str) or not endpoint:
-        return _INVALID_ORIGIN
-    try:
-        parsed = urlparse(endpoint)
-        host = parsed.hostname
-        port = parsed.port
-    except (TypeError, ValueError):
-        return _INVALID_ORIGIN
-    if not parsed.scheme or not host:
-        return _INVALID_ORIGIN
-    authority = f"[{host}]" if ":" in host else host
-    if port is not None:
-        authority = f"{authority}:{port}"
-    return single_line(f"{parsed.scheme}://{authority}", MAX_LOG_URL_LEN) or _INVALID_ORIGIN
+    return url_origin(endpoint, _INVALID_ORIGIN)
 
 
 def remove_dead_sub(endpoint: str):
@@ -120,11 +113,17 @@ def log_push_error(endpoint: str, e: Exception, prefix: str = "Push failed"):
 
     Both the origin and the upstream body are external text: newlines and
     control characters are collapsed before the record is formatted, so a push
-    service cannot forge log lines.
+    service cannot forge log lines. URLs in the body are replaced by their
+    origin through ``security.scrub_urls``: a push endpoint's path/query is a
+    bearer capability, and an upstream error page or proxy diagnostic can echo
+    the request URL. Non-URL text stays readable for diagnosis.
     """
     resp = getattr(e, 'response', None)
     status = getattr(resp, 'status_code', '?') if resp else '?'
-    body = single_line((getattr(resp, 'text', '') or '')[:200]) if resp else ''
+    body = ''
+    if resp:
+        text = (getattr(resp, 'text', '') or '')[:200]
+        body = scrub_urls(text, 200)
     log.warning("%s for %s status=%s body=%s", prefix, ep_origin(endpoint), status, body)
 
 
@@ -378,11 +377,38 @@ def _tier_allows_notification(prefs: dict, event_type: str, degradation: dict | 
 
 _DEGRADED_METRIC_EVENTS = frozenset({"degraded_tps", "degraded_ttft", "recovered_tps", "recovered_ttft"})
 
-_RECOVERY_EVENT_MAP = {
-    "recovered_offline": "recovered_offline",
-    "recovered_degraded": "recovered_degraded",
+# One parent relation for split recovery events. Subscriber prefs and webhook
+# event filters both resolve through it: a `recovered: false` preference must
+# suppress every recovery variant that does not name its own toggle, and a
+# split key that is configured wins over the parent.
+RECOVERY_EVENT_PARENTS = {
+    "recovered_offline": "recovered",
+    "recovered_degraded": "recovered",
     "partially_recovered": "recovered_degraded",
 }
+_RECOVERY_EVENTS = frozenset(RECOVERY_EVENT_PARENTS) | {
+    "recovered", "recovered_tps", "recovered_ttft",
+}
+
+
+def event_toggle(settings: dict | None, event_type: str, default: bool = True) -> bool:
+    """Resolve one event toggle through the split -> parent chain.
+
+    The most specific configured key wins. An unconfigured split key inherits
+    its parent instead of defaulting to True, which is what let a webhook with
+    ``recovered: false`` still receive ``recovered_offline``,
+    ``recovered_degraded``, and ``partially_recovered``.
+    """
+    if not isinstance(settings, dict):
+        return default
+    key = event_type
+    seen = set()
+    while key and key not in seen:
+        if key in settings:
+            return bool(settings[key])
+        seen.add(key)
+        key = RECOVERY_EVENT_PARENTS.get(key)
+    return default
 
 
 def should_notify(prefs: dict | None, event_type: str, model_key: str, degradation: dict | None = None) -> bool:
@@ -401,18 +427,9 @@ def should_notify(prefs: dict | None, event_type: str, model_key: str, degradati
     if event_type in _DEGRADED_METRIC_EVENTS and not prefs.get("degraded", True):
         log.debug("should_notify=False: degraded parent gate event=%s model=%s", event_type, model_key)
         return False
-    mapped = _RECOVERY_EVENT_MAP.get(event_type)
-    if mapped:
-        pref_val = prefs.get(mapped)
-        if pref_val is None:
-            pref_val = prefs.get("recovered", True)
-        if not pref_val:
-            log.debug("should_notify=False: %s/recovered disabled event=%s model=%s", mapped, event_type, model_key)
-            return False
-    else:
-        if not prefs.get(event_type, True):
-            log.debug("should_notify=False: event_type=%s disabled model=%s", event_type, model_key)
-            return False
+    if not event_toggle(prefs, event_type):
+        log.debug("should_notify=False: event_type=%s disabled model=%s", event_type, model_key)
+        return False
     providers = prefs.get("providers", [])
     if not isinstance(providers, list):
         providers = []
@@ -422,17 +439,32 @@ def should_notify(prefs: dict | None, event_type: str, model_key: str, degradati
     if not _tier_allows_notification(prefs, event_type, degradation):
         log.debug("should_notify=False: tier filter event=%s model=%s", event_type, model_key)
         return False
-    if event_type in ("recovered", "recovered_offline", "recovered_degraded", "partially_recovered", "recovered_tps", "recovered_ttft"):
+    if event_type in _RECOVERY_EVENTS:
         degraded_since = (degradation or {}).get("degraded_since")
-        enabled_at = prefs.get("enabled_at")
-        if degraded_since and enabled_at:
-            try:
-                enabled_epoch = datetime.fromisoformat(enabled_at.replace("Z", "+00:00")).timestamp()
-                if enabled_epoch > degraded_since:
-                    log.debug("should_notify=False: recovery grounding enabled_at=%s > degraded_since=%s event=%s model=%s", enabled_at, degraded_since, event_type, model_key)
-                    return False
-            except (ValueError, TypeError):
-                log.debug("Recovery grounding: invalid enabled_at=%s for model=%s", enabled_at, model_key)
+        if degraded_since:
+            enabled_at = prefs.get("enabled_at")
+            if enabled_at:
+                try:
+                    enabled_epoch = parse_instant(enabled_at).timestamp()
+                except (ValueError, TypeError):
+                    log.debug("Recovery grounding: invalid enabled_at=%s for model=%s", enabled_at, model_key)
+                    enabled_epoch = None
+            else:
+                # No persisted anchor on this channel (a WebSocket connection
+                # has no subscriber row, so there is no created_at to fall back
+                # to). Ground at the observation instant only for a recovery
+                # the event confirms with a known previous tier; an
+                # unconfirmed recovery is already exempt from the subscriber
+                # tier gate, and two unknowns must not stack into a
+                # suppression the subscriber cannot account for.
+                enabled_epoch = (
+                    time.time()
+                    if (degradation or {}).get("prev_tier") is not None
+                    else None
+                )
+            if enabled_epoch is not None and enabled_epoch > degraded_since:
+                log.debug("should_notify=False: recovery grounding enabled_at=%s > degraded_since=%s event=%s model=%s", enabled_at, degraded_since, event_type, model_key)
+                return False
     return True
 
 
@@ -570,13 +602,7 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
     skipped = 0
     targets = []
     for sub in subs:
-        prefs = sub.get("prefs")
-        # Fall back to created_at when enabled_at is absent so recovery grounding still works.
-        if prefs and "enabled_at" not in prefs and sub.get("created_at"):
-            try:
-                prefs = {**prefs, "enabled_at": datetime.fromtimestamp(sub["created_at"], tz=UTC).isoformat()}
-            except (ValueError, TypeError, OSError):
-                log.debug("Recovery grounding: invalid created_at for fallback enabled_at")
+        prefs = db_push.prefs_with_grounding(sub.get("prefs"), sub.get("created_at"))
         if not should_notify(prefs, event_type, model_key, degradation):
             skipped += 1
             log.debug("Push skipped for %s: event=%s model=%s",

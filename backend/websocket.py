@@ -12,7 +12,7 @@ import orjson
 from fastapi import WebSocket, WebSocketDisconnect
 
 import backend.state as st
-from backend.security import single_line
+from backend.security import scrub_urls
 from backend.state import c, log, sanitize_prefs
 
 
@@ -151,7 +151,7 @@ async def websocket_endpoint(ws: WebSocket):
     origin = ws.headers.get("origin", "")
     if not is_allowed_origin(origin):
         st.log.warning("WS connection rejected - forbidden origin: %s",
-                       single_line(origin) or "none")
+                       scrub_urls(origin) or "none")
         await ws.accept()
         await ws.close(code=4403, reason="forbidden origin")
         return

@@ -1,15 +1,16 @@
 // Chart dataset builders, axis configuration, tooltip rendering, and bucket
 // transforms. Card charts normalize 0-1; modal charts use raw values with dual
 // Y-axes. Bucket transforms handle both dedup (shared) and legacy array formats.
-import { state, CC, LS } from './state.js';
+import { state, LS } from './state.js';
 import { esc, isTouchDevice, isMobileViewport, logWarn } from './utils.js';
 import { fmtMsCompactPlain, fmtScore, metricLabel, metricTitle, metricUnit, displayValue } from './format.js';
 import { showTip, hideTip } from './tooltips.js';
 import { chartColors as _chartColors } from './theme.js';
 import {
-  _hexToRgba, _ZONE_TIERS, _SCORE_THRESHOLDS,
+  _hexToRgba,
   normalizeCardValue, normalizeCardScore, metricHigherIsBetter,
 } from './chart-plugins.js';
+import { _lineColor, _endpointDotColor } from './chart-palette.js';
 
 
 export const _TIME_SCALE = {
@@ -20,45 +21,10 @@ export const _TIME_SCALE = {
 const _GRADIENT_ALPHA = 0.35;
 const _CARD_GRADIENT_ALPHA = 0.15;
 
-export const _LINE_COLORS = {
-  tps: CC.tps, ttft: CC.ttft, p99: CC.tails, batch: CC.batching, health: CC.batching,
-  cs: CC.scoreC, ss: CC.scoreS, rs: CC.scoreR,
-};
-
 export const _KEY_CFG_METRIC = {
   tps: 'tps', ttft: 'ttft', p99: 'raw_p99_itl_ms', batch: 'chunk_token_ratio',
   health: 'ttft', cs: '__scores', ss: '__scores', rs: '__scores',
 };
-
-function _tierHexForValue(cfgKey, value) {
-  if (value == null) return null;
-  const isScores = cfgKey === '__scores';
-  const cfg = isScores ? _SCORE_THRESHOLDS : state.colorThresholds?.[cfgKey];
-  const tiers = state.colorThresholds?.tiers;
-  if (!cfg?.thresholds || !tiers) return null;
-  const ts = cfg.thresholds;
-  const ge = cfg.higher_is_better;
-  let idx = -1;
-  for (let i = 0; i < ts.length; i++) {
-    if (ge ? value >= ts[i] : value < ts[i]) { idx = i; break; }
-  }
-  if (idx < 0) idx = ts.length - 1;
-  if (idx >= tiers.length) return null;
-  const tierCfg = _ZONE_TIERS[tiers[idx].color];
-  if (!tierCfg) return null;
-  const cc = _chartColors();
-  const hex = (cc[tierCfg.base] || '').trim();
-  return /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : null;
-}
-
-function _endpointDotColor(view, key, buckets) {
-  const mKey = key === 'health' ? 'ttft' : key;
-  const last = buckets.length - 1;
-  if (last < 0) return _LINE_COLORS[key] || CC.tps;
-  const value = buckets[last][mKey];
-  const cfgKey = _KEY_CFG_METRIC[key] || key;
-  return _tierHexForValue(cfgKey, value) || _LINE_COLORS[key] || CC.tps;
-}
 
 function _endpointArrays(data, dotColor) {
   const last = data.length - 1;
@@ -93,9 +59,9 @@ function _lineDS(key, buckets, opts) {
   const cfgKey = _KEY_CFG_METRIC[key] || key;
   const rawValues = buckets.map(b => b[mKey]);
   const data = dataOverride || (normalized ? normalizeCardSeries(rawValues, cfgKey) : rawValues);
-  const color = _LINE_COLORS[key] || CC.tps;
+  const color = _lineColor(key);
   const prScalar = typeof pointRadius === 'number' ? pointRadius : 0;
-  const dotColor = _endpointDotColor(view, key, buckets);
+  const dotColor = _endpointDotColor(key, cfgKey, buckets);
   const ep = _endpointArrays(data, dotColor);
   const wantGradient = gradient ?? true;
   const gradAlpha = full ? _GRADIENT_ALPHA : _CARD_GRADIENT_ALPHA;
@@ -103,6 +69,8 @@ function _lineDS(key, buckets, opts) {
     label: opts.label,
     _metricKey: opts.metricKey,
     _bucketKey: mKey,
+    _seriesKey: key,
+    _cfgKey: cfgKey,
     data,
     borderColor: color,
     backgroundColor: 'transparent',
@@ -119,7 +87,9 @@ function _lineDS(key, buckets, opts) {
     fill: wantGradient ? 'origin' : false,
     yAxisID,
     ...(spanGaps != null ? { spanGaps } : {}),
-    ...(wantGradient ? { _gradientColor: _hexToRgba(color, gradAlpha), _glow: true } : {}),
+    ...(wantGradient
+      ? { _gradientColor: _hexToRgba(color, gradAlpha), _gradientAlpha: gradAlpha, _glow: true }
+      : {}),
   };
 }
 
@@ -151,6 +121,7 @@ function _markerDS(buckets, type, yID, full) {
     data, borderColor: color, backgroundColor: color,
     pointRadius: radius, pointHoverRadius: 5, showLine: false, yAxisID: yID,
     _isMarker: true,
+    _markerKind: type,
     ...(pointStyle ? { pointStyle } : {}),
   };
 }
@@ -551,8 +522,8 @@ export function chartOptions(full, view, axisRanges, expanded, chartW, chartH) {
   const leftIsLog = isConsistency || isHealth;
   const rightIsLog = !isConsistency && !isHealth && !isScores;
   const cc = _chartColors();
-  const leftColor = isScores ? CC.scoreS : (isConsistency ? CC.tails : (isHealth ? CC.batching : CC.tps));
-  const rightColor = isConsistency ? CC.batching : CC.ttft;
+  const leftColor = isScores ? cc.scoreS : (isConsistency ? cc.tails : (isHealth ? cc.batching : cc.tps));
+  const rightColor = isConsistency ? cc.batching : cc.ttft;
   const leftRange = ranges.left || {};
   const rightRange = ranges.right || {};
 

@@ -1,10 +1,11 @@
 """Shared executable harness for the deploy updater/installer contract tests.
 
-The tests never touch the real Docker daemon or systemd: fake `docker`, `curl`,
-`git`, `sudo`, `id`, `getent`, `systemctl`, `journalctl` and `chown` stubs record
-argv and return scripted results. The git repository is a real temporary bare
-origin + clone, so fast-forward, divergence, dirty-tree, untracked-overwrite and
-retry paths execute for real. One world per test, nothing shared on disk.
+The tests never touch the real Docker daemon, systemd, or the user's crontab:
+fake `docker`, `curl`, `git`, `sudo`, `id`, `getent`, `systemctl`, `journalctl`,
+`chown`, and `crontab` stubs record argv and return scripted results. The git
+repository is a real temporary bare origin + clone, so fast-forward, divergence,
+dirty-tree, untracked-overwrite and retry paths execute for real. One world per
+test, nothing shared on disk.
 """
 
 from __future__ import annotations
@@ -22,6 +23,10 @@ ROOT = Path(__file__).resolve().parents[2]
 UPDATE = ROOT / "scripts" / "deploy" / "update.sh"
 INSTALL = ROOT / "scripts" / "deploy" / "install.sh"
 
+# The installer's production cron PATH, prepended with the fake-tool directory
+# so the cron-mode preflight exercises the same PATH the scheduled job gets.
+DEFAULT_CRON_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${DOCKER_LOG:-/dev/null}"
 case " $* " in
@@ -31,7 +36,13 @@ case " $* " in
   *" config --images "*) [ -n "${FAKE_IMAGES:-}" ] && printf '%s\n' "$FAKE_IMAGES"; exit 0 ;;
   *" images -q "*) [ -n "${FAKE_IMAGE_ID:-}" ] && printf '%s\n' "$FAKE_IMAGE_ID"; exit 0 ;;
   *" ps -q "*) [ -n "${FAKE_CONTAINER_ID:-}" ] && printf '%s\n' "$FAKE_CONTAINER_ID"; exit 0 ;;
-  *" image inspect "*) printf '%s\n' "${FAKE_DIGEST-sha256:digest-a}"; exit 0 ;;
+  *" image inspect "*)
+    case " $* " in
+      *"org.opencontainers.image.revision"*)
+        printf '%s|%s\n' "${FAKE_DIGEST-sha256:digest-a}" "${FAKE_REVISION-}" ;;
+      *) printf '%s\n' "${FAKE_DIGEST-sha256:digest-a}" ;;
+    esac
+    exit 0 ;;
   *" inspect "*)
     [ "${FAKE_INSPECT_FAIL:-0}" = 1 ] && exit 1
     [ -n "${FAKE_CONTAINER_IMAGE:-}" ] && printf '%s\n' "$FAKE_CONTAINER_IMAGE"; exit 0 ;;
@@ -87,6 +98,10 @@ if [ "${FAKE_ENV_UNREADABLE:-0}" = 1 ]; then
 fi
 exec "$@"
 """
+FAKE_TEST = """#!/bin/sh
+if [ "${FAKE_ENV_UNREADABLE:-0}" = 1 ] && [ "$1" = "-r" ]; then exit 1; fi
+exec /usr/bin/test "$@"
+"""
 FAKE_SYSTEMCTL = """#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${SYSTEMCTL_LOG:-/dev/null}"
 exit 0
@@ -108,6 +123,52 @@ case " $* " in
   *" ls-remote "*) [ -n "${FAKE_GIT_SLEEP:-}" ] && exec sleep "$FAKE_GIT_SLEEP" ;;
 esac
 exec __REAL_GIT__ "$@"
+"""
+
+# A crontab that behaves like Vixie cron's CLI: `-l` prints the current table
+# (or the standard "no crontab" diagnostic) and `-` replaces it from stdin.
+FAKE_CRONTAB = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${CRONTAB_LOG:-/dev/null}"
+table="${FAKE_CRONTAB_FILE:?FAKE_CRONTAB_FILE is not set}"
+case "${1:-}" in
+  -l)
+    if [ -f "$table" ]; then
+      cat "$table"
+    else
+      printf 'no crontab for %s\n' "$(id -un)" >&2
+      exit 1
+    fi
+    ;;
+  -)
+    cat > "$table"
+    ;;
+  *)
+    printf 'crontab: unsupported arguments: %s\n' "$*" >&2
+    exit 2
+    ;;
+esac
+"""
+
+# Stand-in for the real update cycle when a test only needs to observe the
+# environment a scheduler passes. It never calls docker, git, or systemctl.
+FAKE_UPDATE = r"""#!/usr/bin/env bash
+{
+  printf 'MW_REPO=%s\n' "${MW_REPO-}"
+  printf 'MW_COMPOSE_FILE=%s\n' "${MW_COMPOSE_FILE-}"
+  printf 'MW_PROJECT=%s\n' "${MW_PROJECT-}"
+  printf 'MW_SERVICE=%s\n' "${MW_SERVICE-}"
+  printf 'MW_MODE=%s\n' "${MW_MODE-}"
+  printf 'MW_BRANCH=%s\n' "${MW_BRANCH-}"
+  printf 'MW_HEALTH_URL=%s\n' "${MW_HEALTH_URL-}"
+  printf 'MW_REQUIRE_CI=%s\n' "${MW_REQUIRE_CI-}"
+  printf 'MW_GITHUB_REPO=%s\n' "${MW_GITHUB_REPO-}"
+  printf 'MW_LOCK_FILE=%s\n' "${MW_LOCK_FILE-}"
+  printf 'MW_STATE_FILE=%s\n' "${MW_STATE_FILE-}"
+  printf 'PATH=%s\n' "${PATH-}"
+} > "${FAKE_UPDATE_ENV_LOG:?FAKE_UPDATE_ENV_LOG is not set}"
+printf 'fake update ran\n'
+[ "${FAKE_UPDATE_FAIL:-0}" = 1 ] && exit 1
+exit 0
 """
 
 
@@ -150,7 +211,8 @@ def make_world(tmp_path: Path) -> dict:
     for name, body in {
         "docker": FAKE_DOCKER, "curl": FAKE_CURL, "id": FAKE_ID,
         "getent": FAKE_GETENT, "sudo": FAKE_SUDO, "systemctl": FAKE_SYSTEMCTL,
-        "journalctl": FAKE_JOURNALCTL, "chown": FAKE_CHOWN,
+        "journalctl": FAKE_JOURNALCTL, "chown": FAKE_CHOWN, "crontab": FAKE_CRONTAB,
+        "test": FAKE_TEST,
         "git": FAKE_GIT.replace("__REAL_GIT__", shutil.which("git") or "/usr/bin/git"),
     }.items():
         _stub(bindir / name, body)
@@ -174,6 +236,10 @@ def make_world(tmp_path: Path) -> dict:
             "CHOWN_LOG": str(tmp_path / "chown.log"),
             "GIT_LOG": str(tmp_path / "git.log"),
             "GIT_ENV_LOG": str(tmp_path / "git-env.log"),
+            "CRONTAB_LOG": str(tmp_path / "crontab.log"),
+            "FAKE_CRONTAB_FILE": str(tmp_path / "crontab.txt"),
+            "FAKE_UPDATE_ENV_LOG": str(tmp_path / "update-env.log"),
+            "MW_CRON_PATH": f"{bindir}:{DEFAULT_CRON_PATH}",
             "MW_REPO": str(repo), "MW_COMPOSE_FILE": str(compose),
             "MW_PROJECT": "testproj", "MW_SERVICE": "modelwatcher",
             "MW_BRANCH": "main", "MW_HEALTH_URL": "",
@@ -185,6 +251,7 @@ def make_world(tmp_path: Path) -> dict:
             "FAKE_CONTAINER_ID": "container123",
             "FAKE_CONTAINER_IMAGE": "testproj-modelwatcher",
             "FAKE_IMAGES": "sidecar-image\ntestproj-modelwatcher",
+            "FAKE_REVISION": "1111111111111111111111111111111111111111",
             "FAKE_UP_COUNT": str(tmp_path / "up.count"),
         }
     )
@@ -255,6 +322,52 @@ def install(world, *args, _timeout=None, **overrides):
         env=env(world, **overrides), text=True, capture_output=True,
         check=False, timeout=_timeout,
     )
+
+
+def install_cron(world, *args, _timeout=None, **overrides):
+    """Run the installer in no-sudo cron mode as this test process's user."""
+    merged = env(world, **overrides)
+    merged.setdefault("FAKE_UID", "1000")
+    if "HOME" not in overrides:
+        home = world["tmp"] / "home"
+        home.mkdir(exist_ok=True)
+        merged["HOME"] = str(home)
+    if "XDG_STATE_HOME" not in overrides:
+        merged["XDG_STATE_HOME"] = str(world["tmp"] / "state")
+    return subprocess.run(
+        [
+            "bash", str(world["repo"] / "scripts" / "deploy" / "install.sh"),
+            "--repo", str(world["repo"]), "--compose-file", str(world["compose"]),
+            "--project", "testproj", "--service", "modelwatcher",
+            "--health-url", "none", "--schedule", "cron", *args,
+        ],
+        env=merged, text=True, capture_output=True,
+        check=False, timeout=_timeout,
+    )
+
+
+def record_update(world) -> Path:
+    """Replace the repo's update.sh with an env recorder (never runs docker)."""
+    path = world["repo"] / "scripts" / "deploy" / "update.sh"
+    path.write_text(FAKE_UPDATE)
+    path.chmod(0o755)
+    return path
+
+
+def crontab_lines(world) -> list[str]:
+    path = Path(world["env"]["FAKE_CRONTAB_FILE"])
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def recorded_update_env(world) -> dict[str, str]:
+    path = Path(world["env"]["FAKE_UPDATE_ENV_LOG"])
+    if not path.exists():
+        return {}
+    values: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        name, _, value = line.partition("=")
+        values[name] = value
+    return values
 
 
 def ilog(world, name: str) -> list[str]:

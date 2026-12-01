@@ -92,6 +92,10 @@ def safe_url(url: object) -> str:
     controls, so the surviving path can still carry ESC, BEL, U+2028, or a
     bidi override; the rendered value therefore passes through the shared
     single-line rule and is bounded by ``MAX_LOG_URL_LEN``.
+
+    The path is kept on purpose: it identifies the provider endpoint. When the
+    path itself is a credential (a webhook URL, a push endpoint), use
+    ``url_origin`` instead.
     """
     if not isinstance(url, str) or not url:
         return ""
@@ -106,6 +110,86 @@ def safe_url(url: object) -> str:
     else:
         rendered = path or url.split("?", 1)[0].split("#", 1)[0]
     return single_line(rendered, MAX_LOG_URL_LEN)
+
+
+def url_origin(value: object, placeholder: str = "<invalid url>") -> str:
+    """Render only ``scheme://host[:port]`` of a URL for one log line; never raises.
+
+    A webhook URL's path is a bearer token (Slack and Discord put the secret
+    there) and a push endpoint can carry one in its path or query, so neither
+    may reach a log, an exception message, or a stored diagnostic. This is the
+    one origin renderer: ``push_service.ep_origin`` and
+    ``notifications.send_webhook`` both use it, so the rule has one owner
+    (``safe_url`` is the other renderer, and keeps the path on purpose).
+
+    Userinfo, path, query, and fragment are dropped; the value is parsed once,
+    stripped of Cc/Cf/Cs/Zl/Zp through ``single_line``, bounded by
+    ``MAX_LOG_URL_LEN``, and a non-string, a malformed authority
+    (``https://[::1``), a missing scheme/host, or a host that becomes empty
+    after single-lining (an all-Cc/Cf/Zl/Zp authority) returns ``placeholder``
+    instead of raising on an error path. The host is validated **before** the
+    port is appended, so a port can never survive without its host
+    (``https://:8443`` used to render an authority that names no endpoint).
+    """
+    if not isinstance(value, str) or not value:
+        return placeholder
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+        port = parts.port
+    except (TypeError, ValueError):
+        return placeholder
+    if not parts.scheme or not host:
+        return placeholder
+    # ``single_line`` is also the host validator: an authority made only of the
+    # characters it removes would otherwise render a scheme-only ``https://``
+    # (or ``https://:8443``) with no endpoint identity.
+    host = single_line(host, MAX_LOG_URL_LEN)
+    if not host.strip():
+        return placeholder
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority = f"{authority}:{port}"
+    return single_line(f"{parts.scheme}://{authority}", MAX_LOG_URL_LEN) or placeholder
+
+
+# An http(s) URL inside free text (an exception message or an upstream body).
+# Space, line breaks, quotes, angle brackets, and backticks end the run because
+# that is how a log line or a quoted error delimits one. Tabs and other control
+# characters are consumed *inside* the run on purpose: splitting there would
+# leave the tail of the path after the control character in the record.
+_URL_IN_TEXT_RE = re.compile(r"https?://[^ \r\n\"'<>`]+", re.IGNORECASE)
+# Punctuation that commonly follows a URL in prose or a log line. It is peeled
+# off before rendering and re-appended, so the origin replaces the URL and the
+# surrounding sentence is not silently shortened.
+_URL_TRAILING_PUNCT = ".,;:!?)]}"
+
+
+def scrub_urls(text: object, limit: int = MAX_SINGLE_LINE_LEN) -> str:
+    """Replace every http(s) URL in ``text`` with its origin; never raises.
+
+    The one URL scrubber for free text that reaches a log line: a webhook
+    exception message or an upstream response body can echo the request URL,
+    whose path/query/userinfo is a bearer capability. Each run is rendered by
+    ``url_origin`` - the same origin parser the label uses - so no second URL
+    parser appears. Text outside a run is untouched; trailing punctuation is
+    preserved; a non-string has no text to scrub and returns ``""``. The
+    result passes through ``single_line`` (Cc/Cf/Cs/Zl/Zp removed) and is
+    bounded by ``limit``, matching every other log-rendering rule here.
+    """
+    if not isinstance(text, str):
+        return ""
+
+    def _origin_for(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        trailing = ""
+        while raw and raw[-1] in _URL_TRAILING_PUNCT:
+            trailing = raw[-1] + trailing
+            raw = raw[:-1]
+        return url_origin(raw) + trailing
+
+    return single_line(_URL_IN_TEXT_RE.sub(_origin_for, text), limit)
+
 
 # Defense-in-depth PII scrubbing for stack traces and httpx/Python exception
 # messages. NOT used for provider error.message (template messages replace those).
@@ -264,8 +348,15 @@ def format_api_error(status_code: int, body: str) -> tuple[str, str | None]:
 
     For JSON responses, uses template-based safe messages derived from
     error.code / error.type - never passes through error.message (which may
-    contain PII like names, org IDs, billing URLs).  For non-JSON bodies,
-    uses the status-code message directly.  Returns (message, trace) tuple.
+    contain PII like names, org IDs, billing URLs).  For non-JSON or
+    unparseable bodies, uses the status-code message directly.  Returns
+    (message, trace) tuple.
+
+    A body this parser cannot read is a malformed provider body, not an
+    internal failure: ``json.loads`` raises ``RecursionError`` for deeply
+    nested JSON, and letting that escape classified the whole failure as a
+    code bug and dropped its row. Both parse failures take the same
+    status-code fallback, and no provider text is returned.
     """
     prefix = f"HTTP {status_code}"
     status_msg = _STATUS_MESSAGES.get(status_code) or _generic(status_code)
@@ -281,8 +372,8 @@ def format_api_error(status_code: int, body: str) -> tuple[str, str | None]:
                 return f"{prefix}: {status_msg}", None
         # Array or other non-dict JSON
         return f"{prefix}: {status_msg}", None
-    except json.JSONDecodeError:
-        log.debug("Non-JSON API error body (HTTP %d)", status_code)
+    except (json.JSONDecodeError, RecursionError):
+        log.debug("Unparseable API error body (HTTP %d)", status_code)
     # Non-JSON: status code message only (no HTML parsing, no raw text passthrough)
     return f"{prefix}: {status_msg}", None
 
@@ -314,17 +405,38 @@ def extract_stream_error(chunk, is_anthropic=False) -> tuple[str, str | None]:
 # distinguishes model-availability exceptions (genuine endpoint failures) from
 # code bugs that should not affect model status, uptime, or trigger notifications.
 
-# Exception types indicating the MODEL ENDPOINT is unreachable. Only these
-# cause status="error", uptime impact, and notifications.
+# Exception types indicating the MODEL ENDPOINT is unreachable, or answered in
+# a way this client cannot read. Only these cause status="error", uptime impact,
+# and notifications.
+#
+# The httpx half is every exported ``httpx.TransportError`` subclass except the
+# two that describe *our* request instead of the peer's answer:
+# ``LocalProtocolError`` (this code built a malformed request) and
+# ``UnsupportedProtocol`` (this client's configuration cannot speak the
+# scheme). Both stay internal on purpose; the contract test derives the
+# installed hierarchy and fails when a new transport class is neither
+# classified nor explicitly listed as internal. ``DecodingError`` is a
+# ``RequestError`` rather than a ``TransportError`` and is listed too: an
+# undecodable body is the provider's failure, not a bug in this code.
 _MODEL_AVAILABILITY_EXCEPTIONS = frozenset({
     # httpx - genuine network/API failures
     "ConnectTimeout", "ConnectError", "ReadTimeout", "WriteTimeout",
     "PoolTimeout", "TimeoutException",
+    # httpx - the peer closed, reset, proxied, or broke the connection
+    # mid-exchange, or sent a body this client cannot decode. These are wire
+    # failures: the model is reachable but the response did not complete, so
+    # they must become a durable failure record. Left out, the generic stream
+    # handler classified them as code bugs and dropped the test without a row,
+    # retry, status change, or alert. ``CloseError`` is a ``NetworkError``
+    # sibling and ``ProtocolError`` is the base of the two protocol subclasses;
+    # naming them keeps a broader raise target classified.
+    "RemoteProtocolError", "ReadError", "WriteError", "NetworkError",
+    "CloseError", "ProxyError", "ProtocolError", "DecodingError",
     # stdlib - genuine connection/timeout failures
     "ConnectionError", "ConnectionRefusedError", "ConnectionResetError",
     "ConnectionAbortedError", "TimeoutError", "OSError",
-    # domain - stream stalled
-    "StreamStalledError",
+    # domain - stream stalled, or a provider response shape we cannot read
+    "StreamStalledError", "ProviderProtocolError",
 })
 
 # Maps exception type names to user-facing messages.
@@ -344,6 +456,14 @@ _KNOWN_EXCEPTION_MESSAGES = {
     "ConnectionResetError": "Connection reset",
     "ConnectionAbortedError": "Connection aborted",
     "OSError": "Network error",
+    # httpx wire failures - the peer accepted the connection and then broke it
+    "RemoteProtocolError": "Connection closed",
+    "ReadError": "Connection reset",
+    "WriteError": "Connection failed",
+    "NetworkError": "Network error",
+    "CloseError": "Connection closed",
+    "ProxyError": "Proxy connection failed",
+    "ProtocolError": "Protocol error",
     # domain
     "StreamStalledError": "Stream stalled",
     # provider protocol/data - a body or chunk this system cannot decode is a

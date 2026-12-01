@@ -38,6 +38,10 @@ testing:
   retry_delay: 2           # Seconds between retry attempts
   stream_activity_timeout: 30  # Seconds before declaring a stream stalled
   timeout: 1200            # Request timeout in seconds (shared by benchmark, health, audit, and probe tests)
+  # Cap for one incomplete SSE event (bytes). A provider that never ends an event
+  # is a protocol fault, not a reason to grow the assembly buffer for the whole
+  # request window. Must be an integer >= 1024.
+  max_event_bytes: 1048576
   # Max models tested concurrently (global limit, prevents overwhelming httpx pool & remote APIs)
   max_concurrent_tests: 50
 
@@ -113,6 +117,15 @@ metrics:
   provider_fetch_ttl: 86400
   # How often (seconds) to run DB cleanup: delete old results and orphaned provider/model rows
   cleanup_interval: 3600
+  # Reclaim SQLite free pages during cleanup once the freelist reaches this
+  # percentage of the database file. 0 disables reclamation. New databases use
+  # auto_vacuum=INCREMENTAL; each pass reclaims at most this percentage of
+  # page_count, so one setting owns both the trigger and the batch bound.
+  # 20 keeps the steady-state file near live size while draining a large
+  # freelist over a few hourly cleanups; 0 is for external VACUUM management.
+  # 0 also disables the periodic WAL TRUNCATE, so a busy WAL keeps its
+  # high-water mark until the process restarts or another cycle reclaims.
+  vacuum_freelist_pct: 20
   # How often (seconds) to flush buffered SQLite writes and WS broadcasts
   write_batch_interval: 2.0
   # Maximum buffered results before triggering an immediate flush

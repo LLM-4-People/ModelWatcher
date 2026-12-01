@@ -11,14 +11,25 @@ patterns; unknown paths are silently ignored.
 """
 
 import asyncio
+import contextlib
+import contextvars
+import functools
+import json
 import math
 import re
+import ssl
 import time
 
 import httpx
 
 import backend.state as st
-from backend.security import bound_provider_text, safe_url, single_line
+from backend.security import (
+    bound_provider_text,
+    safe_url,
+    scrub_urls,
+    single_line,
+    url_origin,
+)
 from backend.state import MODEL_INFO_FIELDS as _METADATA_FIELDS
 from backend.state import log, log_error
 
@@ -308,11 +319,14 @@ def _param_count_from_str(v) -> str | None:
     try:
         val = float(s)
     except (ValueError, TypeError):
-        # Human-readable sizes such as "7.6B" stay verbatim.
-        log.debug("Model info: parameter_size %r is not numeric - kept verbatim", s[:64])
+        # Human-readable sizes such as "7.6B" stay verbatim. The value is
+        # provider-controlled, so a URL it embeds is reduced to its origin.
+        log.debug("Model info: parameter_size %r is not numeric - kept verbatim",
+                  scrub_urls(s[:64]))
         return v if v.strip() else None
     except OverflowError:
-        log.debug("Model info: parameter_size %r overflows a float - dropped", s[:64])
+        log.debug("Model info: parameter_size %r overflows a float - dropped",
+                  scrub_urls(s[:64]))
         return None
     if not math.isfinite(val) or val <= 0 or val > _MAX_PARAM_COUNT:
         return None
@@ -668,6 +682,159 @@ def _metadata_timeout() -> float:
     return st.c.http_connect_timeout
 
 
+# ── Expected external failures ──────────────────────────────────────────────
+# The funnel below talks to provider APIs and HuggingFace over the public
+# internet. A wrong-name certificate, a DNS blip, a peer that closes the
+# connection, or the request budget expiring is an expected external
+# condition, not a defect in this process. One enrichment pass can try
+# hundreds of URLs (64 models x 12 HuggingFace candidates, plus every
+# provider's listing), so one failed request prints exactly one bounded
+# WARNING line - origin, request kind, exception class, first message line -
+# and never a traceback. The caller keeps the exception contract it always
+# had, so the fetch continues to the next candidate/model. Nothing is retried.
+#
+# The tables are the one owner of the classification (order matters:
+# SSLCertVerificationError is an SSLError subclass, so the specific label
+# wins). Anything not in either table is a defect in this process and keeps
+# its ERROR traceback at the call site.
+_METADATA_FAILURE_DETAIL_LEN = 200
+
+_METADATA_TRANSPORT_FAILURES: tuple[tuple[type[BaseException], str], ...] = (
+    (httpx.ConnectError, "connect"),
+    (httpx.ConnectTimeout, "connect timeout"),
+    (httpx.ReadTimeout, "read timeout"),
+    (httpx.WriteTimeout, "write timeout"),
+    (httpx.PoolTimeout, "pool timeout"),
+    (httpx.RemoteProtocolError, "remote protocol"),
+    (httpx.ReadError, "read"),
+    (httpx.WriteError, "write"),
+    (ssl.SSLCertVerificationError, "TLS certificate"),
+    (ssl.SSLError, "TLS"),
+    (TimeoutError, "timeout"),
+)
+
+# A body the peer sent but this process cannot decode: expected as well, but it
+# is raised after the request succeeded, so the call site reports it.
+_METADATA_DECODE_FAILURES: tuple[tuple[type[BaseException], str], ...] = (
+    (httpx.DecodingError, "decode"),
+    (json.JSONDecodeError, "decode"),
+    (UnicodeError, "decode"),
+)
+
+# Origins that hit an expected failure inside the current enrichment pass.
+# Task-scoped, not process-global: a reload cancels the previous enrichment
+# task while the next one starts, and the cancelled task's teardown must never
+# clear the live pass. Only the HuggingFace miss cache reads it: a network
+# failure says nothing about whether a model exists, so it must not become a
+# negative cache entry.
+_metadata_failed_origins: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "model_info_metadata_failed_origins", default=None)
+
+
+@contextlib.contextmanager
+def _metadata_pass():
+    """Scope expected-failure bookkeeping to one enrichment pass.
+
+    A nested entry point joins the pass that is already running, so calling
+    ``fetch_provider_models`` directly still gets a pass of its own without
+    splitting an outer pass in two.
+    """
+    current = _metadata_failed_origins.get()
+    if current is not None:
+        yield current
+        return
+    origins: set[str] = set()
+    token = _metadata_failed_origins.set(origins)
+    try:
+        yield origins
+    finally:
+        _metadata_failed_origins.reset(token)
+
+
+def _metadata_pass_scope(func):
+    """Run one metadata entry point inside the per-pass bookkeeping."""
+
+    @functools.wraps(func)
+    async def scoped(*args, **kwargs):
+        with _metadata_pass():
+            return await func(*args, **kwargs)
+
+    return scoped
+
+
+def _metadata_origin(url: str) -> str:
+    """The log-safe identity of a metadata endpoint: origin only, never a path."""
+    return url_origin(url, "unknown origin")
+
+
+def _metadata_failure_label(
+    exc: BaseException,
+    table: tuple[tuple[type[BaseException], str], ...],
+) -> str | None:
+    """``label`` for the first class in ``table`` that ``exc`` matches, else None."""
+    for cls, label in table:
+        if isinstance(exc, cls):
+            return label
+    return None
+
+
+def _metadata_failure_detail(exc: BaseException) -> str:
+    """The first bounded line of an exception message, with URLs reduced to origin."""
+    text = str(exc)
+    first = text.splitlines()[0] if text else ""
+    return scrub_urls(first, _METADATA_FAILURE_DETAIL_LEN)
+
+
+def _warn_metadata_failure(
+    url: str, kind: str, label: str, exc: BaseException,
+    detail: str | None = None,
+) -> None:
+    """Print the one WARNING line for an expected external failure.
+
+    Origin only: a provider key can ride in ``?key=`` and a path can be a
+    bearer token, so neither reaches the line. ``scrub_urls`` renders any URL
+    echoed in the exception message the same way, and ``single_line`` keeps a
+    hostile message from forging a second line. No ``exc_info``: this is an
+    environment condition, not a defect in this process.
+    """
+    origin = _metadata_origin(url)
+    state = _metadata_failed_origins.get()
+    if state is not None:
+        state.add(origin)
+    detail = detail or _metadata_failure_detail(exc) or label
+    log.warning(
+        "Model info: %s %s request failed (%s): %s",
+        origin,
+        single_line(kind, 64),
+        single_line(type(exc).__name__, 80),
+        detail,
+    )
+
+
+def _log_metadata_error(context: str, exc: BaseException, url: str | None = None,
+                        kind: str = "metadata") -> None:
+    """Report one metadata failure at its own level.
+
+    A transport/TLS/budget failure was already reported by the funnel, and a
+    decode failure is reported here (it happens after the request returned),
+    both as exactly one WARNING without a traceback. Anything else is a defect
+    in this process and keeps its ERROR traceback.
+    """
+    if _metadata_failure_label(exc, _METADATA_TRANSPORT_FAILURES) is not None:
+        return
+    label = _metadata_failure_label(exc, _METADATA_DECODE_FAILURES)
+    if label is not None:
+        _warn_metadata_failure(url or "", kind, label, exc)
+        return
+    log_error(context, exc)
+
+
+def _host_unstable(origin: str) -> bool:
+    """Whether this pass saw an expected failure for ``origin``."""
+    state = _metadata_failed_origins.get()
+    return state is not None and origin in state
+
+
 # Headers that described the wire encoding of the streamed body. The rebuilt
 # response carries the already-decoded bytes, so forwarding them would make a
 # consumer decode twice or trust a stale length.
@@ -677,7 +844,7 @@ _REBUILT_RESPONSE_HEADERS = frozenset({
 
 
 async def _metadata_request(client, method: str, url: str, timeout: float,
-                            *, truncate: bool = False, **kwargs):
+                            *, kind: str = "metadata", truncate: bool = False, **kwargs):
     """Issue one bounded metadata request and return a materialised response.
 
     The response is streamed so ``state.read_capped_body`` can refuse (parser
@@ -692,6 +859,15 @@ async def _metadata_request(client, method: str, url: str, timeout: float,
     for 72 s with a 10 s budget (``_FETCH_CONCURRENCY`` slots, so six drips
     starved metadata entirely). The per-read timeout stays in place; the outer
     deadline bounds the loop that repeats it.
+
+    One request, one line: an exception in ``_METADATA_TRANSPORT_FAILURES``
+    (connect/read/write/pool timeouts, unreachable or reset hosts, TLS
+    verification, the whole-call budget) prints exactly one WARNING naming the
+    origin and ``kind``, then propagates unchanged, so every caller keeps
+    seeing the original exception type (``TimeoutError``,
+    ``httpx.ConnectError``, ...) and the next candidate/model is still tried.
+    Nothing here retries. A defect in this process is not in the table and
+    reaches the call site's ERROR traceback.
     """
     follow_redirects = kwargs.pop("follow_redirects", False)
     request = client.build_request(method, url, timeout=timeout, **kwargs)
@@ -716,9 +892,20 @@ async def _metadata_request(client, method: str, url: str, timeout: float,
                         "Exceeded maximum allowed redirects.", request=request)
             body = await st.read_capped_body(
                 resp, st.MAX_METADATA_BODY_BYTES, truncate=truncate)
+    except Exception as e:
+        label = _metadata_failure_label(e, _METADATA_TRANSPORT_FAILURES)
+        if label is not None:
+            # The budget raises a message-less ``TimeoutError``: say which
+            # budget expired instead of printing the label twice.
+            detail = None
+            if isinstance(e, TimeoutError) and not isinstance(e, httpx.HTTPError):
+                detail = f"request budget {timeout:g}s expired"
+            _warn_metadata_failure(url, kind, label, e, detail=detail)
+        raise
     finally:
         # Closing happens outside the timeout scope: an await inside an
         # expired `asyncio.timeout` block would be racing the cancellation.
+        # This also closes the response on the budget-timeout path.
         if resp is not None:
             await resp.aclose()
     # The streamed bytes are already decoded: forwarding the wire encoding
@@ -731,14 +918,16 @@ async def _metadata_request(client, method: str, url: str, timeout: float,
         resp.status_code, headers=headers, content=body, request=request)
 
 
-async def _metadata_get(client, url: str, timeout: float, **kwargs):
-    """The only place a metadata GET sets its timeout."""
-    return await _metadata_request(client, "GET", url, timeout, **kwargs)
+async def _metadata_get(client, url: str, timeout: float, *, kind: str = "metadata",
+                        **kwargs):
+    """The only place a metadata GET sets its timeout and request kind."""
+    return await _metadata_request(client, "GET", url, timeout, kind=kind, **kwargs)
 
 
-async def _metadata_post(client, url: str, timeout: float, **kwargs):
-    """The only place a metadata POST sets its timeout."""
-    return await _metadata_request(client, "POST", url, timeout, **kwargs)
+async def _metadata_post(client, url: str, timeout: float, *, kind: str = "metadata",
+                         **kwargs):
+    """The only place a metadata POST sets its timeout and request kind."""
+    return await _metadata_request(client, "POST", url, timeout, kind=kind, **kwargs)
 
 
 _ALT_LIST_ENDPOINTS = {
@@ -760,7 +949,8 @@ def _detect_provider_tag(api_url: str) -> str:
 
 async def _fetch_list_endpoint(client, url: str, headers: dict, timeout: float) -> list[dict]:
     try:
-        resp = await _metadata_get(client, url, timeout, headers=headers)
+        resp = await _metadata_get(client, url, timeout, headers=headers,
+                                   kind="model list")
         if resp.status_code != 200:
             return []
         data = resp.json()
@@ -771,7 +961,9 @@ async def _fetch_list_endpoint(client, url: str, headers: dict, timeout: float) 
             models_list = list(models_list.values())
         return [m for m in models_list if isinstance(m, dict)]
     except Exception as e:
-        log_error(f"Model info: list endpoint fetch failed for {safe_url(url)}", e)
+        _log_metadata_error(
+            f"Model info: list endpoint fetch failed for {safe_url(url)}", e,
+            url=url, kind="model list")
         return []
 
 
@@ -793,6 +985,7 @@ def _model_id_from_obj(m: dict) -> str:
     return model_id[:st.MAX_MODEL_KEY_LEN]
 
 
+@_metadata_pass_scope
 async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[str, dict]:
     """Fetch model metadata for a provider from its /models API and per-model detail endpoints.
 
@@ -896,7 +1089,8 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
             try:
                 resp = await _metadata_post(client, ollama_show_url, timeout,
                                             headers=headers,
-                                            json={"model": model_id, "verbose": True})
+                                            json={"model": model_id, "verbose": True},
+                                            kind="Ollama")
                 if resp.status_code == 200:
                     show_data = resp.json()
                     if isinstance(show_data, dict):
@@ -908,7 +1102,10 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
                                     existing[k] = v
                             result[model_id] = existing
             except Exception as e:
-                log_error(f"Model info: Ollama show endpoint failed for {provider_name}/{single_line(model_id)}", e)
+                _log_metadata_error(
+                    f"Model info: Ollama show endpoint failed for "
+                    f"{provider_name}/{single_line(model_id)}", e,
+                    url=ollama_show_url, kind="Ollama")
 
     await _fetch_per_model_details(client, base_url, headers, timeout,
                                     provider_name, result)
@@ -976,7 +1173,8 @@ async def _fetch_per_model_details(client, base_url: str, headers: dict,
         try:
             async with sem:
                 resp = await _metadata_get(client, f"{base_url}/models/{model_id}",
-                                           timeout, headers=headers)
+                                           timeout, headers=headers,
+                                           kind="model detail")
             if resp.status_code != 200:
                 return
             data = resp.json()
@@ -992,7 +1190,10 @@ async def _fetch_per_model_details(client, base_url: str, headers: dict,
             else:
                 result[model_id] = detail
         except Exception as e:
-            log_error(f"Model info: per-model detail fetch failed for {provider_name}/{single_line(model_id)}", e)
+            _log_metadata_error(
+                f"Model info: per-model detail fetch failed for "
+                f"{provider_name}/{single_line(model_id)}", e,
+                url=f"{base_url}/models/{model_id}", kind="model detail")
 
     await asyncio.gather(*[_fetch_one(mid) for mid in registered_ids])
 
@@ -1009,7 +1210,8 @@ async def _fetch_model_detail(provider_cfg: dict, model_id: str, timeout: float)
     try:
         client = st.get_http_client()
         resp = await _metadata_post(client, url, timeout,
-                                    headers=headers, json={"model": model_id})
+                                    headers=headers, json={"model": model_id},
+                                    kind="model detail")
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -1017,7 +1219,9 @@ async def _fetch_model_detail(provider_cfg: dict, model_id: str, timeout: float)
             return None
         return parse_model_object(data)
     except Exception as e:
-        log_error(f"Model info: model detail fetch failed for {single_line(model_id)}", e)
+        _log_metadata_error(
+            f"Model info: model detail fetch failed for {single_line(model_id)}",
+            e, url=url, kind="model detail")
         return None
 
 
@@ -1194,7 +1398,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
         client = st.get_http_client()
         resp = await _metadata_get(client, url, timeout,
                                    headers={"Accept": "application/json"},
-                                   follow_redirects=True)
+                                   follow_redirects=True, kind="HF model")
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -1242,7 +1446,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
                 result["created"] = dt.timestamp()
             except (ValueError, TypeError):
                 log.debug("Model info: %s createdAt %r is not ISO 8601 - created left unset",
-                          model_id, created_at[:64])
+                          model_id, scrub_urls(created_at[:64]))
 
         siblings = data.get("siblings") or []
         has_config = any(
@@ -1253,46 +1457,47 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
         async def _fetch_config():
             if not has_config:
                 return None
+            url = f"https://huggingface.co/{model_id}/raw/main/config.json"
             try:
-                resp = await _metadata_get(
-                    client,
-                    f"https://huggingface.co/{model_id}/raw/main/config.json",
-                    timeout, follow_redirects=True)
+                resp = await _metadata_get(client, url, timeout, follow_redirects=True, kind="HF config")
                 if resp.status_code != 200:
                     return None
                 cfg = resp.json()
                 return cfg if isinstance(cfg, dict) else None
             except Exception as e:
-                log_error(f"Model info: HF config.json fetch/parse failed for {single_line(model_id)}", e)
+                _log_metadata_error(
+                    f"Model info: HF config.json fetch/parse failed for "
+                    f"{single_line(model_id)}", e, url=url, kind="HF config")
                 return None
 
         async def _fetch_tokenizer():
             if "tokenizer" in result:
                 return None
+            url = f"https://huggingface.co/{model_id}/raw/main/tokenizer_config.json"
             try:
-                resp = await _metadata_get(
-                    client,
-                    f"https://huggingface.co/{model_id}/raw/main/tokenizer_config.json",
-                    timeout, follow_redirects=True)
+                resp = await _metadata_get(client, url, timeout, follow_redirects=True, kind="HF tokenizer")
                 if resp.status_code != 200:
                     return None
                 tok_cfg = resp.json()
                 return tok_cfg if isinstance(tok_cfg, dict) else None
             except Exception as e:
-                log_error(f"Model info: HF tokenizer_config.json fetch/parse failed for {single_line(model_id)}", e)
+                _log_metadata_error(
+                    f"Model info: HF tokenizer_config.json fetch/parse failed for "
+                    f"{single_line(model_id)}", e, url=url, kind="HF tokenizer")
                 return None
 
         async def _fetch_readme():
+            url = _HF_README_URL.format(model_id=model_id)
             try:
                 resp = await _metadata_get(
-                    client,
-                    _HF_README_URL.format(model_id=model_id),
-                    timeout, follow_redirects=True, truncate=True)
+                    client, url, timeout, follow_redirects=True, truncate=True, kind="HF README")
                 if resp.status_code != 200:
                     return None
                 return _extract_readme_description(resp.text)
             except Exception as e:
-                log_error(f"Model info: HF README fetch/parse failed for {single_line(model_id)}", e)
+                _log_metadata_error(
+                    f"Model info: HF README fetch/parse failed for "
+                    f"{single_line(model_id)}", e, url=url, kind="HF README")
                 return None
 
         cfg, tok_cfg, readme_desc = await asyncio.gather(
@@ -1336,7 +1541,9 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
                     _hf_prefix_hint[base] = prefix
         return result if result else None
     except Exception as e:
-        log_error(f"Model info: HF model fetch failed for {single_line(model_id)}", e)
+        _log_metadata_error(
+            f"Model info: HF model fetch failed for {single_line(model_id)}", e,
+            url=url, kind="HF model")
         return None
 
 
@@ -1350,7 +1557,8 @@ async def _search_hf_models(model_id: str, timeout: float) -> str | None:
         client = st.get_http_client()
         params = {"search": search_name, "sort": "downloads", "direction": "-1", "limit": "10"}
         resp = await _metadata_get(client, _HF_SEARCH_URL, timeout, params=params,
-                                   headers={"Accept": "application/json"})
+                                   headers={"Accept": "application/json"},
+                                   kind="HF search")
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -1375,7 +1583,9 @@ async def _search_hf_models(model_id: str, timeout: float) -> str | None:
 
         return best_id
     except Exception as e:
-        log_error(f"Model info: HF model search failed for {single_line(model_id)}", e)
+        _log_metadata_error(
+            f"Model info: HF model search failed for {single_line(model_id)}",
+            e, url=_HF_SEARCH_URL, kind="HF search")
         return None
 
 
@@ -1445,9 +1655,11 @@ async def _fetch_hf_for_model(model_id: str, timeout: float, existing: dict | No
 
     if result:
         _hf_canonical_cache[cache_key] = result
-    elif not timed_out:
-        # A budget timeout is transient by definition: remember it only for
-        # the TTL and let the next enrichment cycle retry the search.
+    elif not timed_out and not _host_unstable(_metadata_origin(_HF_SEARCH_URL)):
+        # A budget timeout or a transport/TLS/decode failure is transient by
+        # definition: it says nothing about whether the model exists, so it
+        # must not become a negative cache entry. Only a completed lookup that
+        # genuinely found nothing is remembered (for the TTL).
         _hf_miss_cache[cache_key] = time.monotonic()
     return result
 
@@ -1624,6 +1836,7 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
     return updated
 
 
+@_metadata_pass_scope
 async def fetch_model_info_for_keys(model_keys: list[str]) -> int:
     """Fetch model info for specific model keys (e.g. newly added models on config reload).
 
@@ -1721,6 +1934,7 @@ async def fetch_model_info_for_keys(model_keys: list[str]) -> int:
     return total_updated
 
 
+@_metadata_pass_scope
 async def fetch_all_model_info() -> int:
     """Fetch and persist model metadata for all providers, then enrich via HuggingFace.
 

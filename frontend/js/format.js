@@ -578,7 +578,12 @@ const _LABEL_COLORS = { tps: '#22d3ee', ttft: '#a78bfa', uptime: '#fb923c', tail
 
 export function metricCellHTML({ label, tipKey, colorVar, valueCls, valueHTML, id, mode = 'card', extra = '', wrapperCls: wrapperOverride = '' }) {
   const isCard = mode === 'card';
-  const _baseWrapperCls = isCard ? '' : 'bg-raised rounded-lg p-2 border border-border-subtle';
+  // A metric tile is a readout row: a label may wrap at narrow track widths,
+  // but its value must stay on the same baseline as its siblings. Both modes
+  // therefore lay the tile out as a column with the value pinned to the end.
+  const _baseWrapperCls = isCard
+    ? 'flex flex-col justify-between'
+    : 'bg-raised rounded-lg p-2 border border-border-subtle flex flex-col justify-between';
   const wrapperCls = wrapperOverride || _baseWrapperCls;
   const valSizeCls = 'text-base';
   const labelSpacing = 'mb-0.5';

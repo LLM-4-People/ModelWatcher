@@ -10,6 +10,7 @@ import asyncio
 import collections
 import hmac
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import orjson
@@ -17,14 +18,21 @@ import orjson
 import backend.db_push as db_push
 import backend.state as st
 from backend.models import _registry_by_id
-from backend.push_service import provider_matches, push_subscribers, send_push, should_notify
-from backend.security import safe_url, single_line
+from backend.push_service import (
+    event_toggle,
+    provider_matches,
+    push_subscribers,
+    send_push,
+    should_notify,
+)
+from backend.security import scrub_urls, url_origin
 from backend.state import (
     EVENT_LABELS,
     METRIC_LABELS,
     c,
     log,
     log_error,
+    parse_instant,
     parse_model_key,
     utc_now_iso,
 )
@@ -75,10 +83,14 @@ async def send_webhook(webhook_cfg: dict, payload: dict):
 
     The endpoint name, the response body, and the exception text are external:
     each is collapsed to one bounded line before it is formatted into the log.
-    When no name is configured, the URL itself is the label - and a webhook URL
-    is a bearer capability (Slack/Discord paths carry the token), so it is
-    rendered through ``safe_url`` (no userinfo, no query, no control
-    characters) rather than a raw prefix.
+    When no name is configured, the label is the URL's **origin** only
+    (``url_origin``): a webhook URL is a bearer capability and a Slack/Discord
+    secret lives in its path, so the path, query, and userinfo must never reach
+    a log line. The response snippet and the exception text are additionally
+    URL-scrubbed by ``security.scrub_urls``: a proxy/404 page or a transport
+    error can echo the request URL, whose path/query/userinfo is the same
+    capability. Each URL becomes its origin and the exception class name is
+    kept, so the record still names the failure without the secret.
 
     The response is streamed: a non-2xx body is read through the shared
     ``state.read_capped_body`` under ``_MAX_WEBHOOK_BODY_BYTES`` (truncating
@@ -89,11 +101,14 @@ async def send_webhook(webhook_cfg: dict, payload: dict):
     failure, and cancellation.
     """
     from backend.state import get_http_client
+    url = webhook_cfg.get("url", "")
+    if not url:
+        return
+    # One label for every log line below: the configured name, else the origin.
+    # A name is free text and can itself embed a URL, so the same rule applies.
+    name = scrub_urls(str(webhook_cfg.get("name", "") or url_origin(url)))
     resp = None
     try:
-        url = webhook_cfg.get("url", "")
-        if not url:
-            return
         headers = {"Content-Type": "application/json"}
         custom_headers = webhook_cfg.get("headers", {})
         if isinstance(custom_headers, dict):
@@ -103,7 +118,6 @@ async def send_webhook(webhook_cfg: dict, payload: dict):
         if secret:
             sig = hmac.new(secret.encode(), body_bytes, "sha256").hexdigest()
             headers["X-ModelWatcher-Signature"] = f"sha256={sig}"
-        name = single_line(str(webhook_cfg.get("name", "") or safe_url(url)))
         client = get_http_client()
         timeout = float(c.notif_webhook_timeout)
         # The httpx timeout is per socket read; this outer deadline bounds the
@@ -117,15 +131,17 @@ async def send_webhook(webhook_cfg: dict, payload: dict):
                         resp, _MAX_WEBHOOK_BODY_BYTES, truncate=True)
                     text = raw.decode("utf-8", errors="replace")
                     log.warning("Webhook %s returned %d: %s", name, resp.status_code,
-                                single_line(text[:200]))
+                                scrub_urls(text, 200))
                 else:
                     log.info("Webhook %s delivered (%d)", name, resp.status_code)
     except TimeoutError:
         log.warning("Webhook %s exceeded its %gs budget", name, timeout)
     except Exception as e:
-        log.warning("Webhook %s failed: %s",
-                    single_line(str(webhook_cfg.get("name", "") or safe_url(webhook_cfg.get("url", "")))),
-                    single_line(str(e))[:200])
+        # The class name and the origin stay: scrub_urls replaces an echoed URL
+        # with its origin instead of dropping the failure. A URL-less message
+        # is ordinary text and passes through single-lined and bounded.
+        log.warning("Webhook %s failed: %s (%s)", name,
+                    scrub_urls(str(e), 200) or "-", type(e).__name__)
     finally:
         # ``async with`` closes on every path it owns; the explicit close also
         # covers cancellation while the context manager is exiting. httpx
@@ -160,6 +176,20 @@ _METRIC_NOTIF_COOLDOWN: dict[str, float] = {}
 # notifications.status_cooldown_seconds. 0 disables it; offline events bypass
 # the gate entirely.
 _STATUS_NOTIF_COOLDOWN: dict[str, float] = {}
+
+# The only events the status cooldown governs. Metric degradation/recovery
+# events carry their own cooldown inside _check_metric_degradation; running
+# them through the status gate dropped a metric recovery after any recent
+# status change, and because _check_metric_degradation clears the metric's
+# ``*_degraded_since`` when it emits a recovery, the dropped dispatch was
+# permanent. Offline is absent on purpose: it always bypasses the gate.
+_STATUS_CHANGE_EVENTS = frozenset({
+    "degraded",
+    "recovered",
+    "partially_recovered",
+    "recovered_offline",
+    "recovered_degraded",
+})
 
 
 def _prune_cooldown(entries: dict[str, float], now: float, window: float) -> None:
@@ -301,7 +331,21 @@ def check_ttft_degradation(model_key: str, current_ttft_ms: float) -> dict | Non
 # ── Notification dispatch ────────────────────────────────────────────────────
 
 _notif_history: collections.deque[dict] = collections.deque()
+# Notification ids are read-state keys that outlive this process: the client
+# keeps the ids it has seen in localStorage. A counter that restarted at 1 on
+# every boot let a new "n1" be suppressed as already read by a previous process
+# (and a push delivered while a tab was closed could be missing from the
+# history merge). The boot token makes the id namespace disjoint across boots;
+# the counter keeps it unique within one. The format stays opaque to the client.
+_NOTIF_BOOT_ID: str = uuid.uuid4().hex
 _notif_id_counter: int = 0
+
+
+def _next_notification_id() -> str:
+    """The single owner of notification ids (WS broadcast and history share it)."""
+    global _notif_id_counter
+    _notif_id_counter += 1
+    return f"n{_NOTIF_BOOT_ID}-{_notif_id_counter}"
 
 _EVENT_LABELS = EVENT_LABELS
 _METRIC_LABELS = METRIC_LABELS
@@ -522,7 +566,9 @@ def _dispatch_webhooks(event_type: str, model_key: str, provider_name: str, mode
     _attach_degradation(payload, degradation)
     for wh in c.notif_webhooks:
         wh_events = wh.get("events", {})
-        if not wh_events.get(event_type, True):
+        # Split recovery events inherit the webhook's coarse `recovered` toggle
+        # when they have no explicit entry; see push_service.event_toggle.
+        if not event_toggle(wh_events, event_type):
             continue
         if not should_notify_model(wh, model_key):
             continue
@@ -568,6 +614,8 @@ async def _broadcast_ws_notification(event_type: str, model_key: str, degradatio
     if not c.notif_in_app_enabled:
         return
     def notif_filter(prefs):
+        # should_notify grounds an absent anchor at the observation instant;
+        # same rule push and history apply after their durable-row projection.
         return should_notify(prefs, event_type, model_key, degradation)
     await ws_mgr.broadcast({"type": "notification", "notification": entry}, filter_fn=notif_filter)
 
@@ -577,9 +625,10 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
 
     Handles push, webhooks, in-app history, and WS broadcast. Splits
     "recovered" into recovered_offline / recovered_degraded for per-subscriber
-    prefs while the server config uses a single "recovered" toggle. Applies
-    status-change cooldown (except for offline events). Enriches degradation
-    with degraded_since for recovery grounding.
+    prefs while the server config uses a single "recovered" toggle. Applies the
+    status-change cooldown to the status-event family only (offline bypasses it;
+    metric degradation/recovery events carry their own cooldown). Enriches
+    degradation with degraded_since for recovery grounding.
     """
     global _notif_id_counter
     try:
@@ -601,7 +650,7 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
             log.info("Notification for %s (%s) skipped: event type disabled in config", model_key, event_type)
             return
 
-        if event_type != "offline" and not _status_cooldown_allows(model_key):
+        if event_type in _STATUS_CHANGE_EVENTS and not _status_cooldown_allows(model_key):
             log.info("Notification for %s (%s) skipped: status cooldown", model_key, event_type)
             return
 
@@ -613,8 +662,7 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
                     degradation = {}
                 degradation.setdefault("degraded_since", degraded_since)
 
-        _notif_id_counter += 1
-        notif_id = f"n{_notif_id_counter}"
+        notif_id = _next_notification_id()
         provider_name, model_id = parse_model_key(model_key)
         reg_entry = _registry_by_id.get(model_key)
         model_name = reg_entry["name"] if reg_entry else model_id
@@ -642,11 +690,9 @@ async def _dispatch_registry_notification(
     degradation: dict,
 ):
     """Shared dispatch for registry change notifications (push + webhooks + history + WS)."""
-    global _notif_id_counter
     if not c.notif_events.get(event_type, True):
         return
-    _notif_id_counter += 1
-    notif_id = f"n{_notif_id_counter}"
+    notif_id = _next_notification_id()
     tier_labels = [t.get("label", str(i)) for i, t in enumerate(c.color_thresholds.get("tiers", []))]
     action = degradation.get("action", "added")
     action_label = action.capitalize()
@@ -741,33 +787,18 @@ async def notify_registry_changes(
                 log_error(f"Registry notification failed for {mk}", e)
 
 
-def _parse_instant(value: str) -> datetime:
-    """Parse one ISO 8601 timestamp into an aware UTC ``datetime``.
-
-    ``since`` and every stored notification timestamp go through this single
-    parser before they are compared. Comparing the strings directly made the
-    answer depend on the spelling of the offset: ``+05:00`` and ``-05:00``
-    versions of one instant sorted on opposite sides of the cutoff.
-    """
-    text = (value or "").strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
 def build_notifications_payload(since: str | None = None, client_id: str | None = None) -> dict:
     """Build the /api/notifications payload (config + scoped history).
 
     Pure domain payload: the HTTP adapter owns status codes and serialisation,
     so this module never imports a transport helper.
 
-    History is scoped by the subscriber's created_at (transparent - new
-    subscribers only see notifications from after they subscribed) and by the
-    optional ``since`` instant. Server-side config is stripped to app_name,
-    enabled, and in_app settings to prevent information leakage.
+    History is scoped by the client's **first** subscription (transparent - a
+    resubscribe must not hide notifications the subscriber already received)
+    and by the optional ``since`` instant. The prefs used to filter it come
+    from the client's **newest** row, so current choices govern while scope
+    stays at the earliest ``created_at``. Server-side config is stripped to
+    app_name, enabled, and in_app settings to prevent information leakage.
 
     Raises ``ValueError`` describing the invalid input for ``client_id`` or
     ``since``; the route maps that to a 400.
@@ -778,28 +809,26 @@ def build_notifications_payload(since: str | None = None, client_id: str | None 
     min_ts = cutoff
     if since:
         try:
-            min_ts = max(_parse_instant(since), cutoff)
+            min_ts = max(parse_instant(since), cutoff)
         except (ValueError, TypeError):
             raise ValueError("Invalid 'since' parameter - expected ISO 8601 datetime") from None
     client_sub = db_push.get_push_sub_by_client(client_id) if client_id else None
-    if client_sub:
-        created = client_sub.get("created_at", 0)
-        if created:
-            try:
-                created_ts = datetime.fromtimestamp(created, tz=UTC)
-            except (ValueError, TypeError, OSError, OverflowError):
-                log.debug("Notification history: invalid subscription created_at")
-            else:
-                min_ts = max(min_ts, created_ts)
+    created_scope = db_push.get_push_history_created_at(client_id) if client_sub else None
+    if created_scope:
+        try:
+            min_ts = max(min_ts, datetime.fromtimestamp(created_scope, tz=UTC))
+        except (ValueError, TypeError, OSError, OverflowError):
+            log.debug("Notification history: invalid subscription created_at")
     history = []
     for n in _notif_history:
         try:
-            if _parse_instant(n.get("timestamp", "")) > min_ts:
+            if parse_instant(n.get("timestamp", "")) > min_ts:
                 history.append(n)
         except (ValueError, TypeError):
             log.debug("Notification history: skipping an unparsable timestamp")
     history = history[-c.notif_in_app_api_response_cap:]
-    prefs = client_sub.get("prefs") if client_sub else None
+    prefs = db_push.prefs_with_grounding(
+        client_sub.get("prefs"), client_sub.get("created_at")) if client_sub else None
     if prefs:
         def _history_filter(n):
             _std_keys = {"id", "timestamp", "model_key", "event_type", "message", "body"}

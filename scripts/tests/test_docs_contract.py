@@ -171,16 +171,25 @@ def test_whitespace_normalisation_catches_a_wrapped_claim():
     assert "no database" in " ".join(wrapped.lower().split())
 
 
-def test_scripts_readme_names_only_existing_files():
-    """A README that references a deleted script is worse than no README."""
+def _readme_script_gaps(text: str) -> list[str]:
+    paths = set(re.findall(r"(?:scripts/)?((?:deploy|tests|util)/[\w./-]+\.(?:py|sh))", text))
+    return sorted(path for path in paths if not (SCRIPTS / path).is_file())
+
+
+def _readme_index_gaps(text: str) -> list[str]:
+    dirs = {p.name for p in SCRIPTS.iterdir() if p.is_dir() and not p.name.startswith("__")}
+    scripts = {f"{p.parent.name}/{p.name}" for p in [*SCRIPTS.rglob("*.sh"), *(SCRIPTS / "util").glob("*.py")]}
+    return sorted([f"{d}/" for d in dirs if f"`{d}/`" not in text] + [s for s in scripts if f"`{s}`" not in text])
+
+
+def test_scripts_readme_indexes_the_whole_scripts_tree():
+    """Every named script resolves, and every directory/script is named."""
     text = _text(README)
-    referenced = [
-        token for token in re.findall(r"`([^`]+)`", text)
-        if token.startswith(("util/", "tests/")) and token.endswith((".py", ".sh"))
-    ]
-    assert referenced, "scripts/README.md no longer links any script"
-    missing = sorted(token for token in referenced if not (SCRIPTS / token).is_file())
+    assert "util/" in text, "scripts/README.md no longer links any script"
+    missing = _readme_script_gaps(text)
     assert not missing, f"scripts/README.md names missing files: {missing}"
+    gaps = _readme_index_gaps(text)
+    assert not gaps, f"scripts/README.md does not index: {gaps}"
 
 
 def test_scripts_readme_keeps_the_standalone_gates():

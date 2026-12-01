@@ -33,6 +33,12 @@
      runtime values win even when the deployed tailwind.min.css is stale. -->
 <link rel="stylesheet" href="__STATIC_PREFIX__/tokens.css">
 <style>
+  /* Layout constants — ONE owner for the values CSS and JS both consume.
+     Media queries cannot read `var()`, so these properties are the declaration
+     of record and scripts/tests/test_frontend_layout_contract.py enforces that
+     every @media width below equals --bp-sm (or --bp-sm - 1) and that a JS
+     module reads the property instead of restating the number. */
+  :root { --bp-sm: 640px; --date-popover-w: 268px; }
   body { font-variant-numeric: tabular-nums; }
   /* Text that assistive tech must read but the layout must not show (labels
      that disambiguate a heading's parts, e.g. "model id"). */
@@ -70,7 +76,12 @@
   .provider-score-sep { display: none; width: 1px; height: 14px; background: var(--color-border-default); flex-shrink: 0; }
   @media (min-width: 420px) { .provider-score-sep { display: inline-block; } }
   .card-open {
-    background: none; border: 0; padding: 0; margin: 0; font: inherit;
+    /* Family/size/line-height only: the `font` shorthand also resets
+       font-weight, which cancelled the button's `font-semibold` utility and
+       rendered the card title at 16 px/400 instead of the 16 px/600 title
+       scale. Weight is owned by the utility on the button. */
+    background: none; border: 0; padding: 0; margin: 0;
+    font-family: inherit; font-size: inherit; line-height: inherit;
     color: inherit; cursor: pointer; text-align: left; max-width: 100%;
   }
   .card-open:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 4px; }
@@ -303,7 +314,9 @@
   .hist-day:hover td { color: var(--color-text-primary); }
   .hist-day-inner { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: transparent; padding: 0; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; text-align: left; cursor: pointer; }
   .hist-sort-btn { display: inline-flex; align-items: center; justify-content: center; gap: 2px; border: 0; background: none; padding: 0; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
-  .hist-sort-btn:focus-visible, .hist-day-inner:focus-visible, .day-sep-acc:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 3px; }
+  /* rounded.micro (4 px), the same focus-ring radius as [data-sort]; 3 px was
+     the only radius outside the documented 4/6/8/12/16/24/999 scale. */
+  .hist-sort-btn:focus-visible, .hist-day-inner:focus-visible, .day-sep-acc:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 4px; }
   .hist-day .day-label { flex: 1; }
   .hist-day .day-chevron { font-size: 11px; opacity: .5; transition: transform .15s; }
   .hist-day.day-collapsed .day-chevron { transform: rotate(90deg); }
@@ -366,7 +379,7 @@
   @media (max-width: 639px) {
     @keyframes cal-in-mobile { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
   }
-  .date-range-popover { z-index: 80; background: var(--color-panel-bg); border: 1px solid var(--color-border-default); border-radius: 12px; padding: 12px; width: 268px; box-shadow: 0 16px 48px var(--color-panel-shadow); animation: cal-in .15s ease-out; }
+  .date-range-popover { z-index: 80; background: var(--color-panel-bg); border: 1px solid var(--color-border-default); border-radius: 12px; padding: 12px; width: var(--date-popover-w); box-shadow: 0 16px 48px var(--color-panel-shadow); animation: cal-in .15s ease-out; }
   .drp-status { font-size: 11px; color: var(--color-text-muted); text-align: center; margin-bottom: 8px; min-height: 16px; }
   .drp-status-complete { color: var(--color-text-primary); }
   .drp-actions { display: flex; gap: 6px; justify-content: flex-end; }
@@ -758,8 +771,11 @@
     }
     #notif-panel.open { animation: sheet-in .25s ease-out; }
     .notif-drag-handle { display: block; }
-    .notif-toggle { width: 44px; height: 26px; }
-    .notif-toggle::after { width: 20px; height: 20px; }
+    /* PRODUCT promises 32 px minimum touch targets on mobile; the switch was
+       44x26. The taller track keeps the 20 px thumb centred (6 px above and
+       below) and the 44 px width keeps its 2 px side insets. */
+    .notif-toggle { width: 44px; height: 32px; border-radius: 16px; }
+    .notif-toggle::after { width: 20px; height: 20px; top: 6px; }
     .notif-toggle.on::after { transform: translateX(20px); }
     .notif-chip { padding: 6px 12px; font-size: 13px; }
     .tier-seg-opt { padding: 9px 12px; font-size: 12px; }
@@ -990,7 +1006,7 @@
       <button id="notif-settings-btn" class="header-icon-btn text-text-muted" data-tip="notifSettings" aria-haspopup="dialog" aria-expanded="false" aria-label="Settings">
         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       </button>
-      <button id="help-btn" class="header-icon-btn text-text-muted" data-tip="helpToggle" aria-label="Help & reference">
+      <button id="help-btn" class="header-icon-btn text-text-muted" data-tip="helpToggle" aria-haspopup="dialog" aria-expanded="false" aria-label="Help & reference">
         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
       </button>
       </div>

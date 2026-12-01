@@ -20,7 +20,13 @@ __pycache__/
 .venv/
 node_modules/
 tests/
-scripts/
+# scripts/ is build-time only: the image copies exactly one file from it, the CSS
+# release gate the Dockerfile runs. Every level is re-included explicitly because
+# an excluded directory is never descended into, so a bare !file cannot reach it.
+scripts/*
+!scripts/util/
+scripts/util/*
+!scripts/util/check_built_css.py
 docs/
 .github/
 test-results/

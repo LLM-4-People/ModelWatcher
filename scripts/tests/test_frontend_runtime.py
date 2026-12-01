@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 JS = ROOT / "frontend" / "js"
@@ -306,7 +307,17 @@ export const fmtScore = (score) => (score == null
 export function showTip(html) { globalThis.__tip = html; }
 export function hideTip() { globalThis.__tip = ''; }
 """,
-    "theme.mjs": "export const chartColors = () => ({ failure: '#ef4444', degraded: '#f59e0b', tick: '#999' });\n",
+    "theme.mjs": (
+        "export const chartColors = () => ({ failure: '#ef4444', degraded: '#f59e0b', tick: '#999',\n"
+        "  tps: '#06b6d4', ttft: '#8b5cf6', tails: '#ec4899', batching: '#14b8a6',\n"
+        "  scoreC: '#14b8a6', scoreS: '#3b82f6', scoreR: '#22c55e' });\n"
+        "export function setDatasetRecolor() {}\n"
+    ),
+    "chart-palette.mjs": """
+export const _lineColor = () => '#06b6d4';
+export const _endpointDotColor = () => '#22c55e';
+export const recolorChartDatasets = () => {};
+""",
     "chart-plugins.mjs": """
 export const _hexToRgba = () => 'rgba(0,0,0,1)';
 export const _ZONE_TIERS = [];
@@ -324,7 +335,7 @@ def _write_helper_harness(tmp_path: Path) -> None:
     for name, body in _HELPER_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
     src = _read("chart-helpers.js")
-    for target in ("state", "utils", "format", "tooltips", "theme", "chart-plugins"):
+    for target in ("state", "utils", "format", "tooltips", "theme", "chart-plugins", "chart-palette"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "chart-helpers.mjs").write_text(src, encoding="utf-8")
 
@@ -805,6 +816,87 @@ console.log('cfg guard ok');
 """)
 
 
+# ── An older poll must never overwrite a newer WS result ────────────────────
+
+def test_phase_two_compares_the_cache_rendered_registry():
+    """S1: `prevKeys` was captured after `applyProvidersData(providersData)`, so
+    the Phase-2 comparison saw the network set twice and a stale cached card
+    could survive the whole session."""
+    app = _read("app.js")
+    cache_capture = app.index("cachedKeys = modelKeys();")
+    network_apply = app.index("applyProvidersData(providersData);")
+    assert cache_capture < network_apply, (
+        "the cache-rendered key set must be captured before the network providers replace it"
+    )
+    assert "const prevKeys = renderedFromCache ? cachedKeys : null;" in app
+    assert "prevKeys = renderedFromCache ? modelKeys()" not in app
+
+
+def test_metrics_merge_keeps_the_newer_snapshot(tmp_path):
+    """`setMetrics` field-merged every incoming entry, so a Phase-2/reconnect
+    poll that started before a WS result could leave `last_test` older than
+    `last_success_test` while scores and uptime came from the poll."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "utils.mjs").write_text("export const _EPHEMERAL = [];\n", encoding="utf-8")
+    src = _read("state.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "state.mjs").write_text(src, encoding="utf-8")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const S = await import('./state.mjs');
+const entry = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [entry];
+S.state._modelMap = { 'P::a': entry };
+S.state.providerOrder = ['P'];
+S.state.providerSummaries = {};
+S.setMetrics({ 'P::a': {
+  status: 'online', last_test: { tps: 111.1 }, last_success_test: { tps: 111.1 },
+  scores: { consistency: 99, speed: 99, reliability: 99 }, uptime_pct: 99.9,
+  last_benchmark_epoch: 200, last_success_epoch: 200, health_ts_epoch: 150,
+} });
+
+// Older (all three epochs behind the displayed entry): measurements survive.
+S.setMetrics({ 'P::a': {
+  status: 'online', last_test: { tps: 222.2 }, scores: { consistency: 50, speed: 50, reliability: 50 },
+  uptime_pct: 50, health_ts_epoch: 100, last_success_epoch: 100, last_benchmark_epoch: 100,
+  archived: true, archived_by: 'auto',
+} });
+const m = S.state.metrics['P::a'];
+assert.equal(m.last_test.tps, 111.1, 'the older poll overwrote the newer measurement');
+assert.equal(m.scores.consistency, 99, 'the older poll overwrote newer scores');
+assert.equal(m.uptime_pct, 99.9, 'the older poll overwrote newer uptime');
+assert.equal(m.last_benchmark_epoch, 200);
+assert.equal(entry.archived, true, 'a stale snapshot that carries an archive must still apply it');
+assert.equal(entry.archived_by, 'auto');
+
+// Equal epoch: a merge is allowed.
+S.setMetrics({ 'P::a': {
+  status: 'online', last_test: { tps: 333.3 }, scores: { consistency: 88, speed: 88, reliability: 88 },
+  uptime_pct: 88, last_benchmark_epoch: 200, last_success_epoch: 200, health_ts_epoch: 150,
+} });
+assert.equal(S.state.metrics['P::a'].last_test.tps, 333.3, 'an equal snapshot must merge');
+
+// Newer: the incoming snapshot wins.
+S.setMetrics({ 'P::a': {
+  status: 'online', last_test: { tps: 444.4 }, scores: { consistency: 77, speed: 77, reliability: 77 },
+  uptime_pct: 77, last_benchmark_epoch: 300, last_success_epoch: 300, health_ts_epoch: 320,
+} });
+assert.equal(S.state.metrics['P::a'].last_test.tps, 444.4, 'a newer snapshot was rejected');
+
+// First load: no current entry means the payload installs unconditionally.
+S.state.metrics = {};
+S.setMetrics({ 'P::a': { status: 'online', last_test: { tps: 555.5 }, last_benchmark_epoch: 400 } });
+assert.equal(S.state.metrics['P::a'].last_test.tps, 555.5);
+
+// recalcCounts owns membership: a metrics key with no registry entry is dropped.
+S.state.metrics['P::ghost'] = { status: 'online' };
+S.recalcCounts();
+assert.equal('P::ghost' in S.state.metrics, false, 'an unregistered metrics key survived recalcCounts');
+assert.deepEqual(S.state._counts, { online: 1, degraded: 0, error: 0, testing: 0 });
+console.log('metrics freshness ok');
+""")
+
+
 # ── A superseded socket must never write the live connection state ───────────
 
 _WS_STUBS = {
@@ -812,6 +904,7 @@ _WS_STUBS = {
 export const state = {
   ws: null, _wsConnected: false, _wsRestarting: false, _lastWsMsg: 0,
   _backendDown: false, _apiFailStreak: 0, charts: {}, metrics: {},
+  models: [], _modelMap: {}, providerOrder: [], providerSummaries: {},
   fetchedProviders: new Set(), _providerDataAt: {},
 };
 export const setMetrics = () => {};
@@ -838,7 +931,7 @@ export function recoverBackend() { events.push('recover'); }
 export const probeBackend = async () => false;
 export function trackFail() { events.push('trackFail'); }
 """,
-    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\n",
+    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\nexport const buildProviderSections = () => {};\nexport const modelKeys = () => new Set();\n",
     "help.mjs": "export const renderHelpLegends = () => {};\n",
     "notifications.mjs": """
 export const handleNotification = () => {};
@@ -992,9 +1085,15 @@ ws.onopen({});
 const previous = { tps: 42, timestamp: '2026-01-01T00:00:00.000Z' };
 const advanced = {};
 const perPath = {};
+const reg = (key) => {
+  const entry = { id: key, provider: 'P', model_id: key, name: key };
+  S.state._modelMap[key] = entry;
+  if (!S.state.models.includes(entry)) S.state.models.push(entry);
+};
 for (const via of ['result', 'batch']) {
   for (const c of globalThis.__matrix) {
     const key = `${c.key}::${via}`;
+    reg(key);
     S.state.metrics[key] = {
       status: 'online',
       last_test: previous,
@@ -1068,6 +1167,7 @@ for (const via of ['result', 'batch']) {
 // the attempt happens to be available + successful (a degraded success is
 // retried).
 const retryKey = 'P::retry';
+reg(retryKey);
 S.state.metrics[retryKey] = {
   status: 'degraded', last_test: previous, last_success_test: previous,
   last_success_epoch: 111, last_benchmark_epoch: 111, testing: true, testing_type: 'benchmark',
@@ -1960,7 +2060,13 @@ export function recoverBackend() { globalThis.__recovered = true; }
 export const probeBackend = async () => false;
 export function trackFail() { globalThis.__tracked = true; }
 """,
-    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\n",
+    "dom.mjs": """
+import { state } from '../state.mjs';
+export const refreshModelList = async () => globalThis.__refreshModelList ? globalThis.__refreshModelList() : null;
+export const renderSchedule = () => {};
+export const buildProviderSections = () => { globalThis.__buildCalls = (globalThis.__buildCalls || 0) + 1; };
+export const modelKeys = () => new Set(state.models.map(m => m.id));
+""",
     "help.mjs": "export const renderHelpLegends = () => {};\n",
     "notifications.mjs": """
 export const handleNotification = () => {};
@@ -2111,6 +2217,77 @@ assert.equal(d.archived, true, 'the bucket refresh did not reconcile archived st
 assert.equal(S.state.metrics['P::d'].status, 'unknown');
 assert.equal('degraded_since' in S.state.metrics['P::d'], false);
 console.log('archive ws projection ok');
+""")
+
+
+def test_ws_drops_unregistered_models_and_syncs_the_registry(tmp_path):
+    """The socket must not fabricate a metrics slot for a model the HTTP
+    registry does not contain, and a reconnect (or unknown message) must heal a
+    registry that changed while the socket was down."""
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [a];
+S.state._modelMap = { 'P::a': a };
+S.state.providerOrder = ['P'];
+S.state.metrics = { 'P::a': { status: 'online' } };
+S.state.providerSummaries = { P: { counts: { online: 1, degraded: 0, error: 0, testing: 0 }, total: 1 } };
+S.recalcCounts();
+
+const timers = [];
+globalThis.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+timers.length = 0;
+const result = (key) => ({ type: 'result', model: key, status: 'online', uptime_pct: 99,
+  record: { available: true, success: true, timestamp: '2026-01-01T00:00:00.000Z' } });
+
+send(result('P::ghost'));
+send({ type: 'testing', model: 'P::ghost', testing: true });
+send({ type: 'audit_result', model: 'P::ghost', result: { ts_epoch: 1 } });
+send({ type: 'probe_result', model: 'P::ghost', result: { ts_epoch: 1 } });
+send({ type: 'result_batch', results: { 'P::ghost': result('P::ghost') } });
+assert.equal('P::ghost' in S.state.metrics, false, 'an unknown model fabricated a metrics slot');
+assert.deepEqual(S.state._counts, { online: 1, degraded: 0, error: 0, testing: 0 });
+assert.equal(timers.length, 1, 'unknown models must schedule exactly one debounced registry sync');
+
+// A registered model with no metrics yet still gets the result (gating is on
+// membership, not on a previous poll).
+delete S.state.metrics['P::a'];
+send(result('P::a'));
+assert.equal(S.state.metrics['P::a'].last_test.available, true);
+
+// syncRegistry: unchanged membership rebuilds nothing, changed membership does.
+globalThis.__fetchProviderMetrics = async () => ({});
+globalThis.__refreshModelList = async () => ({});
+let r = await W.syncRegistry();
+assert.equal(r.changed, false);
+assert.equal(globalThis.__buildCalls || 0, 0, 'unchanged membership rebuilt the sections');
+
+globalThis.__refreshModelList = async () => {
+  const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+  S.state.models.push(b);
+  S.state._modelMap['P::b'] = b;
+  return {};
+};
+r = await W.syncRegistry();
+assert.equal(r.changed, true);
+assert.equal(globalThis.__buildCalls, 1, 'an added model did not rebuild the sections');
+
+globalThis.__refreshModelList = async () => {
+  S.state.models = S.state.models.filter(m => m.id !== 'P::a');
+  delete S.state._modelMap['P::a'];
+  return {};
+};
+r = await W.syncRegistry();
+assert.equal(r.changed, true);
+assert.equal(globalThis.__buildCalls, 2, 'a removed model did not rebuild the sections');
+console.log('ws registry sync ok');
 """)
 
 

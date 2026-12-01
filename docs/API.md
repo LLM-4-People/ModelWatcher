@@ -10,9 +10,9 @@ ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation 
 
 - **Base URL**: The host and port the server is bound to (e.g. `http://localhost:8080`).
 - **Content type**: All request and response bodies are `application/json`.
-- **Error format**: All errors return `{"error": "<message>"}` - including 422 validation errors and 404s. No `{"detail": [...]}` format is used anywhere. The served OpenAPI document declares that same object (the `ErrorResponse` component, `{"error": string}`) for every operation's 422, so generated clients parse the real shape.
+- **Error format**: All errors return `{"error": "<message>"}` - including 422 validation errors, 404s, and the static/rewritten-JS file misses (which answer `{"error": "Not Found"}`). No `{"detail": [...]}` format is used anywhere. The served OpenAPI document declares that same object (the `ErrorResponse` component, `{"error": string}`) for every operation's 422, so generated clients parse the real shape.
 - **Rate limiting**: Several endpoints are rate-limited (configured in `app.yaml` under `notifications.rate_limits`). Rate-limited responses return HTTP 429 with the same `{"error": "<message>"}` body.
-- **Conditional GETs**: Every ETag-bearing response (the ETag-cached `/api/*` reads and the rewritten `/frontend/js/*.js` modules) accepts `If-None-Match`. Comparison is the RFC 9110 weak comparison: `W/"..."` matches `"..."`, a comma-separated list is accepted (a comma inside a quoted tag is not a separator), `*` matches the current representation, and repeated `If-None-Match` field lines are combined. A match returns `304` with the same `ETag`, `Vary: Accept-Encoding`, `Cache-Control`, and `Content-Type` as the `200` it replaces, and an empty body.
+- **Conditional GETs**: Every ETag-bearing response (the ETag-cached `/api/*` reads, the rewritten `/frontend/js/*.js` modules, and the files served by the static mount) accepts `If-None-Match`. Comparison is the RFC 9110 weak comparison: `W/"..."` matches `"..."`, a comma-separated list is accepted (a comma inside a quoted tag is not a separator), `*` matches the current representation, and repeated `If-None-Match` field lines are combined. A match returns `304` with the same `ETag`, `Vary: Accept-Encoding`, and `Cache-Control` as the `200` it replaces, and an empty body; the responses built by the ETag helper (`/api/*` and `/frontend/js/*.js`) also carry the same `Content-Type` (a static file's `304` omits representation metadata beyond those fields, as RFC 9110 §15.4.5 asks).
 - **HEAD**: Every `GET` resource also answers `HEAD` by running the same handler: the status and every response header (`ETag`, `Vary`, `Cache-Control`, `Content-Type`, `Content-Length`) match the `GET`, and the body is empty. A conditional `HEAD` with `If-None-Match` returns the same `304` as `GET`. A `405` lists **every** method the path serves in `Allow`, sorted, not only the first route that matched — for example `DELETE, POST` for `/api/push/subscribe`, `PUT` for `/api/push/preferences`, and `GET, HEAD` for `/api/config` or a static file.
 
 ### Transport limits
@@ -67,7 +67,7 @@ Get model metrics and chart data. Operates in two modes:
 | Parameter | Type | Required | Default | Enum | Description |
 |-----------|------|----------|---------|------|-------------|
 | `model` | string | no | - | - | Model key (`Provider::model_id`). Triggers single-model mode. Max 256 chars. |
-| `type` | string | no | none (collection mode) | `card`, `modal`, `history` | Response type; requires `model`. Without `model`, omitting `type` selects collection mode and supplying any `type` is a 400. Defaults to `card` when `model` is present. |
+| `type` | string | no | none (collection mode) | `card`, `modal`, `history` | Response type; requires `model`. Without `model`, omitting `type` selects collection mode and supplying any `type` is a 400. Defaults to `card` only when the parameter is absent: an explicitly empty `type=` is outside the enum and returns 400 `Invalid type` in both modes. |
 | `since` | number | no | - | - | Unix epoch (float) - only results at or after this timestamp. Single-model mode only: supplying it without `model` returns 400 `since parameter requires model parameter`. Non-numeric, negative, or non-finite values return 422 (FastAPI is the only parser). |
 | `until` | number | no | - | - | Unix epoch (float) - only results at or before this timestamp (the bound is inclusive). Single-model mode only: without `model` returns 400 `until parameter requires model parameter`. Non-numeric, negative, or non-finite values return 422. |
 | `before` | number | no | - | - | Unix epoch (float) - history pagination cursor: rows that follow this position in the active sort direction (older for a descending time sort such as `-time`, newer for an ascending `time`). Single-model mode only: without `model` returns 400 `before parameter requires model parameter`. Non-numeric, negative, or non-finite values return 422. |
@@ -92,6 +92,8 @@ Get model metrics and chart data. Operates in two modes:
   - `Invalid card_buckets` - `card_buckets` is present with any value other than `1`.
   - `Invalid detail_providers` - longer than 512 characters.
   - `Invalid model` - empty `model`, or one longer than 256 characters.
+  - `Pagination requires a time sort` - a `before` cursor, or a `before_id` paired with `before`, was supplied with a `sort` that is not the timeline order (`time` or `-time`); the cursor compares a `(ts_epoch, id)` tuple the SQL predicate would not reproduce.
+  - `Pagination requires before with before_id` - `before_id` was supplied without `before`.
   - `card charts are benchmark-only; use type=modal for health` - `type=card` with `test_type=health` or `view=health`.
   - `view=health requires test_type=health` - the health view over a benchmark series.
 - `404`: Model not found (single-model mode: the key is well-formed but absent from the registry).
@@ -176,7 +178,7 @@ curl http://localhost:8080/api/metrics
 | `ttft_degraded_since` | number | Present only when non-null and not archived. |
 | `card_buckets` | object | Present only with `card_buckets=1`; pre-computed card charts keyed `shared` plus one key per card view: `speed`, `consistency`, `scores`. `shared` carries `ts`, `available_rate`, `degraded_rate`, `count`, `failure_count`, `degraded_count` once for every view; each view array carries that view's metrics. `health` is not emitted (card charts are benchmark-only). |
 
-**`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`. `change` is a **signed** delta for the direction-bearing score trends: positive means improving, negative means degrading, whatever the metric's unit (so a rising TTFT is negative). `reliability_score` is the exception: its `change` is a magnitude, and its `direction` comes from comparing that magnitude against the configured trend threshold. `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped. The same shape and the same `data_points` unit apply at provider level: the aggregate's `data_points` is the **sum of the contributing models' trend windows** (two models with 18 samples each → 36), while the provider's own `total` remains the model count. Provider aggregation keeps the sign for `consistency_score`/`speed_score`: it reports the median of the signed deltas and derives `direction` by comparing that **unrounded** median against the same configured trend threshold a single model uses, so a sub-threshold median reads `stable` even when it rounds to a whole point; the printed magnitude keeps one decimal. `reliability_score` reports the mean magnitude with the majority direction, and a mean below the threshold also reads `stable`. A zero change therefore reads `stable`, never "degrading, change 0".
+**`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`. `change` is a **signed** delta for the direction-bearing score trends: positive means improving, negative means degrading, whatever the metric's unit (so a rising TTFT is negative). `reliability_score` is the exception: its `change` is the magnitude of the signed delta, and its direction is classified from that same signed value against the configured trend threshold before the magnitude is published. `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped. The same shape and the same `data_points` unit apply at provider level: the aggregate's `data_points` is the **sum of the contributing models' trend windows** (two models with 18 samples each → 36), while the provider's own `total` remains the model count. Provider aggregation keeps the sign for `consistency_score`/`speed_score`: it reports the median of the signed deltas. At both levels the unrounded delta/median is only the input: `_publish_trend_change()` rounds it once to the metric's published precision and classifies that same published value. For the signed score trends that makes `stable` exactly the published magnitude below the threshold, and a value that rounds onto `5.0` reads improving/degrading rather than `stable`. Model and provider use that same helper. `reliability_score` reports the mean magnitude with the majority direction; the same published-value check can turn that mean `stable`, and a genuine tie between improving and degrading models also reads `stable` at the mean distance. A zero change therefore reads `stable`, never "degrading, change 0".
 
 **`providers` sibling**:
 
@@ -200,14 +202,14 @@ A provider with no live (non-archived) models is **omitted from this map**: the 
 - **Modal buckets** nest each metric as `{"avg", "band_low", "band_high"}` for `tps`, `ttft_ms`, `raw_p99_itl_ms`, `chunk_token_ratio`, `stall_count`, and `effective_itl_tail_ratio`; `consistency_score`, `speed_score`, and `reliability_score` are `{"avg"}` (no band). `ts`, `available_rate`, `degraded_rate`, `count`, `failure_count`, and `degraded_count` stay scalar; the scores view adds the same `check_*` integers. The field set is identical whether the range was served from RAM or SQL.
 - **Health buckets** (modal health view) carry `ttft_ms` (nested `{"avg", "band_low", "band_high"}`) plus the shared scalar fields, including `degraded_rate`, `failure_count`, and `degraded_count` — a degraded or failed health check is a marker in this view, not a silently dropped row.
 
-**Archived models (single-model shapes)**: an archived key reports `status: "unknown"` and `archived: true` (plus `archived_by` when known) in `type=card`, `type=modal`, and `type=history`, exactly like the collection. No `degraded_source`, `degraded_since`, `tps_degraded_since`, `ttft_degraded_since`, or `health_error` is emitted for it. The history **rows** remain untouched historical measurements; only the envelope carries the projection.
+**Archived models (single-model shapes)**: an archived key reports `status: "unknown"` and `archived: true` (plus `archived_by` when known) in `type=card`, `type=modal`, and `type=history`, exactly like the collection. In the collection entry an archived model also reports `testing: false`, and its `last_test` is stripped of the `degraded` flag. No `degraded_source`, `degraded_since`, `tps_degraded_since`, `ttft_degraded_since`, or `health_error` is emitted for it. The history **rows** remain untouched historical measurements; only the envelope carries the projection.
 
 **Example - single-model history**:
 ```bash
 curl "http://localhost:8080/api/metrics?model=DeepSeek::deepseek-v4-flash&type=history&limit=10"
 ```
 
-**`type=history` response**: `{"provider": string|null, "has_more": boolean, "history": [...]}`. Each row is the stored record and includes `available` (endpoint reachable), `success` (benchmark completed), and `degraded` (performance flagged), alongside `test_type`, `ts_epoch`, `row_id`, and the metric fields. `status`/`archived`/`archived_by` are added to the envelope only for an archived model. `limit` is validated as 1-5000 and then clamped to `metrics.history_query_limit`, so a larger `limit` returns at most that many rows and sets `has_more: true` when the tail was cut. Continue paging with the composite cursor: send the last row's `ts_epoch` as `before` and its `row_id` as `before_id`. The pair is the only sound cursor: a lone `before_id` without `before`, or a cursor combined with a multi-key `sort`, returns 400.
+**`type=history` response**: `{"provider": string|null, "has_more": boolean, "history": [...]}`. Each row is the stored record and includes `available` (endpoint reachable), `success` (benchmark completed), and `degraded` (performance flagged), alongside `test_type`, `ts_epoch`, `row_id`, and the metric fields. An SSE event over `testing.max_event_bytes` is stored as a normal `success: false` result with `error: "Malformed response"`; this endpoint never turns it into a 4xx. `status`/`archived`/`archived_by` are added to the envelope only for an archived model. `limit` is validated as 1-5000 and then clamped to `metrics.history_query_limit`, so a larger `limit` returns at most that many rows and sets `has_more: true` when the tail was cut. Continue paging with the composite cursor: send the last row's `ts_epoch` as `before` and its `row_id` as `before_id`. The pair is the only sound cursor: a lone `before_id` without `before`, or a cursor combined with any `sort` other than the timeline order (`time` or `-time`), returns 400.
 
 ---
 
@@ -225,7 +227,7 @@ List providers and their models. Logos are base64 data URIs (e.g. `data:image/pn
 - `200`: Object keyed by provider name, each with `models` (list), `api_url` (string\|null), `logo` (data URI\|null), `title` (string\|null).
 - `422`: Validation error.
 
-Each model entry carries `id`, `provider`, `model_id`, `name`. Archived models additionally include `archived: true` and `archived_by` (`"manual"` from a `models.yaml` directive, or `"auto"` from the scheduler's auto-archive).
+Each model entry carries `id`, `provider`, `model_id`, `name`. Archived models additionally include `archived: true` and `archived_by` when the archive source is known (`"manual"` from a `models.yaml` directive, or `"auto"` from the scheduler's auto-archive).
 
 **Example**:
 ```bash
@@ -280,7 +282,7 @@ curl http://localhost:8080/api/config
 }
 ```
 
-`event_labels` and `metric_labels` are the canonical vocabularies owned by `backend/state.py`. The frontend reads labels from this response instead of hardcoding its own.
+`event_labels` and `metric_labels` are the canonical vocabularies owned by `backend/state.py`. `metric_labels` is the sole metric-label vocabulary: card tiles, chart legends/axes, modal detail/raw labels, and history headers all resolve through `format.js` `metricLabel()`; only the structural `Time` and `OK` history headers are frontend-owned. The frontend reads labels from this response instead of hardcoding its own.
 
 `time_range_defaults` is the resolved initial range for each slot: `chart`/`chart_mobile` (chart range on desktop/mobile) and `history`/`history_mobile` (history-table range on desktop/mobile). Every value is the `key` of an entry in `time_ranges`. The per-entry `default_chart`, `default_chart_mobile`, `default_history`, and `default_history_mobile` flags in `config/app.yaml` are consumed by the backend resolver and are not shipped inside `time_ranges`, so the frontend has exactly one source for its initial ranges.
 
@@ -390,7 +392,7 @@ Rate-limited per IP on the shared client-id lookup budget (`notifications.rate_l
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `since` | string | no | - | ISO 8601 datetime string - only return notifications after this instant. The value is parsed to an aware UTC instant, so every offset spelling of one instant (`Z`, `+00:00`, `+05:00`, `-05:00`) selects the same entries. |
-| `client_id` | string | no | - | Client identifier. Scopes history to notifications after the client's subscription `created_at`. Max 64 chars. |
+| `client_id` | string | no | - | Client identifier. History scopes after the client's **first** subscription `created_at` (`MIN` across its rows, so a resubscribe does not hide earlier history); the preference filter uses its **most recently active** row (`ORDER BY last_active DESC, rowid DESC`). `since` with no offset is interpreted as UTC. Max 64 chars. |
 
 **Responses**:
 - `200`: Config + history array.
@@ -441,6 +443,7 @@ Every push endpoint that accepts a body validates each supplied field before cho
 | `Missing client_id` | `client_id` was required but empty. |
 | `client_id too long` | `client_id` exceeds 64 characters, regardless of what else was supplied. |
 | `Invalid client_id characters` | `client_id` contains a control/format/lone-surrogate/line-separator character (Cc/Cf/Cs/Zl/Zp). A lone surrogate would otherwise reach SQLite as an unencodable value. |
+| `Missing endpoint` | `endpoint` is an empty string in a `/api/push/subscribe` body. |
 | `Missing endpoint and client_id` | neither target was supplied. |
 | `No matching push subscription - please re-enable notifications` | `/api/push/test` found no subscription for the endpoint. |
 | `Missing <label> key`, `<label> key too long`, `Invalid <label> key encoding`, `Invalid <label> key length` | a `keys.p256dh`/`keys.auth` field failed validation (`<label>` is `p256dh` or `auth`). |
@@ -468,9 +471,9 @@ curl http://localhost:8080/api/vapid-key
 
 Subscribe to web push notifications. Rate-limited (default 20/min per IP). Returns 409 if the endpoint is already registered to a different `client_id` (unless the stored key material still matches, which reclaims it).
 
-This route upserts exactly one endpoint. It never deletes another row: a refreshed subscription (`pushsubscriptionchange`) carries new keys that cannot prove ownership of the old one, so the stale row is removed later by delivery failure (410/404/403/401) or by the retention purge. `keys.auth` and `keys.p256dh` are validated and stored in canonical base64url form (padding is normalized away), so both spellings of the same key identify the same subscription.
+This route upserts exactly one endpoint. It never deletes a row it cannot prove ownership of: a refreshed subscription (`pushsubscriptionchange`) carries new keys that cannot prove ownership of the old one, so the stale row is removed later by delivery failure (410/404/403/401) or by the retention purge. The bounded per-key trim in the same transaction removes only this key pair's own excess rows. `keys.auth` and `keys.p256dh` are validated and stored in canonical base64url form (padding is normalized away), so both spellings of the same key identify the same subscription.
 
-**Storage bounds** (`notifications.push` in `app.yaml`): a client keeps at most `max_per_client` rows (least-recently-active are trimmed in the same transaction), and the table holds at most `max_total` rows. When the table is full, rows inactive for `retention_days` are evicted first; if it is still full the request is rejected with 503 rather than evicting a recently active subscriber.
+**Storage bounds** (`notifications.push` in `app.yaml`): each `(client_id, auth)` subscription key pair keeps at most `max_per_client` rows (the least-recently-active of that pair are trimmed in the same transaction), and the table holds at most `max_total` rows. When the table is over the cap, rows inactive for `retention_days` are evicted first; if it is still over, a new endpoint is rejected with 503 rather than evicting a recently active subscriber, while an existing endpoint is always admitted and updated in place, even when the table is over a lowered cap.
 
 **Request body** - `PushSubscribeBody`:
 
@@ -489,7 +492,7 @@ This route upserts exactly one endpoint. It never deletes another row: a refresh
 - `429`: Rate limited.
 - `422`: Validation error (including prefs over 32 KB).
 - `500`: Failed to save subscription.
-- `503`: Push not available, or the subscription table is at `max_total` with every row still active.
+- `503`: Push not available, or a new subscription cannot be admitted because the table is at `max_total` and no row is old enough to evict. A re-subscribe of an endpoint that already exists is accepted and updated in place even at the cap.
 
 **Example**:
 ```bash
@@ -593,11 +596,13 @@ Check whether this client still has a push subscription. Validates by `client_id
 |-----------|------|----------|---------|-------------|
 | `client_id` | string | no | `""` | Client identifier (generated by the frontend, stored in localStorage). Max 64 chars. |
 
+Lookup uses the same deterministic newest-row selection as `/api/notifications` prefs (`ORDER BY last_active DESC, rowid DESC`); validity is row existence, not how recently the row was active.
+
 **Responses**:
 - `200`: `{"valid": true\|false}` - `true` iff at least one subscription row exists for `client_id`.
-- `400`: The supplied `client_id` failed the same field checks as the push request bodies: `Null bytes not allowed`, `client_id too long`, or `Invalid client_id characters` (Cc/Cf/Cs/Zl/Zp). A malformed value is rejected before it reaches SQLite instead of answering 500; a missing `client_id` is still `200 {"valid": false}`.
+- `400`: The supplied `client_id` failed the shared field checks that the query bound does not already cover: `Null bytes not allowed`, or `Invalid client_id characters` (Cc/Cf/Cs/Zl/Zp) (`push_routes.PUSH_VALIDATE_ERRORS`). A malformed value is rejected before it reaches SQLite instead of answering 500; a missing `client_id` is still `200 {"valid": false}`.
 - `429`: Rate limited.
-- `422`: Validation error.
+- `422`: Validation error. A `client_id` longer than the declared 64-character bound is rejected here by FastAPI before the handler runs; the `client_id too long` 400 belongs to the JSON-body push routes, whose fields are not query-bounded.
 
 **Example**:
 ```bash
@@ -649,4 +654,4 @@ curl http://localhost:8080/livez
 
 In addition to the REST API, a WebSocket endpoint is available at `/ws` for real-time push updates. See [WebSocket message types](ARCHITECTURE.md#websocket-message-types) for the full table of message types and their payload fields.
 
-The table is the complete server → client vocabulary. Two events are easy to miss because they are not per-model results: `config_updated` fires on every YAML save, and `archive` (`{"type": "archive", "models": {"<model_key>": "auto"}}`) is emitted once per **persisted** auto-archive batch, so a page that skips the 30 s metrics poll still sees the Archived badge and filter immediately. A deferred auto-archive announces nothing, and manual archives (`archived: true` in `models.yaml`) still arrive through `config_updated`.
+The table is the complete server → client vocabulary. Two events are easy to miss because they are not per-model results: `config_updated` fires after every **applied** YAML reload (and also after a reload whose runtime config applied but whose durable registry sync failed, as `{"type": "config_updated", "applied": false, "error": "database sync failed"}`; a document rejected by validation broadcasts nothing), and `archive` (`{"type": "archive", "models": {"<model_key>": "auto"}}`) is emitted once per **persisted** auto-archive batch, so a page that skips the 30 s metrics poll still sees the Archived badge and filter immediately. A deferred auto-archive announces nothing, and manual archives (`archived: true` in `models.yaml`) still arrive through `config_updated`.

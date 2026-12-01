@@ -706,6 +706,95 @@ def test_scheduler_stops_dispatching_while_the_write_batcher_is_saturated(monkey
     )
 
 
+class _HealthyBatcher:
+    def is_saturated(self):
+        return False
+
+
+def _idle_scheduler_window(monkeypatch, *, wake_each_cycle: bool) -> int:
+    """Run the real loop with a zero due-wait; return the dispatch count.
+
+    The count is absolute over the 0.3 s window: synchronising on the first
+    dispatch and subtracting it let a floorless loop reach the runaway guard
+    before the test sampled the baseline, hiding the storm. A 500-call guard
+    turns a synchronous spin into a failed assertion instead of a hung suite.
+    """
+    key = "P::floor"
+    _wire_one_model(monkeypatch, key, make_cache_entry(status="online"))
+    monkeypatch.setattr(sch.db, "write_batcher", _HealthyBatcher())
+    monkeypatch.setattr(st.c, "initial_delay", 0)
+    monkeypatch.setattr(st.c, "benchmark_interval", 3600)
+    monkeypatch.setattr(st.c, "benchmark_stagger", False)
+    monkeypatch.setattr(st.c, "health_enabled", False)
+    monkeypatch.setattr(st.c, "probe_enabled", False)
+    monkeypatch.setattr(st.c, "audit_enabled", False)
+    monkeypatch.setattr(st.c, "cleanup_interval", 3600)
+    monkeypatch.setattr(st.c, "auto_archive_enabled", False)
+    monkeypatch.setattr(st.c, "write_batch_interval", 5.0)
+    monkeypatch.setattr(st, "scheduler_running", False)
+    monkeypatch.setattr(st, "_wake_event", None)
+    monkeypatch.setattr(st, "config_changed", None)
+    monkeypatch.setattr(st, "last_run_time", None)
+    monkeypatch.setattr(st, "next_run_time", None)
+
+    calls = {"n": 0}
+
+    def counting_due(*args, **kwargs):
+        return 0.0
+
+    def counting_dispatch(*args, **kwargs):
+        calls["n"] += 1
+        if wake_each_cycle and st._wake_event is not None:
+            st._wake_event.set()
+        if calls["n"] > 500:
+            raise asyncio.CancelledError
+        return 0
+
+    monkeypatch.setattr(sch, "_next_due_in", counting_due)
+    monkeypatch.setattr(sch, "_dispatch_due", counting_dispatch)
+
+    async def scenario():
+        task = asyncio.create_task(sch.scheduler())
+        try:
+            await asyncio.sleep(0.3)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        return calls["n"]
+
+    later = asyncio.run(scenario())
+    assert later > 0, "scheduler never dispatched"
+    return later
+
+
+def test_generic_loop_floor_bounds_an_immediately_due_schedule(monkeypatch):
+    """A 0 due-wait with a healthy store must still await a real interval.
+
+    The saturated-batcher test is floored by ``write_batch_interval``; here the
+    batcher is healthy and every test type reports 0, leaving the generic
+    ``max(sleep_time, _MIN_LOOP_WAIT)`` as the only thing between the loop and
+    a synchronous spin. Without it the loop dispatched 54,574 times in 0.3 s.
+    """
+    later = _idle_scheduler_window(monkeypatch, wake_each_cycle=False)
+    assert later <= 8, (
+        f"scheduler iterated {later} times in 0.3s after an immediately due "
+        f"schedule: the generic loop floor did not hold")
+
+
+def test_wake_driven_cycles_are_floored_too(monkeypatch):
+    """An already-set wake event returns from wait_for immediately.
+
+    A runner sets ``_wake_event`` from its ``finally``, so this is the normal
+    completion path, not an edge. Without the explicit sleep after the wake
+    arm, every completion re-entered the next cycle without any floor.
+    """
+    later = _idle_scheduler_window(monkeypatch, wake_each_cycle=True)
+    assert later <= 8, (
+        f"scheduler iterated {later} wake-driven times in 0.3s: the wake-path "
+        f"floor did not hold")
+
+
 # ── WS result envelopes use the REST archived projection ────────────────────
 
 
@@ -798,3 +887,515 @@ def test_ws_result_envelope_keeps_degradation_for_a_live_model(monkeypatch):
     assert "archived" not in msg
     assert msg["degraded_source"] == "benchmark"
     assert msg["degraded_since"] == 1234.0
+
+
+# ── FIX 5: retry logging, dispatch backoff, refused-write broadcast, archive gate ──
+
+
+async def _noop_async(*_args, **_kwargs):
+    return None
+
+
+@contextlib.contextmanager
+def _only_cached_model(key: str, entry: dict):
+    """Replace ``model_cache`` contents in place (ensure_model holds the dict)."""
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    st.model_cache[key] = entry
+    try:
+        yield
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)
+
+
+def _wire_run_test_provider(temp_configs, monkeypatch, key: str) -> None:
+    """Load a real provider for ``key`` and isolate every global run_test touches."""
+    apply, app_text, _models = temp_configs
+    provider_name, model_id = key.split("::", 1)
+    apply(app_text, {
+        "providers": [{
+            "name": provider_name,
+            "api_url": "https://sched-test.example/v1",
+            "api_key": "",
+            "concurrent_models": 4,
+            "models": [{"id": model_id}],
+        }],
+    })
+    monkeypatch.setattr(st, "_archived_model_keys", {})
+    for name in ("running_tests", "running_health", "running_audit", "running_probe"):
+        monkeypatch.setattr(st, name, set())
+    monkeypatch.setattr(sch, "_global_gate", None)
+    monkeypatch.setattr(sch, "_provider_gates", {})
+    monkeypatch.setattr(sch, "broadcast_batcher", None)
+    monkeypatch.setattr(st, "_wake_event", None)
+    monkeypatch.setattr(st, "_shutting_down", False)
+    monkeypatch.setattr(sch, "_DISPATCH_BACKOFF", {})
+    monkeypatch.setattr(st.c, "retry_delay", 0)
+    monkeypatch.setattr(sch, "notify_status_change", _noop_async)
+    monkeypatch.setattr(sch, "check_tps_degradation", lambda *_a, **_k: None)
+    monkeypatch.setattr(sch, "check_ttft_degradation", lambda *_a, **_k: None)
+
+
+def _capture_broadcasts(monkeypatch) -> list:
+    sent = []
+
+    async def fake_broadcast(msg, *args, **kwargs):
+        sent.append(msg)
+
+    monkeypatch.setattr(sch.ws_mgr, "broadcast", fake_broadcast)
+    return sent
+
+
+def _clean_result(test_type: str) -> dict:
+    """A successful result shaped like make_result(): ``error`` is present and None."""
+    return {
+        "success": True,
+        "available": True,
+        "error": None,
+        "error_trace": None,
+        "degraded": False,
+        "test_type": test_type,
+        "ttft_ms": 50.0,
+        "tps": 100.0,
+        "completion_tokens": st.c.benchmark_min_tokens + 1,
+        "token_count": st.c.benchmark_min_chunks + 1,
+        "stall_count": 0,
+        "raw_p99_itl_ms": 1.0,
+        "raw_median_itl_ms": 1.0,
+        "chunk_token_ratio": 1.0,
+        "chunk_token_cv": 0.01,
+        "burst_arrival_pct": 0.0,
+        "effective_itl_tail_ratio": 1.0,
+    }
+
+
+def test_clean_success_with_max_retries_zero_is_recorded(fresh_db, temp_configs, monkeypatch):
+    """The last-allowed-attempt log line must not read a present ``None``.
+
+    ``make_result()`` always carries ``error=None`` on success. Pre-fix
+    ``_should_retry`` evaluated ``result.get("error", "?")[:60]`` for that
+    record, raised TypeError, and ``run_test`` answered ``Internal error``
+    without writing the result - so a model configured with ``max_retries: 0``
+    never recorded another success.
+    """
+    key = "Zero::m"
+    _wire_run_test_provider(temp_configs, monkeypatch, key)
+    monkeypatch.setattr(st.c, "max_retries", 0)
+    sent = _capture_broadcasts(monkeypatch)
+    calls = []
+
+    async def fake_stream(provider, prompt, test_type=TEST_BENCHMARK):
+        calls.append(test_type)
+        return _clean_result(test_type)
+
+    monkeypatch.setattr(sch, "stream_test", fake_stream)
+    started_at = time.time()
+    entry = make_cache_entry(status="online", last_benchmark_epoch=started_at - 3600)
+
+    with _only_cached_model(key, entry):
+        result = asyncio.run(sch.run_test(key))
+        history = fresh_db.get_model_history(key, 10)
+        epoch = st.model_cache[key].get("last_benchmark_epoch")
+        status = st.model_cache[key]["status"]
+        backoff = (key, TEST_BENCHMARK) in sch._DISPATCH_BACKOFF
+
+    assert result.get("success") is True, result
+    assert len(calls) == 1
+    assert len(history) == 1 and history[0].get("success") is True, history
+    assert status == "online"
+    assert epoch is not None and epoch >= started_at
+    assert not backoff, "a durable result must clear the dispatch backoff"
+    result_msgs = [m for m in sent if m.get("type") == "result"]
+    assert len(result_msgs) == 1, [m.get("type") for m in sent]
+
+
+def test_success_on_the_fourth_attempt_is_recorded(fresh_db, temp_configs, monkeypatch):
+    """Live config runs ``max_retries: 3``: success on attempt 4 must persist.
+
+    Pre-fix the fourth attempt entered the ``attempt >= total_attempts - 1``
+    branch first, evaluated the present ``None`` error, and raised before the
+    result was recorded: three retry rows, no final row, status stuck degraded
+    and ``last_test`` left as retry 3.
+    """
+    key = "Retry::m"
+    _wire_run_test_provider(temp_configs, monkeypatch, key)
+    monkeypatch.setattr(st.c, "max_retries", 3)
+    sent = _capture_broadcasts(monkeypatch)
+    calls = []
+
+    async def fake_stream(provider, prompt, test_type=TEST_BENCHMARK):
+        calls.append(test_type)
+        if len(calls) < 4:
+            result = _clean_result(test_type)
+            result.update(success=False, error=f"boom {len(calls)}", tps=None, ttft_ms=None)
+            return result
+        return _clean_result(test_type)
+
+    monkeypatch.setattr(sch, "stream_test", fake_stream)
+    started_at = time.time()
+    entry = make_cache_entry(status="online", last_benchmark_epoch=started_at - 3600)
+
+    with _only_cached_model(key, entry):
+        result = asyncio.run(sch.run_test(key))
+        history = fresh_db.get_model_history(key, 10)
+        epoch = st.model_cache[key].get("last_benchmark_epoch")
+        status = st.model_cache[key]["status"]
+
+    assert len(calls) == 4
+    assert result.get("success") is True, result
+    assert result.get("retry_count") == 3
+    assert len(history) == 4, history
+    retries = [r for r in history if r.get("retry_attempt") is not None]
+    finals = [r for r in history if r.get("retry_attempt") is None]
+    assert len(retries) == 3 and len(finals) == 1
+    assert finals[0].get("success") is True
+    assert finals[0].get("retry_count") == 3
+    assert status == "online"
+    assert epoch is not None and epoch >= started_at
+    assert (key, TEST_BENCHMARK) not in sch._DISPATCH_BACKOFF
+    result_msgs = [m for m in sent if m.get("type") == "result"]
+    assert len(result_msgs) == 4  # three retries + the final result
+
+
+def test_refused_retry_write_is_not_broadcast(fresh_db, temp_configs, monkeypatch):
+    """A retry that never became durable must not be published as a result.
+
+    Pre-fix the retry loop broadcast unconditionally after
+    ``record_retry_async`` returned all-None, so clients received a retry
+    record the store had refused (the cache had already been rolled back).
+    """
+    key = "Refused::m"
+    _wire_run_test_provider(temp_configs, monkeypatch, key)
+    monkeypatch.setattr(st.c, "max_retries", 1)
+    sent = _capture_broadcasts(monkeypatch)
+    calls = []
+
+    async def fake_stream(provider, prompt, test_type=TEST_BENCHMARK):
+        calls.append(test_type)
+        if len(calls) == 1:
+            result = _clean_result(test_type)
+            result.update(success=False, error="boom", tps=None, ttft_ms=None)
+            return result
+        return _clean_result(test_type)
+
+    async def refuse_write(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(sch, "stream_test", fake_stream)
+    monkeypatch.setattr(sch.db, "_persist_record", refuse_write)
+    entry = make_cache_entry(status="online", last_benchmark_epoch=time.time() - 3600)
+
+    with _only_cached_model(key, entry):
+        result = asyncio.run(sch.run_test(key))
+        history = fresh_db.get_model_history(key, 10)
+        backoff = sch._DISPATCH_BACKOFF.get((key, TEST_BENCHMARK))
+
+    assert len(calls) == 2
+    assert result.get("success") is True
+    assert history == [], "a refused write must not leave a durable row"
+    assert [m for m in sent if m.get("type") == "result"] == []
+    assert backoff is not None, "a no-progress run must be backed off"
+    assert backoff[1] == pytest.approx(sch._MIN_LOOP_WAIT)
+
+
+def test_retry_reason_handles_a_present_none_error():
+    """Both ``_should_retry`` log sites share one printable reason."""
+    assert sch._retry_reason({"error": None}) == "?"
+    assert sch._retry_reason({"error": "boom"}) == "boom"
+
+    # Failure branch (attempt 0 of 2): pre-fix raised TypeError here.
+    assert sch._should_retry({"success": False, "error": None}, 0, 2) is True
+    # No-more-attempts branch: the same defect covered the live 4th attempt.
+    assert sch._should_retry({"success": True, "error": None}, 0, 1) is False
+
+
+def test_dispatch_backoff_doubles_from_the_loop_floor_and_caps_at_the_interval():
+    """Formula: floor, x2 per no-progress dispatch, cap at the type interval."""
+    assert sch._dispatch_backoff_delay(0.0, 3600) == sch._MIN_LOOP_WAIT
+    assert sch._dispatch_backoff_delay(sch._MIN_LOOP_WAIT, 3600) == pytest.approx(
+        2 * sch._MIN_LOOP_WAIT
+    )
+    assert sch._dispatch_backoff_delay(40.0, 60) == 60
+    assert sch._dispatch_backoff_delay(40.0, None) == sch._MIN_LOOP_WAIT
+
+    delay, elapsed, attempts = 0.0, 0.0, 0
+    while attempts < 100:
+        delay = sch._dispatch_backoff_delay(delay, 60)
+        elapsed += delay
+        if elapsed > 10.0:
+            break
+        attempts += 1
+    # 0.05 + 0.1 + 0.2 + 0.4 + 0.8 + 1.6 + 3.2 = 6.35 s; the next 6.4 s > 10 s.
+    assert attempts == 7
+
+
+def test_no_progress_dispatch_backs_off_and_a_recorded_result_clears_it(monkeypatch):
+    """``_due_tests``/``_next_due_in`` agree, and progress clears the delay."""
+    key = "P::backoff"
+    entry = make_cache_entry(status="online", last_health_epoch=OLD)
+    _wire_one_model(monkeypatch, key, entry)
+    monkeypatch.setattr(st.c, "health_enabled", True)
+    monkeypatch.setattr(st.c, "health_interval", 3600)
+    monkeypatch.setattr(sch, "_DISPATCH_BACKOFF", {})
+
+    assert sch._due_tests(TEST_HEALTH, [key]) == [key]
+
+    sch._note_dispatch_outcome(key, TEST_HEALTH, recorded=False)
+    assert sch._due_tests(TEST_HEALTH, [key]) == []
+    wait = sch._next_due_in(TEST_HEALTH, [key])
+    assert 0 < wait <= sch._MIN_LOOP_WAIT
+    first = sch._DISPATCH_BACKOFF[(key, TEST_HEALTH)][1]
+    assert first == pytest.approx(sch._MIN_LOOP_WAIT)
+
+    sch._note_dispatch_outcome(key, TEST_HEALTH, recorded=False)
+    second = sch._DISPATCH_BACKOFF[(key, TEST_HEALTH)][1]
+    assert second == pytest.approx(2 * sch._MIN_LOOP_WAIT)
+    assert sch._next_due_in(TEST_HEALTH, [key]) > wait
+
+    sch._note_dispatch_outcome(key, TEST_HEALTH, recorded=True)
+    assert (key, TEST_HEALTH) not in sch._DISPATCH_BACKOFF
+    assert sch._due_tests(TEST_HEALTH, [key]) == [key]
+
+
+def test_reset_dispatch_backoff_makes_a_no_progress_key_due(monkeypatch):
+    """The explicit reset owner restores immediate due-ness and waits."""
+    key = "P::reset"
+    entry = make_cache_entry(status="online", last_health_epoch=OLD)
+    _wire_one_model(monkeypatch, key, entry)
+    monkeypatch.setattr(st.c, "health_enabled", True)
+    monkeypatch.setattr(st.c, "health_interval", 300)
+    monkeypatch.setattr(sch, "_DISPATCH_BACKOFF", {})
+
+    sch._note_dispatch_outcome(key, TEST_HEALTH, recorded=False)
+    assert sch._due_tests(TEST_HEALTH, [key]) == []
+    assert 0 < sch._next_due_in(TEST_HEALTH, [key]) <= sch._MIN_LOOP_WAIT
+
+    sch.reset_dispatch_backoff()
+
+    assert sch._DISPATCH_BACKOFF == {}
+    assert sch._due_tests(TEST_HEALTH, [key]) == [key]
+    assert sch._next_due_in(TEST_HEALTH, [key]) == 0
+
+
+def test_reset_dispatch_backoff_logs_once_with_the_cleared_count(monkeypatch, caplog):
+    """One INFO for a non-empty clear; an empty map is silent."""
+    monkeypatch.setattr(sch, "_DISPATCH_BACKOFF", {
+        ("P::a", TEST_HEALTH): (time.monotonic(), sch._MIN_LOOP_WAIT),
+        ("P::b", TEST_BENCHMARK): (time.monotonic(), 2 * sch._MIN_LOOP_WAIT),
+    })
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="modelwatcher"):
+        sch.reset_dispatch_backoff()
+    lines = [
+        record.getMessage() for record in caplog.records
+        if record.name == "modelwatcher" and "dispatch backoff" in record.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    assert "2" in lines[0], lines[0]
+    assert sch._DISPATCH_BACKOFF == {}
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="modelwatcher"):
+        sch.reset_dispatch_backoff()
+    assert [
+        record for record in caplog.records
+        if record.name == "modelwatcher" and "dispatch backoff" in record.getMessage()
+    ] == []
+
+
+def test_scheduler_bounds_wake_driven_redispatch_over_ten_seconds(monkeypatch):
+    """Ten seconds of a no-progress runner must not become a dispatch storm.
+
+    Every runner's ``finally`` sets ``_wake_event``. Pre-fix that returned the
+    loop's wait immediately, so an instantly-finishing test type (internal
+    error, cancellation, refused write) re-dispatched without the floor: the
+    audit probe measured 47,370 health dispatches in 0.5 s, and benchmarks
+    never ran because health owned every provider slot. The exponential
+    backoff plus the wake floor bound a 10 s window to a handful of attempts
+    per type, and every type still gets dispatched.
+    """
+    key = "P::storm"
+    entry = make_cache_entry(
+        status="online",
+        last_benchmark_epoch=OLD,
+        last_health_epoch=OLD,
+        last_probe_epoch=OLD,
+        last_audit_epoch=OLD,
+    )
+    _wire_one_model(monkeypatch, key, entry)
+    monkeypatch.setattr(st.c, "initial_delay", 0)
+    monkeypatch.setattr(st.c, "benchmark_interval", 3600)
+    monkeypatch.setattr(st.c, "benchmark_stagger", False)
+    monkeypatch.setattr(st.c, "max_concurrent_tests", 4)
+    monkeypatch.setattr(st.c, "health_enabled", True)
+    monkeypatch.setattr(st.c, "health_interval", 3600)
+    monkeypatch.setattr(st.c, "probe_enabled", True)
+    monkeypatch.setattr(st.c, "probe_interval", 3600)
+    monkeypatch.setattr(st.c, "audit_enabled", True)
+    monkeypatch.setattr(st.c, "audit_interval", 3600)
+    monkeypatch.setattr(st.c, "cleanup_interval", 3600)
+    monkeypatch.setattr(st.c, "auto_archive_enabled", False)
+    monkeypatch.setattr(audit, "audit_available", lambda: True)
+    monkeypatch.setattr(sch, "_DISPATCH_BACKOFF", {})
+    monkeypatch.setattr(sch.db, "write_batcher", None)
+    monkeypatch.setattr(st, "scheduler_running", False)
+    monkeypatch.setattr(st, "_wake_event", None)
+    monkeypatch.setattr(st, "config_changed", None)
+    monkeypatch.setattr(st, "last_run_time", None)
+    monkeypatch.setattr(st, "next_run_time", None)
+
+    calls = {TEST_HEALTH: 0, TEST_BENCHMARK: 0, TEST_AUDIT: 0, TEST_PROBE: 0}
+    overflow = asyncio.Event()
+    total_cap = 120
+
+    def _finished(test_type, model_key):
+        calls[test_type] += 1
+        if sum(calls.values()) > total_cap:
+            overflow.set()
+        sch._note_dispatch_outcome(model_key, test_type, recorded=False)
+        st.running_tests.discard(model_key)
+        st.running_health.discard(model_key)
+        st.running_audit.discard(model_key)
+        st.running_probe.discard(model_key)
+        if st._wake_event:
+            st._wake_event.set()
+
+    async def fake_test_managed(model_key, test_type=TEST_BENCHMARK):
+        _finished(test_type, model_key)
+
+    async def fake_audit_managed(model_key):
+        _finished(TEST_AUDIT, model_key)
+
+    async def fake_probe_managed(model_key):
+        _finished(TEST_PROBE, model_key)
+
+    monkeypatch.setattr(sch, "_run_test_managed", fake_test_managed)
+    monkeypatch.setattr(sch, "_run_audit_managed", fake_audit_managed)
+    monkeypatch.setattr(sch, "_run_probe_managed", fake_probe_managed)
+
+    async def scenario():
+        task = asyncio.create_task(sch.scheduler())
+        try:
+            for _ in range(2000):
+                if sum(calls.values()):
+                    break
+                await asyncio.sleep(0.001)
+            assert sum(calls.values()) > 0, "scheduler never dispatched"
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(overflow.wait(), timeout=10.0)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+    assert not overflow.is_set(), f"dispatch storm: {calls}"
+    assert all(count > 0 for count in calls.values()), calls
+    assert all(count <= 12 for count in calls.values()), calls
+    assert sum(calls.values()) <= 40, calls
+
+
+def test_run_test_refuses_a_key_reserved_for_archiving(fresh_db, temp_configs, monkeypatch):
+    """A reserved key cannot write a result between the archive flush and prune.
+
+    ``db.archive_models`` reserves its candidates before the barrier flush so
+    dispatch skips them; a direct ``run_test`` used to slip through that window
+    and record a success, which then survived the prune while the model became
+    archived (online in cache, archived in DB). The guard belongs at run_test's
+    entry, before the running flag, so only the archive sequence can finish.
+    """
+    from backend.streaming import make_result
+
+    key = "Arch::m"
+    _wire_run_test_provider(temp_configs, monkeypatch, key)
+    sent = _capture_broadcasts(monkeypatch)
+    streamed = []
+
+    async def fake_stream(provider, prompt, test_type=TEST_BENCHMARK):
+        streamed.append(test_type)
+        return _clean_result(test_type)
+
+    monkeypatch.setattr(sch, "stream_test", fake_stream)
+
+    now = time.time()
+    for ts, success, available, error in (
+        (now - 300, True, True, None),
+        (now - 200, False, True, "down"),
+    ):
+        record = make_result(
+            available=available,
+            success=success,
+            test_type=TEST_BENCHMARK,
+            error=error,
+            ttft_ms=100.0,
+            tps=50.0,
+            token_count=5000,
+            completion_tokens=5000,
+            stall_count=0,
+        )
+        record["_ts_epoch"] = ts
+        record["ts_epoch"] = ts
+        record["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(ts))
+        fresh_db.insert_result(key, record)
+    fresh_db.commit()
+    fresh_db._write_conn.execute(
+        "INSERT INTO model_state (model_key, status, archived) VALUES (?, 'error', 0) "
+        "ON CONFLICT (model_key) DO UPDATE SET archived = 0, archived_by = NULL",
+        (key,),
+    )
+    fresh_db._write_conn.commit()
+
+    class _BlockingBatcher:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.buffered = []
+
+        def add(self, model_key, record, state_kwargs):
+            # A real batcher accepts the row while its barrier flush waits;
+            # the archive is paused inside flush(), not holding the writer.
+            self.buffered.append((model_key, record))
+            return "buffered"
+
+        async def flush(self):
+            self.started.set()
+            await self.release.wait()
+            return True
+
+    blocking = _BlockingBatcher()
+    monkeypatch.setattr(sch.db, "write_batcher", blocking)
+    entry = make_cache_entry(
+        status="error",
+        degraded_source="benchmark",
+        degraded_since=now - 300,
+        last_benchmark_epoch=now - 300,
+    )
+
+    with _only_cached_model(key, entry):
+        async def scenario():
+            archive_task = asyncio.create_task(fresh_db.archive_models({key}, "auto"))
+            await asyncio.wait_for(blocking.started.wait(), timeout=5)
+            assert fresh_db.is_archiving(key), "precondition: the key is reserved"
+            during_flush_result = await asyncio.wait_for(sch.run_test(key), timeout=5)
+            assert fresh_db.is_archiving(key), "run_test must not release the reservation"
+            blocking.release.set()
+            return during_flush_result, await asyncio.wait_for(archive_task, timeout=5)
+
+        result, archived = asyncio.run(scenario())
+        history = fresh_db.get_model_history(key, 10)
+        state = fresh_db._write_conn.execute(
+            "SELECT archived, archived_by FROM model_state WHERE model_key = ?", (key,)
+        ).fetchone()
+
+    assert result == {"error": "Model is being archived"}
+    assert streamed == [], "the reserved model was streamed"
+    assert [m for m in sent if m.get("type") == "result"] == []
+    assert archived == {key}
+    assert len(history) == 1 and history[0].get("success") is True, (
+        "the archive prune did not commit its end state"
+    )
+    assert (state["archived"], state["archived_by"]) == (1, "auto")
+    assert st._archived_model_keys.get(key) == "auto"

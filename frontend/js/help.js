@@ -10,7 +10,7 @@ export function setCloseNotifPanel(fn) { _closeNotifPanelFn = fn; }
 // ── Glossary category definitions (single source of truth for grouping) ────
 
 const HELP_CATEGORIES = [
-  { id: 'status', label: 'Status & Health', keys: ['models', 'online', 'testing', 'errors', 'offline', 'degraded', 'degraded_critical_tier', 'degraded_stream_error', 'degraded_insufficient_output'] },
+  { id: 'status', label: 'Status & Health', keys: ['models', 'online', 'testing', 'offline', 'degraded', 'degraded_critical_tier', 'degraded_stream_error', 'degraded_insufficient_output'] },
   { id: 'core', label: 'Core Metrics', keys: ['ttft', 'tps', 'uptime', 'p99Itl', 'itlReliable', 'scores'] },
   { id: 'stream', label: 'Stream Quality', keys: ['stall', 'consistency', 'batching', 'medianItl', 'avgItl', 'maxItl', 'hiccups', 'effectiveItl', 'itlTailRatio'] },
   { id: 'output', label: 'Output & Timing', keys: ['ok', 'testType', 'completionTokens', 'chunksObserved', 'reasoning', 'maxChunk', 'finishReason', 'chunkCv', 'tpot', 'totalLatency', 'thinkingDuration', 'errorMsg', 'retry'] },
@@ -21,7 +21,7 @@ const HELP_CATEGORIES = [
 ];
 
 const HELP_LABELS = {
-  models: 'Models', online: 'Online', testing: 'Testing', errors: 'Errors',
+  models: 'Models', online: 'Online', testing: 'Testing',
   offline: 'Offline', degraded: 'Degraded',
   degraded_critical_tier: 'Critical tier', degraded_stream_error: 'Stream error',
   degraded_insufficient_output: 'Insufficient output',
@@ -57,15 +57,17 @@ const _CHART_BAND_NOTE = {
 const _STATUS_ITEMS = [
   { status: 'online', label: 'Online' },
   { status: 'degraded', label: 'Degraded' },
-  { status: 'error', label: 'Errors' },
+  // The same word every other surface uses for this state (filter chip, card
+  // badge, toast, server EVENT_LABELS); "Errors" was the only exception.
+  { status: 'error', label: 'Offline' },
   { status: 'testing', label: 'Testing' },
 ];
 
 // ── Legend item HTML builders ───────────────────────────────────────────────
 
-function _legendDotItem(dotCls, label, count) {
+function _legendDotItem(dotCls, label, count, labelCls = '') {
   const countHTML = count != null ? `<span class="text-text-faint">${count}</span>` : '';
-  return `<span class="flex items-center gap-1.5 text-[10px]">${dotHTML(dotCls)}<span class="text-text-muted">${esc(label)}</span>${countHTML}</span>`;
+  return `<span class="flex items-center gap-1.5 text-[10px]">${dotHTML(dotCls)}<span class="text-text-muted${labelCls ? ` ${labelCls}` : ''}">${esc(label)}</span>${countHTML}</span>`;
 }
 
 function _legendStatusHTML() {
@@ -77,8 +79,8 @@ function _legendPerformanceHTML() {
   if (!tiers) return '';
   const criticalIdx = tiers.length - 1;
   return tiers.map((t, i) => {
-    const label = i === criticalIdx ? `<span class="underline">${esc(t.label)}</span>` : esc(t.label);
-    return _legendDotItem(TIER_DOT_BG[t.color] || 'bg-text-faint', label);
+    const isCritical = i === criticalIdx;
+    return _legendDotItem(TIER_DOT_BG[t.color] || 'bg-text-faint', t.label, null, isCritical ? 'underline' : '');
   }).join('');
 }
 
@@ -123,11 +125,43 @@ function _panelEl() { return document.getElementById('help-panel'); }
 // panel after a mobile -> desktop crossing.
 const _HELP_LOCK_OWNER = 'help-panel';
 
+// A control counts as focusable only when it actually renders: `display:none`
+// (the close button at <=639 px) and a collapsed/inert accordion body both leave
+// a button in the DOM that cannot take focus. `getClientRects()` answers the
+// first, `closest('[inert]')` the second.
+function _focusTargets(panel) {
+  return [...panel.querySelectorAll('button, a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(el => !el.disabled && el.getClientRects().length > 0 && !el.closest('[inert]'));
+}
+
+// One owner of "where focus goes when the dialog gains it": the first control of
+// the current layout (desktop close button, compact first tab).
+function _focusFirstControl(panel) {
+  const target = _focusTargets(panel)[0];
+  if (target) target.focus({ preventScroll: true });
+  return target || null;
+}
+
+// Dialog-trigger semantics live with the panel state: open/close is the only
+// place `_open` changes, so aria-expanded cannot drift from what is rendered.
+function _setTriggerExpanded(expanded) {
+  document.getElementById('help-btn')?.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+}
+
 function _applyHelpScrimMode() {
   if (!_open) return;
   const backdrop = document.getElementById('help-backdrop');
-  if (!backdrop) return;
-  backdrop.classList.toggle('open', isMobileViewport());
+  if (backdrop) backdrop.classList.toggle('open', isMobileViewport());
+  const panel = _panelEl();
+  if (!panel) return;
+  // Crossing the breakpoint can hide the control that had focus (the close
+  // button is display:none in the compact layout), which leaves the modal
+  // dialog open with focus on <body> and Escape unable to restore it to
+  // #help-btn. Containment rule: while the dialog is open, focus stays inside.
+  const active = document.activeElement;
+  const inside = active && active !== panel && panel.contains(active)
+    && active.getClientRects().length > 0 && !active.closest('[inert]');
+  if (!inside) _focusFirstControl(panel);
 }
 
 // The closed panel must not publish dialog semantics and must not keep its
@@ -164,11 +198,12 @@ function openHelpPanel() {
   // hidden element was never laid out at translateX(100%).
   void panel.offsetWidth;
   panel.classList.add('open');
+  _setTriggerExpanded(true);
+  // Applies the backdrop for the current layout, moves focus to the first
+  // control of that layout (shared containment rule), and locks the body, so
+  // the dialog never opens with focus still on the trigger.
   _applyHelpScrimMode();
   setBodyLock(_HELP_LOCK_OWNER, true);
-  const closeBtn = panel.querySelector('.help-close-btn');
-  const target = closeBtn && closeBtn.offsetParent !== null ? closeBtn : panel.querySelector('.help-tab');
-  if (target) target.focus();
 }
 
 // The panel declares aria-modal, so focus must stay inside it while open.
@@ -181,6 +216,7 @@ document.addEventListener('keydown', e => {
 export function closeHelpPanel() {
   if (!_open) return;
   _open = false;
+  _setTriggerExpanded(false);
   const panel = _panelEl();
   const backdrop = document.getElementById('help-backdrop');
   const btn = document.getElementById('help-btn');

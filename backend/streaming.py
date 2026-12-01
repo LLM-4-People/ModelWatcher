@@ -1,11 +1,8 @@
-"""SSE parsing, provider-specific parsers, streaming test execution, and metrics computation.
+"""SSE parsing, provider parsers, streaming tests, and metrics computation.
 
-Two provider paths: Anthropic (x-api-key, /messages, content_block events) and
-OpenAI-compatible (Bearer auth, /chat/completions, choices[0].delta). Detection
-is based on "anthropic" in the API URL. Token counting uses tiktoken (o200k_base)
-to cross-validate provider-reported completion_tokens, which are frequently
-unreliable. ITL metrics divide per-chunk gaps by per-chunk token counts to
-normalize for provider batching.
+Anthropic (/messages, content_block events) and OpenAI-compatible (Bearer auth, choices[0].delta) paths;
+tiktoken (o200k_base) counts cross-validate provider usage, and a missing encoding falls back to chunk
+counts. ITL metrics divide per-chunk gaps by per-chunk token counts.
 """
 
 import asyncio
@@ -29,6 +26,7 @@ from backend.security import (
     is_internal_error,
     safe_internal_error,
     scrub_pii,
+    scrub_urls,
     single_line,
 )
 from backend.state import TEST_BENCHMARK, TEST_HEALTH, THINK_END, c, get_provider_jitter, log, update_provider_rtt
@@ -40,11 +38,19 @@ from backend.stats import (
     percentile,
 )
 
-_enc = tiktoken.get_encoding("o200k_base")
+
+def _load_encoder() -> tiktoken.Encoding | None:
+    try:
+        return tiktoken.get_encoding("o200k_base")
+    except Exception as exc:
+        return log.error("tiktoken o200k_base is unavailable (cache: %s): %s. Pre-seed it on offline hosts: TIKTOKEN_CACHE_DIR=%s python -c \"import tiktoken; tiktoken.get_encoding('o200k_base')\"", st.TIKTOKEN_CACHE_DIR or "tiktoken's default cache", single_line(str(exc)), st.TIKTOKEN_CACHE_DIR or "tiktoken's default cache")
+
+
+_enc = _load_encoder()
 
 
 def _count_tokens(text: str) -> int:
-    return len(_enc.encode_ordinary(text))
+    return len(_enc.encode_ordinary(text)) if _enc is not None else 0
 
 
 # ── SSE event iterator ───────────────────────────────────────────────────────
@@ -66,14 +72,25 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
     """
     event_name = None
     data_lines = []
+    event_cap = c.max_event_bytes
+    # Bound both transport and application granularity: a peer may hand us one
+    # multi-megabyte chunk, and extending it before the tail check would peak at
+    # the chunk size instead of the event cap. Ask httpx for small reads and
+    # slice any larger iterator chunk as defence.
+    read_size = max(1, min(event_cap, 64 * 1024))
 
-    buf = b""
+    buf = bytearray()
     if frame_tracker is not None:
         frame_tracker.setdefault("tokens_in_multi_event_chunks", 0)
         frame_tracker["_pending_tokens"] = 0
         frame_tracker["_chunk_event_count"] = 0
 
-    ait = resp.aiter_bytes().__aiter__()
+    try:
+        ait = resp.aiter_bytes(chunk_size=read_size).__aiter__()
+    except TypeError:
+        # Test doubles and custom response objects may not accept the keyword;
+        # slicing below still enforces the granularity.
+        ait = resp.aiter_bytes().__aiter__()
     while True:
         # Respect both activity_timeout and total deadline; deadline wins.
         if deadline is not None:
@@ -115,28 +132,53 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
                 f"No data received for {activity_timeout}s - stream stalled"
             ) from None
 
-        buf += chunk
-        buf = buf.replace(b"\r\n", b"\n")
-
-        # Track events per aiter_bytes() chunk. Reset both counters per chunk:
-        # without resetting _pending_tokens, tokens from single-event chunks
-        # would carry over and be incorrectly attributed to the next multi-event chunk.
+        # Track events per transport chunk. Reset both counters before the
+        # pieces of one chunk are processed: a piece boundary is not a chunk
+        # boundary, so batching attribution must not change just because a
+        # large chunk was sliced for memory.
         if frame_tracker is not None:
             frame_tracker["_chunk_event_count"] = 0
             frame_tracker["_pending_tokens"] = 0
 
-        # Split buffer on \n\n boundaries, keeping the incomplete tail.
-        while b"\n\n" in buf:
-            event_bytes, buf = buf.split(b"\n\n", 1)
-            # Normalize \r\n → \n so _parse_sse_text handles both line endings
-            event_text = event_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        # Bound application granularity too: httpx honours chunk_size, but a
+        # custom response object (or a transport that hands back a whole
+        # buffered body) may ignore it.
+        for piece in (chunk[i:i + read_size] for i in range(0, len(chunk), read_size)):
+            # A \r\n split across chunks/pieces is joined first by dropping the
+            # carried \r, so the result equals normalizing the whole stream.
+            if buf.endswith(b"\r") and piece.startswith(b"\n"):
+                del buf[-1:]
+            piece = piece.replace(b"\r\n", b"\n")
 
-            for ev_name, ev_data in _parse_sse_text(event_text, None, []):
-                if frame_tracker is not None:
-                    frame_tracker["_chunk_event_count"] += 1
-                yield (ev_name, ev_data)
+            # An unterminated event already at the cap cannot be followed by
+            # this piece. Reject before copying it into the buffer.
+            if b"\n\n" not in piece and len(buf) + len(piece) > event_cap:
+                raise ProviderProtocolError(f"SSE event exceeds {event_cap} bytes")
 
-        # After processing all complete events from this chunk: if >=2 events
+            buf.extend(piece)
+
+            # Split on \n\n boundaries. One event may not exceed the configured
+            # cap: an event is a token batch, and an endless line is a provider
+            # fault.
+            start = 0
+            while (end := buf.find(b"\n\n", start)) != -1:
+                if end - start > event_cap:
+                    raise ProviderProtocolError(f"SSE event exceeds {event_cap} bytes")
+                event_text = bytes(buf[start:end]).decode("utf-8", errors="replace")
+                start = end + 2
+                for ev_name, ev_data in _parse_sse_text(event_text, None, []):
+                    if frame_tracker is not None:
+                        frame_tracker["_chunk_event_count"] += 1
+                    yield (ev_name, ev_data)
+            if start:
+                del buf[:start]
+            # The unterminated tail is one incomplete event. Reject it at the
+            # cap instead of growing the buffer for the whole testing.timeout
+            # window.
+            if len(buf) > event_cap:
+                raise ProviderProtocolError(f"SSE event exceeds {event_cap} bytes")
+
+        # After processing every piece of this transport chunk: if >=2 events
         # were found, tokens recorded during them count as batched.
         if frame_tracker is not None and frame_tracker["_chunk_event_count"] >= 2:
             frame_tracker["tokens_in_multi_event_chunks"] += frame_tracker.get("_pending_tokens", 0)
@@ -643,14 +685,9 @@ def strip_health_metrics(record: dict) -> dict:
     return record
 
 
-# Token validation thresholds: >20 tok/chunk is implausible unless tiktoken
-# confirms heavy batching (>=3 tok/chunk). Each guard exists because a real
-# provider exhibited that behavior - don't simplify them.
+# >20 tok/chunk is implausible unless tiktoken confirms heavy batching (>=3).
 _IMPLAUSIBLE_RATIO = 20
 _BATCHING_CONFIRM_MIN = 3
-
-
-
 
 # ── Token counting ───────────────────────────────────────────────────────────
 
@@ -1183,7 +1220,7 @@ def compute_stream_metrics(
                 single_line(finish_reason, _MAX_FINISH_REASON_LEN) if isinstance(finish_reason, str) else finish_reason,
                 len(tokens),
                 total_ms,
-                single_line(scrub_pii(str(raw_chunks_log[-5:]))) if raw_chunks_log else "(none)",
+                scrub_urls(scrub_pii(str(raw_chunks_log[-5:])), 512) if raw_chunks_log else "(none)",
             )
         else:
             log_func(
@@ -1351,43 +1388,67 @@ def _clean_request_id(candidate) -> str | None:
     return candidate[:_REQUEST_ID_MAX_LEN]
 
 
-def _scan_request_id(value) -> tuple[str | None, bool]:
+# A request id is best-effort metadata, so its walk stops at a small depth even
+# though the document itself is provider-controlled. Without the bound a ~3 KB
+# body of nested arrays raised RecursionError, which classified the whole
+# failure as an internal bug and dropped its row.
+_REQUEST_ID_MAX_DEPTH = 32
+
+
+def _scan_request_id(value, depth: int = 0) -> tuple[str | None, bool, bool]:
     """Walk parsed JSON for a usable request id.
 
-    Returns ``(id, saw_key)``. ``saw_key`` is set only by a present, non-empty
-    string request-id value that failed validation (a lone surrogate): that is
-    the one shape the raw-body fallback would resurrect as escaped text.
+    Returns ``(id, saw_key, truncated)``. ``saw_key`` is set only by a present,
+    non-empty string request-id value that failed validation (a lone surrogate):
+    that is the one shape the raw-body fallback would resurrect as escaped text.
     ``None``, numeric, and empty-string values leave the fallback available, so
     a sibling ``"id"`` can still supply the completion id.
+
+    ``truncated`` is a distinct outcome from "no id key": the walk stopped at
+    ``_REQUEST_ID_MAX_DEPTH`` before visiting the whole document. An id below
+    that bound is simply unknown, and the raw-body fallback cannot prove it is
+    safe, so ``_extract_request_id`` must return ``None`` instead of regexing
+    the body (which would return an escaped lone surrogate verbatim).
 
     Bare ``id`` is deliberately ignored here: in SSE chunks it is the OpenAI
     completion id, not a request id.
     """
+    if depth >= _REQUEST_ID_MAX_DEPTH:
+        # A scalar at the bound loses nothing; a container was not inspected.
+        return None, False, isinstance(value, (dict, list))
     if isinstance(value, dict):
         saw_key = False
+        truncated = False
         for key in _REQUEST_ID_KEYS:
             if key in value:
                 raw = value[key]
                 found = _clean_request_id(raw)
                 if found:
-                    return found, True
+                    return found, True, False
                 if isinstance(raw, str) and raw.strip():
                     saw_key = True
         for nested in value.values():
-            found, nested_saw = _scan_request_id(nested)
+            if not isinstance(nested, (dict, list)):
+                continue
+            found, nested_saw, nested_truncated = _scan_request_id(nested, depth + 1)
             if found:
-                return found, True
+                return found, True, False
             saw_key = saw_key or nested_saw
-        return None, saw_key
+            truncated = truncated or nested_truncated
+        return None, saw_key, truncated
     if isinstance(value, list):
         saw_key = False
+        truncated = False
         for nested in value:
-            found, nested_saw = _scan_request_id(nested)
+            if not isinstance(nested, (dict, list)):
+                continue
+            found, nested_saw, nested_truncated = _scan_request_id(nested, depth + 1)
             if found:
-                return found, True
+                return found, True, False
             saw_key = saw_key or nested_saw
-        return None, saw_key
-    return None, False
+            truncated = truncated or nested_truncated
+        return None, saw_key, truncated
+    return None, False, False
 
 
 def _find_request_id(value) -> str | None:
@@ -1398,15 +1459,17 @@ def _find_request_id(value) -> str | None:
 def _extract_request_id(body: str) -> str | None:
     try:
         parsed = json.loads(body)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         parsed = None
     if parsed is not None:
-        found, saw_key = _scan_request_id(parsed)
+        found, saw_key, truncated = _scan_request_id(parsed)
         if found:
             return found
-        if saw_key:
-            # The structured id exists but is unusable (surrogate, empty, ...).
-            # Do not let the raw-text fallback return its escaped form.
+        if saw_key or truncated:
+            # Either the structured id exists but is unusable (surrogate,
+            # empty, ...), or the depth bound stopped the walk before it could
+            # prove there is none. Do not let the raw-text fallback return its
+            # escaped form in either case.
             return None
     m = _REQUEST_ID_RE.search(body[:2000])
     return _clean_request_id(m.group(1)) if m else None
@@ -1653,7 +1716,7 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
 
                     try:
                         chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
                         log.warning("Bad SSE chunk skipped from %s (len=%d)", model_label, len(data_str))
                         continue
 
@@ -1739,9 +1802,11 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
             log.debug("stream_test aborted for %s during shutdown", model_label)
             raise asyncio.CancelledError() from None
         if is_internal_error(e):
-            log.error("stream_test internal error for %s: %s", model_label, single_line(str(e)))
+            log.error("stream_test internal error for %s: %s", model_label,
+                      scrub_urls(str(e), 512))
             raise
-        log.warning("stream_test failed for %s: %s", model_label, single_line(scrub_pii(str(e)), 200))
+        log.warning("stream_test failed for %s: %s", model_label,
+                    scrub_urls(scrub_pii(str(e)), 200))
         error = safe_internal_error(e)
 
     if error and len(ss.tokens) > 0:

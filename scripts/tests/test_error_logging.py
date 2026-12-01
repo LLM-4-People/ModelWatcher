@@ -17,6 +17,7 @@ that discards the error (including comment-only bodies) fails the gate. A
 handler that returns a deliberate fallback expression is explicit handling.
 """
 import ast
+import logging
 import pathlib
 import re
 import subprocess
@@ -410,6 +411,39 @@ def test_js_gate_ignores_comments_and_strings(tmp_path):
 # cleared `window._pushSub`. A 2xx means the server stored it; an unreadable body
 # is a lost diagnostic, not a dead subscription.
 
+# The notifications harness rewrites each ``./x.js`` import to a hand-written
+# ``./stubs/x.mjs``. When frontend code starts importing a new helper, Node's
+# failure is a loader SyntaxError ("does not provide an export named ...") that
+# reads like a product bug. These two patterns let the harness name the stub
+# and the missing exports before Node runs.
+_STUB_IMPORT_RE = re.compile(
+    r"import\s*\{([^}]*)\}\s*from\s*['\"]\./(?P<module>[A-Za-z0-9_-]+)\.js['\"]")
+_STUB_EXPORT_RE = re.compile(
+    r"export\s+(?:async\s+)?(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)")
+
+
+def _assert_stub_exports(source: str, stubs: dict[str, str]) -> None:
+    """Fail with the missing names when a stub lacks a named import.
+
+    Covers the modules this harness rewrites; an import from a module with no
+    stub is left to the caller's rewrite list.
+    """
+    for match in _STUB_IMPORT_RE.finditer(source):
+        stub = stubs.get(f"{match.group('module')}.mjs")
+        if stub is None:
+            continue
+        exported = set(_STUB_EXPORT_RE.findall(stub))
+        wanted = {
+            name
+            for part in match.group(1).split(",")
+            if (name := part.strip().split(" as ", 1)[0].strip()) and name != "default"
+        }
+        missing = sorted(wanted - exported)
+        assert not missing, (
+            f"the stub stubs/{match.group('module')}.mjs is missing the named "
+            f"exports ./{match.group('module')}.js requires: {missing}")
+
+
 _NOTIF_STUBS = {
     "state.mjs": """
 export const state = {
@@ -444,6 +478,18 @@ export const isMobileViewport = () => globalThis.window.innerWidth < BP_SM;
 export const watchBreakpoint = () => () => {};
 export const setBodyLock = () => {};
 export const restoreFocusIfInside = () => false;
+export const withPreservedFocus = (root, render) => {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const key = active && root && typeof root.contains === 'function' && root.contains(active)
+    ? active.getAttribute('data-focus-key')
+    : null;
+  render();
+  if (!key || !root || typeof root.querySelectorAll !== 'function') return;
+  if (active && active.isConnected && root.contains(active)) return;
+  const next = [...root.querySelectorAll('[data-focus-key]')]
+    .find((el) => el.getAttribute('data-focus-key') === key);
+  if (next && typeof next.focus === 'function') next.focus();
+};
 export const setText = () => {};
 export const setHTML = () => {};
 export const collapsibleHTML = () => '';
@@ -471,9 +517,22 @@ def _write_notifications_harness(tmp_path) -> None:
     for name, body in _NOTIF_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
     src = (FRONTEND / "js" / "notifications.js").read_text(encoding="utf-8")
+    _assert_stub_exports(src, _NOTIF_STUBS)
     for target in ("state", "utils", "format", "api", "cache", "modal-loader", "prefs"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "notifications.mjs").write_text(src, encoding="utf-8")
+
+
+def test_notifications_harness_names_missing_stub_exports():
+    """A stub that lags a new frontend import fails with the names, not a SyntaxError."""
+    stubs = dict(_NOTIF_STUBS)
+    stubs["utils.mjs"] = stubs["utils.mjs"].replace(
+        "export const withPreservedFocus", "const withPreservedFocus")
+    with pytest.raises(AssertionError) as caught:
+        _assert_stub_exports(
+            "import { esc, withPreservedFocus } from './utils.js';", stubs)
+    assert "stubs/utils.mjs" in str(caught.value)
+    assert "['withPreservedFocus']" in str(caught.value)
 
 
 def test_malformed_200_keeps_the_push_subscription_and_logs(tmp_path):
@@ -555,3 +614,31 @@ console.log('push parse ok');
     )
     assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
     assert "push parse ok" in proc.stdout
+
+
+def test_log_error_false_suppresses_exception_context():
+    """``False`` is the explicit no-context form; the default captures ``except``."""
+    from backend import state as st
+
+    class _Capture(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.records = []
+
+        def emit(self, record):
+            self.records.append(record)
+
+    handler = _Capture()
+    st.log.addHandler(handler)
+    try:
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            st.log_error("with context")
+            st.log_error("without context", False)
+    finally:
+        st.log.removeHandler(handler)
+
+    by_message = {record.getMessage(): record for record in handler.records}
+    assert by_message["with context"].exc_info is not None
+    assert by_message["without context"].exc_info is None

@@ -12,7 +12,11 @@ from starlette.responses import Response
 
 import backend.state as st
 from backend import http_cache
-from backend.db import sort_keys
+from backend.db import (
+    CURSOR_BEFORE_ID_ERROR,
+    CURSOR_TIME_SORT_ERROR,
+    sort_keys,
+)
 from backend.http_utils import (
     check_client_id_lookup,
     check_rate_limit,
@@ -25,7 +29,7 @@ from backend.http_utils import (
 )
 from backend.models import get_providers_grouped, parse_provider_filter
 from backend.schemas import ClientErrorBody
-from backend.security import single_line
+from backend.security import scrub_urls
 from backend.stats import (
     build_chart_response,
     build_history_response,
@@ -261,7 +265,7 @@ def serve_js(request: Request, path_suffix: str) -> Response:
         suffixes=frozenset({".js", ".mjs"}),
     )
     if f is None:
-        return Response(status_code=404)
+        return error_response("Not Found", 404)
     try:
         mt = f.stat().st_mtime
     except OSError:
@@ -295,7 +299,6 @@ def _replace_placeholders(text: str) -> str:
     return text
 
 
-_CONSOLE_LEVELS = {"debug": 0, "info": 1, "warning": 2, "error": 3}
 _METRICS_RESPONSE_TYPES = frozenset({"card", "modal", "history"})
 _TEST_TYPES = frozenset((st.TEST_BENCHMARK, st.TEST_HEALTH))
 # One vocabulary owner: state.CHART_VIEWS. Derived here, never restated.
@@ -326,8 +329,10 @@ _QUERY_ERRORS = {
 # non-None defaults, and a silently ignored collection filter looks like data.
 _MODEL_ONLY_PARAMS = ("since", "until", "before", "before_id", "buckets",
                       "limit", "sort", "view", "test_type")
+# db.cursor_sort_error() owns the pagination messages this table publishes.
+_CURSOR_ERRORS = frozenset({CURSOR_TIME_SORT_ERROR, CURSOR_BEFORE_ID_ERROR})
 METRICS_PARAM_ERRORS = frozenset(_QUERY_ERRORS.values()) | frozenset(
-    f"{name} parameter requires model parameter" for name in _MODEL_ONLY_PARAMS)
+    f"{name} parameter requires model parameter" for name in _MODEL_ONLY_PARAMS) | _CURSOR_ERRORS
 _ERR_SINCE_REQUIRES_MODEL = "since parameter requires model parameter"
 AUDIT_PARAM_ERRORS = frozenset({_QUERY_ERRORS["model"], _ERR_SINCE_REQUIRES_MODEL})
 
@@ -495,7 +500,9 @@ def index(request: Request):
             '})()</script>'
         )
         html = html.replace('<head>', '<head>' + bell_fouc_css + fouc_script, 1)
-        _console_level = _CONSOLE_LEVELS.get(st.c.log_level, 2)
+        _console_level = st.CONSOLE_LOG_LEVELS.get(
+            st.c.log_level, st.CONSOLE_LOG_LEVELS["warning"]
+        )
         html = html.replace(
             '</head>',
             f'<script nonce="{nonce}">window.__STATIC_PREFIX__="{prefix}";window.__APP_NAME__={orjson.dumps(st.c.app_name).decode()};window.__LOG_LEVEL__={_console_level}</script></head>',
@@ -570,8 +577,8 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
         err = _validate_model_key(model)
         if err:
             return err
-        # Single-model mode
-        type_ = type_ or "card"
+        # Only absence defaults: an empty `type=` is outside the enum (400).
+        type_ = "card" if type_ is None else type_
         err = _validate_metrics_query(type_, test_type, view, since, until, sort,
                                       model_present=True, present=present)
         if err:
@@ -856,16 +863,16 @@ async def handle_client_error(request: Request, body: ClientErrorBody):
     rl = check_rate_limit(_client_error_times, client_ip(request), 60, st.c.notif_rate_limit_client_error)
     if rl:
         return rl
-    msg = single_line(body.message)
+    msg = scrub_urls(body.message)
     if not msg.strip():
         return _query_error("Missing message")
-    source = single_line(body.source)
+    source = scrub_urls(body.source)
     line = body.line
     col = body.col
-    stack = single_line(body.stack)
-    err_type = single_line(body.type)
-    url = single_line(body.url)
-    ua = single_line(body.ua)
+    stack = scrub_urls(body.stack)
+    err_type = scrub_urls(body.type)
+    url = scrub_urls(body.url)
+    ua = scrub_urls(body.ua)
     ip = client_ip(request)
     loc_parts = [source, line, col]
     loc = ":".join(str(p) for p in loc_parts if p is not None) if any(p is not None for p in loc_parts) else ""

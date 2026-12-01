@@ -15,7 +15,9 @@ import time
 import orjson
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from starlette.responses import Response
+from starlette.datastructures import Headers
+from starlette.responses import FileResponse, Response
+from starlette.staticfiles import NotModifiedResponse, StaticFiles
 
 # Client-controlled rate-limit keys (IPs) must not accumulate forever. Ten
 # floats per entry costs ~0.5 MB per dict at this bound, so the five per-IP
@@ -166,6 +168,41 @@ def etag_response(request: Request, data=None, *, body=None, etag=None,
                         headers={"ETag": etag, "Content-Encoding": "gzip", **vary})
     return Response(content=body, media_type=media_type,
                     headers={"ETag": etag, **vary})
+
+
+class ConditionalStaticFiles(StaticFiles):
+    """``StaticFiles`` whose conditional GET uses the shared ``etag_matches``.
+
+    Every ETag-bearing representation in the app answers one conditional-GET
+    contract. Starlette's ``StaticFiles.is_not_modified`` is a second, weaker
+    comparison: it reads only the first ``If-None-Match`` field line, never
+    matches ``*``, and its 304 is copied from a file response that has not yet
+    been told about ``Vary`` (the compression middleware appends that to the
+    200 after this decision), so the same header answered 304 on ``/api/*`` and
+    ``/frontend/js/*`` but 200 on a mounted file.
+
+    ``If-None-Match`` is decided only by ``etag_matches``; when the request
+    carries no non-empty one, the date-based ``If-Modified-Since`` rule is the
+    framework's. A non-matching ``If-None-Match`` must not fall through to that
+    date check: RFC 9110 §13.1.3 gives it precedence.
+    """
+
+    def file_response(self, full_path, stat_result, scope, status_code: int = 200) -> Response:
+        request_headers = Headers(scope=scope)
+        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result)
+        # A file representation is negotiated by the compression middleware, so
+        # the selector belongs on the 200 and on the 304 that replaces it: a 304
+        # must carry the Vary its 200 would have (RFC 9110 §15.4.5), and
+        # NotModifiedResponse only copies a fixed header set from this response.
+        response.headers["vary"] = "Accept-Encoding"
+        condition = ", ".join(request_headers.getlist("if-none-match"))
+        if condition:
+            if etag_matches(condition, response.headers["etag"]):
+                return NotModifiedResponse(response.headers)
+            return response
+        if self.is_not_modified(response.headers, request_headers):
+            return NotModifiedResponse(response.headers)
+        return response
 
 
 # Bucket-wide counters, keyed by the identity of the call site's bucket dict.

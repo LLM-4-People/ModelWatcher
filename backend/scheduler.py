@@ -5,10 +5,12 @@ first (fast, free provider slots), then benchmarks, then probes, then audits.
 Concurrency is bounded by a global semaphore and per-provider semaphores.
 Also owns retry logic, critical-tier degradation detection, auto-archiving of
 long-offline models, and the BroadcastBatcher that coalesces WS result messages.
+Durable progress gates the cycle: a dispatch that records nothing backs off,
+a retry is broadcast only after its epoch advances, and a test refuses a key
+whose archive sequence has already reserved it.
 """
 
 import asyncio
-import contextlib
 import random
 import time
 import uuid
@@ -29,7 +31,7 @@ from backend.notifications import (
     notify_status_change,
 )
 from backend.prompts import random_prompt
-from backend.security import is_internal_error, safe_internal_error, scrub_pii
+from backend.security import is_internal_error, safe_internal_error, scrub_pii, scrub_urls
 from backend.state import (
     TEST_AUDIT,
     TEST_BENCHMARK,
@@ -58,6 +60,52 @@ from backend.websocket import ws_mgr
 # reports a 0 wait on every cycle and the loop spins synchronously, wedging the
 # event loop (no HTTP, WebSocket, or liveness probe is served).
 _MIN_LOOP_WAIT = 0.05
+
+# A dispatch that records no result (internal error, cancellation, refused
+# write) must not stay due forever. One next-attempt time per (model, type):
+# the delay starts at the loop floor, doubles, and is capped by the type's own
+# interval (config-owned). Any durable row clears it.
+_DISPATCH_BACKOFF: dict[tuple[str, str], tuple[float, float]] = {}
+
+
+def _dispatch_backoff_delay(previous: float, interval: float | None) -> float:
+    """Next no-progress delay: floor, double, cap at the type interval."""
+    cap = interval if interval is not None and interval > 0 else _MIN_LOOP_WAIT
+    return min(_MIN_LOOP_WAIT if previous <= 0 else previous * 2, cap)
+
+
+def _clear_dispatch_backoff(model_key: str, test_type: str) -> None:
+    _DISPATCH_BACKOFF.pop((model_key, test_type), None)
+
+
+def _note_dispatch_outcome(model_key: str, test_type: str, *, recorded: bool) -> None:
+    """Back off after no durable progress; clear the backoff on progress."""
+    key = (model_key, test_type)
+    if recorded or model_key not in st.model_cache:
+        _clear_dispatch_backoff(model_key, test_type)
+        return
+    interval, _ = st.test_type_schedule(test_type)
+    previous = _DISPATCH_BACKOFF.get(key, (0.0, 0.0))[1]
+    delay = _dispatch_backoff_delay(previous, interval)
+    _DISPATCH_BACKOFF[key] = (time.monotonic() + delay, delay)
+
+
+def reset_dispatch_backoff() -> None:
+    """Clear every no-progress dispatch delay on an applied config reload.
+
+    A reload is the operator's explicit "re-evaluate now" action: the edit may
+    have fixed the cause (a bad model entry, a refused write, a temporary
+    provider fault), so a backed-off key must become due immediately instead of
+    waiting out a delay capped at its test-type interval. The scheduler loop
+    never clears this itself; only this owner (called from ``reload_config``)
+    does. An empty map is a no-op with no log line.
+    """
+    cleared = len(_DISPATCH_BACKOFF)
+    if not cleared:
+        return
+    _DISPATCH_BACKOFF.clear()
+    st.log.info("Config reload cleared %d no-progress dispatch backoff key(s)", cleared)
+
 
 # Limits are mutable in place (see backend/gate.py): a config reload must never
 # replace a gate that tests still hold permits from.
@@ -125,6 +173,11 @@ def _mark_insufficient_as_degraded(result):
         )
 
 
+def _retry_reason(result) -> str:
+    """Printable bounded retry reason; a present ``None`` is not a string."""
+    return (result.get("error") or "?")[:60]
+
+
 def _should_retry(result, attempt, total_attempts):
     """Determine whether to retry. Retries all failures except HTTP 4xx (auth/config issues),
     and all degraded results (insufficient_output, stream_error, critical_tier).
@@ -132,14 +185,14 @@ def _should_retry(result, attempt, total_attempts):
     if attempt >= total_attempts - 1:
         st.log.debug(
             "_should_retry %s: no more attempts (attempt %d/%d)",
-            result.get("error", "?")[:60], attempt + 1, total_attempts,
+            _retry_reason(result), attempt + 1, total_attempts,
         )
         return False
     if not result.get("success"):
         should = not (result.get("error") or "").startswith("HTTP 4")
         st.log.debug(
             "_should_retry %s: attempt %d/%d, success=False, should_retry=%s",
-            result.get("error", "?")[:60], attempt + 1, total_attempts, should,
+            _retry_reason(result), attempt + 1, total_attempts, should,
         )
         return should
     if result.get("degraded"):
@@ -170,7 +223,7 @@ def _log_retry(model_key, attempt, total, result):
     """Log a retry attempt with context about why."""
     label = "degraded" if result.get("degraded") else "failed"
     test_type = result.get("test_type", "benchmark")
-    err = (result.get("error") or "unknown")[:100]
+    err = scrub_urls(str(result.get("error") or "unknown"), 100)
     st.log.warning("%s [%s]: attempt %d/%d %s (%s) - retrying", model_key, test_type, attempt, total, label, err)
 
 
@@ -475,6 +528,12 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
         return {"error": "benchmark already running"}
     if test_type == TEST_BENCHMARK and model_key in st.running_health:
         return {"error": "health already running"}
+    if db.is_archiving(model_key):
+        # The archive sequence owns this key; a result here would land after its prune.
+        return {"error": "Model is being archived"}
+    interval, epoch_key = st.test_type_schedule(test_type)
+    start_epoch = st.model_cache.get(model_key, {}).get(epoch_key)
+    recorded = False
     # Defensive add (scheduler pre-adds, but this handles direct calls)
     if test_type == TEST_HEALTH:
         st.running_health.add(model_key)
@@ -516,7 +575,6 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
 
                 # Resume an interrupted retry cycle or start fresh.
                 total_attempts = 1 + st.c.max_retries
-                interval, _ = st.test_type_schedule(test_type)
                 skip = await asyncio.to_thread(db.get_resume_attempt, model_key, interval, test_type)
                 if skip > 0 and skip < total_attempts:
                     st.log.debug("%s: resuming retry cycle from attempt %d/%d", model_key, skip + 1, total_attempts)
@@ -547,8 +605,15 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
                     retry_count += 1
                     _log_retry(model_key, attempt + 1, total_attempts, result)
                     retry_record = _build_retry_record(result, attempt + 1, total_attempts)
+                    # A retry row does not count toward uptime, so uptime_pct is
+                    # None even when the row was persisted. The type's epoch
+                    # advances only inside a committed write and rolls back with
+                    # the cache, so it is the durable-write signal here.
+                    epoch_before_retry = st.model_cache.get(model_key, {}).get(epoch_key)
                     uptime_pct, changed, prev_status, degraded_since = await db.record_retry_async(model_key, retry_record, st.model_cache)
-                    await _broadcast_result(model_key, retry_record, uptime_pct, changed, prev_status, degraded_since)
+                    if st.model_cache.get(model_key, {}).get(epoch_key) != epoch_before_retry:
+                        recorded = True
+                        await _broadcast_result(model_key, retry_record, uptime_pct, changed, prev_status, degraded_since)
                     await asyncio.sleep(st.c.retry_delay)
 
                 if result is None:
@@ -584,6 +649,7 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
                 uptime_pct, changed, prev_status, degraded_since = await db.record_result_async(model_key, record, available, st.model_cache)
 
                 if uptime_pct is not None:
+                    recorded = True
                     await _broadcast_result(model_key, record, uptime_pct, changed, prev_status, degraded_since)
                     if not changed and available:
                         # TPS/TTFT degradation - benchmark only (health checks
@@ -617,7 +683,8 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
             await _clear_testing_state(model_key, test_type)
             return {"error": "Internal error"}
         # Legitimate model-availability error - record as failure (no DB record for internal errors).
-        st.log.warning("Test failed for %s: %s", model_key, scrub_pii(str(e))[:200])
+        st.log.warning("Test failed for %s: %s", model_key,
+                       scrub_urls(scrub_pii(str(e)), 200))
         record = {
             "timestamp": utc_now_iso(),
             "success": False,
@@ -629,12 +696,18 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
         }
         uptime_pct, changed, prev_status, degraded_since = await db.record_result_async(model_key, record, False, st.model_cache)
         if uptime_pct is not None:
+            recorded = True
             await _broadcast_result(model_key, record, uptime_pct, changed, prev_status, degraded_since)
         return {"error": safe_internal_error(e)}
     finally:
         st.running_tests.discard(model_key)
         st.running_health.discard(model_key)
         await _clear_testing_state(model_key, test_type, invalidate=False, broadcast=False)
+        current_epoch = st.model_cache.get(model_key, {}).get(epoch_key)
+        _note_dispatch_outcome(
+            model_key, test_type,
+            recorded=recorded or current_epoch != start_epoch,
+        )
         if st._wake_event:
             st._wake_event.set()
 
@@ -877,11 +950,15 @@ def _due_tests(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None =
         else None
     )
     due = []
+    mono_now = time.monotonic()
     for mk in (undispatched or _iter_undispatched_models()):
         if stagger_provider is not None and parse_model_key(mk)[0] != stagger_provider:
             continue
         cache = st.model_cache.get(mk, {})
         if not st.test_type_allows_status(test_type, cache.get("status")):
+            continue
+        backoff = _DISPATCH_BACKOFF.get((mk, test_type))
+        if backoff is not None and backoff[0] > mono_now:
             continue
         pr = cache.get("_pending_retry")
         if pr and pr.get("test_type") == test_type:
@@ -910,11 +987,16 @@ def _next_due_in(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None
         else None
     )
     waits = []
+    mono_now = time.monotonic()
     for mk in (undispatched or _iter_undispatched_models()):
         if stagger_provider is not None and parse_model_key(mk)[0] != stagger_provider:
             continue
         cache = st.model_cache.get(mk, {})
         if not st.test_type_allows_status(test_type, cache.get("status")):
+            continue
+        backoff = _DISPATCH_BACKOFF.get((mk, test_type))
+        if backoff is not None and backoff[0] > mono_now:
+            waits.append(backoff[0] - mono_now)
             continue
         ts = cache.get(epoch_key)
         if ts is not None:
@@ -1057,6 +1139,9 @@ async def _run_test_managed(model_key: str, test_type: str = TEST_BENCHMARK):
 async def _run_audit_managed(model_key: str):
     """Run audit tests for a model. Simpler than run_test - no retries, no status changes."""
     from backend.audit import run_audit_test
+    entry = st.model_cache.get(model_key)
+    start_epoch = entry.get("last_audit_epoch") if entry else None
+    recorded = False
     try:
         if model_key not in st.model_cache:
             return
@@ -1075,7 +1160,7 @@ async def _run_audit_managed(model_key: str):
         result["ts_epoch"] = ts
         result["model_key"] = model_key
 
-        await asyncio.to_thread(db_probe.insert_audit_result, model_key, result)
+        recorded = bool(await asyncio.to_thread(db_probe.insert_audit_result, model_key, result))
 
         entry = st.model_cache.get(model_key, {})
         entry["last_audit_epoch"] = ts
@@ -1112,6 +1197,11 @@ async def _run_audit_managed(model_key: str):
         if _ae:
             _ae["testing_audit"] = False
         st.invalidate_metrics_cache()
+        current_epoch = (st.model_cache.get(model_key) or {}).get("last_audit_epoch")
+        _note_dispatch_outcome(
+            model_key, TEST_AUDIT,
+            recorded=recorded or current_epoch != start_epoch,
+        )
         if st._wake_event:
             st._wake_event.set()
 
@@ -1168,8 +1258,10 @@ def _probe_info_updates(result: dict) -> dict:
 async def _run_probe_managed(model_key: str):
     """Run a capability probe for a model. Like audit - no status changes, no retries."""
     from backend.probe import run_probe_test
+    entry = st.model_cache.get(model_key)
+    start_epoch = entry.get("last_probe_epoch") if entry else None
+    recorded = False
     try:
-        entry = st.model_cache.get(model_key)
         if not entry:
             return
         entry["testing_probe"] = True
@@ -1180,7 +1272,7 @@ async def _run_probe_managed(model_key: str):
         result["ts_epoch"] = ts
         result["model_key"] = model_key
 
-        await asyncio.to_thread(db_probe.insert_probe_result, model_key, result)
+        recorded = bool(await asyncio.to_thread(db_probe.insert_probe_result, model_key, result))
 
         if result.get("success"):
             info_updates = _probe_info_updates(result)
@@ -1195,10 +1287,12 @@ async def _run_probe_managed(model_key: str):
                 f"{k}={'✓' if v else '✗'}" if isinstance(v, bool) else f"{k}={v}"
                 for k, v in info_updates.items()
             )
-            st.log.info("Probe %s: %s (%.1fs)", model_key, cap_str or "no changes",
+            st.log.info("Probe %s: %s (%.1fs)", model_key,
+                        scrub_urls(cap_str, 512) or "no changes",
                         result.get("duration_ms", 0) / 1000)
         else:
-            st.log.info("Probe %s: failed - %s", model_key, result.get("error", "unknown"))
+            st.log.info("Probe %s: failed - %s", model_key,
+                        scrub_urls(str(result.get("error") or "unknown"), 200))
 
         # One rule for both outcomes: a success defers the next probe by the
         # full interval, a failure by the short retry backoff. Leaving the epoch
@@ -1236,6 +1330,8 @@ async def _run_probe_managed(model_key: str):
             _entry["testing_probe"] = False
         st.invalidate_metrics_cache()
         st.invalidate_model_info_response_cache()
+        current_epoch = (st.model_cache.get(model_key) or {}).get("last_probe_epoch")
+        _note_dispatch_outcome(model_key, TEST_PROBE, recorded=recorded or current_epoch != start_epoch)
         if st._wake_event:
             st._wake_event.set()
 
@@ -1314,6 +1410,15 @@ async def scheduler():
                             st.invalidate_metrics_cache()
                             st.invalidate_providers_cache()
                             st.invalidate_model_info_response_cache()
+                        # Reclaim the pages the purges just freed and refresh
+                        # the planner statistics for tables that lost a large
+                        # fraction of their rows. Runs on the same writer
+                        # thread the deletes use, never on the event loop.
+                        await asyncio.to_thread(db.maintain_storage, {
+                            "test_results": deleted + removed["results"],
+                            "audit_results": audit_deleted,
+                            "probe_results": probe_deleted,
+                        })
                     except Exception as e:
                         st.log_error("DB cleanup error", e)
 
@@ -1343,8 +1448,14 @@ async def scheduler():
 
                 sleep_time = max(sleep_time, _MIN_LOOP_WAIT)
                 st.next_run_time = time.monotonic() + sleep_time
-                with contextlib.suppress(TimeoutError):
+                try:
                     await asyncio.wait_for(st._wake_event.wait(), timeout=sleep_time)
+                except TimeoutError:
+                    st.log.debug("Scheduler wait timed out after %.2fs; next cycle", sleep_time)
+                else:
+                    # An already-set event returns immediately; the timeout
+                    # floor alone cannot bound the next cycle, so sleep it.
+                    await asyncio.sleep(_MIN_LOOP_WAIT)
                 st._wake_event.clear()
                 st.config_changed.clear()
             except asyncio.CancelledError:

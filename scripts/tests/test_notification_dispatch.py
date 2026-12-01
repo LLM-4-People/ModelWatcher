@@ -8,6 +8,7 @@ of ``notifications.push.dispatch_concurrency``) may only affect new
 notifications: a live fan-out keeps delivering and queued dispatch work drains.
 """
 import asyncio
+import importlib
 import threading
 import time
 
@@ -303,3 +304,169 @@ def test_dispatch_pool_rebuild_runs_queued_notifications(monkeypatch):
 
     assert order == ["first", "second"], "the rebuild cancelled queued dispatch work"
     assert cancelled == (False, False)
+
+
+def test_notification_ids_are_unique_across_process_boots():
+    """Ids are read-state keys, so a restart must not reuse one a client saw.
+
+    Regression: the counter restarted at 1 in every process, so a new ``n1``
+    could be suppressed as already read by the previous process and a push
+    delivered while a tab was closed could be missed from the history merge.
+    """
+    first = {notifications._next_notification_id() for _ in range(32)}
+    assert len(first) == 32, "the in-process counter repeated an id"
+    for nid in first:
+        assert isinstance(nid, str)
+        assert nid.startswith("n")
+        assert len(nid) <= 64, f"notification id is unbounded: {nid!r}"
+
+    reloaded = importlib.reload(notifications)
+    second = {reloaded._next_notification_id() for _ in range(32)}
+    assert len(second) == 32, "the reloaded counter repeated an id"
+    assert first.isdisjoint(second), "a notification id survived a process boot"
+
+
+# ── The status cooldown governs status events only ─────────────────────────
+
+
+_METRIC_SEED = [
+    {"success": True, "test_type": "benchmark", "tps": 90.0, "ttft_ms": 500.0},
+    {"success": True, "test_type": "benchmark", "tps": 20.0, "ttft_ms": 4000.0},
+]
+
+
+@pytest.fixture
+def cooldown_env(notif_env, monkeypatch):
+    """A notification world with both cooldowns active and delivery isolated."""
+    monkeypatch.setattr(st.c, "notif_status_cooldown_seconds", 120)
+    monkeypatch.setattr(st.c, "notif_metric_cooldown_seconds", 0)
+    monkeypatch.setattr(notifications, "_STATUS_NOTIF_COOLDOWN", {})
+    monkeypatch.setattr(notifications, "_METRIC_NOTIF_COOLDOWN", {})
+    # The gate is what these tests exercise; delivery is covered separately.
+    monkeypatch.setattr(notifications, "_dispatch_push", lambda *a, **k: None)
+    return notif_env
+
+
+def _history_count():
+    return len(notifications._notif_history)
+
+
+def test_metric_events_do_not_arm_or_consult_the_status_cooldown(cooldown_env):
+    """A metric initial/recovery must not be throttled as a status change.
+
+    ``notify_status_change`` ran every non-offline event through
+    ``_status_cooldown_allows``. A metric recovery here arms the map, so the
+    next metric transition inside the window was dropped - and because the
+    metric state machine clears ``*_degraded_since`` when it emits a recovery,
+    the dropped recovery never fired again.
+    """
+    key = "Cooldown::metric"
+    st.model_cache[key] = make_cache_entry(recent_history=list(_METRIC_SEED))
+
+    initial = notifications.check_tps_degradation(key, 20.0)
+    assert initial and initial["event_type"] == "degraded_tps"
+    asyncio.run(notifications.notify_status_change(
+        key, "degraded_tps", 99.0, degradation=initial))
+    first = _history_count()
+
+    st.model_cache[key]["recent_history"].append(
+        {"success": True, "test_type": "benchmark", "tps": 90.0, "ttft_ms": 500.0})
+    recovery = notifications.check_tps_degradation(key, 90.0)
+    assert recovery and recovery["event_type"] == "recovered_tps"
+    asyncio.run(notifications.notify_status_change(
+        key, "recovered_tps", 99.0, degradation=recovery))
+    second = _history_count()
+
+    assert first == 1, "the initial metric alert was dropped"
+    assert second == 2, "the metric recovery was lost behind the status cooldown"
+    assert key not in notifications._STATUS_NOTIF_COOLDOWN, (
+        "a metric event armed the status cooldown")
+
+
+def test_metric_initial_after_a_status_event_is_not_gated(cooldown_env):
+    """A recent *status* event must not suppress a metric degradation alert."""
+    key = "Cooldown::after-status"
+    st.model_cache[key] = make_cache_entry(recent_history=list(_METRIC_SEED))
+
+    asyncio.run(notifications.notify_status_change(
+        key, "recovered", 99.0,
+        degradation={"prev_status": "error", "new_status": "online"}))
+    before = _history_count()
+    assert key in notifications._STATUS_NOTIF_COOLDOWN, (
+        "the status event must still arm its own cooldown")
+    initial = notifications.check_tps_degradation(key, 20.0)
+    asyncio.run(notifications.notify_status_change(
+        key, "degraded_tps", 0.0, degradation=initial))
+    after = _history_count()
+
+    assert after == before + 1, "a status cooldown swallowed a metric degradation"
+
+
+def test_rapid_status_flap_is_still_throttled(cooldown_env):
+    """Only status events may be throttled by the status cooldown."""
+    key = "Cooldown::flap"
+    for _ in range(2):
+        asyncio.run(notifications.notify_status_change(
+            key, "recovered", 99.0,
+            degradation={"prev_status": "error", "new_status": "online"}))
+    assert _history_count() == 1, "the second status flap bypassed the status cooldown"
+
+
+def test_offline_still_bypasses_the_status_cooldown(cooldown_env):
+    """Offline is not part of the throttled status family by design."""
+    key = "Cooldown::offline"
+    for _ in range(2):
+        asyncio.run(notifications.notify_status_change(
+            key, "offline", 0.0,
+            degradation={"prev_status": "online", "new_status": "error"}))
+    assert _history_count() == 2, "offline was throttled by the status cooldown"
+
+
+# ── Webhook event toggles inherit the parent recovery key ─────────────────
+
+
+def _drain_webhooks(monkeypatch, event_type, events):
+    calls = []
+
+    async def fake_send(webhook_cfg, payload):
+        calls.append(payload)
+
+    monkeypatch.setattr(notifications, "send_webhook", fake_send)
+    monkeypatch.setattr(st.c, "notif_webhooks", [{
+        "name": "w", "url": "https://example.invalid/hook", "events": events,
+    }])
+
+    async def scenario():
+        notifications._dispatch_webhooks(
+            event_type, "P::m", "P", "m", None,
+            {"prev_status": "online", "new_status": "degraded"})
+        pending = [task for task in st._background_tasks if not task.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    asyncio.run(scenario())
+    return calls
+
+
+@pytest.mark.parametrize("event_type,events,expected", [
+    ("recovered_offline", {"recovered": False}, 0),
+    ("recovered_degraded", {"recovered": False}, 0),
+    ("partially_recovered", {"recovered": False}, 0),
+    ("recovered_offline", {"recovered": False, "recovered_offline": True}, 1),
+    ("recovered_degraded", {"recovered": False, "recovered_degraded": True}, 1),
+    ("partially_recovered", {"recovered": False, "recovered_degraded": True}, 1),
+    ("recovered_offline", {"recovered": True, "recovered_offline": False}, 0),
+    ("recovered_degraded", {"recovered": True, "recovered_degraded": False}, 0),
+    ("partially_recovered", {"recovered": True, "recovered_degraded": False}, 0),
+    ("offline", {"recovered": False, "offline": True}, 1),
+    ("offline", {"recovered": False, "offline": False}, 0),
+])
+def test_webhook_event_toggle_inherits_the_recovery_parent(
+        notif_env, monkeypatch, event_type, events, expected):
+    """``events.get(event_type, True)`` defaulted an unconfigured split to True.
+
+    A webhook configured with the coarse ``recovered: false`` still received
+    every split recovery. The split key wins when configured; otherwise the
+    event inherits its parent.
+    """
+    assert len(_drain_webhooks(monkeypatch, event_type, events)) == expected

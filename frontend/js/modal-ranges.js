@@ -135,16 +135,6 @@ export function _histWindowNotice(dataStartEpoch, histSince) {
   };
 }
 
-// The history row has no range pills, so all-time needs its own compact
-// control. It exists only when the model's history list names `max` (the
-// chart's list is a different permission and cannot stand in for it). The
-// label is the visible word; the aria-label spells out the action.
-export function _histAllControlHTML(historyRanges, activeKey) {
-  if (!Array.isArray(historyRanges) || !historyRanges.includes('max')) return '';
-  const active = activeKey === 'max';
-  return `<button type="button" id="hist-all-range" class="chart-view-pill${active ? ' active' : ''}" data-hist-range="max" aria-pressed="${active}" aria-label="Show all history">All</button>`;
-}
-
 function _renderHistWindowNotice() {
   const el = document.getElementById('hist-window-notice');
   if (!el) return;
@@ -164,14 +154,19 @@ function _renderHistWindowNotice() {
 // A bounded window can legitimately hold zero rows without older data existing
 // outside it (a gap between runs). In that case the notice never fires and the
 // table rendered as an unexplained blank; this is the one remaining signal.
-// The notice is the better explanation, so this line yields to it.
+// `_histSince == null` is the all-time window, where zero rows means retention
+// dropped everything: "no records in this window" would wrongly imply the data
+// exists elsewhere. The notice is the better explanation, so this line yields
+// to it.
 function _renderHistEmptyNote(count) {
   const el = document.getElementById('hist-empty-note');
   if (!el) return;
   const dataStart = state.metrics[_openModelKey]?.data_start_epoch;
   const show = count === 0 && !_histWindowNotice(dataStart, _histSince);
   el.hidden = !show;
-  el.textContent = show ? 'No records in this window.' : '';
+  el.textContent = show
+    ? (_histSince == null ? 'No history was retained for this model.' : 'No records in this window.')
+    : '';
 }
 
 // The saved named preset -> eligible key. One owner for the chart and history
@@ -199,6 +194,21 @@ export function resolveRangeKey(savedKey, ranges, isEligible) {
   return 'max';
 }
 
+// Persist a resolved key only when it does not replace a preference the user
+// can still rely on. Resolution is model-local (eligibility comes from the
+// model being opened) while storage is global, so a per-model fallback must
+// stay an in-memory choice for this open: one visit to an archived or empty
+// model rolled a saved 4h/12h to `max` and every later model opened All-time.
+// The two safe writes are an eligible saved preset (the key the user picked) and
+// a first run that resolved a real window. `max` is the no-eligible-window
+// fallback, so without a saved preference it is never adopted globally. A key
+// the configured list no longer names is a retired preset and may be replaced.
+function _persistResolvedKey(savedKey, rangeKey, ranges) {
+  if (!savedKey) return rangeKey !== 'max';
+  if (savedKey === rangeKey) return true;
+  return !ranges.some(r => r.key === savedKey);
+}
+
 export function _updateHistRangeLabel(history) {
   // Data extent is display information, never a filter. Writing it into
   // _histSince pinned "Max" to the first page's oldest row and persisted the
@@ -222,10 +232,9 @@ export function _updateHistRangeLabel(history) {
   _renderHistEmptyNote(history ? history.length : 0);
 }
 
-export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, customLabel, showCustom = true) {
-  const isEligible = (r) => _isRangeEligible(r, availableRanges);
+export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, customLabel, showCustom = true, isEligible = _isRangeEligible) {
   let html = ranges.map(r => {
-    const disabled = r.key !== 'max' && !isEligible(r);
+    const disabled = r.key !== 'max' && !isEligible(r, availableRanges);
     const active = r.key === activeKey && !disabled;
     if (disabled) return '';
     return `<button type="button" class="chart-view-pill${active ? ' active' : ''}" data-${attrName}="${r.key}" aria-pressed="${active}">${r.label || r.key}</button>`;
@@ -295,8 +304,6 @@ export function _applyHistRange(rangeKey) {
   if (label) { label.textContent = _rangeLabel(_histSince, _histUntil); label.title = ''; }
   _renderHistWindowNotice();
   _updatePillUI('hist-range', rangeKey);
-  const histBtn = document.getElementById('hist-custom-range');
-  if (histBtn) histBtn.classList.remove('active');
   if (_histFetchFn) _histFetchFn(_openModelKey);
 }
 
@@ -326,8 +333,6 @@ export function _applyCustomRange(since, until, target = 'chart') {
     const label = document.getElementById('hist-range-label');
     if (label) label.textContent = _rangeLabel(_histSince, _histUntil);
     _updatePillUI('hist-range', 'custom');
-    const histBtn = document.getElementById('hist-custom-range');
-    if (histBtn) histBtn.classList.add('active');
     if (_histFetchFn) _histFetchFn(_openModelKey);
   }
 }
@@ -357,7 +362,7 @@ export function _fetchForRange(modelId, rangeKey, view) {
     if (!data || _openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
     const buckets = _transformModalBuckets(data.buckets);
     if (_modalBucketsFn) _modalBucketsFn(buckets);
-    if (!updateChartView('modal-chart', buckets, true, requestedView)) initChart('modal-chart', buckets, true, requestedView, '', false);
+    if (!updateChartView('modal-chart', buckets, true, requestedView, modelId)) initChart('modal-chart', buckets, true, requestedView, modelId, false);
     const infoEl = document.getElementById('modal-info');
     if (infoEl && _modalInfoHTMLFn) {
       const entry = state._modelMap[modelId];
@@ -374,7 +379,7 @@ export function _fetchHealthForRange(modelId, since, switchChart = true) {
     if (!data || _openModelKey !== modelId || !isFetchCurrent(seq, 'health')) return;
     _healthBuckets = _transformModalBuckets(data.buckets);
     if (switchChart) {
-      if (!updateChartView('modal-chart', _healthBuckets, true, 'health')) initChart('modal-chart', _healthBuckets, true, 'health', '', false);
+      if (!updateChartView('modal-chart', _healthBuckets, true, 'health', modelId)) initChart('modal-chart', _healthBuckets, true, 'health', modelId, false);
     }
   }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'HealthFetch'), e))
   .finally(endFetch);
@@ -436,14 +441,20 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
     [_chartSince, _chartUntil] = _rangeSinceUntil(rangeKey);
   }
   // A named preset always means "this window from now"; a stored absolute
-  // `since` is the day it was saved, not the window the user picked. Persist
-  // the resolved key (the caller may have rolled an ineligible saved range) so
-  // the stored preference names what is actually shown. `custom` keeps its
-  // absolute pair verbatim.
+  // `since` is the day it was saved, not the window the user picked. Write the
+  // resolved key only when it is the key the user picked (or this first open
+  // resolved a real window): a fallback rolled for this model is shown for this
+  // open and must not replace the global preference. A saved chart `custom` is
+  // revalidated through `resolveRangeKey` like any retired key and may resolve
+  // to a named preset; only the history table restores its absolute pair
+  // verbatim.
+  const savedChartRange = localStorage.getItem(LS.CHART_RANGE);
   if (rangeKey !== 'custom') {
-    if (localStorage.getItem(LS.CHART_RANGE) !== rangeKey) localStorage.setItem(LS.CHART_RANGE, rangeKey);
-    localStorage.removeItem(LS.CHART_SINCE);
-    localStorage.removeItem(LS.CHART_UNTIL);
+    if (_persistResolvedKey(savedChartRange, rangeKey, ranges)) {
+      localStorage.setItem(LS.CHART_RANGE, rangeKey);
+      localStorage.removeItem(LS.CHART_SINCE);
+      localStorage.removeItem(LS.CHART_UNTIL);
+    }
   }
 
   const savedHistRange = localStorage.getItem(LS.HIST_RANGE);
@@ -452,13 +463,16 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
   if (savedHistRange && savedHistRange !== 'custom') {
     // Saved named preset: discard the frozen absolute pair, revalidate the key
     // against this model's eligibility, and recompute the window at open time.
-    // A saved `max` stays `max` with since=null.
+    // A saved `max` stays `max` with since=null. A roll is per-open: persist it
+    // only when it does not replace a still-configured saved preference.
     const key = resolveRangeKey(savedHistRange, ranges, isHistEligible);
     _histRangeKey = key;
     [_histSince, _histUntil] = _rangeSinceUntil(key);
-    localStorage.setItem(LS.HIST_RANGE, key);
-    _lsSetOrRemove(LS.HIST_SINCE, _histSince);
-    _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
+    if (_persistResolvedKey(savedHistRange, key, ranges)) {
+      localStorage.setItem(LS.HIST_RANGE, key);
+      _lsSetOrRemove(LS.HIST_SINCE, _histSince);
+      _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
+    }
   } else if (savedHistRange === 'custom' || savedHistSince || savedHistUntil) {
     // A custom pair is the one thing an absolute window means verbatim.
     _histRangeKey = 'custom';
@@ -477,12 +491,12 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
       histRange = candidates.length > 0 ? candidates[0].key : 'max';
     }
     _histRangeKey = histRange;
-    localStorage.setItem(LS.HIST_RANGE, histRange);
-    const [histSince, histUntil] = _rangeSinceUntil(histRange);
-    _histSince = histSince;
-    _histUntil = histUntil;
-    _lsSetOrRemove(LS.HIST_SINCE, _histSince);
-    _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
+    [_histSince, _histUntil] = _rangeSinceUntil(histRange);
+    if (_persistResolvedKey(null, histRange, ranges)) {
+      localStorage.setItem(LS.HIST_RANGE, histRange);
+      _lsSetOrRemove(LS.HIST_SINCE, _histSince);
+      _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
+    }
   }
   return { chartSince: _chartSince, chartUntil: _chartUntil, histSince: _histSince, histUntil: _histUntil, histRangeKey: _histRangeKey };
 }

@@ -325,7 +325,8 @@ def test_webhook_failed_without_a_name_logs_the_safe_url(caplog, monkeypatch):
     message = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("Webhook"))
     assert "TOPSECRET" not in message and "SECRETQ" not in message
     assert "hooks.example.test" in message
-    assert message.startswith("Webhook https://hooks.example.test/")
+    # The label is the URL's origin, never its path: a webhook path is the token.
+    assert message.startswith("Webhook https://hooks.example.test ")
     assert len(message.splitlines()) == 1
 
 

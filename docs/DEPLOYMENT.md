@@ -145,6 +145,10 @@ replace the files at all:
   or the backup API from a process that opens the database read-only and closes
   it promptly — rather than `cp` of a live `metrics.db` plus WAL;
 - stop the container before restoring a database file, and start it after;
+- restore the main file only together with its own `-wal`/`-shm` (or remove that
+  pair first): the pair describes the previous database, so the server refuses
+  to start rather than let SQLite apply its stale frames. The boot message names
+  all three paths and the repair;
 - keep uvicorn `--reload` to development hosts. A reload supervisor can open a
   second writer against the same file, which is exactly the replacement the
   guard has to recover from.
@@ -302,7 +306,14 @@ The checker compares the banner version with `package-lock.json`'s resolved
 uses (`frontend/index.html` and `frontend/js`, excluding vendored libraries)
 that the served CSS does not define. CI runs the same check against the freshly
 built `frontend/tailwind.min.css` after `npm run build:css`, so a release image
-cannot ship the artifact this catches.
+cannot ship the artifact this catches. The image build also runs
+`python3 scripts/util/check_built_css.py /opt/frontend/tailwind.min.css` in the
+final stage after `frontend/` and the builder artifact are copied (`package.json`,
+`package-lock.json`, and that one script are copied under `/app`, and
+`.dockerignore` admits only the script), so `docker build` itself fails when the
+bundle's Tailwind version differs from the lock or a used utility has no
+selector. The served live bundle is still 4.2.4 until the round-9 image is
+deployed; the post-deploy `--url` check remains the final proof.
 
 ## PWA and push notifications
 
@@ -344,26 +355,25 @@ docker compose -f compose.modelwatcher.yaml pull
 docker compose -f compose.modelwatcher.yaml up -d
 ```
 
-### Zero-touch updates (systemd timer)
+### Zero-touch updates (systemd timer or cron)
 
 `scripts/deploy/update.sh` + `scripts/deploy/install.sh` turn the two commands
-above into a reversible host timer. Both shipped compose files set
+above into a reversible host schedule. Both shipped compose files set
 `stop_grace_period: 60s` (and the updater stops with the same `-t 60`), so the
 lifespan has time to drain the write batcher, close SQLite, and checkpoint the
-WAL before Docker escalates. The installer writes the units, enables the
-timer, and runs the first update synchronously (so the switch is visible) unless
-`--no-first-run` is passed. `OnActiveSec=2min` schedules the first tick two
-minutes after the timer is activated — not two minutes after boot — so
-installing on a host that has been up for hours still gets the delay
-`--no-first-run` promises. After that, `OnUnitActiveSec` repeats every
-`--interval` (default `5min`, 30 s jitter). Re-running the installer restarts
-the timer, so the two-minute delay is measured from that install rather than
-from an earlier activation. The timer is monotonic: there is no
+WAL before Docker escalates. With the default `--schedule systemd` the installer
+writes the units, enables the timer, and runs the first update synchronously (so
+the switch is visible) unless `--no-first-run` is passed. `OnActiveSec=2min`
+schedules the first tick two minutes after the timer is activated — not two
+minutes after boot — so installing on a host that has been up for hours still
+gets the delay `--no-first-run` promises. After that, `OnUnitActiveSec` repeats
+every `--interval` (default `5min`, 30 s jitter). Re-running the installer
+restarts the timer, so the two-minute delay is measured from that install rather
+than from an earlier activation. The timer is monotonic: there is no
 `OnCalendar` and no `Persistent=true`, so a tick missed while the host was down
-is not caught up; the next activation starts a fresh two-minute delay. Build
-mode only acts when `origin/main` has moved or the previous attempt did not
-finish; image mode pulls every tick and acts only when the image digest
-changes.
+is not caught up; the next activation starts a fresh two-minute delay. Cron mode
+has the same property naturally: a run missed while the host was down is not
+replayed.
 
 ```bash
 sudo scripts/deploy/install.sh \
@@ -372,16 +382,36 @@ sudo scripts/deploy/install.sh \
   --service modelwatcher
 ```
 
+With `--schedule cron` the installer writes one tagged block into the invoking
+user's crontab (no `sudo`, and it refuses to run as root because root's crontab
+is the wrong one), rounds `--interval` up to whole minutes and then to whole
+hours/days so the schedule never runs more often than requested, and appends
+update output to `${XDG_STATE_HOME:-$HOME/.local/state}/modelwatcher/update.log`
+(`--log PATH` overrides). It then runs the same first update synchronously.
+
+```bash
+scripts/deploy/install.sh --schedule cron \
+  --compose-file /path/to/compose.modelwatcher.yml \
+  --project jadorais \
+  --service modelwatcher
+```
+
+Build mode only acts when `origin/main` has moved or the previous attempt did
+not finish; image mode pulls every tick and acts only when the image digest
+changes.
+
 The service runs as the deploying user (with the `docker` group), not root, so
 git objects and build files keep their owner. No extra container and no
-`docker.sock` mount are involved. Every preflight command runs as that user with
-`sudo -H` (that user's `HOME`, not root's), `GIT_TERMINAL_PROMPT=0` and the
-askpass helpers disabled, under a 30 s timeout — a private remote therefore
-fails with an actionable credential message instead of waiting at a username
-prompt. The updater holds `.git/modelwatcher-update.lock` for its whole run; a
-second tick exits 0 with "another update is already running; skipping". The
-default lock is never in `/tmp`, and a pre-created symlink is refused rather
-than followed.
+`docker.sock` mount are involved. In systemd mode every preflight command runs
+as that user with `sudo -H` (that user's `HOME`, not root's),
+`GIT_TERMINAL_PROMPT=0` and the askpass helpers disabled, under a 30 s timeout —
+a private remote therefore fails with an actionable credential message instead
+of waiting at a username prompt. Cron mode already runs as that user, so it
+calls the same commands with the same prompt suppression and the scheduled
+`MW_CRON_PATH`, which is also the path the installed job uses. The updater
+holds `.git/modelwatcher-update.lock` for its whole run; a second tick exits 0
+with "another update is already running; skipping". The default lock is never in
+`/tmp`, and a pre-created symlink is refused rather than followed.
 
 What one tick does in build mode (the default), in order:
 
@@ -411,16 +441,22 @@ What one tick does in build mode (the default), in order:
    overwrite fails the merge loudly; the marker stays behind and nothing is
    built or restarted.
 6. `docker compose build`. A failure leaves the running container untouched.
-7. Snapshot the service's own running image (from `compose images -q <service>`
-   plus the container's `Config.Image`; `config --images` without a service
-   would pick the first service in the project). Stop with `-t 60` so the
-   lifespan drains the write batcher and closes SQLite (checkpointing the WAL),
-   then `up -d --no-deps --wait`. A stop failure is a warning, not a failed
-   update.
-8. On a failed start **or health check**, retag and restart the snapshot. With
-   no prior image the rollback is a logged no-op. The marker is written only
-   after a successful start and health check; a rollback keeps the previous
-   marker, so the next tick retries the release.
+7. Snapshot the service's own running image for the tag-reference rollback
+   (`compose images -q <service>` for the image id, plus the container's
+   `Config.Image`; `config --images` without a service would pick the first
+   service in the project). The snapshot is a `docker tag` of the image id, so
+   it applies when `Config.Image` is a tag; a digest-pinned reference is image
+   mode's case. Stop with `-t 60` so the lifespan drains the write batcher and
+   closes SQLite (checkpointing the WAL), then `up -d --no-deps --wait`. A stop
+   failure is a warning, not a failed update.
+8. On a failed start **or health check**, retag the snapshot back to the
+   container's `Config.Image` reference and recreate the service. With no prior
+   image, or a digest-pinned `Config.Image` that cannot be retagged, the
+   rollback is a logged no-op. The marker is written only after a successful
+   start and health check; a rollback keeps the previous marker, so the next
+   tick retries the release. (Build mode does not move `HEAD` back: the
+   checkout stays at the fetched commit and the next tick retries that commit's
+   build.)
 
 The health URL defaults to `http://127.0.0.1:8080/livez`; `--health-url none`
 disables the check.
@@ -434,16 +470,46 @@ the marker, and:
 
 - **unchanged digest** — logs `already deployed <digest>` and exits 0 without
   stopping or recreating the container;
-- **changed digest** — snapshots the running image for rollback, stops with the
-  same 60 s grace, starts with `up --wait`, runs the health check, and writes the
-  digest to `.git/modelwatcher-update.deployed`.
+- **changed digest** — before the pull, captures the running container's image
+  id and RepoDigest (a missing container means there is no rollback target);
+  after the pull and before stopping, it records them in
+  `.git/modelwatcher-update.deployed.rollback`. It then stops with the same
+  60 s grace, starts with `up --wait`, runs the health check, and writes the
+  digest to `.git/modelwatcher-update.deployed` only after success. The
+  rollback record is removed after the marker is written, and a tick that finds
+  the digest already deployed removes a stale record.
 
 No `git fetch`, merge, dirty-tree, or CI check runs in this mode; the deployed
 identity is the image digest. `MW_BRANCH` must be `-` (the updater refuses a
 branch with a configuration error). The installer sets it automatically and
 warns if `--branch` is passed. A failed pull leaves the running container and
-marker untouched; a failed start or health check rolls back the previous image
-and keeps the old marker, so the next tick retries.
+marker untouched.
+
+On a failed start or health check the updater restores the image id it
+captured before the pull:
+
+- for a tag reference (`repo:tag`), `docker image tag <previous-id> <repo:tag>`
+  moves the compose tag back to the previous image;
+- for a digest reference (`repo@sha256:...`), a digest cannot be retagged, so
+  the updater tags the previous id as `<project>-<service>:rollback` and adds a
+  one-run compose override (`services.<service>.image: <rollback-tag>`) for
+  the recreate.
+
+Either path recreates with
+`docker compose ... up -d --no-deps --force-recreate --wait` and re-runs the
+health check. If the restored container becomes healthy, the updater exits 1
+naming the new and previous digests; if the restore itself fails, it exits 1
+naming both and saying the rollback failed. The marker is unchanged in both
+cases, so the next tick retries the release. With no previous running container
+there is nothing to restore: the failure names the new digest, logs that no
+previous image was available, leaves the marker unchanged, and the next tick
+retries. The one-run compose override is deleted after the attempt. The restore
+uses the captured local image id and does not re-pull, so an external prune
+that removes that image between capture and restore fails the rollback and is
+reported with both digests. Published images carry
+`org.opencontainers.image.revision`, `source`, and `version` labels, and in
+image mode the updater prints the revision of the image it deploys or restores
+(or `revision unknown` when the label is absent).
 
 Image mode requires a **registry-backed** identity: the service's `image:` must
 resolve after the pull to an image with a `RepoDigests` entry. A build-only
@@ -486,8 +552,8 @@ shadow the image's code with the (possibly older) checkout. Config and data are
 the only writable state. Use `latest` to follow every publish, or a `sha-*` tag
 to pin a release. The package is public, so an anonymous `docker pull` needs no
 registry credentials; image mode runs no git command, so a checkout without
-working git credentials is enough. The timer still runs from the checkout that
-holds the deploy scripts and the marker/lock (`.git/`).
+working git credentials is enough. The scheduled job still runs from the
+checkout that holds the deploy scripts and the marker/lock (`.git/`).
 
 `MW_DRY_RUN=1` in either mode prints every mutating command with a `DRY-RUN:`
 prefix and performs no fetch, pull, merge, build, tag, stop, start, or health
@@ -499,16 +565,20 @@ request. In build mode it reports on the already-fetched `origin/<branch>`
 journalctl -u modelwatcher-update.service -f     # logs
 systemctl disable --now modelwatcher-update.timer  # pause
 sudo scripts/deploy/install.sh --uninstall        # remove the units
+scripts/deploy/install.sh --schedule cron --uninstall  # remove the cron entry
 ```
 
 ### Required config keys and hot reload
 
 `config/app.yaml` is validated as a whole and every key is required — the code
 has no silent defaults. Because the config watcher hot-reloads on save, a release
-that adds a required key will make the running server refuse the new config: the
-watcher logs the validation error and exits with `FATAL: invalid config`, and the
-container keeps restarting into the same failure until that key exists. The
-previous config is not partially applied. Before updating a deployment that keeps
+that adds a required key makes the running server reject the new document: the
+watcher logs one `FATAL: invalid config hot-reload rejected` error naming the file
+and cause, keeps serving the last valid configuration, and keeps watching.
+Correcting the file and saving again applies it without a restart. Startup is
+still fail-fast: a process with no valid config at boot exits nonzero with
+`FATAL: config load failed at import time`. The previous config is never
+partially applied. Before updating a deployment that keeps
 its own `config/` directory, diff it against the tracked template and add new keys
 first (the validation contract is documented in
 [CONFIGURATION.md](CONFIGURATION.md#auditsyaml) and the rest of that reference):

@@ -1,6 +1,6 @@
 # Configuration reference
 
-ModelWatcher is configured via three YAML files in `config/`. The YAML files are the **sole source of truth** - the codebase has no hardcoded defaults; `reload_config()` only validates types and ranges. If a required value is missing or invalid, the app fails fast with a clear error.
+ModelWatcher is configured via three YAML files in `config/`. The YAML files are the **sole source of truth** - the codebase has no hardcoded defaults. `reload_config()` validates every document before mutating runtime state. Validation is strict at every level: a document root that is not a mapping is rejected with `root must be a mapping` (`ValueError`) — except an empty `audits.yaml`, which means "not configured" — unknown keys are rejected with their full path, and cross-field invariants cover benchmark-stagger capacity, score-weight keys and sums, time-range durations and their single default owners, the `app.log_level` vocabulary, and the webhook `filters` keys / `events` names and booleans. In `models.yaml`, `archived`, `auto_archive`, and `reset_epoch` must be true or false (a real YAML boolean) — a quoted `"false"` is rejected rather than truthy-coerced. An unresolved `${VAR}` reference stays literal and is logged once per field. If a required value is missing or invalid at startup, the app fails fast with a clear error; on hot reload the last valid config stays live and the watcher keeps watching.
 
 Example files are provided: `config/app.yaml.example`, `config/models.yaml.example`, `config/audits.yaml.example`. Copy them (dropping the `.example` suffix) and edit.
 
@@ -55,7 +55,7 @@ Example files are provided: `config/app.yaml.example`, `config/models.yaml.examp
 | `description` | string | (required) | Short description - used in meta tags, manifest, og:description |
 | `debug` | bool | (required) | Enable uvicorn `--reload` (hot-reload backend on file change). Only used when running locally without Docker. The published Docker image does not use `--reload`. |
 | `static_url_prefix` | string | (required) | URL prefix for frontend assets (e.g. `/frontend`). Startup-only: asset routes and the static mount are registered at import time, so a reload that changes this value keeps the startup prefix and logs a restart-required warning. |
-| `log_level` | string | (required) | Logging verbosity: `"debug"`, `"info"`, `"warning"`, `"error"`. Controls both backend Python logs and browser console output. |
+| `log_level` | string | (required) | Logging verbosity: `"debug"`, `"info"`, `"warning"`, `"error"` (case-insensitive; normalized to lowercase). Controls both backend Python logs and browser console output. |
 | `site_url` | string | (required) | Public URL of the dashboard - used in CSP `base-uri`, webhook payloads, WS allowed origins. |
 | `vapid_email` | string | (required) | VAPID subject claim for web push (`mailto:` or `https:` URL). |
 
@@ -75,7 +75,7 @@ app:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `max_connections` | int | (required) | Max concurrent HTTP connections (excess returns 503). Safety net - nginx is the primary limiter. |
-| `http_connect_timeout` | int | (required) | HTTP connect timeout in seconds for outbound API requests to providers. The same value is the budget for every provider-metadata fetch as a whole - every redirect hop and the capped body read (model listing, per-model detail, Ollama `/api/show`, HuggingFace) - through `_metadata_timeout()`, not a per-socket-read timeout; there is no separate metadata timeout. |
+| `http_connect_timeout` | number | (required) | HTTP connect timeout in seconds for outbound API requests to providers. The same value is the budget for every provider-metadata fetch as a whole - every redirect hop and the capped body read (model listing, per-model detail, Ollama `/api/show`, HuggingFace) - through `_metadata_timeout()`, not a per-socket-read timeout; there is no separate metadata timeout. |
 | `http_pool_max` | int | (required) | Max connections in the httpx connection pool. |
 
 ### `testing` - test scheduling and execution
@@ -83,10 +83,11 @@ app:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `max_retries` | int | (required) | Retries on test failure (benchmark/health only; HTTP 4xx never retried). |
-| `initial_delay` | int | (required) | Seconds to wait before first test run. |
-| `retry_delay` | int | (required) | Seconds between retry attempts. |
-| `stream_activity_timeout` | int | (required) | Seconds before declaring a stream stalled. |
-| `timeout` | int | (required) | Request timeout in seconds (shared by benchmark, health, audit, and probe tests). |
+| `initial_delay` | number | (required) | Seconds to wait before first test run. |
+| `retry_delay` | number | (required) | Seconds between retry attempts. |
+| `stream_activity_timeout` | number | (required) | Seconds before declaring a stream stalled. |
+| `timeout` | number | (required) | Request timeout in seconds (shared by benchmark, health, audit, and probe tests). |
+| `max_event_bytes` | int | (required) | Cap in bytes for one SSE event, including the incomplete tail while a chunk is being assembled. A provider event larger than this is a protocol failure (`ProviderProtocolError`, stored as "Malformed response") instead of an unbounded buffer. Owned by this section, mapped to `c.max_event_bytes`, and read only by `streaming.aiter_sse_events()`. Must be an integer >= 1024; the example uses `1048576` (1 MiB). It bounds one event, not total stream size: any number of smaller events may flow through one request. |
 | `max_concurrent_tests` | int | (required) | Max models tested concurrently (global limit). Must be an integer >= 1. |
 
 #### `testing.benchmark` - full streaming benchmarks
@@ -127,13 +128,14 @@ Probes detect: vision, tools, structured output, cache support, and thinking/rea
 |-------|------|---------|-------------|
 | `retention_days` | int | (required) | Days of live-model test results to retain in SQLite (older deleted by `cleanup_interval`). Archived models are exempt from this window; `archived_retention_days` is their bound. See [Eligible ranges](#eligible-ranges). |
 | `archived_retention_days` | int\|float\|null | (required) | Days of **archived**-model history to retain. Archived models are exempt from `retention_days` (archiving preserves history), so this is the only bound on their test, audit, and probe rows. `null` (the only opt-out) keeps every archived row forever; a positive number prunes rows older than that many days during `cleanup_interval`. Zero, negative, and non-finite values are rejected at load (a zero-day bound would delete the row the archive just preserved). Hot-reloadable. |
-| `uptime_window` | int | (required) | Uptime calculation window in seconds. |
+| `uptime_window` | number | (required) | Uptime calculation window in seconds. |
 | `recent_history` | duration | (required) | Duration of recent history kept in memory (e.g. `2d`, `2h`, `1w`). Cap is dynamically computed. |
 | `min_data_points_score` | int | (required) | Minimum data points needed to compute composite scores. |
 | `min_data_points_trend` | int | (required) | Minimum data points per half for trend computation. |
 | `history_query_limit` | int | (required) | Maximum rows returned by history queries (modal charts, history tables). |
-| `provider_fetch_ttl` | int | (required) | How often (seconds) to re-fetch provider page titles/logos. |
-| `cleanup_interval` | int | (required) | How often (seconds) to run DB cleanup: delete old results and orphaned rows. |
+| `provider_fetch_ttl` | number | (required) | How often (seconds) to re-fetch provider page titles/logos. |
+| `cleanup_interval` | int | (required) | How often (seconds) to run DB cleanup: delete old results and orphaned rows, refresh planner statistics after a large purge, and reclaim free pages per `vacuum_freelist_pct`. |
+| `vacuum_freelist_pct` | int | (required) | Freelist trigger for storage reclamation, as a percentage of the database file. Owned by this section and mapped to `c.vacuum_freelist_pct`; `db.maintain_storage()` is the sole consumer. `0` disables reclamation. Otherwise cleanup runs one bounded `PRAGMA incremental_vacuum` pass when the freelist reaches this percentage of `page_count` (`100` means reclaim whenever any page is free), reclaiming at most the same percentage per pass. Must be an integer 0–100. The database runs `auto_vacuum=INCREMENTAL` (new files from creation; an existing file is converted by `storage.converge_layout()` with a single `VACUUM` when either layout value differs). `0` also disables the periodic WAL TRUNCATE, so a busy WAL keeps its high-water mark until the process restarts or another cycle reclaims. |
 | `write_batch_interval` | float | (required) | How often (seconds) to flush buffered SQLite writes and WS broadcasts. |
 | `write_batch_max_buffer` | int | (required) | Maximum buffered results before triggering an immediate flush. |
 | `write_batch_max_pending` | int | (required) | Hard capacity for buffered plus in-flight writes; must be `>= write_batch_max_buffer`. At the cap a new row is written synchronously instead of buffered, and the scheduler stops dispatching while `is_saturated()` holds. |
@@ -153,8 +155,8 @@ Archived models stop being tested but remain visible in the UI. Auto-archived mo
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `visible_threshold_ms` | int | (required) | User-visible stall: ITL above this is a pause a human can perceive. |
-| `hiccup_threshold_ms` | int | (required) | Fallback hiccup threshold when median ITL is unavailable. |
+| `visible_threshold_ms` | number | (required) | User-visible stall: ITL above this is a pause a human can perceive. |
+| `hiccup_threshold_ms` | number | (required) | Fallback hiccup threshold when median ITL is unavailable. |
 | `hiccup_multiplier` | float | (required) | Adaptive hiccup multiplier: ITL > this x median is a hiccup. |
 | `batching_log_threshold` | float | (required) | Tokens-per-chunk ratio above which delivery is considered batched (log-only, does not affect metrics). |
 
@@ -169,14 +171,14 @@ Archived models stop being tested but remain visible in the UI. Auto-archived mo
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | (required) | Master toggle for all notification delivery (push, webhook, in-app). |
-| `webhook_timeout` | int | (required) | Total wall-clock budget for one webhook delivery (seconds), also passed to httpx as its per-read timeout. Covers connect, headers, the capped non-2xx body read, and response close; a peer that drips bytes under the per-read timeout still fails at this total budget. |
+| `webhook_timeout` | number | (required) | Total wall-clock budget for one webhook delivery (seconds), also passed to httpx as its per-read timeout. Covers connect, headers, the capped non-2xx body read, and response close; a peer that drips bytes under the per-read timeout still fails at this total budget. |
 | `push_ttl` | int | (required) | Push notification TTL (seconds). |
 | `events` | object | (required) | Which events trigger notifications (see below). |
 | `degraded_tps_tier` | int | (required) | Tier index (`0` to `tiers.length - 1`) that triggers TPS degradation alerts. |
 | `degraded_ttft_tier` | int | (required) | Tier index (`0` to `tiers.length - 1`) that triggers TTFT degradation alerts. |
-| `metric_cooldown_seconds` | int | (required) | Cooldown for repeated "initial" metric-degradation notifications per model+metric, in seconds. `0` disables the cooldown; "further" and "recovery" transitions always fire. |
+| `metric_cooldown_seconds` | int | (required) | Cooldown for repeated "initial" metric-degradation notifications per model+metric, in seconds. `0` disables the cooldown; "further" and "recovery" transitions always fire. Metric events are never gated by `status_cooldown_seconds`. |
 | `cooldown_max_entries` | int | (required) | Hard bound on each in-memory cooldown map (metric and status). Stale entries are pruned first; a burst beyond the bound evicts the oldest entries. |
-| `status_cooldown_seconds` | int | (required) | Cooldown for repeated status-change notifications per model, in seconds. `0` disables the cooldown; offline events bypass it. |
+| `status_cooldown_seconds` | int | (required) | Cooldown for repeated status-change notifications per model, in seconds. It gates only `degraded`, `recovered`, `recovered_offline`, `recovered_degraded`, and `partially_recovered`; metric events use `metric_cooldown_seconds`. `0` disables it, and `offline` always bypasses it. |
 | `in_app` | object | (required) | In-app toast notification settings (see below). |
 | `push` | object | (required) | Push subscription storage and dispatch bounds (see below). |
 | `rate_limits` | object | (required) | Rate limits for API endpoints (requests per minute, see below). |
@@ -237,7 +239,9 @@ Each webhook entry:
 | `secret` | string | no | HMAC-SHA256 signing secret (`X-ModelWatcher-Signature` header) |
 | `filters.providers` | list | no | Provider allowlist (empty = all) |
 | `filters.models` | list | no | Model allowlist (empty = all) |
-| `events` | object | no | Per-event toggles (e.g. `offline: true`) |
+| `events` | object | no | Per-event toggles whose keys are notification event names from `state.EVENT_LABELS` (not arbitrary strings); omitted events default to `true`. An omitted split recovery inherits its parent (`recovered_offline`/`recovered_degraded` → `recovered`; `partially_recovered` → `recovered_degraded` → `recovered`), so `recovered: false` suppresses every variant without an explicit `true`. |
+
+`filters` itself is a mapping: omit it or use `{}` for no restriction. An empty list inside `filters.providers`/`filters.models` means "all", not "none". `events` must be a mapping whose keys are known notification event names and whose values are booleans; an unknown name or a non-boolean value (for example the string `"off"`) is rejected at load instead of aborting notification dispatch at runtime. `recovered_tps` and `recovered_ttft` are independent metric toggles and do not inherit `recovered`.
 
 ```yaml
 webhooks:
@@ -306,7 +310,7 @@ Each score is a weighted average of metric tiers (0-1 normalized).
 | `reliability.availability_weight` | float | Weight for uptime |
 | `reliability.quality_weight` | float | Weight for quality (consistency + speed) |
 
-Each weight key must be one of the result keys that scoring actually reads, and every one of those keys must be present: config validation compares the set against `stats._CONSISTENCY_METRICS` / `stats._SPEED_METRICS` and fails with `scores.<section>.weights.<key>` for a missing or unknown key (the old spelling `ttft` instead of `ttft_ms` used to validate and then contribute nothing, collapsing the score). Weights in each `weights` object should sum to 1.0. The reliability `availability_weight + quality_weight` should sum to 1.0.
+Each weight key must be one of the result keys that scoring actually reads, and every one of those keys must be present: config validation compares the set against `stats._CONSISTENCY_METRICS` / `stats._SPEED_METRICS` and fails with `scores.<section>.weights.<key>` for a missing or unknown key (the old spelling `ttft` instead of `ttft_ms` used to validate and then contribute nothing, collapsing the score). The weights in each `weights` object must sum to 1.0 (absolute tolerance 1e-9), with every weight non-negative and at least one positive. The reliability `availability_weight + quality_weight` must also sum to 1.0, with each weight in `[0, 1]`.
 
 Editing `color_thresholds` or any `scores.*` value is a hot-reload, not a restart: `reload_config()` snapshots the old values, and when they changed it refreshes every cached model's derived analysis (scores, card/range memos, R, and the trend map through `stats.refresh_entry_analysis()`), persists the refreshed scores/trends to `model_state`, and invalidates `/api/metrics` once. The badge, chart line, and persisted state therefore describe the new config immediately rather than waiting for the next test result.
 
@@ -334,7 +338,7 @@ A list of time range definitions for modal chart views. The client uses these fo
 | `default_history` | bool | Initial history-table range on desktop screens; exactly one entry must set it |
 | `default_history_mobile` | bool | Initial history-table range on mobile screens; exactly one entry must set it |
 
-For a duration entry `seconds` is auto-computed from `key` by the loader (`config.py`, through `config_validation.parse_duration()`). The
+For a duration entry `seconds` is auto-computed from `key` by the loader (`config.py`, through `config_validation.parse_duration()`); if `seconds` is present explicitly, it must equal that parsed duration (the key is the label users read, so `key: "4h"` with `seconds: 60` is rejected). The
 open-ended range uses the literal key `"max"` (conventionally labelled `"All"`):
 its `seconds` must be absent or `null` because there is no window to measure,
 and the frontend sends no `since` for it. A positive `seconds` on the `max`
@@ -445,7 +449,7 @@ providers:
 
 Defines automated compliance test suites that run against monitored LLM endpoints. Currently, the only compatible suite is [SynBad](https://github.com/synthetic-lab/synbad). The suite system is designed to be extensible - additional suite providers will be added in the future.
 
-**The file is optional, but not forgiving.** Only a *missing* `audits.yaml` disables auditing (`audit_enabled: false`, `audit_interval: null`, no suites) without an error. A file that exists must validate: an empty file or an explicit `audit: null` means "not configured", but a malformed document, a non-empty root without an `audit` key, or any invalid field raises a `ValueError` naming the file and path. That fails startup before any config is mutated. On a hot reload the previous config is **not** partially applied: the watcher logs the validation error and the process exits with `FATAL: invalid config`. See [Required config keys and hot reload](DEPLOYMENT.md#required-config-keys-and-hot-reload).
+**The file is optional, but not forgiving.** Only a *missing* `audits.yaml` disables auditing (`audit_enabled: false`, `audit_interval: null`, no suites) without an error. A file that exists must validate: an empty file or an explicit `audit: null` means "not configured", but a malformed document, a non-empty root without an `audit` key, or any invalid field raises a `ValueError` naming the file and path. That fails startup before any config is mutated. On a hot reload the previous config is **not** partially applied: the watcher rejects the document, logs one `FATAL: invalid config hot-reload rejected` line naming the file and the error, and keeps serving the last applied config while it keeps watching. Fixing the file and saving again applies it without a restart; a process that has no valid config at startup still fails fast.
 
 ### Top-level fields
 
@@ -495,7 +499,7 @@ audit:
 
 ### Provider API keys
 
-API keys are referenced by `config/models.yaml` via `${VAR_NAME}` syntax. Set them in your shell environment, process manager, or container env. Unresolved vars stay as literal `${...}` strings (providers with unresolved keys fail their first test with an auth error).
+API keys are referenced by `config/models.yaml` via `${VAR_NAME}` syntax. Set them in your shell environment, process manager, or container env. Unresolved vars stay as literal `${...}` strings (providers with unresolved keys fail their first test with an auth error); each unresolved variable is also logged once per field as a warning that names the variable and field, never the value.
 
 ```bash
 # .env - add one per provider in config/models.yaml
@@ -545,12 +549,13 @@ Names must match the `${VAR_NAME}` references in your `models.yaml`. These are e
 
 ## Cross-file relationships
 
-- **Scores weights must sum to 1.0** - Each `scores.<type>.weights` object is a weighted average; `consistency.weights` and `speed.weights` should each sum to 1.0. Reliability `availability_weight + quality_weight` should sum to 1.0.
+- **Scores weights must sum to 1.0** - Each `scores.<type>.weights` object is a weighted average; `consistency.weights` and `speed.weights` must each sum to 1.0 (tolerance 1e-9), and reliability `availability_weight + quality_weight` must sum to 1.0 with each in `[0, 1]`. Load fails with the exact `scores.<section>...` path when a sum is wrong.
 - **Tier indices reference `color_thresholds.tiers`** - `notifications.degraded_tps_tier` and `degraded_ttft_tier` are 0-indexed positions in the `color_thresholds.tiers` list (with the shipped five: 0=Excellent through 4=Critical).
 - **Metric thresholds reference `color_thresholds.tiers`** - Each `color_thresholds.<metric>.thresholds` list has exactly one entry per configured tier; config validation rejects a mismatch.
-- **`models.yaml` API keys reference env vars** - The `${VAR_NAME}` syntax in `api_key` fields is resolved from the process environment at load time.
+- **`models.yaml` API keys reference env vars** - The `${VAR_NAME}` syntax in `api_key` fields is resolved from the process environment at load time; an unresolved variable is kept literal and logged once per field with the variable name and field path, never the value.
 - **`audits.yaml` suite `skip_reasoning` auto-detects from `model_info_cache`** - The `thinking` field (populated by probes and model metadata fetch) determines whether reasoning evals run.
 - **`testing.timeout` is shared** - Used by benchmark, health, audit, and probe tests. Audit tests have no per-audit timeout field.
+- **`testing.max_event_bytes` bounds one SSE event, not the request** - The cap applies to a complete event or the incomplete tail being assembled. A normal long stream of smaller events passes unchanged; one event above the cap fails the request as a provider protocol error ("Malformed response").
 - **`metrics.uptime_window` and `recent_history`** - `uptime_window` (seconds) is the rolling window for uptime percentage. `recent_history` (duration) is the in-memory history cap, dynamically sized to cover both test intervals with a 1.2x buffer.
 - **`stalls.visible_threshold_ms` feeds `c.stall_visible_ms`** - Used in `compute_stream_metrics()` for ITL classification, jitter-adjusted at runtime.
 - **`time_ranges` is a list (not a mapping)** - Unlike other config sections which are mappings, `time_ranges` is a non-empty list of `{key, label}` objects, optionally carrying one `default_*` flag each; each of the four flags must be set by exactly one entry. At most one entry may use the open-ended `max` key (with `seconds: null`), which is optional.

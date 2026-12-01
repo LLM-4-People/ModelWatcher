@@ -116,10 +116,10 @@ def test_audit_available_warns_when_runtime_state_has_no_enabled_suite(monkeypat
     assert any("no suite is enabled" in message for message in messages), messages
 
 
-# ── 54: invalid hot reload exits; the docs say the same ─────────────────────
+# ── 54: invalid hot reload keeps serving; the docs say the same ─────────────
 
 
-def test_invalid_hot_reload_exits_without_applying_partial_config(tmp_path, monkeypatch):
+def test_invalid_hot_reload_keeps_serving_and_does_not_apply_partial_config(tmp_path, monkeypatch):
     import backend.config as cfg
     from backend import state as st
 
@@ -139,21 +139,28 @@ def test_invalid_hot_reload_exits_without_applying_partial_config(tmp_path, monk
 
     async def fake_awatch(*_args, **_kwargs):
         yield {(1, str(bad_app))}
-        await asyncio.sleep(0)
+        await asyncio.sleep(30)
 
     monkeypatch.setattr(cfg, "awatch", fake_awatch)
-    with pytest.raises(SystemExit, match="FATAL: invalid config"):
-        asyncio.run(cfg.config_watcher())
-    assert st.c.app_name == before_name, "a rejected reload partially applied app.yaml"
+
+    async def run():
+        task = asyncio.create_task(cfg.config_watcher())
+        await asyncio.sleep(0.2)
+        assert st.c.app_name == before_name, "a rejected reload partially applied app.yaml"
+        assert not task.done(), "the watcher exited instead of keeping the previous config"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
 
 
-def test_hot_reload_docs_describe_the_process_exit():
+def test_hot_reload_docs_describe_the_recovery_contract():
     config_text = _plain(CONFIGURATION)
-    deployment_text = _plain(DEPLOYMENT)
     assert "FATAL: invalid config" in config_text
-    assert "FATAL: invalid config" in deployment_text
     assert "previous config is not partially applied" in config_text
-    assert "previous config stays in force" not in config_text
+    assert "keeps serving the last applied config" in config_text
+    assert "keeps watching" in config_text
 
 
 # ── 55: request_options and headers match their consumer ────────────────────

@@ -545,22 +545,52 @@ _TREND_THRESHOLDS = {
 
 _TREND_BINARY = frozenset({"available"})
 
+# Published precision of each trend metric's ``change``. This is the one owner
+# of the precision decision, and it matches the frontend's trendDelta rendering
+# (format.js _TREND_UNIT_DECIMALS): pts/pp print one decimal, native ms/t/s/x
+# units print two. The direction is computed from the value after this exact
+# rounding, never from a more precise copy, so a surface cannot print
+# ``improving +5.0`` beside ``stable 5.0`` for the same data. Model and provider
+# call the same helper with the metric's entry here, so they cannot diverge.
+_TREND_DECIMALS = {
+    "tps": 2, "ttft_ms": 2, "stall_count": 2, "raw_p99_itl_ms": 2,
+    "effective_itl_tail_ratio": 2, "chunk_token_ratio": 2,
+    "consistency_score": 1, "speed_score": 1, "available": 1,
+    "reliability_score": 1,
+}
+
+
+def _publish_trend_change(delta: float, threshold: float,
+                          decimals: int) -> tuple[float, str]:
+    """Round a trend delta once, then classify that exact published value.
+
+    The returned ``change`` and ``direction`` are derived from the same
+    number, so the printed magnitude and the arrow always agree: ``stable`` iff
+    ``abs(change) < threshold`` at this precision. A delta that rounds onto the
+    threshold (``4.95`` at one decimal) is improving/degrading with a printed
+    threshold-sized change, not a stable trend printing the same threshold.
+    """
+    published = round(delta, decimals)
+    if abs(published) < threshold:
+        return published, "stable"
+    return published, ("improving" if published > 0 else "degrading")
+
 
 def _score_trend_entry(metric: str, baseline: float, recent: float,
                        data_points: int) -> dict:
     """Build one trend entry from the two window values.
 
     ``change`` is the magnitude; the direction carries the sign (the provider
-    aggregation expects that convention for the score trends).
+    aggregation expects that convention for the score trends). Both come from
+    ``_publish_trend_change`` at the metric's published precision.
     """
     delta = recent - baseline
     threshold = _TREND_THRESHOLDS.get(metric, 5.0)
-    direction = "stable"
-    if abs(delta) >= threshold:
-        direction = "improving" if delta > 0 else "degrading"
+    decimals = _TREND_DECIMALS.get(metric, 1)
+    change, direction = _publish_trend_change(delta, threshold, decimals)
     return {
         "direction": direction,
-        "change": round(abs(delta), 1),
+        "change": abs(change),
         "unit": _TREND_UNITS.get(metric, ""),
         "data_points": data_points,
     }
@@ -573,7 +603,8 @@ _RANGE_RECORD_COLUMNS = tuple(dict.fromkeys((
 
 
 def _sliding_medianCompare(baseline: list[float], recent: list[float],
-                            hib: bool, threshold: float) -> dict | None:
+                            hib: bool, threshold: float,
+                            decimals: int = 2) -> dict | None:
     """Compare medians of baseline (75% window) vs recent (25% window).
 
     Returns {direction, change} or None if insufficient data. ``change`` is
@@ -581,6 +612,9 @@ def _sliding_medianCompare(baseline: list[float], recent: list[float],
     the metric's unit. ``higher_is_better`` decides the sign, so a rising TTFT
     (lower-is-better) reports a negative change while a rising TPS reports a
     positive one. The frontend renders the sign from this value.
+
+    ``decimals`` is the metric's published precision (``_TREND_DECIMALS``);
+    direction and change are derived from the same rounded number.
     """
     bl_med = _median(baseline)
     rc_med = _median(recent)
@@ -591,10 +625,8 @@ def _sliding_medianCompare(baseline: list[float], recent: list[float],
     if not hib:
         delta = -delta
 
-    direction = "stable"
-    if abs(delta) >= threshold:
-        direction = "improving" if delta > 0 else "degrading"
-    return {"direction": direction, "change": round(delta, 2)}
+    change, direction = _publish_trend_change(delta, threshold, decimals)
+    return {"direction": direction, "change": change}
 
 
 def _first_epoch(records: list[dict]) -> float | None:
@@ -701,17 +733,9 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None,
                 continue
             bl_rate = sum(bl_vals) / len(bl_vals) * 100
             rc_rate = sum(rc_vals) / len(rc_vals) * 100
-            delta = rc_rate - bl_rate
-            eff_delta = delta if hib else -delta
-            direction = "stable"
-            if abs(delta) >= threshold:
-                direction = "improving" if eff_delta > 0 else "degrading"
-            trends[metric] = {
-                "direction": direction,
-                "change": round(abs(delta), 1),
-                "unit": unit,
-                "data_points": len(rc_vals),
-            }
+            trends[metric] = _score_trend_entry(
+                metric, bl_rate, rc_rate, len(rc_vals),
+            )
             continue
 
         bl_vals = [r[metric] for r in baseline_recs if r.get(metric) is not None]
@@ -719,7 +743,9 @@ def compute_trends(records: list[dict], color_thresholds: dict | None = None,
         if len(bl_vals) < min_pts or len(rc_vals) < min_recent:
             continue
 
-        result = _sliding_medianCompare(bl_vals, rc_vals, hib, threshold)
+        result = _sliding_medianCompare(
+            bl_vals, rc_vals, hib, threshold, _TREND_DECIMALS.get(metric, 2),
+        )
         if result is None:
             continue
 
@@ -1729,16 +1755,15 @@ def _median_trend(trends: list[dict], *, signed: bool,
     - ``signed`` metrics (consistency/speed, from the sliding-median compare)
       carry a sign-aware ``change``: negative always means degrading. The
       aggregate reports the MEDIAN of those signed deltas and derives
-      ``direction`` by comparing it with the same configured trend threshold a
-      single model uses, so a median every model calls stable cannot become an
-      improving arrow through rounding. The printed magnitude keeps one decimal
-      (the per-model precision), so a sub-threshold median never prints as a
-      threshold-sized integer.
+      ``direction`` from that median after applying the same published-precision
+      rounding the UI prints (``_publish_trend_change``), so a median every model
+      calls stable cannot become an improving arrow through rounding or float
+      representation, and a median that prints +5.0 cannot read stable.
     - magnitude metrics (reliability) carry a distance only. The aggregate keeps
-      the majority direction and reports the mean magnitude; a mean below the
-      threshold describes no trend and reads stable. The frontend takes the sign
-      from the direction for this path, so the arrow and the number agree by
-      construction.
+      the majority direction and reports the mean magnitude; a published mean
+      below the threshold describes no trend and reads stable. The frontend
+      takes the sign from the direction for this path, so the arrow and the
+      number agree by construction.
 
     ``metric`` selects the threshold from ``_TREND_THRESHOLDS`` (the sub-unit
     score default without it); ``data_points`` is the summed sample count of the
@@ -1767,21 +1792,15 @@ def _median_trend(trends: list[dict], *, signed: bool,
         return None
 
     threshold = _TREND_THRESHOLDS.get(metric, 5.0) if metric else 5.0
+    decimals = _TREND_DECIMALS.get(metric, 1) if metric else 1
 
     if signed:
         median = _median(changes)
-        # The direction must agree with what a single model reporting this
-        # median would say. Per-model score trends compare the delta with the
-        # configured trend threshold, so a sub-threshold median is stable; an
-        # improving arrow from a +4.6 median that every model calls stable is
-        # the defect this rule removes. Only the displayed magnitude is rounded.
-        if median >= threshold:
-            direction = "improving"
-        elif median <= -threshold:
-            direction = "degrading"
-        else:
-            direction = "stable"
-        change = round(median, 1)
+        # The direction and the displayed magnitude come from the same rounded
+        # number (the provider prints scores at one decimal). A median in
+        # [4.95, 5.0) therefore publishes improving 5.0 instead of stable 5.0,
+        # and a unanimous model set cannot disagree with its provider.
+        change, direction = _publish_trend_change(median, threshold, decimals)
     else:
         mean = _mean([abs(c) for c in changes])
         if improving > degrading:
@@ -1790,11 +1809,12 @@ def _median_trend(trends: list[dict], *, signed: bool,
             direction = "degrading"
         else:
             direction = "stable"
-        if mean < threshold:
-            # A sub-threshold mean describes no movement, whatever the majority
-            # vote says; rounding it up printed "stable, ±5" for a 4.6 delta.
+        change, published = _publish_trend_change(mean, threshold, decimals)
+        if published == "stable":
+            # A mean whose published magnitude is below the threshold
+            # describes no movement, whatever the majority vote says; rounding
+            # it up printed "stable, ±5" for a 4.6 delta.
             direction = "stable"
-        change = round(mean, 1)
     # data_points is a sample count at both levels: the provider aggregate
     # carries the sum of the per-model trend windows behind it, never the
     # number of contributing models (which has its own field, ``total``).
@@ -2224,14 +2244,13 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         health_range = db.query_time_range(model_key, "health", since, until)
         _, _, bucket_width = _bucket_params(*health_range, buckets) if health_range else (0, 0, 1)
         bucket_data = db.query_bucketed_health(model_key, since, bucket_width, flat=(detail == "card"), until=until)
-        # Same wire shape as the benchmark buckets: rates rounded once and the
-        # exact marker counts published beside them, from the reader's exact
-        # (pre-rounding) ratio.
+        # Exact marker counts come from the reader's exact (pre-rounding)
+        # ratio. The rates themselves are rounded once, at the publication
+        # boundary after the cross-type marker merge below, which recomputes
+        # them from the exact counts; rounding here would let the merge publish
+        # a raw 2/3 as 0.6666666666666666.
         for b in bucket_data:
             _publish_exact_counts(b, b.get("available_rate"), b.get("degraded_rate"))
-            b["available_rate"] = round_bucket_rate(b.get("available_rate"))
-            if b.get("degraded_rate") is not None:
-                b["degraded_rate"] = round_bucket_rate(b["degraded_rate"])
         bucket_data = _trim_empty_buckets(bucket_data)
         scores = cached_range_scores(entry)
         trends = entry.get("trends", {})
@@ -2317,6 +2336,15 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
             _attach_cross_ttft(bucket_data, model_key, since_val, overlay_until, bucket_width, detail, "benchmark", db)
         elif view == "speed":
             _attach_cross_ttft(bucket_data, model_key, since_val, overlay_until, bucket_width, detail, "health", db)
+
+    if is_health_view:
+        # One publication boundary for health rates: the cross-type merge above
+        # rewrites available/degraded from exact integer counts, so every
+        # bucket leaves with the same 3-dp rate every other view publishes.
+        for b in bucket_data:
+            b["available_rate"] = round_bucket_rate(b.get("available_rate"))
+            if b.get("degraded_rate") is not None:
+                b["degraded_rate"] = round_bucket_rate(b["degraded_rate"])
 
     # Remove buckets without the primary metric for this view
     bucket_data = _filter_no_primary(bucket_data)

@@ -261,6 +261,17 @@ def test_transport_limits_section_documents_the_enforced_values():
     assert "LIVENESS_PATH" in (ROOT / "backend" / "middleware.py").read_text(encoding="utf-8")
 
 
+def test_push_validate_documents_the_enforced_client_id_bound():
+    """The 422 bound is one fact: it must not drift between code and docs."""
+    from backend.state import MAX_CLIENT_ID_LEN
+
+    text = API_DOC.read_text(encoding="utf-8")
+    assert f"exceeds {MAX_CLIENT_ID_LEN} characters" in text
+    assert f"{MAX_CLIENT_ID_LEN}-character bound" in text
+    description = app.openapi()["paths"]["/api/push/validate"]["get"]["description"]
+    assert f"longer than {MAX_CLIENT_ID_LEN} characters" in description
+
+
 def test_transport_section_is_in_the_table_of_contents():
     text = API_DOC.read_text(encoding="utf-8")
     assert "[Transport limits](#transport-limits)" in text

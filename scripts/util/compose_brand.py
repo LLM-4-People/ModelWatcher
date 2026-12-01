@@ -226,7 +226,7 @@ def build_icons(master: Image.Image, frontend: Path = FRONTEND) -> None:
     white.save(frontend / "badge-96.png", optimize=True)
 
 
-def _fonts() -> dict[int, Path]:
+def _fonts(directory: Path) -> dict[int, Path]:
     try:
         from fontTools.ttLib import TTFont
         from fontTools.varLib.instancer import instantiateVariableFont
@@ -236,7 +236,6 @@ def _fonts() -> dict[int, Path]:
             "(pip install fonttools brotli); they are build-time only."
         ) from exc
     source = FRONTEND / "fonts" / "inter-latin-wght-normal.woff2"
-    directory = Path(tempfile.mkdtemp(prefix="mw-brand-"))
     paths: dict[int, Path] = {}
     for weight in (400, 700):
         font = TTFont(source)
@@ -354,8 +353,11 @@ def _lockup(size: tuple[int, int], master: Image.Image, *, mark_width: int,
                           round(master.height * mark_width * unit / master.width)),
                          Image.LANCZOS)
     canvas.alpha_composite(mark, (72 * unit, round(cy - mark.height / 2)))
-    _wordmark(canvas, text_x * unit, baseline * unit, word_size * unit,
-              description_size * unit, unit, _fonts())
+    # One owner for the static font instances: the temp directory lives only
+    # for this card, so a render leaves no mw-brand-* directory behind.
+    with tempfile.TemporaryDirectory(prefix="mw-brand-") as tmp:
+        _wordmark(canvas, text_x * unit, baseline * unit, word_size * unit,
+                  description_size * unit, unit, _fonts(Path(tmp)))
     return canvas.convert("RGB").resize(size, Image.LANCZOS)
 
 

@@ -33,6 +33,17 @@ OLD_RESULT = {"passed": 9, "total": 10, "ts_epoch": OLD_EPOCH}
 PROVIDER = {"api_key": "k", "api_url": "https://provider.invalid"}
 
 
+@pytest.fixture(autouse=True)
+def _configured():
+    """Populate ``c``: the audit runner now reads its configured interval."""
+    from backend.config import reload_config
+
+    reload_config()
+    sch._DISPATCH_BACKOFF.clear()
+    yield
+    sch._DISPATCH_BACKOFF.clear()
+
+
 # ── Audit child process: terminate once, observe the exit ──────────────────
 
 

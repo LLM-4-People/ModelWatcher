@@ -3,7 +3,7 @@
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state, LS } from './state.js';
 import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn, withPreservedFocus, HELP } from './utils.js';
-import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, moeDetail } from './format.js';
+import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure, cancelPendingChart } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
 import { api, fetchModelInfoDetail, HISTORY_PAGE_SIZE } from './api.js';
@@ -17,7 +17,7 @@ import {
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
   getHealthBuckets, getHistSince, getHistUntil, getChartSince, getChartUntil, getTimeRange,
   resetRangeState, initRangeStateForOpen, defaultRangeKeys, resolveRangeKey,
-  _histAllControlHTML, _updateHistRangeLabel,
+  _updateHistRangeLabel,
 } from './modal-ranges.js';
 import { toggleDatePicker, isDatePickerOpen, getDatePickerElement } from './datepicker.js';
 import {
@@ -161,39 +161,39 @@ function _rawRow(label, value, unit) {
 function _rawSectionHTML(lt) {
   if (!lt.success) return '';
   const output = [];
-  if (lt.completion_tokens != null) output.push(_rawRow('Completion tokens', lt.completion_tokens));
-  if (lt.token_count != null) output.push(_rawRow('Chunks observed', lt.token_count));
-  if (lt.reasoning_tokens != null) output.push(_rawRow('Reasoning tokens', lt.reasoning_tokens));
-  if (lt.chunk_token_cv != null) output.push(_rawRow('Chunk CV', lt.chunk_token_cv));
-  if (lt.chunk_token_max != null) output.push(_rawRow('Max chunk', lt.chunk_token_max, 'tok'));
-  if (lt.finish_reason) output.push(kvRow('Finish reason:', esc(lt.finish_reason)));
+  if (lt.completion_tokens != null) output.push(_rawRow(metricLabel('completion_tokens'), lt.completion_tokens));
+  if (lt.token_count != null) output.push(_rawRow(metricLabel('token_count'), lt.token_count));
+  if (lt.reasoning_tokens != null) output.push(_rawRow(metricLabel('reasoning_tokens'), lt.reasoning_tokens));
+  if (lt.chunk_token_cv != null) output.push(_rawRow(metricLabel('chunk_token_cv'), lt.chunk_token_cv));
+  if (lt.chunk_token_max != null) output.push(_rawRow(metricLabel('chunk_token_max'), lt.chunk_token_max, 'tok'));
+  if (lt.finish_reason) output.push(kvRow(metricLabel('finish_reason') + ':', esc(lt.finish_reason)));
   const itl = [];
-  if (lt.raw_median_itl_ms != null) itl.push(_rawRow('Med ITL (raw)', lt.raw_median_itl_ms, 'ms'));
-  if (lt.raw_avg_itl_ms != null) itl.push(_rawRow('Avg ITL (raw)', lt.raw_avg_itl_ms, 'ms'));
-  if (lt.raw_max_itl_ms != null) itl.push(_rawRow('Max ITL (raw)', lt.raw_max_itl_ms, 'ms'));
-  if (lt.hiccup_count != null) itl.push(_rawRow('Hiccups', lt.hiccup_count));
+  if (lt.raw_median_itl_ms != null) itl.push(_rawRow(metricLabel('raw_median_itl_ms'), lt.raw_median_itl_ms, 'ms'));
+  if (lt.raw_avg_itl_ms != null) itl.push(_rawRow(metricLabel('raw_avg_itl_ms'), lt.raw_avg_itl_ms, 'ms'));
+  if (lt.raw_max_itl_ms != null) itl.push(_rawRow(metricLabel('raw_max_itl_ms'), lt.raw_max_itl_ms, 'ms'));
+  if (lt.hiccup_count != null) itl.push(_rawRow(metricLabel('hiccup_count'), lt.hiccup_count));
   const eff = [];
-  if (lt.effective_median_itl_ms != null) eff.push(_rawRow('Med ITL (eff.)', lt.effective_median_itl_ms, 'ms'));
-  if (lt.effective_avg_itl_ms != null) eff.push(_rawRow('Avg ITL (eff.)', lt.effective_avg_itl_ms, 'ms'));
-  if (lt.effective_p99_itl_ms != null) eff.push(_rawRow('P99 ITL (eff.)', lt.effective_p99_itl_ms, 'ms'));
-  if (lt.effective_itl_tail_ratio != null) eff.push(_rawRow('Tail ratio (eff.)', lt.effective_itl_tail_ratio, '×'));
+  if (lt.effective_median_itl_ms != null) eff.push(_rawRow(metricLabel('effective_median_itl_ms'), lt.effective_median_itl_ms, 'ms'));
+  if (lt.effective_avg_itl_ms != null) eff.push(_rawRow(metricLabel('effective_avg_itl_ms'), lt.effective_avg_itl_ms, 'ms'));
+  if (lt.effective_p99_itl_ms != null) eff.push(_rawRow(metricLabel('effective_p99_itl_ms'), lt.effective_p99_itl_ms, 'ms'));
+  if (lt.effective_itl_tail_ratio != null) eff.push(_rawRow(metricLabel('effective_itl_tail_ratio'), lt.effective_itl_tail_ratio, '×'));
   const timing = [];
-  if (lt.tpot_ms != null) timing.push(_rawRow('TPOT', lt.tpot_ms, 'ms'));
-  if (lt.total_latency_ms != null) timing.push(_rawRow('Total latency', lt.total_latency_ms, 'ms'));
-  if (lt.thinking_duration_ms != null) timing.push(_rawRow('Thinking duration', lt.thinking_duration_ms, 'ms'));
+  if (lt.tpot_ms != null) timing.push(_rawRow(metricLabel('tpot_ms'), lt.tpot_ms, 'ms'));
+  if (lt.total_latency_ms != null) timing.push(_rawRow(metricLabel('total_latency_ms'), lt.total_latency_ms, 'ms'));
+  if (lt.thinking_duration_ms != null) timing.push(_rawRow(metricLabel('thinking_duration_ms'), lt.thinking_duration_ms, 'ms'));
   const network = [];
-  if (lt.network_jitter_ms != null) network.push(_rawRow('Net jitter', lt.network_jitter_ms, 'ms'));
-  if (lt.shrinkage_factor != null) network.push(kvRow('Shrinkage:', `${(lt.shrinkage_factor * 100).toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
-  if (lt.burst_arrivals != null) network.push(_rawRow('Burst arrivals', lt.burst_arrivals));
-  if (lt.burst_arrival_pct != null) network.push(kvRow('Burst %:', `${lt.burst_arrival_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
-  if (lt.frame_batch_pct != null) network.push(kvRow('Frame batch:', `${lt.frame_batch_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
+  if (lt.network_jitter_ms != null) network.push(_rawRow(metricLabel('network_jitter_ms'), lt.network_jitter_ms, 'ms'));
+  if (lt.shrinkage_factor != null) network.push(kvRow(metricLabel('shrinkage_factor') + ':', `${(lt.shrinkage_factor * 100).toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
+  if (lt.burst_arrivals != null) network.push(_rawRow(metricLabel('burst_arrivals'), lt.burst_arrivals));
+  if (lt.burst_arrival_pct != null) network.push(kvRow(metricLabel('burst_arrival_pct') + ':', `${lt.burst_arrival_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
+  if (lt.frame_batch_pct != null) network.push(kvRow(metricLabel('frame_batch_pct') + ':', `${lt.frame_batch_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
   const stalls = [];
-  if (lt.stall_first_pct != null) stalls.push(kvRow('First stall:', `${lt.stall_first_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
-  if (lt.stall_last_pct != null) stalls.push(kvRow('Last stall:', `${lt.stall_last_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
-  if (lt.stall_clusters != null) stalls.push(_rawRow('Stall clusters', lt.stall_clusters));
-  if (lt.stall_ratio != null) stalls.push(kvRow('Stall ratio:', `${(lt.stall_ratio * 100).toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
+  if (lt.stall_first_pct != null) stalls.push(kvRow(metricLabel('stall_first_pct') + ':', `${lt.stall_first_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
+  if (lt.stall_last_pct != null) stalls.push(kvRow(metricLabel('stall_last_pct') + ':', `${lt.stall_last_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
+  if (lt.stall_clusters != null) stalls.push(_rawRow(metricLabel('stall_clusters'), lt.stall_clusters));
+  if (lt.stall_ratio != null) stalls.push(kvRow(metricLabel('stall_ratio') + ':', `${(lt.stall_ratio * 100).toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
   const meta = [];
-  if (lt.request_id) meta.push(kvRow('Request ID:', esc(lt.request_id), { mono: true }));
+  if (lt.request_id) meta.push(kvRow(metricLabel('request_id') + ':', esc(lt.request_id), { mono: true }));
   const parts = [...output];
   if (itl.length) { parts.push(kvSep()); parts.push(...itl); }
   if (eff.length) { parts.push(kvSep()); parts.push(...eff); }
@@ -415,14 +415,14 @@ export function _modalInfoHTML(entry, data) {
     })()}
     ${_modelInfoSectionHTML(entry)}
     <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 mb-5">
-      ${data.uptime_pct != null ? metricCellHTML({ label: 'Uptime', tipKey: 'uptime', colorVar: 'uptime', valueCls: uptimeColor(data.uptime_pct), valueHTML: fmtCritical('uptime', data.uptime_pct, fmtUptime(data.uptime_pct)), mode: 'modal' }) : ''}
-      ${lt.tps != null ? metricCellHTML({ label: 'TPS', tipKey: 'tps', colorVar: 'tps', valueCls: tpsColor(lt.tps), valueHTML: fmtCritical('tps', lt.tps, fmtTps(lt.tps)), mode: 'modal' }) : ''}
-      ${lt.ttft_ms != null ? metricCellHTML({ label: 'TTFT', tipKey: 'ttft', colorVar: 'ttft', valueCls: ttftColor(lt.ttft_ms), valueHTML: fmtCritical('ttft', lt.ttft_ms, fmtTTFT(lt.ttft_ms)), mode: 'modal' }) : ''}
-      ${lt.raw_p99_itl_ms != null ? metricCellHTML({ label: 'P99 ITL (raw)', tipKey: 'p99Itl', colorVar: 'tails', valueCls: p99ItlColor(lt.raw_p99_itl_ms), valueHTML: fmtCritical('raw_p99_itl_ms', lt.raw_p99_itl_ms, fmtMsCompact(lt.raw_p99_itl_ms)), mode: 'modal', extra: reliableIndicator(lt.itl_reliable, true, lt, 'itlReliable') }) : ''}
-      ${lt.stall_count != null ? metricCellHTML({ label: 'Stalls', tipKey: 'stall', valueCls: stallColor(lt.stall_count), valueHTML: String(lt.stall_count), mode: 'modal' }) : ''}
-      ${lt.effective_itl_tail_ratio != null ? metricCellHTML({ label: 'Tail (eff.)', tipKey: 'itlTailRatio', valueCls: tailColor(lt.effective_itl_tail_ratio), valueHTML: fmtCritical('effective_itl_tail_ratio', lt.effective_itl_tail_ratio, fmtTail(lt.effective_itl_tail_ratio)), mode: 'modal' }) : ''}
-      ${lt.chunk_token_ratio != null ? metricCellHTML({ label: 'Batch', tipKey: 'batching', valueCls: batchingColor(lt.chunk_token_ratio), valueHTML: fmtBatching(lt.chunk_token_ratio), mode: 'modal' }) : ''}
-      ${lt.network_jitter_ms != null ? metricCellHTML({ label: 'Jitter', tipKey: 'networkJitter', valueCls: 'text-text-primary', valueHTML: fmtMsCompact(lt.network_jitter_ms), mode: 'modal' }) : ''}
+      ${data.uptime_pct != null ? metricCellHTML({ label: metricLabel('uptime'), tipKey: 'uptime', colorVar: 'uptime', valueCls: uptimeColor(data.uptime_pct), valueHTML: fmtCritical('uptime', data.uptime_pct, fmtUptime(data.uptime_pct)), mode: 'modal' }) : ''}
+      ${lt.tps != null ? metricCellHTML({ label: metricLabel('tps'), tipKey: 'tps', colorVar: 'tps', valueCls: tpsColor(lt.tps), valueHTML: fmtCritical('tps', lt.tps, fmtTps(lt.tps)), mode: 'modal' }) : ''}
+      ${lt.ttft_ms != null ? metricCellHTML({ label: metricLabel('ttft'), tipKey: 'ttft', colorVar: 'ttft', valueCls: ttftColor(lt.ttft_ms), valueHTML: fmtCritical('ttft', lt.ttft_ms, fmtTTFT(lt.ttft_ms)), mode: 'modal' }) : ''}
+      ${lt.raw_p99_itl_ms != null ? metricCellHTML({ label: metricLabel('raw_p99_itl_ms'), tipKey: 'p99Itl', colorVar: 'tails', valueCls: p99ItlColor(lt.raw_p99_itl_ms), valueHTML: fmtCritical('raw_p99_itl_ms', lt.raw_p99_itl_ms, fmtMsCompact(lt.raw_p99_itl_ms)), mode: 'modal', extra: reliableIndicator(lt.itl_reliable, true, lt, 'itlReliable') }) : ''}
+      ${lt.stall_count != null ? metricCellHTML({ label: metricLabel('stall_count'), tipKey: 'stall', valueCls: stallColor(lt.stall_count), valueHTML: String(lt.stall_count), mode: 'modal' }) : ''}
+      ${lt.effective_itl_tail_ratio != null ? metricCellHTML({ label: metricLabel('effective_itl_tail_ratio'), tipKey: 'itlTailRatio', valueCls: tailColor(lt.effective_itl_tail_ratio), valueHTML: fmtCritical('effective_itl_tail_ratio', lt.effective_itl_tail_ratio, fmtTail(lt.effective_itl_tail_ratio)), mode: 'modal' }) : ''}
+      ${lt.chunk_token_ratio != null ? metricCellHTML({ label: metricLabel('chunk_token_ratio'), tipKey: 'batching', valueCls: batchingColor(lt.chunk_token_ratio), valueHTML: fmtBatching(lt.chunk_token_ratio), mode: 'modal' }) : ''}
+      ${lt.network_jitter_ms != null ? metricCellHTML({ label: metricLabel('network_jitter_ms'), tipKey: 'networkJitter', valueCls: 'text-text-primary', valueHTML: fmtMsCompact(lt.network_jitter_ms), mode: 'modal' }) : ''}
     </div>
 
     ${_rawSectionHTML(lt)}
@@ -482,6 +482,14 @@ export function openModal(key) {
     else rangeKey = resolveRangeKey('', ranges, isChartEligible);
   }
   const { histRangeKey: initialHistRange } = initRangeStateForOpen(rangeKey, ranges, isHistoryEligible, defaultHistRange);
+  // The history row is a list surface, not the chart: its presets come from
+  // `history_ranges` (a 4h table with one benchmark is valid even though it is
+  // not a plottable chart), and a model whose list omits `max` gets no All.
+  const historyPillRanges = historyRanges.includes('max') ? ranges : ranges.filter(r => r.key !== 'max');
+  const historyPillsHTML = _rangePillsHTML(
+    historyPillRanges, initialHistRange, historyRanges, 'hist-range',
+    esc(HELP.customDateRange), true, isHistoryEligible,
+  );
   const dataStartEpoch = data.data_start_epoch;
   _dataAgeSec = dataStartEpoch ? (Date.now() / 1000 - dataStartEpoch) : 0;
 
@@ -538,9 +546,8 @@ export function openModal(key) {
         <button type="button" id="toggle-cols" class="chart-view-pill${_showTier2() ? ' active' : ''}${BENCH_COLS.some(c => c.tier2) && getHistoryTab() === 'benchmark' ? '' : ' hidden'}" data-tip="toggleColumns" aria-pressed="${_showTier2()}">+ Columns</button>
      </div>
      <div class="flex items-center gap-2 mb-2 shrink-0" role="group" aria-label="History time range">
-       <button type="button" class="chart-view-pill" id="hist-custom-range" data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false" aria-label="${esc(HELP.customDateRange)}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="11" rx="2"/><path d="M1.5 7h13M5 1v4M11 1v4"/></svg></button>
        <span class="text-[10px] text-text-muted" id="hist-range-label">${_rangeLabel(getHistSince(), getHistUntil())}</span>
-       ${_histAllControlHTML(historyRanges, initialHistRange)}
+       ${historyPillsHTML}
        <span id="hist-window-notice" class="hist-window-notice" hidden></span>
        <span id="hist-empty-note" class="hist-window-notice" hidden></span>
       </div>
@@ -610,21 +617,18 @@ export function openModal(key) {
       });
     }
 
-    const histCustomBtn = document.getElementById('hist-custom-range');
-    if (histCustomBtn) {
-      histCustomBtn.addEventListener('click', () => {
-        // A second click closes; the opener would close-then-reopen in one click.
-        _togglePicker(histCustomBtn, dataStartEpoch, 'history');
+    document.querySelectorAll('[data-hist-range]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        const key = btn.dataset.histRange;
+        if (key === 'custom') {
+          // A second click closes; the opener would close-then-reopen in one click.
+          _togglePicker(btn, dataStartEpoch, 'history');
+          return;
+        }
+        if (key) _applyHistRange(key);
       });
-    }
-
-    const histAllBtn = document.getElementById('hist-all-range');
-    if (histAllBtn) {
-      histAllBtn.addEventListener('click', () => {
-        if (histAllBtn.disabled) return;
-        _applyHistRange('max');
-      });
-    }
+    });
 
     _bindAccordionToggles();
     _bindDaySepClicks();
@@ -673,12 +677,12 @@ export function openModal(key) {
           // still in flight so a stale render cannot repaint this view.
           _fetchHealthForRange(openId, since);
         } else if (newView === 'health' && getHealthBuckets()) {
-          if (!updateChartView('modal-chart', getHealthBuckets(), true, 'health')) initChart('modal-chart', getHealthBuckets(), true, 'health', '', false);
+          if (!updateChartView('modal-chart', getHealthBuckets(), true, 'health', openId)) initChart('modal-chart', getHealthBuckets(), true, 'health', openId, false);
         } else {
           // Opening straight into the health view never fetched benchmark
           // buckets, so the first switch back needs a benchmark fetch.
           if (!_modalBuckets.length) _fetchForRange(openId, getTimeRange());
-          else if (!updateChartView('modal-chart', _modalBuckets, true, newView)) initChart('modal-chart', _modalBuckets, true, newView, '', false);
+          else if (!updateChartView('modal-chart', _modalBuckets, true, newView, openId)) initChart('modal-chart', _modalBuckets, true, newView, openId, false);
         }
         _updateChartViewUI(newView);
       });

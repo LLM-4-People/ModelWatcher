@@ -50,6 +50,7 @@ const {
   normalizeCardSeries, _buildDatasets, _transformModalBuckets, formatTooltipItem, _calculateBuckets,
   chartOptions,
 } = await import('../../frontend/js/chart-helpers.js');
+const { recolorChartDatasets } = await import('../../frontend/js/chart-palette.js');
 const {
   trendDelta, fmtScore, fmtScoreValue, fmtMsCompact, fmtMsCompactPlain, fmtLatency, fmtTTFT,
   scoreTiers, tierCount, scoreColor, displayValue, displayScore,
@@ -998,4 +999,71 @@ test('bucket helpers describe the shipped shape, not a deleted server limit', ()
   assert.ok(!/routes\.py/.test(src), 'chart-helpers names a backend module it cannot see');
   assert.ok(!/\bp10\b|\bp90\b/.test(src), 'the bucket-shape comment still says p10/p90');
   assert.ok(/band_low/.test(src) && /band_high/.test(src), 'the shipped band fields are not documented');
+});
+
+// ── Series colors come from the active theme, at build and after a switch ───
+// Regression: `_LINE_COLORS` snapshotted `CC` at module load, before
+// `initTheme()` read the CSS tokens. A light page therefore drew the dark seed
+// palette while ticks/grid/legend were light, and toggling the theme updated the
+// axes but never the datasets (or the gradient source they captured).
+
+test('chart series colors follow the active palette and repaint on a theme switch', async () => {
+  const light = {
+    '--chart-cc-tps': '#0891b2',
+    '--chart-cc-ttft': '#9379f7',
+    '--chart-cc-tails': '#ec4899',
+    '--chart-cc-batching': '#14b8a6',
+    '--chart-cc-scoreC': '#14b8a6',
+    '--chart-cc-scoreS': '#3b82f6',
+    '--chart-cc-scoreR': '#22c55e',
+    '--chart-cc-uptime': '#f97316',
+    '--color-notif-offline': '#ef4444',
+    '--color-notif-degraded': '#f59e0b',
+    '--chart-zone-base-success': '#22c55e',
+  };
+  const dark = {
+    ...light,
+    '--chart-cc-tps': '#06b6d4',
+    '--chart-cc-ttft': '#8b5cf6',
+    '--color-notif-offline': '#fca5a5',
+    '--color-notif-degraded': '#fde68a',
+    '--chart-zone-base-success': '#86efac',
+  };
+  let palette = light;
+  globalThis.getComputedStyle = () => ({ getPropertyValue: (name) => palette[name] || '#123456' });
+  state._chartColorsDirty = true;
+
+  const buckets = _transformModalBuckets([
+    { ts: 1000, count: 1, tps: 40, ttft_ms: 20, failure_count: 0, degraded_count: 0 },
+    { ts: 2000, count: 1, tps: 50, ttft_ms: 18, failure_count: 0, degraded_count: 1 },
+  ]);
+  const datasets = _buildDatasets(buckets, true, 'speed');
+  const [tps, ttft] = datasets;
+  assert.equal(tps.borderColor, '#0891b2', 'a light chart kept the dark seed TPS color');
+  assert.equal(ttft.borderColor, '#9379f7', 'a light chart kept the dark seed TTFT color');
+  assert.equal(tps._gradientColor, 'rgba(8,145,178,0.35)', 'the gradient captured a stale palette');
+  const lightLabelColor = chartOptions(true, 'speed', {}, false, 900, 300)
+    .plugins.tooltip.callbacks.labelColor({ dataset: tps });
+  assert.equal(lightLabelColor.borderColor, tps.borderColor, 'the tooltip dot disagrees with the line');
+
+  palette = dark;
+  state._chartColorsDirty = true;
+  const chart = { _view: 'speed', _buckets: buckets, data: { datasets }, options: {} };
+  recolorChartDatasets(chart);
+  assert.equal(tps.borderColor, '#06b6d4', 'the series did not follow the theme switch');
+  assert.equal(ttft.borderColor, '#8b5cf6', 'the second series did not follow the theme switch');
+  assert.equal(tps.pointHoverBackgroundColor, '#06b6d4');
+  assert.equal(tps._gradientColor, 'rgba(6,182,212,0.35)', 'the gradient kept the previous palette');
+  assert.equal(tps.pointBackgroundColor[tps.pointBackgroundColor.length - 1], '#86efac',
+    'the endpoint dot kept the previous tier palette');
+  const darkLabelColor = chartOptions(true, 'speed', {}, false, 900, 300)
+    .plugins.tooltip.callbacks.labelColor({ dataset: tps });
+  assert.equal(darkLabelColor.borderColor, tps.borderColor, 'the tooltip dot kept the previous palette');
+
+  const health = _buildDatasets(buckets, true, 'health');
+  const degraded = health.find(d => d._markerKind === 'degraded');
+  assert.equal(degraded.borderColor, '#fde68a', 'the health marker kept the previous semantic color');
+
+  palette = light;
+  state._chartColorsDirty = true;
 });

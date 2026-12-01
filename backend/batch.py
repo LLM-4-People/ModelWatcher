@@ -97,8 +97,11 @@ class PeriodicBatcher:
                 await self.flush()
             except asyncio.CancelledError:
                 break
-            except Exception as e:
-                _log.error("%s loop error: %s", type(self).__name__, e, exc_info=True)
+            except Exception:
+                # The exception itself is rendered (and URL-scrubbed) by the
+                # logging layer through exc_info; embedding str(e) again here
+                # would bypass that rule and duplicate the message.
+                _log.error("%s loop error", type(self).__name__, exc_info=True)
                 await asyncio.sleep(self._flush_interval)
 
     def buffered_count(self) -> int:

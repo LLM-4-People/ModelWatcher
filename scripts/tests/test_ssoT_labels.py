@@ -26,8 +26,14 @@ def test_metric_labels_is_complete():
         "tps", "ttft", "stall_count", "raw_p99_itl_ms", "raw_median_itl_ms",
         "raw_avg_itl_ms", "raw_max_itl_ms", "effective_median_itl_ms",
         "effective_avg_itl_ms", "effective_p99_itl_ms", "effective_itl_tail_ratio",
-        "chunk_token_ratio", "network_jitter_ms", "burst_arrival_pct",
-        "chunk_token_cv", "consistency_score", "speed_score", "reliability", "tpot_ms",
+        "chunk_token_ratio", "chunk_token_max", "network_jitter_ms",
+        "burst_arrival_pct", "burst_arrivals", "chunk_token_cv",
+        "consistency_score", "speed_score", "reliability", "tpot_ms",
+        "uptime", "completion_tokens", "token_count", "reasoning_tokens",
+        "finish_reason", "hiccup_count", "total_latency_ms",
+        "thinking_duration_ms", "shrinkage_factor", "frame_batch_pct",
+        "stall_first_pct", "stall_last_pct", "stall_clusters", "stall_ratio",
+        "request_id",
     }
     assert set(METRIC_LABELS.keys()) == expected
 

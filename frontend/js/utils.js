@@ -4,8 +4,7 @@ export const HELP = {
   models: 'Total models being monitored.<br>Updated when config changes.',
   online: 'Models responding successfully.<br>Refreshed after each benchmark run.',
   testing: 'Models currently running a benchmark.<br>Tests run sequentially within each provider.',
-  errors: 'Models that failed their most recent test.<br>Click a card for error details.',
-  offline: 'Model is offline - the most recent test failed to get a response.<br>Hover for the error message.',
+  offline: 'Model is offline - the most recent test failed to get a response.<br>Click a card for error details; hover the badge for the error message.',
   degraded: 'Model is degraded - performance below acceptable thresholds.<br>Causes:<br>\u2022 Critical tier \u2014 two or more metrics at the worst level<br>\u2022 Stream error \u2014 stream interrupted after tokens<br>\u2022 Insufficient output \u2014 too few tokens for reliable metrics',
   degraded_critical_tier: 'Two or more metrics reached the Critical (worst) tier, indicating severely degraded performance.<br>Look for the underlined values.',
   degraded_stream_error: 'The stream was interrupted by an error after tokens were received.<br>Metrics are computed from the partial output.',
@@ -270,7 +269,33 @@ export function initSheetDrag({ handleSelector, panelId, closeFn, threshold = 60
   });
 }
 
-export const BP_SM = 640;
+// ── Layout constants read from their CSS owner ──────────────────────────────
+// `index.html` declares `--bp-sm` in `:root`. Browser media queries cannot
+// consume a custom property, so the property is the declaration of record and
+// the layout contract test enforces that every @media width and every consumer
+// below agrees with it. Read once and cached: this is a fixed layout constant,
+// not theme state.
+const _cssPxCache = new Map();
+function _cssPx(name) {
+  if (_cssPxCache.has(name)) return _cssPxCache.get(name);
+  let value = null;
+  if (typeof document !== 'undefined' && document.documentElement
+    && typeof getComputedStyle === 'function') {
+    try {
+      const n = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name));
+      if (Number.isFinite(n) && n > 0) value = n;
+    } catch (e) {
+      logWarn(`Could not read the ${name} layout constant`, e);
+    }
+  }
+  _cssPxCache.set(name, value);
+  return value;
+}
+
+// The compact-layout breakpoint. The fallback only applies when the property is
+// absent (a bare module test with no document); the deployed page always
+// declares it in `:root`.
+export const BP_SM = _cssPx('--bp-sm') ?? 640;
 // One query string for "compact layout", derived from the one breakpoint. The
 // read and the watch below both use it, so they cannot disagree at the edge.
 const _MOBILE_MQ = `(max-width: ${BP_SM - 1}px)`;

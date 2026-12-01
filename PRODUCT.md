@@ -80,11 +80,13 @@ Confirmed behavior, all of it enforced by code:
 - Metrics cover TTFT (network-adjusted), TPS, TPOT, raw and effective inter-token
   latency, stall and hiccup counts, batching ratio, burst arrival, thinking duration,
   and composite consistency/speed/reliability scores with continuous tiers.
-- Status is derived from evidence: online, degraded, error, or unknown, with the
-  degradation source (benchmark or health) tracked so a clean health check cannot hide
-  a benchmark-owned problem.
+- Status is derived from evidence: online, degraded, offline (the `error` state), or
+  unknown, with the degradation source (benchmark or health) tracked so a clean health
+  check cannot hide a benchmark-owned problem.
 - History is retained for a configured window; charts aggregate server-side into
-  buckets and label the band kind honestly (`p10p90` in memory, `minmax` from SQL).
+  buckets that plot the arithmetic mean as the centre and the observed min/max as the
+  envelope, identically on every path. There is one band policy — no `band_kind`
+  discriminator and no percentile band.
 - Notifications fan out to web push, WebSocket toasts, and in-app history, filtered by
   one server-side preference function; webhooks use their own per-event toggles and
   provider/model allowlist.
@@ -110,8 +112,8 @@ Constraints that future work must respect:
 - Voice: precise, calm, operator-to-operator. Numbers first, no marketing adjectives,
   no exclamation marks. Errors name the problem and the recovery.
 - Palette home: deep navy `#0c1220`, cyan/aqua accents, slate neutrals, amber for
-  degraded, red for error, green for online. Light mode is a real first-class theme,
-  not an inversion.
+  degraded, red for offline (the `error` state), green for online. Light mode is a real
+  first-class theme, not an inversion.
 - Typeface: Inter for UI and data, with tabular numerals wherever numbers can change.
 
 ## Evidence on Hand
@@ -132,8 +134,9 @@ Constraints that future work must respect:
    cross-validates and says which one it trusted.
 2. **One fact, one owner.** Every threshold, limit, label, and default has exactly one
    authoritative definition that every consumer reads.
-3. **Honest labels beat pretty charts.** If a band is a min/max envelope, it says so.
-   If a median is unmeasurable, the value is absent rather than zero.
+3. **Honest labels beat pretty charts.** A bucket plots the arithmetic mean as its
+   centre and the observed min/max as its envelope; there is no percentile band to
+   label. If a median is unmeasurable, the value is absent rather than zero.
 4. **The operator's ten seconds come first.** Status, direction of change, and the
    failing error are visible before any detail requires a click.
 5. **Fail loudly, never silently.** Every swallowed error is a future outage; logs,
@@ -148,5 +151,8 @@ Target WCAG 2.2 AA for both themes. Confirmed requirements:
 - Status is never conveyed by color alone: dots carry glyphs and accessible names.
 - `prefers-reduced-motion` disables the testing pulse, entrance animations, and theme
   transitions.
-- Touch targets are at least 32 px on mobile, and the layout is usable at 360 px wide.
+- On touch layouts, primary controls are at least 32 px high — pills, tabs, toggles,
+  load-more, calendar days, and header icon buttons. Every other control there keeps a
+  target of at least 24 px, and a card's name button sits inside the card's full pointer
+  target. The layout is usable at 360 px wide.
 - Numbers use tabular figures so values do not shift while updating.

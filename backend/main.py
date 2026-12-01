@@ -21,7 +21,7 @@ import backend.push_service as push_service
 import backend.state as st
 from backend import favicons, push_routes, routes
 from backend.config import apply_db_changes, config_watcher, reload_config
-from backend.http_utils import GZIP_COMPRESS_LEVEL
+from backend.http_utils import GZIP_COMPRESS_LEVEL, ConditionalStaticFiles
 from backend.metrics import make_cache_entry
 from backend.middleware import (
     ConnectionLimiterMiddleware,
@@ -91,6 +91,11 @@ _PUSH_400_DESCRIPTION = (
     "(`push_routes.PUSH_REQUEST_ERRORS`, including the endpoint grammar in `push_service.PUSH_ENDPOINT_ERRORS`) "
     f"that applies to the fields it accepts: {_cause_list(push_routes.PUSH_REQUEST_ERRORS)}."
 )
+# /api/push/validate takes `client_id` from the query string, where the declared
+# max_length owns the length bound (422), so only the character checks are
+# reachable 400 causes there. The body routes keep the shared table.
+_PUSH_VALIDATE_400_DESCRIPTION = _query_400_description(
+    "push_routes.PUSH_VALIDATE_ERRORS", push_routes.PUSH_VALIDATE_ERRORS)
 
 
 def _async_exception_handler(loop, context):
@@ -168,7 +173,17 @@ async def _startup():
         )
 
     await asyncio.to_thread(db.init)
-    await apply_db_changes(result)
+    if not await apply_db_changes(result):
+        # The runtime registry is live but SQLite is not. Serving would publish
+        # providers/models the durable store does not know about, so startup is
+        # fatal. apply_db_changes() already logged the cause; this line adds
+        # only the decision, never the DB text.
+        st.log_error(
+            "FATAL: database registry sync failed at startup - refusing to "
+            "serve a registry that disagrees with SQLite",
+            False,
+        )
+        raise SystemExit("FATAL: database registry sync failed at startup")
     await asyncio.to_thread(db.reconcile_model_state)
 
     # Save reset_epoch keys - applied after model_cache is populated
@@ -627,7 +642,11 @@ def _serve_js_file(request: Request, filepath: str):
     return routes.serve_js(request, f"js/{filepath}")
 
 
-app.mount(st.c.static_url_prefix, StaticFiles(directory=str(st.FRONTEND_DIR)), name="frontend")
+# The mount shares the conditional-GET owner with every ETagged route: Starlette's
+# own comparison ignored `*` and repeated field lines, and its 304 dropped the
+# Vary the 200 carries.
+app.mount(st.c.static_url_prefix,
+          ConditionalStaticFiles(directory=str(st.FRONTEND_DIR)), name="frontend")
 
 
 # ── HTML & service worker (excluded from OpenAPI schema) ────────────────────
@@ -657,7 +676,7 @@ def _get_config(request: Request):
 
 
 @app.get("/api/deploy-version", tags=["Config"], summary="Get deployment version",
-         description="Returns a content-hash version string that changes on each deploy. Polled by the frontend to detect updates.")
+         description="Returns the modification time (as a string) of the newest frontend file; it changes on each deploy. Polled by the frontend to detect updates.")
 def _deploy_version():
     return routes.deploy_version()
 
@@ -739,7 +758,7 @@ async def _get_audit(request: Request,
                      "`?model=X`: full model_info detail for a single model. "
                      "`?model=X&history=1`: same + probe history.",
          responses={
-             400: {"description": "Invalid model key"},
+             400: {"description": "Invalid model (empty, over `MAX_MODEL_KEY_LEN`, or containing a NUL)"},
              404: {"description": "Model not found"},
          })
 async def _get_model_info(request: Request, model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model detail mode."),
@@ -764,7 +783,7 @@ def _vapid_key():
              409: {"description": "Endpoint already registered to another client"},
              429: {"description": "Rate limited"},
              500: {"description": "Failed to save subscription"},
-             503: {"description": "Push not available, or the subscription table is at `notifications.push.max_total` with no stale row old enough to evict"},
+             503: {"description": "Push not available, or a NEW endpoint cannot be admitted while the table is at `notifications.push.max_total` with no stale row old enough to evict. Re-subscribing an endpoint that already exists is always accepted."},
          })
 async def _push_subscribe(request: Request, body: PushSubscribeBody):
     return await push_routes.handle_push_subscribe(request, body)
@@ -811,9 +830,11 @@ async def _push_test(request: Request, body: PushTestBody):
 @app.get("/api/push/validate", tags=["Notifications"], summary="Validate push subscription for a client",
          description="Check whether this client still has a push subscription. Requires `client_id`; "
                      "returns `{valid: false}` otherwise (blocks enumeration). The push endpoint is a bearer "
-                     "capability and is never accepted or read by this route.",
+                     "capability and is never accepted or read by this route. A `client_id` longer than "
+                     + str(MAX_CLIENT_ID_LEN) +
+                     " characters is rejected by the declared query bound as a 422.",
          responses={
-             400: {"description": _PUSH_400_DESCRIPTION},
+             400: {"description": _PUSH_VALIDATE_400_DESCRIPTION},
              429: {"description": "Rate limited"},
          })
 async def _push_validate(request: Request,

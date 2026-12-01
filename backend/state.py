@@ -8,10 +8,12 @@ import asyncio
 import logging
 import sys
 import threading
+import traceback
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import httpx
 
@@ -38,21 +40,77 @@ for _fw_name, _fw_level in [("uvicorn", logging.WARNING), ("uvicorn.error", logg
     logging.getLogger(_fw_name).setLevel(_fw_level)
 
 
-def log_error(msg: str, exc: BaseException | None = None):
+class _ScrubExceptionUrls(logging.Filter):
+    """Render every exception's traceback through the shared URL rule.
+
+    ``log_error(msg, exc)`` keeps ``exc_info`` for structured diagnostics, but
+    a formatter renders ``str(exc)`` from it - and a transport or subprocess
+    error can embed the request URL whose path/query/userinfo is a bearer
+    capability. Computing ``exc_text`` here, before any handler formats it,
+    means every formatter uses the scrubbed traceback while the original
+    exception object stays available to callers. One line is scrubbed at a
+    time so the traceback keeps its shape. This filter is the logging-layer
+    choke point; individual log sites still apply the rule when they put
+    external text in the message itself.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info and not record.exc_text:
+            try:
+                # security imports state, so this dependency stays lazy.
+                from backend.security import MAX_ERROR_TRACE_LEN, scrub_urls
+                raw = "".join(traceback.format_exception(*record.exc_info))
+                record.exc_text = "\n".join(
+                    scrub_urls(line, MAX_ERROR_TRACE_LEN)
+                    for line in raw.splitlines()
+                )
+            except Exception:
+                # A logging filter must never break the caller, and an
+                # unscrubbed traceback would defeat the rule: replace the
+                # rendering with a fixed line instead of leaking it.
+                record.exc_text = "Traceback omitted: URL scrubbing failed"
+        return True
+
+
+log.addFilter(_ScrubExceptionUrls())
+
+
+def log_error(msg: str, exc: BaseException | None | Literal[False] = None):
     """Log an error with optional exception. Use in every except block instead of bare pass.
 
-    When exc is None, automatically captures the current exception via sys.exc_info(),
-    so callers inside except blocks don't need to pass exc explicitly.
+    When ``exc`` is ``None``, automatically captures the current exception via
+    ``sys.exc_info()``, so callers inside except blocks don't need to pass it
+    explicitly. Pass ``False`` to log without exception context even inside an
+    ``except`` block; this is the explicit suppress-the-traceback form.
+
+    ``msg`` can embed provider or subprocess text (``... for {e}``), so it goes
+    through the shared URL rule before formatting; the exception traceback is
+    scrubbed once by ``_ScrubExceptionUrls``. Ordinary text is untouched.
     """
-    if exc is None:
+    if exc is False:
+        exc = None
+    elif exc is None:
         exc = sys.exc_info()[1]
+    if isinstance(msg, str):
+        try:
+            # security imports state, so this dependency stays lazy.
+            from backend.security import MAX_ERROR_TRACE_LEN, scrub_urls
+            msg = scrub_urls(msg, MAX_ERROR_TRACE_LEN)
+        except Exception:
+            # Never emit the raw message when the scrubber is unavailable.
+            msg = "<log message omitted: URL scrubbing failed>"
     if exc is not None:
         log.error("%s", msg, exc_info=exc)
     else:
         log.error("%s", msg)
 
 
-_LOG_LEVELS = {"debug": logging.DEBUG, "info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
+# One owner for the accepted log-level names (ordered) and their browser
+# console indexes. ``_LOG_LEVELS`` is derived from the same keys, so the
+# backend logger and the injected window.__LOG_LEVEL__ cannot drift.
+CONSOLE_LOG_LEVELS = {"debug": 0, "info": 1, "warning": 2, "error": 3}
+_LOG_LEVELS = {name: getattr(logging, name.upper()) for name in CONSOLE_LOG_LEVELS}
+
 
 def apply_log_level(level: str):
     """Apply the configured log level to the modelwatcher logger."""
@@ -73,25 +131,54 @@ if not DATA_DIR.is_absolute():
     DATA_DIR = _BASE_DIR / DATA_DIR
 
 
-def _ensure_private_dir(path: Path) -> None:
+def _ensure_private_dir(path: Path, label: str = "data directory") -> None:
     """Create ``path`` (and parents) and force its mode to 0700.
 
-    The data directory holds the SQLite database and the VAPID signing key, so
-    the access boundary is the directory itself: a 0755 ``data/`` makes every
-    current and future file inside it readable by every local account no matter
-    what mode each file has. ``mkdir(mode=...)`` alone is not enough because the
-    process umask masks it, and an existing directory is never re-moded by
-    mkdir, so the explicit chmod also makes a pre-existing 0755 directory
-    converge at startup.
+    A private directory holds the SQLite database, the VAPID signing key, or the
+    token cache, so the access boundary is the directory itself: a 0755
+    directory makes every current and future file inside it readable by every
+    local account no matter what mode each file has. ``mkdir(mode=...)`` alone
+    is not enough because the process umask masks it, and an existing directory
+    is never re-moded by mkdir, so the explicit chmod also makes a pre-existing
+    0755 directory converge at startup.
     """
     try:
         _os.makedirs(path, mode=0o700, exist_ok=True)
         _os.chmod(path, 0o700)
     except OSError:
-        log_error(f"Cannot restrict permissions on data directory {path}")
+        log_error(f"Cannot restrict permissions on {label} {path}")
 
 
 _ensure_private_dir(DATA_DIR)
+
+
+def _default_tiktoken_cache_dir() -> Path | None:
+    """The shared per-user cache used when ``TIKTOKEN_CACHE_DIR`` is unset.
+
+    A per-run directory (``DATA_DIR``) would re-download the 3.6 MB encoding
+    for every isolated test process, so the default is a persistent user cache.
+    The environment variable stays authoritative when present.
+    """
+    base = _os.environ.get("XDG_CACHE_HOME")
+    if base:
+        return Path(base).expanduser() / "modelwatcher" / "tiktoken"
+    home = _os.environ.get("HOME")
+    if home:
+        return Path(home).expanduser() / ".cache" / "modelwatcher" / "tiktoken"
+    return None
+
+
+if "TIKTOKEN_CACHE_DIR" not in _os.environ:
+    _tiktoken_cache = _default_tiktoken_cache_dir()
+    if _tiktoken_cache is None:
+        log.warning(
+            "TIKTOKEN_CACHE_DIR is unset and neither XDG_CACHE_HOME nor HOME is "
+            "available; tiktoken will use its default cache and may need network access"
+        )
+    else:
+        _ensure_private_dir(_tiktoken_cache, "tiktoken cache directory")
+        _os.environ["TIKTOKEN_CACHE_DIR"] = str(_tiktoken_cache)
+TIKTOKEN_CACHE_DIR = _os.environ.get("TIKTOKEN_CACHE_DIR")
 
 VAPID_KEY_FILE = DATA_DIR / "vapid_private.pem"
 VAPID_PUB_FILE = DATA_DIR / "vapid_public.txt"
@@ -517,6 +604,29 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def parse_instant(value: str) -> datetime:
+    """Parse one ISO 8601 timestamp into an aware UTC ``datetime``.
+
+    The one owner for every instant parsed from persisted or client-supplied
+    text (notification history, a subscriber's ``enabled_at`` anchor). A naive
+    value means UTC, not the server's local timezone: the same instant spelled
+    ``Z``, ``+02:00``, or with no offset must compare identically, and
+    ``should_notify`` used to read the naive spelling in local time.
+
+    Raises ``ValueError`` (or ``TypeError``) for an unusable value; callers map
+    that to their own contract (the notifications route answers 400).
+    """
+    if not isinstance(value, str):
+        raise ValueError("timestamp must be a string")
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 def parse_model_key(model_key: str) -> tuple[str, str]:
     """Split a model key into (provider_name, model_id)."""
     idx = model_key.find("::")
@@ -580,11 +690,20 @@ METRIC_LABELS = {
     "raw_avg_itl_ms": "Avg ITL (raw)", "raw_max_itl_ms": "Max ITL (raw)",
     "effective_median_itl_ms": "Med ITL (eff.)", "effective_avg_itl_ms": "Avg ITL (eff.)",
     "effective_p99_itl_ms": "P99 ITL (eff.)", "effective_itl_tail_ratio": "Tail ratio (eff.)",
-    "chunk_token_ratio": "Batching",
-    "network_jitter_ms": "Net jitter", "burst_arrival_pct": "Burst %",
+    "chunk_token_ratio": "Batching", "chunk_token_max": "Max chunk",
     "chunk_token_cv": "Chunk CV",
+    "network_jitter_ms": "Net jitter", "burst_arrival_pct": "Burst %",
+    "burst_arrivals": "Burst arrivals",
     "consistency_score": "Consistency", "speed_score": "Speed",
     "reliability": "Reliability", "tpot_ms": "TPOT",
+    "uptime": "Uptime", "completion_tokens": "Completion tokens",
+    "token_count": "Chunks observed", "reasoning_tokens": "Reasoning tokens",
+    "finish_reason": "Finish reason", "hiccup_count": "Hiccups",
+    "total_latency_ms": "Total latency", "thinking_duration_ms": "Thinking duration",
+    "shrinkage_factor": "Shrinkage", "frame_batch_pct": "Frame batch",
+    "stall_first_pct": "First stall", "stall_last_pct": "Last stall",
+    "stall_clusters": "Stall clusters", "stall_ratio": "Stall ratio",
+    "request_id": "Request ID",
 }
 
 

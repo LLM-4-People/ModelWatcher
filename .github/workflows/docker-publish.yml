@@ -115,11 +115,18 @@ jobs:
             echo "::notice::Skipped latest tag: ${reason}"
           fi
 
+      # One label definition, shared with the no-push build in ci.yml and with
+      # the Dockerfile defaults: scripts/util/docker_oci_labels.sh owns it.
+      - name: Compute OCI image labels
+        id: oci
+        run: scripts/util/docker_oci_labels.sh
+
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
           tags: ${{ steps.tags.outputs.tags }}
+          labels: ${{ steps.oci.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

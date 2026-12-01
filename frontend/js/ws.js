@@ -5,7 +5,7 @@
 import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral } from './utils.js';
 import { api, fetchProviderMetrics, recoverBackend, probeBackend, trackFail } from './api.js';
-import { refreshModelList, renderSchedule } from './dom.js';
+import { refreshModelList, renderSchedule, buildProviderSections, modelKeys } from './dom.js';
 import { renderHelpLegends } from './help.js';
 import { handleNotification, refreshNotifHistory, syncNotifSettingsUI } from './notifications.js';
 import { syncWSPrefs } from './prefs.js';
@@ -70,6 +70,59 @@ function scheduleCardBucketRefresh() {
   _cardBucketDebounce = setTimeout(() => { _cardBucketDebounce = null; refreshCardBuckets(); }, _CARD_BUCKET_DEBOUNCE_MS);
 }
 
+// ── Registry reconciliation ────────────────────────────────────────────────
+// The socket carries measurements, not configuration. A config change applied
+// while the page was disconnected (or before a model's first result) only
+// exists on the HTTP registry, so a reconnect and an unknown-model message both
+// converge through this one owner.
+
+const _REGISTRY_SYNC_DEBOUNCE_MS = 1200;
+let _registrySyncTimer = null;
+let _registrySyncInFlight = null;
+
+function _membershipChanged(beforeModels, beforeProviders) {
+  if (state.models.length !== beforeModels.size) return true;
+  for (const k of beforeModels) if (!state._modelMap[k]) return true;
+  if (state.providerOrder.length !== beforeProviders.size) return true;
+  for (const p of beforeProviders) if (!state.providerOrder.includes(p)) return true;
+  return false;
+}
+
+export function syncRegistry() {
+  if (_registrySyncInFlight) return _registrySyncInFlight;
+  _registrySyncInFlight = (async () => {
+    const beforeModels = modelKeys();
+    const beforeProviders = new Set(state.providerOrder);
+    const providers = await refreshModelList({ rebuild: false });
+    if (!providers) return null;
+    cacheSet('providers_full', providers, 3600);
+    const changed = _membershipChanged(beforeModels, beforeProviders);
+    if (changed) buildProviderSections();
+    const metrics = await fetchProviderMetrics(state.providerOrder, { cardBuckets: true });
+    if (metrics) {
+      cacheSet('metrics_initial', stripEphemeral(metrics), 300);
+      setMetrics(metrics);
+      for (const k of Object.keys(metrics)) clearModelChartCache(k);
+      const now = Date.now();
+      for (const p of state.providerOrder) {
+        state._providerDataAt[p] = now;
+        state.fetchedProviders.add(p);
+      }
+      scheduleUI({ models: Object.keys(metrics), summary: true, providers: true });
+    }
+    return { changed, metrics };
+  })().finally(() => { _registrySyncInFlight = null; });
+  return _registrySyncInFlight;
+}
+
+function _scheduleRegistrySync() {
+  if (_registrySyncTimer) return;
+  _registrySyncTimer = setTimeout(() => {
+    _registrySyncTimer = null;
+    syncRegistry().catch(e => logError(logTag('WS', '\u2190', 'Error', 'RegistrySync'), e));
+  }, _REGISTRY_SYNC_DEBOUNCE_MS);
+}
+
 export function updateWSStatus(s) {
   const el = document.getElementById('ws-status');
   if (!el) return;
@@ -114,8 +167,17 @@ function _probeToCapabilities(pr) {
 function handleWS(msg) {
   const needsModel = msg.type === 'testing' || msg.type === 'result';
   if (needsModel && !msg.model) return;
-  if (msg.model && !state.metrics[msg.model]) state.metrics[msg.model] = {};
+  // The HTTP registry owns membership. A measurement for a model the page does
+  // not know is either a config change missed while disconnected or a stale
+  // producer; fabricating a metrics slot would inflate the fleet/provider counts
+  // with no card. Reconcile the registry instead and drop the payload.
+  const modelScoped = needsModel || msg.type === 'audit_result' || msg.type === 'probe_result';
+  if (modelScoped && msg.model && !state._modelMap[msg.model]) {
+    _scheduleRegistrySync();
+    return;
+  }
   if (msg.type === 'testing') {
+    if (!state.metrics[msg.model]) state.metrics[msg.model] = {};
     const prev = state.metrics[msg.model].status;
     const prevTesting = !!state.metrics[msg.model].testing;
     const testType = msg.test_type || 'benchmark';
@@ -127,6 +189,7 @@ function handleWS(msg) {
   }
   if (msg.type === 'result') {
     const prev = state.metrics[msg.model];
+    if (!prev) state.metrics[msg.model] = {};
     const prevStatus = prev?.status || 'unknown';
     const prevTesting = !!prev?.testing;
     const isRetry = !!msg.record.retry_attempt;
@@ -350,8 +413,9 @@ export function connectWS() {
     updateWSStatus('connected'); logInfo(logTag('WS', '\u2190', 'Open')); syncWSPrefs();
     if (_wsFirstOpen) { _wsFirstOpen = false; return; }
     refreshNotifHistory();
-    if (!state.fetchedProviders.size) return;
-    fetchProviderMetrics([...state.fetchedProviders], { cardBuckets: true }).then(m => { if (!m) return; cacheSet('metrics_initial', stripEphemeral(m), 300); setMetrics(m); for (const k of Object.keys(m)) clearModelChartCache(k); const now = Date.now(); for (const p of state.fetchedProviders) state._providerDataAt[p] = now; scheduleUI({ models: Object.keys(m), summary: true, providers: true }); }).catch(e => logError(logTag('API', '\u2190', 'Error', 'ReconnectMetrics'), e));
+    // A config change applied while the socket was down reaches the client only
+    // through the HTTP registry. Reconcile it before the metrics refresh.
+    syncRegistry().catch(e => logError(logTag('API', '\u2190', 'Error', 'RegistrySync'), e));
   };
   ws.onclose = (event) => {
     if (state.ws !== ws) return;

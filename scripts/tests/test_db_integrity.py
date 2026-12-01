@@ -8,6 +8,7 @@ selection, connection lifecycle, and index shape.
 """
 import asyncio
 import logging
+import shutil
 import sqlite3
 import threading
 import time
@@ -2139,7 +2140,8 @@ def test_page_size_change_vacuums_once_and_reports_the_actual_value(tmp_path, ca
     ``PRAGMA page_size`` and the ``VACUUM`` that applies it are both no-ops
     while the file is in WAL mode, so the old code re-ran a no-op VACUUM and
     logged the constant on every boot. The converging path gets one VACUUM on
-    a 4 KiB WAL file, and the startup line reports the size actually in use.
+    a 4 KiB WAL file - the same pass also adopts ``auto_vacuum=INCREMENTAL`` -
+    and the startup line reports the sizes actually in use.
     """
     path = tmp_path / "pages.db"
     conn = sqlite3.connect(str(path))
@@ -2151,6 +2153,7 @@ def test_page_size_change_vacuums_once_and_reports_the_actual_value(tmp_path, ca
         conn.commit()
         assert conn.execute("PRAGMA page_size").fetchone()[0] == 4096
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
     finally:
         conn.close()
 
@@ -2159,13 +2162,14 @@ def test_page_size_change_vacuums_once_and_reports_the_actual_value(tmp_path, ca
         with caplog.at_level(logging.INFO, logger="modelwatcher"):
             db.init(path)
             assert db._write_conn.execute("PRAGMA page_size").fetchone()[0] == 16384
+            assert db._write_conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
             db.init(path)
     finally:
         db.close()
 
     vacuum_logs = [
         r for r in caplog.records
-        if "VACUUMed database to apply page_size" in r.getMessage()
+        if "VACUUMed database to apply layout change" in r.getMessage()
     ]
     init_logs = [
         r for r in caplog.records if "Database initialized" in r.getMessage()
@@ -2178,10 +2182,97 @@ def test_page_size_change_vacuums_once_and_reports_the_actual_value(tmp_path, ca
     conn = sqlite3.connect(str(path))
     try:
         assert conn.execute("PRAGMA page_size").fetchone()[0] == 16384
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert conn.execute("SELECT COUNT(*) FROM marker").fetchone()[0] == 1
     finally:
         conn.close()
+
+
+def _build_wal_database(path, page_size, rows):
+    """A committed WAL-mode database, checkpointed so only the main file holds data."""
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(f"PRAGMA page_size = {page_size}")
+        conn.execute("CREATE TABLE marker (x INTEGER NOT NULL)")
+        conn.executemany(
+            "INSERT INTO marker VALUES (?)", [(i,) for i in range(rows)])
+        conn.commit()
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+
+def test_restored_main_file_beside_a_stale_wal_names_all_three_paths(tmp_path):
+    """A restore that leaves the previous ``-wal``/``-shm`` must fail actionably.
+
+    Replacing ``metrics.db`` while the old pair remains makes SQLite report
+    ``database disk image is malformed``. The boot error must name the three
+    paths and the repair, must not delete anything, and must refuse *before*
+    SQLite checkpoints the stale frames into the restored file, so removing the
+    pair lets the same file boot.
+    """
+    backup = tmp_path / "backup.db"
+    live = tmp_path / "metrics.db"
+    _build_wal_database(backup, 16384, rows=600)
+    _build_wal_database(live, 4096, rows=600)
+
+    # A live pair with frames the backup main file never saw.
+    writer = sqlite3.connect(str(live))
+    writer.execute("CREATE TABLE IF NOT EXISTS more (x INTEGER)")
+    writer.executemany("INSERT INTO more VALUES (?)", [(i,) for i in range(300)])
+    writer.commit()
+    wal = live.with_name(live.name + "-wal")
+    shm = live.with_name(live.name + "-shm")
+    assert wal.stat().st_size > 0
+    stale_wal = tmp_path / "stale-wal"
+    stale_shm = tmp_path / "stale-shm"
+    shutil.copy2(wal, stale_wal)
+    shutil.copy2(shm, stale_shm)
+    writer.close()
+
+    # The accident: restore the backup main file, leave the old pair behind.
+    shutil.copy2(backup, live)
+    shutil.copy2(stale_wal, wal)
+    shutil.copy2(stale_shm, shm)
+
+    db.close()
+    with pytest.raises(RuntimeError) as caught:
+        db.init(live)
+    message = str(caught.value)
+    for name in ("metrics.db", "metrics.db-wal", "metrics.db-shm"):
+        assert name in message, message
+    assert "restored or replaced" in message
+    assert "moved or removed together" in message
+    assert "describe the previous database" in message
+    # Fail closed: the pair is left exactly where it is for the operator.
+    assert wal.exists() and shm.exists()
+
+    # Removing the pair is the whole repair: the restored file boots and keeps
+    # its own rows (nothing was checkpointed into it by the failed attempt).
+    wal.unlink()
+    shm.unlink()
+    db.init(live)
+    try:
+        assert db._write_conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        assert db._write_conn.execute(
+            "SELECT COUNT(*) FROM marker").fetchone()[0] == 600
+    finally:
+        db.close()
+
+
+def test_malformed_database_without_a_wal_pair_names_only_the_file(tmp_path):
+    """A corrupt file with no pair must not be blamed on a WAL it does not have."""
+    path = tmp_path / "metrics.db"
+    path.write_bytes(b"not a sqlite database\n" * 5000)
+    db.close()
+    with pytest.raises(RuntimeError) as caught:
+        db.init(path)
+    message = str(caught.value)
+    assert str(path) in message
+    assert "not a usable SQLite database" in message
+    assert "-wal" not in message and "-shm" not in message, message
 
 
 def test_read_conn_reports_a_connect_failure_not_an_unbound_local(monkeypatch, caplog):

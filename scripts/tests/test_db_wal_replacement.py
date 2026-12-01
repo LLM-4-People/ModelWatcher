@@ -19,6 +19,7 @@ returned. It fails on the pre-fix code with ``disk I/O error``.
 """
 import logging
 import os
+import re
 import sqlite3
 import time
 
@@ -95,6 +96,55 @@ def test_reads_recover_when_wal_is_replaced_under_the_process(fresh_db, tmp_path
     assert db_probe.get_audit_history(MODEL, 10, None) == []
     assert len(db.get_model_history(MODEL, 100)) == 6
     _empty_pool()
+
+
+def test_a_reader_at_the_end_of_the_wal_keeps_the_writer_open(
+    fresh_db, tmp_path, caplog,
+):
+    """busy=1 with every frame copied is still an incomplete checkpoint.
+
+    The partial-checkpoint test covers ``checkpointed < log``. A reader whose
+    mark is already at the END lets the checkpoint copy every frame, but
+    SQLite still cannot reset the WAL: the triple is ``busy=1, checkpointed ==
+    log``. Only the busy arm defers here; closing on this triple discards the
+    WAL view the reader is still using.
+    """
+    db_path = str(tmp_path / "test.db")
+    now = time.time()
+    db.insert_result(MODEL, _record(now, "end-of-wal"))
+    db.commit()
+    assert os.path.exists(db_path + "-wal")
+
+    reader = sqlite3.connect(db_path, isolation_level=None)
+    reader.execute("BEGIN")
+    assert reader.execute("SELECT COUNT(*) FROM test_results").fetchone()[0] == 1
+    identity, generation = fresh_db._wal_identity, fresh_db._pool_generation
+    try:
+        os.rename(db_path + "-wal", db_path + "-wal.hidden")
+        os.rename(db_path + "-shm", db_path + "-shm.hidden")
+        # The busy classification is the subject, not a 5 s lock wait.
+        fresh_db._write_conn.execute("PRAGMA busy_timeout = 50")
+        with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+            assert fresh_db._reopen_after_wal_replacement() is False
+    finally:
+        reader.execute("COMMIT")
+        reader.close()
+        if fresh_db._write_conn is not None:
+            fresh_db._write_conn.execute("PRAGMA busy_timeout = 5000")
+
+    lines = [
+        record.getMessage() for record in caplog.records
+        if "incomplete" in record.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    match = re.search(
+        r"incomplete \(busy=1, log=(\d+), checkpointed=(\d+)\)", lines[0])
+    assert match, lines[0]
+    log_frames, checkpointed = (int(group) for group in match.groups())
+    assert log_frames > 0, lines[0]
+    assert checkpointed == log_frames, lines[0]
+    assert fresh_db._wal_identity == identity, "the deferred identity must retry"
+    assert fresh_db._pool_generation == generation, "the writer must stay open"
 
 
 def test_read_conn_exit_recovers_after_a_disk_io_error(fresh_db, tmp_path):

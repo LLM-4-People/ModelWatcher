@@ -5,6 +5,7 @@ Imports the shared write connection and lock from backend.db.
 """
 
 import time
+from datetime import UTC, datetime
 
 import orjson
 
@@ -23,6 +24,50 @@ class _PushTableFull(Exception):
 
 def _serialize_prefs(prefs) -> str:
     return orjson.dumps(prefs).decode() if isinstance(prefs, dict) else "{}"
+
+
+def prefs_with_grounding(prefs, created_at) -> dict:
+    """Return subscriber prefs carrying the recovery-grounding anchor.
+
+    ``enabled_at`` is the instant recovery notifications are grounded against:
+    a recovery for an outage that began before this subscriber started
+    listening must not be delivered. One owner for the fact, used by both sides
+    of a subscription row:
+
+    * every write (``upsert_push_sub`` / ``upsert_push_sub_bounded``) persists
+      it from the row's durable ``created_at``, so a new row carries it; and
+    * every read that has a row (push fan-out, in-app history) applies the same
+      projection, so a legacy row without the key is grounded identically
+      instead of only push deriving it.
+
+    A caller-supplied anchor is preserved; an unusable ``created_at`` leaves
+    the anchor absent (the channel's own observation instant applies) and logs
+    once. Never raises.
+    """
+    if not isinstance(prefs, dict) or prefs.get("enabled_at"):
+        return prefs
+    try:
+        if float(created_at) <= 0:
+            raise ValueError("created_at must be positive")
+        enabled_at = datetime.fromtimestamp(float(created_at), tz=UTC).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        log.debug("Push prefs: unusable created_at; leaving enabled_at unset")
+        return prefs
+    return {**prefs, "enabled_at": enabled_at}
+
+
+def _stored_created_at(conn, endpoint: str, fallback):
+    """Return ``(row_exists, created_at)`` after the pending upsert.
+
+    The upsert never rewrites ``created_at`` on conflict, so the grounding
+    anchor must come from the stored value rather than the caller's ``now``.
+    """
+    row = conn.execute(
+        "SELECT created_at FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
+    ).fetchone()
+    if row is None:
+        return False, fallback
+    return True, (row[0] if row[0] is not None else fallback)
 
 
 def _load_prefs(raw) -> dict:
@@ -70,10 +115,38 @@ def get_push_sub_on_write(endpoint: str) -> dict | None:
 
 
 def get_push_sub_by_client(client_id: str) -> dict | None:
-    """Get a push subscription by client_id."""
+    """Get the client's current subscription row.
+
+    A client may hold several rows (one per tab/endpoint, and a resubscribe
+    creates a new one), so "the client's subscription" must be deterministic:
+    the most recently active row, with insertion order as the tiebreak. A
+    stale row used to win arbitrarily and then supplied prefs and validate
+    answers the subscriber had already replaced.
+    """
     with db._ReadConn() as conn:
-        row = conn.execute("SELECT * FROM push_subscriptions WHERE client_id = ?", (client_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM push_subscriptions WHERE client_id = ? "
+            "ORDER BY last_active DESC, rowid DESC LIMIT 1",
+            (client_id,),
+        ).fetchone()
         return _row_to_push_sub(row) if row else None
+
+
+def get_push_history_created_at(client_id: str) -> float | None:
+    """Earliest subscription creation for a client, for history scoping.
+
+    History must not be hidden by a later resubscribe: the client's first
+    subscription is when it started listening, so the scope is ``MIN`` across
+    every row the client owns. ``get_push_sub_by_client`` deliberately answers
+    the newest row instead - prefs come from what the subscriber currently
+    chose, while history scope comes from when they first subscribed.
+    """
+    with db._ReadConn() as conn:
+        row = conn.execute(
+            "SELECT MIN(created_at) FROM push_subscriptions WHERE client_id = ?",
+            (client_id,),
+        ).fetchone()
+    return row[0] if row and row[0] else None
 
 
 def upsert_push_sub(endpoint: str, p256dh: str, auth: str, client_id: str,
@@ -81,7 +154,8 @@ def upsert_push_sub(endpoint: str, p256dh: str, auth: str, client_id: str,
     """Insert or update a push subscription. Returns True on success."""
     if db._write_conn is None:
         return False
-    with db._write_lock, db._write_transaction():
+    with db._write_lock, db._write_transaction() as conn:
+        _, created = _stored_created_at(conn, endpoint, created_at)
         db._execute_write(
             "INSERT INTO push_subscriptions (endpoint, p256dh, auth, client_id, prefs, created_at, last_active) "
             "VALUES (?, ?, ?, ?, ?, ?, ?) "
@@ -89,7 +163,7 @@ def upsert_push_sub(endpoint: str, p256dh: str, auth: str, client_id: str,
             "p256dh = excluded.p256dh, auth = excluded.auth, client_id = excluded.client_id, "
             "prefs = excluded.prefs, last_active = excluded.last_active",
             (endpoint, p256dh, auth, client_id,
-             _serialize_prefs(prefs),
+             _serialize_prefs(prefs_with_grounding(prefs, created)),
              created_at, last_active),
         )
     return True
@@ -153,9 +227,8 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
         return PUSH_SUBSCRIBE_UNAVAILABLE
     try:
         with db._write_lock, db._write_transaction():
-            is_new = db._write_conn.execute(
-                "SELECT 1 FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
-            ).fetchone() is None
+            exists, created = _stored_created_at(
+                db._write_conn, endpoint, created_at)
             db._write_conn.execute(
                 "INSERT INTO push_subscriptions (endpoint, p256dh, auth, client_id, prefs, created_at, last_active) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?) "
@@ -163,7 +236,7 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
                 "p256dh = excluded.p256dh, auth = excluded.auth, client_id = excluded.client_id, "
                 "prefs = excluded.prefs, last_active = excluded.last_active",
                 (endpoint, p256dh, auth, client_id,
-                 _serialize_prefs(prefs),
+                 _serialize_prefs(prefs_with_grounding(prefs, created)),
                  created_at, last_active),
             )
             # Keep only the rows this key material proves it owns. An
@@ -191,7 +264,7 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
                 total = db._write_conn.execute(
                     "SELECT COUNT(*) FROM push_subscriptions"
                 ).fetchone()[0]
-                if total > max_total and is_new:
+                if total > max_total and not exists:
                     raise _PushTableFull
     except _PushTableFull:
         log.warning("Push subscription table is full (%d >= %d) - rejecting new subscriber",

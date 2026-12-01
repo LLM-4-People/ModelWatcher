@@ -40,7 +40,6 @@ export const state = {
   ws: null,
   charts: {},
   providerOrder: [],
-  collapsedProviders: [],
   timeRanges: [],
   timeRangeDefaults: {},
   clientRTT: null,
@@ -200,6 +199,23 @@ export function applyArchivedProjection(models) {
   return keys;
 }
 
+// An entry's measurements come from one server generation. `last_benchmark_epoch`,
+// `health_ts_epoch`, and `last_success_epoch` are the timestamps of the newest
+// benchmark/health/success this entry describes; the newest of them is the
+// snapshot's identity for ordering two copies of the same model. A poll that
+// started before a WS result can arrive after it, so `setMetrics` must not let
+// the older generation overwrite the newer one field-by-field.
+function _entryFreshness(entry) {
+  let newest = null;
+  for (const key of ['last_benchmark_epoch', 'health_ts_epoch', 'last_success_epoch']) {
+    const value = entry?.[key];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      newest = newest == null ? value : Math.max(newest, value);
+    }
+  }
+  return newest;
+}
+
 export function setMetrics(metrics) {
   if (!metrics) return;
   const ps = metrics.providers;
@@ -207,11 +223,22 @@ export function setMetrics(metrics) {
     delete metrics.providers;
     Object.assign(state.providerSummaries, ps);
   }
+  // Keys whose incoming snapshot is older than what is already displayed. Their
+  // measurements stay untouched; only the server-owned archive flag may be
+  // applied (and only in the archive direction, so an older copy cannot erase an
+  // archive the newer generation already reported).
+  const stale = new Set();
   if (state.metrics && state.metrics !== metrics) {
     for (const k of Object.keys(metrics)) {
       const prev = state.metrics[k];
       const incoming = metrics[k];
       if (prev && incoming) {
+        const prevStamp = _entryFreshness(prev);
+        const incomingStamp = _entryFreshness(incoming);
+        if (prevStamp != null && incomingStamp != null && incomingStamp < prevStamp) {
+          stale.add(k);
+          continue;
+        }
         for (const e of _EPHEMERAL) {
           if (prev[e] !== undefined && incoming[e] === undefined) incoming[e] = prev[e];
         }
@@ -222,6 +249,7 @@ export function setMetrics(metrics) {
       }
     }
     for (const k of Object.keys(metrics)) {
+      if (stale.has(k)) continue;
       if (state.metrics[k]) Object.assign(state.metrics[k], metrics[k]);
       else state.metrics[k] = metrics[k];
     }
@@ -229,9 +257,14 @@ export function setMetrics(metrics) {
     state.metrics = metrics;
   }
   // archived/archived_by are server-owned: the API omits them for a live model,
-  // so the projection both applies and clears them on both owners.
+  // so the projection both applies and clears them on both owners. A stale
+  // snapshot may still add an archive (never miss one) but may not clear it.
   const archived = {};
   for (const k of Object.keys(metrics)) {
+    if (stale.has(k)) {
+      if (metrics[k].archived) archived[k] = metrics[k].archived_by ?? true;
+      continue;
+    }
     archived[k] = metrics[k].archived ? (metrics[k].archived_by ?? true) : false;
   }
   applyArchivedProjection(archived);
@@ -254,6 +287,13 @@ function countByStatus(entries, metrics) {
 }
 
 export function recalcCounts() {
+  // The registry is the only owner of which models exist. A metrics key with no
+  // registry entry would otherwise inflate nothing in the loop below while still
+  // surviving in `state.metrics` (and any future consumer).
+  const known = new Set(state.models.map(e => e.id));
+  for (const k of Object.keys(state.metrics)) {
+    if (!known.has(k)) delete state.metrics[k];
+  }
   state._counts = countByStatus(state.models, state.metrics);
   for (const provider of Object.keys(state.providerSummaries)) {
     const ps = state.providerSummaries[provider];

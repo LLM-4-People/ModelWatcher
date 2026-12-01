@@ -805,6 +805,7 @@ def test_model_info_history_keeps_thinking_false(fresh_db, monkeypatch):
 def _run_probe(monkeypatch, outcome, seeded=None):
     """Drive _run_probe_managed with a canned probe outcome."""
     config.reload_config()  # real c.probe_interval / c.probe_retry_backoff
+    scheduler._DISPATCH_BACKOFF.clear()
     st.model_cache.clear()
     st.model_info_cache.clear()
     st.model_cache[_MODEL_KEY] = {
@@ -871,8 +872,12 @@ def test_crashed_probe_does_not_own_a_schedule_slot(fresh_db, monkeypatch):
     # The previous observation is untouched: a crash is not a probe result.
     assert entry["last_probe_result"] == {"marker": "old-probe"}
     assert db_probe.get_probe_history(_MODEL_KEY, 5) == []
-    # Nothing was scheduled, so the model stays due on the next cycle.
+    # No durable result, so the model gets the bounded no-progress backoff
+    # instead of staying instantly due (which would re-dispatch every cycle).
     entry["last_probe_epoch"] = None
+    assert scheduler._due_tests(st.TEST_PROBE, [_MODEL_KEY]) == []
+    assert 0 < scheduler._next_due_in(st.TEST_PROBE, [_MODEL_KEY]) <= scheduler._MIN_LOOP_WAIT
+    scheduler._DISPATCH_BACKOFF.pop((_MODEL_KEY, st.TEST_PROBE))
     assert scheduler._due_tests(st.TEST_PROBE, [_MODEL_KEY]) == [_MODEL_KEY]
 
 

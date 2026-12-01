@@ -25,7 +25,7 @@ from pathlib import Path
 
 import backend.state as st
 from backend.models import get_provider_for
-from backend.security import scrub_pii, single_line
+from backend.security import scrub_pii, scrub_urls
 from backend.state import parse_model_key
 
 _SUITE_RUNNERS: dict[str, Callable[[dict, str, str], Awaitable[dict]]] = {}
@@ -174,7 +174,10 @@ def _clean_audit_error(value: str | None) -> str | None:
     """
     if not value:
         return value
-    return single_line(scrub_pii(value))[:_MAX_ERROR_LEN]
+    # SynBad's stderr can echo the endpoint URL; its path/query is a provider
+    # capability, so keep the origin and the non-URL diagnosis. scrub_urls
+    # also applies the shared single-line rule and the length bound.
+    return scrub_urls(scrub_pii(value), _MAX_ERROR_LEN)
 
 
 def _parse_failure_names(text: str) -> list[str]:

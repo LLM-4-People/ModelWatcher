@@ -94,6 +94,7 @@ export const esc = (v) => String(v ?? '');
 export const BP_SM = 640;
 export const isMobileViewport = () => globalThis.window.innerWidth < BP_SM;
 export const watchBreakpoint = () => () => {};
+export const cssPx = () => null;
 export const _localDateISO = (val) => {
   const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -188,7 +189,14 @@ def _run_plain_node(tmp_path: Path, body: str) -> None:
 
 _HISTORY_STUBS = {
     "state.mjs": """
-export const state = { _backendDown: false, _apiFailStreak: 0 };
+export const state = {
+  _backendDown: false, _apiFailStreak: 0,
+  metricLabels: {
+    ttft: 'TTFT', tps: 'TPS', stall_count: 'Stalls',
+    raw_p99_itl_ms: 'P99 ITL (raw)', chunk_token_ratio: 'Batching',
+    effective_itl_tail_ratio: 'Tail ratio (eff.)', network_jitter_ms: 'Net jitter',
+  },
+};
 export const _etags = {};
 export const LS = { TABLE_COLS: 'mw_table_cols' };
 """,
@@ -208,7 +216,9 @@ export const logInfo = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
 """,
     "format.mjs": """
+import { state } from './state.mjs';
 export const STATUS_TEXT = { online: 'text-status-online', degraded: 'text-status-degraded', error: 'text-status-error' };
+export const metricLabel = (m) => state.metricLabels?.[m] || m;
 export const tpsColor = () => '';
 export const ttftColor = () => '';
 export const stallColor = () => '';
@@ -224,7 +234,8 @@ export const recordErrorText = () => '';
 export const degradedDescHTML = () => '';
 """,
     "tooltips.mjs": """
-export function registerTip() {}
+export const tips = new Map();
+export function registerTip(id, html) { tips.set(id, html); }
 """,
     "modal-ranges.mjs": """
 let _since = null;

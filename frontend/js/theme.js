@@ -27,6 +27,17 @@ function _readAllStyles() {
   CC.scoreR = v('--chart-cc-scoreR');
   const baseColor = v('--color-base');
   _ccCache = {
+    // The series palette is part of the same snapshot as the chrome colors:
+    // datasets resolve it here at build time, and a theme switch repaints them
+    // through the registered recolor helper below.
+    tps: CC.tps,
+    ttft: CC.ttft,
+    uptime: CC.uptime,
+    tails: CC.tails,
+    batching: CC.batching,
+    scoreC: CC.scoreC,
+    scoreS: CC.scoreS,
+    scoreR: CC.scoreR,
     tick: v('--color-chart-tick'),
     legend: v('--color-chart-legend'),
     grid: v('--color-chart-grid'),
@@ -66,9 +77,19 @@ function chartColors() {
   return _readAllStyles();
 }
 
+// chart-helpers.js already imports `chartColors` from this module. The dataset
+// recolor helper therefore registers itself instead of theme importing it back
+// (which would make the dependency graph circular).
+let _datasetRecolor = null;
+
+function setDatasetRecolor(fn) {
+  _datasetRecolor = fn;
+}
+
 function _applyChartOpts(cc) {
   for (const [, chart] of Object.entries(state.charts)) {
     if (!chart || !chart.options) continue;
+    if (_datasetRecolor) _datasetRecolor(chart);
     const opts = chart.options;
     if (opts.scales?.x?.ticks) opts.scales.x.ticks.color = cc.tick;
     if (opts.scales?.x?.grid) opts.scales.x.grid.color = cc.grid;
@@ -148,4 +169,4 @@ function initTheme() {
   if (btn) btn.addEventListener('click', toggleTheme);
 }
 
-export { chartColors, initTheme };
+export { chartColors, setDatasetRecolor, initTheme };

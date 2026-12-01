@@ -21,6 +21,7 @@ from _frontend_harness import (
     _write_history_harness,
     _write_ranges_harness,
 )
+from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
 
 
 def test_tooltip_ids_are_stable_per_model():
@@ -582,7 +583,7 @@ def test_date_range_trigger_toggles_and_never_reopens_in_one_click(tmp_path):
     assert "export function toggleDatePicker(options)" in picker
     assert "if (_popover && _trigger === options?.anchor) {" in picker
     assert "typeof trigger.contains === 'function' && trigger.contains(target)" in picker
-    assert "_togglePicker(histCustomBtn, dataStartEpoch, 'history')" in modal
+    assert "_togglePicker(btn, dataStartEpoch, 'history')" in modal
     assert "_togglePicker(btn, dataStartEpoch, 'chart')" in modal
     assert "toggleDatePicker({" in modal
     assert "openDatePicker(" not in modal, "the modal must not bypass the toggle owner"
@@ -735,6 +736,12 @@ export const state = {
   providerUrls: {}, providerLogos: {}, providerTitles: {},
   fetchedProviders: new Set(), _providerDataAt: {}, _modelCaps: null,
   charts: {}, timeRanges: [], timeRangeDefaults: {}, colorThresholds: {},
+  metricLabels: {
+    ttft: 'TTFT', tps: 'TPS', raw_p99_itl_ms: 'P99 ITL (raw)',
+    uptime: 'Uptime', stall_count: 'Stalls', chunk_token_ratio: 'Batching',
+    effective_itl_tail_ratio: 'Tail ratio (eff.)', network_jitter_ms: 'Net jitter',
+    consistency_score: 'Consistency', speed_score: 'Speed', reliability: 'Reliability',
+  },
   healthInterval: 60, healthEnabled: true, benchmarkInterval: 3600,
   auditEnabled: false, auditInterval: 21600,
 };
@@ -756,18 +763,21 @@ export const setClass = () => {};
 export const setText = (el, v) => { if (el) el.textContent = v; };
 """,
     "format.mjs": """
+import { state } from './state.mjs';
 const s = (v) => String(v ?? '');
+export const metricLabel = (m) => state.metricLabels?.[m] || m;
 export const tpsColor = () => ''; export const ttftColor = () => '';
 export const uptimeColor = () => ''; export const p99ItlColor = () => '';
 export const scoreColor = () => ''; export const trendArrow = () => '';
 export const trendColor = () => ''; export const trendDelta = () => '';
 export const fmtTps = s; export const fmtScore = s; export const fmtTTFT = s;
 export const fmtUptime = s; export const fmtSeconds = s; export const fmtMsCompact = s;
+export const fmtLatency = s; export const fmtNum = s;
 export const timeAgo = () => ''; export const fmtContext = s; export const fmtCritical = (m, v, t) => t;
 export const STATUS_TEXT = { online: '', degraded: '', error: '', testing: '', unknown: '' };
 export const degradedDescHTML = () => ''; export const recordErrorText = () => '';
 export const freshnessTextCls = () => ''; export const fmtEventTime = () => '';
-export const fmtSince = () => ''; export const metricCellHTML = (o) => '<span>' + (o.valueHTML || '') + '</span>';
+export const fmtSince = () => ''; export const metricCellHTML = (o) => '<span data-metric-label="' + (o.label || '') + '">' + (o.valueHTML || '') + '</span>';
 """,
     "help.mjs": "export const updateStatusLegend = () => {};\n",
     "chart.mjs": """
@@ -791,7 +801,8 @@ export function fetchModelInfoCapabilities() { calls.info++; return Promise.reso
 export async function fetchProviders() { return null; }
 """,
     "tooltips.mjs": """
-export const registerTip = () => {};
+export const tips = new Map();
+export const registerTip = (id, html) => { tips.set(id, html); };
 export const registerTextTip = () => {};
 """,
     "filter.mjs": """
@@ -1090,6 +1101,74 @@ reply(beforeReset, { has_more: false, history: [{ ts_epoch: 6666, success: true 
 await tick();
 assert.deepEqual(ts(), [7777], 'the history sequence restarted and accepted an older request');
 console.log('history sequence ok');
+""")
+
+
+# ── History OK tips: a record identity, never a render counter ─────────────
+# Regression: `ok-${++_okTipSeq}` minted new ids for every render (initial,
+# fetched, sort, load-more), churning the bounded tooltip registry until live
+# tips were evicted. The identity now comes from the row itself.
+
+def test_history_ok_tip_ids_are_record_identities(tmp_path):
+    source = _read("modal-history.js")
+    assert "_okTipSeq" not in source, "the render counter came back"
+    assert "ok-${_rowIdentity(h)}" in source, "the OK tip is not keyed by the row identity"
+
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+const H = await import('./modal-history.mjs');
+const T = await import('./stubs/tooltips.mjs');
+
+const ts = '2026-11-30T20:44:30.123456+00:00';
+const base = { timestamp: ts, ts_epoch: 1000.123456, test_type: 'benchmark',
+               success: false, available: true };
+const rows = [
+  { ...base, request_id: 'req-a' },
+  { ...base, request_id: 'req-b' },
+  { ...base, request_id: 'req-a', retry_attempt: 1, retry_total: 2 },
+  { ...base, request_id: null, retry_attempt: 2, retry_total: 2 },
+  { ...base, request_id: null, retry_attempt: 3, retry_total: 3 },
+];
+const ids = (html) => [...html.matchAll(/data-tip-id="([^"]+)"/g)].map((m) => m[1]);
+
+const first = ids(H._historyRowsHTML(rows));
+assert.equal(first.length, rows.length, 'not every row rendered an OK tip: ' + first);
+assert.equal(new Set(first).size, rows.length, 'row identities collided: ' + first.join(', '));
+assert.ok(!first.some((id) => /^ok-\d+$/.test(id)), 'an id is still a bare render counter: ' + first);
+
+// Same rows, second render: byte-identical ids.
+assert.deepEqual(ids(H._historyRowsHTML(rows)), first, 'a re-render changed the ids');
+
+// Reversed sort: ids follow the records, not their positions.
+assert.deepEqual(ids(H._historyRowsHTML(rows.slice().reverse())), first.slice().reverse(),
+  'reversing the sort changed the ids');
+
+// Load-more appends: every existing id survives; the new row gets its own.
+const extra = { ...base, timestamp: '2026-11-30T20:44:31.000001+00:00',
+                ts_epoch: 1001.000001, request_id: 'req-c' };
+const appended = ids(H._historyRowsHTML(rows.concat(extra)));
+assert.deepEqual(appended.slice(0, rows.length), first, 'load-more changed an existing id');
+assert.equal(new Set(appended).size, rows.length + 1, 'the appended row reused an id');
+
+// Same timestamp, different request id / retry attempt: distinct keys.
+assert.equal(first[0], 'ok-2026-11-30T20:44:30.123456+00:00|req-a||benchmark');
+assert.equal(first[2], 'ok-2026-11-30T20:44:30.123456+00:00|req-a|1|benchmark');
+assert.equal(appended[rows.length], 'ok-2026-11-30T20:44:31.000001+00:00|req-c||benchmark');
+
+// Only the key changed; the tip content is untouched.
+for (const id of first) assert.ok(T.tips.has(id), 'no tip registered for ' + id);
+assert.ok(T.tips.get(first[0]).includes('Failed'), 'the OK tip content changed: ' + T.tips.get(first[0]));
+
+// The accordion focus key uses the same fallback identity when a row has no
+// row_id, so equal timestamps cannot collapse two rows' expansion state.
+const accKeys = (html) => [...html.matchAll(/data-focus-key="row:acc:([^"]+)"/g)].map((m) => m[1]);
+const accFirst = accKeys(H._accordionItems(rows));
+assert.equal(accFirst.length, rows.length, 'not every accordion row got a focus key');
+assert.equal(new Set(accFirst).size, rows.length, 'accordion focus keys collided');
+assert.deepEqual(accKeys(H._accordionItems(rows)), accFirst, 'a re-render changed an accordion focus key');
+assert.deepEqual(accKeys(H._accordionItems(rows.slice().reverse())), accFirst.slice().reverse(),
+  'an accordion focus key depends on row position');
+console.log('history ok tip ids ok');
 """)
 
 
@@ -1501,7 +1580,7 @@ export const fmtTail = s; export const fmtBatching = s; export const fmtCritical
 export const fmtMsCompact = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
 export const fmtEventTime = s; export const timeAgo = s; export const STATUS_TEXT = {};
 export const recordErrorText = () => ''; export const degradedDescHTML = () => '';
-export const metricCellHTML = () => ''; export const moeDetail = () => '';
+export const metricCellHTML = () => ''; export const metricLabel = (m) => m; export const moeDetail = () => '';
 """,
     "chart.mjs": """
 export const _loadChartJS = () => Promise.resolve(); export const initChart = () => {}; export const updateChartView = () => {};
@@ -1533,7 +1612,6 @@ export const getChartSince = () => null; export const getChartUntil = () => null
 export const resetRangeState = () => {}; export const initRangeStateForOpen = () => ({ histRangeKey: '1h' });
 export const defaultRangeKeys = () => ({});
 export const resolveRangeKey = (key) => key;
-export const _histAllControlHTML = () => '';
 export const _updateHistRangeLabel = () => {};
 """,
     "datepicker.mjs": """
@@ -1779,9 +1857,12 @@ def test_every_modal_button_has_an_accessible_name(tmp_path):
 
     modal = _read("modal.js")
     ranges = _read("modal-ranges.js")
-    assert 'aria-label="${esc(HELP.customDateRange)}"' in modal
+    # Both the chart and history custom pills are produced by the one builder,
+    # which owns the escaped accessible name.
     assert 'aria-label="${customLabel}"' in ranges
+    assert "esc(HELP.customDateRange)" in modal
     assert "_rangePillsHTML(ranges, rangeKey, availableRanges, 'range', esc(HELP.customDateRange))" in modal
+    assert "historyPillRanges, initialHistRange, historyRanges, 'hist-range'" in modal
 
     _write_ranges_harness(tmp_path)
     _run_plain_node(tmp_path, r"""
@@ -1806,21 +1887,26 @@ console.log('range pill names ok');
 """)
 
 
-# ── History exposes all-time directly, without waiting for the notice ───────
-# Regression: with data inside a bounded window there is no notice, and the
-# chart's All pill only writes `mw_chart_range`; history `max` was reachable
-# only through the notice or a previously saved max.
+# ── History presets come from the same list the default resolver uses ───────
+# Regression: the history row rendered custom + All only. A model advertising
+# 30d/90d/max could reach 90d only through a saved/custom state, and a
+# history-only 90d had no control at all.
 
-def test_history_row_exposes_all_time_only_when_the_model_has_it(tmp_path):
+def test_history_presets_come_from_history_ranges(tmp_path):
     modal = _read("modal.js")
     ranges = _read("modal-ranges.js")
-    assert "${_histAllControlHTML(historyRanges, initialHistRange)}" in modal, (
-        "the history row never renders the all-time control"
+    assert "const historyPillsHTML = _rangePillsHTML(" in modal, (
+        "the history row does not render its range presets through the shared pill builder"
     )
-    assert "const { histRangeKey: initialHistRange } = initRangeStateForOpen(" in modal
-    assert "histAllBtn.addEventListener('click'" in modal
-    assert "_applyHistRange('max')" in modal
-    # Selecting any other range clears the control's active state.
+    assert "historyPillRanges, initialHistRange, historyRanges, 'hist-range'" in modal
+    assert "_histAllControlHTML" not in modal
+    assert "_histAllControlHTML" not in ranges, (
+        "the one-off All control survived beside the shared preset owner"
+    )
+    assert "document.querySelectorAll('[data-hist-range]')" in modal
+    assert "_applyHistRange(key)" in modal
+    # The chart keeps its own eligibility list and cannot gain history-only keys.
+    assert "_rangePillsHTML(ranges, rangeKey, availableRanges, 'range', esc(HELP.customDateRange))" in modal
     assert "_updatePillUI('hist-range', rangeKey)" in ranges
     assert "_updatePillUI('hist-range', 'custom')" in ranges
     assert 'id="hist-empty-note"' in modal
@@ -1831,20 +1917,36 @@ def test_history_row_exposes_all_time_only_when_the_model_has_it(tmp_path):
 import assert from 'node:assert/strict';
 const R = await import('./modal-ranges.mjs');
 
-const withMax = R._histAllControlHTML(['4h', 'max'], '4h');
-assert.match(withMax, /data-hist-range="max"/, withMax);
-assert.match(withMax, /aria-label="Show all history"/, withMax);
-assert.match(withMax, />All</, withMax);
-assert.doesNotMatch(withMax, /\bactive\b/, 'a bounded range marked All active: ' + withMax);
+const ranges = [
+  { key: '30d', label: '30d', seconds: 2592000 },
+  { key: '90d', label: '90d', seconds: 7776000 },
+  { key: 'max', label: 'All', seconds: 0 },
+];
+const keys = (html) => [...html.matchAll(/data-hist-range="([^"]+)"/g)].map(m => m[1]);
 
-const active = R._histAllControlHTML(['4h', 'max'], 'max');
-assert.match(active, /class="chart-view-pill active"/, active);
+const hist = R._rangePillsHTML(
+  ranges, '90d', ['30d', '90d', 'max'], 'hist-range', 'Select a custom date range.',
+  true, R._isHistoryRangeEligible,
+);
+assert.deepEqual(keys(hist), ['30d', '90d', 'max', 'custom']);
+assert.match(hist, /class="chart-view-pill active"[^>]*data-hist-range="90d"/, hist);
+assert.match(hist, /data-hist-range="90d"[^>]*aria-pressed="true"/, hist);
+assert.match(hist, /data-hist-range="30d"[^>]*aria-pressed="false"/, hist);
+assert.match(hist, /data-hist-range="custom"[^>]*aria-label="Select a custom date range\."/);
 
-assert.equal(R._histAllControlHTML(['4h', '24h'], '24h'), '',
-  'a model without max in history_ranges got the control');
-assert.equal(R._histAllControlHTML(undefined, 'max'), '');
-assert.equal(R._histAllControlHTML([], 'max'), '');
-console.log('history all control ok');
+const maxOnly = R._rangePillsHTML(
+  ranges, 'max', ['max'], 'hist-range', 'Select a custom date range.',
+  true, R._isHistoryRangeEligible,
+);
+assert.deepEqual(keys(maxOnly), ['max', 'custom'], maxOnly);
+assert.doesNotMatch(maxOnly, /data-hist-range="(30d|90d)"/, maxOnly);
+
+// The chart's list is separate: a history-only 90d must not appear there.
+const chart = R._rangePillsHTML(ranges, 'max', ['max'], 'range', 'Select a custom date range.');
+assert.deepEqual(keys(chart), [], 'the chart never emits data-hist-range');
+assert.match(chart, /data-range="max"/);
+assert.doesNotMatch(chart, /data-range="(30d|90d)"/);
+console.log('history presets ok');
 """)
 
 
@@ -2117,6 +2219,12 @@ S.setMetrics({ 'P::a': { status: 'online', available_ranges: [], history_ranges:
 assert.equal('archived' in entry, false, 'an unarchived model stayed archived in the registry');
 assert.equal('archived_by' in entry, false);
 
+// A provider that disappeared from the registry must not keep a summary.
+S.state.providerSummaries.Gone = { counts: { online: 1, degraded: 0, error: 0, testing: 0 }, total: 1 };
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [entry] } });
+assert.equal('Gone' in S.state.providerSummaries, false,
+  'a removed provider kept its providerSummaries entry');
+
 // The rendered provider header names what the count counts.
 S.state._modelMap = { 'Q::a': { id: 'Q::a', provider: 'Q', model_id: 'a', name: 'A', archived: true, archived_by: 'auto' },
                       'Q::b': { id: 'Q::b', provider: 'Q', model_id: 'b', name: 'B', archived: true, archived_by: 'auto' } };
@@ -2134,6 +2242,227 @@ assert.ok(container.innerHTML.includes('2 archived'), 'the archived-only provide
 assert.ok(!/id="phealth-[^"]*"[^>]*>\s*<span[^>]*>2<\/span>/.test(container.innerHTML),
   'the header still renders a bare "2"');
 console.log('archived projection ok');
+""")
+
+
+def test_archived_card_hides_current_measurements(tmp_path):
+    """An archived card is a history entry, not a live readout.
+
+    Regression: `buildCardDOM` always rendered the four metric cells from
+    `_latestTTFT()`/`last_test`, so an auto-archived model still presented a
+    Nov 10 TTFT/TPS as current and the description announced "Latest metrics".
+    The card keeps the four-cell shape (explicit em dashes) so the grid does
+    not collapse; the modal remains the place to inspect retained history.
+    """
+    dom = _read("dom.js")
+    assert "function _renderCardMetric(" in dom, (
+        "the WS/poll card update path does not share the archived gate"
+    )
+    assert "const showMetrics = !entry.archived;" in dom
+    assert dom.count("_renderCardMetric(") >= 5, (
+        "one of the four card metric updates bypasses the archived gate"
+    )
+
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const arch = { id: 'Arch::a', provider: 'Arch', model_id: 'a', name: 'Archived A',
+               archived: true, archived_by: 'auto' };
+const live = { id: 'Live::l', provider: 'Live', model_id: 'l', name: 'Live L' };
+D.applyProvidersData({
+  Arch: { api_url: 'https://arch.test', models: [arch] },
+  Live: { api_url: 'https://live.test', models: [live] },
+});
+S.state.metrics = {
+  'Arch::a': {
+    status: 'unknown', archived: true, archived_by: 'auto', uptime_pct: 44.4,
+    last_benchmark_epoch: 100, last_success_epoch: 100, health_ts_epoch: 200,
+    last_test: { tps: 222.2, ttft_ms: 111.1, raw_p99_itl_ms: 33.3 },
+    health_ttft_ms: 111.1,
+  },
+  'Live::l': {
+    status: 'online', uptime_pct: 88.8,
+    last_test: { tps: 666.6, ttft_ms: 555.5, raw_p99_itl_ms: 77.7 },
+  },
+};
+S.state.providerSummaries = {
+  Arch: { counts: { online: 0, degraded: 0, error: 0, testing: 0 }, total: 0 },
+  Live: { counts: { online: 1, degraded: 0, error: 0, testing: 0 }, total: 1 },
+};
+S.state.fetchedProviders = new Set(['Arch', 'Live']);
+S.state._providerDataAt = { Arch: Date.now(), Live: Date.now() };
+S.state._modelCaps = {};
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+globalThis.__sections([]);
+D.buildProviderSections();
+const html = container.innerHTML;
+const cardHTML = (key) => html.split('<div id="card-').find(part => part.includes(`data-model-key="${key}"`)) || '';
+const archHTML = cardHTML('Arch::a');
+const liveHTML = cardHTML('Live::l');
+assert.ok(archHTML, 'the archived card did not render: ' + html.slice(0, 500));
+assert.ok(liveHTML, 'the live card did not render');
+
+assert.match(archHTML, /data-tip="archivedAuto"/, 'the archived badge/tooltip is missing');
+const archTiles = [...archHTML.matchAll(/data-metric-label="([^"]+)">([^<]*)</g)];
+assert.equal(archTiles.length, 4, 'the archived card lost its four-cell layout: ' + archHTML);
+for (const [, label, value] of archTiles) {
+  assert.equal(value, '&mdash;', label + ' still presents a current value: ' + value);
+}
+for (const stale of ['111.1', '222.2', '33.3', '44.4']) {
+  assert.ok(!archHTML.includes(stale), 'stale measurement ' + stale + ' reached the archived card');
+}
+assert.doesNotMatch(archHTML, /Latest metrics/i, 'the archived description still claims current metrics');
+assert.match(archHTML, /Status: archived automatically/, archHTML);
+
+const liveTiles = Object.fromEntries([...liveHTML.matchAll(/data-metric-label="([^"]+)">([^<]*)</g)].map(m => [m[1], m[2]]));
+assert.equal(liveTiles.TTFT, '555.5');
+assert.equal(liveTiles.TPS, '666.6');
+assert.equal(liveTiles['P99 ITL (raw)'], '77.7');
+assert.equal(liveTiles.Uptime, '88.8');
+assert.doesNotMatch(liveHTML, /Latest metrics/i);
+console.log('archived card measurements ok');
+""")
+
+
+def test_provider_count_aria_uses_display_words(tmp_path):
+    """The header's count name must say "offline", not the raw `error` key."""
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const err = { id: 'Err::m', provider: 'Err', model_id: 'm', name: 'M' };
+const deg = { id: 'Deg::m', provider: 'Deg', model_id: 'm', name: 'M' };
+const arch = { id: 'Arch::a', provider: 'Arch', model_id: 'a', name: 'A',
+               archived: true, archived_by: 'auto' };
+D.applyProvidersData({
+  Err: { api_url: 'https://err.test', models: [err] },
+  Deg: { api_url: 'https://deg.test', models: [deg] },
+  Arch: { api_url: 'https://arch.test', models: [arch] },
+});
+S.state.providerSummaries = {
+  Err: { counts: { online: 0, degraded: 0, error: 1, testing: 0 }, total: 1 },
+  Deg: { counts: { online: 0, degraded: 1, error: 0, testing: 0 }, total: 1 },
+  Arch: { counts: { online: 0, degraded: 0, error: 0, testing: 0 }, total: 0 },
+};
+S.state.metrics = {
+  'Err::m': { status: 'error' },
+  'Deg::m': { status: 'degraded' },
+  'Arch::a': { status: 'unknown', archived: true, archived_by: 'auto' },
+};
+S.state.fetchedProviders = new Set(['Err', 'Deg', 'Arch']);
+S.state._providerDataAt = { Err: 1, Deg: 1, Arch: 1 };
+S.state._modelCaps = {};
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+globalThis.__sections([]);
+D.buildProviderSections();
+const html = container.innerHTML;
+
+function aria(slug) {
+  const tag = html.match(new RegExp(`<span[^>]*id="phealth-${slug}"[^>]*>`));
+  assert.ok(tag, 'no provider header for ' + slug + ': ' + html.slice(0, 500));
+  const m = tag[0].match(/aria-label="([^"]*)"/);
+  assert.ok(m, 'no aria-label for ' + slug + ': ' + tag[0]);
+  return m[1];
+}
+
+assert.equal(aria('Err'), '1 offline');
+assert.equal(aria('Deg'), '1 degraded');
+assert.equal(aria('Arch'), '1 archived');
+assert.ok(!aria('Err').includes('error'), 'the raw error key is still announced');
+// Visible glyphs and counts are unchanged by the accessible-name fix.
+assert.ok(html.includes('aria-hidden="true">\u2717</span>1'), 'the error glyph/count changed');
+assert.ok(html.includes('aria-hidden="true">\u25b2</span>1'), 'the degraded glyph/count changed');
+assert.ok(html.includes('1 archived'), 'the archived visible label changed');
+console.log('provider count aria ok');
+""")
+
+
+# ── Score-group tips are keyed by the model, not a shared undefined id ──────
+# Regression: `scoreBadges()` registered `scores-${slug(data.id)}`, but a
+# /api/metrics entry has no `id`, so every card used the same key and the last
+# scored card in DOM order won. Hovering one model showed another model's
+# scores; the visible arrow was per-card correct, which made it worse.
+
+def test_score_tooltip_ids_are_per_model_and_stable_across_updates(tmp_path):
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const U = await import('./stubs/utils.mjs');
+const T = await import('./stubs/tooltips.mjs');
+
+const alpha = { id: 'Alpha::m1', provider: 'Alpha', model_id: 'm1', name: 'A' };
+const beta = { id: 'Beta::m2', provider: 'Beta', model_id: 'm2', name: 'B' };
+D.applyProvidersData({
+  Alpha: { api_url: 'https://alpha.test', models: [alpha] },
+  Beta: { api_url: 'https://beta.test', models: [beta] },
+});
+// A server rename must move this surface too (the C/S/R names are not local).
+S.state.metricLabels = {
+  consistency_score: 'Server Consistency',
+  speed_score: 'Server Speed',
+  reliability: 'Server Reliability',
+};
+S.state.metrics = {
+  'Alpha::m1': {
+    status: 'online',
+    scores: { consistency: 92.7, speed: 88.1, reliability: 90.2 },
+    trends: { consistency_score: { direction: 'degrading', change: -5.4, unit: 'pts' } },
+  },
+  'Beta::m2': {
+    status: 'online',
+    scores: { consistency: 37.9, speed: 44.4, reliability: 51.5 },
+    trends: { consistency_score: { direction: 'degrading', change: -5.4, unit: 'pts' } },
+  },
+};
+S.state.providerSummaries = {};
+S.state._modelCaps = {};
+S.state.fetchedProviders = new Set(['Alpha', 'Beta']);
+S.state._providerDataAt = { Alpha: 1, Beta: 1 };
+
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+globalThis.__sections([]);
+D.buildProviderSections();
+
+const idA = 'scores-' + U.slug('Alpha::m1');
+const idB = 'scores-' + U.slug('Beta::m2');
+const html = container.innerHTML;
+assert.ok(html.includes(`data-tip-id="${idA}"`), 'Alpha card did not use its model key: ' + html.slice(0, 1200));
+assert.ok(html.includes(`data-tip-id="${idB}"`), 'Beta card did not use its model key');
+assert.notEqual(idA, idB, 'both cards still share one score tooltip id');
+assert.ok(idA.includes(U.slug('Alpha::m1')), 'the id does not carry the model-key slug');
+
+assert.ok(T.tips.has(idA), 'Alpha registered no tip');
+assert.ok(T.tips.has(idB), 'Beta registered no tip');
+assert.ok(T.tips.get(idA).includes('92.7'), 'Alpha tip lost its own score: ' + T.tips.get(idA));
+assert.ok(!T.tips.get(idA).includes('37.9'), 'Alpha tip resolved Beta scores: ' + T.tips.get(idA));
+assert.ok(T.tips.get(idB).includes('37.9'), 'Beta tip lost its own score: ' + T.tips.get(idB));
+assert.ok(!T.tips.get(idB).includes('92.7'), 'Beta tip resolved Alpha scores: ' + T.tips.get(idB));
+assert.ok(T.tips.get(idA).includes('Server Consistency'), 'the tip ignored the server label');
+assert.ok(T.tips.get(idB).includes('Server Consistency'), 'the tip ignored the server label');
+
+// Re-render both cards: the ids must not change, and each tip must follow its
+// own model's new values.
+for (const key of ['Alpha::m1', 'Beta::m2']) {
+  const safe = U.slug(key);
+  globalThis.__byId.set('card-' + safe, globalThis.__makeEl());
+  globalThis.__byId.set('scores-' + safe, globalThis.__makeEl());
+}
+const before = [...T.tips.keys()].sort();
+S.state.metrics['Alpha::m1'].scores.consistency = 11.1;
+S.state.metrics['Beta::m2'].scores.consistency = 22.2;
+D.updateCardDOM('Alpha::m1');
+D.updateCardDOM('Beta::m2');
+assert.deepEqual([...T.tips.keys()].sort(), before, 'updateCardDOM changed the tooltip ids');
+assert.ok(T.tips.get(idA).includes('11.1'), 'Alpha tip did not follow its update: ' + T.tips.get(idA));
+assert.ok(T.tips.get(idB).includes('22.2'), 'Beta tip did not follow its update: ' + T.tips.get(idB));
+assert.ok(!T.tips.get(idA).includes('22.2'), 'Alpha tip absorbed Beta values');
+assert.ok(!T.tips.get(idB).includes('11.1'), 'Beta tip absorbed Alpha values');
+console.log('score tooltip ids ok');
 """)
 
 
@@ -2460,7 +2789,7 @@ export const fmtMsCompact = s; export const fmtContext = s; export const fmtPric
 export const fmtEventTime = s; export const timeAgo = s;
 export const STATUS_TEXT = { online: '', degraded: '', error: '' };
 export const recordErrorText = () => ''; export const degradedDescHTML = () => '';
-export const metricCellHTML = () => ''; export const moeDetail = () => '';
+export const metricCellHTML = () => ''; export const metricLabel = (m) => m; export const moeDetail = () => '';
 """,
     "tooltips.mjs": "export const registerTip = () => {}; export const registerTextTip = () => {}; export const clearTips = () => {};\n",
     "chart.mjs": """

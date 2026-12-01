@@ -200,7 +200,7 @@ def test_subscribing_under_a_victim_client_id_does_not_delete_their_rows(push_db
     assert ENDPOINT in _endpoints(), "subscribe destroyed a row it does not own"
     victim = db_push.get_push_sub_on_write(ENDPOINT)
     assert victim["keys"]["auth"] == AUTH
-    assert victim["prefs"] == {"enabled": True}
+    assert {k: v for k, v in victim["prefs"].items() if k != "enabled_at"} == {"enabled": True}
 
 
 def test_refreshed_subscription_keeps_both_rows_and_purges_the_stale_one(push_db):
@@ -313,7 +313,7 @@ def test_guessed_client_id_subscribes_cannot_trim_the_victim_rows(push_db):
     victim = db_push.get_push_sub_on_write(ENDPOINT)
     assert victim is not None, "an unauthenticated subscribe trimmed the victim's row"
     assert victim["keys"]["auth"] == AUTH
-    assert victim["prefs"] == {"enabled": True}
+    assert {k: v for k, v in victim["prefs"].items() if k != "enabled_at"} == {"enabled": True}
 
     evil = [s for s in db_push.all_push_subs() if s["keys"]["auth"] == attacker_auth]
     assert len(evil) == 5, "the attacker's own rows were not bounded"
@@ -1703,7 +1703,7 @@ def test_startup_cleanup_strips_credentials_from_a_legacy_endpoint(push_db, capl
     stored = db_push.get_push_sub_by_client("c_legacy")
     assert stored is not None, "a usable legacy row must survive credential stripping"
     assert stored["endpoint"] == "https://fcm.googleapis.com/fcm/send/legacy"
-    assert stored["prefs"] == {"enabled": True}
+    assert {k: v for k, v in stored["prefs"].items() if k != "enabled_at"} == {"enabled": True}
     assert stored["created_at"] == 1.0
     assert db_push.get_push_sub_on_write(legacy) is None
     assert all("TOPSECRET" not in r.getMessage() for r in caplog.records)

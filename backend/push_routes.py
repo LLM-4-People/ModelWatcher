@@ -23,7 +23,7 @@ from backend.http_utils import (
     orjson_response,
 )
 from backend.schemas import PushSubscribeBody, PushTestBody, PushUnsubscribeBody, PushUpdatePrefsBody
-from backend.security import has_unsafe_text, single_line
+from backend.security import has_unsafe_text, scrub_urls
 from backend.state import (
     MAX_CLIENT_ID_LEN,
     MAX_ENDPOINT_LEN,
@@ -79,6 +79,13 @@ PUSH_REQUEST_ERRORS = frozenset({
     ERR_MISSING_TARGET,
     ERR_NO_MATCHING_SUB,
 }) | push_service.PUSH_ENDPOINT_ERRORS | _KEY_ERRORS
+
+# The causes /api/push/validate can actually answer with a 400. It reads
+# client_id from the query string, where the route's declared max_length owns
+# the length bound and FastAPI answers an over-long value with 422 before this
+# adapter runs, so ERR_CLIENT_ID_TOO_LONG is not reachable here (it stays in
+# PUSH_REQUEST_ERRORS for the JSON-body routes, whose fields are not bounded).
+PUSH_VALIDATE_ERRORS = frozenset({ERR_NULL_BYTES, ERR_CLIENT_ID_CHARS})
 
 
 def _has_null(s: str) -> bool:
@@ -316,7 +323,10 @@ async def handle_push_test(request: Request, body: PushTestBody):
             timeout=30,
         )
         status = getattr(resp, 'status_code', None)
-        body_text = single_line((getattr(resp, 'text', '') or '')[:200]) if resp else ''
+        # A push service or an intermediary can echo the endpoint URL in its
+        # error page; that path/query is the delivery capability. Keep the
+        # origin and the non-URL text, drop the capability.
+        body_text = scrub_urls((getattr(resp, 'text', '') or '')[:200], 200) if resp else ''
         log.debug("Push test response: status=%s body=%s", status, body_text)
         return orjson_response({"ok": True})
     except Exception as e:

@@ -173,9 +173,9 @@ semantic status hues that are re-tuned per theme for contrast.
   `#93a2b5` dark). Faint is for units and timestamps only, never for body copy.
   Every step is at least 4.5:1 on all four surfaces in its own theme.
 - **Signal green / amber / red** (`#15803d`, `#b45309`, `#b91c1c` light; `#86efac`,
-  `#fde68a`, `#fca5a5` dark): online, degraded, error. Critical severity uses
-  `#991b1b` light and `#ff6b6b` dark, so the worst tier is distinct from the bad
-  tier — on navy, severity escalates by heat (brighter, more saturated red),
+  `#fde68a`, `#fca5a5` dark): online, degraded, offline (the `error` state). Critical
+  severity uses `#991b1b` light and `#ff6b6b` dark, so the worst tier is distinct from
+  the bad tier — on navy, severity escalates by heat (brighter, more saturated red),
   because darkening red would drop it under 4.5:1.
 
 ### Named Rules
@@ -222,7 +222,10 @@ as instrumentation because of consistency, not because it is condensed or monosp
 ### Hierarchy
 - **Headline** (600, 18 px, 1.4): app name and modal model name. Never larger; the
   data is the hero.
-- **Title** (600, 16 px, 1.4): metric values, provider names, section heads.
+- **Title** (600, 16 px, 1.4): metric values, provider names, section heads, and the
+  card name. The card name inherits the 16 px title size and takes its 600 weight from
+  the `font-semibold` utility; `.card-open` sets family/size/line-height only, because
+  a `font:` shorthand would reset both the weight and the size.
 - **Body** (400, 14 px, 1.5): descriptions, settings labels, history text.
 - **Label** (500, 10 px, 0.05em, uppercase): metric labels, table headers, day
   separators. Always paired with a value directly below or beside it.
@@ -247,10 +250,16 @@ figures, so updates never shift layout.
 ## Layout
 
 A sticky header and footer frame a scrolling field of provider sections. Cards flow in
-a `repeat(auto-fill, minmax(340px, 1fr))` grid with a 10 px gap; below 640 px the grid
-collapses to one column and secondary chrome (column toggle, score badges under 420 px)
-drops away rather than shrinking. Provider sections are separated by a 3 px inset
-accent rail, not by boxes inside boxes.
+a `repeat(auto-fill, minmax(340px, 1fr))` grid with a 10 px gap; below the compact
+breakpoint (`--bp-sm`, 640 px) the grid collapses to one column and secondary chrome
+(column toggle, score badges under 420 px) drops away rather than shrinking. Provider
+sections are separated by a 3 px inset accent rail, not by boxes inside boxes.
+
+The compact breakpoint (`--bp-sm`) and the date popover's width (`--date-popover-w`,
+268 px) are declared once, in `index.html`'s inline `:root`. Media queries cannot read a
+custom property, so the declaration is the record and a contract test enforces that
+every `@media` width and every JavaScript consumer agrees with it; a second literal
+owner is a defect.
 
 The detail dialog is capped at 896 px and 300 px chart height, with an eight-column
 metric grid on desktop, four at `sm`, two on phones. Spacing follows a 2/4/8/10/12/24
@@ -259,8 +268,8 @@ More space above a heading than below it, always.
 
 ## Elevation & Depth
 
-Depth is tonal first and shadow second. Cards sit on a raised surface with a 1 px
-border and a soft two-layer shadow (ambient + contact); hover lifts them with a wider,
+Depth is tonal first and shadow second. Cards sit on a raised surface with a soft
+two-layer shadow (ambient + contact) and no border; hover lifts them with a wider,
 softer shadow. Nothing uses a hard offset or a colored halo as decoration. Live state
 adds an inset glow keyed to status (green, amber, red, aqua) plus the testing pulse
 ring; those are the only glows in the system, and each one maps to a real condition.
@@ -281,14 +290,22 @@ error, archived, or testing. If the state is not live, the surface is flat.
 
 Corners are soft but not playful: 4 px for inline marks, 6 px for chips, 8 px for
 controls and inputs, 12 px for cards and tiles, 16 px for dialogs, 24 px for the mobile
-sheet's top corners, fully round for status dots, toggles, and the notification badge. Borders are 1 px hairlines at low opacity; the only thicker line is
-the 3 px provider rail. No clipping paths, no skewed panels, no nested card stacks.
+sheet's top corners, fully round for status dots, toggles, and the notification badge.
+Focus-ring corners follow the control's own radius: rectangular controls — cards,
+chart-view buttons, and the history table's sort and day buttons — use `rounded.micro`
+(4 px), while round controls keep theirs. No radius outside the scale (the retired
+3 px ring) is allowed. UI chrome, inputs, and chips use 1 px hairlines at low opacity;
+cards carry no border. The only thicker line is the 3 px provider rail. No clipping
+paths, no skewed panels, no nested card stacks.
 
 ## Components
 
 ### Cards (model)
-- **Shape:** 12 px radius, 1 px border, 12 px padding, zero bottom padding so the
-  sparkline sits on the card edge.
+- **Shape:** 12 px radius, no border, raised surface, 12 px padding, zero bottom
+  padding, so the sparkline is inset 12 px above the card's bottom edge. State is
+  carried by the status glow (and the testing ring), never by a border: on a full page
+  of cards a frame around each one would read as a grid of boxes and out-shout the glow
+  that is the actual state signal.
 - **Structure:** name + model id + optional capability badges on top; four metric
   tiles (TTFT, TPS, P99 ITL, Uptime) in a fixed four-column row; 144 px chart.
 - **States:** online/degraded/error/archived glows, testing ring, hover lift, keyboard
@@ -317,7 +334,8 @@ the 3 px provider rail. No clipping paths, no skewed panels, no nested card stac
   ring (`outline-offset: -2px`) because their track scrolls and would clip an
   outside ring; the ring clears 3:1 on the chip surface and on every selected
   tier tint in both themes.
-- **Mobile:** minimum 32 px height for pills, tabs, and load-more; 38 px calendar days.
+- **Mobile:** minimum 32 px height for pills, tabs, toggles, and load-more; 38 px
+  calendar days; header icon buttons 36 px.
 
 ### Inputs
 - **Style:** 1 px border, raised surface, 8 px radius, 13 px text, 8×10 px padding.
@@ -326,20 +344,23 @@ the 3 px provider rail. No clipping paths, no skewed panels, no nested card stac
 
 ### Navigation and chrome
 - **Header:** sticky, translucent page-colored bar with backdrop blur, 1 px bottom
-  border, logo + name + schedule line + fleet summary. Icon buttons are 32 px with
-  accessible labels.
+  border, logo + name + schedule line + fleet summary. Icon buttons are 44 px (36 px in
+  the compact layout) with accessible labels.
 - **Provider sections:** collapsible with a rotating chevron, an inset 3 px accent
-  rail, and a count of `online / total` using glyphs plus text. An archived
-  provider dims its header with `--color-text-faint` (5.56:1 light / 6.21:1 dark)
-  and brightens to secondary on hover — never with `opacity`.
-- **Footer:** sticky schedule line and legend entry; never overlaps content because the
-  page reserves bottom padding.
+  rail, and a per-status count (`●n`, `▲n`) whose accessible name reads the count and
+  the state (`"<n> online"`), with an `<n> archived` label whenever the provider has
+  archived models (`"<n> archived"` when it has no live count). An archived provider
+  dims its header with `--color-text-faint` (5.56:1 light / 6.21:1 dark) and brightens
+  to secondary on hover — never with `opacity`.
+- **Footer:** sticky, translucent page-color strip with backdrop blur and a 1 px top
+  border carrying only the `© <app> — MIT License` line; the schedule lives in the
+  header and the legend in the help panel.
 
 ### Signature: the testing ring
-A 2 px conic-gradient ring in aqua rotates around the card border while a benchmark
-runs, paired with a static, focusable "Testing" label. It is the one loop animation in
-the product; under reduced motion the rotation stops and the ring renders as a solid
-aqua outline.
+A 2 px conic-gradient ring in aqua rotates around the card's edge while a benchmark
+runs, paired with a static "Testing" label and its tooltip. It is the one loop
+animation in the product; under reduced motion the rotation stops and the ring renders
+as a solid aqua outline.
 
 ## Do's and Don'ts
 
@@ -347,9 +368,10 @@ aqua outline.
 - **Do** show the unit on every value, styled one step smaller than the number.
 - **Do** use tabular numerals for every changing number.
 - **Do** keep the four-metric card rhythm; add detail in the modal, not the card.
-- **Do** verify both themes and the 360 px breakpoint before calling a UI change done.
+- **Do** verify both themes and the 360 px layout before calling a UI change done.
 - **Do** pair every status color with a glyph and an accessible name.
-- **Do** keep tap targets at 32 px minimum and dialogs focus-trapped with focus return.
+- **Do** keep primary touch targets at 32 px minimum on touch layouts, every control
+  there inside the 24 px AA floor, and dialogs focus-trapped with focus return.
 
 ### Don't:
 - **Don't** add a second accent hue for decoration; cyan and aqua mean measurement.

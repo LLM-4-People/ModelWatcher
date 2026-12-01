@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -21,6 +23,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts" / "util" / "check_runtime_lock.py"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
+DOCKER_PUBLISH = ROOT / ".github" / "workflows" / "docker-publish.yml"
+DOCKERFILE = ROOT / "Dockerfile"
+OCI_LABELS = ROOT / "scripts" / "util" / "docker_oci_labels.sh"
 DEV_REQUIREMENTS = ROOT / "requirements-dev.txt"
 
 
@@ -173,3 +178,109 @@ def test_image_command_execs_uvicorn_as_pid_one():
     assert "--reload" not in argv[2]
     assert "HEALTHCHECK" in text
     assert "\nEXPOSE 8080\n" in text
+
+
+# ---------------------------------------------------------------------------
+# OCI provenance labels: one definition, used by both image builds.
+# ---------------------------------------------------------------------------
+
+
+def _workflow(path: Path) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _build_step(job: dict) -> dict:
+    return next(
+        step for step in job["steps"]
+        if "docker/build-push-action" in str(step.get("uses", ""))
+    )
+
+
+def _run_oci_labels(tmp_path: Path, **overrides) -> tuple[dict[str, str], str]:
+    env = {
+        "PATH": os.environ["PATH"],
+        "SOURCE_SHA": "0123456789abcdef0123456789abcdef01234567",
+        "GITHUB_REPOSITORY": "LLM-4-People/ModelWatcher",
+        "GITHUB_REF_TYPE": "branch",
+        "GITHUB_REF_NAME": "main",
+    }
+    env.update(overrides)
+    output = tmp_path / "github-output"
+    env["GITHUB_OUTPUT"] = str(output)
+    result = subprocess.run(
+        ["bash", str(OCI_LABELS)], env=env, text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    text = output.read_text(encoding="utf-8")
+    match = re.fullmatch(r"labels<<LABELS_EOF\n(.*)\nLABELS_EOF\n", text, re.DOTALL)
+    assert match, text
+    labels = dict(line.split("=", 1) for line in match.group(1).splitlines())
+    return labels, result.stdout
+
+
+def test_publish_and_no_push_builds_share_one_oci_label_definition():
+    publish = _workflow(DOCKER_PUBLISH)
+    ci = _workflow(CI)
+    for name, job in (
+        ("docker-publish", publish["jobs"]["build-and-push"]),
+        ("ci", ci["jobs"]["docker"]),
+    ):
+        owner = next(
+            step for step in job["steps"]
+            if "docker_oci_labels.sh" in str(step.get("run", ""))
+        )
+        assert owner["id"] == "oci", name
+        assert owner["run"].strip() == "scripts/util/docker_oci_labels.sh", name
+        build = _build_step(job)
+        assert build["with"]["labels"] == "${{ steps.oci.outputs.labels }}", name
+        assert not re.search(r"\b[0-9a-f]{40}\b", str(build["with"])), name
+
+    # The revision is the commit GitHub reports, never a literal in the workflow:
+    # workflow_run must use the CI-tested head, ci.yml uses its own github.sha.
+    assert publish["env"]["SOURCE_SHA"] == (
+        "${{ github.event.workflow_run.head_sha || github.sha }}"
+    )
+    assert ci["jobs"]["docker"]["env"]["SOURCE_SHA"] == "${{ github.sha }}"
+
+
+def test_oci_labels_derive_from_the_github_context(tmp_path):
+    labels, stdout = _run_oci_labels(tmp_path)
+    assert labels == {
+        "org.opencontainers.image.revision":
+            "0123456789abcdef0123456789abcdef01234567",
+        "org.opencontainers.image.source":
+            "https://github.com/LLM-4-People/ModelWatcher",
+        "org.opencontainers.image.version": "sha-0123456789ab",
+        "org.opencontainers.image.title": "ModelWatcher",
+    }
+    assert "org.opencontainers.image.description" not in labels
+    assert "org.opencontainers.image.created" not in labels
+    assert stdout.strip().splitlines() == [f"{key}={value}" for key, value in labels.items()]
+
+
+def test_a_tag_uses_its_ref_name_for_the_image_version(tmp_path):
+    labels, _ = _run_oci_labels(
+        tmp_path, GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v1.2.3"
+    )
+    assert labels["org.opencontainers.image.version"] == "v1.2.3"
+
+
+def test_dockerfile_declares_unknown_oci_defaults_and_keeps_pinned_bases():
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    for key, variable in {
+        "org.opencontainers.image.title": "OCI_TITLE",
+        "org.opencontainers.image.description": "OCI_DESCRIPTION",
+        "org.opencontainers.image.source": "OCI_SOURCE",
+        "org.opencontainers.image.version": "OCI_VERSION",
+        "org.opencontainers.image.revision": "OCI_REVISION",
+    }.items():
+        assert f"ARG {variable}=" in text, variable
+        assert f"${{{variable}}}" in text, variable
+        assert key in text, key
+    for variable in ("OCI_SOURCE", "OCI_VERSION", "OCI_REVISION"):
+        assert f'ARG {variable}=""' in text, f"{variable} must default to unknown"
+    assert 'ARG OCI_TITLE="ModelWatcher"' in text
+    assert "org.opencontainers.image.created" not in text
+    for line in text.splitlines():
+        if line.startswith("FROM "):
+            assert "@sha256:" in line, f"unpinned base image: {line}"

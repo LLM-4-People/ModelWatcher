@@ -2,7 +2,7 @@
 // are the single enforcement point; client-side handleNotification applies
 // partial defense-in-depth (master toggle + popups + recovery grounding).
 import { state, _NOTIF_OPTS, LS } from './state.js';
-import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, isMobileViewport, watchBreakpoint, setBodyLock, restoreFocusIfInside } from './utils.js';
+import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, isMobileViewport, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus } from './utils.js';
 import { TIER_TEXT, TIER_BG, timeAgo } from './format.js';
 import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -698,15 +698,15 @@ function _renderTierPicker(containerId, activeIdx, settingKey, metric, focusActi
   const mCfg = state.colorThresholds?.[metric];
   const mTh = mCfg?.thresholds || [];
   const mHib = mCfg?.higher_is_better !== false;
-  setHTML(container, tiers.map((t, i) => {
+  const html = tiers.map((t, i) => {
     const on = i === activeIdx;
     const range = _tierLabel(metric, mTh, mHib, i);
     const label = range ? `${esc(t.label)} (${range})` : esc(t.label);
-    const cls = on
-      ? `tier-seg-opt active ${TIER_TEXT[t.color] || ''} ${TIER_BG[t.color] || ''}`
-      : 'tier-seg-opt';
-    return `<button type="button" class="${cls}" role="radio" aria-checked="${on}" tabindex="${on ? '0' : '-1'}" data-idx="${i}">${label}</button>`;
-  }).join(''));
+    const cls = on ? `tier-seg-opt active ${TIER_TEXT[t.color] || ''} ${TIER_BG[t.color] || ''}` : 'tier-seg-opt';
+    // The index is the chip's stable identity, so a config refresh keeps focus.
+    return `<button type="button" class="${cls}" role="radio" aria-checked="${on}" tabindex="${on ? '0' : '-1'}" data-idx="${i}" data-focus-key="tier:${settingKey}:${i}">${label}</button>`;
+  }).join('');
+  withPreservedFocus(container, () => setHTML(container, html)); // focus follows the keyed chip
   if (focusActive) container.querySelector(`[data-idx="${activeIdx}"]`)?.focus();
   const opts = container.querySelectorAll('.tier-seg-opt');
   opts.forEach((btn, idx) => {
