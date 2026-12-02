@@ -189,6 +189,18 @@ assert.equal(St.cardStatusKey({ id: 'P::l' }, 'unknown'), 'unknown');
 assert.equal(St.statusSentence('unknown'), 'not tested yet',
   'the pinned card sentence changed');
 
+// The transient testing row owns its word: the fleet/provider accessible name
+// is built from statusSentence, so a fall-through to the unknown word made the
+// count read "2 not tested yet" while the visible chip said "2 testing".
+assert.equal(St.statusSentence('testing'), 'testing',
+  'the testing count must not read as the never-tested state');
+for (const key of Object.keys(St.STATUS_VIEW)) {
+  const view = St.STATUS_VIEW[key];
+  if (!view.label) continue;
+  assert.equal(St.statusSentence(key), view.label.toLowerCase(),
+    'a labelled state reads a different word in prose: ' + key);
+}
+
 // Legend: every row resolves a word, and the fifth state exists. The legend
 // renders statusViewLabel (the label the user reads), not the raw key.
 assert.ok(St.STATUS_LEGEND.includes('unknown'), 'the legend still omits the never-tested state');

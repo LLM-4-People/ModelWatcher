@@ -42,7 +42,7 @@ FILE_ALLOWLIST: dict[str, int] = {
     "backend/config_validation.py": 1733,
     "backend/db.py": 4672,
     "backend/main.py": 960,
-    "backend/model_info.py": 2106,
+    "backend/model_info.py": 2128,
     "backend/routes.py": 962,
     "backend/scheduler.py": 1835,
     "backend/state.py": 1073,

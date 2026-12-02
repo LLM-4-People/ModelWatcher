@@ -57,8 +57,14 @@ export function statusViewLabel(key) {
 
 // Prose form: "Not tested yet" -> "not tested yet", so a card description
 // reads "Status: not tested yet" (the existing copy and its pinned test).
+//
+// The word comes from the VIEW label, not the server map, because `testing` is
+// a transient frontend state with no server key: `statusLabel('testing')` fell
+// through to the `unknown` word, so a fleet/provider accessible name read
+// "2 not tested yet" while the visible chip (and the legend) said "2 testing".
+// Every surface that names a status now resolves the same word.
 export function statusSentence(key) {
-  const word = statusLabel(key) || statusLabel('unknown');
+  const word = statusViewLabel(key) || statusLabel('unknown');
   return word.charAt(0).toLowerCase() + word.slice(1);
 }
 

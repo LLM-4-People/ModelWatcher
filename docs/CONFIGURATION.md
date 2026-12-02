@@ -441,7 +441,7 @@ Defines LLM providers and their models. API keys reference environment variables
 | `supports_vision` | no | bool\|null | Image-input capability. Same contract as `supports_cache`. |
 | `supports_tools` | no | bool\|null | Function/tool-calling capability. Same contract as `supports_cache`. |
 | `supports_structured_output` | no | bool\|null | JSON/structured-output capability. Same contract as `supports_cache`. |
-| `input_price` | no | number\|null | Input price in USD per 1M tokens. A finite number `>= 0` or `null`; negative and non-finite values are rejected. Same projection rule as the capability overrides. |
+| `input_price` | no | number\|null | Input price in USD per 1M tokens. A finite number `>= 0` or `null`; negative and non-finite values are rejected. Same projection rule as the capability overrides. All three price fields are USD per million tokens: the provider spellings `pricing.input`/`output`/`cached_input` are already per million (only `pricing.prompt`/`completion`/`input_cache_read` are per token), and a per-million price above 10,000 is not a real LLM price and is dropped at ingestion. |
 | `output_price` | no | number\|null | Output price in USD per 1M tokens. A finite number `>= 0` or `null`. Same projection rule. |
 | `cache_price` | no | number\|null | Cached-input price in USD per 1M tokens. A finite number `>= 0` or `null`. Same projection rule. |
 

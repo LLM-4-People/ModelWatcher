@@ -83,16 +83,20 @@ def _bound_text_fields(info: dict) -> dict:
 
 # Single numeric contract for canonical fields: (minimum, maximum), inclusive.
 # Context/output windows and expert counts must be positive; prices may be zero
-# but never negative. The upper bounds keep values inside SQLite's int64 range
-# after the integral-price rounding below.
+# but never negative. The price ceiling does two jobs: it keeps a value inside
+# SQLite's int64 range after the integral-price rounding below, and it rejects
+# prices no real model publishes (the most expensive published ones are in the
+# hundreds of USD per million), so a unit mistake is dropped at ingestion
+# instead of being displayed on the dashboard.
+_MAX_PRICE = 10_000.0
 _CANONICAL_NUMERIC_BOUNDS = {
     "context_window": (1, 100_000_000),
     "output_context": (1, 100_000_000),
-    "input_price": (0.0, 1_000_000.0),
-    "output_price": (0.0, 1_000_000.0),
-    "cache_price": (0.0, 1_000_000.0),
-    "reasoning_price": (0.0, 1_000_000.0),
-    "image_price": (0.0, 1_000_000.0),
+    "input_price": (0.0, _MAX_PRICE),
+    "output_price": (0.0, _MAX_PRICE),
+    "cache_price": (0.0, _MAX_PRICE),
+    "reasoning_price": (0.0, _MAX_PRICE),
+    "image_price": (0.0, _MAX_PRICE),
     "created": (0.0, 4_102_444_800.0),
     "num_experts": (1, 1_000_000),
     "num_experts_per_tok": (1, 1_000_000),
@@ -241,6 +245,13 @@ def _list_join(v) -> str | None:
 
 
 def _per_token_to_per_m(v) -> float | None:
+    """Rescale a price the provider quoted per token.
+
+    Only the fields whose documented unit is per token use this
+    (`pricing.prompt`/`completion`/`input_cache_read`/`internal_reasoning`).
+    The bare `pricing.input`/`output`/`cached_input` names are already per
+    million and must keep `_as_float`.
+    """
     f = _as_float(v)
     if f is not None:
         return f * 1_000_000
@@ -447,18 +458,28 @@ _RULES: list[FieldRule] = [
     FieldRule("supported_parameters", "supports_structured_output",
               lambda v: True if isinstance(v, list) and "response_format" in v else None, 1),
 
+    # Two disjoint pricing families, and the field name carries the unit. The
+    # bare `input`/`output`/`cached_input` names are quoted per MILLION tokens
+    # (Aster, Umans, Inco); only `prompt`/`completion`/`input_cache_read` are
+    # per token (Engy). Rescaling the bare names as per token published a $1/M
+    # price as 1,000,000 and dropped every $4/M output through the bound above.
+    # A unit-bearing spelling outranks both families, so a payload that states
+    # its unit always wins.
     FieldRule("pricing.prompt", "input_price", _per_token_to_per_m),
-    FieldRule("pricing.input", "input_price", _per_token_to_per_m),
+    FieldRule("pricing.input", "input_price", _as_float),
+    FieldRule("pricing.input_per_million_tokens_usd", "input_price", _as_float, 2),
     FieldRule("metadata.pricing.input_per_million", "input_price", _as_float, 1),
     FieldRule("wafer.pricing.input_cents_per_million", "input_price", _cents_to_dollar, 1),
 
     FieldRule("pricing.completion", "output_price", _per_token_to_per_m),
-    FieldRule("pricing.output", "output_price", _per_token_to_per_m),
+    FieldRule("pricing.output", "output_price", _as_float),
+    FieldRule("pricing.output_per_million_tokens_usd", "output_price", _as_float, 2),
     FieldRule("metadata.pricing.output_per_million", "output_price", _as_float, 1),
     FieldRule("wafer.pricing.output_cents_per_million", "output_price", _cents_to_dollar, 1),
 
     FieldRule("pricing.input_cache_read", "cache_price", _per_token_to_per_m),
-    FieldRule("pricing.cached_input", "cache_price", _per_token_to_per_m),
+    FieldRule("pricing.cached_input", "cache_price", _as_float),
+    FieldRule("pricing.cached_input_per_million_tokens_usd", "cache_price", _as_float, 2),
     FieldRule("pricing.cacheReadInputPer1kTokens", "cache_price", _per_1k_to_per_m),
     FieldRule("wafer.pricing.cache_read_cents_per_million", "cache_price", _cents_to_dollar, 1),
     FieldRule("metadata.pricing.cached_input_per_million", "cache_price", _as_float, 1),
@@ -558,6 +579,7 @@ _PER_TOKEN_PRICING_PATHS = frozenset(
 
 _CACHE_PRICING_PATHS = frozenset({
     "pricing.input_cache_read", "pricing.cached_input",
+    "pricing.cached_input_per_million_tokens_usd",
     "pricing.cacheReadInputPer1kTokens",
     "wafer.pricing.cache_read_cents_per_million",
     "metadata.pricing.cached_input_per_million",
