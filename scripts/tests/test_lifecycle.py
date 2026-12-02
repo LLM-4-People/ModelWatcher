@@ -1171,6 +1171,71 @@ def test_shutdown_closes_the_db_even_when_a_batcher_stop_raises(fresh_db, monkey
     assert main.db._write_conn is None, "db.close was skipped after a stop failure"
 
 
+def test_shutdown_drains_durable_work_before_closing_websockets(fresh_db, monkeypatch):
+    """Durability owns the first part of the grace period, not the WS close.
+
+    A stalled ``close_all`` used to run before the write batcher stopped, so
+    the only rows that exist nowhere else could be SIGKILLed with the buffer
+    still resident. The new order is notify -> producers cancelled -> both
+    batchers drained -> close_all; a close that parks for a whole budget
+    cannot move the batchers.
+    """
+    import backend.main as main
+
+    order: list[str] = []
+
+    class _RecordingBatcher:
+        def __init__(self, label):
+            self.label = label
+
+        async def stop(self):
+            order.append(self.label)
+
+        def buffered_count(self):
+            return 0
+
+    async def _notify(reason="restart"):
+        order.append("notify")
+
+    async def _close_all(code=1001, reason="server restarting"):
+        order.append("close_all_start")
+        await asyncio.sleep(0.3)  # a parked peer spending its budget
+        order.append("close_all_end")
+
+    monkeypatch.setattr(main.st, "_shutting_down", False)
+    monkeypatch.setattr(main.st, "_scheduler_task", None)
+    monkeypatch.setattr(main.st, "_config_watcher_task", None)
+    monkeypatch.setattr(main.db, "write_batcher", _RecordingBatcher("write_stop"))
+    monkeypatch.setattr(sch, "broadcast_batcher", _RecordingBatcher("broadcast_stop"))
+    monkeypatch.setattr(main.ws_mgr, "shutdown_notify", _notify)
+    monkeypatch.setattr(main.ws_mgr, "close_all", _close_all)
+
+    asyncio.run(main._shutdown())
+
+    assert order == [
+        "notify", "write_stop", "broadcast_stop", "close_all_start", "close_all_end",
+    ], order
+    assert main.db._write_conn is None, "db.close was skipped after the WS close"
+
+
+def test_shutdown_closes_the_db_even_when_close_all_raises(fresh_db, monkeypatch):
+    """The WS close is a best-effort step; a raise must not skip the DB close."""
+    import backend.main as main
+
+    async def _close_all(code=1001, reason="server restarting"):
+        raise RuntimeError("close_all failed")
+
+    monkeypatch.setattr(main.st, "_shutting_down", False)
+    monkeypatch.setattr(main.st, "_scheduler_task", None)
+    monkeypatch.setattr(main.st, "_config_watcher_task", None)
+    monkeypatch.setattr(main.db, "write_batcher", None)
+    monkeypatch.setattr(sch, "broadcast_batcher", None)
+    monkeypatch.setattr(main.ws_mgr, "close_all", _close_all)
+
+    asyncio.run(main._shutdown())  # must not raise
+    assert main.db._write_conn is None
+
+
 def test_final_flush_webhook_uses_the_open_client_during_shutdown(fresh_db, monkeypatch):
     """A2-6: ``_shutting_down`` must refuse only CREATING an HTTP client.
 

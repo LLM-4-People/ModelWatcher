@@ -2,9 +2,10 @@
 // independently, persists to localStorage, and provides the shared fetch
 // functions (_fetchForRange, _fetchHealthForRange) with a race-guard counter.
 import { state, LS } from './state.js';
-import { logError, logTag, isMobileViewport, _localDateISO } from './utils.js';
+import { logError, logTag, esc, isMobileViewport, _localDateISO } from './utils.js';
 import { fetchChartData } from './api.js';
-import { _transformModalBuckets, _calculateBuckets, initChart, updateChartView } from './chart.js';
+import { emptyChartText, emptyChartState, NO_RECORDS_TEXT } from './format.js';
+import { _transformModalBuckets, _calculateBuckets, initChart, updateChartView, setChartPlaceholder } from './chart.js';
 import { closeDatePicker } from './datepicker.js';
 
 let _fetchSeq = 0;
@@ -18,12 +19,21 @@ let _timeRange = null;
 let _healthBuckets = null;
 let _openModelKey = null;
 let _inflightFetches = 0;
+// History request lifecycle for the open model. The empty note may only claim
+// "no records" after a completed successful response; 'failed' is reported as a
+// failure with a retry, never as an empty model.
+let _histStatus = 'idle';
 
 let _histFetchFn = null;
+let _histWindowResetFn = null;
 let _modalBucketsFn = null;
 let _modalInfoHTMLFn = null;
 
 export function setHistFetchFn(fn) { _histFetchFn = fn; }
+// The history owner registers the one "a new window starts" reset here. The
+// range module owns what a window IS, so it also owns when every cache built
+// under the previous one stops being usable.
+export function setHistWindowResetFn(fn) { _histWindowResetFn = fn; }
 export function setModalBucketsFn(fn) { _modalBucketsFn = fn; }
 export function setModalInfoHTMLFn(fn) { _modalInfoHTMLFn = fn; }
 export function setOpenModelKey(key) { _openModelKey = key; }
@@ -34,6 +44,9 @@ export function getHistUntil() { return _histUntil; }
 export function getChartSince() { return _chartSince; }
 export function getChartUntil() { return _chartUntil; }
 export function getTimeRange() { return _timeRange; }
+// The history fetch owner reports its lifecycle here, so the note cannot be
+// painted before the request settles (the modal's deferred slot renders first).
+export function setHistFetchStatus(status) { _histStatus = status; }
 
 // Initial chart/history ranges come from the backend's resolved map
 // (app.yaml time_range defaults -> /api/config time_range_defaults), so a
@@ -84,9 +97,12 @@ function _syncRangeLoading() {
   });
 }
 
+// Range eligibility has exactly one owner: the server's list for this model
+// (`available_ranges` for the chart, `history_ranges` for the table). `max` is a
+// selectable key like any other - the server omits it when the model has nothing
+// to plot - so it must never be admitted on the client's own authority.
 export function _isRangeEligible(r, availableRanges) {
-  if (r.key === 'max') return true;
-  return availableRanges.includes(r.key);
+  return Array.isArray(availableRanges) && availableRanges.includes(r.key);
 }
 
 // History eligibility comes from its own server list. A 4h window holding one
@@ -110,6 +126,16 @@ export function _rangeSinceUntil(rangeKey) {
   return [(Date.now() / 1000) - range.seconds, null];
 }
 
+// The identity of the history window a cached page was fetched under: the
+// resolved range key plus the absolute since/until pair that request carried.
+// The sort is a separate axis (a sort change refetches inside the same window)
+// and a timestamp is not an identity (two windows can start at the same
+// instant). `modal-history.js` tags both cached tabs with this value and
+// compares it again at read time, so the tag's shape has exactly one owner here.
+export function histWindowTag(since = _histSince, until = _histUntil) {
+  return JSON.stringify([_histRangeKey ?? null, since ?? null, until ?? null]);
+}
+
 export function _rangeLabel(since, until) {
   if (since == null && until == null) return 'All time';
   const fmt = (epoch) => {
@@ -119,6 +145,16 @@ export function _rangeLabel(since, until) {
   const from = since != null ? fmt(since) : '\u2212';
   const to = until != null ? fmt(until) : 'now';
   return `${from} \u2192 ${to}`;
+}
+
+// Shown when the model's server list offers no selectable preset. "All time"
+// would claim a window the table never selected; this says exactly what the pill
+// row shows (no preset, only the calendar).
+export const NO_RANGE_TEXT = 'No selectable range';
+
+function _histRangeText() {
+  if (_histRangeKey == null) return NO_RANGE_TEXT;
+  return _rangeLabel(_histSince, _histUntil);
 }
 
 // One pure rule for "the selected window does not reach the model's first
@@ -138,7 +174,7 @@ export function _histWindowNotice(dataStartEpoch, histSince) {
 function _renderHistWindowNotice() {
   const el = document.getElementById('hist-window-notice');
   if (!el) return;
-  const dataStart = state.metrics[_openModelKey]?.data_start_epoch;
+  const dataStart = state.metrics?.[_openModelKey]?.data_start_epoch;
   const notice = _histWindowNotice(dataStart, _histSince);
   if (!notice) {
     el.hidden = true;
@@ -151,38 +187,78 @@ function _renderHistWindowNotice() {
   if (btn) btn.addEventListener('click', () => _applyHistRange(notice.rangeKey));
 }
 
-// A bounded window can legitimately hold zero rows without older data existing
-// outside it (a gap between runs). In that case the notice never fires and the
-// table rendered as an unexplained blank; this is the one remaining signal.
-// `_histSince == null` is the all-time window, where zero rows means retention
-// dropped everything: "no records in this window" would wrongly imply the data
-// exists elsewhere. The notice is the better explanation, so this line yields
-// to it.
+// The history table's empty note. One owner for the wording, derived from the
+// request lifecycle (a failed fetch is not an empty model), the retained-row
+// fact, and the selected window. The client cannot tell "never tested" from
+// "every row was pruned" - both leave `data_start_epoch` null - so that
+// sentence is true for both. A failure offers the same fetch owner again.
+function _histEmptyNote(count) {
+  if (_histStatus === 'failed') return { text: 'Could not load history.', retry: true };
+  if (_histStatus !== 'done' || count > 0) return null;
+  const dataStart = state.metrics?.[_openModelKey]?.data_start_epoch;
+  if (_histWindowNotice(dataStart, _histSince)) return null;
+  if (_histSince == null) return { text: NO_RECORDS_TEXT, retry: false };
+  return { text: 'No records in this window.', retry: false };
+}
+
 function _renderHistEmptyNote(count) {
   const el = document.getElementById('hist-empty-note');
   if (!el) return;
-  const dataStart = state.metrics[_openModelKey]?.data_start_epoch;
-  const show = count === 0 && !_histWindowNotice(dataStart, _histSince);
-  el.hidden = !show;
-  el.textContent = show
-    ? (_histSince == null ? 'No history was retained for this model.' : 'No records in this window.')
-    : '';
+  const note = _histEmptyNote(count);
+  if (!note) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  el.hidden = false;
+  el.textContent = note.text;
+  if (!note.retry) return;
+  el.innerHTML = `<span>${esc(note.text)}</span><button type="button" class="chart-view-pill hist-retry">Retry</button>`;
+  const btn = el.querySelector('.hist-retry');
+  if (btn) btn.addEventListener('click', () => { if (_histFetchFn) _histFetchFn(_openModelKey); });
+}
+
+// The modal chart's resolved no-series state. The facts come from data the page
+// already holds: `data_start_epoch` (retained rows exist), the registry archive
+// flag, and whether the request was bounded or failed. A failed fetch offers the
+// caller's own fetch owner again; it is never reported as "no data".
+function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew }) {
+  if (_openModelKey !== modelId) return;
+  const entry = state._modelMap?.[modelId];
+  const data = state.metrics?.[modelId] || {};
+  const facts = {
+    failed: !!failed,
+    archived: !!entry?.archived,
+    hasData: data.data_start_epoch != null,
+    windowEmpty: since != null || until != null,
+    tooFew: !!tooFew,
+  };
+  const text = emptyChartText(facts);
+  const phState = emptyChartState(facts);
+  if (!failed) { setChartPlaceholder('modal-chart', esc(text), { phState }); return; }
+  const ph = setChartPlaceholder(
+    'modal-chart',
+    `<span>${esc(text)}</span><button type="button" class="chart-view-pill chart-retry">Retry</button>`,
+    { interactive: true, phState },
+  );
+  const btn = ph ? ph.querySelector('.chart-retry') : null;
+  if (btn && typeof retry === 'function') btn.addEventListener('click', retry);
 }
 
 // The saved named preset -> eligible key. One owner for the chart and history
 // paths: the chart's order is largest eligible at or below the saved duration,
-// else the smallest eligible above it, else `max`. A saved key that no longer
-// exists (renamed range) resolves like a zero-duration one, i.e. the largest
-// eligible window. `max` is always eligible (all time).
+// else the smallest eligible above it, else `max`. `max` is a selectable key like
+// any other: it survives only while the server included it, because the server
+// omits it for a model with nothing to plot. Nothing eligible returns `null` -
+// the caller renders the "no selectable range" state instead of an unlabelled
+// All time.
 export function resolveRangeKey(savedKey, ranges, isEligible) {
-  // `max` is a semantic all-time key: it must survive even when this config's
-  // range list does not name it (the backend may add it later, or a user saved
-  // it under a build that offered it).
-  if (savedKey === 'max') return 'max';
+  const eligible = ranges.filter(r => isEligible(r));
+  if (!eligible.length) return null;
+  if (eligible.some(r => r.key === savedKey)) return savedKey;
   const savedR = ranges.find(r => r.key === savedKey);
-  if (savedR && isEligible(savedR)) return savedKey;
   const savedSec = savedR?.seconds || 0;
-  const candidates = ranges.filter(r => r.key !== 'max' && isEligible(r));
+  const candidates = eligible.filter(r => r.key !== 'max');
   const under = savedSec > 0
     ? candidates.filter(r => r.seconds <= savedSec).sort((a, b) => b.seconds - a.seconds)
     : [];
@@ -192,6 +268,20 @@ export function resolveRangeKey(savedKey, ranges, isEligible) {
   if (under.length > 0) return under[0].key;
   if (over.length > 0) return over[0].key;
   return 'max';
+}
+
+// The configured default is a preference, not a guarantee. An unset default
+// resolves like any unknown key (the largest eligible window); a configured one
+// the model cannot fill falls to the smallest eligible window, because a table
+// default should start narrow rather than jump to all time.
+export function resolveDefaultKey(preferred, ranges, isEligible) {
+  const configured = !!preferred && ranges.some(r => r.key === preferred);
+  if (!configured) return resolveRangeKey('', ranges, isEligible);
+  const r = ranges.find(x => x.key === preferred);
+  if (isEligible(r)) return preferred;
+  const candidates = ranges.filter(x => x.key !== 'max' && isEligible(x))
+    .sort((a, b) => a.seconds - b.seconds);
+  return candidates.length ? candidates[0].key : resolveRangeKey('', ranges, isEligible);
 }
 
 // Persist a resolved key only when it does not replace a preference the user
@@ -204,6 +294,7 @@ export function resolveRangeKey(savedKey, ranges, isEligible) {
 // fallback, so without a saved preference it is never adopted globally. A key
 // the configured list no longer names is a retired preset and may be replaced.
 function _persistResolvedKey(savedKey, rangeKey, ranges) {
+  if (rangeKey == null) return false;
   if (!savedKey) return rangeKey !== 'max';
   if (savedKey === rangeKey) return true;
   return !ranges.some(r => r.key === savedKey);
@@ -223,7 +314,7 @@ export function _updateHistRangeLabel(history) {
   _histDataStart = earliest;
   const label = document.getElementById('hist-range-label');
   if (label) {
-    label.textContent = _rangeLabel(_histSince, _histUntil);
+    label.textContent = _histRangeText();
     label.title = (_histSince == null && _histUntil == null && _histDataStart != null)
       ? `Earliest loaded record: ${new Date(_histDataStart * 1000).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}`
       : '';
@@ -233,10 +324,14 @@ export function _updateHistRangeLabel(history) {
 }
 
 export function _rangePillsHTML(ranges, activeKey, availableRanges, attrName, customLabel, showCustom = true, isEligible = _isRangeEligible) {
-  let html = ranges.map(r => {
-    const disabled = r.key !== 'max' && !isEligible(r, availableRanges);
-    const active = r.key === activeKey && !disabled;
-    if (disabled) return '';
+  const eligible = ranges.filter(r => isEligible(r, availableRanges));
+  // No eligible preset is a state of its own: say so instead of leaving a row
+  // that shows only the calendar under an "All time" label.
+  let html = eligible.length
+    ? ''
+    : `<span class="text-[10px] text-text-muted">${NO_RANGE_TEXT}</span>`;
+  html += eligible.map(r => {
+    const active = r.key === activeKey;
     return `<button type="button" class="chart-view-pill${active ? ' active' : ''}" data-${attrName}="${r.key}" aria-pressed="${active}">${r.label || r.key}</button>`;
   }).join('');
   if (showCustom) {
@@ -272,14 +367,17 @@ export function _lsSetOrRemove(key, value) {
 }
 
 export function _applyChartRange(rangeKey) {
-  if (!rangeKey) return;
+  // `null` is a real state (the model offers no selectable preset): the chart
+  // still fetches the all-time window, and no pill is active. `undefined` means
+  // the caller resolved nothing at all, which must not clear a selection.
+  if (rangeKey === undefined) return;
   if (rangeKey === _timeRange && rangeKey !== 'custom') return;
   _timeRange = rangeKey;
   const [since] = _rangeSinceUntil(rangeKey);
   _chartSince = since;
   _chartUntil = null;
   if (rangeKey !== 'custom') {
-    localStorage.setItem(LS.CHART_RANGE, rangeKey);
+    _lsSetOrRemove(LS.CHART_RANGE, rangeKey);
     localStorage.removeItem(LS.CHART_SINCE);
     localStorage.removeItem(LS.CHART_UNTIL);
   }
@@ -287,21 +385,32 @@ export function _applyChartRange(rangeKey) {
   _fetchForRange(_openModelKey, rangeKey);
 }
 
+// A window is a filter over EVERY cached history page, not only the tab that is
+// visible when it changes: the other tab's rows and its load-more cursor belong
+// to the previous window, and rendering or paginating them under the new label
+// is a data-truth defect. Both tabs are dropped here, symmetric with the
+// benchmark-bucket clear in _fetchForRange(); the active tab's fetch refills it.
+function _resetHistoryWindow() {
+  if (_histWindowResetFn) _histWindowResetFn();
+}
+
 export function _applyHistRange(rangeKey) {
   // Re-selecting a range must re-apply it: the old early return kept a stale
   // `since` pinned by the (former) data-extent write, so clicking "Max" could
-  // never clear it. Skip only when nothing would change.
-  if (!rangeKey) return;
+  // never clear it. Skip only when nothing would change. `null` is the "no
+  // selectable preset" state: an all-time fetch whose label says so.
+  if (rangeKey === undefined) return;
   const [since, until] = _rangeSinceUntil(rangeKey);
   if (rangeKey === _histRangeKey && since === _histSince && until === _histUntil) return;
   _histRangeKey = rangeKey;
-  localStorage.setItem(LS.HIST_RANGE, rangeKey);
+  _lsSetOrRemove(LS.HIST_RANGE, rangeKey);
   _histSince = since;
   _histUntil = until;
   _lsSetOrRemove(LS.HIST_SINCE, _histSince);
   _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
+  _resetHistoryWindow();
   const label = document.getElementById('hist-range-label');
-  if (label) { label.textContent = _rangeLabel(_histSince, _histUntil); label.title = ''; }
+  if (label) { label.textContent = _histRangeText(); label.title = ''; }
   _renderHistWindowNotice();
   _updatePillUI('hist-range', rangeKey);
   if (_histFetchFn) _histFetchFn(_openModelKey);
@@ -311,7 +420,11 @@ export function _applyCustomRange(since, until, target = 'chart') {
   const curS = target === 'history' ? _histSince : _chartSince;
   const curU = target === 'history' ? _histUntil : _chartUntil;
   const sinceSame = (since == null && curS == null) || (since != null && curS != null && _localDateISO(since) === _localDateISO(curS));
-  const untilSame = (until == null && curU == null) || (until != null && curU != null && Math.abs(until - curU) < 1);
+  // 1 ms, not 1 s: a legacy saved bound of 23:59:59.000 is one second short of
+  // the day, and a 1 s tolerance called it "unchanged", keeping the defect
+  // after the picker started sending the day's last instant (next midnight
+  // minus 1e-6). Re-applying the same window still matches exactly.
+  const untilSame = (until == null && curU == null) || (until != null && curU != null && Math.abs(until - curU) < 1e-3);
   if (sinceSame && untilSame && (target === 'history' || _timeRange === 'custom')) return;
   if (target === 'chart') {
     _chartSince = since;
@@ -330,15 +443,15 @@ export function _applyCustomRange(since, until, target = 'chart') {
     _histUntil = until;
     _lsSetOrRemove(LS.HIST_SINCE, since);
     _lsSetOrRemove(LS.HIST_UNTIL, until);
+    _resetHistoryWindow();
     const label = document.getElementById('hist-range-label');
-    if (label) label.textContent = _rangeLabel(_histSince, _histUntil);
+    if (label) label.textContent = _histRangeText();
     _updatePillUI('hist-range', 'custom');
     if (_histFetchFn) _histFetchFn(_openModelKey);
   }
 }
 
 export function _fetchForRange(modelId, rangeKey, view) {
-  if (state._backendDown) return;
   const requestedView = view || _selectedView();
   let since, until;
   if (rangeKey === 'custom') {
@@ -348,6 +461,15 @@ export function _fetchForRange(modelId, rangeKey, view) {
     [since, until] = _rangeSinceUntil(rangeKey);
   }
   _healthBuckets = null;
+  // A range is a window for EVERY view, so both bucket caches are invalidated
+  // together. The benchmark buckets live in modal.js (`_modalBuckets`, written
+  // only through setModalBucketsFn and cleared only on open/close) and the view
+  // pill treats a non-empty list as current, so a range change made while the
+  // Health view was selected left the old window's benchmark series to be
+  // repainted under the new pill. Clearing both here puts the pill's existing
+  // refetch branch back in charge; selecting a view without changing the range
+  // never reaches this function, so the same-window cache is still reused.
+  if (_modalBucketsFn) _modalBucketsFn([]);
 
   // Health is a separate dataset from a separate endpoint; asking for the health
   // view starts that fetch instead of starting a benchmark fetch that could
@@ -358,9 +480,27 @@ export function _fetchForRange(modelId, rangeKey, view) {
   }
 
   const seq = beginFetch();
+  const retry = () => _fetchForRange(modelId, _timeRange, requestedView);
+  const failed = () => {
+    if (_openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
+    _renderChartEmpty(modelId, { failed: true, since, until, retry });
+  };
+  // A down backend short-circuits before any request; that is not "no data".
+  if (state._backendDown) {
+    _renderChartEmpty(modelId, { failed: true, since, until, retry });
+    endFetch();
+    return;
+  }
   fetchChartData(modelId, since, _calculateBuckets(), 'modal', 'benchmark', requestedView, until).then(data => {
-    if (!data || _openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
+    if (_openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
+    if (!data) { _renderChartEmpty(modelId, { failed: true, since, until, retry }); return; }
     const buckets = _transformModalBuckets(data.buckets);
+    if (buckets.length < 2) {
+      // A completed response with nothing to plot is an empty state, never a
+      // permanent "Loading chart…". One bucket is data with no line to draw.
+      _renderChartEmpty(modelId, { failed: false, since, until, tooFew: buckets.length === 1 });
+      return;
+    }
     if (_modalBucketsFn) _modalBucketsFn(buckets);
     if (!updateChartView('modal-chart', buckets, true, requestedView, modelId)) initChart('modal-chart', buckets, true, requestedView, modelId, false);
     const infoEl = document.getElementById('modal-info');
@@ -368,20 +508,41 @@ export function _fetchForRange(modelId, rangeKey, view) {
       const entry = state._modelMap[modelId];
       if (entry) infoEl.innerHTML = _modalInfoHTMLFn(entry, state.metrics[modelId] || {});
     }
-  }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'RangeFetch'), e))
+  }).catch(e => { logError(logTag('Modal', '\u2190', 'Error', 'RangeFetch'), e); failed(); })
   .finally(endFetch);
 }
 
 export function _fetchHealthForRange(modelId, since, switchChart = true) {
   const until = _chartUntil;
   const seq = beginFetch();
+  const retry = () => _fetchHealthForRange(modelId, since, true);
+  if (state._backendDown) {
+    if (switchChart) _renderChartEmpty(modelId, { failed: true, since, until, retry });
+    endFetch();
+    return;
+  }
   fetchChartData(modelId, since, _calculateBuckets(), 'modal', 'health', 'health', until).then(data => {
-    if (!data || _openModelKey !== modelId || !isFetchCurrent(seq, 'health')) return;
+    if (_openModelKey !== modelId || !isFetchCurrent(seq, 'health')) return;
+    if (!data) {
+      if (switchChart) _renderChartEmpty(modelId, { failed: true, since, until, retry });
+      return;
+    }
     _healthBuckets = _transformModalBuckets(data.buckets);
+    if (_healthBuckets.length < 2) {
+      if (switchChart) {
+        _renderChartEmpty(modelId, { failed: false, since, until, tooFew: _healthBuckets.length === 1 });
+      }
+      return;
+    }
     if (switchChart) {
       if (!updateChartView('modal-chart', _healthBuckets, true, 'health', modelId)) initChart('modal-chart', _healthBuckets, true, 'health', modelId, false);
     }
-  }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'HealthFetch'), e))
+  }).catch(e => {
+    logError(logTag('Modal', '\u2190', 'Error', 'HealthFetch'), e);
+    if (switchChart && _openModelKey === modelId && isFetchCurrent(seq, 'health')) {
+      _renderChartEmpty(modelId, { failed: true, since, until, retry });
+    }
+  })
   .finally(endFetch);
 }
 
@@ -410,12 +571,17 @@ export function resetRangeState() {
   _histDataStart = null;
   _histRangeKey = null;
   _timeRange = null;
+  _histStatus = 'idle';
   // _fetchSeq is deliberately NOT reset: it is monotonic so that a response
   // from a previous open can never look current after close → reopen.
   _healthBuckets = null;
 }
 
 export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultHistRange) {
+  // A new open never inherits the previous model's request outcome; the slot
+  // may not exist yet, so the note must stay silent until this open's fetch
+  // reports back.
+  _histStatus = 'idle';
   if (!Array.isArray(ranges) || ranges.length === 0) {
     // /api/config has not arrived, so no key can be resolved against the
     // configured list. Resolving anyway wrote `max` over the saved chart and
@@ -479,21 +645,15 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
     _histSince = savedHistSince ? Number(savedHistSince) : null;
     _histUntil = savedHistUntil ? Number(savedHistUntil) : null;
   } else {
-    let histRange = defaultHistRange;
-    if (!histRange || !ranges.some(r => r.key === histRange)) {
-      // A configured range list without a resolvable default is a config bug,
-      // not a reason to persist the string "null": resolve like an unset key.
-      histRange = resolveRangeKey('', ranges, isHistEligible);
-    }
-    const histR = ranges.find(r => r.key === histRange);
-    if (histR && !isHistEligible(histR)) {
-      const candidates = ranges.filter(r => isHistEligible(r) && r.key !== 'max').sort((a, b) => a.seconds - b.seconds);
-      histRange = candidates.length > 0 ? candidates[0].key : 'max';
-    }
+    // The configured default is resolved against this model's server list by
+    // the one default owner: an unset/unknown default becomes the largest
+    // eligible window, a configured one the model cannot fill becomes the
+    // smallest eligible window, and nothing eligible is `null`.
+    const histRange = resolveDefaultKey(defaultHistRange, ranges, isHistEligible);
     _histRangeKey = histRange;
     [_histSince, _histUntil] = _rangeSinceUntil(histRange);
     if (_persistResolvedKey(null, histRange, ranges)) {
-      localStorage.setItem(LS.HIST_RANGE, histRange);
+      _lsSetOrRemove(LS.HIST_RANGE, histRange);
       _lsSetOrRemove(LS.HIST_SINCE, _histSince);
       _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
     }

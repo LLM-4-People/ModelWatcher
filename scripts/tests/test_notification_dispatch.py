@@ -50,6 +50,27 @@ def _blocked_push(monkeypatch):
     return started, release, calls
 
 
+@pytest.fixture(autouse=True)
+def fresh_push_pools(request, monkeypatch):
+    """Give every test its own pool holder.
+
+    ``shutdown()`` is terminal by contract, so a test that shuts the pools down
+    (the delivery/shutdown tests below) can no longer rely on the accidental
+    revival the next submission used to perform.
+
+    Tests marked ``real_push_pools`` deliberately drive the process-global
+    holder: the shared-state fixture in ``conftest.py`` owns restoring or
+    replacing a holder that one of them closes.
+    """
+    if request.node.get_closest_marker("real_push_pools"):
+        yield
+        return
+    pools = push_service._PushPools()
+    monkeypatch.setattr(push_service, "_push_pools", pools)
+    yield
+    pools.shutdown()
+
+
 @pytest.fixture
 def notif_env(fresh_db, monkeypatch):
     """One isolated notification world: fake WS, no webhooks, no history."""
@@ -190,7 +211,129 @@ def test_run_test_does_not_hold_the_gates_for_push_delivery(notif_env, monkeypat
     assert len(calls) == 1
 
 
+# ── Notification dispatch makes no blocking read on the loop ───────────────
+
+
+def test_status_notification_does_not_read_subscribers_on_the_loop(
+        notif_env, monkeypatch):
+    """The INFO line's ``push_subs=`` count was a blocking SQLite read.
+
+    The count existed only for one log field, and a cold subscriber cache turned
+    it into a 51 ms file read on the scheduler loop. The fan-out re-reads the
+    same snapshot on its dispatch thread and logs sent/skipped/failed there, so
+    the loop must make no such call at all.
+    """
+    from backend import db_push
+
+    loop_thread = threading.main_thread()
+    calls = []
+
+    def all_push_subs():
+        calls.append(threading.current_thread().name)
+        if threading.current_thread() is loop_thread:
+            raise AssertionError("all_push_subs ran on the event-loop thread")
+        return []
+
+    monkeypatch.setattr(db_push, "all_push_subs", all_push_subs)
+    monkeypatch.setattr(push_service, "push_available", True)
+    monkeypatch.setattr(push_service, "vapid_private", "test-key")
+    monkeypatch.setattr(st, "webpush", lambda *a, **k: True, raising=False)
+    push_service.invalidate_push_subs_cache()
+    key = "Notify::loop"
+    st.model_cache[key] = make_cache_entry(status="error")
+
+    async def scenario():
+        await asyncio.wait_for(notifications.notify_status_change(key, "offline"), 5)
+        await _drain_background_tasks()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        st.model_cache.pop(key, None)
+
+    assert [entry["event_type"] for entry in notifications._notif_history] == ["offline"], (
+        "the notification never reached the history channel")
+    assert calls, "the push fan-out never read the subscriber snapshot"
+    assert set(calls) == {calls[0]} and calls[0] != loop_thread.name, (
+        f"the subscriber snapshot was read on the loop: {calls}")
+
+
 # ── A pool rebuild retires, never cancels, live work ──────────────────────
+
+
+def test_push_pool_shutdown_is_terminal(monkeypatch):
+    """A submission after shutdown must raise, not revive the holder.
+
+    ``shutdown_push_executor`` is the only intentional cancel path, and the
+    holder rebuilt a pool whenever the slot was empty - so any late submit
+    silently restarted a non-daemon pool after the process began shutting down.
+    """
+    pools = push_service._PushPools()
+    reload_config()
+    assert pools.submit(lambda: "ok").result() == "ok"
+
+    pools.shutdown()
+    assert pools._pools["delivery"][0] is None
+    with pytest.raises(RuntimeError, match="push pools are shut down"):
+        pools.submit(lambda: "ok")
+    assert pools._pools["delivery"][0] is None, "the late submit recreated the pool"
+
+    pools.shutdown()  # idempotent: a second shutdown is a no-op
+
+
+@pytest.mark.real_push_pools
+def test_the_process_global_push_pool_can_be_closed():
+    """Close the real module-global holder, exactly like ``main._shutdown``."""
+    push_service.shutdown_push_executor()
+    assert push_service._push_pools._closed is True
+
+
+REGISTRY_PROBE = "R12::isolation-probe"
+REGISTRY_MUTATED_NAME = "__r12_registry_restore_probe__"
+
+
+def test_the_shared_state_fixture_sees_a_registry_mutation():
+    """First half of the registry-isolation pair; the next test asserts its absence.
+
+    ``test_db_integrity.py`` appends probe models to the process registry and
+    the old fixture restored only the caches, so the entry survived into the
+    next module. Here the append and an entry-content rewrite must be undone
+    before the partner test runs.
+    """
+    from backend import state as st
+
+    reload_config()
+    st.model_registry.append(
+        {"id": REGISTRY_PROBE, "provider": "R12", "model_id": "isolation-probe",
+         "name": REGISTRY_MUTATED_NAME})
+    st.model_registry[0]["name"] = REGISTRY_MUTATED_NAME
+    assert any(entry["id"] == REGISTRY_PROBE for entry in st.model_registry)
+
+
+def test_the_shared_state_fixture_restored_the_registry():
+    """Second half: membership and entry content are back to the pre-test snapshot."""
+    from backend import state as st
+
+    leaked = [entry["id"] for entry in st.model_registry if entry["id"] == REGISTRY_PROBE]
+    mutated = [entry["id"] for entry in st.model_registry
+               if entry.get("name") == REGISTRY_MUTATED_NAME]
+    assert not leaked and not mutated, (
+        "the registry leaked between tests "
+        f"(appended={leaked}, rewritten={mutated}); restore membership and "
+        "entry content around every test")
+
+
+@pytest.mark.real_push_pools
+def test_a_later_test_starts_with_a_usable_push_pool():
+    """The isolation fixture must replace the closed process-global holder.
+
+    Fails without it: ``_push_pools`` is still the terminal holder the previous
+    test closed, so every submit raises ``push pools are shut down``.
+    """
+    reload_config()
+    assert push_service._push_pools._closed is False, (
+        "a test inherited the terminal pool holder a shutdown closed")
+    assert push_service._push_pools.submit(lambda: "ok").result() == "ok"
 
 
 def test_concurrency_rebuild_does_not_cancel_a_live_fanout(monkeypatch, caplog):

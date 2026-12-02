@@ -13,7 +13,14 @@ We provide security fixes for the latest released version only. Older versions m
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
-Report vulnerabilities privately via [GitHub's private vulnerability reporting](https://github.com/LLM-4-People/ModelWatcher/security/advisories/new). This allows us to fix the issue before it becomes public knowledge.
+Send the report privately, using whichever channel below actually reaches the maintainers:
+
+1. **Email**: `hello@llm4people.dev`. This address is published in the repository's own commit history and its domain accepts mail, so it works regardless of any GitHub repository setting.
+2. **GitHub private vulnerability reporting**: the **Report a vulnerability** form at <https://github.com/LLM-4-People/ModelWatcher/security/advisories/new>, if the repository's Security tab offers it.
+
+GitHub only serves that form while the maintainer has private vulnerability reporting enabled (Settings -> Code security -> Private vulnerability reporting). **Maintainers: keep that setting enabled**, otherwise this document's GitHub channel silently disappears and email is the only private route.
+
+Either channel lets us fix the issue before it becomes public knowledge. Never include a working provider API key, a push endpoint, or another credential; describe where it came from instead.
 
 Include the following in your report:
 

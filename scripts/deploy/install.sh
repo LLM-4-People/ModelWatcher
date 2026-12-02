@@ -14,8 +14,57 @@ set -euo pipefail
 die() { printf 'install: ERROR: %s\n' "$*" >&2; exit 2; }
 say() { printf 'install: %s\n' "$*"; }
 
-: "${MW_UNIT:=modelwatcher-update}"
-: "${MW_UNIT_DIR:=/etc/systemd/system}"
+# A percent sign cannot be represented by either scheduler. systemd expands
+# specifiers in every value it interpolates (Environment=, WorkingDirectory=,
+# ExecStart=, Documentation=): %Q drops the variable and %n silently rewrites a
+# path, and `%%` is the literal escape for Environment= only, so escaping one
+# field would still leave the unit pointing somewhere else. cron treats an
+# unescaped % as a newline/stdin boundary even inside quotes. Both branches call
+# this one predicate, so a value added to either interpolation list cannot skip
+# the guard.
+refuse_percent() {
+  local scheduler=$1 value=$2 hint=${3:-}
+  case "$value" in
+    *%*) die "$scheduler mode cannot represent a percent sign in '$value'${hint:+ ($hint)}" ;;
+  esac
+}
+
+# One owner for the unit paths, for both modes. The systemd uninstall branch is
+# a root `rm -f`, so an unsanitised environment value is the only way a name can
+# reach a file outside MW_UNIT_DIR: `..`, an absolute path, or any `/` component.
+# The install path always refused those; this guard runs once, before either
+# mode branches, so uninstall cannot route around it. A leading `-` is refused
+# too, because systemctl reads it as an option rather than a unit name. The
+# joined pair is then re-checked against the resolved directory, so containment
+# is decided by the path (realpath), never by a string prefix.
+resolve_unit_paths() {
+  local name=$MW_UNIT dir path resolved
+  case "$name" in
+    -*) die "MW_UNIT must not start with '-': '$name'" ;;
+    ''|*[!A-Za-z0-9_.@-]*) die "MW_UNIT must be a plain unit name (letters, digits, '.', '_', '@', '-'): '$name'" ;;
+  esac
+  case "$MW_UNIT_DIR" in
+    /*) ;;
+    *) die "MW_UNIT_DIR must be an absolute path: '$MW_UNIT_DIR'" ;;
+  esac
+  dir="$(realpath -m -- "$MW_UNIT_DIR")" || die "cannot resolve MW_UNIT_DIR: '$MW_UNIT_DIR'"
+  MW_UNIT_DIR=$dir
+  for path in "$dir/$name.service" "$dir/$name.timer"; do
+    resolved="$(realpath -m -- "$path")" || die "cannot resolve the unit path: '$path'"
+    [ "$(dirname -- "$resolved")" = "$dir" ] \
+      || die "MW_UNIT resolves outside MW_UNIT_DIR: '$name' -> '$resolved'"
+  done
+}
+
+# An unset variable takes the default; an explicitly empty one does not. `${X:=v}`
+# substitutes for both "unset" and "set but empty", which made the empty-name
+# branch in resolve_unit_paths unreachable: `MW_UNIT= ./install.sh --uninstall`
+# silently removed the default unit pair instead of refusing. `${X=v}` keeps the
+# default for an unset variable only, so an empty value reaches the guard (for
+# MW_UNIT) or the absolute-path rule (for MW_UNIT_DIR) and exits 2 before any
+# `rm`/`systemctl`.
+: "${MW_UNIT=modelwatcher-update}"
+: "${MW_UNIT_DIR=/etc/systemd/system}"
 MW_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MW_COMPOSE_FILE=""
 MW_PROJECT=""
@@ -94,6 +143,40 @@ render_cron_env() {
   printf '%s' "${parts[*]}"
 }
 
+# Write one unit file atomically: render into a private temporary in the same
+# directory (the rename must stay on one filesystem), then move it into place.
+# Writing the destination in place truncates the previous unit before the new
+# bytes arrive, so an interrupted install (SIGKILL, ENOSPC, quota) would leave
+# an empty or partial unit that the next boot loads. A failed temporary is
+# removed on every path.
+write_unit_file() {
+  local dest=$1 dir tmp
+  dir="$(dirname "$dest")"
+  tmp="$(mktemp "$dir/.$(basename "$dest").XXXXXX")" || return 1
+  if ! cat >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! { chmod 0644 "$tmp" && mv -f "$tmp" "$dest"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# Every value interpolated into the installed cron line, NUL-separated so an
+# embedded newline reaches the guard as part of its own value instead of
+# splitting the record. The environment values are derived from the one
+# assignment owner above, so a value added to the line cannot skip the guard;
+# cron_line_values() is the only list the newline/percent check reads.
+cron_line_values() {
+  local row
+  local -a values=("$MW_CRON_PATH" "$MW_UPDATE_SCRIPT" "$MW_LOG")
+  while IFS= read -r row; do
+    values+=("${row#*=}")
+  done < <(updater_env_assignments; updater_marker_assignments)
+  printf '%s\0' "${values[@]}"
+}
+
 # Run a preflight command as the deploying user with that user's HOME and
 # without any interactive credential prompt. systemd mode runs it through
 # `sudo -u` (and -H, because sudo keeps the caller's HOME); cron mode already
@@ -107,6 +190,145 @@ as_user() {
     timeout "$MW_PREFLIGHT_TIMEOUT" sudo -u "$MW_RUN_USER" -H env \
       GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true SSH_ASKPASS=/bin/true "$@"
   fi
+}
+
+# Render a git remote as a log-safe origin. A remote URL may embed a credential
+# (https://user:token@host/path) and may carry a query or fragment, so a fatal
+# message must never interpolate the raw value. This helper keeps only
+# scheme://host[:port] and never emits userinfo, query, or fragment; CR/LF are
+# flattened so one remote cannot forge log lines. It also accepts scp-style
+# [user@]host:path, bare local paths, and bracketed IPv6 literals.
+remote_origin() {
+  local value=$1 scheme rest host port
+  value=${value//$'\n'/}
+  value=${value//$'\r'/}
+  case "$value" in
+    *://*)
+      scheme=${value%%://*}
+      rest=${value#*://}
+      rest=${rest%%[/?#]*}       # authority only: drop path, query, fragment
+      rest=${rest##*@}           # drop userinfo before splitting the port
+      host=$rest
+      port=""
+      case "$rest" in
+        \[*\]:*)
+          host=${rest%:*}
+          port=${rest##*:}
+          ;;
+        \[*\])
+          ;;
+        *:*:*)
+          # An unbracketed IPv6 literal cannot carry a port; keep it whole.
+          ;;
+        *:*)
+          host=${rest%%:*}
+          port=${rest##*:}
+          ;;
+      esac
+      case "$port" in
+        ''|*[!0-9]*) printf '%s://%s\n' "$scheme" "$host" ;;
+        *) printf '%s://%s:%s\n' "$scheme" "$host" "$port" ;;
+      esac
+      ;;
+    /*|./*|../*)
+      # A bare local path carries no userinfo, query, or fragment.
+      printf '%s\n' "$value"
+      ;;
+    *@*:*)
+      host=${value#*@}
+      # A bracketed IPv6 host keeps its brackets through the closing ']'; the
+      # first colon belongs to the address, not to the scp path separator.
+      case "$host" in
+        \[*\]:*) printf '%s\n' "${host%%]:*}]" ;;
+        \[*\])   printf '%s\n' "$host" ;;
+        *)       printf '%s\n' "${host%%:*}" ;;
+      esac
+      ;;
+    *:*)
+      printf '%s\n' "${value%%:*}"
+      ;;
+    *)
+      printf '%s\n' "$value"
+      ;;
+  esac
+}
+
+# Report every env_file path Compose resolves for the project. Discovery is
+# Compose's job, not a YAML parser's: `compose config` inlines env-file contents
+# into `environment` and drops the key, so `--no-env-resolution` is what keeps
+# the declared files, normalized to the resolved `- path:` form with Compose's
+# own ${VAR} interpolation and relative-path base. The flag exists in Compose
+# >= 2.24; an older binary cannot answer, and skipping the mode check would
+# silently leave a secrets file readable, so that case dies instead.
+#
+# The load runs in the current shell, never inside a command or process
+# substitution: a `die` in a subshell would only end that subshell and the
+# preflight would continue as if nothing had been checked.
+env_file_listing=""
+
+load_compose_env_files() {
+  local first
+  if ! env_file_listing="$(as_user "${compose[@]}" config --no-env-resolution 2>&1)"; then
+    first=${env_file_listing%%$'\n'*}
+    first=${first:0:200}
+    case "$env_file_listing" in
+      *no-env-resolution*|*"unknown flag"*|*"unknown option"*|*"Unknown flag"*)
+        die "the installer needs Docker Compose >= 2.24 to report env_file paths ('docker compose config --no-env-resolution' is unsupported); upgrade Docker Compose and re-run"
+        ;;
+      *)
+        die "cannot report env_file paths with 'docker compose config --no-env-resolution' (Docker Compose >= 2.24 required): $first"
+        ;;
+    esac
+  fi
+}
+
+# Print the resolved env_file paths from the Compose-normalized listing, one per
+# line. Compose emits `- path: VALUE` items (optionally followed by `required:`);
+# a plain `- VALUE` item is accepted for older normalizations, and an inline
+# scalar is accepted defensively. Only `env_file:` blocks are read, so a
+# `develop.watch[].path` or a volume `source:` can never be mistaken for a
+# secret file.
+compose_env_paths() {
+  printf '%s\n' "$env_file_listing" | awk '
+    function indent(s) { match(s, /^ */); return RLENGTH }
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    # Compose writes a literal "$" in a path as "$$" in its config output so the
+    # value can round-trip through interpolation. Undo that escaping here, at
+    # the one adapter that interprets the Compose presentation, so every
+    # consumer receives a real filesystem path instead of a serialization
+    # artifact that a later existence test would silently skip.
+    function emit(v) { v = trim(v); gsub(/\$\$/, "$", v); if (v != "") print v }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      text = trim(line)
+      if (text == "") next
+      if (in_env) {
+        if (indent(line) > env_indent) {
+          if (text ~ /^- /) {
+            value = text
+            sub(/^- /, "", value)
+            if (value ~ /^path:[ \t]/) sub(/^path:[ \t]+/, "", value)
+            else if (value ~ /^path:[ \t]*$/) next
+            emit(value)
+          }
+          next
+        }
+        in_env = 0
+      }
+      if (text ~ /^env_file:[ \t]*$/) {
+        in_env = 1
+        env_indent = indent(line)
+        next
+      }
+      if (text ~ /^env_file:[ \t]+/) {
+        value = text
+        sub(/^env_file:[ \t]+/, "", value)
+        if (value != "[]") emit(value)
+        next
+      }
+    }
+  '
 }
 
 MW_CRON_BEGIN="# >>> modelwatcher-update >>>"
@@ -282,6 +504,10 @@ case "$MW_SCHEDULE" in
   *) die "--schedule must be systemd or cron" ;;
 esac
 
+# Before either mode branches: cron's uninstall and systemd's uninstall both
+# reach this point, and the systemd one deletes as root.
+resolve_unit_paths
+
 if [ "$MW_SCHEDULE" = "cron" ]; then
   # The point of cron mode is the invoking user's own crontab; root would write
   # root's, and a later `--user` switch would need the sudo this mode removes.
@@ -351,13 +577,11 @@ fi
 if [[ "$MW_INTERVAL" =~ ^0+([smhdw]|min|sec|hr|day|week)?$ ]]; then
   die "--interval must be positive"
 fi
-if [ "$MW_SCHEDULE" = "systemd" ]; then
-  case "$MW_UNIT" in */*|*[[:space:]]*|"") die "--unit must be a plain unit name" ;; esac
-fi
 # A newline would split the cron line and a systemd Environment= value. A double
 # quote would end the unit's quoted value; cron single-quotes it safely.
 for value in "$MW_REPO" "$MW_COMPOSE_FILE" "$MW_PROJECT" "$MW_SERVICE" "$MW_BRANCH" \
-             "$MW_HEALTH_URL" "$MW_RUN_USER" "$MW_INTERVAL" "$MW_LOG"; do
+             "$MW_HEALTH_URL" "$MW_RUN_USER" "$MW_INTERVAL" "$MW_LOG" \
+             "$MW_MODE" "$MW_REQUIRE_CI" "$MW_GITHUB_REPO"; do
   case "$value" in
     *$'\n'*) die "paths and names must not contain a newline" ;;
   esac
@@ -368,6 +592,7 @@ if [ "$MW_SCHEDULE" = "systemd" ]; then
     case "$value" in
       *'"'*) die "paths and names must not contain a double quote or newline" ;;
     esac
+    refuse_percent systemd "$value" "remove the '%', or use --schedule cron"
   done
 else
   cron_user="$(id -un)"
@@ -378,14 +603,16 @@ else
     MW_RUN_USER="$cron_user"
   fi
   # crontab turns an unescaped % into a newline (and feeds the remainder to the
-  # command as stdin) even inside quotes. Refuse rather than silently truncate.
-  for value in "$MW_REPO" "$MW_COMPOSE_FILE" "$MW_PROJECT" "$MW_SERVICE" \
-               "$MW_BRANCH" "$MW_HEALTH_URL" "$MW_LOG" "$MW_LOCK_FILE" "$MW_STATE_FILE"; do
-    case "$value" in
-      *%*) die "cron mode cannot represent a percent sign in '$value'" ;;
-    esac
-  done
+  # command as stdin) even inside quotes, and a literal newline splits the line.
+  # Check every value the installed line interpolates through one predicate, so
+  # a value added to cron_line_values() cannot skip the guard.
   MW_LOG="$(readlink -m "$MW_LOG")"
+  while IFS= read -r -d '' value; do
+    refuse_percent cron "$value"
+    case "$value" in
+      *$'\n'*) die "cron mode cannot represent a newline in '$value'" ;;
+    esac
+  done < <(cron_line_values)
   mkdir -p "$(dirname "$MW_LOG")" || die "could not create the log directory: $(dirname "$MW_LOG")"
   [ ! -d "$MW_LOG" ] || die "--log must name a file, not a directory: $MW_LOG"
   [ -w "$(dirname "$MW_LOG")" ] || die "log directory is not writable: $(dirname "$MW_LOG")"
@@ -447,12 +674,22 @@ fi
 # often created root-only by the first `sudo docker compose up`; the scheduled
 # job runs as the deploying user, so make that one file readable by its owner.
 # Cron mode has no sudo to repair it, so it refuses with the remedy instead.
+# A symlinked .env is refused before the readability test: `chown`/`chmod`
+# dereference, so repairing through a link would hand its target (which may be
+# any root-owned file) to the deploying user. Refusing is the guard; resolving
+# the link is exactly the operation that must not happen.
 top_env="$(dirname "$MW_COMPOSE_FILE")/.env"
+if [ -L "$top_env" ]; then
+  die "$top_env is a symlink; refusing to change the ownership or mode of its target (replace it with a regular file)"
+fi
 if [ -e "$top_env" ] && ! as_user test -r "$top_env"; then
   if [ "$MW_SCHEDULE" = "cron" ]; then
     die "$top_env is not readable by $MW_RUN_USER and cron mode cannot chown it; make it readable (for example: sudo chown $MW_RUN_USER $top_env && chmod 600 $top_env)"
   fi
-  chown "$MW_RUN_USER:$MW_RUN_USER" "$top_env" || die "could not chown $top_env"
+  # Owner only: the file is mode 600, so no group access is needed, and the
+  # account's primary group need not be named after the user (nobody/nogroup,
+  # LDAP/AD, a shared users group) - the same model the unit's missing Group=.
+  chown "$MW_RUN_USER" "$top_env" || die "could not chown $top_env"
   chmod 600 "$top_env" || die "could not chmod $top_env"
   say "made $top_env readable by $MW_RUN_USER (was root-only)"
 fi
@@ -476,14 +713,44 @@ fi
 # the user's HOME and disables credential prompts through as_user().
 as_user docker info >/dev/null || die "$MW_RUN_USER cannot use the Docker daemon"
 as_user "${compose[@]}" config --quiet || die "compose file does not resolve"
+# Provider keys live in the compose env_file in either mode: image mode mounts
+# the published image, and a build-mode compose may still read a secrets file
+# into the container's environment. The name is not fixed (the shipped compose
+# uses .env; a staged deployment may use .env.modelwatcher), so Compose resolves
+# the paths (load_compose_env_files) instead of a YAML guess, and an unsupported
+# Compose fails closed. A group/other-readable file exposes every key to every
+# local user, so refuse it here with the one-line remedy. No env_file means
+# nothing to check; a declared path that does not exist is skipped (Compose
+# reports it when it loads the service).
+load_compose_env_files
+while IFS= read -r env_path; do
+  [ -n "$env_path" ] || continue
+  case "$env_path" in
+    \"*\") env_path=${env_path:1:${#env_path}-2} ;;
+    \'*\') env_path=${env_path:1:${#env_path}-2} ;;
+  esac
+  case "$env_path" in
+    /*) ;;
+    *) env_path="$(dirname "$MW_COMPOSE_FILE")/$env_path" ;;
+  esac
+  [ -e "$env_path" ] || continue
+  env_mode="$(stat -c '%a' "$env_path" 2>/dev/null || true)"
+  case "$env_mode" in
+    ''|*[!0-7]*) die "cannot read the mode of env_file $env_path (declared by $MW_COMPOSE_FILE)" ;;
+  esac
+  env_perms="${env_mode: -3}"
+  if [ "${env_perms:1:1}" != "0" ] || [ "${env_perms:2:1}" != "0" ]; then
+    die "env_file $env_path (declared by $MW_COMPOSE_FILE) is mode $env_mode; it holds provider keys and must not be group/other-readable: chmod 0600 $env_path"
+  fi
+done < <(compose_env_paths)
 if [ "$MW_MODE" != "image" ]; then
   as_user git -C "$MW_REPO" rev-parse --verify HEAD >/dev/null || die "git checkout is not usable"
   if [ "$MW_BRANCH" != "-" ]; then
     if ! as_user git -C "$MW_REPO" ls-remote --exit-code origin "$MW_BRANCH" >/dev/null; then
       if [ "$MW_SCHEDULE" = "cron" ]; then
-        die "cannot read origin/$MW_BRANCH as $MW_RUN_USER within ${MW_PREFLIGHT_TIMEOUT}s (remote: ${origin_url:-origin}); make that git credential readable by the user and test with: git -C $MW_REPO ls-remote origin $MW_BRANCH"
+        die "cannot read origin/$MW_BRANCH as $MW_RUN_USER within ${MW_PREFLIGHT_TIMEOUT}s (remote: $(remote_origin "${origin_url:-origin}")); make that git credential readable by the user and test with: git -C $MW_REPO ls-remote origin $MW_BRANCH"
       fi
-      die "cannot read origin/$MW_BRANCH as $MW_RUN_USER within ${MW_PREFLIGHT_TIMEOUT}s (remote: ${origin_url:-origin}); make that git credential readable by the user and test with: sudo -u $MW_RUN_USER -H git -C $MW_REPO ls-remote origin $MW_BRANCH"
+      die "cannot read origin/$MW_BRANCH as $MW_RUN_USER within ${MW_PREFLIGHT_TIMEOUT}s (remote: $(remote_origin "${origin_url:-origin}")); make that git credential readable by the user and test with: sudo -u $MW_RUN_USER -H git -C $MW_REPO ls-remote origin $MW_BRANCH"
     fi
   fi
 fi
@@ -508,7 +775,12 @@ if [ "$MW_SCHEDULE" = "cron" ]; then
 else
   unit_dir="$MW_UNIT_DIR"
   unit_env="$(render_unit_env)"
-  cat > "$unit_dir/$MW_UNIT.service" <<EOF
+  # The unit names only User=; systemd then takes that account's primary group
+  # from the user database. Writing Group=$MW_RUN_USER would assume the primary
+  # group name equals the user name, which is false for many valid accounts
+  # (nobody/nogroup, LDAP/AD, a shared users group) and makes the unit fail to
+  # start with "group not found".
+  write_unit_file "$unit_dir/$MW_UNIT.service" <<EOF || die "could not write $unit_dir/$MW_UNIT.service"
 [Unit]
 Description=ModelWatcher auto-update ($MW_PROJECT/$MW_SERVICE)
 Documentation=file://$MW_REPO/docs/DEPLOYMENT.md
@@ -518,7 +790,6 @@ After=network-online.target docker.service
 [Service]
 Type=oneshot
 User=$MW_RUN_USER
-Group=$MW_RUN_USER
 SupplementaryGroups=docker
 WorkingDirectory=$MW_REPO
 $unit_env
@@ -530,7 +801,7 @@ IOSchedulingPriority=7
 UMask=0022
 EOF
 
-  cat > "$unit_dir/$MW_UNIT.timer" <<EOF
+  write_unit_file "$unit_dir/$MW_UNIT.timer" <<EOF || die "could not write $unit_dir/$MW_UNIT.timer"
 [Unit]
 Description=Run the ModelWatcher auto-update periodically
 
@@ -548,7 +819,6 @@ Unit=$MW_UNIT.service
 WantedBy=timers.target
 EOF
 
-  chmod 0644 "$unit_dir/$MW_UNIT.service" "$unit_dir/$MW_UNIT.timer"
   systemctl daemon-reload || die "systemctl daemon-reload failed"
   systemctl enable "$MW_UNIT.timer" || die "could not enable $MW_UNIT.timer"
   # Restart, not `enable --now`: on a reinstall the timer may already be active,
@@ -564,11 +834,11 @@ if [ "$MW_FIRST_RUN" = "1" ]; then
     mapfile -t env_rows < <(updater_env_assignments; updater_marker_assignments)
     if ! env PATH="$MW_CRON_PATH" "${env_rows[@]}" \
         "$MW_UPDATE_SCRIPT" 2>&1 | tee -a "$MW_LOG"; then
-      die "first update failed; the cron entry stays installed and will retry (log: $MW_LOG)"
+      die "first update failed; the cron entry stays installed and will retry (an image target that failed is backed off before the service is touched again; set MW_FORCE=1 to retry now; log: $MW_LOG)"
     fi
   elif ! systemctl start "$MW_UNIT.service"; then
     journalctl -u "$MW_UNIT.service" -n 60 --no-pager || true
-    die "first update failed; the timer stays enabled and will retry"
+    die "first update failed; the timer stays enabled and will retry (an image target that failed is backed off before the service is touched again; set MW_FORCE=1 to retry now)"
   else
     systemctl --no-pager --lines=20 status "$MW_UNIT.service" || true
   fi

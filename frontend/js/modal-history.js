@@ -3,10 +3,10 @@
 // use different column sets (BENCH_COLS vs HEALTH_COLS).
 import { esc, plainText, setHTML, logError, logTag, withPreservedFocus, _localDateISO } from './utils.js';
 import { LS } from './state.js';
-import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtTps, fmtTail, fmtBatching, fmtMsCompact, STATUS_TEXT, recordErrorText, degradedDescHTML, metricLabel } from './format.js';
+import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtTps, fmtTail, fmtBatching, fmtMsCompact, fmtClock, STATUS_TEXT, recordErrorText, degradedDescHTML, metricLabel } from './format.js';
 import { registerTip } from './tooltips.js';
 import { fetchHistory, HISTORY_PAGE_SIZE } from './api.js';
-import { _updateHistRangeLabel, getHistSince, getHistUntil, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
+import { _updateHistRangeLabel, getHistSince, getHistUntil, histWindowTag, setHistFetchStatus, setHistWindowResetFn, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
 
 let _sortCol = 'time';
 let _sortDir = 'desc';
@@ -14,6 +14,12 @@ let _sortDir = 'desc';
 // the requested sort without refetching, so the rows can still be in the server
 // order of the previous sort while the header claims time/desc.
 let _rowsSort = { benchmark: null, health: null };
+// The window each cached page (and its load-more cursor) was fetched under. The
+// tag is owned by the range module (`histWindowTag`: resolved range key plus the
+// absolute since/until pair), so "same window" cannot be re-derived here from a
+// label or a timestamp. A tab's payload is only usable while this matches the
+// current window; a range change resets both tags through the range owner.
+let _rowsWindow = { benchmark: null, health: null };
 let _benchmarkHistory = [];
 let _healthTableRows = null;
 let _hasMoreBenchmark = false;
@@ -105,7 +111,7 @@ export const BENCH_COLS = [
   {
     id: 'time', label: 'Time', sort: 'time', field: 'ts_epoch',
     tdCls: () => 'text-text-muted',
-    cell(h) { return h.timestamp ? new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'; },
+    cell(h) { return h.timestamp ? fmtClock(h.timestamp) : '--'; },
   },
   {
     id: 'ttft', metric: 'ttft', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
@@ -155,7 +161,7 @@ export const HEALTH_COLS = [
   {
     id: 'time', label: 'Time', sort: 'time', field: 'ts_epoch',
     tdCls: () => 'text-text-muted',
-    cell(h) { return h.timestamp ? new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'; },
+    cell(h) { return h.timestamp ? fmtClock(h.timestamp) : '--'; },
   },
   {
     id: 'ttft', metric: 'ttft', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
@@ -324,18 +330,29 @@ export function _accordionItems(history) {
     const rowKey = _rowKey(h);
     const expanded = hasDetail && _expandedRows.has(rowKey);
     const chevron = hasDetail ? `<svg class="w-3 h-3 text-text-faint transition-transform${expanded ? ' rotate-180' : ''}" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>` : '';
+    // Only a row with something to reveal is a control. A clean health success
+    // has no detail (`_HEALTH_ACC_DETAIL` is the benchmark tier-2 columns and
+    // the message is empty), and the old markup still emitted a focusable
+    // <button> with no data-acc-toggle, no aria-expanded and an always-hidden
+    // panel: a dead focus stop announced as a button. Without detail the row
+    // keeps the same layout as a plain element — no button semantics, no
+    // focus key, no tab stop.
+    const summaryTag = hasDetail ? 'button' : 'div';
+    const summaryAttrs = hasDetail
+      ? ` type="button" data-focus-key="row:acc:${esc(rowKey)}" data-acc-toggle data-acc-key="${esc(rowKey)}" aria-expanded="${expanded}"`
+      : '';
     return html + `
     <div class="acc-item ${borderCls}" data-acc-row>
-      <button class="w-full flex items-center justify-between px-2 py-2 text-left" data-focus-key="row:acc:${esc(rowKey)}"${hasDetail ? ` data-acc-toggle data-acc-key="${esc(rowKey)}" aria-expanded="${expanded}"` : ''}>
+      <${summaryTag}${summaryAttrs} class="w-full flex items-center justify-between px-2 py-2 text-left">
         <div class="grid items-center text-xs" style="${gridCols};flex:1;min-width:0">
           ${summaryCols}
         </div>
         ${chevron}
-      </button>
-      ${hasDetail ? `<div class="${expanded ? 'px-2 pb-2 text-[11px]' : 'hidden px-2 pb-2 text-[11px]'}" data-acc-detail>` : '<div class="hidden">'}
+      </${summaryTag}>
+      ${hasDetail ? `<div class="${expanded ? 'px-2 pb-2 text-[11px]' : 'hidden px-2 pb-2 text-[11px]'}" data-acc-detail>
         ${detailHTML ? `<div class="grid grid-cols-2 gap-x-4 gap-y-1">${detailHTML}</div>` : ''}
         ${msgHTML}
-      </div>
+      </div>` : ''}
     </div>`;
   }).join('');
 }
@@ -452,6 +469,11 @@ function _compareRows(field, mul) {
 // server placed last for THIS sort.
 export function _syncHistoryOrder(tab = _historyTab) {
   _showTier2();  // may reset a sort whose tier-2 column was just hidden
+  // A cached payload belongs to the window it was fetched under. The range owner
+  // invalidates both tabs on a range change, and this check is the reader's own
+  // proof: a payload from another window is a cache miss even when its sort
+  // happens to match, so it can never be rendered under the new label.
+  if (_rowsWindow[tab] !== histWindowTag()) return true;
   const wanted = _sortParam();
   if (_rowsSort[tab] === wanted) return false;
   const hasMore = tab === 'health' ? _hasMoreHealth : _hasMoreBenchmark;
@@ -481,6 +503,9 @@ export function _setHistoryTab(tab) {
   _sortDir = 'desc';
   _histSeq++;
   _loadingMore = false;
+  // The empty note describes the active tab's request. A cached tab renders its
+  // rows without a new request, so it must not inherit the other tab's failure.
+  setHistFetchStatus('idle');
 }
 export function getBenchmarkHistory() { return _benchmarkHistory; }
 export function getHealthTableRows() { return _healthTableRows; }
@@ -611,14 +636,33 @@ export function _fetchInitialHistory(modelId) {
   const seq = ++_histSeq;
   const gen = _openGen;
   const isHealth = _historyTab === 'health';
+  const tab = isHealth ? 'health' : 'benchmark';
   if (isHealth) _hasMoreHealth = false;
   else _hasMoreBenchmark = false;
   const testType = isHealth ? 'health' : 'benchmark';
   const sort = _sortParam();
+  // One capture for the request, its tag and any later comparison: the page is
+  // tagged with the exact window it asked for, not with whatever the range state
+  // happens to be when the response lands.
+  const since = getHistSince();
+  const until = getHistUntil();
+  const windowTag = histWindowTag(since, until);
   const nonDefaultSort = sort !== '-time';
   const limit = nonDefaultSort ? HISTORY_PAGE_SIZE * 4 : HISTORY_PAGE_SIZE;
-  fetchHistory(modelId, null, limit, testType, getHistSince(), getHistUntil(), sort).then(data => {
-    if (!data || _openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
+  // The note owner may only claim emptiness after this request settles; until
+  // then it says nothing. A failed/empty-ambiguous answer is reported as a
+  // failure with a retry, never as an empty model.
+  setHistFetchStatus('pending');
+  // The previous outcome (often a failure) must not stay on screen while the
+  // retry is in flight; the slot may not exist yet, which is a no-op.
+  _updateHistRangeLabel(_activeHistory());
+  fetchHistory(modelId, null, limit, testType, since, until, sort).then(data => {
+    if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
+    if (!data) {
+      setHistFetchStatus('failed');
+      _updateHistRangeLabel(_activeHistory());
+      return;
+    }
     if (isHealth) {
       _healthTableRows = data.history || [];
       _hasMoreHealth = data.has_more || false;
@@ -626,9 +670,24 @@ export function _fetchInitialHistory(modelId) {
       _benchmarkHistory = data.history || [];
       _hasMoreBenchmark = data.has_more || false;
     }
-    _rowsSort[isHealth ? 'health' : 'benchmark'] = sort;
+    _rowsSort[tab] = sort;
+    // Publish the window only with the rows it produced: the cursor these rows
+    // expose is a cursor for this exact request.
+    _rowsWindow[tab] = windowTag;
+    setHistFetchStatus('done');
     _renderSortedData(false);
-  }).catch(e => logError(logTag('Modal', '\u2190', 'Error', 'HistoryFetch'), e));
+  }).catch(e => {
+    logError(logTag('Modal', '\u2190', 'Error', 'HistoryFetch'), e);
+    _histFetchFailed(modelId, gen, seq);
+  });
+}
+
+// A rejected history request is a failure, not an empty model: the note owner
+// reports it with a retry (the error itself is logged by the caller).
+function _histFetchFailed(modelId, gen, seq) {
+  if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
+  setHistFetchStatus('failed');
+  _updateHistRangeLabel(_activeHistory());
 }
 
 export function _loadMoreHistory() {
@@ -639,8 +698,14 @@ export function _loadMoreHistory() {
   if (!modelId || _sortParam() !== '-time') return;
   const isHealth = _historyTab === 'health';
   const tab = isHealth ? 'health' : 'benchmark';
-  // The cursor below is only valid when the cached rows are ordered by the
-  // active sort; otherwise its "last row" is an arbitrary row of the old order.
+  const since = getHistSince();
+  const until = getHistUntil();
+  // The cursor below is a row of the cached page, so it is only a cursor for the
+  // window that page was fetched under. A range change resets the tag; matching
+  // it here is what stops an old window's cursor being sent with new bounds.
+  if (_rowsWindow[tab] !== histWindowTag(since, until)) return;
+  // The cursor is also only valid when the cached rows are ordered by the active
+  // sort; otherwise its "last row" is an arbitrary row of the old order.
   if (_rowsSort[tab] !== _sortParam()) return;
   if (!(isHealth ? _hasMoreHealth : _hasMoreBenchmark)) return;
   const history = _activeHistory();
@@ -658,7 +723,7 @@ export function _loadMoreHistory() {
   const testType = isHealth ? 'health' : 'benchmark';
   // The page must stay inside the selected range: without since/until the
   // server answers from all history and has_more describes that wider set.
-  fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, getHistSince(), getHistUntil(), null, beforeId).then(data => {
+  fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, since, until, null, beforeId).then(data => {
     if (!data || _openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) { _loadingMore = false; return; }
     const newRows = data.history || [];
     if (isHealth) {
@@ -697,6 +762,12 @@ export function prependHistoryRecord(record, isHealth, cap) {
   const tab = isHealth ? 'health' : 'benchmark';
   const rows = isHealth ? _healthTableRows : _benchmarkHistory;
   if (!rows) return;
+  // A live record belongs to the window that ends now, which is not necessarily
+  // the window this cache was fetched under (the range owner clears the rows on
+  // a change, so this only fires while the new window's first page is in
+  // flight). Dropping the prepend keeps two windows' rows from mixing; the
+  // in-flight page owns the table.
+  if (_rowsWindow[tab] !== histWindowTag()) return;
   if (rows.some(r => _sameHistoryRow(r, record))) return;
   // The cached array is ordered by the sort that produced it (`_rowsSort`), which
   // can trail the header while a new sort's first page is in flight.
@@ -728,6 +799,29 @@ export function prependHistoryRecord(record, isHealth, cap) {
   if (active) _renderSortedData(true);
 }
 
+// The range owner calls this when the selected history window changes. A
+// window is a filter over every cached page, not only the tab that is visible
+// when it changes, so BOTH tabs lose their rows, cursor and has_more together;
+// the active tab's fetch repopulates it. Sort is part of the same payload tag,
+// so it is dropped too. Day-collapse and expanded-row state are presentation
+// and keep their existing reset semantics (open/close only).
+function _resetHistoryWindow() {
+  _benchmarkHistory = [];
+  _healthTableRows = null;
+  _hasMoreBenchmark = false;
+  _hasMoreHealth = false;
+  _loadingMore = false;
+  _rowsSort = { benchmark: null, health: null };
+  _rowsWindow = { benchmark: null, health: null };
+  // The table must not keep painting the previous window while the new page
+  // loads (or after it fails). The fetch that follows sets 'pending' before the
+  // browser can paint, so this does not flash an empty-window note.
+  _renderSortedData(false);
+}
+// Self-registration, like the chart palette's theme hook: modal-ranges.js owns
+// the window, modal.js wires the fetch, and this module owns the caches.
+setHistWindowResetFn(_resetHistoryWindow);
+
 export function resetHistoryState() {
   if (_loadMoreObserver) { _loadMoreObserver.disconnect(); _loadMoreObserver = null; }
   if (_theadRO) { _theadRO.disconnect(); _theadRO = null; }
@@ -743,6 +837,7 @@ export function resetHistoryState() {
   _sortCol = 'time';
   _sortDir = 'desc';
   _rowsSort = { benchmark: null, health: null };
+  _rowsWindow = { benchmark: null, health: null };
   // _histSeq is deliberately NOT reset: it is monotonic so a response from a
   // previous open can never look current after close → reopen.
 }
@@ -757,5 +852,6 @@ export function resetHistoryForOpen() {
   _historyTab = 'benchmark';
   _tier2Visible = null;
   _rowsSort = { benchmark: null, health: null };
+  _rowsWindow = { benchmark: null, health: null };
   _expandedRows.clear();
 }

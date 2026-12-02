@@ -2,7 +2,7 @@
 // dayBoundary (midnight separators), threshold (dashed TPS tier lines),
 // cardZones (colored tier backgrounds), gradientFill, and glow.
 import { state } from './state.js';
-import { fmtMsCompactPlain, scoreTiers, metricLabel } from './format.js';
+import { fmtMsCompactPlain, scoreTiers } from './format.js';
 import { chartColors as _chartColors } from './theme.js';
 
 
@@ -74,15 +74,14 @@ export const _ZONE_TIERS = {
   'teal-400':    { base: 'zoneBaseTeal',      fill: 0.12, border: 0.30 },
 };
 
-// The zone label names the plotted metric through the shared label owner
-// (format.js -> state.metricLabels), so the canvas says "P99 ITL (raw)" exactly
-// where the tile and history column do. Scores are not a metric, so they keep
-// their own word.
+// Which metric config, bucket field, and normalization each card view paints
+// its tier bands from. Scores are absolute 0..100, so they use the score
+// normalizer instead of cardZoneBounds.
 export const _ZONE_METRIC_MAP = {
-  speed: { cfg: 'tps', bucket: 'tps', metric: 'tps' },
-  consistency: { cfg: 'raw_p99_itl_ms', bucket: 'p99', metric: 'raw_p99_itl_ms' },
-  health: { cfg: 'ttft', bucket: 'ttft', metric: 'ttft' },
-  scores: { cfg: '__scores', bucket: 'cs', normFn: normalizeCardScore, label: 'Scores' },
+  speed: { cfg: 'tps', bucket: 'tps' },
+  consistency: { cfg: 'raw_p99_itl_ms', bucket: 'p99' },
+  health: { cfg: 'ttft', bucket: 'ttft' },
+  scores: { cfg: '__scores', bucket: 'cs', normFn: normalizeCardScore },
 };
 
 // The score bands' thresholds have one owner: state.colorThresholds.tiers via
@@ -93,17 +92,6 @@ export const _SCORE_THRESHOLDS = {
   higher_is_better: true,
   get thresholds() { return scoreTiers().map(t => t.min); },
 };
-
-// A card paints tier bands for one metric, but the speed view plots TPS and
-// TTFT on independent axes. Naming the owning metric on the canvas stops a
-// point from looking like it sits in its own series' band.
-export const ZONE_BANDS_FALLBACK_LABEL = 'Tier bands';
-
-export function cardZoneLabel(view) {
-  const mapping = _ZONE_METRIC_MAP[view];
-  const label = mapping?.metric ? metricLabel(mapping.metric) : mapping?.label;
-  return label ? `${label} tier bands` : ZONE_BANDS_FALLBACK_LABEL;
-}
 
 // Tier intervals in the metric's own units. Direction decides which side of a
 // threshold is the better tier; both the raw (modal) and normalized (card) zone
@@ -341,12 +329,10 @@ export const cardZonesPlugin = {
   beforeDatasetsDraw(chart) {
     const view = chart._view;
     const mapping = _ZONE_METRIC_MAP[view];
-    const zoneLabel = cardZoneLabel(view);
-    const canvas = chart.canvas;
-    if (canvas?.setAttribute) {
-      canvas.setAttribute('aria-label', zoneLabel);
-      canvas.setAttribute('title', zoneLabel);
-    }
+    // The canvas name is chart.js's job (a data-bearing summary of every
+    // series). This plugin draws card-only background bands, so it must not
+    // name the canvas: doing it here labelled every modal chart "TPS tier
+    // bands", including the speed view that plots two series.
     if (!mapping) return;
     const isScores = mapping.cfg === '__scores';
     const cfg = isScores ? _SCORE_THRESHOLDS : state.colorThresholds?.[mapping.cfg];

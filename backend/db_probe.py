@@ -5,24 +5,13 @@ self-contained concern. Imports the shared write connection and lock
 from backend.db.
 """
 
-import math
 import time
 
 import orjson
 
 import backend.db as db
-from backend.security import bound_provider_text, single_line
+from backend.security import bound_provider_text, sanitize_json_text, single_line
 from backend.state import MAX_PROBE_META_LEN, MAX_PROVIDER_TEXT_LEN, log
-
-# One rule for the shape of a stored audit/probe payload: only JSON scalars and
-# containers may reach SQLite/orjson, strings are bounded and single-lined, and
-# a hostile nesting depth cannot turn a write into an unbounded recursion.
-_JSON_MAX_DEPTH = 8
-_JSON_KEY_LEN = 64
-# orjson refuses an integer outside SQLite's signed 64-bit range. A provider
-# JSON value can carry arbitrary precision, so one unusable scalar is dropped
-# instead of losing the whole row.
-_JSON_INT_MAX = 2**63 - 1
 
 # A value that cannot be serialised/stored is row-specific: log it and let the
 # caller's schedule advance (one unreadable audit must not re-dispatch every
@@ -30,34 +19,6 @@ _JSON_INT_MAX = 2**63 - 1
 # must propagate so the scheduler retries instead of silently losing the row.
 _DATA_SHAPED_EXCEPTIONS = (TypeError, ValueError, UnicodeError, OverflowError)
 
-
-def _sanitize_json_text(value, limit: int = MAX_PROVIDER_TEXT_LEN, depth: int = 0):
-    """Make one JSON-shaped provider payload storable and safe to serve.
-
-    Strings lose line-splitting/format characters and are bounded; non-finite
-    floats become ``None`` (orjson writes them as null but a NaN in a numeric
-    column is not a measurement); anything that is not a JSON value is dropped.
-    """
-    if isinstance(value, str):
-        return single_line(value, limit)
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, (int, float)):
-        if isinstance(value, int) and not (-_JSON_INT_MAX - 1 <= value <= _JSON_INT_MAX):
-            return None
-        return value
-    if depth >= _JSON_MAX_DEPTH:
-        return None
-    if isinstance(value, dict):
-        return {
-            single_line(str(k), _JSON_KEY_LEN): _sanitize_json_text(v, limit, depth + 1)
-            for k, v in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_text(v, limit, depth + 1) for v in value]
-    return None
 
 # ── Audit results ────────────────────────────────────────────────────────────
 
@@ -72,7 +33,7 @@ _AUDIT_SUMMARY_SELECT = ", ".join(_AUDIT_SUMMARY_COLUMNS)
 
 
 def insert_audit_result(model_key: str, result: dict) -> bool:
-    """Insert an audit result row. Called via asyncio.to_thread.
+    """Insert an audit result row. Called through ``db.run_write``.
 
     Uses the shared write transaction so a failed statement or commit cannot
     leave the connection's transaction open for the next unrelated writer to
@@ -90,7 +51,7 @@ def insert_audit_result(model_key: str, result: dict) -> bool:
     if db._write_conn is None:
         log.error("insert_audit_result: DB write connection is None - result DROPPED for %s", model_key)
         return False
-    suites = _sanitize_json_text(result.get("suites", []))
+    suites = sanitize_json_text(result.get("suites", []), MAX_PROVIDER_TEXT_LEN)
     result["suites"] = suites
     raw_error = result.get("error")
     error = single_line(raw_error, MAX_PROVIDER_TEXT_LEN) if isinstance(raw_error, str) else None
@@ -165,33 +126,60 @@ def get_latest_audit_results() -> dict[str, dict]:
         return {r["model_key"]: _audit_row_to_dict(r) for r in rows}
 
 
-def delete_old_audit_results(cutoff_epoch: float,
-                             archived_cutoff_epoch: float | None = None) -> int:
-    """Delete live models' audit rows older than cutoff. Returns count deleted.
+def _purge_rows(sql: str, params) -> dict:
+    """Delete rows and return ``{"deleted": int, "models": set[str]}``.
 
-    Archived models are retained history (db.NOT_ARCHIVED_SQL) only up to
-    ``metrics.archived_retention_days``: the same policy owner
-    ``db.archived_retention_cutoff()`` supplies for test results, so an
-    archived model's audit table cannot outlive its bound either. ``None``
-    (the default) keeps every archived row.
+    ``DELETE ... RETURNING model_key`` reports exactly which models lost a row
+    in the same pass as the delete, so the caller can reconcile the cached
+    latest slot without a second scan (SQLite 3.46 supports RETURNING).
+    """
+    rows = db._execute_write(sql, params).fetchall()
+    return {
+        "deleted": len(rows),
+        "models": {row["model_key"] for row in rows if row["model_key"]},
+    }
+
+
+def _merge_purges(first: dict, second: dict) -> dict:
+    return {
+        "deleted": first["deleted"] + second["deleted"],
+        "models": first["models"] | second["models"],
+    }
+
+
+def delete_old_audit_results(cutoff_epoch: float,
+                             archived_cutoff_epoch: float | None = None) -> dict:
+    """Delete live models' audit rows older than cutoff.
+
+    Returns ``{"deleted": int, "models": set[str]}``. Live models lose rows
+    older than ``cutoff_epoch``. Archived models are retained history
+    (``db.NOT_ARCHIVED_SQL``) bounded by the same policy owner test results
+    use: ``archived_cutoff_epoch=None`` resolves
+    ``db.archived_retention_cutoff()``, which obeys
+    ``metrics.archived_retention_days`` (``null`` keeps every archived row, a
+    positive day count prunes past that bound). Pass an explicit epoch to
+    override the policy for this call: rows older than it are deleted, so an
+    epoch at or before the oldest archived row keeps every archived row for
+    this pass, while a far-future epoch prunes all of them.
     """
     if db._write_conn is None:
-        return 0
+        return {"deleted": 0, "models": set()}
     if archived_cutoff_epoch is None:
         archived_cutoff_epoch = db.archived_retention_cutoff()
     with db._write_lock, db._write_transaction():
-        deleted = db._execute_write(
-            f"DELETE FROM audit_results WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL}",
+        purged = _purge_rows(
+            f"DELETE FROM audit_results WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL} "
+            "RETURNING model_key",
             (cutoff_epoch,),
-        ).rowcount
+        )
         if archived_cutoff_epoch is not None:
-            deleted += db._execute_write(
+            purged = _merge_purges(purged, _purge_rows(
                 "DELETE FROM audit_results WHERE ts_epoch < ? AND model_key IN ("
                 "  SELECT model_key FROM model_state "
-                "  WHERE archived = 1 AND model_key IS NOT NULL)",
+                "  WHERE archived = 1 AND model_key IS NOT NULL) RETURNING model_key",
                 (archived_cutoff_epoch,),
-            ).rowcount
-        return deleted
+            ))
+        return purged
 
 
 def _audit_row_to_dict(row) -> dict:
@@ -221,28 +209,35 @@ def _cap_meta(value):
 
 
 def insert_probe_result(model_key: str, result: dict) -> bool:
-    """Insert a probe result row. Called via asyncio.to_thread.
+    """Insert a probe result row. Called through ``db.run_write``.
 
     Uses the shared write transaction so a failed statement or commit cannot
     leave the connection's transaction open for the next unrelated writer to
     publish or discard this row.
+
+    ``response_meta`` carries provider-controlled JSON (token counts, model
+    names, fingerprints). It is normalized in place before the write because the
+    scheduler publishes this same dict to the WebSocket and the in-memory cache
+    immediately after this call: the stored and served payload must be one
+    sanitized object, not two spellings. The write-back happens before the
+    ``_write_conn`` check, so the contract also holds when the write is refused.
 
     Returns False for a row-specific failure (the payload itself could not be
     serialised) after logging it, so the caller's schedule still advances and
     the probe is not re-dispatched on every scheduler tick; environmental
     sqlite errors propagate so the run is retried.
     """
+    rm = sanitize_json_text(result.get("response_meta"), MAX_PROBE_META_LEN)
+    result["response_meta"] = rm
     if db._write_conn is None:
         log.error("insert_probe_result: DB write connection is None - result DROPPED for %s", model_key)
         return False
-    rm = result.get("response_meta")
     try:
         # The same recursive shape rule as audit suites: response_meta is a
-        # provider-controlled JSON object, so a nested surrogate or an
-        # over-deep branch must not reach the TEXT column (orjson would raise
-        # and the row would be lost).
-        rm_json = (orjson.dumps(_sanitize_json_text(rm, MAX_PROBE_META_LEN)).decode()
-                   if rm else None)
+        # provider-controlled JSON object, so a nested surrogate, an integer
+        # beyond int64, or an over-deep branch must not reach the TEXT column
+        # (orjson would raise and the row, or the live broadcast, would be lost).
+        rm_json = orjson.dumps(rm).decode() if rm else None
         with db._write_lock, db._write_transaction():
             db._execute_write(
                 "INSERT INTO probe_results "
@@ -309,30 +304,38 @@ def get_probe_history(model_key: str, limit: int = 20, since: float | None = Non
 
 
 def delete_old_probe_results(cutoff_epoch: float,
-                             archived_cutoff_epoch: float | None = None) -> int:
-    """Delete live models' probe rows older than cutoff. Returns count deleted.
+                             archived_cutoff_epoch: float | None = None) -> dict:
+    """Delete live models' probe rows older than cutoff.
 
-    Archived models keep their probe history up to the configured
-    ``metrics.archived_retention_days`` bound (resolved by
-    ``db.archived_retention_cutoff()``); ``None`` keeps every archived row.
+    Returns ``{"deleted": int, "models": set[str]}`` (the affected models come
+    from ``DELETE ... RETURNING model_key`` in the same pass). Live models lose
+    rows older than ``cutoff_epoch``. Archived models keep their probe history
+    up to the configured ``metrics.archived_retention_days`` bound:
+    ``archived_cutoff_epoch=None`` resolves that policy through
+    ``db.archived_retention_cutoff()`` (``null`` keeps every archived row, a
+    positive day count prunes past it). Pass an explicit epoch to override the
+    policy for this call: rows older than it are deleted, so an epoch at or
+    before the oldest archived row keeps every archived row for this pass,
+    while a far-future epoch prunes all of them.
     """
     if db._write_conn is None:
-        return 0
+        return {"deleted": 0, "models": set()}
     if archived_cutoff_epoch is None:
         archived_cutoff_epoch = db.archived_retention_cutoff()
     with db._write_lock, db._write_transaction():
-        deleted = db._execute_write(
-            f"DELETE FROM probe_results WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL}",
+        purged = _purge_rows(
+            f"DELETE FROM probe_results WHERE ts_epoch < ? AND {db.NOT_ARCHIVED_SQL} "
+            "RETURNING model_key",
             (cutoff_epoch,),
-        ).rowcount
+        )
         if archived_cutoff_epoch is not None:
-            deleted += db._execute_write(
+            purged = _merge_purges(purged, _purge_rows(
                 "DELETE FROM probe_results WHERE ts_epoch < ? AND model_key IN ("
                 "  SELECT model_key FROM model_state "
-                "  WHERE archived = 1 AND model_key IS NOT NULL)",
+                "  WHERE archived = 1 AND model_key IS NOT NULL) RETURNING model_key",
                 (archived_cutoff_epoch,),
-            ).rowcount
-        return deleted
+            ))
+        return purged
 
 
 def _probe_row_to_dict(row) -> dict:

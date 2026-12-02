@@ -21,6 +21,7 @@ import math
 import httpx
 import orjson
 import pytest
+from _config_helpers import configured as _loaded_config  # noqa: F401 - pytest fixture
 
 import backend.state as st
 from backend import config, db, streaming
@@ -35,12 +36,6 @@ _PROVIDER = {
     "model_id": "model-x",
 }
 _ANTHROPIC = {**_PROVIDER, "api_url": "https://api.anthropic.com/v1", "model_id": "claude-x"}
-
-
-@pytest.fixture(autouse=True)
-def _loaded_config():
-    """Populate ``c`` (the YAML-backed runtime config) for every test here."""
-    config.reload_config()
 
 
 # ── provider vectors ────────────────────────────────────────────────────────
@@ -128,6 +123,56 @@ def test_finish_reason_keeps_a_real_value_and_newline_becomes_a_space():
     assert record["finish_reason"] == "stop"
     cleaned = streaming.make_result(finish_reason="stop\nforged")
     assert cleaned["finish_reason"] == "stop forged"
+
+
+def test_error_trace_keeps_its_line_breaks():
+    """A stored traceback is diagnostic text: flattening it ruined the artifact.
+
+    Round-12 L7: every text field went through ``single_line``, so the only
+    consumer (an operator reading SQLite) saw one unreadable line.
+    """
+    trace = ('Traceback (most recent call last):\n'
+             '  File "x.py", line 1, in <module>\n'
+             "ValueError: boom")
+
+    out = streaming.normalize_result({"error_trace": trace})
+
+    assert out["error_trace"] == trace
+    assert out["error_trace"].count("\n") == 2
+
+
+def test_error_trace_strips_controls_but_not_newlines():
+    raw = "a\nb\rc\x00d\x1be\u2028f\ud800g\t"
+
+    assert streaming.normalize_result({"error_trace": raw})["error_trace"] == "a\nbcdefg"
+    # CRLF collapses to LF rather than becoming a second kind of line break.
+    assert streaming.normalize_result(
+        {"error_trace": "a\r\nb"})["error_trace"] == "a\nb"
+
+
+def test_error_trace_is_bounded_to_its_own_budget():
+    from backend.security import MAX_ERROR_TRACE_LEN
+
+    stored = streaming.normalize_result(
+        {"error_trace": "line of a trace\n" * 2500})["error_trace"]
+
+    assert len(stored) == MAX_ERROR_TRACE_LEN
+    assert stored.startswith("line of a trace\n")
+
+
+def test_only_the_trace_keeps_line_breaks():
+    """The multi-line rule is one field's exception, not a widening."""
+    out = streaming.normalize_result({
+        "error": "boom\n2099-01-01 ERROR forged",
+        "finish_reason": "stop\n2099-01-01 ERROR forged",
+        "degraded_reason": "x\nforged",
+        "request_id": "req\n2099-01-01 ERROR forged",
+    })
+
+    assert "\n" not in out["error"]
+    assert "\n" not in out["finish_reason"]
+    assert "\n" not in out["degraded_reason"]
+    assert "\n" not in out["request_id"]
 
 
 def test_a_bad_field_never_discards_the_whole_result():
@@ -323,8 +368,9 @@ def test_finish_reason_cannot_forge_a_second_log_record(caplog):
         streaming.compute_stream_metrics(
             model_label="P::m", is_anthropic=False, api_token_limit=100,
             start=0.0, end=1.0, first_token_time=None, last_token_time=None,
-            token_times=[], tokens=[], answer_texts=[], reasoning_texts=[],
-            answer_token_count=0, reasoning_token_count_observed=0,
+            token_times=[], chunk_tokens=[], answer_token_estimate=0,
+            reasoning_token_estimate=0, answer_token_count=0,
+            reasoning_token_count_observed=0,
             usage_info=None, usage_source=None, finish_reason=forged,
             error=None, error_trace=None, status_code=200,
             stream_error_after_tokens=False, thinking_start_time=None,
@@ -347,8 +393,9 @@ def test_raw_chunk_log_cannot_forge_a_second_record(caplog):
         streaming.compute_stream_metrics(
             model_label="P::m", is_anthropic=False, api_token_limit=100,
             start=0.0, end=1.0, first_token_time=None, last_token_time=None,
-            token_times=[], tokens=[], answer_texts=[], reasoning_texts=[],
-            answer_token_count=0, reasoning_token_count_observed=0,
+            token_times=[], chunk_tokens=[], answer_token_estimate=0,
+            reasoning_token_estimate=0, answer_token_count=0,
+            reasoning_token_count_observed=0,
             usage_info=None, usage_source=None, finish_reason="stop",
             error=None, error_trace=None, status_code=200,
             stream_error_after_tokens=False, thinking_start_time=None,

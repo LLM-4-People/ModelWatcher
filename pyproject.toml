@@ -1,8 +1,17 @@
 [tool.pytest.ini_options]
 testpaths = ["scripts/tests"]
-addopts = "-q --strict-markers"
+# --strict-config/--strict-markers are deliberately NOT here: pytest 9 resolves
+# ini overrides before it appends addopts, so a flag that arrives through
+# addopts never reaches the ini it is supposed to validate (an unknown option
+# or marker stays a warning, exit 0). They take effect only on the command
+# line, so the real gate is the CI invocation in .github/workflows/ci.yml
+# (`--timeout=60 --strict-config --strict-markers`); test_pytest_config.py
+# fails if that line drops them.
+addopts = "-q"
+timeout = 600
 markers = [
     "integration: requires a reachable ModelWatcher instance (set MW_INTEGRATION_URL)",
+    "real_push_pools: drives the process-global push pool holder instead of a per-test one",
 ]
 filterwarnings = [
     "error::RuntimeWarning",

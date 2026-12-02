@@ -44,7 +44,8 @@ st.c.stall_hiccup_ms = 1000
 st.c.hiccup_multiplier = 3
 result = s.compute_stream_metrics(
     "probe", False, 100, 10.0, 10.3, 10.0, 10.2,
-    [10.0, 10.1, 10.2], ["a", "bb", "ccc"], None, None, 3, 0,
+    [10.0, 10.1, 10.2], [s._count_tokens(t) for t in ("a", "bb", "ccc")],
+    3, 0, 3, 0,
     None, None, "stop", None, None, 200, False, None, None, None, [],
     test_type="health",
 )
@@ -165,7 +166,7 @@ def test_warm_cache_uses_the_real_encoder_without_network(tmp_path):
         None,
     )
     if source is None:
-        pytest.skip("no warm o200k_base cache on this host to copy without network")
+        _missing_warm_cache()
 
     cache = tmp_path / "cache"
     cache.mkdir()
@@ -178,6 +179,42 @@ def test_warm_cache_uses_the_real_encoder_without_network(tmp_path):
     assert observed["encoder"] is True
     assert observed["count"] > 0
     assert observed["empty"] == 0
+
+
+def _missing_warm_cache() -> None:
+    """A missing encoder is a failure unless the run explicitly opts out.
+
+    CI warms ``o200k_base`` in its own step, so a missing cache means the warm
+    step was skipped or did not land in ``TIKTOKEN_CACHE_DIR``. Silently
+    skipping here removed the real-encoder path from every CI run.
+    """
+    if os.environ.get("MW_ALLOW_TIKTOKEN_SKIP") == "1":
+        pytest.skip("MW_ALLOW_TIKTOKEN_SKIP=1 explicitly allows the real-encoder test to be skipped")
+    pytest.fail(
+        "no warm o200k_base cache on this host; run "
+        "`python -c \"import tiktoken; tiktoken.get_encoding('o200k_base')\"` "
+        "with the same TIKTOKEN_CACHE_DIR, or set MW_ALLOW_TIKTOKEN_SKIP=1 to opt out"
+    )
+
+
+def test_missing_encoder_is_a_failure_unless_explicitly_allowed(monkeypatch):
+    monkeypatch.delenv("MW_ALLOW_TIKTOKEN_SKIP", raising=False)
+    with pytest.raises(pytest.fail.Exception):
+        _missing_warm_cache()
+    monkeypatch.setenv("MW_ALLOW_TIKTOKEN_SKIP", "1")
+    with pytest.raises(pytest.skip.Exception):
+        _missing_warm_cache()
+
+
+def test_ci_warms_the_encoding_before_pytest():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "tiktoken.get_encoding('o200k_base')" in ci
+    assert "TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken" in ci
+    # Ordering is this test's contract; the exact suite flags belong to
+    # test_pytest_config.py (one owner for the CI invocation).
+    assert ci.index("tiktoken.get_encoding('o200k_base')") < ci.index(
+        "python -m pytest scripts/tests/"), (
+        "CI must warm the encoding before the suite that needs it")
 
 
 def test_unset_cache_var_defaults_to_the_shared_per_user_cache(tmp_path):

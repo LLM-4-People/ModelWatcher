@@ -100,3 +100,77 @@ def test_development_utility_table_lists_every_util_script():
     actual = {f"scripts/util/{path.name}" for path in (SCRIPTS / "util").glob("*.py")}
     assert actual <= named, f"docs/DEVELOPMENT.md utility table omits: {sorted(actual - named)}"
     assert "scripts/util/pin_structure.py" in named
+
+
+TESTS = SCRIPTS / "tests"
+NODE_HARNESS = TESTS / "_frontend_harness.py"
+NODE_LITERAL = re.compile(r"""["']node["']""")
+NODE_BUDGET = re.compile(r"^\s*NODE_TIMEOUT\s*=", re.M)
+
+
+def _node_offenders(root: Path) -> list[str]:
+    """Modules under ``root`` that hand-roll a node call or a private budget.
+
+    The one owner is ``_frontend_harness.py``; every other module (including
+    this gate) must spend ``run_node_script`` and its shared ``NODE_TIMEOUT``.
+    The scan is a function so the negative control below can feed it a known
+    offender instead of asserting a regex on a fabricated string.
+    """
+    offenders = []
+    for path in sorted(root.glob("*.py")):
+        if path.name == NODE_HARNESS.name:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if NODE_LITERAL.search(text) or NODE_BUDGET.search(text):
+            offenders.append(path.name)
+    return offenders
+
+
+def test_one_node_runner_owns_every_budget():
+    """A second ``node`` runner is a defect, not a style drift.
+
+    Four call sites (``test_error_logging.py`` and three in
+    ``test_measurement_parity.py``) invoked the node binary through
+    ``subprocess.run`` directly, three of them with a private 60 s budget on a
+    runner that is the suite's slowest, and none went through
+    ``require_node()`` so a host without Node failed instead of skipping.
+    ``_frontend_harness`` is the one owner; this gate fails when a test module
+    grows its own invocation or budget.
+    """
+    harness = NODE_HARNESS.read_text(encoding="utf-8")
+    assert NODE_LITERAL.search(harness), "the harness must still be the one node runner"
+    assert harness.count("NODE_TIMEOUT = 120") == 1, (
+        "the shared budget must be declared exactly once")
+    assert harness.count("timeout=NODE_TIMEOUT") == 1, (
+        "every node invocation must spend the shared budget")
+
+    offenders = _node_offenders(TESTS)
+    assert not offenders, (
+        "these modules bypass the one node runner/budget in "
+        f"_frontend_harness.py: {offenders}")
+
+
+def test_the_node_runner_gate_rejects_a_second_invocation(tmp_path):
+    """Negative control: the real scan reports a hand-rolled call and budget."""
+    # Spelled by concatenation so this module does not itself contain the
+    # literal its own gate scans for.
+    binary = "no" + "de"
+    (tmp_path / "_frontend_harness.py").write_text(
+        f'subprocess.run(["{binary}", str(script)], timeout=NODE_TIMEOUT)\n'
+        "NODE_TIMEOUT = 120\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_clean.py").write_text("TIMEOUT = 60\n", encoding="utf-8")
+    (tmp_path / "test_fake.py").write_text(
+        f'subprocess.run(["{binary}", str(script)], timeout=60)\n',
+        encoding="utf-8",
+    )
+
+    assert _node_offenders(tmp_path) == ["test_fake.py"], (
+        "the scan must report an offender and skip the one harness owner")
+
+    (tmp_path / "test_budget.py").write_text("NODE_TIMEOUT = 60\n", encoding="utf-8")
+
+    assert _node_offenders(tmp_path) == ["test_budget.py", "test_fake.py"], (
+        "a private budget declaration is an offender even with no node call")
+    assert _node_offenders(TESTS) == []

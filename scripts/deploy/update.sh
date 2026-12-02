@@ -16,12 +16,27 @@
 # restores by image id, including for a digest-pinned compose reference. The
 # marker is written only after success.
 #
+# Both modes validate the deployment's mounted config with the candidate image
+# (scripts/deploy/check_config.py) after building or pulling and before the
+# stop, so a release the new image would refuse at startup cannot take the
+# service down. A refused preflight leaves the container and marker untouched,
+# records nothing, and exits 1.
+#
+# Image mode also records a failed target beside the marker
+# (`.git/modelwatcher-update.deployed.failed`, the marker path plus `.failed`)
+# with the attempt count and the epoch before which it must not be retried.
+# While the remote digest is unchanged, the backoff has not expired, and the
+# service is actually up (and healthy when a health URL is configured), a tick
+# logs the backoff and exits 0 without stopping or starting the service; a
+# digest change, a stopped/unhealthy service, or MW_FORCE=1 retries immediately.
+# The record is removed after a successful deploy.
+#
 # Driven by scripts/deploy/install.sh. Every value below has one owner: the
 # caller's environment (or the default in this file). No host-specific paths.
 #
-# Exit codes: 0 = up to date, deployed, or deliberately waiting (CI pending or
-# a concurrent tick); 1 = refused/failed (the previous image is restored where
-# possible); 2 = usage/configuration error.
+# Exit codes: 0 = up to date, deployed, deliberately waiting (CI pending, a
+# concurrent tick, or a failed-target backoff); 1 = refused/failed (the previous
+# image is restored where possible); 2 = usage/configuration error.
 set -euo pipefail
 
 log() { printf '%s modelwatcher-update: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
@@ -41,6 +56,11 @@ die() { log "ERROR: $*" >&2; exit 2; }
 : "${MW_GITHUB_REPO:=}"
 : "${MW_CI_WORKFLOW:=ci.yml}"
 : "${MW_STOP_TIMEOUT:=60}"
+# Failed-target backoff for image mode. base/cap are this file's defaults; the
+# installer and docs point here instead of restating the numbers. A base of 0
+# disables the backoff (a failed target is then retried every tick).
+: "${MW_RETRY_BASE_SECONDS:=900}"
+: "${MW_RETRY_MAX_SECONDS:=21600}"
 
 case "$MW_MODE" in build|image) ;; *) die "MW_MODE must be build or image" ;; esac
 if [ "$MW_MODE" = "image" ] && [ "$MW_BRANCH" != "-" ]; then
@@ -48,6 +68,8 @@ if [ "$MW_MODE" = "image" ] && [ "$MW_BRANCH" != "-" ]; then
 fi
 case "$MW_STOP_TIMEOUT" in ''|*[!0-9]*) die "MW_STOP_TIMEOUT must be a whole number of seconds" ;; esac
 case "$MW_WAIT_TIMEOUT" in ''|*[!0-9]*) die "MW_WAIT_TIMEOUT must be a whole number of seconds" ;; esac
+case "$MW_RETRY_BASE_SECONDS" in ''|*[!0-9]*) die "MW_RETRY_BASE_SECONDS must be a whole number of seconds" ;; esac
+case "$MW_RETRY_MAX_SECONDS" in ''|*[!0-9]*) die "MW_RETRY_MAX_SECONDS must be a whole number of seconds" ;; esac
 [ -d "$MW_REPO/.git" ] || die "MW_REPO is not a git checkout: $MW_REPO"
 [ -f "$MW_COMPOSE_FILE" ] || die "compose file not found: $MW_COMPOSE_FILE"
 command -v flock >/dev/null || die "flock is required"
@@ -61,6 +83,17 @@ MW_COMPOSE_FILE="$(readlink -f "$MW_COMPOSE_FILE")"
 # Image mode records the captured rollback target beside the marker. It is
 # written for the current tick only; a later tick never trusts a stale file.
 : "${MW_ROLLBACK_FILE:=${MW_STATE_FILE}.rollback}"
+# The failed-target record is the durable "attempted and failed" state the
+# success-only marker cannot express. It is derived from the marker path so the
+# installer, cron, and a default run all agree on one location.
+: "${MW_FAILED_FILE:=${MW_STATE_FILE}.failed}"
+MW_FAILURE_ERROR_MAX=200
+# The config preflight runs inside the candidate image with a throwaway data
+# directory in its own container, so importing the app's state cannot reach the
+# deployment's data directory, database, or VAPID keys. Its refusal reason is
+# bounded like a failure-record reason.
+MW_CONFIG_CHECK_DATA_DIR=/tmp/modelwatcher-config-check
+MW_CONFIG_CHECK_REASON_MAX=200
 
 # One inspect shape returns both the registry digest and the OCI revision
 # label, so a diagnostic revision never costs a second daemon call. A missing
@@ -107,8 +140,27 @@ check_marker_path() {
   fi
 }
 
+# The failed-target record lives beside the marker and is rewritten in place, so
+# it gets the same preflight as the marker and the lock: never follow a symlink
+# and never write through a path that is not a regular file.
+check_failure_record_path() {
+  local dir
+  dir="$(dirname "$MW_FAILED_FILE")"
+  [ -d "$dir" ] || die "failure record directory does not exist: $dir (failure record path: $MW_FAILED_FILE)"
+  [ -w "$dir" ] || die "failure record directory is not writable: $dir (failure record path: $MW_FAILED_FILE)"
+  [ ! -L "$MW_FAILED_FILE" ] || die "refusing symlinked failure record: $MW_FAILED_FILE"
+  if [ -e "$MW_FAILED_FILE" ] && [ ! -f "$MW_FAILED_FILE" ]; then
+    die "failure record path is not a regular file: $MW_FAILED_FILE"
+  fi
+}
+
 cd "$MW_REPO" || die "cannot enter $MW_REPO"
 check_marker_path
+# The failure record is image mode's durable state; build mode never reads or
+# writes it, so only image mode refuses an unusable path.
+if [ "$MW_MODE" = "image" ]; then
+  check_failure_record_path
+fi
 
 compose=(docker compose --project-directory "$(dirname "$MW_COMPOSE_FILE")" \
   -p "$MW_PROJECT" -f "$MW_COMPOSE_FILE")
@@ -265,6 +317,69 @@ check_health() {
   fi
   log "checking $MW_HEALTH_URL"
   curl -fsS --max-time 10 "$MW_HEALTH_URL" >/dev/null
+}
+
+# The image reference Compose resolves for this service: its own `image:`, or
+# `<project>-<service>` for a build-only service (never the project's first
+# service). Image mode pulls it; build mode pins the config preflight to the
+# reference its build just tagged.
+service_image() {
+  "${compose[@]}" config --images "$MW_SERVICE" 2>/dev/null | head -n1 || true
+}
+
+# Validate the deployment's own mounted config with the candidate image's loader
+# before anything is stopped, in both modes. The one-off container is created by
+# Compose from the service definition, so it inherits exactly that service's
+# mounts, env_file, user, and working directory (no mount or env list is
+# repeated here), and a one-run override pins it to the image this tick is about
+# to deploy: the pulled digest in image mode, the built tag in build mode. The
+# checker imports the image's own config loader and validators, writes only
+# inside its own container, opens no database, and imports no app entry point.
+# A failure is a refusal, not a failed target: nothing is recorded, the running
+# service and the marker are untouched, and the next tick retries as soon as the
+# document is fixed.
+config_preflight() {
+  local image=$1 checker override="" output reason
+  local -a check
+  checker="$MW_REPO/scripts/deploy/check_config.py"
+  if [ ! -f "$checker" ]; then
+    log "ERROR: config preflight is missing $checker; refusing to deploy $image" >&2
+    return 1
+  fi
+  if [ "$MW_DRY_RUN" != "1" ]; then
+    override="$(mktemp "${MW_STATE_FILE}.preflight.XXXXXX")" || {
+      log "ERROR: cannot create a compose override for the config preflight" >&2
+      return 1
+    }
+    if ! printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$image" >"$override"; then
+      rm -f "$override" || true
+      log "ERROR: cannot write the config preflight compose override" >&2
+      return 1
+    fi
+  fi
+  check=("${compose[@]}")
+  if [ -n "$override" ]; then
+    check+=(-f "$override")
+  fi
+  check+=(run --rm --no-deps -T --entrypoint python3
+    -e "MW_DATA_DIR=$MW_CONFIG_CHECK_DATA_DIR"
+    -e MW_DISABLE_TESTS=1
+    -v "$checker:/opt/modelwatcher-config-check.py:ro"
+    "$MW_SERVICE" /opt/modelwatcher-config-check.py)
+  log "validating the deployed config with $image before stopping $MW_SERVICE"
+  if [ "$MW_DRY_RUN" = "1" ]; then
+    run "${check[@]}"
+    return 0
+  fi
+  if ! output="$("${check[@]}" 2>&1)"; then
+    reason="$(printf '%s\n' "$output" | awk 'NF { line = $0 } END { print line }' \
+      | tr -d '\r' | cut -c1-"$MW_CONFIG_CHECK_REASON_MAX")"
+    rm -f "$override" || log "WARNING: could not remove the config preflight override $override" >&2
+    log "ERROR: config preflight failed for $image: ${reason:-the checker produced no reason}; $MW_SERVICE was not stopped and the marker is unchanged" >&2
+    return 1
+  fi
+  rm -f "$override" || log "WARNING: could not remove the config preflight override $override" >&2
+  return 0
 }
 
 deploy_and_verify() {
@@ -427,11 +542,13 @@ deploy_image_and_verify() {
   if ! stop_and_start; then
     log "ERROR: start failed for $identity" >&2
     finish_image_rollback
+    record_image_failure "start failed"
     return 1
   fi
   if ! check_health; then
     log "ERROR: health check failed at $MW_HEALTH_URL for $identity" >&2
     finish_image_rollback
+    record_image_failure "health check failed at $MW_HEALTH_URL"
     return 1
   fi
   return 0
@@ -450,11 +567,138 @@ write_marker() {
   fi
 }
 
+# ---- image mode: failed-target backoff -------------------------------------
+# One record, one key=value per line, atomically replaced:
+#   target_digest=<registry digest that failed>
+#   attempts=<consecutive failures for that digest>
+#   next_eligible_epoch=<unix time before which it must not be retried>
+#   last_error=<single-line, bounded reason>
+failed_target=""
+failed_attempts=0
+failed_next_eligible=0
+failed_last_error=""
+
+read_failure_record() {
+  local line key value
+  failed_target=""
+  failed_attempts=0
+  failed_next_eligible=0
+  failed_last_error=""
+  [ -f "$MW_FAILED_FILE" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      target_digest) failed_target=$value ;;
+      attempts) case "$value" in ''|*[!0-9]*) ;; *) failed_attempts=$value ;; esac ;;
+      next_eligible_epoch) case "$value" in ''|*[!0-9]*) ;; *) failed_next_eligible=$value ;; esac ;;
+      last_error) failed_last_error=$value ;;
+    esac
+  done < "$MW_FAILED_FILE"
+}
+
+write_failure_record() {
+  local target=$1 attempts=$2 next=$3 error=$4 dir tmp
+  dir="$(dirname "$MW_FAILED_FILE")"
+  if [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
+    log "ERROR: failure record directory is missing or not writable: $dir" >&2
+    return 1
+  fi
+  if [ -L "$MW_FAILED_FILE" ]; then
+    log "ERROR: refusing symlinked failure record: $MW_FAILED_FILE" >&2
+    return 1
+  fi
+  tmp="$(mktemp "${MW_FAILED_FILE}.XXXXXX")" || {
+    log "ERROR: cannot create a temporary failure record beside $MW_FAILED_FILE" >&2
+    return 1
+  }
+  if ! {
+    {
+      printf 'target_digest=%s\n' "$target"
+      printf 'attempts=%s\n' "$attempts"
+      printf 'next_eligible_epoch=%s\n' "$next"
+      printf 'last_error=%s\n' "$error"
+    } >"$tmp" && mv -f "$tmp" "$MW_FAILED_FILE"
+  }; then
+    rm -f "$tmp" || true
+    log "ERROR: could not write the failure record $MW_FAILED_FILE" >&2
+    return 1
+  fi
+}
+
+# Exponential backoff, capped: min(base * 2**(attempts-1), cap). The loop never
+# multiplies past the cap, so a large attempt count cannot overflow the shell's
+# integer arithmetic. A base of 0 disables the backoff.
+backoff_delay() {
+  local attempts=$1 delay
+  if [ "$MW_RETRY_BASE_SECONDS" -le 0 ]; then
+    printf '0'
+    return 0
+  fi
+  delay=$MW_RETRY_BASE_SECONDS
+  while [ "$attempts" -gt 1 ] && [ "$delay" -lt "$MW_RETRY_MAX_SECONDS" ]; do
+    delay=$((delay * 2))
+    attempts=$((attempts - 1))
+  done
+  if [ "$delay" -gt "$MW_RETRY_MAX_SECONDS" ]; then
+    delay=$MW_RETRY_MAX_SECONDS
+  fi
+  printf '%s' "$delay"
+}
+
+record_image_failure() {
+  local reason=$1 attempts delay next error
+  read_failure_record
+  if [ "$failed_target" = "$identity" ]; then
+    attempts=$((failed_attempts + 1))
+  else
+    # A changed target is a new release: its retry budget starts over.
+    attempts=1
+  fi
+  delay="$(backoff_delay "$attempts")"
+  next=$(( $(date +%s) + delay ))
+  error="$(printf '%s' "$reason" | tr '\r\n' '  ' | cut -c1-"$MW_FAILURE_ERROR_MAX")"
+  log "recording failed target $identity (attempt $attempts, next attempt in ${delay}s)" >&2
+  write_failure_record "$identity" "$attempts" "$next" "$error" \
+    || log "WARNING: the failed target was not recorded; the next tick retries immediately" >&2
+}
+
+# Returns 1 (and logs one line) while the pulled target is the recorded failed
+# target, its backoff has not expired, and the service it is protecting is
+# actually up and healthy. Callers exit 0 without stop/up only in that case: a
+# failed first start leaves no container, and a running container that fails the
+# health check would otherwise stay down or unhealthy for the whole window.
+image_backoff_gate() {
+  local now remaining until
+  [ "$MW_DRY_RUN" = "1" ] && return 0
+  [ "$MW_FORCE" = "1" ] && return 0
+  read_failure_record
+  [ -n "$failed_target" ] || return 0
+  [ "$failed_target" = "$identity" ] || return 0
+  now="$(date +%s)"
+  [ "$failed_next_eligible" -gt "$now" ] || return 0
+  # Cheap exits stay cheap: the container and health probes only run for a
+  # target that is otherwise inside its backoff window.
+  if [ -z "$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null)" ]; then
+    log "$MW_SERVICE is not running; retrying now"
+    return 0
+  fi
+  if [ -n "$MW_HEALTH_URL" ] && ! check_health; then
+    log "$MW_SERVICE is running but not healthy at $MW_HEALTH_URL; retrying now"
+    return 0
+  fi
+  remaining=$((failed_next_eligible - now))
+  until="$(date -u -d "@$failed_next_eligible" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+  [ -n "$until" ] || until="epoch $failed_next_eligible"
+  log "$identity failed $failed_attempts time(s) (last error: ${failed_last_error:-unknown}); backing off ${remaining}s until $until (MW_FORCE=1 retries now)"
+  return 1
+}
+
 identity=""
 image_revision=""
 if [ "$image_mode" = "1" ]; then
   # The compose service's own image reference (not the first service's).
-  pull_name="$("${compose[@]}" config --images "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  pull_name="$(service_image)"
   [ -n "$pull_name" ] || die "cannot resolve the image for $MW_SERVICE from the compose file"
   # Capture before the pull moves the compose tag. Nothing is stopped yet, so
   # a pull or marker failure leaves the running container untouched.
@@ -493,9 +737,21 @@ if [ "$image_mode" = "1" ]; then
       # A record is only useful while a release is pending; a kill between the
       # marker write and the cleanup must not leave it behind forever.
       rm -f "$MW_ROLLBACK_FILE" || log "WARNING: could not remove the stale rollback record $MW_ROLLBACK_FILE" >&2
+      rm -f "$MW_FAILED_FILE" || log "WARNING: could not remove the stale failure record $MW_FAILED_FILE" >&2
       log "already deployed $identity (revision ${image_revision:-unknown})"
       exit 0
     fi
+    # The target is known and it is not the deployed one. While it is the
+    # recorded failed target and its backoff has not expired, do not touch the
+    # service: a persistently bad release must not bounce the healthy container
+    # on every timer tick. Exit 0 is the existing "nothing to do" path.
+    if ! image_backoff_gate; then
+      exit 0
+    fi
+    # The candidate is pulled; validate the deployment's mounted config with its
+    # loader before the rollback record or any stop, so a release the new image
+    # would refuse at startup cannot take the running service down.
+    config_preflight "$identity" || exit 1
   fi
   if [ -n "$rollback_image_id" ]; then
     log "rollback target: ${rollback_digest:-$rollback_image_id} (image $rollback_image_id, revision ${rollback_revision:-unknown})"
@@ -507,12 +763,21 @@ if [ "$image_mode" = "1" ]; then
   fi
 else
   snapshot_rollback
+  # Resolve the reference the build will tag, so the config preflight pins the
+  # image Compose is about to run (a build-only service resolves to
+  # <project>-<service>).
+  pull_name="$(service_image)"
+  [ -n "$pull_name" ] || die "cannot resolve the image for $MW_SERVICE from the compose file"
   log "building $MW_SERVICE"
   if ! run "${compose[@]}" build "$MW_SERVICE"; then
     log "ERROR: build failed; $MW_SERVICE keeps running the previous image" >&2
     exit 1
   fi
   identity="$new_rev"
+  # The candidate is built; validate the deployment's mounted config with its
+  # loader before the stop, so a release the new image would refuse at startup
+  # cannot take the running service down.
+  config_preflight "$pull_name" || exit 1
 fi
 
 if [ "$image_mode" = "1" ]; then
@@ -529,6 +794,7 @@ fi
 write_marker "$identity"
 if [ "$image_mode" = "1" ]; then
   rm -f "$MW_ROLLBACK_FILE" || log "WARNING: could not remove the rollback record $MW_ROLLBACK_FILE" >&2
+  rm -f "$MW_FAILED_FILE" || log "WARNING: could not remove the failure record $MW_FAILED_FILE" >&2
   log "deployed $identity ($MW_MODE, revision ${image_revision:-unknown})"
 else
   log "deployed $(git rev-parse --short HEAD) ($MW_MODE)"

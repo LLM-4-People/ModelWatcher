@@ -21,7 +21,7 @@ ANALYZE_MIN_ROWS = 100
 ANALYZE_MIN_PCT = 10
 STATS_STALE_PCT = 25
 STATS_MIN_DELTA = 10
-STATS_TABLES = ("test_results", "audit_results", "probe_results", "model_state")
+STATS_TABLES = ("test_results", "cold_chunks", "audit_results", "probe_results", "model_state")
 _maintenance_error: str | None = None
 _checkpoint_pending = False
 
@@ -86,6 +86,40 @@ def converge_layout(conn: sqlite3.Connection) -> tuple[int, int]:
     return applied_page_size, applied_auto_vacuum
 
 
+def database_boot_error(
+    path: Path,
+    exc: sqlite3.DatabaseError,
+    *,
+    had_wal_pair: bool = False,
+) -> RuntimeError:
+    """The actionable boot error for a database SQLite cannot open or use.
+
+    One classifier for the ``sqlite3.DatabaseError``s of ``db.init`` - the
+    layout conversion, the schema/migrations SQL, the planner-stat scan, and
+    the writer open - so the same failure cannot get two different messages
+    depending on where it surfaced. A missing required column raises its own
+    repair error (it is not a ``sqlite3.DatabaseError``) and keeps that
+    message. A transient lock or I/O error is *not* a damaged file: telling
+    the operator to remove it would destroy a healthy database. Only a
+    malformed/not-a-database error (or an unknown code) gets the restore/remove
+    message.
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    primary = code & 0xFF if isinstance(code, int) else None
+    if primary in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return RuntimeError(
+            f"database {path} is in use: {exc}. Another process holds a lock "
+            "on it; stop the other process and retry. Nothing was changed."
+        )
+    if primary in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
+        return RuntimeError(
+            f"database {path} cannot be read or written: {exc}. This is an "
+            "I/O or filesystem error, not a damaged database; check the mount "
+            "and disk and retry. Nothing was changed."
+        )
+    return database_open_error(path, exc, had_wal_pair=had_wal_pair)
+
+
 def database_open_error(
     path: Path,
     exc: sqlite3.DatabaseError,
@@ -132,17 +166,23 @@ def _read_prefix(path: Path, size: int) -> bytes:
         return b""
 
 
-def refuse_stale_wal_pair(path: Path) -> None:
-    """Refuse a WAL that describes a different database before SQLite opens it.
+def check_wal_pair(path: Path) -> None:
+    """Refuse a definitively stale WAL; warn when a pair will be replayed.
 
     A WAL's header carries the page size its frames were written for, and a
     valid pair always matches its main file. A mismatch is definitive proof
     that the ``-wal``/``-shm`` describe a *previous* database - the restored
-    main file accident. Refusing here, from the two raw headers, is what keeps
-    the restored file intact: if SQLite were allowed to open it, closing the
-    failed connection would checkpoint the stale frames into that file and
-    destroy the very file the operator restored. The message is the same
-    actionable one a failed open produces.
+    main file accident. Refusing here, from the two raw headers, keeps the
+    restored file intact: if SQLite opened it, closing the failed connection
+    would checkpoint the stale frames into that file and destroy the very file
+    the operator restored. The message is the same actionable one a failed open
+    produces.
+
+    A same-page-size pair cannot be distinguished from crash recovery: SQLite
+    has no cross-file database identity and replays any WAL whose page size
+    matches. That is accepted, but never silently - when the WAL holds frames
+    one WARNING names all three paths so an operator who just restored a main
+    file can stop before the replay replaces it.
     """
     main = Path(path)
     main_header = _read_prefix(main, 18)
@@ -162,16 +202,33 @@ def refuse_stale_wal_pair(path: Path) -> None:
     if int.from_bytes(wal_header[0:4], "big") not in _WAL_MAGIC:
         return
     wal_page_size = int.from_bytes(wal_header[8:12], "big")
-    if wal_page_size == page_size:
+    if wal_page_size != page_size:
+        raise database_open_error(
+            main,
+            sqlite3.DatabaseError(
+                f"its WAL uses {wal_page_size}-byte pages while the database uses "
+                f"{page_size}-byte pages"
+            ),
+            had_wal_pair=True,
+        )
+    # Same page size: SQLite will replay every frame. Count what is about to be
+    # applied (header + one 24-byte frame header per page) and say so, because
+    # a replayed WAL over a restored backup is otherwise indistinguishable
+    # from crash recovery. The file may disappear between the stat and the
+    # open; a missing WAL is initialization, not something to report.
+    try:
+        wal_size = wal.stat().st_size
+    except OSError:
         return
-    raise database_open_error(
-        main,
-        sqlite3.DatabaseError(
-            f"its WAL uses {wal_page_size}-byte pages while the database uses "
-            f"{page_size}-byte pages"
-        ),
-        had_wal_pair=True,
-    )
+    frames = max(0, (wal_size - 32) // (24 + page_size))
+    if frames:
+        shm = main.with_name(main.name + "-shm")
+        log.warning(
+            "Database %s was not stopped cleanly; replaying %d WAL frame(s) "
+            "from %s (shm: %s) — if this main file was restored from a backup, "
+            "stop now and remove the pair first",
+            main, frames, wal, shm,
+        )
 
 
 def _planner_stat_estimate(conn: sqlite3.Connection, table: str) -> int | None:
@@ -363,7 +420,6 @@ def _reclaim_if_due(conn: sqlite3.Connection, pct: int, analyzed: list[str]):
     # several cleanup cycles instead of blocking the writer once.
     limit = min(free_before, max(1, page_count * pct // 100))
     result = _run_incremental_vacuum(conn, limit)
-    _settle_checkpoint(conn)
     reclaimed = max(0, free_before - result["freelist"])
     log.info(
         "Storage maintenance: reclaimed %d pages (%.1f MB); "
@@ -406,9 +462,19 @@ def maintain_storage(conn: sqlite3.Connection | None, lock, deleted: dict[str, i
                 conn.rollback()
             _log_maintenance_once("Storage maintenance: statistics refresh failed", e)
             return None
-        if _checkpoint_pending and not _settle_checkpoint(conn):
+        pending_at_entry = _checkpoint_pending
+        result = _reclaim_if_due(conn, c.vacuum_freelist_pct, analyzed)
+        # The WAL reset is its own step: a WAL grown by a bulk import or a
+        # transient long reader must be reset on every pass, not only when a
+        # vacuum is due (``vacuum_freelist_pct: 0`` disables reclamation, not
+        # hygiene). Run it after the vacuum so the frames the vacuum just
+        # created are included.
+        settled = _settle_checkpoint(conn)
+        if result is None:
             return None
-        return _reclaim_if_due(conn, c.vacuum_freelist_pct, analyzed)
+        if pending_at_entry and not settled:
+            return None
+        return result
     except Exception as e:
         with contextlib.suppress(Exception):
             conn.rollback()

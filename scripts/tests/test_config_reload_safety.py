@@ -58,8 +58,12 @@ def test_rejected_stagger_reload_leaves_every_runtime_field_identical(app_yaml):
     before_registry = copy.deepcopy(st.model_registry)
 
     # 60s cannot stagger even one model (150s each). The field-level document is
-    # otherwise valid, so only the cross-document check can reject it.
+    # otherwise valid, so only the cross-document check can reject it. A 60s
+    # benchmark interval also raises the computed in-memory history cap above
+    # the shipped ceiling, so raise the ceiling here to keep the stagger check
+    # the only rejection this test exercises.
     _rewrite(app_yaml, "interval: 7200", "interval: 60")
+    _rewrite(app_yaml, "recent_history_max_records: 2500", "recent_history_max_records: 5000")
     with pytest.raises(ValueError, match="too short for stagger"):
         config.reload_config()
 
@@ -297,6 +301,47 @@ def test_watcher_treats_a_list_root_as_a_rejection_and_keeps_watching(
     assert snapshots["after_invalid"] == before
     assert st.app_cfg["app"]["name"] == "Reloaded ModelWatcher", "the next valid change did not apply"
     assert broadcasts == [{"type": "config_updated"}], broadcasts
+
+
+# ── A one-shot reset_epoch is stripped whatever its YAML key spelling ──────
+
+RESET_EPOCH_KEY_SPELLINGS = ("reset_epoch:", "reset_epoch :", '"reset_epoch":', "'reset_epoch':")
+
+
+def test_reset_epoch_strips_every_yaml_key_spelling(tmp_path, monkeypatch):
+    """PyYAML resolves a space before the colon and a quoted key to the same
+    `reset_epoch` mapping key the loader pops, so the rewriter must remove every
+    spelling; otherwise the "one-shot" retest re-fires on every later reload."""
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    directives = "".join(f'      - id: "m{index}"\n        {spelling} true\n'
+                         for index, spelling in enumerate(RESET_EPOCH_KEY_SPELLINGS))
+    models.write_text(
+        "providers:\n"
+        '  - name: "Spelled"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n" + directives +
+        '      - id: "keep_false"\n        reset_epoch: false\n'
+        '      - id: "keep_comment"\n        # reset_epoch: true   (a comment)\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        first = config.reload_config()
+        assert first["reset_keys"] == {f"Spelled::m{i}" for i in range(4)}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        stripped = [line.strip() for line in remaining.splitlines()]
+        assert "reset_epoch: false" in remaining, "a false spelling is not a directive"
+        assert "# reset_epoch: true" in remaining, "a comment is not a directive"
+        assert all(f"{spelling} true" not in stripped for spelling in RESET_EPOCH_KEY_SPELLINGS)
+        assert config.reload_config()["reset_keys"] == set(), "the stripped file still forces a retest"
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+    # The rewriter anchors on the key, so a longer key is not the directive.
+    unrelated = "x_reset_epoch: true\nreset_epoch_extra: true\n"
+    assert config._RESET_EPOCH_RE.sub("", unrelated) == unrelated
 
 
 def test_unresolved_env_placeholder_warns_with_variable_and_field(tmp_path, monkeypatch, caplog):

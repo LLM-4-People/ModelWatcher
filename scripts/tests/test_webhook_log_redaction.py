@@ -13,12 +13,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
 import traceback
 import types
 import unicodedata
 
 import httpx
 import pytest
+from _config_helpers import configured as _configured  # noqa: F401 - pytest fixture
 
 import backend.audit as audit
 import backend.batch as batch
@@ -33,7 +35,6 @@ import backend.state as st
 import backend.streaming as streaming
 import backend.websocket as websocket
 from backend import security
-from backend.config import reload_config
 from backend.metrics import make_cache_entry
 from backend.schemas import ClientErrorBody, PushTestBody
 
@@ -51,11 +52,6 @@ LEAK_PARTS = (
     "SECRET123", "T000", "B000", "/services",
     "QUERYSECRET", "token=", "TOPSECRET", "user:", "#frag",
 )
-
-
-@pytest.fixture(autouse=True)
-def _configured():
-    reload_config()
 
 
 # ── url_origin: one renderer for a URL's identity ──────────────────────────
@@ -664,7 +660,7 @@ def test_model_info_created_at_log_is_scrubbed(caplog, monkeypatch):
             return {}
 
     async def fake_get(client, url, timeout, **kwargs):
-        if url == model_info._HF_MODEL_URL.format(model_id="org/model"):
+        if url == model_info._hf_url(model_info._HF_MODEL_PATH, model_id="org/model"):
             return _Response()
         return _Missing()
 
@@ -701,3 +697,68 @@ def test_batch_loop_error_traceback_is_scrubbed(caplog):
     assert "loop error" in blob
     assert "ConnectError" in blob
     _assert_no_capability(blob)
+
+
+# ── R5-3: a separator in provider text cannot forge a traceback line ────────
+# ``_ScrubExceptionUrls`` used str.splitlines(), which also breaks on U+2028,
+# U+2029, vertical tab, form feed, NEL, carriage return and the C0 separators.
+# Each became a real newline before single_line() ran, so a provider string
+# could publish a second log line. The filter now splits on the record
+# boundary ("\n") only; every other separator reaches single_line() as content.
+
+_FORGED_SEPARATORS = ("\u2028", "\u2029", "\v", "\f", "\x85", "\r", "\x1c")
+
+
+@pytest.mark.parametrize("sep", _FORGED_SEPARATORS)
+def test_traceback_separators_cannot_forge_a_line(caplog, sep):
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        try:
+            raise RuntimeError(f"x{sep}FORGED model=x")
+        except RuntimeError as exc:
+            st.log_error("probe", exc)
+
+    record = next(r for r in caplog.records if r.exc_text)
+    assert not any(line.startswith("FORGED") for line in record.exc_text.split("\n"))
+    # Dropped as a separator, not as content: the marker still explains itself.
+    assert "FORGED" in record.exc_text
+    # The formatter publishes exc_text verbatim, so it cannot forge either.
+    assert not any(
+        line.startswith("FORGED") for line in logging.Formatter().format(record).split("\n"))
+
+
+def test_traceback_shape_is_unchanged_for_normal_separators(caplog):
+    """Plain, chained, multi-line, and URL-scrubbed tracebacks keep their shape."""
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        try:
+            try:
+                raise ValueError(f"inner {CAPABILITY_URL}")
+            except ValueError as inner:
+                raise RuntimeError("outer boom") from inner
+        except RuntimeError as exc:
+            raw = "".join(traceback.format_exception(*sys.exc_info()))
+            st.log_error("probe", exc)
+
+    record = next(r for r in caplog.records if r.exc_text)
+    lines = record.exc_text.split("\n")
+    # One record boundary per LF: format_exception's trailing LF is the only
+    # element dropped, exactly like the shipped splitlines() rendering.
+    assert len(lines) == len(raw.split("\n")) - 1
+    assert lines[0] == "Traceback (most recent call last):"
+    assert any("The above exception was the direct cause" in line for line in lines)
+    assert any("ValueError: inner" in line for line in lines)
+    assert lines[-1] == "RuntimeError: outer boom"
+    _assert_no_capability(record.exc_text)
+    assert "https://hooks.example.test" in record.exc_text
+
+
+def test_form_feed_in_a_message_stays_one_line(caplog):
+    """splitlines() used to cut the final 'RuntimeError: bo/om' line in half."""
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        try:
+            exec(compile("raise RuntimeError('bo\\fom')", "<probe>", "exec"))
+        except RuntimeError as exc:
+            st.log_error("probe", exc)
+
+    record = next(r for r in caplog.records if r.exc_text)
+    assert record.exc_text.split("\n")[-1] == "RuntimeError: boom"
+    assert not any(line == "om" for line in record.exc_text.split("\n"))

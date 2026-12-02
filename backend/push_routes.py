@@ -12,6 +12,7 @@ import time
 import orjson
 from fastapi import Request
 
+import backend.db as db
 import backend.db_push as db_push
 import backend.push_service as push_service
 from backend.http_utils import (
@@ -25,7 +26,6 @@ from backend.http_utils import (
 from backend.schemas import PushSubscribeBody, PushTestBody, PushUnsubscribeBody, PushUpdatePrefsBody
 from backend.security import has_unsafe_text, scrub_urls
 from backend.state import (
-    MAX_CLIENT_ID_LEN,
     MAX_ENDPOINT_LEN,
     c,
     log,
@@ -40,17 +40,21 @@ _push_test_times: dict[str, list[float]] = {}
 _subscribe_times: dict[str, list[float]] = {}
 _unsubscribe_times: dict[str, list[float]] = {}
 
-# Every 400 cause the push adapter can emit, in one table. The endpoint-grammar
-# half is owned by push_service; this half is the adapter's own field checks.
-# main.py's OpenAPI 400 descriptions and docs/API.md quote the published union,
-# and the reachability test asserts no branch invents a message outside it.
+# Every 400 cause the push adapter can emit, in one table. The endpoint and
+# client-id grammars are owned by push_service; this half is the adapter's own
+# field checks. main.py's OpenAPI 400 descriptions and docs/API.md quote the
+# published union, and the reachability test asserts no branch invents a
+# message outside it.
 ERR_ENDPOINT_TYPE = "Invalid endpoint type"
 ERR_ENDPOINT_TOO_LONG = "Endpoint too long"
-ERR_NULL_BYTES = "Null bytes not allowed"
-ERR_CLIENT_ID_TYPE = "Invalid client_id type"
-ERR_MISSING_CLIENT_ID = "Missing client_id"
-ERR_CLIENT_ID_TOO_LONG = "client_id too long"
-ERR_CLIENT_ID_CHARS = "Invalid client_id characters"
+# The client-id causes are aliases so this adapter's published surface
+# (PUSH_REQUEST_ERRORS / PUSH_VALIDATE_ERRORS) cannot drift from the grammar
+# /api/notifications uses.
+ERR_NULL_BYTES = push_service.ERR_NULL_BYTES
+ERR_CLIENT_ID_TYPE = push_service.ERR_CLIENT_ID_TYPE
+ERR_MISSING_CLIENT_ID = push_service.ERR_CLIENT_ID_MISSING
+ERR_CLIENT_ID_TOO_LONG = push_service.ERR_CLIENT_ID_TOO_LONG
+ERR_CLIENT_ID_CHARS = push_service.ERR_CLIENT_ID_CHARS
 ERR_MISSING_TARGET = "Missing endpoint and client_id"
 ERR_NO_MATCHING_SUB = "No matching push subscription - please re-enable notifications"
 
@@ -113,38 +117,16 @@ def _validate_endpoint_str(endpoint):
 
 
 def _validate_client_id_str(client_id, required=False):
-    """Validate a supplied client_id, including its length, always.
+    """Validate a supplied client_id; the grammar lives in push_service.
 
-    A caller that supplies a field must not have it ignored just because
-    another field was also supplied (an oversized client_id next to a valid
-    endpoint used to reach the endpoint branch and return 200). Length is
-    enforced here, before any branch, so every route validates the same field.
-
-    The character rule is ``security.has_unsafe_text`` (Cc/Cf/Cs/Zl/Zp), the
-    same predicate the endpoint path uses: an unvalidated ``Cs`` client_id
-    reached sqlite3 and turned an unauthenticated request into a 500, and a
-    newline in a client id could forge a stored or logged record. The cheap
-    length bound runs first so a hostile megabyte is rejected without a scan.
+    Thin adapter: the one client-identifier rule (type, presence, NUL, length,
+    Cc/Cf/Cs/Zl/Zp - in that order) is ``push_service.client_id_error``, which
+    ``/api/notifications`` also spends, so the two routes cannot answer different
+    statuses or bodies for the same value. This wrapper only maps the cause to
+    the adapter's 400 response.
     """
-    if not isinstance(client_id, str):
-        return error_response(ERR_CLIENT_ID_TYPE, 400)
-    if required and not client_id:
-        return error_response(ERR_MISSING_CLIENT_ID, 400)
-    if _has_null(client_id):
-        return error_response(ERR_NULL_BYTES, 400)
-    if client_id and len(client_id) > MAX_CLIENT_ID_LEN:
-        return error_response(ERR_CLIENT_ID_TOO_LONG, 400)
-    if client_id and has_unsafe_text(client_id):
-        return error_response(ERR_CLIENT_ID_CHARS, 400)
-    return None
-
-
-def _canonical_key_matches(stored: str, canonical: str, expected_bytes: int, label: str) -> bool:
-    """Compare stored key material in canonical form (padding is not identity)."""
-    if not stored:
-        return False
-    stored_canonical, err = canonical_b64url(stored, expected_bytes, label)
-    return err is None and stored_canonical == canonical
+    cause = push_service.client_id_error(client_id, required=required)
+    return error_response(cause, 400) if cause else None
 
 
 # ── Push API route handlers ──────────────────────────────────────────────────
@@ -154,10 +136,13 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
 
     Upserts exactly one endpoint. Returns 409 if the endpoint is already
     registered to a different client (prevents endpoint hijacking) unless the
-    key material matches (reclaim). It never deletes another row: a refreshed
-    subscription arrives with new keys that cannot prove ownership of the old
-    one, so stale rows are removed by delivery failure (410/404/403/401) or the
-    retention purge instead of by an unauthenticated caller.
+    key material matches (reclaim). That decision belongs to the upsert's own
+    transaction: a pre-read here was a second transaction, so two racing
+    subscribes could both pass it and the later one silently took the row. It
+    never deletes another row: a refreshed subscription arrives with new keys
+    that cannot prove ownership of the old one, so stale rows are removed by
+    delivery failure (410/404/403/401) or the retention purge instead of by an
+    unauthenticated caller.
     """
     if not push_available:
         return error_response("Push not available", 503)
@@ -181,27 +166,23 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
         return err
     prefs = sanitize_prefs(body.prefs or {})
     now = time.time()
-    existing = await asyncio.to_thread(db_push.get_push_sub_on_write, endpoint)
-    if existing and existing.get("client_id") != client_id:
-        existing_keys = existing.get("keys", {})
-        if (_canonical_key_matches(existing_keys.get("p256dh", ""), p256dh, 65, "p256dh")
-                and _canonical_key_matches(existing_keys.get("auth", ""), auth, 16, "auth")):
-            log.info("Push subscription client_id reclaimed: %s -> %s for %s",
-                     push_service.sub_hash(existing.get("client_id", "")), push_service.sub_hash(client_id),
-                     push_service.ep_origin(endpoint))
-        else:
-            return error_response("Endpoint already registered to another client", 409)
-    created_at = existing.get("created_at", now) if existing else now
-    status = await asyncio.to_thread(
+    status, cancelled = await db.run_write(
         db_push.upsert_push_sub_bounded, endpoint, p256dh, auth,
-        client_id, prefs, created_at, now,
+        client_id, prefs, now, now,
         c.notif_push_max_per_client, c.notif_push_max_total, c.notif_push_retention_days,
     )
-    if status == db_push.PUSH_SUBSCRIBE_UNAVAILABLE:
+    if cancelled:
+        raise asyncio.CancelledError
+    if status is False or status == db_push.PUSH_SUBSCRIBE_UNAVAILABLE:
         log_error("Push subscription write failed")
         return error_response("Failed to save subscription", 500)
     if status == db_push.PUSH_SUBSCRIBE_FULL:
         return error_response("Push subscription limit reached", 503)
+    if status == db_push.PUSH_SUBSCRIBE_CONFLICT:
+        return error_response("Endpoint already registered to another client", 409)
+    if status == db_push.PUSH_SUBSCRIBE_RECLAIMED:
+        log.info("Push subscription client_id reclaimed: %s for %s",
+                 push_service.sub_hash(client_id), push_service.ep_origin(endpoint))
     log.info("Push subscription added: %s (client %s)",
              push_service.ep_origin(endpoint), push_service.sub_hash(client_id))
     return orjson_response({"ok": True})
@@ -237,11 +218,21 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
         auth, auth_err = canonical_b64url(body.auth or "", 16, "auth")
         if auth_err:
             return error_response(auth_err, 400)
-        deleted = await asyncio.to_thread(db_push.delete_push_subs_by_client, client_id, auth)
+        deleted, cancelled = await db.run_write(
+            db_push.delete_push_subs_by_client, client_id, auth
+        )
+        if cancelled:
+            raise asyncio.CancelledError
+        if deleted is False:
+            return error_response("Failed to remove subscription", 500)
         if deleted > 0:
             log.info("Push subscription(s) removed: %d for client %s", deleted, push_service.sub_hash(client_id))
     elif endpoint:
-        deleted = await asyncio.to_thread(db_push.delete_push_sub, endpoint)
+        deleted, cancelled = await db.run_write(db_push.delete_push_sub, endpoint)
+        if cancelled:
+            raise asyncio.CancelledError
+        if deleted is False:
+            return error_response("Failed to remove subscription", 500)
         if deleted > 0:
             log.info("Push subscription removed: %s", push_service.ep_origin(endpoint))
     else:
@@ -284,13 +275,20 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
         auth, auth_err = canonical_b64url(body.auth or "", 16, "auth")
         if auth_err:
             return error_response(auth_err, 400)
-        await asyncio.to_thread(
+        updated, cancelled = await db.run_write(
             db_push.update_all_push_sub_prefs_by_client, client_id, auth, prefs_delta, now
         )
     elif endpoint:
-        await asyncio.to_thread(db_push.update_push_sub_prefs, endpoint, prefs_delta, now)
+        updated, cancelled = await db.run_write(
+            db_push.update_push_sub_prefs, endpoint, prefs_delta, now
+        )
     else:
         return error_response(ERR_MISSING_TARGET, 400)
+    if cancelled:
+        raise asyncio.CancelledError
+    if updated is False:
+        # A refused write is not "unchanged": the prefs did not persist.
+        return error_response("Failed to update preferences", 500)
     # Constant response: an "updated" count or a 404 made this an
     # unauthenticated existence oracle and leaked subscription ownership.
     return orjson_response({"ok": True})
@@ -308,6 +306,7 @@ async def handle_push_test(request: Request, body: PushTestBody):
         verr = _validate_endpoint_str(endpoint)
         if verr:
             return verr
+    # Read for delivery; no durable write happens on this path until a failure.
     sub = await asyncio.to_thread(db_push.get_push_sub_on_write, endpoint) if endpoint else None
     if not endpoint or not sub:
         return error_response(ERR_NO_MATCHING_SUB, 400)
@@ -316,6 +315,7 @@ async def handle_push_test(request: Request, body: PushTestBody):
     claims = {"sub": c.vapid_email}
     log.debug("Push test: %s", push_service.sub_hash(endpoint))
     try:
+        # Blocking HTTPS delivery: network work stays on the default executor.
         resp = await asyncio.to_thread(
             webpush, subscription_info=sub, data=payload,
             vapid_private_key=push_service.vapid_private,
@@ -332,7 +332,9 @@ async def handle_push_test(request: Request, body: PushTestBody):
     except Exception as e:
         push_service.log_push_error(endpoint, e, "Push test failed")
         if push_service.is_dead_push_sub(e):
-            await asyncio.to_thread(push_service.remove_dead_sub, endpoint)
+            _, cancelled = await db.run_write(push_service.remove_dead_sub, endpoint)
+            if cancelled:
+                raise asyncio.CancelledError from None
             push_service.invalidate_push_subs_cache()
             log.info("Removed expired push subscription during test: %s", push_service.sub_hash(endpoint))
         return error_response("Push delivery failed", 502)
@@ -361,6 +363,7 @@ async def handle_push_validate(request: Request, client_id: str = ""):
     err = _validate_client_id_str(client_id)
     if err:
         return err
+    # Read-only lookup; the route writes nothing.
     sub = await asyncio.to_thread(db_push.get_push_sub_by_client, client_id)
     return {"valid": True} if sub else {"valid": False}
 

@@ -161,11 +161,11 @@ def test_capacity_rejects_and_record_result_rolls_back(fresh_db, monkeypatch):
     async def failed_write(fn, *args):
         return False, False
 
-    real_await_write = db._await_write
+    real_run_write = db.run_write
     key = "P::rejected"
     model_cache.pop(key, None)
     model_cache[key] = make_cache_entry()
-    monkeypatch.setattr(db, "_await_write", failed_write)
+    monkeypatch.setattr(db, "run_write", failed_write)
     try:
         result = asyncio.run(
             db.record_result_async(key, _record(ts=1100.0), True, model_cache)
@@ -181,7 +181,7 @@ def test_capacity_rejects_and_record_result_rolls_back(fresh_db, monkeypatch):
 
     # Restore both the real writer and the real await: the accepted rows
     # persist exactly once.
-    monkeypatch.setattr(db, "_await_write", real_await_write)
+    monkeypatch.setattr(db, "run_write", real_run_write)
     batcher._flush_batch = db.WriteBatcher._flush_batch.__get__(batcher, db.WriteBatcher)
     assert asyncio.run(batcher.flush()) is True
     assert batcher.pending_count() == 0
@@ -442,13 +442,13 @@ def test_failed_write_restores_the_writer_sequence(fresh_db, monkeypatch):
     reload_config()
     key = "P::seq-rollback"
     model_cache[key] = make_cache_entry()
-    real_await_write = db._await_write
+    real_run_write = db.run_write
 
     async def failed_write(fn, *args):
         return False, False
 
     try:
-        monkeypatch.setattr(db, "_await_write", failed_write)
+        monkeypatch.setattr(db, "run_write", failed_write)
         result = asyncio.run(
             db.record_result_async(key, _record(1000.0), True, model_cache)
         )
@@ -456,11 +456,11 @@ def test_failed_write_restores_the_writer_sequence(fresh_db, monkeypatch):
         assert model_cache[key]["_write_seq"] == 0
         assert _count_rows() == 0
 
-        monkeypatch.setattr(db, "_await_write", real_await_write)
+        monkeypatch.setattr(db, "run_write", real_run_write)
         asyncio.run(db.record_result_async(key, _record(1001.0), True, model_cache))
         assert model_cache[key]["_write_seq"] == 1
     finally:
-        monkeypatch.setattr(db, "_await_write", real_await_write)
+        monkeypatch.setattr(db, "run_write", real_run_write)
         model_cache.pop(key, None)
     assert _ordered_state(key)["write_seq"] == 1
 

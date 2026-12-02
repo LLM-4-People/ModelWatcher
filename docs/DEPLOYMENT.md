@@ -30,14 +30,17 @@ This guide covers deploying ModelWatcher with Docker Compose, including nginx re
   - [Installing the PWA](#installing-the-pwa) - Browser install and background push
   - [Push notification flow](#push-notification-flow) - 7-step subscription lifecycle
 - [Updating](#updating) - Pull latest image and restart
-  - [Image tags](#image-tags) - Publish triggers and the tag scheme
+  - [Image tags](#image-tags) - Publish triggers, the tag scheme, and the deployed identity
+  - [Releasing a version](#releasing-a-version) - A mirror push is the release; the message picks the bump
 - [Building from source](#building-from-source) - Use compose.modelwatcher.build.yaml for development
 - [Scaling considerations](#scaling-considerations) - Single-process limits and tuning
 
 ## Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) (v24+ recommended)
-- [Docker Compose](https://docs.docker.com/compose/install/) (v2+ recommended)
+- [Docker Compose](https://docs.docker.com/compose/install/) (v2.24 or newer
+  for the installer, in both modes: it needs `docker compose config
+  --no-env-resolution` to report `env_file` paths)
 
 ## Docker compose setup
 
@@ -59,6 +62,19 @@ curl -sL https://raw.githubusercontent.com/LLM-4-People/ModelWatcher/main/compos
 curl -sL https://raw.githubusercontent.com/LLM-4-People/ModelWatcher/main/.env.example -o .env
 chmod 0600 .env
 ```
+
+`.env` holds the provider API keys, so it stays owner-only. The compose service
+reads them through its `env_file:` entry (`.env` in the shipped file). A
+deployment that names a different file there, for example
+`.env.modelwatcher`, must give that file the same `chmod 0600`; the installer
+asks Compose for the resolved `env_file` paths in **both** modes and refuses a
+group/other-readable one, because a build-mode compose can read the same keys
+into the container's environment. The top-level `.env` must be a regular file: the
+installer refuses a symlink there before it repairs ownership or mode, because
+`chown`/`chmod` follow a link and would retarget whatever it points at. It
+repairs that one file with `chown <user>` (owner only) and `chmod 600`; no group
+name is assumed, so accounts whose primary group is not named after the user
+(`nobody`/`nogroup`, LDAP/AD, a shared `users` group) install normally.
 
 Download the config templates:
 
@@ -100,18 +116,18 @@ docker logs -f modelwatcher
 
 The dashboard is available at `http://localhost:8080`.
 
-All runtime values (`PORT`, `restart`, `TZ`, `FORWARDED_ALLOW_IPS`, the optional `UVICORN_WS_PING_*` overrides, API keys) come from `.env`, not from inline `environment:` blocks.
+All runtime values (`PORT`, `restart`, `TZ`, `FORWARDED_ALLOW_IPS`, the optional `UVICORN_WS_PING_*`/`UVICORN_WS_MAX_SIZE` overrides, API keys) come from `.env`, not from inline `environment:` blocks.
 
 ## Volume mounts
 
 | Mount | Mode | Purpose |
 |-------|------|---------|
-| `./config:/app/config:rw` | read-write | Config files. `config.py` strips `reset_epoch: true` from `models.yaml` in-place after processing. Hot-reloaded by `watchfiles` without container restart. A read-only mount is tolerated: the in-memory reset still applies and the rewrite is skipped with a warning. |
+| `./config:/app/config:rw` | read-write | Config files. `config.py` strips a `reset_epoch` line set to any YAML true spelling (`true`/`yes`/`on`, any case) from `models.yaml` in-place after processing. Hot-reloaded by `watchfiles` without container restart. A read-only mount is tolerated: the in-memory reset still applies and the rewrite is skipped with a warning. |
 | `./data:/app/data:rw` | read-write | SQLite database (`metrics.db` + WAL files), VAPID keys, cached favicons. Must be writable by uid 1000 - see below. |
 
 ### The `data/` directory must be owned by uid 1000
 
-The image runs as `appuser` (uid/gid 1000). A bind mount keeps the **host**
+The image runs as `appuser` (uid/gid 1000). The uid/gid are **pinned** in the Dockerfile (`groupadd --gid 1000 appuser`, `useradd --uid 1000 --gid 1000`), not left to `useradd`'s default of "the next free id" — a distro or base-image change that already occupied 1000 would otherwise move `appuser` silently and break every documented bind mount. A bind mount keeps the **host**
 directory's ownership, and Docker creates a missing source directory as
 `root:root 0755`. `backend.state._ensure_private_dir()` creates `data/` with
 mode `0700` and then explicitly chmods it (so an existing 0755 directory
@@ -145,10 +161,20 @@ replace the files at all:
   or the backup API from a process that opens the database read-only and closes
   it promptly — rather than `cp` of a live `metrics.db` plus WAL;
 - stop the container before restoring a database file, and start it after;
-- restore the main file only together with its own `-wal`/`-shm` (or remove that
-  pair first): the pair describes the previous database, so the server refuses
-  to start rather than let SQLite apply its stale frames. The boot message names
-  all three paths and the repair;
+- remove the old `metrics.db-wal`/`-shm` pair **before** putting the main file in
+  place. Only a WAL whose page size differs from the main file is refused from
+  the two raw headers before SQLite opens the database; a same-page-size WAL
+  cannot be distinguished from crash recovery and **is applied**, which is how a
+  restored backup gets overwritten. On a same-size replay the boot logs one
+  WARNING naming all three paths and the frame count, but the replay has already
+  happened, so the warning is a diagnostic, not a guard;
+- run `python3 scripts/util/restore_database.py [MAIN_DB]` to perform that
+  removal safely. It never opens or deletes the main file (opening it would
+  replay the pair), refuses while another process holds the database or its
+  pair open, refuses symlinked or non-regular pair entries, and re-checks each
+  entry's identity immediately before removing it; `--dry-run` prints the plan,
+  and a destructive run requires `--yes` (or interactive confirmation). Exit
+  codes: `0` removed (or already clean), `1` refused/failed, `2` usage;
 - keep uvicorn `--reload` to development hosts. A reload supervisor can open a
   second writer against the same file, which is exactly the replacement the
   guard has to recover from.
@@ -198,6 +224,7 @@ docker compose -f compose.modelwatcher.yaml up -d
 | `TZ` | `UTC` | Timezone. `tzdata` is installed in the Docker image. Set to your local timezone (e.g. `America/Toronto`) for correct log timestamps. |
 | `UVICORN_WS_PING_INTERVAL` | `30` | WebSocket ping interval in seconds. Owned by the image's `ENV` block (`UVICORN_WS_PING_INTERVAL=30 UVICORN_WS_PING_TIMEOUT=90`); uvicorn's CLI reads the `UVICORN_*` names directly, so the CMD passes no ping flags. Override only if a proxy needs a different keepalive. |
 | `UVICORN_WS_PING_TIMEOUT` | `90` | Seconds a client may miss pongs before uvicorn closes the socket. Same owner as above; must stay below the reverse proxy's `proxy_read_timeout`. |
+| `UVICORN_WS_MAX_SIZE` | `65536` | Largest inbound WebSocket frame uvicorn will materialise, owned by the same image `ENV` block. Must stay at or above 4x the app's 10 240-character receive cap (40 960 bytes); uvicorn's own default is 16 MiB, which lets one paused client hold a frame the app cap never sees. |
 | `restart` | `unless-stopped` | Docker Compose restart policy. Must be set in `.env` (no fallback in compose file). |
 
 ### Provider API keys
@@ -312,8 +339,8 @@ final stage after `frontend/` and the builder artifact are copied (`package.json
 `package-lock.json`, and that one script are copied under `/app`, and
 `.dockerignore` admits only the script), so `docker build` itself fails when the
 bundle's Tailwind version differs from the lock or a used utility has no
-selector. The served live bundle is still 4.2.4 until the round-9 image is
-deployed; the post-deploy `--url` check remains the final proof.
+selector. The post-deploy `--url` check against the served file remains the
+final proof.
 
 ## PWA and push notifications
 
@@ -321,7 +348,7 @@ ModelWatcher is an installable progressive web app (PWA). Push notifications req
 
 ### VAPID keys
 
-VAPID keys are auto-generated on first startup and stored in `data/vapid_private.pem` and `data/vapid_public.txt`. No manual setup needed. The private key is written with mode `0600` and an existing key's mode is repaired on load; the public key stays readable. The `data/` directory itself is forced to `0700` at startup.
+VAPID keys are auto-generated on first startup and stored in `data/vapid_private.pem` and `data/vapid_public.txt`. No manual setup needed. The private key is written with mode `0600` through a sibling temp file and an atomic rename, and an existing key's mode is repaired on load; the public key stays readable. The signing key is the identity: `vapid_public.txt` is derived from it at startup and rewritten when it is missing or disagrees, so a partial restore cannot serve a key the server cannot sign for. Keep both files together when restoring a backup; replacing only the private key rotates the identity and invalidates every existing subscription. The `data/` directory itself is forced to `0700` at startup.
 
 If you need to regenerate them (e.g., after clearing `data/`), delete both files and restart the container.
 
@@ -388,6 +415,11 @@ is the wrong one), rounds `--interval` up to whole minutes and then to whole
 hours/days so the schedule never runs more often than requested, and appends
 update output to `${XDG_STATE_HOME:-$HOME/.local/state}/modelwatcher/update.log`
 (`--log PATH` overrides). It then runs the same first update synchronously.
+Every value the installed line interpolates passes one safety check: a literal
+newline would split the crontab entry and an unescaped `%` is a newline/stdin
+boundary to cron even inside quotes, so both are refused with exit 2 before the
+crontab is written. That includes `MW_CRON_PATH`, not only the paths and names
+passed as flags.
 
 ```bash
 scripts/deploy/install.sh --schedule cron \
@@ -396,22 +428,46 @@ scripts/deploy/install.sh --schedule cron \
   --service modelwatcher
 ```
 
+systemd mode applies the same percent refusal to every value its unit
+interpolates: systemd expands `%` specifiers in `Environment=`,
+`WorkingDirectory=`, `ExecStart=` and `Documentation=` (`%Q` drops the variable
+and `%n` silently rewrites the path), so the installer exits 2 naming the value
+before it writes a unit. Remove the `%` from the path or name; neither scheduler
+can represent one.
+
+`MW_UNIT` (unit basename, default `modelwatcher-update`) and `MW_UNIT_DIR`
+(unit directory, default `/etc/systemd/system`) are validated **once, before
+either mode runs** — install, `--uninstall`, and the cron branch included.
+`MW_UNIT` must be a plain unit name (letters, digits, `.`, `_`, `@`, `-`; no
+leading `-`, so it can never be read as an option) and `MW_UNIT_DIR` must be an
+absolute path. The installer resolves both with `realpath -m` and refuses any
+unit path that resolves outside `MW_UNIT_DIR`, including a symlinked directory
+that escapes it, so `--uninstall` cannot delete a unit file outside the
+configured directory. A refusal exits 2 before anything is written or removed.
+
 Build mode only acts when `origin/main` has moved or the previous attempt did
 not finish; image mode pulls every tick and acts only when the image digest
 changes.
 
 The service runs as the deploying user (with the `docker` group), not root, so
-git objects and build files keep their owner. No extra container and no
-`docker.sock` mount are involved. In systemd mode every preflight command runs
-as that user with `sudo -H` (that user's `HOME`, not root's),
-`GIT_TERMINAL_PROMPT=0` and the askpass helpers disabled, under a 30 s timeout —
-a private remote therefore fails with an actionable credential message instead
-of waiting at a username prompt. Cron mode already runs as that user, so it
-calls the same commands with the same prompt suppression and the scheduled
-`MW_CRON_PATH`, which is also the path the installed job uses. The updater
-holds `.git/modelwatcher-update.lock` for its whole run; a second tick exits 0
-with "another update is already running; skipping". The default lock is never in
-`/tmp`, and a pre-created symlink is refused rather than followed.
+git objects and build files keep their owner. The unit names only
+`User=<user>`: systemd then takes that account's primary group from the user
+database. It deliberately does not write `Group=<user>`, which would assume the
+primary group's name equals the user name and fail to start for a valid account
+whose group differs (`nobody`/`nogroup`, LDAP/AD, a shared `users` group). A
+nonexistent user still fails the install with `user does not exist: <name>`.
+No extra container and no `docker.sock` mount are involved. In systemd mode
+every preflight command runs as that user with `sudo -H` (that user's `HOME`,
+not root's), `GIT_TERMINAL_PROMPT=0` and the askpass helpers disabled, under a
+30 s timeout — a private remote therefore fails with an actionable credential
+message instead of waiting at a username prompt; the message names only the
+remote's `scheme://host[:port]`, never userinfo, a query, or a fragment. Cron
+mode already runs as that user, so it calls the same commands with the same
+prompt suppression and the scheduled `MW_CRON_PATH`, which is also the path the
+installed job uses. The updater holds `.git/modelwatcher-update.lock` for its
+whole run; a second tick exits 0 with "another update is already running;
+skipping". The default lock is never in `/tmp`, and a pre-created symlink is
+refused rather than followed.
 
 What one tick does in build mode (the default), in order:
 
@@ -440,26 +496,99 @@ What one tick does in build mode (the default), in order:
 5. `git merge --ff-only`. An untracked file that the incoming commit would
    overwrite fails the merge loudly; the marker stays behind and nothing is
    built or restarted.
-6. `docker compose build`. A failure leaves the running container untouched.
-7. Snapshot the service's own running image for the tag-reference rollback
+6. Snapshot the service's own running image for the tag-reference rollback
    (`compose images -q <service>` for the image id, plus the container's
    `Config.Image`; `config --images` without a service would pick the first
    service in the project). The snapshot is a `docker tag` of the image id, so
    it applies when `Config.Image` is a tag; a digest-pinned reference is image
-   mode's case. Stop with `-t 60` so the lifespan drains the write batcher and
-   closes SQLite (checkpointing the WAL), then `up -d --no-deps --wait`. A stop
-   failure is a warning, not a failed update.
-8. On a failed start **or health check**, retag the snapshot back to the
-   container's `Config.Image` reference and recreate the service. With no prior
-   image, or a digest-pinned `Config.Image` that cannot be retagged, the
-   rollback is a logged no-op. The marker is written only after a successful
-   start and health check; a rollback keeps the previous marker, so the next
-   tick retries the release. (Build mode does not move `HEAD` back: the
-   checkout stays at the fetched commit and the next tick retries that commit's
-   build.)
+   mode's case. It is taken before the build, and a failed build leaves it
+   unused.
+7. `docker compose build`. A failure leaves the running container untouched.
+8. Config preflight (see [Config preflight](#config-preflight-both-modes)). The
+   built image loads the deployment's mounted config with its own loader; a
+   document the image rejects refuses the release here, before any stop.
+9. Stop with `-t 60` so the lifespan drains the write batcher and closes SQLite
+   (checkpointing the WAL), then `up -d --no-deps --wait`. A stop failure is a
+   warning, not a failed update.
+10. On a failed start **or health check**, retag the snapshot back to the
+    container's `Config.Image` reference and recreate the service. With no prior
+    image, or a digest-pinned `Config.Image` that cannot be retagged, the
+    rollback is a logged no-op. The marker is written only after a successful
+    start and health check; a rollback keeps the previous marker, so the next
+    tick retries the release. (Build mode does not move `HEAD` back: the
+    checkout stays at the fetched commit and the next tick retries that commit's
+    build.)
 
-The health URL defaults to `http://127.0.0.1:8080/livez`; `--health-url none`
-disables the check.
+The health URL defaults to `http://127.0.0.1:8080/livez`, which is only correct
+when `PORT` is `8080` (the shipped compose publishes `127.0.0.1:${PORT}:${PORT}`).
+Pass `--health-url http://127.0.0.1:<PORT>/livez` whenever `PORT` differs: with
+the default, every tick fails the post-start check and rolls the service back.
+A hand-run `update.sh` has no default at all - `MW_HEALTH_URL` empty makes
+`check_health()` return success immediately - so set it for every manual run or
+the health gate and rollback-on-unhealthy are silently disabled. `--health-url
+none` is the explicit opt-out for a deployment that wants no health gate.
+
+#### Config preflight (both modes)
+
+Before anything is stopped, the updater validates the deployment's own mounted
+config with the **candidate image's** loader. This is the automated form of the
+"add the new required key first" rule: a release that adds a required
+`config/app.yaml` key, or ships a document the new image's validators reject,
+used to start, fail at import time, and roll back — taking the service down for
+the length of the attempt for a config error that was knowable in advance.
+Now the release is refused while the previous container is still running.
+
+The check runs after the image is built (build mode) or pulled (image mode) and
+before the rollback record and `compose stop`:
+
+```text
+docker compose ... -f <one-run override> run --rm --no-deps -T \
+  --entrypoint python3 \
+  -e MW_DATA_DIR=/tmp/modelwatcher-config-check -e MW_DISABLE_TESTS=1 \
+  -v <checkout>/scripts/deploy/check_config.py:/opt/modelwatcher-config-check.py:ro \
+  <service> /opt/modelwatcher-config-check.py
+```
+
+- **One helper, both modes.** The one-off container is created by Compose from
+  the service definition, so it inherits that service's mounts, `env_file`,
+  user, and working directory; the updater keeps no second mount or environment
+  list that could drift from the compose file.
+- **The candidate identity.** A one-run compose override pins the image this
+  tick is about to deploy: the pulled registry digest in image mode, and the
+  reference the build just tagged (`docker compose config --images <service>`,
+  e.g. `<project>-<service>`) in build mode.
+- **The image's own rule.** The mounted checker imports the candidate image's
+  `backend.config._load_yaml` and calls
+  `backend.config_validation.validate_documents()` — the loader's one shared
+  validation sequence, the same call `reload_config()` makes before it mutates
+  anything — from the service's working directory, the same anchor the image's
+  own `uvicorn backend.main:app` command imports from. The checker restates no
+  individual validator, so a check added to that sequence is part of both paths
+  and the preflight cannot accept a document the server refuses at startup. A
+  new required key is therefore enforced by the new image without editing the
+  deploy scripts, and `MW_APP_YAML` / `MW_MODELS_YAML` / `MW_AUDITS_YAML`
+  overrides and `${VAR}` placeholders resolve exactly as the server would
+  resolve them.
+- **Read-only and isolated.** `MW_DATA_DIR` is a throwaway path inside the
+  one-off container, `MW_DISABLE_TESTS=1` is set, and the checker imports no
+  application entry point or database: it never opens the deployment's SQLite
+  database, writes no VAPID key, and changes no config document. It refuses a
+  data path that already exists, so the deployment's own directory can never be
+  the import's state path. Nothing is recorded: a refused preflight is not a
+  failed target, so it does not start a backoff window.
+- **Fail closed.** Any failure — an invalid document, a missing key, an
+  unreadable mount, an image that cannot start the checker, a missing checker
+  file — refuses the release. The updater logs exactly one bounded reason, the
+  running container is untouched, the marker is unchanged, and it exits
+  nonzero. Fix the config document (usually: add the new key named in the
+  reason) and the next tick retries and deploys; `MW_FORCE=1` is not needed.
+
+There is deliberately no bypass flag and no recorded failed target: the check is
+read-only, so a retry costs one short one-off container and must not inherit a
+backoff window. If the candidate image itself cannot run the checker, that is a
+reason to refuse that image; fix and republish it. A manual
+`docker compose ... up` remains the escape hatch, and it takes exactly the risk
+the preflight exists to remove.
 
 #### Image mode (published image, no git)
 
@@ -472,7 +601,8 @@ the marker, and:
   stopping or recreating the container;
 - **changed digest** — before the pull, captures the running container's image
   id and RepoDigest (a missing container means there is no rollback target);
-  after the pull and before stopping, it records them in
+  after the pull it runs the [config preflight](#config-preflight-both-modes)
+  against the pulled digest, then records the rollback target in
   `.git/modelwatcher-update.deployed.rollback`. It then stops with the same
   60 s grace, starts with `up --wait`, runs the health check, and writes the
   digest to `.git/modelwatcher-update.deployed` only after success. The
@@ -511,6 +641,47 @@ reported with both digests. Published images carry
 image mode the updater prints the revision of the image it deploys or restores
 (or `revision unknown` when the label is absent).
 
+A failed target is not retried on every timer tick. After a start or health
+failure the updater writes a record beside the marker (default
+`.git/modelwatcher-update.deployed.failed`, the marker path plus `.failed`), one
+`key=value` per line:
+
+```text
+target_digest=<failed registry digest>
+attempts=<consecutive failures for that digest>
+next_eligible_epoch=<unix time before which it must not be retried>
+last_error=<single-line, bounded reason>
+```
+
+While the pulled digest equals `target_digest`, the deadline has not passed,
+**and the service the record protects is actually up**, the next tick logs
+`backing off <n>s until <time>` and exits 0 **without stopping or starting the
+service**; that running container is left alone. Before backing off, the gate
+checks that a container exists (`compose ps -q`) and, when `MW_HEALTH_URL` is
+set, that the health check passes. A failed first start leaves no container,
+and Docker never restarts an unhealthy container by itself, so in either case
+the gate logs `<service> is not running; retrying now` (or `... running but not
+healthy ...; retrying now`) and runs the normal deploy path instead of exiting
+0 - otherwise a failed first install, a removed container, or a running but
+unhealthy release would stay down for the whole window. The delay doubles per
+consecutive failure: `min(base * 2**(attempts-1), cap)`, with
+`MW_RETRY_BASE_SECONDS` (default `900`, 15 minutes) and
+`MW_RETRY_MAX_SECONDS` (default `21600`, 6 hours) read from the updater's
+environment; `0` disables the backoff. A changed digest starts a new attempt
+count, a successful deploy removes the record, and `MW_FORCE=1` bypasses the
+gate for one run. The installer's first update runs the same updater, so a
+failed first install also leaves the record instead of arming a tight retry
+loop; deleting the record file has the same effect as `MW_FORCE=1` and is the
+simplest manual override on a host. The record path is refused when it is a
+symlink, like the marker and the lock.
+
+The trade-off is deliberate: a release that leaves a container **running but
+unhealthy** is retried on every tick (pull, preflight, stop, start, rollback)
+instead of being backed off, because the alternative is an unhealthy service
+that only a human can recover. A release that fails to create a container at
+all is retried for the same reason. Only a failed target behind a running,
+healthy container (the case the backoff was designed for) waits out its delay.
+
 Image mode requires a **registry-backed** identity: the service's `image:` must
 resolve after the pull to an image with a `RepoDigests` entry. A build-only
 service (no `image:`), a local-only tag whose inspect returns no `RepoDigests`,
@@ -524,7 +695,10 @@ stop grace and sends SIGKILL; the lifespan never drains the write batcher,
 closes SQLite, or checkpoints the WAL. A container still running an image built
 before that change keeps hitting the 60 s SIGKILL until the new image is
 deployed. The current `Dockerfile` ends with
-`CMD ["sh", "-c", "exec uvicorn ..."]` and no `--reload`.
+`CMD ["sh", "-c", "exec uvicorn ..."]` and no `--reload`, and
+`compose.modelwatcher.build.yaml` uses the same `exec` shape (it keeps `--reload`
+for development but still makes uvicorn PID 1), so a source host keeps a working
+SIGTERM path and the same 60 s drain.
 
 ```bash
 sudo scripts/deploy/install.sh \
@@ -547,6 +721,19 @@ services:
       - "./data:/app/data:rw"
 ```
 
+The service's `env_file:` is where the provider keys come from (`.env` above).
+Discovery is Compose's job, not a YAML parser's: the installer runs
+`docker compose config --no-env-resolution` with the same project/file flags it
+uses everywhere else, and Compose resolves every `${VAR}` interpolation and
+relative path and reports the normalized `- path:` entries. The installer then
+refuses any resolved file that is group- or other-readable before it writes a
+unit or starts anything, naming the file and the `chmod 0600 <file>` remedy.
+`--no-env-resolution` requires Docker Compose >= 2.24; with an older Compose the
+installer preflight fails with that minimum version instead of skipping the
+check, so a secrets file cannot silently stay readable. This applies in build
+mode too, where the compose file can read the same keys. A compose file with no
+`env_file` is left alone.
+
 Do **not** bind-mount the whole checkout over `/app` in image mode: it would
 shadow the image's code with the (possibly older) checkout. Config and data are
 the only writable state. Use `latest` to follow every publish, or a `sha-*` tag
@@ -559,7 +746,8 @@ checkout that holds the deploy scripts and the marker/lock (`.git/`).
 prefix and performs no fetch, pull, merge, build, tag, stop, start, or health
 request. In build mode it reports on the already-fetched `origin/<branch>`
 (a dry run does not fetch; run `git fetch` first to preview an unpulled commit).
-`MW_FORCE=1` rebuilds/recreates even when the identity already matches.
+`MW_FORCE=1` rebuilds/recreates even when the identity already matches, and in
+image mode it also bypasses a failed-target backoff for that run.
 
 ```bash
 journalctl -u modelwatcher-update.service -f     # logs
@@ -599,43 +787,201 @@ print("add these keys before deploying:", sorted(keys(example) - keys(live)))
 PY
 ```
 
+The updater's [config preflight](#config-preflight-both-modes) enforces the same
+rule automatically: it runs the candidate image's loader against the mounted
+config before stopping the service, so a missed key refuses the release instead
+of causing an outage.
+
 A missing or invalid key aborts startup with a message naming the key, so the
 failure is visible in the container logs rather than degrading silently.
 
-Recent releases added two required keys. Round 5 added `metrics.write_batch_max_pending` (the hard cap for buffered plus in-flight SQLite writes, which must be `>=` `metrics.write_batch_max_buffer`); round 8 adds `metrics.archived_retention_days`, the bound on archived-model history (`null` keeps it forever, which is the round-7 behavior, and a positive day count prunes it). Add both to a deployment's `config/app.yaml` before pulling a release that requires them.
+Recent releases added required keys. Round 5 added `metrics.write_batch_max_pending` (the hard cap for buffered plus in-flight SQLite writes, which must be `>=` `metrics.write_batch_max_buffer`); round 8 added `metrics.archived_retention_days`, the bound on archived-model history (`null` keeps it forever, which is the round-7 behavior, and a positive day count prunes it). Round 10 adds three more, all shipped in `config/app.yaml.example`:
 
-A schema migration runs inside `db.init()` at process start, so it does not apply on a hot reload: the additive, nullable ones take effect on the next server start, and startup derives any legacy values. Round 5 added v35 (`model_state.degraded_since`). Round 7 added v36 (`model_state.write_seq`, the write-ordering guard) and v37 (`drop_unused_indexes_final`), and `db.init()` also enforces the unused-index end state (`db.UNUSED_INDEXES`) on every boot after migrations, so a database that once recreated `idx_results_provider_ts` or `idx_results_model_ts` converges without waiting for a new ledger version. Round 8 adds v38 (`type_index_tiebreak`, converging `idx_results_model_type_ts` on `(model_key, test_type, ts_epoch DESC, id DESC)`; `db.ensure_type_index()` re-checks the shape on every boot) and v39 (`last_result_id`, the nullable `model_state` watermark that lets startup trust a matching state row instead of replaying every retained row; the first boot after v39 replays once because every watermark is NULL). The boot is intentionally fail-loud: if the `write_seq` column or a `DROP INDEX`/index rebuild cannot be applied (a read-only, locked, or corrupt database), the process refuses to start instead of running without the guard. Until the restart the new code runs against the older schema only as far as it explicitly does.
+- `testing.max_stream_bytes` - total decoded SSE bytes for one stream (example `8388608`, 8 MiB); must be `>= testing.max_event_bytes + 2` because the two-byte event terminator is charged to the stream budget.
+- `metrics.recent_history_max_records` - ceiling on the computed in-memory history cap (example `2500`); must admit `state.history_cap()` for the configured intervals and the `metrics.uptime_window` count.
+- `websocket.send_timeout_seconds` - per-send WebSocket deadline (example `5`); must be `>= 1`.
+
+Add all three to a deployment's `config/app.yaml` before pulling a release that requires them. A hot reload rejects a document without them, and the running config stays the last valid one; a restart would fail instead. The updater also refuses the release at its [config preflight](#config-preflight-both-modes), before the service is stopped, and the refusal names the document and the missing key. The values are documented with their defaults in `docs/CONFIGURATION.md`.
+
+Round 11 adds three more required keys, also shipped in `config/app.yaml.example`:
+
+- `metrics.recent_history_memory_budget_mb` - process-wide budget for every model's in-memory `recent_history` (example `128`; must be an integer `>= 16`). The load-time check rejects `model_count x computed cap x 383 B/record` above this budget; it never clamps the per-model cap at runtime.
+- `websocket.max_connections` - connected-WebSocket cap, separate from `server.max_connections` (in-flight HTTP). An idle WS connection measures ~31 KB of RSS, so the example's `2000` is ~62 MB.
+- `websocket.max_connections_per_ip` - per-client-IP WS cap (example `32`); must be `>= 1` and `<= websocket.max_connections`.
+
+Add all three to a deployment's `config/app.yaml` before pulling a release that requires them. `server.max_connections` keeps its existing meaning (the HTTP cap); do not lower it to compensate for the WS cap.
+
+Round 12 adds seven more required keys for the lossless cold tier, all shipped in `config/app.yaml.example`:
+
+- `metrics.raw_detail_window_seconds` - seconds of raw `test_results` history to keep (example `2592000`, 30 days; `null` disables folding and keeps today's behaviour). A number must be `>= metrics.uptime_window`, `>= metrics.recent_history`, and, when `retention_days` is numeric, `<= retention_days`, because uptime and the in-memory history read raw rows only and retention must never delete a row the fold never encoded.
+- `metrics.cold_chunk_period_seconds` - chunk period (example `86400`, one day; `>= 3600` and `<= raw_detail_window_seconds`). With health checks enabled, `period / testing.health_check.interval` must not exceed `cold_fold_max_rows` (the message names the `period // interval + 1` estimate).
+- `metrics.cold_fold_max_rows` - largest row count one chunk may produce (example `5000`, `>= 100`); document-owned and validated, not read at runtime.
+- `metrics.cold_fold_batch_chunks` - periods folded per pass (example `8`, `>= 1`).
+- `metrics.cold_codec` - `zlib` or `lzma` (example `zlib`); stored per chunk, so changing it never strands old chunks.
+- `metrics.cold_codec_level` - compression level `0`–`9` (example `9`).
+- `metrics.cold_cache_mb` - decoded-chunk cache budget in MB (example `64`, `>= 0`; `0` disables the cache).
+
+Add all seven before pulling a release that requires them. Rollout is additive: migration v40 creates `cold_chunks` on the next start, and the background fold loop begins moving complete periods older than the configured window; until a period folds, its rows stay raw, so the tier can be enabled on an existing database without a reload or a manual step. If you only want the new code without folding, set `raw_detail_window_seconds: null` in the document (all seven keys are still required). Take a pre-upgrade backup with `VACUUM INTO` before the first v40 start (see [Database backups and the live file](#database-backups-and-the-live-file)): the migration only creates a table, but a rollback across it restores the older image, which refuses the newer schema without that backup. After folding has run, `python3 scripts/util/verify_cold_store.py --audit` is the read-only integrity check; on a copy taken before v40 it exits **3** (no cold tier to verify), which is distinct from exit 1 (a damaged chunk). `--dry-run` proves the next due periods encode losslessly without writing.
+
+A schema migration runs inside `db.init()` at process start, so it does not apply on a hot reload: the additive, nullable ones take effect on the next server start, and startup derives any legacy values. Round 5 added v35 (`model_state.degraded_since`). Round 7 added v36 (`model_state.write_seq`, the write-ordering guard) and v37 (`drop_unused_indexes_final`), and `db.init()` also enforces the unused-index end state (`db.UNUSED_INDEXES`) on every boot after migrations, so a database that once recreated `idx_results_provider_ts` or `idx_results_model_ts` converges without waiting for a new ledger version. Round 8 adds v38 (`type_index_tiebreak`, converging `idx_results_model_type_ts` on `(model_key, test_type, ts_epoch DESC, id DESC)`; `db.ensure_type_index()` re-checks the shape on every boot) and v39 (`last_result_id`, the nullable `model_state` watermark that lets startup trust a matching state row instead of replaying every retained row; the first boot after v39 replays once because every watermark is NULL). Round 12 adds v40 (`cold_chunks`, the lossless cold tier and its overlap index; it is pure DDL, so the first boot after it only creates the table and the fold loop starts filling it). The boot is intentionally fail-loud: if the `write_seq` column or a `DROP INDEX`/index rebuild cannot be applied (a read-only, locked, or corrupt database), the process refuses to start instead of running without the guard. The boot classifier names the cause: a locked/in-use database says "database is in use by another process" and asks you to stop the other process (it does **not** advise removing the file), an I/O error names the mount and disk, and only a malformed/not-a-database error gets the restore-or-remove text. `run_migrations()` also reads the ledger immediately after opening: a database whose applied version is newer than the build is refused before any DML with `database schema v{newest} is newer than this build supports (v{latest}); the database was migrated by a newer release`. A rollback that crosses a migration therefore needs a pre-upgrade **database backup restored together with the image**; the updater's rollback is image-only, so the older build fails loudly and the service stays down - intended, not a bug. Until the restart the new code runs against the older schema only as far as it explicitly does.
 
 ### Image tags
 
-`.github/workflows/docker-publish.yml` builds the commit CI verified
-(`github.event.workflow_run.head_sha` for a `workflow_run`, `github.sha`
-otherwise), not from the default-branch head at run time, and applies
-`sha-<commit>` with that same commit. Published tags:
+`.github/workflows/docker-publish.yml` builds the requested commit -
+`SOURCE_SHA`, which is the manual `sha` input when given, otherwise
+`github.event.workflow_run.head_sha`, otherwise `github.sha` - not the
+default-branch head observed when the run starts. `SOURCE_SHA` is a ref on a
+branch dispatch and a commit on the other paths, so the build resolves it once
+after checkout (`RESOLVED_SHA`) and every tag, OCI label, CI query, and release
+target names that resolved commit (`sha-<commit>`,
+`org.opencontainers.image.revision=<commit>`). A manual `sha` must be a full
+40-character lowercase hex commit id: a branch/tag name or a short prefix is
+rejected before checkout, because it would mint a misleading `sha-` tag and a
+false provenance label. Published tags:
 
 | Trigger | Tags pushed |
 |---------|-------------|
 | CI success on `main` (`workflow_run`) **and that commit is still the remote `main` head** | `latest`, `sha-<commit>` |
-| `v*.*.*` release tag push, after `release.yml` runs the full CI workflow | `<tag>` (e.g. `v1.4.0`), `sha-<commit>` |
-| manual dispatch on `refs/heads/main` at the current head | `latest`, `sha-<commit>` |
-| manual dispatch on any other ref, or a stale CI re-run | `sha-<commit>` (plus `<tag>` for a tag ref) |
+| manual dispatch on `refs/heads/main` at the current head **with a verified CI run** | `latest`, `sha-<commit>` |
+| manual dispatch naming an older `sha`, on any other ref, an unverified commit, or a stale CI re-run | `sha-<commit>` only |
 
-`latest` is pushed only when the ref is exactly `refs/heads/main` *and*
-`SOURCE_SHA` equals the current remote `main` head; otherwise the run still
-publishes its `sha-` tag and records the skipped `latest` in the job summary, so
-a re-run of an old CI run can never move `latest` backwards. A tag push triggers
-`.github/workflows/release.yml`, whose `verify` job calls the same CI workflow a
-`main` push runs; the GitHub release and the image publish (through the reusable
-`docker-publish.yml`) wait for it, so a tag cannot publish without the
-python/lock/CSS checks. A manual dispatch remains an operator-controlled
-rebuild and does not wait for CI. Pin a deployment with
-`image: ghcr.io/llm-4-people/modelwatcher:v1.4.0` or a `sha-<commit>` tag when
-you need the exact tested commit.
+`latest` is pushed only when the ref is exactly `refs/heads/main`, the commit is
+the current remote `main` head, **and** the commit's own CI is verified. The
+build job runs `scripts/util/verify_ci.py --mode build` on every path (the
+workflow-run path and a plain dispatch, which has no CI run behind it), and only
+a verified commit may move `latest`; otherwise the run still publishes its
+`sha-` tag, emits a `::notice::`/`::warning::`, and records the skip in the job
+summary, so a re-run of an old CI run or a deliberate older-SHA dispatch can
+never move `latest` backwards. Build mode never fails the publish: an API error
+degrades to `sha-` only with a warning. If `git ls-remote` cannot read the
+remote `main` head, the tag step fails the run instead of silently skipping
+`latest`. That step runs before the build, so nothing is pushed; re-running the
+job is the recovery. No workflow has a tag-push trigger: a release tag is an output of the
+release job, never an input that publishes or releases. A manual dispatch is an
+operator-controlled rebuild; with the default `release: false` it publishes the
+image and creates no release. A dispatch with `release: true` is held to the
+same CI gate as the automatic path (see
+[Releasing a version](#releasing-a-version)).
 
-The image itself is reproducible from pinned inputs: both base images are
-pinned to multi-arch manifest-list digests, Python dependencies install only
-from `requirements.lock` with `--require-hashes`, and Node comes from the
-official tarball pinned by `NODE_VERSION` and checked against `SHASUMS256.txt`.
+The publish group (`docker-publish-<ref>`) and the release group (`release`)
+both set `cancel-in-progress: false`, which protects only the **in-progress**
+run. GitHub still cancels a *pending* run in the same concurrency group, so a
+rapid burst of three completions can cancel the middle publish: that commit's
+`sha-` image is never built, and the recovery is a manual dispatch of that
+commit. A cancelled middle release loses no version - the next release's
+`previous..until` range covers both commits - but it also does not appear
+separately. Pin a
+deployment with a `sha-<commit>` tag, or with the `Image:` digest printed in a
+release body, when you need the exact tested artifact.
+
+The host updater in image mode follows `latest`, which this workflow moves only
+for the current `main` head. A release's `Image:` line names an immutable
+digest, so you may pin that digest deliberately instead of following `latest`.
+
+### Releasing a version
+
+Pushing `main` through the mirror **is** the release. The mirror rebuilds
+`main`'s tree into a new commit on the public orphan lineage; that commit's
+message is the version input, and the workflow creates the release tag at the
+exact commit it built. One command, no tag, no second step:
+
+```bash
+scripts/util/sync_github_tree.sh "feat: <summary>"
+```
+
+When the tree already matches and only the message was wrong (a typo such as
+`feet:` instead of `feat:`), add `--retry`: it creates an empty commit on the
+mirror so GitHub runs CI again. Use it only when no release exists for the
+current mirror tip - after a successful release it mints an extra version.
+Re-running a red CI run with `gh run rerun <id>` also re-emits the completion
+that publishes and releases that commit, without a new commit.
+
+The pipeline is linear: the mirror push starts `ci.yml`; a successful CI run for
+that commit triggers `docker-publish.yml`, which pushes `latest` (only for the
+current head) and `sha-<commit>` and reports the immutable image digest; the
+`release` job then needs that build, computes the next version, and creates the
+release at `SOURCE_SHA`. A failed CI run or image publish leaves no release
+claiming a version with no image. The CI build and the publish build keep
+**distinct GitHub Actions layer caches** (`scope=ci-build` and `scope=publish`):
+one shared scope let each workflow evict the other's layers, so the publish job
+lost its cache on a busy day and the CI smoke build re-downloaded the publish
+image's layers.
+
+The release job re-verifies CI for the exact commit before it mints anything.
+`scripts/util/verify_ci.py --mode release` owns that step (the build job calls
+the same script with `--mode build`): it asks the API for that commit's CI
+workflow run and the check runs that run produced, accepts only a completed,
+successful CI run of that commit (a push or a manual CI run, not a
+pull-request run) whose every job is green, and fails the run - naming the
+commit and what is missing - when there is none or when the API cannot be read.
+`workflow_run.conclusion` describes only the run that triggered the publish and
+a manual dispatch has none, so `release: true` cannot mint a version for an
+unverified commit; the job goes red instead. The check queries the commit, not
+the run that started this workflow, so a deliberate release of an older,
+already-verified commit still works.
+
+The Latest badge is decided separately and fails safe. Only HTTP 404 from the
+releases API means there is no previous release. Any other unreadable answer
+(auth failure, rate limit, 5xx, transport error, or a 200 without a tag name)
+creates the release **without** moving Latest, and records a `::warning::` plus
+a line in the job summary; a transient blip can never promote an older commit.
+
+The commit message chooses the bump (`scripts/util/next_version.py` owns the
+rules, and `test_next_version.py` pins this table):
+
+| Message | Bump | Example after `v1.0.4` |
+|---------|------|------------------------|
+| `!` before the colon, or `BREAKING CHANGE` in the body | major | `v2.0.0` |
+| conventional `feat` (`feat:`, `feat(scope):`) | minor | `v1.1.0` |
+| everything else - `fix:`, `chore:`, a hand-written summary | patch | `v1.0.5` |
+
+With no release tag the first version is `v0.1.0`. Malformed and non-release
+tags are ignored; several tags on one commit use the highest version. A
+previous release tag whose commit is not an ancestor of the released commit is
+not a usable range (the pre-mirror `v1.0.x` tags point at local-`main` commits
+the public lineage never contained), so the notes then describe the single
+released commit instead of every mirror commit ever made. A computed tag that
+already exists fails the job with an actionable message, because a published
+version is never reused. The release body groups the commits since the previous
+tag (breaking changes, features, fixes, other) and ends with the digest, the
+commit, and the workflow run that produced them. The tag belongs to the
+mirrored commit on `github/main`; never tag local `main`, which is outside the
+public branch.
+
+The CI/release contract - one owner, the commit-scoped gate, the fail-closed
+`latest` - is described in
+[DEVELOPMENT.md's publish-workflow paragraph](DEVELOPMENT.md#continuous-integration);
+the host updater that consumes `latest` or a pinned digest is
+[Updating](#updating).
+
+To rebuild and optionally release an older commit deliberately, run the
+workflow by hand with the same version rule:
+
+```bash
+gh workflow run docker-publish.yml -f sha=<commit> -f release=true
+```
+
+Without `release: true` the dispatch publishes the `sha-<commit>` image only and
+creates no release. With `release: true` the commit still needs a completed,
+successful CI run for that exact commit (a push or manual CI run; a
+pull-request run does not count), so a dispatch cannot be used to release a
+commit that never passed the gate. Use an older commit on `main` (or another
+branch that has its own successful CI run): the release checkout fetches every
+branch and tag, and a commit reachable from none - an unmerged pull-request
+head, or a deleted branch - cannot be resolved.
+
+The image builds from pinned inputs: both base images are pinned to multi-arch
+manifest-list digests, Python dependencies install only from `requirements.lock`
+with `--require-hashes`, Node comes from the official tarball pinned by
+`NODE_VERSION` and checked against `SHASUMS256.txt`, and tiktoken's tokenizer
+data is content-hashed by the library (a mismatch fails the build). It is not
+bit-for-bit reproducible: `apt-get install tzdata ca-certificates curl`
+resolves against the base image's live Debian mirrors, so a rebuild of the same
+commit can carry newer package builds. The image also carries the project's
+`LICENSE` and `THIRD_PARTY_NOTICES.md` at `/app` and the
+`org.opencontainers.image.licenses=MIT` label, because it redistributes the
+vendored Chart.js bundles (MIT) and the Inter font (OFL-1.1, full text at
+`frontend/fonts/OFL.txt`).
 
 ## Building from source
 
@@ -665,7 +1011,7 @@ npm run build:css
 python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8080 --loop uvloop
 ```
 
-The Docker image exports `UVICORN_WS_PING_INTERVAL=30` and `UVICORN_WS_PING_TIMEOUT=90` in its `ENV` block, and uvicorn reads those names automatically. A bare-metal run has neither, so uvicorn's own defaults (20 s for both) apply unless you export the two variables first; `python3 -m backend.main` reads the same names and forwards them only when present.
+The Docker image exports `UVICORN_WS_PING_INTERVAL=30`, `UVICORN_WS_PING_TIMEOUT=90`, and `UVICORN_WS_MAX_SIZE=65536` in its `ENV` block, and uvicorn reads those names automatically. A bare-metal run has none of them, so uvicorn's own defaults apply (20 s for both keepalives, 16 MiB for one inbound frame) unless you export the three variables first; the app's 10 KB frame cap still rejects an oversized text or binary frame and closes with 1009, but uvicorn has already materialised it at its own ceiling. `python3 -m backend.main` reads the two ping names and forwards them only when present.
 
 **Audits require `node_modules/.bin/synbad`** (installed by `npm install`, or set `SYNBAD_BIN`). Without it, audits silently skip - the scheduler logs a warning once per hour. If audits stop working (e.g., after `git clean -fdx` or a fresh clone), re-run `npm install`.
 
@@ -678,8 +1024,8 @@ ModelWatcher is designed as a **single-process** application:
 - **uvloop** - The event loop uses `uvloop` for high-performance async I/O.
 - **`max_concurrent_tests`** (example: 50) - Limits total concurrent test tasks. This prevents overwhelming the httpx connection pool and remote provider APIs. The pool size is `server.http_pool_max` (example: 20).
 - **Per-provider concurrency** - `concurrent_models` (example: 1) limits concurrent tests per provider. Most providers should be tested sequentially to avoid rate-limiting.
-- **Connection limits** - `server.max_connections` (example: 10000) caps concurrent HTTP connections as a safety net; nginx should be the primary limiter.
-- **Memory** - The `model_cache` holds all models in memory, including `recent_history` (capped to cover both test intervals). For large fleets, the 512M memory limit in the compose example may need adjustment.
+- **Connection limits** - `server.max_connections` (example: 10000) caps in-flight HTTP connections as a safety net; nginx should be the primary limiter. Connected WebSockets are a separate population (an idle socket measures ~31 KB of RSS), so `websocket.max_connections` (example: 2000) and `websocket.max_connections_per_ip` (example: 32) are their own required caps enforced by the WS manager, including sockets dropped by a timed-out send that are still waiting for their endpoint task to exit. Size the WS cap as `max_connections x 31 KB` against the container limit plus history, response cache, and stream state.
+- **Memory** - The `model_cache` holds all models in memory, including `recent_history` (capped to cover both test intervals and proved at load against `metrics.recent_history_memory_budget_mb`). For large fleets, the 512M memory limit in the compose example may need adjustment.
 
 For monitoring large numbers of models (>100), consider:
 - Increasing `server.http_pool_max` and `testing.max_concurrent_tests` if your providers can handle the load.

@@ -158,6 +158,17 @@ semantic status hues that are re-tuned per theme for contrast.
 ### Secondary
 - **Radar Cyan** (`#0891b2` light, `#06b6d4` dark): the TPS series, throughput labels,
   and the mark's beam. Data, not chrome.
+- **Tier zero** (`#0e7490` light, `#22d3ee` dark): the best tier wears the text-safe
+  measurement cyan, never the action blue. `accent-400` survives only as the config
+  key in `color_thresholds.tiers`; the token it resolves to is measurement, so a
+  "clickable" hue never appears on a reading.
+
+### Severity cue
+Tiers are ordered, not merely coloured. Each metric tile carries a five-step meter
+whose filled count is the tier index, and its accessible name is the printed value
+followed by the tier word ("TPS 104.6 t/s, Good"). Critical keeps its underline as a
+second cue. The meter is what makes the scale survive grayscale and protanopia, where
+five hues collapse to two or three; see **The No-Color-Only Rule**.
 
 ### Tertiary
 - **Pulse Aqua** (`#0d9488` light, `#14b8a6` dark): batching series, cache/teal tier,
@@ -210,6 +221,20 @@ order, 4.5:1 for every text token pair in both themes, the no-opacity rule, and 
 file's frontmatter palette against `tokens.css` (the frontmatter is documentation, never
 a second owner).
 
+**One bootstrap exception.** `index.html`'s pre-paint block repeats the page field and
+strong text colours (`html` / `html.dark`). A stylesheet cannot be read before it loads,
+and a wrong field colour for one frame is the flash that block exists to prevent. The
+gate pins those literals to the same tokens, so they cannot drift; every other colour is
+declared once, here.
+
+**One chart exception.** `state.js`'s `CC` seed is a module-load fallback for an
+unstyled canvas. `theme.js` overwrites every field from the `--chart-cc-*` tokens before
+the first chart is built and on each theme switch, so the seed is not a second palette.
+
+**Language names are not token names.** "Radar Cyan" and "Pulse Aqua" name the data
+voices in this document; the CSS tokens are `--chart-cc-tps` / `--chart-cc-batching`
+(and their `--chart-label-cc-*` text variants). Grep the tokens, not the prose.
+
 ## Typography
 
 **Display Font:** Inter (self-hosted variable, latin subset)
@@ -261,6 +286,18 @@ custom property, so the declaration is the record and a contract test enforces t
 every `@media` width and every JavaScript consumer agrees with it; a second literal
 owner is a defect.
 
+Both anchored overlays share one placement rule. The panel keeps an 8 px viewport
+margin; the date picker may flip above its trigger when the measured panel does not fit
+below, while the notification popover stays below its trigger and caps its height to
+the room that remains. A landscape phone (wide but short) therefore shrinks the panel
+instead of losing its bottom edge off-screen.
+
+On an installed phone the shell respects the displayed cutouts (`env(safe-area-inset-*)`):
+the sticky header adds the top inset, the footer bar and the mobile notification sheet
+add the bottom inset, and the modal's padding uses `max(<design value>, inset)` so a
+notch, a rounded corner, or the home indicator never covers a control or the last line
+of a table.
+
 The detail dialog is capped at 896 px and 300 px chart height, with an eight-column
 metric grid on desktop, four at `sm`, two on phones. Spacing follows a 2/4/8/10/12/24
 rhythm: hairline separations, compact intra-group gaps, and 24 px between sections.
@@ -311,6 +348,27 @@ paths, no skewed panels, no nested card stacks.
 - **States:** online/degraded/error/archived glows, testing ring, hover lift, keyboard
   focus ring. A failed benchmark shows em dashes, never stale values.
 - **Rule:** tiles never reflow. Missing values keep the tile height and show `—`.
+- **Tier cue:** a five-step meter beside the value (filled steps = tier index). The
+  tier word lives in the modal tile's accessible name and in the card description. The
+  modal's tiles are focusable and show the tier-scale tooltip on focus; the card's tiles
+  are not, because the model-name button is the card's single keyboard stop and carries
+  the same four readings (label, value, unit, tier) in its description. The card tile
+  row is therefore `aria-hidden`: a readout is announced once, from the description.
+  An archived card is the exception: its description names the archive state (manual or
+  automatic) and whether rows exist, never a retired metric, because the four values on
+  screen are retained history rather than current facts.
+
+### Loading, empty, and failed states
+The registry region has one load state, owned where the fetch result is known, and the
+surface never borrows another state's words. While the first request is in flight the
+region renders six skeleton cards from static markup, carries `aria-busy="true"`, and
+names itself "Loading models…" for assistive technology. Once the fetch settles, three
+facts stay distinct: a failed load names the server ("Can't reach the server" /
+"Retrying automatically…") with a retry action, an empty registry says "No models
+configured" and points at the configuration file, and a registry with models but no
+results says "N models · no results yet". The fleet summary and the empty-state panel
+print the same sentences from one owner, so the header and the page below it cannot
+describe the same registry two ways.
 
 ### Chips and badges
 - **Style:** 6 px radius, 1 px border, 11 px medium text, 3×8 px padding. Tier chips
@@ -361,6 +419,43 @@ A 2 px conic-gradient ring in aqua rotates around the card's edge while a benchm
 runs, paired with a static "Testing" label and its tooltip. It is the one loop
 animation in the product; under reduced motion the rotation stops and the ring renders
 as a solid aqua outline.
+
+## Accessibility
+
+The interface is an instrument for everyone who operates it, so its state lives in the
+accessibility tree, not only in pixels.
+
+- **One reading, one announcement.** A card announces its four readings once, from the
+  model-name button's description; the visual tile row is `aria-hidden`. Selection is
+  exposed with `aria-pressed` on every toggle-style option, and status is always a glyph
+  plus a word (`HELP.online` says a health check and a benchmark both refresh the
+  status, because both do).
+- **Layered dialogs hand over control cleanly.** The date-range popover is its own
+  `aria-modal` dialog with an accessible name ("Select date range"), rendered as a
+  sibling on `<body>`. While it is open the detail dialog's `#modal-panel` is `inert`
+  **and** `aria-hidden="true"`; both are restored on every close path (apply, clear,
+  Escape, outside click), and focus returns to the popover's trigger only after the
+  panel is interactive again. A dialog underneath therefore never keeps a Tab stop or a
+  screen-reader stop while a higher one owns the interaction.
+- **Focus returns to the first opener.** The detail dialog remembers the control that
+  opened it for the dialog's whole lifetime. A toast can paint above it and open another
+  model without closing it; recapturing there would make close try to focus a control
+  inside the hidden dialog, so the original card button (or, if it was filtered away,
+  the results landmark) receives focus.
+- **Only real controls are controls.** A clean health-history row has nothing to reveal,
+  so its mobile accordion row is a plain element: no button semantics, no `tabindex`, no
+  `aria-expanded`, no focus key. A row with detail is a real `<button>` with
+  `aria-expanded`, and day separators are buttons too. A dead focus stop announced as a
+  button is a defect, not a shortcut.
+- **One live region per message family.** Filter results are announced from one
+  permanent `#filter-status-live` region ("N of M models", zero matches, or cleared), so
+  a partial and a zero result are spoken once, not twice and not from a region that was
+  just created. The WebSocket status dot carries a text node with the state word
+  (`#ws-status-text`, "Connecting", "Connected", "Offline"), so its state is not a class
+  name only.
+- **State is not colour.** Every status pairs its hue with a glyph and an accessible
+  name; the tier meter, tier word, and value share one formatter, so a screen reader
+  hears the number the colour was chosen for.
 
 ## Do's and Don'ts
 

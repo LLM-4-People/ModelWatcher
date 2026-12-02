@@ -2,8 +2,8 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state, LS } from './state.js';
-import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, BP_SM, kvRow, kvSep, kvGrids, setHTML, trapTabIn, withPreservedFocus, HELP } from './utils.js';
-import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
+import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, kvRow, kvSep, kvGrids, setHTML, trapTabIn, topModalDialog, withPreservedFocus, HELP } from './utils.js';
+import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, fmtMetricPercent, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure, cancelPendingChart } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
 import { api, fetchModelInfoDetail, HISTORY_PAGE_SIZE } from './api.js';
@@ -36,8 +36,10 @@ setModalBucketsFn(b => { _modalBuckets = b; });
 setModalInfoHTMLFn((entry, data) => _modalInfoHTML(entry, data));
 
 // The picker owns its calendar; the modal supplies the current window and maps
-// Apply/Clear back onto the range owner (chart or history).
-function _togglePicker(anchor, minEpoch, target) {
+// Apply/Clear back onto the range owner (chart or history). `clearKey` is this
+// open's resolved default, so Clear never selects a preset the model's server
+// list does not offer (including the no-preset `null` state).
+function _togglePicker(anchor, minEpoch, target, clearKey) {
   const history = target === 'history';
   toggleDatePicker({
     anchor,
@@ -48,9 +50,8 @@ function _togglePicker(anchor, minEpoch, target) {
     minEpoch,
     onApply: (since, until) => _applyCustomRange(since, until, target),
     onClear: () => {
-      const defaults = defaultRangeKeys();
-      if (history) _applyHistRange(defaults.history);
-      else _applyChartRange(defaults.chart);
+      if (history) _applyHistRange(clearKey);
+      else _applyChartRange(clearKey);
     },
   });
 }
@@ -64,7 +65,7 @@ export function _modalTitleHTML(entry) {
   const logo = state.providerLogos[entry.provider] || '';
   const url = state.providerUrls[entry.provider] || '';
   const title = state.providerTitles[entry.provider] || '';
-  const isMobile = window.innerWidth <= BP_SM;
+  const isMobile = isMobileViewport();
   const pCls = 'text-text-primary';
   let provider;
   if (isMobile && logo) {
@@ -78,7 +79,7 @@ export function _modalTitleHTML(entry) {
   } else {
     provider = providerName(entry.provider, url, pCls, logo, title);
   }
-  return `<span class="flex items-center whitespace-nowrap">${provider} <span class="text-text-faint mx-1">&middot;</span> <span class="text-text-secondary">${esc(entry.name)}</span></span><span class="block text-xs font-mono text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap"><span class="visually-hidden">model id: </span>${esc(entry.model_id)}</span>`;
+  return `<span class="flex items-center whitespace-nowrap">${provider} <span class="text-text-faint mx-1">&middot;</span> <span class="modal-title-name text-text-secondary">${esc(entry.name)}</span></span><span class="block text-xs font-mono text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap"><span class="visually-hidden">model id: </span>${esc(entry.model_id)}</span>`;
 }
 
 let _dataAgeSec = 0;
@@ -185,7 +186,7 @@ function _rawSectionHTML(lt) {
   if (lt.network_jitter_ms != null) network.push(_rawRow(metricLabel('network_jitter_ms'), lt.network_jitter_ms, 'ms'));
   if (lt.shrinkage_factor != null) network.push(kvRow(metricLabel('shrinkage_factor') + ':', `${(lt.shrinkage_factor * 100).toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
   if (lt.burst_arrivals != null) network.push(_rawRow(metricLabel('burst_arrivals'), lt.burst_arrivals));
-  if (lt.burst_arrival_pct != null) network.push(kvRow(metricLabel('burst_arrival_pct') + ':', `${lt.burst_arrival_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
+  if (lt.burst_arrival_pct != null) network.push(kvRow(metricLabel('burst_arrival_pct') + ':', `${fmtMetricPercent('burst_arrival_pct', lt.burst_arrival_pct)}<span class="kv-unit">%</span>`, { mono: true }));
   if (lt.frame_batch_pct != null) network.push(kvRow(metricLabel('frame_batch_pct') + ':', `${lt.frame_batch_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
   const stalls = [];
   if (lt.stall_first_pct != null) stalls.push(kvRow(metricLabel('stall_first_pct') + ':', `${lt.stall_first_pct.toFixed(0)}<span class="kv-unit">%</span>`, { mono: true }));
@@ -375,7 +376,7 @@ function _modelInfoSectionHTML(entry) {
   if (e.license) tech.push(kvRow('License:', esc(e.license)));
   if (tech.length) { rows.push(kvSep()); rows.push(...tech); }
   if (e.description) { rows.push(kvSep()); rows.push(kvRow('About:', esc(e.description))); }
-  const open = _modelInfoOpen ?? _isAccOpen('model-info', window.innerWidth >= BP_SM);
+  const open = _modelInfoOpen ?? _isAccOpen('model-info', !isMobileViewport());
   return collapsibleHTML({
     id: 'model-info', title: 'MODEL INFO',
     bodyHTML: kvGrids(rows),
@@ -394,8 +395,12 @@ export function _modalInfoHTML(entry, data) {
       const art = lt.network_rtt_ms;
       if (crt == null && art == null) return '';
       const parts = [];
-      if (crt != null && crt > 0) parts.push(`Your latency: ${crt}ms`);
-      if (art != null) parts.push(`API latency: ${Math.round(art)}ms`);
+      // Two different round trips. "Dashboard RTT" is browser↔dashboard; the
+      // test's own TCP+TLS RTT is measured against the provider. Calling the
+      // first "Your latency" inside a model panel implied model latency it does
+      // not measure.
+      if (crt != null && crt > 0) parts.push(`Dashboard RTT: ${crt}ms`);
+      if (art != null) parts.push(`Test network RTT: ${Math.round(art)}ms`);
       return `<div class="text-[10px] text-text-muted mb-4">${parts.join(' \u00b7 ')}</div>`;
     })()}
     ${(() => {
@@ -415,14 +420,14 @@ export function _modalInfoHTML(entry, data) {
     })()}
     ${_modelInfoSectionHTML(entry)}
     <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 mb-5">
-      ${data.uptime_pct != null ? metricCellHTML({ label: metricLabel('uptime'), tipKey: 'uptime', colorVar: 'uptime', valueCls: uptimeColor(data.uptime_pct), valueHTML: fmtCritical('uptime', data.uptime_pct, fmtUptime(data.uptime_pct)), mode: 'modal' }) : ''}
-      ${lt.tps != null ? metricCellHTML({ label: metricLabel('tps'), tipKey: 'tps', colorVar: 'tps', valueCls: tpsColor(lt.tps), valueHTML: fmtCritical('tps', lt.tps, fmtTps(lt.tps)), mode: 'modal' }) : ''}
-      ${lt.ttft_ms != null ? metricCellHTML({ label: metricLabel('ttft'), tipKey: 'ttft', colorVar: 'ttft', valueCls: ttftColor(lt.ttft_ms), valueHTML: fmtCritical('ttft', lt.ttft_ms, fmtTTFT(lt.ttft_ms)), mode: 'modal' }) : ''}
-      ${lt.raw_p99_itl_ms != null ? metricCellHTML({ label: metricLabel('raw_p99_itl_ms'), tipKey: 'p99Itl', colorVar: 'tails', valueCls: p99ItlColor(lt.raw_p99_itl_ms), valueHTML: fmtCritical('raw_p99_itl_ms', lt.raw_p99_itl_ms, fmtMsCompact(lt.raw_p99_itl_ms)), mode: 'modal', extra: reliableIndicator(lt.itl_reliable, true, lt, 'itlReliable') }) : ''}
-      ${lt.stall_count != null ? metricCellHTML({ label: metricLabel('stall_count'), tipKey: 'stall', valueCls: stallColor(lt.stall_count), valueHTML: String(lt.stall_count), mode: 'modal' }) : ''}
-      ${lt.effective_itl_tail_ratio != null ? metricCellHTML({ label: metricLabel('effective_itl_tail_ratio'), tipKey: 'itlTailRatio', valueCls: tailColor(lt.effective_itl_tail_ratio), valueHTML: fmtCritical('effective_itl_tail_ratio', lt.effective_itl_tail_ratio, fmtTail(lt.effective_itl_tail_ratio)), mode: 'modal' }) : ''}
-      ${lt.chunk_token_ratio != null ? metricCellHTML({ label: metricLabel('chunk_token_ratio'), tipKey: 'batching', valueCls: batchingColor(lt.chunk_token_ratio), valueHTML: fmtBatching(lt.chunk_token_ratio), mode: 'modal' }) : ''}
-      ${lt.network_jitter_ms != null ? metricCellHTML({ label: metricLabel('network_jitter_ms'), tipKey: 'networkJitter', valueCls: 'text-text-primary', valueHTML: fmtMsCompact(lt.network_jitter_ms), mode: 'modal' }) : ''}
+      ${data.uptime_pct != null ? metricCellHTML({ label: metricLabel('uptime'), tipKey: 'uptime', colorVar: 'uptime', valueCls: uptimeColor(data.uptime_pct), valueHTML: fmtCritical('uptime', data.uptime_pct, fmtUptime(data.uptime_pct)), metric: 'uptime', rawValue: data.uptime_pct, mode: 'modal' }) : ''}
+      ${lt.tps != null ? metricCellHTML({ label: metricLabel('tps'), tipKey: 'tps', colorVar: 'tps', valueCls: tpsColor(lt.tps), valueHTML: fmtCritical('tps', lt.tps, fmtTps(lt.tps)), metric: 'tps', rawValue: lt.tps, mode: 'modal' }) : ''}
+      ${lt.ttft_ms != null ? metricCellHTML({ label: metricLabel('ttft'), tipKey: 'ttft', colorVar: 'ttft', valueCls: ttftColor(lt.ttft_ms), valueHTML: fmtCritical('ttft', lt.ttft_ms, fmtTTFT(lt.ttft_ms)), metric: 'ttft', rawValue: lt.ttft_ms, mode: 'modal' }) : ''}
+      ${lt.raw_p99_itl_ms != null ? metricCellHTML({ label: metricLabel('raw_p99_itl_ms'), tipKey: 'p99Itl', colorVar: 'tails', valueCls: p99ItlColor(lt.raw_p99_itl_ms), valueHTML: fmtCritical('raw_p99_itl_ms', lt.raw_p99_itl_ms, fmtMsCompact(lt.raw_p99_itl_ms)), metric: 'raw_p99_itl_ms', rawValue: lt.raw_p99_itl_ms, mode: 'modal', extra: reliableIndicator(lt.itl_reliable, true, lt, 'itlReliable') }) : ''}
+      ${lt.stall_count != null ? metricCellHTML({ label: metricLabel('stall_count'), tipKey: 'stall', valueCls: stallColor(lt.stall_count), valueHTML: String(lt.stall_count), metric: 'stall_count', rawValue: lt.stall_count, mode: 'modal' }) : ''}
+      ${lt.effective_itl_tail_ratio != null ? metricCellHTML({ label: metricLabel('effective_itl_tail_ratio'), tipKey: 'itlTailRatio', valueCls: tailColor(lt.effective_itl_tail_ratio), valueHTML: fmtCritical('effective_itl_tail_ratio', lt.effective_itl_tail_ratio, fmtTail(lt.effective_itl_tail_ratio)), metric: 'effective_itl_tail_ratio', rawValue: lt.effective_itl_tail_ratio, mode: 'modal' }) : ''}
+      ${lt.chunk_token_ratio != null ? metricCellHTML({ label: metricLabel('chunk_token_ratio'), tipKey: 'batching', valueCls: batchingColor(lt.chunk_token_ratio), valueHTML: fmtBatching(lt.chunk_token_ratio), metric: 'chunk_token_ratio', rawValue: lt.chunk_token_ratio, mode: 'modal' }) : ''}
+      ${lt.network_jitter_ms != null ? metricCellHTML({ label: metricLabel('network_jitter_ms'), tipKey: 'networkJitter', valueCls: 'text-text-primary', valueHTML: fmtMsCompact(lt.network_jitter_ms), metric: 'network_jitter_ms', rawValue: lt.network_jitter_ms, mode: 'modal' }) : ''}
     </div>
 
     ${_rawSectionHTML(lt)}
@@ -447,7 +452,15 @@ export function openModal(key) {
   // modal's canvas (the id is constant). Cancel before anything replaces the
   // body; the generation bump also rejects a build whose flush is scheduled.
   cancelPendingChart('modal-chart');
-  _returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const modalEl = document.getElementById('modal');
+  // The focus-return target belongs to the first opener for the dialog's whole
+  // lifetime. A toast paints above the modal (z-index 55 over 50) and opens
+  // another model while the dialog is already open; capturing again would
+  // replace the card button that opened it with #modal-close inside the panel,
+  // and close would try to focus a control in the now-hidden dialog.
+  if (!modalEl || modalEl.classList.contains('hidden')) {
+    _returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   const entry = state._modelMap[key] || state.models.find(m => m.id === key);
   if (!entry) return;
   _openModelKey = entry.id;
@@ -484,16 +497,15 @@ export function openModal(key) {
   const { histRangeKey: initialHistRange } = initRangeStateForOpen(rangeKey, ranges, isHistoryEligible, defaultHistRange);
   // The history row is a list surface, not the chart: its presets come from
   // `history_ranges` (a 4h table with one benchmark is valid even though it is
-  // not a plottable chart), and a model whose list omits `max` gets no All.
-  const historyPillRanges = historyRanges.includes('max') ? ranges : ranges.filter(r => r.key !== 'max');
+  // not a plottable chart). Eligibility has one owner - the server list - so a
+  // model whose list omits `max` simply renders no All pill.
   const historyPillsHTML = _rangePillsHTML(
-    historyPillRanges, initialHistRange, historyRanges, 'hist-range',
+    ranges, initialHistRange, historyRanges, 'hist-range',
     esc(HELP.customDateRange), true, isHistoryEligible,
   );
   const dataStartEpoch = data.data_start_epoch;
   _dataAgeSec = dataStartEpoch ? (Date.now() / 1000 - dataStartEpoch) : 0;
 
-  const modalEl = document.getElementById('modal');
   const titleEl = document.getElementById('modal-title');
   if (titleEl) titleEl.innerHTML = _modalTitleHTML(entry);
   const chkEl = document.getElementById('modal-chk');
@@ -517,13 +529,13 @@ export function openModal(key) {
   const bodyEl = document.getElementById('modal-body');
   if (bodyEl) bodyEl.innerHTML = `
     <div id="modal-info" class="shrink-0">${_modalInfoHTML(entry, data)}</div>
-    <div class="flex items-center gap-1.5 mb-2 shrink-0" role="group" aria-label="Chart time range">
+    <div class="flex items-center gap-1.5 mb-2 shrink-0 modal-range-row" role="group" aria-label="Chart time range">
       ${rangePillsHTML}
     </div>
     <div class="flex items-center gap-1.5 mb-2 shrink-0" role="group" aria-label="Chart view">
       ${CHART_VIEWS.map(v => `<button type="button" id="chart-view-${v.key}" class="chart-view-pill${view === v.key ? ' active' : ''}" data-view="${v.key}" data-tip="${v.tip}" tabindex="0" aria-pressed="${view === v.key}">${v.label}</button>`).join('')}
     </div>
-    <div class="mb-5 relative shrink-0 h-[300px]"><canvas id="modal-chart" class="w-full h-full"></canvas>${chartPhHTML('modal-chart')}</div>
+    <div class="mb-5 relative shrink-0 h-[300px]"><canvas id="modal-chart" class="w-full h-full"></canvas>${chartPhHTML('modal-chart', 'Loading chart\u2026')}</div>
     <div id="modal-deferred"></div>
   `;
   _resetModalScroll();
@@ -545,7 +557,7 @@ export function openModal(key) {
       <button type="button" id="hist-tab-benchmark" class="chart-view-pill${getHistoryTab() === 'benchmark' ? ' active' : ''}" data-hist-tab="benchmark" aria-pressed="${getHistoryTab() === 'benchmark'}">Bench</button>
         <button type="button" id="toggle-cols" class="chart-view-pill${_showTier2() ? ' active' : ''}${BENCH_COLS.some(c => c.tier2) && getHistoryTab() === 'benchmark' ? '' : ' hidden'}" data-tip="toggleColumns" aria-pressed="${_showTier2()}">+ Columns</button>
      </div>
-     <div class="flex items-center gap-2 mb-2 shrink-0" role="group" aria-label="History time range">
+     <div class="flex items-center gap-2 mb-2 shrink-0 modal-range-row" role="group" aria-label="History time range">
        <span class="text-[10px] text-text-muted" id="hist-range-label">${_rangeLabel(getHistSince(), getHistUntil())}</span>
        ${historyPillsHTML}
        <span id="hist-window-notice" class="hist-window-notice" hidden></span>
@@ -623,7 +635,7 @@ export function openModal(key) {
         const key = btn.dataset.histRange;
         if (key === 'custom') {
           // A second click closes; the opener would close-then-reopen in one click.
-          _togglePicker(btn, dataStartEpoch, 'history');
+          _togglePicker(btn, dataStartEpoch, 'history', initialHistRange);
           return;
         }
         if (key) _applyHistRange(key);
@@ -656,7 +668,7 @@ export function openModal(key) {
         const newRange = btn.dataset.range;
         if (newRange === 'custom') {
           // Toggle: a second click closes and keeps any half-made selection.
-          _togglePicker(btn, dataStartEpoch, 'chart');
+          _togglePicker(btn, dataStartEpoch, 'chart', rangeKey);
           return;
         }
         if (!newRange || newRange === getTimeRange()) return;
@@ -720,19 +732,30 @@ export function closeModal() {
   if (modalEl) { modalEl.classList.add('hidden'); modalEl.classList.remove('flex'); }
   applyStatusDecor(decor, {});
   if (state.charts['modal-chart']) { state.charts['modal-chart'].destroy(); delete state.charts['modal-chart']; }
-  if (_returnFocusEl && _returnFocusEl.isConnected) _returnFocusEl.focus();
+  // Return focus to the control that opened the dialog for as long as it is
+  // still in the page. If it is gone (filtered out, removed model), fall back to
+  // the results region — the landmark the skip link targets — so focus never
+  // lands on <body> or inside the dialog that was just hidden.
+  const focusTarget = _returnFocusEl && _returnFocusEl.isConnected
+    ? _returnFocusEl
+    : document.getElementById('provider-sections');
+  if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();
   _returnFocusEl = null;
 }
 
 // Keep Tab inside the dialog while it is open. The modal body is rebuilt on
 // every open, so the listener lives on document and reads focusables live. An
-// open date-range popover is rendered on <body> but belongs to the dialog's
-// focus scope, so Tab cycles through #modal ∪ popover instead of being yanked
-// back into the container.
+// open date-range popover is a second aria-modal dialog layered above this one
+// (the panel is inert while it is open), so Tab cycles inside the popover
+// instead of being yanked back into the container.
 document.addEventListener('keydown', e => {
   const modal = document.getElementById('modal');
   if (!modal || modal.classList.contains('hidden')) return;
-  trapTabIn(modal, e, isDatePickerOpen() ? [getDatePickerElement()] : []);
+  if (isDatePickerOpen()) { trapTabIn(getDatePickerElement(), e); return; }
+  // A higher aria-modal dialog owns focus while it is open (P3-9); without
+  // this the modal handler pulls focus out of the mobile notification sheet.
+  if (topModalDialog() !== modal) return;
+  trapTabIn(modal, e);
 });
 
 export function updateModalIfNeeded(modelId, { record, testType } = {}) {

@@ -1,12 +1,13 @@
 // DOM rendering: cards, provider sections, badges, status decorations.
 // buildCardDOM constructs full innerHTML; updateCardDOM does targeted element
 // updates on WS messages. Metric tiles render from last_test only (no fallback).
-import { state, recalcCounts, setMetrics, LS } from './state.js';
-import { slug, esc, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText } from './utils.js';
-import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtScore, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML, metricLabel } from './format.js';
+import { state, recalcCounts, setMetrics, adoptRegistryArchives, LS } from './state.js';
+import { slug, esc, plainText, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText, archivedTip, archivedHistoryLine } from './utils.js';
+import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtScore, fmtScoreValue, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML, syncMetricCell, metricLabel, tierWord, emptyChartText, REGISTRY_COPY } from './format.js';
+import { STATUS_VIEW, statusViewLabel, statusSentence, cardStatusKey } from './status.js';
 import { updateStatusLegend } from './help.js';
-import { observeChart, unobserveChartsInContainer, initPendingChartsInContainer, disconnectLazyChartObserver, CARD_VIEWS, getCardView, switchCardView, _fetchMetaClear, chartPhHTML } from './chart.js';
-import { fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
+import { observeChart, unobserveChartsInContainer, initPendingChartsInContainer, disconnectLazyChartObserver, CARD_VIEWS, getCardView, switchCardView, _fetchMetaClear, chartPhHTML, releaseCardChart } from './chart.js';
+import { fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities, requestedMetricsScope } from './api.js';
 import { registerTip, registerTextTip } from './tooltips.js';
 import { applyFilter, invalidateFilterCache } from './filter.js';
 
@@ -76,8 +77,13 @@ function deferredCardsHTML(count) {
   ).join('');
 }
 
-const _STATUS_ORDER = ['online', 'degraded', 'error', 'testing'];
-const _STATUS_GLYPH = { online: '\u25cf', degraded: '\u25b2', error: '\u2717', testing: '\u25cc' };
+// The compact count order and glyphs derive from the one presentation map.
+// Counted statuses keep their glyph; the never-tested state has a dot but no
+// count, so it is announced only when a caller supplies a count for it.
+const _STATUS_ORDER = Object.entries(STATUS_VIEW).filter(([, v]) => v.counts).map(([k]) => k);
+const _STATUS_GLYPH = Object.fromEntries(
+  Object.entries(STATUS_VIEW).filter(([, v]) => v.glyph).map(([k, v]) => [k, v.glyph]),
+);
 
 function _providerScoreBadges(provider) {
   const ps = state.providerSummaries[provider];
@@ -100,7 +106,7 @@ function _providerScoreBadges(provider) {
   if (ps.since_ts != null) {
     sinceLine = `<span class="block text-center w-full text-text-faint">Since ${fmtSince(ps.since_ts * 1000)}</span>`;
   }
-  const groupHTML = _scoreGroupHTML(items, tipLines, `pscores-${slug(provider)}`, sinceLine);
+  const groupHTML = _scoreGroupHTML(items, tipLines, `pscores-${slug(provider)}`, sinceLine, _scoreSummaryText(scores, trends));
   return groupHTML || '';
 }
 
@@ -198,14 +204,35 @@ function _scoreItem(label, score, trend, placeholder = false) {
 
 const _SEP = '<span class="score-sep"></span>';
 
-function _scoreGroupHTML(items, tipLines, tipId, headerLine) {
+function _scoreSummaryText(scores, trends) {
+  if (!scores) return '';
+  // The score words are server vocabulary (`state.metricLabels`), never a
+  // second list here: the card description must print what the badges print.
+  const defs = [
+    ['reliability', 'reliability', 'reliability_score'],
+    ['speed_score', 'speed', 'speed_score'],
+    ['consistency_score', 'consistency', 'consistency_score'],
+  ];
+  const parts = [];
+  for (const [labelKey, key, trendKey] of defs) {
+    const v = scores[key];
+    if (v == null) continue;
+    const dir = trends?.[trendKey]?.direction || 'stable';
+    parts.push(`${metricLabel(labelKey)} ${fmtScoreValue(v)}, ${dir}`);
+  }
+  return parts.length ? `Scores: ${parts.join('; ')}` : '';
+}
+
+function _scoreGroupHTML(items, tipLines, tipId, headerLine, ariaText = '') {
   if (!items.length) return '';
   const content = (headerLine ? headerLine + '<div class="mb-0.5"></div>' : '') + tipLines.join('<br>');
   registerTip(tipId, content);
-  // The score group is a readout, not a control: its tooltip is a visual
-  // enhancement of values the card's name button already describes. Keeping it
-  // out of the tab order removed one of the ~200 tooltip-only stops.
-  return `<span class="score-group" data-tip-id="${tipId}">${items.join(_SEP)}</span>`;
+  // The group is a readout, not a control: its tooltip is a visual enhancement
+  // of values the enclosing control already describes. `role="img"` plus the
+  // compact summary stops a screen reader reading the raw child spans and
+  // arrow glyphs, without adding a tab stop per card.
+  const aria = ariaText || plainText(tipLines.join(' ') + ' ' + (headerLine || ''));
+  return `<span class="score-group" role="img" aria-label="${esc(aria)}" data-tip-id="${tipId}">${items.join(_SEP)}</span>`;
 }
 
 function _trendSinceLine(data) {
@@ -234,7 +261,7 @@ function scoreBadges(data, entry) {
   // The tip id is the model's stable identity, never `data.id`: /api/metrics
   // entries carry no id, so every card used to register the same `scores-` key
   // and the shared registry resolved to the last scored card in DOM order.
-  return _scoreGroupHTML(items, tipLines, `scores-${slug(entry.id)}`, _trendSinceLine(data));
+  return _scoreGroupHTML(items, tipLines, `scores-${slug(entry.id)}`, _trendSinceLine(data), _scoreSummaryText(scores, trends));
 }
 
 
@@ -257,47 +284,62 @@ function capabilitiesBadge(entry) {
   return `<span class="badge-chip badge-caps" data-tip-id="${tipId}"><span class="text-text-secondary">${caps.map(c => c.label).join(', ')}</span></span>`;
 }
 
-// Status words used by accessible names and the card description. The visible
-// glyph counts keep their own compact rendering; this is the one vocabulary
-// that spells a state for assistive technology ("error" is announced as
-// "offline", the same word every visible surface uses).
-const _STATUS_WORD = {
-  online: 'online', degraded: 'degraded', error: 'offline',
-  unknown: 'not tested yet', testing: 'testing',
-  archived: 'archived',
-  archivedManual: 'archived manually',
-  archivedAuto: 'archived automatically',
-};
-
-const _COUNT_STATUS_ORDER = [..._STATUS_ORDER, 'unknown'];
+// Status words come from the server-owned vocabulary through status.js; this
+// module owns only the visible glyph order for the compact fleet counts.
+const _COUNT_STATUS_ORDER = Object.keys(STATUS_VIEW);
 
 // Accessible name for a provider/fleet count. The raw state key is never read
 // aloud; each count is paired with the same display word the card description
-// and legend use.
+// and legend use ("1 offline", not "1 error").
 function _countAriaLabel(counts) {
   return _COUNT_STATUS_ORDER
     .filter(k => (counts[k] || 0) > 0)
-    .map(k => `${counts[k]} ${_STATUS_WORD[k] || k}`)
+    .map(k => `${counts[k]} ${statusSentence(k)}`)
     .join(', ');
 }
 
-// Archived models keep their last status server-side as `unknown`; the card's
-// badge says "archived", so the description must not announce "not tested yet".
-// Retained measurements live in the modal history, never on the card.
-function _statusKey(entry, status) {
-  if (!entry.archived) return status;
-  if (entry.archived_by === 'manual') return 'archivedManual';
-  if (entry.archived_by === 'auto') return 'archivedAuto';
-  return 'archived';
-}
-
 function _cardDescription(entry, data, lt) {
-  const parts = [`${entry.provider} ${entry.name}. Status: ${_STATUS_WORD[_statusKey(entry, data.status)] || 'unknown'}`];
+  const status = `Status: ${statusSentence(cardStatusKey(entry, data.status))}`;
+  // An archived card is a retained history entry, not a readout: its sentence
+  // names the archive state and whether rows exist, and no metric label, unit,
+  // or value (the modal is where retained history is inspected). Keeping this
+  // branch ahead of `_cardMetricFacts` is what stops a never-measured sentence
+  // from describing a model whose measurements were retired, not missed.
+  if (entry.archived) {
+    const rows = archivedHistoryLine(data.data_start_epoch != null);
+    return `${entry.provider} ${entry.name}. ${status}. ${rows}`;
+  }
+  const parts = [`${entry.provider} ${entry.name}. ${status}`];
   const caps = _CAP_DEFS.filter(c => entry[c.key]).map(c => c.label);
   if (caps.length) parts.push(`Capabilities: ${caps.join(', ')}`);
+  parts.push(_cardMetricFacts(data, lt));
+  const scores = _scoreSummaryText(data.scores, data.trends);
+  if (scores) parts.push(scores);
   const msg = _statusMessage(data, lt);
   if (msg) parts.push(msg);
   return parts.join('. ');
+}
+
+// The model-name button is the card's single keyboard stop, and this description
+// is the single carrier of its four readings: the visual tile row is
+// `aria-hidden`, so assistive tech is not offered the same fact twice. Each
+// fact is built from the same input and formatter as its tile, including the
+// "not measured" case that paints an em dash. Live entries only: the archived
+// branch above returns before this sentence.
+function _cardMetricFacts(data, lt) {
+  const isE = data.status === 'error';
+  const rows = [
+    ['ttft', _latestTTFT(data, lt, isE), fmtTTFT],
+    ['tps', lt.tps, fmtTps],
+    ['raw_p99_itl_ms', lt.raw_p99_itl_ms, fmtMsCompact],
+    ['uptime', data.uptime_pct, fmtUptime],
+  ];
+  return rows.map(([metric, value, fmt]) => {
+    const label = metricLabel(metric);
+    if (value == null) return `${label} not measured`;
+    const tier = tierWord(metric, value);
+    return `${label} ${plainText(fmt(value))}${tier ? `, ${tier}` : ''}`;
+  }).join(', ');
 }
 
 
@@ -322,14 +364,22 @@ function degradedBadge(lt, status, entry) {
   return `<span class="badge-chip" data-tip="degraded" data-tip-id="${tipId}"><span class="text-text-muted">\u26a0</span><span class="${STATUS_TEXT.degraded}">Degraded</span></span>`;
 }
 
-function _archivedBadgeHTML(source) {
-  const tip = source === 'manual' ? 'archivedManual' : source === 'auto' ? 'archivedAuto' : 'archived';
-  return `<span class="badge-chip badge-archived" data-tip="${tip}"><span class="text-text-muted">\u2139</span><span class="text-text-faint">Archived</span></span>`;
+// The archived badge's tooltip is the one archived wording owner
+// (`utils.archivedTip`), fed with the server-owned row fact at each call site:
+// `data_start_epoch == null` means this model (or every model under a fully
+// archived provider) has no stored test rows, so the tooltip must not claim
+// history that does not exist.
+function _archivedBadgeHTML(tipId, source, hasRecords) {
+  registerTip(tipId, archivedTip(source, hasRecords, {
+    offlineSeconds: state.autoArchiveOfflineSeconds,
+    recheckSeconds: state.autoArchiveRecheckSeconds,
+  }));
+  return `<span class="badge-chip badge-archived" data-tip-id="${tipId}"><span class="text-text-muted">\u2139</span><span class="text-text-faint">Archived</span></span>`;
 }
 
-function archivedBadge(entry) {
+function archivedBadge(entry, data) {
   if (!entry.archived) return '';
-  return _archivedBadgeHTML(entry.archived_by);
+  return _archivedBadgeHTML(`arch-${slug(entry.id)}`, entry.archived_by, data?.data_start_epoch != null);
 }
 
 function _allArchived(entries) {
@@ -346,7 +396,7 @@ function _providerArchivedSource(entries) {
 function topBadges(lt, status, data, entry) {
   const statusBadge = status === 'error' ? offlineBadge(lt, status, data, entry) : degradedBadge(lt, status, entry);
   const caps = capabilitiesBadge(entry || {});
-  const archived = archivedBadge(entry || {});
+  const archived = archivedBadge(entry || {}, data);
   if (statusBadge) return statusBadge + caps + archived;
   if (archived) return archived + caps;
   return caps;
@@ -484,7 +534,7 @@ function buildCardDOM(entry, data) {
   // the place where those measurements are inspected. `entry.archived` is the
   // registry owner the badge and the live-update path also read.
   const showMetrics = !entry.archived;
-  const ttftVal = _latestTTFT(data, lt);
+  const ttftVal = _latestTTFT(data, lt, isE);
   const p99Val = lt.raw_p99_itl_ms;
   const ttftHTML = showMetrics && ttftVal != null ? fmtCritical('ttft', ttftVal, fmtTTFT(ttftVal)) : '&mdash;';
   const tpsHTML = showMetrics && lt.tps != null ? fmtCritical('tps', lt.tps, fmtTps(lt.tps)) : '&mdash;';
@@ -509,35 +559,30 @@ function buildCardDOM(entry, data) {
     </div>
     <span id="${descId}" class="visually-hidden">${esc(_cardDescription(entry, data, lt))}</span>
     <div id="scores-${safeId}" class="${scoreHTML ? 'flex justify-center mb-1 mt-1' : 'mb-1'}">${scoreHTML || ''}</div>
-    <div class="grid grid-cols-4 gap-2 text-center">
-      ${metricCellHTML({ label: metricLabel('ttft'), tipKey: 'ttft', colorVar: 'ttft', valueCls: showMetrics && ttftVal != null ? ttftColor(ttftVal) : 'text-text-faint', valueHTML: ttftHTML, id: `ttft-${safeId}` })}
-      ${metricCellHTML({ label: metricLabel('tps'), tipKey: 'tps', colorVar: 'tps', valueCls: showMetrics && lt.tps != null ? tpsColor(lt.tps) : 'text-text-faint', valueHTML: tpsHTML, id: `tps-${safeId}` })}
-      ${metricCellHTML({ label: metricLabel('raw_p99_itl_ms'), tipKey: 'p99Itl', colorVar: 'tails', valueCls: showMetrics && p99Val != null ? p99ItlColor(p99Val) : 'text-text-faint', valueHTML: p99HTML, id: `p99-${safeId}` })}
-      ${metricCellHTML({ label: metricLabel('uptime'), tipKey: 'uptime', colorVar: 'uptime', valueCls: showMetrics && data.uptime_pct != null ? uptimeColor(data.uptime_pct) : 'text-text-faint', valueHTML: uptimeHTML, id: `up-${safeId}` })}
+    <div class="grid grid-cols-4 gap-2 text-center" aria-hidden="true">
+      ${metricCellHTML({ label: metricLabel('ttft'), tipKey: 'ttft', colorVar: 'ttft', valueCls: showMetrics && ttftVal != null ? ttftColor(ttftVal) : 'text-text-faint', valueHTML: ttftHTML, id: `ttft-${safeId}`, metric: 'ttft', rawValue: showMetrics ? ttftVal : null })}
+      ${metricCellHTML({ label: metricLabel('tps'), tipKey: 'tps', colorVar: 'tps', valueCls: showMetrics && lt.tps != null ? tpsColor(lt.tps) : 'text-text-faint', valueHTML: tpsHTML, id: `tps-${safeId}`, metric: 'tps', rawValue: showMetrics ? lt.tps : null })}
+      ${metricCellHTML({ label: metricLabel('raw_p99_itl_ms'), tipKey: 'p99Itl', colorVar: 'tails', valueCls: showMetrics && p99Val != null ? p99ItlColor(p99Val) : 'text-text-faint', valueHTML: p99HTML, id: `p99-${safeId}`, metric: 'raw_p99_itl_ms', rawValue: showMetrics ? p99Val : null })}
+      ${metricCellHTML({ label: metricLabel('uptime'), tipKey: 'uptime', colorVar: 'uptime', valueCls: showMetrics && data.uptime_pct != null ? uptimeColor(data.uptime_pct) : 'text-text-faint', valueHTML: uptimeHTML, id: `up-${safeId}`, metric: 'uptime', rawValue: showMetrics ? data.uptime_pct : null })}
     </div>
-      <div class="h-36 relative mb-3"><canvas id="chart-${safeId}" class="w-full h-full" width="300" height="144"></canvas>${chartPhHTML('chart-' + safeId, isArchived ? 'No data' : (data.data_start_epoch ? 'No data' : 'No data yet'))}</div>
+      <div class="h-36 relative mb-3"><canvas id="chart-${safeId}" class="w-full h-full" width="300" height="144"></canvas>${chartPhHTML('chart-' + safeId, emptyChartText({ archived: isArchived, hasData: data.data_start_epoch != null }), isArchived ? 'archived' : 'auto')}</div>
   </div>`;
 }
 
-// The card and its WS/poll update must agree: an archived card keeps four
-// cells and explicit em dashes, while a live cell keeps its value/colour or
-// hides when the metric was never measured.
-function _renderCardMetric(el, value, colorFn, formatted, showMetrics) {
+// The card and its WS/poll update must agree: every state keeps four cells. An
+// archived cell shows an explicit em dash, and a live cell that was never
+// measured keeps the same shape with the same em dash — DESIGN.md's "tiles
+// never reflow" rule. Only the colour and the value distinguish the two.
+function _renderCardMetric(el, value, colorFn, formatted, showMetrics, metric) {
   if (!el) return;
   const wrapper = el.parentElement;
-  if (!showMetrics) {
-    if (wrapper) wrapper.classList.remove('hidden');
-    setClass(el, 'text-base font-bold text-text-faint');
-    setHTML(el, '&mdash;');
-    return;
-  }
-  if (value != null) {
-    if (wrapper) wrapper.classList.remove('hidden');
-    setClass(el, `text-base font-bold ${colorFn(value)}`);
-    setHTML(el, formatted);
-  } else if (wrapper) {
-    wrapper.classList.add('hidden');
-  }
+  const measured = showMetrics && value != null;
+  // A wrapper hidden by an older render must come back: the tile is never
+  // collapsed or removed when a value is missing.
+  if (wrapper) wrapper.classList.remove('hidden');
+  setClass(el, measured ? `text-base font-bold ${colorFn(value)}` : 'text-base font-bold text-text-faint');
+  setHTML(el, measured ? formatted : '&mdash;');
+  syncMetricCell(el, metric, measured ? value : null);
 }
 
 export function updateCardDOM(modelId) {
@@ -546,6 +591,13 @@ export function updateCardDOM(modelId) {
   const data = state.metrics[modelId] || {};
   const lt = data.last_test || {};
   const safeId = slug(entry.id);
+  // A model archived while its sparkline was live keeps the painted instance
+  // (state.applyArchivedProjection only drops the payload). The chart owner
+  // releases it and paints the archived empty state; a full provider rebuild is
+  // no longer required to remove it.
+  if (entry.archived) {
+    releaseCardChart(entry.id, emptyChartText({ archived: true, hasData: data.data_start_epoch != null }), 'archived');
+  }
   const card = document.getElementById(`card-${safeId}`);
   if (!card) return;
 
@@ -573,23 +625,23 @@ export function updateCardDOM(modelId) {
   const ttftVal = _latestTTFT(data, lt, isE);
   _renderCardMetric(
     document.getElementById(`ttft-${safeId}`), ttftVal, ttftColor,
-    ttftVal != null ? fmtCritical('ttft', ttftVal, fmtTTFT(ttftVal)) : '', showMetrics,
+    ttftVal != null ? fmtCritical('ttft', ttftVal, fmtTTFT(ttftVal)) : '', showMetrics, 'ttft',
   );
 
   _renderCardMetric(
     document.getElementById(`tps-${safeId}`), lt.tps, tpsColor,
-    lt.tps != null ? fmtCritical('tps', lt.tps, fmtTps(lt.tps)) : '', showMetrics,
+    lt.tps != null ? fmtCritical('tps', lt.tps, fmtTps(lt.tps)) : '', showMetrics, 'tps',
   );
 
   _renderCardMetric(
     document.getElementById(`up-${safeId}`), data.uptime_pct, uptimeColor,
-    data.uptime_pct != null ? fmtCritical('uptime', data.uptime_pct, fmtUptime(data.uptime_pct)) : '', showMetrics,
+    data.uptime_pct != null ? fmtCritical('uptime', data.uptime_pct, fmtUptime(data.uptime_pct)) : '', showMetrics, 'uptime',
   );
 
   const p99Val = lt.raw_p99_itl_ms;
   _renderCardMetric(
     document.getElementById(`p99-${safeId}`), p99Val, p99ItlColor,
-    p99Val != null ? fmtCritical('raw_p99_itl_ms', p99Val, fmtMsCompact(p99Val)) : '', showMetrics,
+    p99Val != null ? fmtCritical('raw_p99_itl_ms', p99Val, fmtMsCompact(p99Val)) : '', showMetrics, 'raw_p99_itl_ms',
   );
 
   const miEl = document.getElementById(`mi-${safeId}`);
@@ -607,11 +659,15 @@ function _scheduleIntervalText(seconds) {
   return seconds != null && seconds > 0 ? fmtSeconds(seconds) : '\u2014';
 }
 
+// A 12px inline clock replaces the platform-color stopwatch emoji (U+23F1),
+// which rendered differently on every OS and ignored the header's token colors.
+const _CLOCK_SVG = '<svg class="header-clock" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+
 export function renderSchedule() {
   const el = document.getElementById('schedule-info');
   if (!el) return;
   const parts = [];
-  if (state.healthEnabled) parts.push(`\u23f1 Health: ${_scheduleIntervalText(state.healthInterval)}`);
+  if (state.healthEnabled) parts.push(`${_CLOCK_SVG}Health: ${_scheduleIntervalText(state.healthInterval)}`);
   parts.push(`Bench: ${_scheduleIntervalText(state.benchmarkInterval)}`);
   if (state.auditEnabled) parts.push(`Audit: ${_scheduleIntervalText(state.auditInterval)}`);
   setHTML(el, parts.join(' \u00b7 '));
@@ -619,6 +675,19 @@ export function renderSchedule() {
 
 function _collapsedProviders() {
   try { return JSON.parse(localStorage.getItem(LS.COLLAPSED) || '[]'); } catch (e) { logError(logTag('DOM', '←', 'Error', 'CollapsedState'), e); return []; }
+}
+// First visit only: a wall of archived cards dilutes the handful of live
+// models. Collapse sections that have no live model and persist the choice, so
+// expanding one sticks and a later provider change never re-collapses it.
+function _initialCollapsedProviders(grouped) {
+  if (localStorage.getItem(LS.COLLAPSED) != null) return _collapsedProviders();
+  const providers = Object.keys(grouped);
+  // A registry with nothing live would otherwise open on an empty page: the
+  // archived models are the only content, so leave every section expanded.
+  if (!providers.some(p => grouped[p].some(m => !m.archived))) return [];
+  const collapsed = providers.filter(p => grouped[p].length && _allArchived(grouped[p])).map(slug);
+  _saveCollapsed(collapsed);
+  return collapsed;
 }
 function _saveCollapsed(arr) {
   localStorage.setItem(LS.COLLAPSED, JSON.stringify(arr));
@@ -700,7 +769,10 @@ async function _fetchAndRenderProvider(providerName, providerSlug) {
     }
     return;
   }
-  setMetrics(metricsData);
+  // A single-provider answer must not withdraw the other providers' ownership
+  // (see api.requestedMetricsScope): the header it did not carry was not asked
+  // about, so it keeps the last server summary until a full poll replaces it.
+  setMetrics(metricsData, requestedMetricsScope([providerName]));
   // Re-resolve after the await: a rebuild (config reload, filter) may have
   // replaced the section while the fetch was in flight, and writing into the
   // captured element would render into a detached node.
@@ -784,7 +856,7 @@ export function toggleAllProviders(action) {
     if (unfetched.length > 0) {
         fetchProviderMetrics(unfetched, { cardBuckets: true }).then(data => {
           if (!data) return;
-          setMetrics(data);
+          setMetrics(data, requestedMetricsScope(unfetched));
           const now = Date.now();
           for (const p of unfetched) { state.fetchedProviders.add(p); state._providerDataAt[p] = now; }
         applyProviderCollapse();
@@ -897,7 +969,7 @@ function _providerSectionHTML(provider, entries, m, collapsed) {
         ${chevronSVG('provider-chevron', 16)}
       </button>
       <h2 class="provider-heading">${providerName(provider, url, 'text-sm font-semibold text-text-secondary uppercase tracking-wider', state.providerLogos[provider], state.providerTitles[provider])}</h2>
-      ${allArchived ? _archivedBadgeHTML(_providerArchivedSource(entries)) : ''}
+      ${allArchived ? _archivedBadgeHTML(`arch-p-${providerSlug}`, _providerArchivedSource(entries), entries.some(e => state.metrics[e.id]?.data_start_epoch != null)) : ''}
       ${providerCountBadges(counts, total, providerSlug, provider, allArchived)}
     </div>
     <div id="content-${providerSlug}" class="provider-content${isCollapsed ? ' collapsed' : ''}" role="region" aria-labelledby="header-${providerSlug}">
@@ -933,7 +1005,7 @@ export function buildProviderSections() {
   // Fully-archived providers sink to the bottom (stable sort keeps alphabetical order within groups)
   const order = (state.providerOrder.length ? state.providerOrder : Object.keys(grouped)).slice()
     .sort((a, b) => (_allArchived(grouped[a]) ? 1 : 0) - (_allArchived(grouped[b]) ? 1 : 0));
-  const collapsed = _collapsedProviders();
+  const collapsed = _initialCollapsedProviders(grouped);
 
   container.innerHTML = order.map(provider => {
     const entries = grouped[provider];
@@ -964,11 +1036,26 @@ export function updateFleetSummary() {
   const el = document.getElementById('fleet-summary');
   if (!el) return;
   const counts = state._counts || {};
-  const shown = _STATUS_ORDER.filter(k => counts[k] > 0);
-  el.innerHTML = shown.map(k =>
-    `<span class="${STATUS_TEXT[k]}" aria-hidden="true">${_STATUS_GLYPH[k]}</span><span class="${STATUS_TEXT[k]}">${counts[k]}</span>`
-  ).join('<span class="text-text-faint">\u00b7</span>');
-  el.setAttribute('aria-label', _countAriaLabel(counts) || 'No test results yet');
+  const models = state.models || [];
+  const archived = models.filter(m => m.archived).length;
+  // A first-time visitor saw a bare "●4" over 60 dim archived cards. Label the
+  // number: the dot is decoration, the word is the meaning.
+  const parts = _STATUS_ORDER.filter(k => counts[k] > 0).map(k =>
+    `<span class="${STATUS_TEXT[k]}" aria-hidden="true">${_STATUS_GLYPH[k]}</span><span class="${STATUS_TEXT[k]}">${counts[k]} ${statusViewLabel(k).toLowerCase()}</span>`
+  );
+  if (archived > 0) parts.push(`<span class="text-text-faint">${archived} archived</span>`);
+  const base = _countAriaLabel(counts);
+  const suffix = archived > 0 ? `${archived} archived` : '';
+  // With a registry but no results, the truth is "N models · no results yet".
+  // "No models configured" belongs only to the genuinely empty registry, and
+  // the filter's empty state prints the same sentence from the same owner. The
+  // visible sentence and the accessible name are then the same claim.
+  const summary = [base, suffix].filter(Boolean).join(', ')
+    || (models.length ? REGISTRY_COPY.noResults(models.length) : REGISTRY_COPY.none);
+  setHTML(el, parts.length
+    ? parts.join('<span class="text-text-faint" aria-hidden="true"> \u00b7 </span>')
+    : `<span class="text-text-faint">${esc(summary)}</span>`);
+  el.setAttribute('aria-label', summary);
 }
 
 const _phealthCache = {};
@@ -1014,7 +1101,22 @@ const _BASE_MODEL_KEYS = new Set(['id', 'provider', 'model_id', 'name', 'hf_id',
 // Delivered by /api/providers on every fetch - absence means "not set", so never carry stale values forward
 const _REFRESHED_MODEL_KEYS = new Set(['archived', 'archived_by']);
 
+// The registry region's load state. The fact is written where the fetch result
+// is known (app.js and the one registry apply below); the busy attribute is
+// DOM decoration owned here, and filter.js reads the fact to choose its copy.
+// 'ready' includes an empty registry: that is a configuration answer, not a
+// load failure.
+export function setRegistryLoad(status) {
+  if (status !== 'loading' && status !== 'ready' && status !== 'failed') return;
+  state.registryLoad = status;
+  const region = document.getElementById('provider-sections');
+  if (!region) return;
+  if (status === 'loading') region.setAttribute('aria-busy', 'true');
+  else if (typeof region.removeAttribute === 'function') region.removeAttribute('aria-busy');
+}
+
 export function applyProvidersData(providers) {
+  if (providers) setRegistryLoad('ready');
   const oldMap = state._modelMap;
   state.providerOrder = Object.keys(providers || {}).sort((a, b) => a.localeCompare(b));
   state.providerUrls = {};
@@ -1035,6 +1137,10 @@ export function applyProvidersData(providers) {
     }
   }
   state.models.sort((a, b) => a.name.localeCompare(b.name));
+  // A manual archive reaches the page here (`config_updated` -> refreshModelList)
+  // with no `archive` event and no replacement summary, so the registry's flag is
+  // projected exactly like the socket's before anything renders.
+  adoptRegistryArchives();
   // One owner for "the client mirrors the configured registry": every per-model
   // or per-provider cache must drop entries the registry no longer has, or a
   // model removed by a config change keeps its metrics/caps for the session.
@@ -1065,6 +1171,12 @@ function _pruneToRegistry(modelKeys, providerNames) {
   for (const p of Object.keys(state.providerSummaries)) {
     if (!providerNames.has(p)) delete state.providerSummaries[p];
   }
+  // The ownership marker follows the summary it describes: a provider removed
+  // and later re-added must derive from its own registry, not inherit a
+  // "server sent this" fact about a payload that no longer applies.
+  for (const p of [...state._serverProviderSummaries]) {
+    if (!state.providerSummaries[p]) state._serverProviderSummaries.delete(p);
+  }
 }
 
 export function mergeModelInfo(caps) {
@@ -1086,14 +1198,21 @@ export function modelKeys() {
 
 export async function refreshModelList({ rebuild = true } = {}) {
   try {
-  const [providers, caps] = await Promise.all([
+  const [registry, caps] = await Promise.all([
     fetchProviders(null),
     fetchModelInfoCapabilities(),
   ]);
+  // The load fact is written where the answer is known, exactly like the initial
+  // load: a later failure must arm the 15 s retry (app.js gates on it) or the
+  // page keeps the old registry silently for the session, while a 304 proves the
+  // rendered copy is current and must never be recorded as a failure.
+  if (!registry.ok) { setRegistryLoad('failed'); return null; }
+  if (registry.unchanged) { setRegistryLoad('ready'); return null; }
+  const providers = registry.providers;
   if (!providers) return null;
   applyProvidersData(providers);
   if (caps) mergeModelInfo(caps);
   if (rebuild) buildProviderSections();
   return providers;
-  } catch (e) { logError(logTag('DOM', '←', 'Error', 'ModelList'), e); return null; }
+  } catch (e) { logError(logTag('DOM', '←', 'Error', 'ModelList'), e); setRegistryLoad('failed'); return null; }
 }

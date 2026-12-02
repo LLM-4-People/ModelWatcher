@@ -16,12 +16,14 @@ import time
 import unicodedata
 import zlib
 from io import BytesIO
+from pathlib import Path
 
 import httpx
 import pytest
+from _config_helpers import configured as _loaded_config  # noqa: F401 - pytest fixture
 
 import backend.state as st
-from backend import config, favicons, model_info, notifications, probe, scheduler, security
+from backend import favicons, model_info, notifications, probe, scheduler, security
 from scripts.tests._provider_fakes import Ctx, Resp, StreamClient
 
 _MODEL_KEY = "TestProv::model-x"
@@ -31,11 +33,6 @@ _PROVIDER = {
     "api_key": "k",
     "model_id": "model-x",
 }
-
-
-@pytest.fixture(autouse=True)
-def _loaded_config():
-    config.reload_config()
 
 
 def _unsafe_chars(text: str) -> list[str]:
@@ -152,6 +149,103 @@ def test_raster_processing_runs_off_the_event_loop(tmp_path, monkeypatch):
     asyncio.run(favicons.fetch_provider_favicon("P", "https://p.test"))
 
     assert threads and threads[0] != threading.main_thread().name
+
+
+# ── A refused replacement must not destroy the icon already on disk ──────────
+
+_SMALL_SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect/></svg>'
+_OVERSIZED_SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">'
+                  + b"<rect/>" * 20_000 + b"</svg>")
+
+
+def _fake_icon(monkeypatch, content: bytes, url: str = "https://p.test/icon") -> None:
+    async def fake_fetch_icon(client, domain, timeout, provider_name, allowed_hosts):
+        return favicons._Fetched(200, {}, content, url), url, "T"
+
+    monkeypatch.setattr(favicons, "_fetch_icon", fake_fetch_icon)
+
+
+def _capture_provider_rows(monkeypatch) -> list[dict]:
+    rows: list[dict] = []
+
+    def fake_upsert(provider_name, api_url=None, **kwargs):
+        rows.append({"provider": provider_name, "api_url": api_url, **kwargs})
+
+    monkeypatch.setattr(favicons.db, "upsert_provider", fake_upsert)
+    return rows
+
+
+def _cached_icon(tmp_path, provider: str, ext: str) -> Path:
+    path = tmp_path / f"{favicons._provider_slug(provider)}{ext}"
+    path.write_bytes(_png(64, 64) if ext == ".png" else _SMALL_SVG)
+    return path
+
+
+def test_oversized_svg_replacement_keeps_the_cached_icon(tmp_path, monkeypatch, fresh_db):
+    provider = "KeepSvgProv"
+    previous = _cached_icon(tmp_path, provider, ".png")
+    previous_bytes = previous.read_bytes()
+    assert len(_OVERSIZED_SVG) > favicons._MAX_STORED_SVG_BYTES
+    _fake_icon(monkeypatch, _OVERSIZED_SVG, "https://p.test/icon.svg")
+    rows = _capture_provider_rows(monkeypatch)
+    monkeypatch.setattr(favicons, "FAVICON_DIR", tmp_path)
+
+    result = asyncio.run(favicons.fetch_provider_favicon(provider, "https://p.test"))
+
+    assert result is None
+    assert favicons.provider_logo_path(provider) == previous
+    assert previous.read_bytes() == previous_bytes
+    # The refusal is a favicon outcome, not a logo loss: only the title is written.
+    assert rows and rows[-1].get("logo_path") is None
+    assert rows[-1].get("page_title") == "T"
+
+
+def test_failed_raster_replacement_keeps_the_cached_icon(tmp_path, monkeypatch, fresh_db):
+    provider = "KeepRasterProv"
+    previous = _cached_icon(tmp_path, provider, ".png")
+    previous_bytes = previous.read_bytes()
+    _fake_icon(monkeypatch, _png_with_dimensions(8000, 8000), "https://p.test/icon.png")
+    rows = _capture_provider_rows(monkeypatch)
+    monkeypatch.setattr(favicons, "FAVICON_DIR", tmp_path)
+
+    result = asyncio.run(favicons.fetch_provider_favicon(provider, "https://p.test"))
+
+    assert result is None
+    assert favicons.provider_logo_path(provider) == previous
+    assert previous.read_bytes() == previous_bytes
+    assert rows and rows[-1].get("logo_path") is None
+
+
+def test_successful_svg_replaces_the_cached_png(tmp_path, monkeypatch, fresh_db):
+    provider = "SvgOverPng"
+    previous = _cached_icon(tmp_path, provider, ".png")
+    _fake_icon(monkeypatch, _SMALL_SVG, "https://p.test/icon.svg")
+    rows = _capture_provider_rows(monkeypatch)
+    monkeypatch.setattr(favicons, "FAVICON_DIR", tmp_path)
+
+    result = asyncio.run(favicons.fetch_provider_favicon(provider, "https://p.test"))
+
+    svg_path = tmp_path / f"{favicons._provider_slug(provider)}.svg"
+    assert result == svg_path.name
+    assert favicons.provider_logo_path(provider) == svg_path
+    assert not previous.exists()
+    assert rows[-1].get("logo_path") == svg_path.name
+
+
+def test_successful_raster_replaces_the_cached_svg(tmp_path, monkeypatch, fresh_db):
+    provider = "PngOverSvg"
+    previous = _cached_icon(tmp_path, provider, ".svg")
+    _fake_icon(monkeypatch, _png(64, 64), "https://p.test/icon.png")
+    rows = _capture_provider_rows(monkeypatch)
+    monkeypatch.setattr(favicons, "FAVICON_DIR", tmp_path)
+
+    result = asyncio.run(favicons.fetch_provider_favicon(provider, "https://p.test"))
+
+    png_path = tmp_path / f"{favicons._provider_slug(provider)}.png"
+    assert result == png_path.name
+    assert favicons.provider_logo_path(provider) == png_path
+    assert not previous.exists()
+    assert rows[-1].get("logo_path") == png_path.name
 
 
 # ═══════════════════════════════════════════════════════════════════════════

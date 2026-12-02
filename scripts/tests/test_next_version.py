@@ -1,0 +1,325 @@
+"""Release versions are computed from the pushed commit message, not a human tag.
+
+The public mirror is an orphan history rebuilt by
+``scripts/util/sync_github_tree.sh``; one sync is one commit whose message the
+operator writes. The workflow that publishes the image therefore owns the
+release tag, and this suite pins the whole rule table: a breaking change is a
+major bump, a conventional ``feat`` is minor, everything else is a patch, and a
+malformed or duplicate tag can never crash or silently reuse a version.
+
+Every case is a pure function call or a throwaway git repository - no network,
+no GitHub API, no clock.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "util" / "next_version.py"
+
+
+def _module():
+    spec = importlib.util.spec_from_file_location("next_version", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    # A dataclass resolves its annotations through sys.modules in 3.13.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+NV = _module()
+
+
+# (tags, commits as (subject, body), expected next tag)
+VERSION_CASES = [
+    ("fix-is-a-patch", ["v1.0.4"], [("fix: correct a render race", "")], "v1.0.5"),
+    ("feat-is-a-minor", ["v1.0.4"], [("feat: add a release pipeline", "")], "v1.1.0"),
+    ("scoped-feat-is-a-minor", ["v1.0.4"], [("feat(api): add a field", "")], "v1.1.0"),
+    ("bang-is-a-major", ["v1.0.4"], [("feat(api)!: drop the old field", "")], "v2.0.0"),
+    (
+        "breaking-change-body-is-a-major",
+        ["v1.0.4"],
+        [("chore: rework storage", "BREAKING CHANGE: the on-disk layout moved")],
+        "v2.0.0",
+    ),
+    ("no-tag-starts-at-0-1-0", [], [("feat: first release", "")], "v0.1.0"),
+    ("no-tag-beats-a-breaking-commit", [], [("feat!: first release", "")], "v0.1.0"),
+    ("no-commits-is-a-patch", ["v1.0.4"], [], "v1.0.5"),
+    (
+        "malformed-tags-are-ignored",
+        ["1.0.4", "v1.0", "v1.0.4.1", "vabc", "v01.2.3"],
+        [("fix: anything", "")],
+        "v0.1.0",
+    ),
+    (
+        "prerelease-tags-are-not-releases",
+        ["v1.0.4", "v1.0.5-rc1", "release-2024"],
+        [("fix: anything", "")],
+        "v1.0.5",
+    ),
+    (
+        "bare-feat-is-a-patch",
+        ["v1.0.4"],
+        [("feat rewrite the parser", "")],
+        "v1.0.5",
+    ),
+    ("bare-feat-word-is-a-patch", ["v1.0.4"], [("feat", "")], "v1.0.5"),
+    (
+        "mid-sentence-feat-is-a-patch",
+        ["v1.0.4"],
+        [("Add feat detection to the parser", "")],
+        "v1.0.5",
+    ),
+    (
+        "build-metadata-and-uppercase-tags-are-not-releases",
+        ["v1.2.3+build", "V1.2.3"],
+        [("fix: anything", "")],
+        "v0.1.0",
+    ),
+    (
+        "build-metadata-does-not-hide-a-real-release",
+        ["v1.0.4", "v1.2.3+build", "V1.2.3"],
+        [("fix: anything", "")],
+        "v1.0.5",
+    ),
+    (
+        "the-word-feature-is-a-patch",
+        ["v1.0.4"],
+        [("feature freeze for the release", "")],
+        "v1.0.5",
+    ),
+    (
+        "the-worst-commit-wins",
+        ["v1.0.4"],
+        [("fix: one", ""), ("feat: two", ""), ("feat!: three", "")],
+        "v2.0.0",
+    ),
+    (
+        "several-tags-on-one-commit-use-the-highest",
+        ["v1.0.3", "v1.0.4", "v1.0.2"],
+        [],
+        "v1.0.5",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "tags", "commits", "expected"),
+    VERSION_CASES,
+    ids=[case[0] for case in VERSION_CASES],
+)
+def test_next_version_rule_table(name, tags, commits, expected):
+    parsed = [NV.Commit(subject, body) for subject, body in commits]
+    tag, _previous, kind = NV.next_version(tags, parsed)
+    assert tag == expected, name
+    assert kind in {"initial", "major", "minor", "patch"}
+
+
+def test_v1_0_4_is_a_patch_bump_to_v1_0_5():
+    """The live mirror's highest release is v1.0.4; the first automatic one follows it."""
+    tag, previous, kind = NV.next_version(["v1.0.4"], [NV.Commit("fix: repair the poller")])
+    assert (tag, previous, kind) == ("v1.0.5", "v1.0.4", "patch")
+
+
+def test_an_existing_version_is_refused_with_an_actionable_message():
+    """A computed tag that already exists must stop the run, never reuse it."""
+    with pytest.raises(NV.VersionError) as error:
+        NV.next_version(["v1.0.4", "v1.0.5"], [], previous="v1.0.4")
+    message = str(error.value)
+    assert "v1.0.5 already exists" in message
+    assert "git fetch --tags" in message
+
+
+def test_a_malformed_explicit_previous_tag_is_an_error():
+    with pytest.raises(NV.VersionError):
+        NV.next_version(["v1.0.4"], [], previous="1.0.4")
+
+
+def test_highest_tag_ignores_malformed_and_non_release_tags():
+    assert NV.highest_tag(["v1.0.4", "v1.10.0", "v1.9.9", "v2.0", "v2.0.0-rc1"]) == "v1.10.0"
+    assert NV.highest_tag([]) is None
+    assert NV.highest_tag(["latest", "v1"]) is None
+
+
+def test_notes_group_changes_without_empty_sections():
+    commits = [
+        NV.Commit("feat: add releases"),
+        NV.Commit("fix: stop a duplicated image"),
+        NV.Commit("chore: refresh the lock"),
+        NV.Commit("feat!: change the API"),
+    ]
+    notes = NV.render_notes(
+        "v2.0.0",
+        "v1.0.4",
+        commits,
+        image="ghcr.io/llm-4-people/modelwatcher@sha256:" + "a" * 64,
+        commit="0123456789abcdef0123456789abcdef01234567",
+        run_url="https://github.com/example/repo/actions/runs/1",
+    )
+    assert "## v2.0.0" in notes
+    assert "Changes since v1.0.4" in notes
+    assert "### Breaking changes" in notes
+    assert "### Features" in notes
+    assert "### Fixes" in notes
+    assert "### Other changes" in notes
+    assert "- feat!: change the API" in notes
+    assert "Image: ghcr.io/llm-4-people/modelwatcher@sha256:" + "a" * 64 in notes
+    assert "Commit: 0123456789abcdef0123456789abcdef01234567" in notes
+    assert "Workflow run: https://github.com/example/repo/actions/runs/1" in notes
+
+
+def test_bare_feat_is_filed_as_other_changes():
+    """The bump rule and the notes grouping must agree by construction."""
+    bare = NV.Commit("feat rewrite the parser")
+    assert NV.classify(bare.subject) == "patch"
+    assert NV.group_of(bare) == NV.OTHER_GROUP
+    assert NV.group_of(NV.Commit("feat(api): add a field")) == NV.FEATURE_GROUP
+    assert NV.group_of(NV.Commit("feat: add a field")) == NV.FEATURE_GROUP
+
+
+def test_notes_omit_an_empty_group():
+    notes = NV.render_notes("v1.0.5", "v1.0.4", [NV.Commit("fix: one thing")])
+    assert "### Fixes" in notes
+    assert "### Breaking changes" not in notes
+    assert "### Features" not in notes
+
+
+# --- command line against throwaway repositories ----------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "file.txt").write_text("one\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    return repo
+
+
+def _commit(repo: Path, message: str, body: str = "") -> None:
+    (repo / "file.txt").write_text((repo / "file.txt").read_text() + "more\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    args = ["commit", "-q", "-m", message]
+    if body:
+        args += ["-m", body]
+    _git(repo, *args)
+
+
+def _run(repo: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--repo", str(repo), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, **(env or {})},
+        check=False,
+    )
+
+
+def test_cli_prints_the_next_tag_and_writes_step_outputs(tmp_path):
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    _commit(repo, "feat: add the automatic release")
+    output = tmp_path / "github-output"
+    notes = tmp_path / "notes.md"
+    result = _run(
+        repo,
+        "--github-output", str(output),
+        "--notes-file", str(notes),
+        "--image", "ghcr.io/example/app@sha256:" + "b" * 64,
+        "--run-url", "https://example.test/run",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v1.1.0"
+    fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert fields == {"tag": "v1.1.0", "previous": "v1.0.4", "bump": "minor", "skip": "false"}
+    body = notes.read_text(encoding="utf-8")
+    assert "### Features" in body
+    assert "Image: ghcr.io/example/app@sha256:" + "b" * 64 in body
+    assert "Commit: " + _git(repo, "rev-parse", "HEAD").strip() in body
+
+
+def test_cli_refuses_a_missing_explicit_previous_tag(tmp_path):
+    repo = _repo(tmp_path)
+    _commit(repo, "fix: something")
+    result = _run(repo, "--since", "v9.9.9")
+    assert result.returncode == 1
+    assert "refs/tags/v9.9.9" in result.stderr
+
+
+def test_cli_starts_at_v0_1_0_without_a_release_tag(tmp_path):
+    repo = _repo(tmp_path)
+    _commit(repo, "chore: first tracked change")
+    result = _run(repo)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v0.1.0"
+
+
+def test_cli_uses_the_single_released_commit_when_the_tag_is_outside_the_lineage(tmp_path):
+    """v1.0.x tags may predate the mirror's orphan branch; do not replay it."""
+    repo = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "old-release")
+    (repo / "old.txt").write_text("old\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "feat: something released long ago")
+    _git(repo, "tag", "v1.0.4")
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, "feat: an older main change")
+    _commit(repo, "fix: the commit being released")
+
+    result = _run(repo)
+    assert result.returncode == 0, result.stderr
+    # The old tag is not an ancestor, so only the released commit is classified:
+    # its `fix:` is a patch bump even though main has a `feat:` in between.
+    assert result.stdout.strip() == "v1.0.5"
+
+
+def test_cli_skips_a_commit_that_is_already_released(tmp_path):
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    output = tmp_path / "github-output"
+    result = _run(repo, "--github-output", str(output))
+    assert result.returncode == 0, result.stderr
+    assert "already released as v1.0.4" in result.stderr
+    fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert fields["skip"] == "true"
+    assert fields["bump"] == "skip"
+
+
+def test_cli_refuses_a_version_that_exists_only_on_the_remote(tmp_path):
+    """A stale local tag list must not let the run reuse a published version."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, timeout=60)
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-q", "origin", "main", "refs/tags/v1.0.4")
+    # Publish the version this run would compute, without fetching it locally.
+    _git(bare, "tag", "v1.0.5", "main")
+
+    _commit(repo, "fix: repair the poller")
+    result = _run(repo, "--remote", "origin")
+    assert result.returncode == 1
+    assert "release tag v1.0.5 already exists on origin" in result.stderr
+    assert "fetch the remote tags" in result.stderr

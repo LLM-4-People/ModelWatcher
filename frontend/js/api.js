@@ -2,7 +2,7 @@
 // through here: 304 responses return null (callers must handle), consecutive
 // failures trip `_backendDown` to short-circuit further calls.
 import { state, _etags } from './state.js';
-import { logError, logDebug, logWarn, logInfo, logTag } from './utils.js';
+import { logError, logDebug, logWarn, logInfo, logTag, setWSStatusText } from './utils.js';
 
 const _FAIL_THRESHOLD = 3;
 
@@ -25,7 +25,7 @@ function _updateBackendUI() {
     if (dot) {
       dot.className = 'ml-2 inline-block w-2.5 h-2.5 rounded-full bg-danger-400';
       dot.setAttribute('data-tip', 'ws_down');
-      dot.setAttribute('aria-label', 'down');
+      setWSStatusText(dot, 'down');
     }
   }
 }
@@ -37,9 +37,34 @@ export function recoverBackend() {
   _updateBackendUI();
 }
 
+// ── Reachability: liveness, never readiness ────────────────────────────────
+// Two endpoints answer two different questions; conflating them made a healthy
+// server look unreachable:
+//
+//   /livez   LIVENESS  - 200 while this process serves requests, 503 only once
+//                        shutdown begins. It never depends on scheduler or
+//                        provider state.
+//   /health  READINESS - 503 while the scheduler is not ready OR no model is
+//                        online/degraded, which is exactly a full provider
+//                        outage and the first minute after a restart. That is
+//                        still a reachable server, so `/health` belongs to
+//                        external monitoring/orchestrators only.
+//
+// The backend-down gate and its recovery poll ask the liveness question, so
+// every reachability check goes through `probeLiveness()` - the single place
+// that spells the endpoint.
+const LIVENESS_PATH = '/livez';
+
+// Resolves `true` only for a 2xx liveness answer. A transport failure rejects;
+// callers map that to "unreachable" where they own the recovery decision.
+export async function probeLiveness() {
+  const res = await fetch(LIVENESS_PATH, { cache: 'no-store' });
+  return res.ok;
+}
+
 export function probeBackend() {
-  return fetch('/health').then(r => {
-    if (!r.ok) return false;
+  return probeLiveness().then(up => {
+    if (!up) return false;
     recoverBackend();
     return true;
   }).catch(() => false);
@@ -121,6 +146,29 @@ export function deployVersionAction(prev, next) {
   return next === prev ? 'adopt' : 'reload';
 }
 
+// One classifier for a non-OK response, shared by `api()` and every dedicated
+// fetcher, so the "every failure is logged" rule has a single owner and the line
+// always names the endpoint and the status. 304 means "your copy is current"
+// (`api()` and the ETag'd helpers return before this point; a helper that sends
+// no ETag can still receive one from a proxy), so it stays a success. Without
+// this branch the six dedicated fetchers returned null in silence: the only
+// trace was a streak counter, so a dashboard pinned to a stale registry left no
+// evidence at all.
+//
+// `account` separates a data-path answer from a route-specific one. The
+// backend-wide streak and the offline banner describe "the server is not
+// answering"; /api/providers alone failing says nothing about that (liveness,
+// the socket and /api/metrics can all be healthy), so the registry passes false
+// and reports through its own load fact instead.
+function _httpAnswer(path, res, account = true) {
+  if (res.status === 304) { if (account) _onApiResult(true); return null; }
+  if (!state._backendDown) {
+    logError(logTag('API', '←', 'Error', String(res.status), path), new Error(`HTTP ${res.status}`));
+  }
+  if (account) _onApiResult(false);
+  return null;
+}
+
 export async function api(path, opts = {}) {
   if (state._backendDown) return null;
   logDebug(logTag('API', '→', 'Fetch', path));
@@ -131,11 +179,7 @@ export async function api(path, opts = {}) {
     const etag = res.headers.get('ETag');
     if (etag) _etags[path] = etag;
     if (res.status === 304) { _onApiResult(true); return null; }
-    if (!res.ok) {
-      if (!state._backendDown) logError(logTag('API', '←', 'Error', String(res.status), path), new Error(`HTTP ${res.status}`));
-      _onApiResult(false);
-      return null;
-    }
+    if (!res.ok) return _httpAnswer(path, res);
     _onApiResult(true);
     return await res.json();
   } catch (err) {
@@ -147,6 +191,18 @@ export async function api(path, opts = {}) {
 
 
 const _inFlightMetrics = new Map();
+
+// The one "did this request cover the whole dashboard?" answer. `setMetrics`
+// needs it because a partial body may add a provider summary but never prune
+// one: the provider it omits was simply not asked about, not removed. Provider
+// names are data, so coverage is a set comparison, never a string match.
+export function requestedMetricsScope(providerNames) {
+  const all = state.providerOrder;
+  if (!providerNames?.length || !all.length) return 'partial';
+  if (providerNames.length !== all.length) return 'partial';
+  const asked = new Set(providerNames);
+  return all.every(p => asked.has(p)) ? 'full' : 'partial';
+}
 
 export function fetchProviderMetrics(providerNames, options) {
   if (state._backendDown || !providerNames.length) return Promise.resolve(null);
@@ -169,7 +225,7 @@ export function fetchProviderMetrics(providerNames, options) {
       const etag = res.headers.get('ETag');
       if (etag) _etags[etagKey] = etag;
       if (res.status === 304) { _onApiResult(true); return null; }
-      if (!res.ok) { _onApiResult(false); return null; }
+      if (!res.ok) return _httpAnswer(url, res);
       _onApiResult(true);
       return await res.json();
     } catch (err) {
@@ -184,20 +240,46 @@ export function fetchProviderMetrics(providerNames, options) {
   return promise;
 }
 
+// ── Registry answers ───────────────────────────────────────────────────────
+// `api()` collapses 304, every non-2xx, transport errors and the backend-down
+// short-circuit into `null`, which cannot distinguish "not modified" from "not
+// loaded". The registry needs that distinction: a 304 proves the rendered copy
+// is current (a success, never a load failure, and never a reason to retry)
+// while a failed fetch must arm the 15 s retry. One outcome object is also what
+// makes the registry's failure accounting its own: it never feeds the
+// backend-wide streak, the offline banner or the socket.
+//
+// The route caches exactly one entity — the unfiltered registry
+// (`providers_cache`) — so revalidation is ETag'd like every other helper: send
+// `If-None-Match` for the unfiltered shape and store the answer's ETag. A
+// filtered body is a DIFFERENT representation, so it must never carry the
+// cached validator: a 304 there would hand the caller the full registry as if
+// it were the filtered one.
+export const REGISTRY_FAILED = Object.freeze({ ok: false, unchanged: false, providers: null });
+export const REGISTRY_UNCHANGED = Object.freeze({ ok: true, unchanged: true, providers: null });
+
 export async function fetchProviders(providerNames) {
-  if (state._backendDown) return null;
+  if (state._backendDown) return REGISTRY_FAILED;
   const params = new URLSearchParams();
   if (providerNames?.length) params.set('providers', providerNames.join(','));
   const qs = params.toString();
+  const url = `/api/providers${qs ? '?' + qs : ''}`;
+  const etagKey = '/api/providers';
+  const headers = {};
+  if (!qs && _etags[etagKey]) headers['If-None-Match'] = _etags[etagKey];
   try {
-    const res = await fetch(`/api/providers${qs ? '?' + qs : ''}`);
-    if (!res.ok) { _onApiResult(false); return null; }
-    _onApiResult(true);
-    return await res.json();
+    const res = await fetch(url, { headers });
+    if (res.status === 304) return REGISTRY_UNCHANGED;
+    if (!res.ok) {
+      _httpAnswer(url, res, false);
+      return REGISTRY_FAILED;
+    }
+    const etag = res.headers.get('ETag');
+    if (!qs && etag) _etags[etagKey] = etag;
+    return { ok: true, unchanged: false, providers: await res.json() };
   } catch (err) {
     logError(logTag('API', '\u2190', 'Error', 'Providers', providerNames?.join(',')), err);
-    _onApiResult(false);
-    return null;
+    return REGISTRY_FAILED;
   }
 }
 
@@ -212,7 +294,7 @@ export async function fetchModelInfoCapabilities() {
     const etag = res.headers.get('ETag');
     if (etag) _etags[path] = etag;
     if (res.status === 304) { _onApiResult(true); return null; }
-    if (!res.ok) { _onApiResult(false); return null; }
+    if (!res.ok) return _httpAnswer(path, res);
     _onApiResult(true);
     return await res.json();
   } catch (err) {
@@ -227,9 +309,10 @@ export async function fetchModelInfoDetail(modelKey, includeHistory = false) {
   if (state._backendDown) return null;
   const params = new URLSearchParams({model: modelKey});
   if (includeHistory) params.set('history', '1');
+  const url = `/api/model-info?${params}`;
   try {
-    const res = await fetch(`/api/model-info?${params}`);
-    if (!res.ok) { _onApiResult(false); return null; }
+    const res = await fetch(url);
+    if (!res.ok) return _httpAnswer(url, res);
     _onApiResult(true);
     return await res.json();
   } catch (err) {
@@ -248,7 +331,7 @@ export async function fetchChartData(modelKey, since, buckets, type = 'card', te
   logDebug(logTag('API', '→', 'ChartData', `${modelKey} ${testType} ${type} ${view}`));
   try {
     const res = await fetch(url);
-    if (!res.ok) { _onApiResult(false); return null; }
+    if (!res.ok) return _httpAnswer(url, res);
     _onApiResult(true);
     return await res.json();
   } catch (err) {
@@ -274,7 +357,7 @@ export async function fetchHistory(modelKey, before = null, limit = HISTORY_PAGE
   logDebug(logTag('API', '→', 'History', `${modelKey} ${testType} before=${before} before_id=${beforeId} since=${since} until=${until} sort=${sort} limit=${limit}`));
   try {
     const res = await fetch(url);
-    if (!res.ok) { _onApiResult(false); return null; }
+    if (!res.ok) return _httpAnswer(url, res);
     _onApiResult(true);
     return await res.json();
   } catch (err) {

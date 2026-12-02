@@ -2,10 +2,10 @@
 // backoff (3s→60s); backend-down backoff clamped to min 15s. Staleness detection
 // force-reconnects if no message in 5 min. Routes result/audit/probe/notification
 // messages to the appropriate state mutations and UI scheduling.
-import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection } from './state.js';
-import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral } from './utils.js';
-import { api, fetchProviderMetrics, recoverBackend, probeBackend, trackFail } from './api.js';
-import { refreshModelList, renderSchedule, buildProviderSections, modelKeys } from './dom.js';
+import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries } from './state.js';
+import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral, setWSStatusText } from './utils.js';
+import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail } from './api.js';
+import { refreshModelList, renderSchedule, buildProviderSections, modelKeys, mergeModelInfo } from './dom.js';
 import { renderHelpLegends } from './help.js';
 import { handleNotification, refreshNotifHistory, syncNotifSettingsUI } from './notifications.js';
 import { syncWSPrefs } from './prefs.js';
@@ -70,6 +70,27 @@ function scheduleCardBucketRefresh() {
   _cardBucketDebounce = setTimeout(() => { _cardBucketDebounce = null; refreshCardBuckets(); }, _CARD_BUCKET_DEBOUNCE_MS);
 }
 
+// One owner for "the server's authoritative snapshot differs from this page":
+// fetch the detail + card-bucket body, cache it, apply it, and drop chart memos
+// for every refreshed model. Callers own their own scheduling because they know
+// which surfaces changed (a config reload rebuilds the list first; an unarchive
+// only needs the archived key). Returns the applied body, or null when the
+// fetch was a no-op (304/backend down) and nothing changed.
+function _refreshAllMetrics() {
+  return fetchProviderMetrics(state.providerOrder, {
+    detailProviders: [...state.fetchedProviders],
+    cardBuckets: true,
+  }).then(metrics => {
+    if (!metrics) return null;
+    cacheSet('metrics_initial', stripEphemeral(metrics), 300);
+    setMetrics(metrics);
+    for (const k of Object.keys(metrics)) clearModelChartCache(k);
+    const now = Date.now();
+    for (const p of state.providerOrder) state._providerDataAt[p] = now;
+    return metrics;
+  });
+}
+
 // ── Registry reconciliation ────────────────────────────────────────────────
 // The socket carries measurements, not configuration. A config change applied
 // while the page was disconnected (or before a model's first result) only
@@ -129,7 +150,9 @@ export function updateWSStatus(s) {
   const c = { connected: 'bg-success-400', disconnected: 'bg-danger-400', error: 'bg-danger-400', connecting: 'ws-dot-connecting', restarting: 'bg-warn-400 ws-dot-pulse', down: 'bg-danger-400' };
   el.className = `ml-2 inline-block w-2.5 h-2.5 rounded-full ${c[s] || c.connecting}`;
   el.setAttribute('data-tip', 'ws_' + s);
-  el.setAttribute('aria-label', s);
+  // The dot is a live region: the status word goes into its text node (and the
+  // accessible name) instead of leaving the state in a class/attribute.
+  setWSStatusText(el, s);
 }
 
 function _wsLogTag(msg) {
@@ -149,20 +172,6 @@ function _wsLogTag(msg) {
   else if (msg.type === 'server_shutdown') detail = cap(msg.reason);
   return logTag('WS', '←', type, subtype, model, detail);
 }
-
-function _probeToCapabilities(pr) {
-  const caps = {};
-  for (const f of ['supports_vision', 'supports_tools', 'supports_structured_output', 'supports_cache']) {
-    if (pr[f] != null) caps[f] = pr[f];
-  }
-  if (pr.thinking) caps.thinking = typeof pr.thinking === 'string' ? pr.thinking : 'enabled';
-  for (const f of ['served_by', 'quantization', 'engine_version', 'served_model', 'fp_server', 'fp_features']) {
-    if (pr[f] != null) caps[f] = pr[f];
-  }
-  if (pr.tensor_parallel != null) caps.tensor_parallel = pr.tensor_parallel;
-  return caps;
-}
-
 
 function handleWS(msg) {
   const needsModel = msg.type === 'testing' || msg.type === 'result';
@@ -250,10 +259,16 @@ function handleWS(msg) {
         state.metrics[msg.model].last_benchmark_epoch = _tsEpoch(msg.record);
         adjustCount(msg.model, prevStatus, nextStatus, prevTesting, false);
       }
-      // An archived model's envelope ships `archived` and no degradation fields.
-      // Project both owners so the badge, Archived filter, counts, and provider
-      // header follow the result without a reload.
-      if (msg.archived) applyArchivedProjection({ [msg.model]: msg.archived_by ?? true });
+      // A model is archived on the envelope (`msg.archived`) or already in the
+      // registry projection. Project on either side: a late/out-of-order
+      // result must not re-assign a degraded `last_test` onto an archived card.
+      // The history payload above still receives the raw record.
+      const archivedEntry = state._modelMap[msg.model];
+      if (msg.archived || archivedEntry?.archived) {
+        applyArchivedProjection({
+          [msg.model]: msg.archived_by ?? archivedEntry?.archived_by ?? true,
+        });
+      }
       if (msg.scores != null) state.metrics[msg.model].scores = msg.scores;
       if (msg.trends != null) state.metrics[msg.model].trends = msg.trends;
       clearModelChartCache(msg.model, getCardView());
@@ -276,15 +291,57 @@ function handleWS(msg) {
     return;
   }
   if (msg.type === 'archive') {
-    // `{type:"archive", models:{key:"auto"|"manual"}}` is emitted by the server's
-    // archive sequence once per persisted batch (manual archives reach the page
-    // through `config_updated` instead). It is the only delivery path for a
-    // runtime auto-archive: the 30 s poll is skipped while the socket is live.
+    // `{type:"archive", models:{key:"auto"|"manual"|false}}` is emitted by the
+    // server's archive sequence once per persisted batch (manual archives reach
+    // the page through `config_updated` instead). It is the only delivery path
+    // for a runtime auto-archive: the 30 s poll is skipped while the socket is
+    // live. A `false` entry is a successful re-probe unarchive; the health
+    // envelope that preceded it still carried the archived projection, so the
+    // server's current metrics are the only truthful source for its status.
+    //
+    // The summary reconcile runs first: it needs the model's own last status,
+    // which the projection is about to replace with 'unknown'.
+    const providers = reconcileArchivedSummaries(msg.models);
     const keys = applyArchivedProjection(msg.models);
-    if (keys.length) {
-      invalidateFilterCache();
-      scheduleUI({ models: keys, summary: true, providers: true });
+    if (!keys.length) return;
+    invalidateFilterCache();
+    const schedule = (ids) => scheduleUI({ models: [...new Set(ids)], summary: true, providers: true });
+    if (keys.some(k => msg.models[k] === false)) {
+      _refreshAllMetrics()
+        .then(metrics => schedule(metrics ? [...keys, ...Object.keys(metrics)] : keys))
+        .catch(e => {
+          logError(logTag('API', '\u2190', 'Error', 'UnarchiveRefresh'), e);
+          schedule(keys);
+        });
+      return;
     }
+    // An archive-only batch still needs an HTTP refresh when a provider has a
+    // live sibling: the local reconcile above made its counts exact, but the
+    // server's score/trend medians excluded the archived model while the ones
+    // the page held did not. When every affected provider is entirely archived
+    // the zero projection recalcCounts() applied is exactly what the server
+    // would send, so the fast path stays network-free.
+    const live = providers.filter(p => state.models.some(e => e.provider === p && !e.archived));
+    if (!live.length) {
+      schedule(keys);
+      return;
+    }
+    // Render the exact local reconcile now, then confirm the medians. A failed
+    // or slow fetch therefore leaves a truthful header on screen instead of the
+    // pre-archive numbers.
+    schedule(keys);
+    // Targeted, and partial-scoped: a single-provider body must not withdraw
+    // the other providers' server ownership (see api.requestedMetricsScope).
+    fetchProviderMetrics(live, { cardBuckets: true })
+      .then(metrics => {
+        if (!metrics) return;
+        setMetrics(metrics, 'partial');
+        for (const k of Object.keys(metrics)) clearModelChartCache(k);
+        const now = Date.now();
+        for (const p of live) state._providerDataAt[p] = now;
+        schedule(Object.keys(metrics));
+      })
+      .catch(e => logError(logTag('API', '\u2190', 'Error', 'ArchiveRefresh'), e));
     return;
   }
   if (msg.type === 'notification') {
@@ -314,12 +371,14 @@ function handleWS(msg) {
       state.metrics[msg.model].last_probe_result = pr;
       state.metrics[msg.model].last_probe_epoch = pr.ts_epoch;
       state.metrics[msg.model].testing_probe = false;
-      const caps = _probeToCapabilities(pr);
-      if (state._modelCaps) {
-        state._modelCaps[msg.model] = caps;
-      }
-      const entry = state._modelMap[msg.model];
-      if (entry) Object.assign(entry, caps);
+      // The probe payload is an observation, not the effective capability set:
+      // a models.yaml declaration outranks it and only the server's merged
+      // projection knows that. Assigning the raw booleans here flipped a
+      // declared-off badge on, so refetch /api/model-info (whose ETag the
+      // probe write invalidates) and apply the effective summary instead.
+      fetchModelInfoCapabilities()
+        .then(caps => { if (caps) mergeModelInfo(caps); })
+        .catch(e => logError(logTag('API', '\u2190', 'Error', 'ModelInfoCaps'), e));
     } else {
       state.metrics[msg.model].testing_probe = false;
       state.metrics[msg.model].last_probe_epoch = Date.now() / 1000;
@@ -338,14 +397,8 @@ function handleWS(msg) {
     refreshNotifHistory();
     refreshModelList().then(providers => {
       if (providers) cacheSet('providers_full', providers, 3600);
-      fetchProviderMetrics(state.providerOrder, { detailProviders: [...state.fetchedProviders], cardBuckets: true }).then(metrics => {
-        if (!metrics) return;
-        cacheSet('metrics_initial', stripEphemeral(metrics), 300);
-        setMetrics(metrics);
-        for (const k of Object.keys(metrics)) clearModelChartCache(k);
-        const now = Date.now();
-        for (const p of state.providerOrder) state._providerDataAt[p] = now;
-        scheduleUI({ models: Object.keys(metrics), summary: true, providers: true });
+      _refreshAllMetrics().then(metrics => {
+        if (metrics) scheduleUI({ models: Object.keys(metrics), summary: true, providers: true });
       }).catch(e => logError(logTag('API', '←', 'Error', 'MetricsRefresh'), e));
     }).catch(e => logError(logTag('API', '←', 'Error', 'ModelList'), e));
   }
@@ -367,13 +420,25 @@ function _checkStale() {
   }
 }
 
+// Foreground reachability is a liveness question: `/health` is 503 during a
+// full provider outage while `/livez` stays 200, and readiness must never close
+// a socket that is still delivering. Only an unreachable process (or a liveness
+// 503, i.e. shutdown) is a dead transport.
+function _dropStaleSocket() {
+  if (state.ws) state.ws.close(4000, 'stale');
+}
+
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   _wsBackoff = 3000;
   if (state._wsConnected) {
-    fetch('/health').catch(() => {
+    probeLiveness().then(up => {
+      if (up) return;
       logWarn(logTag('WS', '→', 'Reconnect', 'Foreground'));
-      if (state.ws) state.ws.close(4000, 'stale');
+      _dropStaleSocket();
+    }).catch(err => {
+      logWarn(logTag('WS', '→', 'Reconnect', 'Foreground'), err);
+      _dropStaleSocket();
     });
   } else if (state._backendDown) {
     probeBackend().then(up => { if (up) connectWS(); });

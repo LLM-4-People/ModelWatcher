@@ -95,15 +95,52 @@ def test_the_tracked_example_opts_out_with_null():
     config_validation.validate_app_config(doc)
 
 
-@pytest.mark.skipif(not DEPLOYMENT.exists(), reason="a tracked-only checkout has no deployment app.yaml")
+def _deployment_document() -> pathlib.Path | None:
+    """The deployment app.yaml, or ``None`` when it is absent or just the template.
+
+    CI bootstraps ``config/app.yaml`` by copying the tracked example, so the
+    file exists but is byte-identical to the template
+    ``test_the_tracked_example_opts_out_with_null`` already validates. Treating
+    that copy as "the deployment" made this gate a tautology (R12-F7): it could
+    never fail for the reason its name claims. Only a distinct document is
+    validated here; the loader-wiring test below runs everywhere.
+    """
+    if not DEPLOYMENT.exists():
+        return None
+    if DEPLOYMENT.read_bytes() == EXAMPLE.read_bytes():
+        return None
+    return DEPLOYMENT
+
+
+@pytest.mark.skipif(
+    _deployment_document() is None,
+    reason=(
+        "no deployment app.yaml distinct from the tracked example: absent, or "
+        "the CI bootstrap copy, so there is no live document to validate"
+    ),
+)
 def test_the_deployment_config_parses_with_the_cutoff_present(monkeypatch):
-    """The live document must satisfy the same validator (env resolved as at boot)."""
-    monkeypatch.setenv("MW_APP_YAML", str(DEPLOYMENT))
+    """A genuine deployment document must satisfy the same validator (env resolved as at boot)."""
+    deployment = _deployment_document()
+    monkeypatch.setenv("MW_APP_YAML", str(deployment))
     doc = config._load_yaml("app.yaml")
     config_validation.validate_app_config(doc)
     assert "archived_retention_days" in doc["metrics"], (
         "the deployment app.yaml predates the required key - a restart would FATAL"
     )
+
+
+@pytest.mark.parametrize(("token", "expected"), [("null", None), ("90", 90), ("0.5", 0.5)])
+def test_the_loaded_cutoff_lands_on_the_runtime_namespace(app_yaml, token, expected):
+    """A validated key that never reaches ``st.c`` is still broken at runtime.
+
+    This is the property the deployment test cannot assert in CI: the loader
+    must map the document value verbatim (including ``null``) onto the runtime
+    namespace every reader consults.
+    """
+    app_yaml(token)
+    config.reload_config()
+    assert st.c.archived_retention_days == expected
 
 
 @pytest.fixture

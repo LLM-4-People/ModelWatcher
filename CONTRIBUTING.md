@@ -5,12 +5,8 @@ Thank you for your interest in contributing. This guide covers the essentials.
 ## Getting started
 
 1. **Fork and clone** the repository.
-2. **Install dependencies**: `pip install -r requirements-dev.txt && npm ci`
-3. **Copy config templates**: `cp config/app.yaml.example config/app.yaml && cp config/models.yaml.example config/models.yaml` (optionally `cp config/audits.yaml.example config/audits.yaml`)
-4. **Set required env vars**: See `.env.example` for the environment variables the app reads.
-5. **Run the server**: `python -m uvicorn backend.main:app --reload --reload-dir backend`
-
-See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for a full local setup guide.
+2. **Set up the toolchain and run it locally**: follow [Local setup](docs/DEVELOPMENT.md#local-setup) in `docs/DEVELOPMENT.md`. That page is the only owner of the install, CSS-build, config-template, and server commands, so this file does not repeat them.
+3. **Point it at your own endpoints**: put provider keys in `.env` (see `.env.example`) and list the endpoints you want to test in `config/models.yaml`.
 
 ## Branch strategy
 

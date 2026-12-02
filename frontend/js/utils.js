@@ -2,9 +2,10 @@
 // Exports HELP dict, logging, HTML escaping, collapsible system, touch detection.
 export const HELP = {
   models: 'Total models being monitored.<br>Updated when config changes.',
-  online: 'Models responding successfully.<br>Refreshed after each benchmark run.',
+  online: 'Models responding successfully.<br>Status is refreshed by each health check and benchmark run; the TTFT tile shows the newest of the two, and the other readings come from the last benchmark.',
   testing: 'Models currently running a benchmark.<br>Tests run sequentially within each provider.',
   offline: 'Model is offline - the most recent test failed to get a response.<br>Click a card for error details; hover the badge for the error message.',
+  unknown: 'No test has been recorded for this model yet - or every row it had has been pruned by retention.<br>The first test result moves it out of this state.',
   degraded: 'Model is degraded - performance below acceptable thresholds.<br>Causes:<br>\u2022 Critical tier \u2014 two or more metrics at the worst level<br>\u2022 Stream error \u2014 stream interrupted after tokens<br>\u2022 Insufficient output \u2014 too few tokens for reliable metrics',
   degraded_critical_tier: 'Two or more metrics reached the Critical (worst) tier, indicating severely degraded performance.<br>Look for the underlined values.',
   degraded_stream_error: 'The stream was interrupted by an error after tokens were received.<br>Metrics are computed from the partial output.',
@@ -19,7 +20,7 @@ export const HELP = {
   tps: 'Wall-clock tokens per second (includes stalls and thinking tokens).',
   itlReliable: 'Raw ITL metrics are trustworthy measurements.<br>✓ = shrinkage OK, low burst, enough samples.',
   uptime: 'Successful test percentage over recent runs.',
-  stall: 'Pause over 500ms between words.',
+  stall: 'A visible pause between words (the server\u2019s stall threshold).',
   chunkCv: 'Coefficient of variation of per-chunk token counts.<br>Low CV = uniform chunks (reliable ITL). High CV = uneven chunks (ITL less meaningful).',
   testType: 'Test type: health check (reachability + TTFT only) or benchmark (full streaming).',
   consistency: 'Output smoothness based on stalls, tail ratio, batching, and chunk CV.',
@@ -31,24 +32,24 @@ export const HELP = {
   chunksObserved: 'Number of SSE chunks received from the provider.<br>Each chunk may contain one or more tokens.',
   maxChunk: 'Largest token count in a single SSE chunk (via tiktoken).',
   finishReason: 'Why the model stopped generating.<br>"length" = hit token limit. "stop" = model chose to stop.',
-  hiccups: 'Inter-chunk gaps exceeding 3× the median ITL (adaptive threshold).<br>Less severe than stalls but indicate uneven delivery.',
+  hiccups: 'Inter-chunk gaps far above this model\u2019s typical inter-chunk time (adaptive threshold).<br>Less severe than stalls but indicate uneven delivery.',
   avgItl: 'Mean inter-chunk latency.',
   tpot: 'Time per output token - generation time divided by (tokens − 1).<br>Excludes first token, more reliable for cross-provider comparison than TPS.',
   totalLatency: 'Wall-clock time from request start to last token received.',
   thinkingDuration: 'Time spent in the thinking/reasoning phase before the visible answer.',
-  stallFirst: 'Position of the first stall as a percentage through the output (0% = start, 100% = end).',
-  stallLast: 'Position of the last stall as a percentage through the output.',
+  stallFirst: 'Where the first stall ended, as a percentage of the output delivered (0% = before the first token, 100% = the end).',
+  stallLast: 'Where the last stall ended, as a percentage of the output delivered (0% = before the first token, a stall in the final gap reads 100%).',
   stallClusters: 'Number of distinct groups of stalls (stalls close together count as one cluster).',
-  stallRatio: 'Fraction of total generation time spent in stalls.',
+  stallRatio: 'Share of inter-token gaps that were stalls; not a share of time (one long stall counts once, however long it lasted).',
   ok: 'Whether the test request succeeded or failed.<br><span class="text-status-online">✓</span> success<br><span class="text-status-degraded">⚠</span> degraded / retry attempt<br><span class="text-status-error">✗</span> failure',
-  batching: 'Tokens per SSE delivery from the provider.<br>1× = token-by-token (ideal). Higher = batched delivery.',
+  batching: 'Tokens per SSE delivery from the provider.<br>One token per chunk = token-by-token (ideal). Higher = batched delivery.',
   reasoning: 'Thinking tokens spent on chain-of-thought reasoning. Included in total output count. Generated before the visible answer.',
   completionTokens: 'Total output tokens (includes thinking tokens for reasoning models). Provider-reported, or counted via tiktoken.',
   networkJitter: 'Network jitter - variability of round-trip times to this provider.<br>High jitter inflates ITL, stall count, and tail ratio.',
   burstArrivals: 'Chunks that arrived in sub-millisecond gaps (proxy buffering).<br>High burst rate means ITL gaps reflect proxy flush timing, not server generation.',
   burstArrival: 'Percentage of chunks arriving in sub-millisecond gaps.<br>High burst indicates proxy/CDN buffering is coalescing tokens.',
   frameBatch: 'Percentage of tokens in TCP frames containing ≥2 SSE events.<br>Distinguishes server-side batching from network-level coalescing.',
-  shrinkage: 'How much ITL extremes were pulled toward the median (0-1).<br>1.0 = no adjustment. 0.0 = fully smoothed (very high jitter).',
+  shrinkage: 'How much the effective (token-normalized) ITL extremes were pulled toward the median (0-1).<br>1.0 = no adjustment. 0.0 = fully smoothed (very high jitter). The raw ITL values are never adjusted.',
   errorMsg: 'Error message for failed test requests.<br>Click to expand full stack trace.',
   retry: 'A retry attempt. Each retry appears as its own history entry with the error that triggered it. Only the final attempt determines the model\'s status.',
   statusLegend: 'Current health of monitored models. Counts update live as tests complete.',
@@ -69,11 +70,63 @@ export const HELP = {
   notifyToggle: 'Notification settings and recent alerts.<br>Open the panel to view history or configure event filters and push delivery.',
   notifSettings: 'Open settings panel.<br>Configure notification event filters, push delivery, and per-provider alerts.',
   helpToggle: 'Help, glossary, and reference panel.<br>Metric explanations and status legends.',
-  archived: 'This model or provider is archived. Archived models are not tested but historical data is preserved.',
-  archivedManual: 'Manually archived via models.yaml. Archived models are not tested but historical data is preserved.<br>Remove the archived flag from the config to re-enable.',
-  archivedAuto: 'Auto-archived after being offline for an extended period. Archived models are not tested but historical data is preserved.<br>Set archived: false in the config to re-enable.',
   githubRepo: 'View source code on GitHub.<br>Report issues, contribute, or star the project.',
 };
+
+function _fmtDuration(s) {
+  s = Math.max(0, Math.floor(s));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60), rm = m % 60;
+  if (h < 24) return rm ? `${h}h ${rm}m` : `${h}h`;
+  const d = Math.floor(h / 24), rh = h % 24;
+  if (d < 7) return rh ? `${d}d ${rh}h` : `${d}d`;
+  const w = Math.floor(d / 7), rd = d % 7;
+  if (w < 4) return rd ? `${w}w ${rd}d` : `${w}w`;
+  const mo = Math.floor(w / 4), rw = w % 4;
+  return rw ? `${mo}mo ${rw}w` : `${mo}mo`;
+}
+
+export function fmtSeconds(s) {
+  if (s == null) return '--';
+  return _fmtDuration(s);
+}
+
+// ── Archived wording ───────────────────────────────────────────────────────
+// The one archived-history fact: the badge tooltip and the card description both
+// name whether rows exist, so the two surfaces cannot disagree.
+export function archivedHistoryLine(hasRecords) {
+  return hasRecords
+    ? 'Recorded test rows are kept and remain in the detail view.'
+    : 'No test records are stored for this model.';
+}
+
+// One owner for the truth about an archived model: it is no longer tested, rows
+// already recorded are retained (archived rows are exempt from retention), and
+// the tooltip must not claim history the model does not have. `hasRecords` is
+// the server-owned fact (`data_start_epoch`), supplied by the badge renderer.
+// The auto-archive cadence is raw server seconds and is formatted here, so a
+// null `recheck` says rechecks are disabled rather than inventing one.
+export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null } = {}) {
+  let why = 'This model is archived.';
+  let enable = '';
+  if (source === 'manual') {
+    why = 'Manually archived via models.yaml.';
+    enable = '<br>Remove the archived flag from the config to re-enable.';
+  } else if (source === 'auto') {
+    const offline = offlineSeconds != null ? fmtSeconds(offlineSeconds) : null;
+    const recheck = recheckSeconds != null ? fmtSeconds(recheckSeconds) : null;
+    const after = offline ? ` after ${offline} offline` : ' after the configured offline period';
+    if (recheck) {
+      why = `Auto-archived${after}. Rechecked every ${recheck}; a successful check restores it.`;
+      enable = '<br>Set archived: false in the config to re-enable.';
+    } else {
+      why = `Auto-archived${after}. Automatic rechecks are disabled; it stays archived until archived: false is set manually in the config.`;
+    }
+  }
+  return `${why} Archived models are not tested. ${archivedHistoryLine(hasRecords)}${enable}`;
+}
 
 const _P = () => (window.__APP_NAME__ || 'ModelWatcher') + ':';
 const _LL = () => window.__LOG_LEVEL__ ?? 2;  // 0=debug, 1=info, 2=warn, 3=error
@@ -102,6 +155,24 @@ export function reportClientError(payload) {
 }
 
 const _TAB_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+// One owner for "which modal dialog is on top". Several dialogs publish
+// aria-modal="true"; without this, two document-level Tab handlers both trap
+// and the older one can pull focus out of the topmost sheet. The highest
+// painted z-index wins; a hidden/class-hidden dialog is not a candidate.
+export function topModalDialog() {
+  let top = null;
+  let topZ = -Infinity;
+  for (const el of document.querySelectorAll('[aria-modal="true"]')) {
+    if (el.classList.contains('hidden') || el.hidden) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || el.getClientRects().length === 0) continue;
+    const z = Number.parseInt(cs.zIndex, 10);
+    const score = Number.isFinite(z) ? z : 0;
+    if (score >= topZ) { topZ = score; top = el; }
+  }
+  return top;
+}
 
 /**
  * Keep Tab focus inside an open dialog. Returns true when the event was handled.
@@ -149,6 +220,28 @@ export function setClass(el, cls) {
   if (el && el.className !== cls) el.className = cls;
 }
 
+// The WebSocket dot is a live region, so its state has to be a word, not only a
+// class name and an aria-label: a live region announces changes to its subtree
+// text. One owner for the vocabulary and the write; ws.js owns the socket
+// states and api.js projects the backend-down state onto the same dot.
+export const WS_STATUS_TEXT = {
+  connected: 'Connected',
+  connecting: 'Connecting',
+  disconnected: 'Reconnecting',
+  restarting: 'Restarting',
+  error: 'Offline',
+  down: 'Offline',
+};
+
+export function setWSStatusText(el, key) {
+  const text = WS_STATUS_TEXT[key] || WS_STATUS_TEXT.connecting;
+  if (!el) return text;
+  el.setAttribute('aria-label', text);
+  const node = typeof document !== 'undefined' ? document.getElementById('ws-status-text') : null;
+  if (node) setText(node, text);
+  return text;
+}
+
 // ── Focus preservation across a subtree rebuild ─────────────────────────────
 // A render that replaces `innerHTML` detaches the focused control and the browser
 // drops focus to <body>. Every rebuildable control carries a stable
@@ -163,6 +256,11 @@ export function focusKeyOf(el) {
 // removed the focused control itself (the final Load more page). Without it the
 // dialog keeps focus on <body> until the next Tab; a generic "first key" fallback
 // would be worse than none because it jumps to a day separator or a row.
+//
+// Every restore is programmatic and must not scroll: the renderer already put
+// the scroll container back where the user was, and a focus-induced scroll of
+// the recreated Load more button (bottom of the table) re-armed the modal's
+// IntersectionObserver, so one click loaded another page and so on.
 export function withPreservedFocus(root, render, fallback = null) {
   const active = typeof document !== 'undefined' ? document.activeElement : null;
   const key = active && root && typeof root.contains === 'function' && root.contains(active)
@@ -174,10 +272,12 @@ export function withPreservedFocus(root, render, fallback = null) {
   if (active && active.isConnected && root.contains(active)) return;
   const next = [...root.querySelectorAll('[data-focus-key]')]
     .find(el => el.getAttribute('data-focus-key') === key);
-  if (next && typeof next.focus === 'function') { next.focus(); return; }
+  if (next && typeof next.focus === 'function') { next.focus({ preventScroll: true }); return; }
   if (typeof fallback !== 'function') return;
   const survivor = fallback(root, key);
-  if (survivor && survivor.isConnected && typeof survivor.focus === 'function') survivor.focus();
+  if (survivor && survivor.isConnected && typeof survivor.focus === 'function') {
+    survivor.focus({ preventScroll: true });
+  }
 }
 
 export function logTag(comp, dir, type, ...rest) {
@@ -236,19 +336,25 @@ let _recentTouch = false;
 let _recentTouchTimer = 0;
 let _touchMoved = false;
 
-document.addEventListener('touchstart', () => {
-  _recentTouch = true; _touchMoved = false; clearTimeout(_recentTouchTimer);
-}, { passive: true });
-document.addEventListener('touchmove', () => { _touchMoved = true; }, { passive: true });
-document.addEventListener('touchend', () => {
-  clearTimeout(_recentTouchTimer);
-  _recentTouchTimer = setTimeout(() => { _recentTouch = false; }, 400);
-}, { passive: true });
+// Touch listeners are browser-only, but this is the leaf module every Node
+// contract imports: a document-less run must still load it (the guarded globals
+// below and `_cssPx` rely on the same rule).
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('touchstart', () => {
+    _recentTouch = true; _touchMoved = false; clearTimeout(_recentTouchTimer);
+  }, { passive: true });
+  document.addEventListener('touchmove', () => { _touchMoved = true; }, { passive: true });
+  document.addEventListener('touchend', () => {
+    clearTimeout(_recentTouchTimer);
+    _recentTouchTimer = setTimeout(() => { _recentTouch = false; }, 400);
+  }, { passive: true });
+}
 
 export function isRecentTouch() { return _recentTouch; }
 export function wasTouchMove() { return _touchMoved; }
 
-export const isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+export const isTouchDevice = typeof window !== 'undefined'
+  && ('ontouchstart' in window || (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0));
 
 export function initSheetDrag({ handleSelector, panelId, closeFn, threshold = 60, snapMs = 200 }) {
   const panel = document.getElementById(panelId);
@@ -341,6 +447,35 @@ export function watchBreakpoint(fn) {
   return () => {
     if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', handler);
     else if (typeof mq.removeListener === 'function') mq.removeListener(handler);
+  };
+}
+
+// ── One viewport-placement rule for anchored popovers ──────────────────────
+// Both overlays that float beside a trigger read this: the date-range popover
+// (which may flip above its trigger) and the desktop notification panel (which
+// stays below it and shrinks). A popover is never allowed past `margin` from
+// the viewport edges; when the requested height cannot fit, `maxHeight` is the
+// room that remains so the caller can cap the panel instead of clipping it.
+// `right` is the offset from the viewport's right edge for a right-aligned
+// panel. Pure: the caller supplies every measurement.
+export function popoverPlacement(triggerRect, viewport, panelHeight, { gap = 8, margin = 8, flip = false } = {}) {
+  const rect = triggerRect || {};
+  const vw = Math.max(0, Number(viewport?.width) || 0);
+  const vh = Math.max(0, Number(viewport?.height) || 0);
+  const height = Math.max(0, Number(panelHeight) || 0);
+  const rectTop = Number(rect.top) || 0;
+  const rectBottom = Number.isFinite(rect.bottom) ? Number(rect.bottom) : rectTop;
+  const rectRight = Number.isFinite(rect.right) ? Number(rect.right) : 0;
+  let top = rectBottom + gap;
+  if (flip && height > 0 && top + height > vh - margin) top = rectTop - height - gap;
+  // A zero-height panel has nothing to fit, so only the lower margin applies;
+  // that keeps the date picker's width-only measuring pass identical to the
+  // rule it used before this helper existed.
+  top = Math.max(margin, height > 0 ? Math.min(top, vh - height - margin) : top);
+  return {
+    top,
+    maxHeight: Math.max(0, vh - top - margin),
+    right: Math.max(margin, vw - rectRight),
   };
 }
 

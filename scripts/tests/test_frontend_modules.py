@@ -7,7 +7,7 @@ trap implementation.
 """
 import re
 
-from _frontend_harness import JS, _read
+from _frontend_harness import JS, _read, brace_body, strip_comments
 
 
 def _call_chain(src: str, open_paren: int) -> str:
@@ -35,26 +35,6 @@ def _call_chain(src: str, open_paren: int) -> str:
             return src[open_paren:i + 1]
         i += 1
     return src[open_paren:]
-
-
-def _brace_body(src: str, open_brace: int) -> str:
-    depth = 0
-    i = open_brace
-    while i < len(src):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[open_brace + 1:i]
-        i += 1
-    return src[open_brace + 1:]
-
-
-def _strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text.strip()
 
 
 def test_card_normalization_is_shared():
@@ -122,11 +102,11 @@ def test_frontend_has_no_silent_catches():
     for path in sorted(JS.glob("*.js")):
         src = path.read_text(encoding="utf-8")
         for match in re.finditer(r"\.catch\(\s*\(\s*\)\s*=>\s*\{", src):
-            if not _strip_comments(_brace_body(src, match.end() - 1)):
+            if not strip_comments(brace_body(src, match.end() - 1)):
                 offenders.append((path.name, src[:match.start()].count("\n") + 1, ".catch(() => {})"))
         for match in re.finditer(r"catch\s*(?:\([^)]*\))?\s*\{", src):
-            body = _brace_body(src, match.end() - 1)
-            if _strip_comments(body):
+            body = brace_body(src, match.end() - 1)
+            if strip_comments(body):
                 continue
             if any(path.name == name and marker in body for name, marker in allowed):
                 continue

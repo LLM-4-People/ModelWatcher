@@ -7,7 +7,10 @@ or the API contract.
 """
 import asyncio
 import base64
+import random
+import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -25,12 +28,19 @@ from backend.stats import (
     cached_card_buckets,
     cached_range_scores,
     compute_bucketed_history,
+    compute_consistency_score,
+    compute_stall_metrics,
     compute_trends,
+    display_value,
     find_critical_metrics,
+    percentile,
+    tier_continuous_score,
+    tier_count,
     tier_idx,
 )
 from backend.streaming import (
     _compute_itl_statistics,
+    _count_tokens,
     _TokenCounts,
     compute_stream_metrics,
     extract_completion_tokens,
@@ -107,9 +117,14 @@ def test_parse_sort_unknown_falls_back_to_newest_first():
 
 def test_notification_units():
     assert _fmt_metric_value("burst_arrival_pct", 30.0).endswith("30.0%")
+    # Burst is stored at 1 dp; rounding it to 0 would print 49.9 as "50".
+    assert _fmt_metric_value("burst_arrival_pct", 52.34).endswith("52.3%")
+    assert _fmt_metric_value("chunk_token_cv", 1.235).endswith("1.24")
     assert _fmt_metric_value("effective_itl_tail_ratio", 4.2).endswith("4.2×")
     assert _fmt_metric_value("chunk_token_ratio", 3.0).endswith("3.0×")
     assert _fmt_metric_value("stall_count", 2) == "Stalls: 2"
+    assert _fmt_metric_value("raw_max_itl_ms", 999.96).endswith("999.9ms")
+    assert _fmt_metric_value("raw_median_itl_ms", 18.06).endswith("18.1ms")
 
 
 @pytest.mark.parametrize(
@@ -671,9 +686,9 @@ def _reasoning_only(test_type="benchmark"):
         first_token_time=token_times[0],
         last_token_time=token_times[-1],
         token_times=token_times,
-        tokens=["r"] * 40,
-        answer_texts=[],
-        reasoning_texts=["r"] * 40,
+        chunk_tokens=[_count_tokens("r")] * 40,
+        answer_token_estimate=0,
+        reasoning_token_estimate=_count_tokens("r") * 40,
         answer_token_count=0,
         reasoning_token_count_observed=40,
         usage_info=None,
@@ -716,9 +731,9 @@ def test_reachability_without_a_200_is_unavailable():
         first_token_time=None,
         last_token_time=None,
         token_times=[],
-        tokens=[],
-        answer_texts=[],
-        reasoning_texts=[],
+        chunk_tokens=[],
+        answer_token_estimate=0,
+        reasoning_token_estimate=0,
         answer_token_count=0,
         reasoning_token_count_observed=0,
         usage_info=None,
@@ -849,6 +864,9 @@ def test_health_write_persists_reliability_and_its_trend(fresh_db):
 
 def test_score_config_refresh_recomputes_and_persists(fresh_db):
     """A threshold/weight change must invalidate the memos AND the persisted R."""
+    from backend.config import _refresh_cached_analysis
+    from backend.state import history_cap
+
     reload_config()
     key = "P::score-config"
     now = time.time()
@@ -878,6 +896,15 @@ def test_score_config_refresh_recomputes_and_persists(fresh_db):
     old_thresholds = c.color_thresholds
     old_avail_w = c.scores_reliability_avail_weight
     old_qual_w = c.scores_reliability_quality_weight
+    old_score_config = (
+        old_thresholds, c.scores_consistency_weights, c.scores_speed_weights,
+        old_avail_w, old_qual_w,
+    )
+    old_window = c.recent_history_seconds
+    old_cap = history_cap(
+        c.recent_history_seconds, c.health_interval, c.benchmark_interval,
+        c.health_enabled,
+    )
     try:
         entry = model_cache[key]
         before = cached_range_scores(entry)
@@ -891,7 +918,7 @@ def test_score_config_refresh_recomputes_and_persists(fresh_db):
         c.scores_reliability_avail_weight = 0.5
         c.scores_reliability_quality_weight = 0.5
 
-        assert db.refresh_score_caches() >= 1
+        _refresh_cached_analysis(old_score_config, old_window, old_cap)
 
         assert entry["_scores_version"] > version_before
         fresh = cached_range_scores(entry)
@@ -911,3 +938,284 @@ def test_score_config_refresh_recomputes_and_persists(fresh_db):
         c.scores_reliability_quality_weight = old_qual_w
         model_cache.clear()
         model_cache.update(saved)
+
+
+# ── R9-01: the published raw ITL family is the observation ──────────────────
+#
+# `raw_p99_itl_ms`, `raw_max_itl_ms` and `raw_avg_itl_ms` used to be rewritten
+# about the median by a network-jitter shrinkage estimate, while stall
+# detection, the adaptive threshold and `raw_median_itl_ms` read the unadjusted
+# gaps. A shrunk "Max ITL (raw)" could therefore sit below the threshold that
+# produced a stall, and the P99 tile flipped tiers with the network estimate.
+# The noise correction ships only in `effective_*`.
+
+
+def _itl_fixture(gaps, *, jitter, rtt=None, start=1000.0, per_chunk=1):
+    """Token times (s) with the given millisecond gaps, plus the observed gaps."""
+    token_times = [start]
+    for gap in gaps:
+        token_times.append(token_times[-1] + gap / 1000.0)
+    n = len(token_times)
+    tc = _TokenCounts(
+        completion_tokens=n, per_chunk_tokens=[per_chunk] * n,
+        tiktoken_total=n * per_chunk,
+        answer_token_estimate=n * per_chunk, reasoning_token_estimate=0,
+        chunk_token_ratio=float(per_chunk),
+        chunk_token_cv=0.0, chunk_token_max=per_chunk,
+        token_count_for_tps=n * per_chunk,
+    )
+    stats = _compute_itl_statistics(
+        "fixture", token_times, tc, "benchmark", rtt, jitter, n,
+    )
+    observed = [
+        (token_times[i] - token_times[i - 1]) * 1000
+        for i in range(1, len(token_times))
+    ]
+    return stats, observed
+
+
+def test_raw_itl_summaries_are_the_observed_gaps():
+    """A 700 ms gap among 100 ms ± 20 ms with 40 ms jitter is still 700 ms."""
+    reload_config()
+    rng = random.Random(11)
+    gaps = [100 + rng.uniform(-20, 20) for _ in range(80)] + [700.0]
+    stats, observed = _itl_fixture(gaps, jitter=40.0)
+    assert stats.shrinkage_factor is not None
+    assert 0 < stats.shrinkage_factor < 1, stats.shrinkage_factor
+    assert stats.raw_max_itl_ms == pytest.approx(700.0, abs=0.1)
+    checked_p99 = round(percentile(sorted(observed), 99), 1)
+    assert stats.raw_p99_itl_ms == pytest.approx(checked_p99, abs=0.1)
+    assert stats.raw_avg_itl_ms == pytest.approx(
+        round(sum(observed) / len(observed), 1), abs=0.1,
+    )
+    assert stats.stall_count == 1
+    # The reported maximum must never sit below the threshold that produced
+    # the stall it reports.
+    assert stats.raw_max_itl_ms >= c.stall_visible_ms + round(40.0)
+
+
+def test_itl_reliability_certifies_the_raw_tile_under_batching():
+    """A batched stream's raw gaps are trustworthy even when effective shrinks to 0.
+
+    Pre-fix ``itl_reliable`` read the published (effective-first) shrinkage.
+    Twenty tokens per chunk divide the effective gaps by 20, putting their
+    variance below the 10 ms network noise, so effective ≈ 0 while the raw
+    gaps are 100 ms ± 40 ms. The flag is rendered on the raw P99 tile, whose
+    values are never adjusted, so the batched stream must still be reliable.
+    """
+    reload_config()
+    rng = random.Random(17)
+    gaps = [100 + rng.uniform(-40, 40) for _ in range(80)]
+    stats, _ = _itl_fixture(gaps, jitter=10.0, per_chunk=20)
+    assert stats.shrinkage_factor == 0.0, "the published factor is the effective estimate"
+    assert stats.itl_reliable is True
+
+
+def test_itl_reliability_refuses_a_raw_estimate_below_the_floor():
+    """The negative twin: no reliable raw signal means no reliable tile."""
+    reload_config()
+    rng = random.Random(23)
+    gaps = [100 + rng.uniform(-4, 4) for _ in range(80)]
+    stats, _ = _itl_fixture(gaps, jitter=10.0, per_chunk=20)
+    assert stats.shrinkage_factor == 0.0
+    assert stats.itl_reliable is False
+
+
+def test_itl_reliability_gate_falls_back_to_effective_when_raw_is_absent():
+    """Raw is the gate input; effective is its only fallback.
+
+    A stream cannot produce this branch: effective gaps are raw gaps divided
+    by at least one token, so the effective window is never estimable while
+    the raw one is not. The helper is still the contract the gate reads, so
+    its precedence is locked directly.
+    """
+    from backend.streaming import _itl_reliability_shrinkage
+
+    assert _itl_reliability_shrinkage(None, 0.5) == 0.5
+    assert _itl_reliability_shrinkage(0.0, 0.5) == 0.0
+
+
+@pytest.mark.parametrize("jitter", [None, 20.0, 40.0, 60.0, 80.0])
+def test_raw_p99_tier_follows_the_observed_p99(jitter):
+    """The headline P99 tile cannot change tier with a network statistic.
+
+    Pre-fix: 100 ms ± 10 ms plus 500/600/700 ms reported 187.1 ms (OK) at
+    80 ms jitter while the observed p99 was 601 ms (Critical).
+    """
+    reload_config()
+    rng = random.Random(3)
+    gaps = [100 + rng.uniform(-10, 10) for _ in range(97)] + [500.0, 600.0, 700.0]
+    stats, observed = _itl_fixture(gaps, jitter=jitter)
+    observed_p99 = round(percentile(sorted(observed), 99), 1)
+    cfg = c.color_thresholds["raw_p99_itl_ms"]
+    assert stats.raw_p99_itl_ms == pytest.approx(observed_p99, abs=0.1)
+    assert tier_idx(
+        stats.raw_p99_itl_ms, cfg["thresholds"], cfg["higher_is_better"],
+        metric="raw_p99_itl_ms",
+    ) == tier_idx(
+        observed_p99, cfg["thresholds"], cfg["higher_is_better"],
+        metric="raw_p99_itl_ms",
+    )
+
+
+def test_reported_max_never_sits_below_its_own_stall_threshold():
+    """39 x 300 ms + one 560 ms at 35 ms jitter: the stall threshold is 535."""
+    reload_config()
+    rng = random.Random(5)
+    gaps = [300 + rng.uniform(-10, 10) for _ in range(39)] + [560.0]
+    stats, _ = _itl_fixture(gaps, jitter=35.0)
+    threshold = c.stall_visible_ms + 35
+    assert threshold == 535
+    assert stats.stall_count == 1
+    assert stats.raw_max_itl_ms == pytest.approx(560.0, abs=0.1)
+    assert stats.raw_max_itl_ms >= threshold
+
+
+def test_raw_itl_summaries_match_observations_across_random_streams():
+    """Property sweep: 0 max mismatches and 0 P99 tier flips.
+
+    On this seed the pre-fix function reported a maximum different from the
+    observed one on 164/200 streams and a P99 tier different from the observed
+    P99 on 22/200 (the audit's independent 300-set sweep flipped 151).
+    """
+    reload_config()
+    rng = random.Random(20261201)
+    cfg = c.color_thresholds["raw_p99_itl_ms"]
+    max_mismatches = 0
+    tier_flips = 0
+    for _ in range(200):
+        jitter = rng.choice([None, 5.0, 20.0, 40.0, 80.0, 150.0])
+        count = rng.randint(12, 90)
+        base = rng.uniform(20.0, 500.0)
+        spread = base * rng.uniform(0.0, 0.25)
+        gaps = [
+            max(0.01, base + rng.uniform(-spread, spread))
+            for _ in range(count)
+        ]
+        if rng.random() < 0.6:
+            gaps[rng.randrange(count)] = base * rng.uniform(2.0, 6.0)
+        stats, observed = _itl_fixture(gaps, jitter=jitter)
+        observed_max = round(max(observed), 1)
+        if abs(stats.raw_max_itl_ms - observed_max) > 1e-9:
+            max_mismatches += 1
+        observed_p99 = round(percentile(sorted(observed), 99), 1)
+        if tier_idx(
+            stats.raw_p99_itl_ms, cfg["thresholds"], cfg["higher_is_better"],
+            metric="raw_p99_itl_ms",
+        ) != tier_idx(
+            observed_p99, cfg["thresholds"], cfg["higher_is_better"],
+            metric="raw_p99_itl_ms",
+        ):
+            tier_flips += 1
+    assert max_mismatches == 0, f"{max_mismatches}/200 reported a max that was not observed"
+    assert tier_flips == 0, f"{tier_flips}/200 reported a P99 tier that was not observed"
+
+
+# ── R9-02: score components classify the printed value ─────────────────────
+
+
+def test_score_component_reads_the_printed_value():
+    """A value whose printed text sits on a threshold scores that tier.
+
+    ``tier_idx`` reads ``display_value``; ``tier_continuous_score`` used to
+    interpolate the raw value, so a 1.96 tail printed "2.0×" (Good) while its
+    component score stayed 1.0. Every configured metric is checked at every
+    threshold whose printed value is the threshold itself.
+    """
+    reload_config()
+    ct = c.color_thresholds
+    count = tier_count(ct)
+    checked = 0
+    for name, cfg in ct.items():
+        if not isinstance(cfg, dict) or not cfg.get("thresholds"):
+            continue
+        thresholds = cfg["thresholds"]
+        hib = cfg["higher_is_better"]
+        for threshold in thresholds:
+            raw = threshold - 0.001
+            if display_value(name, raw) != display_value(name, threshold):
+                continue  # e.g. 999.999 ms prints 999.9, not the 1000 boundary
+            assert tier_continuous_score(
+                raw, thresholds, hib, count, metric=name,
+            ) == tier_continuous_score(
+                threshold, thresholds, hib, count, metric=name,
+            ), (name, threshold)
+            checked += 1
+    assert checked >= 20, f"only {checked} boundary windows were exercised"
+
+
+def test_consistency_is_a_function_of_the_printed_tail():
+    """1.96 and 2.00 both print "2.0×"; they cannot score 100.0 vs 92.5."""
+    reload_config()
+
+    def score(tail):
+        return compute_consistency_score({
+            "success": True, "degraded": False, "stall_count": 0,
+            "chunk_token_ratio": 1.0, "burst_arrival_pct": 0.0,
+            "effective_itl_tail_ratio": tail,
+        })
+
+    assert score(1.96) == score(2.00) == 92.5
+
+
+# ── R9-06: stall positions are gap-end positions ───────────────────────────
+
+
+@pytest.mark.parametrize(
+    "gaps, first_pct, last_pct",
+    [
+        ([10, 10, 10, 700], 100.0, 100.0),
+        ([700, 10, 10, 10], 25.0, 25.0),
+        ([10, 10, 700, 10], 75.0, 75.0),
+        ([10, 700], 100.0, 100.0),
+        ([700], 100.0, 100.0),
+        ([10] * 99 + [700], 100.0, 100.0),
+    ],
+)
+def test_stall_positions_are_gap_end_positions(gaps, first_pct, last_pct):
+    """Gap ``i`` ends at ``(i+1)/n``; the final gap reaches the documented 100%."""
+    out = compute_stall_metrics(gaps, 500, len(gaps) + 1)
+    assert out["stall_first_pct"] == first_pct
+    assert out["stall_last_pct"] == last_pct
+
+
+# ── R9-07: "stall ratio" is a share of gaps, not of time ────────────────────
+
+
+def test_stall_ratio_help_describes_the_computed_gap_share():
+    """The stored field is the gap ratio; the help text must say so.
+
+    One long stall among many fast gaps is 25% of gaps and 95.9% of generation
+    time, so a "fraction of time" label described a different quantity.
+    """
+    source = (
+        Path(__file__).resolve().parents[2] / "frontend" / "js" / "utils.js"
+    ).read_text(encoding="utf-8")
+    match = re.search(r"stallRatio:\s*'([^']*)'", source)
+    assert match, "HELP.stallRatio is gone"
+    text = match.group(1).lower()
+    assert "share of inter-token gaps" in text, text
+    assert "not a share of time" in text, text
+
+    gaps = [10, 10, 10, 700]
+    out = compute_stall_metrics(gaps, 500, len(gaps) + 1)
+    assert out["stall_ratio"] == 0.25
+    assert out["stall_ratio"] == round(1 / len(gaps), 3)
+
+
+# ── R9-04: one precision owner for the critical-metric token ───────────────
+
+
+def test_critical_metric_token_uses_the_display_spec():
+    """Burst and CV print at the precision the dashboard uses.
+
+    Pre-fix: burst used ``:.1f`` in the notification but ``toFixed(0)`` on the
+    dashboard ("52.3%" vs "52%"), and CV fell through to ``str(float)``
+    ("1.235" vs "1.24").
+    """
+    assert _fmt_metric_value("burst_arrival_pct", 52.34).endswith("52.3%")
+    assert _fmt_metric_value("chunk_token_cv", 1.235).endswith("1.24")
+    # The latency family shares one spec: the 0.1 ms display resolution, with
+    # 999.96 pinned below the unit boundary rather than printed as 1000.0.
+    assert _fmt_metric_value("raw_max_itl_ms", 999.96).endswith("999.9ms")
+    assert _fmt_metric_value("raw_median_itl_ms", 18.06).endswith("18.1ms")

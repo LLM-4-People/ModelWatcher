@@ -320,6 +320,70 @@ providers:
         cfg.reload_config()
 
 
+# PyYAML resolves every one of these to a real bool, and the loader treats a
+# real True as the one-shot reset directive. The stripper must recognise the
+# same vocabulary, otherwise `reset_epoch: True` (the spelling a YAML dump of a
+# Python True emits) survives the rewrite and fires on every later reload.
+RESET_EPOCH_TRUE_SPELLINGS = ("true", "True", "TRUE", "yes", "Yes", "on", "On")
+RESET_EPOCH_FALSE_SPELLINGS = ("false", "False", "no", "Off")
+
+
+def test_reset_epoch_strips_every_yaml_true_spelling(tmp_path, monkeypatch):
+    import backend.config as cfg
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    override = tmp_path / "models-override.yaml"
+    models = [
+        f'      - id: "m{index}"\n'
+        f"        reset_epoch: {spelling}{'   # one-shot retest' if index == 0 else ''}\n"
+        for index, spelling in enumerate(RESET_EPOCH_TRUE_SPELLINGS)
+    ]
+    models.extend(
+        f'      - id: "keep{index}"\n        reset_epoch: {spelling}\n'
+        for index, spelling in enumerate(RESET_EPOCH_FALSE_SPELLINGS)
+    )
+    override.write_text(
+        "providers:\n"
+        '  - name: "Override"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n" + "".join(models) +
+        '  - name: "ProviderLevel"\n'
+        '    api_url: "https://example.invalid/v2"\n'
+        "    reset_epoch: TRUE\n"
+        "    models:\n"
+        '      - id: "all"\n'
+        '      - id: "documented"\n'
+        "        # reset_epoch: yes   (a comment, not a directive)\n",
+        encoding="utf-8",
+    )
+    expected = {f"Override::m{index}" for index in range(len(RESET_EPOCH_TRUE_SPELLINGS))}
+    expected |= {"ProviderLevel::all", "ProviderLevel::documented"}
+
+    fixture_models = os.environ["MW_MODELS_YAML"]
+    fixture_config_dir = cfg.CONFIG_DIR
+    monkeypatch.setattr(cfg, "CONFIG_DIR", config_dir)
+    monkeypatch.setenv("MW_MODELS_YAML", str(override))
+    try:
+        first = cfg.reload_config()
+        assert first["reset_keys"] == expected
+        cfg._strip_reset_epoch_from_yaml()
+        remaining = override.read_text(encoding="utf-8")
+        assert "m0" in remaining and "reset_epoch: true" not in remaining
+        assert "reset_epoch: True" not in remaining
+        assert "reset_epoch: TRUE" not in remaining
+        assert "reset_epoch: On" not in remaining
+        assert "reset_epoch: yes   (a comment" in remaining, "removed a documented comment"
+        for spelling in RESET_EPOCH_FALSE_SPELLINGS:
+            assert f"reset_epoch: {spelling}\n" in remaining, spelling
+        second = cfg.reload_config()
+        assert second["reset_keys"] == set(), "a stripped file still forces a retest"
+    finally:
+        cfg.CONFIG_DIR = fixture_config_dir
+        os.environ["MW_MODELS_YAML"] = fixture_models
+        cfg.reload_config()
+
+
 # ── 57: the AGENTS frontend module table matches the JS exports ─────────────
 
 
@@ -407,7 +471,7 @@ def _table_cells(line: str) -> list[str]:
 
 
 def _configuration_tables_with_defaults():
-    """Yield (section, key, default_cell) for every app.yaml Default table."""
+    """Yield (section, key, default_cell, description_cell) for every app.yaml Default table."""
     text = CONFIGURATION.read_text(encoding="utf-8")
     text = text.split("## app.yaml", 1)[1].split("## models.yaml", 1)[0]
     section = None
@@ -428,7 +492,8 @@ def _configuration_tables_with_defaults():
             match = re.fullmatch(r"`([a-z_][a-z0-9_.]*)`", cells[0])
             if match and section:
                 default_idx = header.index("Default")
-                yield section, match.group(1), cells[default_idx]
+                description_idx = header.index("Description")
+                yield section, match.group(1), cells[default_idx], cells[description_idx]
         elif header and not line.startswith("|"):
             header = None
 
@@ -447,7 +512,7 @@ def test_app_yaml_default_column_matches_the_validator():
     cfg = _load_yaml("app.yaml")
     seen_required = set()
     seen_optional = set()
-    for section, key, default_cell in _configuration_tables_with_defaults():
+    for section, key, default_cell, _description in _configuration_tables_with_defaults():
         path = f"{section}.{key}"
         if any(token in key for token in ("<", "[", "]", "metrics.")):
             continue
@@ -469,6 +534,134 @@ def test_app_yaml_default_column_matches_the_validator():
     }
     assert push_keys <= seen_required, f"push keys not documented as required: {sorted(push_keys - seen_required)}"
     assert seen_optional, "no optional key with a documented default is covered"
+
+
+def test_documented_validation_section_order_matches_the_executed_order():
+    """The published order is the validator's call order (A3).
+
+    ``auto_archive`` is validated after ``stalls`` and immediately before
+    ``server``; the reference used to list it last, which mattered as soon as
+    a future pre-pass or first-error explanation relied on the order.
+    """
+    text = _plain(CONFIGURATION).replace("`", "")
+    assert (
+        "app, testing, metrics, stalls, auto_archive, server, websocket, "
+        "notifications, color_thresholds, scores, and time_ranges last"
+    ) in text
+
+
+def test_every_required_app_key_has_a_documented_row():
+    """Every required ``APP_KEYS`` leaf in a Default table has a row.
+
+    The existing default-column test proves documented -> validator; this is
+    the missing reverse direction. Without it, round 10 shipped three
+    startup-fatal keys (``testing.max_stream_bytes``,
+    ``metrics.recent_history_max_records``, ``websocket.send_timeout_seconds``)
+    with no published row, and the suite stayed green.
+
+    Shape triage (verified against the pre-round-10 document, where this check
+    flags exactly those three):
+    * only sections that expose a ``Field | Type | Default`` table are checked
+      (the color-threshold index and shape tables have no Default column);
+    * a required key that names its own documented section is skipped (for
+      example ``testing.benchmark.prompts``);
+    * a dotted row in the ancestor section satisfies a leaf
+      (``prompts.suffix``).
+    """
+    from backend import config_validation
+
+    documented: dict[str, set[str]] = {}
+    for section, key, _default, _description in _configuration_tables_with_defaults():
+        documented.setdefault(section, set()).add(key)
+
+    missing = []
+    for section, spec in config_validation.APP_KEYS.items():
+        if section == "root" or section not in documented:
+            continue
+        rows = documented[section]
+        for key in spec.required:
+            if key in rows:
+                continue
+            if any(row.startswith(f"{key}.") for row in rows):
+                continue
+            if f"{section}.{key}" in config_validation.APP_KEYS:
+                continue
+            missing.append(f"{section}.{key}")
+    assert not missing, (
+        "required app.yaml keys with no documented Default-table row: "
+        f"{sorted(missing)} - add the row (a missing key fails startup)"
+    )
+
+
+def test_a_required_row_never_claims_a_default():
+    """A ``(required)`` row must not also say "Default `X`" in its description.
+
+    ``test_app_yaml_default_column_matches_the_validator`` proves the
+    ``(required)`` cell means "omitting this fails validation". A reader who
+    omits a required key gets a startup failure, so a number in the description
+    is the example's value, not a loader default (R7-6: ``testing.probe.
+    retry_backoff`` said ``Default 900`` while the validator rejected its
+    absence).
+    """
+    offenders = [
+        f"{section}.{key}"
+        for section, key, default_cell, description in _configuration_tables_with_defaults()
+        if "(required)" in default_cell.lower() and re.search(r"\bDefault\s+`", description)
+    ]
+    assert not offenders, (
+        "required rows claim a default in their description - state the example "
+        f"value instead: {offenders}"
+    )
+
+
+# ── 66/R7-2/R7-3: every accepted model/webhook key is documented ───────────
+
+# Optional model keys that are intentionally absent from the Model fields
+# table. Empty today: every accepted key has a row. Add an entry only with the
+# reason it is undocumented - the assertion below is the drift guard.
+MODEL_KEY_DOC_EXCLUSIONS: frozenset[str] = frozenset()
+
+
+def _documented_fields(heading: str) -> set[str]:
+    """Field names of the markdown table under ``heading`` in CONFIGURATION.md."""
+    text = CONFIGURATION.read_text(encoding="utf-8")
+    section = text.split(heading, 1)[1].split("\n### ", 1)[0]
+    return {
+        _table_cells(line)[0].strip("`")
+        for line in section.splitlines()
+        if line.startswith("| `")
+    }
+
+
+def test_every_optional_model_key_is_documented():
+    """Every accepted models.yaml model key has a Model fields row.
+
+    The validator permits exactly ``MODEL_KEYS.allowed``; a permitted key with
+    no documentation is an undiscoverable user surface (R7-2: the nine
+    metadata overrides were accepted and silently coerced).
+    """
+    from backend import config_validation
+
+    documented = _documented_fields("### Model fields")
+    missing = set(config_validation.MODEL_KEYS.optional) - documented - MODEL_KEY_DOC_EXCLUSIONS
+    assert not missing, f"optional models.yaml keys with no Model fields row: {sorted(missing)}"
+    stale = documented - set(config_validation.MODEL_KEYS.allowed)
+    assert not stale, f"Model fields rows that are not accepted model keys: {sorted(stale)}"
+
+
+def test_every_webhook_key_is_documented():
+    """Every accepted webhook key has a row in the notifications.webhooks table."""
+    from backend import config_validation
+
+    documented = {
+        field.split(".", 1)[0]
+        for field in _documented_fields("#### `notifications.webhooks`")
+    }
+    allowed = set(config_validation.APP_KEYS["notifications.webhooks"].allowed)
+    assert documented == allowed, (
+        "notifications.webhooks documentation differs from the validator: "
+        f"missing={sorted(allowed - documented)} extra={sorted(documented - allowed)}"
+    )
 
 
 def test_request_options_documented_defaults_are_the_consumer_defaults(monkeypatch):

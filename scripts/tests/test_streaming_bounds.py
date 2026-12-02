@@ -13,10 +13,10 @@ provider parse boundary now treats it like any other malformed chunk. A walk
 that stops at its depth bound is a third outcome (``truncated``), so the
 raw-body regex can never resurrect an escaped id from an unvisited branch.
 
-The memory residual is closed too: transport chunks are sliced to
-``min(max_event_bytes, 64 KiB)`` before assembly, and the unterminated tail is
-checked before a piece is copied into the buffer, so one huge transport chunk
-peaks near the event cap instead of at the chunk size.
+The memory residual is closed too: decoded transport pieces are bounded to
+``min(max_event_bytes, 64 KiB)`` before assembly (``state.iter_decoded_pieces``),
+and the unterminated tail is checked before a piece is copied into the buffer, so
+one huge transport chunk peaks near the event cap instead of at the chunk size.
 """
 from __future__ import annotations
 
@@ -28,12 +28,13 @@ import time
 import tracemalloc
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
+from _config_helpers import configured as _configured  # noqa: F401 - pytest fixture
 
 import backend.state as st
 from backend import config_validation, scheduler, streaming
-from backend.config import reload_config
 from backend.metrics import make_cache_entry
 from scripts.tests._provider_fakes import Resp, StreamClient, sse
 
@@ -45,11 +46,6 @@ PROVIDER = {"name": "Mock", "api_url": "https://mock.invalid/v1",
 
 DEEP_CHUNK = b"data: " + b"[" * 50_000 + b"]" * 50_000 + b"\n\n"
 DEEP_BODY = b"[" * 5_000 + b"]" * 5_000
-
-
-@pytest.fixture(autouse=True)
-def _configured():
-    reload_config()
 
 
 class _Endless:
@@ -350,28 +346,58 @@ def test_escaped_id_above_the_depth_bound_is_still_rejected():
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-class _SizedChunks:
-    """A response that records the chunk_size the iterator asked for."""
+class _Pieces(httpx.AsyncByteStream):
+    """A real httpx stream that yields each piece as it is produced."""
 
-    def __init__(self, chunks):
-        self.chunks = chunks
-        self.chunk_size = None
+    def __init__(self, pieces, gap=0.0):
+        self.pieces = pieces
+        self.gap = gap
 
-    async def aiter_bytes(self, chunk_size=None):
-        self.chunk_size = chunk_size
-        for chunk in self.chunks:
-            yield chunk
+    async def __aiter__(self):
+        for piece in self.pieces:
+            yield piece
+            if self.gap:
+                await asyncio.sleep(self.gap)
 
 
-def test_transport_read_size_is_bounded_by_the_cap_and_64_kib():
-    cap = 1024 * 1024
-    resp = _SizedChunks([b"data: x\n\n"])
-    assert _collect(resp, cap) == [(None, "x")]
-    assert resp.chunk_size == 64 * 1024
+def _real_client(pieces, gap=0.0):
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_Pieces(pieces, gap),
+        )
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    small = _SizedChunks([b"data: y\n\n"])
-    assert _collect(small, 2048) == [(None, "y")]
-    assert small.chunk_size == 2048
+
+def test_first_event_arrives_before_a_64_kib_read_accumulates():
+    """The removed ``aiter_bytes(chunk_size=64 KiB)`` buffered a whole stream.
+
+    ``chunk_size`` is an output size: httpx accumulates decoded bytes in a
+    ``BytesIO`` and yields only at that size or EOF. A 1.5 KiB benchmark body
+    (``target_total_tokens`` ~4k) was therefore delivered in one flush at EOF,
+    so TTFT equalled the stream duration and every ITL was ~0. This is the only
+    test that exercises httpx's real buffering; the other streaming fixtures
+    yield their own chunks and cannot see it.
+    """
+    pieces = [sse({"choices": [{"delta": {"content": "x"}}]}) for _ in range(20)]
+    st.c.max_event_bytes = 1024 * 1024
+    st.c.max_stream_bytes = 8 * 1024 * 1024
+    client = _real_client(pieces, gap=0.005)
+
+    original = st.get_http_client
+    st.get_http_client = lambda: client
+    try:
+        result = asyncio.run(streaming.stream_test(dict(PROVIDER), "hi"))
+    finally:
+        st.get_http_client = original
+        asyncio.run(client.aclose())
+
+    total = result["total_latency_ms"]
+    # ~100 ms of transport time. Pre-fix TTFT tracked the EOF flush (~total);
+    # the arrival timestamp of the first event must be a fraction of it.
+    assert result["ttft_ms"] < total * 0.5, (result["ttft_ms"], total)
+    assert result["raw_median_itl_ms"] > 2.5, result["raw_median_itl_ms"]
 
 
 def test_one_huge_chunk_is_sliced_before_the_buffer_grows():

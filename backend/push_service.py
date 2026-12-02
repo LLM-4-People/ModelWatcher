@@ -22,9 +22,11 @@ from urllib.parse import urlparse
 
 import orjson
 
+import backend.db as db
 import backend.db_push as db_push
 from backend.security import has_unsafe_text, scrub_urls, url_origin
 from backend.state import (
+    MAX_CLIENT_ID_LEN,
     VALID_PUSH_HOSTS,
     VALID_PUSH_SUFFIXES,
     VAPID_KEY_FILE,
@@ -134,6 +136,49 @@ ERR_ENDPOINT_ORIGIN = "Invalid push endpoint origin"
 ERR_ENDPOINT_PORT = "Invalid endpoint port"
 ERR_ENDPOINT_USERINFO = "Invalid endpoint credentials"
 
+# The client-identifier grammar, one rule for every caller. The history route
+# reads `client_id` from the query string; the push routes read it from a JSON
+# body or the query string. The rule was written twice and the two copies
+# drifted (a newline was a 400 on one route and a 200 on the other), so the
+# causes and the order below are the published contract for both.
+ERR_CLIENT_ID_TYPE = "Invalid client_id type"
+ERR_CLIENT_ID_MISSING = "Missing client_id"
+ERR_CLIENT_ID_TOO_LONG = "client_id too long"
+ERR_CLIENT_ID_CHARS = "Invalid client_id characters"
+ERR_NULL_BYTES = "Null bytes not allowed"
+
+PUSH_CLIENT_ID_ERRORS = frozenset({
+    ERR_CLIENT_ID_TYPE,
+    ERR_CLIENT_ID_MISSING,
+    ERR_CLIENT_ID_TOO_LONG,
+    ERR_CLIENT_ID_CHARS,
+    ERR_NULL_BYTES,
+})
+
+
+def client_id_error(client_id, *, required: bool = False) -> str | None:
+    """Return the published cause for an unusable client identifier, or None.
+
+    One grammar for the query and JSON-body callers. The order is the published
+    one: type, required-presence, NUL, length, then Cc/Cf/Cs/Zl/Zp. The cheap
+    checks run before the character scan, so a hostile megabyte is rejected
+    without walking it, and ``Cs`` is included because a lone surrogate survives
+    ``json.loads`` but not ``str.encode`` - an unvalidated one reached sqlite3
+    and turned an unauthenticated request into a 500.
+    """
+    if not isinstance(client_id, str):
+        return ERR_CLIENT_ID_TYPE
+    if required and not client_id:
+        return ERR_CLIENT_ID_MISSING
+    if "\x00" in client_id:
+        return ERR_NULL_BYTES
+    if len(client_id) > MAX_CLIENT_ID_LEN:
+        return ERR_CLIENT_ID_TOO_LONG
+    if client_id and has_unsafe_text(client_id):
+        return ERR_CLIENT_ID_CHARS
+    return None
+
+
 # One table for the endpoint grammar this module owns. push_routes adds the
 # adapter's own causes to the same published set, and docs/API.md documents
 # every member; a reachability test asserts no return invents a new string.
@@ -211,28 +256,91 @@ def _restrict_vapid_key() -> None:
 
 
 def _write_private_key(pem: bytes) -> None:
-    """Write the signing key with an explicit 0600 mode, never the umask.
+    """Write the signing key atomically with an explicit 0600 mode.
 
     ``Path.write_bytes`` used the process umask (0644 here), so any local
     account could read the key and forge pushes under this identity. The
     post-write chmod also covers a pre-existing file, whose mode O_CREAT|
-    O_TRUNC preserves.
+    O_TRUNC preserves. The PEM is written to a sibling temp file and renamed,
+    so a crash between the write and the rename cannot leave a truncated
+    signing key: an unreadable key cannot be repaired by derivation, only by
+    rotating the identity and losing every subscription.
     """
-    fd = os.open(VAPID_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(pem)
+    tmp = VAPID_KEY_FILE.with_name(VAPID_KEY_FILE.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(pem)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, VAPID_KEY_FILE)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     _restrict_vapid_key()
 
 
+def _write_public_key(value: str) -> None:
+    """Persist the public key text (derivable from the signing key)."""
+    VAPID_PUB_FILE.write_text(value)
+
+
+def _derive_public_key() -> str:
+    """Derive the VAPID public key from the signing key on disk.
+
+    The private key is the identity; the public key is one encoding of its
+    point. Generation and load both go through the same
+    ``b64urlencode(X962/UncompressedPoint)`` rule. An unusable PEM raises here,
+    and ``init_vapid`` turns that into one actionable error.
+    """
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        PublicFormat,
+        load_pem_private_key,
+    )
+    from py_vapid import b64urlencode
+
+    private_key = load_pem_private_key(VAPID_KEY_FILE.read_bytes(), password=None)
+    raw = private_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    return b64urlencode(raw)
+
+
 def init_vapid():
-    """Load or generate VAPID key pair for web push."""
+    """Load or generate the VAPID key pair for web push.
+
+    The signing key is the identity, so a present key is authoritative: the
+    public key is derived from it and the public file is rewritten when it is
+    missing or disagrees. Trusting the file instead booted a server that served
+    a key it could not sign for (every delivery then 403s, and a 403 is a dead
+    subscription), and a missing file failed the whole boot. Deriving keeps the
+    identity, and therefore every existing subscription. A corrupt key cannot
+    be repaired without rotating that identity, so it raises one actionable
+    error instead.
+    """
     global vapid_private, vapid_public
     if not push_available:
         return
     if VAPID_KEY_FILE.exists():
         _restrict_vapid_key()
+        try:
+            derived = _derive_public_key()
+        except Exception as e:
+            raise RuntimeError(
+                f"VAPID: cannot read the signing key at {VAPID_KEY_FILE} ({e}). "
+                "Restore the private key from a backup: generating a new one "
+                "rotates the push identity and invalidates every subscription."
+            ) from e
+        stored = VAPID_PUB_FILE.read_text().strip() if VAPID_PUB_FILE.exists() else None
+        if stored is None:
+            _write_public_key(derived)
+            log.warning("VAPID: public key file %s was missing - rewrote it from the signing key",
+                        VAPID_PUB_FILE)
+        elif stored != derived:
+            _write_public_key(derived)
+            log.warning("VAPID: public key file %s disagreed with the signing key - rewrote it",
+                        VAPID_PUB_FILE)
         vapid_private = str(VAPID_KEY_FILE)
-        vapid_public = VAPID_PUB_FILE.read_text().strip()
+        vapid_public = derived
         log.info("Loaded VAPID key from %s", VAPID_KEY_FILE)
         return
     from py_vapid import Vapid
@@ -244,7 +352,7 @@ def init_vapid():
     vapid_public = b64urlencode(pub_bytes)
     pem = v.private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
     _write_private_key(pem)
-    VAPID_PUB_FILE.write_text(vapid_public)
+    _write_public_key(vapid_public)
     vapid_private = str(VAPID_KEY_FILE)
     log.info("Generated new VAPID key pair at %s", VAPID_KEY_FILE)
 
@@ -517,10 +625,12 @@ class _PushPools:
     ``ThreadPoolExecutor``: every submission goes through this holder under the
     same lock, so a live fan-out can neither be handed a shut-down executor nor
     have its queued deliveries cancelled by an unrelated notification.
+    ``shutdown()`` is terminal: the holder is never revived.
     """
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._closed = False
         self._pools: dict[str, tuple[concurrent.futures.ThreadPoolExecutor | None, int]] = {
             "delivery": (None, 0),
             "dispatch": (None, 0),
@@ -531,6 +641,11 @@ class _PushPools:
         return max(1, int(c.notif_push_dispatch_concurrency))
 
     def _pool_locked(self, kind: str, workers: int) -> concurrent.futures.ThreadPoolExecutor:
+        if self._closed:
+            # Terminal by contract (see shutdown): a submission after process
+            # shutdown is a lifecycle bug, and silently building a new pool
+            # would hide it and create non-daemon workers at interpreter exit.
+            raise RuntimeError("push pools are shut down")
         pool, current = self._pools[kind]
         if pool is not None and current == workers:
             return pool
@@ -562,8 +677,16 @@ class _PushPools:
             return loop.run_in_executor(self._pool_locked("dispatch", workers), fn, *args)
 
     def shutdown(self) -> None:
-        """Cancel queued work and drop both pools (process shutdown only)."""
+        """Cancel queued work, drop both pools, and stay shut down.
+
+        Idempotent and terminal. ``_pool_locked`` raises once this flag is set,
+        so a late submission cannot revive the holder (and start a fresh
+        non-daemon pool) after the process has begun shutting down.
+        """
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             pools = [pool for pool, _ in self._pools.values() if pool is not None]
             for kind in self._pools:
                 self._pools[kind] = (None, 0)
@@ -660,13 +783,13 @@ def _send_push_sync(title: str, body: str, tag: str = "mw-event", event_type: st
         # bounded by the webpush timeout.
         for fut in pending:
             fut.cancel()
-    if dead:
-        for ep in dead:
-            remove_dead_sub(ep)
-        invalidate_push_subs_cache()
-        log.info("Removed %d expired push subscription(s)", len(dead))
     log.debug("Push: %d sent, %d skipped, %d failed of %d subs event=%s model=%s",
               sent, skipped, failed, len(subs), event_type, model_key)
+    # The delivery's one durable effect (dead-subscription removal) is returned
+    # to the coroutine that owns a loop: a pool worker cannot reach the db-owned
+    # write executor, and deleting here would put a durable write on the
+    # dispatch pool.
+    return dead
 
 
 async def send_push(title: str, body: str, tag: str = "mw-event", event_type: str | None = None, model_key: str | None = None, degradation: dict | None = None):
@@ -674,10 +797,23 @@ async def send_push(title: str, body: str, tag: str = "mw-event", event_type: st
 
     The blocking fan-out runs on the dedicated dispatch pool, never the default
     executor: the default pool is shared with DB writes and metrics builds, and
-    an outer call can occupy a worker for the whole dispatch budget.
+    an outer call can occupy a worker for the whole dispatch budget. The one
+    durable effect it discovers - subscriptions the push service reported dead -
+    is deleted here, on the db-owned write executor through ``run_write``.
     """
     loop = asyncio.get_running_loop()
-    await _push_pools.run_in_executor(
+    dead = await _push_pools.run_in_executor(
         loop,
         functools.partial(_send_push_sync, title, body, tag, event_type, model_key, degradation),
     )
+    if dead:
+        removed = 0
+        for endpoint in dead:
+            deleted, cancelled = await db.run_write(db_push.delete_push_sub, endpoint)
+            if cancelled:
+                raise asyncio.CancelledError
+            if deleted:
+                removed += 1
+        if removed:
+            invalidate_push_subs_cache()
+            log.info("Removed %d expired push subscription(s)", removed)

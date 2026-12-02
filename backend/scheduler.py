@@ -44,8 +44,10 @@ from backend.state import (
 from backend.stats import (
     THRESHOLD_TO_RESULT_KEY,
     _status_projection,
+    archived_last_test,
     cached_range_scores,
     find_critical_metrics,
+    refresh_entry_analysis,
     ui_trends,
 )
 from backend.streaming import stream_test, strip_health_metrics
@@ -84,7 +86,7 @@ def _note_dispatch_outcome(model_key: str, test_type: str, *, recorded: bool) ->
     if recorded or model_key not in st.model_cache:
         _clear_dispatch_backoff(model_key, test_type)
         return
-    interval, _ = st.test_type_schedule(test_type)
+    interval = _model_interval_for(model_key, test_type)
     previous = _DISPATCH_BACKOFF.get(key, (0.0, 0.0))[1]
     delay = _dispatch_backoff_delay(previous, interval)
     _DISPATCH_BACKOFF[key] = (time.monotonic() + delay, delay)
@@ -187,6 +189,11 @@ def _should_retry(result, attempt, total_attempts):
             "_should_retry %s: no more attempts (attempt %d/%d)",
             _retry_reason(result), attempt + 1, total_attempts,
         )
+        return False
+    if result.get("retryable") is False:
+        # A deterministic protocol/decode/budget failure: the same bytes will
+        # fail identically, so a retry only re-downloads them.
+        st.log.debug("_should_retry %s: non-retryable protocol failure", _retry_reason(result))
         return False
     if not result.get("success"):
         should = not (result.get("error") or "").startswith("HTTP 4")
@@ -303,6 +310,11 @@ class BroadcastBatcher(PeriodicBatcher):
     def __init__(self, flush_interval: float = 2.0):
         super().__init__(flush_interval)
         self._pending: dict[str, dict] = {}
+        # One in-flight flush at a time, like WriteBatcher._flush_lock: a
+        # waiting caller takes its snapshot only after the previous broadcast
+        # returned, so flush() is a real delivery barrier for the archive
+        # revive path (and snapshot order equals broadcast order).
+        self._flush_lock = asyncio.Lock()
 
     def add(self, model_key: str, msg: dict, changed: str | None = None,
             degradation: dict | None = None):
@@ -335,6 +347,13 @@ class BroadcastBatcher(PeriodicBatcher):
 
         Delivery contract, in order:
 
+        * Overlapping callers are serialized by ``_flush_lock``: a flush that
+          arrives while another is sending waits for it to return, then takes
+          its own snapshot. That makes this method a delivery barrier - the
+          archive revive path awaits it before announcing a restore, so a
+          queued ``result_batch`` carrying the archived projection can never
+          arrive after the live announcement - and keeps snapshot order equal
+          to broadcast order.
         * The WS ``result_batch`` is **at-least-once**. ``ws_mgr.broadcast``
           fans out concurrently and this flush commits immediately after it, so
           if the task is cancelled mid-fan-out some connections may already
@@ -350,24 +369,26 @@ class BroadcastBatcher(PeriodicBatcher):
         The commit therefore stays *after* the broadcast: moving it earlier
         would turn a cancelled fan-out into a lost result.
         """
-        if not self._pending:
-            return
-        with self.flush_snapshot(self._take_pending, self._restore_pending) as snap:
-            batch = snap.items
-            deliverable = _deliverable_results(batch)
-            if not deliverable:
-                # Every pending result was unserialisable: the poison has been
-                # logged and dropped. Commit so the snapshot is not restored
-                # (which would retry the same poison forever) and deliver no
-                # notifications for a message that never arrived.
-                snap.commit()
+        async with self._flush_lock:
+            if not self._pending:
                 return
-            results = {mk: info["msg"] for mk, info in deliverable.items()}
-            await ws_mgr.broadcast({"type": "result_batch", "results": results})
-            snap.commit()
-            # Notifications are per-model isolated inside the dispatcher, so a
-            # single model's failing alert cannot strand the rest of the batch.
-            await _dispatch_notifications(deliverable)
+            with self.flush_snapshot(self._take_pending, self._restore_pending) as snap:
+                batch = snap.items
+                deliverable = _deliverable_results(batch)
+                if not deliverable:
+                    # Every pending result was unserialisable: the poison has
+                    # been logged and dropped. Commit so the snapshot is not
+                    # restored (which would retry the same poison forever) and
+                    # deliver no notifications for a message that never arrived.
+                    snap.commit()
+                    return
+                results = {mk: info["msg"] for mk, info in deliverable.items()}
+                await ws_mgr.broadcast({"type": "result_batch", "results": results})
+                snap.commit()
+                # Notifications are per-model isolated inside the dispatcher, so
+                # a single model's failing alert cannot strand the rest of the
+                # batch.
+                await _dispatch_notifications(deliverable)
 
     async def stop(self):
         """Stop the flush loop and deliver what is still buffered.
@@ -428,10 +449,17 @@ async def _broadcast_result(model_key: str, record: dict, uptime_pct: float | No
     # cache status made a finishing test report "online" over WS while REST
     # reported "unknown"/archived for the same model.
     projection = _status_projection(model_key, entry)
+    archived = bool(projection.get("archived"))
+    wire_record = strip_internal(record)
+    if archived:
+        # One archived record shape for REST and WS: the measurements stay, the
+        # degradation presentation group does not. The notification payload
+        # below still reads the raw record.
+        wire_record = archived_last_test(wire_record)
     msg = {
         "type": "result",
         "model": model_key,
-        "record": strip_internal(record),
+        "record": wire_record,
         "uptime_pct": entry.get("uptime_pct") if changed is None else uptime_pct,
         "test_type": record.get("test_type", TEST_BENCHMARK),
         "status": projection.get("status"),
@@ -441,7 +469,7 @@ async def _broadcast_result(model_key: str, record: dict, uptime_pct: float | No
         # map onto the three score trends plus since_ts.
         "trends": ui_trends(entry.get("trends")),
     }
-    if projection.get("archived"):
+    if archived:
         msg["archived"] = True
         if projection.get("archived_by"):
             msg["archived_by"] = projection["archived_by"]
@@ -465,7 +493,13 @@ async def _broadcast_result(model_key: str, record: dict, uptime_pct: float | No
             }
             cm = record.get("critical_metrics") or []
             if cm:
-                degradation["metric_values"] = {m: record.get(THRESHOLD_TO_RESULT_KEY.get(m, m)) for m in cm}
+                degradation["metric_values"] = {
+                    m: record.get(THRESHOLD_TO_RESULT_KEY.get(m, m)) for m in cm
+                }
+                if record.get("effective_itl_tail_ratio_estimated"):
+                    # The tooltip prints "~" for an estimated tail ratio; the
+                    # notification body reads the same fact from here.
+                    degradation["effective_itl_tail_ratio_estimated"] = True
         elif changed == "offline":
             error = record.get("error", "")
             degradation = {"prev_status": prev_status, "new_status": new_status}
@@ -532,6 +566,10 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
         # The archive sequence owns this key; a result here would land after its prune.
         return {"error": "Model is being archived"}
     interval, epoch_key = st.test_type_schedule(test_type)
+    if test_type == TEST_HEALTH:
+        # A resurrection recheck resumes/backs off at the recheck cadence, not
+        # at the live health interval it never participated in.
+        interval = _model_interval_for(model_key, test_type) or interval
     start_epoch = st.model_cache.get(model_key, {}).get(epoch_key)
     recorded = False
     # Defensive add (scheduler pre-adds, but this handles direct calls)
@@ -575,6 +613,7 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
 
                 # Resume an interrupted retry cycle or start fresh.
                 total_attempts = 1 + st.c.max_retries
+                # Read-only: no durable write, so it stays off the write thread.
                 skip = await asyncio.to_thread(db.get_resume_attempt, model_key, interval, test_type)
                 if skip > 0 and skip < total_attempts:
                     st.log.debug("%s: resuming retry cycle from attempt %d/%d", model_key, skip + 1, total_attempts)
@@ -651,6 +690,14 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
                 if uptime_pct is not None:
                     recorded = True
                     await _broadcast_result(model_key, record, uptime_pct, changed, prev_status, degraded_since)
+                    # Durable result first, restore second: a recheck that
+                    # answered restores the model, and one that did not leaves
+                    # it archived without a second archive/prune or extra
+                    # notification churn.
+                    if (test_type == TEST_HEALTH
+                            and _recheck_confirms_reachable(record)
+                            and _recheck_eligible(model_key)):
+                        await _revive_archived_model(model_key)
                     if not changed and available:
                         # TPS/TTFT degradation - benchmark only (health checks
                         # produce too few tokens for reliable TPS, and health
@@ -757,6 +804,65 @@ def _stagger_allowed_provider(undispatched: list[str] | None = None) -> str | No
 # ── Due model detection ────────────────────────────────────────────────────────
 
 
+def _registry_entry(model_key: str) -> dict | None:
+    """The live registry entry for a key, or None when it is no longer registered."""
+    for entry in st.model_registry:
+        if entry["id"] == model_key:
+            return entry
+    return None
+
+
+def _recheck_eligible(model_key: str) -> bool:
+    """Whether an archived key is a dormant auto model that may be probed.
+
+    Auto-archive is a wait state, not a verdict: a model archived because its
+    provider was transiently unreachable is rechecked at
+    ``auto_archive.recheck_interval`` and restored when the endpoint answers.
+    Only auto archives qualify - source ``"auto"`` or ``None`` (rows archived
+    before source tracking). A manual archive, or any explicit ``models.yaml``
+    intent (``auto_archive: false`` opt-out, ``archived: true`` manual archive,
+    ``archived: false`` unarchive directive), is never probed.
+    """
+    if st.c.auto_archive_recheck_interval is None:
+        return False
+    if model_key not in st._archived_model_keys:
+        return False
+    if st._archived_model_keys[model_key] not in ("auto", None):
+        return False
+    entry = _registry_entry(model_key)
+    if entry is None:
+        return False
+    return not (entry.get("auto_archive") is False or "archived" in entry)
+
+
+def _recheck_candidates() -> list[str]:
+    """Archived keys eligible for a resurrection probe, in registry order."""
+    return [
+        entry["id"] for entry in st.model_registry
+        if entry["id"] in st._archived_model_keys and _recheck_eligible(entry["id"])
+    ]
+
+
+def _model_interval_for(model_key: str, test_type: str) -> float | None:
+    """How often one key gets a test of this type; ``None`` means never.
+
+    One owner of the per-key cadence. Every non-health type uses its configured
+    interval. Health is per-key because health is also the resurrection probe:
+    a live model follows ``testing.health_check.interval`` and its ``enabled``
+    switch, while an auto-archived model is dormant and probed at
+    ``auto_archive.recheck_interval``. Rechecks are deliberately independent of
+    ``testing.health_check.enabled`` - they are archive maintenance ("did this
+    endpoint come back?"), not health monitoring.
+    """
+    if test_type != TEST_HEALTH:
+        return st.test_type_schedule(test_type)[0]
+    if model_key in st._archived_model_keys:
+        return st.c.auto_archive_recheck_interval
+    if not st.c.health_enabled:
+        return None
+    return st.c.health_interval
+
+
 def _test_type_available(test_type: str) -> bool:
     """Whether this test type may be dispatched at all in the current config.
 
@@ -764,10 +870,12 @@ def _test_type_available(test_type: str) -> bool:
     ``_next_due_in`` both consult it, so a disabled test type (or an enabled
     audit whose runner is missing) can never be reported as due. Reporting it
     due while ``_dispatch_due`` can never admit it is what used to make the
-    scheduler loop spin without yielding.
+    scheduler loop spin without yielding. Health stays available while
+    archived auto models are eligible for a recheck even when live health
+    checks are disabled, because those keys can still be dispatched.
     """
     if test_type == TEST_HEALTH:
-        return bool(st.c.health_enabled)
+        return bool(st.c.health_enabled) or bool(_recheck_candidates())
     if test_type == TEST_AUDIT:
         # Local import: mirrors the dispatch-time import and keeps audit's
         # module load (SynBad wiring) out of the scheduler import path.
@@ -778,26 +886,63 @@ def _test_type_available(test_type: str) -> bool:
     return True
 
 
-def _is_dispatchable(model_key: str) -> bool:
-    """One owner of "this model may start a test right now".
+def _is_dispatchable(model_key: str, test_type: str = TEST_BENCHMARK) -> bool:
+    """One owner of "this model may start a test of this type right now".
 
-    Excludes a test already running for any type, an archived model, and a
-    model whose archive sequence holds a reservation (``db.is_archiving``):
-    a result accepted during the prune would land after it and never be pruned.
+    Excludes a test already running for any type and a model whose archive
+    sequence holds a reservation (``db.is_archiving``): a result accepted
+    during the prune would land after it and never be pruned. An archived model
+    is admitted for health only when it is an eligible auto recheck; every
+    other test type (and every manual archive) stays excluded.
     """
-    return (
-        model_key not in st.running_tests
-        and model_key not in st.running_health
-        and model_key not in st.running_audit
-        and model_key not in st.running_probe
-        and model_key not in st._archived_model_keys
-        and not db.is_archiving(model_key)
-    )
+    if (
+        model_key in st.running_tests
+        or model_key in st.running_health
+        or model_key in st.running_audit
+        or model_key in st.running_probe
+        or db.is_archiving(model_key)
+    ):
+        return False
+    if model_key in st._archived_model_keys:
+        return test_type == TEST_HEALTH and _recheck_eligible(model_key)
+    return True
+
+
+def _iter_candidates(test_type: str = TEST_BENCHMARK,
+                     live: list[str] | None = None) -> list[str]:
+    """One owner of the candidate keys for a test type.
+
+    ``live`` is the live undispatched list the caller already computed. A
+    caller-supplied list keeps its membership (it may predate an archive
+    reservation; ``_dispatch_due`` re-checks each key before starting it),
+    while the registry scan filters through ``_is_dispatchable``. Health
+    additionally admits the eligible auto-archive recheck candidates, after
+    every live key, so a resurrection probe never delays a live health check.
+    No other test type admits an archived key.
+    """
+    if live is None:
+        live = [
+            entry["id"] for entry in st.model_registry
+            if entry["id"] not in st._archived_model_keys
+            and _is_dispatchable(entry["id"], test_type)
+        ]
+    else:
+        # A caller-supplied list is authoritative for membership: it may have
+        # been computed before an archive reservation, and ``_dispatch_due``
+        # re-checks every key with ``_is_dispatchable`` before starting it.
+        live = list(live)
+    if test_type != TEST_HEALTH:
+        return live
+    rechecks = [
+        key for key in _recheck_candidates()
+        if key not in live and _is_dispatchable(key, TEST_HEALTH)
+    ]
+    return live + rechecks
 
 
 def _iter_undispatched_models() -> list[str]:
-    """Return model keys not running, archived, or being archived."""
-    return [e["id"] for e in st.model_registry if _is_dispatchable(e["id"])]
+    """Return live model keys not running, archived, or being archived."""
+    return _iter_candidates(TEST_BENCHMARK)
 
 
 # ── Auto-archive ───────────────────────────────────────────────────────────────
@@ -821,6 +966,98 @@ def _model_offline_for(key: str, threshold: float, now: float) -> bool:
 def _running_model_keys() -> set[str]:
     """Every model key currently dispatched or running for any test type."""
     return st.running_tests | st.running_health | st.running_audit | st.running_probe
+
+
+async def _announce_archived(models: dict[str, str | bool]) -> None:
+    """Announce one persisted archive-state batch over the single WS ``archive`` shape.
+
+    ``models`` maps a key to its source for an archive, or to ``False`` for a
+    restored (unarchived) model. Called by every owner that changes durable
+    archive state on the event loop (auto-archive, the deferred retry, and the
+    resurrection path), so a connected page learns about every transition the
+    same way. Manual archives applied by a config reload reach clients through
+    ``config_updated`` instead.
+    """
+    if not models:
+        return
+    await ws_mgr.broadcast({"type": "archive", "models": dict(models)})
+
+
+def _recheck_confirms_reachable(record: dict) -> bool:
+    """Whether a health recheck proves the endpoint answered.
+
+    ``available is not False`` is the system-wide "the endpoint answered"
+    predicate (a reachable failure is still reachable), and ``success`` is the
+    health check's own verdict. Only this clean outcome restores an archived
+    model; a failed recheck leaves every durable and in-memory flag alone.
+    """
+    return record.get("available") is not False and bool(record.get("success"))
+
+
+async def _revive_archived_model(model_key: str) -> bool:
+    """Restore one eligible auto-archived model after a successful recheck.
+
+    Ordering mirrors ``db.archive_models``: the durable unarchive commits
+    before the in-memory archive map, the derived analysis caches, or any
+    client message claims it. A write that does not commit leaves the model
+    archived and announces nothing, so memory can never claim a state SQLite
+    rejected. ``db.set_archived`` clears ``archived_by``.
+
+    Exactly one ``archive`` message carries the restore (``False`` means
+    live); the frontend's archived projection already reads that shape. The
+    result envelope was broadcast by ``run_test`` before this runs.
+    """
+    # Serialize with the reload reconciliation / deferred retry (the same lock
+    # they hold): a directive applied while the durable write was in flight
+    # must order after it, so the map cannot describe a state the database or
+    # the YAML intent contradicts.
+    async with db.archive_intent_lock():
+        if not _recheck_eligible(model_key):
+            return False
+        source = st._archived_model_keys.get(model_key)
+        persisted, cancelled = await db.run_write(db.set_archived, {model_key}, False)
+        if cancelled:
+            raise asyncio.CancelledError
+        if not persisted:
+            st.log.error(
+                "Failed to restore auto-archived model %s: the database write did not commit",
+                model_key,
+            )
+            return False
+        st._archived_model_keys.pop(model_key, None)
+
+    entry = st.model_cache.get(model_key)
+    if entry is not None:
+        # One owner for "same records, derived answers changed": bumps the memo
+        # version, clears the score/card caches, and refreshes R/trends so the
+        # next /api/metrics build reports the live status and ranges.
+        refresh_entry_analysis(entry)
+    st.invalidate_metrics_cache()
+    st.invalidate_providers_cache()
+    # With the batcher active, _broadcast_result() queued the recheck's result
+    # instead of sending it. Deliver that queued envelope before the restore so
+    # a result carrying the archived projection cannot arrive after the model
+    # is announced live (which would re-apply the archived card until the next
+    # refetch). This does not reorder or duplicate the result broadcast: it is
+    # the same message, delivered first. A flush failure is logged; the batch
+    # is restored by the batcher's own snapshot and the next flush retries it.
+    if broadcast_batcher is not None:
+        try:
+            await broadcast_batcher.flush()
+        except Exception as e:
+            st.log_error(
+                f"Broadcast flush before restoring {model_key} failed", e
+            )
+    await _announce_archived({model_key: False})
+    # The database keeps no archive timestamp, so the duration is not
+    # reconstructed (a synthesized one would be a lie); the source and the
+    # status the model is returning to are both real.
+    st.log.info(
+        "Restored auto-archived model %s after a successful health recheck "
+        "(archived_by=%s, status=%s)",
+        model_key, source, (entry or {}).get("status"),
+    )
+    return True
 
 
 async def apply_auto_archive():
@@ -921,12 +1158,8 @@ async def apply_auto_archive():
     # poll and the 5 min bucket refresh copies only card_buckets, so without this
     # a runtime auto-archive stays invisible (Offline badge, error count, absent
     # from the Archived filter) for the tab's lifetime. A deferred archive
-    # returns above with no keys, so nothing is announced. Manual archives reach
-    # clients through `config_updated`.
-    await ws_mgr.broadcast({
-        "type": "archive",
-        "models": dict.fromkeys(sorted(archived), "auto"),
-    })
+    # returns above with no keys, so nothing is announced.
+    await _announce_archived(dict.fromkeys(sorted(archived), "auto"))
 
 
 def _due_tests(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None = None) -> list[str]:
@@ -942,7 +1175,7 @@ def _due_tests(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None =
     """
     if not _test_type_available(test_type):
         return []
-    interval, epoch_key = st.test_type_schedule(test_type)
+    _, epoch_key = st.test_type_schedule(test_type)
     now = time.time()
     stagger_provider = (
         _stagger_allowed_provider(undispatched)
@@ -951,7 +1184,10 @@ def _due_tests(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None =
     )
     due = []
     mono_now = time.monotonic()
-    for mk in (undispatched or _iter_undispatched_models()):
+    for mk in _iter_candidates(test_type, undispatched):
+        interval = _model_interval_for(mk, test_type)
+        if interval is None:
+            continue
         if stagger_provider is not None and parse_model_key(mk)[0] != stagger_provider:
             continue
         cache = st.model_cache.get(mk, {})
@@ -979,7 +1215,7 @@ def _next_due_in(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None
     """
     if not _test_type_available(test_type):
         return float("inf")
-    interval, epoch_key = st.test_type_schedule(test_type)
+    default_interval, epoch_key = st.test_type_schedule(test_type)
     now = time.time()
     stagger_provider = (
         _stagger_allowed_provider(undispatched)
@@ -988,7 +1224,10 @@ def _next_due_in(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None
     )
     waits = []
     mono_now = time.monotonic()
-    for mk in (undispatched or _iter_undispatched_models()):
+    for mk in _iter_candidates(test_type, undispatched):
+        interval = _model_interval_for(mk, test_type)
+        if interval is None:
+            continue
         if stagger_provider is not None and parse_model_key(mk)[0] != stagger_provider:
             continue
         cache = st.model_cache.get(mk, {})
@@ -1002,7 +1241,15 @@ def _next_due_in(test_type: str = TEST_BENCHMARK, undispatched: list[str] | None
         if ts is not None:
             waits.append(max(interval - (now - ts), 0))
     if not waits:
-        return 5.0 if (st.running_tests or st.running_health or st.running_audit or st.running_probe) else interval
+        if st.running_tests or st.running_health or st.running_audit or st.running_probe:
+            return 5.0
+        # Nothing to probe at all. With live health disabled the only possible
+        # candidate is a recheck, so its cadence (or none) is the honest answer;
+        # reporting the disabled live interval would state a cadence no test runs.
+        if test_type == TEST_HEALTH and not st.c.health_enabled:
+            recheck = st.c.auto_archive_recheck_interval
+            return recheck if recheck is not None else float("inf")
+        return default_interval
     return max(min(waits), 0)
 
 
@@ -1056,7 +1303,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in health_due:
         if global_slots <= 0:
             break
-        if not _is_dispatchable(mk):
+        if not _is_dispatchable(mk, TEST_HEALTH):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)
@@ -1071,7 +1318,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in bench_due:
         if global_slots <= 0:
             break
-        if not _is_dispatchable(mk):
+        if not _is_dispatchable(mk, TEST_BENCHMARK):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)
@@ -1086,7 +1333,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in probe_due:
         if global_slots <= 0:
             break
-        if not _is_dispatchable(mk):
+        if not _is_dispatchable(mk, TEST_PROBE):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)
@@ -1101,7 +1348,7 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in audit_due:
         if global_slots <= 0:
             break
-        if not _is_dispatchable(mk):
+        if not _is_dispatchable(mk, TEST_AUDIT):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)
@@ -1160,7 +1407,13 @@ async def _run_audit_managed(model_key: str):
         result["ts_epoch"] = ts
         result["model_key"] = model_key
 
-        recorded = bool(await asyncio.to_thread(db_probe.insert_audit_result, model_key, result))
+        # A data-shaped payload returns False (row dropped, schedule advances);
+        # a persistence failure is logged by run_write and lands here as False
+        # too, so this cycle advances instead of spinning. The next audit is
+        # the normal interval away.
+        recorded, cancelled = await db.run_write(db_probe.insert_audit_result, model_key, result)
+        if cancelled:
+            raise asyncio.CancelledError
 
         entry = st.model_cache.get(model_key, {})
         entry["last_audit_epoch"] = ts
@@ -1255,6 +1508,19 @@ def _probe_info_updates(result: dict) -> dict:
     return info_updates
 
 
+async def _persist_probe_metadata(model_key: str, info_updates: dict) -> None:
+    """Persist a probe observation through the one cache-mirroring writer.
+
+    The cache takes the row the database actually holds (and drops a
+    registry-owned key it refused), never the raw observation: a second cache
+    writer here used to publish the probe's value over the durable row.
+    """
+    from backend.model_info import write_model_info
+    await write_model_info(model_key, info_updates, True)
+    st.invalidate_providers_cache()
+    st.invalidate_model_info_response_cache()
+
+
 async def _run_probe_managed(model_key: str):
     """Run a capability probe for a model. Like audit - no status changes, no retries."""
     from backend.probe import run_probe_test
@@ -1272,16 +1538,17 @@ async def _run_probe_managed(model_key: str):
         result["ts_epoch"] = ts
         result["model_key"] = model_key
 
-        recorded = bool(await asyncio.to_thread(db_probe.insert_probe_result, model_key, result))
+        # Same contract as the audit insert: a dropped or refused row still
+        # advances, so a poisoned payload cannot re-dispatch every cycle.
+        recorded, cancelled = await db.run_write(db_probe.insert_probe_result, model_key, result)
+        if cancelled:
+            raise asyncio.CancelledError
 
         if result.get("success"):
             info_updates = _probe_info_updates(result)
 
             if info_updates:
-                await asyncio.to_thread(db.update_model_info, model_key, info_updates, True)
-                st.model_info_cache.setdefault(model_key, {}).update(info_updates)
-                st.invalidate_providers_cache()
-                st.invalidate_model_info_response_cache()
+                await _persist_probe_metadata(model_key, info_updates)
 
             cap_str = ", ".join(
                 f"{k}={'✓' if v else '✗'}" if isinstance(v, bool) else f"{k}={v}"
@@ -1336,6 +1603,135 @@ async def _run_probe_managed(model_key: str):
             st._wake_event.set()
 
 
+def _retention_cutoff(days) -> float | None:
+    """Epoch before which live rows are pruned; ``None`` means unlimited.
+
+    The one ``None`` branch for the cleanup cycle: the scheduler must never
+    evaluate ``time.time() - None * 86400``.
+    """
+    if days is None:
+        return None
+    return time.time() - days * 86400
+
+
+def _retention_label(days) -> str:
+    """Render a retention value for the cleanup log lines.
+
+    ``None`` is the documented "keep every row forever" opt-out, so it must
+    read as ``unlimited`` instead of ``None`` (or crash a ``%d``). One owner for
+    every ``retention=...`` suffix: live results, audit/probe rows, and stale
+    push subscriptions all print through it.
+    """
+    if days is None:
+        return "unlimited"
+    if isinstance(days, float):
+        days = f"{days:g}"
+    return f"{days}d"
+
+
+async def _purge_audit_probe(cutoff: float | None):
+    """Run the audit/probe retention purges and reconcile the cached latest.
+
+    The two tables have their own purge owners in ``db_probe`` and are outside
+    the benchmark/health projection, so the cached newest audit/probe slot used
+    to outlive its row. One sequence: delete, then project the durable winners
+    (the audit modal, ``/api/metrics``, and ``/api/model-info`` read the slots).
+
+    ``cutoff`` is ``None`` when ``metrics.retention_days`` is null (keep every
+    live row): live audit/probe purging is the same time-based policy, so both
+    purges are skipped and the caller receives the zero-shaped result it
+    already consumes.
+    """
+    if cutoff is None:
+        return {"deleted": 0, "models": set()}, {"deleted": 0, "models": set()}
+    audit, cancelled = await db.run_write(db_probe.delete_old_audit_results, cutoff)
+    if cancelled:
+        raise asyncio.CancelledError
+    if audit is False:
+        raise RuntimeError("audit retention purge did not commit")
+    if audit["deleted"]:
+        st.log.info("DB cleanup: deleted %d old audit results (retention=%s)", audit["deleted"], _retention_label(st.c.retention_days))
+    probe, cancelled = await db.run_write(db_probe.delete_old_probe_results, cutoff)
+    if cancelled:
+        raise asyncio.CancelledError
+    if probe is False:
+        raise RuntimeError("probe retention purge did not commit")
+    if probe["deleted"]:
+        st.log.info("DB cleanup: deleted %d old probe results (retention=%s)", probe["deleted"], _retention_label(st.c.retention_days))
+    if audit["deleted"] or probe["deleted"]:
+        # Read + in-memory projection: it stays on the default executor so the
+        # write thread is free for the next durable step.
+        await asyncio.to_thread(
+            db.refresh_audit_projection, cutoff, audit["models"]
+        )
+        await asyncio.to_thread(
+            db.refresh_probe_projection, cutoff, probe["models"]
+        )
+    return audit, probe
+
+
+async def _run_cleanup() -> None:
+    """One retention + storage-maintenance cycle.
+
+    Extracted from ``scheduler()`` so the loop body stays small and every
+    durable step sits in one place. Each purge and the reclamation run on the
+    db-owned write executor through ``run_write``: queued behind a
+    chart/history burst they would leave the writer idle while the database
+    grows, and ``maintain_storage`` holds ``_write_lock`` for a whole VACUUM
+    pass, so it must never occupy a default-executor worker. A refused write
+    raises; ``scheduler()`` logs the failure and keeps serving.
+    """
+    retention_days = st.c.retention_days
+    cutoff = _retention_cutoff(retention_days)
+    deleted, cancelled = await db.run_write(
+        db.delete_old_results, cutoff, db.cache_stamp()
+    )
+    if cancelled:
+        raise asyncio.CancelledError
+    if deleted is False:
+        raise RuntimeError("result retention purge did not commit")
+    if deleted:
+        st.log.info("DB cleanup: deleted %d old results (retention=%s)", deleted, _retention_label(retention_days))
+    audit_deleted, probe_deleted = await _purge_audit_probe(cutoff)
+    push_deleted, cancelled = await db.run_write(
+        db_push.delete_stale_push_subs, st.c.notif_push_retention_days
+    )
+    if cancelled:
+        raise asyncio.CancelledError
+    if push_deleted is False:
+        raise RuntimeError("stale push-subscription purge did not commit")
+    if push_deleted:
+        st.log.info("DB cleanup: deleted %d stale push subscriptions (retention=%s)", push_deleted, _retention_label(st.c.notif_push_retention_days))
+    reg_keys = {e["id"] for e in st.model_registry}
+    reg_providers = {e["provider"] for e in st.model_registry}
+    removed, cancelled = await db.run_write(db.delete_removed_entries, reg_keys, reg_providers)
+    if cancelled:
+        raise asyncio.CancelledError
+    if removed is False:
+        raise RuntimeError("orphan purge did not commit")
+    if removed["models"] or removed["providers"]:
+        st.log.info("DB cleanup: removed %d orphaned models (%d results), %d orphaned providers",
+                    removed["models"], removed["results"], removed["providers"])
+        for mk in list(st.model_cache.keys()):
+            if mk not in reg_keys:
+                st.model_cache.pop(mk, None)
+        st.invalidate_metrics_cache()
+        st.invalidate_providers_cache()
+        st.invalidate_model_info_response_cache()
+    # Reclaim the pages the purges just freed and refresh the planner
+    # statistics for tables that lost a large fraction of their rows. Runs on
+    # the same writer thread the deletes use, never on the event loop.
+    maintained, cancelled = await db.run_write(db.maintain_storage, {
+        "test_results": deleted + removed["results"],
+        "audit_results": audit_deleted["deleted"],
+        "probe_results": probe_deleted["deleted"],
+    })
+    if cancelled:
+        raise asyncio.CancelledError
+    if maintained is False:
+        raise RuntimeError("storage maintenance did not commit")
+
+
 async def scheduler():
     """Event-driven scheduler: dispatches on test completion, config change, or timer.
 
@@ -1364,6 +1760,9 @@ async def scheduler():
         _last_cleanup = time.monotonic()
         while True:
             try:
+                # Converge archive directives deferred while a test was in
+                # flight before dispatch; announce the same shape as auto.
+                await _announce_archived(await db.retry_deferred_archives())
                 await apply_auto_archive()
                 undispatched = _iter_undispatched_models()
                 # Producer backpressure: at the write batcher's hard capacity
@@ -1385,40 +1784,7 @@ async def scheduler():
                 if now - _last_cleanup >= st.c.cleanup_interval:
                     _last_cleanup = now
                     try:
-                        cutoff = time.time() - st.c.retention_days * 86400
-                        deleted = await asyncio.to_thread(db.delete_old_results, cutoff)
-                        if deleted:
-                            st.log.info("DB cleanup: deleted %d old results (retention=%dd)", deleted, st.c.retention_days)
-                        audit_deleted = await asyncio.to_thread(db_probe.delete_old_audit_results, cutoff)
-                        if audit_deleted:
-                            st.log.info("DB cleanup: deleted %d old audit results (retention=%dd)", audit_deleted, st.c.retention_days)
-                        probe_deleted = await asyncio.to_thread(db_probe.delete_old_probe_results, cutoff)
-                        if probe_deleted:
-                            st.log.info("DB cleanup: deleted %d old probe results (retention=%dd)", probe_deleted, st.c.retention_days)
-                        push_deleted = await asyncio.to_thread(db_push.delete_stale_push_subs, st.c.notif_push_retention_days)
-                        if push_deleted:
-                            st.log.info("DB cleanup: deleted %d stale push subscriptions (retention=%dd)", push_deleted, st.c.notif_push_retention_days)
-                        reg_keys = {e["id"] for e in st.model_registry}
-                        reg_providers = {e["provider"] for e in st.model_registry}
-                        removed = await asyncio.to_thread(db.delete_removed_entries, reg_keys, reg_providers)
-                        if removed["models"] or removed["providers"]:
-                            st.log.info("DB cleanup: removed %d orphaned models (%d results), %d orphaned providers",
-                                        removed["models"], removed["results"], removed["providers"])
-                            for mk in list(st.model_cache.keys()):
-                                if mk not in reg_keys:
-                                    st.model_cache.pop(mk, None)
-                            st.invalidate_metrics_cache()
-                            st.invalidate_providers_cache()
-                            st.invalidate_model_info_response_cache()
-                        # Reclaim the pages the purges just freed and refresh
-                        # the planner statistics for tables that lost a large
-                        # fraction of their rows. Runs on the same writer
-                        # thread the deletes use, never on the event loop.
-                        await asyncio.to_thread(db.maintain_storage, {
-                            "test_results": deleted + removed["results"],
-                            "audit_results": audit_deleted,
-                            "probe_results": probe_deleted,
-                        })
+                        await _run_cleanup()
                     except Exception as e:
                         st.log_error("DB cleanup error", e)
 

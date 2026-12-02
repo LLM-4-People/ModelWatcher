@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -174,3 +175,54 @@ def test_read_conn_exit_recovers_after_a_disk_io_error(fresh_db, tmp_path):
     assert db._wal_identity is None, "the reopened generation must re-adopt its files"
     assert len(db.get_model_history(MODEL, 10)) == 1
     _empty_pool()
+
+
+def test_a_checkout_cannot_slip_past_a_concurrent_drain(fresh_db, monkeypatch):
+    """The drain must see a checkout before the connection leaves the pool.
+
+    ``_read_conn`` used to return the connection first and ``_ReadConn``
+    registered it afterwards under a second lock acquisition. A drain running
+    in that window saw zero active readers, closed the pool, and reported a
+    coherent generation while a connection was already checked out. The
+    checkout now registers under the same pool lock that the drain holds.
+    """
+    real_read = db._read_conn
+    paused = threading.Event()
+    release = threading.Event()
+    waited = threading.Event()
+    results = []
+
+    def gated(*args, **kwargs):
+        # The production checkout (including its registration) has completed
+        # when this returns; pausing here is the old post-checkout window.
+        conn = real_read(*args, **kwargs)
+        paused.set()
+        assert release.wait(10), "test release timed out"
+        return conn
+
+    real_wait = db._read_idle.wait
+
+    def recording_wait(timeout=None):
+        waited.set()
+        return real_wait(timeout)
+
+    monkeypatch.setattr(db, "_read_conn", gated)
+    monkeypatch.setattr(db._read_idle, "wait", recording_wait)
+
+    def reader():
+        with db._ReadConn() as conn:
+            conn.execute("SELECT 1").fetchone()
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert paused.wait(10), "the reader never checked out"
+    drainer = threading.Thread(target=lambda: results.append(db._drain_readers()))
+    drainer.start()
+    drain_waited = waited.wait(5)
+    release.set()
+    thread.join(10)
+    drainer.join(10)
+    assert drain_waited, \
+        "the drain returned while a connection was checked out but unregistered"
+    assert results == [True]
+    assert db._read_active == 0

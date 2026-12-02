@@ -1,7 +1,8 @@
 // Help/reference panel with Legend + Glossary tabs. Uses callback pattern
 // (setCloseNotifPanel) instead of importing notifications.js to avoid a cycle.
-import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, toggleCollapsible, isMobileViewport, watchBreakpoint, setBodyLock, restoreFocusIfInside } from './utils.js';
-import { tierScaleHTML, FRESHNESS_TIERS, TIER_DOT_BG, STATUS_DOT } from './format.js';
+import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, topModalDialog, toggleCollapsible, isMobileViewport, watchBreakpoint, setBodyLock, restoreFocusIfInside } from './utils.js';
+import { tierScaleHTML, FRESHNESS_TIERS, TIER_DOT_BG } from './format.js';
+import { STATUS_LEGEND, STATUS_VIEW, statusViewLabel } from './status.js';
 import { state, _NOTIF_OPTS } from './state.js';
 
 let _closeNotifPanelFn = null;
@@ -9,8 +10,17 @@ export function setCloseNotifPanel(fn) { _closeNotifPanelFn = fn; }
 
 // ── Glossary category definitions (single source of truth for grouping) ────
 
+// The glossary's status rows are derived from the legend's own list, so a state
+// the legend (or the server vocabulary behind it) renders cannot be missing
+// here. The glossary key `offline` is the server's `error` state; that mapping is
+// declared once, at this derivation, and the label resolves through
+// `statusViewLabel` at render time.
+const _GLOSSARY_STATUS_KEY = Object.fromEntries(
+  STATUS_LEGEND.map(k => [k === 'error' ? 'offline' : k, k]),
+);
+
 const HELP_CATEGORIES = [
-  { id: 'status', label: 'Status & Health', keys: ['models', 'online', 'testing', 'offline', 'degraded', 'degraded_critical_tier', 'degraded_stream_error', 'degraded_insufficient_output'] },
+  { id: 'status', label: 'Status & Health', keys: ['models', ...Object.keys(_GLOSSARY_STATUS_KEY), 'degraded_critical_tier', 'degraded_stream_error', 'degraded_insufficient_output'] },
   { id: 'core', label: 'Core Metrics', keys: ['ttft', 'tps', 'uptime', 'p99Itl', 'itlReliable', 'scores'] },
   { id: 'stream', label: 'Stream Quality', keys: ['stall', 'consistency', 'batching', 'medianItl', 'avgItl', 'maxItl', 'hiccups', 'effectiveItl', 'itlTailRatio'] },
   { id: 'output', label: 'Output & Timing', keys: ['ok', 'testType', 'completionTokens', 'chunksObserved', 'reasoning', 'maxChunk', 'finishReason', 'chunkCv', 'tpot', 'totalLatency', 'thinkingDuration', 'errorMsg', 'retry'] },
@@ -21,8 +31,7 @@ const HELP_CATEGORIES = [
 ];
 
 const HELP_LABELS = {
-  models: 'Models', online: 'Online', testing: 'Testing',
-  offline: 'Offline', degraded: 'Degraded',
+  models: 'Models',
   degraded_critical_tier: 'Critical tier', degraded_stream_error: 'Stream error',
   degraded_insufficient_output: 'Insufficient output',
   scores: 'Scores', ttft: 'TTFT', tps: 'TPS', uptime: 'Uptime', stall: 'Stalls', consistency: 'Consistency',
@@ -53,15 +62,9 @@ const _CHART_BAND_NOTE = {
 };
 
 // ── Legend definitions (used by renderHelpLegends) ──────────────────────────
-
-const _STATUS_ITEMS = [
-  { status: 'online', label: 'Online' },
-  { status: 'degraded', label: 'Degraded' },
-  // The same word every other surface uses for this state (filter chip, card
-  // badge, toast, server EVENT_LABELS); "Errors" was the only exception.
-  { status: 'error', label: 'Offline' },
-  { status: 'testing', label: 'Testing' },
-];
+// The rows and their words are owned by status.js, the same vocabulary the
+// filter chips and the card description use. `STATUS_ITEMS` used to live here
+// and omitted the never-tested state entirely.
 
 // ── Legend item HTML builders ───────────────────────────────────────────────
 
@@ -71,7 +74,7 @@ function _legendDotItem(dotCls, label, count, labelCls = '') {
 }
 
 function _legendStatusHTML() {
-  return _STATUS_ITEMS.map(s => _legendDotItem(STATUS_DOT[s.status], s.label)).join('');
+  return STATUS_LEGEND.map(k => _legendDotItem(STATUS_VIEW[k].dot, statusViewLabel(k))).join('');
 }
 
 function _legendPerformanceHTML() {
@@ -88,13 +91,18 @@ function _legendFreshnessHTML() {
   return FRESHNESS_TIERS.map(t => _legendDotItem(t.dot, t.label)).join('');
 }
 
+// Glossary labels resolve through the server vocabulary at render time; the key
+// table itself is derived from the legend above (`offline` is the `error` state).
+
 // ── Glossary rendering (dynamic, reads from hELP) ──────────────────────────
 
 function _glossarySectionHTML(cat) {
   const items = cat.notifOpts
     ? _NOTIF_OPTS.map(o => ({ label: o.label, html: esc(o.help) }))
     : cat.keys.filter(k => HELP[k] != null).map(k => {
-        const label = HELP_LABELS[k] || k;
+        const label = _GLOSSARY_STATUS_KEY[k]
+          ? statusViewLabel(_GLOSSARY_STATUS_KEY[k])
+          : (HELP_LABELS[k] || k);
         const html = HELP[k] + (tierScaleHTML(k) || '');
         return { label, html };
       });
@@ -210,7 +218,7 @@ function openHelpPanel() {
 document.addEventListener('keydown', e => {
   if (!_open) return;
   const panel = _panelEl();
-  if (panel) trapTabIn(panel, e);
+  if (panel && topModalDialog() === panel) trapTabIn(panel, e);
 });
 
 export function closeHelpPanel() {

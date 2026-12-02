@@ -42,6 +42,14 @@ testing:
   # is a protocol fault, not a reason to grow the assembly buffer for the whole
   # request window. Must be an integer >= 1024.
   max_event_bytes: 1048576
+  # Total cap for one SSE stream (bytes). Every decoded transport piece counts,
+  # so comment/whitespace floods and compressed expansion are bounded too.
+  # Decoding is incremental: a gzip/deflate read is inflated in bounded pieces
+  # and charged before the next one is allocated, so peak memory follows this
+  # budget (plus one piece), not the compression ratio. Must be an integer
+  # >= max_event_bytes + 2: the stream budget also counts the two-byte "\n\n"
+  # event terminator, so at parity the event cap would be unreachable.
+  max_stream_bytes: 8388608
   # Max models tested concurrently (global limit, prevents overwhelming httpx pool & remote APIs)
   max_concurrent_tests: 50
 
@@ -96,17 +104,66 @@ testing:
     max_tokens: 150       # Token budget for each probe request (reasoning models need more)
 
 metrics:
-  # How many days of test results to retain in SQLite (older results are deleted periodically by cleanup_interval)
-  retention_days: 90
+  # How many days of live-model test results to retain in SQLite (older results
+  # are deleted periodically by cleanup_interval).
+  # null = keep every raw row forever: no time-based purge runs for live models
+  # and storage grows without a time bound (the operator owns that tradeoff).
+  # A positive integer day count bounds it, e.g. retention_days: 90.
+  retention_days: null
   # How many days to keep an archived model's test results. Archived models are
   # exempt from retention_days, so this is the only bound on their rows.
   # null = keep archived rows forever (the pre-pruning behaviour).
   archived_retention_days: null
+  # ── Lossless cold storage ────────────────────────────────────────────────
+  # Rows become one compressed chunk per (model, test_type, period) once the
+  # period is complete and older than this many seconds. Every stored field,
+  # row id, and timestamp round-trips (verified before the raw rows are
+  # deleted); measured compression on the live dataset is ~50 B/row for health
+  # checks (~400 B/row as table + indexes) and ~200 B/row for benchmarks.
+  # null = cold storage disabled: every row stays raw (today's behaviour).
+  # Must be >= metrics.uptime_window and >= metrics.recent_history, because
+  # those read raw rows only, and <= retention_days when that is numeric, so
+  # retention can never delete a row the fold never chunked.
+  raw_detail_window_seconds: 2592000  # 30 days
+  # Chunk period in seconds (>= 3600). One chunk per period per model/type;
+  # at the 300 s health interval a day is ~290 rows (~0.3 MB decoded) and a
+  # year is ~365 chunks/model.
+  cold_chunk_period_seconds: 86400
+  # Nominal row-count ceiling for one (model, type, period). The validator
+  # proves period / testing.health_check.interval fits it (86400 / 300 = 288).
+  # Not a runtime cap: retry rows are stored too, so a chunk can exceed it.
+  cold_fold_max_rows: 5000
+  # Periods folded per pass (one transaction, one writer lock hold). A full
+  # pass is followed immediately by another until the backlog drains.
+  cold_fold_batch_chunks: 8
+  # zlib or lzma. zlib level 9 is the shipped choice: ~50 B/row and ~4x faster
+  # to fold than lzma, which saves a further ~15% of payload bytes.
+  cold_codec: zlib
+  cold_codec_level: 9
+  # Decoded-chunk cache budget in MB (0 disables it). Chunks are decoded when
+  # a chart, history page, or replay reads a range; the cache keeps recent
+  # decodes for repeat views. A chunk costs ~1 KiB per row decoded.
+  cold_cache_mb: 64
   # Uptime calculation window in seconds
   uptime_window: 86400  # 24 hours
-  # Duration of recent_history kept in memory (number + s/m/h/d/w/mo, e.g. 2h, 3d, 1w, 1mo)
-  # Cap is dynamically computed: (duration / health_interval + duration / benchmark_interval) × 1.2 buffer
+  # Duration of recent_history kept in memory (number + s/m/h/d/w/mo, e.g. 2h, 3d, 1w)
+  # The record cap is computed as (duration / health_interval + duration /
+  # benchmark_interval) x 1.2 and must fit recent_history_max_records below, so
+  # a longer duration or a faster test interval is rejected at load instead of
+  # being silently clamped (a short list would make the uptime window and the
+  # chart range pills describe a different window than the one configured).
   recent_history: 2d
+  # Upper bound on that computed cap, in records per live model (~0.38 KB
+  # traced per record; 2500 is ~0.91 MB traced per model). The shipped 2d at
+  # these intervals needs 720. A document whose computed cap is larger is
+  # rejected at load with the computed number and its per-model cost.
+  recent_history_max_records: 2500
+  # Process-wide budget for those per-model lists, in MB (1024 x 1024 bytes).
+  # The load-time budget check rejects a registry whose
+  # model_count x computed cap x 383 measured bytes/record exceeds this value;
+  # it is never a silent runtime clamp. Must be an integer >= 16. The shipped
+  # 64-model / 2d fleet needs ~17 MB; 128 leaves room for a few hundred models.
+  recent_history_memory_budget_mb: 128
   # Minimum data points needed to compute composite scores
   min_data_points_score: 3
   # Minimum data points per half for trend computation
@@ -123,8 +180,8 @@ metrics:
   # page_count, so one setting owns both the trigger and the batch bound.
   # 20 keeps the steady-state file near live size while draining a large
   # freelist over a few hourly cleanups; 0 is for external VACUUM management.
-  # 0 also disables the periodic WAL TRUNCATE, so a busy WAL keeps its
-  # high-water mark until the process restarts or another cycle reclaims.
+  # 0 disables reclamation only: the bounded WAL TRUNCATE checkpoint still runs
+  # on every maintenance pass, so a bloated WAL is reset either way.
   vacuum_freelist_pct: 20
   # How often (seconds) to flush buffered SQLite writes and WS broadcasts
   write_batch_interval: 2.0
@@ -146,6 +203,11 @@ auto_archive:
   # Auto-archive after this many seconds of continuous offline (error status).
   # Uses duration strings: 1h, 2d, 1w, etc. (bare numbers = seconds)
   offline_duration: 1d
+  # Archived auto models are dormant, not terminal: each one still gets a
+  # low-frequency health recheck at this cadence and is restored automatically
+  # when the endpoint answers. Manual archives are never probed. Uses the same
+  # duration syntax; `null` disables rechecks entirely (archives stay manual).
+  recheck_interval: 6h
 
 # Stall detection thresholds (inter-token latency)
 stalls:
@@ -165,6 +227,20 @@ websocket:
   # Protocol-level WS ping/pong is owned by the Dockerfile ENV block
   # (UVICORN_WS_PING_INTERVAL / UVICORN_WS_PING_TIMEOUT); uvicorn and the
   # __main__ runner read those names. Do not restate the values here.
+  # Connected WebSocket cap, separate from server.max_connections (which limits
+  # in-flight HTTP requests). An idle socket measures ~31 KB of RSS across the
+  # ASGI/uvicorn/websockets objects, so this count is the process-memory lever:
+  # 2000 x 31 KB is ~62 MB. Must be an integer >= 1.
+  max_connections: 2000
+  # Per-client-IP WebSocket cap. Prevents one peer from taking the whole WS
+  # population. Must be an integer >= 1 and <= websocket.max_connections.
+  max_connections_per_ip: 32
+  # Per-send deadline (seconds) for every broadcast, result/notification
+  # message and the shutdown close. A client that stops reading (full receive
+  # window) never returns from send, and the keepalive ping parks on the same
+  # drain, so this is the only bound: the connection is dropped and closed
+  # with 1013 after this long. Must be >= 1.
+  send_timeout_seconds: 5
   # Empty list = all origins allowed (not recommended for production)
   allowed_origins:
     - *site_url

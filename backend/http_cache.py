@@ -61,6 +61,28 @@ def _publish(cache: dict, fields: dict, *, expected_version: int | None = None) 
             cache["dirty"] = cache.get("version", 0) != expected_version
 
 
+def read_generation(cache: dict) -> tuple[int, bool]:
+    """Read ``(version, dirty)`` as one consistent pair.
+
+    These two fields are the cache's generation label. A reader that takes them
+    in separate statements lets a writer invalidate in between: the pre-write
+    body then gets labelled with the post-write version, the following rebuild
+    publishes that same version, and nothing can tell the body is superseded.
+    Both fields are read under ``RESPONSE_CACHE_LOCK`` - the lock
+    ``invalidate_cache()`` and ``_publish()`` take - so the pair describes one
+    instant. The dirty flag is read after the version: an invalidation is only
+    ever observed here as a newer version, never as a clean older one.
+    """
+    with RESPONSE_CACHE_LOCK:
+        return cache.get("version", 0), cache.get("dirty", True)
+
+
+def generation_is(cache: dict, version: int) -> bool:
+    """True while ``version`` is still the published, clean generation."""
+    current, dirty = read_generation(cache)
+    return current == version and not dirty
+
+
 def _snapshot(cache: dict, fields: tuple[str, ...]) -> tuple:
     """Read a set of cache fields from one generation."""
     with RESPONSE_CACHE_LOCK:

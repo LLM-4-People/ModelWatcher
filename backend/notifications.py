@@ -19,9 +19,9 @@ import backend.db_push as db_push
 import backend.state as st
 from backend.models import _registry_by_id
 from backend.push_service import (
+    client_id_error,
     event_toggle,
     provider_matches,
-    push_subscribers,
     send_push,
     should_notify,
 )
@@ -29,6 +29,7 @@ from backend.security import scrub_urls, url_origin
 from backend.state import (
     EVENT_LABELS,
     METRIC_LABELS,
+    STATUS_LABELS,
     c,
     log,
     log_error,
@@ -38,6 +39,11 @@ from backend.state import (
 )
 from backend.stats import display_value, tier_idx
 from backend.websocket import ws_mgr
+
+# The one `since` cause this module can raise. `routes.get_notifications` maps
+# it to the shared 400 body and main.py's OpenAPI description quotes this same
+# string, so the published cause and the raised cause cannot drift.
+ERR_SINCE = "Invalid 'since' parameter - expected ISO 8601 datetime"
 
 # ── Shared helpers ───────────────────────────────────────────────────────────
 
@@ -349,6 +355,7 @@ def _next_notification_id() -> str:
 
 _EVENT_LABELS = EVENT_LABELS
 _METRIC_LABELS = METRIC_LABELS
+_STATUS_LABELS = STATUS_LABELS
 
 
 def _fmt_tps(val):
@@ -389,42 +396,52 @@ def _fmt_seconds(seconds: float) -> str:
     return trimmed if decimals >= 2 else f"{seconds:.2f}"
 
 
-def _fmt_ttft(ms):
-    """TTFT as the console prints it, at a precision that keeps its tier."""
+def _fmt_ttft(ms, metric="ttft"):
+    """TTFT as the console prints it, at a precision that keeps its tier.
+
+    ``metric`` is the display-spec key; every latency metric shares the
+    millisecond rule (format.js::_fmtMs), so the default covers TTFT and the
+    raw_*_ms family resolves through its own identical spec.
+    """
     if ms is None:
         return None
-    value = display_value("ttft", ms)
+    value = display_value(metric, ms)
     if value < 1000:
         return f"{_fmt_ms_number(value)}ms"
     return f"{_fmt_seconds(value / 1000)}s"
 
 
-def _fmt_metric_value(metric: str, value) -> str:
-    """Format a metric name and its value for notification body text."""
+def _fmt_metric_value(metric: str, value, *, estimated: bool = False) -> str:
+    """Format a critical metric exactly as the card tooltip prints it.
+
+    One precision owner: ``stats.display_value`` (the mirror of
+    format.js::displayValue) decides the printed number and the metric's
+    configured unit decides the suffix, so the notification body and the
+    dashboard cannot disagree about the value that triggered a degradation.
+    ``estimated`` only applies to ``effective_itl_tail_ratio``: a ratio whose
+    median fell below 1 ms is printed with the same ``~`` marker the tooltip
+    uses. No other metric carries that flag.
+    """
     label = _METRIC_LABELS.get(metric, metric)
+    if value is None:
+        return label
+    shown = display_value(metric, value)
     if metric == "tps":
         return f"{label}: {_fmt_tps(value)}"
-    if metric == "ttft":
-        formatted = _fmt_ttft(value)
+    if metric == "ttft" or metric.endswith("_ms"):
+        formatted = _fmt_ttft(value, metric)
         return f"{label}: {formatted}" if formatted else label
-    if metric in ("effective_itl_tail_ratio", "chunk_token_ratio"):
-        return f"{label}: {display_value(metric, value):.1f}×"
+    if metric == "effective_itl_tail_ratio":
+        return f"{label}: {'~' if estimated else ''}{shown:.1f}×"
+    if metric == "chunk_token_ratio":
+        return f"{label}: {shown:.1f}×"
+    if metric == "chunk_token_cv":
+        return f"{label}: {shown:.2f}"
     if metric == "burst_arrival_pct":
-        return f"{label}: {value:.1f}%"
-    if metric.endswith("_ms"):
-        formatted = _fmt_ttft(value)
-        return f"{label}: {formatted}" if formatted else label
+        return f"{label}: {shown:.1f}%"
     if metric == "stall_count":
-        return f"{label}: {int(value)}"
-    return f"{label}: {value}"
-
-
-_STATUS_LABELS = {
-    "online": "Online",
-    "degraded": "Degraded",
-    "error": "Offline",
-    "unknown": "Unknown",
-}
+        return f"{label}: {int(shown)}"
+    return f"{label}: {shown}"
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -509,7 +526,14 @@ def _build_notif_body(event_type: str, degradation: dict | None, tier_labels: li
         if "critical_tier" in reason:
             critical_metrics = deg.get("critical_metrics") or []
             metric_values = deg.get("metric_values") or {}
-            parts = [_fmt_metric_value(m, metric_values.get(m)) for m in critical_metrics if metric_values.get(m) is not None]
+            tail_estimated = bool(deg.get("effective_itl_tail_ratio_estimated"))
+            parts = [
+                _fmt_metric_value(
+                    m, metric_values.get(m),
+                    estimated=tail_estimated and m == "effective_itl_tail_ratio",
+                )
+                for m in critical_metrics if metric_values.get(m) is not None
+            ]
             detail = ("Critical metrics: " + ", ".join(parts)) if parts else "Critical metrics reached."
         elif "stream_error" in reason:
             detail = "Stream interrupted after tokens were received. Metrics are computed from partial output."
@@ -667,7 +691,11 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
         reg_entry = _registry_by_id.get(model_key)
         model_name = reg_entry["name"] if reg_entry else model_id
 
-        log.info("Notification: %s (%s) %s (push_subs=%d)", split_event, event_type, model_key, len(push_subscribers()))
+        # No subscriber count here: building it called push_subscribers() on the
+        # event loop, and a cache miss turned one log field into a blocking
+        # SQLite read on the scheduler loop (51 ms measured cold). The push
+        # fan-out logs sent/skipped/failed of N subs at DEBUG on its own thread.
+        log.info("Notification: %s (%s) %s", split_event, event_type, model_key)
 
         tier_labels = [t.get("label", str(i)) for i, t in enumerate(c.color_thresholds.get("tiers", []))]
         title = _build_notif_title(provider_name, model_name, split_event)
@@ -801,17 +829,21 @@ def build_notifications_payload(since: str | None = None, client_id: str | None 
     app_name, enabled, and in_app settings to prevent information leakage.
 
     Raises ``ValueError`` describing the invalid input for ``client_id`` or
-    ``since``; the route maps that to a 400.
+    ``since``; the route maps that to a 400. The client-identifier rule is
+    ``push_service.client_id_error`` - the same grammar and the same cause
+    strings ``/api/push/validate`` answers, so one value cannot be a 200 here
+    and a 400 there.
     """
-    if client_id and (len(client_id) > st.MAX_CLIENT_ID_LEN or "\x00" in client_id):
-        raise ValueError("Invalid client_id")
+    cause = client_id_error(client_id) if client_id is not None else None
+    if cause:
+        raise ValueError(cause)
     cutoff = datetime.now(UTC) - timedelta(days=c.notif_in_app_retention_days)
     min_ts = cutoff
     if since:
         try:
             min_ts = max(parse_instant(since), cutoff)
         except (ValueError, TypeError):
-            raise ValueError("Invalid 'since' parameter - expected ISO 8601 datetime") from None
+            raise ValueError(ERR_SINCE) from None
     client_sub = db_push.get_push_sub_by_client(client_id) if client_id else None
     created_scope = db_push.get_push_history_created_at(client_id) if client_sub else None
     if created_scope:

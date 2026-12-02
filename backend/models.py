@@ -9,6 +9,15 @@ from backend.state import MODEL_INFO_FIELDS, _archived_model_keys, ensure_scheme
 
 _provider_by_name: dict[str, dict] = {}
 
+# Metadata keys models.build_model_registry() copies from models.yaml into a
+# registry entry. config_validation.MODEL_METADATA_KEYS is the document-side
+# vocabulary; this is the same set narrowed to persisted model_info columns.
+_META_KEYS = tuple(sorted(MODEL_INFO_FIELDS & {
+    "context_window", "output_context", "supports_cache",
+    "supports_vision", "supports_tools", "supports_structured_output",
+    "input_price", "output_price", "cache_price",
+}))
+
 
 def _rebuild_provider_index():
     _provider_by_name.clear()
@@ -50,11 +59,6 @@ def build_model_registry() -> list:
     """
     _rebuild_provider_index()
     result = []
-    _META_KEYS = tuple(sorted(MODEL_INFO_FIELDS & {
-        "context_window", "output_context", "supports_cache",
-        "supports_vision", "supports_tools", "supports_structured_output",
-        "input_price", "output_price", "cache_price",
-    }))
     for provider in sorted(models_cfg.get("providers", []), key=lambda p: p.get("name", "Unknown").lower()):
         provider_name = provider.get("name", "Unknown")
         provider_archived = provider.get("archived")  # True/False/None
@@ -84,12 +88,16 @@ def build_model_registry() -> list:
                 entry["request_options"] = model_req_opts
             for k in _META_KEYS:
                 v = m.get(k)
-                if v is not None:
-                    if k.startswith("supports_"):
-                        if v:
-                            entry[k] = 1
-                    else:
-                        entry[k] = v
+                if v is None:
+                    continue
+                if k.startswith("supports_"):
+                    # 0 is a real override ("known unsupported"), not absence:
+                    # the published projection (stats.build_model_info_*)
+                    # overlays any present value, including 0. Dropping False
+                    # here left the fetched capability in place.
+                    entry[k] = 1 if v else 0
+                else:
+                    entry[k] = v
             result.append(entry)
     return result
 
@@ -100,6 +108,24 @@ def _rebuild_registry_index():
     _registry_by_id.clear()
     for entry in model_registry:
         _registry_by_id[entry["id"]] = entry
+
+
+def registry_metadata_overrides(model_key: str) -> dict:
+    """The metadata values models.yaml explicitly owns for ``model_key``.
+
+    A key is present only when the model entry set it; ``supports_*: false``
+    is stored as 0 and is still an explicit override. This function is the sole
+    authority for a config fact: the declaration is never persisted into
+    ``model_info``/``model_info_cache`` (those hold observations only), and
+    ``stats.build_model_info_summary``/``build_model_info_detail`` overlay it
+    after the probe merge, so no writer and no observation can republish the
+    opposite value. Removing the declaration therefore reveals the recorded
+    observation immediately. An absent key stays fetched.
+    """
+    entry = _registry_by_id.get(model_key)
+    if not entry:
+        return {}
+    return {key: entry[key] for key in _META_KEYS if key in entry}
 
 
 def get_provider_for(model_key: str) -> dict | None:

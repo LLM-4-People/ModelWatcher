@@ -14,6 +14,7 @@ from _frontend_harness import (
     _run_node,
     _run_plain_node,
     _write_history_harness,
+    brace_body,
 )
 
 
@@ -89,6 +90,106 @@ def test_card_views_exclude_the_health_view():
     assert "health" in modal_block
 
 
+def test_a_range_change_invalidates_both_bucket_caches(tmp_path):
+    """F12-4: a range change on the Health view left the benchmark buckets.
+
+    `_fetchForRange` cleared `_healthBuckets` for every fetch but nothing cleared
+    the benchmark list (`_modalBuckets` in modal.js, written only through
+    setModalBucketsFn and cleared only on open/close). The view pill treats a
+    non-empty list as current, so after `Health -> 7d -> Speed` the chart painted
+    the old 1h benchmark series under the 7d pill and issued no request. Both
+    caches are now invalidated by the one range owner, in both directions, and a
+    same-window view switch still reuses them.
+    """
+    ranges = _read("modal-ranges.js")
+    fetch_block = brace_body(ranges, ranges.index("export function _fetchForRange("))
+    assert "_healthBuckets = null;" in fetch_block
+    assert "_modalBucketsFn([]);" in fetch_block, (
+        "the range owner does not invalidate the benchmark bucket cache"
+    )
+
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const CH = await import('./stubs/chart.mjs');
+const S = await import('./stubs/state.mjs');
+const reply = (i, buckets) => pending[i].resolve({ buckets });
+const all = () => true;
+let modalBuckets = [];
+R.setModalBucketsFn(b => { modalBuckets = b; });
+R.setOpenModelKey('P::m');
+
+// Open on Speed: the 1h benchmark series is fetched and cached by modal.js.
+localStorage.setItem('mw_chart_view', 'speed');
+R.initRangeStateForOpen('1h', S.state.timeRanges, all, '7d');
+R._fetchForRange('P::m', '1h');
+reply(0, [{ ts: 100, count: 1 }, { ts: 200, count: 1 }]);
+await tick(); await tick();
+assert.deepEqual(modalBuckets, [{ ts: 100, count: 1 }, { ts: 200, count: 1 }]);
+
+// Switch to Health (modal.js writes the view first, then fetches because the
+// health cache is empty), and change the range FROM the Health view.
+localStorage.setItem('mw_chart_view', 'health');
+R._fetchHealthForRange('P::m', 1000);
+reply(1, [{ ts: 100, count: 1 }, { ts: 300, count: 1 }]);
+await tick(); await tick();
+
+// Same-window view switch still reuses the cache: reading the health buckets
+// for the window they were fetched under issues no request.
+const beforeReuse = pending.length;
+assert.deepEqual(R.getHealthBuckets(), [{ ts: 100, count: 1 }, { ts: 300, count: 1 }]);
+assert.equal(pending.length, beforeReuse, 'reading the cached health buckets issued a request');
+
+R._applyChartRange('7d');
+const rangeSeq = pending.length;
+assert.equal(pending[rangeSeq - 1].args[5], 'health', 'the range change left the selected view');
+assert.deepEqual(modalBuckets, [], 'the old window benchmark buckets survived the range change');
+reply(rangeSeq - 1, [{ ts: 900, count: 1 }, { ts: 950, count: 1 }]);
+await tick(); await tick();
+
+// Back to Speed: modal.js fetches because the benchmark list is empty, and the
+// request carries the NEW window, not the one the discarded buckets came from.
+const before = pending.length;
+if (modalBuckets.length) {
+  CH.updateChartView('modal-chart', modalBuckets, true, 'speed', 'P::m');
+} else {
+  localStorage.setItem('mw_chart_view', 'speed');
+  R._fetchForRange('P::m', R.getTimeRange());
+}
+assert.equal(pending.length, before + 1, 'the speed view reused a bucket list from the old window');
+const req = pending[before].args;
+assert.equal(req[5], 'speed', 'the benchmark refetch did not ask for the speed view');
+// The window is recomputed per fetch (`Date.now()`), so compare the range it
+// resolves to rather than a float captured a moment earlier.
+const sevenDays = S.state.timeRanges.find(r => r.key === '7d').seconds;
+assert.ok(Math.abs(req[1] - (Date.now() / 1000 - sevenDays)) < 5,
+  'the benchmark refetch did not carry the 7d window: ' + req[1]);
+assert.ok(req[1] > 1000, 'the benchmark refetch kept the old window start: ' + req[1]);
+reply(before, [{ ts: 900, count: 1 }, { ts: 940, count: 1 }]);
+await tick(); await tick();
+assert.deepEqual(globalThis.__chart.datasets, [{ ts: 900, count: 1 }, { ts: 940, count: 1 }]);
+assert.equal(R.getTimeRange(), '7d');
+
+// The inverse: a range change made on a benchmark view invalidates the health
+// cache too, so switching to Health refetches instead of repainting it.
+localStorage.setItem('mw_chart_view', 'speed');
+R._applyChartRange('1h');
+reply(pending.length - 1, [{ ts: 10, count: 1 }, { ts: 20, count: 1 }]);
+await tick(); await tick();
+assert.equal(R.getHealthBuckets(), null, 'the health buckets survived a benchmark range change');
+localStorage.setItem('mw_chart_view', 'health');
+if (R.getHealthBuckets() === null) R._fetchHealthForRange('P::m', R.getChartSince());
+const healthReq = pending[pending.length - 1];
+assert.equal(healthReq.args[4], 'health', 'the health refetch asked for another test type');
+const oneHour = S.state.timeRanges.find(r => r.key === '1h').seconds;
+assert.ok(Math.abs(healthReq.args[1] - (Date.now() / 1000 - oneHour)) < 5,
+  'the health refetch did not carry the 1h window: ' + healthReq.args[1]);
+reply(pending.length - 1, [{ ts: 10, count: 1 }, { ts: 30, count: 1 }]);
+await tick(); await tick();
+assert.equal(globalThis.__chart._view, 'health');
+console.log('range/view bucket caches ok');
+""")
+
+
 def test_stale_range_response_cannot_repaint_the_selected_view(tmp_path):
     """Regression: a speed fetch in flight repainted the health chart and left
     the Health pill highlighted with TPS/TTFT datasets."""
@@ -138,12 +239,15 @@ assert.equal(R.getHistSince(), null);
 R._updateHistRangeLabel([{ ts_epoch: 991 }, { ts_epoch: 1200 }]);
 assert.equal(R.getHistSince(), null, 'data extent leaked into the range filter');
 assert.equal(localStorage.getItem('mw_hist_since'), null, 'the extent was persisted');
-assert.equal(LABEL.textContent, 'All time', LABEL.textContent);
+// No range was selected yet (this open did not resolve one), so the label must
+// not claim an All-time window; it says there is no selectable range.
+assert.equal(LABEL.textContent, R.NO_RANGE_TEXT, LABEL.textContent);
 assert.equal(R.getHistSince(), null, 'the next request would carry a since');
 R._applyHistRange('7d');
 assert.ok(R.getHistSince() > 0, 'a bounded range must set since');
 R._applyHistRange('max');
 assert.equal(R.getHistSince(), null, 're-selecting Max must clear the filter');
+assert.equal(LABEL.textContent, 'All time', LABEL.textContent);
 assert.equal(localStorage.getItem('mw_hist_since'), null);
 console.log('history extent ok');
 """)
@@ -184,7 +288,11 @@ def test_history_load_more_sends_the_live_range_and_trusts_server_has_more(tmp_p
         assert expr.strip() in {"false", "data.has_more || false"}, expr
     assert "if (!nonDefaultSort && getHistSince() != null)" not in source
     load_more = re.search(r"export function _loadMoreHistory\(\) \{.*?\n\}", source, re.S).group(0)
-    assert "getHistSince(), getHistUntil()" in load_more
+    # The page carries the live window once, and the cursor tag is compared
+    # against that same captured pair (a second read could drift from it).
+    assert "const since = getHistSince();" in load_more
+    assert "const until = getHistUntil();" in load_more
+    assert "fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, since, until, null, beforeId)" in load_more
     assert ", null, null, null)" not in load_more
 
     _write_history_harness(tmp_path)
@@ -271,7 +379,9 @@ H._fetchInitialHistory('P::m');
 const fresh = last();
 reply(stale, { has_more: true, history: rows(1003, 1002) });
 await tick();
-assert.deepEqual(sent(), [1005, 1004], 'a stale page appended rows from the old range');
+// The window change drops both tabs' rows before the new page lands, so the
+// only acceptable state here is empty — never the previous window's rows.
+assert.deepEqual(sent(), [], 'a range change kept rendering the previous window\'s rows');
 assert.equal(H._loadMoreHTML('tr'), '', 'a stale page re-enabled pagination');
 reply(fresh, { has_more: false, history: rows(1005, 1004) });
 await tick();
@@ -353,7 +463,9 @@ def test_history_tab_switch_reorders_or_refetches_and_sends_the_composite_cursor
     modal = _read("modal.js")
     history = _read("modal-history.js")
     assert "export function _syncHistoryOrder(tab = _historyTab)" in history
-    assert "_rowsSort[isHealth ? 'health' : 'benchmark'] = sort;" in history
+    assert "_rowsSort[tab] = sort;" in history
+    assert "_rowsWindow[tab] = windowTag;" in history
+    assert "if (_rowsWindow[tab] !== histWindowTag()) return true;" in history
     assert "if (_rowsSort[tab] !== _sortParam()) return;" in history
     assert "field: 'ts_epoch'" in history
     assert "if (_syncHistoryOrder()) _fetchInitialHistory(openId);" in modal
@@ -496,6 +608,228 @@ console.log('history sort + cursor ok');
 # to a space, and `%xx` decoded as an escape; every poll for such a provider was
 # wrong (and `detail_providers=X&Y` silently dropped `card_buckets`).
 
+def test_every_fetch_helper_logs_a_non_2xx_status_once(tmp_path):
+    """F12-5: six fetchers returned null on a non-2xx without a log line.
+
+    `api()` reported the status; the dedicated fetchers did not, so the single
+    failure the registry retry depends on (a 500 on /api/providers) left no
+    evidence in the console or in a client-error report. One classifier now owns
+    "a non-OK answer": it logs the endpoint and the status exactly once, and a
+    304 stays the conditional-GET success it is (silent, and not a failure).
+    """
+    api = _read("api.js")
+    # The registry answers with one explicit outcome (304 vs. failed) and owns
+    # its own accounting, so it is the one fetcher that does not take
+    # `_httpAnswer`'s return-null shape; the six data-path fetchers still do.
+    assert api.count("return _httpAnswer(") == 6, "a fetcher still drops its status silently"
+    assert "_httpAnswer(url, res, false)" in api, "the registry 500 is not logged through the one classifier"
+    assert "_onApiResult(false); return null}" not in api
+    assert "if (res.status === 304) { _onApiResult(true); return null; }" in api
+
+    (tmp_path / "api.mjs").write_text(
+        api.replace("'./state.js'", "'./stubs/state.mjs'")
+           .replace("'./utils.js'", "'./stubs/utils.mjs'"),
+        encoding="utf-8",
+    )
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "state.mjs").write_text(
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        encoding="utf-8",
+    )
+    (stubs / "utils.mjs").write_text(
+        "globalThis.logs = [];\n"
+        "export const logError = (tag, err) => { globalThis.logs.push([String(tag), err && err.message]); };\n"
+        "export const logDebug = () => {}; export const logWarn = () => {};\n"
+        "export const logInfo = () => {};\n"
+        "export const logTag = (...a) => a.filter(Boolean).join(' ');\n"
+        # The production helper writes the status word and returns it; this
+        # harness only needs the api.js call site to resolve, so the stub keeps
+        # the same signature and return value without touching a DOM.
+        "export const setWSStatusText = (el, key) => key;\n",
+        encoding="utf-8",
+    )
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const A = await import('./api.mjs');
+const S = await import('./stubs/state.mjs');
+const logs = globalThis.logs;
+const reset = () => { logs.length = 0; S.state._apiFailStreak = 0; S.state._backendDown = false; };
+const helpers = [
+  ['fetchProviderMetrics', () => A.fetchProviderMetrics(['P'], {})],
+  ['fetchModelInfoCapabilities', () => A.fetchModelInfoCapabilities()],
+  ['fetchModelInfoDetail', () => A.fetchModelInfoDetail('P::m')],
+  ['fetchChartData', () => A.fetchChartData('P::m', 1, 10)],
+  ['fetchHistory', () => A.fetchHistory('P::m')],
+];
+for (const [name, call] of helpers) {
+  reset();
+  globalThis.fetch = async () => ({ ok: false, status: 500, headers: { get: () => null }, json: async () => ({}) });
+  assert.equal(await call(), null, name + ' returned a body for a 500');
+  assert.equal(logs.length, 1, name + ' dropped a 500 without logging');
+  assert.match(logs[0][0], /500/, name + ' log line omits the status: ' + logs[0][0]);
+  assert.match(logs[0][0], /\/api\//, name + ' log line omits the endpoint: ' + logs[0][0]);
+  assert.equal(logs[0][1], 'HTTP 500');
+  assert.equal(S.state._apiFailStreak, 1, name + ' did not feed the backend-wide streak');
+
+  reset();
+  globalThis.fetch = async () => { throw new Error('network down'); };
+  assert.equal(await call(), null);
+  assert.equal(logs.length, 1, name + ' dropped a transport error without logging');
+
+  // 304 is the conditional-GET success, never a logged failure.
+  reset();
+  globalThis.fetch = async () => ({ ok: false, status: 304, headers: { get: () => null }, json: async () => ({}) });
+  assert.equal(await call(), null);
+  assert.equal(logs.length, 0, name + ' logged a 304 as a failure');
+  assert.equal(S.state._apiFailStreak, 0, name + ' counted a 304 as a failure');
+}
+
+// The registry reports one outcome object (so a 304 can never look like a
+// failure), logs a non-2xx exactly once, and owns its own failure accounting: a
+// route-only 500 must not arm the offline banner the data path drives.
+reset();
+globalThis.fetch = async () => ({ ok: false, status: 500, headers: { get: () => null }, json: async () => ({}) });
+const failed = await A.fetchProviders(null);
+assert.deepEqual({ ...failed }, { ok: false, unchanged: false, providers: null });
+assert.equal(logs.length, 1, 'fetchProviders dropped a 500 without logging');
+assert.match(logs[0][0], /500/);
+assert.match(logs[0][0], /\/api\/providers/);
+assert.equal(S.state._apiFailStreak, 0, 'a registry-only 500 armed the backend-wide streak');
+
+reset();
+globalThis.fetch = async () => ({ ok: false, status: 304, headers: { get: () => null }, json: async () => ({}) });
+const unchanged = await A.fetchProviders(null);
+assert.equal(unchanged.ok, true, 'a 304 was reported as a registry failure');
+assert.equal(unchanged.unchanged, true);
+assert.equal(logs.length, 0, 'fetchProviders logged a 304 as a failure');
+
+reset();
+globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({ P: { models: [] } }) });
+const fresh = await A.fetchProviders(null);
+assert.equal(fresh.ok, true);
+assert.equal(fresh.unchanged, false);
+assert.deepEqual(fresh.providers, { P: { models: [] } }, 'a registry body did not reach the caller');
+
+// The backend-down short circuit already logged the first failure: no repeat.
+reset();
+S.state._backendDown = true;
+globalThis.fetch = async () => { throw new Error('must not be called'); };
+assert.equal((await A.fetchProviders(null)).ok, false);
+assert.equal(logs.length, 0, 'a short-circuited call logged again');
+console.log('fetch helper logging ok');
+""")
+
+
+def test_the_registry_revalidates_its_cached_entity(tmp_path):
+    """R2-4-06: the 304 branch was unreachable, so `unchanged` was a decoder
+    for a message nothing sent.
+
+    Once `REGISTRY_UNCHANGED` became the proof that "the rendered copy is
+    current", a fresh page still sent no `If-None-Match` and stored no ETag: the
+    server could only ever answer 200, and `refreshModelList()`'s/`init()`'s
+    unchanged branch could never run. The route caches exactly one entity (the
+    unfiltered registry), so that shape now revalidates it like every other
+    helper, while a filtered body — a different representation — must never
+    carry the cached validator.
+    """
+    api = _read("api.js")
+    assert "if (!qs && _etags[etagKey]) headers['If-None-Match'] = _etags[etagKey];" in api, (
+        "the registry still never sends the conditional header it decodes"
+    )
+    assert "const etag = res.headers.get('ETag');" in api
+    assert "if (!qs && etag) _etags[etagKey] = etag;" in api, (
+        "the registry answer's ETag is not stored for the next revalidation"
+    )
+    assert "if (res.status === 304) return REGISTRY_UNCHANGED;" in api
+    assert "_httpAnswer(url, res, false)" in api, "the registry 500 stopped using the one classifier"
+
+    (tmp_path / "api.mjs").write_text(
+        api.replace("'./state.js'", "'./stubs/state.mjs'")
+           .replace("'./utils.js'", "'./stubs/utils.mjs'"),
+        encoding="utf-8",
+    )
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "state.mjs").write_text(
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        encoding="utf-8",
+    )
+    (stubs / "utils.mjs").write_text(
+        "globalThis.logs = [];\n"
+        "export const logError = (tag, err) => { globalThis.logs.push([String(tag), err && err.message]); };\n"
+        "export const logDebug = () => {}; export const logWarn = () => {};\n"
+        "export const logInfo = () => {};\n"
+        "export const logTag = (...a) => a.filter(Boolean).join(' ');\n"
+        "export const setWSStatusText = () => '';\n",
+        encoding="utf-8",
+    )
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const A = await import('./api.mjs');
+const S = await import('./stubs/state.mjs');
+const calls = [];
+let respond = null;
+globalThis.fetch = async (url, opts) => {
+  calls.push({ url: String(url), headers: { ...(opts?.headers || {}) } });
+  return respond();
+};
+const ok = (body, etag) => ({ ok: true, status: 200, headers: { get: (h) => (h === 'ETag' ? etag : null) }, json: async () => body });
+const notModified = () => ({ ok: false, status: 304, headers: { get: () => null }, json: async () => ({}) });
+
+// A 200 stores the entity's ETag; the first call had no validator to send.
+respond = () => ok({ P: { models: [] } }, '"f116cb8c9b5352d1"');
+const first = await A.fetchProviders(null);
+assert.equal(first.ok, true);
+assert.equal(first.unchanged, false);
+assert.deepEqual(first.providers, { P: { models: [] } });
+assert.equal(calls[0].headers['If-None-Match'], undefined,
+  'the first call sent a validator it did not have: ' + JSON.stringify(calls[0].headers));
+assert.equal(S._etags['/api/providers'], '"f116cb8c9b5352d1"',
+  'the 200 ETag was not stored, so the next call cannot revalidate');
+
+// The next call sends exactly that validator; a 304 is the success it decodes.
+respond = () => notModified();
+const unchanged = await A.fetchProviders(null);
+assert.equal(calls[1].headers['If-None-Match'], '"f116cb8c9b5352d1"',
+  'the registry revalidated with a different validator: ' + JSON.stringify(calls[1].headers));
+assert.equal(unchanged.ok, true, 'a 304 was reported as a registry failure');
+assert.equal(unchanged.unchanged, true);
+assert.equal(unchanged.providers, null, 'a 304 fabricated a registry body');
+assert.equal(globalThis.logs.length, 0, 'a 304 was logged as a failure');
+assert.equal(S.state._apiFailStreak, 0, 'a 304 fed the backend-wide streak');
+assert.equal(S.state._backendDown, false, 'a 304 armed the outage state');
+
+// A filtered call is a different representation: no cached validator, and its
+// own answer must not become the entity's ETag.
+respond = () => ok({ P: { models: [] } }, '"filtered"');
+const filtered = await A.fetchProviders(['P']);
+assert.equal(calls[2].url, '/api/providers?providers=P');
+assert.equal(filtered.ok, true);
+assert.equal(calls[2].headers['If-None-Match'], undefined,
+  'a filtered registry call sent the unfiltered entity validator');
+assert.equal(S._etags['/api/providers'], '"f116cb8c9b5352d1"',
+  'a filtered answer overwrote the entity ETag');
+
+// A 500 is a registry failure, logged once, and it stays out of the
+// backend-wide accounting (that is the data path's answer to give).
+respond = () => ({ ok: false, status: 500, headers: { get: () => null }, json: async () => ({}) });
+const failed = await A.fetchProviders(null);
+assert.equal(failed.ok, false);
+assert.equal(failed.unchanged, false);
+assert.equal(globalThis.logs.length, 1, 'a registry 500 was not logged exactly once');
+assert.match(globalThis.logs[0][0], /500/);
+assert.equal(S.state._apiFailStreak, 0, 'a registry 500 armed the backend-wide streak');
+
+// Nothing is requested while the backend is known to be down.
+S.state._backendDown = true;
+const before = calls.length;
+assert.equal((await A.fetchProviders(null)).ok, false);
+assert.equal(calls.length, before, 'a down backend still issued a registry request');
+console.log('registry revalidation ok');
+""")
+
+
 def test_provider_metrics_query_encodes_every_name(tmp_path):
     api = _read("api.js")
     assert "new URLSearchParams({ providers: providerNames.join(',') })" in api
@@ -519,7 +853,8 @@ def test_provider_metrics_query_encodes_every_name(tmp_path):
     (stubs / "utils.mjs").write_text(
         "export const logError = () => {}; export const logDebug = () => {};\n"
         "export const logWarn = () => {}; export const logInfo = () => {};\n"
-        "export const logTag = (...a) => a.filter(Boolean).join(' ');\n",
+        "export const logTag = (...a) => a.filter(Boolean).join(' ');\n"
+        "export const setWSStatusText = () => '';\n",
         encoding="utf-8",
     )
     _run_plain_node(tmp_path, r"""
@@ -551,7 +886,10 @@ console.log('encoded provider query ok');
 def test_history_range_presets_are_revalidated_and_max_is_sticky(tmp_path):
     ranges = _read("modal-ranges.js")
     assert "export function resolveRangeKey(savedKey, ranges, isEligible)" in ranges
-    assert "if (savedKey === 'max') return 'max';" in ranges
+    # `max` is not privileged: it is sticky only while the server's list for this
+    # model includes it (the server omits it when there is nothing to plot).
+    assert "if (eligible.some(r => r.key === savedKey)) return savedKey;" in ranges
+    assert "if (savedKey === 'max') return 'max';" not in ranges
     assert "const key = resolveRangeKey(savedHistRange, ranges, isHistEligible);" in ranges
     assert "if (rangeKey !== 'custom') {" in ranges
     assert "localStorage.setItem(LS.CHART_RANGE, rangeKey);" in ranges
@@ -582,7 +920,11 @@ assert.equal(R.resolveRangeKey('3d', all, eligible('4h', '12h')), '12h');
 assert.equal(R.resolveRangeKey('3d', all, eligible('max')), 'max');
 assert.equal(R.resolveRangeKey('4h', all, eligible('max')), 'max');
 assert.equal(R.resolveRangeKey('90d', all, eligible('4h', '30d')), '30d', 'a saved range above the config rolls down');
-assert.equal(R.resolveRangeKey('max', all, eligible('4h')), 'max', 'max is semantic and always sticky');
+// `max` is a selectable key like any other: sticky only when the server list
+// included it, otherwise the saved duration rolls to the nearest eligible window.
+assert.equal(R.resolveRangeKey('max', all, eligible('max', '4h')), 'max', 'an eligible max is sticky');
+assert.equal(R.resolveRangeKey('max', all, eligible('4h')), '4h', 'an ineligible max must roll to a real window');
+assert.equal(R.resolveRangeKey('3d', all, () => false), null, 'nothing eligible has no key at all');
 assert.equal(R.resolveRangeKey('retired', all, eligible('4h', '30d')), '30d', 'an unknown key resolves like zero duration');
 
 // A saved max stays max and persists no absolute window.
@@ -624,11 +966,15 @@ assert.equal(s.histRangeKey, 'custom');
 assert.equal(s.histSince, 100);
 assert.equal(s.histUntil, 200);
 
-// `max` is always offered and never disabled, even when no bounded window is
-// eligible: it is the escape hatch the notice points at.
-const pills = R._rangePillsHTML(all, '3d', [], 'range', 'Custom');
-assert.ok(pills.includes('data-range="max"'), 'the max pill is missing: ' + pills);
+// `max` is offered only when the server's list for this model includes it: the
+// pill row is the server's answer, never a locally privileged key.
+const pills = R._rangePillsHTML(all, '3d', ['3d', 'max'], 'range', 'Custom');
+assert.ok(pills.includes('data-range="max"'), 'an eligible max pill is missing: ' + pills);
 assert.ok(!/data-range="max"[^>]*disabled/.test(pills), 'the max pill is disabled');
+const noEligible = R._rangePillsHTML(all, null, [], 'range', 'Custom');
+assert.ok(!noEligible.includes('data-range="max"'), 'an ineligible max pill was rendered: ' + noEligible);
+assert.ok(noEligible.includes(R.NO_RANGE_TEXT), 'the no-range state is not rendered: ' + noEligible);
+assert.ok(noEligible.includes('data-range="custom"'), 'the calendar must stay available: ' + noEligible);
 
 // The notice fires only when the window genuinely starts after the data.
 assert.equal(R._histWindowNotice(100, null), null);

@@ -17,11 +17,11 @@ import logging
 
 import httpx
 import pytest
+from _config_helpers import configured as _configured  # noqa: F401 - pytest fixture
 
 import backend.scheduler as sch
 import backend.state as st
 import backend.streaming as streaming
-from backend.config import reload_config
 from backend.metrics import make_cache_entry
 from backend.security import (
     _KNOWN_EXCEPTION_MESSAGES,
@@ -71,12 +71,6 @@ def _exported_transport_errors() -> dict[str, type]:
             found[subclass.__name__] = subclass
             stack.append(subclass)
     return found
-
-
-@pytest.fixture(autouse=True)
-def _configured():
-    """Populate ``c`` from the suite's temporary config copies."""
-    reload_config()
 
 
 @pytest.mark.parametrize(("name", "message"), WIRE_FAILURES.items())

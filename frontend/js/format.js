@@ -2,7 +2,7 @@
 // here: tier colors (explicit class maps for Tailwind v4 scanning), formatted
 // HTML with styled unit spans, freshness tiers, and score/trend display.
 import { state } from './state.js';
-import { esc } from './utils.js';
+import { esc, plainText, fmtSeconds } from './utils.js';
 
 const TIER_KEYS = ['accent-400', 'success-400', 'warn-400', 'danger-400', 'danger-700', 'teal-400'];
 
@@ -25,6 +25,9 @@ export const TIER_TEXT    = _tierMap('text');
 export const TIER_BG     = _tierMap('bg');
 export const TIER_DOT_BG = _tierMap('dot');
 
+// Status CSS classes. The words are server-owned (status.js); these maps are the
+// class vocabulary every status surface paints. Their key set is exactly the
+// server status keys plus the transient `testing` state.
 export const STATUS_TEXT = {
   online: 'text-status-online',
   degraded: 'text-status-degraded',
@@ -107,11 +110,20 @@ export function freshnessTextCls(ageSeconds, intervalSeconds) {
 const _DISPLAY_SPEC = {
   tps: { dec: 1 },
   uptime: { dec: 1 },
+  // The latency family prints through one spec (milliseconds at 0.1, real
+  // sub-millisecond signal, 999.96 pinned below the 1000 ms unit boundary),
+  // read by _fmtMs for every latency metric.
   raw_p99_itl_ms: { dec: 1, subMs: true, unitAt: 1000 },
+  raw_median_itl_ms: { dec: 1, subMs: true, unitAt: 1000 },
+  raw_max_itl_ms: { dec: 1, subMs: true, unitAt: 1000 },
   ttft: { dec: 1, subMs: true, unitAt: 1000 },
   chunk_token_ratio: { dec: 1 },
   effective_itl_tail_ratio: { dec: 1 },
   stall_count: { dec: 0 },
+  // Stored at 1 dp: rounding it to 0 would print 49.9 as "50" and reclassify
+  // a Bad result as Critical at the 50 threshold.
+  burst_arrival_pct: { dec: 1 },
+  chunk_token_cv: { dec: 2 },
 };
 
 export function displayValue(metric, raw, dec = null) {
@@ -144,15 +156,14 @@ function _tierIdx(metric, value) {
   if (!cfg || !cfg.thresholds) return -1;
   value = displayValue(metric, value);
   const ts = cfg.thresholds;
-  const tm = cfg.tier_map;
   const ge = cfg.higher_is_better;
   const count = tierCount();
 
   for (let i = 0; i < ts.length; i++) {
     const hit = ge ? (value >= ts[i]) : (value < ts[i]);
-    if (hit) return tm ? (tm[i] ?? -1) : i;
+    if (hit) return i;
   }
-  return tm ? (tm[ts.length] ?? -1) : (count > 0 ? count - 1 : -1);
+  return count > 0 ? count - 1 : -1;
 }
 
 export function _tierColor(metric, value) {
@@ -160,6 +171,49 @@ export function _tierColor(metric, value) {
   const tiers = state.colorThresholds.tiers;
   if (idx < 0 || !tiers || !tiers[idx]) return 'text-text-secondary';
   return TIER_TEXT[tiers[idx].color] || 'text-text-secondary';
+}
+
+// The displayed severity word for a value. Every tier surface (meter tooltip,
+// cell accessible name, card description) resolves it here so a value cannot be
+// "Good" in the tooltip and "OK" in the screen reader.
+export function tierWord(metric, value) {
+  const idx = _tierIdx(metric, value);
+  const tiers = state.colorThresholds?.tiers;
+  if (idx < 0 || !tiers || !tiers[idx]) return '';
+  return tiers[idx].label || '';
+}
+
+// One non-color severity cue: filled steps count up with the tier index, so the
+// scale survives grayscale and protanopia, where five hues collapse to two or
+// three. Critical keeps its underline as the second redundant cue.
+function _tierMeterHTML(metric, value) {
+  const steps = tierCount();
+  const idx = _tierIdx(metric, value);
+  if (idx < 0 || steps < 2) return '';
+  const bars = Array.from({ length: steps }, (_, i) => `<i${i <= idx ? ' class="on"' : ''}></i>`).join('');
+  return `<span class="tier-meter" aria-hidden="true">${bars}</span>`;
+}
+
+// Targeted card updates replace only the value div's innerHTML, which used to
+// discard the meter and leave the cell's accessible name describing the old
+// reading. This is the one re-sync for both: render the meter beside the value
+// and rebuild the name from the label, the new value, and the tier word.
+export function syncMetricCell(valueEl, metric, rawValue) {
+  if (!valueEl) return;
+  const meterHTML = _tierMeterHTML(metric, rawValue);
+  const meter = valueEl.querySelector('.tier-meter');
+  if (meterHTML) {
+    if (meter) meter.outerHTML = meterHTML;
+    else valueEl.insertAdjacentHTML('beforeend', meterHTML);
+  } else if (meter) {
+    meter.remove();
+  }
+  const cell = valueEl.closest?.('[data-tip]');
+  if (!cell) return;
+  const tier = tierWord(metric, rawValue);
+  const label = plainText(cell.querySelector('.tip-label')?.textContent || '');
+  const value = plainText(valueEl.innerHTML);
+  cell.setAttribute('aria-label', `${label} ${value}${tier ? `, ${tier}` : ''}`.trim());
 }
 
 const _TIP_TO_METRIC = {
@@ -312,6 +366,17 @@ export function fmtCritical(metric, value, formattedText) {
 
 export function fmtNum(n, dec = 1) { return n != null ? Number(n).toFixed(dec) : '--'; }
 
+// A percentage metric prints at the same precision `displayValue` classifies
+// (1 dp for burst arrival), so the raw-benchmark row, the tooltip and the
+// notification cannot print one value two ways. The caller supplies the unit
+// markup; this returns the number only.
+export function fmtMetricPercent(metric, raw) {
+  if (raw == null) return null;
+  const shown = Number(displayValue(metric, raw));
+  if (!Number.isFinite(shown)) return null;
+  return shown.toFixed(_DISPLAY_SPEC[metric]?.dec ?? 1);
+}
+
 export function moeDetail(e) {
   if (!e || !e.num_experts) return '';
   const parts = [e.num_experts + ' routed'];
@@ -370,9 +435,13 @@ export function fmtScore(score, dec = 1) {
   return `${fmtScoreValue(score, dec)}<span class="text-xs font-normal text-text-faint">${SCORE_UNIT}</span>`;
 }
 
+// The plain token must be the tile's number. The tile, the notification and
+// the filter all print displayValue('tps', ...); a raw toFixed(1) disagreed at
+// half steps (50.05 printed "50.0" here and "50.1" on the tile) because the two
+// rounding rules read the binary value differently.
 function fmtTpsPlain(val) {
   if (val == null) return '--';
-  return `${Number(val).toFixed(1)} t/s`;
+  return `${Number(displayValue('tps', val)).toFixed(1)} t/s`;
 }
 
 // Sub-millisecond values are real (ITL can be 0.02ms), so only a true zero is
@@ -455,43 +524,20 @@ export function fmtTail(val) {
   return `${displayValue('effective_itl_tail_ratio', val).toFixed(1)}<span class="text-xs font-normal text-text-faint">\u00d7</span>`;
 }
 
-function fmtCv(val) {
-  if (val == null) return '--';
-  return val.toFixed(2);
-}
-
-function _fmtDuration(s) {
-  s = Math.max(0, Math.floor(s));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60), rm = m % 60;
-  if (h < 24) return rm ? `${h}h ${rm}m` : `${h}h`;
-  const d = Math.floor(h / 24), rh = h % 24;
-  if (d < 7) return rh ? `${d}d ${rh}h` : `${d}d`;
-  const w = Math.floor(d / 7), rd = d % 7;
-  if (w < 4) return rd ? `${w}w ${rd}d` : `${w}w`;
-  const mo = Math.floor(w / 4), rw = w % 4;
-  return rw ? `${mo}mo ${rw}w` : `${mo}mo`;
-}
-
 export function timeAgo(ts) {
   if (!ts) return 'never';
   const diff = (Date.now() - new Date(ts).getTime()) / 1000;
-  return `${_fmtDuration(diff)} ago`;
+  return `${fmtSeconds(diff)} ago`;
 }
 
 export function fmtSince(ts) {
   if (!ts) return '';
   const diff = (Date.now() - new Date(ts).getTime()) / 1000;
   if (diff <= 0) return '';
-  return _fmtDuration(diff);
+  return fmtSeconds(diff);
 }
 
-export function fmtSeconds(s) {
-  if (s == null) return '--';
-  return _fmtDuration(s);
-}
+export { fmtSeconds };
 
 export function fmtEventTime(ts) {
   if (!ts) return '';
@@ -504,6 +550,25 @@ export function fmtEventTime(ts) {
   return `${d.toLocaleDateString([], dateOpts)} ${time}`;
 }
 
+// Charts and the history table describe the same instant, so they read the same
+// clock: 24-hour, zero-padded. Before this existed the chart tooltip printed
+// "11/18 07:15" while the table beside it printed "07:15 AM" for one event.
+// Notifications keep fmtEventTime's locale 12-hour prose; they are a different
+// surface with no adjacent axis to agree with.
+export function fmtClock(ts) {
+  if (!ts) return '';
+  const d = ts instanceof Date ? ts : new Date(ts);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+export function fmtDateTime(ts) {
+  if (!ts) return '';
+  const d = ts instanceof Date ? ts : new Date(ts);
+  if (isNaN(d.getTime())) return '';
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${fmtClock(d)}`;
+}
+
 function fmtMetricValue(metric, lt) {
   const label = state.metricLabels[metric] || metric;
   let val;
@@ -514,10 +579,10 @@ function fmtMetricValue(metric, lt) {
     case 'raw_p99_itl_ms': val = fmtLatency(lt.raw_p99_itl_ms); break;
     case 'raw_median_itl_ms': val = fmtLatency(lt.raw_median_itl_ms); break;
     case 'raw_max_itl_ms': val = fmtLatency(lt.raw_max_itl_ms); break;
-    case 'effective_itl_tail_ratio': val = lt.effective_itl_tail_ratio != null ? `${lt.effective_itl_tail_ratio_estimated ? '~' : ''}${lt.effective_itl_tail_ratio.toFixed(1)}\u00d7` : '--'; break;
-    case 'chunk_token_ratio': val = lt.chunk_token_ratio != null ? `${lt.chunk_token_ratio.toFixed(1)}\u00d7` : '--'; break;
-    case 'chunk_token_cv': val = lt.chunk_token_cv != null ? fmtCv(lt.chunk_token_cv) : '--'; break;
-    case 'burst_arrival_pct': val = lt.burst_arrival_pct != null ? `${lt.burst_arrival_pct.toFixed(0)}%` : '--'; break;
+    case 'effective_itl_tail_ratio': val = lt.effective_itl_tail_ratio != null ? `${lt.effective_itl_tail_ratio_estimated ? '~' : ''}${displayValue('effective_itl_tail_ratio', lt.effective_itl_tail_ratio).toFixed(1)}\u00d7` : '--'; break;
+    case 'chunk_token_ratio': val = lt.chunk_token_ratio != null ? `${displayValue('chunk_token_ratio', lt.chunk_token_ratio).toFixed(1)}\u00d7` : '--'; break;
+    case 'chunk_token_cv': val = lt.chunk_token_cv != null ? displayValue('chunk_token_cv', lt.chunk_token_cv).toFixed(2) : '--'; break;
+    case 'burst_arrival_pct': val = lt.burst_arrival_pct != null ? `${displayValue('burst_arrival_pct', lt.burst_arrival_pct).toFixed(1)}%` : '--'; break;
     default: val = '--';
   }
   return `${label}: ${esc(val)}`;
@@ -574,9 +639,72 @@ export function recordErrorText(h) {
   return parts.join(' \u2014 ');
 }
 
-const _LABEL_COLORS = { tps: '#22d3ee', ttft: '#a78bfa', uptime: '#fb923c', tails: '#f472b6', batching: '#2dd4bf' };
+// ── Empty-data wording ─────────────────────────────────────────────────────
+// One owner for "why is this surface empty". Every fact it needs is already
+// shipped: `data_start_epoch` says retained rows exist, `archived` says the
+// model is no longer tested, and the request lifecycle says whether an answer
+// arrived at all. The client cannot tell "never tested" from "every row was
+// pruned" (both leave `data_start_epoch` null), so that sentence is true for
+// both, and a failed fetch is never reported as "no data".
+export const NO_RECORDS_TEXT = 'No test records are stored for this model.';
 
-export function metricCellHTML({ label, tipKey, colorVar, valueCls, valueHTML, id, mode = 'card', extra = '', wrapperCls: wrapperOverride = '' }) {
+const EMPTY_CHART_TEXT = {
+  archivedNoRows: 'Archived \u2014 no test records are stored',
+  archivedRows: 'Archived \u2014 recorded history is in the detail view',
+  noData: 'No data yet',
+  window: 'No data in this window',
+  tooFew: 'Not enough samples to plot',
+  noSeries: 'No benchmark data to plot',
+  failed: 'Could not load this chart',
+};
+
+function _emptyChartKind({ failed = false, archived = false, hasData = false, windowEmpty = false, tooFew = false } = {}) {
+  if (failed) return 'failed';
+  if (archived) return hasData ? 'archivedRows' : 'archivedNoRows';
+  // One bucket is data, not a gap: a single position cannot draw a line, but
+  // "No data yet" would contradict the metric tile rendered from that test.
+  if (tooFew) return 'tooFew';
+  if (!hasData) return 'noData';
+  if (windowEmpty) return 'window';
+  // Rows exist but none of them is a benchmark sample (for example a
+  // health-only model), so this is not a window gap and not "yet".
+  return 'noSeries';
+}
+
+export function emptyChartText(facts = {}) {
+  return EMPTY_CHART_TEXT[_emptyChartKind(facts)];
+}
+
+// The placeholder's data-state is the explicit contract between a caller that
+// knows a richer fact and initChart(): one bucket may replace only `auto`/unset,
+// never an archive/failure/window/no-series explanation.
+export function emptyChartState(facts = {}) {
+  const kind = _emptyChartKind(facts);
+  if (kind === 'failed') return 'failed';
+  if (kind === 'archivedRows' || kind === 'archivedNoRows') return 'archived';
+  if (kind === 'window') return 'window';
+  if (kind === 'tooFew') return 'tooFew';
+  if (kind === 'noSeries') return 'noSeries';
+  return 'auto';
+}
+
+// ── Registry-state wording ─────────────────────────────────────────────────
+// The fleet summary and the filter's empty state describe the same registry, so
+// they print the same sentences from this one owner. "No models configured" is
+// reserved for a registry that really is empty; a registry with no results yet
+// says so, and a failed load never borrows the configuration advice.
+export const REGISTRY_COPY = {
+  none: 'No models configured',
+  noneBody: 'Add a provider and its models to config/models.yaml; the server applies the file automatically.',
+  noResults: (n) => `${n} ${n === 1 ? 'model' : 'models'} \u00b7 no results yet`,
+  loading: 'Loading models\u2026',
+  failedTitle: "Can't reach the server",
+  failedBody: 'Retrying automatically\u2026',
+  retry: 'Retry now',
+  reload: 'Reload page',
+};
+
+export function metricCellHTML({ label, tipKey, colorVar, valueCls, valueHTML, id, metric = '', rawValue = null, mode = 'card', extra = '', wrapperCls: wrapperOverride = '' }) {
   const isCard = mode === 'card';
   // A metric tile is a readout row: a label may wrap at narrow track widths,
   // but its value must stay on the same baseline as its siblings. Both modes
@@ -588,14 +716,25 @@ export function metricCellHTML({ label, tipKey, colorVar, valueCls, valueHTML, i
   const valSizeCls = 'text-base';
   const labelSpacing = 'mb-0.5';
   const labelCls = `text-[10px] uppercase tracking-wider ${labelSpacing} tip-label`;
-  const colorStyle = colorVar ? `style="color:var(--chart-label-cc-${colorVar}, ${_LABEL_COLORS[colorVar] || ''})"` : '';
+  // The inline color is a var with no JS copy of the value: tokens.css is the
+  // only owner, and a fallback here would be a second, silently stale palette.
+  const colorStyle = colorVar ? `style="color:var(--chart-label-cc-${colorVar})"` : '';
   const idAttr = id ? ` id="${id}"` : '';
-  // A metric tile is a readout, not a control. Its tooltip stays available to
-  // pointer users, but the card's name button is the single keyboard stop and
-  // carries the same facts in its accessible description.
-  return `<div class="${wrapperCls}" data-tip="${tipKey}">
+  const tier = metric ? tierWord(metric, rawValue) : '';
+  const meter = metric ? _tierMeterHTML(metric, rawValue) : '';
+  // A metric without a tier (network jitter) still gets a name when it is a
+  // focusable group; only the tier clause is optional.
+  const aria = metric
+    ? ` aria-label="${esc(label)} ${esc(plainText(valueHTML))}${tier ? `, ${esc(tier)}` : ''}"`
+    : '';
+  // Card tiles are readouts, not controls: the card's name button is the single
+  // keyboard stop and its description carries the same facts. The modal grid is
+  // the keyboard path to a single measurement, so its cells are focusable and
+  // the shared `focusin` handler shows the tier-scale tooltip on focus.
+  const focus = isCard ? '' : ' role="group" tabindex="0"';
+  return `<div class="${wrapperCls}" data-tip="${tipKey}"${focus}${aria}>
     <div class="${labelCls}" ${colorStyle}>${label}${extra}</div>
-    <div${idAttr} class="${valSizeCls} font-bold ${valueCls}">${valueHTML}</div>
+    <div${idAttr} class="${valSizeCls} font-bold ${valueCls}">${valueHTML}${meter}</div>
   </div>`;
 }
 

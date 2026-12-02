@@ -44,12 +44,14 @@ globalThis.getComputedStyle = () => ({ getPropertyValue: () => '#123456' });
 const { state } = await import('../../frontend/js/state.js');
 const {
   normalizeCardValue, cardZoneBounds, cardZonesPlugin, CARD_NORM_PAD, CARD_NORM_SPAN,
-  _SCORE_THRESHOLDS, cardZoneLabel, ZONE_BANDS_FALLBACK_LABEL, dayBoundaryPlugin,
+  _SCORE_THRESHOLDS, dayBoundaryPlugin,
 } = await import('../../frontend/js/chart-plugins.js');
 const {
-  normalizeCardSeries, _buildDatasets, _transformModalBuckets, formatTooltipItem, _calculateBuckets,
-  chartOptions,
+  normalizeCardSeries, _buildDatasets, formatTooltipItem, chartOptions, chartAriaLabel,
 } = await import('../../frontend/js/chart-helpers.js');
+const {
+  _transformModalBuckets, _calculateBuckets,
+} = await import('../../frontend/js/chart-scale.js');
 const { recolorChartDatasets } = await import('../../frontend/js/chart-palette.js');
 const {
   trendDelta, fmtScore, fmtScoreValue, fmtMsCompact, fmtMsCompactPlain, fmtLatency, fmtTTFT,
@@ -757,17 +759,30 @@ test('no tier schema means no score bands and no fallback colours', () => {
   }
 });
 
-test('card bands name the primary metric on the canvas', () => {
-  assert.equal(cardZoneLabel('speed'), 'TPS tier bands');
-  assert.equal(cardZoneLabel('consistency'), 'P99 ITL (raw) tier bands');
-  assert.equal(cardZoneLabel('health'), 'TTFT tier bands');
-  assert.equal(cardZoneLabel('scores'), 'Scores tier bands');
-  assert.equal(cardZoneLabel('unknown'), ZONE_BANDS_FALLBACK_LABEL);
-  assert.equal(ZONE_BANDS_FALLBACK_LABEL, 'Tier bands');
-
+test('card zone plugin never names the canvas', () => {
+  // The canvas name is chart.js's job: a data-bearing summary of every plotted
+  // series. This plugin draws card-only background bands, so it must not name
+  // the canvas — it used to label every modal chart "TPS tier bands", including
+  // the speed view that plots TPS and TTFT.
   const { chart } = paintCardBands('speed', 'tps', [60, 45]);
-  assert.equal(chart.canvas.attrs['aria-label'], 'TPS tier bands');
-  assert.equal(chart.canvas.attrs.title, 'TPS tier bands');
+  assert.equal(chart.canvas.attrs['aria-label'], undefined);
+  assert.equal(chart.canvas.attrs.title, undefined);
+});
+
+test('chartAriaLabel names every plotted series from transformed buckets', () => {
+  const buckets = _transformModalBuckets([
+    { ts: 1000, count: 2, tps: 100, ttft_ms: 200 },
+    { ts: 2000, count: 3, tps: 120, ttft_ms: 180 },
+  ]);
+  const speed = chartAriaLabel(buckets, 'speed', true);
+  assert.match(speed, /Speed chart/);
+  assert.match(speed, /2 buckets, .*?, 5 tests\./);
+  assert.match(speed, /TPS median 110(\.0)? t\/s/);
+  assert.match(speed, /TTFT median 190(\.0)? ms/);
+  assert.doesNotMatch(speed, /undefined|null|NaN/);
+  // Transformed rows carry `_ts`, not `ts`; the name must still find the rows.
+  assert.match(speed, /2 buckets/);
+  assert.equal(chartAriaLabel([], 'speed', true), '');
 });
 
 test('trendDelta: every unit keeps a real nonzero change visible', () => {
@@ -994,9 +1009,9 @@ test('health dataset tooltip reads the ttft bucket field', () => {
 // ── The bucket bound and the metric-shape comment name no dead symbol ──────
 
 test('bucket helpers describe the shipped shape, not a deleted server limit', () => {
-  const src = readFileSync(join(fileURLToPath(new URL('../../frontend/js/', import.meta.url)), 'chart-helpers.js'), 'utf8');
-  assert.ok(!/_MAX_BUCKETS/.test(src), 'chart-helpers still cites the deleted routes._MAX_BUCKETS');
-  assert.ok(!/routes\.py/.test(src), 'chart-helpers names a backend module it cannot see');
+  const src = readFileSync(join(fileURLToPath(new URL('../../frontend/js/', import.meta.url)), 'chart-scale.js'), 'utf8');
+  assert.ok(!/_MAX_BUCKETS/.test(src), 'chart-scale still cites the deleted routes._MAX_BUCKETS');
+  assert.ok(!/routes\.py/.test(src), 'chart-scale names a backend module it cannot see');
   assert.ok(!/\bp10\b|\bp90\b/.test(src), 'the bucket-shape comment still says p10/p90');
   assert.ok(/band_low/.test(src) && /band_high/.test(src), 'the shipped band fields are not documented');
 });

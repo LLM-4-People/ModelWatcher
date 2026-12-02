@@ -12,7 +12,7 @@ Live instance: <https://stats.ai4fun.dev>
 
 - [Features](#features) - What ModelWatcher does
 - [Tech stack](#tech-stack) - Backend, frontend, database, real-time
-- [Quick start (Docker compose)](#quick-start-docker-compose) - 3-step setup
+- [Quick start (Docker compose)](#quick-start-docker-compose) - 6-step setup
 - [Configuration](#configuration) - Three YAML config files
 - [API](#api) - 16 REST endpoints, Swagger UI, ReDoc
 - [Architecture](#architecture) - System design overview
@@ -26,13 +26,15 @@ Live instance: <https://stats.ai4fun.dev>
 
 - **Benchmarks** - Long streaming tests measuring TTFT, TPS, inter-token latency (ITL), stall/hiccup detection, batching, and tail latency
 - **Health checks** - Lightweight requests verifying endpoint reachability and measuring TTFT only, running more frequently than benchmarks
-- **Audits** - Automated compliance test suites for evaluating model quality. Currently compatible with [SynBad](https://github.com/synthetic-lab/synbad); additional suite providers will be added in the future
+- **Audits** - Automated compliance test suites for evaluating model quality; the only registered runner is [SynBad](https://github.com/synthetic-lab/synbad). `audits.yaml` is suite-name-keyed and its schema is suite-agnostic, but a new name needs its own runner and readiness check in `backend/audit.py` before it will run
 - **Probes** - Capability detection tests for vision, tool use, structured output, cache support, and thinking/reasoning
 - **WebSocket live updates** - Push-based real-time updates with no polling required for active connections
 - **Push notifications** - Web Push API (VAPID) for offline and degraded alerts; webhook delivery with HMAC signing
 - **Tier system** - Configurable quality tiers (five shipped: Excellent / Good / OK / Bad / Critical) with per-metric thresholds and composite C/S/R scores
 - **Charts** - Chart.js time-scale charts with four views (speed, consistency, scores, health) and bucketed server-side aggregation
+- **Lossless cold storage** - History older than a configurable raw window folds into compressed, digest-verified chunks (one per model, test type, and period); the raw rows are removed in the same transaction, every history reader unions both tiers, and `metrics.retention_days: null` keeps live history forever
 - **Hot-reload** - Configuration changes (providers, intervals, thresholds) take effect without a server restart
+- **Zero-touch releases** - A green CI run for the exact commit builds and publishes the container image; the release job computes the version from the commit, publishes the tag, and moves `latest` only for a verified commit, so a host can follow the image without a manual pull
 - **PWA** - Installable progressive web app with background push notifications and service-worker-based auto-update. The service worker is push-only (no fetch handler), so it never caches page content
 
 ## Tech stack
@@ -114,7 +116,7 @@ Example files are provided (`*.example`). See [docs/CONFIGURATION.md](docs/CONFI
 - **ReDoc**: `/api/redoc`
 - **OpenAPI JSON**: `/api/openapi.json`
 
-See [docs/API.md](docs/API.md) for the full reference. All errors return a uniform `{"error": "message"}` format, including 422 validation errors and 404s.
+See [docs/API.md](docs/API.md) for the full reference. All errors return a uniform `{"error": "message"}` format, including 422 validation errors, 404s, and the generic 400 FastAPI returns for a body its own parser cannot decode.
 
 ## Architecture
 
@@ -155,6 +157,8 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for local setup, project structur
 
 **Quality** - The audit record, fix approach, and verification gate are in [docs/QUALITY.md](docs/QUALITY.md).
 
+**Product** - The operator this dashboard serves, what it is for, and its constraints are in [PRODUCT.md](PRODUCT.md).
+
 ## PWA and notifications
 
 ModelWatcher is an installable progressive web app (PWA):
@@ -175,3 +179,5 @@ See [SECURITY.md](SECURITY.md) for supported versions, vulnerability reporting, 
 ## License
 
 [MIT](LICENSE)
+
+Bundled third-party components keep their own licenses: Inter is OFL-1.1, and Chart.js, chartjs-adapter-date-fns, and date-fns are MIT. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

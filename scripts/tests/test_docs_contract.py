@@ -37,6 +37,9 @@ README = SCRIPTS / "README.md"
 COMPOSE_FILES = sorted(ROOT.glob("compose*.yaml"))
 
 SUITE_RE = re.compile(r"`(test_[A-Za-z0-9_]+\.py)`")
+# A documented suite is a *table row*: the row is the operational index, while
+# prose that happens to name the same file cannot stand in for it.
+SUITE_ROW_RE = re.compile(r"^\| `(test_[A-Za-z0-9_]+\.py)` \|", re.M)
 VALID_RESTART = re.compile(r"^(no|always|unless-stopped|on-failure(:\d+)?)$")
 
 
@@ -59,8 +62,14 @@ def _tracked_suites() -> set[str]:
     return {Path(line).name for line in result.stdout.splitlines() if line}
 
 
-def _documented_suites() -> set[str]:
-    return set(SUITE_RE.findall(_text(DEVELOPMENT)))
+def _named_suites(text: str | None = None) -> set[str]:
+    """Every suite name in the document, prose and table alike."""
+    return set(SUITE_RE.findall(_text(DEVELOPMENT) if text is None else text))
+
+
+def _documented_suites(text: str | None = None) -> set[str]:
+    """Suites that own a table row; a prose mention is not documentation."""
+    return set(SUITE_ROW_RE.findall(_text(DEVELOPMENT) if text is None else text))
 
 
 # --- DEVELOPMENT.md figures -------------------------------------------------
@@ -82,9 +91,36 @@ def test_every_tracked_suite_has_a_row_in_the_table():
     assert not missing, f"tracked suites missing from docs/DEVELOPMENT.md: {missing}"
 
 
+def test_deleting_any_suite_row_fails_even_when_prose_names_it():
+    """The row is load-bearing; a prose mention must not satisfy the gate.
+
+    Several suites are also named in the surrounding prose, so the pre-fix
+    whole-document matcher accepted deleting their row. This walks every real
+    row: removing it must remove the name from the documented set, and at least
+    one of those removals must leave the old matcher satisfied.
+    """
+    text = _text(DEVELOPMENT)
+    suites = sorted(_documented_suites(text))
+    assert suites, "DEVELOPMENT.md's suite table is empty; the gate is blind"
+    prose_accepted = []
+    for suite in suites:
+        row_prefix = f"| `{suite}` |"
+        kept = [line for line in text.splitlines() if not line.startswith(row_prefix)]
+        assert len(kept) == len(text.splitlines()) - 1, (
+            f"{suite} does not own exactly one full table row")
+        without_row = "\n".join(kept)
+        assert suite not in _documented_suites(without_row), (
+            f"deleting the {suite} row still satisfies the gate")
+        if suite in _named_suites(without_row):
+            prose_accepted.append(suite)
+    assert prose_accepted, (
+        "the control never exercised the prose loophole; no documented suite "
+        "is also named in prose, so it proves nothing about the old matcher")
+
+
 def test_no_documented_suite_is_missing_from_the_tree():
     """A stale row sends the reader to a file that no longer exists."""
-    ghosts = sorted(name for name in _documented_suites() if not (TESTS / name).is_file())
+    ghosts = sorted(name for name in _named_suites() if not (TESTS / name).is_file())
     assert not ghosts, f"docs/DEVELOPMENT.md names deleted suites: {ghosts}"
 
 
@@ -472,12 +508,56 @@ def test_archive_sequence_and_retention_reconcile_match_the_code():
     assert "model_key IS NOT NULL" in db.NOT_ARCHIVED_SQL
     assert "filters `model_key IS NOT NULL`" in architecture
     integrity = _text(TESTS / "test_db_integrity.py")
-    assert "VALUES (NULL, 1, 0)" in integrity and "delete_old_results(cutoff) == 1" in integrity
+    assert "VALUES (NULL, 1, 0)" in integrity
+    assert "delete_old_results(cutoff, db.cache_stamp()) == 1" in integrity
     assert "re-derives `model_state.first_ts_epoch`" in architecture
     assert "archived models are retained history" in architecture
 
     quality = _flat(QUALITY)
     assert "A manual archive" in quality and "next config reload" in quality
+
+
+def test_configuration_documents_the_two_ws_capacity_populations():
+    """`server.max_connections` is HTTP-only; the WS caps are final, not pending."""
+    configuration = _flat(CONFIGURATION)
+    assert "until the round-11" not in configuration
+    assert "websocket.max_connections_per_ip" in configuration
+    row = next(
+        line for line in _text(CONFIGURATION).splitlines()
+        if line.startswith("| `max_connections` |") and "HTTP" in line
+    )
+    assert "separate population" in row
+
+
+def test_durable_writer_executor_claim_matches_the_call_sites():
+    """The executor claim is the inverted one: every durable write uses it.
+
+    Result writes, audit/probe rows, retention purges, push subscriptions,
+    registry/archive config sync, metadata, trends, and storage maintenance all
+    submit through ``db.run_write`` onto the db-owned single-thread executor;
+    reads, CPU work, and network stay on the loop's default executor. The
+    mechanical half (no durable writer on ``asyncio.to_thread``, no coroutine
+    reaching a writer outside ``run_write``) lives in
+    ``test_durable_write_executor.py``.
+    """
+    from backend import db as db_mod
+
+    architecture = _flat(ARCHITECTURE)
+    assert "every durable write" in architecture.lower()
+    assert "db-owned single-thread executor" in architecture
+    assert "loop's default executor" in architecture
+    assert "result writes" not in architecture.lower()
+
+    run_write = inspect.getsource(db_mod.run_write)
+    assert "every durable writer" in run_write.lower()
+    assert "asyncio.to_thread" in run_write
+    assert "result writes" not in run_write.lower()
+    # One owner for the wrapper: no private alias survives the rename.
+    assert not hasattr(db_mod, "_await_write")
+
+    persist = inspect.getsource(db_mod._persist_record)
+    assert "run_write(" in persist
+    assert "asyncio.to_thread" not in persist
 
 
 def test_structure_ratchet_numbers_and_javascript_coverage_are_documented():
@@ -682,7 +762,7 @@ def test_verification_followup_owners_match_the_code():
         assert "_availability_pct" not in _flat(AGENTS)
 
     parity = _text(TESTS / "test_measurement_parity.py")
-    assert "_DISPLAY_HARNESS" in parity and '"node"' in parity and "displayValue" in parity
+    assert "_DISPLAY_HARNESS" in parity and "run_node_script" in parity and "displayValue" in parity
 
 
 def test_agents_briefing_matches_the_round_six_owners_when_present():

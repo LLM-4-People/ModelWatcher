@@ -455,6 +455,37 @@ def test_health_view_benchmark_ttft_respects_until(fresh_db):
         model_cache.pop(key, None)
 
 
+def test_health_view_publishes_no_card_window_scores_or_trends(fresh_db, monkeypatch):
+    """A range-scoped health response owned no range-scoped scores (round-12 L6).
+
+    The health branch never loads the benchmark records ``range_scores`` /
+    ``compute_trends`` need, yet it published ``cached_range_scores(entry)`` and
+    the entry's stored trend map - the card window's values, for a different
+    range. A modal health request whose ``since`` excludes that window must
+    publish the explicit "not computed for this view" pair.
+    """
+    reload_config()
+    key = "Chart::health-scores"
+    _install(key, [_record(900_000, tps=50.0, ttft=100.0)], first_ts=1.0)
+    model_cache[key]["trends"] = {
+        "consistency_score": {"direction": "improving", "change": 1.0,
+                              "unit": "score", "data_points": 8},
+    }
+    monkeypatch.setattr(stats_mod, "cached_range_scores",
+                        lambda _entry: {"consistency": 1.0, "speed": 2.0, "reliability": 3.0})
+    try:
+        db.insert_result(key, _record(1000, test_type="health", tps=None))
+        db.insert_result(key, _record(1200, test_type="health", tps=None))
+        db.commit()
+
+        body = build_chart_response(key, 1000, 2, "modal", "health", "health", 1200)
+
+        assert body["scores"] is None, body["scores"]
+        assert body["trends"] == {}, body["trends"]
+    finally:
+        model_cache.pop(key, None)
+
+
 # ── G: RAM and SQL aggregate on one absolute grid ───────────────────────────
 
 def test_ram_and_sql_share_one_absolute_grid(fresh_db):
@@ -1390,8 +1421,12 @@ def test_health_bucket_publishes_degraded_markers(fresh_db):
         mbucket = modal["buckets"][0]
         assert mbucket["degraded_count"] == 1
         assert mbucket["degraded_rate"] == 0.1
-        # R counts the degraded check in its quality term.
-        assert modal["scores"]["reliability"] == pytest.approx(97.5, abs=0.1)
+        # R counts the degraded check in its quality term. That value is the
+        # card-window badge's, not a range-scoped health response's (round-12
+        # L6: the health branch publishes neither scores nor trends).
+        assert cached_range_scores(model_cache[key])["reliability"] == pytest.approx(97.5, abs=0.1)
+        assert modal["scores"] is None, modal["scores"]
+        assert modal["trends"] == {}, modal["trends"]
     finally:
         model_cache.pop(key, None)
 

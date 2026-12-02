@@ -54,9 +54,17 @@ export const state = {
   probeEnabled: false,
   probeInterval: null,
   benchmarkInterval: null,
+  // Auto-archive cadence from /api/config. Null recheck means automatic
+  // resurrection is disabled; it is never replaced with a guessed default.
+  autoArchiveOfflineSeconds: null,
+  autoArchiveRecheckSeconds: null,
   colorThresholds: {},
   eventLabels: {},
   metricLabels: {},
+  // Server-owned status words (/api/config -> status_labels). Empty until the
+  // config lands; status.js falls back to the raw key, exactly like
+  // metricLabel().
+  statusLabels: {},
 
   _lastWsMsg: 0,
   _modelMap: {},
@@ -90,13 +98,28 @@ export const state = {
   _apiFailStreak: 0,
   _backendDown: false,
   providerSummaries: {},
+  // Providers whose summary came from the last `/api/metrics` payload. The
+  // server's counts are the authority for that header until the next payload;
+  // recalcCounts derives a summary only for a provider the server omitted (it
+  // drops a provider with no live models on purpose). See recalcCounts.
+  _serverProviderSummaries: new Set(),
   _chartColorsDirty: true,
   _counts: { online: 0, degraded: 0, error: 0, testing: 0 },
   fetchedProviders: new Set(),
   _providerDataAt: {},
   _modelCaps: null,
+  // The registry fetch's outcome, owned where the result is known (app.js):
+  // 'loading' until /api/providers settles, 'ready' when it answered (an empty
+  // object is a real answer), 'failed' when it returned nothing and no cache
+  // was rendered. The filter's empty state reads it so a failed load is never
+  // reported as an empty configuration.
+  registryLoad: 'loading',
 };
 
+// Module-load seed only: `theme.js::_readAllStyles()` overwrites every field from
+// the `--chart-cc-*` tokens before the first chart is built, and again on each
+// theme change. These values are the dark palette so an unstyled canvas is
+// still legible; tokens.css remains the single owner of the real colours.
 export const CC = { tps: '#06b6d4', ttft: '#8b5cf6', uptime: '#f97316', tails: '#ec4899', batching: '#14b8a6', scoreC: '#14b8a6', scoreS: '#3b82f6', scoreR: '#22c55e' };
 
 export const _NOTIF_OPTS = [
@@ -149,6 +172,91 @@ export function carryFullAuditResult(prevAudit, nextAudit) {
   return sameRun ? prevAudit : nextAudit;
 }
 
+// The archived card's current-status surface carries no degradation story.
+// Only the presentation group is removed: every retained numeric field stays on
+// `last_test`, because the modal's metric grid reads them. This is the client
+// half of the one archived-record projection (the server builder owns the
+// REST/broadcast record shape).
+const ARCHIVED_CARD_DROP = ['degraded', 'degraded_reason', 'critical_metrics'];
+
+function _archivedCardLastTest(lastTest) {
+  if (!lastTest || typeof lastTest !== 'object') return lastTest;
+  if (!ARCHIVED_CARD_DROP.some(k => k in lastTest)) return lastTest;
+  const projected = { ...lastTest };
+  for (const k of ARCHIVED_CARD_DROP) delete projected[k];
+  return projected;
+}
+
+// The server's provider summary excludes an archived model
+// (`backend/stats.py::compute_provider_summaries` skips `_archived_model_keys`).
+// The `archive` WS event and the `/api/providers` apply are the two paths that
+// learn about an archive with no replacement summary attached, and the 30 s
+// metrics poll is skipped while the socket is live, so without this the header
+// kept counting the archived model until an unrelated full payload.
+//
+// Call this BEFORE applyArchivedProjection(): the removed model's own last
+// status is exactly what the server summed, so the status bucket and the total
+// come out exact. An UNARCHIVE is the same fact in the other direction: the
+// server's total counts every live model, so it gains one, while no status
+// bucket moves (an archived model, and the model just unarchived until the
+// metrics refresh lands, is in none of online/degraded/error — exactly what
+// compute_provider_summaries sums). The score/trend medians are not recomputable
+// from one model entering or leaving, so they are dropped for the caller's
+// targeted refresh to restore — absent beats numbers the server no longer
+// publishes. An all-archived provider is left to recalcCounts()'s zero
+// projection, which is what the server would send next.
+export function reconcileArchivedSummaries(models) {
+  const providers = new Set();
+  for (const [key, source] of Object.entries(models || {})) {
+    const m = state.metrics[key];
+    if (!m) continue;
+    const provider = state._modelMap[key]?.provider;
+    if (!provider) continue;
+    const ps = state.providerSummaries[provider];
+    if (!ps) continue;
+    const archived = source !== false;
+    // The one transition guard: a repeat event for a model already in the target
+    // state must not move the numbers twice.
+    if (archived === !!m.archived) continue;
+    const counts = ps.counts;
+    if (archived) {
+      if (counts) {
+        const status = m.status;
+        if (status === 'online' || status === 'degraded' || status === 'error') {
+          counts[status] = Math.max(0, (counts[status] || 0) - 1);
+        }
+        if (m.testing && m.testing_type !== 'health') counts.testing = Math.max(0, (counts.testing || 0) - 1);
+      }
+      if (typeof ps.total === 'number') ps.total = Math.max(0, ps.total - 1);
+    } else if (typeof ps.total === 'number') {
+      ps.total += 1;
+    }
+    delete ps.scores;
+    delete ps.trends;
+    delete ps.since_ts;
+    providers.add(provider);
+  }
+  return [...providers];
+}
+
+// The registry is the owner of the archived flag, and a manual archive reaches
+// the page through `/api/providers` (`config_updated` -> refreshModelList) with
+// no `archive` event and no replacement summary. Project a changed flag exactly
+// like the socket event does, so the archived card and its provider header are
+// truthful before (and even if) the metrics refresh lands. Only a changed flag
+// is projected: an unchanged registry must not rewrite live metrics.
+export function adoptRegistryArchives() {
+  const projection = {};
+  for (const m of state.models) {
+    const live = state.metrics[m.id];
+    if (!live || !!m.archived === !!live.archived) continue;
+    projection[m.id] = m.archived ? (m.archived_by ?? true) : false;
+  }
+  if (!Object.keys(projection).length) return [];
+  reconcileArchivedSummaries(projection);
+  return applyArchivedProjection(projection);
+}
+
 // One archived projection, two owners. `/api/metrics` already answers
 // `status:"unknown"` for an archived model, but the `archive` WS event, an
 // archived `result`/`result_batch`, and the 5-minute bucket refresh carry no
@@ -168,7 +276,10 @@ export function applyArchivedProjection(models) {
     if (m) {
       if (archived) {
         m.archived = true;
-        if (by) m.archived_by = by; else delete m.archived_by;
+        // A source-less `true` keeps whatever source the page already knows;
+        // only an explicit string rewrites it. A falsy value used to delete it,
+        // which erased the Auto/Manual badge tooltip on a late envelope.
+        if (by) m.archived_by = by;
         // Same current-status projection the server publishes: an archived
         // model has no live status and no degradation metadata.
         m.status = 'unknown';
@@ -178,6 +289,17 @@ export function applyArchivedProjection(models) {
         delete m.degraded_since;
         delete m.tps_degraded_since;
         delete m.ttft_degraded_since;
+        if (m.last_test) m.last_test = _archivedCardLastTest(m.last_test);
+        // The canonical builder withholds card_buckets for an archived model;
+        // an injection from an older filtered response must not outlive this
+        // projection (the archived card draws no series by rule).
+        delete m.card_buckets;
+        // The off-card status surfaces (`_statusMessage` reads these) belong to
+        // the same current-status projection: a retained health error or retry
+        // progress must not be announced on a history card.
+        delete m.health_error;
+        delete m.retry_attempt;
+        delete m.retry_total;
       } else {
         delete m.archived;
         delete m.archived_by;
@@ -187,7 +309,7 @@ export function applyArchivedProjection(models) {
     if (entry) {
       if (archived) {
         entry.archived = true;
-        if (by) entry.archived_by = by; else delete entry.archived_by;
+        if (by) entry.archived_by = by;
       } else {
         delete entry.archived;
         delete entry.archived_by;
@@ -198,6 +320,25 @@ export function applyArchivedProjection(models) {
   recalcCounts();
   return keys;
 }
+
+// ── Which side owns which per-model key ────────────────────────────────────
+// A `/api/metrics` collection entry is the SERVER's full projection for a model
+// (`backend/stats.py::build_summary_response`), so every server-owned key is
+// replaced by the incoming entry — and a server-owned key the entry omits is
+// cleared, because the server omits a nullable field when it is empty.
+// `_EPHEMERAL` (utils.js) is the other side and is carried across: retry
+// markers, testing flags, the probe/audit slots and the success slot are client
+// mirrors the poll never ships, so a poll cannot prove they ended (it is not
+// ordered against the socket: a snapshot built before a retry began can arrive
+// after it). Locally derived keys (`archived`/`archived_by`, `card_buckets`) are
+// projected below/above and never cleared here.
+//
+// These five are the keys the server ships only when non-None, so an additive
+// merge could never clear them: a health check that failed and later succeeded
+// kept printing its error, with the failed check's timestamp, until a reload.
+const _SERVER_OMITTED_KEYS = [
+  'health_error', 'degraded_source', 'degraded_since', 'tps_degraded_since', 'ttft_degraded_since',
+];
 
 // An entry's measurements come from one server generation. `last_benchmark_epoch`,
 // `health_ts_epoch`, and `last_success_epoch` are the timestamps of the newest
@@ -216,12 +357,31 @@ function _entryFreshness(entry) {
   return newest;
 }
 
-export function setMetrics(metrics) {
+// `scope` is a property of the REQUEST, never of the payload: 'full' when the
+// fetch asked for every provider (`api.requestedMetricsScope` owns that answer),
+// 'partial' for the lazy provider render and "expand all". The distinction is
+// what the ownership set may prune. Inferring it from the body was the defect:
+// a routine single-provider answer demoted every other provider to "not
+// server-owned", and `recalcCounts()` then rebuilt that header from a cached
+// registry that may be older than the last full payload (a retired model
+// inflated `total`).
+export function setMetrics(metrics, scope = 'full') {
   if (!metrics) return;
   const ps = metrics.providers;
   if (ps) {
     delete metrics.providers;
     Object.assign(state.providerSummaries, ps);
+    // The payload carries the server's own per-provider counts. They outrank a
+    // registry-derived recompute: the cached registry the page is still showing
+    // may be older than the poll that just answered, and a retired model would
+    // then inflate `total` against the server's own number. A partial answer can
+    // only add ownership; it may never withdraw a provider it did not cover.
+    const names = Object.keys(ps);
+    if (scope === 'partial') {
+      for (const name of names) state._serverProviderSummaries.add(name);
+    } else {
+      state._serverProviderSummaries = new Set(names);
+    }
   }
   // Keys whose incoming snapshot is older than what is already displayed. Their
   // measurements stay untouched; only the server-owned archive flag may be
@@ -239,13 +399,21 @@ export function setMetrics(metrics) {
           stale.add(k);
           continue;
         }
+        for (const s of _SERVER_OMITTED_KEYS) {
+          if (incoming[s] === undefined) delete prev[s];
+        }
         for (const e of _EPHEMERAL) {
           if (prev[e] !== undefined && incoming[e] === undefined) incoming[e] = prev[e];
         }
         if (incoming.last_audit_result !== undefined) {
           incoming.last_audit_result = carryFullAuditResult(prev.last_audit_result, incoming.last_audit_result);
         }
-        if (prev.card_buckets !== undefined && incoming.card_buckets === undefined) incoming.card_buckets = prev.card_buckets;
+        // A live entry that raced a rebuild may arrive without its sparkline
+        // payload; an archived entry's canonical projection omits it on
+        // purpose, so never resurrect it there.
+        if (prev.card_buckets !== undefined && incoming.card_buckets === undefined && !incoming.archived) {
+          incoming.card_buckets = prev.card_buckets;
+        }
       }
     }
     for (const k of Object.keys(metrics)) {
@@ -289,7 +457,9 @@ function countByStatus(entries, metrics) {
 export function recalcCounts() {
   // The registry is the only owner of which models exist. A metrics key with no
   // registry entry would otherwise inflate nothing in the loop below while still
-  // surviving in `state.metrics` (and any future consumer).
+  // surviving in `state.metrics` (and any future consumer). Membership therefore
+  // changes only through a registry apply (`applyProvidersData`, which runs only
+  // for data that actually arrived), never through a failed fetch or a poll.
   const known = new Set(state.models.map(e => e.id));
   for (const k of Object.keys(state.metrics)) {
     if (!known.has(k)) delete state.metrics[k];
@@ -303,14 +473,22 @@ export function recalcCounts() {
       // Every registry entry for this provider is archived: there are no live
       // models, so the header must say so instead of keeping the last live
       // counts (the server omits the provider from its payload for the same
-      // reason, and a runtime archive never produces a refetch).
+      // reason, and a runtime archive never produces a refetch). This holds for
+      // a server-sent summary too: a runtime archive is newer than that payload,
+      // and the projection below is what the server would send next.
       ps.counts = { online: 0, degraded: 0, error: 0, testing: 0 };
       ps.total = 0;
       delete ps.scores;
       delete ps.trends;
       delete ps.since_ts;
+      state._serverProviderSummaries.delete(provider);
       continue;
     }
+    // A summary the server sent is never recomputed from the local registry:
+    // that is how a stale registry overwrote the counts the page had just
+    // received. A provider the server omitted has no `ps` at all until the
+    // derivation below fills it (or the registry apply creates one).
+    if (state._serverProviderSummaries.has(provider)) continue;
     const counted = countByStatus(entries, state.metrics);
     const hasData = entries.some(e => state.metrics[e.id]?.status);
     if (hasData) { ps.counts = counted; ps.total = entries.length; }
@@ -318,6 +496,10 @@ export function recalcCounts() {
 }
 
 export function adjustCount(modelId, prevStatus, nextStatus, prevTesting, nextTesting) {
+  // The incremental mirror for a socket-delivered transition. It applies a delta
+  // to whatever the header currently shows (server-sent or derived), because a
+  // live status change is newer than the payload the summary came from; it never
+  // recomputes a total from the registry (recalcCounts owns that rule).
   const c = state._counts;
   if (prevStatus !== nextStatus) {
     if (prevStatus === 'online') c.online = Math.max(0, c.online - 1);
@@ -357,6 +539,7 @@ export function applyConfig(cfg) {
   if (cfg.color_thresholds) state.colorThresholds = cfg.color_thresholds;
   if (cfg.event_labels) state.eventLabels = cfg.event_labels;
   if (cfg.metric_labels) state.metricLabels = cfg.metric_labels;
+  if (cfg.status_labels) state.statusLabels = cfg.status_labels;
 
   if (cfg.benchmark_interval_seconds != null) state.benchmarkInterval = cfg.benchmark_interval_seconds;
   if (cfg.health_interval_seconds != null) state.healthInterval = cfg.health_interval_seconds;
@@ -365,6 +548,12 @@ export function applyConfig(cfg) {
   if (cfg.audit_interval_seconds != null) state.auditInterval = cfg.audit_interval_seconds;
   if (cfg.probe_enabled != null) state.probeEnabled = cfg.probe_enabled;
   if (cfg.probe_interval_seconds != null) state.probeInterval = cfg.probe_interval_seconds;
+  if ('auto_archive_offline_seconds' in cfg) {
+    state.autoArchiveOfflineSeconds = cfg.auto_archive_offline_seconds ?? null;
+  }
+  if ('auto_archive_recheck_seconds' in cfg) {
+    state.autoArchiveRecheckSeconds = cfg.auto_archive_recheck_seconds ?? null;
+  }
   if (cfg.time_ranges) state.timeRanges = cfg.time_ranges;
   if (cfg.time_range_defaults) state.timeRangeDefaults = cfg.time_range_defaults;
   if (cfg.audit_suites) state.auditSuites = cfg.audit_suites;

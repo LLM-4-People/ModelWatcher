@@ -2,13 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="description" content="__APP_DESCRIPTION__">
 <title>__APP_NAME__</title>
 <link rel="icon" type="image/png" sizes="32x32" href="__STATIC_PREFIX__/icon-32.png">
 <link rel="icon" type="image/png" sizes="192x192" href="__STATIC_PREFIX__/icon-192.png">
 <link rel="manifest" href="__STATIC_PREFIX__/manifest.json">
-<link rel="apple-touch-icon" href="__STATIC_PREFIX__/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="__STATIC_PREFIX__/apple-touch-icon-180.png">
 <meta name="theme-color" content="#0c1220">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -21,7 +21,7 @@
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="__APP_NAME__ neon eye with a radar-dial iris, above the tagline Live stats and benchmarks for AI models">
+<meta property="og:image:alt" content="__APP_NAME__ neon eye with a radar-dial iris, above the tagline Live stats &amp; benchmarks for AI models">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="__APP_NAME__">
 <meta name="twitter:description" content="__APP_DESCRIPTION__">
@@ -40,6 +40,36 @@
      module reads the property instead of restating the number. */
   :root { --bp-sm: 640px; --date-popover-w: 268px; }
   body { font-variant-numeric: tabular-nums; }
+  /* The manifest asks for a black-translucent status bar, so an installed iOS
+     window lays the page out under the status bar and the home indicator. With
+     viewport-fit=cover the env() values are the real insets; wherever the
+     browser already reserves the space they are 0, so an ordinary tab keeps its
+     geometry. max() preserves the utility padding the bars already carry. */
+  header.float-bar {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+  footer.float-bar { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  #modal {
+    padding-top: max(0.25rem, env(safe-area-inset-top, 0px));
+    padding-right: max(0.25rem, env(safe-area-inset-right, 0px));
+    padding-bottom: max(0.25rem, env(safe-area-inset-bottom, 0px));
+    padding-left: max(0.25rem, env(safe-area-inset-left, 0px));
+  }
+  @media (min-width: 640px) {
+    #modal {
+      padding-top: max(1rem, env(safe-area-inset-top, 0px));
+      padding-right: max(1rem, env(safe-area-inset-right, 0px));
+      padding-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
+      padding-left: max(1rem, env(safe-area-inset-left, 0px));
+    }
+  }
+  @media (max-width: 639px) {
+    /* The compact notification panel is a bottom sheet: the home indicator must
+       not sit on its last control. */
+    #notif-panel { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  }
   /* Text that assistive tech must read but the layout must not show (labels
      that disambiguate a heading's parts, e.g. "model id"). */
   .visually-hidden {
@@ -84,7 +114,6 @@
     font-family: inherit; font-size: inherit; line-height: inherit;
     color: inherit; cursor: pointer; text-align: left; max-width: 100%;
   }
-  .card-open:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 4px; }
   .badge-chip { display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--color-border-default); font-size: 11px; font-weight: 500; white-space: nowrap; }
   .badge-archived { border-color: var(--color-surface-400); }
   .test-line { gap: 4px; font-variant-numeric: tabular-nums; }
@@ -93,13 +122,58 @@
   @media (max-width: 639px) { .badge-caps { font-size: 10px; padding: 2px 6px; } .test-line { font-size: 10px; padding: 2px 6px; gap: 3px; } .last-ok { display: none; } }
   .score-sep { width: 1px; align-self: stretch; margin: 2px 1px; background: var(--color-border-default); }
   .score-trend { display: inline-block; min-width: 0.7em; font-size: 11px; margin-left: 1px; text-align: center; }
-  .card-hover { box-shadow: var(--shadow-card); transition: transform .2s ease, box-shadow .2s ease; }
+  .card-hover { box-shadow: var(--shadow-card); transition: transform .15s ease, box-shadow .15s ease; }
   @media (hover: hover) { .card-hover:hover { transform: translateY(-2px); box-shadow: var(--shadow-card-hover); position: relative; z-index: 10; } .card-hover:active { transform: translateY(-1px) scale(.985); } }
   @media (hover: none) { .card-hover:active { transform: scale(.98); box-shadow: var(--shadow-card-hover); } }
 
    /* The generated mark ships its own rounded navy tile; no extra frame. */
    .app-logo { display: block; }
+   /* One wrapping meta line: the schedule and the fleet count share a row and
+      a visible separator, instead of the fleet count orphaning onto a third
+      line at 320. The separator exists only when the schedule has text. */
+   /* Compact: title/actions share the top row, the meta line spans the bar.
+     Desktop: the meta returns under the wordmark, beside the action column, so
+     the bar keeps its 56px content height instead of growing a third row. */
+  .float-bar-inner.header-bar { flex-direction: column; align-items: stretch; }
+  .header-main { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .header-meta { gap: 2px 8px; margin-top: 2px; }
+  @media (min-width: 640px) {
+    .float-bar-inner.header-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas: "title actions" "meta actions"; align-items: start; }
+    .header-main { display: contents; }
+    .header-main > div:first-child { grid-area: title; min-width: 0; }
+    .header-main > div:last-child { grid-area: actions; align-self: center; }
+    .header-meta { grid-area: meta; }
+  }
+   .header-meta-sep { display: none; }
+   #schedule-info:not(:empty) + .header-meta-sep { display: inline; }
+   .header-clock { flex: 0 0 auto; }
+   .footer-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+   /* Range rows wrap instead of clipping: the modal cannot scroll horizontally,
+      so a clipped pill could be focused while invisible (WCAG 2.4.7). */
+   .modal-range-row { flex-wrap: wrap; row-gap: 4px; }
+   /* Five-step severity cue: one filled bar per tier, inherited from the value
+      color, so the scale survives grayscale and protanopia. The count is the
+      signal; the hue is redundant. */
+   .tier-meter { display: inline-flex; align-items: center; gap: 1px; margin-left: 4px; vertical-align: middle; }
+   .tier-meter i { display: block; width: 2px; height: 7px; background: var(--color-border-default); }
+   .tier-meter i.on { background: currentColor; }
+   /* The sticky header must not cover the section the skip link targets. */
+   #provider-sections { scroll-margin-top: 6.5rem; }
+   /* The brand row can absorb the narrowest viewport's overflow. The <a> is the
+     flex item, not the <img>: preflight's img{max-width:100%} clamped the
+     bitmap to a shrunken link and h-8 kept its height, so the mark rendered
+     27.125x32 at 320px. Fix the mark's box and let the title shrink instead. */
+   #repo-link { flex: 0 0 auto; }
+   #repo-link + a { min-width: 0; }
+   #repo-link + a h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+  /* Card offscreen work. `auto 300px` is the measured card height (277-317 px
+     across 320-1440; the mean rounds to 300), used only as the placeholder
+     scroll estimate before a card has been rendered once; `auto` then remembers
+     the real size. The rule moved here from input.css so it applies without a
+     Tailwind rebuild (plain CSS in this inline block loads after the bundle). */
+  [id^="card-"] { contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 300px; }
   ::-webkit-scrollbar { width: 6px; }
   ::-webkit-scrollbar-track { background: var(--color-scrollbar-track); }
   ::-webkit-scrollbar-thumb { background: var(--color-scrollbar-thumb); border-radius: 4px; }
@@ -115,10 +189,11 @@
   [data-tip], [data-tip-id] { cursor: help; touch-action: manipulation; }
   button[data-tip], button[data-tip-id], a[data-tip], a[data-tip-id] { cursor: pointer; }
   /* One outside focus ring for every control that is not inside a clipped
-     track: tooltips, and every interactive control in the notification panel.
-     The UA `auto` ring is a 1 px near-black line that is invisible on the
-     panel's dark surface. The scrolling tier track keeps the shared inset rule
-     below because its `overflow-x: auto` would clip an outside ring. */
+     track: tooltips, the notification panel, the empty-state recovery actions.
+     Coverage is a property of the control, not of whether it happens to carry
+     data-tip. The scrolling tier track and the history scroll region keep the
+     shared inset rule because their `overflow: auto` would clip an outside
+     ring. */
   /* Skip link: first focusable in <body>, off-screen until focused. Tokens
      only - no new Tailwind utility that a stale compiled bundle would miss. */
   .skip-link {
@@ -128,11 +203,28 @@
     font-size: 13px; font-weight: 600; text-decoration: none;
   }
   .skip-link:focus { top: 8px; }
+  /* Text/control shapes with no base radius pair the ring with the documented
+     4 px micro radius. Declared before the outline rule so the outline rule is
+     the last :focus-visible declaration for these controls. */
+  .card-open:focus-visible, .acc-btn:focus-visible, #modal-close:focus-visible { border-radius: 4px; }
+  /* One outside focus ring for every control. The ring is deliberately not
+     scoped to tooltip attributes or a panel: coverage is a property of the
+     control, not of whether it happens to carry data-tip. The only exceptions
+     are the clipped <th> sort buttons below and the inset tier track. */
+  .card-open:focus-visible,
   [data-tip]:focus-visible, [data-tip-id]:focus-visible,
+  .cal-day:focus-visible, .cal-nav:focus-visible,
+  .help-tab:focus-visible, .help-close-btn:focus-visible,
+  .acc-btn:focus-visible, #modal-close:focus-visible,
+  .notif-close-btn:focus-visible,
+  .provider-link:focus-visible, .header-home-link:focus-visible, .skip-link:focus-visible,
+  .notif-empty-cta:focus-visible,
   #notif-panel :is(button, a, [role="button"]):not(.tier-seg-opt):focus-visible {
     outline: 2px solid var(--color-focus-ring);
     outline-offset: 2px;
   }
+  /* The tabpanel is a scroll region: an outside ring would be clipped. */
+  .help-tab-content:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; }
   [data-sort]:focus:not(:focus-visible) { outline: none; }
   [data-sort]:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; border-radius: 4px; }
   .sort-ind { font-size: 0.65em; opacity: 0.4; margin-left: 2px; letter-spacing: -0.05em; }
@@ -146,6 +238,11 @@
     background: var(--color-chart-tooltip-bg); border: 1px solid var(--color-chart-tooltip-border); border-radius: 8px;
     font-size: 12px; line-height: 1.5; color: var(--color-text-secondary);
     box-shadow: 0 8px 24px var(--color-panel-shadow);
+    /* Provider descriptions, ids and error strings have no break opportunities;
+       without this the glyphs paint outside the box (the viewport clamp moves
+       the box, it cannot pull overflowing text back in). Same rule the other
+       long-text surfaces use. */
+    overflow-wrap: anywhere;
     opacity: 0; transition: opacity .15s;
   }
   #help-tip.visible { opacity: 1; }
@@ -259,9 +356,11 @@
   @media (prefers-reduced-motion: reduce) {
     .provider-content { transition: none; }
     .provider-chevron { transition: none; }
+    .hist-day .day-chevron,
+    .day-sep-acc .day-chevron,
+    .filter-specs-chevron { transition: none; }
     .testing-pulse::after { animation: none; background: var(--color-status-testing); }
     .card-hover, .card-hover:hover { transition: none; transform: none; }
-    .date-range-popover, .chart-view-pill.range-changed { animation: none; }
     .ws-dot-pulse, .ws-dot-connecting { animation: none; }
     .fade-in { animation: none; }
     html.theme-transitioning,
@@ -315,8 +414,11 @@
   .hist-day-inner { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: transparent; padding: 0; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; text-align: left; cursor: pointer; }
   .hist-sort-btn { display: inline-flex; align-items: center; justify-content: center; gap: 2px; border: 0; background: none; padding: 0; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
   /* rounded.micro (4 px), the same focus-ring radius as [data-sort]; 3 px was
-     the only radius outside the documented 4/6/8/12/16/24/999 scale. */
-  .hist-sort-btn:focus-visible, .hist-day-inner:focus-visible, .day-sep-acc:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 4px; }
+     the only radius outside the documented 4/6/8/12/16/24/999 scale. The mobile
+     accordion rows and the day headers are full-width controls inside the same
+     scrolling region, so they take the shared inset ring too instead of
+     falling back to the engine's own. */
+  .hist-sort-btn:focus-visible, .hist-day-inner:focus-visible, .day-sep-acc:focus-visible, [data-acc-toggle]:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 4px; }
   .hist-day .day-label { flex: 1; }
   .hist-day .day-chevron { font-size: 11px; opacity: .5; transition: transform .15s; }
   .hist-day.day-collapsed .day-chevron { transform: rotate(90deg); }
@@ -339,6 +441,10 @@
 .modal-header-row { flex-shrink: 0; margin-bottom: 0; display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem 0 0.5rem 1rem; box-shadow: inset 0 -1px 0 var(--color-surface-500); }
 @media (min-width: 640px) { .modal-header-row { padding: 0.75rem 0 0.75rem 1.5rem; gap: 0.75rem; } #modal-decor.degraded-glow::before, #modal-decor.error-glow::before, #modal-decor.online-glow::before { border-radius: 12px; } #modal-decor.testing-pulse::after { border-radius: 16px; } }
 .modal-header-title { min-width: 0; flex: 1 1 0%; }
+/* The display name truncates like the model id line beneath it. The heading is
+   flex:1 1 0% with min-width:0 and #modal-panel clips overflow, so an over-long
+   name used to be cut mid-glyph under the badges, with no ellipsis. */
+.modal-title-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modal-header-right { display: flex; align-items: center; gap: 0.75rem; flex-shrink: 0; margin-left: auto; padding-right: 56px; }
 #modal-panel { position: relative; /* CSS owner for rounded.dialog; markup uses rounded-2xl. */ border-radius: 16px; }
 #modal-close { position: absolute; top: 4px; right: 4px; z-index: 10; }
@@ -385,6 +491,12 @@
   .drp-actions { display: flex; gap: 6px; justify-content: flex-end; }
   @media (max-width: 639px) {
     .date-range-popover { width: 100%; border-radius: 16px 16px 0 0; padding: 16px; animation: cal-in-mobile .2s ease-out; }
+  }
+  /* Declared after both base animation rules so equal specificity resolves in
+     favour of the reduce override. The early reduced-motion block cannot win
+     against a later base rule; this is the one owner for these two selectors. */
+  @media (prefers-reduced-motion: reduce) {
+    .date-range-popover, .chart-view-pill.range-changed { animation: none; }
   }
   .sm-only { display: none; }
   @media (min-width: 640px) { .sm-only { display: inline-flex; } }
@@ -590,10 +702,10 @@
   .notif-empty-title { font-size: 12px; font-weight: 600; color: var(--color-text-secondary); }
   .notif-empty-body { font-size: 12px; color: var(--color-text-faint); line-height: 1.5; max-width: 230px; }
   .notif-empty-cta {
-    margin-top: 12px; padding: 6px 16px; border-radius: 8px;
+    display: inline-block; margin-top: 12px; padding: 6px 16px; border-radius: 8px;
     background: var(--color-selected-bg); color: var(--color-selected-text);
     font-size: 12px; font-weight: 600; cursor: pointer; border: none;
-    transition: filter .15s;
+    text-decoration: none; transition: filter .15s;
   }
   .notif-empty-cta:hover { filter: brightness(.92); }
 
@@ -961,7 +1073,9 @@
     /* Segmented controls: horizontal scroll, larger touch targets */
     .filter-seg button { padding: 8px 12px; font-size: 12px; min-height: 36px; }
     /* Status options: pill chips with adequate touch area */
-    .filter-status-opts button { padding: 8px 14px; font-size: 13px; }
+    .filter-status-opts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 6px; }
+    .filter-status-opts button { padding: 6px 8px; font-size: 12px; justify-content: center; min-height: 36px; }
+    .filter-search { height: 36px; min-height: 36px; }
     /* Capability chips: larger touch targets */
     .filter-caps .notif-chip { padding: 8px 14px; font-size: 13px; }
     /* Filter groups: stack label above control for more width */
@@ -980,19 +1094,14 @@
 <a href="#provider-sections" class="skip-link">Skip to models</a>
 
 <header class="float-bar border-b border-border-default top-0">
-  <div class="float-bar-inner">
-    <div class="flex flex-col">
+  <div class="float-bar-inner header-bar">
+    <div class="header-main">
       <div class="flex items-center gap-3">
-        <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" id="repo-link" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" alt="" class="app-logo w-8 h-8 rounded-lg" width="32" height="32"></a>
-        <a href="/" class="no-underline"><h1 class="text-lg font-semibold tracking-tight">__APP_NAME__</h1></a>
-        <span id="ws-status" class="ml-2 inline-block w-2.5 h-2.5 rounded-full bg-warn-400" role="status" data-tip="ws_connecting" tabindex="0" aria-label="connecting"></span>
+        <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" id="repo-link" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" srcset="__STATIC_PREFIX__/icon-48.png 1x, __STATIC_PREFIX__/icon-192.png 2x" alt="" class="app-logo w-8 h-8 shrink-0" width="32" height="32"></a>
+        <a href="/" class="no-underline header-home-link"><h1 class="text-lg font-semibold tracking-tight">__APP_NAME__</h1></a>
+        <span id="ws-status" class="ml-2 inline-block w-2.5 h-2.5 rounded-full bg-warn-400" role="status" data-tip="ws_connecting" tabindex="0" aria-label="Connecting"><span id="ws-status-text" class="visually-hidden">Connecting</span></span>
       </div>
-      <div class="flex items-center gap-3 mt-0.5 flex-wrap">
-        <span id="schedule-info" class="inline-flex items-center gap-1 text-xs text-text-muted"></span>
-        <span id="fleet-summary" class="inline-flex items-center gap-1.5 text-xs text-text-muted" role="status" aria-live="polite"></span>
-      </div>
-    </div>
-    <div class="flex items-center gap-3">
+      <div class="flex items-center gap-3">
       <div class="flex items-center">
       <button id="theme-btn" class="header-icon-btn text-text-muted" data-tip="themeToggle" aria-label="Switch theme">
         <svg class="icon-sun" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
@@ -1010,12 +1119,21 @@
         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
       </button>
       </div>
-
+      </div>
+    </div>
+    <div class="flex items-center flex-wrap header-meta">
+      <span id="schedule-info" class="inline-flex items-center gap-1 text-xs text-text-muted"></span>
+      <span class="header-meta-sep text-text-faint" aria-hidden="true">&middot;</span>
+      <span id="fleet-summary" class="inline-flex items-center gap-1.5 text-xs text-text-muted" role="status" aria-live="polite"></span>
     </div>
   </div>
 </header>
 
 <div id="backend-status-live" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+<!-- The filter result is announced from here, not from #filter-count (inside a
+     footer that is hidden whenever no filter is active) or the visible empty
+     panel (revealed together with its text). -->
+<div id="filter-status-live" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="backend-down-banner" class="hidden bg-danger-700/20 border-b border-danger-700 text-center text-xs py-2" aria-hidden="true"></div>
 
 <main class="w-full px-0 sm:px-6 pr-1.5 pb-2 pt-2">
@@ -1076,24 +1194,35 @@
       <button type="button" id="filter-clear" class="filter-clear">Clear all</button>
     </div>
   </div>
-  <div id="provider-sections" tabindex="-1" role="region" aria-label="Models">
-     <div id="skeleton"></div>
+  <div id="provider-sections" tabindex="-1" role="region" aria-label="Models" aria-busy="true">
+    <div id="skeleton">
+      <span class="visually-hidden">Loading models&hellip;</span>
+      <div class="model-grid grid gap-2.5 pt-2 pl-2 pr-1.5" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))">
+        <div class="skeleton-card"></div>
+        <div class="skeleton-card"></div>
+        <div class="skeleton-card"></div>
+        <div class="skeleton-card"></div>
+        <div class="skeleton-card"></div>
+        <div class="skeleton-card"></div>
+      </div>
+    </div>
   </div>
-  <div id="filter-empty" class="text-center py-14" role="status" hidden>
-    <div class="text-sm font-semibold text-text-secondary">No models match these filters</div>
-    <div class="text-xs text-text-muted mt-1">Try clearing a filter or broadening your search.</div>
+  <div id="filter-empty" class="text-center py-14" hidden>
+    <div id="filter-empty-title" class="text-sm font-semibold text-text-secondary"></div>
+    <div id="filter-empty-body" class="text-xs text-text-muted mt-1"></div>
     <button type="button" id="filter-empty-clear" class="notif-empty-cta">Clear all filters</button>
+    <a id="filter-empty-reload" class="notif-empty-cta" href="" hidden>Reload page</a>
   </div>
 </main>
 
 <footer class="float-bar border-t border-border-default bottom-0">
   <div class="float-bar-inner justify-center text-center w-full">
-    <span class="text-xs text-text-faint">&copy; 2026 __APP_NAME__ &mdash; MIT License</span>
+    <span class="text-xs text-text-faint">&copy; __APP_NAME__ &mdash; <a href="https://github.com/LLM-4-People/ModelWatcher/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" class="footer-link">MIT License</a></span>
   </div>
 </footer>
 
 
-<div id="modal" class="fixed inset-0 bg-overlay-bg z-50 hidden items-center justify-center p-1 sm:p-4" role="dialog" aria-modal="true" aria-label="Model details">
+<div id="modal" class="fixed inset-0 bg-overlay-bg z-50 hidden items-center justify-center p-1 sm:p-4" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div id="modal-decor" class="max-w-4xl w-full relative rounded-2xl">
     <div id="modal-panel" class="bg-raised rounded-2xl flex flex-col overflow-hidden max-h-[90vh]">
       <div class="modal-header-row">

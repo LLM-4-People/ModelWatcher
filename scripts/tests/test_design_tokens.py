@@ -1651,3 +1651,211 @@ def test_mobile_calendar_rule_follows_the_base_rule() -> None:
     assert mobile.start() > base.start(), (
         "the compact .cal-day rule sits before the base rule and loses the cascade"
     )
+
+
+# ── Round 10 R4-2: reduced motion must win the cascade for every animation ──
+
+def test_reduced_motion_overrides_every_animated_selector() -> None:
+    """A reduce block declared before a base animation loses at equal specificity.
+
+    Generalized past the date popover and range pill: every selector that
+    declares an animation outside a reduce block must have a later reduce rule
+    naming that same selector with `animation: none`.
+    """
+    html = INDEX_PATH.read_text()
+    rules = list(_style_rules(html))
+
+    def tokens(selector: str) -> list[str]:
+        return [t.strip() for t in selector.split(",") if t.strip()]
+
+    reduce_rules = [
+        i for i, (context, _selector, _body) in enumerate(rules)
+        if any("prefers-reduced-motion" in c for c in context)
+    ]
+    missing: list[str] = []
+    for i, (context, selector, body) in enumerate(rules):
+        if "animation:" not in body or "animation: none" in body:
+            continue
+        if any("prefers-reduced-motion" in c for c in context):
+            continue
+        for token in tokens(selector):
+            covered = any(
+                j > i
+                and "animation: none" in rules[j][2]
+                and token in tokens(rules[j][1])
+                for j in reduce_rules
+            )
+            if not covered:
+                missing.append(token)
+    assert not missing, "reduce block precedes the base animation: " + ", ".join(sorted(set(missing)))
+
+    # The compact popover is its own base rule; the reduce override follows it.
+    compact = [
+        i for i, (context, selector, body) in enumerate(rules)
+        if ".date-range-popover" in tokens(selector)
+        and any("max-width: 639px" in c for c in context)
+        and "animation:" in body
+    ]
+    assert compact, "the compact date-popover animation rule is missing"
+    override = [
+        i for i, (context, selector, _body) in enumerate(rules)
+        if ".date-range-popover" in tokens(selector)
+        and any("prefers-reduced-motion" in c for c in context)
+    ]
+    assert override and min(override) > max(compact), (
+        "the compact date-popover animation is not followed by the reduce override"
+    )
+
+
+# ── Round 10 R4-3: one direct focus-visible rule per control family ─────────
+
+_REQUIRED_FOCUS_SELECTORS = (
+    ".card-open",
+    ".cal-day",
+    ".cal-nav",
+    ".help-tab",
+    ".help-close-btn",
+    ".help-tab-content",
+    ".acc-btn",
+    "#modal-close",
+    ".provider-link",
+    ".header-home-link",
+    ".skip-link",
+    "[data-sort]",
+    ".chart-view-pill",
+    ".provider-toggle",
+    ".provider-toggle-all",
+    ".hist-sort-btn",
+    ".hist-day-inner",
+    ".notif-toggle",
+    ".notif-close-btn",
+    ".notif-dropdown-item",
+    ".tier-seg-opt",
+    "#filter-bar button",
+    ".filter-status-opts button",
+    ".filter-specs-btn",
+    ".filter-clear",
+    ".filter-chip",
+    ".filter-score-tab",
+    ".filter-seg button",
+)
+
+
+def test_every_control_family_has_a_direct_focus_visible_rule() -> None:
+    """Coverage must not be incidental to a tooltip attribute or a panel."""
+
+    def tokens(selector: str) -> list[str]:
+        return [t.strip() for t in selector.split(",") if t.strip()]
+
+    rules = list(_style_rules(INDEX_PATH.read_text()))
+    missing: list[str] = []
+    for selector in _REQUIRED_FOCUS_SELECTORS:
+        wanted = f"{selector}:focus-visible"
+        bodies = [body for _context, sel, body in rules if wanted in tokens(sel)]
+        if not bodies:
+            missing.append(selector)
+            continue
+        if not any(re.search(r"outline:\s*2px solid var\(--color-focus-ring\)", b) for b in bodies):
+            missing.append(f"{selector} (no token outline)")
+            continue
+        offsets = [
+            int(m) for body in bodies
+            for m in re.findall(r"outline-offset:\s*(-?\d+)px", body)
+        ]
+        if not offsets or all(offset == 0 for offset in offsets):
+            missing.append(f"{selector} (no non-zero offset)")
+    assert not missing, "controls without a direct 2 px focus ring: " + ", ".join(missing)
+
+    # The search input is an input, not a button: it owns a token box-shadow
+    # ring instead of the outline rule, and that ring must stay token-based.
+    search = [body for _context, sel, body in rules if ".filter-search:focus" in tokens(sel)]
+    assert search and any("box-shadow:" in b and "var(--color-focus-ring)" in b for b in search), (
+        "the filter search input lost its token focus ring"
+    )
+
+
+# ── Round 11: chart typography/alternatives and color-only signals ───────────
+# The audit measured Helvetica on every canvas, 1x backing stores on retina,
+# axis text painted in the series hue (3.32-3.74:1), and a canvas named "TPS
+# tier bands" on a chart that plots two series. These contracts keep the
+# fixes at their owners instead of letting a later chart edit reintroduce them.
+
+JS_DIR = FRONTEND / "js"
+
+
+def _js(name: str) -> str:
+    return (JS_DIR / name).read_text(encoding="utf-8")
+
+
+def test_chart_axis_text_uses_the_text_safe_palette() -> None:
+    helpers = _js("chart-helpers.js")
+    assert "isConsistency ? cc.labelTails" in helpers and "isHealth ? cc.labelBatching" in helpers
+    assert "isScores ? cc.scoreS" in helpers and ": cc.labelTps" in helpers
+    assert "isConsistency ? cc.labelBatching : cc.labelTtft" in helpers
+    palette = _js("chart-palette.js")
+    for role in ("labelTps", "labelTtft", "labelTails", "labelBatching"):
+        assert f"'{role}'" in palette, f"theme repaint lost the {role} axis role"
+    theme = _js("theme.js")
+    for token in ("--chart-label-cc-tps", "--chart-label-cc-ttft",
+                  "--chart-label-cc-tails", "--chart-label-cc-batching"):
+        assert token in theme, f"theme snapshot does not read {token}"
+    # The text-safe tokens themselves are already contrast-gated above, so the
+    # axis cannot regress to the series hue without this failing first.
+    assert "cc.tps" not in helpers.split("const leftColor", 1)[1].split("const rightColor", 1)[0]
+
+
+def test_chart_defaults_follow_the_page_typography_and_theme() -> None:
+    chart = _js("chart.js")
+    assert "getComputedStyle(body).fontFamily" in chart
+    assert "Chart.defaults.font.family = family" in chart
+    assert "Chart.defaults.color = tick" in chart
+    assert "document.fonts.ready" in chart, "the webfont swap must re-apply canvas defaults"
+    assert "_applyChartDefaults();" in chart
+
+
+def test_charts_render_at_the_device_pixel_ratio() -> None:
+    helpers = _js("chart-helpers.js")
+    assert "devicePixelRatio: 1" not in helpers, (
+        "an explicit 1x ratio blurs every canvas on retina; let Chart.js use window.devicePixelRatio"
+    )
+
+
+def test_chart_canvas_has_a_data_bearing_alternative() -> None:
+    chart = _js("chart.js")
+    helpers = _js("chart-helpers.js")
+    plugins = _js("chart-plugins.js")
+    assert "export function chartAriaLabel" in helpers
+    assert "canvas.setAttribute('role', 'img')" in chart
+    assert "chartAriaLabel(buckets, view, full)" in chart
+    assert "setAttribute('aria-label', zoneLabel)" not in plugins, (
+        "the card-zone plugin must not name modal canvases"
+    )
+    assert "'TPS tier bands'" not in plugins
+
+
+def test_tier_severity_has_a_non_color_cue() -> None:
+    fmt = _js("format.js")
+    assert "export function tierWord" in fmt
+    assert "const steps = tierCount()" in fmt
+    assert 'class="tier-meter"' in fmt
+    assert "aria-label=\"${esc(label)} ${esc(plainText(valueHTML))}" in fmt
+    chevron = [body for _c, sel, body in _style_rules(INDEX_PATH.read_text()) if ".tier-meter i.on" in sel]
+    assert chevron and "background: currentColor" in chevron[0], (
+        "the filled meter step must inherit the value color"
+    )
+
+
+def test_no_raw_hex_palette_outside_the_documented_seed() -> None:
+    """tokens.css owns colours; the one JS exception is the chart seed.
+
+    `state.js::CC` is overwritten from `--chart-cc-*` before the first chart and
+    on every theme switch, so it is a bootstrap fallback, not a second palette.
+    """
+    allowed = re.compile(r"^export const CC = \{[^}]*\};$", re.M)
+    offenders = []
+    for path in sorted(JS_DIR.glob("*.js")):
+        text = path.read_text(encoding="utf-8")
+        if path.name == "state.js":
+            text = allowed.sub("", text)
+        offenders += [f"{path.name}: {m}" for m in re.findall(r"#[0-9a-fA-F]{6}\b", text)]
+    assert not offenders, "a raw colour literal leaked back into JS: " + ", ".join(offenders)

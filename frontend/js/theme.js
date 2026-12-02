@@ -38,6 +38,14 @@ function _readAllStyles() {
     scoreC: CC.scoreC,
     scoreS: CC.scoreS,
     scoreR: CC.scoreR,
+    // Axis text is a smaller type size than the series line, so it needs the
+    // text-safe variant of each series hue (the line only has to clear 3:1 as
+    // a non-text graphic; a 10px tick must clear 4.5:1). These are the same
+    // `--chart-label-cc-*` tokens metric tiles print their numbers in.
+    labelTps: v('--chart-label-cc-tps'),
+    labelTtft: v('--chart-label-cc-ttft'),
+    labelTails: v('--chart-label-cc-tails'),
+    labelBatching: v('--chart-label-cc-batching'),
     tick: v('--color-chart-tick'),
     legend: v('--color-chart-legend'),
     grid: v('--color-chart-grid'),
@@ -139,7 +147,7 @@ function applyTheme(batchCharts) {
   requestAnimationFrame(() => {
     const cc = _readAllStyles();
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = cc.baseColor || (dark ? '#0c1220' : '#f8fafc');
+    if (meta && cc.baseColor) meta.content = cc.baseColor;
     if (batchCharts) updateCharts(true);
   });
 }

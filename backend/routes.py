@@ -24,6 +24,7 @@ from backend.http_utils import (
     compute_etag,
     error_response,
     etag_response,
+    is_canonical_asset_path,
     orjson_response,
     short_hash,
 )
@@ -36,7 +37,6 @@ from backend.stats import (
     build_model_info_detail,
     build_model_info_summary,
     build_summary_response,
-    cached_card_buckets,
     lightweight_audit,
 )
 
@@ -47,7 +47,7 @@ _client_error_times: dict[str, list[float]] = {}
 # both spend the one per-IP lookup budget owned by http_utils.
 _metrics_rebuild_lock = asyncio.Lock()
 _model_info_rebuild_lock = asyncio.Lock()
-_config_cache: dict = {"raw": None, "etag": None, "expires": 0.0}
+_config_cache: dict = {"body": None, "expires": 0.0}  # body = (raw, etag), one pair
 # Filtered /api/metrics bodies, keyed by filter shape + cache version:
 # re-serialising on every poll (including 304s) cost ~5 ms.
 _FILTERED_METRICS_MAX = 8
@@ -65,16 +65,41 @@ def _observe_metrics_version(version: int) -> None:
         _filtered_metrics_version = version
 
 
-def _build_metrics_body(version: int) -> None:
+def _build_metrics_body(version: int) -> int:
     """Worker-thread rebuild: build the summary, publish its representations.
 
     Build, both serialisations, both ETag hashes, and the eagerly compressed
     stripped coding stay in this one ``asyncio.to_thread`` hop; re-entering the
     event loop between them was the cost A3-3 removed. ``http_cache`` owns the
-    representation work, so the full body's gzip coding is left lazy.
+    representation work, so the full body's gzip coding is left lazy. Returns
+    the generation it published: the caller must label the data with this value,
+    never with a version read after the ``await`` (a writer can invalidate
+    between the publication and the read).
     """
     data = build_summary_response(include_card_buckets=True)
     http_cache.rebuild_metrics_body(st.metrics_cache, data, version=version)
+    return version
+
+
+async def _metrics_generation() -> tuple[int, bool, bool]:
+    """Ensure the full metrics body is built; return its generation label.
+
+    Returns ``(version, dirty, rebuilt)``: the generation the cached data
+    belongs to, whether the cache was dirty when it was read, and whether this
+    call built it. The pair is one locked read, so a writer invalidating
+    between the fields cannot relabel a body that predates it.
+    """
+    version, dirty = http_cache.read_generation(st.metrics_cache)
+    if not dirty and st.metrics_cache.get("data") is not None:
+        return version, dirty, False
+    async with _metrics_rebuild_lock:
+        version, dirty = http_cache.read_generation(st.metrics_cache)
+        if dirty or st.metrics_cache.get("data") is None:
+            # Cache keys are owned by state.response_cache(); writers only
+            # populate them, never invent a parallel shape.
+            version = await asyncio.to_thread(_build_metrics_body, version)
+            return version, True, True
+        return version, dirty, False
 
 
 def _all_provider_names(data: dict) -> set[str]:
@@ -258,7 +283,13 @@ def serve_js(request: Request, path_suffix: str) -> Response:
 
     Cache key is (file_mtime, js_max_mtime), so any JS change invalidates every
     rewrite. ``etag_response`` owns the conditional GET and the 304 headers.
+    Only the canonical ``/frontend/js/<path>.js`` spelling is served:
+    ``_safe_frontend_file`` resolves ``//``/``.``/trailing-slash variants to the
+    same file, and each such URL would be a second cache entry for the same
+    rewritten body.
     """
+    if not is_canonical_asset_path("/" + path_suffix):
+        return error_response("Not Found", 404)
     f = _safe_frontend_file(
         path_suffix,
         required_root=st.FRONTEND_DIR / "js",
@@ -356,10 +387,16 @@ def _model_result_response(result):
 
 
 def _validate_model_key(model_key: str | None) -> JSONResponse | None:
-    """Validate a model_key query param. Returns error response or None if valid."""
-    if model_key is None:
-        return None
-    if not model_key or len(model_key) > st.MAX_MODEL_KEY_LEN:
+    """Reject an explicitly empty model key; returns an error response or None.
+
+    Length is not checked here. Every wrapper declares
+    ``Query(max_length=MAX_MODEL_KEY_LEN)``, so FastAPI answers an over-long
+    value with 422 before the handler runs; a second length branch in this
+    function was unreachable over HTTP. This function owns the one remaining
+    handler rule: an absent value means "not supplied", a present empty one is
+    a 400.
+    """
+    if model_key is not None and not model_key:
         return _query_error(_QUERY_ERRORS["model"])
     return None
 
@@ -442,6 +479,24 @@ def index(request: Request):
         return f"{prefix_part}{prefix}/{file_path}?v={v}\""
 
     html = _get_prefix_re(r'((?:href|src)="){}/([^"]+)"').sub(_version_replacer, html)
+
+    # srcset is a second URL-bearing attribute. Without this pass the 2x mark
+    # shipped unversioned and was served with the 30-day asset cache, so a
+    # changed icon could survive a deploy in a retina browser.
+    def _srcset_replacer(m):
+        candidates = []
+        for candidate in m.group(2).split(','):
+            parts = candidate.strip().split()
+            if not parts:
+                continue
+            url = parts[0]
+            if url.startswith(prefix + '/'):
+                rel = url[len(prefix) + 1:].split('?', 1)[0]
+                url = f"{prefix}/{rel}?v={_file_version(rel, js_mtime)}"
+            candidates.append(' '.join([url, *parts[1:]]))
+        return f'{m.group(1)}{", ".join(candidates)}"'
+
+    html = _get_prefix_re(r'(srcset=")([^"]+)"').sub(_srcset_replacer, html)
 
     _MODULE_PRELOAD_ORDER = [
         "state", "utils",
@@ -605,14 +660,7 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
     # hot path. Rebuild the full response first when it is dirty: filtering a
     # cold cache meant every conditional poll re-ran build_summary_response and
     # re-serialized ~1 MB only to compare ETags and discard the body.
-    if st.metrics_cache.get("dirty", True) or st.metrics_cache.get("data") is None:
-        async with _metrics_rebuild_lock:
-            if st.metrics_cache.get("dirty", True) or st.metrics_cache.get("data") is None:
-                # Cache keys are owned by state.response_cache(); writers only
-                # populate them, never invent a parallel shape.
-                cache_version = st.metrics_cache.get("version", 0)
-                await asyncio.to_thread(_build_metrics_body, cache_version)
-    version = st.metrics_cache.get("version", 0)
+    version, dirty, rebuilt = await _metrics_generation()
     _observe_metrics_version(version)
     # Filtered requests: filter the cached full response.
     if provider_set is not None or detail_selected is not None:
@@ -651,28 +699,31 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
                 pname, _ = st.parse_model_key(k)
                 if pname not in model_filter_set:
                     continue
-            if include_card_buckets:
-                if "card_buckets" not in v:
-                    entry = st.model_cache.get(k)
-                    cb = cached_card_buckets(entry) if entry else {}
-                    filtered[k] = {**v, "card_buckets": cb}
-                else:
-                    filtered[k] = v
-            else:
-                filtered[k] = {mk: mv for mk, mv in v.items() if mk != "card_buckets"}
+            # The filtered body is a projection of the canonical one: copy the
+            # entry unchanged. Never re-derive a per-model key (the archived
+            # projection deliberately withholds card_buckets and live entries
+            # always carry it from _build_metrics_body).
+            filtered[k] = v if include_card_buckets else {
+                mk: mv for mk, mv in v.items() if mk != "card_buckets"}
         cache_key = (tuple(sorted(provider_set or ())),
                      tuple(sorted(model_filter_set or ())),
                      skip_models, bool(include_card_buckets))
         hit = _filtered_metrics_cache.get(cache_key)
-        if hit and hit[0] == version:
+        if hit is not None and hit[0] == version and not dirty and not rebuilt:
             return etag_response(request, body=hit[1], etag=hit[2])
         body = orjson.dumps(filtered)
         etag = compute_etag(body)
-        if len(_filtered_metrics_cache) >= _FILTERED_METRICS_MAX:
-            # Evict the oldest entry: a clear() made a round-robin over more
-            # keys than the cap degenerate to a 0% hit rate.
-            _filtered_metrics_cache.pop(next(iter(_filtered_metrics_cache)))
-        _filtered_metrics_cache[cache_key] = (version, body, etag)
+        # File the body only while the generation it was built from is still
+        # published and clean. A write that landed while the body was being
+        # filtered leaves this response uncached instead of storing a body the
+        # next poll could pair with the rebuilt version; serving it uncached is
+        # one bounded build, not a retry loop.
+        if http_cache.generation_is(st.metrics_cache, version):
+            if len(_filtered_metrics_cache) >= _FILTERED_METRICS_MAX:
+                # Evict the oldest entry: a clear() made a round-robin over more
+                # keys than the cap degenerate to a 0% hit rate.
+                _filtered_metrics_cache.pop(next(iter(_filtered_metrics_cache)))
+            _filtered_metrics_cache[cache_key] = (version, body, etag)
         return etag_response(request, body=body, etag=etag)
     if not include_card_buckets:
         return http_cache.stripped_response(request, st.metrics_cache)
@@ -683,7 +734,11 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
 def get_config(request: Request):
     """Merged config endpoint - intervals, thresholds, labels, time ranges. ETag-cached (10s TTL)."""
     now = time.monotonic()
-    if _config_cache["raw"] is None or now >= _config_cache["expires"]:
+    # One read of the published (raw, etag) pair: a reader may see a newer body
+    # with the previous expiry (it rebuilds harmlessly) but can never pair this
+    # generation's body with another generation's ETag.
+    snap = _config_cache["body"]
+    if snap is None or now >= _config_cache["expires"]:
         last_ago = round(now - st.last_run_time) if st.last_run_time else None
         next_in = round(st.next_run_time - now) if st.next_run_time else None
         raw = orjson.dumps({
@@ -697,18 +752,19 @@ def get_config(request: Request):
                              for k, v in st.c.audit_suites.items()} if st.c.audit_suites else {},
             "probe_enabled": st.c.probe_enabled,
             "probe_interval_seconds": st.c.probe_interval,
+            "auto_archive_recheck_seconds": st.c.auto_archive_recheck_interval,
+            "auto_archive_offline_seconds": st.c.auto_archive_offline_duration,
             "last_run_ago_seconds": last_ago,
             "next_run_in_seconds": max(next_in, 0) if next_in is not None else None,
             "color_thresholds": st.c.color_thresholds,
             "time_ranges": st.c.time_ranges,
             "time_range_defaults": st.c.time_range_defaults,
             "event_labels": st.EVENT_LABELS,
-            "metric_labels": st.METRIC_LABELS,
+            "metric_labels": st.METRIC_LABELS, "status_labels": st.STATUS_LABELS,
         })
-        _config_cache["raw"] = raw
-        _config_cache["etag"] = compute_etag(raw)
+        snap = _config_cache["body"] = (raw, compute_etag(raw))
         _config_cache["expires"] = now + 10
-    return etag_response(request, body=_config_cache["raw"], etag=_config_cache["etag"])
+    return etag_response(request, body=snap[0], etag=snap[1])
 
 
 def health_check():
@@ -842,12 +898,14 @@ def _warn_if_css_stale(path) -> None:
     _css_stale_key = key
 
 
-def built_css():
+def built_css(request: Request):
     """Serve the compiled Tailwind bundle, or 404 when it was never built.
 
     ``BUILT_CSS_PATH`` (the image) is tried first, then the in-repo
     ``frontend/tailwind.min.css``; a missing artifact is a 404, not an unhandled
-    FileNotFoundError on every page view, and a stale one warns once.
+    FileNotFoundError on every page view, and a stale one warns once. The body
+    goes through the shared conditional-GET owner, so the ~56 KB bundle
+    revalidates with an ETag instead of being re-downloaded on every page load.
     """
     path = st.BUILT_CSS_PATH
     if not path.is_file():
@@ -855,7 +913,7 @@ def built_css():
     if not path.is_file():
         return error_response("Built CSS not found", 404)
     _warn_if_css_stale(path)
-    return Response(content=path.read_bytes(), media_type="text/css")
+    return etag_response(request, body=path.read_bytes(), media_type="text/css")
 
 
 async def handle_client_error(request: Request, body: ClientErrorBody):

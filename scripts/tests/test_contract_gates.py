@@ -3,6 +3,8 @@
 Each test names the failure it prevents, so a future change that reintroduces the
 failure fails here instead of in production.
 """
+import asyncio
+import re
 import shutil
 import subprocess
 import sys
@@ -177,6 +179,10 @@ def test_push_delivery_applies_subscriber_prefs_and_removes_only_the_dead_endpoi
     from backend.config import reload_config
 
     reload_config()
+    # This test shuts the pools down at the end; shutdown is terminal, so use a
+    # holder of its own instead of poisoning the module-global one.
+    pools = push_service._PushPools()
+    monkeypatch.setattr(push_service, "_push_pools", pools)
     alive = "https://fcm.googleapis.com/fcm/send/alive"
     muted = "https://fcm.googleapis.com/fcm/send/muted"
     db_push.upsert_push_sub(alive, "p256dh-placeholder", "auth-placeholder",
@@ -203,7 +209,8 @@ def test_push_delivery_applies_subscriber_prefs_and_removes_only_the_dead_endpoi
     monkeypatch.setattr(push_service, "vapid_private", "private-key")
     push_service.invalidate_push_subs_cache()
     try:
-        push_service._send_push_sync("t", "b", event_type="offline", model_key="P::m")
+        asyncio.run(push_service.send_push(
+            "t", "b", event_type="offline", model_key="P::m"))
     finally:
         push_service.shutdown_push_executor()
 
@@ -1005,7 +1012,6 @@ def _drive_status_notification(monkeypatch, model_key="P::m", event_type="recove
     monkeypatch.setattr(st.c, "notif_enabled", True, raising=False)
     monkeypatch.setattr(st.c, "notif_events", {"recovered": True}, raising=False)
     monkeypatch.setattr(st.c, "color_thresholds", {"tiers": []}, raising=False)
-    monkeypatch.setattr(notif, "push_subscribers", list)
     monkeypatch.setattr(notif, "send_push", fake_send_push)
     monkeypatch.setattr(notif, "_dispatch_webhooks", lambda *a, **k: None)
     monkeypatch.setattr(notif, "_record_in_app_history", lambda *a, **k: {})
@@ -1350,6 +1356,45 @@ def test_in_place_js_edit_refreshes_the_parent_and_child_urls(tmp_path, monkeypa
     assert after[1] != before[1], "the rewritten chart.js import kept its immutable URL"
 
 
+def test_srcset_candidates_are_versioned_with_the_per_file_hash():
+    """The 2x header mark must not ship on a 30-day asset cache unversioned.
+
+    ``?v=`` is the only cache-busting signal for PNG assets (30-day max-age),
+    and the versioning pass rewrote ``href``/``src`` only. A ``srcset`` was
+    therefore served from the previous deploy until the cache expired, which
+    is exactly when the retina source matters most. Every candidate must carry
+    its own file's hash: ``icon-48.png`` and ``icon-192.png`` are different
+    files with different versions.
+    """
+    import re
+
+    from backend import main as backend_main
+    from backend import routes
+    from backend import state as st
+
+    prefix = st.c.static_url_prefix
+    html = TestClient(backend_main.app).get("/").text
+    tag = re.search(r'<img[^>]*\bapp-logo\b[^>]*>', html)
+    assert tag, "the header mark is gone"
+    srcset = re.search(r'srcset="([^"]+)"', tag.group(0))
+    assert srcset, "the header mark no longer declares a srcset"
+    candidates = [c.strip() for c in srcset.group(1).split(",")]
+    assert len(candidates) == 2, f"expected 1x/2x sources, got {candidates}"
+
+    seen = {}
+    for candidate in candidates:
+        url, descriptor = candidate.split()
+        match = re.fullmatch(re.escape(prefix) + r"/([\w-]+\.png)\?v=([0-9a-f]{16})", url)
+        assert match, f"srcset candidate is not versioned: {candidate}"
+        seen[descriptor] = match.group(1)
+        assert match.group(2) == routes._file_version(match.group(1)), (
+            f"{match.group(1)} carries another file's version"
+        )
+
+    assert seen == {"1x": "icon-48.png", "2x": "icon-192.png"}
+    assert "icon-48.png?v=" in html and "icon-192.png?v=" in html
+
+
 # ── One owner for the chart-view vocabulary ─────────────────────────────────
 
 
@@ -1487,3 +1532,26 @@ def test_ws_keepalive_is_defined_once_in_the_dockerfile_env():
         assert "--ws-ping" not in text, f"{path.name} still passes a ping flag"
         assert "ws_ping_interval=" not in text, f"{path.name} restates the ping interval"
         assert "ws_ping_timeout=" not in text, f"{path.name} restates the ping timeout"
+
+
+# ── The transport frame ceiling admits every frame the app cap accepts ─────
+
+
+def test_ws_frame_ceiling_is_set_once_and_admits_the_app_cap():
+    """Uvicorn's 16 MiB default materialises a frame before the app cap runs.
+
+    The receive loop rejects a frame over 10 240 characters, and one character
+    can be up to 4 UTF-8 bytes, so a transport ceiling below 40 960 would
+    refuse a legal app-level frame first - and any lower value re-opens the
+    allocation the cap exists to bound.
+    """
+    from backend.websocket import _MAX_WS_MESSAGE_SIZE
+
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    compose = (ROOT / "compose.modelwatcher.build.yaml").read_text()
+    match = re.search(r"\bUVICORN_WS_MAX_SIZE=(\d+)\b", dockerfile)
+    assert match, "the Dockerfile ENV block does not set UVICORN_WS_MAX_SIZE"
+    assert dockerfile.count("UVICORN_WS_MAX_SIZE=") == 1
+    assert "UVICORN_WS_MAX_SIZE" not in compose, (
+        "compose must inherit the image ENV, not restate it")
+    assert int(match.group(1)) >= 4 * _MAX_WS_MESSAGE_SIZE

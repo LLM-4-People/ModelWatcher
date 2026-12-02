@@ -1,9 +1,9 @@
 """Regression tests for the round-8 A1 trust boundaries.
 
-Each test names the failure it prevents. The vectors come from the A1 recheck
-(``/tmp/opencode/round8/a1-recheck``): lone surrogates in stored provider text,
-malformed provider chunks classified as internal code bugs, and an unbounded
-probe body. Resource/log-sink cases live in ``test_resource_boundaries.py``.
+Each test names the failure it prevents. The vectors come from the round-8 A1
+recheck: lone surrogates in stored provider text, malformed provider chunks
+classified as internal code bugs, and an unbounded probe body. Resource/log-sink
+cases live in ``test_resource_boundaries.py``.
 """
 
 import asyncio
@@ -14,10 +14,10 @@ import unicodedata
 import httpx
 import orjson
 import pytest
+from _config_helpers import configured as _loaded_config  # noqa: F401 - pytest fixture
 
 import backend.state as st
 from backend import (
-    config,
     config_validation,
     db_probe,
     favicons,
@@ -42,11 +42,6 @@ _ANTHROPIC = {**_PROVIDER, "api_url": "https://api.anthropic.com/v1", "model_id"
 class _SilentWS:
     async def broadcast(self, *args, **kwargs):
         return None
-
-
-@pytest.fixture(autouse=True)
-def _loaded_config():
-    config.reload_config()
 
 
 def _unsafe_chars(text: str) -> list[str]:
@@ -199,7 +194,7 @@ def test_one_unstorable_model_does_not_abort_the_metadata_pass(monkeypatch):
 
     calls = []
 
-    async def flaky_write(model_id, data, overwrite):
+    async def flaky_write(model_id, data, overwrite, force=()):
         calls.append(model_id)
         if model_id == "P::m1":
             raise TypeError("str is not valid UTF-8: surrogates not allowed")
@@ -207,7 +202,7 @@ def test_one_unstorable_model_does_not_abort_the_metadata_pass(monkeypatch):
     monkeypatch.setattr(model_info, "fetch_provider_models", fake_fetch)
     monkeypatch.setattr(model_info, "_enrich_hf", no_enrich)
     monkeypatch.setattr(model_info, "_share_hf_descriptions", no_share)
-    monkeypatch.setattr(model_info, "_write_model_info", flaky_write)
+    monkeypatch.setattr(model_info, "write_model_info", flaky_write)
 
     updated = asyncio.run(model_info.fetch_all_model_info())
 

@@ -8,26 +8,36 @@ service is touched.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 from _deploy_harness import (
+    INSTALL,
     calls,
+    compose_env_listing,
     crontab_lines,
     env,
+    failure_fields,
     ilog,
     install,
     install_cron,
     make_world,
     record_update,
     recorded_update_env,
+    write_compose,
 )
 
 BEGIN = "# >>> modelwatcher-update >>>"
 END = "# <<< modelwatcher-update <<<"
+IMAGE = "ghcr.io/llm-4-people/modelwatcher:latest"
+DIGEST_A = f"{IMAGE}@sha256:aaa"
+DIGEST_B = f"{IMAGE}@sha256:bbb"
 
 
 @pytest.fixture()
@@ -354,7 +364,6 @@ def test_systemd_unit_content_matches_the_head_golden(world):
         "[Service]\n"
         "Type=oneshot\n"
         "User=testuser\n"
-        "Group=testuser\n"
         "SupplementaryGroups=docker\n"
         f"WorkingDirectory={repo}\n"
         f'Environment="MW_REPO={repo}"\n'
@@ -392,3 +401,513 @@ def test_systemd_unit_content_matches_the_head_golden(world):
     )
     assert (world["units"] / "modelwatcher-update.service").read_text() == service
     assert (world["units"] / "modelwatcher-update.timer").read_text() == timer
+
+
+# ---------------------------------------------------------------------------
+# systemd unit: the primary group is systemd's lookup, not an assumption
+# ---------------------------------------------------------------------------
+
+
+def test_systemd_unit_uses_the_users_primary_group(world):
+    """Group= is omitted, so systemd resolves the account's primary group.
+
+    The harness models testuser with primary group `users` (a different name),
+    which is the case Group=testuser would break. No Group= line is written, so
+    the unit cannot name a group that does not exist.
+    """
+    result = install(world, "--no-first-run")
+    assert result.returncode == 0, result.stderr
+    service = (world["units"] / "modelwatcher-update.service").read_text()
+    assert "User=testuser" in service
+    assert "Group=" not in service
+    assert "SupplementaryGroups=docker" in service
+
+
+def test_systemd_unit_accepts_a_user_whose_group_name_differs(world):
+    """nobody's primary group is nogroup, so the old Group=nobody was unstattable."""
+    result = install(world, "--no-first-run", "--user", "nobody")
+    assert result.returncode == 0, result.stderr
+    service = (world["units"] / "modelwatcher-update.service").read_text()
+    assert "User=nobody" in service
+    assert "Group=" not in service
+
+
+def test_install_refuses_a_nonexistent_user_before_writing_units(world):
+    result = install(world, "--no-first-run", "--user", "modelwatcher-no-such-user")
+    assert result.returncode == 2
+    assert "user does not exist: modelwatcher-no-such-user" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# systemd unit: `%` is a specifier in every value the unit interpolates
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["100%", "%n", "%Q"])
+def test_systemd_refuses_a_percent_in_an_interpolated_path(tmp_path, value):
+    """systemd expands `%` in Environment=, WorkingDirectory= and ExecStart=.
+
+    `%Q` drops the variable (the updater then dies on its required-value check)
+    and `%n` silently rewrites the path to a different directory than the one
+    the installer printed. The installer must refuse before writing a unit.
+    """
+    base = tmp_path / f"srv {value}"
+    base.mkdir()
+    world = make_world(base)
+
+    result = install(world, "--no-first-run")
+
+    assert result.returncode == 2, result.stderr
+    assert "percent sign" in result.stderr
+    assert f"srv {value}" in result.stderr
+    assert list(world["units"].iterdir()) == []
+    assert ilog(world, "systemctl.log") == []
+
+
+def test_systemd_refuses_a_percent_in_a_non_path_value(world):
+    """Description= interpolates --project, so the guard covers it too."""
+    result = install(world, "--no-first-run", "--project", "proj%n")
+    assert result.returncode == 2, result.stderr
+    assert "percent sign" in result.stderr
+    assert "proj%n" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+def test_a_value_without_a_percent_still_installs(world):
+    result = install(world, "--no-first-run")
+    assert result.returncode == 0, result.stderr
+    assert (world["units"] / "modelwatcher-update.service").exists()
+
+
+# ---------------------------------------------------------------------------
+# cron line: every interpolated value shares one newline/percent guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("suffix", "needle"),
+    [
+        (":%/nonexistent", "percent sign"),
+        (":/tmp/a\n/tmp/b", "newline"),
+    ],
+)
+def test_cron_refuses_a_percent_or_newline_in_the_cron_path(world, suffix, needle):
+    result = install_cron(
+        world,
+        "--no-first-run",
+        MW_CRON_PATH=world["env"]["MW_CRON_PATH"] + suffix,
+    )
+    assert result.returncode == 2, result.stderr
+    assert needle in result.stderr
+    assert crontab_lines(world) == []
+    assert ilog(world, "crontab.log") == []
+
+
+# ---------------------------------------------------------------------------
+# git remote rendering: never print a credential
+# ---------------------------------------------------------------------------
+
+
+def _remote_origin(tmp_path: Path, value: str) -> str:
+    """Run install.sh's real remote_origin() against one value."""
+    text = INSTALL.read_text()
+    match = re.search(r"^remote_origin\(\) \{\n(?:.*\n)*?^\}\n", text, re.M)
+    assert match, "install.sh no longer defines remote_origin()"
+    script = tmp_path / "remote-origin.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        + match.group(0)
+        + 'remote_origin "$1"\n'
+    )
+    result = subprocess.run(
+        ["bash", str(script), value], text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.rstrip("\n")
+
+
+@pytest.mark.parametrize(
+    ("remote", "expected"),
+    [
+        ("https://user:token@host/path", "https://host"),
+        ("https://user@host:8443/path", "https://host:8443"),
+        ("ssh://user@host:2222/path", "ssh://host:2222"),
+        ("ssh://user@[::1]/repo", "ssh://[::1]"),
+        ("git@host:path", "host"),
+        ("git@host:path with space", "host"),
+        ("git@[::1]:repo.git", "[::1]"),
+        ("git@[2001:db8::1]:repo.git", "[2001:db8::1]"),
+        ("/srv/git/repo.git", "/srv/git/repo.git"),
+        ("../relative/repo.git", "../relative/repo.git"),
+        ("origin", "origin"),
+        ("https://host/path?token=abc#frag", "https://host"),
+        ("https://user:token@host/path?token=abc#frag", "https://host"),
+        ("https://user:pw@[2001:db8::1]:8443/x?y#z", "https://[2001:db8::1]:8443"),
+    ],
+)
+def test_remote_origin_never_renders_userinfo_query_or_fragment(
+    tmp_path, remote, expected
+):
+    assert _remote_origin(tmp_path, remote) == expected
+
+
+def test_install_never_prints_a_credentialed_remote(world):
+    token = "s3cr3t-oauth-token"
+    subprocess.run(
+        [
+            "git", "remote", "set-url", "origin",
+            f"https://oauth2:{token}@127.0.0.1:9/nope.git",
+        ],
+        cwd=world["repo"], check=True, text=True, capture_output=True,
+    )
+    result = install(world, "--no-first-run", MW_PREFLIGHT_TIMEOUT="2")
+    assert result.returncode == 2, result.stderr
+    combined = result.stdout + result.stderr
+    assert token not in combined
+    assert "oauth2" not in combined
+    assert "127.0.0.1:9" in result.stderr
+    assert "cannot read origin/main" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# image mode: the compose env_file holding provider keys must be private
+# ---------------------------------------------------------------------------
+
+
+def _secret_env_file(directory: Path, name: str, mode: int = 0o600) -> Path:
+    path = directory / name
+    path.write_text("DS_API_KEY=secret\n")
+    path.chmod(mode)
+    return path
+
+
+def test_image_mode_refuses_a_group_readable_env_file(world):
+    envfile = _secret_env_file(world["compose"].parent, ".env.modelwatcher", 0o644)
+
+    result = install(world, "--no-first-run", "--mode", "image")
+
+    assert result.returncode == 2, result.stderr
+    assert str(envfile) in result.stderr
+    assert "644" in result.stderr
+    assert f"chmod 0600 {envfile}" in result.stderr
+    assert list(world["units"].iterdir()) == []
+    # Discovery came from Compose's normalized listing, not the raw document.
+    assert any(
+        " config --no-env-resolution" in f" {call} " for call in calls(world)
+    ), calls(world)
+
+
+def test_image_mode_accepts_a_private_env_file(world):
+    envfile = _secret_env_file(world["compose"].parent, ".env.modelwatcher", 0o600)
+
+    result = install(world, "--no-first-run", "--mode", "image")
+
+    assert result.returncode == 0, result.stderr
+    assert (envfile.stat().st_mode & 0o777) == 0o600
+    assert len(list(world["units"].iterdir())) == 2
+
+
+def test_image_mode_checks_every_entry_of_a_block_list(world):
+    private = _secret_env_file(world["compose"].parent, ".env.one", 0o600)
+    exposed = _secret_env_file(world["compose"].parent, ".env.two", 0o640)
+
+    result = install(world, "--no-first-run", "--mode", "image")
+
+    assert result.returncode == 2, result.stderr
+    assert str(exposed) in result.stderr
+    assert str(private) not in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+def test_image_mode_checks_a_path_mapping_entry(world):
+    envfile = _secret_env_file(world["compose"].parent, ".env.modelwatcher", 0o604)
+
+    result = install(world, "--no-first-run", "--mode", "image")
+
+    assert result.returncode == 2, result.stderr
+    assert str(envfile) in result.stderr
+    assert "604" in result.stderr
+    assert f"chmod 0600 {envfile}" in result.stderr
+
+
+def test_image_mode_resolves_an_absolute_env_file(world):
+    envfile = _secret_env_file(world["tmp"], "absolute.env", 0o604)
+
+    result = install(
+        world, "--no-first-run", "--mode", "image",
+        FAKE_COMPOSE_ENV_FILES=compose_env_listing(mapping=[str(envfile)]),
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert str(envfile) in result.stderr
+
+
+def test_image_mode_uses_compose_resolved_paths_not_the_raw_document(world):
+    """The raw YAML is not a source of truth: Compose resolves the paths.
+
+    The raw document's env_file points at a harmless missing file, while
+    Compose's normalized output names the real (exposed) file. A YAML parser
+    would miss it; the install must refuse.
+    """
+    write_compose(
+        world,
+        "services:\n"
+        "  modelwatcher:\n"
+        "    image: testproj-modelwatcher\n"
+        "    env_file: .env.one\n",
+    )
+    exposed = _secret_env_file(world["compose"].parent, ".env.resolved", 0o644)
+
+    result = install(
+        world, "--no-first-run", "--mode", "image",
+        FAKE_COMPOSE_ENV_FILES=compose_env_listing(mapping=[str(exposed)]),
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert str(exposed) in result.stderr
+    assert "chmod 0600" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+def test_image_mode_treats_no_env_file_as_a_noop(world):
+    result = install(
+        world, "--no-first-run", "--mode", "image",
+        FAKE_COMPOSE_ENV_FILES=compose_env_listing(),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert len(list(world["units"].iterdir())) == 2
+
+
+def test_image_mode_refuses_a_compose_without_no_env_resolution(world):
+    """Compose < 2.24 cannot report the paths; skipping would hide the check."""
+    result = install(
+        world, "--no-first-run", "--mode", "image",
+        FAKE_COMPOSE_NO_ENV_RESOLUTION="1",
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert "Docker Compose >= 2.24" in result.stderr
+    assert "no-env-resolution" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+def test_build_mode_also_refuses_a_group_readable_env_file(world):
+    """A build-mode compose can read provider keys from an env_file too."""
+    envfile = _secret_env_file(world["compose"].parent, ".env.modelwatcher", 0o644)
+
+    result = install(world, "--no-first-run")
+
+    assert result.returncode == 2, result.stderr
+    assert str(envfile) in result.stderr
+    assert "644" in result.stderr
+    assert f"chmod 0600 {envfile}" in result.stderr
+    assert list(world["units"].iterdir()) == []
+    assert any(
+        " config --no-env-resolution" in f" {call} " for call in calls(world)
+    ), calls(world)
+
+
+def test_build_mode_accepts_a_private_env_file(world):
+    envfile = _secret_env_file(world["compose"].parent, ".env.modelwatcher", 0o600)
+
+    result = install(world, "--no-first-run")
+
+    assert result.returncode == 0, result.stderr
+    assert (envfile.stat().st_mode & 0o777) == 0o600
+    assert len(list(world["units"].iterdir())) == 2
+    assert any(
+        " config --no-env-resolution" in f" {call} " for call in calls(world)
+    ), "build mode must discover the declared env_file paths"
+
+
+# ---------------------------------------------------------------------------
+# env_file names: Compose escapes a literal '$' as '$$' in its config output
+# ---------------------------------------------------------------------------
+
+
+def _compose_env_paths(tmp_path: Path, listing: str) -> list[str]:
+    """Run install.sh's real compose_env_paths() against one Compose listing."""
+    text = INSTALL.read_text()
+    match = re.search(r"^compose_env_paths\(\) \{\n(?:.*\n)*?^\}\n", text, re.M)
+    assert match, "install.sh no longer defines compose_env_paths()"
+    script = tmp_path / "compose-env-paths.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n" + match.group(0) + "compose_env_paths\n"
+    )
+    result = subprocess.run(
+        ["bash", str(script)], text=True, capture_output=True, check=False,
+        env={**os.environ, "env_file_listing": listing},
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("declared", "resolved"),
+    [
+        ("/srv/deploy/secrets/dollar$$.env", "/srv/deploy/secrets/dollar$.env"),
+        ("/srv/deploy/secrets/two$$$$.env", "/srv/deploy/secrets/two$$.env"),
+    ],
+)
+def test_compose_env_paths_unescapes_a_literal_dollar(tmp_path, declared, resolved):
+    """One inverse pass at the parser: every consumer gets a real path."""
+    assert _compose_env_paths(tmp_path, compose_env_listing(block=[declared])) == [resolved]
+
+
+def test_image_mode_checks_an_env_file_whose_name_contains_a_dollar(world):
+    secrets = world["compose"].parent / "secrets"
+    secrets.mkdir()
+    exposed = _secret_env_file(secrets, "dollar$.env", 0o644)
+    # Compose serializes the literal '$' as '$$' in its normalized output.
+    listing = compose_env_listing(block=[str(secrets / "dollar$$.env")])
+
+    result = install(
+        world, "--no-first-run", "--mode", "image", FAKE_COMPOSE_ENV_FILES=listing,
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert str(exposed) in result.stderr
+    assert "must not be group/other-readable" in result.stderr
+    assert f"chmod 0600 {exposed}" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+def test_image_mode_checks_an_env_file_name_with_two_literal_dollars(world):
+    secrets = world["compose"].parent / "secrets"
+    secrets.mkdir()
+    exposed = _secret_env_file(secrets, "two$$.env", 0o644)
+    listing = compose_env_listing(block=[str(secrets / "two$$$$.env")])
+
+    result = install(
+        world, "--no-first-run", "--mode", "image", FAKE_COMPOSE_ENV_FILES=listing,
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert str(exposed) in result.stderr
+    assert "must not be group/other-readable" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# .env repair: never follow a symlink, never assume a group name
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("unreadable", ["1", "0"])
+def test_installer_refuses_a_symlinked_top_level_env(world, unreadable):
+    """chown/chmod dereference; repairing through a link would retarget root files."""
+    victim = world["tmp"] / "victim.env"
+    victim.write_text("ROOT_SECRET=1\n")
+    victim.chmod(0o640)
+    before = (victim.stat().st_uid, victim.stat().st_gid, victim.stat().st_mode)
+    link = world["compose"].parent / ".env"
+    link.symlink_to(victim)
+
+    result = install(world, "--no-first-run", FAKE_ENV_UNREADABLE=unreadable)
+
+    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+    assert "symlink" in result.stderr
+    assert "refusing to change the ownership or mode" in result.stderr
+    assert ilog(world, "chown.log") == []
+    after = (victim.stat().st_uid, victim.stat().st_gid, victim.stat().st_mode)
+    assert after == before
+    assert link.is_symlink() and link.resolve() == victim
+    assert list(world["units"].iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# unit files: a failed write never destroys the previous unit
+# ---------------------------------------------------------------------------
+
+
+def _cat_stub(world) -> Path:
+    """A cat that fails after emitting half a unit when FAKE_CAT_FAIL=1."""
+    bindir = Path(world["env"]["PATH"].split(os.pathsep)[0])
+    real = shutil.which("cat") or "/bin/cat"
+    stub = bindir / "cat"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "${FAKE_CAT_FAIL:-0}" = 1 ] && [ "$#" -eq 0 ]; then\n'
+        "  printf '[Unit]\\nDescription=replacement\\n'\n"
+        "  exit 1\n"
+        "fi\n"
+        f"exec {shlex.quote(real)} \"$@\"\n"
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+def test_failed_unit_write_keeps_both_previous_units(world):
+    service = world["units"] / "modelwatcher-update.service"
+    timer = world["units"] / "modelwatcher-update.timer"
+    service.write_text("[Unit]\nDescription=previous-service\n")
+    timer.write_text("[Unit]\nDescription=previous-timer\n")
+    before = (service.read_bytes(), timer.read_bytes())
+    _cat_stub(world)
+
+    result = install(world, "--no-first-run", FAKE_CAT_FAIL="1")
+
+    assert result.returncode != 0
+    assert (service.read_bytes(), timer.read_bytes()) == before
+    # No temp file survived the failed render.
+    assert sorted(path.name for path in world["units"].iterdir()) == [
+        "modelwatcher-update.service", "modelwatcher-update.timer",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# first run: a failed image deploy leaves the durable backoff record
+# ---------------------------------------------------------------------------
+
+
+def test_cron_first_run_failure_installs_the_backoff_record(world):
+    result = install_cron(
+        world,
+        "--mode", "image",
+        FAKE_IMAGES=DIGEST_B,
+        FAKE_DIGEST=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A,
+        FAKE_UP_FAIL_TIMES="1",
+        MW_RETRY_BASE_SECONDS="600",
+        MW_RETRY_MAX_SECONDS="3600",
+    )
+    assert result.returncode == 2, result.stderr
+    assert "first update failed; the cron entry stays installed" in result.stderr
+    assert len(_cron_entries(world)) == 1
+
+    record = world["repo"] / ".git" / "modelwatcher-update.deployed.failed"
+    assert record.exists(), result.stdout + result.stderr
+    fields = failure_fields(record)
+    assert fields["target_digest"] == DIGEST_B
+    assert fields["attempts"] == "1"
+    assert int(fields["next_eligible_epoch"]) > int(time.time())
+
+    # The installed entry retries, but the failed target is backed off first:
+    # the tick exits 0 without stopping or starting the service.
+    before = len(calls(world))
+    ran = subprocess.run(
+        ["sh", "-c", _command(_cron_line(world))],
+        env=env(
+            world,
+            FAKE_UID="1000",
+            FAKE_IMAGES=DIGEST_B,
+            FAKE_DIGEST=DIGEST_B,
+            FAKE_CONTAINER_IMAGE=DIGEST_A,
+            FAKE_UP_FAIL_TIMES="1",
+            MW_RETRY_BASE_SECONDS="600",
+            MW_RETRY_MAX_SECONDS="3600",
+        ),
+        text=True, capture_output=True, check=False,
+    )
+    assert ran.returncode == 0, ran.stderr
+    log = world["tmp"] / "state" / "modelwatcher" / "update.log"
+    log_text = log.read_text()
+    assert "backing off" in log_text
+    assert DIGEST_B in log_text
+    assert not any(
+        re.search(r" (stop|up|tag)( |$)", f" {call} ")
+        for call in calls(world)[before:]
+    )

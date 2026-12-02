@@ -5,6 +5,11 @@ copies files leaves a file deleted on main alive on the public branch, where CI
 then runs a retired test against new code (observed: the split frontend contract
 test kept failing on GitHub after it was deleted on main). This suite drives the
 real script against a throwaway repo and bare remote.
+
+Releases are automatic now: the sync commit's message is the bump input the
+publish workflow classifies, and the workflow creates the release tag at the
+commit it built. The script only mirrors the tree and pushes the branch; it
+never creates or pushes a tag.
 """
 from __future__ import annotations
 
@@ -128,3 +133,121 @@ def test_refuses_a_dirty_tree(tmp_path):
     )
     assert result.returncode != 0
     assert "not clean" in result.stderr
+
+
+def _bare(bare: Path, tmp_path: Path, *args: str) -> str:
+    return _run(["git", "--git-dir", str(bare), *args], tmp_path).strip()
+
+
+def test_sync_never_creates_a_tag_on_either_remote(tmp_path):
+    """Tags belong to the publish workflow at the exact commit it built."""
+    repo, bare = _repo(tmp_path)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "feat: add automatic releases"],
+        cwd=repo, env=_script_env(tmp_path), capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _bare(bare, tmp_path, "tag", "--list") == ""
+    assert _git(repo, "tag", "--list") == ""
+
+
+def test_help_advertises_no_tagging_step(tmp_path):
+    """Tagging belongs to the publish workflow, so the mirror script offers none."""
+    repo, _ = _repo(tmp_path)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--help"],
+        cwd=repo, env=_script_env(tmp_path), capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "tag" not in result.stdout.lower()
+    assert "--retry" in result.stdout
+
+
+def test_unchanged_tree_is_a_no_op_with_an_honest_message(tmp_path):
+    """A second sync must not claim a push it did not make."""
+    repo, bare = _repo(tmp_path)
+    _run(["bash", str(SCRIPT), "fix: sync"], repo, _script_env(tmp_path))
+    tip = _bare(bare, tmp_path, "rev-parse", "main")
+
+    output = _run(["bash", str(SCRIPT), "fix: sync again"], repo, _script_env(tmp_path))
+
+    assert _bare(bare, tmp_path, "rev-parse", "main") == tip
+    assert "already up to date" in output
+    assert "pushed" not in output
+
+
+def test_retry_moves_the_ref_when_the_tree_is_unchanged(tmp_path):
+    """A message-only correction needs a new commit for GitHub to run CI."""
+    repo, bare = _repo(tmp_path)
+    _run(["bash", str(SCRIPT), "feat: first release"], repo, _script_env(tmp_path))
+    tip = _bare(bare, tmp_path, "rev-parse", "main")
+
+    output = _run(
+        ["bash", str(SCRIPT), "--retry", "fix: retry the flaky run"],
+        repo, _script_env(tmp_path),
+    )
+
+    new_tip = _bare(bare, tmp_path, "rev-parse", "main")
+    assert new_tip != tip
+    assert _bare(bare, tmp_path, "rev-list", "--count", f"{tip}..{new_tip}") == "1"
+    assert _bare(bare, tmp_path, "log", "-1", "--format=%s", "main") == (
+        "fix: retry the flaky run"
+    )
+    assert _remote_tree(bare, tmp_path) == _tree("main", repo)
+    assert "pushed" in output
+
+
+def test_retry_does_not_add_a_second_commit_when_the_tree_changed(tmp_path):
+    """`--retry` is the fallback, not an extra empty commit on every sync."""
+    repo, bare = _repo(tmp_path)
+    _run(["bash", str(SCRIPT), "feat: first release"], repo, _script_env(tmp_path))
+    tip = _bare(bare, tmp_path, "rev-parse", "main")
+    _write(repo, "new.txt", "new\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "local change")
+
+    _run(["bash", str(SCRIPT), "--retry", "fix: mirror"], repo, _script_env(tmp_path))
+
+    new_tip = _bare(bare, tmp_path, "rev-parse", "main")
+    assert _bare(bare, tmp_path, "rev-list", "--count", f"{tip}..{new_tip}") == "1"
+
+
+def test_the_sync_message_is_the_release_input(tmp_path):
+    """The operator controls the bump through the mirrored commit's subject."""
+    repo, bare = _repo(tmp_path)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "feat: add automatic releases"],
+        cwd=repo, env=_script_env(tmp_path), capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _bare(bare, tmp_path, "log", "-1", "--format=%s", "main") == (
+        "feat: add automatic releases"
+    )
+
+
+def test_requires_a_git_identity(tmp_path):
+    repo, _ = _repo(tmp_path)
+    for key in ("user.name", "user.email"):
+        _git(repo, "config", "--unset", key)
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    env = {
+        **_script_env(tmp_path),
+        "HOME": str(home),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    for name in (
+        "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+    ):
+        env.pop(name, None)
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--dry-run"], cwd=repo,
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "configure user.name and user.email" in result.stderr
+    assert "Author identity unknown" not in result.stderr

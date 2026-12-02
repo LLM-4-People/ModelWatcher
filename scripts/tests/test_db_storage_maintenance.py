@@ -22,17 +22,11 @@ import threading
 import time
 
 import pytest
+from _config_helpers import loaded_config as _loaded_config  # noqa: F401 - pytest fixture
 
 import backend.db as db
 import backend.state as st
 import backend.storage as storage
-from backend.config import reload_config
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _loaded_config():
-    """``maintain_storage`` reads the configured freelist percentage."""
-    reload_config()
 
 
 def _hash(path):

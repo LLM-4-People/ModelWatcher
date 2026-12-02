@@ -14,25 +14,12 @@ import threading
 import time
 
 import pytest
+from _config_helpers import loaded_config as _loaded_config  # noqa: F401 - pytest fixture
 
 from backend import db, migrations
 from backend.config import reload_config
 from backend.metrics import ensure_model, make_cache_entry
 from backend.state import model_cache
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _loaded_config():
-    """Runtime config is a precondition for the DB functions this module drives.
-
-    ``_recompute_model_state`` reads ``c.uptime_window``, the history helpers
-    read the configured windows, and intervals are read by the archive tests.
-    Without the load, a test only passed because an earlier test in the file
-    happened to call ``reload_config()`` first - the failure moved with test
-    order and a lone ``pytest -k`` run raised AttributeError before its own
-    injected failure.
-    """
-    reload_config()
 
 
 def _state_kwargs(status="online", total_tests=1, total_success=1):
@@ -493,7 +480,7 @@ def test_reconcile_streams_rows_without_fetchall(fresh_db, monkeypatch):
 
     stream_conn = _StreamOnlyConnection(sqlite3.connect(str(fresh_db._db_path)))
     stream_conn._conn.row_factory = sqlite3.Row
-    monkeypatch.setattr(db, "_read_conn", lambda: stream_conn)
+    monkeypatch.setattr(db, "_read_conn", lambda *a, **k: stream_conn)
     monkeypatch.setattr(db, "_return_read_conn", lambda conn, discard=False: conn.close())
     db.reconcile_model_state()
 
@@ -878,6 +865,9 @@ def test_delete_removed_entries_failure_rolls_back_every_table(fresh_db, monkeyp
 def test_delete_old_results_failure_keeps_retained_rows(fresh_db, monkeypatch):
     """The DELETE ran before the first_ts_epoch UPDATE failed; rollback must undo it."""
     db.insert_result("P::m", _record(1000.0))
+    # The start repair runs only for a model whose stored start the purge could
+    # have deleted (below the cutoff): that is the UPDATE this test makes fail.
+    db.upsert_model_state("P::m", _state_kwargs())
     db.commit()
     monkeypatch.setattr(
         db, "_write_conn",
@@ -887,7 +877,7 @@ def test_delete_old_results_failure_keeps_retained_rows(fresh_db, monkeypatch):
         ),
     )
     with pytest.raises(sqlite3.OperationalError):
-        db.delete_old_results(2000.0)
+        db.delete_old_results(2000.0, db.cache_stamp())
     assert _table_count(fresh_db._db_path, "test_results") == 1
 
 
@@ -924,8 +914,8 @@ def test_set_archived_failure_archives_nothing(fresh_db, monkeypatch):
     assert db.load_all_archived() == {}
 
 
-def test_prune_trailing_failures_failure_keeps_deleted_history(fresh_db, monkeypatch):
-    """The trailing DELETE ran before the recompute UPDATE failed."""
+def test_prune_failure_rolls_back_the_archive_flag(fresh_db, monkeypatch):
+    """The trailing DELETE and the flag share one transaction."""
     db.insert_result("P::m", _record(1000.0, available=True, success=True))
     db.insert_result("P::m", _record(2000.0, available=False, success=False))
     db.upsert_model_state("P::m", _state_kwargs())
@@ -939,8 +929,9 @@ def test_prune_trailing_failures_failure_keeps_deleted_history(fresh_db, monkeyp
         ),
     )
     with pytest.raises(sqlite3.OperationalError):
-        db.prune_trailing_failures({"P::m"})
+        db.prune_trailing_failures_and_set_archived({"P::m"}, "manual")
     assert _table_count(fresh_db._db_path, "test_results") == 2
+    assert db.load_all_archived() == {}, "the flag was committed without its prune"
 
 
 # ── Archive ordering ───────────────────────────────────────────────────────
@@ -949,7 +940,7 @@ def test_prune_trailing_failures_failure_keeps_deleted_history(fresh_db, monkeyp
 def test_archive_flushes_buffered_rows_before_pruning(fresh_db, monkeypatch):
     """A result still buffered when the archive decision is made must not survive the prune.
 
-    Regression: prune_trailing_failures reads durable rows only, and
+    Regression: the prune reads durable rows only, and
     apply_auto_archive archived+pruned without flushing the write batcher, so a
     failure accepted just before the decision landed after the prune and stayed
     forever (and the cache was never re-synced).
@@ -1080,7 +1071,12 @@ def test_manual_directive_on_archived_model_updates_owner_without_pruning(fresh_
     db.commit()
 
     pruned = []
-    monkeypatch.setattr(db, "prune_trailing_failures", lambda keys: pruned.append(set(keys)) or {})
+
+    async def _record_archive(keys, source):
+        pruned.append(set(keys))
+        return set(keys)
+
+    monkeypatch.setattr(db, "archive_models", _record_archive)
     monkeypatch.setattr(config_mod, "model_registry", [
         {"id": key, "provider": "Manual", "model_id": "already", "name": "already", "archived": True},
     ])
@@ -1269,13 +1265,19 @@ def test_cancelled_archive_drains_the_worker_and_publishes_before_raising(fresh_
 
 
 def test_cancelled_archive_that_cannot_persist_keeps_the_raced_record(fresh_db, monkeypatch):
-    """A result written during a cancelled archive survives a failed persist.
+    """A result queued behind a cancelled archive survives a failed persist.
 
     Direct-write path only: the scheduler never dispatches a reserved key, so
     this is the write path a shutdown-drain or an in-flight test could still
     reach. Pre-fix the prune committed alone (5 rows -> 2, archived 0) while
     the reservation had already been released. The single transaction rolls
-    back the prune as well, so the raced row and the flag stay truthful.
+    back the prune as well, so the queued row and the flag stay truthful.
+
+    The record is issued while the prune is parked, and the one write thread
+    is the archive's: it must not complete inside the archive's durable unit.
+    That is the positive ordering assertion; the ~10 s wait the old shape
+    spent on a permanent deadlock is now a 5 s hang guard the pass never
+    depends on.
     """
     reload_config()
     from backend import state as st
@@ -1294,7 +1296,7 @@ def test_cancelled_archive_that_cannot_persist_keeps_the_raced_record(fresh_db, 
 
     def gated(keys, source):
         entered.set()
-        assert release.wait(10), "test release timed out"
+        assert release.wait(5), "test release timed out"
         return real_archive(keys, source)
 
     monkeypatch.setattr(db, "prune_trailing_failures_and_set_archived", gated)
@@ -1309,22 +1311,29 @@ def test_cancelled_archive_that_cannot_persist_keeps_the_raced_record(fresh_db, 
 
     async def scenario():
         task = asyncio.create_task(db.archive_models({key}, "auto"))
-        assert await asyncio.to_thread(entered.wait, 10), "archive never reached the worker"
+        assert await asyncio.to_thread(entered.wait, 5), "archive never reached the worker"
         task.cancel()
         await asyncio.sleep(0.05)
         assert db.is_archiving(key) is True
-        await db.record_result_async(
+        # Issued while the archive is cancelled and its prune is still parked.
+        # It must not complete: the one write thread is the archive's, so the
+        # record cannot join the archive's durable unit.
+        record_task = asyncio.create_task(db.record_result_async(
             key, _record(now, available=False, success=False), False, model_cache
-        )
-        assert _table_count(fresh_db._db_path, "test_results") == 3
+        ))
+        await asyncio.sleep(0.1)
+        assert not record_task.done(), \
+            "the record write ran inside the archive's durable unit"
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        await record_task
+        assert _table_count(fresh_db._db_path, "test_results") == 3
 
     try:
         asyncio.run(scenario())
         assert _table_count(fresh_db._db_path, "test_results") == 3, \
-            "the failed transaction deleted the raced row"
+            "the failed transaction deleted the queued row"
         assert db.load_all_archived() == {}
         assert st._archived_model_keys == {}
         assert db.is_archiving(key) is False
@@ -1532,7 +1541,7 @@ def test_pruned_last_test_is_reloaded_in_full(fresh_db):
         recent_history=db.load_all_recent_history(limit=50)[key],
     )
     try:
-        db.prune_trailing_failures({key})
+        db.prune_trailing_failures_and_set_archived({key}, "manual")
         last_test = model_cache[key]["last_test"]
         assert last_test["request_id"] == "last-success"
         assert last_test["critical_metrics"] == ["tps"]
@@ -1552,7 +1561,7 @@ def test_cancelled_failed_write_rolls_cache_counters_back(fresh_db, monkeypatch)
     async def failed_drain(fn, *args):
         return False, True
 
-    monkeypatch.setattr(db, "_await_write", failed_drain)
+    monkeypatch.setattr(db, "run_write", failed_drain)
     key = "P::cancel"
     model_cache.pop(key, None)
     model_cache[key] = make_cache_entry()
@@ -1626,7 +1635,7 @@ def test_failed_write_compensation_preserves_a_concurrent_retention_update(
         ))
         await asyncio.sleep(0.05)
         # Retention commits while the write is awaiting its durable outcome.
-        await asyncio.to_thread(db.delete_old_results, now - 15 * 86400)
+        await asyncio.to_thread(db.delete_old_results, now - 15 * 86400, db.cache_stamp())
         purged = {
             "first_ts_epoch": model_cache[key]["first_ts_epoch"],
             "scores_version": model_cache[key]["_scores_version"],
@@ -2085,7 +2094,7 @@ def test_lifetime_counters_survive_retention_and_reconcile(fresh_db, monkeypatch
         asyncio.run(record_all())
         assert (model_cache[key]["total_tests"], model_cache[key]["total_success"]) == (6, 3)
 
-        assert db.delete_old_results(now - 300) == 3
+        assert db.delete_old_results(now - 300, db.cache_stamp()) == 3
         db.reconcile_model_state()
 
         conn = sqlite3.connect(str(fresh_db._db_path))
@@ -2101,6 +2110,131 @@ def test_lifetime_counters_survive_retention_and_reconcile(fresh_db, monkeypatch
             conn.close()
         assert surviving == 3
         assert stored == (6, 3)
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_restart_after_a_full_purge_keeps_lifetime_counters(fresh_db, monkeypatch):
+    """The production failure: every row purged, the totals zeroed on restart.
+
+    Retention deletes rows; ``total_tests``/``total_success`` are lifetime
+    values owned by the write path. A startup ``reconcile_model_state`` that
+    recounted the survivors (or zeroed a model with no surviving row) left 44
+    archived production models at ``total_tests = 0`` with no way to recover
+    the totals. This purges EVERY row - not a subset - reopens the database,
+    and runs the startup reconcile.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    key = "Lifetime::full-purge"
+    model_cache.pop(key, None)
+    model_cache[key] = make_cache_entry()
+    now = time.time()
+
+    def state_row():
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            return conn.execute(
+                "SELECT total_tests, total_success, status FROM model_state "
+                "WHERE model_key = ?",
+                (key,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+    try:
+        async def record_all():
+            for i in range(4):
+                available = i != 2
+                await db.record_result_async(
+                    key, _record(now - 600 + i * 100, available=available, success=True),
+                    available, model_cache,
+                )
+
+        asyncio.run(record_all())
+        assert (model_cache[key]["total_tests"], model_cache[key]["total_success"]) == (4, 3)
+
+        # All four rows, so the durable state is exactly the production shape:
+        # a state row whose counters exist and whose results do not.
+        assert db.delete_old_results(now + 1, db.cache_stamp()) == 4
+        assert _count_rows(fresh_db._db_path) == 0
+        assert state_row() == (4, 3, "online")
+
+        # Restart-equivalent: reopen the file, then run the startup reconcile.
+        db.close()
+        db.init(fresh_db._db_path)
+        assert state_row() == (4, 3, "online"), \
+            "the counters must be durable, not only in the cache"
+        db.reconcile_model_state()
+
+        total, success, status = state_row()
+        assert (total, success) == (4, 3), (
+            "a restart after retention purged every row changed the lifetime "
+            "counters: reconcile must keep total_tests/total_success from "
+            "model_state, never recount surviving rows or zero a model with no "
+            "surviving result"
+        )
+        assert status == "unknown", (
+            "a model with no surviving result must project as unknown, not as a "
+            "phantom error/online state"
+        )
+    finally:
+        model_cache.pop(key, None)
+
+
+def test_a_zero_result_archived_model_cannot_gain_updated_at_alone(fresh_db, monkeypatch):
+    """The impossible production signature: archived, no rows, `updated_at` set.
+
+    ``updated_at`` is stamped only by the result path (``upsert_model_state``),
+    which writes the lifetime counter in the same statement. The 44 archived
+    production models carried ``total_tests = 0`` *and* a non-NULL
+    ``updated_at``: they had been tested, their rows aged out, and a startup
+    reconcile then zeroed the totals. Guard: a result write must stamp
+    ``updated_at`` and the counter together, and an archive must stamp neither.
+    """
+    monkeypatch.setattr(db, "write_batcher", None)
+    reload_config()
+    key = "Archive::never-tested"
+    model_cache.pop(key, None)
+
+    def state_row():
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            return conn.execute(
+                "SELECT status, archived, total_tests, total_success, updated_at "
+                "FROM model_state WHERE model_key = ?",
+                (key,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+    try:
+        # Archiving a never-tested model creates a state row with no result
+        # write, so there is no timestamp and no count to stamp.
+        db.set_archived({key}, True, "manual")
+        status, archived, total, success, updated_at = state_row()
+        assert (status, archived, total, success) == ("unknown", 1, 0, 0)
+        assert updated_at is None, (
+            "the archive path must not stamp updated_at: that column is the "
+            "result write's marker, and stamping it without a counter recreates "
+            "the impossible archived signature"
+        )
+
+        model_cache[key] = make_cache_entry()
+        recorded = asyncio.run(db.record_result_async(
+            key, _record(time.time(), available=False, success=False), False, model_cache,
+        ))
+        assert recorded[0] is not None, "the failing result was not persisted"
+
+        status, archived, total, success, updated_at = state_row()
+        message = (
+            "a result write must stamp updated_at and the counter together: "
+            "total_tests=0 with a non-NULL updated_at is the impossible archived "
+            "signature the production models carried"
+        )
+        assert (total, success) == (1, 0), message
+        assert updated_at is not None, message
+        assert archived == 1, "a result write must not clear the archived flag"
     finally:
         model_cache.pop(key, None)
 
@@ -2275,18 +2409,33 @@ def test_malformed_database_without_a_wal_pair_names_only_the_file(tmp_path):
     assert "-wal" not in message and "-shm" not in message, message
 
 
-def test_read_conn_reports_a_connect_failure_not_an_unbound_local(monkeypatch, caplog):
-    """connect() raising left ``conn`` unbound; the handler logged the wrong error."""
+def test_read_conn_reports_a_connect_failure_not_an_unbound_local(
+    monkeypatch, caplog, tmp_path
+):
+    """connect() raising left ``conn`` unbound; the handler logged the wrong error.
+
+    The database stays *open*: ``_read_conn`` now refuses to run after
+    ``close()`` (it would otherwise create a new database file), so the connect
+    failure must be exercised on a live instance with an empty pool.
+    """
     def boom(*_args, **_kwargs):
         raise sqlite3.OperationalError("unable to open database file")
 
-    db.close()  # empty the read pool so _read_conn must call connect()
-    monkeypatch.setattr(sqlite3, "connect", boom)
-    with (
-        caplog.at_level(logging.WARNING, logger="modelwatcher"),
-        pytest.raises(sqlite3.OperationalError, match="unable to open database file"),
-    ):
-        db._read_conn()
+    db.close()
+    db.init(tmp_path / "connect_failure.db")
+    try:
+        # Empty the read pool so _read_conn must call connect().
+        with db._read_pool_lock:
+            while db._read_pool:
+                db._read_pool.pop().close()
+        monkeypatch.setattr(sqlite3, "connect", boom)
+        with (
+            caplog.at_level(logging.WARNING, logger="modelwatcher"),
+            pytest.raises(sqlite3.OperationalError, match="unable to open database file"),
+        ):
+            db._read_conn()
+    finally:
+        db.close()
 
     assert not [
         r for r in caplog.records if "Failed to close failed read connection" in r.getMessage()
@@ -2426,7 +2575,7 @@ def test_prune_keeps_the_recomputed_degraded_since_in_the_cache(fresh_db, monkey
         recent_history=[dict(rec) for rec in rows],
     )
     try:
-        assert db.prune_trailing_failures({key}) == {key: 1}
+        assert db.prune_trailing_failures_and_set_archived({key}, "manual") == {key: 1}
         ce = model_cache[key]
         stored = db.get_all_model_states()[key]
         assert stored["status"] == "degraded"
@@ -2504,7 +2653,7 @@ def test_latest_audit_selection_reads_suites_once_per_model(fresh_db, monkeypatc
 
     stats: list[tuple[str, int]] = []
     real_conn = db._read_conn()
-    monkeypatch.setattr(db, "_read_conn", lambda: _CountingConnection(real_conn, stats))
+    monkeypatch.setattr(db, "_read_conn", lambda *a, **k: _CountingConnection(real_conn, stats))
     monkeypatch.setattr(db, "_return_read_conn", lambda conn=None, discard=False: None)
     try:
         latest = db_probe.get_latest_audit_results()
@@ -2613,7 +2762,7 @@ def test_retention_reconciles_the_cached_start_and_range_memos(fresh_db, monkeyp
         stale_ranges = stats._compute_available_ranges(model_cache[key])
         assert stale_ranges, "the stale start must have offered some range"
 
-        assert db.delete_old_results(now - 5 * 86400) == 1
+        assert db.delete_old_results(now - 5 * 86400, db.cache_stamp()) == 1
         with db._ReadConn() as conn:
             db_start = conn.execute(
                 "SELECT MIN(ts_epoch) FROM test_results WHERE model_key = ?", (key,)
@@ -2793,9 +2942,9 @@ def test_null_archived_key_cannot_disable_all_retention(fresh_db):
         )
     assert "idx_results_epoch" in plan, plan
 
-    assert db.delete_old_results(cutoff) == 1
-    assert db_probe.delete_old_audit_results(cutoff) == 1
-    assert db_probe.delete_old_probe_results(cutoff) == 1
+    assert db.delete_old_results(cutoff, db.cache_stamp()) == 1
+    assert db_probe.delete_old_audit_results(cutoff)["deleted"] == 1
+    assert db_probe.delete_old_probe_results(cutoff)["deleted"] == 1
 
     with db._ReadConn() as conn:
         ages = {

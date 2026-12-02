@@ -39,6 +39,16 @@ MAX_OG_BYTES = 900_000
 OG_SIZE = (1200, 630)
 OG_IMAGE = "og-image.jpg"
 
+# Redistributed third-party components. The Inter WOFF2 is OFL-1.1, which
+# requires its copyright line and license to travel with every copy; the
+# vendored Chart.js bundles are MIT, whose permission text lives in the notices
+# file. One owner for the required names, consumed by the gate and the tests.
+FONT_FILE = "inter-latin-wght-normal.woff2"
+FONT_LICENSE = "OFL.txt"
+INTER_COPYRIGHT = "The Inter Project Authors (https://github.com/rsms/inter)"
+NOTICES = "THIRD_PARTY_NOTICES.md"
+NOTICE_DEPENDENCIES = ("Inter", "Chart.js", "chartjs-adapter-date-fns", "date-fns")
+
 # W3C maskable icons: the launcher keeps at least a centred circle of 80% of the
 # icon's width visible, so every pixel of the mark must live inside it.
 MASKABLE_SAFE_RATIO = 0.8
@@ -94,6 +104,7 @@ def _generated_assets() -> dict[str, Image.Image]:
             "icon-192.png": frontend,
             "icon-512.png": frontend,
             "icon-maskable-512.png": frontend,
+            "apple-touch-icon-180.png": frontend,
             "badge-96.png": frontend,
             "og-image.jpg": frontend,
             "mark-master.png": assets,
@@ -133,7 +144,8 @@ def _regeneration_errors(frontend: Path) -> list[str]:
     for name, image in expected.items():
         candidate = (frontend if name in (
             "icon-32.png", "icon-48.png", "icon-192.png", "icon-512.png",
-            "icon-maskable-512.png", "badge-96.png", "og-image.jpg",
+            "icon-maskable-512.png", "apple-touch-icon-180.png",
+            "badge-96.png", "og-image.jpg",
         ) else DOCS) / name
         if not candidate.exists():
             continue  # the structural checks already name a missing file
@@ -178,6 +190,79 @@ def _read_sources(frontend: Path) -> dict[str, str]:
     return {name: (frontend / name).read_text(encoding="utf-8") for name in _SOURCE_FILES}
 
 
+_OG_IMAGE_ALT_RE = re.compile(
+    r'<meta\s+property="og:image:alt"\s+content="([^"]*)"', re.IGNORECASE
+)
+_ALT_TAGLINE_PREFIX = "above the tagline "
+
+
+def _og_alt_errors(html: str, tagline: str) -> list[str]:
+    """The social card's alt text must quote the composer's tagline exactly.
+
+    ``og:image:alt`` is what a screen reader and a link unfurler read for the
+    preview, so it restates the brand line. It used to spell "and" where the
+    tagline uses "&", which no pixel comparison can see.
+    """
+    match = _OG_IMAGE_ALT_RE.search(html)
+    if not match:
+        return ["index.html: og:image:alt is missing"]
+    alt = match.group(1)
+    expected = tagline.replace("&", "&amp;")
+    if _ALT_TAGLINE_PREFIX not in alt:
+        return [
+            "index.html: og:image:alt does not quote the tagline after "
+            f"{_ALT_TAGLINE_PREFIX.strip()!r}"
+        ]
+    clause = alt.split(_ALT_TAGLINE_PREFIX, 1)[1]
+    if clause != expected:
+        return [
+            "index.html: og:image:alt tagline is "
+            f"{clause!r}, but the composer's TAGLINE is {expected!r}"
+        ]
+    return []
+
+
+def _license_errors(root: Path = ROOT) -> list[str]:
+    """Every redistributed third-party component must keep its notice.
+
+    The font is OFL-1.1 and the vendored Chart.js bundles are MIT, so a copy of
+    this repository (or its image) must carry both the font's license text and
+    the notices file. The vendored bundle names are read from the tree, so a new
+    third-party file cannot ship without a notice.
+    """
+    errors: list[str] = []
+    fonts = root / "frontend" / "fonts"
+    font = fonts / FONT_FILE
+    ofl = fonts / FONT_LICENSE
+    if not font.exists():
+        errors.append(f"frontend/fonts/{FONT_FILE}: missing (the UI font is self-hosted)")
+    if not ofl.exists():
+        errors.append(f"frontend/fonts/{FONT_LICENSE}: missing (Inter is OFL-1.1)")
+    else:
+        text = ofl.read_text(encoding="utf-8")
+        if "SIL OPEN FONT LICENSE Version 1.1" not in text:
+            errors.append(f"frontend/fonts/{FONT_LICENSE}: does not contain the OFL 1.1 text")
+        if INTER_COPYRIGHT not in text:
+            errors.append(
+                f"frontend/fonts/{FONT_LICENSE}: does not carry the Inter copyright line"
+            )
+
+    notices = root / NOTICES
+    if not notices.exists():
+        errors.append(f"{NOTICES}: missing (redistributed components need their notices)")
+        return errors
+    text = notices.read_text(encoding="utf-8")
+    for dependency in NOTICE_DEPENDENCIES:
+        if f"## {dependency}" not in text:
+            errors.append(f"{NOTICES}: has no section for {dependency}")
+    if f"frontend/fonts/{FONT_LICENSE}" not in text:
+        errors.append(f"{NOTICES}: does not link frontend/fonts/{FONT_LICENSE}")
+    for path in sorted((root / "frontend" / "js" / "vendor").glob("*.js")):
+        if path.name not in text:
+            errors.append(f"{NOTICES}: does not cover vendored {path.name}")
+    return errors
+
+
 def _referenced_assets(sources: dict[str, str]) -> set[str]:
     names = {m.group(1) for text in sources.values() for m in _ASSET_RE.finditer(text)}
     if "__OG_IMAGE_URL__" in sources["index.html"]:
@@ -207,6 +292,25 @@ def _check_image(path: Path, expected: tuple[int, int], fmt: str, *,
             center = alpha.getpixel((width // 2, height // 2))
             if center < 200:
                 errors.append(f"{path.name}: center is transparent; the mark is missing")
+    return errors
+
+
+def _apple_icon_errors(frontend: Path) -> list[str]:
+    """The iOS home-screen icon is opaque and exactly 180x180.
+
+    iOS fills a transparent corner with black, which left visible wedges around
+    the navy tile. `icon-192.png` is a cutout, so it cannot serve this role.
+    """
+    path = frontend / "apple-touch-icon-180.png"
+    errors = _check_image(path, (180, 180), "PNG",
+                          require_alpha=False, max_bytes=MAX_ICON_BYTES)
+    if path.exists():
+        with Image.open(path) as image:
+            if image.convert("RGBA").getchannel("A").getextrema() != (255, 255):
+                errors.append(
+                    "apple-touch-icon-180.png: must be fully opaque "
+                    "(iOS composites transparency on black)"
+                )
     return errors
 
 
@@ -318,9 +422,11 @@ def _documentation_errors() -> list[str]:
     return errors
 
 
-def check(frontend: Path = FRONTEND) -> list[str]:
+def check(frontend: Path = FRONTEND, root: Path = ROOT) -> list[str]:
     sources = _read_sources(frontend)
     errors: list[str] = _documentation_errors()
+    errors += _og_alt_errors(sources["index.html"], _composer_tagline())
+    errors += _license_errors(root)
 
     referenced = _referenced_assets(sources)
     for name in sorted(referenced):
@@ -332,6 +438,8 @@ def check(frontend: Path = FRONTEND) -> list[str]:
         elif name == "badge-96.png":
             errors += _check_image(frontend / name, (96, 96), "PNG",
                                    require_alpha=False, max_bytes=MAX_ICON_BYTES)
+        elif name == "apple-touch-icon-180.png":
+            errors += _apple_icon_errors(frontend)
         elif name.startswith("og-image."):
             if name != OG_IMAGE:
                 errors.append(f"{name}: the social card must be {OG_IMAGE} (JPEG)")

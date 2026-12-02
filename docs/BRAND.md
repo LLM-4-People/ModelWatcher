@@ -30,7 +30,8 @@ pupil) without the dial, because the ticks turn to noise below 96 px.
 |---|---|---|---|
 | `frontend/icon-32.png` | 32×32 | Favicon | Simplified drawing |
 | `frontend/icon-48.png` | 48×48 | Header logo (rendered at 32) | Simplified drawing |
-| `frontend/icon-192.png` | 192×192 | PWA icon, apple-touch-icon, push notification icon | Master, tiled |
+| `frontend/icon-192.png` | 192×192 | PWA icon, push notification icon | Master, tiled |
+| `frontend/apple-touch-icon-180.png` | 180×180 | iOS home-screen icon (opaque; iOS paints transparency black) | Maskable tile, downscaled |
 | `frontend/icon-512.png` | 512×512 | PWA install icon | Master, tiled |
 | `frontend/icon-maskable-512.png` | 512×512 | PWA maskable install icon | Master, scaled for the safe circle |
 | `frontend/badge-96.png` | 96×96 | Monochrome push badge | Silhouette |

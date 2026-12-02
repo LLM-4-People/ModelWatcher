@@ -1,27 +1,41 @@
-name: Build and push Docker image
+name: Publish image and release
 
 on:
-  # Publish only after the CI workflow succeeds for the same commit.
-  # workflow_dispatch remains available for an intentional manual rebuild.
+  # Publish only after the CI workflow succeeds for a push to main. The build
+  # job still refuses a pull_request-triggered CI run, and the release job runs
+  # only for this automatic path (or an explicit manual opt-in below).
   workflow_run:
     workflows: ["CI"]
     types: [completed]
     branches: [main]
-  # A release tag publishes through release.yml, which calls this workflow only
-  # after the full CI gate succeeds. Tag pushes no longer publish directly.
-  workflow_call:
+  # A deliberate manual rebuild. `sha` builds an older commit on purpose;
+  # `release: false` (the default) publishes the image without creating a
+  # version, so an operator can validate a build before minting a release.
+  # Nothing in this repository publishes an image from a tag push: tags are
+  # created by the release job at the commit the image was built from.
   workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit SHA to build (default: the dispatched ref)"
+        required: false
+        type: string
+      release:
+        description: "Create a GitHub release for the built commit"
+        required: false
+        default: false
+        type: boolean
 
-# One publish per ref at a time, queued rather than cancelled: a run that is
-# skipped by its job `if:` must never abort an in-flight publish. The head check
-# below still refuses to move `latest` backwards when an old CI run is re-run
-# after main has advanced.
+# One publish per ref at a time. `cancel-in-progress: false` protects the run
+# that is already publishing; GitHub still cancels a *pending* run in the same
+# group, so a burst of completions can drop the middle commit's `sha-` image
+# (recovery: dispatch that commit). The head check below still refuses to move
+# `latest` backwards when an old CI run is re-run after main has advanced.
 concurrency:
   group: docker-publish-${{ github.ref }}
-  # Never cancel a publish that may already be pushing: a new run whose job
-  # `if:` skips it would otherwise kill the in-flight good publish. The
-  # ls-remote head check below is what keeps `latest` correct, so queueing is
-  # safe and cancellation buys nothing.
+  # An in-flight publish must not be aborted by a newer run whose job `if:`
+  # skips it. This does not queue pending runs: GitHub cancels those, so the
+  # middle commit's image may never be built. The head check keeps `latest`
+  # correct, and a manual dispatch can rebuild any skipped commit.
   cancel-in-progress: false
 
 env:
@@ -29,35 +43,70 @@ env:
   IMAGE_NAME: ${{ github.repository }}
   # The commit this run builds and tags. Under workflow_run, github.sha is the
   # default-branch head observed when the run starts, NOT the commit CI tested,
-  # so every tag uses this single expression instead.
-  SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  # so every tag uses this single expression instead. A manual dispatch may name
+  # an older commit deliberately; the head check below then skips `latest`.
+  SOURCE_SHA: ${{ github.event.inputs.sha || github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   build-and-push:
-    # Only a successful push-to-main CI run, the release workflow's verified
-    # tag call, or a manual dispatch publishes an image. A reusable workflow
-    # inherits the caller's event payload, so the tag call arrives as `push`
-    # (and as `workflow_call` where the caller's event is reported directly);
-    # both spellings are accepted. The direct `push` trigger was removed, so a
-    # push event here is always the release workflow's call. A pull_request-
-    # triggered CI run must never publish.
+    # Only a successful push-to-main CI run, or a manual dispatch, publishes an
+    # image. A pull_request-triggered CI run must never publish.
     if: >-
-      github.event_name == 'push'
-      || github.event_name == 'workflow_call'
-      || github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch'
       || (github.event_name == 'workflow_run'
           && github.event.workflow_run.conclusion == 'success'
           && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
+      # The commit-scoped CI verification below reads the CI workflow's runs and
+      # jobs and the commit's check runs. Nothing here may write.
+      actions: read
+      checks: read
+    outputs:
+      # The immutable artifact identity: the release body and any deployment pin
+      # use this digest, never the moving `latest` tag.
+      digest: ${{ steps.build.outputs.digest }}
 
     steps:
+      # `inputs.sha` is operator text. A branch or tag name (or a short hex
+      # prefix) would become a false `sha-` tag and `org.opencontainers.image
+      # .revision` label, and `--target` could resolve it to a different commit
+      # than the image was built from. Empty means "the dispatched ref", and
+      # github.sha / workflow_run.head_sha are already full commit ids.
+      - name: Validate the dispatched commit
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.sha != ''
+        env:
+          INPUT_SHA: ${{ github.event.inputs.sha }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "${INPUT_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::inputs.sha must be a full 40-character lowercase hex commit id, not a branch or tag name (got '${INPUT_SHA}')"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.SOURCE_SHA }}
+
+      # SOURCE_SHA is the requested ref; the artifact is the commit checkout
+      # resolved it to. One id feeds the image tag, the OCI revision label, the
+      # CI verification, and the release target, so they cannot describe
+      # different objects.
+      - name: Resolve the built commit
+        id: commit
+        run: |
+          set -euo pipefail
+          resolved="$(git rev-parse HEAD)"
+          echo "RESOLVED_SHA=${resolved}" >> "${GITHUB_ENV}"
+          # The `env` context is fixed at step start and does not see a
+          # GITHUB_ENV write, so the label step consumes this output instead of
+          # `env.RESOLVED_SHA`. A branch/tag dispatch would otherwise label the
+          # image with github.sha rather than the commit checkout resolved.
+          echo "sha=${resolved}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -72,27 +121,64 @@ jobs:
       - name: Lowercase image name
         run: echo "IMAGE_NAME_LOWER=$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
+      # The production-followed `latest` tag may only move for a commit whose CI
+      # passed. A plain dispatch has no CI run behind it, so ask about the commit
+      # itself on every path. Build mode never fails this step: an unverified
+      # build still publishes its sha- image, and an API error degrades to that
+      # same safe outcome with a warning instead of a silent `latest`.
+      - name: Verify CI passed for this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          rc=0
+          python3 scripts/util/verify_ci.py \
+            --mode build \
+            --sha "${RESOLVED_SHA}" \
+            --github-output "${GITHUB_OUTPUT}" || rc=$?
+          if [ "${rc}" -eq 2 ]; then
+            echo "::warning::Could not verify CI for ${RESOLVED_SHA} (API error); publishing sha-${RESOLVED_SHA} only."
+            echo "CI verification API error: \`latest\` will not move for \`${RESOLVED_SHA}\`." >> "${GITHUB_STEP_SUMMARY}"
+          elif [ "${rc}" -ne 0 ]; then
+            echo "::notice::CI is not verified for ${RESOLVED_SHA}; publishing sha-${RESOLVED_SHA} only."
+            echo "CI is not verified for \`${RESOLVED_SHA}\`: \`latest\` will not move." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit 0
+
       - name: Compute image tags
         id: tags
+        env:
+          CI_VERIFIED: ${{ steps.ci.outputs.verified }}
+          CI_REASON: ${{ steps.ci.outputs.reason }}
         run: |
           set -euo pipefail
           image="${REGISTRY}/${IMAGE_NAME_LOWER}"
-          # latest belongs to main alone. A release tag must not move it, a
-          # dispatch from a feature branch must not move it, and a re-run of an
-          # old CI run must not move it retroactively (verified against the
-          # remote head, not the ref GitHub recorded for the run).
+          # latest belongs to main alone. A dispatch from another branch must
+          # not move it, and a re-run of an old CI run must not move it
+          # retroactively (verified against the remote head, not the ref GitHub
+          # recorded for the run). A release tag is created by the release job
+          # after this build, so it is the digest - not a tag - that identifies
+          # the artifact.
           latest_ok=false
           reason=""
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            reason="tag build ${GITHUB_REF_NAME} never moves latest"
-          elif [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
             reason="ref ${GITHUB_REF} is not refs/heads/main"
+          elif [ "${CI_VERIFIED:-false}" != "true" ]; then
+            reason="CI for ${RESOLVED_SHA} is not verified (${CI_REASON:-unknown})"
           else
-            main_sha="$(git ls-remote origin refs/heads/main | cut -f1 || true)"
-            if [ -n "${main_sha}" ] && [ "${main_sha}" = "${SOURCE_SHA}" ]; then
+            # `|| true` collapsed "cannot reach GitHub" with "the ref is
+            # absent", so a failed query silently skipped `latest` and left the
+            # run green while followers stayed behind. Fail the run instead; a
+            # genuinely absent ref is rc 0 with empty output and still skips.
+            if ! main_sha="$(git ls-remote origin refs/heads/main | cut -f1)"; then
+              echo "::error::git ls-remote failed; cannot verify the current main head"
+              exit 1
+            fi
+            if [ -n "${main_sha}" ] && [ "${main_sha}" = "${RESOLVED_SHA}" ]; then
               latest_ok=true
             else
-              reason="SOURCE_SHA ${SOURCE_SHA} is not the current main head (${main_sha:-unavailable})"
+              reason="RESOLVED_SHA ${RESOLVED_SHA} is not the current main head (${main_sha:-ref absent})"
             fi
           fi
 
@@ -101,17 +187,14 @@ jobs:
             if [ "${latest_ok}" = true ]; then
               echo "${image}:latest"
             fi
-            echo "${image}:sha-${SOURCE_SHA}"
-            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-              echo "${image}:${GITHUB_REF_NAME}"
-            fi
+            echo "${image}:sha-${RESOLVED_SHA}"
             echo "TAGS_EOF"
           } >> "$GITHUB_OUTPUT"
 
           if [ "${latest_ok}" = true ]; then
-            echo "Publishing \`${image}:latest\` from \`${SOURCE_SHA}\`." >> "$GITHUB_STEP_SUMMARY"
+            echo "Publishing \`${image}:latest\` from \`${RESOLVED_SHA}\`." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "Skipped \`latest\`: ${reason}. Publishing \`sha-${SOURCE_SHA}\` only." >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipped \`latest\`: ${reason}. Publishing \`sha-${RESOLVED_SHA}\` only." >> "$GITHUB_STEP_SUMMARY"
             echo "::notice::Skipped latest tag: ${reason}"
           fi
 
@@ -119,14 +202,184 @@ jobs:
       # the Dockerfile defaults: scripts/util/docker_oci_labels.sh owns it.
       - name: Compute OCI image labels
         id: oci
+        env:
+          SOURCE_SHA: ${{ steps.commit.outputs.sha }}
         run: scripts/util/docker_oci_labels.sh
 
+      # Attestations are only meaningful on a pushing build: the `load: true`
+      # CI build uses the Docker exporter, which drops them. Pin both modes so a
+      # change of buildx defaults cannot silently publish an image with no
+      # provenance or no SBOM.
       - name: Build and push
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
           tags: ${{ steps.tags.outputs.tags }}
           labels: ${{ steps.oci.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=publish
+          cache-to: type=gha,mode=max,scope=publish
+
+  release:
+    name: Create GitHub release
+    # The release is the last outcome: a failed image publish must not leave a
+    # published release claiming a version with no image to deploy. `needs`
+    # already skips this job when the build fails; the explicit conclusion check
+    # keeps the automatic path tied to a green CI run.
+    needs: build-and-push
+    if: >-
+      (github.event_name == 'workflow_run'
+       && github.event.workflow_run.conclusion == 'success')
+      || (github.event_name == 'workflow_dispatch'
+          && github.event.inputs.release == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      # Read-only, and only what the two queries below need: `actions` lists the
+      # CI workflow's runs and jobs, `checks` reads the commit's check runs.
+      actions: read
+      checks: read
+    # Two completions must never compute the same version at once. This
+    # protects the in-progress release; a *pending* one is still cancelled by
+    # GitHub, which loses no version (the next release's commit range covers
+    # it), though that commit gets no release of its own.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Tooling comes from the default branch, not the released commit: a
+          # manual dispatch may deliberately release an older SHA that does not
+          # contain this script. Full history and tags are required to classify
+          # the commits since the previous release.
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      # SOURCE_SHA is a full commit id (a validated dispatch input or the
+      # CI-tested head). Resolving it against the fetched history makes the tag,
+      # the verification, the version notes, and `--target` name one object,
+      # and fails loudly when the commit is not in this repository.
+      - name: Resolve the released commit
+        run: |
+          set -euo pipefail
+          if ! resolved="$(git rev-parse --verify --quiet "${SOURCE_SHA}^{commit}")"; then
+            echo "::error::${SOURCE_SHA} is not a commit in this repository"
+            exit 1
+          fi
+          echo "RESOLVED_SHA=${resolved}" >> "${GITHUB_ENV}"
+
+      # `workflow_run.conclusion` describes only the run that triggered this
+      # workflow, and a manual dispatch has no CI run behind it at all, so
+      # `release: true` used to be enough to mint a version no check had passed.
+      # scripts/util/verify_ci.py owns the commit-scoped gate: the CI workflow's
+      # run for this exact SHA, every job in it green, and a green GitHub
+      # Actions check run for every one of those jobs. No step-level `if:` or
+      # `continue-on-error` may disable this gate.
+      - name: Verify CI passed for this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 scripts/util/verify_ci.py --mode release --sha "${RESOLVED_SHA}"
+
+      - name: Fetch release tags
+        run: git fetch --tags --force --quiet origin
+
+      - name: Compute the next version and release notes
+        id: version
+        env:
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # A missing digest would put an unusable image reference in the
+          # release body; fail before minting a version.
+          if [ -z "${DIGEST}" ]; then
+            echo "::error::the build job reported no image digest"
+            exit 1
+          fi
+          image="${REGISTRY}/$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')@${DIGEST}"
+          python3 scripts/util/next_version.py \
+            --until "${RESOLVED_SHA}" \
+            --remote origin \
+            --image "${image}" \
+            --commit "${RESOLVED_SHA}" \
+            --run-url "${RUN_URL}" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --notes-file release-notes.md
+
+      - name: Determine whether this is the newest release
+        id: newest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          latest=false
+          # `gh release view || true` collapsed "no previous release" with
+          # 401/403/429/5xx/transport failures, so a transient blip let an older
+          # commit take the Latest badge. Read the HTTP status line instead: only
+          # 404 means there is no previous release. Any other unreadable answer
+          # keeps the badge where it is (the release is still created).
+          rc=0
+          response="$(gh api --include "repos/${GITHUB_REPOSITORY}/releases/latest" 2>&1)" || rc=$?
+          status="$(printf '%s\n' "${response}" | awk 'tolower($1) ~ /^http\// {print $2; exit}')"
+          if [ "${status}" = "404" ]; then
+            latest=true
+          elif [ "${status}" = "200" ]; then
+            previous_tag="$(printf '%s\n' "${response}" | sed -n '/^{/,$p' | jq -r '.tag_name // empty')"
+            if [ -z "${previous_tag}" ]; then
+              echo "::warning::GitHub returned no tag name for the latest release; creating the release without moving Latest."
+              echo "Latest not moved: the previous release metadata was unreadable." >> "${GITHUB_STEP_SUMMARY}"
+            else
+              # Resolve the previous release's own tag, not targetCommitish: an
+              # older release may record a branch name there.
+              previous_sha="$(git rev-parse --verify --quiet "refs/tags/${previous_tag}^{commit}" || true)"
+              if [ -z "${previous_sha}" ]; then
+                head_sha="$(git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" || true)"
+                if [ -n "${head_sha}" ] && [ "${RESOLVED_SHA}" = "${head_sha}" ]; then
+                  latest=true
+                fi
+              elif [ "${RESOLVED_SHA}" = "${previous_sha}" ]; then
+                latest=false
+              elif git merge-base --is-ancestor "${RESOLVED_SHA}" "${previous_sha}"; then
+                # This commit is older than the current Latest release (a stale
+                # CI re-run or a deliberate older-SHA dispatch): create the
+                # release without moving the "Latest" pointer backwards.
+                latest=false
+              else
+                latest=true
+              fi
+            fi
+          else
+            echo "::warning::Could not read the current Latest release (HTTP ${status:-unknown}, gh exit ${rc}); creating the release without moving Latest."
+            echo "Latest not moved: the previous release could not be read (HTTP ${status:-unknown}, gh exit ${rc})." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          echo "latest=${latest}" >> "$GITHUB_OUTPUT"
+
+      - name: Create the GitHub release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          LATEST: ${{ steps.newest.outputs.latest }}
+        run: |
+          set -euo pipefail
+          # The tag is created at the exact commit this image was built from,
+          # never at the current default-branch head.
+          gh release create "${TAG}" \
+            --target "${RESOLVED_SHA}" \
+            --title "${TAG}" \
+            --notes-file release-notes.md \
+            --draft=false \
+            --prerelease=false \
+            --latest="${LATEST}"
+          echo "Released \`${TAG}\` at \`${RESOLVED_SHA}\` (latest=${LATEST})." >> "$GITHUB_STEP_SUMMARY"

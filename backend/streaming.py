@@ -11,6 +11,8 @@ import math
 import re
 import time
 import uuid
+from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import httpx
@@ -20,6 +22,7 @@ import backend.state as st
 from backend.security import (
     MAX_ERROR_TRACE_LEN,
     MAX_SINGLE_LINE_LEN,
+    bound_diagnostic_text,
     bound_provider_text,
     extract_stream_error,
     format_api_error,
@@ -59,7 +62,38 @@ class StreamStalledError(Exception):
     pass
 
 
-async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: dict | None = None, deadline: float | None = None):
+class _SSELineNormalizer:
+    """Normalize WHATWG SSE line terminators (CR, LF, and CRLF) to LF.
+
+    A piece boundary can split a CRLF pair, so a trailing CR is withheld until
+    the next piece proves whether it began CRLF or was a lone CR. The carried
+    byte was already charged to the stream budget when its own piece arrived,
+    so it is not counted twice.
+    """
+
+    __slots__ = ("_pending_cr",)
+
+    def __init__(self) -> None:
+        self._pending_cr = False
+
+    def feed(self, piece: bytes) -> bytes:
+        data = b"\r" + piece if self._pending_cr else piece
+        self._pending_cr = data.endswith(b"\r")
+        if self._pending_cr:
+            data = data[:-1]
+        if b"\r" not in data:
+            return data
+        return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+    def flush(self) -> bytes:
+        """Release a trailing lone CR as the line terminator it is."""
+        if not self._pending_cr:
+            return b""
+        self._pending_cr = False
+        return b"\n"
+
+
+async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: dict | None = None, deadline: float | None = None, arrival: list[float] | None = None):
     """Iterate over SSE events from an httpx streaming response.
 
     Yields (event_name, data_str) tuples. If frame_tracker is provided (a
@@ -69,15 +103,37 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
     deadline: optional monotonic time at which the total request should time
     out. When reached, processes any remaining buffer and raises
     asyncio.TimeoutError. Takes priority over per-chunk activity_timeout.
+
+    arrival: optional single-element list. Its element is set to the monotonic
+    time of the transport read that completed the event, immediately before the
+    event is yielded. Token counting runs after that point, so it is outside the
+    timestamp window the caller also uses to measure ITL.
+
+    Decoding is incremental (``state.iter_decoded_pieces``): a compressed wire
+    read cannot allocate its whole expansion before the budget is charged, and a
+    body below the read size is delivered as it arrives instead of being buffered
+    until EOF. Every decoded piece counts against ``testing.max_stream_bytes``
+    before it is buffered or parsed. Bytes, not events: an endless
+    comment/whitespace line and a decompressed expansion bomb are bounded by the
+    same budget, and the per-token state retained downstream scales with the
+    bytes that pass here. CR, LF, and CRLF all terminate a line; a CRLF pair
+    split across two pieces is still one newline.
     """
     event_name = None
     data_lines = []
     event_cap = c.max_event_bytes
-    # Bound both transport and application granularity: a peer may hand us one
-    # multi-megabyte chunk, and extending it before the tail check would peak at
-    # the chunk size instead of the event cap. Ask httpx for small reads and
-    # slice any larger iterator chunk as defence.
+    stream_cap = c.max_stream_bytes
+    stream_bytes = 0
+    # Bound application granularity: a peer may hand us one multi-megabyte
+    # chunk, and extending it before the tail check would peak at the chunk size
+    # instead of the event cap. The decoder also caps each decoded piece.
     read_size = max(1, min(event_cap, 64 * 1024))
+    normalizer = _SSELineNormalizer()
+    read_at = time.monotonic()
+
+    def _stamp() -> None:
+        if arrival is not None:
+            arrival[0] = read_at
 
     buf = bytearray()
     if frame_tracker is not None:
@@ -85,23 +141,20 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
         frame_tracker["_pending_tokens"] = 0
         frame_tracker["_chunk_event_count"] = 0
 
-    try:
-        ait = resp.aiter_bytes(chunk_size=read_size).__aiter__()
-    except TypeError:
-        # Test doubles and custom response objects may not accept the keyword;
-        # slicing below still enforces the granularity.
-        ait = resp.aiter_bytes().__aiter__()
+    ait = st.iter_decoded_pieces(resp, read_size).__aiter__()
     while True:
         # Respect both activity_timeout and total deadline; deadline wins.
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 # Total deadline reached - flush remaining buffer before aborting.
+                buf.extend(normalizer.flush())
                 if buf.strip():
                     remaining_text = buf.decode("utf-8", errors="replace")
                     for ev_name, ev_data in _parse_sse_text(remaining_text, event_name, data_lines):
                         if frame_tracker is not None:
                             frame_tracker["_chunk_event_count"] += 1
+                        _stamp()
                         yield (ev_name, ev_data)
                 raise TimeoutError()
             effective_timeout = min(activity_timeout, remaining)
@@ -112,18 +165,22 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
             chunk = await asyncio.wait_for(ait.__anext__(), timeout=effective_timeout)
         except StopAsyncIteration:
             # Flush remaining buffer on stream end.
+            buf.extend(normalizer.flush())
             if buf.strip():
                 remaining = buf.decode("utf-8", errors="replace")
                 for ev_name, ev_data in _parse_sse_text(remaining, event_name, data_lines):
+                    _stamp()
                     yield (ev_name, ev_data)
             break
         except TimeoutError:
             # Per-chunk activity timeout - flush remaining buffer before stalling.
+            buf.extend(normalizer.flush())
             if buf.strip():
                 remaining_text = buf.decode("utf-8", errors="replace")
                 for ev_name, ev_data in _parse_sse_text(remaining_text, event_name, data_lines):
                     if frame_tracker is not None:
                         frame_tracker["_chunk_event_count"] += 1
+                    _stamp()
                     yield (ev_name, ev_data)
             # Re-raise as deadline timeout if the deadline was the trigger.
             if deadline is not None and time.monotonic() >= deadline:
@@ -131,6 +188,10 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
             raise StreamStalledError(
                 f"No data received for {activity_timeout}s - stream stalled"
             ) from None
+
+        # Arrival timestamp of this decoded piece, taken before any parsing or
+        # tokenization so both stay outside the measured inter-token interval.
+        read_at = time.monotonic()
 
         # Track events per transport chunk. Reset both counters before the
         # pieces of one chunk are processed: a piece boundary is not a chunk
@@ -140,15 +201,20 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
             frame_tracker["_chunk_event_count"] = 0
             frame_tracker["_pending_tokens"] = 0
 
-        # Bound application granularity too: httpx honours chunk_size, but a
-        # custom response object (or a transport that hands back a whole
-        # buffered body) may ignore it.
+        # Bound application granularity too: a custom response object (or a
+        # transport that hands back a whole buffered body) may ignore the
+        # decode-piece cap.
         for piece in (chunk[i:i + read_size] for i in range(0, len(chunk), read_size)):
-            # A \r\n split across chunks/pieces is joined first by dropping the
-            # carried \r, so the result equals normalizing the whole stream.
-            if buf.endswith(b"\r") and piece.startswith(b"\n"):
-                del buf[-1:]
-            piece = piece.replace(b"\r\n", b"\n")
+            # Total-volume budget: checked before the piece reaches the buffer,
+            # so a flood of legal-sized events (or bytes that form no event at
+            # all) is rejected at the cap instead of being retained until the
+            # request deadline. `piece` is already sliced to read_size, so this
+            # counter cannot be skipped by one huge transport chunk.
+            stream_bytes += len(piece)
+            if stream_bytes > stream_cap:
+                raise ProviderProtocolError(f"SSE stream exceeds {stream_cap} bytes")
+
+            piece = normalizer.feed(piece)
 
             # An unterminated event already at the cap cannot be followed by
             # this piece. Reject before copying it into the buffer.
@@ -169,6 +235,7 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
                 for ev_name, ev_data in _parse_sse_text(event_text, None, []):
                     if frame_tracker is not None:
                         frame_tracker["_chunk_event_count"] += 1
+                    _stamp()
                     yield (ev_name, ev_data)
             if start:
                 del buf[:start]
@@ -310,6 +377,31 @@ def _optional_dict(value, what: str) -> dict:
     return _require_dict(value, what)
 
 
+# The one vocabulary for OpenAI-compatible reasoning text, in precedence order.
+# Adapters spell the same field differently (vLLM/DeepSeek ``reasoning_content``,
+# Qwen ``thinking_content``, OpenRouter ``reasoning``), and the streaming parser
+# (``choices[0].delta``) and the capability probe (``choices[0].message``) read
+# the same constructed objects. A field added here therefore reaches both; a
+# field read by only one of them is the drift `test_probe_metadata` guards.
+REASONING_FIELDS: tuple[str, ...] = ("reasoning_content", "thinking_content", "reasoning")
+
+
+def first_reasoning_value(source: dict):
+    """The first truthy reasoning value in ``REASONING_FIELDS`` order.
+
+    When no field is truthy the last field's value is returned, exactly as the
+    ``a or b or c`` chain it replaces did: an empty string stays an empty
+    string (not ``None``), and a non-string value is returned so the streaming
+    parser can warn about it instead of silently dropping it.
+    """
+    value = None
+    for name in REASONING_FIELDS:
+        value = source.get(name)
+        if value:
+            return value
+    return value
+
+
 def _apply_anthropic_delta(result: dict, delta: dict) -> None:
     """Copy one content_block_delta's payload into a parsed result.
 
@@ -408,8 +500,8 @@ def parse_anthropic_event(event_name, chunk) -> dict:
 def parse_openai_chunk(chunk) -> dict:
     """Parse an OpenAI-compatible SSE chunk into a normalized result dict.
 
-    Extracts content, reasoning (from reasoning_content/thinking_content/
-    reasoning fields), finish_reason, and usage from choices[0].delta.
+    Extracts content, reasoning (from the shared ``REASONING_FIELDS``
+    vocabulary), finish_reason, and usage from choices[0].delta.
     Handles both inline usage (with choices) and final usage (without).
     Raises ``ProviderProtocolError`` for an unreadable shape (``choices`` that
     is not a list of objects, a non-object ``delta``/``usage``, or non-string
@@ -445,11 +537,7 @@ def parse_openai_chunk(chunk) -> dict:
             if not isinstance(content, str):
                 raise ProviderProtocolError("malformed content")
             result["content"] = content
-        reasoning = (
-            delta.get("reasoning_content")
-            or delta.get("thinking_content")
-            or delta.get("reasoning")
-        )
+        reasoning = first_reasoning_value(delta)
         if reasoning is not None:
             if isinstance(reasoning, str):
                 result["reasoning"] = reasoning
@@ -494,9 +582,10 @@ _RESULT_FLOAT_FIELDS = frozenset({
 # Per-field budget for the text result fields. ``finish_reason`` is one token;
 # ``request_id`` is provider-supplied and already validated at extraction, and
 # is re-applied here so no other producer can publish a surrogate or newline.
+# ``error_trace`` is stored diagnostic text, not a log line, so it is the one
+# field normalized by ``bound_diagnostic_text`` (below) instead.
 _RESULT_TEXT_LIMITS = {
     "error": MAX_SINGLE_LINE_LEN,
-    "error_trace": MAX_ERROR_TRACE_LEN,
     "finish_reason": _MAX_FINISH_REASON_LEN,
     "degraded_reason": 32,
     "request_id": 256,
@@ -584,6 +673,18 @@ def normalize_result(record: dict) -> dict:
             log.warning("normalize_result: dropping unusable %s (%s)", name, type(raw).__name__)
             value = None
         record[name] = value
+    # A trace is stored diagnostic text, not a log line: it keeps its line
+    # breaks so the operator reading SQLite sees the traceback the producer
+    # wrote. ``bound_diagnostic_text`` still drops every control/format
+    # character and applies the same budget.
+    raw_trace = record.get("error_trace")
+    if raw_trace is not None:
+        value = (bound_diagnostic_text(raw_trace, MAX_ERROR_TRACE_LEN)
+                 if isinstance(raw_trace, str) else None)
+        if not value:
+            log.warning("normalize_result: dropping unusable error_trace (%s)",
+                        type(raw_trace).__name__)
+        record["error_trace"] = value
     for name in _RESULT_BOOL_FIELDS:
         raw = record.get(name)
         if raw is None or isinstance(raw, bool):
@@ -669,6 +770,10 @@ _HEALTH_KEEP = frozenset({
     "degraded", "degraded_reason", "test_type", "finish_reason",
     "network_jitter_ms", "shrinkage_factor",
     "consistency_score", "speed_score", "request_id",
+    # Internal retry control consumed by scheduler._should_retry before any
+    # record is written. It has no SQLite column and is stripped from every
+    # API/WS payload by state.strip_internal(), but the health strip runs first.
+    "retryable",
 })
 
 
@@ -748,7 +853,7 @@ def calc_network_rtt_ms(
 @dataclass
 class _TokenCounts:
     completion_tokens: int | None
-    per_chunk_tokens: list[int]
+    per_chunk_tokens: Sequence[int]
     tiktoken_total: int
     answer_token_estimate: int
     reasoning_token_estimate: int
@@ -762,16 +867,14 @@ def _validate_token_counts(
     model_label: str,
     is_anthropic: bool,
     api_token_limit: int,
-    tokens: list[str],
-    answer_texts: list[str] | None,
-    reasoning_texts: list[str] | None,
-    answer_token_count: int,
-    reasoning_token_count_observed: int,
+    chunk_tokens: Sequence[int],
+    answer_token_estimate: int,
+    reasoning_token_estimate: int,
     usage_info: dict | None,
     usage_source: str | None,
 ) -> _TokenCounts:
     completion_tokens = extract_completion_tokens(usage_info, is_anthropic, api_token_limit)
-    chunk_count = len(tokens)
+    chunk_count = len(chunk_tokens)
 
     # Anthropic message_start usage is often incomplete (output_tokens <= 2) when
     # no message_delta follows - fall back to chunk count.
@@ -784,10 +887,11 @@ def _validate_token_counts(
         completion_tokens = None
 
     # extract_completion_tokens guarantees >0 for non-None values, so no <=0 check needed here.
-    per_chunk_tokens = [_count_tokens(t) for t in tokens] if tokens else []
-    tiktoken_total = sum(per_chunk_tokens) if per_chunk_tokens else 0
-    answer_token_estimate = sum(_count_tokens(t) for t in answer_texts) if answer_texts is not None else answer_token_count
-    reasoning_token_estimate = sum(_count_tokens(t) for t in reasoning_texts) if reasoning_texts is not None else reasoning_token_count_observed
+    # The per-chunk counts and the answer/reasoning estimates were accumulated
+    # by _StreamState.record_token() when each chunk arrived; the raw text is no
+    # longer retained, and these values are its exact token accounting.
+    per_chunk_tokens = chunk_tokens
+    tiktoken_total = sum(chunk_tokens) if chunk_tokens else 0
 
     avg_tok_per_chunk = tiktoken_total / chunk_count if tiktoken_total > 0 and chunk_count else 0.0
 
@@ -871,9 +975,23 @@ def _round_itl_ms(value: float | None) -> float | None:
     return round(value, 1) if abs(value) >= 1.0 else round(value, 3)
 
 
+def _itl_reliability_shrinkage(raw_shrinkage: float | None,
+                               effective_shrinkage: float | None) -> float | None:
+    """The shrinkage estimate that gates ``itl_reliable``.
+
+    The flag certifies the raw ITL tile, whose values are never adjusted, so
+    the raw estimate is the gate input. The effective estimate is used only
+    when the raw one cannot be formed; this branch is not reachable from a
+    real stream (effective gaps are raw gaps divided by at least one token,
+    so their window is never estimable while the raw window is not), which is
+    why the precedence is locked here as a unit.
+    """
+    return raw_shrinkage if raw_shrinkage is not None else effective_shrinkage
+
+
 def _compute_itl_statistics(
     model_label: str,
-    token_times: list[float],
+    token_times: Sequence[float],
     tc: _TokenCounts,
     test_type: str,
     network_rtt_ms: float | None,
@@ -962,6 +1080,8 @@ def _compute_itl_statistics(
     effective_itl_tail_ratio: float | None = None
     effective_itl_tail_ratio_estimated = False
     shrinkage_factor: float | None = None
+    _raw_shrinkage: float | None = None
+    _eff_shrinkage: float | None = None
     _raw_p99: float | None = None
     _eff_p99: float | None = None
     _eff_p99_adjusted: float | None = None
@@ -980,24 +1100,18 @@ def _compute_itl_statistics(
         _raw_p99 = _round_itl_ms(percentile(sorted_raw, 99))
 
         jitter_source = network_jitter_ms
-        _raw_shrinkage: float | None = None
         if jitter_source and jitter_source > 0 and len(raw_stat_itls) >= 10 and raw_median_itl_ms > 0:
             var_observed = sum((x - raw_median_itl_ms) ** 2 for x in raw_stat_itls) / len(raw_stat_itls)
             var_noise = jitter_source ** 2
             var_signal = max(0, var_observed - var_noise)
             _raw_shrinkage = var_signal / (var_signal + var_noise) if (var_signal + var_noise) > 0 else 0.0
-            if shrinkage_factor is None:
-                shrinkage_factor = _raw_shrinkage
 
-        if _raw_shrinkage is not None and raw_median_itl_ms > 0 and len(raw_stat_itls) >= 10:
-            adjusted_raw = [raw_median_itl_ms + _raw_shrinkage * (itl - raw_median_itl_ms) for itl in raw_stat_itls]
-            sorted_adjusted_raw = sorted(adjusted_raw)
-            raw_p99_itl_ms = _round_itl_ms(percentile(sorted_adjusted_raw, 99))
-            raw_avg_itl_ms = _round_itl_ms(sum(adjusted_raw) / len(adjusted_raw))
-            raw_max_itl_ms_out = _round_itl_ms(raw_median_itl_ms + _raw_shrinkage * (raw_max_itl_ms - raw_median_itl_ms))
-        else:
-            raw_p99_itl_ms = _raw_p99
-            raw_max_itl_ms_out = _round_itl_ms(raw_max_itl_ms)
+        # The raw family is the observation: stall/hiccup detection and the
+        # adaptive threshold read the unadjusted gaps, so a shrunk "Max ITL
+        # (raw)" could sit below the threshold that produced a stall. The noise
+        # correction ships only in effective_* (see shrinkage_factor below).
+        raw_p99_itl_ms = _raw_p99
+        raw_max_itl_ms_out = _round_itl_ms(raw_max_itl_ms)
 
     if stat_itls:
         _eff_sorted = sorted(stat_itls)
@@ -1007,7 +1121,6 @@ def _compute_itl_statistics(
         _eff_p99 = _round_itl_ms(percentile(_eff_sorted, 99))
 
         jitter_source = network_jitter_ms
-        _eff_shrinkage: float | None = None
         if jitter_source and jitter_source > 0 and len(stat_itls) >= 10 and _eff_median > 0:
             var_observed = sum((x - _eff_median) ** 2 for x in stat_itls) / len(stat_itls)
             var_noise = jitter_source ** 2
@@ -1025,8 +1138,6 @@ def _compute_itl_statistics(
                 effective_itl_tail_ratio_estimated = True
             else:
                 effective_itl_tail_ratio = None
-            if shrinkage_factor is None:
-                shrinkage_factor = _eff_shrinkage
         else:
             if _eff_median >= 1.0:
                 effective_itl_tail_ratio = round(_eff_p99 / _eff_median, 2)
@@ -1051,8 +1162,21 @@ def _compute_itl_statistics(
     if raw_max_itl_ms_out is None:
         raw_max_itl_ms_out = _round_itl_ms(raw_max_itl_ms) if raw_itls else None
 
+    # Two estimates, two different purposes - never collapse them.
+    # ``shrinkage_factor`` is the published correction the effective_* family
+    # actually applies, so it keeps the effective-first/raw-fallback sourcing.
+    # ``itl_reliable`` certifies the RAW ITL tile (raw median/P99), which is
+    # never adjusted, so its gate reads the raw estimate instead: effective
+    # gaps are raw gaps divided by tokens-per-chunk, and a batched provider's
+    # effective variance can fall below the network noise even when the raw
+    # gaps are trustworthy. The effective estimate is the gate's fallback only
+    # when the raw one cannot be formed.
+    shrinkage_factor = _eff_shrinkage if _eff_shrinkage is not None else _raw_shrinkage
+    itl_reliability_shrinkage = _itl_reliability_shrinkage(_raw_shrinkage, _eff_shrinkage)
+
     _SHRINKAGE_MIN = 0.01
-    _shrinkage_ok = shrinkage_factor is None or shrinkage_factor > _SHRINKAGE_MIN
+    _shrinkage_ok = (itl_reliability_shrinkage is None
+                     or itl_reliability_shrinkage > _SHRINKAGE_MIN)
     itl_reliable = bool(raw_median_itl_ms is not None and raw_median_itl_ms >= 1.0
                         and len(raw_stat_itls) >= 10
                         and burst_arrival_pct < 30 and _shrinkage_ok)
@@ -1169,10 +1293,10 @@ def compute_stream_metrics(
     end: float,
     first_token_time: float | None,
     last_token_time: float | None,
-    token_times: list[float],
-    tokens: list[str],
-    answer_texts: list[str] | None,
-    reasoning_texts: list[str] | None,
+    token_times: Sequence[float],
+    chunk_tokens: Sequence[int],
+    answer_token_estimate: int,
+    reasoning_token_estimate: int,
     answer_token_count: int,
     reasoning_token_count_observed: int,
     usage_info: dict | None,
@@ -1198,6 +1322,7 @@ def compute_stream_metrics(
     and length/max_tokens finish_reason, failure otherwise.
     """
     total_ms = (end - start) * 1000
+    chunk_count = len(chunk_tokens)
     _is_health = test_type == TEST_HEALTH
     # The endpoint answered iff it returned a 200 and delivered at least one
     # stream chunk. A 4xx/5xx, a connect failure, a timeout, or a stall before
@@ -1218,14 +1343,14 @@ def compute_stream_metrics(
                 "total=%.1fms, last_raw_chunks=%s",
                 model_label, status_code,
                 single_line(finish_reason, _MAX_FINISH_REASON_LEN) if isinstance(finish_reason, str) else finish_reason,
-                len(tokens),
+                chunk_count,
                 total_ms,
                 scrub_urls(scrub_pii(str(raw_chunks_log[-5:])), 512) if raw_chunks_log else "(none)",
             )
         else:
             log_func(
                 "Incomplete timing data from %s - first_token=%s, last_token=%s, chunks=%d, error=%s",
-                model_label, first_token_time, last_token_time, len(tokens),
+                model_label, first_token_time, last_token_time, chunk_count,
                 single_line(error) if isinstance(error, str) else error,
             )
         return make_result(
@@ -1242,17 +1367,16 @@ def compute_stream_metrics(
 
     # Near-zero gen_time with multiple chunks is a timestamping anomaly - treat
     # as zero to prevent absurdly high TPS.
-    if gen_time_s < 0.001 and len(tokens) > 1:
+    if gen_time_s < 0.001 and chunk_count > 1:
         log.info(
             "%s: gen_time_s=%.6fs with %d chunks - possible timestamping anomaly, treating as zero",
-            model_label, gen_time_s, len(tokens),
+            model_label, gen_time_s, chunk_count,
         )
         gen_time_s = 0.0
 
     tc = _validate_token_counts(
-        model_label, is_anthropic, api_token_limit, tokens,
-        answer_texts, reasoning_texts, answer_token_count,
-        reasoning_token_count_observed, usage_info, usage_source,
+        model_label, is_anthropic, api_token_limit, chunk_tokens,
+        answer_token_estimate, reasoning_token_estimate, usage_info, usage_source,
     )
 
     if network_rtt_ms and network_rtt_ms > 0:
@@ -1271,7 +1395,7 @@ def compute_stream_metrics(
             tps = round(tc.token_count_for_tps / (total_ms / 1000), 2)
         log.info(
             "%s: batch response (%d chunks, %d tokens in %.1fms) - TPS from total latency",
-            model_label, len(tokens), tc.completion_tokens or tc.tiktoken_total or len(tokens), total_ms,
+            model_label, chunk_count, tc.completion_tokens or tc.tiktoken_total or chunk_count, total_ms,
         )
 
     tpot_ms = None
@@ -1285,7 +1409,7 @@ def compute_stream_metrics(
 
     itl = _compute_itl_statistics(
         model_label, token_times, tc, test_type,
-        network_rtt_ms, network_jitter_ms, len(tokens),
+        network_rtt_ms, network_jitter_ms, chunk_count,
     )
 
     reasoning_tokens = _infer_reasoning_tokens(
@@ -1302,7 +1426,7 @@ def compute_stream_metrics(
         return no_answer
 
     _result_partial = {
-        "available": True,
+        "available": available,
         "success": True,
         "error": error if stream_error_after_tokens else None,
         "error_trace": error_trace if stream_error_after_tokens else None,
@@ -1310,7 +1434,7 @@ def compute_stream_metrics(
         "tps": tps,
         "tpot_ms": tpot_ms,
         "total_latency_ms": total_latency_ms,
-        "token_count": len(tokens),
+        "token_count": chunk_count,
         "completion_tokens": tc.completion_tokens,
         "reasoning_tokens": reasoning_tokens,
         "finish_reason": finish_reason,
@@ -1492,13 +1616,28 @@ def _extract_request_id_from_chunk(chunk: dict) -> str | None:
 
 @dataclass
 class _StreamState:
-    """Mutable streaming state accumulated across SSE events for one test run."""
+    """Mutable streaming state accumulated across SSE events for one test run.
+
+    Per-chunk token counts are computed when a chunk arrives and only the counts
+    are retained: the raw answer/reasoning text was previously kept in three
+    lists and re-tokenized at the end, so per-request memory scaled with the
+    provider's output instead of with the configured stream budget.
+    ``chunk_tokens`` stays aligned with ``token_times``; both use compact
+    ``array`` storage because the smallest legal SSE delta (47 B) still spends
+    a slot at the shipped 8 MiB budget (~178k chunks): a list cost 40.2 B per
+    chunk and 7.2 MB per stream, the arrays cost ~12.6 B and ~2.2 MB with
+    identical arithmetic. ``answer_token_estimate``/``reasoning_token_estimate``
+    are the same sums the end-of-stream pass used to compute from the text.
+    """
     first_token_time: float | None = None
     last_token_time: float | None = None
-    tokens: list[str] = field(default_factory=list)
-    token_times: list[float] = field(default_factory=list)
-    answer_texts: list[str] = field(default_factory=list)
-    reasoning_texts: list[str] = field(default_factory=list)
+    # 'I' holds any per-chunk count a max_event_bytes-sized delta can produce
+    # (a 1 MiB event cannot encode 2**32 BPE tokens). 'H' would be 2 B smaller
+    # but overflows above 65,535.
+    chunk_tokens: array = field(default_factory=lambda: array("I"))
+    token_times: array = field(default_factory=lambda: array("d"))
+    answer_token_estimate: int = 0
+    reasoning_token_estimate: int = 0
     answer_token_count: int = 0
     reasoning_token_count_observed: int = 0
     thinking_start_time: float | None = None
@@ -1506,22 +1645,29 @@ class _StreamState:
     _anthropic_current_thinking: bool = False
     _frame_tracker: dict | None = None
 
-    def record_token(self, text: str, is_reasoning: bool):
-        now = time.monotonic()
+    def record_token(self, text: str, is_reasoning: bool, at: float | None = None):
+        """Record one delta. ``at`` is its transport arrival time.
+
+        Callers that have it (the SSE reader does) pass the time the event
+        arrived; tokenizing this text must not move the timestamp that the next
+        inter-token interval is measured against.
+        """
+        now = time.monotonic() if at is None else at
         if self.first_token_time is None:
             self.first_token_time = now
         self.last_token_time = now
-        self.tokens.append(text)
+        counted = _count_tokens(text)
+        self.chunk_tokens.append(counted)
         self.token_times.append(now)
         if self._frame_tracker is not None:
             self._frame_tracker["_pending_tokens"] += 1
         if is_reasoning:
-            self.reasoning_texts.append(text)
+            self.reasoning_token_estimate += counted
             self.reasoning_token_count_observed += 1
             if self.thinking_start_time is None:
                 self.thinking_start_time = now
         else:
-            self.answer_texts.append(text)
+            self.answer_token_estimate += counted
             self.answer_token_count += 1
             if self._anthropic_current_thinking:
                 self._anthropic_current_thinking = False
@@ -1665,6 +1811,13 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
     _raw_chunks_log: list[str] = []
     _stream_error_after_tokens = False
     _thinking_ended = False
+    # A deterministic protocol/budget breach: retrying re-downloads the same
+    # bytes (and, before the bounded decoder, the same peak allocation) on every
+    # attempt. Consumed by scheduler._should_retry and stripped at the wire.
+    _terminal_error = False
+    # Single-element out-parameter: aiter_sse_events writes each event's
+    # transport arrival time here before yielding it.
+    _arrival = [0.0]
     # Per-request UUID sent as X-Request-ID so gateways/proxies can echo it
     # back. Used as fallback when the provider doesn't return its own.
     _our_request_id = str(uuid.uuid4())
@@ -1710,7 +1863,8 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                         request_id=_request_id or _our_request_id,
                     )
 
-                async for event_name, data_str in aiter_sse_events(resp, activity_timeout=c.stream_activity_timeout, frame_tracker=ss._frame_tracker, deadline=stream_deadline):
+                async for event_name, data_str in aiter_sse_events(resp, activity_timeout=c.stream_activity_timeout, frame_tracker=ss._frame_tracker, deadline=stream_deadline, arrival=_arrival):
+                    event_at = _arrival[0]
                     if event_name == "done":
                         break
 
@@ -1733,9 +1887,11 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                     except ProviderProtocolError as exc:
                         # A structurally unreadable response is the provider's
                         # failure. Constant message: nothing from the payload
-                        # may reach the stored error or the log line.
+                        # may reach the stored error or the log line. Retrying
+                        # cannot change a deterministic shape error.
                         log.warning("%s: malformed provider response (%s)", model_label, exc)
                         error = "Malformed provider response"
+                        _terminal_error = True
                         break
 
                     if parsed["is_error"]:
@@ -1758,9 +1914,9 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
                         )
 
                     if reasoning is not None and reasoning != "":
-                        ss.record_token(reasoning, True)
+                        ss.record_token(reasoning, True, event_at)
                     if content is not None and content != "":
-                        ss.record_token(content, False)
+                        ss.record_token(content, False, event_at)
 
                     if parsed.get("usage_update") is not None:
                         src, usage_data = parsed["usage_update"]
@@ -1791,6 +1947,7 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
         # online. It must become a durable failure with a safe message.
         log.warning("%s: undecodable provider response (%s)", model_label, type(e).__name__)
         error = safe_internal_error(e)
+        _terminal_error = isinstance(e, httpx.DecodingError)
     except asyncio.CancelledError:
         log.debug("stream_test cancelled for %s", model_label)
         raise
@@ -1805,11 +1962,15 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
             log.error("stream_test internal error for %s: %s", model_label,
                       scrub_urls(str(e), 512))
             raise
+        if isinstance(e, ProviderProtocolError):
+            # The iterator rejected the stream shape or a configured budget.
+            # The same bytes will fail the same way on a retry.
+            _terminal_error = True
         log.warning("stream_test failed for %s: %s", model_label,
                     scrub_urls(scrub_pii(str(e)), 200))
         error = safe_internal_error(e)
 
-    if error and len(ss.tokens) > 0:
+    if error and len(ss.chunk_tokens) > 0:
         _stream_error_after_tokens = True
 
     end = time.monotonic()
@@ -1830,9 +1991,9 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
         first_token_time=ss.first_token_time,
         last_token_time=ss.last_token_time,
         token_times=ss.token_times,
-        tokens=ss.tokens,
-        answer_texts=ss.answer_texts,
-        reasoning_texts=ss.reasoning_texts,
+        chunk_tokens=ss.chunk_tokens,
+        answer_token_estimate=ss.answer_token_estimate,
+        reasoning_token_estimate=ss.reasoning_token_estimate,
         answer_token_count=ss.answer_token_count,
         reasoning_token_count_observed=ss.reasoning_token_count_observed,
         usage_info=usage_info,
@@ -1850,9 +2011,14 @@ async def stream_test(provider: dict, prompt: str, test_type: str = TEST_BENCHMA
         network_jitter_ms=jitter,
     )
     result["test_type"] = test_type
+    if _terminal_error:
+        # Internal retry control: consumed by scheduler._should_retry, kept by
+        # strip_health_metrics, and stripped from every API/WS payload by
+        # state.strip_internal. It has no SQLite column.
+        result["retryable"] = False
 
     if ss._frame_tracker is not None:
-        total_tokens_recorded = len(ss.tokens)
+        total_tokens_recorded = len(ss.chunk_tokens)
         batched = ss._frame_tracker.get("tokens_in_multi_event_chunks", 0)
         if total_tokens_recorded > 0 and batched > 0:
             result["frame_batch_pct"] = round(batched / total_tokens_recorded * 100, 1)

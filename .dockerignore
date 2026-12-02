@@ -1,6 +1,8 @@
-# Keep the build context small and free of secrets. The Dockerfile copies only
-# backend/, frontend/, requirements.txt, requirements.lock, package.json, and
-# package-lock.json; config/ is mounted at run time and carries real API keys.
+# Keep the build context small and free of secrets. The build inputs are exactly
+# the paths the Dockerfile's COPY lines name (code, dependency manifests, the
+# CSS gate, and the licence/notices files); this file deliberately does not
+# restate that list, so it cannot drift from the Dockerfile. config/ is mounted
+# at run time and carries real API keys.
 config/
 data/
 .env

@@ -86,11 +86,20 @@ def percentile(sorted_vals: list[float], p: float) -> float | None:
 _DISPLAY_SPEC = {
     "tps": {"dec": 1},
     "uptime": {"dec": 1},
+    # The latency family prints through one spec (milliseconds at 0.1, real
+    # sub-millisecond signal, 999.96 pinned below the 1000 ms unit boundary),
+    # mirroring format.js::_fmtMs.
     "raw_p99_itl_ms": {"dec": 1, "sub_ms": True, "unit_at": 1000.0},
+    "raw_median_itl_ms": {"dec": 1, "sub_ms": True, "unit_at": 1000.0},
+    "raw_max_itl_ms": {"dec": 1, "sub_ms": True, "unit_at": 1000.0},
     "ttft": {"dec": 1, "sub_ms": True, "unit_at": 1000.0},
     "chunk_token_ratio": {"dec": 1},
     "effective_itl_tail_ratio": {"dec": 1},
     "stall_count": {"dec": 0},
+    # Stored at 1 dp: rounding it to 0 would print 49.9 as "50" and reclassify
+    # a Bad result as Critical at the 50 threshold.
+    "burst_arrival_pct": {"dec": 1},
+    "chunk_token_cv": {"dec": 2},
 }
 
 
@@ -173,7 +182,7 @@ def tier_count(color_thresholds: dict | None = None) -> int:
 
 
 def tier_continuous_score(value: float, thresholds: list, higher_is_better: bool,
-                          count: int) -> float | None:
+                          count: int, metric: str | None = None) -> float | None:
     """Continuous [0,1] score from piecewise linear interpolation over tier breakpoints.
 
     1.0 = best possible value, 0.0 = worst possible. Each threshold[i] maps to
@@ -185,6 +194,11 @@ def tier_continuous_score(value: float, thresholds: list, higher_is_better: bool
     ``count`` is the configured tier count from the schema owner; a mismatch
     with the metric's threshold list is a configuration error and raises.
 
+    ``metric`` has the same meaning as in ``tier_idx``: naming the configured
+    metric makes the interpolation read ``display_value`` (the printed number),
+    so a value that prints onto a boundary scores that boundary's tier.
+    Callers scoring an exact count pass no metric and keep the raw value.
+
     Boundary semantics match tier_idx: >= for hib, < for lib.
     For lower_is_better, a sentinel 0 in the last position (e.g. TTFT
     [1000,3000,5000,10000,0]) means the worst tier has no finite upper bound -
@@ -192,6 +206,8 @@ def tier_continuous_score(value: float, thresholds: list, higher_is_better: bool
     """
     if value is None or not thresholds or len(thresholds) < 2:
         return None
+    if metric is not None:
+        value = display_value(metric, value)
 
     n = len(thresholds)
     if count != n:
@@ -253,6 +269,9 @@ def compute_stall_metrics(raw_itls: list[float], effective_stall_threshold: floa
                           chunk_count: int) -> dict:
     """Compute stall position and clustering metrics from raw ITLs.
 
+    Positions are gap-end positions: gap ``i`` ends at ``(i+1)/n`` of the
+    stream, so the final gap reads 100%. ``stall_ratio`` is the share of
+    inter-token gaps that were stalls (not a share of generation time).
     Returns dict with: stall_first_pct, stall_last_pct, stall_clusters, stall_ratio.
     """
     if not raw_itls or chunk_count < 2:
@@ -267,11 +286,13 @@ def compute_stall_metrics(raw_itls: list[float], effective_stall_threshold: floa
         return {"stall_first_pct": None, "stall_last_pct": None,
                 "stall_clusters": 0, "stall_ratio": 0.0}
 
-    # Position percentages: where in the stream stalls occur
-    # ITL index i = gap between chunk i and chunk i+1 (out of chunk_count-1 gaps)
+    # Position percentages: where in the stream stalls occur. Gap i sits between
+    # chunk i and chunk i+1, so it ends at (i+1)/n of the stream: a stall in the
+    # last gap reads 100% (the help's documented end), and a stall in the first
+    # gap of four reads 25%. A single-gap stream is 100% either way.
     total_gaps = len(raw_itls)
-    first_pct = round(stall_indices[0] / total_gaps * 100, 1)
-    last_pct = round(stall_indices[-1] / total_gaps * 100, 1)
+    first_pct = round((stall_indices[0] + 1) / total_gaps * 100, 1)
+    last_pct = round((stall_indices[-1] + 1) / total_gaps * 100, 1)
 
     # Clusters: consecutive stall gaps separated by non-stall gaps
     clusters = 1
@@ -327,7 +348,8 @@ def _weighted_tier_score(record: dict, metrics_map: dict[str, str],
         # No invented default: config validation guarantees the flag on every
         # configured metric, so a missing key is a config defect, not a guess.
         hib = cfg["higher_is_better"]
-        score = tier_continuous_score(value, thresholds, hib, count)
+        # Score the number the tile prints, exactly as tier_idx classifies it.
+        score = tier_continuous_score(value, thresholds, hib, count, metric=metric_name)
         if score is None:
             continue
         weighted_sum += w * score
@@ -1761,9 +1783,10 @@ def _median_trend(trends: list[dict], *, signed: bool,
       representation, and a median that prints +5.0 cannot read stable.
     - magnitude metrics (reliability) carry a distance only. The aggregate keeps
       the majority direction and reports the mean magnitude; a published mean
-      below the threshold describes no trend and reads stable. The frontend
-      takes the sign from the direction for this path, so the arrow and the
-      number agree by construction.
+      below the threshold describes no trend and reads stable. "Majority" is a
+      strict majority over **all valid models**, stable votes included: two of
+      three models calling a provider stable must not become an improving arrow.
+      The frontend takes the sign from the direction, so arrow and number agree.
 
     ``metric`` selects the threshold from ``_TREND_THRESHOLDS`` (the sub-unit
     score default without it); ``data_points`` is the summed sample count of the
@@ -1803,9 +1826,13 @@ def _median_trend(trends: list[dict], *, signed: bool,
         change, direction = _publish_trend_change(median, threshold, decimals)
     else:
         mean = _mean([abs(c) for c in changes])
-        if improving > degrading:
+        # Strict majority over every valid model, not a plurality among the
+        # models that moved: stable votes are votes, so a 2-stable/1-improving
+        # provider must not wear an improving arrow. A genuine tie stays stable
+        # at the mean distance (the documented round-10 behaviour).
+        if improving * 2 > valid:
             direction = "improving"
-        elif degrading > improving:
+        elif degrading * 2 > valid:
             direction = "degrading"
         else:
             direction = "stable"
@@ -2083,6 +2110,25 @@ def _compute_history_ranges_uncached(entry: dict) -> list[str]:
     return result
 
 
+ARCHIVED_LAST_TEST_DROP = frozenset(("degraded", "degraded_reason", "critical_metrics"))
+
+
+def archived_last_test(record: dict | None) -> dict | None:
+    """The one archived card-record shape: measurements without presentation.
+
+    An archived model is a retained historical record, so the numbers stay (the
+    modal metric grid reads them) while the degradation *presentation* group
+    goes: ``degraded``, ``degraded_reason`` and ``critical_metrics`` are what a
+    card turns into a "Degraded" badge, a tooltip and the accessible
+    description. The REST collection builder and the scheduler's WS result
+    envelope both call this, so the two transports publish one record shape.
+    """
+    if not isinstance(record, dict):
+        return record
+    return {key: value for key, value in record.items()
+            if key not in ARCHIVED_LAST_TEST_DROP}
+
+
 def _status_projection(model_key: str, entry: dict) -> dict:
     """The one current-status projection for every /api/metrics shape.
 
@@ -2137,7 +2183,7 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
             continue
         lt = entry.get("last_test") or {}
         if is_archived:
-            lt = {k: v for k, v in lt.items() if k != "degraded"}
+            lt = archived_last_test(lt)
         testing_type = _testing_type(entry)
         d = {
             "status": projection["status"],
@@ -2179,7 +2225,7 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
             d["ttft_degraded_since"] = ttftds
         if testing_type is not None and not is_archived:
             d["testing_type"] = testing_type
-        if include_card_buckets:
+        if include_card_buckets and not is_archived:
             d["card_buckets"] = cached_card_buckets(entry)
         safe[k] = d
     safe["providers"] = compute_provider_summaries(providers, pre_accumulated=provider_accum)
@@ -2252,8 +2298,8 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
         for b in bucket_data:
             _publish_exact_counts(b, b.get("available_rate"), b.get("degraded_rate"))
         bucket_data = _trim_empty_buckets(bucket_data)
-        scores = cached_range_scores(entry)
-        trends = entry.get("trends", {})
+        # No benchmark records are loaded here, so neither range value exists.
+        scores = trends = None
         if health_range:
             data_until = health_range[1]
     elif history_covers:
@@ -2492,13 +2538,20 @@ def _canonical_thinking(model_info_thinking, probe) -> str | None:
     return declared
 
 
-def _merge_declared_and_probe(mi, probe) -> dict:
-    """Single merge rule for provider-declared metadata and probe observations.
+def _merge_declared_and_probe(mi, probe, overrides=None) -> dict:
+    """Single merge rule for stored observations and probe observations.
 
-    Declared values are the baseline. Probe values win only when the probe ran
-    and observed them: a positive tool call asserts tools, while a prose answer
-    arrives as None and leaves the declaration intact. Probe-only strings fill
-    gaps and never overwrite a declared value.
+    The stored observation (``model_info_cache``) is the baseline and a probe
+    observation may refine it: a positive tool call asserts tools, while a prose
+    answer arrives as None and leaves the stored value intact. Probe-only
+    strings fill gaps and never overwrite a stored value.
+
+    ``overrides`` is ``models.registry_metadata_overrides(model_key)`` and is
+    applied **last**: a metadata key models.yaml declares explicitly is the
+    single authority for that fact, so neither the store nor a probe can
+    republish the opposite value while the declaration is present. The overlay
+    covers every key of the config metadata vocabulary, including prices (the
+    summary vocabulary is a subset; the detail keeps all nine).
     """
     mi = mi or {}
     entry = {}
@@ -2528,6 +2581,9 @@ def _merge_declared_and_probe(mi, probe) -> dict:
             pv = probe.get(f)
             if pv is not None and f not in entry:
                 entry[f] = pv
+
+    for f, v in (overrides or {}).items():
+        entry[f] = bool(v) if f in _PROBE_BOOL_FIELDS else v
     return entry
 
 
@@ -2536,9 +2592,12 @@ def build_model_info_summary() -> dict:
 
     Returns a dict keyed by model_key with fields needed for card capability
     badges and served-by info. Merges model_info_cache with the latest probe
-    results from model_cache. Used by GET /api/model-info (no model param),
-    ETag-cached.
+    results from model_cache, then applies the registry's explicit metadata
+    overrides (the sole authority for a config fact) as the last step.
+    Used by GET /api/model-info (no model param), ETag-cached; a registry sync
+    invalidates that cache even when no metadata column moved.
     """
+    from backend.models import registry_metadata_overrides
     from backend.state import model_cache, model_info_cache
 
     seen = set()
@@ -2548,7 +2607,7 @@ def build_model_info_summary() -> dict:
         seen.add(mk)
         mc = model_cache.get(mk)
         probe = mc.get("last_probe_result") if mc else None
-        entry = _merge_declared_and_probe(mi, probe)
+        entry = _merge_declared_and_probe(mi, probe, registry_metadata_overrides(mk))
         if entry:
             result[mk] = entry
 
@@ -2558,7 +2617,7 @@ def build_model_info_summary() -> dict:
         probe = mc.get("last_probe_result")
         if not probe:
             continue
-        entry = _merge_declared_and_probe(None, probe)
+        entry = _merge_declared_and_probe(None, probe, registry_metadata_overrides(mk))
         if entry:
             result[mk] = entry
 
@@ -2568,11 +2627,13 @@ def build_model_info_summary() -> dict:
 def build_model_info_detail(model_key: str) -> dict | None:
     """Build full model_info detail for a single model.
 
-    Returns a dict with all model_info fields plus the merged probe result,
-    or None if the model has no model_info and no probe data. Used by GET
-    /api/model-info?model=X - NOT cached (fresh per request). Probe history
-    is fetched separately in the route handler when history=1.
+    Returns a dict with all model_info fields plus the merged probe result and
+    the registry's explicit metadata overrides applied last (all nine keys,
+    including prices), or None if the model has no stored metadata and no probe
+    data. Used by GET /api/model-info?model=X - NOT cached (fresh per request).
+    Probe history is fetched separately in the route handler when history=1.
     """
+    from backend.models import registry_metadata_overrides
     from backend.state import model_cache, model_info_cache, strip_internal
 
     mi = model_info_cache.get(model_key, {})
@@ -2582,7 +2643,7 @@ def build_model_info_detail(model_key: str) -> dict | None:
     if not mi and not probe:
         return None
 
-    merged = _merge_declared_and_probe(mi, probe)
+    merged = _merge_declared_and_probe(mi, probe, registry_metadata_overrides(model_key))
     latest = {**mi, **merged}
     # A probe that positively observed no reasoning must clear the declared
     # claim even though the declared dict still contains it.

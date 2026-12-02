@@ -5,6 +5,7 @@ probe and provider fetches get an injected fake HTTP client, and the audit
 tests drive the parser or a fake subprocess directly.
 """
 
+import ast
 import asyncio
 import json
 import pathlib
@@ -17,7 +18,19 @@ import httpx
 import pytest
 
 import backend.state as st
-from backend import audit, config, db_probe, favicons, model_info, probe, routes, scheduler, security, stats
+from backend import (
+    audit,
+    config,
+    db_probe,
+    favicons,
+    model_info,
+    probe,
+    routes,
+    scheduler,
+    security,
+    stats,
+    streaming,
+)
 
 _PROVIDER = {
     "name": "TestProv",
@@ -595,14 +608,24 @@ def test_failed_audit_is_logged(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(st.c, "test_timeout", 5, raising=False)
 
+    class _Stream:
+        """asyncio.StreamReader stand-in: the bounded reader calls ``read(n)``."""
+
+        def __init__(self, data: bytes):
+            self._data = data
+
+        async def read(self, n: int = -1) -> bytes:
+            data, self._data = self._data, b""
+            return data
+
     class _Proc:
         # Mirrors asyncio.subprocess.Process: returncode is None while running
-        # and is set once the child is killed/reaped.
+        # and is set once the child is killed/reaped. The suite reads both
+        # streams through the bounded reader, so the fake exposes them.
         returncode = None
         pid = 4242
-
-        async def communicate(self):
-            return b"", b"boom"
+        stdout = _Stream(b"")
+        stderr = _Stream(b"boom")
 
         def kill(self):
             self.returncode = -9
@@ -770,6 +793,115 @@ def test_null_reasoning_key_does_not_assert_thinking(monkeypatch):
     assert result["thinking"] is False
     assert result["reasoning_field"] is None
     assert "thinking" not in scheduler._probe_info_updates(result)
+
+
+def _probe_kind(kwargs) -> str:
+    """Which capability probe a request body belongs to.
+
+    All three probes hit the same endpoint, so a fake that answers every
+    request identically cannot exercise per-probe behaviour. This is the
+    discriminator that lets a handler answer tools, json_mode, and vision
+    differently.
+    """
+    body = kwargs.get("json", {}) or {}
+    content = (body.get("messages") or [{}])[0].get("content")
+    if isinstance(content, list):
+        return "vision"
+    if "response_format" in body:
+        return "json"
+    if "tools" in body:
+        return "tools"
+    return "unknown"
+
+
+def _per_probe_handler(payloads: dict):
+    return lambda url, kwargs: _Resp(200, payloads[_probe_kind(kwargs)])
+
+
+def test_reasoning_only_in_the_vision_response_asserts_thinking(monkeypatch):
+    """Every probe response is inspected, not just tools and json_mode.
+
+    A model that reveals its reasoning field only on the image request used to
+    publish thinking=False beside response_meta.reasoning_field="reasoning":
+    the badge disappeared, a declared thinking value was vetoed, and the audit
+    ran with --skip-reasoning.
+    """
+    _install_probe(monkeypatch, _per_probe_handler({
+        "tools": {"choices": [{"message": {"content": "It is noon."}}]},
+        "json": {"choices": [{"message": {"content": '{"ok": true}'}}]},
+        "vision": {"choices": [{"message": {"content": "MW7X", "reasoning": "step 1"}}]},
+    }))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["thinking"] is True
+    assert result["reasoning_field"] == "reasoning"
+    assert result["response_meta"]["reasoning_field"] == "reasoning"
+    assert scheduler._probe_info_updates(result)["thinking"] == "enabled"
+
+
+def test_no_reasoning_in_any_response_still_asserts_false(monkeypatch):
+    """False remains a real verdict: every response was inspected and none carried it."""
+    _install_probe(monkeypatch, _per_probe_handler({
+        "tools": {"choices": [{"message": {"content": "It is noon."}}]},
+        "json": {"choices": [{"message": {"content": '{"ok": true}'}}]},
+        "vision": {"choices": [{"message": {"content": "MW7X"}}]},
+    }))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["thinking"] is False
+    assert result["reasoning_field"] is None
+    assert "thinking" not in scheduler._probe_info_updates(result)
+
+
+def test_json_probe_rate_limit_keeps_declared_structured_output(monkeypatch):
+    """A transient 4xx is not evidence that the request shape was rejected.
+
+    The JSON probe answered False for every 4xx, so a 429 on that one request
+    overwrote the declared capability, hid the badge, and left a durable
+    supports_structured_output=false row.
+    """
+    def handler(url, kwargs):
+        kind = _probe_kind(kwargs)
+        if kind == "json":
+            return _Resp(429, {"error": {"message": "slow down"}})
+        content = "It is noon." if kind == "tools" else "MW7X"
+        return _Resp(200, {"choices": [{"message": {"content": content}}]})
+
+    _install_probe(monkeypatch, handler)
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["success"] is True
+    assert result["supports_structured_output"] is None
+    assert "supports_structured_output" not in scheduler._probe_info_updates(result)
+    declared = {"supports_structured_output": 1}
+    assert stats._merge_declared_and_probe(declared, result)["supports_structured_output"] is True
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        (400, False),
+        (422, False),
+        (401, None),
+        (403, None),
+        (404, None),
+        (408, None),
+        (429, None),
+    ],
+)
+def test_json_probe_verdict_follows_the_status_meaning(status, expected):
+    """400/422 reject the shape; the other 4xx describe the account or the moment."""
+    client = _FakeClient(lambda url, kwargs: _Resp(status, {"error": {"message": "no"}}))
+
+    verdict, resp, code = asyncio.run(
+        probe._probe_json_mode(client, "https://api.example.com/v1", {}, "test-model",
+                               5, 32, False, "both")
+    )
+
+    assert (verdict, resp, code) == (expected, None, status)
 
 
 def test_present_reasoning_text_asserts_thinking(monkeypatch):
@@ -1123,7 +1255,7 @@ def test_subdomain_redirect_inside_provider_scope_is_allowed(monkeypatch):
 # ── FIX 14: only usable reasoning values assert thinking ─────────────────────
 
 
-@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+@pytest.mark.parametrize("field", probe.REASONING_FIELDS)
 @pytest.mark.parametrize("value", ["", "   ", 0, False, {}, [], 1.5])
 def test_inert_reasoning_value_never_asserts_thinking(monkeypatch, field, value):
     """Presence is not evidence: only non-blank text proves reasoning.
@@ -1160,6 +1292,98 @@ def test_reasoning_tokens_need_a_positive_finite_number():
     for tokens in (0, -1, True, False, float("nan"), float("inf"), "5", None):
         assert probe._detect_reasoning(resp(tokens)) is None, tokens
     assert probe._detect_reasoning(resp(3)) == "hidden"
+
+
+# ── FIX 16: the probe reads the streaming parser's reasoning vocabulary ──────
+#
+# `thinking_content` is reasoning to `streaming.parse_openai_chunk`, but the
+# probe only looked at `reasoning`/`reasoning_content`. A model whose reasoning
+# arrives in that field was reported thinking=False: a declared Thinking badge
+# was vetoed and the audit ran with --skip-reasoning. Both modules now read one
+# vocabulary (`streaming.REASONING_FIELDS`), and these tests fail if a future
+# field is recognized by only one of them.
+
+
+@pytest.mark.parametrize("kind", ["tools", "json", "vision"])
+def test_thinking_content_only_reasoning_asserts_thinking(monkeypatch, kind):
+    """A response whose only reasoning spelling is `thinking_content` counts."""
+    payloads = {
+        "tools": {"choices": [{"message": {"content": "It is noon."}}]},
+        "json": {"choices": [{"message": {"content": '{"ok": true}'}}]},
+        "vision": {"choices": [{"message": {"content": "MW7X"}}]},
+    }
+    payloads[kind]["choices"][0]["message"]["thinking_content"] = "step by step"
+    _install_probe(monkeypatch, _per_probe_handler(payloads))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["thinking"] is True
+    assert result["reasoning_field"] == "thinking_content"
+    assert result["response_meta"]["reasoning_field"] == "thinking_content"
+    assert scheduler._probe_info_updates(result)["thinking"] == "enabled"
+
+
+def test_vision_answer_delivered_in_thinking_content_still_counts(monkeypatch):
+    """The image text can arrive in the field the model also uses for reasoning."""
+    _install_probe(monkeypatch, _per_probe_handler({
+        "tools": {"choices": [{"message": {"content": "It is noon."}}]},
+        "json": {"choices": [{"message": {"content": '{"ok": true}'}}]},
+        "vision": {"choices": [{"message": {
+            "content": "I cannot display images.",
+            "thinking_content": f"The label reads {probe._VISION_SECRET}.",
+        }}]},
+    }))
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["supports_vision"] is True
+
+
+def test_probe_reads_the_streaming_parser_reasoning_vocabulary():
+    """One owner: the probe imports the parser's vocabulary, it does not fork it."""
+    assert probe.REASONING_FIELDS is streaming.REASONING_FIELDS
+
+
+def test_streaming_parser_reads_no_reasoning_field_outside_the_vocabulary():
+    """A new direct `delta.get("...")` in the parser must join the vocabulary."""
+    tree = ast.parse(pathlib.Path(streaming.__file__).read_text(encoding="utf-8"))
+    parser = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "parse_openai_chunk"
+    )
+    delta_keys = set()
+    for node in ast.walk(parser):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "delta"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            delta_keys.add(node.args[0].value)
+
+    assert "content" in delta_keys, "the parser no longer reads `delta.get`; update this guard"
+    assert delta_keys - {"content"} <= set(streaming.REASONING_FIELDS), (
+        f"parse_openai_chunk reads a reasoning field outside REASONING_FIELDS: "
+        f"{sorted(delta_keys - {'content'} - set(streaming.REASONING_FIELDS))}"
+    )
+
+
+@pytest.mark.parametrize("field", probe.REASONING_FIELDS)
+def test_every_vocabulary_field_is_reasoning_to_both_consumers(field):
+    """Adding a field to the vocabulary obliges both readers to understand it."""
+    message = {"content": "hi", field: "step by step"}
+    resp = {"choices": [{"message": message}]}
+
+    assert probe._detect_reasoning(resp) == field
+    assert probe._extract_response_meta(resp, False)["reasoning_field"] == field
+    assert "step by step" in probe._vision_response_text(resp, False)
+    assert streaming.parse_openai_chunk(
+        {"choices": [{"delta": {field: "step by step"}}]}
+    )["reasoning"] == "step by step"
 
 
 # ── FIX 15: a degenerate 200 payload is not a capability verdict ─────────────
@@ -1261,6 +1485,98 @@ def test_probe_history_cannot_amplify_oversized_metadata(fresh_db, monkeypatch):
     assert all(len(r["system_fingerprint"]) == st.MAX_PROBE_META_LEN for r in rows)
 
 
+# ── M1: provider numerics beyond int64 cannot break the probe publish ────────
+
+_HOSTILE_FINGERPRINT = "vllm-1-tp" + "9" * 30 + "-abcdef123"
+
+
+def _hostile_probe_payload() -> dict:
+    """A 200 response whose numerics exceed SQLite/orjson's signed 64-bit range.
+
+    Both ingestion paths are in one payload: ``usage`` feeds ``response_meta``
+    and ``system_fingerprint`` feeds ``parse_fingerprint().tensor_parallel``.
+    """
+    return {
+        "model": "served-model",
+        "system_fingerprint": _HOSTILE_FINGERPRINT,
+        "usage": {"prompt_tokens_details": {"cached_tokens": 10**30}},
+        "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
+    }
+
+
+def test_extract_response_meta_cannot_mint_a_number_beyond_int64():
+    import orjson
+
+    cases = (
+        ("cached_tokens",
+         {"model": "m", "usage": {"prompt_tokens_details": {"cached_tokens": 10**30}}}, False),
+        ("cache_read_input_tokens",
+         {"model": "m", "usage": {"cache_read_input_tokens": 10**30}}, True),
+    )
+    for key, resp, is_anthropic in cases:
+        meta = probe._extract_response_meta(resp, is_anthropic)
+        orjson.dumps(meta)  # TypeError "Integer exceeds 64-bit range" before the fix
+        assert meta[key] is None, f"{key} survived ingestion unbounded"
+
+
+def test_hostile_probe_numerics_publish_one_serialisable_sanitised_result(fresh_db, monkeypatch):
+    """The exact object ``_run_probe_managed`` publishes must serialise.
+
+    Before the fix the live ``probe_result`` broadcast raised TypeError (so no
+    capability update ever reached a client) and the tensor-parallel degree made
+    the metadata write raise, which also left the probe schedule unadvanced.
+    """
+    import orjson
+
+    _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, _hostile_probe_payload()))
+    config.reload_config()
+    scheduler._DISPATCH_BACKOFF.clear()
+    st.model_cache.clear()
+    st.model_info_cache.clear()
+    st.model_cache[_MODEL_KEY] = {
+        "status": "online", "last_probe_epoch": None, "last_probe_result": None,
+    }
+    published = []
+
+    class _RecordingWS:
+        async def broadcast(self, msg):
+            published.append(msg)
+
+    monkeypatch.setattr(scheduler, "ws_mgr", _RecordingWS())
+
+    asyncio.run(scheduler._run_probe_managed(_MODEL_KEY))
+
+    assert published, "the probe result was never published"
+    message = published[0]
+    assert message["type"] == "probe_result"
+    result = message["result"]
+    orjson.dumps(message)  # the whole frame must survive orjson
+    orjson.dumps(st.strip_internal(result))
+
+    assert result["response_meta"]["cached_tokens"] is None
+    assert "tensor_parallel" not in result
+    assert st.model_cache[_MODEL_KEY]["last_probe_epoch"] is not None
+
+    stored = db_probe.get_latest_probe_results()[_MODEL_KEY]
+    assert stored["response_meta"] == result["response_meta"]
+    assert "tensor_parallel" not in stored
+
+
+def test_insert_probe_result_sanitises_the_callers_object_before_a_refused_write(monkeypatch):
+    """The publish contract holds even when the row is dropped."""
+    import orjson
+
+    from backend import db
+
+    monkeypatch.setattr(db, "_write_conn", None)
+    result = {"ts_epoch": 1.0, "response_meta": {"cached_tokens": 10**30}}
+
+    assert db_probe.insert_probe_result("P::m", result) is False
+
+    assert result["response_meta"] == {"cached_tokens": None}
+    orjson.dumps(result)  # the caller's dict is publishable, not only the row
+
+
 # ── FIX 17: URL logs never carry credentials or query secrets ───────────────
 
 
@@ -1323,6 +1639,31 @@ def test_param_count_rejects_non_finite_and_absurd_inputs():
     assert model_info._param_count_from_str("9" * 400) is None
     assert model_info._param_count_from_str("7.6B") == "7.6B"
     assert model_info._param_count_from_str("7000000000") == "7B"
+
+
+def test_numeric_param_count_outside_the_bound_is_dropped_not_formatted():
+    """A provider number is bounded before int(); 10**400 raises in _fmt_params.
+
+    ``math.isfinite(10**400)`` raises too, so the bound must be an int-space
+    comparison. A 10**300 count would otherwise become a 292-character display
+    string that is stored and served by /api/model-info.
+    """
+    for total in (10**400, 10**300, 10**16, 0, -5, True, False,
+                  float("nan"), float("inf"), "1e12"):
+        assert "param_count" not in model_info.extract_model_info({"total_params": total}), total
+    assert model_info.extract_model_info({"total_params": 10**12})["param_count"] == "1.0T"
+    assert model_info.extract_model_info({"total_params": 1_500_000_000})["param_count"] == "1.5B"
+
+
+def test_hf_safetensors_total_outside_the_bound_is_dropped(monkeypatch):
+    for total, expected in ((10**400, None), (10**300, None), (10**12, "1.0T")):
+        payload = {"id": "org/model", "safetensors": {"total": total}}
+        monkeypatch.setattr(
+            st, "get_http_client",
+            lambda payload=payload: _FakeClient(lambda url, kwargs: _Resp(200, payload)),
+        )
+        result = asyncio.run(model_info._fetch_hf_model("org/model", 5))
+        assert result.get("param_count") == expected, total
 
 
 def test_boolean_context_length_is_not_a_number():

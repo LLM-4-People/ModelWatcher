@@ -322,6 +322,172 @@ def test_guessed_client_id_subscribes_cannot_trim_the_victim_rows(push_db):
     assert "https://fcm.googleapis.com/fcm/send/evil-0" not in kept
 
 
+def test_subscribe_cannot_take_another_clients_endpoint_without_its_keys(push_db):
+    """The 409 decision belongs to the upsert's transaction, and it sticks."""
+    resp = _subscribe(ENDPOINT, "c_attacker")
+    assert resp.status_code == 409
+    assert resp.body == b'{"error":"Endpoint already registered to another client"}'
+    victim = db_push.get_push_sub_on_write(ENDPOINT)
+    assert victim["client_id"] == "c_victim"
+    assert victim["keys"]["auth"] == AUTH
+
+
+def test_subscribe_reclaims_an_endpoint_whose_keys_it_presents(push_db):
+    """Key possession is proof: a new client_id may take the row over."""
+    p256dh = _valid_p256dh()
+    db_push.upsert_push_sub(ENDPOINT, p256dh, AUTH, "c_victim", {}, 1.0, 1.0)
+    body = PushSubscribeBody(
+        endpoint=ENDPOINT,
+        keys=PushKeys(p256dh=p256dh, auth=AUTH + "=="),  # padding is not identity
+        client_id="c_new_client",
+    )
+    resp = asyncio.run(push_routes.handle_push_subscribe(_request(), body))
+    assert resp.status_code == 200, resp.body
+    row = db_push.get_push_sub_on_write(ENDPOINT)
+    assert row["client_id"] == "c_new_client"
+    assert row["created_at"] == 1.0, "the reclaim rewrote the grounding anchor"
+
+
+# ── Endpoint ownership is decided inside the write transaction ────────────
+
+
+def _keypair() -> tuple[str, str]:
+    """One canonical (p256dh, auth) pair for the bounded upsert."""
+    return _valid_p256dh(), _b64url(os.urandom(16))
+
+
+def _bounded_subscribe(endpoint, keys, client_id, now, prefs=None) -> str:
+    """Call the bounded upsert the subscribe route uses, with the same args."""
+    return db_push.upsert_push_sub_bounded(
+        endpoint, keys[0], keys[1], client_id, prefs or {"enabled": True},
+        now, now, max_per_client=5, max_total=100, retention_days=30)
+
+
+def _race_one_endpoint(index: int, now: float) -> dict:
+    """Run one barrier-synchronized two-client race; return the outcomes."""
+    endpoint = f"https://fcm.googleapis.com/fcm/send/raced-{index}"
+    a_keys, b_keys = _keypair(), _keypair()
+    barrier = threading.Barrier(2)
+    outcomes: dict[str, str] = {}
+
+    def subscribe(label, client_id, keys):
+        barrier.wait()
+        outcomes[label] = _bounded_subscribe(endpoint, keys, client_id, now)
+
+    threads = [
+        threading.Thread(target=subscribe, args=("a", "c_race_a", a_keys)),
+        threading.Thread(target=subscribe, args=("b", "c_race_b", b_keys)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert not any(thread.is_alive() for thread in threads), "a racing subscribe wedged"
+    return {"outcomes": outcomes, "endpoint": endpoint,
+            "a_keys": a_keys, "b_keys": b_keys}
+
+
+def test_racing_subscribes_cannot_both_take_one_endpoint(fresh_db):
+    """Every round of two racing clients accepts exactly one, and only with its keys.
+
+    The route read the row, decided 409-or-reclaim, and only then upserted: two
+    transactions. Both racing callers saw "no row", both were accepted, and the
+    later commit silently took the endpoint without any key proof.
+
+    One round detected the pre-fix shape only ~58 % of the time (R12-F6: 7/12
+    subprocess runs), because thread B's pre-read often landed after A had
+    committed. Twenty independent barrier rounds with fresh endpoints and key
+    pairs push the miss rate below 1e-4 without sleeps, retries, or reading
+    implementation state; the deterministic transaction probe below is the
+    second half of the gate.
+    """
+    now = time.time()
+    for index in range(20):
+        race = _race_one_endpoint(index, now)
+        outcomes = race["outcomes"]
+        accepted = {label for label, status in outcomes.items()
+                    if status in (db_push.PUSH_SUBSCRIBE_OK, db_push.PUSH_SUBSCRIBE_RECLAIMED)}
+        refused = {label for label, status in outcomes.items()
+                   if status == db_push.PUSH_SUBSCRIBE_CONFLICT}
+        assert accepted and refused and accepted.isdisjoint(refused) and len(outcomes) == 2, (
+            f"round {index}: both racing subscribes were accepted (or neither): {outcomes}")
+
+        winner = accepted.pop()
+        winner_keys = race["a_keys"] if winner == "a" else race["b_keys"]
+        row = db_push.get_push_sub_on_write(race["endpoint"])
+        assert row["client_id"] == ("c_race_a" if winner == "a" else "c_race_b")
+        assert row["keys"] == {"p256dh": winner_keys[0], "auth": winner_keys[1]}, (
+            f"round {index}: the refused client's key material was written")
+
+
+def test_the_ownership_read_happens_inside_the_subscribe_transaction(fresh_db, monkeypatch):
+    """The deterministic half: the decision cannot be a separate pre-read.
+
+    A pre-read before ``_write_lock``/``_write_transaction`` is invisible to the
+    barrier race whenever the competing commit lands after it, so this probe
+    asserts the property directly: every stored-row read the subscribe makes
+    must happen while the subscribing thread holds the write lock. Mutating the
+    upsert to read ownership first (the pre-fix shape) fails here on every run,
+    with no timing involved.
+    """
+    endpoint = "https://fcm.googleapis.com/fcm/send/inside-transaction"
+    observed: list[bool] = []
+    real = db_push._stored_row
+
+    def watched(conn, key):
+        # The write path is serialized by ``db._write_lock`` (the connection's
+        # implicit transaction does not open until the first DML, so
+        # ``conn.in_transaction`` cannot answer this). ``_is_owned`` is the
+        # RLock's own view of the current thread, not source inspection.
+        observed.append(db._write_lock._is_owned())
+        return real(conn, key)
+
+    monkeypatch.setattr(db_push, "_stored_row", watched)
+    status = _bounded_subscribe(endpoint, _keypair(), "c_inside", time.time())
+
+    assert status == db_push.PUSH_SUBSCRIBE_OK
+    assert observed, "the subscribe no longer reads the stored row"
+    assert all(observed), (
+        "the endpoint-ownership read ran outside the write transaction, so a "
+        "competing subscribe can commit between the read and the upsert and take "
+        "the row without proving key possession")
+
+
+def test_cross_client_subscribe_with_matching_keys_is_reclaimed(fresh_db):
+    """Key possession is the proof: a padded legacy row is still recognized."""
+    endpoint = "https://fcm.googleapis.com/fcm/send/reclaim"
+    p256dh, auth = _keypair()
+    now = time.time()
+    db_push.upsert_push_sub(endpoint, p256dh + "==", auth + "==", "c_old",
+                            {"enabled": True}, now - 60, now - 60)
+
+    status = _bounded_subscribe(endpoint, (p256dh, auth), "c_new", now, {"enabled": False})
+
+    assert status == db_push.PUSH_SUBSCRIBE_RECLAIMED
+    row = db_push.get_push_sub_on_write(endpoint)
+    assert row["client_id"] == "c_new"
+    assert row["keys"] == {"p256dh": p256dh, "auth": auth}
+    assert row["prefs"]["enabled"] is False
+    assert row["created_at"] == now - 60, "the reclaim rewrote the grounding anchor"
+
+
+def test_cross_client_subscribe_without_key_proof_writes_nothing(fresh_db):
+    """Different keys and a different client_id: refuse, do not overwrite."""
+    endpoint = "https://fcm.googleapis.com/fcm/send/owned"
+    owner_keys, attacker_keys = _keypair(), _keypair()
+    db_push.upsert_push_sub(endpoint, owner_keys[0], owner_keys[1], "c_owner",
+                            {"enabled": True, "offline": False}, 100.0, 200.0)
+    before = db_push.get_push_sub_on_write(endpoint)
+
+    status = _bounded_subscribe(endpoint, attacker_keys, "c_attacker", 999.0)
+
+    assert status == db_push.PUSH_SUBSCRIBE_CONFLICT
+    after = db_push.get_push_sub_on_write(endpoint)
+    assert (after["client_id"], after["keys"], after["prefs"], after["last_active"]) == (
+        before["client_id"], before["keys"], before["prefs"], before["last_active"]), (
+        "a refused subscribe changed the stored row")
+
+
 # ── One canonical key spelling ────────────────────────────────────────────
 
 
@@ -690,10 +856,14 @@ def test_ws_connect_reservations_keep_the_cap_without_serializing_accepts(monkey
     pending handshake stalled every new connection. Reservations count against
     the cap and are released on a failed or cancelled accept.
     """
-    from backend.websocket import WSManager
+    from backend.websocket import AdmissionReject, WSManager
 
     reload_config()
-    monkeypatch.setattr(st.c, "max_connections", 2)
+    # The WS population has its own caps; server.max_connections still bounds
+    # in-flight HTTP requests only.
+    monkeypatch.setattr(st.c, "ws_max_connections", 2)
+    monkeypatch.setattr(st.c, "ws_max_connections_per_ip", 2)
+    ip = "203.0.113.7"
 
     class FakeWS:
         def __init__(self, name, gate=None, fail=False):
@@ -716,16 +886,18 @@ def test_ws_connect_reservations_keep_the_cap_without_serializing_accepts(monkey
         mgr = WSManager()
         gate = asyncio.Event()
         slow = FakeWS("slow", gate)
-        slow_task = asyncio.ensure_future(mgr.connect(slow))
+        slow_task = asyncio.ensure_future(mgr.connect(slow, ip))
         await asyncio.sleep(0)
         fast = FakeWS("fast")
-        fast_task = asyncio.ensure_future(mgr.connect(fast))
+        fast_task = asyncio.ensure_future(mgr.connect(fast, ip))
         await asyncio.sleep(0.05)
 
         assert fast_task.done() and fast_task.result() is fast, \
             "a pending accept stalled the second connect"
         assert len(mgr.connections) + mgr._reservations == 2
-        assert await mgr.connect(FakeWS("third")) is None, "the cap was bypassed"
+        assert await mgr.connect(
+            FakeWS("third"), ip,
+        ) is AdmissionReject.MAX_CONNECTIONS, "the cap was bypassed"
 
         gate.set()
         assert await slow_task is slow
@@ -736,13 +908,13 @@ def test_ws_connect_reservations_keep_the_cap_without_serializing_accepts(monkey
         # A raising accept returns its slot and registers nothing.
         failing = WSManager()
         with pytest.raises(RuntimeError):
-            await failing.connect(FakeWS("boom", fail=True))
+            await failing.connect(FakeWS("boom", fail=True), ip)
         assert failing._reservations == 0 and failing.connections == []
 
         # A cancelled accept returns its slot too.
         cancelled = WSManager()
         cancelled_gate = asyncio.Event()
-        task = asyncio.ensure_future(cancelled.connect(FakeWS("cancel", cancelled_gate)))
+        task = asyncio.ensure_future(cancelled.connect(FakeWS("cancel", cancelled_gate), ip))
         await asyncio.sleep(0)
         assert cancelled._reservations == 1
         task.cancel()
@@ -979,14 +1151,46 @@ def test_redirect_hop_to_a_rebinding_name_is_refused(monkeypatch):
 # ── The data directory and the VAPID key are owner-only ────────────────────
 
 
+def _vapid_private_pem() -> bytes:
+    """A real P-256 PKCS8 PEM: the load path derives the public key from it."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+    )
+
+    return ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+
+
+def _expected_public_key(pem: bytes) -> str:
+    """The public key text production must derive from ``pem``.
+
+    Computed independently here (same encoding rule, different code path), so
+    the test cannot pass by reusing the production helper.
+    """
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        PublicFormat,
+        load_pem_private_key,
+    )
+
+    key = load_pem_private_key(pem, password=None)
+    return _b64url(key.public_key().public_bytes(
+        Encoding.X962, PublicFormat.UncompressedPoint))
+
+
 def _install_vapid_stub(monkeypatch, public_key="PROBE_PUBLIC_KEY"):
+    pem = _vapid_private_pem()
+
     class _Pub:
         def public_bytes(self, *a, **k):
             return b"\x04" + b"\x01" * 64
 
     class _Priv:
         def private_bytes(self, *a, **k):
-            return b"-----BEGIN PRIVATE KEY-----\nSTUB\n-----END PRIVATE KEY-----\n"
+            return pem
 
     class _Vapid:
         public_key = _Pub()
@@ -1032,6 +1236,9 @@ def test_fresh_vapid_private_key_is_owner_only(monkeypatch, vapid_state):
     assert stat.S_IMODE(st.DATA_DIR.stat().st_mode) == 0o700
     assert push_service.VAPID_PUB_FILE.read_text() == "PROBE_PUBLIC_KEY"
     assert push_service.vapid_public == "PROBE_PUBLIC_KEY"
+    # The key is written through a sibling temp file and renamed.
+    assert sorted(p.name for p in st.DATA_DIR.iterdir() if "vapid_private" in p.name) == [
+        "vapid_private.pem"], "a private-key temp file survived generation"
 
     # The load path keeps working and reports the same public identity.
     push_service.vapid_public = None
@@ -1039,20 +1246,81 @@ def test_fresh_vapid_private_key_is_owner_only(monkeypatch, vapid_state):
     assert push_service.vapid_public == "PROBE_PUBLIC_KEY"
 
 
+def test_missing_vapid_public_file_is_rewritten_from_the_signing_key(
+        monkeypatch, vapid_state, caplog):
+    """A partial restore (private key only) used to fail the whole boot."""
+    monkeypatch.setattr(push_service, "push_available", True)
+    pem = _vapid_private_pem()
+    push_service.VAPID_KEY_FILE.write_bytes(pem)
+    push_service.VAPID_PUB_FILE.unlink(missing_ok=True)
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        _init_vapid_under_umask(monkeypatch)
+
+    derived = _expected_public_key(pem)
+    assert push_service.VAPID_PUB_FILE.read_text() == derived
+    assert push_service.vapid_public == derived
+    assert push_service.VAPID_KEY_FILE.read_bytes() == pem, (
+        "deriving the public key rewrote the identity")
+    assert "was missing" in caplog.text
+
+
+def test_mismatched_vapid_public_file_is_rewritten_to_the_signing_key(
+        monkeypatch, vapid_state, caplog):
+    """A mixed restore served a key this server could not sign for.
+
+    Every browser that subscribed with it gets 403 from the push service, and a
+    403 is classified as a dead subscription - the first delivery deleted it.
+    """
+    monkeypatch.setattr(push_service, "push_available", True)
+    pem = _vapid_private_pem()
+    push_service.VAPID_KEY_FILE.write_bytes(pem)
+    other = _expected_public_key(_vapid_private_pem())
+    push_service.VAPID_PUB_FILE.write_text(other)
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        _init_vapid_under_umask(monkeypatch)
+
+    derived = _expected_public_key(pem)
+    assert other != derived
+    assert push_service.VAPID_PUB_FILE.read_text() == derived
+    assert push_service.vapid_public == derived
+    assert push_service.VAPID_KEY_FILE.read_bytes() == pem
+    assert "disagreed" in caplog.text
+
+
+def test_corrupt_vapid_private_key_raises_one_actionable_error(
+        monkeypatch, vapid_state, caplog):
+    """A truncated key cannot be repaired by derivation; name the real cause."""
+    monkeypatch.setattr(push_service, "push_available", True)
+    push_service.VAPID_KEY_FILE.write_bytes(b"-----BEGIN PRIVATE KEY-----\nTRUNC")
+    push_service.VAPID_PUB_FILE.write_text("PROBE_PUBLIC_KEY")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _init_vapid_under_umask(monkeypatch)
+
+    message = str(excinfo.value)
+    assert str(push_service.VAPID_KEY_FILE) in message
+    assert "Restore the private key" in message
+    assert push_service.VAPID_PUB_FILE.read_text() == "PROBE_PUBLIC_KEY", (
+        "a failed load must not rewrite the public file")
+
+
 def test_existing_world_readable_vapid_key_is_repaired(monkeypatch, vapid_state):
     """A key written before the explicit mode converges on the next startup."""
     _install_vapid_stub(monkeypatch)
-    old_pem = b"-----BEGIN PRIVATE KEY-----\nOLD\n-----END PRIVATE KEY-----\n"
+    old_pem = _vapid_private_pem()
     push_service.VAPID_KEY_FILE.write_bytes(old_pem)
     os.chmod(push_service.VAPID_KEY_FILE, 0o644)
-    push_service.VAPID_PUB_FILE.write_text("EXISTING_PUBLIC_KEY")
+    push_service.VAPID_PUB_FILE.write_text("PROBE_PUBLIC_KEY")
     os.chmod(push_service.VAPID_PUB_FILE, 0o644)
 
     _init_vapid_under_umask(monkeypatch)
 
     assert stat.S_IMODE(push_service.VAPID_KEY_FILE.stat().st_mode) == 0o600
     assert push_service.VAPID_KEY_FILE.read_bytes() == old_pem, "the load path rewrote the key"
-    assert push_service.vapid_public == "EXISTING_PUBLIC_KEY"
+    assert push_service.vapid_public == "PROBE_PUBLIC_KEY"
+    assert push_service.VAPID_PUB_FILE.read_text() == "PROBE_PUBLIC_KEY"
     assert os.access(push_service.VAPID_PUB_FILE, os.R_OK)
     assert stat.S_IMODE(st.DATA_DIR.stat().st_mode) == 0o700
 

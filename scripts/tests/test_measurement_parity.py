@@ -16,11 +16,12 @@ Each test encodes a defect reproduced on the pre-fix tree:
 import asyncio
 import json
 import math
-import subprocess
+import re
 import time
 from pathlib import Path
 
 import pytest
+from _frontend_harness import run_node_script
 
 from backend import db
 from backend import stats as stats_mod
@@ -28,10 +29,11 @@ from backend.config import reload_config
 from backend.metrics import make_cache_entry
 from backend.notifications import (
     _build_notif_body,
+    _fmt_metric_value,
     _fmt_tps,
     _fmt_ttft,
 )
-from backend.state import c, model_cache
+from backend.state import METRIC_LABELS, c, model_cache
 from backend.stats import (
     CELL_SNAP,
     display_value,
@@ -656,17 +658,11 @@ globalThis.getComputedStyle = () => ({ getPropertyValue: () => '#123456' });
 
 const [formatUrl, payload] = process.argv.slice(2);
 const { state } = await import(new URL('./state.js', formatUrl).href);
-const { displayValue, tpsColor, ttftColor, p99ItlColor, stallColor,
-        batchingColor, tailColor, TIER_TEXT } = await import(formatUrl);
+const { displayValue, _tierColor, TIER_TEXT } = await import(formatUrl);
 const { table, config } = JSON.parse(payload);
 state.colorThresholds = config;
-const COLOR = {
-  tps: tpsColor, ttft: ttftColor, raw_p99_itl_ms: p99ItlColor,
-  stall_count: stallColor, chunk_token_ratio: batchingColor,
-  effective_itl_tail_ratio: tailColor,
-};
 const out = table.map(([metric, value]) => {
-  const cls = COLOR[metric](value);
+  const cls = _tierColor(metric, value);
   const tier = Object.keys(TIER_TEXT).find((k) => TIER_TEXT[k] === cls) ?? null;
   return { metric, value, shown: displayValue(metric, value), tier };
 });
@@ -693,17 +689,28 @@ def test_frontend_and_backend_display_value_agree(tmp_path):
         ["raw_p99_itl_ms", 999.96], ["raw_p99_itl_ms", -0.5],
         ["stall_count", 2.5], ["stall_count", -0.4],
         ["chunk_token_ratio", 1.45], ["effective_itl_tail_ratio", 2.05],
+        # Every configured metric that has a display spec is reachable: these
+        # four classify tier colours through `tier_idx(..., metric=)` and the
+        # critical-metric tooltip, so their boundaries are swept too.
+        ["raw_median_itl_ms", 14.96], ["raw_median_itl_ms", 24.96],
+        ["raw_median_itl_ms", 999.96], ["raw_median_itl_ms", 0.02],
+        ["raw_max_itl_ms", 199.96], ["raw_max_itl_ms", 499.96],
+        ["raw_max_itl_ms", 999.96], ["raw_max_itl_ms", 0.4],
+        ["burst_arrival_pct", 4.96], ["burst_arrival_pct", 29.96],
+        ["burst_arrival_pct", 49.96], ["burst_arrival_pct", 100.0],
+        ["chunk_token_cv", 0.096], ["chunk_token_cv", 0.296],
+        ["chunk_token_cv", 1.235],
+        ["uptime", 99.96], ["uptime", 94.96], ["uptime", 0.0],
     ]
+    assert {metric for metric, _ in table} == set(stats_mod._DISPLAY_SPEC), (
+        "every display spec needs an executed cross-language boundary case")
     harness = tmp_path / "display_contract.mjs"
     harness.write_text(_DISPLAY_HARNESS)
     format_url = (Path(__file__).resolve().parents[2] / "frontend" / "js" / "format.js").as_uri()
-    proc = subprocess.run(
-        ["node", str(harness), format_url,
-         json.dumps({"table": table, "config": c.color_thresholds})],
-        capture_output=True, text=True, timeout=60,
+    stdout = run_node_script(
+        harness, args=[format_url, json.dumps({"table": table, "config": c.color_thresholds})],
     )
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    rows = json.loads(proc.stdout)
+    rows = json.loads(stdout)
     assert len(rows) == len(table)
     tiers = c.color_thresholds["tiers"]
     for row in rows:
@@ -717,3 +724,186 @@ def test_frontend_and_backend_display_value_agree(tmp_path):
         )
         expected = tiers[idx]["color"] if idx >= 0 else None
         assert row["tier"] == expected, (metric, value, row, idx)
+
+
+# ── R9-04: one precision owner for every critical-metric token ──────────────
+
+_CRITICAL_RECORD = {
+    "tps": 47.3,
+    "ttft_ms": 4996.0,
+    "stall_count": 3,
+    "raw_p99_itl_ms": 123.5,
+    "raw_median_itl_ms": 18.1,
+    "raw_max_itl_ms": 260.0,
+    "effective_itl_tail_ratio": 3.04,
+    "chunk_token_ratio": 2.04,
+    "burst_arrival_pct": 52.3,
+    "chunk_token_cv": 1.235,
+}
+
+_CRITICAL_HARNESS = r"""
+const _storage = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (_storage.has(k) ? _storage.get(k) : null),
+  setItem: (k, v) => { _storage.set(k, String(v)); },
+  removeItem: (k) => { _storage.delete(k); },
+  clear: () => { _storage.clear(); },
+};
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {}, getElementById() { return null; },
+  querySelectorAll() { return []; },
+  documentElement: { classList: { toggle() {} } },
+};
+globalThis.window = {
+  innerWidth: 1000, __APP_NAME__: 'test', __LOG_LEVEL__: 3,
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {},
+                       addListener() {}, removeListener() {} }),
+  addEventListener() {}, removeEventListener() {},
+};
+globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => '#123456' });
+
+const [formatUrl, payload] = process.argv.slice(2);
+const { record, labels, metrics, config } = JSON.parse(payload);
+const { state } = await import(new URL('./state.js', formatUrl).href);
+const F = await import(formatUrl);
+state.colorThresholds = config;
+state.metricLabels = labels;
+const html = F.degradedDescHTML({
+  ...record, degraded_reason: 'critical_tier', critical_metrics: metrics,
+});
+console.log(JSON.stringify(html));
+"""
+
+
+def test_notification_token_equals_the_card_tooltip_token(tmp_path):
+    """The same critical metric cannot print two numbers on two surfaces.
+
+    Runs the real ``format.js::degradedDescHTML`` for all ten
+    ``RESULT_KEY_TO_THRESHOLD`` metrics and requires the notification token to
+    equal the tooltip token. Pre-fix: burst "52.3%" vs "52%", CV "1.235" vs
+    "1.24". The TPS sweep covers the half steps, where ``toFixed`` and
+    ``displayValue`` disagree (50.05 printed "50.0" in the tooltip and "50.1"
+    on the tile and in the notification).
+    """
+    reload_config()
+    # ``find_critical_metrics`` publishes threshold metric names, and the card
+    # tooltip switches on those names (mapping back to the record field).
+    pairs = list(stats_mod.RESULT_KEY_TO_THRESHOLD.items())
+    metrics = [name for _, name in pairs]
+    harness = tmp_path / "critical_metric_contract.mjs"
+    harness.write_text(_CRITICAL_HARNESS)
+    format_url = (
+        Path(__file__).resolve().parents[2] / "frontend" / "js" / "format.js"
+    ).as_uri()
+
+    def tooltip_lines(record, metric_names):
+        stdout = run_node_script(
+            harness, args=[format_url, json.dumps({
+                "record": record,
+                "labels": METRIC_LABELS,
+                "metrics": metric_names,
+                "config": c.color_thresholds,
+            })],
+        )
+        html = json.loads(stdout)
+        assert html.startswith("Critical metrics:<br>"), html
+        # The tooltip appends its tier dot; the number token precedes it.
+        return [
+            re.sub(r"<span[^>]*>●</span>", "", line).strip()
+            for line in html.split("<br>")[1:]
+        ]
+
+    lines = tooltip_lines(_CRITICAL_RECORD, metrics)
+    assert len(lines) == len(pairs)
+    for (rkey, metric_name), plain in zip(pairs, lines, strict=True):
+        assert plain == _fmt_metric_value(
+            metric_name, _CRITICAL_RECORD[rkey],
+        ), (metric_name, plain)
+
+    for tps in (29.95, 50.05, 100.05, 14.95):
+        (plain,) = tooltip_lines({**_CRITICAL_RECORD, "tps": tps}, ["tps"])
+        assert plain == _fmt_metric_value("tps", tps), (tps, plain)
+
+
+def test_estimated_tail_ratio_prints_the_tooltip_marker(tmp_path):
+    """An estimated tail ratio must print ``~`` on both surfaces.
+
+    ``effective_itl_tail_ratio_estimated`` is set whenever the effective median
+    is below 1 ms, so a Critical tail on a fast/batched provider reaches the
+    notification path. The tooltip already prefixes ``~``; the formatter must
+    read the same fact instead of printing a bare ``3.0×``.
+    """
+    reload_config()
+    harness = tmp_path / "estimated_tail_contract.mjs"
+    harness.write_text(_CRITICAL_HARNESS)
+    format_url = (
+        Path(__file__).resolve().parents[2] / "frontend" / "js" / "format.js"
+    ).as_uri()
+    record = {**_CRITICAL_RECORD, "effective_itl_tail_ratio_estimated": True}
+    stdout = run_node_script(
+        harness, args=[format_url, json.dumps({
+            "record": record,
+            "labels": METRIC_LABELS,
+            "metrics": ["effective_itl_tail_ratio"],
+            "config": c.color_thresholds,
+        })],
+    )
+    html = json.loads(stdout)
+    line = html.split("<br>")[1]
+    plain = re.sub(r"<span[^>]*>●</span>", "", line).strip()
+    expected = _fmt_metric_value("effective_itl_tail_ratio", 3.04, estimated=True)
+    assert plain == expected, (line, plain, expected)
+    assert "~3.0×" in plain
+    # No other metric carries the estimate flag, so the marker never leaks.
+    assert "~" not in _fmt_metric_value("chunk_token_ratio", 2.04, estimated=True)
+
+
+def test_estimated_tail_ratio_reaches_the_notification_body(monkeypatch):
+    """The record's estimate flag must survive into the scheduled body."""
+    import backend.scheduler as sch
+
+    reload_config()
+    key = "Parity::estimated-tail"
+    model_cache[key] = make_cache_entry(status="degraded")
+    captured = []
+
+    async def fake_broadcast(msg, *args, **kwargs):
+        return None
+
+    async def fake_dispatch(batch):
+        captured.append(batch)
+
+    monkeypatch.setattr(sch.ws_mgr, "broadcast", fake_broadcast)
+    monkeypatch.setattr(sch, "broadcast_batcher", None)
+    monkeypatch.setattr(sch, "_dispatch_notifications", fake_dispatch)
+    record = _record(time.time(), degraded=True, tail=3.04)
+    record["degraded_reason"] = "critical_tier"
+    record["critical_metrics"] = ["effective_itl_tail_ratio"]
+    record["effective_itl_tail_ratio_estimated"] = True
+    try:
+        asyncio.run(sch._broadcast_result(key, record, 100.0, "degraded", "online"))
+    finally:
+        model_cache.pop(key, None)
+
+    degradation = captured[0][key]["degradation"]
+    assert degradation["effective_itl_tail_ratio_estimated"] is True
+    labels = [t["label"] for t in c.color_thresholds["tiers"]]
+    body = _build_notif_body("degraded", degradation, labels)
+    assert "~3.0×" in body, body
+
+
+def test_critical_metric_display_spec_covers_every_classified_key():
+    """Every metric `find_critical_metrics` classifies has a display spec.
+
+    Without a spec the tooltip's dot colour is read from the raw value while
+    the li text is rounded, and the notification has no defined precision.
+    """
+    from backend.stats import _DISPLAY_SPEC
+
+    reload_config()
+    missing = [
+        name for name in stats_mod.RESULT_KEY_TO_THRESHOLD.values()
+        if name not in _DISPLAY_SPEC
+    ]
+    assert missing == [], f"no display spec for {missing}"

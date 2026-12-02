@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/LLM-4-People/ModelWatcher/security/advisories/new
-    about: Report security issues privately. Do not open a public issue.
+    url: https://github.com/LLM-4-People/ModelWatcher/blob/main/SECURITY.md
+    about: Follow the private reporting procedure in SECURITY.md. Do not open a public issue.

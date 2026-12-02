@@ -23,6 +23,13 @@
    Values are plain colours so `scripts/tests/test_design_tokens.py` can
    compute WCAG contrast per theme. Derived tokens (`color-mix(...)`,
    `var(...)`) inherit from their base and are not re-declared in `.dark`.
+
+   BOOTSTRAP EXCEPTION: `index.html`'s inline pre-paint block repeats the page
+   field and strong text colours (`html` / `html.dark`). CSS variables cannot be
+   referenced before this file loads, and a page that paints the wrong field
+   colour for one frame is the FOUC this block prevents. The literals are gated
+   by `test_design_tokens.py::test_fouc_paint_and_theme_colour_match_the_token_owner`,
+   so they cannot drift; every other colour is declared here and nowhere else.
    ========================================================================== */
 
 /* ── Light-mode (default) semantic tokens ── */
@@ -164,8 +171,12 @@
   --color-dot-ring: rgba(0, 0, 0, .08);
 
   /* Tier text - light mode needs darker shades for contrast.
-     `danger` vs `danger-dark` stay distinct: bad vs critical severity. */
-  --color-tier-accent: #2563eb;
+     The best tier wears the measurement cyan, not the interaction blue: blue
+     means "clickable" (see DESIGN.md's Signal Rarity Rule), and a TPS reading
+     is data. `accent-400` stays the config key for backwards compatibility, but
+     it resolves to the text-safe `--chart-label-cc-tps` cyan. `danger` vs
+     `danger-dark` stay distinct: bad vs critical severity. */
+  --color-tier-accent: #0e7490;
   --color-tier-success: #15803d;
   --color-tier-warn: #b45309;
   --color-tier-danger: #b91c1c;
@@ -312,7 +323,7 @@
 
   /* Tier text - dark mode escalates severity by heat (a *lighter*, more
      saturated red), because darkening red would drop it under 4.5:1. */
-  --color-tier-accent: #60a5fa;
+  --color-tier-accent: #22d3ee;
   --color-tier-success: #4ade80;
   --color-tier-warn: #fbbf24;
   --color-tier-danger: #f87171;

@@ -16,8 +16,9 @@ import math
 import time
 
 import backend.state as st
-from backend.security import bound_provider_text, safe_url
+from backend.security import bound_provider_text, safe_url, sanitize_json_text
 from backend.state import MAX_PROBE_META_LEN, log_error, parse_fingerprint
+from backend.streaming import REASONING_FIELDS
 
 _VISION_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAIAAACRXR/mAAACh0lEQVR4nO2WPWvyUBSAb8TFoVWKtGNHhYJCSmoMWCxqBd0cRIqCP8AWRUQcXEs7ZOwg/gJRQXAKloKD34KKdLFUEBdXP7CI2vMOF0KhCl544X2H+0znnHvPzZPkBMIAAPr/UPxrgd1QLRKoFglUiwSqRQLVImGHlkql8nq9cur3+1UqFUIoGAxms1lcNBqNkUgEx+FwOJfL+Xw+q9VqtVoFQdBqtQghSZI8Hg/e8/7+fnV1td1uD/WCX6jVaoPBsNlsAOD7+5vnebVaDQCpVCoWiwHAbDZjWdZsNuP9PM9PJhO5PZ1OJ5NJHLvd7nK5DAAOh6NWq/2+1j52v0SWZVutFkKo2+0aDAZcFASh3W4jhOr1usvlWi6Xq9VqvV4vl8uzszP5Jl9eXkKhEE5FUYzH4/l8/vz8nOf5Qx/VvtlyOp2SJCGEJElyOp24eHFxMRwOAaBarVoslsvLy06n0+12OY6TG4vFIsdxp6enONXpdCaTKRKJPD09He60V+v29vb19RUh9Pb2ZrfbcZFhGL1ePxgMms2m2WwWBKFerzcajevra7lRFMVoNPrzqNlsplQqF4vFX9A6OTlRKBTj8RghdHx8LNcFQWg2m19fX0dHR7KWxWLBq41GQ6PR6HQ6eX+lUplOp6lU6uHhgUhr98gDwOPjYyAQeH5+lisAUCqVbDbb/f09/hpYlr25uZEbPR4PHnDMer3mOO7z8xMvFQqFw0d+r1av12MYpt/v/9Saz+dKpTKTyeDU7Xbf3d3h+OPjg+f5n+eIophIJHA8Go30ev1isThQiwH6L384VIsEqkUC1SKBapFAtUigWiRQLRKoFglUiwSqRQLVIoFqkUC1SKBaJPwBQwUAFsynccUAAAAASUVORK5CYII="
 
@@ -38,6 +39,12 @@ _ANTHROPIC_BASIC_TOOL = {
     "description": "Return the current time",
     "input_schema": {"type": "object", "properties": {}, "required": []},
 }
+
+# The JSON-mode probe may report "unsupported" only when the provider rejected
+# the request shape itself. 401/403/404/408/429 describe the account, the route,
+# or the moment; a False for those overwrote a declared capability and left a
+# durable supports_structured_output=false row.
+_JSON_SHAPE_REJECTED_STATUSES = frozenset((400, 422))
 
 
 def _is_anthropic(api_url: str) -> bool:
@@ -179,6 +186,21 @@ def _reasoning_tokens_observed(value: object) -> bool:
     )
 
 
+def _first_reasoning_field(msg: dict) -> str | None:
+    """The reasoning field this message actually carries, in parser precedence.
+
+    The vocabulary is ``streaming.REASONING_FIELDS`` — the same one
+    ``parse_openai_chunk`` reads from a stream delta. A model that spells its
+    reasoning ``thinking_content`` must not be "reasoning" while streaming and
+    "no reasoning" to the probe: the probe's verdict vetoes a declared Thinking
+    badge and makes the audit skip reasoning evals.
+    """
+    for name in REASONING_FIELDS:
+        if _reasoning_text_observed(msg.get(name)):
+            return name
+    return None
+
+
 def _cap_meta(value: str) -> str:
     """Bound and sanitize one provider-controlled metadata string at extraction.
 
@@ -260,13 +282,17 @@ def _vision_response_text(resp: dict, is_anthropic: bool) -> str:
         if isinstance(c0, dict):
             msg = c0.get("message", {})
             if isinstance(msg, dict):
-                c = msg.get("content", "")
-                rc = msg.get("reasoning_content", msg.get("reasoning", ""))
+                # The answer and every reasoning spelling are inspected: a
+                # model can deliver the image text in the field it also uses
+                # for reasoning, and the verdict must still see it.
                 parts = []
-                if isinstance(c, str):
-                    parts.append(c)
-                if isinstance(rc, str):
-                    parts.append(rc)
+                content = msg.get("content", "")
+                if isinstance(content, str):
+                    parts.append(content)
+                for name in REASONING_FIELDS:
+                    value = msg.get(name, "")
+                    if isinstance(value, str):
+                        parts.append(value)
                 return " ".join(parts).lower()
     return ""
 
@@ -347,7 +373,7 @@ async def _probe_json_mode(client, base_url: str, headers: dict, model_id: str,
         _apply_token_params(body, max_tokens, token_param)
         resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
     if resp is None:
-        if status is not None and 400 <= status < 500:
+        if status in _JSON_SHAPE_REJECTED_STATUSES:
             return False, None, status
         return None, None, status
     if not _inspectable_payload(resp, is_anthropic):
@@ -374,10 +400,9 @@ def _detect_reasoning(resp: dict, is_anthropic: bool = False) -> str | None:
                 return "thinking_block"
         return None
     msg = resp["choices"][0]["message"]
-    if _reasoning_text_observed(msg.get("reasoning")):
-        return "reasoning"
-    if _reasoning_text_observed(msg.get("reasoning_content")):
-        return "reasoning_content"
+    field = _first_reasoning_field(msg)
+    if field is not None:
+        return field
     usage = resp.get("usage", {})
     if isinstance(usage, dict):
         details = usage.get("completion_tokens_details")
@@ -411,6 +436,19 @@ def _detect_cache(resp: dict, is_anthropic: bool = False) -> bool | None:
 
 
 def _extract_response_meta(resp: dict, is_anthropic: bool = False) -> dict:
+    """The response metadata a probe publishes, sanitized at ingestion.
+
+    One exit for every branch: the field collection below copies provider
+    numbers (cached-token counts, and the fingerprint that ``parse_fingerprint``
+    parses), and a value beyond int64 would otherwise make the live
+    ``probe_result`` broadcast and the SQLite write raise. ``sanitize_json_text``
+    is the same shape rule the row is stored with, so the served and stored
+    ``response_meta`` cannot differ.
+    """
+    return sanitize_json_text(_response_meta_fields(resp, is_anthropic), MAX_PROBE_META_LEN)
+
+
+def _response_meta_fields(resp: dict, is_anthropic: bool = False) -> dict:
     meta = {}
     if not isinstance(resp, dict):
         return meta
@@ -440,15 +478,12 @@ def _extract_response_meta(resp: dict, is_anthropic: bool = False) -> dict:
                 meta["finish_reason"] = _cap_meta(fr)
             msg = c0.get("message", {})
             if isinstance(msg, dict):
-                # Mirror _detect_reasoning: a key that is present but null,
-                # empty, whitespace, or non-string observed nothing. Presence
-                # alone must not assert reasoning.
-                reasoning = msg.get("reasoning")
-                reasoning_content = msg.get("reasoning_content")
-                if _reasoning_text_observed(reasoning):
-                    meta["reasoning_field"] = "reasoning"
-                elif _reasoning_text_observed(reasoning_content):
-                    meta["reasoning_field"] = "reasoning_content"
+                # Mirror _detect_reasoning through the same helper: a key that
+                # is present but null, empty, whitespace, or non-string
+                # observed nothing. Presence alone must not assert reasoning.
+                reasoning_field = _first_reasoning_field(msg)
+                if reasoning_field is not None:
+                    meta["reasoning_field"] = reasoning_field
     usage = resp.get("usage", {})
     if isinstance(usage, dict):
         ptd = usage.get("prompt_tokens_details")
@@ -504,7 +539,6 @@ async def run_probe_test(model_key: str) -> dict:
     supports_vision = None
     supports_json = None
     detected_reasoning = None
-    reasoning_field = None
     supports_cache = None
     system_fingerprint = None
     response_meta = {}
@@ -540,46 +574,30 @@ async def run_probe_test(model_key: str) -> dict:
         result["error"] = _probe_failure_reason(statuses)
 
     supports_tools = tools_ok
-    if tools_resp:
-        detected_reasoning = _detect_reasoning(tools_resp, is_a)
-        cache_detected = _detect_cache(tools_resp, is_a)
-        if cache_detected is not None:
-            supports_cache = cache_detected
-        meta = _extract_response_meta(tools_resp, is_a)
-        response_meta.update(meta)
-        sf = meta.get("system_fingerprint")
-        if sf:
-            system_fingerprint = sf
-        rf = meta.get("reasoning_field")
-        if rf:
-            reasoning_field = rf
-        rm = meta.get("response_model")
-        if rm:
-            served_model = rm
-
     supports_json = json_ok
-    if json_resp:
-        if detected_reasoning is None:
-            detected_reasoning = _detect_reasoning(json_resp, is_a)
-        if supports_cache is None:
-            cache_detected = _detect_cache(json_resp, is_a)
-            if cache_detected is not None:
-                supports_cache = cache_detected
-        meta = _extract_response_meta(json_resp, is_a)
-        for k, v in meta.items():
-            if k not in response_meta:
-                response_meta[k] = v
-        if not served_model and meta.get("response_model"):
-            served_model = meta["response_model"]
-
     supports_vision = vision_ok
-    if vision_resp:
-        meta = _extract_response_meta(vision_resp, is_a)
-        for k, v in meta.items():
-            if k not in response_meta:
-                response_meta[k] = v
-        if not served_model and meta.get("response_model"):
-            served_model = meta["response_model"]
+
+    # One pass over the parsed responses, in the existing precedence order
+    # (tools, json_mode, vision). Detection and metadata extraction read the
+    # same responses here, so the two can no longer disagree: the old
+    # per-probe chain never visited the vision branch, and a reasoning-only
+    # vision answer published thinking=False beside
+    # response_meta.reasoning_field="reasoning" (hiding the badge, vetoing a
+    # declared thinking value, and making the audit skip reasoning evals).
+    for resp in (tools_resp, json_resp, vision_resp):
+        if not isinstance(resp, dict):
+            continue
+        meta = _extract_response_meta(resp, is_a)
+        for key, value in meta.items():
+            response_meta.setdefault(key, value)
+        if detected_reasoning is None:
+            detected_reasoning = _detect_reasoning(resp, is_a)
+        if supports_cache is None:
+            supports_cache = _detect_cache(resp, is_a)
+        if system_fingerprint is None:
+            system_fingerprint = meta.get("system_fingerprint")
+        if served_model is None:
+            served_model = meta.get("response_model")
 
     elapsed = time.monotonic() - t0
 
@@ -589,14 +607,14 @@ async def run_probe_test(model_key: str) -> dict:
     result["supports_cache"] = supports_cache
     # No parsed response -> no opinion. A real response that was inspected and
     # carried no reasoning field is positive evidence of "no reasoning".
-    if detected_reasoning or reasoning_field is not None:
+    if detected_reasoning is not None:
         thinking_value = True
     elif any(_response_exposes_reasoning_fields(r, is_a) for r in responses):
         thinking_value = False
     else:
         thinking_value = None
     result["thinking"] = thinking_value
-    result["reasoning_field"] = reasoning_field or detected_reasoning
+    result["reasoning_field"] = detected_reasoning
     result["system_fingerprint"] = system_fingerprint
     result["response_meta"] = response_meta or None
     result["duration_ms"] = round(elapsed * 1000, 1)

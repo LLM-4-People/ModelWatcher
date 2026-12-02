@@ -17,8 +17,7 @@ from backend.config_validation import (
     parse_duration,
     validate_app_config,
     validate_audits_config,
-    validate_benchmark_stagger,
-    validate_log_level,
+    validate_documents,
     validate_models_config,
 )
 from backend.models import build_model_registry
@@ -126,6 +125,18 @@ _validate_models_cfg = validate_models_config
 _validate_audits_cfg = validate_audits_config
 
 
+def _audits_error_with_path(exc: ValueError, audits_path) -> ValueError:
+    """Name the resolved audits.yaml path unless the error already carries it.
+
+    ``validate_audits_config`` names the document but not the file this process
+    loaded (``MW_AUDITS_YAML`` may move it). Every other validator names its own
+    document, so only the ``audits.yaml:`` prefix is rewritten.
+    """
+    if str(exc).startswith("audits.yaml:") and str(audits_path) not in str(exc):
+        return ValueError(f"{audits_path}: {exc}")
+    return exc
+
+
 def reload_config(log_changes: bool = False) -> dict:
     """Load YAML config, validate, populate the runtime namespace, and rebuild the registry.
 
@@ -139,32 +150,24 @@ def reload_config(log_changes: bool = False) -> dict:
 
     new_app_cfg = _load_yaml("app.yaml")
     new_models_cfg = _load_yaml("models.yaml")
-    validate_app_config(new_app_cfg)
-    validate_log_level(new_app_cfg["app"]["log_level"], st.CONSOLE_LOG_LEVELS)
-    validate_models_config(new_models_cfg)
 
-    # audits.yaml is optional, but a present file gets the same fail-fast policy
-    # as app.yaml/models.yaml: only FileNotFoundError selects "audits disabled".
-    # Load, validate, and normalize before any mutation so a broken file raises
-    # with app_cfg/models_cfg/c exactly as they were (no partial c).
+    # audits.yaml is optional: only FileNotFoundError selects "audits disabled".
+    # Load it before validation so a broken file raises with no partial c.
     audits_path = _config_path("audits.yaml")
     try:
         audits_doc = _load_yaml("audits.yaml", required=False)
     except FileNotFoundError:
         audits_doc = {}
-    try:
-        audits_cfg = validate_audits_config(audits_doc)
-        new_audit_enabled = audits_cfg["enabled"] if audits_cfg else False
-        new_audit_interval = audits_cfg["interval"] if audits_cfg else None
-        new_audit_suites = normalize_audit_suites(audits_cfg.get("suites") or {}) if audits_cfg else {}
-    except ValueError as e:
-        if str(audits_path) in str(e):
-            raise
-        raise ValueError(f"{audits_path}: {e}") from e
 
-    # Cross-document invariant, before mutation: reject a stagger interval that
-    # cannot cover the new registry instead of applying it and then raising.
-    validate_benchmark_stagger(new_app_cfg, new_models_cfg)
+    # One shared validation sequence, before any mutation (the preflight runs it too).
+    try:
+        audits_cfg = validate_documents(new_app_cfg, new_models_cfg, audits_doc,
+                                        console_log_levels=st.CONSOLE_LOG_LEVELS)
+    except ValueError as e:
+        raise _audits_error_with_path(e, audits_path) from e
+    new_audit_enabled = audits_cfg["enabled"] if audits_cfg else False
+    new_audit_interval = audits_cfg["interval"] if audits_cfg else None
+    new_audit_suites = normalize_audit_suites(audits_cfg.get("suites") or {}) if audits_cfg else {}
 
     # Scan reset_epoch directives before in-memory config is updated.
     # Side effects (epoch reset, YAML rewrite) happen in apply_db_changes()
@@ -197,6 +200,14 @@ def reload_config(log_changes: bool = False) -> dict:
     # Snapshot current values for change detection
     old_c = {k: v for k, v in c.__dict__.items() if not k.startswith("_")} if log_changes else None
     old_recent_history_seconds = getattr(c, 'recent_history_seconds', None)
+    # The cap is derived from three inputs (window, health interval, benchmark
+    # interval), so the previous computed cap - not the window alone - decides
+    # whether a reload must trim loaded entries.
+    old_history_cap = (
+        st.history_cap(c.recent_history_seconds, c.health_interval,
+                       c.benchmark_interval, c.health_enabled)
+        if old_recent_history_seconds is not None else None
+    )
     # Every input that decides a cached score answer: the thresholds and the
     # weight maps/weights. Captured before the mutation below.
     old_score_config = (
@@ -267,6 +278,7 @@ def reload_config(log_changes: bool = False) -> dict:
     c.stream_activity_timeout = testing["stream_activity_timeout"]
     c.test_timeout = testing["timeout"]
     c.max_event_bytes = testing["max_event_bytes"]
+    c.max_stream_bytes = testing["max_stream_bytes"]
     c.max_concurrent_tests = testing["max_concurrent_tests"]
 
     # Benchmark settings
@@ -297,12 +309,29 @@ def reload_config(log_changes: bool = False) -> dict:
     c.probe_retry_backoff = probe_cfg["retry_backoff"]
     c.probe_max_tokens = probe_cfg["max_tokens"]
 
+    # Days to keep a live model's raw rows; None keeps every row forever (no
+    # time-based purge, so storage grows without a time bound).
     c.retention_days = metrics_cfg["retention_days"]
     # Days to keep an archived model's rows; None keeps them forever.
     c.archived_retention_days = metrics_cfg["archived_retention_days"]
+    # Cold tier: seconds of raw rows kept before complete periods are folded
+    # into compressed chunks (None disables folding), the period/chunk sizing,
+    # and the decoded-chunk cache budget. ``cold_fold_max_rows`` is
+    # document-owned: the validator proves each period fits it and nothing
+    # reads it at runtime, so it has no ``c`` mirror.
+    c.raw_detail_window_seconds = metrics_cfg["raw_detail_window_seconds"]
+    c.cold_chunk_period_seconds = metrics_cfg["cold_chunk_period_seconds"]
+    c.cold_fold_batch_chunks = metrics_cfg["cold_fold_batch_chunks"]
+    c.cold_codec = metrics_cfg["cold_codec"]
+    c.cold_codec_level = metrics_cfg["cold_codec_level"]
+    c.cold_cache_mb = metrics_cfg["cold_cache_mb"]
     c.uptime_window = metrics_cfg["uptime_window"]
     rh_cfg = metrics_cfg["recent_history"]
     c.recent_history_seconds = parse_duration(rh_cfg)
+    # ``metrics.recent_history_max_records`` and
+    # ``metrics.recent_history_memory_budget_mb`` stay document-owned: the
+    # validator enforces both at load and nothing reads them at runtime. A
+    # ``c.*`` mirror would be a dead field (R8-09), so none is assigned.
     if c.recent_history_seconds < c.uptime_window:
         log.warning("recent_history (%ds) < uptime_window (%ds) - uptime may be inaccurate for early data",
                      c.recent_history_seconds, c.uptime_window)
@@ -326,12 +355,20 @@ def reload_config(log_changes: bool = False) -> dict:
     auto_archive_cfg = new_app_cfg["auto_archive"]
     c.auto_archive_enabled = auto_archive_cfg["enabled"]
     c.auto_archive_offline_duration = parse_duration(auto_archive_cfg["offline_duration"])
+    recheck = auto_archive_cfg["recheck_interval"]
+    c.auto_archive_recheck_interval = None if recheck is None else parse_duration(recheck)
 
     c.max_connections = server["max_connections"]
     c.http_connect_timeout = server["http_connect_timeout"]
     c.http_pool_max = server["http_pool_max"]
 
     c.allowed_ws_origins = set(ws["allowed_origins"])
+    c.ws_send_timeout = ws["send_timeout_seconds"]
+    # WebSocket admission caps. They are separate from server.max_connections
+    # (the in-flight HTTP cap) because an idle socket costs ~31 KB of RSS that
+    # the HTTP count cannot see; the WS manager consumes them in its next block.
+    c.ws_max_connections = ws["max_connections"]
+    c.ws_max_connections_per_ip = ws["max_connections_per_ip"]
 
     notif = new_app_cfg["notifications"]
     c.notif_enabled = notif["enabled"]
@@ -448,7 +485,7 @@ def reload_config(log_changes: bool = False) -> dict:
     # retention-window change both invalidate answers computed from the old
     # settings; the helper owns every entry refresh, the durable write and the
     # one collection-cache invalidation.
-    _refresh_cached_analysis(old_score_config, old_recent_history_seconds)
+    _refresh_cached_analysis(old_score_config, old_recent_history_seconds, old_history_cap)
 
     if log_changes:
         parts = []
@@ -478,7 +515,7 @@ def reload_config(log_changes: bool = False) -> dict:
     return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys}
 
 
-def _refresh_cached_analysis(old_score_config: tuple, old_recent_history_seconds) -> None:
+def _refresh_cached_analysis(old_score_config: tuple, old_recent_history_seconds, old_history_cap) -> None:
     """Refresh cached scores after a score-config or retention-window change.
 
     ``reload_config()`` calls this once, after the new document is applied.
@@ -498,24 +535,31 @@ def _refresh_cached_analysis(old_score_config: tuple, old_recent_history_seconds
         or c.scores_reliability_quality_weight != old_quality
     )
     history_window_changed = c.recent_history_seconds != old_recent_history_seconds
-    if not (score_config_changed or history_window_changed) or not model_cache:
+    # Compute the cap unconditionally: a changed health/benchmark interval (or a
+    # lowered ceiling) changes it without changing the window, and those entries
+    # must be trimmed too. ``state.history_cap`` is the formula's owner;
+    # ``db._effective_history_cap()`` is the same call for the write path.
+    cap = st.history_cap(c.recent_history_seconds, c.health_interval,
+                         c.benchmark_interval, c.health_enabled)
+    history_cap_changed = cap != old_history_cap
+    if not (score_config_changed or history_window_changed or history_cap_changed) or not model_cache:
         return
-    from backend.db import _effective_history_cap, _serialize_trends, persist_trends
+    from backend.db import _serialize_trends, persist_trends
     from backend.stats import refresh_entry_analysis
 
-    cap = _effective_history_cap() if history_window_changed else None
     cutoff = now - c.recent_history_seconds
     trends_map: dict[str, str] = {}
     reliability_map: dict[str, float] = {}
     for model_key, entry in list(model_cache.items()):
-        if history_window_changed:
+        if history_window_changed or history_cap_changed:
             rh = entry.get("recent_history")
             if rh:
-                if cap and len(rh) > cap:
+                if len(rh) > cap:
                     rh = rh[-cap:]
-                # Trim records older than the configured window.
-                rh = [r for r in rh
-                      if (r.get("ts_epoch") or r.get("_ts_epoch") or 0) >= cutoff]
+                if history_window_changed:
+                    # Trim records older than the configured window.
+                    rh = [r for r in rh
+                          if (r.get("ts_epoch") or r.get("_ts_epoch") or 0) >= cutoff]
                 entry["recent_history"] = rh
         refresh_entry_analysis(entry)
         serialized = _serialize_trends(entry.get("trends"))
@@ -550,11 +594,11 @@ def _yaml_filter(change: Change, path: str) -> bool:
     return path.endswith((".yaml", ".yml"))
 
 
-_RESET_EPOCH_RE = re.compile(r"^\s*reset_epoch:\s*true\s*(?:#.*)?$", re.MULTILINE)
+_RESET_EPOCH_RE = re.compile(r"""^[ \t]*(?:"reset_epoch"|'reset_epoch'|reset_epoch)[ \t]*:[ \t]*(?:true|yes|on)[ \t]*(?:#.*)?$""", re.MULTILINE | re.IGNORECASE)  # quotes / space before ':' are the same key the loader pops
 
 
 def _strip_reset_epoch_from_yaml():
-    """Remove reset_epoch lines from the loaded models.yaml in-place.
+    """Remove reset_epoch lines (any YAML spelling of the key or of true) from models.yaml.
 
     The path is resolved the same way the loader resolves it (``MW_MODELS_YAML``
     wins over ``CONFIG_DIR/models.yaml``), so the file that was loaded is the
@@ -611,57 +655,17 @@ async def _sync_db_registry() -> bool:
     error and reported to the caller instead of being swallowed: the runtime
     config is already live, so the watcher must not announce a fully applied
     reload while the persisted registry is stale.
+
+    The whole reconciliation holds ``db.archive_intent_lock()``, serializing it
+    with the scheduler's deferred retry. A retry that already reserved a key
+    finishes first, so this reload's ``archived: false`` is the last durable
+    word; a retry that starts later sees the cleared map and does nothing.
     """
     import backend.db as db
 
     try:
-        # Comprehensive cleanup: delete ALL data for models/providers not in
-        # the current registry.  Catches both hot-reload removals and startup
-        # orphans (models removed between server runs whose SQLite data was
-        # never cleaned because model_cache was empty at startup).  Runs even
-        # when reload_config() detected no diff, so orphans are always purged.
-        reg_keys = {e["id"] for e in model_registry}
-        reg_providers = {p.get("name") for p in models_cfg.get("providers", [])}
-        await asyncio.to_thread(db.delete_removed_entries, reg_keys, reg_providers)
-        if model_registry:
-            await asyncio.to_thread(db.batch_sync_registry, list(model_registry), models_cfg.get("providers", []))
-
-        # Reconcile archived state: the YAML directive controls MANUAL archives
-        # (archived_by='manual'); auto-archive rows are runtime-managed and are
-        # NOT cleared by config reloads.  Full archived set is loaded back into
-        # memory afterwards.
-        #   archived: true  → force archive (archived_by='manual')
-        #   archived: false → force unarchive (any source - the escape hatch
-        #                     for re-enabling auto-archived models)
-        #   absent          → clear a MANUAL archive only, so removing the
-        #                     directive re-enables the model and auto-archive
-        #                     may take over again if it stays offline
-        current = await asyncio.to_thread(db.load_all_archived)
-        archive_true = {e["id"] for e in model_registry if e.get("archived") is True}
-        archive_false = {e["id"] for e in model_registry if e.get("archived") is False}
-        stale_manual = {k for k, src in current.items() if src == "manual"} - archive_true - archive_false
-        if stale_manual:
-            await asyncio.to_thread(db.set_archived, stale_manual, False)
-        if archive_true:
-            # Already-archived keys only record their owner; nothing is
-            # re-pruned for them. Newly archived keys go through the shared
-            # sequence (barrier flush -> prune -> set_archived), exactly like
-            # auto-archive: a buffered failure must not land after the prune,
-            # and a failed prune leaves the model unarchived so the next reload
-            # retries instead of leaving it permanently unpruned.
-            already_archived = archive_true & current.keys()
-            if already_archived:
-                await asyncio.to_thread(db.set_archived, already_archived, True, "manual")
-            newly_archived = archive_true - current.keys()
-            if newly_archived:
-                await db.archive_models(newly_archived, "manual")
-        if archive_false:
-            await asyncio.to_thread(db.set_archived, archive_false, False)
-        loaded = await asyncio.to_thread(db.load_all_archived)
-        st._archived_model_keys.clear()
-        st._archived_model_keys.update(loaded)
-        st.invalidate_metrics_cache()
-        st.invalidate_providers_cache()
+        async with db.archive_intent_lock():
+            await _apply_registry_sync(db)
     except Exception as e:
         log_error(
             "DB sync failed during config reload - runtime config is applied "
@@ -672,12 +676,93 @@ async def _sync_db_registry() -> bool:
     return True
 
 
-async def apply_db_changes(result: dict) -> bool:
-    """Apply pending DB changes from reload_config() via asyncio.to_thread().
+async def _apply_registry_sync(db) -> None:
+    """The durable registry/archive reconciliation. Caller holds the intent lock."""
+    # A reload re-derives archive intent from the YAML: a directive removed
+    # between a deferral and the retry must not archive on stale intent.
+    db.clear_deferred_archives()
+    # Comprehensive cleanup: delete ALL data for models/providers not in
+    # the current registry.  Catches both hot-reload removals and startup
+    # orphans (models removed between server runs whose SQLite data was
+    # never cleaned because model_cache was empty at startup).  Runs even
+    # when reload_config() detected no diff, so orphans are always purged.
+    reg_keys = {e["id"] for e in model_registry}
+    reg_providers = {p.get("name") for p in models_cfg.get("providers", [])}
+    removed, cancelled = await db.run_write(db.delete_removed_entries, reg_keys, reg_providers)
+    if cancelled:
+        raise asyncio.CancelledError
+    if removed is False:
+        raise RuntimeError("config reload: orphan purge did not commit")
+    if model_registry:
+        synced, cancelled = await db.run_write(db.batch_sync_registry, list(model_registry),
+                                               models_cfg.get("providers", []))
+        if cancelled:
+            raise asyncio.CancelledError
+        if synced is False:
+            raise RuntimeError("config reload: registry sync did not commit")
 
-    Must be called after reload_config() from async context so SQLite writes
-    happen on the thread executor, not the event loop. Also triggers a targeted
-    model-info fetch for newly added models.
+    current = await asyncio.to_thread(db.load_all_archived)
+    await _apply_archive_intent(db, current)
+    # Full archived set is loaded back into memory afterwards.
+    loaded = await asyncio.to_thread(db.load_all_archived)
+    st._archived_model_keys.clear()
+    st._archived_model_keys.update(loaded)
+    st.invalidate_metrics_cache()
+    st.invalidate_providers_cache()
+
+
+async def _apply_archive_intent(db, current: dict[str, str | None]) -> None:
+    """Reconcile the YAML archive directives with the durable archived set.
+
+    The directive controls MANUAL archives only; auto-archive rows survive a
+    reload. Every write goes through ``run_write`` onto the db-owned executor,
+    so a reload's flags are ordered with the result writer instead of the
+    loop's read burst: ``archived: true`` records ``archived_by='manual'``,
+    ``archived: false`` force-unarchives any source, and an absent directive
+    clears a MANUAL archive so auto-archive may take over again.
+    """
+    archive_true = {e["id"] for e in model_registry if e.get("archived") is True}
+    archive_false = {e["id"] for e in model_registry if e.get("archived") is False}
+    stale_manual = {k for k, src in current.items() if src == "manual"} - archive_true - archive_false
+    # The three key sets are disjoint, so their order cannot change the outcome.
+    for keys, archived, source in (
+        (stale_manual, False, None),
+        (archive_true & current.keys(), True, "manual"),
+        (archive_false, False, None),
+    ):
+        if not keys:
+            continue
+        committed, cancelled = await db.run_write(db.set_archived, keys, archived, source)
+        if cancelled:
+            raise asyncio.CancelledError
+        if committed is False:
+            raise RuntimeError("config reload: archive write did not commit")
+    # Newly archived keys take the shared sequence (barrier flush -> prune ->
+    # set_archived), like auto-archive: a buffered failure must not land after
+    # the prune, and a failed prune leaves the model unarchived for the retry.
+    newly_archived = archive_true - current.keys()
+    if newly_archived:
+        archived = await db.archive_models(newly_archived, "manual")
+        deferred = set(newly_archived) - set(archived)
+        if deferred:
+            # A test is in flight: its result would land after the prune.
+            # That is a normal in-progress condition, not a sync failure -
+            # the scheduler's retry step converges it on its next cycle.
+            db.defer_archives(deferred, "manual")
+            log.info(
+                "Manual archive deferred while a test is in flight; the "
+                "scheduler retries on its next cycle: %s",
+                ", ".join(sorted(deferred)),
+            )
+
+
+async def apply_db_changes(result: dict) -> bool:
+    """Apply pending DB changes from reload_config().
+
+    Must be called after reload_config() from async context: every durable
+    write it issues goes through ``db.run_write()`` on the db-owned executor,
+    never the event loop or the loop's default read executor. Also triggers a
+    targeted model-info fetch for newly added models.
 
     Returns ``True`` when ``_sync_db_registry()`` completed, ``False`` when it
     failed; the watcher must not broadcast a plain ``config_updated`` for a
@@ -689,6 +774,23 @@ async def apply_db_changes(result: dict) -> bool:
 
     if added or removed:
         clear_hf_cache()
+
+    # Runtime membership is owned by the registry, but /api/metrics iterates
+    # model_cache. A hot-added model must exist in both from this moment, not
+    # only after its first scheduled test, or the frontend rebuild receives a
+    # registry entry with no metrics and aborts rendering. ensure_model() is the
+    # existing cache-entry owner (it also invalidates the metrics cache).
+    if added:
+        from backend.metrics import ensure_model
+        for model_key in added:
+            ensure_model(model_key)
+
+    # reload_config() prunes model_cache on removal; model_info_cache is the
+    # other per-model projection /api/model-info serves, so drop it here too.
+    if removed:
+        for model_key in removed:
+            st.model_info_cache.pop(model_key, None)
+        st.invalidate_model_info_response_cache()
 
     db_ok = await _sync_db_registry()
 
@@ -741,10 +843,12 @@ async def config_watcher():
                 log.info("Config files changed: %s", changed_files)
                 try:
                     result = reload_config(log_changes=True)
-                except (ValueError, OSError, SystemExit) as e:
+                except (ValueError, OSError, SystemExit, ArithmeticError) as e:
                     # Validation is pre-mutation, so the live config is still
                     # the last valid one. One line, not a traceback, per save:
-                    # the operator needs the file and the reason.
+                    # the operator needs the file and the reason. ArithmeticError
+                    # is defense in depth: a validator bug that lets an overflow
+                    # escape must reject this save, not consume a watcher restart.
                     log_error(
                         f"FATAL: invalid config hot-reload rejected - keeping "
                         f"the previous configuration: {e}",

@@ -6,9 +6,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-  # Called by the release workflow for a tag push, so a tag cannot publish an
-  # image or a GitHub release without the same checks a main commit gets.
-  workflow_call:
 
 permissions:
   contents: read
@@ -27,6 +24,9 @@ jobs:
     # artifact is the same file the image serves, not a second build.
     needs: frontend
     runs-on: ubuntu-latest
+    # A default 360-minute job hides a wedged install behind "in_progress" and
+    # keeps the deploy gate (workflow_run success / update.sh) closed.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -67,6 +67,14 @@ jobs:
           cp config/app.yaml.example config/app.yaml
           cp config/models.yaml.example config/models.yaml
 
+      # Same encoding backend/streaming.py uses. Without this the suite has no
+      # warm cache and the real-encoder path (test_tiktoken_cache.py) fails its
+      # explicit missing-encoder check instead of silently skipping.
+      - name: Warm the tiktoken encoding
+        env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
+        run: python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"
+
       - name: Lint (ruff)
         run: python -m ruff check backend scripts
 
@@ -81,13 +89,18 @@ jobs:
           # The artifact is present (downloaded above), so a missing/stale
           # bundle fails instead of skipping.
           MW_RELEASE: "1"
-        run: python -m pytest scripts/tests/ -v --timeout=60
+          # The warm step above populated this cache for the real-encoder path.
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
+        # -ra keeps every skip (including the optional integration contract)
+        # visible in the log instead of only in the final count.
+        run: python -m pytest scripts/tests/ -v --timeout=60 --strict-config --strict-markers -ra
 
   lock:
     name: Dependency lock is current
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -102,6 +115,10 @@ jobs:
           version: "0.11.17"
           enable-cache: false
 
+      # The helper copies the committed lock to uv's output path, so this is a
+      # reproducibility gate: on an unchanged tree it must reproduce every pin
+      # byte for byte. It never passes `--upgrade`; refreshing the lock is a
+      # reviewed human change (`--upgrade`), not something a merge gate does.
       - name: Regenerate the lock
         run: python scripts/util/regen_requirements_lock.py
 
@@ -113,18 +130,22 @@ jobs:
       - name: The committed lock matches requirements.txt
         run: git diff --exit-code -- requirements.lock
 
-      # The image runs pip with --require-hashes on Linux; dry-run the same
-      # install so a lock that only works on another platform fails here.
-      - name: The lock installs with hashes on Linux
+      # `pip download` fetches every artifact the lock names, so
+      # `--require-hashes` actually verifies each digest. An install `--dry-run`
+      # never downloads (pip and uv alike), and a real install into an empty
+      # venv would still say "already satisfied" for a preinstalled package;
+      # neither can catch a bad hash. This also runs pip, the resolver the image
+      # uses, on Linux, where the universal lock must resolve the same way.
+      - name: The lock downloads with hashes on Linux
         run: |
           set -euo pipefail
-          uv venv "$RUNNER_TEMP/lock-venv" --python 3.13
-          uv pip install --dry-run --require-hashes \
-            --python "$RUNNER_TEMP/lock-venv/bin/python" -r requirements.lock
+          python -m pip download --require-hashes --no-deps \
+            -r requirements.lock -d "$RUNNER_TEMP/lock-download"
 
   frontend:
     name: Frontend syntax and CSS build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -174,6 +195,7 @@ jobs:
     name: Docker image builds
     runs-on: ubuntu-latest
     needs: [python, frontend, lock]
+    timeout-minutes: 45
     env:
       # The image's revision label names the commit this build tested. The
       # label values are owned once by scripts/util/docker_oci_labels.sh.
@@ -195,8 +217,8 @@ jobs:
           load: true
           tags: modelwatcher:ci
           labels: ${{ steps.oci.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=ci-build
+          cache-to: type=gha,mode=max,scope=ci-build
 
       - name: Smoke-run the image
         run: |

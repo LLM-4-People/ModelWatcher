@@ -3,15 +3,19 @@
 // _view, _full, _modelId as the source of truth for updates.
 import { state, _chartReady, setChartReady, LS } from './state.js';
 import { slug, logError, logDebug, logTag } from './utils.js';
+import { emptyChartText } from './format.js';
 import {
   evenTimeTicksPlugin, dayBoundaryPlugin, thresholdPlugin,
   cardZonesPlugin, gradientPlugin, glowPlugin,
 } from './chart-plugins.js';
 import {
-  _buildDatasets, _axisConfig, chartOptions, _dataRange,
-  _transformCardBuckets, _transformModalBuckets, _calculateBuckets,
-  _hasCardViewData, _readParentSize, _phId, chartPhHTML,
+  _buildDatasets, chartOptions, chartAriaLabel, _phId, chartPhHTML,
 } from './chart-helpers.js';
+import {
+  _axisConfig, _dataRange, _transformCardBuckets, _transformModalBuckets,
+  _calculateBuckets, _hasCardViewData, _readParentSize,
+} from './chart-scale.js';
+import { chartColors } from './theme.js';
 
 
 const _nextFrame = (cb) => requestAnimationFrame(() => requestAnimationFrame(cb));
@@ -84,6 +88,83 @@ export function reportChartLoadFailure(canvasId, err) {
   if (!ph) return;
   ph.classList.remove('hidden');
   ph.innerHTML = chartLoadErrorHTML();
+  if (ph.dataset) ph.dataset.state = 'failed';
+}
+
+// Paint a resolved "no series" state over a canvas. Releasing the instance is
+// part of it: a stale chart must not stay visible underneath a failure notice.
+// `html` is trusted module text (the empty-state owner in format.js, plus the
+// caller's retry control when the fetch failed); `interactive` keeps that
+// control clickable instead of the placeholder's default pointer-events-none.
+export function setChartPlaceholder(canvasId, html, { interactive = false, phState = 'auto' } = {}) {
+  const chart = state.charts[canvasId];
+  if (chart) { chart.destroy(); delete state.charts[canvasId]; }
+  const canvas = document.getElementById(canvasId);
+  _releaseOrphanedChart(canvas);
+  const ctx = canvas && canvas.getContext('2d');
+  if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const ph = document.getElementById(_phId(canvasId));
+  if (!ph) return null;
+  ph.innerHTML = html;
+  if (ph.dataset) ph.dataset.state = phState;
+  ph.classList.toggle('pointer-events-none', !interactive);
+  ph.classList.remove('hidden');
+  return ph;
+}
+
+// An archived card draws no series (the server withholds card_buckets for it),
+// so the instance painted before the archive must go, along with any queued
+// build that a later scroll would otherwise resurrect. Modal charts are never
+// touched: the archive projection only reaches a card.
+export function releaseCardChart(modelId, html, phState = 'auto') {
+  if (!modelId) return;
+  const canvasId = `chart-${slug(modelId)}`;
+  _pendingCharts.delete(canvasId);
+  _staleInitRequeues.delete(canvasId);
+  setChartPlaceholder(canvasId, html, { phState });
+}
+
+// Chart.js ships Helvetica/#666 defaults. The page is Inter with token colors,
+// so an unstyled canvas is the one surface that reads as an embedded library.
+// Set the one global default here — every chart passes through this loader —
+// and re-apply when the webfont finishes swapping, because the canvas can lay
+// out before `document.fonts.ready`.
+function _applyChartDefaults() {
+  if (typeof Chart === 'undefined') return;
+  // `document.body` can be absent in a worker/test harness, and a missing
+  // family must not abort chart construction: leave Chart.js's own default.
+  const body = document.body;
+  const family = body ? getComputedStyle(body).fontFamily : '';
+  if (family) Chart.defaults.font.family = family;
+  const tick = chartColors().tick;
+  if (tick) Chart.defaults.color = tick;
+}
+
+let _fontsWatched = false;
+function _watchFonts() {
+  _applyChartDefaults();
+  if (_fontsWatched) return;
+  _fontsWatched = true;
+  if (!document.fonts?.ready) return;
+  document.fonts.ready.then(() => {
+    _applyChartDefaults();
+    for (const chart of Object.values(state.charts)) chart?.update?.('none');
+  }).catch(e => logError(logTag('Chart', '\u2190', 'Error', 'FontsReady'), e));
+}
+
+// The canvas is the only surface with no text alternative of its own. chart.js
+// owns this write for every chart; the old card-zone plugin named every canvas
+// "TPS tier bands", including modal speed charts that plot two series.
+function _nameCanvas(canvas, buckets, full, view) {
+  if (!canvas?.setAttribute) return;
+  if (!Array.isArray(buckets) || buckets.length < 2) {
+    canvas.removeAttribute('role');
+    canvas.removeAttribute('aria-label');
+    return;
+  }
+  const label = chartAriaLabel(buckets, view, full);
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', label);
 }
 
 // "Build when ready" has one owner: `initChart` queues the request here while
@@ -136,9 +217,11 @@ export function _loadChartJS() {
     // The bundle is already on the page and this loader did not put it there, so
     // there is no adapter step left to wait for. Queued builds are replayed
     // before this returns, like the resolved path below.
+    _applyChartDefaults();
     const p = Promise.resolve();
     setChartReady(p);
     _vendorReady = true;
+    _watchFonts();
     _flushPendingBuilds();
     return p;
   }
@@ -166,6 +249,7 @@ export function _loadChartJS() {
   promise.then(() => {
     if (seq !== _loadSeq) return;
     _vendorReady = true;
+    _watchFonts();
     _flushPendingBuilds();
   }, () => {
     if (seq !== _loadSeq) return;
@@ -197,7 +281,20 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
   if (!canvas) return;
   const phId = _phId(canvasId);
   const phEl = document.getElementById(phId);
+  const phState = phEl?.dataset?.state || phEl?.getAttribute?.('data-state') || '';
+  _nameCanvas(canvas, buckets, full, view);
   if (buckets.length < 2) {
+    // A single bucket is data with no line to draw. Paint that state only over
+    // the default placeholder; a caller that already explained an archive,
+    // failure, bounded window, or no-series model owns that surface.
+    if (buckets.length === 1 && phEl && phEl !== canvas && (!phState || phState === 'auto')) {
+      phEl.textContent = emptyChartText({ tooFew: true });
+      if (phEl.dataset) phEl.dataset.state = 'tooFew';
+    } else if (full && phEl && phEl !== canvas && (!phState || phState === 'auto')
+      && phEl.textContent === 'Loading chart\u2026') {
+      phEl.textContent = emptyChartText({});
+      if (phEl.dataset) phEl.dataset.state = 'auto';
+    }
     if (!_vendorReady) {
       // No points and no library: the placeholder is already the whole state.
       _pendingBuilds.delete(canvasId);
@@ -263,6 +360,7 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
   chart._view = view;
   chart._full = full;
   chart._modelId = modelId;
+  _nameCanvas(canvas, buckets, full, view);
   chart.update('none');
   state.charts[canvasId] = chart;
   if (phEl && phEl !== canvas) phEl.classList.add('hidden');
@@ -305,6 +403,7 @@ export function updateChartView(canvasId, buckets, full, view, modelId = '') {
   if (opts.scales.y1) chart.options.scales.y1 = opts.scales.y1;
   else delete chart.options.scales.y1;
 
+  _nameCanvas(canvas, buckets, full, view);
   chart.update('none');
   return true;
 }
@@ -353,6 +452,7 @@ export function updateChartForModel(modelId) {
   const range = _dataRange(buckets, view);
   chart.options.scales.x.min = range.min;
   chart.options.scales.x.max = range.max;
+  _nameCanvas(chart.canvas, buckets, false, view);
   chart.update('none');
 }
 
@@ -394,7 +494,7 @@ export function _resizeCharts() {
   }
 }
 
-// The bucket cache has a single owner: _calculateBuckets() in chart-helpers.js
+// The bucket cache has a single owner: _calculateBuckets() in chart-scale.js
 // (one 'modal' entry, shape {w, n}). Invalidate it by asking that owner to
 // recompute from the current viewport instead of naming the storage key here.
 export function invalidateBucketCache() {
@@ -552,7 +652,7 @@ function _drainInitQueue() {
 
     if (!embedded) { _initInFlight--; _scheduleNextDrain(); continue; }
     const buckets = _transformCardBuckets(m.card_buckets, view);
-    if (!buckets || buckets.length < 2) { _initInFlight--; _scheduleNextDrain(); continue; }
+    if (!buckets || buckets.length === 0) { _initInFlight--; _scheduleNextDrain(); continue; }
     _lastFetch.set(modelId + ':' + view, Date.now());
     _loadChartJS().then(() => {
       if (state.charts[canvasId]) { _initInFlight--; _scheduleNextDrain(); return; }

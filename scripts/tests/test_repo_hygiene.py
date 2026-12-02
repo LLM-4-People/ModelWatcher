@@ -76,6 +76,31 @@ def test_lockfile_is_tracked():
 
 # --- documents that must stay in the published tree -------------------------
 
+# An agent/audit scratch root, not every /tmp use: the deploy scripts
+# legitimately build their config check under /tmp, and tests use tmp_path.
+# Spelled by concatenation so this gate does not itself contain the needle.
+SCRATCH_ROOT = b"/tmp/" + b"open" + b"code"
+
+
+@requires_git
+def test_no_tracked_text_names_an_agent_scratch_path():
+    """Provenance must survive after the scratch directory is deleted.
+
+    R12-F11: a tracked test docstring named the round-8 audit scratch directory.
+    A reviewer cannot reopen it, and it made the suite look dependent on a path
+    that does not exist in the repository.
+    """
+    offenders = []
+    for name in _git("ls-files", "-z").stdout.split("\0"):
+        if not name:
+            continue
+        data = (ROOT / name).read_bytes()
+        if b"\0" in data:
+            continue
+        if SCRATCH_ROOT in data:
+            offenders.append(name)
+    assert not offenders, f"tracked text names an agent scratch path: {offenders}"
+
 
 @requires_git
 def test_readme_and_every_doc_are_tracked():
@@ -179,6 +204,55 @@ def test_docker_context_has_no_oversized_file():
         f"files above the {MAX_CONTEXT_FILE_BYTES // (1024 * 1024)} MB context budget: "
         f"{oversized}"
     )
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "config/app.yaml",
+        "config/models.yaml",
+        "config/audits.yaml",
+        "data/metrics.db",
+        ".env",
+        ".env.local",
+    ],
+)
+def test_dockerignore_excludes_deployment_secrets(rel):
+    """The build context must never carry the live config or credentials.
+
+    `config/*.yaml` is untracked and holds provider API keys, `data/` holds the
+    live SQLite database and push keys, and `.env*` holds the compose secrets.
+    The Dockerfile does not COPY them, but a build context is uploaded to the
+    daemon (and to a remote builder) before any instruction runs.
+    """
+    assert _dockerignored(rel, _dockerignore_patterns()), (
+        f"{rel} is sent in the Docker build context"
+    )
+
+
+DOCKERFILE_COPY = re.compile(r"^\s*(?:COPY|ADD)\s+(.+)$")
+
+
+def _dockerfile_copy_sources() -> list[str]:
+    sources: list[str] = []
+    for line in (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines():
+        match = DOCKERFILE_COPY.match(line)
+        if not match:
+            continue
+        # Drop flags (`--from=...`, `--chown=...`) and the destination.
+        parts = [part for part in match.group(1).split() if not part.startswith("--")]
+        sources.extend(parts[:-1])
+    return sources
+
+
+@pytest.mark.parametrize("rel", ["config/app.yaml", "data/metrics.db", ".env", ".env.local"])
+def test_dockerfile_never_copies_a_secret_path(rel):
+    for source in _dockerfile_copy_sources():
+        base = source.rstrip("/")
+        copies_everything = base in (".", "./")
+        assert not (copies_everything or rel == base or rel.startswith(base + "/")), (
+            f"Dockerfile COPY {source} would bake {rel} into the image"
+        )
 
 
 # --- CODEOWNERS -------------------------------------------------------------

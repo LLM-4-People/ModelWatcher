@@ -79,16 +79,17 @@ _ERR_BASE = {"suite": "synbad", "passed": 0, "total": 0, "pass_rate": 0.0, "eval
 
 
 def _model_has_thinking(model_key: str) -> bool:
-    """Check model_info_cache for reasoning/thinking capability."""
+    """Check model_info_cache for reasoning/thinking capability.
+
+    The vocabulary is ``state.normalize_thinking``'s - the same rule that
+    persists and renders the value. A second word list here read the rich forms
+    ("effort", "budget:4096") as no reasoning, even though the card rendered
+    them as Thinking, so the audit ran with --skip-reasoning.
+    """
     info = st.model_info_cache.get(model_key)
     if not info:
         return False
-    val = info.get("thinking")
-    if val is None:
-        return False
-    if isinstance(val, bool):
-        return val
-    return str(val).lower() in ("true", "1", "yes", "enabled")
+    return st.normalize_thinking(info.get("thinking")) is not None
 
 
 def _synbad_skip_reasoning(model_key: str) -> bool:
@@ -364,6 +365,66 @@ async def _reap_process(proc: asyncio.subprocess.Process) -> None:
         raise asyncio.CancelledError
 
 
+# Bounds one child stream (stdout or stderr). ``asyncio.create_subprocess_exec(
+# ..., limit=)`` only bounds the StreamReader buffer used by ``readline`` /
+# ``readuntil``: ``communicate()`` loops ``read(-1)`` to EOF and returns the
+# whole stream, so a `limit` is not a total-byte budget. The readers below stop
+# at this cap instead of the heap; the parsed result keeps 4 KB.
+_MAX_CHILD_STREAM_BYTES = 4 * 1024 * 1024
+_CHILD_READ_CHUNK = 64 * 1024
+
+
+class _OutputTooLarge(Exception):
+    """One child stream exceeded ``_MAX_CHILD_STREAM_BYTES``."""
+
+    def __init__(self, stream: str, cap: int):
+        super().__init__(f"{stream} exceeded {cap} bytes")
+        self.stream = stream
+        self.cap = cap
+
+
+async def _read_capped(stream: asyncio.StreamReader, label: str) -> bytes:
+    """Read one child stream to EOF, refusing a stream over the cap."""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(_CHILD_READ_CHUNK)
+        if not chunk:
+            return bytes(buf)
+        if len(buf) + len(chunk) > _MAX_CHILD_STREAM_BYTES:
+            raise _OutputTooLarge(label, _MAX_CHILD_STREAM_BYTES)
+        buf.extend(chunk)
+
+
+async def _collect_child_output(proc: asyncio.subprocess.Process,
+                                timeout: float) -> tuple[bytes, bytes]:
+    """Read both child streams under one deadline and one per-stream cap.
+
+    ``FIRST_EXCEPTION`` returns as soon as a reader refuses an oversized
+    stream, so an over-cap child is reported as an over-cap run instead of
+    waiting for the deadline. The reader tasks are always cancelled and
+    gathered here, so none outlives the call; the caller's ``finally`` still
+    kills and reaps the child.
+    """
+    tasks = [
+        asyncio.create_task(_read_capped(proc.stdout, "stdout")),
+        asyncio.create_task(_read_capped(proc.stderr, "stderr")),
+    ]
+    try:
+        done, pending = await asyncio.wait(
+            tasks, timeout=timeout, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            exc = task.exception()
+            if exc is not None:
+                raise exc
+        if pending:
+            raise TimeoutError
+        return tasks[0].result(), tasks[1].result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> dict:
     """Run SynBad eval suite via CLI subprocess."""
     if not os.path.isfile(_SYNBAD_BIN):
@@ -392,10 +453,8 @@ async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> di
     if only:
         params["only"] = only
 
-    cmd = [_SYNBAD_BIN, "eval",
-           "--env-var", "MW_AUDIT_API_KEY",
-           "--base-url", base_url,
-           "--model", model_id]
+    cmd = [_SYNBAD_BIN, "eval", "--env-var", "MW_AUDIT_API_KEY",
+           "--base-url", base_url, "--model", model_id]
     if stream:
         cmd.append("--stream")
     if skip_reasoning:
@@ -413,15 +472,17 @@ async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> di
     proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
+            *cmd, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, env=env,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=st.c.test_timeout)
+        stdout, stderr = await _collect_child_output(proc, st.c.test_timeout)
     except TimeoutError:
         duration_ms = round((time.monotonic() - start) * 1000)
         return {**_ERR_BASE, "duration_ms": duration_ms, "error": "timeout",
+                "suite_version": version, "params": params}
+    except _OutputTooLarge as exc:
+        duration_ms = round((time.monotonic() - start) * 1000)
+        return {**_ERR_BASE, "duration_ms": duration_ms, "error": f"output too large: {exc}",
                 "suite_version": version, "params": params}
     except (FileNotFoundError, PermissionError) as exc:
         duration_ms = round((time.monotonic() - start) * 1000)

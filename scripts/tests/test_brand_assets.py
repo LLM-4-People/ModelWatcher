@@ -177,3 +177,84 @@ def test_brand_doc_tagline_is_the_composer_constant():
         "a doc that stops naming the owner constant was not reported"
     assert CHECK._tagline_errors(brand + "\n- Tagline matches `app.description`.\n", tagline), \
         "the false app.description claim was not reported"
+
+
+# --- license notices and the social-card alt text ---------------------------
+
+
+def _license_tree(tmp_path: Path) -> Path:
+    """A throwaway root carrying the real font, its license, notices, and vendors."""
+    root = tmp_path / "tree"
+    fonts = root / "frontend" / "fonts"
+    vendor = root / "frontend" / "js" / "vendor"
+    fonts.mkdir(parents=True)
+    vendor.mkdir(parents=True)
+    for name in (CHECK.FONT_FILE, CHECK.FONT_LICENSE):
+        shutil.copy(ROOT / "frontend" / "fonts" / name, fonts / name)
+    for path in (ROOT / "frontend" / "js" / "vendor").glob("*.js"):
+        shutil.copy(path, vendor / path.name)
+    shutil.copy(ROOT / CHECK.NOTICES, root / CHECK.NOTICES)
+    return root
+
+
+def test_license_notices_are_complete(tmp_path):
+    """Positive control: the committed font, license, and notices satisfy the gate."""
+    assert CHECK._license_errors(_license_tree(tmp_path)) == []
+
+
+def test_missing_font_license_text_is_reported(tmp_path):
+    tree = _license_tree(tmp_path)
+    (tree / "frontend" / "fonts" / CHECK.FONT_LICENSE).unlink()
+
+    errors = "\n".join(CHECK._license_errors(tree))
+    assert "OFL.txt" in errors
+    assert "OFL-1.1" in errors
+
+
+def test_notices_must_name_every_dependency(tmp_path):
+    tree = _license_tree(tmp_path)
+    path = tree / CHECK.NOTICES
+    path.write_text(path.read_text(encoding="utf-8").replace("## date-fns", "## date helpers"))
+
+    errors = "\n".join(CHECK._license_errors(tree))
+    assert "date-fns" in errors
+
+
+def test_notices_must_cover_every_vendored_bundle(tmp_path):
+    tree = _license_tree(tmp_path)
+    (tree / "frontend" / "js" / "vendor" / "new-lib.min.js").write_text("// x", encoding="utf-8")
+
+    errors = "\n".join(CHECK._license_errors(tree))
+    assert "new-lib.min.js" in errors
+
+
+def test_missing_notices_file_is_reported(tmp_path):
+    tree = _license_tree(tmp_path)
+    (tree / CHECK.NOTICES).unlink()
+
+    errors = "\n".join(CHECK._license_errors(tree))
+    assert CHECK.NOTICES in errors
+
+
+def test_og_image_alt_tagline_drift_is_reported():
+    """The preview alt text must quote TAGLINE, not a paraphrase of it."""
+    html = (FRONTEND / "index.html").read_text(encoding="utf-8")
+    tagline = CHECK._composer_tagline()
+    expected = tagline.replace("&", "&amp;")
+    drifted = html.replace(expected, expected.replace("&amp;", "and"))
+
+    errors = "\n".join(CHECK._og_alt_errors(drifted, tagline))
+    assert "TAGLINE" in errors
+
+
+def test_og_image_alt_accepts_the_exact_tagline_and_requires_the_tag():
+    tagline = CHECK._composer_tagline()
+    expected = tagline.replace("&", "&amp;")
+    html = (
+        '<meta property="og:image:alt" '
+        f'content="ModelWatcher neon eye, above the tagline {expected}">'
+    )
+
+    assert CHECK._og_alt_errors(html, tagline) == []
+    assert CHECK._og_alt_errors("<meta charset=utf-8>", tagline), \
+        "a missing og:image:alt was not reported"

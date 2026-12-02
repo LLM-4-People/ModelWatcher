@@ -5,6 +5,8 @@ imports stubbed, so they share one repository path table, one JS reader, and the
 stub/tmp-tree writers. Owning them here keeps a single copy instead of several
 drifting ones.
 """
+import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,9 +16,36 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 JS = ROOT / "frontend" / "js"
 
+# One budget for every node contract in the suite. A hung child is a test
+# failure, not a reason to drift to 60/90/120 per caller.
+NODE_TIMEOUT = 120
+
 
 def _read(name: str) -> str:
     return (JS / name).read_text(encoding="utf-8")
+
+
+def brace_body(src: str, open_brace: int) -> str:
+    """The text inside the braces that start at ``open_brace``.
+
+    One balanced-brace reader for the executable contract suites; an unbalanced
+    source is a failure, never a silently truncated tail.
+    """
+    depth = 0
+    for i in range(open_brace, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_brace + 1:i]
+    raise AssertionError("unbalanced braces")
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text.strip()
 
 
 # ── Node harness ───────────────────────────────────────────────────────────────
@@ -26,6 +55,40 @@ def _read(name: str) -> str:
 
 _NODE = shutil.which("node")
 
+
+def require_node() -> None:
+    """The single skip decision for a node-backed contract."""
+    if not _NODE:
+        pytest.skip("node is required for the executable frontend contracts")
+
+
+def run_node_script(script: Path, *, args: list[str] | None = None,
+                    cwd: Path | None = None,
+                    env: dict | None = None) -> str:
+    """Execute one existing script under node; return stdout.
+
+    The single subprocess owner. ``run_node`` writes a temporary ESM source and
+    delegates here; suites with a checked-in .mjs runner call it directly. The
+    per-script arguments (a module URL, a JSON payload) are data for the
+    script, not a second runner: every call keeps the same ``NODE_TIMEOUT``.
+    """
+    require_node()
+    proc = subprocess.run(
+        [_NODE, str(script), *(args or [])],
+        cwd=cwd or script.parent, capture_output=True, text=True,
+        timeout=NODE_TIMEOUT, env={**os.environ, **(env or {})},
+    )
+    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
+    return proc.stdout
+
+
+def run_node(tmp_path: Path, source: str, *, filename: str = "run.mjs",
+             env: dict | None = None) -> str:
+    """Write one ESM source and execute it under node; return stdout."""
+    path = tmp_path / filename
+    path.write_text(source, encoding="utf-8")
+    return run_node_script(path, cwd=tmp_path, env=env)
+
 _NODE_PRELUDE = r"""
 import assert from 'node:assert/strict';
 const makeBtn = (key) => {
@@ -33,6 +96,10 @@ const makeBtn = (key) => {
   return {
     dataset: { range: key },
     getAttribute: () => key,
+    // Real buttons answer both; `_updatePillUI` reads hasAttribute and writes
+    // aria-pressed, so a stub without them made any _applyChartRange call throw.
+    hasAttribute: () => false,
+    setAttribute() {},
     classList: {
       add: (c) => s.add(c), remove: (c) => s.delete(c),
       contains: (c) => s.has(c), toggle: (c, on) => (on ? s.add(c) : s.delete(c)),
@@ -87,19 +154,6 @@ export const LS = {
   HIST_UNTIL: 'mw_hist_until',
 };
 """,
-    "utils.mjs": """
-export const logError = () => {};
-export const logTag = (...a) => a.filter(Boolean).join(' ');
-export const esc = (v) => String(v ?? '');
-export const BP_SM = 640;
-export const isMobileViewport = () => globalThis.window.innerWidth < BP_SM;
-export const watchBreakpoint = () => () => {};
-export const cssPx = () => null;
-export const _localDateISO = (val) => {
-  const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
-""",
     "api.mjs": """
 export function fetchChartData(...a) { return globalThis.__fetchChartData(...a); }
 """,
@@ -112,6 +166,10 @@ export function updateChartView(id, buckets, full, view) {
   return true;
 }
 export function initChart(id, buckets, full, view) { return updateChartView(id, buckets, full, view); }
+export function setChartPlaceholder(id, html, opts = {}) {
+  globalThis.__chartPlaceholder = { id, html, interactive: !!opts.interactive, phState: opts.phState };
+  return globalThis.__chartPlaceholderEl ?? { querySelector: () => null };
+}
 """,
 }
 
@@ -121,8 +179,19 @@ def _write_ranges_harness(tmp_path: Path) -> None:
     stubs.mkdir()
     for name, body in _STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    # The placement rule, the breakpoint predicate and the formatters are
+    # production code: the date picker's vertical math is
+    # `utils.popoverPlacement`, so a hand-written stub would test the stub
+    # instead of the shipped rule. utils.js is a leaf with guarded globals.
+    (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    # The real format.js: the empty-state wording owner is production text, so a
+    # stub would let the copy drift from what the page prints.
+    fmt = _read("format.js")
+    fmt = fmt.replace("'./state.js'", "'./state.mjs'")
+    fmt = fmt.replace("'./utils.js'", "'./utils.mjs'")
+    (stubs / "format.mjs").write_text(fmt, encoding="utf-8")
     src = _read("modal-ranges.js")
-    for target in ("state", "utils", "api", "chart"):
+    for target in ("state", "utils", "api", "chart", "format"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     src = src.replace("'./datepicker.js'", "'./datepicker.mjs'")
     (tmp_path / "modal-ranges.mjs").write_text(src, encoding="utf-8")
@@ -131,15 +200,8 @@ def _write_ranges_harness(tmp_path: Path) -> None:
 
 
 def _run_node(tmp_path: Path, body: str) -> None:
-    if not _NODE:
-        pytest.skip("node is required for the executable frontend contracts")
     _write_ranges_harness(tmp_path)
-    (tmp_path / "run.mjs").write_text(_NODE_PRELUDE + body, encoding="utf-8")
-    proc = subprocess.run(
-        [_NODE, str(tmp_path / "run.mjs")],
-        cwd=tmp_path, capture_output=True, text=True, timeout=90,
-    )
-    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
+    run_node(tmp_path, _NODE_PRELUDE + body)
 
 
 # Shared browser stub for modules that only touch the DOM at call time.
@@ -177,14 +239,7 @@ globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
 
 
 def _run_plain_node(tmp_path: Path, body: str) -> None:
-    if not _NODE:
-        pytest.skip("node is required for the executable frontend contracts")
-    (tmp_path / "run.mjs").write_text(body, encoding="utf-8")
-    proc = subprocess.run(
-        [_NODE, str(tmp_path / "run.mjs")],
-        cwd=tmp_path, capture_output=True, text=True, timeout=120,
-    )
-    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
+    run_node(tmp_path, body)
 
 
 _HISTORY_STUBS = {
@@ -214,6 +269,7 @@ export const logDebug = () => {};
 export const logWarn = () => {};
 export const logInfo = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const setWSStatusText = () => '';
 """,
     "format.mjs": """
 import { state } from './state.mjs';
@@ -230,6 +286,7 @@ export const fmtTps = (v) => String(v ?? '--');
 export const fmtTail = (v) => String(v ?? '--');
 export const fmtBatching = (v) => String(v ?? '--');
 export const fmtMsCompact = (v) => String(v ?? '--');
+export const fmtClock = (v) => String(v ?? '--');
 export const recordErrorText = () => '';
 export const degradedDescHTML = () => '';
 """,
@@ -240,10 +297,22 @@ export function registerTip(id, html) { tips.set(id, html); }
     "modal-ranges.mjs": """
 let _since = null;
 let _until = null;
-export function __setRange(since, until) { _since = since; _until = until; }
+let _resetFn = null;
+// __setRange stands in for the range path: production `_applyHistRange` clears
+// both cached tabs, so this stub does the same after moving the window.
+export function __setRange(since, until) {
+  _since = since;
+  _until = until;
+  if (_resetFn) _resetFn();
+}
+export function histWindowTag(since = _since, until = _until) {
+  return JSON.stringify([since ?? null, until ?? null]);
+}
+export function setHistWindowResetFn(fn) { _resetFn = fn; }
 export function getHistSince() { return _since; }
 export function getHistUntil() { return _until; }
 export function _updateHistRangeLabel() {}
+export function setHistFetchStatus() {}
 export function setOpenModelKey() {}
 """,
 }

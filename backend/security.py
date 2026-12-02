@@ -8,6 +8,7 @@ messages from httpx/Python (which are not provider API errors).
 """
 
 import json
+import math
 import re
 import unicodedata
 from urllib.parse import urlsplit
@@ -26,7 +27,8 @@ MAX_SINGLE_LINE_LEN = 512
 
 # An error trace is multi-line by nature and is stored as diagnostic text, so it
 # has its own budget. One owner: the scrubber truncates to it and the result
-# validator applies the same bound to a trace that arrived another way.
+# validator applies the same bound to a trace that arrived another way, through
+# ``bound_diagnostic_text`` (the one consumer that keeps its line breaks).
 MAX_ERROR_TRACE_LEN = 2000
 
 # Characters in these Unicode categories can split a log line (Zl/Zp), hide or
@@ -76,6 +78,79 @@ def bound_provider_text(value: object, limit: int) -> object:
     if not isinstance(value, str):
         return value
     return single_line(value, limit)
+
+
+def bound_diagnostic_text(value: object, limit: int) -> object:
+    """One bounded, multi-line rendering of *stored* diagnostic text.
+
+    ``single_line``'s category rule with exactly one exception: a line feed is
+    kept, because an error trace is multi-line by nature and its only consumer
+    is an operator reading SQLite. Every other Cc/Cf/Cs/Zl/Zp character is
+    still dropped, so CRLF becomes LF, and NUL, ESC, U+2028/9, a tab, or a lone
+    surrogate cannot be stored; ``limit`` bounds the scan like ``single_line``.
+
+    For stored diagnostic text only - never a log line, an error body, or an
+    HTML surface, all of which must use ``single_line``/``bound_provider_text``.
+    """
+    if not isinstance(value, str):
+        return value
+    out = []
+    for ch in value[:limit]:
+        if ch == "\n" or unicodedata.category(ch) not in UNSAFE_TEXT_CATEGORIES:
+            out.append(ch)
+    return "".join(out)
+
+
+# A stored or published JSON payload can carry provider-controlled strings and
+# numbers at any depth. These bound one sanitization pass: the recursion depth,
+# each rendered key's length, and the signed 64-bit range SQLite and orjson both
+# accept (a provider JSON value can carry arbitrary precision, and one unusable
+# scalar must not cost the whole row or the whole broadcast).
+_JSON_MAX_DEPTH = 8
+_JSON_KEY_LEN = 64
+_JSON_INT_MAX = 2**63 - 1
+
+
+def sanitize_json_text(value, limit: int):
+    """Make one JSON-shaped provider payload storable and safe to serve.
+
+    The one rule for a provider payload that reaches SQLite or a WebSocket
+    broadcast: only JSON scalars and containers survive, strings lose
+    line-splitting/format characters and are bounded, non-finite floats become
+    ``None`` (orjson writes them as null, but a NaN is not a measurement), an
+    integer outside the signed 64-bit range becomes ``None``, and anything that
+    is not a JSON value is dropped. ``limit`` is the caller's string budget
+    (the limits live in ``state.py``); recursion stops at a fixed depth so a
+    hostile nesting cannot turn one payload into unbounded work.
+
+    Both persistence (``db_probe``) and ingestion (``probe``) call this, so the
+    stored row and the live broadcast cannot be two different spellings.
+    """
+    return _sanitize_json_value(value, limit, 0)
+
+
+def _sanitize_json_value(value, limit: int, depth: int):
+    """``sanitize_json_text`` for one node at ``depth``."""
+    if isinstance(value, str):
+        return single_line(value, limit)
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, int) and not (-_JSON_INT_MAX - 1 <= value <= _JSON_INT_MAX):
+            return None
+        return value
+    if depth >= _JSON_MAX_DEPTH:
+        return None
+    if isinstance(value, dict):
+        return {
+            single_line(str(k), _JSON_KEY_LEN): _sanitize_json_value(v, limit, depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v, limit, depth + 1) for v in value]
+    return None
 
 # A log line never needs the full request URL: scheme + host + path is enough
 # to identify the endpoint, and the bound keeps a hostile URL from flooding

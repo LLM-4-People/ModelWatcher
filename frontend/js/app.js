@@ -4,15 +4,15 @@
 // onopen sync - otherwise the server filters out all notifications.
 import { state, setMetrics, applyConfig, LS } from './state.js';
 import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral } from './utils.js';
-import { api, deployVersionAction, probeBackend, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
+import { api, deployVersionAction, probeBackend, probeLiveness, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
 import { initTooltips } from './tooltips.js';
 import { _resizeCharts, invalidateBucketCache, _fetchMetaClear } from './chart.js';
-import { renderSchedule, toggleProvider, toggleAllProviders, applyProvidersData, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo } from './dom.js';
+import { renderSchedule, toggleProvider, toggleAllProviders, applyProvidersData, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo, setRegistryLoad } from './dom.js';
 import { openModal, closeModal } from './modal-loader.js';
 import { closeNotifPanel, initNotifSystem, initPush, setCloseHelpPanel, syncNotifSettingsUI } from './notifications.js';
 import { buildNotifPrefs } from './prefs.js';
 import { closeHelpPanel, initHelpPanel, isHelpPanelOpen, setCloseNotifPanel, renderHelpLegends } from './help.js';
-import { connectWS, updateWSStatus, refreshCardBuckets } from './ws.js';
+import { connectWS, updateWSStatus, refreshCardBuckets, syncRegistry } from './ws.js';
 import { initTheme } from './theme.js';
 import { scheduleUI } from './frame.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -118,8 +118,14 @@ function _measureClientRTT() {
 
 function _measureClientRTTFresh() {
   const t0 = performance.now();
-  fetch(`${location.origin}/health?_rtt=${Date.now()}`, { cache: 'no-store' })
-    .then(r => { if (!r.ok) return; const ms = Math.round(performance.now() - t0); if (ms > 1) state.clientRTT = Math.round(ms / 2); })
+  // Reachability is the liveness owner's question: readiness (`/health`) is 503
+  // during a provider outage, which used to skip the sample for no reason.
+  probeLiveness()
+    .then(up => {
+      if (!up) return;
+      const ms = Math.round(performance.now() - t0);
+      if (ms > 1) state.clientRTT = Math.round(ms / 2);
+    })
     .catch(e => logWarn(logTag('App', '\u2190', 'Warn', 'RTTProbe'), e));
 }
 
@@ -144,6 +150,20 @@ if ('serviceWorker' in navigator) {
       e.ports[0].postMessage({ client_id: cid, prefs });
     }
   });
+}
+
+// The registry retry, on the existing recovery tick. `syncRegistry()` is the one
+// owner (fetch, apply, rebuild, refresh metrics, cache) and the load fact is
+// written by its own owner (`refreshModelList` -> `setRegistryLoad`); this pass
+// only re-records a failed outcome, so a tick that still cannot reach the route
+// keeps the gate armed. It deliberately feeds neither `trackFail()` nor
+// `connectWS()`: a registry-only failure says nothing about backend
+// reachability, and routing it into the backend-wide accounting flipped the
+// offline banner and rebuilt a healthy socket every 15 s.
+function _retryRegistryLoad() {
+  return syncRegistry()
+    .then(r => { if (!r) setRegistryLoad('failed'); })
+    .catch(e => { logError(logTag('App', '\u2190', 'Error', 'RecoverySync'), e); setRegistryLoad('failed'); });
 }
 
 async function init() {
@@ -192,15 +212,25 @@ async function init() {
   }
 
   // Phase 2: fetch fresh data (parallel) - providers + model capabilities
-  const [cfg, providersData, capsData] = await Promise.all([
+  const [cfg, registry, capsData] = await Promise.all([
     api('/api/config'),
     fetchProviders(null),
     fetchModelInfoCapabilities(),
   ]);
   if (cfg) { cacheSet('config', cfg, 3600); _applyCfg(cfg); }
-  if (providersData) {
-    applyProvidersData(providersData);
-    cacheSet('providers_full', providersData, 3600);
+  if (registry.providers) {
+    applyProvidersData(registry.providers);
+    cacheSet('providers_full', registry.providers, 3600);
+  } else if (!registry.ok) {
+    // The load state records the NETWORK answer, not the render: a cached
+    // registry is a first paint (applyProvidersData marked it 'ready' a moment
+    // ago), so a failed fetch must still land as 'failed' or the registry region
+    // reports a successful load that never happened and nothing retries it.
+    // An empty object is a real answer and already landed as 'ready' above.
+    setRegistryLoad('failed');
+  } else {
+    // A 304 proves the copy this page already rendered is current.
+    setRegistryLoad('ready');
   }
   if (capsData) {
     mergeModelInfo(capsData);
@@ -277,15 +307,34 @@ async function init() {
   });
 
   setInterval(() => {
-    if (!state._backendDown) return;
-    probeBackend().then(up => {
-      if (!up) return;
-      logInfo(logTag('App', '←', 'Recovered', 'Backend up'));
-      updateWSStatus('connecting');
-      connectWS();
-      fetchProviderMetrics(state.providerOrder, { detailProviders: [...state.fetchedProviders] }).then(m => { if (m) { setMetrics(m); scheduleUI({ models: Object.keys(m), summary: true, providers: true }); } }).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryMetrics'), e));
-      api('/api/config').then(c => _applyCfg(c)).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
-    });
+    // One retry tick, two independent preconditions with two owners.
+    //
+    // (a) The backend was marked down by the data path: `probeBackend()` asks the
+    // liveness question, and a 200 proves the process, so the work the outage
+    // aborted is re-run (a partial fetch started from the empty
+    // `state.providerOrder` this page never filled fetched nothing, so the
+    // dashboard stayed blank). The socket is rebuilt only when there is no live
+    // one: an open socket answered the probe, and recreating it on every tick
+    // churned the transport for nothing.
+    if (state._backendDown) {
+      probeBackend().then(up => {
+        if (!up) return;
+        logInfo(logTag('App', '←', 'Recovered', 'Backend up'));
+        if (!state.ws) { updateWSStatus('connecting'); connectWS(); }
+        api('/api/config').then(c => _applyCfg(c)).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
+        _retryRegistryLoad();
+      });
+      return;
+    }
+    // (b) `/api/providers` has not answered. Route-specific, so it has its own
+    // load fact (`state.registryLoad`) and no liveness probe: /livez, the socket
+    // and /api/metrics can all be healthy while this one route fails, and this
+    // must never touch the banner, the socket or the backend-wide streak. A
+    // single failed registry fetch never sets the backend-down flag, so without
+    // this the page stayed pinned to its cached (or empty) registry for the
+    // session, with the retired model's card and counts.
+    if (state.registryLoad !== 'failed') return;
+    _retryRegistryLoad();
   }, 15000);
 
   logInfo(logTag('App', '→', 'Init', 'Complete', `${Object.keys(state.metrics).length} models`));

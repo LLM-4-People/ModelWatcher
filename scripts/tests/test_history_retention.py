@@ -10,11 +10,14 @@ Pre-fix behaviour, reproduced with the batch probe:
   to fall inside the window, so a model last active 100-200 days ago had no
   range at all; the frontend's ``max``/All special case was unreachable.
 """
+import asyncio
 import time
 
 import pytest
 
 from backend import db, db_probe
+from backend import scheduler as sch
+from backend import state as st
 from backend import stats as stats_mod
 from backend.config import reload_config
 from backend.metrics import make_cache_entry
@@ -86,8 +89,13 @@ def _install(key, *, first_ts, last_bench=None, last_health=None):
 
 # ── 65: retention is a live-model operation ─────────────────────────────────
 
-def test_retention_keeps_archived_history_and_clears_dead_starts(fresh_db):
+def test_retention_keeps_archived_history_and_clears_dead_starts(fresh_db, monkeypatch):
     reload_config()
+    # Pinned explicitly: "keep archived history forever" is the shipped
+    # default (``archived_retention_days: null``), and this test must not
+    # silently change meaning if the template picks a bound.
+    monkeypatch.setattr(c, "archived_retention_days", None)
+    assert db.archived_retention_cutoff() is None
     now = time.time()
     archived = "Retention::archived"
     live = "Retention::live"
@@ -107,15 +115,17 @@ def test_retention_keeps_archived_history_and_clears_dead_starts(fresh_db):
     _install(archived, first_ts=now - 200 * DAY, last_bench=now - 100 * DAY)
     _install(live, first_ts=now - 200 * DAY, last_bench=now - 10 * DAY)
 
-    deleted = db.delete_old_results(now - 90 * DAY)
+    deleted = db.delete_old_results(now - 90 * DAY, db.cache_stamp())
 
-    # Archived history is the point of archiving: both rows survive.
+    # Archived history is the point of archiving: every one of its rows is far
+    # older than the live retention window and none of them is purged.
     assert _ages(archived) == [200.0, 100.0]
     assert _first_ts(archived) == pytest.approx(now - 200 * DAY, abs=2)
-    # A live model loses its old rows and its start follows the survivors.
+    # A live model loses its old rows and its start follows the survivors;
+    # exactly those two rows were deleted, so the archived pair was not touched.
     assert _ages(live) == [10.0]
     assert _first_ts(live) == pytest.approx(now - 10 * DAY, abs=2)
-    assert deleted >= 2
+    assert deleted == 2
 
     # The in-memory projection follows the durable start, so the memoized range
     # lists stop advertising windows whose rows were purged.
@@ -147,7 +157,7 @@ def test_retention_keeps_archived_history_and_clears_dead_starts(fresh_db):
     # Unarchiving returns the model to retention; the next purge deletes the
     # old rows and the start is cleared rather than naming a vanished row.
     db.set_archived({archived}, False)
-    db.delete_old_results(now - 90 * DAY)
+    db.delete_old_results(now - 90 * DAY, db.cache_stamp())
     assert _ages(archived) == []
     assert _first_ts(archived) is None
     model_cache[archived]["first_ts_epoch"] = None
@@ -165,7 +175,7 @@ def test_retention_clears_first_ts_when_no_rows_survive(fresh_db):
     db.commit()
     _install(key, first_ts=now - 200 * DAY, last_bench=now - 200 * DAY)
 
-    db.delete_old_results(now - 90 * DAY)
+    db.delete_old_results(now - 90 * DAY, db.cache_stamp())
 
     assert _ages(key) == []
     assert _first_ts(key) is None
@@ -365,7 +375,7 @@ def test_configured_archived_retention_prunes_only_old_archived_rows(
 
     monkeypatch.setattr(c, "archived_retention_days", 365)
     try:
-        db.delete_old_results(now - 90 * DAY)
+        db.delete_old_results(now - 90 * DAY, db.cache_stamp())
         assert _ages(archived) == [200.0, 30.0]
         # The archived start follows the oldest surviving row, so its range
         # eligibility no longer advertises history that was pruned.
@@ -401,8 +411,181 @@ def test_null_archived_retention_keeps_every_archived_row(fresh_db):
     db.commit()
     _install(key, first_ts=now - 900 * DAY, last_bench=now - 200 * DAY)
 
-    db.delete_old_results(now - 90 * DAY)
+    db.delete_old_results(now - 90 * DAY, db.cache_stamp())
 
     assert _ages(key) == [900.0, 500.0, 200.0]
     assert _first_ts(key) == pytest.approx(now - 900 * DAY, abs=2)
     assert _compute_available_ranges_uncached(model_cache[key]) == ["max"]
+
+
+# ── R8-08: the archived purge contract both docstrings must state ──────────
+
+@pytest.mark.parametrize(
+    ("retention_days", "explicit_cutoff_days", "surviving_ages"),
+    [
+        # None resolves the configured policy: null keeps every archived row.
+        (None, None, [60.0, 1.0]),
+        # None resolves the configured policy: a positive day count prunes.
+        (30, None, [1.0]),
+        # An explicit epoch overrides the policy, including a keep-forever one.
+        (None, -10, [1.0]),
+        # The cutoff deletes rows older than itself: a far-past epoch keeps all.
+        (30, -3650, [60.0, 1.0]),
+        # ...and a far-future epoch prunes every archived row for this pass.
+        (None, 3650, []),
+    ],
+    ids=[
+        "policy-null-keeps",
+        "policy-positive-prunes",
+        "explicit-overrides-null-policy",
+        "far-past-keeps",
+        "far-future-prunes-everything",
+    ],
+)
+def test_archived_purge_cutoff_matrix(
+    fresh_db, monkeypatch, retention_days, explicit_cutoff_days, surviving_ages
+):
+    """`None` resolves the configured policy; an explicit cutoff overrides it.
+
+    Both purge owners share the resolution rule, so one matrix pins the
+    contract the docstrings describe: a null ``archived_retention_days`` keeps
+    every archived row, a positive value prunes past it, and an explicit epoch
+    wins over either. The cutoff deletes rows *older than itself*, so a
+    far-past epoch keeps everything and a far-future epoch prunes everything.
+    The ``None`` rows call the one-argument form, so a future change that makes
+    the code match the old "``None`` keeps everything" docstring fails here.
+    """
+    reload_config()
+    monkeypatch.setattr(c, "archived_retention_days", retention_days)
+    now = time.time()
+    archived = "Retention::matrix-archived"
+    cutoff = now - 90 * DAY
+    explicit = None if explicit_cutoff_days is None else now + explicit_cutoff_days * DAY
+
+    def purge(fn):
+        return fn(cutoff) if explicit is None else fn(cutoff, explicit)
+
+    db.set_archived({archived}, True, "manual")
+    for off in (60, 1):
+        db_probe.insert_audit_result(archived, {"ts_epoch": now - off * DAY, "suites": []})
+        db_probe.insert_probe_result(archived, {"ts_epoch": now - off * DAY})
+
+    purged = {
+        "audit_results": purge(db_probe.delete_old_audit_results),
+        "probe_results": purge(db_probe.delete_old_probe_results),
+    }
+    with db._ReadConn() as conn:
+        for table, result in purged.items():
+            rows = conn.execute(
+                f"SELECT ts_epoch FROM {table} WHERE model_key = ? ORDER BY ts_epoch",
+                (archived,),
+            ).fetchall()
+            ages = sorted(round((now - row["ts_epoch"]) / DAY, 1) for row in rows)
+            assert ages == sorted(surviving_ages), (retention_days, explicit_cutoff_days, table)
+            # The RETURNING set names the archived model exactly when it lost a row.
+            assert (archived in result["models"]) is (len(ages) < 2), (table, result)
+
+
+# ── R12: ``metrics.retention_days: null`` keeps every raw row ───────────────
+
+
+def test_null_retention_deletes_nothing_and_keeps_the_start(fresh_db, monkeypatch):
+    """An unlimited live window skips the test/audit/probe purges entirely.
+
+    Both a live and an archived model hold rows far older than every former
+    cutoff; nothing may move, and each durable ``first_ts_epoch`` must keep
+    naming the oldest row.
+    """
+    reload_config()
+    now = time.time()
+    live = "Retention::unlimited"
+    archived = "Retention::unlimited-archived"
+    for key, offsets in ((live, (900, 500, 200)), (archived, (800, 300))):
+        for off in offsets:
+            db.insert_result(key, _record(now - off * DAY))
+        _state(key, now - max(offsets) * DAY, total=len(offsets))
+        db_probe.insert_audit_result(key, {"ts_epoch": now - 900 * DAY, "suites": []})
+        db_probe.insert_probe_result(key, {"ts_epoch": now - 900 * DAY})
+    db.set_archived({archived}, True, "manual")
+    db.commit()
+    _install(live, first_ts=now - 900 * DAY, last_bench=now - 200 * DAY)
+    _install(archived, first_ts=now - 800 * DAY, last_bench=now - 300 * DAY)
+
+    monkeypatch.setattr(c, "retention_days", None)
+    monkeypatch.setattr(c, "archived_retention_days", None)
+
+    assert db.delete_old_results(None, db.cache_stamp(), archived_cutoff_epoch=None) == 0
+    # The audit/probe purges are the same time-based policy: skipped, and the
+    # caller receives the zero-shaped result it already consumes.
+    assert asyncio.run(sch._purge_audit_probe(None)) == (
+        {"deleted": 0, "models": set()},
+        {"deleted": 0, "models": set()},
+    )
+
+    assert _ages(live) == [900.0, 500.0, 200.0]
+    assert _ages(archived) == [800.0, 300.0]
+    assert _first_ts(live) == pytest.approx(now - 900 * DAY, abs=2)
+    assert _first_ts(archived) == pytest.approx(now - 800 * DAY, abs=2)
+    assert model_cache[live]["first_ts_epoch"] == pytest.approx(now - 900 * DAY, abs=2)
+    assert model_cache[archived]["first_ts_epoch"] == pytest.approx(now - 800 * DAY, abs=2)
+    with db._ReadConn() as conn:
+        counts = {
+            (key, table): conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE model_key = ?", (key,)
+            ).fetchone()[0]
+            for key in (live, archived)
+            for table in ("audit_results", "probe_results")
+        }
+    assert set(counts.values()) == {1}, counts
+
+
+def test_a_null_retention_pass_does_not_invalidate_the_metrics_cache(fresh_db, monkeypatch):
+    """Nothing deleted means no projection repair, no cache sync, no ETag bump."""
+    reload_config()
+    now = time.time()
+    key = "Retention::unlimited-noop"
+    db.insert_result(key, _record(now - 400 * DAY))
+    _state(key, now - 400 * DAY)
+    db.commit()
+    _install(key, first_ts=now - 400 * DAY, last_bench=now - 400 * DAY)
+
+    monkeypatch.setattr(c, "retention_days", None)
+    monkeypatch.setattr(c, "archived_retention_days", None)
+    with st.RESPONSE_CACHE_LOCK:
+        st.metrics_cache["dirty"] = False
+        version = st.metrics_cache["version"]
+
+    assert db.delete_old_results(None, db.cache_stamp()) == 0
+
+    with st.RESPONSE_CACHE_LOCK:
+        assert st.metrics_cache["dirty"] is False, "a no-op purge invalidated /api/metrics"
+        assert st.metrics_cache["version"] == version
+
+
+def test_null_live_retention_still_applies_the_archived_bound(fresh_db, monkeypatch):
+    """The two bounds are independent: archived rows can stay bounded."""
+    reload_config()
+    now = time.time()
+    archived = "Retention::unlimited-archived"
+    live = "Retention::unlimited-live"
+    for key, offsets in ((archived, (700, 30)), (live, (700, 10))):
+        for off in offsets:
+            db.insert_result(key, _record(now - off * DAY))
+        _state(key, now - 700 * DAY, total=len(offsets))
+    db.set_archived({archived}, True, "manual")
+    db.commit()
+    _install(archived, first_ts=now - 700 * DAY, last_bench=now - 30 * DAY)
+    _install(live, first_ts=now - 700 * DAY, last_bench=now - 10 * DAY)
+
+    monkeypatch.setattr(c, "retention_days", None)
+    monkeypatch.setattr(c, "archived_retention_days", 365)
+
+    assert db.delete_old_results(None, db.cache_stamp()) == 1
+    # Only the archived model's 700-day-old row crossed its own bound.
+    assert _ages(archived) == [30.0]
+    assert _first_ts(archived) == pytest.approx(now - 30 * DAY, abs=2)
+    assert model_cache[archived]["first_ts_epoch"] == pytest.approx(now - 30 * DAY, abs=2)
+    # Live rows are untouched by the archived bound, start included.
+    assert _ages(live) == [700.0, 10.0]
+    assert _first_ts(live) == pytest.approx(now - 700 * DAY, abs=2)
+    assert model_cache[live]["first_ts_epoch"] == pytest.approx(now - 700 * DAY, abs=2)

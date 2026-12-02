@@ -15,7 +15,9 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -27,6 +29,7 @@ DOCKER_PUBLISH = ROOT / ".github" / "workflows" / "docker-publish.yml"
 DOCKERFILE = ROOT / "Dockerfile"
 OCI_LABELS = ROOT / "scripts" / "util" / "docker_oci_labels.sh"
 DEV_REQUIREMENTS = ROOT / "requirements-dev.txt"
+LOCK_HELPER = ROOT / "scripts" / "util" / "regen_requirements_lock.py"
 
 
 def _checker():
@@ -150,19 +153,134 @@ def test_parity_skips_a_package_excluded_by_the_platform_marker():
     assert skipped == 0
 
 
-def test_a_tag_release_runs_the_full_ci_gate_before_publishing():
-    """Tag publishing must not bypass CI (N6): release.yml calls the CI workflow."""
-    release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
-    assert release["jobs"]["verify"]["uses"] == "./.github/workflows/ci.yml"
-    for job in ("release", "publish"):
-        needs = release["jobs"][job]["needs"]
-        needs = [needs] if isinstance(needs, str) else needs
-        assert "verify" in needs, f"{job} can publish before the CI gate"
-    assert release["jobs"]["publish"]["uses"] == "./.github/workflows/docker-publish.yml"
-    docker = (ROOT / ".github/workflows/docker-publish.yml").read_text(encoding="utf-8")
-    assert "push:\n    tags:" not in docker, (
-        "a direct tag push trigger bypasses release.yml's verify job"
+def test_the_pipeline_runs_ci_then_image_then_release():
+    """One linear pipeline; no tag push can bypass the CI gate."""
+    publish = _workflow(DOCKER_PUBLISH)
+    triggers = publish.get("on", publish.get(True)) or {}
+    assert set(triggers) == {"workflow_run", "workflow_dispatch"}
+    workflow_run = triggers["workflow_run"]
+    assert workflow_run["workflows"] == ["CI"]
+    assert "completed" in workflow_run["types"]
+    assert workflow_run["branches"] == ["main"]
+    assert publish["jobs"]["release"]["needs"] == "build-and-push"
+    # Nothing publishes from a tag: the release job creates the tag after the
+    # publish, so the tag can never be an input that skips CI.
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        document = _workflow(path)
+        for name, trigger in (document.get("on", document.get(True)) or {}).items():
+            if name == "push" and isinstance(trigger, dict):
+                assert "tags" not in trigger, path.name
+
+
+def test_the_release_body_names_the_immutable_image_and_the_commit():
+    publish = _workflow(DOCKER_PUBLISH)
+    release = publish["jobs"]["release"]
+    version = next(step for step in release["steps"] if step.get("id") == "version")
+    run = str(version["run"])
+    assert "needs.build-and-push.outputs.digest" in str(version["env"]["DIGEST"])
+    assert "image=\"${REGISTRY}/" in run
+    assert "@${DIGEST}" in run
+    assert '--image "${image}"' in run
+    assert '--commit "${RESOLVED_SHA}"' in run
+    assert '--run-url "${RUN_URL}"' in run
+    assert '--notes-file release-notes.md' in run
+
+    create = next(step for step in release["steps"] if step.get("name") == "Create the GitHub release")
+    command = str(create["run"])
+    assert 'gh release create "${TAG}"' in command
+    assert '--target "${RESOLVED_SHA}"' in command
+    assert "--draft=false" in command and "--prerelease=false" in command
+    assert '--latest="${LATEST}"' in command
+
+
+def test_make_latest_is_decided_by_commit_order_and_fails_closed(tmp_path):
+    """Only HTTP 404 means "first release"; any unreadable answer keeps Latest."""
+    publish = _workflow(DOCKER_PUBLISH)
+    step = next(
+        step for step in publish["jobs"]["release"]["steps"]
+        if step.get("id") == "newest"
     )
+    cases = (
+        # mode, previous_tag, source_sha, tag_sha, ancestor_rc, expected, warned
+        ("404", "", "a" * 40, "", 1, "true", False),  # first release
+        ("200", "v1.0.4", "a" * 40, "b" * 40, 1, "true", False),  # newer
+        ("200", "v1.0.4", "a" * 40, "b" * 40, 0, "false", False),  # older
+        ("200", "v1.0.4", "a" * 40, "a" * 40, 1, "false", False),  # already released
+        ("502", "", "a" * 40, "", 1, "false", True),  # transient API failure
+        ("401", "", "a" * 40, "", 1, "false", True),  # auth failure
+        ("502", "v1.0.4", "a" * 40, "b" * 40, 0, "false", True),  # older + blip
+        ("network", "", "a" * 40, "", 1, "false", True),  # transport failure
+        ("empty", "", "a" * 40, "", 1, "false", True),  # 200 without a tag
+    )
+    for index, (mode, previous_tag, source_sha, tag_sha, ancestor_rc, expected, warned) in enumerate(cases):
+        run_dir = tmp_path / f"case-{index}-{mode}-{expected}"
+        run_dir.mkdir()
+        bin_dir = run_dir / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(
+            "#!/usr/bin/env bash\n"
+            "if [ \"$1\" = \"api\" ]; then\n"
+            "  case \"${FAKE_GH_MODE}\" in\n"
+            "    404) printf 'HTTP/2.0 404 Not Found\\n\\n{\"message\":\"Not Found\"}\\n'; exit 1 ;;\n"
+            "    401) printf 'HTTP/2.0 401 Unauthorized\\n'; exit 1 ;;\n"
+            "    502) printf 'HTTP/2.0 502 Bad Gateway\\n'; exit 1 ;;\n"
+            "    200) printf 'HTTP/2.0 200 OK\\n\\n{\"tag_name\":\"%s\"}\\n' \"${FAKE_PREVIOUS_TAG}\"; exit 0 ;;\n"
+            "    empty) printf 'HTTP/2.0 200 OK\\n\\n{}\n'; exit 0 ;;\n"
+            "    network) exit 1 ;;\n"
+            "  esac\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "git").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['rev-parse']:\n"
+            "    ref = args[-1]\n"
+            "    if ref.startswith('refs/tags/') and os.environ.get('FAKE_TAG_SHA'):\n"
+            "        print(os.environ['FAKE_TAG_SHA']); raise SystemExit(0)\n"
+            "    if ref.startswith('refs/remotes/origin/') and os.environ.get('FAKE_HEAD_SHA'):\n"
+            "        print(os.environ['FAKE_HEAD_SHA']); raise SystemExit(0)\n"
+            "    raise SystemExit(1)\n"
+            "if args[:1] == ['merge-base']:\n"
+            "    raise SystemExit(int(os.environ.get('FAKE_ANCESTOR_RC', '1')))\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        for name in ("gh", "git"):
+            (bin_dir / name).chmod(0o755)
+        output = run_dir / "github-output"
+        summary = run_dir / "summary"
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "GITHUB_REPOSITORY": "LLM-4-People/ModelWatcher",
+            "GH_TOKEN": "test",
+            "DEFAULT_BRANCH": "main",
+            "SOURCE_SHA": source_sha,
+            "RESOLVED_SHA": source_sha,
+            "FAKE_GH_MODE": mode,
+            "FAKE_PREVIOUS_TAG": previous_tag,
+            "FAKE_TAG_SHA": tag_sha,
+            "FAKE_HEAD_SHA": source_sha,
+            "FAKE_ANCESTOR_RC": str(ancestor_rc),
+        }
+        result = subprocess.run(
+            ["bash", "-c", step["run"]],
+            env=env, capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert result.returncode == 0, (mode, result.stderr)
+        assert output.read_text(encoding="utf-8").strip() == f"latest={expected}", (
+            mode, previous_tag, source_sha, tag_sha, ancestor_rc
+        )
+        assert ("::warning::" in result.stdout + result.stderr) is warned, (mode, result.stdout, result.stderr)
+        if warned:
+            assert "Latest not moved" in summary.read_text(encoding="utf-8")
+        else:
+            assert not summary.exists() or "Latest not moved" not in summary.read_text(encoding="utf-8")
 
 
 def test_image_command_execs_uvicorn_as_pid_one():
@@ -178,6 +296,32 @@ def test_image_command_execs_uvicorn_as_pid_one():
     assert "--reload" not in argv[2]
     assert "HEALTHCHECK" in text
     assert "\nEXPOSE 8080\n" in text
+
+
+def test_data_directory_uid_contract_is_pinned_and_documented():
+    """`chown 1000:1000 data` is the documented prerequisite; the image must own it.
+
+    `useradd` without `--uid` takes the first free uid, so a base-image refresh
+    that adds a 1000 account would silently move `appuser` and every documented
+    deployment would then fail to create `metrics.db`.
+    """
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"groupadd\s+--gid\s+1000\s+appuser\b", text), (
+        "the runtime group is not pinned to gid 1000"
+    )
+    assert re.search(r"useradd\s+--uid\s+1000\s+--gid\s+1000\b", text), (
+        "the runtime user is not pinned to uid 1000"
+    )
+    assert re.search(r"^USER appuser$", text, re.M), "the image no longer drops to appuser"
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "chown -R 1000:1000 data" in readme, (
+        "README's quick start no longer states the documented data-directory owner"
+    )
+    for compose in sorted(ROOT.glob("compose*.yaml")):
+        assert "chown 1000:1000 data" in compose.read_text(encoding="utf-8"), (
+            f"{compose.name}: the data-directory prerequisite no longer names 1000"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +382,7 @@ def test_publish_and_no_push_builds_share_one_oci_label_definition():
     # The revision is the commit GitHub reports, never a literal in the workflow:
     # workflow_run must use the CI-tested head, ci.yml uses its own github.sha.
     assert publish["env"]["SOURCE_SHA"] == (
-        "${{ github.event.workflow_run.head_sha || github.sha }}"
+        "${{ github.event.inputs.sha || github.event.workflow_run.head_sha || github.sha }}"
     )
     assert ci["jobs"]["docker"]["env"]["SOURCE_SHA"] == "${{ github.sha }}"
 
@@ -252,6 +396,7 @@ def test_oci_labels_derive_from_the_github_context(tmp_path):
             "https://github.com/LLM-4-People/ModelWatcher",
         "org.opencontainers.image.version": "sha-0123456789ab",
         "org.opencontainers.image.title": "ModelWatcher",
+        "org.opencontainers.image.licenses": "MIT",
     }
     assert "org.opencontainers.image.description" not in labels
     assert "org.opencontainers.image.created" not in labels
@@ -284,3 +429,253 @@ def test_dockerfile_declares_unknown_oci_defaults_and_keeps_pinned_bases():
     for line in text.splitlines():
         if line.startswith("FROM "):
             assert "@sha256:" in line, f"unpinned base image: {line}"
+
+
+def _final_stage_copies(text: str) -> list[tuple[list[str], str]]:
+    """COPY/ADD instructions after the last FROM, as (sources, destination)."""
+    copies: list[tuple[list[str], str]] = []
+    for line in text.splitlines():
+        if line.startswith("FROM "):
+            copies.clear()
+            continue
+        match = re.match(r"^\s*(?:COPY|ADD)\s+(.+)$", line)
+        if not match:
+            continue
+        parts = [part for part in match.group(1).split() if not part.startswith("--")]
+        copies.append((parts[:-1], parts[-1]))
+    return copies
+
+
+def test_the_image_ships_the_license_notices_and_license_label(tmp_path):
+    """The image redistributes MIT and OFL assets, so their notices must travel.
+
+    THIRD_PARTY_NOTICES.md promises to accompany every copy, including the
+    container image. The final stage must copy both root files, the OCI label
+    owner must publish the license, and every asset the notices name must exist.
+    """
+    copied = {
+        (source, destination)
+        for sources, destination in _final_stage_copies(DOCKERFILE.read_text(encoding="utf-8"))
+        for source in sources
+    }
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        assert (name, "/app/") in copied, f"the final image stage does not copy {name} to /app"
+
+    notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    claimed = {
+        token for token in re.findall(r"`([^`]+)`", notices) if token.startswith("frontend/")
+    }
+    for asset in (
+        "frontend/fonts/inter-latin-wght-normal.woff2",
+        "frontend/js/vendor/chart.umd.min.js",
+        "frontend/js/vendor/chartjs-adapter-date-fns.bundle.min.js",
+    ):
+        assert asset in claimed, f"THIRD_PARTY_NOTICES.md does not name {asset}"
+    missing = sorted(token for token in claimed if not (ROOT / token).exists())
+    assert not missing, f"THIRD_PARTY_NOTICES.md claims assets absent from the tree: {missing}"
+
+    labels, _ = _run_oci_labels(tmp_path)
+    assert labels["org.opencontainers.image.licenses"] == "MIT"
+
+
+# ---------------------------------------------------------------------------
+# The lock gate must reproduce the committed pins, and verify real hashes.
+# ---------------------------------------------------------------------------
+
+# A stand-in for uv: it refuses to compile into an empty output file (the bug
+# this pins) and echoes the staged lock, so a helper that prepends its header
+# twice would change the bytes. `FAKE_UV_MODE=upgrade` asserts the opposite:
+# --upgrade was passed and the committed pins were not staged.
+FAKE_UV = """#!/usr/bin/env python3
+import os, pathlib, sys
+args = sys.argv[1:]
+out = pathlib.Path(args[args.index("-o") + 1])
+mode = os.environ.get("FAKE_UV_MODE", "pinned")
+if mode == "upgrade":
+    assert "--upgrade" in args, args
+    assert not out.exists(), "upgrade mode staged the committed lock"
+    out.write_text("fake==9.9.9\\n")
+else:
+    assert out.exists(), "uv got an empty -o file, so every pin is ignored"
+    original = pathlib.Path("requirements.lock").read_bytes()
+    assert out.read_bytes() == original, "the staged -o file is not the committed lock"
+    out.write_bytes(original)
+"""
+
+
+def _fake_uv_tree(tmp_path: Path) -> Path:
+    (tmp_path / "scripts" / "util").mkdir(parents=True)
+    shutil.copyfile(LOCK_HELPER, tmp_path / "scripts" / "util" / LOCK_HELPER.name)
+    shutil.copyfile(ROOT / "requirements.txt", tmp_path / "requirements.txt")
+    shutil.copyfile(ROOT / "requirements.lock", tmp_path / "requirements.lock")
+    fake = tmp_path / "uv"
+    fake.write_text(FAKE_UV, encoding="utf-8")
+    fake.chmod(0o755)
+    return tmp_path
+
+
+def _run_lock_helper(root: Path, *args: str, mode: str = "pinned"):
+    env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "FAKE_UV_MODE": mode}
+    return subprocess.run(
+        [sys.executable, str(root / "scripts" / "util" / LOCK_HELPER.name), *args],
+        cwd=root, env=env, text=True, capture_output=True, timeout=60, check=False,
+    )
+
+
+def test_lock_regen_compiles_against_the_committed_pins(tmp_path):
+    """An empty staging file makes uv upgrade every in-range pin (F1)."""
+    root = _fake_uv_tree(tmp_path)
+    result = _run_lock_helper(root)
+    assert result.returncode == 0, result.stderr
+    assert (root / "requirements.lock").read_bytes() == (
+        ROOT / "requirements.lock"
+    ).read_bytes(), "the default regeneration is not byte-identical to the committed lock"
+
+
+def test_lock_regen_upgrade_is_an_explicit_opt_in(tmp_path):
+    root = _fake_uv_tree(tmp_path)
+    result = _run_lock_helper(root, "--upgrade", mode="upgrade")
+    assert result.returncode == 0, result.stderr
+    text = (root / "requirements.lock").read_text(encoding="utf-8")
+    assert text.startswith("# Generated file - do not edit by hand.\n")
+    assert "fake==9.9.9" in text
+    assert text.count("# Generated file - do not edit by hand.") == 1
+
+
+def test_lock_regen_rejects_an_unknown_flag_without_touching_the_lock(tmp_path):
+    root = _fake_uv_tree(tmp_path)
+    before = (root / "requirements.lock").read_bytes()
+    result = _run_lock_helper(root, "--fresh")
+    assert result.returncode == 2
+    assert "unknown argument" in result.stderr
+    assert (root / "requirements.lock").read_bytes() == before
+
+
+def _lock_job() -> dict:
+    return yaml.safe_load(CI.read_text(encoding="utf-8"))["jobs"]["lock"]
+
+
+def test_ci_lock_job_never_upgrades_the_lock():
+    runs = [str(step.get("run", "")) for step in _lock_job()["steps"]]
+    regenerate = next(run for run in runs if "regen_requirements_lock.py" in run)
+    assert "--upgrade" not in regenerate, (
+        "the required lock job must prove the committed pins are reproducible; "
+        "an --upgrade there turns any upstream release into a red unrelated PR"
+    )
+
+
+def test_the_lock_hash_gate_downloads_every_artifact():
+    """`--dry-run` never downloads, so it can verify no hash at all (F3)."""
+    steps = _lock_job()["steps"]
+    step = next(
+        step for step in steps
+        if "hash" in str(step.get("name", "")).lower()
+    )
+    run = step["run"]
+    assert "--dry-run" not in run, (
+        "pip/uv --dry-run never fetches an artifact, so --require-hashes checks nothing"
+    )
+    assert "pip download" in run, (
+        "the gate must fetch the locked artifacts so --require-hashes verifies them"
+    )
+    assert "--require-hashes" in run
+    assert "-r requirements.lock" in run
+    assert "uv pip install" not in run, (
+        "the image installs with pip; prove the lock with pip, not uv"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Published image attestations, and release ordering.
+# ---------------------------------------------------------------------------
+
+
+def test_the_pushing_build_attests_provenance_and_an_sbom():
+    build = _build_step(_workflow(DOCKER_PUBLISH)["jobs"]["build-and-push"])
+    assert build["with"]["push"] is True
+    assert build["with"]["provenance"] == "mode=max"
+    assert build["with"]["sbom"] is True
+
+    # The no-push CI build uses the Docker exporter (`load: true`), which drops
+    # attestations; asking for them there would only slow it down.
+    no_push = _build_step(_workflow(CI)["jobs"]["docker"])
+    assert no_push["with"]["load"] is True
+    assert "provenance" not in no_push["with"]
+    assert "sbom" not in no_push["with"]
+
+
+def test_the_release_is_created_only_after_the_image_publishes():
+    publish = _workflow(DOCKER_PUBLISH)
+    release = publish["jobs"]["release"]
+    assert release["needs"] == "build-and-push", (
+        "a failed image publish would leave a release claiming a version with no image"
+    )
+    assert "github.event.workflow_run.conclusion == 'success'" in str(release["if"])
+    assert publish["jobs"]["build-and-push"]["outputs"]["digest"] == (
+        "${{ steps.build.outputs.digest }}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The release runbook must name the mirror and the public remote.
+# ---------------------------------------------------------------------------
+
+
+def test_release_runbook_documents_the_automatic_pipeline():
+    document = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert "### Releasing a version" in document
+    section = document.split("### Releasing a version", 1)[1].split("\n### ", 1)[0]
+    flat = " ".join(section.split())
+    assert 'scripts/util/sync_github_tree.sh "' in section
+    assert "github/main" in section
+    assert "github" in section
+    assert "origin" not in section, (
+        "the release runbook must not send the operator to the private Gitea "
+        "remote, where no GitHub workflow runs"
+    )
+    assert "CI" in section and "digest" in section
+    assert "feat" in section and "BREAKING CHANGE" in section and "patch" in section
+    assert "never tag local" in flat, (
+        "the runbook must say releases are created by the workflow, not by hand"
+    )
+    # The release job re-checks the commit, so even a manual `release: true`
+    # cannot mint a version CI has not verified. The runbook must say so, or an
+    # operator will expect a dispatch to work for an untested commit.
+    assert "re-verifies CI for the exact" in flat, (
+        "the runbook must document the release-time CI re-verification"
+    )
+    assert "check runs" in flat
+    assert "unverified commit" in flat
+    assert "release: true" in flat
+
+
+def test_deployment_states_the_real_publish_and_deploy_limits():
+    """The runbook must not overclaim what the pipeline guarantees."""
+    document = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    flat = " ".join(document.split())
+    # L1: a dispatched sha is a full commit id, not a branch/tag name.
+    assert "full 40-character lowercase hex commit id" in flat
+    # M2: both paths verify the commit; only a verified one moves latest.
+    assert "scripts/util/verify_ci.py --mode build" in flat
+    assert "scripts/util/verify_ci.py --mode release" in flat
+    # M1: only HTTP 404 means there is no previous release.
+    assert "Only HTTP 404 from the releases API" in flat
+    # M5: an unreadable head is a red run, not a silent latest skip.
+    assert "fails the run instead of silently skipping `latest`" in flat
+    # M3: --retry exists, and only for a tip with no release.
+    assert "`--retry`" in flat
+    assert "only when no release exists for the current mirror tip" in flat
+    # L3: the env_file check covers both modes.
+    assert "in **both** modes" in flat
+    # L4: the 8080 default is unsafe off 8080, and update.sh has no default.
+    assert "only correct when `PORT` is `8080`" in flat
+    assert "MW_HEALTH_URL" in flat
+    # L6: pinned inputs, but not a bit-for-bit rebuild.
+    assert "not bit-for-bit reproducible" in flat
+    assert "live Debian mirrors" in flat
+    # L7: cancel-in-progress protects only the in-progress run.
+    assert "cancels a *pending* run" in flat
+    # L8: an older release needs a commit that exists on a branch or tag.
+    assert "Use an older commit on `main`" in flat
+    # L9: no deployment-specific status sentence in a tracked guide.
+    assert "4.2.4" not in document

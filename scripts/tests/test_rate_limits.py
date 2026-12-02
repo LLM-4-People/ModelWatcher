@@ -231,6 +231,10 @@ def test_push_dispatch_does_not_occupy_the_default_executor(monkeypatch):
     from backend.config import reload_config
 
     reload_config()
+    # This test shuts the pools down at the end; shutdown is terminal, so use a
+    # holder of its own instead of poisoning the module-global one.
+    pools = push_service._PushPools()
+    monkeypatch.setattr(push_service, "_push_pools", pools)
     monkeypatch.setattr(st.c, "notif_push_dispatch_concurrency", 24)
     monkeypatch.setattr(st.c, "notif_push_dispatch_timeout", 10)
     monkeypatch.setattr(push_service, "push_available", True)

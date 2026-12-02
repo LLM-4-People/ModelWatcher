@@ -18,11 +18,13 @@ import contextlib
 import logging
 import os
 import signal
+import sys
 import time
 
 import pytest
 
 import backend.audit as audit
+import backend.model_info as model_info
 import backend.scheduler as sch
 import backend.state as st
 from backend.metrics import make_cache_entry
@@ -237,6 +239,67 @@ def test_reap_already_exited_child_returns_immediately(tmp_path, caplog):
     assert [r for r in caplog.records if r.name == "modelwatcher"] == []
 
 
+def test_child_output_over_the_cap_fails_and_reports_no_passed_eval(
+    tmp_path, monkeypatch, caplog,
+):
+    """Round-12 L4: the child's output had no byte bound.
+
+    ``communicate()`` returns the whole stream, so this child's 2x cap was
+    buffered and parsed; the bounded reader must stop at the cap, kill the
+    child, and never publish a truncated result as a measurement.
+    """
+    caplog.set_level(logging.WARNING, logger="modelwatcher")
+    pid_file = tmp_path / "child.pid"
+    fake = tmp_path / "fake-synbad"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"echo $$ > '{pid_file}'\n"
+        f"exec {sys.executable} -c \"import sys,time; "
+        f"sys.stdout.write('x' * {2 * audit._MAX_CHILD_STREAM_BYTES}); "
+        "sys.stdout.flush(); time.sleep(60)\"\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(audit, "_SYNBAD_BIN", str(fake))
+    monkeypatch.setattr(st.c, "test_timeout", 20.0, raising=False)
+    monkeypatch.setattr(st.c, "audit_suites", {}, raising=False)
+
+    async def scenario():
+        before = asyncio.all_tasks()
+        started = time.monotonic()
+        result = await audit._run_synbad_suite(PROVIDER, "m", MODEL)
+        return result, time.monotonic() - started, asyncio.all_tasks() - before
+
+    result, elapsed, leaked = asyncio.run(scenario())
+    pid = int(pid_file.read_text().strip())
+    assert result["error"].startswith("output too large"), result
+    assert str(audit._MAX_CHILD_STREAM_BYTES) in result["error"], result
+    assert result["passed"] == 0, result
+    assert result["total"] == 0 and result["evals"] == [], result
+    assert result["success"] is False, result
+    assert elapsed < 5.0, f"the cap path took {elapsed:.2f}s"
+    assert leaked == set(), f"the bounded readers left pending tasks: {leaked}"
+    assert not _pid_alive(pid)
+
+
+def test_child_output_is_collected_and_parsed(tmp_path, monkeypatch):
+    """The bounded readers must not change a normal run's result."""
+    fake = tmp_path / "fake-synbad"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "echo 'Running evals/a... ✅ passed'\n"
+        "echo 'Running evals/b... ✅ passed'\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(audit, "_SYNBAD_BIN", str(fake))
+    monkeypatch.setattr(st.c, "test_timeout", 10.0, raising=False)
+    monkeypatch.setattr(st.c, "audit_suites", {}, raising=False)
+
+    result = asyncio.run(audit._run_synbad_suite(PROVIDER, "m", MODEL))
+
+    assert result["success"] is True, result
+    assert (result["passed"], result["total"], result["pass_rate"]) == (2, 2, 1.0)
+
+
 # ── Audit results: honest ratio and a sanitized error boundary ─────────────
 
 _PARTIAL_FAILURE_STDOUT = (
@@ -376,3 +439,34 @@ def test_successful_audit_updates_epoch_and_result(fresh_db, monkeypatch):
     assert entry["last_audit_result"]["pass_rate"] == 0.8
     assert entry["testing_audit"] is False
     assert key not in st.running_audit
+
+
+# ── Reasoning detection: the audit reads the one thinking vocabulary ───────
+
+
+@pytest.mark.parametrize("value", ["enabled", "effort", "budget:4096", True, 1])
+def test_rich_thinking_values_run_the_reasoning_evals(monkeypatch, value):
+    """A value the card renders as Thinking must not become --skip-reasoning.
+
+    ``_model_has_thinking`` kept its own word list (enabled/1/yes/true), so the
+    rich forms model_info publishes - "effort" and "budget:N" - were read as no
+    reasoning while the model card showed the Thinking badge.
+    """
+    monkeypatch.setitem(st.model_info_cache, MODEL, {"thinking": value})
+    assert audit._model_has_thinking(MODEL) is True
+    assert audit._synbad_skip_reasoning(MODEL) is False
+
+
+@pytest.mark.parametrize("value", [False, None, "0", "disabled", "", 0])
+def test_falsey_thinking_values_still_skip_the_reasoning_evals(monkeypatch, value):
+    monkeypatch.setitem(st.model_info_cache, MODEL, {"thinking": value})
+    assert audit._model_has_thinking(MODEL) is False
+    assert audit._synbad_skip_reasoning(MODEL) is True
+
+
+def test_reasoning_effort_metadata_keeps_the_reasoning_evals(monkeypatch):
+    """Declared effort -> "effort" in model_info -> no --skip-reasoning."""
+    info = model_info.extract_model_info({"metadata.capabilities.reasoning_effort": True})
+    assert info["thinking"] == "effort"
+    monkeypatch.setitem(st.model_info_cache, MODEL, info)
+    assert audit._synbad_skip_reasoning(MODEL) is False

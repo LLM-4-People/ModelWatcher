@@ -18,6 +18,7 @@ import re
 import time
 
 import pytest
+from _config_helpers import configured_module as _configured  # noqa: F401 - pytest fixture
 from _frontend_harness import _read, _run_node, _write_history_harness
 from test_frontend_ui_contract import (
     _DOM_PRELUDE,
@@ -25,7 +26,6 @@ from test_frontend_ui_contract import (
     _write_dom_harness,
 )
 
-from backend.config import reload_config
 from backend.metrics import make_cache_entry
 from backend.state import model_cache
 from backend.stats import (
@@ -42,11 +42,6 @@ T0 = 1_700_000_000.0
 SCORE_PAIRS = [(tenth / 10, tenth / 10 + 5.0) for tenth in range(500, 951)]
 # The pairs whose double subtraction lands a few ulps BELOW the exact 5.0.
 INEXACT_FIVE_POINT_PAIRS = [pair for pair in SCORE_PAIRS if pair[1] - pair[0] < 5.0]
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _configured():
-    reload_config()
 
 
 def _record(ts, *, test_type="benchmark", available=True, degraded=False,
@@ -436,12 +431,15 @@ def test_an_archived_card_description_says_archived_not_untested(tmp_path):
     """A long retained history must not announce as "not tested yet".
 
     The measurements stay in the modal history: the card description names the
-    archive state only, never a retained number as if it were current.
+    archive state only, never a retained number as if it were current. The
+    fixture carries a retained degraded benchmark; the production archive
+    projection (not a renderer gate) is what removes its presentation group.
     """
     _write_dom_harness(tmp_path)
     _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
 const D = await import('./dom.mjs');
 const S = await import('./stubs/state.mjs');
+const R = await import('./state-real.mjs');
 const container = globalThis.__makeEl();
 globalThis.__byId.set('provider-sections', container);
 globalThis.__sections([]);
@@ -450,10 +448,20 @@ const archived = { id: 'P::old', provider: 'P', model_id: 'old', name: 'Old',
                    archived: true, archived_by: 'auto' };
 const untested = { id: 'P::new', provider: 'P', model_id: 'new', name: 'New' };
 D.applyProvidersData({ P: { api_url: 'https://p.test', models: [archived, untested] } });
+// The production projection is the owner: run it over a retained degraded
+// benchmark and hand the result to the renderer.
+R.state.models = [archived];
+R.state._modelMap = { 'P::old': archived };
+R.state.metrics = {
+  'P::old': { status: 'degraded', archived: true, archived_by: 'auto', uptime_pct: 99.5,
+              health_error: 'HTTP 429', retry_attempt: 1, retry_total: 2,
+              last_test: { success: true, tps: 120.6, ttft_ms: 123.4,
+                           raw_p99_itl_ms: 30.0, degraded: true,
+                           degraded_reason: 'critical_tier', critical_metrics: ['tps'] } },
+};
+R.applyArchivedProjection({ 'P::old': 'auto' });
 S.state.metrics = {
-  'P::old': { status: 'unknown', archived: true, archived_by: 'auto', uptime_pct: 99.5,
-              last_test: { success: true, tps: 42.5, ttft_ms: 123.4,
-                           raw_p99_itl_ms: 30.0 } },
+  'P::old': R.state.metrics['P::old'],
   'P::new': { status: 'unknown' },
 };
 S.state._modelCaps = {};
@@ -462,18 +470,28 @@ S.state._providerDataAt = { P: 1 };
 D.buildProviderSections();
 
 const html = container.innerHTML;
+const cardOf = (safe) => {
+  const start = html.indexOf(`id="card-${safe}"`);
+  assert.ok(start >= 0, 'no card for ' + safe);
+  return html.slice(start, html.indexOf('id="scores-', start));
+};
 const descOf = (safe) => {
   const m = new RegExp(`id="card-desc-${safe}"[^>]*>([^<]*)<`).exec(html);
   assert.ok(m, 'no description for ' + safe);
   return m[1];
 };
 const old = descOf('P__old');
+const oldCard = cardOf('P__old');
 assert.ok(old.includes('archived automatically'), 'the description hides the archive: ' + old);
 assert.ok(!old.includes('not tested yet'), 'an archived model still reads untested: ' + old);
-for (const stale of ['42.5', '123.4', '30.0', '99.5', 'TTFT', 'P99 ITL']) {
+for (const stale of ['42.5', '123.4', '30.0', '99.5', 'TTFT', 'P99 ITL', '120.6', 't/s',
+                     'Degraded', 'Critical metrics']) {
   assert.ok(!old.includes(stale),
             'the description presents a retained measurement as current: ' + stale + ' in ' + old);
 }
+assert.ok(!oldCard.includes('>Degraded<'), 'the archived card kept a Degraded badge');
+assert.ok(!oldCard.includes('data-tip="degraded"'), 'the archived card kept a degraded tooltip');
+assert.ok(!oldCard.includes('Critical metrics'), 'the archived card kept the critical-metric text');
 assert.ok(!/Latest metrics/i.test(old), 'the description claims current metrics: ' + old);
 
 const fresh = descOf('P__new');
@@ -482,11 +500,17 @@ console.log('archived card description ok');
 """)
 
 
-def test_all_time_with_zero_rows_says_history_was_not_retained(tmp_path):
-    """An empty All window means retention dropped the data, not a window gap."""
+def test_all_time_with_zero_rows_does_not_invent_a_cause(tmp_path):
+    """An empty All window must not claim a window gap or hide a failure.
+
+    The client cannot tell "never tested" from "every row was pruned" (both
+    leave `data_start_epoch` null), so the sentence may not invent a cause; and
+    the note may only speak after the request settled.
+    """
     _run_node(tmp_path, r"""
 const R = await import('./modal-ranges.mjs');
 const S = await import('./stubs/state.mjs');
+const F = await import('./stubs/format.mjs');
 const ranges = [{ key: '7d', seconds: 604800 }, { key: 'max', seconds: null }];
 S.state.timeRanges = ranges;
 const all = () => true;
@@ -496,19 +520,28 @@ const note = {
 };
 globalThis.document.getElementById = (id) => (id === 'hist-empty-note' ? note : null);
 
-// All time, no rows: the data was dropped, not hidden by a window.
+// All time, no rows: the data is gone, but why is not knowable from here.
 R.setOpenModelKey('P::archived');
-S.state.metrics['P::archived'] = { data_start_epoch: 1000 };
+S.state.metrics['P::archived'] = { data_start_epoch: null };
 R.initRangeStateForOpen('max', ranges, all, 'max');
+R.setHistFetchStatus('done');
 R._updateHistRangeLabel([]);
 assert.equal(note.hidden, false);
-assert.equal(note.textContent, 'No history was retained for this model.');
+assert.equal(note.textContent, F.NO_RECORDS_TEXT);
+assert.equal(note.textContent, 'No test records are stored for this model.');
+
+// Before the request settles the note says nothing: an unsent request is not
+// an empty model.
+R.setHistFetchStatus('pending');
+R._updateHistRangeLabel([]);
+assert.equal(note.hidden, true);
 
 // A bounded window keeps the existing wording.
 localStorage.setItem('mw_hist_range', '7d');
 R.setOpenModelKey('P::recent');
 S.state.metrics['P::recent'] = { data_start_epoch: Date.now() / 1000 };
 R.initRangeStateForOpen('7d', ranges, all, '7d');
+R.setHistFetchStatus('done');
 R._updateHistRangeLabel([]);
 assert.equal(note.hidden, false);
 assert.equal(note.textContent, 'No records in this window.');
@@ -651,3 +684,53 @@ def test_entry_trends_and_the_provider_response_agree_end_to_end(fresh_db):
     finally:
         for key in keys:
             model_cache.pop(key, None)
+
+
+# ── One precision for a metric's print and its classification ───────────────
+# Regression: the raw section printed burst_arrival_pct with `toFixed(0)`, so
+# 49.94 rendered "50" while its tier colour was read from 49.9 (Bad). The value
+# the reader sees and the value the threshold classifies must be the same.
+
+def test_raw_performance_rows_print_at_the_classified_precision(tmp_path):
+    modal = _read("modal.js")
+    fmt = _read("format.js")
+    assert "fmtMetricPercent('burst_arrival_pct', lt.burst_arrival_pct)" in modal
+    assert "burst_arrival_pct.toFixed(0)" not in modal
+    assert "export function fmtMetricPercent(metric, raw)" in fmt
+
+    _run_node(tmp_path, r"""
+const F = await import('./stubs/format.mjs');
+const S = await import('./stubs/state.mjs');
+S.state.colorThresholds = {
+  tiers: [
+    { label: 'Excellent', color: 'accent-400' },
+    { label: 'Good', color: 'success-400' },
+    { label: 'OK', color: 'warn-400' },
+    { label: 'Bad', color: 'danger-400' },
+    { label: 'Critical', color: 'danger-700' },
+  ],
+  burst_arrival_pct: { higher_is_better: false, thresholds: [5, 15, 30, 50, 0] },
+};
+
+const cases = [0, 4.94, 5, 14.99, 15, 29.96, 30, 49.94, 50, 99.9];
+for (const v of cases) {
+  const printed = Number(F.fmtMetricPercent('burst_arrival_pct', v));
+  assert.equal(printed, F.displayValue('burst_arrival_pct', v),
+    `printed ${printed} but classified ${F.displayValue('burst_arrival_pct', v)} at ${v}`);
+  assert.equal(F._tierColor('burst_arrival_pct', printed), F._tierColor('burst_arrival_pct', v),
+    `the printed value classifies differently at ${v}`);
+}
+
+// 49.94 is Bad; the old 0-dp print ("50") claimed Critical.
+assert.equal(F.fmtMetricPercent('burst_arrival_pct', 49.94), '49.9');
+assert.equal(F.fmtMetricPercent('burst_arrival_pct', 50), '50.0');
+assert.equal(F.fmtMetricPercent('burst_arrival_pct', 49.94), F.fmtMetricPercent('burst_arrival_pct', 49.9),
+  'a value a hair below the boundary printed as the boundary');
+assert.notEqual(F._tierColor('burst_arrival_pct', 49.94), F._tierColor('burst_arrival_pct', 50),
+  'the fixture no longer crosses a threshold at 50');
+
+// Unexpected inputs do not print "NaN" or throw.
+assert.equal(F.fmtMetricPercent('burst_arrival_pct', null), null);
+assert.equal(F.fmtMetricPercent('burst_arrival_pct', 'not-a-number'), null);
+console.log('metric percent precision ok');
+""")

@@ -496,8 +496,10 @@ def test_transient_delivery_failure_keeps_the_subscription(
 
     monkeypatch.setattr(push_service, "push_subscribers", lambda: [row])
     monkeypatch.setattr(st, "webpush", failing_webpush, raising=False)
-    push_service._send_push_sync("t", "b", event_type="offline",
-                                 model_key=MODEL_KEY)
+    # The fan-out discovers the dead endpoint; the coroutine that owns a loop
+    # deletes it on the db-owned executor (see push_service.send_push).
+    asyncio.run(push_service.send_push("t", "b", event_type="offline",
+                                       model_key=MODEL_KEY))
     assert (db_push.get_push_sub_on_write(endpoint) is None) is removed
 
 

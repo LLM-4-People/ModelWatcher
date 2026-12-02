@@ -10,9 +10,9 @@ ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation 
 
 - **Base URL**: The host and port the server is bound to (e.g. `http://localhost:8080`).
 - **Content type**: All request and response bodies are `application/json`.
-- **Error format**: All errors return `{"error": "<message>"}` - including 422 validation errors, 404s, and the static/rewritten-JS file misses (which answer `{"error": "Not Found"}`). No `{"detail": [...]}` format is used anywhere. The served OpenAPI document declares that same object (the `ErrorResponse` component, `{"error": string}`) for every operation's 422, so generated clients parse the real shape.
+- **Error format**: All errors return `{"error": "<message>"}` - including 422 validation errors, 404s, and the static/rewritten-JS file misses (which answer `{"error": "Not Found"}`). No `{"detail": [...]}` format is used anywhere. A 422 message names the failing field path (`Invalid keys.p256dh: <message>`, built by `main._validation_detail()`), while a body-level failure reads `Invalid request body: <message>`; a malformed-JSON byte offset is never presented as a field name, so no 422 message begins `Invalid <digit>`. The served OpenAPI document declares that same object (the `ErrorResponse` component, `{"error": string}`) for every operation's 422, so generated clients parse the real shape. A body that FastAPI's own parser cannot decode at all (for example a 5000-digit integer, which CPython's int-digit limit rejects inside `json.loads`) is FastAPI's generic **400** `{"error": "There was an error parsing the body"}` in the same shared shape, not a 422 and not a 500; a syntactically malformed JSON document (`{`, `[]`, a scalar root) stays a **422** because the parser produced no instance for the schema to reject. Schema violations are always 422.
 - **Rate limiting**: Several endpoints are rate-limited (configured in `app.yaml` under `notifications.rate_limits`). Rate-limited responses return HTTP 429 with the same `{"error": "<message>"}` body.
-- **Conditional GETs**: Every ETag-bearing response (the ETag-cached `/api/*` reads, the rewritten `/frontend/js/*.js` modules, and the files served by the static mount) accepts `If-None-Match`. Comparison is the RFC 9110 weak comparison: `W/"..."` matches `"..."`, a comma-separated list is accepted (a comma inside a quoted tag is not a separator), `*` matches the current representation, and repeated `If-None-Match` field lines are combined. A match returns `304` with the same `ETag`, `Vary: Accept-Encoding`, and `Cache-Control` as the `200` it replaces, and an empty body; the responses built by the ETag helper (`/api/*` and `/frontend/js/*.js`) also carry the same `Content-Type` (a static file's `304` omits representation metadata beyond those fields, as RFC 9110 §15.4.5 asks).
+- **Conditional GETs**: Every ETag-bearing response (the ETag-cached `/api/*` reads, the built `/frontend/tailwind.min.css` bundle, the rewritten `/frontend/js/*.js` modules, and the files served by the static mount) accepts `If-None-Match`. Comparison is the RFC 9110 weak comparison: `W/"..."` matches `"..."`, a comma-separated list is accepted (a comma inside a quoted tag is not a separator), `*` matches the current representation, and repeated `If-None-Match` field lines are combined. A match returns `304` with the same `ETag`, `Vary: Accept-Encoding`, and `Cache-Control` as the `200` it replaces, and an empty body. The 304 carries **no** `Content-Type`, `Content-Length`, or `Content-Encoding` from any path - the API, the rewritten-JS route, or the static mount - while a `200` keeps its media type; RFC 9110 §15.4.5 says a 304 should not generate representation metadata, so all three paths answer one 304 shape.
 - **HEAD**: Every `GET` resource also answers `HEAD` by running the same handler: the status and every response header (`ETag`, `Vary`, `Cache-Control`, `Content-Type`, `Content-Length`) match the `GET`, and the body is empty. A conditional `HEAD` with `If-None-Match` returns the same `304` as `GET`. A `405` lists **every** method the path serves in `Allow`, sorted, not only the first route that matched — for example `DELETE, POST` for `/api/push/subscribe`, `PUT` for `/api/push/preferences`, and `GET, HEAD` for `/api/config` or a static file.
 
 ### Transport limits
@@ -33,7 +33,7 @@ These limits are enforced by middleware for every route before the handler runs,
   - [GET /api/providers](#get-apiproviders) - Provider and model registry listings
 - [Config](#config) - Runtime configuration, deploy version, client errors
   - [GET /api/config](#get-apiconfig) - Runtime configuration (thresholds, labels, intervals)
-  - [GET /api/deploy-version](#get-apideploy-version) - Deployment version hash
+  - [GET /api/deploy-version](#get-apideploy-version) - Deployment version (a numeric mtime, not a hash)
   - [POST /api/client-error](#post-apiclient-error) - Client-side error reporting
 - [Audit](#audit) - SynBad audit test results
   - [GET /api/audit](#get-apiaudit) - Audit test results
@@ -61,7 +61,7 @@ These limits are enforced by middleware for every route before the handler runs,
 
 Get model metrics and chart data. Operates in two modes:
 
-- **Collection mode** (no `model` param): Returns all model metrics. ETag-cached, rebuilt from `model_cache` when dirty. Filtered responses (`providers`/`detail_providers`) are cached per filter shape and dropped when the cache version changes; any filter that covers every provider (`providers=<all>` with or without `card_buckets`, or `detail_providers=<all>`) reuses the matching cached full/stripped body instead of storing a duplicate. One rebuild produces both cached representations: the **stripped** default poll body and its gzip coding are built eagerly, while the **full** body's gzip coding is filled lazily by the first `card_buckets=1` client that accepts gzip (the default poll never serves it, so compressing it on every rebuild bought nothing). Both codings are served with `Content-Encoding: gzip` and `Vary: Accept-Encoding` to clients that accept gzip; the ETag is the same for both gzip and identity, and 304 responses carry no body. `accepts_gzip()` in `backend/http_utils.py` is the one q-value parser, so `Accept-Encoding: gzip;q=0` is treated as a refusal by both this path and the compression middleware, and every 200 (identity or gzip) and every 304 carries `Vary: Accept-Encoding`.
+- **Collection mode** (no `model` param): Returns all model metrics. ETag-cached, rebuilt from `model_cache` when dirty. Filtered responses (`providers`/`detail_providers`) are cached per filter shape and dropped when the cache version changes; a filtered body is stored only at the generation it was built at - the route reads `(version, dirty)` as one locked pair (`http_cache.read_generation()`) and files the body only while `http_cache.generation_is()` still agrees - so a write that lands while the body is being filtered leaves that one response uncached instead of pinning a pre-write body under the newer version. Any filter that covers every provider (`providers=<all>` with or without `card_buckets`, or `detail_providers=<all>`) reuses the matching cached full/stripped body instead of storing a duplicate. One rebuild produces both cached representations: the **stripped** default poll body and its gzip coding are built eagerly, while the **full** body's gzip coding is filled lazily by the first `card_buckets=1` client that accepts gzip (the default poll never serves it, so compressing it on every rebuild bought nothing). Both codings are served with `Content-Encoding: gzip` and `Vary: Accept-Encoding` to clients that accept gzip; the ETag is the same for both gzip and identity, and 304 responses carry no body. `accepts_gzip()` in `backend/http_utils.py` is the one q-value parser, so `Accept-Encoding: gzip;q=0` is treated as a refusal by both this path and the compression middleware, and every 200 (identity or gzip) and every 304 carries `Vary: Accept-Encoding`.
 - **Single-model mode** (`model` param): Returns per-model data. `type` param selects between card chart data, modal chart data, or history rows.
 
 | Parameter | Type | Required | Default | Enum | Description |
@@ -91,7 +91,7 @@ Get model metrics and chart data. Operates in two modes:
   - `Invalid time range` - `since` is later than `until`.
   - `Invalid card_buckets` - `card_buckets` is present with any value other than `1`.
   - `Invalid detail_providers` - longer than 512 characters.
-  - `Invalid model` - empty `model`, or one longer than 256 characters.
+  - `Invalid model` - an empty `model`. A value longer than the declared 256-character `Query` bound is a 422 (`Invalid model: String should have at most 256 characters`), and an unknown key is the documented 404 below. A NUL/control-character key follows the unknown-model answer (404 `Model not found`).
   - `Pagination requires a time sort` - a `before` cursor, or a `before_id` paired with `before`, was supplied with a `sort` that is not the timeline order (`time` or `-time`); the cursor compares a `(ts_epoch, id)` tuple the SQL predicate would not reproduce.
   - `Pagination requires before with before_id` - `before_id` was supplied without `before`.
   - `card charts are benchmark-only; use type=modal for health` - `type=card` with `test_type=health` or `view=health`.
@@ -176,7 +176,7 @@ curl http://localhost:8080/api/metrics
 | `degraded_since` | number | Present only when non-null and not archived; Unix epoch when degradation started. |
 | `tps_degraded_since` | number | Present only when non-null and not archived. |
 | `ttft_degraded_since` | number | Present only when non-null and not archived. |
-| `card_buckets` | object | Present only with `card_buckets=1`; pre-computed card charts keyed `shared` plus one key per card view: `speed`, `consistency`, `scores`. `shared` carries `ts`, `available_rate`, `degraded_rate`, `count`, `failure_count`, `degraded_count` once for every view; each view array carries that view's metrics. `health` is not emitted (card charts are benchmark-only). |
+| `card_buckets` | object | Present only with `card_buckets=1` and never for an archived model: the builder gates it on `include_card_buckets and not is_archived`, so an archived entry has no card sparkline payload and its card renders the four em dashes. Pre-computed card charts keyed `shared` plus one key per card view: `speed`, `consistency`, `scores`. `shared` carries `ts`, `available_rate`, `degraded_rate`, `count`, `failure_count`, `degraded_count` once for every view; each view array carries that view's metrics. `health` is not emitted (card charts are benchmark-only). |
 
 **`trends` shape**: each score key is an object `{"direction","change","unit","data_points"}`. `direction` is `improving`, `degrading`, or `stable`. `change` is a **signed** delta for the direction-bearing score trends: positive means improving, negative means degrading, whatever the metric's unit (so a rising TTFT is negative). `reliability_score` is the exception: its `change` is the magnitude of the signed delta, and its direction is classified from that same signed value against the configured trend threshold before the magnitude is published. `data_points` is the sample count in the recent window. `since_ts` (Unix epoch, number) may also be present; it marks the start of the trend window and is not a trend object. Only `consistency_score`, `speed_score`, and `reliability_score` are shipped. The same shape and the same `data_points` unit apply at provider level: the aggregate's `data_points` is the **sum of the contributing models' trend windows** (two models with 18 samples each → 36), while the provider's own `total` remains the model count. Provider aggregation keeps the sign for `consistency_score`/`speed_score`: it reports the median of the signed deltas. At both levels the unrounded delta/median is only the input: `_publish_trend_change()` rounds it once to the metric's published precision and classifies that same published value. For the signed score trends that makes `stable` exactly the published magnitude below the threshold, and a value that rounds onto `5.0` reads improving/degrading rather than `stable`. Model and provider use that same helper. `reliability_score` reports the mean magnitude with the majority direction; the same published-value check can turn that mean `stable`, and a genuine tie between improving and degrading models also reads `stable` at the mean distance. A zero change therefore reads `stable`, never "degrading, change 0".
 
@@ -194,6 +194,8 @@ A provider with no live (non-archived) models is **omitted from this map**: the 
 
 **Chart bucket shape** (`type=card` and `type=modal`): one aggregation policy for every bucketed path. The plotted centre is the arithmetic mean of the records in the time cell and `band_low`/`band_high` are the observed minimum/maximum, all rounded to one decimal. A record belongs to a cell by integer cell index (`stats._cell_index` is `floor(q + CELL_SNAP)`; `backend/db.py` imports that tolerance for its SQL cell expression), so RAM aggregation and the SQL readers put it in exactly one bucket. Cross-type overlays are read up to the end of the newest plotted cell (capped by a user `until`), so a health TTFT or benchmark failure inside the last cell is included. Every bucket publishes the rates at 3 decimals (`available_rate`/`degraded_rate`) **plus** the exact integer marker counts `failure_count` and `degraded_count` beside them: a 3-decimal ratio cannot carry a count once a cell holds more than 2000 finals (`1/2501` rounds to `1.0`), so the integers own marker derivation and the rate is only a wire value. `count` always means "records in the plotted series". The scores view plots two populations on one grid: its C/S points come from benchmark records, while `reliability_score` covers every final check (benchmark + health) in the same cell. That population is published as `check_count`, `check_failure_count`, and `check_degraded_count`, so R equals the reliability of those counts and `count` keeps its one meaning; R points exist only at cells that carry a benchmark. `reliability_score` is derived from the exact counts before the rate rounding, so the RAM and SQL paths and the range badge agree. When the modal record fetch reaches `metrics.history_query_limit`, the response-level `reliability_score` and its trend are recomputed from `db.query_range_reliability()` exact totals with the same 75/25 `(ts_epoch, id)` split — the cap bounds the plotted benchmark series and C/S, never R's denominator or trend. There is no `band_kind` discriminator and no p10/p90 band.
 
+**Chart `scores` and `trends` are benchmark-backed fields.** Every benchmark-backed view publishes them. The modal `health` view does not: its branch loads no benchmark records for the range (SQL bucketing is the point of it), so it answers `scores: null` and `trends: {}` rather than the card window's values, which describe a different range. `trends` is emitted only on modal responses.
+
 - **Card buckets** are flat. Every bucket has `ts` (mean timestamp), `available_rate`, `degraded_rate`, `count`, `failure_count`, and `degraded_count`. The selected view adds scalar metrics plus their observed band:
   - `speed`: `tps`, `ttft_ms`, and `tps_band_low`/`tps_band_high`, `ttft_ms_band_low`/`ttft_ms_band_high`.
   - `consistency`: `raw_p99_itl_ms`, `chunk_token_ratio` and their `_band_low`/`_band_high` fields.
@@ -202,14 +204,14 @@ A provider with no live (non-archived) models is **omitted from this map**: the 
 - **Modal buckets** nest each metric as `{"avg", "band_low", "band_high"}` for `tps`, `ttft_ms`, `raw_p99_itl_ms`, `chunk_token_ratio`, `stall_count`, and `effective_itl_tail_ratio`; `consistency_score`, `speed_score`, and `reliability_score` are `{"avg"}` (no band). `ts`, `available_rate`, `degraded_rate`, `count`, `failure_count`, and `degraded_count` stay scalar; the scores view adds the same `check_*` integers. The field set is identical whether the range was served from RAM or SQL.
 - **Health buckets** (modal health view) carry `ttft_ms` (nested `{"avg", "band_low", "band_high"}`) plus the shared scalar fields, including `degraded_rate`, `failure_count`, and `degraded_count` — a degraded or failed health check is a marker in this view, not a silently dropped row.
 
-**Archived models (single-model shapes)**: an archived key reports `status: "unknown"` and `archived: true` (plus `archived_by` when known) in `type=card`, `type=modal`, and `type=history`, exactly like the collection. In the collection entry an archived model also reports `testing: false`, and its `last_test` is stripped of the `degraded` flag. No `degraded_source`, `degraded_since`, `tps_degraded_since`, `ttft_degraded_since`, or `health_error` is emitted for it. The history **rows** remain untouched historical measurements; only the envelope carries the projection.
+**Archived models (single-model shapes)**: an archived key reports `status: "unknown"` and `archived: true` (plus `archived_by` when known) in `type=card`, `type=modal`, and `type=history`, exactly like the collection. In the collection entry an archived model also reports `testing: false`, and its `last_test` is projected by `stats.archived_last_test()`: every numeric measurement is kept (the modal metric grid reads them) while the whole degradation presentation group - `degraded`, `degraded_reason`, and `critical_metrics` - is dropped. No `degraded_source`, `degraded_since`, `tps_degraded_since`, `ttft_degraded_since`, or `health_error` is emitted for it, and no `card_buckets` are emitted (gated on `not is_archived`). The client projection additionally drops `health_error`, `retry_attempt`, and `retry_total` while keeping every numeric field. The WebSocket `result` record is the same `stats.archived_last_test()` shape, so both transports publish one archived record. The history **rows** remain untouched historical measurements; only the envelope carries the projection.
 
 **Example - single-model history**:
 ```bash
 curl "http://localhost:8080/api/metrics?model=DeepSeek::deepseek-v4-flash&type=history&limit=10"
 ```
 
-**`type=history` response**: `{"provider": string|null, "has_more": boolean, "history": [...]}`. Each row is the stored record and includes `available` (endpoint reachable), `success` (benchmark completed), and `degraded` (performance flagged), alongside `test_type`, `ts_epoch`, `row_id`, and the metric fields. An SSE event over `testing.max_event_bytes` is stored as a normal `success: false` result with `error: "Malformed response"`; this endpoint never turns it into a 4xx. `status`/`archived`/`archived_by` are added to the envelope only for an archived model. `limit` is validated as 1-5000 and then clamped to `metrics.history_query_limit`, so a larger `limit` returns at most that many rows and sets `has_more: true` when the tail was cut. Continue paging with the composite cursor: send the last row's `ts_epoch` as `before` and its `row_id` as `before_id`. The pair is the only sound cursor: a lone `before_id` without `before`, or a cursor combined with any `sort` other than the timeline order (`time` or `-time`), returns 400.
+**`type=history` response**: `{"provider": string|null, "has_more": boolean, "history": [...]}`. Each row is the stored record and includes `available` (endpoint reachable), `success` (benchmark completed), and `degraded` (performance flagged), alongside `test_type`, `ts_epoch`, `row_id`, and the metric fields. An SSE event over `testing.max_event_bytes`, or a decoded stream over `testing.max_stream_bytes`, is stored as a normal result with `error: "Malformed response"`; this endpoint never turns it into a 4xx. A stream-budget breach before the first token is a `success: false` failure, while a breach mid-stream keeps the partial result with `success: true`, `degraded: true`, and `degraded_reason: "stream_error"`. `status`/`archived`/`archived_by` are added to the envelope only for an archived model. `limit` is validated as 1-5000 and then clamped to `metrics.history_query_limit`, so a larger `limit` returns at most that many rows and sets `has_more: true` when the tail was cut. Continue paging with the composite cursor: send the last row's `ts_epoch` as `before` and its `row_id` as `before_id`. The pair is the only sound cursor: a lone `before_id` without `before`, or a cursor combined with any `sort` other than the timeline order (`time` or `-time`), returns 400.
 
 ---
 
@@ -252,7 +254,7 @@ curl http://localhost:8080/api/providers
 
 ### GET /api/config
 
-Get runtime configuration. Returns merged config: app name, intervals, audit/probe settings, color thresholds, time ranges, and the canonical label vocabularies. Response is ETag-cached with a 10-second TTL.
+Get runtime configuration. Returns merged config: app name, intervals, audit/probe settings, color thresholds, time ranges, and the canonical label vocabularies. Response is ETag-cached with a 10-second TTL. The cached body and its ETag are read as one tuple, so a response can never pair one build's JSON with another build's validator; the TTL only decides when a new pair is built.
 
 **Responses**:
 - `200`: Config object (see below).
@@ -272,23 +274,28 @@ curl http://localhost:8080/api/config
   "audit_suites": {"synbad": {"enabled": true, "url": "https://github.com/synthetic-lab/synbad"}},
   "probe_enabled": true,
   "probe_interval_seconds": 86400,
+  "auto_archive_recheck_seconds": 21600,
+  "auto_archive_offline_seconds": 86400,
   "last_run_ago_seconds": 13,
   "next_run_in_seconds": 1,
   "color_thresholds": {"tiers": [...], "uptime": {...}, "tps": {...}},
   "time_ranges": [{"key": "12h", "label": "12h", "seconds": 43200}, ...],
   "time_range_defaults": {"chart": "7d", "chart_mobile": "24h", "history": "3d", "history_mobile": "4h"},
   "event_labels": {"offline": "Offline", "recovered": "Recovered", "...": "..."},
-  "metric_labels": {"tps": "TPS", "ttft": "TTFT", "...": "..."}
+  "metric_labels": {"tps": "TPS", "ttft": "TTFT", "...": "..."},
+  "status_labels": {"online": "Online", "degraded": "Degraded", "error": "Offline", "unknown": "Not tested yet"}
 }
 ```
 
-`event_labels` and `metric_labels` are the canonical vocabularies owned by `backend/state.py`. `metric_labels` is the sole metric-label vocabulary: card tiles, chart legends/axes, modal detail/raw labels, and history headers all resolve through `format.js` `metricLabel()`; only the structural `Time` and `OK` history headers are frontend-owned. The frontend reads labels from this response instead of hardcoding its own.
+`event_labels`, `metric_labels`, and `status_labels` are the canonical vocabularies owned by `backend/state.py`. `metric_labels` is the sole metric-label vocabulary: card tiles, chart legends/axes, modal detail/raw labels, and history headers all resolve through `format.js` `metricLabel()`; only the structural `Time` and `OK` history headers are frontend-owned. `status_labels` owns the status **words** (`error` prints "Offline", `unknown` prints "Not tested yet"); the frontend's `status.js` maps presentation only (dot, glyph, legend row, count membership, filter chip) and never redefines a word. The frontend reads labels from this response instead of hardcoding its own.
 
 `time_range_defaults` is the resolved initial range for each slot: `chart`/`chart_mobile` (chart range on desktop/mobile) and `history`/`history_mobile` (history-table range on desktop/mobile). Every value is the `key` of an entry in `time_ranges`. The per-entry `default_chart`, `default_chart_mobile`, `default_history`, and `default_history_mobile` flags in `config/app.yaml` are consumed by the backend resolver and are not shipped inside `time_ranges`, so the frontend has exactly one source for its initial ranges.
 
+`auto_archive_recheck_seconds` is the configured cadence (seconds) of the low-frequency health recheck for auto-archived models, or `null` when rechecks are disabled (`auto_archive.recheck_interval: null`). `auto_archive_offline_seconds` is the continuous-offline duration (seconds) after which a model is auto-archived. Both are read from the one runtime-config owner; the UI uses them to describe an archive truthfully rather than inferring one.
+
 ### GET /api/deploy-version
 
-Get the deployment version (mtime of most recently modified static file). The frontend polls this every 60s to detect deployments and trigger a reload.
+Get the deployment version: the modification time (a Unix-epoch **number**, not a hash or string) of the most recently modified static file. It changes on each deploy, and the frontend polls it every 60s to detect deployments and trigger a reload. The wrapper declares a `DeployVersion` response model (`version: float`).
 
 **Responses**:
 - `200`: `{"version": <float>}`
@@ -320,7 +327,7 @@ Report a client-side error (from `window.onerror` / `unhandledrejection`). Rate-
 
 **Responses**:
 - `200`: Success (acknowledged).
-- `400`: Blank (whitespace-only) message.
+- `400`: Blank (whitespace-only) message, or the parser-level `400` described under [Error format](#conventions).
 - `429`: Rate limited.
 - `422`: Validation error. A missing or non-string `message` is rejected by `ClientErrorBody` before the handler runs, so body-validation failures are 422, not 400.
 
@@ -347,8 +354,10 @@ Get audit test results (SynBad-based compliance tests).
 
 **Responses**:
 - `200`: Without `model`: all models' latest results. With `model`: `latest` (full suites, from `model_cache`) plus a bounded `history` where each row is stripped of `suites` by `stats.lightweight_audit()`.
-- `400`: `Invalid model` (an empty key, or one longer than 256 characters), or `since parameter requires model parameter` when `since` is supplied without `model` (`routes.AUDIT_PARAM_ERRORS`).
-- `422`: Validation error.
+- `400`: `Invalid model` (an empty key), or `since parameter requires model parameter` when `since` is supplied without `model` (`routes.AUDIT_PARAM_ERRORS`).
+- `422`: Validation error. A `model` longer than the declared 256-character `Query` bound is answered here (`Invalid model: String should have at most 256 characters`), not by the handler's 400.
+
+An unknown key - including a control-character/NUL spelling - is not a 400: it follows the endpoint's documented empty answer (`200 {"latest": null, "history": []}`), exactly like a model with no audit history.
 
 **Example**:
 ```bash
@@ -370,9 +379,13 @@ Get model capability and metadata (populated by probes and provider API fetches)
 
 **Responses**:
 - `200`: Model metadata (context window, pricing, capabilities, etc.) or a collection of all models' metadata.
-- `400`: `Invalid model` (an empty `?model=`, or one longer than 256 characters).
-- `404`: Model not found.
-- `422`: Validation error (`{"error": "<message>"}`).
+- `400`: `Invalid model` (an empty `?model=`).
+- `404`: Model not found (an unknown key, including a control-character/NUL spelling).
+- `422`: Validation error (`{"error": "<message>"}`). A `model` longer than 256 characters is answered here (`Invalid model: String should have at most 256 characters`), not by the handler's 400.
+
+With `history=1`, each `history` row is a stored probe result. Its `response_meta` is sanitized JSON-scalar shaped (`security.sanitize_json_text`, the same rule the `probe_result` WebSocket broadcast and the stored column use, so the served copy cannot be a second spelling): strings are bounded and stripped of control/format characters, and a non-JSON value, a non-finite float, an integer outside the signed 64-bit range, or a branch nested past the depth bound is published as `null`.
+
+**Probe capability semantics.** A probe run makes three requests (tools, JSON mode, vision) and inspects **every** parsed response in one pass, in that precedence order, for reasoning and prompt-cache evidence. `thinking` and `response_meta.reasoning_field` therefore come from the same detection and cannot disagree: `thinking` is `true` when any response exposes reasoning (a `thinking` content block, visible text in any field of the shared `streaming.REASONING_FIELDS` vocabulary — `reasoning_content`, `thinking_content`, `reasoning`, in that precedence — or a positive reasoning-token count), `false` only when an inspected response carried the message shape and no reasoning field at all, and `null` when the run produced no inspectable response - never a default `false`. A reasoning-only vision answer is enough to set both fields. `supports_structured_output` follows one rule: only a **shape rejection** of the JSON-mode request (HTTP `400`/`422`) is a negative capability verdict, while `401`/`403`/`404`/`408`/`429` (and any transport failure) are inconclusive - the field stays `null` and no capability is written to `model_info`, so an account or rate problem can never publish or overwrite `supports_structured_output: false`. Prices in the model metadata are all published in USD per 1M tokens, including `reasoning_price`, which the per-token rule table rescales exactly like `input_price`/`output_price`/`cache_price`.
 
 **Example**:
 ```bash
@@ -396,9 +409,11 @@ Rate-limited per IP on the shared client-id lookup budget (`notifications.rate_l
 
 **Responses**:
 - `200`: Config + history array.
-- `400`: Invalid `client_id` or `since` parameter.
+- `400`: One client-id cause from the shared grammar below, or `Invalid 'since' parameter - expected ISO 8601 datetime`.
 - `422`: Validation error (`{"error": "<message>"}`).
 - `429`: Rate limited (`{"error": "Rate limited"}`).
+
+An unusable `client_id` has exactly one published grammar, owned by `push_service.client_id_error()` and shared with `/api/push/validate`: `Invalid client_id type`, `Missing client_id`, `Null bytes not allowed`, `client_id too long`, and `Invalid client_id characters`. The push adapter's `_validate_client_id_str()` and `notifications.build_notifications_payload()` both call that owner and raise its cause, and `push_service.PUSH_CLIENT_ID_ERRORS` / `push_routes.PUSH_VALIDATE_ERRORS` derive from the one table, so a newline/RLO/TAB cannot be a 200 here and a 400 on the push route. NUL always reports `Null bytes not allowed`. This route declares `max_length=64`, so an over-long value is a 422 before the domain check, and an absent/empty value is allowed (`required=False`); the remaining query-reachable causes are the NUL and unsafe-character ones.
 
 **Example**:
 ```bash
@@ -427,7 +442,7 @@ curl "http://localhost:8080/api/notifications"
 
 ### Push request validation
 
-Every push endpoint that accepts a body validates each supplied field before choosing a branch, so an invalid field is rejected even when another field would have been usable. A `400` is always one of these causes (`push_routes.PUSH_REQUEST_ERRORS` is the code-side owner; the endpoint grammar half is `push_service.PUSH_ENDPOINT_ERRORS`):
+Every push endpoint that accepts a body validates each supplied field before choosing a branch, so an invalid field is rejected even when another field would have been usable. A handler `400` is always one of these causes (`push_routes.PUSH_REQUEST_ERRORS` is the code-side owner; the endpoint grammar half is `push_service.PUSH_ENDPOINT_ERRORS`); a body the JSON parser cannot decode at all is FastAPI's generic `400` before the handler runs, as described under [Error format](#conventions):
 
 | Cause | Meaning |
 |-------|---------|
@@ -634,7 +649,7 @@ curl http://localhost:8080/health
 
 ### GET /livez
 
-Liveness probe. Returns `200 {"status": "alive"}` while the process is serving requests, and `503 {"status": "shutting_down"}` once shutdown has begun. It never depends on provider or scheduler state, so an orchestrator restarts a wedged process without restarting healthy containers during an upstream outage. This is what the Docker `HEALTHCHECK` probes.
+Liveness probe. Returns `200 {"status": "alive"}` while the process is serving requests, and `503 {"status": "shutting_down"}` once shutdown has begun. It never depends on provider or scheduler state, so an orchestrator restarts a wedged process without restarting healthy containers during an upstream outage. This is what the Docker `HEALTHCHECK` probes, and the browser client's backend-recovery gate asks it too: `/health` readiness can be `503` while every API is serving (a full provider outage), so reachability must never be judged by readiness.
 
 **Responses**:
 - `200`: `{"status": "alive"}`.
@@ -654,4 +669,4 @@ curl http://localhost:8080/livez
 
 In addition to the REST API, a WebSocket endpoint is available at `/ws` for real-time push updates. See [WebSocket message types](ARCHITECTURE.md#websocket-message-types) for the full table of message types and their payload fields.
 
-The table is the complete server → client vocabulary. Two events are easy to miss because they are not per-model results: `config_updated` fires after every **applied** YAML reload (and also after a reload whose runtime config applied but whose durable registry sync failed, as `{"type": "config_updated", "applied": false, "error": "database sync failed"}`; a document rejected by validation broadcasts nothing), and `archive` (`{"type": "archive", "models": {"<model_key>": "auto"}}`) is emitted once per **persisted** auto-archive batch, so a page that skips the 30 s metrics poll still sees the Archived badge and filter immediately. A deferred auto-archive announces nothing, and manual archives (`archived: true` in `models.yaml`) still arrive through `config_updated`.
+The table is the complete server → client vocabulary. Two events are easy to miss because they are not per-model results: `config_updated` fires after every **applied** YAML reload (and also after a reload whose runtime config applied but whose durable registry sync failed, as `{"type": "config_updated", "applied": false, "error": "database sync failed"}`; a document rejected by validation broadcasts nothing), and `archive` (`{"type": "archive", "models": {"<model_key>": "auto"}}`) is emitted once per **persisted** auto-archive batch, so a page that skips the 30 s metrics poll still sees the Archived badge and filter immediately. The same message carries a restore as `{"type": "archive", "models": {"<model_key>": false}}` after an auto-archived model's successful health recheck. A deferred auto-archive announces nothing, and manual archives (`archived: true` in `models.yaml`) still arrive through `config_updated`.

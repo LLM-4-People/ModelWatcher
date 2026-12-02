@@ -4,12 +4,13 @@ Catches bug family #3: 422 returned {"detail":[...]} while handlers
 returned {"error":"msg"} - external tools couldn't parse errors uniformly.
 
 Runs fully in-process through Starlette's TestClient so the suite is
-deterministic and does not depend on a live deployment. Set
-MW_INTEGRATION_URL to exercise an external instance instead.
+deterministic and does not depend on a live deployment. The optional
+staging-instance contract lives in ``test_api_errors_integration.py`` and is
+marked ``integration``; ``MW_INTEGRATION_URL`` never removes a case here.
 """
 import json
-import os
 import pathlib
+import re
 import unicodedata
 import warnings
 
@@ -19,7 +20,6 @@ from fastapi.testclient import TestClient
 from backend.main import app
 from backend.security import extract_stream_error, format_api_error
 
-BASE = os.environ.get("MW_INTEGRATION_URL", "").rstrip("/")
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -30,8 +30,6 @@ pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 @pytest.fixture(scope="module")
 def client():
-    if BASE:
-        pytest.skip("Use the integration parametrization when MW_INTEGRATION_URL is set")
     return TestClient(app)
 
 
@@ -55,6 +53,26 @@ def test_422_validation_error_format(client):
     assert code == 422
     assert "error" in body
     assert "detail" not in body
+
+
+def test_unparseable_body_is_the_shared_400_shape(client):
+    """A body FastAPI's own parser rejects is a generic 400 in the shared shape.
+
+    CPython's int-digit limit makes ``json.loads`` raise a plain ``ValueError``
+    for a 5000-digit integer; FastAPI turns that into
+    ``HTTPException(400, "There was an error parsing the body")`` and the app's
+    hook maps it to ``{"error": string}``. That is outside the documented 422
+    family, so it is pinned here: 400, one string field, and no echo of the
+    submitted value.
+    """
+    content = b'{"message": ' + b"9" * 5000 + b"}"
+    response = client.post("/api/client-error", content=content,
+                           headers={"content-type": "application/json"})
+    assert response.status_code == 400
+    body = response.json()
+    assert set(body) == {"error"}
+    assert isinstance(body["error"], str) and body["error"]
+    assert "9999" not in body["error"], "the rejected body must not be echoed"
 
 
 def test_404_error_format(client):
@@ -303,6 +321,63 @@ def test_real_422_body_validates_against_the_declared_model(client):
     assert set(body) == {"error"}
     ErrorResponse.model_validate(body)
     assert "buckets" in body["error"]
+
+
+# ── A 422 names a field, never Pydantic's body offset ──────────────────────
+#
+# ``json_invalid`` puts the byte offset in ``loc``, so joining every loc part
+# published ``Invalid 15: JSON decode error`` - a "field" that changed with the
+# malformed input. A non-object body has no field part at all and printed the
+# bare sentence with no subject. One builder now names the body instead.
+
+_MALFORMED_BODIES = [
+    (b"{", "Invalid request body:"),
+    (b'{"message": "x"', "Invalid request body:"),
+    (b"[]", "Invalid request body:"),
+    (b"null", "Invalid request body:"),
+    (b"42", "Invalid request body:"),
+    (b'{"message": 123}', "Invalid message:"),
+]
+
+
+@pytest.mark.parametrize(("raw", "subject"), _MALFORMED_BODIES)
+def test_malformed_body_422_names_the_body_not_an_offset(client, raw, subject):
+    response = client.post("/api/client-error", content=raw,
+                           headers={"content-type": "application/json"})
+    assert response.status_code == 422, (raw, response.text)
+    body = response.json()
+    assert set(body) == {"error"}, (raw, body)
+    assert isinstance(body["error"], str) and body["error"], (raw, body)
+    assert subject in body["error"], (raw, body)
+    assert not re.search(r"Invalid \d+", body["error"]), (
+        raw, "the 422 published a loc offset as a field name", body)
+
+
+def test_nested_body_field_422_keeps_its_path(client):
+    """The field filter removes container/offset tokens, not real paths."""
+    response = client.post("/api/push/subscribe", json={
+        "endpoint": "https://fcm.googleapis.com/fcm/send/round10",
+        "keys": {"p256dh": 1, "auth": "x"},
+        "client_id": "c_abcd1234",
+    })
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"].startswith("Invalid keys.p256dh:"), body
+
+
+def test_invalid_since_names_the_published_cause(client, monkeypatch):
+    """The 400 and the OpenAPI description quote one owner-owned string."""
+    from backend import http_utils, notifications
+
+    monkeypatch.setattr(http_utils, "_CLIENT_ID_LOOKUP_TIMES", {})
+    response = client.get("/api/notifications", params={"since": "abc"})
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": notifications.ERR_SINCE}
+
+    description = client.get("/api/openapi.json").json()[
+        "paths"]["/api/notifications"]["get"]["responses"]["400"]["description"]
+    assert notifications.ERR_SINCE in description
 
 
 # ── before_id is a declared parameter and pages equal-timestamp rows ────────
@@ -598,7 +673,7 @@ def test_notifications_since_compares_instants_not_spellings(monkeypatch):
 # ── Documented push status causes are the ones the handlers can produce ─────
 
 
-def test_push_preference_400_causes_are_the_handlers_real_ones(client):
+def test_push_preference_400_causes_are_the_handlers_real_ones(client, fresh_db):
     """An out-of-range tier is clamped; the 400s are auth and target misses."""
     clamped = client.put("/api/push/preferences", json={
         "endpoint": "https://fcm.googleapis.com/fcm/send/contract",
@@ -629,7 +704,7 @@ def test_push_preference_400_causes_are_the_handlers_real_ones(client):
     assert "invalid prefs values" not in lowered
 
 
-def test_push_subscribe_503_names_the_table_full_cause(client, monkeypatch):
+def test_push_subscribe_503_names_the_table_full_cause(client, fresh_db, monkeypatch):
     """The handler's second 503 (storage cap) must be declared."""
     import base64
 

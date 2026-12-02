@@ -13,11 +13,15 @@ end-to-end invariant that every provider the API publishes is selectable.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
+import os
 import re
+import time
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from backend import config, config_validation
@@ -617,6 +621,45 @@ def test_every_allowed_provider_and_model_key_is_consumed():
         models_module._rebuild_provider_index()
 
 
+# ── `skip_reasoning: null` is the documented "auto-detect" spelling ─────────
+#
+# CONFIGURATION.md documents `bool|null` ("null (or omit) = auto-detect") and
+# normalize_audit_suites() preserves None as that sentinel, but the validator
+# demanded a real bool, so the documented spelling failed the load/hot reload.
+
+_AUDIT_SUITE = {"enabled": True, "stream": True, "count": 1,
+                "url": "https://example.invalid/synbad"}
+
+
+def _validate_suite(**overrides):
+    suite = {**_AUDIT_SUITE, **overrides}
+    cfg = config_validation.validate_audits_config(
+        {"audit": {"enabled": True, "interval": 60, "suites": {"synbad": suite}}}
+    )
+    return config_validation.normalize_audit_suites(cfg["suites"])["synbad"]
+
+
+@pytest.mark.parametrize("value, expected", [(None, None), (True, True), (False, False)])
+def test_skip_reasoning_accepts_its_documented_bool_or_null(value, expected):
+    normalized = _validate_suite(skip_reasoning=value)
+
+    assert normalized["skip_reasoning"] is expected
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, [], {}])
+def test_skip_reasoning_still_rejects_a_non_boolean(value):
+    """No coercion: `false` as a string would have become True."""
+    with pytest.raises(ValueError, match=re.escape("audits.audit.suites.synbad.skip_reasoning")):
+        _validate_suite(skip_reasoning=value)
+
+
+def test_reasoning_effort_and_only_keep_their_null_sentinels():
+    normalized = _validate_suite(reasoning_effort=None, only=None)
+
+    assert normalized["reasoning_effort"] is None
+    assert normalized["only"] is None
+
+
 def test_every_allowed_audit_suite_key_is_consumed_by_the_normalizer():
     suite = {
         "url": "https://example.invalid/synbad", "enabled": True, "stream": True,
@@ -661,3 +704,780 @@ def test_every_allowed_app_key_appears_in_a_backend_reader():
         if f'"{key}"' not in source
     ]
     assert not missing, f"allowed app.yaml keys with no reader: {missing}"
+
+
+# ── Model metadata overrides: the DB/registry consumer's contract ──────────
+#
+# models.build_model_registry() stores ``supports_*`` as 1/0 and the numeric
+# metadata verbatim. The value is applied by the published projection
+# (stats.build_model_info_*) and never persisted into the observation store, so
+# an unchecked value is a published capability or price, and a quoted "false"
+# is truthy in Python - the dangerous case.
+
+_METADATA_BOOL = config_validation.MODEL_METADATA_BOOL_KEYS
+_METADATA_COUNT = config_validation.MODEL_METADATA_COUNT_KEYS
+_METADATA_PRICE = config_validation.MODEL_METADATA_PRICE_KEYS
+
+
+def test_model_metadata_vocabulary_is_one_set():
+    """The document vocabulary, its type groups, and the registry copy agree."""
+    from backend import models as models_module
+
+    assert set(_METADATA_BOOL) | set(_METADATA_COUNT) | set(_METADATA_PRICE) == set(
+        config_validation.MODEL_METADATA_KEYS
+    )
+    assert set(models_module._META_KEYS) == set(config_validation.MODEL_METADATA_KEYS)
+
+
+def _with_model_metadata(key, value):
+    doc = copy.deepcopy(_models_doc("P"))
+    doc["providers"][0]["models"][0][key] = value
+    return doc
+
+
+@pytest.mark.parametrize("key", _METADATA_BOOL)
+@pytest.mark.parametrize("bad", ["false", "true", "yes", 0, 1])
+def test_model_metadata_boolean_overrides_reject_non_booleans(key, bad):
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"models.yaml: providers[0].models[0].{key} must be true or false"),
+    ):
+        config_validation.validate_models_config(_with_model_metadata(key, bad))
+
+
+@pytest.mark.parametrize("key", _METADATA_COUNT)
+@pytest.mark.parametrize("bad", ["8192", 0, -1, 1.5, True])
+def test_model_metadata_count_overrides_reject_non_positive_integers(key, bad):
+    with pytest.raises(
+        ValueError, match=re.escape(f"models.yaml: providers[0].models[0].{key}"),
+    ):
+        config_validation.validate_models_config(_with_model_metadata(key, bad))
+
+
+@pytest.mark.parametrize("key", _METADATA_PRICE)
+@pytest.mark.parametrize("bad", ["1.5", -1, -1e-9, True, float("nan"), float("inf")])
+def test_model_metadata_price_overrides_reject_non_finite_or_negative(key, bad):
+    with pytest.raises(
+        ValueError, match=re.escape(f"models.yaml: providers[0].models[0].{key}"),
+    ):
+        config_validation.validate_models_config(_with_model_metadata(key, bad))
+
+
+@pytest.mark.parametrize("key", config_validation.MODEL_METADATA_KEYS)
+def test_model_metadata_overrides_accept_null(key):
+    config_validation.validate_models_config(_with_model_metadata(key, None))
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("supports_vision", True),
+        ("supports_cache", False),
+        ("supports_tools", True),
+        ("supports_structured_output", False),
+        ("context_window", 1),
+        ("output_context", 8192),
+        ("input_price", 0),
+        ("output_price", 2.5),
+        ("cache_price", 0.15),
+    ],
+)
+def test_model_metadata_overrides_accept_the_consumer_types(key, value):
+    doc = _with_model_metadata(key, value)
+    config_validation.validate_models_config(doc)
+
+    from backend import models as models_module
+    from backend import state as st
+
+    saved_cfg = copy.deepcopy(st.models_cfg)
+    try:
+        st.models_cfg.clear()
+        st.models_cfg.update(copy.deepcopy(doc))
+        entry = models_module.build_model_registry()[0]
+    finally:
+        st.models_cfg.clear()
+        st.models_cfg.update(saved_cfg)
+        models_module._rebuild_provider_index()
+    expected = (1 if value else 0) if key.startswith("supports_") else value
+    assert entry[key] == expected
+
+
+def test_supports_false_is_an_override_while_absent_stays_absent():
+    """An explicit false is a real 0 (not dropped); an omitted key is absent."""
+    from backend import models as models_module
+    from backend import state as st
+
+    doc = copy.deepcopy(_models_doc("P"))
+    doc["providers"][0]["models"][0].update({"supports_vision": False, "supports_tools": True})
+    saved_cfg = copy.deepcopy(st.models_cfg)
+    try:
+        st.models_cfg.clear()
+        st.models_cfg.update(copy.deepcopy(doc))
+        entry = models_module.build_model_registry()[0]
+    finally:
+        st.models_cfg.clear()
+        st.models_cfg.update(saved_cfg)
+        models_module._rebuild_provider_index()
+
+    assert entry["supports_vision"] == 0
+    assert entry["supports_tools"] == 1
+    assert "supports_cache" not in entry
+    assert "context_window" not in entry
+
+
+def test_batch_sync_registry_keeps_metadata_as_observations(fresh_db):
+    """The registry sync owns identity only, never a metadata config fact.
+
+    ``model_info`` is the observation store. A ``models.yaml`` metadata value is
+    applied by the published projection (``stats.build_model_info_*``), so the
+    sync must neither overwrite a fetched observation with the declaration nor
+    delete it when the declaration is removed. Pre-fix this wrote
+    ``COALESCE(excluded.<k>, model_info.<k>)`` and left a removed override in
+    the row forever.
+    """
+    entry = {"id": "P::m", "provider": "P", "model_id": "m", "name": "M"}
+    providers = [{"name": "P", "api_url": "https://p.invalid/v1"}]
+    fresh_db.batch_sync_registry([entry], providers)
+    fresh_db.update_model_info(
+        "P::m", {"supports_vision": 1, "context_window": 32000}, overwrite=True,
+    )
+
+    fresh_db.batch_sync_registry(
+        [dict(entry, supports_vision=0, context_window=8192)], providers,
+    )
+    observed = fresh_db.load_all_model_info()["P::m"]
+    assert observed["supports_vision"] == 1
+    assert observed["context_window"] == 32000
+
+    fresh_db.batch_sync_registry([entry], providers)
+    kept = fresh_db.load_all_model_info()["P::m"]
+    assert kept["supports_vision"] == 1
+    assert kept["context_window"] == 32000
+    # The identity row exists even for a model whose provider never answered.
+    fresh_db.batch_sync_registry(
+        [{"id": "P::new", "provider": "P", "model_id": "new", "name": "New"}], providers,
+    )
+    assert fresh_db.load_all_model_info()["P::new"]["display_name"] == "New"
+
+
+# ── Numeric strictness: an out-of-range value is a path-named ValueError ───
+# ``_validate_number`` used to call ``math.isfinite`` first, which raises
+# ``OverflowError`` for an int outside float range. That escaped the watcher's
+# rejection tuple (one save consumed a restart) and, for durations, passed
+# validation into arithmetic (``history_cap`` division, retention cutoff) that
+# failed forever on every cleanup cycle.
+
+_OVERFLOW_APP_FIELDS = [
+    ("testing.timeout", {"testing": {"timeout": 10**400}}),
+    ("testing.initial_delay", {"testing": {"initial_delay": 10**400}}),
+    ("testing.benchmark.interval", {"testing": {"benchmark": {"interval": 10**400}}}),
+    ("testing.health_check.interval", {"testing": {"health_check": {"interval": 10**400}}}),
+    ("metrics.uptime_window", {"metrics": {"uptime_window": 10**400}}),
+    ("metrics.retention_days", {"metrics": {"retention_days": 10**400}}),
+    ("metrics.cleanup_interval", {"metrics": {"cleanup_interval": 10**400}}),
+    ("metrics.history_query_limit", {"metrics": {"history_query_limit": 10**400}}),
+    ("metrics.recent_history", {"metrics": {"recent_history": 10**400}}),
+    ("notifications.webhook_timeout", {"notifications": {"webhook_timeout": 10**400}}),
+    ("websocket.send_timeout_seconds", {"websocket": {"send_timeout_seconds": 10**400}}),
+    ("auto_archive.offline_duration", {"auto_archive": {"offline_duration": 10**400}}),
+]
+
+
+@pytest.mark.parametrize(("path", "patch"), _OVERFLOW_APP_FIELDS)
+def test_an_unbounded_duration_or_count_is_rejected_with_its_path(path, patch):
+    """Every value that reaches schedule arithmetic fails as ValueError, naming it."""
+    with pytest.raises(ValueError, match=re.escape(path)) as excinfo:
+        config_validation.validate_app_config(_patched(_app_doc(), patch))
+    assert "must be" in str(excinfo.value)
+
+
+def test_a_duration_above_the_bound_is_rejected_without_overflow():
+    """A finite but 100-year+ window is a policy bound, not just an overflow guard."""
+    with pytest.raises(ValueError, match=re.escape("metrics.uptime_window")):
+        config_validation.validate_app_config(
+            _patched(_app_doc(), {"metrics": {"uptime_window": 10**10}}))
+
+
+@pytest.mark.parametrize("key", config_validation.MODEL_METADATA_COUNT_KEYS)
+def test_model_metadata_counts_use_the_consumer_upper_bound(key):
+    """``context_window: 10**30`` dies at load, before SQLite overflows."""
+    with pytest.raises(
+        ValueError, match=re.escape(f"models.yaml: providers[0].models[0].{key}"),
+    ):
+        config_validation.validate_models_config(_with_model_metadata(key, 10**30))
+
+    _low, high = config_validation._metadata_numeric_bounds(key)
+    config_validation.validate_models_config(_with_model_metadata(key, high))
+    with pytest.raises(ValueError, match=re.escape(f".{key} must be <=")):
+        config_validation.validate_models_config(_with_model_metadata(key, high + 1))
+
+
+@pytest.mark.parametrize("key", config_validation.MODEL_METADATA_PRICE_KEYS)
+def test_model_metadata_prices_use_the_consumer_upper_bound(key):
+    with pytest.raises(
+        ValueError, match=re.escape(f"models.yaml: providers[0].models[0].{key}"),
+    ):
+        config_validation.validate_models_config(_with_model_metadata(key, 10**30))
+
+    _low, high = config_validation._metadata_numeric_bounds(key)
+    config_validation.validate_models_config(_with_model_metadata(key, high))
+    with pytest.raises(ValueError, match=re.escape(f".{key} must be <=")):
+        config_validation.validate_models_config(_with_model_metadata(key, high + 1))
+
+
+def test_model_metadata_numeric_vocabulary_is_the_consumer_owner():
+    """Every count/price override has a bound in the consumer's numeric table."""
+    from backend import model_info
+
+    keys = set(config_validation.MODEL_METADATA_COUNT_KEYS)
+    keys |= set(config_validation.MODEL_METADATA_PRICE_KEYS)
+    assert keys <= set(model_info._CANONICAL_NUMERIC_BOUNDS)
+
+
+def test_a_huge_parsed_duration_is_rejected_before_history_cap_divides():
+    """The second overflow route from the recheck: a huge duration string."""
+    with pytest.raises(ValueError, match=re.escape("metrics.recent_history")):
+        config_validation.validate_app_config(
+            _patched(_app_doc(), {"metrics": {"recent_history": "9" * 400 + "d"}}))
+
+
+# ── Webhook headers: the same string-to-string rule as provider headers ────
+
+
+@pytest.mark.parametrize("headers", ["X-Test: 1", ["X-Test", "1"]])
+def test_webhook_headers_reject_a_non_mapping(headers):
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [
+        {"url": "https://example.invalid/hook", "headers": headers},
+    ]
+    with pytest.raises(
+        ValueError, match=re.escape("notifications.webhooks[0].headers must be a mapping"),
+    ):
+        config_validation.validate_app_config(doc)
+
+
+@pytest.mark.parametrize("value", [1, True, None, ["a"], {"a": "b"}])
+def test_webhook_headers_reject_non_string_values(value):
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [
+        {"url": "https://example.invalid/hook", "headers": {"X-Test": value}},
+    ]
+    with pytest.raises(
+        ValueError,
+        match=re.escape("notifications.webhooks[0].headers.X-Test must be a string"),
+    ):
+        config_validation.validate_app_config(doc)
+
+
+def test_webhook_headers_reject_a_non_string_name():
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [
+        {"url": "https://example.invalid/hook", "headers": {1: "one"}},
+    ]
+    with pytest.raises(
+        ValueError,
+        match=re.escape("notifications.webhooks[0].headers header name must be a string"),
+    ):
+        config_validation.validate_app_config(doc)
+
+
+@pytest.mark.parametrize("name", ["", "   "])
+def test_webhook_headers_reject_a_blank_name(name):
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [
+        {"url": "https://example.invalid/hook", "headers": {name: "x"}},
+    ]
+    with pytest.raises(
+        ValueError,
+        match=re.escape("notifications.webhooks[0].headers header names must not be blank"),
+    ):
+        config_validation.validate_app_config(doc)
+
+
+def test_webhook_headers_accept_a_string_mapping():
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [{
+        "url": "https://example.invalid/hook",
+        "headers": {"X-Team": "infra", "Authorization": ""},
+    }]
+    config_validation.validate_app_config(doc)
+
+
+# ── Header wire grammar: httpx/h11 refuses these before sending ────────────
+#
+# Provider ``headers`` (models.yaml) and ``notifications.webhooks[i].headers``
+# (app.yaml) share one predicate. A name that is not an HTTP token or a value
+# with CR/LF, NUL or another control character, non-ASCII text, or edge
+# whitespace raises inside httpx before the request exists: the provider test
+# fails and a webhook notification is silently lost. An interior HTAB is legal
+# on the wire (h11 sends it) and is accepted.
+
+_HEADER_REJECTS = [
+    ("space in name", {"X Test": "1"}, "header name"),
+    ("colon in name", {"X:Test": "1"}, "header name"),
+    ("non-ascii name", {"X-Héader": "1"}, "header name"),
+    ("cr in value", {"X-Test": "a\rb"}, "must not contain CR or LF"),
+    ("lf in value", {"X-Test": "a\nb"}, "must not contain CR or LF"),
+    ("crlf injection", {"X-Test": "a\r\nX-Evil: 1"}, "must not contain CR or LF"),
+    ("non-ascii value", {"X-Test": "hé"}, "printable ASCII"),
+    ("nul in value", {"X-Test": "a\x00b"}, "printable ASCII"),
+    ("leading space", {"X-Test": " v"}, "leading or trailing whitespace"),
+    ("trailing space", {"X-Test": "v "}, "leading or trailing whitespace"),
+    ("leading tab", {"X-Test": "\tv"}, "leading or trailing whitespace"),
+    ("trailing tab", {"X-Test": "v\t"}, "leading or trailing whitespace"),
+]
+
+_HEADER_ACCEPTS = [
+    ("token name", {"X-Test": "1"}),
+    ("full token punctuation", {"!#$%&'*+-.^_`|~0-9AZaz": "v"}),
+    ("empty value", {"X-Test": ""}),
+    ("printable punctuation value", {"X-Test": "a/b;c,d=e (f)"}),
+    ("interior tab", {"X-Test": "a\tb"}),
+]
+
+
+@pytest.mark.parametrize("label,headers,rule", _HEADER_REJECTS)
+def test_provider_headers_must_be_sendable(label, headers, rule):
+    doc = copy.deepcopy(_models_doc("P"))
+    doc["providers"][0]["headers"] = headers
+    with pytest.raises(
+        ValueError, match=re.escape("models.yaml: models.providers[0].headers"),
+    ) as excinfo:
+        config_validation.validate_models_config(doc)
+    assert rule in str(excinfo.value), str(excinfo.value)
+
+
+@pytest.mark.parametrize("label,headers,rule", _HEADER_REJECTS)
+def test_webhook_headers_must_be_sendable(label, headers, rule):
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [
+        {"url": "https://example.invalid/hook", "headers": headers},
+    ]
+    with pytest.raises(
+        ValueError, match=re.escape("app.yaml: notifications.webhooks[0].headers"),
+    ) as excinfo:
+        config_validation.validate_app_config(doc)
+    assert rule in str(excinfo.value), str(excinfo.value)
+
+
+@pytest.mark.parametrize("label,headers", _HEADER_ACCEPTS)
+def test_both_header_call_sites_accept_sendable_values(label, headers):
+    doc = copy.deepcopy(_models_doc("P"))
+    doc["providers"][0]["headers"] = headers
+    config_validation.validate_models_config(doc)
+
+    app = _app_doc()
+    app["notifications"]["webhooks"] = [
+        {"url": "https://example.invalid/hook", "headers": headers},
+    ]
+    config_validation.validate_app_config(app)
+# ── In-memory history cap: validated against a ceiling, never clamped ───────
+# ``metrics.recent_history`` had three unbounded inputs (the duration, the
+# health interval and the benchmark interval), so a legal document could ask for
+# 41k records/model (2d at a 5s health interval, ~819 MB traced at 64 models).
+# A runtime ``min(computed, ceiling)`` is not the fix: it shortened the list
+# while uptime and range eligibility still read the configured duration
+# (measured 52% -> 100% uptime, and the 24h chart pill disappeared). The
+# ceiling is therefore a validation bound on the computed record count.
+
+
+def _patched(doc: dict, patch: dict) -> dict:
+    """Deep-merge ``patch`` into ``doc`` (nested sections included)."""
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(doc.get(key), dict):
+            _patched(doc[key], value)
+        else:
+            doc[key] = value
+    return doc
+
+
+@contextlib.contextmanager
+def _reloading_app(patch: dict, path: Path):
+    """Reload the real loader from a patched template copy, then restore it."""
+    original = os.environ["MW_APP_YAML"]
+    path.write_text(yaml.safe_dump(_patched(_app_doc(), patch)), encoding="utf-8")
+    os.environ["MW_APP_YAML"] = str(path)
+    try:
+        yield config.reload_config()
+    finally:
+        os.environ["MW_APP_YAML"] = original
+        config.reload_config()
+
+
+def test_shipped_history_cap_needs_720_records_and_fits():
+    from backend.state import history_cap
+
+    cfg = _app_doc()
+    config_validation.validate_app_config(cfg)
+    metrics, health = cfg["metrics"], cfg["testing"]["health_check"]
+    assert history_cap(config_validation.parse_duration(metrics["recent_history"]),
+                       health["interval"], cfg["testing"]["benchmark"]["interval"],
+                       health["enabled"]) == 720
+    assert metrics["recent_history_max_records"] >= 720
+
+
+@pytest.mark.parametrize(("patch", "cap"), [
+    ({"metrics": {"recent_history": "1mo"}}, 10800),
+    ({"testing": {"health_check": {"interval": 15}}}, 13852),
+    ({"testing": {"health_check": {"interval": 5}}}, 41500),
+])
+def test_a_computed_cap_above_the_ceiling_is_rejected(patch, cap):
+    """The shipped 1mo example and a faster health interval are rejected."""
+    with pytest.raises(ValueError) as excinfo:
+        config_validation.validate_app_config(_patched(_app_doc(), patch))
+    message = str(excinfo.value)
+    assert "recent_history_max_records" in message
+    assert f"needs {cap} in-memory records per model" in message, message
+    assert "MB/model" in message
+
+
+def test_a_ceiling_below_the_uptime_window_is_rejected():
+    """The uptime contract is part of the same ceiling (see the validator)."""
+    with pytest.raises(ValueError, match=r"recent_history_max_records"):
+        config_validation.validate_app_config(
+            _patched(_app_doc(), {"metrics": {"recent_history_max_records": 100}}))
+
+
+def test_seven_days_at_the_default_intervals_is_accepted():
+    doc = _patched(_app_doc(), {"metrics": {"recent_history": "7d"},
+                                "testing": {"benchmark": {"interval": 14400}}})
+    config_validation.validate_app_config(doc)
+
+
+@pytest.mark.parametrize(("recent", "health_interval", "bench_interval"),
+                         [("2d", 300, 14400), ("2d", 300, 7200),
+                          ("7d", 300, 14400), ("1d", 60, 7200)])
+def test_every_accepted_history_config_fits_the_ceiling(
+        fresh_db, tmp_path, recent, health_interval, bench_interval):
+    from backend import db as db_module
+    from backend import state as st
+
+    patch = {"metrics": {"recent_history": recent},
+             "testing": {"health_check": {"interval": health_interval},
+                         "benchmark": {"interval": bench_interval}}}
+    path = tmp_path / f"app-{recent}-{health_interval}-{bench_interval}.yaml"
+    with _reloading_app(patch, path):
+        cap = db_module._effective_history_cap()
+        # The ceiling is document-owned (the runtime c namespace has no copy).
+        assert cap <= st.app_cfg["metrics"]["recent_history_max_records"]
+        # One formula owner: the db wrapper is exactly state.history_cap(c.*).
+        assert cap == st.history_cap(st.c.recent_history_seconds, st.c.health_interval,
+                                     st.c.benchmark_interval, st.c.health_enabled)
+
+
+def test_a_cap_changing_reload_trims_loaded_entries(fresh_db, tmp_path):
+    """A faster health interval lowers the cap without changing the window."""
+    from backend import state as st
+    from backend.metrics import make_cache_entry
+
+    # A registered key survives the reload's removed-model cache sweep.
+    key = st.model_registry[0]["id"]
+    base = {"metrics": {"recent_history": "1h"},
+            "testing": {"health_check": {"interval": 300}}}
+    saved_entry = st.model_cache.get(key)
+    try:
+        with _reloading_app(base, tmp_path / "app-cap-a.yaml"):
+            entry = make_cache_entry(status="online")
+            entry["recent_history"] = [{"ts_epoch": time.time()} for _ in range(12)]
+            st.model_cache[key] = entry
+            assert len(st.model_cache[key]["recent_history"]) == 12
+            lowered = {"metrics": {"recent_history": "1h"},
+                       "testing": {"health_check": {"interval": 1200}}}
+            with _reloading_app(lowered, tmp_path / "app-cap-b.yaml"):
+                assert len(st.model_cache[key]["recent_history"]) == 4
+    finally:
+        if saved_entry is None:
+            st.model_cache.pop(key, None)
+        else:
+            st.model_cache[key] = saved_entry
+
+
+# ── app.static_url_prefix: one canonical mount path ─────────────────────────
+#
+# The value is a FastAPI route prefix and a StaticFiles mount registered at
+# import time. The validator used to accept "", "/", "/api", "/frontend/",
+# "frontend" and "../frontend": the first four serve a 404 (or unstyle the
+# page), the last two abort import inside Starlette with
+# ``AssertionError: Routed paths must start with '/'`` instead of a config
+# error. It also accepted "//frontend", "/frontend?x=1", "/front%65nd" and
+# "/frontend#x", which Starlette mounts without complaint: the app boots,
+# /livez answers 200, and every dashboard asset 404s (a release the updater
+# would record as healthy). The accepted shape is exactly a path, and the
+# rejected value is named.
+
+BAD_STATIC_PREFIXES = [
+    ("", "non-empty string"),
+    ("/", "must not end with '/'"),
+    ("/frontend/", "must not end with '/'"),
+    ("/api", "reserved top-level path /api"),
+    ("/api/v1", "reserved top-level path /api"),
+    ("/ws", "reserved top-level path /ws"),
+    ("/livez", "reserved top-level path /livez"),
+    ("/health", "reserved top-level path /health"),
+    ("/sw.js", "reserved top-level path /sw.js"),
+    ("frontend", "must start with '/'"),
+    ("../frontend", "must start with '/'"),
+    (" /frontend", "must start with '/'"),
+    ("//frontend", "must not contain '//'"),
+    ("/a//b", "must not contain '//'"),
+    ("/frontend?x=1", "[A-Za-z0-9._~-] segments"),
+    ("/frontend#x", "[A-Za-z0-9._~-] segments"),
+    ("/front%65nd", "[A-Za-z0-9._~-] segments"),
+    ("/frontend.js?v=1", "[A-Za-z0-9._~-] segments"),
+    ("/a/../b", "must not contain '.' or '..' path segments"),
+    ("/./x", "must not contain '.' or '..' path segments"),
+    ("/..", "must not contain '.' or '..' path segments"),
+    ("/x y", "whitespace or control characters"),
+    ("/x\ty", "whitespace or control characters"),
+    ("/x\u200b", "whitespace or control characters"),
+    (7, "non-empty string"),
+    (None, "non-empty string"),
+]
+
+
+@pytest.mark.parametrize(("prefix", "rule"), BAD_STATIC_PREFIXES)
+def test_static_url_prefix_shape_is_rejected(prefix, rule):
+    doc = _app_doc()
+    doc["app"]["static_url_prefix"] = prefix
+    with pytest.raises(ValueError) as excinfo:
+        config_validation.validate_app_config(doc)
+    message = str(excinfo.value)
+    assert rule in message, message
+    assert "app.static_url_prefix" in message, message
+    assert repr(prefix) in message, message
+
+
+@pytest.mark.parametrize("prefix", ["/frontend", "/static", "/assets/v2"])
+def test_static_url_prefix_accepts_canonical_mount_paths(prefix):
+    doc = _app_doc()
+    doc["app"]["static_url_prefix"] = prefix
+    config_validation.validate_app_config(doc)
+
+
+def test_a_bad_static_prefix_hot_reload_is_refused_before_any_mutation(tmp_path):
+    """Validation runs before mutation, so the live prefix and config survive."""
+    from backend import state as st
+
+    config.reload_config()
+    before_app = copy.deepcopy(st.app_cfg)
+    before_c = copy.deepcopy(st.c.__dict__)
+
+    with (
+        pytest.raises(ValueError, match=r"app\.static_url_prefix"),
+        _reloading_app({"app": {"static_url_prefix": "/frontend/"}},
+                       tmp_path / "app-bad-prefix.yaml"),
+    ):
+        pytest.fail("a trailing-slash prefix must not load")
+
+    assert st.app_cfg == before_app
+    assert st.c.__dict__ == before_c
+    assert st.c.static_url_prefix == before_c["static_url_prefix"]
+
+
+# ── Round 12: time-range identity and webhook URL shape ─────────────────────
+#
+# Two shapes loaded and then broke the consumer. Duplicate ``time_ranges``
+# entries: the frontend marks every pill whose ``key`` matches the selected
+# range ``active`` (``modal-ranges._rangePillsHTML``) and resolves clicks with
+# ``querySelector``, so two entries for one key render two active pills and a
+# saved range is ambiguous. Webhook ``url`` values were only checked for being
+# a non-empty string, so a relative path, ``ftp://``, or a ``htps://`` typo
+# loaded fine and then failed at send time with one warning while the event was
+# lost.
+
+_TIME_RANGE_DEFAULT_FLAGS = {
+    "default_chart": True,
+    "default_chart_mobile": True,
+    "default_history": True,
+    "default_history_mobile": True,
+}
+
+
+def _doc_with_ranges(*entries):
+    """``app.yaml`` whose ``time_ranges`` are ``entries``, flags on the first.
+
+    Every ``default_*`` slot is owned by the first entry so a caller that
+    breaks one list rule cannot fail the unrelated flag rule first.
+    """
+    doc = _app_doc()
+    ranges = [copy.deepcopy(entry) for entry in entries]
+    ranges[0].update(_TIME_RANGE_DEFAULT_FLAGS)
+    doc["time_ranges"] = ranges
+    return doc
+
+
+@pytest.mark.parametrize("field", ["key", "label"])
+def test_duplicate_time_range_identity_is_rejected(field):
+    first = {"key": "4h", "label": "4h"}
+    middle = {"key": "8h", "label": "8h"}
+    duplicate = {"key": "12h", "label": "12h"}
+    duplicate[field] = first[field]
+    doc = _doc_with_ranges(first, middle, duplicate)
+    with pytest.raises(ValueError) as excinfo:
+        config_validation.validate_app_config(doc)
+    message = str(excinfo.value)
+    assert f"time_ranges[2].{field}" in message, message
+    assert f"time_ranges[0].{field}" in message, message
+    assert repr(first[field]) in message, message
+
+
+def test_time_range_identity_is_case_sensitive_and_untrimmed():
+    """The document is used verbatim, so only an exact repeat is a duplicate."""
+    doc = _doc_with_ranges(
+        {"key": "4h", "label": "4h"},
+        {"key": "4H", "label": "4H"},
+        {"key": "8h", "label": "4h "},
+        {"key": "12h", "label": "4h."},
+    )
+    config_validation.validate_app_config(doc)
+
+
+def test_duplicate_max_range_keeps_the_existing_message():
+    """The one-``max`` rule still reports first: duplicates are equal there."""
+    doc = _doc_with_ranges(
+        {"key": "max", "label": "All"},
+        {"key": "max", "label": "All"},
+    )
+    with pytest.raises(ValueError, match=r"only one 'max' entry"):
+        config_validation.validate_app_config(doc)
+
+
+def test_shipped_example_time_ranges_are_unique():
+    doc = _app_doc()
+    config_validation.validate_app_config(doc)
+    keys = [entry["key"] for entry in doc["time_ranges"]]
+    labels = [entry["label"] for entry in doc["time_ranges"]]
+    assert len(keys) == len(set(keys))
+    assert len(labels) == len(set(labels))
+
+
+BAD_WEBHOOK_URLS = [
+    ("ftp://hooks.example/x", "http or https"),
+    ("/hook", "http or https"),
+    ("htps://hooks.example/x", "http or https"),
+    ("hooks.example/x", "http or https"),
+    ("https://", "must name a host"),
+    ("https://user:pass@hooks.example/x", "credentials"),
+    ("https://user@hooks.example/x", "credentials"),
+    ("https://hooks.example/a b", "whitespace or control characters"),
+    ("https://hooks.example/a\tb", "whitespace or control characters"),
+    ("https://hooks.example:abc/x", "port in 1-65535"),
+    ("https://hooks.example:99999/x", "port in 1-65535"),
+    # Host spellings ``urlsplit``/``idna`` let through: httpx raises
+    # ``InvalidURL`` at request construction, or the resolver fails, before a
+    # byte leaves, and ``send_webhook()`` drops the event behind one warning.
+    ("https://ho\ud800st/x", "valid DNS host"),
+    ("https://ho%6fks.example/x", "valid DNS host"),
+    ("https://host\\evil/x", "valid DNS host"),
+    ("https://ho|st/x", "valid DNS host"),
+    ("https://ho{st}/x", "valid DNS host"),
+    ("https://<>/x", "valid DNS host"),
+    # Port 0 is not an error to httpx: it is falsy, so the connection targets
+    # the scheme's default port while the Host header still carries ``:0``.
+    ("https://hooks.example:0/x", "port in 1-65535"),
+    ("https://hooks.example:/x", "empty port"),
+    ("https://hooks.example./x", "without a trailing dot"),
+    ("https://bücher.example./x", "without a trailing dot"),
+    ("https://1.2.3.4./x", "without a trailing dot"),
+    ("https://999.1.1.1/x", "dotted IPv4 address"),
+    ("https://1.2.3.4.5/x", "dotted IPv4 address"),
+    ("https://" + "a" * 64 + ".example/x", "valid DNS host"),
+    ("https://" + "a." * 130 + "example/x", "valid DNS host"),
+]
+
+
+@pytest.mark.parametrize(("url", "rule"), BAD_WEBHOOK_URLS)
+def test_webhook_url_must_be_an_absolute_http_target(url, rule):
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [{"name": "Broken", "url": url}]
+    with pytest.raises(ValueError) as excinfo:
+        config_validation.validate_app_config(doc)
+    message = str(excinfo.value)
+    assert rule in message, message
+    assert "notifications.webhooks[0].url" in message, message
+
+
+@pytest.mark.parametrize(("url", "rule"), [
+    ("https://alice:s3cr3t@hooks.example/x", "credentials"),
+    # Credentials are reported first, so userinfo cannot reach the port rule's
+    # message either.
+    ("https://alice:s3cr3t@hooks.example:99999/x", "credentials"),
+    ("https://hooks.example:99999/a-secret-path", "port in 1-65535"),
+    # A host failure prints the (ASCII) host at most: the path/query, which is
+    # the bearer capability, never reaches the message.
+    ("https://ho%6fks.example/a-secret-path", "valid DNS host"),
+    ("https://ho\ud800st/a-secret-path", "valid DNS host"),
+])
+def test_webhook_url_error_never_echoes_the_value(url, rule):
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [{"name": "Broken", "url": url}]
+    with pytest.raises(ValueError) as excinfo:
+        config_validation.validate_app_config(doc)
+    message = str(excinfo.value)
+    assert "notifications.webhooks[0].url" in message, message
+    assert rule in message, message
+    assert "s3cr3t" not in message, message
+    assert "alice" not in message, message
+    assert "a-secret-path" not in message, message
+    assert "\ud800" not in message, message
+
+
+@pytest.mark.parametrize("url", [
+    "https://hooks.example/x",
+    "http://localhost:9000/hook",
+    "https://hooks.example:8443/x",
+    "HTTPS://hooks.example/x",          # scheme is case-insensitive
+    "https://hooks.example/api/hook?token=abc",
+    # The shipped app.yaml.example's commented webhook shape (a Slack/Discord
+    # style path, which the validator never prints).
+    "https://discord.com/api/webhooks/122/abc",
+    "https://hooks.example:65535/x",    # the highest representable port
+    "https://hooks.example:1/x",        # and the lowest
+    # A Unicode IDN domain is accepted through its ASCII (punycode) form, which
+    # is what the resolver and TLS SNI see; httpx builds the same request URL.
+    "https://bücher.example/x",
+    "https://例え.テスト/hook",
+    # IP literals: a dotted IPv4 and a bracketed IPv6 (the only legal spelling
+    # of a colon-bearing host).
+    "https://127.0.0.1:65535/x",
+    "https://[::1]:9000/x",
+    "https://[2001:db8::1]/x",
+])
+def test_webhook_url_accepts_absolute_http_targets(url):
+    import httpx
+
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [{"name": "OK", "url": url}]
+    config_validation.validate_app_config(doc)
+    # Every accepted value must survive request construction, which is where
+    # the lone-surrogate host used to raise ``InvalidURL`` after load.
+    assert httpx.Request("POST", url).url.host
+
+
+def test_webhook_url_idn_is_validated_in_its_ascii_form():
+    """An IDN label is checked after IDNA encoding, not before."""
+    doc = _app_doc()
+    doc["notifications"]["webhooks"] = [{"name": "OK", "url": "https://bücher.example/x"}]
+    config_validation.validate_app_config(doc)
+    assert "bücher.example".encode("idna").decode("ascii") == "xn--bcher-kva.example"
+    # A Unicode label that IDNA cannot encode is refused, not passed to httpx.
+    doc["notifications"]["webhooks"][0]["url"] = "https://ho\ud800st/x"
+    with pytest.raises(ValueError, match="valid DNS host"):
+        config_validation.validate_app_config(doc)
+
+
+def test_the_host_httpx_could_not_build_is_never_accepted_by_the_loader(tmp_path):
+    """The exact value that used to load and then raise ``InvalidURL`` at send.
+
+    ``send_webhook()`` catches that exception, logs one warning, and drops the
+    notification (fire-and-forget, no retry), so the document must be refused
+    at load instead of losing every event for that channel.
+    """
+    with (
+        pytest.raises(ValueError, match=r"notifications\.webhooks\[0\]\.url"),
+        _reloading_app(
+            {"notifications": {"webhooks": [{"name": "T", "url": "https://ho\ud800st/x"}]}},
+            tmp_path / "app.yaml",
+        ),
+    ):
+        pytest.fail("a host httpx cannot build must be refused at load")

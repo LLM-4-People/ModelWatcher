@@ -9,6 +9,7 @@ import logging
 import sys
 import threading
 import traceback
+import zlib
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,9 +61,20 @@ class _ScrubExceptionUrls(logging.Filter):
                 # security imports state, so this dependency stays lazy.
                 from backend.security import MAX_ERROR_TRACE_LEN, scrub_urls
                 raw = "".join(traceback.format_exception(*record.exc_info))
+                # Split on the record boundary only. str.splitlines() also
+                # breaks on U+2028/U+2029, vertical tab, form feed, NEL, and
+                # carriage return, so a provider string carrying one of those
+                # became a real newline here, after which single_line could no
+                # longer keep the record on one line - a forged log line.
+                lines = raw.split("\n")
+                if lines and lines[-1] == "":
+                    # format_exception ends with one LF; drop the same trailing
+                    # empty element splitlines() removed, so normal tracebacks
+                    # keep their exact shipped shape.
+                    lines.pop()
                 record.exc_text = "\n".join(
                     scrub_urls(line, MAX_ERROR_TRACE_LEN)
-                    for line in raw.splitlines()
+                    for line in lines
                 )
             except Exception:
                 # A logging filter must never break the caller, and an
@@ -75,7 +87,7 @@ class _ScrubExceptionUrls(logging.Filter):
 log.addFilter(_ScrubExceptionUrls())
 
 
-def log_error(msg: str, exc: BaseException | None | Literal[False] = None):
+def log_error(msg: str, exc: BaseException | Literal[False] | None = None):
     """Log an error with optional exception. Use in every except block instead of bare pass.
 
     When ``exc`` is ``None``, automatically captures the current exception via
@@ -305,6 +317,12 @@ def get_http_client() -> httpx.AsyncClient:
     _http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(30.0, connect=float(c.http_connect_timeout)),
         limits=httpx.Limits(max_connections=c.http_pool_max, max_keepalive_connections=0),
+        # Offer exactly the codings ``iter_decoded_pieces`` can decode. httpx's
+        # default also advertises ``br``/``zstd`` when those optional packages
+        # happen to be installed; the deployment lockfile has neither, and a
+        # response in a coding this process cannot decode is refused, so asking
+        # for it would only create a failure the provider did not cause.
+        headers={"Accept-Encoding": ADVERTISED_CONTENT_ENCODINGS},
     )
     return _http_client
 
@@ -470,6 +488,131 @@ class BodyTooLargeError(ValueError):
     """An HTTP response body exceeded the caller's byte cap."""
 
 
+# ── Bounded response decoding ───────────────────────────────────────────────
+
+# Largest decoded piece ``iter_decoded_pieces`` hands a caller that asks for
+# "any reasonable" granularity (metadata bodies, favicon/HTML fetches). SSE
+# passes its own smaller bound, so the peak follows the configured caps rather
+# than a wire read.
+BODY_PIECE_CAP = 64 * 1024
+
+# The codings this process can decode incrementally with the standard library.
+# The deployment lockfile installs neither brotli nor zstandard, so these are
+# exactly what ``get_http_client`` advertises. Anything else is refused at the
+# boundary instead of being yielded as if it were identity.
+_DECODABLE_CODINGS = frozenset(("identity", "gzip", "x-gzip", "deflate"))
+_CODING_ALIASES = {"x-gzip": "gzip"}
+# One owner for the header value: whatever the decoder accepts, the client asks
+# for, minus identity/the gzip alias spelling.
+ADVERTISED_CONTENT_ENCODINGS = ", ".join(
+    sorted(_CODING_ALIASES.get(c, c) for c in _DECODABLE_CODINGS
+           if c not in ("identity", "x-gzip"))
+)
+
+
+def _content_coding(resp) -> str:
+    """Return the response's single non-identity coding.
+
+    Raises ``httpx.DecodingError`` for an unsupported coding or a chain of
+    codings. Yielding the raw bytes of an unknown coding as if they were
+    identity is worse than failing: it parses compressed bytes as text and
+    publishes a misleading provider error.
+    """
+    headers = getattr(resp, "headers", None) or {}
+    raw = headers.get("content-encoding") or ""
+    codings = []
+    for token in raw.split(","):
+        token = token.strip().lower()
+        if not token or token == "identity":
+            continue
+        if token not in _DECODABLE_CODINGS:
+            raise httpx.DecodingError("unsupported content-encoding")
+        codings.append(_CODING_ALIASES.get(token, token))
+    if len(codings) > 1:
+        # Decoding a chain needs one bounded inflater per stage. Refusing is
+        # safer than materialising an unbounded intermediate.
+        raise httpx.DecodingError("unsupported content-encoding chain")
+    return codings[0] if codings else "identity"
+
+
+def _incremental_decoder(coding: str):
+    """One zlib decoder for a supported coding (gzip is a zlib window)."""
+    if coding == "gzip":
+        return zlib.decompressobj(16 + zlib.MAX_WBITS)
+    return zlib.decompressobj(zlib.MAX_WBITS)
+
+
+async def iter_decoded_pieces(resp, piece_cap: int):
+    """Yield decoded response bytes in pieces of at most ``piece_cap``.
+
+    ``httpx.Response.aiter_bytes`` decodes a complete wire read first and only
+    then slices it, so one 64 KiB gzip read can allocate its whole expansion
+    (up to ~64 MiB) before any caller byte budget is charged. This helper
+    inflates incrementally with an output cap per call and drains
+    ``unconsumed_tail``, so a caller can charge each piece before the next one
+    is allocated. It handles identity, gzip, and deflate; an unsupported coding
+    (or a coding chain) raises ``httpx.DecodingError`` rather than yielding
+    bytes it cannot decode.
+
+    A response that already holds ``_content`` was decoded by httpx when it was
+    read, so it is sliced directly. A response object without ``aiter_raw``
+    (test doubles) is assumed to yield decoded bytes.
+    """
+    if piece_cap < 1:
+        raise ValueError("piece_cap must be >= 1")
+    buffered = getattr(resp, "_content", None)
+    if buffered is not None:
+        for i in range(0, len(buffered), piece_cap):
+            yield buffered[i:i + piece_cap]
+        return
+    raw_iter = getattr(resp, "aiter_raw", None)
+    if raw_iter is None:
+        async for chunk in resp.aiter_bytes():
+            for i in range(0, len(chunk), piece_cap):
+                yield chunk[i:i + piece_cap]
+        return
+    coding = _content_coding(resp)
+    if coding == "identity":
+        async for raw in raw_iter():
+            for i in range(0, len(raw), piece_cap):
+                yield raw[i:i + piece_cap]
+        return
+    decoder = _incremental_decoder(coding)
+    first = True
+    async for raw in raw_iter():
+        if not raw:
+            continue
+        data = raw
+        while data:
+            try:
+                out = decoder.decompress(data, piece_cap)
+            except zlib.error as exc:
+                if coding == "deflate" and first:
+                    # HTTP "deflate" is zlib-wrapped in the RFC, but some
+                    # servers send a raw RFC 1951 stream.
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    try:
+                        out = decoder.decompress(data, piece_cap)
+                    except zlib.error as raw_exc:
+                        raise httpx.DecodingError(
+                            "malformed compressed body") from raw_exc
+                else:
+                    raise httpx.DecodingError(
+                        "malformed compressed body") from exc
+            first = False
+            if out:
+                yield out
+            tail = decoder.unconsumed_tail
+            if tail and not out and len(tail) == len(data):
+                # zlib consumed no input and produced no output: a corrupt
+                # stream must fail instead of spinning here.
+                raise httpx.DecodingError("malformed compressed body")
+            data = tail
+    tail = decoder.flush()
+    for i in range(0, len(tail), piece_cap):
+        yield tail[i:i + piece_cap]
+
+
 async def read_capped_body(resp, limit: int, *, truncate: bool = False) -> bytes:
     """Read a streaming response body, refusing or truncating at ``limit``.
 
@@ -478,10 +621,15 @@ async def read_capped_body(resp, limit: int, *, truncate: bool = False) -> bytes
     ``resp.json()``. ``truncate=True`` is the bounded-text mode: iteration stops
     at the cap and at most ``limit`` bytes are returned. The caller owns closing
     the response; stopping early leaves the rest of the body unread.
+
+    Decoding is incremental (``iter_decoded_pieces``): a compressed body cannot
+    allocate its expansion before the cap is checked, so the cap bounds the peak
+    as well as the retained bytes.
     """
     chunks: list[bytes] = []
     total = 0
-    async for chunk in resp.aiter_bytes():
+    piece_cap = max(1, min(limit, BODY_PIECE_CAP))
+    async for chunk in iter_decoded_pieces(resp, piece_cap):
         if not chunk:
             continue
         total += len(chunk)
@@ -599,9 +747,15 @@ def sanitize_prefs(prefs: dict) -> dict:
     return result
 
 
-def utc_now_iso() -> str:
-    """Current UTC time as ISO format string."""
-    return datetime.now(UTC).isoformat()
+def utc_now_iso(now: datetime | None = None) -> str:
+    """Current UTC time as an ISO format string (or ``now`` when supplied).
+
+    The one owner of the persisted ``test_results.timestamp`` spelling: the
+    writer stores ``utc_now_iso()`` and the cold store reconstructs a folded
+    row's text through the same formatter, so a chunk round-trips byte for
+    byte instead of re-implementing ``isoformat`` at the second call site.
+    """
+    return (now or datetime.now(UTC)).isoformat()
 
 
 def parse_instant(value: str) -> datetime:
@@ -661,6 +815,21 @@ def test_type_allows_status(test_type: str, status: str | None) -> bool:
     return status != "error" or test_type == TEST_HEALTH
 
 
+def history_cap(seconds: float, health_interval: float, benchmark_interval: float,
+                health_enabled: bool) -> int:
+    """In-memory recent-history cap per model: both intervals' entries, 1.2x buffer.
+
+    The one owner of the formula. ``db._effective_history_cap()`` passes the
+    live ``c.*`` values, and ``config_validation`` proves the configured
+    ``metrics.recent_history_max_records`` ceiling admits the computed cap
+    before a document is applied, so the accepted window stays truthful for
+    uptime and range eligibility instead of being silently clamped.
+    """
+    health_entries = seconds / max(health_interval, 1) if health_enabled else 0
+    bench_entries = seconds / max(benchmark_interval, 1)
+    return int((health_entries + bench_entries) * 1.2) or 1
+
+
 # ── Canonical label / view vocabularies - single source of truth ────────────
 # EVENT_LABELS/METRIC_LABELS are consumed by notifications.py and shipped to the
 # frontend via /api/config; CHART_VIEWS is the one owner of the chart-view keys
@@ -706,6 +875,16 @@ METRIC_LABELS = {
     "request_id": "Request ID",
 }
 
+# Status is a server-owned vocabulary: the server derives the key and writes it
+# into notification bodies, so the display words ship beside it. The frontend
+# adds presentation (dot, glyph, legend, filter membership), never a second word.
+STATUS_LABELS = {
+    "online": "Online",
+    "degraded": "Degraded",
+    "error": "Offline",
+    "unknown": "Not tested yet",
+}
+
 
 # ── Test concurrency guard ───────────────────────────────────────────────────
 
@@ -731,7 +910,7 @@ VALID_PUSH_SUFFIXES = (
     ".push.apple.com",
 )
 
-INTERNAL_KEYS = frozenset(("error_trace", "_ts_epoch", "id", "rn", "trends_json"))
+INTERNAL_KEYS = frozenset(("error_trace", "_ts_epoch", "id", "rn", "trends_json", "retryable"))
 
 MODEL_INFO_FIELDS = frozenset((
     "context_window", "output_context", "supports_vision", "supports_tools",
@@ -778,6 +957,29 @@ def strip_internal(record: dict) -> dict:
 
 _fp_ds_re = None
 
+# A tensor-parallel degree is a small topology dimension, not a measurement.
+# The ceiling is the parser's own rule: a provider-controlled fingerprint must
+# not mint an integer that SQLite and orjson refuse (which would break the probe
+# write and the live broadcast), so anything outside 1..4096 is omitted.
+_MAX_TENSOR_PARALLEL = 4096
+
+
+def _parse_tensor_parallel(digits: str | None) -> int | None:
+    """The tensor-parallel degree in a fingerprint, or None when implausible.
+
+    The length check runs before ``int()``: CPython refuses a decimal string
+    longer than its int-conversion limit (4300 digits by default) with
+    ``ValueError``, and this parser must never raise on provider text. Leading
+    zeros are the only long in-range spelling (``tp0002``), so they are trimmed
+    rather than rejected.
+    """
+    trimmed = (digits or "").lstrip("0")
+    if not trimmed or len(trimmed) > 4:
+        return None
+    n = int(trimmed)
+    return n if n <= _MAX_TENSOR_PARALLEL else None
+
+
 def parse_fingerprint(raw: str | None) -> dict:
     """Parse system_fingerprint into structured fields.
 
@@ -797,14 +999,16 @@ def parse_fingerprint(raw: str | None) -> dict:
         m = _re.match(r'^(.+?)(?:-tp(\d+))?(?:-ep)?-([a-f0-9]{7,40})$', rest)
         if m:
             r["engine_version"] = m.group(1)
-            if m.group(2):
-                r["tensor_parallel"] = int(m.group(2))
+            tp = _parse_tensor_parallel(m.group(2))
+            if tp is not None:
+                r["tensor_parallel"] = tp
         else:
             m2 = _re.match(r'^(.+?)(?:-tp(\d+))?(?:-ep)?$', rest)
             if m2:
                 r["engine_version"] = m2.group(1)
-                if m2.group(2):
-                    r["tensor_parallel"] = int(m2.group(2))
+                tp = _parse_tensor_parallel(m2.group(2))
+                if tp is not None:
+                    r["tensor_parallel"] = tp
             else:
                 r["engine_version"] = rest
     elif raw == "fp_ollama":

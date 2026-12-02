@@ -7,12 +7,9 @@ live history row placement, and the served document's same-origin/CSP policy.
 import html
 import json
 import re
-import subprocess
 
-import pytest
 from _frontend_harness import (
     _BROWSER_STUB,
-    _NODE,
     JS,
     ROOT,
     _read,
@@ -20,6 +17,7 @@ from _frontend_harness import (
     _run_plain_node,
     _write_history_harness,
     _write_ranges_harness,
+    run_node,
 )
 from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
 
@@ -114,8 +112,9 @@ def test_csp_trusts_only_the_origin():
 def test_modal_focus_trap_covers_open_date_range_popover(tmp_path):
     """Regression: Tab inside the day grid was yanked back into #modal.
 
-    The popover renders on <body>; a trap that only knows #modal makes every
-    control after the first day cell unreachable by keyboard.
+    The popover renders on <body> and is its own aria-modal dialog; the modal
+    panel is inert while it is open, so the trap scopes to the popover instead
+    of cycling through controls that cannot take focus.
     """
     utils = _read("utils.js")
     assert "export function trapTabIn(container, e, extraScopes = [])" in utils
@@ -124,7 +123,11 @@ def test_modal_focus_trap_covers_open_date_range_popover(tmp_path):
     assert "!container.contains(document.activeElement)" not in utils
 
     modal = _read("modal.js")
-    assert "trapTabIn(modal, e, isDatePickerOpen() ? [getDatePickerElement()] : [])" in modal
+    assert "if (isDatePickerOpen()) { trapTabIn(getDatePickerElement(), e); return; }" in modal
+    assert "trapTabIn(modal, e);" in modal
+    assert re.search(r"topModalDialog\(\)\s*!==", modal), (
+        "a higher aria-modal dialog still gets its focus pulled into the modal"
+    )
     ranges_imports = re.search(r"import \{([^}]*)\} from './modal-ranges.js'", modal, re.S).group(1)
     assert "trapTabIn" not in ranges_imports, "trapTabIn lives in utils.js, not modal-ranges.js"
     assert "trapTabIn" in re.search(r"import \{([^}]*)\} from './utils.js'", modal, re.S).group(1)
@@ -150,6 +153,148 @@ assert.equal(D._dateNavTarget(base, 'PageDown'), isoOf(new Date(2026, 3, 15)));
 assert.equal(D._dateNavTarget('2026-03-31', 'PageUp'), '2026-02-28', 'PageUp overflowed into March');
 console.log('nav ok');
 """)
+
+
+# The popover is a second modal dialog layered above #modal. Reparenting it into
+# the panel is not an option (overflow clip + backdrop-filter containing block),
+# so the panel goes inert for as long as the calendar owns the interaction.
+_POPOVER_HARNESS = r"""
+import assert from 'node:assert/strict';
+const focused = [];
+const docListeners = {};
+function mkNode(tag) {
+  const attrs = new Map();
+  const handlers = {};
+  const fakes = new Map();
+  const node = {
+    tagName: tag, className: '', innerHTML: '', textContent: '', style: {}, offsetHeight: 120,
+    hidden: false, children: [], parentNode: null, isConnected: true, offsetParent: {},
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    removeAttribute(k) { attrs.delete(k); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    appendChild(c) { node.children.push(c); c.parentNode = node; return c; },
+    addEventListener(type, fn) { handlers[type] = fn; },
+    removeEventListener() {},
+    querySelector(sel) {
+      if (['[data-cal-dir="-1"]', '[data-cal-dir="1"]', '.cal-grid', '.drp-apply', '.drp-clear'].includes(sel)) {
+        if (!fakes.has(sel)) {
+          const fake = { _click: null, _key: null, focus() {}, setAttribute() {},
+            addEventListener(type, fn) { if (type === 'click') fake._click = fn; else fake._key = fn; } };
+          fakes.set(sel, fake);
+        }
+        return fakes.get(sel);
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+    contains: () => false,
+    focus() { focused.push(node); },
+    getBoundingClientRect: () => ({ top: 100, left: 100, width: 120, height: 24, bottom: 124, right: 220 }),
+    getClientRects: () => [{ width: 1, height: 1 }],
+    remove() { node.removed = true; },
+    _fakes: fakes,
+  };
+  return node;
+}
+const body = mkNode('body');
+const panel = mkNode('div'); panel.id = 'modal-panel';
+const trigger = mkNode('button');
+trigger.closest = (sel) => (sel === '#modal-panel' ? panel : null);
+globalThis.document = {
+  body, documentElement: mkNode('html'), activeElement: null,
+  createElement: (t) => mkNode(t),
+  getElementById: (id) => (id === 'modal-panel' ? panel : null),
+  querySelector: () => null, querySelectorAll: () => [],
+  addEventListener(type, fn) { docListeners[type] = fn; },
+  removeEventListener() {},
+};
+globalThis.window = { innerWidth: 1280, innerHeight: 900, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) };
+globalThis.getComputedStyle = () => ({ getPropertyValue: (p) => (p === '--date-popover-w' ? '268px' : '') });
+globalThis.requestAnimationFrame = (cb) => cb();
+
+const R = await import('./datepicker.mjs');
+let applied = 0;
+let cleared = 0;
+function openPopover() {
+  R.openDatePicker({
+    anchor: trigger,
+    initial: { since: new Date(2026, 2, 10).getTime() / 1000 },
+    onApply() { applied += 1; },
+    onClear() { cleared += 1; },
+  });
+  const pop = R.getDatePickerElement();
+  assert.ok(pop, 'the popover did not open');
+  assert.equal(pop.parentNode, body, 'the popover was reparented into the modal');
+  assert.equal(pop.getAttribute('role'), 'dialog');
+  assert.equal(pop.getAttribute('aria-modal'), 'true', 'the popover is not a modal dialog');
+  assert.ok(pop.getAttribute('aria-label'), 'the popover dialog has no accessible name');
+  assert.equal(panel.hasAttribute('inert'), true, 'the modal panel is still focusable behind the picker');
+  assert.equal(panel.getAttribute('aria-hidden'), 'true', 'the modal panel is still exposed to assistive tech');
+  assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+  return pop;
+}
+function assertRestored(where) {
+  assert.equal(R.isDatePickerOpen(), false, where + ': the popover stayed open');
+  assert.equal(panel.hasAttribute('inert'), false, where + ': the modal panel stayed inert');
+  assert.equal(panel.getAttribute('aria-hidden'), null, where + ': the modal panel stayed aria-hidden');
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false', where + ': the trigger still advertises an open dialog');
+  assert.equal(focused[focused.length - 1], trigger, where + ': focus did not return to the trigger');
+}
+
+let pop = openPopover();
+pop._fakes.get('.drp-apply')._click({ stopPropagation() {} });
+assert.equal(applied, 1, 'Apply did not report the chosen window');
+assertRestored('apply');
+
+pop = openPopover();
+pop._fakes.get('.drp-clear')._click({ stopPropagation() {} });
+assert.equal(cleared, 1, 'Clear did not report the reset');
+assertRestored('clear');
+
+pop = openPopover();
+let stopped = 0;
+docListeners.keydown({ key: 'Escape', stopPropagation() { stopped += 1; } });
+assert.equal(stopped, 1, 'Escape was not consumed by the picker');
+assertRestored('escape');
+
+pop = openPopover();
+R.closeDatePicker();
+assertRestored('close');
+console.log('picker modal scope ok');
+"""
+
+
+def test_date_popover_is_a_modal_dialog_and_restores_the_modal_panel(tmp_path):
+    """The calendar lived outside the aria-modal dialog's subtree.
+
+    aria-modal tells assistive tech that everything outside the dialog is inert,
+    so a second dialog appended to <body> was outside the exposed scope while
+    the Tab trap routed focus into it. The popover now owns the interaction: it
+    is a named modal dialog, the panel underneath is inert and hidden from the
+    accessibility tree, and every close path restores both and returns focus.
+    """
+    picker = _read("datepicker.js")
+    assert "pop.setAttribute('aria-modal', 'true')" in picker
+    assert "function _enterModalScope(anchor)" in picker
+    assert "function _leaveModalScope()" in picker
+    assert "_enterModalScope(anchor);" in picker
+    assert "_leaveModalScope();" in picker
+    assert "document.body.appendChild(pop);" in picker, "the popover must stay out of the clipped panel"
+
+    (tmp_path / "utils.mjs").write_text(r"""
+export const esc = (v) => String(v ?? '');
+export const isMobileViewport = () => false;
+export const watchBreakpoint = () => () => {};
+export const popoverPlacement = (rect, viewport, popHeight, opts) => ({ top: 120 });
+export const _localDateISO = (val) => {
+  const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+""", encoding="utf-8")
+    src = _read("datepicker.js").replace("'./utils.js'", "'./utils.mjs'")
+    (tmp_path / "datepicker.mjs").write_text(src, encoding="utf-8")
+    run_node(tmp_path, _POPOVER_HARNESS)
 
 
 def test_date_range_popover_restores_focus_and_expanded_state():
@@ -184,10 +329,8 @@ def test_slug_is_injective_and_model_lookup_is_exact(tmp_path):
     assert "const modelKey = card.dataset.modelKey;" in app
     assert "if (modelKey) openModal(modelKey);" in app
 
-    if not _NODE:
-        pytest.skip("node is required for the executable frontend contracts")
     utils_url = (JS / "utils.js").resolve().as_uri()
-    (tmp_path / "slug.mjs").write_text(rf"""
+    run_node(tmp_path, rf"""
 import assert from 'node:assert/strict';
 globalThis.document = {{ addEventListener() {{}} }};
 globalThis.window = {{}};
@@ -200,16 +343,24 @@ assert.ok(a.startsWith('Prov__gpt-4_1-'), a);
 assert.equal(slug('Prov::gpt-4.1'), a, 'slug is not deterministic');
 assert.notEqual(slug('Prov'), slug('Prov '), 'whitespace-only difference collapsed');
 console.log('slug ok');
-""", encoding="utf-8")
-    proc = subprocess.run([_NODE, str(tmp_path / "slug.mjs")], cwd=tmp_path, capture_output=True, text=True, timeout=60)
-    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
+""", filename="slug.mjs")
 
 
-def test_status_group_is_not_role_img():
-    """Regression: role="img" made the focusable score group presentational."""
-    for name in ("dom.js", "modal.js"):
-        assert 'role="img"' not in _read(name), f"{name} still wraps content in role=img"
-    assert 'role="group" aria-label="${aria}"' in _read("dom.js")
+def test_status_group_is_a_named_image_without_becoming_a_focus_stop():
+    """Regression: role="img" on a *focusable* group hid its children.
+
+    A screen reader treats role=img as presentational, so a focusable control
+    wrapped in it lost the text its focus revealed. The score group is a
+    readout, not a control: it now carries role=img plus a plain-text summary
+    so the raw child spans and arrow glyphs are not announced, and it must stay
+    out of the tab order (the model-name button is the card's single stop).
+    """
+    dom = _read("dom.js")
+    group = re.search(r'<span class="score-group"[^>]*>', dom)
+    assert group, "the score group lost its markup"
+    assert 'role="img"' in group.group(0)
+    assert 'aria-label=' in group.group(0)
+    assert "tabindex" not in group.group(0), "the score readout became a second card tab stop"
 
 
 def test_registered_tooltips_escape_exactly_once():
@@ -583,8 +734,8 @@ def test_date_range_trigger_toggles_and_never_reopens_in_one_click(tmp_path):
     assert "export function toggleDatePicker(options)" in picker
     assert "if (_popover && _trigger === options?.anchor) {" in picker
     assert "typeof trigger.contains === 'function' && trigger.contains(target)" in picker
-    assert "_togglePicker(btn, dataStartEpoch, 'history')" in modal
-    assert "_togglePicker(btn, dataStartEpoch, 'chart')" in modal
+    assert "_togglePicker(btn, dataStartEpoch, 'history', initialHistRange)" in modal
+    assert "_togglePicker(btn, dataStartEpoch, 'chart', rangeKey)" in modal
     assert "toggleDatePicker({" in modal
     assert "openDatePicker(" not in modal, "the modal must not bypass the toggle owner"
     # The Apply callback writes through the range owner; the split's import list
@@ -733,9 +884,13 @@ _DOM_STUBS = {
     "state.mjs": """
 export const state = {
   models: [], metrics: {}, _modelMap: {}, providerOrder: [], providerSummaries: {},
+  _serverProviderSummaries: new Set(),
   providerUrls: {}, providerLogos: {}, providerTitles: {},
   fetchedProviders: new Set(), _providerDataAt: {}, _modelCaps: null,
   charts: {}, timeRanges: [], timeRangeDefaults: {}, colorThresholds: {},
+  statusLabels: {
+    online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet',
+  },
   metricLabels: {
     ttft: 'TTFT', tps: 'TPS', raw_p99_itl_ms: 'P99 ITL (raw)',
     uptime: 'Uptime', stall_count: 'Stalls', chunk_token_ratio: 'Batching',
@@ -747,6 +902,11 @@ export const state = {
 };
 export const LS = { COLLAPSED: 'mw_collapsed' };
 export function recalcCounts() {}
+// The archive projection has its own executable harness (the real state.js);
+// these DOM contracts never archive, so they only need the import to resolve.
+export function applyArchivedProjection() { return []; }
+export function reconcileArchivedSummaries() { return []; }
+export function adoptRegistryArchives() { return []; }
 export function setMetrics(metrics) {
   for (const [k, v] of Object.entries(metrics || {})) state.metrics[k] = v;
 }
@@ -754,23 +914,31 @@ export function setMetrics(metrics) {
     "utils.mjs": """
 export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
 export const esc = (v) => String(v ?? '');
+export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+export const topModalDialog = () => null;
 export const logError = () => {};
 export const logDebug = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const chevronSVG = () => '';
-export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
-export const setClass = () => {};
-export const setText = (el, v) => { if (el) el.textContent = v; };
+export const setHTML = (el, html) => { if (el && el.innerHTML !== html) el.innerHTML = html; };
+export const setClass = (el, cls) => { if (el && el.className !== cls) el.className = cls; };
+export const setText = (el, v) => { if (el && el.textContent !== (v ?? '')) el.textContent = v ?? ''; };
+// The archived-badge wording owner is production text (written as
+// utils-real.mjs below), never a stub copy that could drift.
+export { archivedHistoryLine, archivedTip, fmtSeconds } from '../utils-real.mjs';
 """,
     "format.mjs": """
 import { state } from './state.mjs';
 const s = (v) => String(v ?? '');
+// The empty-chart wording owner is production text (written as
+// format-real.mjs below), never a stub copy that could drift.
+export { emptyChartText, REGISTRY_COPY, tierWord } from './format-real.mjs';
 export const metricLabel = (m) => state.metricLabels?.[m] || m;
 export const tpsColor = () => ''; export const ttftColor = () => '';
 export const uptimeColor = () => ''; export const p99ItlColor = () => '';
 export const scoreColor = () => ''; export const trendArrow = () => '';
 export const trendColor = () => ''; export const trendDelta = () => '';
-export const fmtTps = s; export const fmtScore = s; export const fmtTTFT = s;
+export const fmtTps = s; export const fmtScore = s; export const fmtScoreValue = s; export const fmtTTFT = s;
 export const fmtUptime = s; export const fmtSeconds = s; export const fmtMsCompact = s;
 export const fmtLatency = s; export const fmtNum = s;
 export const timeAgo = () => ''; export const fmtContext = s; export const fmtCritical = (m, v, t) => t;
@@ -778,6 +946,8 @@ export const STATUS_TEXT = { online: '', degraded: '', error: '', testing: '', u
 export const degradedDescHTML = () => ''; export const recordErrorText = () => '';
 export const freshnessTextCls = () => ''; export const fmtEventTime = () => '';
 export const fmtSince = () => ''; export const metricCellHTML = (o) => '<span data-metric-label="' + (o.label || '') + '">' + (o.valueHTML || '') + '</span>';
+export const syncMetricCell = () => {};
+export const STATUS_DOT = { online: 'bg-status-online', degraded: 'bg-status-degraded', error: 'bg-status-error', testing: 'bg-status-testing', unknown: 'bg-text-faint' };
 """,
     "help.mjs": "export const updateStatusLegend = () => {};\n",
     "chart.mjs": """
@@ -791,6 +961,7 @@ export const getCardView = () => 'speed';
 export const switchCardView = () => {};
 export const _fetchMetaClear = () => {};
 export const chartPhHTML = () => '';
+export const releaseCardChart = (id, html) => events.push({ type: 'release', id, html });
 """,
     "api.mjs": """
 export const calls = { metrics: [], info: 0 };
@@ -798,7 +969,15 @@ export function fetchProviderMetrics(names) {
   return new Promise((resolve) => calls.metrics.push({ names, resolve }));
 }
 export function fetchModelInfoCapabilities() { calls.info++; return Promise.resolve(null); }
-export async function fetchProviders() { return null; }
+// The request-shape owner is production code; a stub copy would let the lazy
+// render pass the wrong scope and still pass every assertion here.
+export { requestedMetricsScope } from '../api-real.mjs';
+// The registry answer is data for the test: the harness decides failed/304/body.
+export function fetchProviders(...a) {
+  return globalThis.__fetchProviders
+    ? globalThis.__fetchProviders(...a)
+    : Promise.resolve({ ok: false, unchanged: false, providers: null });
+}
 """,
     "tooltips.mjs": """
 export const tips = new Map();
@@ -812,14 +991,44 @@ export const invalidateFilterCache = () => {};
 }
 
 
+def _write_shadow_modules(tmp_path, stubs) -> None:
+    """Production modules whose user-visible wording must be the real text.
+
+    The archived-badge tooltip (`utils.archivedTip`) and the empty-chart wording
+    (`format.emptyChartText`) are owned by their production modules; a stub copy
+    would let an assertion pass while the page prints different words.
+    """
+    (tmp_path / "utils-real.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    real_state = _read("state.js").replace("'./utils.js'", "'./utils-real.mjs'")
+    (tmp_path / "state-real.mjs").write_text(real_state, encoding="utf-8")
+    # The metrics-request scope is production code too: it decides whether a
+    # provider summary may be pruned, so the DOM harness must execute it.
+    real_api = _read("api.js").replace("'./state.js'", "'./state-real.mjs'") \
+                              .replace("'./utils.js'", "'./utils-real.mjs'")
+    (tmp_path / "api-real.mjs").write_text(real_api, encoding="utf-8")
+    real_fmt = _read("format.js")
+    real_fmt = real_fmt.replace("'./state.js'", "'./state.mjs'")
+    real_fmt = real_fmt.replace("'./utils.js'", "'./utils.mjs'")
+    (stubs / "format-real.mjs").write_text(real_fmt, encoding="utf-8")
+
+
 def _write_dom_harness(tmp_path) -> None:
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     for name, body in _DOM_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    _write_shadow_modules(tmp_path, stubs)
+    # status.js is a real presentation module (no DOM); it reads the server
+    # vocabulary from state and the CSS classes from format, so it runs against
+    # the same stubs the DOM module sees.
+    status = _read("status.js")
+    status = status.replace("'./state.js'", "'./stubs/state.mjs'")
+    status = status.replace("'./format.js'", "'./stubs/format.mjs'")
+    (tmp_path / "status.mjs").write_text(status, encoding="utf-8")
     src = _read("dom.js")
     for target in ("state", "utils", "format", "help", "chart", "api", "tooltips", "filter"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./status.js'", "'./status.mjs'")
     (tmp_path / "dom.mjs").write_text(src, encoding="utf-8")
 
 
@@ -877,6 +1086,652 @@ globalThis.__makeSection = makeSection;
 """
 
 
+def _write_card_metric_harness(tmp_path) -> None:
+    """The DOM harness with the real format.js (production tile markup/formatting).
+
+    `_renderCardMetric` rewrites the value node and `_cardDescription` builds the
+    accessible sentence; both must be the shipped functions, not a stub that
+    could keep a stale behaviour looking correct.
+    """
+    _write_dom_harness(tmp_path)
+    fmt = _read("format.js")
+    fmt = fmt.replace("'./state.js'", "'./state.mjs'")
+    fmt = fmt.replace("'./utils.js'", "'./utils.mjs'")
+    (tmp_path / "stubs" / "format.mjs").write_text(fmt, encoding="utf-8")
+
+
+def test_a_server_provider_summary_is_never_recomputed_from_the_registry(tmp_path):
+    """F12-3b: the poll's own counts lost to a stale cached registry.
+
+    `recalcCounts` recomputed every provider summary from `state.models`, so a
+    page whose `/api/providers` failed (it keeps the cached registry) overwrote
+    the counts the server had just sent: the header said `total: 2` immediately
+    after the body said 1, and the retired model counted as online. A summary
+    the payload carries is server-owned; only a provider the server omitted (an
+    all-archived provider) is derived. Membership still changes only through a
+    successful registry apply, which is what removes the retired card.
+    """
+    _write_card_metric_harness(tmp_path)
+    real_state = _read("state.js").replace("'./utils.js'", "'../utils-real.mjs'")
+    (tmp_path / "stubs" / "state.mjs").write_text(real_state, encoding="utf-8")
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+
+// A stale cached registry: P::retired was removed from the config since.
+const cached = { P: { api_url: 'https://p.test', models: [
+  { id: 'P::live', provider: 'P', model_id: 'live', name: 'live' },
+  { id: 'P::retired', provider: 'P', model_id: 'retired', name: 'retired' },
+] } };
+D.applyProvidersData(cached);
+S.setMetrics({ providers: { P: { counts: { online: 2, degraded: 0, error: 0, testing: 0 }, total: 2 } },
+  'P::live': { status: 'online', last_benchmark_epoch: 1000 },
+  'P::retired': { status: 'online', last_benchmark_epoch: 1000 } });
+assert.equal(S.state.providerSummaries.P.total, 2);
+
+// Three polls: the body now describes only P::live and carries total 1.
+for (let i = 0; i < 3; i++) {
+  S.setMetrics({ providers: { P: { counts: { online: 1, degraded: 0, error: 0, testing: 0 }, total: 1 } },
+    'P::live': { status: 'online', last_benchmark_epoch: 1001 + i } });
+}
+assert.equal(S.state.providerSummaries.P.total, 1,
+  'the stale registry recomputed the summary the server sent');
+assert.deepEqual(S.state.providerSummaries.P.counts, { online: 1, degraded: 0, error: 0, testing: 0 },
+  'the header counts contradict the payload the page received');
+// Membership is not the poll's to change: P::retired stays until the registry
+// answers (a poll carries no such authority).
+assert.equal('P::retired' in S.state.metrics, true, 'a metrics poll pruned registry membership');
+
+// The retry lands a successful registry: now the retired model goes. The
+// provider still exists, so its server-sent summary (and its ownership fact)
+// still applies.
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [
+  { id: 'P::live', provider: 'P', model_id: 'live', name: 'live' },
+] } });
+assert.equal('P::retired' in S.state.metrics, false, 'a removed model kept its metrics entry');
+assert.equal(S.state._serverProviderSummaries.has('P'), true,
+  'the ownership fact was dropped while its summary still applies');
+
+// A provider the server omits (all models archived) is derived, not frozen:
+// that is the one summary recalcCounts still owns. It also releases the
+// ownership fact, because the next payload will not carry that provider.
+S.state.models[0].archived = true;
+S.recalcCounts();
+assert.equal(S.state.providerSummaries.P.total, 0, 'an all-archived provider kept a live total');
+assert.deepEqual(S.state.providerSummaries.P.counts, { online: 0, degraded: 0, error: 0, testing: 0 });
+assert.equal(S.state._serverProviderSummaries.has('P'), false,
+  'an all-archived provider kept claiming a server-sent summary');
+
+// A registry that no longer has the provider drops the summary with it.
+D.applyProvidersData({});
+assert.equal('P' in S.state.providerSummaries, false, 'a removed provider kept its summary');
+console.log('server provider summary ownership ok');
+""")
+
+
+def test_a_cleared_health_error_stops_printing_on_the_card(tmp_path):
+    """F12-1 (reader half): the card/modal sentence is the string's only reader.
+
+    The merge fix lives in state.js; this runs the real `dom.js::_statusMessage`
+    over the real `setMetrics` to prove the sentence the user reads changes with
+    the snapshot, instead of reporting a health failure the server no longer has
+    (with that failed check's timestamp).
+    """
+    _write_card_metric_harness(tmp_path)
+    real_state = _read("state.js").replace("'./utils.js'", "'../utils-real.mjs'")
+    (tmp_path / "stubs" / "state.mjs").write_text(real_state, encoding="utf-8")
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const iso = (e) => new Date(e * 1000).toISOString();
+S.state.metrics = {};
+S.state.models = [{ id: 'P::m', provider: 'P', model_id: 'm', name: 'M' }];
+S.state._modelMap = { 'P::m': S.state.models[0] };
+const lt = { success: true, degraded: true, timestamp: iso(1000), tps: 5 };
+S.setMetrics({ 'P::m': {
+  status: 'error', health_error: 'Connection timed out',
+  health_ts_epoch: 2000, health_success: false, last_benchmark_epoch: 1000, last_test: lt,
+} });
+let m = S.state.metrics['P::m'];
+assert.equal(D._healthErrorIfNewer(m, m.last_test), 'Connection timed out');
+assert.match(D._statusMessage(m, m.last_test), /Connection timed out/);
+
+// The next health check succeeds: the server omits health_error entirely.
+S.setMetrics({ 'P::m': {
+  status: 'degraded', health_ts_epoch: 2100, health_success: true,
+  last_benchmark_epoch: 1000, last_test: lt,
+} });
+m = S.state.metrics['P::m'];
+assert.equal(D._healthErrorIfNewer(m, m.last_test), undefined,
+  'the card still reports a health failure the server cleared');
+assert.doesNotMatch(D._statusMessage(m, m.last_test), /Connection timed out/,
+  'the status sentence still prints the cleared health error');
+assert.equal(D._eventTimestamp(m, m.last_test), lt.timestamp,
+  'the card kept the cleared health check\'s event time');
+console.log('cleared health error leaves the card');
+""")
+
+
+def test_missing_card_metrics_keep_four_tiles_and_one_description(tmp_path):
+    """D1/D6: a missing value must not collapse the row; facts live once.
+
+    Pre-fix `updateCardDOM` hid every tile wrapper whose value was null, so the
+    first poll turned the four em dashes into no row at all (measured 41 px ->
+    0 px in Chromium). The design's rule is the opposite: the card keeps four
+    tiles, prints `—`, and the model-name button's description is the single
+    carrier of the readings (the visual row is aria-hidden).
+    """
+    dom = _read("dom.js")
+    assert "wrapper.classList.add('hidden')" not in dom, (
+        "the update path still collapses a tile whose value is missing"
+    )
+    assert "const ttftVal = _latestTTFT(data, lt, isE);" in dom, (
+        "first render and update disagree on the TTFT source"
+    )
+
+    _write_card_metric_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+
+const entry = { id: 'P::m', provider: 'P', model_id: 'm', name: 'M' };
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [entry] } });
+S.state.metrics = { 'P::m': { status: 'unknown', last_test: {}, uptime_pct: null } };
+S.state.providerSummaries = { P: { counts: { online: 0, degraded: 0, error: 0, testing: 0 }, total: 1 } };
+S.state.fetchedProviders = new Set(['P']);
+S.state._providerDataAt = { P: 1 };
+
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+globalThis.__sections([]);
+const card = globalThis.__makeEl();
+globalThis.__byId.set('card-P__m', card);
+D.buildProviderSections();
+const html = container.innerHTML;
+
+// First render: four tiles, each an explicit em dash, all decorative.
+const tile = (m) => (html.split(`id="${m}-P__m"`)[1] || '').match(/>([^<]*)</);
+for (const m of ['ttft', 'tps', 'p99', 'up']) {
+  assert.ok(tile(m), m + ' tile missing from first render');
+  assert.equal(tile(m)[1], '&mdash;', m + ' did not paint an em dash');
+}
+assert.match(html, /class="grid grid-cols-4 gap-2 text-center" aria-hidden="true"/,
+  'the visual tile row is not hidden from the accessibility tree');
+const desc = (html.match(/id="card-desc-P__m"[^>]*>([^<]*)</) || [])[1] || '';
+for (const label of ['TTFT', 'TPS', 'P99 ITL (raw)', 'Uptime']) {
+  assert.ok(desc.includes(label + ' not measured'), 'description lost ' + label + ': ' + desc);
+}
+
+// The update path must agree with the first render: no wrapper is hidden.
+const ids = ['ttft-P__m', 'tps-P__m', 'p99-P__m', 'up-P__m'];
+const labels = { 'ttft-P__m': 'TTFT', 'tps-P__m': 'TPS', 'p99-P__m': 'P99 ITL (raw)', 'up-P__m': 'Uptime' };
+const wrappers = {}; const values = {};
+for (const id of ids) {
+  const wrapper = globalThis.__makeEl();
+  const cell = globalThis.__makeEl({
+    querySelector: (sel) => (sel === '.tip-label' ? { textContent: labels[id] } : null),
+  });
+  const value = globalThis.__makeEl({
+    parentElement: wrapper,
+    closest: (sel) => (sel === '[data-tip]' ? cell : null),
+    insertAdjacentHTML() {},
+  });
+  wrappers[id] = wrapper; values[id] = value;
+  globalThis.__byId.set(id, value);
+}
+globalThis.__byId.set('badges-P__m', globalThis.__makeEl());
+globalThis.__byId.set('scores-P__m', globalThis.__makeEl());
+const descEl = globalThis.__makeEl();
+globalThis.__byId.set('card-desc-P__m', descEl);
+globalThis.__byId.set('testing-label-P__m', globalThis.__makeEl());
+D.updateCardDOM('P::m');
+for (const id of ids) {
+  assert.equal(wrappers[id].classList.contains('hidden'), false, id + ' wrapper was hidden');
+  assert.ok(values[id].innerHTML.includes('&mdash;'), id + ' lost its em dash: ' + values[id].innerHTML);
+  assert.ok(values[id].className.includes('text-text-faint'), id + ' lost the missing-value class');
+}
+assert.match(descEl.textContent, /TTFT not measured/);
+
+// A measured card carries the same four facts once, with tiers and units.
+S.state.metrics['P::m'] = {
+  status: 'online', uptime_pct: 99.5,
+  last_test: { tps: 45.2, ttft_ms: 234, raw_p99_itl_ms: 33.3 },
+};
+D.updateCardDOM('P::m');
+for (const fact of ['TTFT 234', 'TPS 45.2', 'P99 ITL (raw) 33.3', 'Uptime 99.5']) {
+  assert.ok(descEl.textContent.includes(fact), 'description lost ' + fact + ': ' + descEl.textContent);
+}
+
+// R2-4-05: the TTFT tile is the NEWER of the last benchmark and the last health
+// check (`_latestTTFT`), so the help copy must not say every card reading is
+// benchmark-sourced. Assert the rule, not the sentence: the tile shows the
+// health value, and the copy names the TTFT source and the newer-of rule.
+S.state.metrics['P::m'] = {
+  status: 'online', uptime_pct: 99.5,
+  last_benchmark_epoch: 1000, health_ts_epoch: 2000,
+  last_test: { tps: 45.2, ttft_ms: 555.5, raw_p99_itl_ms: 33.3 },
+  health_ttft_ms: 111.1, health_success: true,
+};
+D.updateCardDOM('P::m');
+assert.ok(descEl.textContent.includes('TTFT 111.1'),
+  'the newer health TTFT is not the card reading: ' + descEl.textContent);
+assert.ok(!descEl.textContent.includes('555.5'),
+  'a stale benchmark TTFT outlived the newer health reading: ' + descEl.textContent);
+const HELP = (await import('./utils-real.mjs')).HELP;
+const onlineCopy = HELP.online.replace(/<[^>]+>/g, ' ');
+assert.match(onlineCopy, /TTFT/, 'the online help does not name the TTFT tile: ' + onlineCopy);
+assert.match(onlineCopy, /health/i, 'the online help does not name the health source: ' + onlineCopy);
+assert.doesNotMatch(onlineCopy, /readings come from benchmark runs/,
+  'the online help still claims every reading is benchmark-sourced: ' + onlineCopy);
+console.log('card tiles/description ok');
+""")
+
+
+def test_fleet_summary_tells_the_truth_about_an_empty_registry_and_no_results(tmp_path):
+    """D2/D11: "No models configured" with a full registry, and a chatty live region.
+
+    `countByStatus` counts only online/degraded/error/testing, so a registry of
+    never-tested models produced an empty sentence and the header blamed the
+    YAML while every card was on screen. The same element is a polite live
+    region, so an identical sentence must not be rewritten on every poll.
+    """
+    dom = _read("dom.js")
+    summary = re.search(r"export function updateFleetSummary\(\) \{(.*?)\n\}", dom, re.S).group(1)
+    assert "setHTML(el," in summary, "the live region is still rewritten with raw innerHTML"
+    assert "el.innerHTML =" not in summary
+    assert "REGISTRY_COPY.noResults(models.length)" in summary
+
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+
+let writes = 0;
+const el = globalThis.__makeEl({ attrs: {} });
+el.setAttribute = (k, v) => { el.attrs[k] = v; };
+let html = '';
+Object.defineProperty(el, 'innerHTML', {
+  get: () => html,
+  set: (v) => { writes += 1; html = v; },
+});
+globalThis.__byId.set('fleet-summary', el);
+const visible = () => html.replace(/<[^>]+>/g, '').trim();
+
+S.state.models = [{ id: 'P::a', provider: 'P' }, { id: 'P::b', provider: 'P' }];
+S.state._counts = { online: 0, degraded: 0, error: 0, testing: 0 };
+D.updateFleetSummary();
+assert.ok(!/No models configured/.test(visible()), 'a configured registry was reported as empty: ' + visible());
+assert.equal(visible(), '2 models \u00b7 no results yet');
+assert.equal(el.attrs['aria-label'], visible(), 'visible text and accessible name disagree');
+D.updateFleetSummary();
+assert.equal(writes, 1, 'an unchanged sentence rewrote the live region');
+
+S.state.models = [];
+D.updateFleetSummary();
+assert.equal(visible(), 'No models configured');
+assert.equal(el.attrs['aria-label'], visible(), 'the empty registry still announces a different sentence');
+
+S.state.models = [{ id: 'P::a', provider: 'P' }];
+S.state._counts = { online: 1, degraded: 0, error: 0, testing: 0 };
+D.updateFleetSummary();
+assert.equal(visible(), '\u25cf1 online');
+assert.equal(el.attrs['aria-label'], '1 online');
+console.log('fleet summary ok');
+""")
+
+
+_FILTER_STUBS = {
+    "state.mjs": """
+export const state = {
+  models: [], metrics: {}, providerOrder: [], providerSummaries: {},
+  colorThresholds: {}, statusLabels: {}, registryLoad: 'loading',
+};
+export const LS = { FILTERS: 'mw_filters' };
+""",
+    "utils.mjs": """
+export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
+export const esc = (v) => String(v ?? '');
+export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+export const fmtSeconds = (s) => String(s);
+export const logError = () => {}; export const logInfo = () => {};
+export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const dotHTML = () => '';
+export const setHTML = (el, html) => { if (el && el.innerHTML !== html) el.innerHTML = html; };
+export const setText = (el, v) => { if (el && el.textContent !== (v ?? '')) el.textContent = v ?? ''; };
+export const withPreservedFocus = (root, render) => render();
+export const restoreFocusIfInside = () => {};
+""",
+    "chart.mjs": "export const refreshVisibleCharts = () => {};\n",
+}
+
+
+def _write_filter_harness(tmp_path) -> None:
+    """Real filter.js + real registry wording, with the DOM and leaves stubbed."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _FILTER_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    fmt = _read("format.js").replace("'./state.js'", "'./state.mjs'").replace("'./utils.js'", "'./utils.mjs'")
+    (stubs / "format.mjs").write_text(fmt, encoding="utf-8")
+    status = _read("status.js").replace("'./state.js'", "'./stubs/state.mjs'").replace("'./format.js'", "'./stubs/format.mjs'")
+    (tmp_path / "status.mjs").write_text(status, encoding="utf-8")
+    src = _read("filter.js")
+    for target in ("state", "utils", "chart", "format"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./status.js'", "'./status.mjs'")
+    (tmp_path / "filter.mjs").write_text(src, encoding="utf-8")
+
+
+_FILTER_PRELUDE = r"""
+import assert from 'node:assert/strict';
+const makeClassList = () => {
+  const s = new Set();
+  return {
+    add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c),
+    toggle: (c, on) => { if (on === undefined) { s.has(c) ? s.delete(c) : s.add(c); } else if (on) s.add(c); else s.delete(c); },
+  };
+};
+const makeEl = (extra = {}) => ({
+  className: '', innerHTML: '', isConnected: true, hidden: false, dataset: {}, style: {}, textContent: '', value: '',
+  classList: makeClassList(), attrs: {}, listeners: {},
+  setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; }, removeAttribute() {},
+  addEventListener(t, h) { (this.listeners[t] ||= []).push(h); }, remove() {},
+  querySelector: () => null, querySelectorAll: () => [], contains: () => false,
+  getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0 }), ...extra,
+});
+const byId = new Map();
+for (const id of ['filter-empty', 'filter-empty-title', 'filter-empty-body', 'filter-empty-clear',
+                  'filter-empty-reload', 'filter-count', 'filter-footer', 'filter-chips',
+                  'filter-status', 'filter-score-panel']) {
+  byId.set(id, makeEl());
+}
+// The live announcement owner: every assignment is counted so the test can
+// prove an unchanged re-render writes nothing (a live region announces changes).
+const liveEl = makeEl();
+let liveValue = '';
+let liveWrites = 0;
+Object.defineProperty(liveEl, 'textContent', {
+  get: () => liveValue,
+  set: (v) => { liveValue = String(v ?? ''); liveWrites += 1; },
+});
+byId.set('filter-status-live', liveEl);
+globalThis.__live = () => ({ text: liveValue, writes: liveWrites });
+const bar = makeEl();
+byId.set('filter-bar', bar);
+globalThis.__bar = bar;
+globalThis.__byId = byId;
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.window = { innerWidth: 1280, addEventListener() {}, removeEventListener() {} };
+globalThis.document = {
+  getElementById: (id) => byId.get(id) ?? null,
+  querySelectorAll: () => [], querySelector: () => null, createElement: () => makeEl(),
+  addEventListener() {}, removeEventListener() {},
+  body: { appendChild() {} },
+  documentElement: { classList: makeClassList(), style: { setProperty() {} } },
+  head: { appendChild() {} },
+};
+"""
+
+
+def test_empty_state_reports_the_registry_load_result(tmp_path):
+    """D4: cold start, a failed load, and an empty config are three states.
+
+    The old surface used the presence of `#skeleton` as "loading" and printed
+    the config/models.yaml advice for every zero-model outcome, so an
+    unreachable server sent the operator to edit YAML. The decision now reads
+    `state.registryLoad`, written where the fetch result is known.
+    """
+    app = _read("app.js")
+    phase_two = app[app.index("const [cfg, registry, capsData] = await Promise.all("):]
+    phase_two = phase_two[:phase_two.index("const prevKeys = ")]
+    assert "if (!registry.ok)" in phase_two and "setRegistryLoad('failed')" in phase_two, (
+        "app.js does not mark a nothing-returned load as failed (a cache render included)"
+    )
+    assert "else if (!renderedFromCache)" not in app, (
+        "the failed load is gated on the render again, so a warm cache hides it"
+    )
+    dom = _read("dom.js")
+    assert "export function setRegistryLoad(status)" in dom
+    assert "if (providers) setRegistryLoad('ready')" in dom, (
+        "a successful registry response (including an empty one) must land as ready"
+    )
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert 'aria-busy="true"' in index, "the registry region has no initial busy state"
+    assert index.count('class="skeleton-card"') >= 4, "the static skeleton renders no cards"
+    assert "Loading models" in index
+
+    _write_filter_harness(tmp_path)
+    _run_plain_node(tmp_path, _FILTER_PRELUDE + r"""
+const F = await import('./filter.mjs');
+const S = await import('./stubs/state.mjs');
+F.initFilter();
+const empty = globalThis.__byId.get('filter-empty');
+const title = globalThis.__byId.get('filter-empty-title');
+const body = globalThis.__byId.get('filter-empty-body');
+const reload = globalThis.__byId.get('filter-empty-reload');
+
+// Loading: the static skeleton is the state; the explanation stays hidden even
+// if a stray skeleton element is still in the document.
+S.state.registryLoad = 'loading';
+globalThis.__byId.set('skeleton', { });
+F.applyFilter();
+assert.equal(empty.hidden, true, 'a loading registry showed a settled empty state');
+assert.equal(title.textContent, '');
+
+// Failed: name the server, offer the retry, never the YAML advice.
+S.state.registryLoad = 'failed';
+F.applyFilter();
+assert.equal(empty.hidden, false);
+assert.equal(title.textContent, "Can't reach the server");
+assert.match(body.textContent, /Retrying automatically/);
+assert.ok(!body.textContent.includes('config/models.yaml'), 'a failed load blamed the configuration: ' + body.textContent);
+assert.equal(reload.hidden, false);
+assert.equal(reload.textContent, 'Retry now');
+
+// Empty registry: a real answer from the server; this is the configuration state.
+S.state.registryLoad = 'ready';
+S.state.models = [];
+F.applyFilter();
+assert.equal(title.textContent, 'No models configured');
+assert.ok(body.textContent.includes('config/models.yaml'));
+assert.equal(reload.textContent, 'Reload page');
+
+// Ready with a filter that matches nothing: that is a filter state, not a
+// registry state, and the clear action is the next step.
+S.state.models = [{ id: 'P::a', provider: 'P', model_id: 'a', name: 'Alpha' }];
+S.state.metrics = {};
+F.filter.search = 'zzz-no-match';
+F.applyFilter();
+assert.equal(title.textContent, 'No models match these filters');
+assert.equal(globalThis.__byId.get('filter-empty-clear').hidden, false);
+assert.equal(reload.hidden, true);
+console.log('registry load states ok');
+""")
+
+
+def test_filter_result_is_announced_by_one_permanent_live_region(tmp_path):
+    """WCAG 4.1.3: filtering changed the visible count silently.
+
+    `#filter-count` had no live semantics and sat in a footer hidden whenever no
+    filter was active; `#filter-empty` was a role=status region that shipped
+    hidden and pre-populated, so the message arrived inside a region that was
+    being revealed. One always-rendered region now owns the announcement and
+    writes only when the sentence changes.
+    """
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    live = re.search(r'<div id="filter-status-live"[^>]*>', index)
+    assert live, "the permanent filter live region is missing"
+    for attr in ('role="status"', 'aria-live="polite"', 'aria-atomic="true"', 'visually-hidden'):
+        assert attr in live.group(0), f"the filter live region lost {attr}"
+    empty = re.search(r'<div id="filter-empty"[^>]*>', index).group(0)
+    assert "role=" not in empty, "the visible empty panel is a second live region"
+    assert re.search(r'id="filter-empty-title"[^>]*></div>', index), (
+        "the empty panel still ships pre-populated text"
+    )
+    assert re.search(r'id="filter-empty-body"[^>]*></div>', index), (
+        "the empty panel still ships pre-populated text"
+    )
+    filt = _read("filter.js")
+    assert "function _countText(visible, total)" in filt
+    assert "getElementById('filter-status-live')" in filt
+    assert "if (live && (active || live.textContent)) setText(live, text);" in filt
+
+    _write_filter_harness(tmp_path)
+    _run_plain_node(tmp_path, _FILTER_PRELUDE + r"""
+const F = await import('./filter.mjs');
+const S = await import('./stubs/state.mjs');
+S.state.registryLoad = 'ready';
+S.state.models = [
+  { id: 'P::a', provider: 'P', model_id: 'a', name: 'Alpha' },
+  { id: 'P::b', provider: 'P', model_id: 'b', name: 'Beta' },
+];
+S.state.metrics = {};
+F.initFilter();
+assert.equal(globalThis.__live().writes, 0, 'the initial unfiltered list announced itself');
+
+F.filter.search = 'alpha';
+F.applyFilter();
+assert.equal(globalThis.__live().text, '1 of 2 models');
+assert.equal(globalThis.__byId.get('filter-count').textContent, '1 of 2 models');
+const afterPartial = globalThis.__live().writes;
+assert.equal(afterPartial, 1);
+
+// The same result re-rendered by the next poll is not a new announcement.
+F.applyFilter();
+assert.equal(globalThis.__live().writes, afterPartial, 'an unchanged re-render re-announced');
+assert.equal(globalThis.__live().text, '1 of 2 models');
+
+F.filter.search = 'zzz-no-match';
+F.applyFilter();
+assert.equal(globalThis.__live().text, '0 of 2 models');
+const empty = globalThis.__byId.get('filter-empty');
+assert.equal(empty.hidden, false);
+assert.equal(globalThis.__byId.get('filter-empty-title').textContent, 'No models match these filters');
+assert.equal(globalThis.__byId.get('filter-empty-body').textContent,
+  'Try clearing a filter or broadening your search.');
+
+F.filter.search = '';
+F.applyFilter();
+assert.equal(globalThis.__live().text, '2 of 2 models', 'the cleared filter went silent');
+assert.equal(empty.hidden, true);
+console.log('filter announcement ok');
+""")
+
+
+def test_disabled_filter_chip_ignores_pointer_and_keyboard_activation(tmp_path):
+    """D5: an `aria-disabled` chip was inert for the pointer but live for keys.
+
+    A `<button>` activated from the keyboard dispatches the same `click` the
+    pointer does, so the single guard in the delegated handler is the one owner
+    of "this option is unavailable". The chip stays focusable (ARIA allows focus
+    on a disabled control) and is never given the `disabled` property.
+    """
+    filt = _read("filter.js")
+    assert "if (e.target.closest('[aria-disabled=\"true\"]')) return;" in filt
+    assert "btn.setAttribute('aria-disabled', String(disabled))" in filt
+    assert "btn.disabled" not in filt, "the chip was removed from the tab order instead of being kept focusable"
+
+    _write_filter_harness(tmp_path)
+    _run_plain_node(tmp_path, _FILTER_PRELUDE + r"""
+const F = await import('./filter.mjs');
+const S = await import('./stubs/state.mjs');
+S.state.registryLoad = 'ready';
+S.state.models = [{ id: 'P::a', provider: 'P', model_id: 'a', name: 'Alpha' }];
+F.initFilter();
+const clicks = globalThis.__bar.listeners.click || [];
+assert.equal(clicks.length, 1, 'the filter bar has no single delegated click handler');
+
+const chip = (disabled) => {
+  const target = {
+    dataset: { status: 'online' },
+    closest: (sel) => {
+      if (sel === '[aria-disabled="true"]') return disabled ? { ariaDisabled: 'true' } : null;
+      if (sel === '[data-status]') return target;
+      return null;
+    },
+  };
+  return target;
+};
+const fire = (disabled) => clicks[0]({ target: chip(disabled), stopPropagation() {} });
+
+fire(true);
+assert.equal(F.filter.status, 'all', 'a disabled chip activated from the keyboard/pointer path');
+fire(false);
+assert.equal(F.filter.status, 'online', 'the same handler no longer activates an available chip');
+console.log('disabled chip guard ok');
+""")
+
+
+
+def test_card_tiles_are_hidden_from_the_ax_tree_only_in_card_mode():
+    """D6: the modal tile stays a focusable group with its own name."""
+    fmt = _read("format.js")
+    cell = re.search(r"export function metricCellHTML\(\{(.*?)\n\}", fmt, re.S).group(1)
+    assert "const focus = isCard ? '' : ' role=\"group\" tabindex=\"0\"';" in cell
+    assert "aria-hidden" not in cell, (
+        "metricCellHTML hides modal tiles too; only the card row is decorative"
+    )
+    dom = _read("dom.js")
+    assert re.search(r'grid grid-cols-4[^"]*" aria-hidden="true"', dom), (
+        "the card tile row is not marked aria-hidden"
+    )
+
+
+# ── Round 12: the focus ring and reduced-motion pattern are complete ────────
+
+def _index_style_rules():
+    import test_design_tokens as design
+
+    return list(design._style_rules((ROOT / "frontend" / "index.html").read_text(encoding="utf-8")))
+
+
+def test_focus_ring_covers_every_js_emitted_control():
+    """D7: the recovery CTAs and mobile accordion rows relied on the UA ring.
+
+    The stale comment claimed the engine's ring was invisible; Chromium paints a
+    2 px near-white ring at 16.12:1. The gap was inconsistency, not loss, and it
+    sat exactly on the controls a keyboard user reaches after a failure. Every
+    control JS emits must appear in one shared `:focus-visible` rule.
+    """
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert "The UA `auto` ring" not in index, "the stale UA-ring rationale is still in the sheet"
+    focused = {
+        " ".join(part.split())
+        for _context, selector, _body in _index_style_rules()
+        if ":focus-visible" in selector
+        for part in selector.split(",")
+    }
+    required = [
+        ".notif-empty-cta", "[data-acc-toggle]", ".chart-view-pill", "[data-sort]",
+        ".filter-chip", ".cal-day", ".cal-nav", ".acc-btn", ".help-tab",
+        ".provider-link", ".card-open", "#modal-close", ".hist-sort-btn", ".day-sep-acc",
+    ]
+    missing = [sel for sel in required if f"{sel}:focus-visible" not in focused]
+    assert not missing, f"controls with no shared focus ring: {missing}"
+
+
+def test_transform_transitions_have_a_reduced_motion_guard():
+    """D8: three chevrons rotated without the repository's reduced-motion guard."""
+    rules = _index_style_rules()
+    reduced = {
+        " ".join(part.split())
+        for context, selector, _body in rules
+        if any("prefers-reduced-motion" in at_rule for at_rule in context)
+        for part in selector.split(",")
+    }
+    offenders = []
+    for context, selector, body in rules:
+        if any("prefers-reduced-motion" in at_rule for at_rule in context):
+            continue
+        if not re.search(r"(?<![-\w])transition\s*:[^;]*\btransform\b", body):
+            continue
+        if any(" ".join(part.split()) not in reduced for part in selector.split(",")):
+            offenders.append(selector)
+    assert not offenders, f"transform transitions with no reduce guard: {offenders}"
+    for selector in (".hist-day .day-chevron", ".day-sep-acc .day-chevron", ".filter-specs-chevron"):
+        assert selector in reduced, f"{selector} is missing from the reduced-motion block"
+
+
 # ── The schedule header never invents a backend interval ─────────────────────
 # Regression: state.js seeded the four intervals with copies of app.yaml values
 # and renderSchedule()/modalCheckLineHTML() re-defaulted with `|| 3600`, so a
@@ -902,9 +1757,15 @@ def test_schedule_header_renders_config_values_only(tmp_path):
     stubs.mkdir()
     for name, body in _SCHEDULE_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    _write_shadow_modules(tmp_path, stubs)
     (tmp_path / "state.mjs").write_text(
         state_src.replace("'./utils.js'", "'./stubs/utils.mjs'"), encoding="utf-8")
+    status_src = _read("status.js")
+    status_src = status_src.replace("'./state.js'", "'./state.mjs'")
+    status_src = status_src.replace("'./format.js'", "'./stubs/format.mjs'")
+    (tmp_path / "status.mjs").write_text(status_src, encoding="utf-8")
     dom_src = dom_src.replace("'./state.js'", "'./state.mjs'")
+    dom_src = dom_src.replace("'./status.js'", "'./status.mjs'")
     for target in ("utils", "format", "help", "chart", "api", "tooltips", "filter"):
         dom_src = dom_src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "dom.mjs").write_text(dom_src, encoding="utf-8")
@@ -912,7 +1773,11 @@ def test_schedule_header_renders_config_values_only(tmp_path):
     _run_plain_node(tmp_path, r"""
 import assert from 'node:assert/strict';
 const el = { innerHTML: '' };
-globalThis.document = { getElementById: (id) => (id === 'schedule-info' ? el : null) };
+globalThis.window = { innerWidth: 1280 };
+globalThis.document = {
+  getElementById: (id) => (id === 'schedule-info' ? el : null),
+  addEventListener() {},
+};
 const D = await import('./dom.mjs');
 const S = await import('./state.mjs');
 
@@ -921,7 +1786,10 @@ S.state.benchmarkInterval = null;
 S.state.healthInterval = null;
 S.state.auditInterval = null;
 D.renderSchedule();
-assert.ok(!/\d/.test(el.innerHTML), `the header invented an interval with no config: ${el.innerHTML}`);
+// The inline clock SVG carries viewBox digits; only the visible text can claim
+// a cadence.
+const text = el.innerHTML.replace(/<svg[\s\S]*?<\/svg>/g, '');
+assert.ok(!/\d/.test(text), `the header invented an interval with no config: ${text}`);
 assert.ok(el.innerHTML.includes('Bench'), 'the bench slot must stay visible as unknown');
 
 // After /api/config the claim is exactly the shipped value.
@@ -1048,7 +1916,12 @@ def test_history_sequence_is_monotonic_across_modal_opens(tmp_path):
     history = _read("modal-history.js")
     reset_block = re.search(r"export function resetHistoryState\(\) \{(.*?)\n\}", history, re.S).group(1)
     assert "_histSeq = " not in reset_block, "resetHistoryState rewinds the monotonic history sequence"
-    assert "if (!data || _openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;" in history
+    assert "if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;" in history, (
+        "a superseded response must be dropped before it can claim anything"
+    )
+    assert "if (!data) {" in history and "setHistFetchStatus('failed');" in history, (
+        "a 304/failed history response must be reported as a failure, not an empty model"
+    )
     assert "export function resetHistoryForOpen() {\n  _openGen++;" in history
 
     _write_history_harness(tmp_path)
@@ -1212,7 +2085,9 @@ export const TIER_DOT_BG = {};
 export const STATUS_DOT = { online: '', degraded: '', error: '', testing: '', unknown: '' };
 """,
     "state.mjs": """
-export const state = { colorThresholds: null };
+export const state = { colorThresholds: null, statusLabels: {
+  online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet',
+} };
 export const _NOTIF_OPTS = [];
 """,
 }
@@ -1302,9 +2177,14 @@ def _write_help_harness(tmp_path) -> None:
     # utils.js is the real collapsible owner (a leaf module), so the accordion
     # semantics are exercised as code rather than as a string match.
     (tmp_path / "utils.js").write_text(_read("utils.js"), encoding="utf-8")
+    status = _read("status.js")
+    status = status.replace("'./state.js'", "'./stubs/state.mjs'")
+    status = status.replace("'./format.js'", "'./stubs/format.mjs'")
+    (tmp_path / "status.mjs").write_text(status, encoding="utf-8")
     src = _read("help.js")
     for target in ("format", "state"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./status.js'", "'./status.mjs'")
     (tmp_path / "help.mjs").write_text(src, encoding="utf-8")
 
 
@@ -1566,8 +2446,10 @@ export const HELP = { customDateRange: 'Select a custom date range.' };
 export const logWarn = () => {}; export const logDebug = () => {}; export const logTag = (...a) => a.join(' ');
 export const collapsibleHTML = () => ''; export const toggleCollapsible = () => true;
 export const BP_SM = 640; export const kvRow = () => ''; export const kvSep = () => ''; export const kvGrids = () => '';
+export const isMobileViewport = () => window.innerWidth < BP_SM;
 export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
 export const trapTabIn = () => false;
+export const topModalDialog = () => null;
 export const withPreservedFocus = (root, render) => render();
 """,
     "format.mjs": """
@@ -1577,8 +2459,8 @@ export const uptimeColor = () => ''; export const p99ItlColor = () => ''; export
 export const batchingColor = () => ''; export const stallColor = () => '';
 export const fmtNum = s; export const fmtTps = s; export const fmtTTFT = s; export const fmtUptime = s;
 export const fmtTail = s; export const fmtBatching = s; export const fmtCritical = (m, v, t) => t;
-export const fmtMsCompact = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
-export const fmtEventTime = s; export const timeAgo = s; export const STATUS_TEXT = {};
+export const fmtMsCompact = s; export const fmtClock = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
+export const fmtEventTime = s; export const fmtMetricPercent = s; export const timeAgo = s; export const STATUS_TEXT = {};
 export const recordErrorText = () => ''; export const degradedDescHTML = () => '';
 export const metricCellHTML = () => ''; export const metricLabel = (m) => m; export const moeDetail = () => '';
 """,
@@ -1653,6 +2535,18 @@ def test_modal_title_is_phrasing_content_with_one_separator(tmp_path):
     index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     assert re.search(r'<h2 id="modal-title"', index), "#modal-title must stay a heading"
     assert _rule_bodies(".visually-hidden"), "index.html must own the visually-hidden rule"
+    # The name truncates like the id line; the panel clips overflow, so without
+    # an ellipsis owner an over-long name is cut mid-glyph under the badges.
+    assert 'class="modal-title-name text-text-secondary"' in title_block, (
+        "the display name has no truncation hook"
+    )
+    trunc = _rule_bodies(".modal-title-name")
+    assert trunc, "index.html has no .modal-title-name rule"
+    css = " ".join(trunc)
+    assert re.search(r"overflow:\s*hidden", css), ".modal-title-name does not clip"
+    assert re.search(r"text-overflow:\s*ellipsis", css), ".modal-title-name has no ellipsis"
+    assert re.search(r"white-space:\s*nowrap", css), ".modal-title-name can wrap"
+    assert re.search(r"min-width:\s*0", css), ".modal-title-name cannot shrink in the flex row"
     assert "titleEl.innerHTML = _modalTitleHTML(entry);" in modal
     assert "setHTML(document.getElementById('modal-title'), _modalTitleHTML(entry));" in modal
     _write_modal_harness(tmp_path)
@@ -1676,6 +2570,100 @@ assert.ok(text.endsWith('Flash model id: deepseek-v4.1-flash'), 'accessible name
 assert.ok(!text.includes('Flashdeepseek'), 'the display name and model id ran together: ' + text);
 assert.equal((text.match(/model id:/g) || []).length, 1, 'the name has more than one separator: ' + text);
 console.log('modal title ok');
+""")
+
+
+def test_modal_keeps_the_first_opener_for_its_whole_lifetime(tmp_path):
+    """A model switch from a toast discarded the dialog's focus-return target.
+
+    A toast paints above the modal (z-index 55 over 50) and opens another model
+    while the dialog is open. openModal captured `document.activeElement` on
+    every call, so the second open replaced the card button with #modal-close
+    inside the panel, and close then tried to focus a control in the hidden
+    dialog. The first opener is now kept; a missing opener falls back to the
+    results region the skip link targets.
+    """
+    modal = _read("modal.js")
+    assert "if (!modalEl || modalEl.classList.contains('hidden')) {" in modal, (
+        "openModal captures the return target on every open again"
+    )
+    assert "const focusTarget = _returnFocusEl && _returnFocusEl.isConnected" in modal
+    assert "document.getElementById('provider-sections');" in modal, (
+        "the disconnected-opener fallback is not the results landmark"
+    )
+
+    _write_modal_harness(tmp_path)
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.HTMLElement = class HTMLElement {};
+const makeClassList = () => {
+  const s = new Set();
+  return { add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c),
+    toggle: (c, on) => { if (on === undefined) { s.has(c) ? s.delete(c) : s.add(c); } else if (on) s.add(c); else s.delete(c); } };
+};
+const makeEl = (extra = {}) => Object.assign(new HTMLElement(), {
+  className: '', innerHTML: '', textContent: '', hidden: false, dataset: {}, style: {}, attrs: {},
+  classList: makeClassList(), focused: 0, scrollTop: 0, offsetWidth: 100, isConnected: true,
+  setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k] ?? null; },
+  removeAttribute(k) { delete this.attrs[k]; }, remove() {}, addEventListener() {}, removeEventListener() {},
+  querySelector: () => null, querySelectorAll: () => [], contains: () => false,
+  focus() { this.focused += 1; globalThis.document.activeElement = this; },
+  getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0 }),
+  ...extra,
+});
+const byId = new Map();
+for (const id of ['modal','modal-title','modal-chk','modal-badges','modal-decor','modal-close',
+                  'modal-body','modal-scroll','modal-deferred','modal-info','provider-sections']) {
+  byId.set(id, makeEl());
+}
+const modalEl = byId.get('modal');
+modalEl.classList.add('hidden');
+const closeBtn = byId.get('modal-close');
+const opener = makeEl();
+const results = byId.get('provider-sections');
+globalThis.window = { innerWidth: 1280, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {},
+  getElementById: (id) => byId.get(id) ?? null,
+  querySelector: () => null, querySelectorAll: () => [],
+  createElement: () => makeEl(), body: { appendChild() {} },
+  activeElement: null,
+};
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.requestAnimationFrame = (cb) => { cb(); return 1; };
+const S = await import('./stubs/state.mjs');
+S.state._modelMap = {
+  'P::a': { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' },
+  'P::b': { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' },
+};
+S.state.models = Object.values(S.state._modelMap);
+S.state.metrics = {};
+S.state.timeRanges = [];
+S.state.timeRangeDefaults = {};
+const M = await import('./modal.mjs');
+
+// First open: the card button is the opener. The module's own rAF then parks
+// focus on #modal-close, which is where the second open starts from.
+globalThis.document.activeElement = opener;
+M.openModal('P::a');
+assert.equal(globalThis.document.activeElement, closeBtn, 'the dialog did not take focus');
+M.openModal('P::b');          // a toast click, dialog still open
+closeBtn.focused = 0;
+M.closeModal();
+assert.equal(opener.focused, 1, 'focus did not return to the original opener');
+assert.equal(closeBtn.focused, 0, 'focus was sent into the hidden dialog');
+assert.equal(globalThis.document.activeElement, opener);
+
+// The opener left the page: focus falls back to the focusable results region.
+opener.isConnected = false;
+globalThis.document.activeElement = opener;
+M.openModal('P::a');
+assert.equal(globalThis.document.activeElement, closeBtn);
+M.closeModal();
+assert.equal(results.focused, 1, 'a missing opener left focus on <body>');
+assert.equal(globalThis.document.activeElement, results);
+console.log('modal focus return ok');
 """)
 
 
@@ -1840,6 +2828,74 @@ console.log('history keyboard controls ok');
 """)
 
 
+# ── Only rows with something to reveal are accordion controls ───────────────
+
+def test_health_accordion_rows_without_detail_are_not_buttons(tmp_path):
+    """Regression: every clean health row was a focusable `<button>`.
+
+    `_HEALTH_ACC_DETAIL` is empty and a clean success message is '', so
+    `hasDetail` was false while the row still rendered a button with no
+    `data-acc-toggle`, no `aria-expanded` and an always-hidden detail panel — a
+    dead focus stop announced as a button on the primary phone view. A row with
+    detail stays a native button (Enter/Space dispatch the click the handler
+    binds); a row without detail is a plain element outside the tab order.
+    """
+    history = _read("modal-history.js")
+    assert "const summaryTag = hasDetail ? 'button' : 'div';" in history
+    assert "const summaryAttrs = hasDetail" in history
+    assert "no button semantics" in history
+
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+const H = await import('./modal-history.mjs');
+H._setHistoryTab('health');
+
+function item(html) {
+  const i = html.indexOf('<div class="acc-item');
+  assert.ok(i >= 0, 'no accordion item rendered: ' + html);
+  return html.slice(i);
+}
+const clean = item(H._accordionItems([
+  { timestamp: '2026-11-30T10:00:00Z', ts_epoch: 1, success: true, ttft_ms: 220, test_type: 'health' },
+]));
+assert.ok(!clean.includes('<button'), 'a clean health row is still a button: ' + clean);
+assert.ok(!clean.includes('data-acc-toggle'), clean);
+assert.ok(!clean.includes('aria-expanded'), clean);
+assert.ok(!clean.includes('data-focus-key'), 'a clean health row is still a tab stop: ' + clean);
+assert.ok(!clean.includes('class="hidden"'), 'a clean health row still emits an empty hidden panel: ' + clean);
+assert.match(clean, /<div class="w-full flex items-center justify-between px-2 py-2 text-left">/,
+  'the non-interactive row lost its layout: ' + clean);
+
+const degraded = item(H._accordionItems([
+  { timestamp: '2026-11-30T09:00:00Z', ts_epoch: 0, success: true, degraded: true, ttft_ms: 300, test_type: 'health' },
+]));
+assert.match(degraded,
+  /<button type="button" data-focus-key="row:acc:[^"]+" data-acc-toggle data-acc-key="[^"]*" aria-expanded="false"/,
+  'a degraded health row is not an accordion control: ' + degraded);
+
+// The real handler. Enter/Space on a native button dispatch this same click.
+const attrs = new Map([['aria-expanded', 'false']]);
+const detail = { hidden: true, classList: { toggle(cls, on) { detail.hidden = on; } } };
+const btn = {
+  dataset: { accKey: 'row' },
+  getAttribute: (k) => attrs.get(k) ?? null,
+  setAttribute: (k, v) => attrs.set(k, String(v)),
+  nextElementSibling: detail,
+  querySelector: () => null,
+  addEventListener: (type, fn) => { if (type === 'click') btn._click = fn; },
+};
+document.querySelectorAll = (sel) => (sel === '[data-acc-toggle]' ? [btn] : []);
+H._bindAccordionToggles();
+btn._click();
+assert.equal(attrs.get('aria-expanded'), 'true', 'expand did not update aria-expanded');
+assert.equal(detail.hidden, false, 'expand did not reveal the detail panel');
+btn._click();
+assert.equal(attrs.get('aria-expanded'), 'false', 'collapse did not update aria-expanded');
+assert.equal(detail.hidden, true, 'collapse did not hide the detail panel');
+console.log('health accordion affordance ok');
+""")
+
+
 # ── Every modal button carries an accessible name ───────────────────────────
 
 def test_every_modal_button_has_an_accessible_name(tmp_path):
@@ -1862,7 +2918,7 @@ def test_every_modal_button_has_an_accessible_name(tmp_path):
     assert 'aria-label="${customLabel}"' in ranges
     assert "esc(HELP.customDateRange)" in modal
     assert "_rangePillsHTML(ranges, rangeKey, availableRanges, 'range', esc(HELP.customDateRange))" in modal
-    assert "historyPillRanges, initialHistRange, historyRanges, 'hist-range'" in modal
+    assert "ranges, initialHistRange, historyRanges, 'hist-range'," in modal
 
     _write_ranges_harness(tmp_path)
     _run_plain_node(tmp_path, r"""
@@ -1898,7 +2954,7 @@ def test_history_presets_come_from_history_ranges(tmp_path):
     assert "const historyPillsHTML = _rangePillsHTML(" in modal, (
         "the history row does not render its range presets through the shared pill builder"
     )
-    assert "historyPillRanges, initialHistRange, historyRanges, 'hist-range'" in modal
+    assert "ranges, initialHistRange, historyRanges, 'hist-range'," in modal
     assert "_histAllControlHTML" not in modal
     assert "_histAllControlHTML" not in ranges, (
         "the one-off All control survived beside the shared preset owner"
@@ -2014,6 +3070,7 @@ const makeEl = (extra = {}) => {
     querySelectorAll() { return []; },
     focus() { el.focused = true; },
     getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    getClientRects: () => [{}],
     contains() { return false; },
     appendChild() {}, remove() {},
     ...extra,
@@ -2037,10 +3094,15 @@ globalThis.document = {
     return byId.get(id);
   },
   querySelector: () => null,
-  querySelectorAll: () => [],
+  querySelectorAll: (sel) => (sel === '[aria-modal="true"]'
+    ? [...byId.values()].filter((el) => el.getAttribute('aria-modal') === 'true')
+    : []),
   body: { classList: makeClassList(), appendChild() {} },
   activeElement: null,
 };
+globalThis.getComputedStyle = (el) => ({
+  display: el.hidden ? 'none' : 'flex', visibility: 'visible', zIndex: '60',
+});
 const mqHandlers = [];
 const setViewport = (w) => {
   globalThis.window.innerWidth = w;
@@ -2170,12 +3232,18 @@ def _write_archived_harness(tmp_path) -> None:
     stubs.mkdir()
     for name, body in _ARCHIVED_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    _write_shadow_modules(tmp_path, stubs)
     state_src = _read("state.js").replace("'./utils.js'", "'./utils.mjs'")
     # state.js lives beside its utils stub; dom.js imports the same instance.
     (stubs / "state.mjs").write_text(state_src, encoding="utf-8")
+    status = _read("status.js")
+    status = status.replace("'./state.js'", "'./stubs/state.mjs'")
+    status = status.replace("'./format.js'", "'./stubs/format.mjs'")
+    (tmp_path / "status.mjs").write_text(status, encoding="utf-8")
     src = _read("dom.js")
     for target in ("state", "utils", "format", "help", "chart", "api", "tooltips", "filter"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./status.js'", "'./status.mjs'")
     (tmp_path / "dom.mjs").write_text(src, encoding="utf-8")
 
 
@@ -2191,7 +3259,15 @@ def test_archived_projection_reaches_the_registry_and_counts(tmp_path):
         "the zero-live rule must live in recalcCounts (one owner), not a payload-absence helper"
     )
     assert "if (!entries.length && state.models.some(e => e.provider === provider)) {" in state_src
-    assert "entry.archived" in _read("filter.js"), "the Archived filter must read the registry projection"
+    # The Archived chip predicate lives in the one status module; filter.js
+    # delegates rather than keeping its own registry read.
+    status_src = _read("status.js")
+    assert "entry?.archived" in status_src or "entry.archived" in status_src, (
+        "the Archived filter must read the registry projection"
+    )
+    assert "statusMatchesFilter" in _read("filter.js"), (
+        "filter.js does not delegate its status predicate to status.js"
+    )
     assert '${archivedCount} archived' in _read("dom.js"), "the provider header must label an archived count"
 
     _write_archived_harness(tmp_path)
@@ -2245,6 +3321,132 @@ console.log('archived projection ok');
 """)
 
 
+def test_a_manual_archive_reaches_the_header_through_the_registry(tmp_path):
+    """R2-4-02, registry half: a manual archive arrives through /api/providers.
+
+    `config_updated` -> `refreshModelList()` rebuilds the sections from the
+    registry before the metrics refresh resolves, so a server-sent provider
+    summary kept counting the now-archived model (and kept its medians) for a
+    whole round trip — and forever if that refresh failed. The registry apply
+    now projects the changed archive flag exactly like the socket event does.
+    """
+    _write_archived_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+S.state.models = [a, b];
+S.state._modelMap = { 'P::a': a, 'P::b': b };
+S.state.providerOrder = ['P'];
+// The server's last full payload: both models live, with score medians.
+S.setMetrics({
+  providers: { P: { counts: counts({ online: 1, degraded: 1 }), total: 2,
+                    scores: { consistency: 70 }, trends: { consistency_score: { direction: 'stable', change: 1 } }, since_ts: 100 } },
+  'P::a': { status: 'online' }, 'P::b': { status: 'degraded' },
+});
+assert.equal(S.state.providerSummaries.P.total, 2);
+assert.ok(S.state.providerSummaries.P.scores);
+
+// models.yaml now says `archived: true`; the reloaded registry carries it.
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [
+  { ...a, archived: true, archived_by: 'manual' }, { ...b },
+] } });
+assert.equal(S.state._modelMap['P::a'].archived, true, 'the registry entry is not archived');
+assert.equal(S.state.metrics['P::a'].status, 'unknown',
+  'the archived card still reported a live status before the metrics refresh');
+assert.equal(S.state.providerSummaries.P.total, 1,
+  'the provider header still counted the manually archived model');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ degraded: 1 }),
+  'the manually archived model kept its live status bucket');
+assert.equal('scores' in S.state.providerSummaries.P, false,
+  'the pre-archive medians survived a manual archive');
+assert.equal('trends' in S.state.providerSummaries.P, false);
+
+// The directive is removed: the registry is authoritative for the flag, so the
+// projection clears it immediately AND the header gains the model back — the
+// server's total counts every live model. No metrics fetch happens in this
+// harness, which is exactly the failed-refresh case: the numbers below are what
+// renders while the follow-up is failing.
+const countsBefore = { ...S.state.providerSummaries.P.counts };
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [{ ...b }, { ...a }] } });
+assert.equal('archived' in S.state._modelMap['P::a'], false, 'an unarchived model stayed archived');
+assert.equal('archived' in S.state.metrics['P::a'], false);
+assert.equal(S.state.providerSummaries.P.total, 2,
+  'a manual unarchive left the provider header one model short');
+assert.deepEqual(S.state.providerSummaries.P.counts, countsBefore,
+  'an unarchive moved a status bucket it cannot know');
+assert.equal('scores' in S.state.providerSummaries.P, false,
+  'the unarchive invented medians the server did not send');
+
+// A registry apply that changes nothing must not rewrite live metrics.
+S.state.metrics['P::a'] = { status: 'online' };
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [{ ...a }, { ...b }] } });
+assert.equal(S.state.metrics['P::a'].status, 'online',
+  'an unchanged registry apply rewrote a live metrics entry');
+console.log('manual archive via registry ok');
+""")
+
+
+def test_a_later_failed_registry_refresh_is_recorded_for_the_retry(tmp_path):
+    """R2-4-04: only the initial load wrote 'failed'.
+
+    `refreshModelList()` — the registry apply behind `config_updated` and every
+    reconnect — returned null for both a failed fetch and a 304 without touching
+    `state.registryLoad`, so a failure after a successful first load left the
+    fact at 'ready' and the 15 s retry could never see it: the page kept the old
+    registry silently (new models invisible, removed models as ghost cards)
+    until an unrelated socket event. One owner writes the fact: a failure arms
+    the retry, a 304 keeps 'ready' (the rendered copy is current).
+    """
+    dom = _read("dom.js")
+    body = dom[dom.index("export async function refreshModelList("):]
+    body = body[:body.index("\n}")]
+    assert "setRegistryLoad('failed')" in body, (
+        "a failed later registry refresh is still not recorded for the retry"
+    )
+    assert "registry.unchanged" in body and "setRegistryLoad('ready')" in body, (
+        "a 304 is not distinguished from a failed registry fetch"
+    )
+
+    _write_archived_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+S.state.models = [{ id: 'P::a', provider: 'P', model_id: 'a', name: 'A' }];
+S.state._modelMap = { 'P::a': S.state.models[0] };
+S.state.providerOrder = ['P'];
+S.state.registryLoad = 'ready';
+
+// A later failure lands as 'failed' so the recovery tick keeps retrying.
+globalThis.__fetchProviders = async () => ({ ok: false, unchanged: false, providers: null });
+assert.equal(await D.refreshModelList({ rebuild: false }), null);
+assert.equal(S.state.registryLoad, 'failed',
+  'a failed later registry refresh was not recorded, so nothing retries it');
+
+// A 304 proves the rendered copy is current: never a load failure, and it must
+// not touch the registry it just revalidated.
+S.state.registryLoad = 'ready';
+const modelsBefore = S.state.models;
+globalThis.__fetchProviders = async () => ({ ok: true, unchanged: true, providers: null });
+assert.equal(await D.refreshModelList({ rebuild: false }), null);
+assert.equal(S.state.registryLoad, 'ready', 'a 304 was recorded as a load failure');
+assert.equal(S.state.models, modelsBefore, 'a 304 replaced the rendered registry');
+
+// A real answer applies the registry and settles as ready.
+const next = { P: { api_url: 'https://p.test', models: [
+  { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' },
+  { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' } ] } };
+globalThis.__fetchProviders = async () => ({ ok: true, unchanged: false, providers: next });
+assert.equal(await D.refreshModelList({ rebuild: false }), next);
+assert.equal(S.state.registryLoad, 'ready');
+assert.equal(S.state.models.length, 2, 'a successful later registry refresh did not apply');
+console.log('later registry failure recorded ok');
+""")
+
+
 def test_archived_card_hides_current_measurements(tmp_path):
     """An archived card is a history entry, not a live readout.
 
@@ -2267,11 +3469,14 @@ def test_archived_card_hides_current_measurements(tmp_path):
     _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
 const D = await import('./dom.mjs');
 const S = await import('./stubs/state.mjs');
+const T = await import('./stubs/tooltips.mjs');
 const arch = { id: 'Arch::a', provider: 'Arch', model_id: 'a', name: 'Archived A',
                archived: true, archived_by: 'auto' };
+const manual = { id: 'Arch::b', provider: 'Arch', model_id: 'b', name: 'Archived B',
+                 archived: true, archived_by: 'manual' };
 const live = { id: 'Live::l', provider: 'Live', model_id: 'l', name: 'Live L' };
 D.applyProvidersData({
-  Arch: { api_url: 'https://arch.test', models: [arch] },
+  Arch: { api_url: 'https://arch.test', models: [arch, manual] },
   Live: { api_url: 'https://live.test', models: [live] },
 });
 S.state.metrics = {
@@ -2280,6 +3485,11 @@ S.state.metrics = {
     last_benchmark_epoch: 100, last_success_epoch: 100, health_ts_epoch: 200,
     last_test: { tps: 222.2, ttft_ms: 111.1, raw_p99_itl_ms: 33.3 },
     health_ttft_ms: 111.1,
+  },
+  'Arch::b': {
+    status: 'unknown', archived: true, archived_by: 'manual', data_start_epoch: 1700000000,
+    uptime_pct: 98.7, scores: { reliability_score: 91, speed_score: 88, consistency_score: 90 },
+    last_test: { tps: 444.4, ttft_ms: 444.4, raw_p99_itl_ms: 44.4 },
   },
   'Live::l': {
     status: 'online', uptime_pct: 88.8,
@@ -2293,6 +3503,10 @@ S.state.providerSummaries = {
 S.state.fetchedProviders = new Set(['Arch', 'Live']);
 S.state._providerDataAt = { Arch: Date.now(), Live: Date.now() };
 S.state._modelCaps = {};
+// The test opens an archived card, so it must look like a returning user who
+// expanded the section: first paint intentionally collapses all-archived
+// providers when a live model exists elsewhere.
+globalThis.localStorage.getItem = () => '[]';
 const container = globalThis.__makeEl();
 globalThis.__byId.set('provider-sections', container);
 globalThis.__sections([]);
@@ -2304,7 +3518,12 @@ const liveHTML = cardHTML('Live::l');
 assert.ok(archHTML, 'the archived card did not render: ' + html.slice(0, 500));
 assert.ok(liveHTML, 'the live card did not render');
 
-assert.match(archHTML, /data-tip="archivedAuto"/, 'the archived badge/tooltip is missing');
+assert.match(archHTML, /data-tip-id="arch-Arch__a"/, 'the archived badge/tooltip is missing');
+const archTip = T.tips.get('arch-Arch__a') || '';
+assert.ok(archTip.includes('Auto-archived'), archTip);
+assert.ok(archTip.includes('No test records are stored for this model.'), archTip);
+assert.ok(!archTip.includes('Recorded test rows are kept'),
+  'a model with no stored rows must not claim preserved history: ' + archTip);
 const archTiles = [...archHTML.matchAll(/data-metric-label="([^"]+)">([^<]*)</g)];
 assert.equal(archTiles.length, 4, 'the archived card lost its four-cell layout: ' + archHTML);
 for (const [, label, value] of archTiles) {
@@ -2315,6 +3534,33 @@ for (const stale of ['111.1', '222.2', '33.3', '44.4']) {
 }
 assert.doesNotMatch(archHTML, /Latest metrics/i, 'the archived description still claims current metrics');
 assert.match(archHTML, /Status: archived automatically/, archHTML);
+
+// The description names the archive state and row availability, never a
+// metric: the card's four retained readings are history, and the em-dash tiles
+// already say "not current". The no-rows and kept-rows branches are both
+// pinned, for a manual archive too.
+const descOf = (safe) => {
+  const m = new RegExp(`id="card-desc-${safe}"[^>]*>([^<]*)<`).exec(html);
+  assert.ok(m, 'no description for ' + safe);
+  return m[1];
+};
+const autoDesc = descOf('Arch__a');
+assert.match(autoDesc, /Status: archived automatically/, autoDesc);
+assert.ok(autoDesc.includes('No test records are stored for this model.'), autoDesc);
+for (const stale of ['TTFT', 'TPS', 'P99', 'Uptime', 't/s', '111.1', '222.2', '33.3', '44.4']) {
+  assert.ok(!autoDesc.includes(stale),
+    'the archived description presents a retained measurement: ' + stale + ' in ' + autoDesc);
+}
+const manualDesc = descOf('Arch__b');
+assert.match(manualDesc, /Status: archived manually/, manualDesc);
+assert.ok(manualDesc.includes('Recorded test rows are kept and remain in the detail view.'), manualDesc);
+for (const stale of ['TTFT', 'TPS', 'P99', 'Uptime', 't/s', '444.4', '91', '88', '90', '98.7']) {
+  assert.ok(!manualDesc.includes(stale),
+    'the archived description presents a retained measurement: ' + stale + ' in ' + manualDesc);
+}
+const liveDesc = descOf('Live__l');
+assert.ok(liveDesc.includes('TTFT 555.5'), 'a live card lost its metric sentence: ' + liveDesc);
+assert.ok(liveDesc.includes('TPS 666.6'), 'a live card lost its metric sentence: ' + liveDesc);
 
 const liveTiles = Object.fromEntries([...liveHTML.matchAll(/data-metric-label="([^"]+)">([^<]*)</g)].map(m => [m[1], m[2]]));
 assert.equal(liveTiles.TTFT, '555.5');
@@ -2354,6 +3600,10 @@ S.state.metrics = {
 S.state.fetchedProviders = new Set(['Err', 'Deg', 'Arch']);
 S.state._providerDataAt = { Err: 1, Deg: 1, Arch: 1 };
 S.state._modelCaps = {};
+// The test opens an archived card, so it must look like a returning user who
+// expanded the section: first paint intentionally collapses all-archived
+// providers when a live model exists elsewhere.
+globalThis.localStorage.getItem = () => '[]';
 const container = globalThis.__makeEl();
 globalThis.__byId.set('provider-sections', container);
 globalThis.__sections([]);
@@ -2778,6 +4028,10 @@ export const LS = {
 };
 """,
     "format.mjs": """
+// The real format.js is the empty-state wording owner, so its text must be the
+// production text rather than a stub copy. The surface formatters below stay
+// stub-simple where a table assertion reads the raw value.
+export * from './format-real.mjs';
 const s = (v) => String(v ?? '');
 export const _tierColor = () => ''; export const tpsColor = () => ''; export const ttftColor = () => '';
 export const uptimeColor = () => ''; export const p99ItlColor = () => ''; export const tailColor = () => '';
@@ -2785,8 +4039,8 @@ export const batchingColor = () => ''; export const stallColor = () => '';
 export const fmtNum = s; export const fmtTps = s; export const fmtTTFT = s; export const fmtUptime = s;
 export const fmtTail = s; export const fmtBatching = s; export const fmtLatency = s;
 export const fmtCritical = (m, v, t) => t;
-export const fmtMsCompact = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
-export const fmtEventTime = s; export const timeAgo = s;
+export const fmtMsCompact = s; export const fmtClock = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
+export const fmtEventTime = s; export const fmtMetricPercent = s; export const timeAgo = s;
 export const STATUS_TEXT = { online: '', degraded: '', error: '' };
 export const recordErrorText = () => ''; export const degradedDescHTML = () => '';
 export const metricCellHTML = () => ''; export const metricLabel = (m) => m; export const moeDetail = () => '';
@@ -2803,6 +4057,10 @@ export const reportChartLoadFailure = () => {};
 export const cancelPendingChart = () => {};
 export const _transformModalBuckets = (b) => b;
 export const _calculateBuckets = () => 10;
+export const setChartPlaceholder = (id, html, opts = {}) => {
+  globalThis.__chartPlaceholder = { id, html, interactive: !!opts.interactive, phState: opts.phState };
+  return globalThis.__chartPlaceholderEl ?? null;
+};
 """,
     "dom.mjs": """
 export const cardBadges = () => ''; export const reliableIndicator = () => '';
@@ -2833,8 +4091,14 @@ def _write_modal_runtime_harness(tmp_path) -> None:
     for name, body in _MODAL_RUNTIME_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
     (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    # The wording owner is production text; the stub table re-exports it so the
+    # empty state cannot drift from what the page prints.
+    fmt = _read("format.js")
+    fmt = fmt.replace("'./state.js'", "'./state.mjs'")
+    fmt = fmt.replace("'./utils.js'", "'./utils.mjs'")
+    (stubs / "format-real.mjs").write_text(fmt, encoding="utf-8")
     ranges = _read("modal-ranges.js")
-    for target in ("state", "utils", "api", "chart"):
+    for target in ("state", "utils", "api", "chart", "format"):
         ranges = ranges.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     ranges = ranges.replace("'./datepicker.js'", "'./datepicker.mjs'")
     (tmp_path / "modal-ranges.mjs").write_text(ranges, encoding="utf-8")
@@ -2889,9 +4153,17 @@ function makeEl(id) {
         key: m[1], isConnected: true,
         getAttribute(n) { return n === 'data-focus-key' ? node.key : null; },
         closest(sel) { return sel === '[data-focus-key]' ? node : null; },
-        focus() { document.activeElement = node; },
+        // `preventScroll` is recorded (and, when absent, reported through the
+        // harness hook) so a focus-induced scroll can be simulated.
+        focus(opts) {
+          node.focusOpts = opts;
+          document.activeElement = node;
+          if (!opts || opts.preventScroll !== true) globalThis.__onFocusScroll?.(node);
+        },
         querySelector() { return null; },
-        addEventListener() {},
+        handlers: {},
+        addEventListener(type, handler) { node.handlers[type] = handler; },
+        click() { node.handlers.click?.({ preventDefault() {} }); },
         classList: { add() {}, remove() {}, toggle() {} },
       };
       return node;
@@ -2970,7 +4242,7 @@ globalThis.__fetchHistory = (modelId, before, limit, testType) => {
   globalThis.__calls.push({ modelId, before, limit, testType });
   const rows = testType === 'health' ? globalThis.__healthRows : globalThis.__benchRows;
   const history = before == null ? rows : globalThis.__nextPage || [];
-  return Promise.resolve({ history, has_more: before == null ? !!globalThis.__hasMore : false });
+  return Promise.resolve({ history, has_more: before == null ? !!globalThis.__hasMore : !!globalThis.__hasMoreNext });
 };
 
 const S = await import('./stubs/state.mjs');
@@ -3574,6 +4846,50 @@ def test_calendar_is_a_labelled_grid_with_one_roving_tab_stop():
 
 # ── A6-16: the backend-down transition is announced, not only revealed ──────
 
+def test_ws_status_live_region_carries_the_status_word(tmp_path):
+    """A6-16 sibling: `#ws-status` was a role=status region with no text.
+
+    Live regions announce mutations of their subtree text; this one only ever
+    changed its class and aria-label, so a screen-reader user was never told that
+    live updates stopped or resumed. The status word now lives in a visually
+    hidden text node (written by the one shared owner), and the accessible name
+    is the same phrase instead of the raw internal key.
+    """
+    index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    tag = re.search(r'<span id="ws-status"[^>]*>', index).group(0)
+    assert 'role="status"' in tag, "the dot is not a status region"
+    assert 'aria-label="Connecting"' in tag, "the initial accessible name is not a word"
+    assert '<span id="ws-status-text" class="visually-hidden">Connecting</span>' in index, (
+        "the status region has no text node to announce"
+    )
+    utils = _read("utils.js")
+    assert "export const WS_STATUS_TEXT = {" in utils
+    assert "export function setWSStatusText(el, key)" in utils
+    assert "setWSStatusText(el, s);" in _read("ws.js"), "the socket owner does not write the status word"
+    assert "setWSStatusText(dot, 'down');" in _read("api.js"), (
+        "the backend-down projection left the dot's state in an attribute"
+    )
+
+    (tmp_path / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const node = { textContent: 'Connecting' };
+const dot = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k] ?? null; } };
+globalThis.document = { documentElement: null, getElementById: (id) => (id === 'ws-status-text' ? node : null) };
+const U = await import('./utils.mjs');
+for (const [key, word] of [
+  ['connecting', 'Connecting'], ['connected', 'Connected'], ['disconnected', 'Reconnecting'],
+  ['restarting', 'Restarting'], ['error', 'Offline'], ['down', 'Offline'],
+]) {
+  U.setWSStatusText(dot, key);
+  assert.equal(node.textContent, word, key + ' did not write its word');
+  assert.equal(dot.getAttribute('aria-label'), word, key + ' left the accessible name as a raw key');
+}
+assert.equal(U.setWSStatusText(dot, 'nonsense'), 'Connecting', 'an unknown state has no safe default');
+console.log('ws status words ok');
+""")
+
+
 def test_backend_down_has_an_always_rendered_live_region():
     index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     live = re.search(r'<div id="backend-status-live"[^>]*>', index)
@@ -3641,3 +4957,523 @@ def test_skip_link_targets_the_focusable_results_region():
     assert focus_match and "top: 8px" in focus_match.group(1), (
         "the focused skip link does not appear"
     )
+
+
+# ── A: the history empty note follows the request lifecycle ──────────────────
+# Regression: the note rendered "No history was retained for this model." on the
+# first paint (before any request settled) and on a 304/transport failure, so a
+# slow or failed fetch was reported as a model with no data.
+
+def test_history_empty_note_waits_for_a_defined_outcome(tmp_path):
+    ranges = _read("modal-ranges.js")
+    history = _read("modal-history.js")
+    assert "No history was retained" not in ranges, "the pre-request claim came back"
+    assert "setHistFetchStatus('pending')" in history
+    assert "setHistFetchStatus('done')" in history
+    assert "setHistFetchStatus('failed')" in history
+
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const S = await import('./stubs/state.mjs');
+const F = await import('./stubs/format.mjs');
+const baseGet = document.getElementById;
+const retries = [];
+R.setHistFetchFn((id) => retries.push(id));
+R.setOpenModelKey('P::m');
+S.state.metrics['P::m'] = { data_start_epoch: null };
+
+const retryBtn = { addEventListener(type, handler) { if (type === 'click') this.click = handler; } };
+const note = {
+  hidden: true, _text: '', _html: '',
+  get textContent() { return this._text; },
+  set textContent(v) { this._text = v; this._html = ''; },
+  get innerHTML() { return this._html; },
+  set innerHTML(v) { this._html = v; this._text = ''; },
+  querySelector(sel) { return sel === '.hist-retry' ? retryBtn : null; },
+};
+document.getElementById = (id) => (id === 'hist-empty-note' ? note : baseGet(id));
+
+// Nothing has been asked yet: say nothing rather than claim emptiness.
+assert.equal(note.hidden, true);
+R._updateHistRangeLabel([]);
+assert.equal(note.hidden, true, 'the note spoke before any request settled');
+
+// Pending is not empty either.
+R.setHistFetchStatus('pending');
+R._updateHistRangeLabel([]);
+assert.equal(note.hidden, true, 'a pending request was reported as an empty model');
+
+// A failed/304 answer is a failure with the fetch owner's retry.
+R.setHistFetchStatus('failed');
+R._updateHistRangeLabel([]);
+assert.equal(note.hidden, false);
+assert.ok(note.innerHTML.includes('Could not load history.'), note.innerHTML);
+assert.ok(note.innerHTML.includes('Retry'), note.innerHTML);
+retryBtn.click();
+assert.deepEqual(retries, ['P::m'], 'the retry did not call the fetch owner');
+
+// Only a completed successful response can claim there are no records.
+R.setHistFetchStatus('done');
+R._updateHistRangeLabel([]);
+assert.equal(note.hidden, false);
+assert.equal(note.textContent, F.NO_RECORDS_TEXT);
+assert.equal(note.textContent, 'No test records are stored for this model.');
+R._updateHistRangeLabel([{ ts_epoch: 1 }]);
+assert.equal(note.hidden, true, 'a populated table kept the empty note');
+console.log('history empty lifecycle ok');
+""")
+
+
+# ── C: empty chart text is one owner, and failure is not emptiness ──────────
+# Regression: a resolved-empty modal kept "Loading chart…" forever, a failed
+# fetch painted a permanent spinner, and the card admitted no state at all.
+
+def test_chart_empty_and_failure_are_told_apart(tmp_path):
+    fmt = _read("format.js")
+    chart = _read("chart.js")
+    dom = _read("dom.js")
+    assert "export function emptyChartText" in fmt
+    assert "export function emptyChartState" in fmt
+    assert "tooFew: 'Not enough samples to plot'" in fmt
+    assert "export const NO_RECORDS_TEXT" in fmt
+    assert "phEl.textContent = emptyChartText({})" in chart
+    assert "(!phState || phState === 'auto')" in chart
+    assert "emptyChartText({ archived: isArchived, hasData: data.data_start_epoch != null })" in dom
+    assert "chartPhHTML('chart-' + safeId, emptyChartText" in dom
+    helpers = _read("chart-helpers.js")
+    assert "text = emptyChartText({})" in helpers
+    assert 'data-state="${phState}"' in helpers
+
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const S = await import('./stubs/state.mjs');
+const F = await import('./stubs/format.mjs');
+
+// One pure function decides every empty sentence.
+assert.equal(F.emptyChartText({}), 'No data yet');
+assert.equal(F.emptyChartText({ archived: true }), 'Archived \u2014 no test records are stored');
+assert.equal(F.emptyChartText({ archived: true, hasData: true }), 'Archived \u2014 recorded history is in the detail view');
+assert.equal(F.emptyChartText({ hasData: true, windowEmpty: true }), 'No data in this window');
+assert.equal(F.emptyChartText({ hasData: true }), 'No benchmark data to plot');
+assert.equal(F.emptyChartText({ failed: true }), 'Could not load this chart');
+assert.equal(F.emptyChartText({ failed: true, archived: true }), 'Could not load this chart',
+  'a failure must win over an archive explanation');
+assert.equal(F.emptyChartText({ tooFew: true }), 'Not enough samples to plot');
+assert.equal(F.emptyChartText({ tooFew: true, archived: true }),
+  'Archived \u2014 no test records are stored', 'an archive must win over one sample');
+assert.equal(F.emptyChartText({ tooFew: true, failed: true }), 'Could not load this chart',
+  'a failure must win over one sample');
+assert.equal(F.emptyChartState({ tooFew: true }), 'tooFew');
+assert.equal(F.emptyChartState({ tooFew: true, archived: true }), 'archived');
+assert.equal(F.emptyChartState({ tooFew: true, failed: true }), 'failed');
+
+// Fetch failure paints the failure state with a retry that reissues the fetch.
+const retryBtn = { addEventListener(type, handler) { if (type === 'click') this.click = handler; } };
+globalThis.__chartPlaceholderEl = { querySelector: (sel) => (sel === '.chart-retry' ? retryBtn : null) };
+R.setOpenModelKey('P::m');
+S.state._modelMap['P::m'] = { id: 'P::m', archived: false };
+S.state.metrics['P::m'] = { data_start_epoch: null };
+R._fetchForRange('P::m', null, 'speed');
+assert.equal(pending.length, 1);
+pending[0].resolve(null);
+await tick();
+assert.equal(globalThis.__chartPlaceholder.interactive, true);
+assert.ok(globalThis.__chartPlaceholder.html.includes('Could not load this chart'),
+  globalThis.__chartPlaceholder.html);
+retryBtn.click();
+assert.equal(pending.length, 2, 'the failure retry did not reissue the fetch');
+pending[1].resolve({ buckets: [] });
+await tick();
+assert.equal(globalThis.__chartPlaceholder.interactive, false);
+assert.ok(globalThis.__chartPlaceholder.html.includes('No data yet'),
+  globalThis.__chartPlaceholder.html);
+
+// Archived with rows: the chart explains where the history went.
+S.state._modelMap['P::m'] = { id: 'P::m', archived: true };
+S.state.metrics['P::m'] = { data_start_epoch: 1000 };
+R._fetchForRange('P::m', null, 'speed');
+pending[pending.length - 1].resolve({ buckets: [] });
+await tick();
+assert.ok(globalThis.__chartPlaceholder.html.includes('recorded history is in the detail view'),
+  globalThis.__chartPlaceholder.html);
+
+// A down backend never issues a request and never claims "no data".
+S.state._modelMap['P::m'] = { id: 'P::m', archived: false };
+S.state.metrics['P::m'] = { data_start_epoch: null };
+S.state._backendDown = true;
+const beforeDown = pending.length;
+R._fetchForRange('P::m', null, 'speed');
+assert.equal(pending.length, beforeDown, 'a down backend still issued a chart request');
+assert.ok(globalThis.__chartPlaceholder.html.includes('Could not load this chart'));
+
+// One bucket is data with no line to draw: it must not claim "No data yet".
+S.state._backendDown = false;
+S.state._modelMap['P::m'] = { id: 'P::m', archived: false };
+S.state.metrics['P::m'] = { data_start_epoch: 1000 };
+R._fetchForRange('P::m', null, 'speed');
+pending[pending.length - 1].resolve({ buckets: [{ ts: 1, count: 1, tps: 5 }] });
+await tick();
+assert.ok(globalThis.__chartPlaceholder.html.includes('Not enough samples to plot'),
+  globalThis.__chartPlaceholder.html);
+assert.equal(globalThis.__chartPlaceholder.phState, 'tooFew');
+console.log('chart empty/failure ok');
+""")
+
+
+# ── D: no eligible preset is its own state, and max is not privileged ───────
+# Regression: `_isRangeEligible` returned true for `max` unconditionally, so a
+# model the server gave no ranges still showed an enabled All time pill and the
+# label "All time" for a window the history request never selected.
+
+def test_no_eligible_range_is_an_explicit_state(tmp_path):
+    ranges = _read("modal-ranges.js")
+    assert "if (r.key === 'max') return true;" not in ranges
+    assert "return Array.isArray(availableRanges) && availableRanges.includes(r.key);" in ranges
+    assert "export const NO_RANGE_TEXT" in ranges
+
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const S = await import('./stubs/state.mjs');
+
+const all = S.state.timeRanges;
+assert.equal(R._isRangeEligible({ key: 'max' }, []), false, 'max is still privileged');
+assert.equal(R._isRangeEligible({ key: 'max' }, undefined), false, 'a missing list admitted max');
+assert.equal(R.resolveRangeKey('max', all, () => false), null, 'nothing eligible must resolve nothing');
+
+const html = R._rangePillsHTML(all, null, [], 'range', 'Select a custom date range');
+assert.ok(html.includes(R.NO_RANGE_TEXT), 'the no-range state is not rendered: ' + html);
+assert.ok(!html.includes('data-range="max"'), 'an ineligible max pill was rendered: ' + html);
+assert.ok(html.includes('data-range="custom"'), 'the calendar must stay available: ' + html);
+assert.ok(!/chart-view-pill active/.test(html), 'a pill was active with no selection: ' + html);
+
+// The label and the request agree: null means all time, and the row says so.
+const fetches = [];
+R.setHistFetchFn((id) => fetches.push(id));
+R.setOpenModelKey('P::m');
+S.state.metrics['P::m'] = { data_start_epoch: 1000 };
+R._applyHistRange('1h');
+assert.equal(fetches.length, 1);
+R._applyHistRange(null);
+assert.equal(fetches.length, 2, 'selecting the no-preset state did not refetch');
+assert.equal(R.getHistSince(), null);
+assert.equal(document.getElementById('hist-range-label').textContent, R.NO_RANGE_TEXT);
+
+// Nothing eligible at open must not write a preset preference.
+localStorage.clear();
+const opened = R.initRangeStateForOpen('1h', all, () => false, '1h');
+assert.equal(opened.histRangeKey, null);
+assert.equal(localStorage.getItem('mw_hist_range'), null, 'an impossible preset was persisted');
+console.log('no eligible range ok');
+""")
+
+
+# ── G: a load-more render must not re-arm its own observer ──────────────────
+# Regression: restoring focus to the recreated Load more button scrolled it into
+# view, the IntersectionObserver fired, and one click loaded page after page.
+
+def test_load_more_focus_restore_does_not_start_another_page(tmp_path):
+    assert "next.focus({ preventScroll: true })" in _read("utils.js")
+
+    _write_modal_runtime_harness(tmp_path)
+    _run_plain_node(tmp_path, _MODAL_DOM_PRELUDE + r"""
+let io = null;
+globalThis.IntersectionObserver = class {
+  constructor(cb) { this.cb = cb; io = this; }
+  observe() {} disconnect() {} unobserve() {}
+};
+// A focus that scrolls the restored control is what re-arms the observer.
+globalThis.__onFocusScroll = () => { if (io) io.cb([{ isIntersecting: true }]); };
+document.querySelector = (sel) => (sel === '#history-grid .load-more-row' ? {} : null);
+document.querySelectorAll = (sel) => (sel === '.load-more-btn'
+  ? (globalThis.__byId.get('history-grid')?._nodes || []).filter((n) => n.key.startsWith('load:'))
+  : []);
+globalThis.__hasMore = true;
+globalThis.__hasMoreNext = true;
+globalThis.__nextPage = [row(30, 9000), row(31, 9001)];
+
+M.openModal('P::m');
+await tick();
+globalThis.__flushFrames();
+H._fetchInitialHistory('P::m');
+await tick();
+const grid = globalThis.__byId.get('history-grid');
+const load = grid._nodes.find((n) => n.key === 'load:table');
+assert.ok(load, 'the first page did not offer Load more');
+const before = globalThis.__calls.length;
+
+// A real pointer click focuses the button first. Focusing it must not be
+// mistaken for a scroll-induced load.
+load.focus({ preventScroll: true });
+load.click();
+await tick();
+assert.equal(globalThis.__calls.length, before + 1,
+  'one Load more click issued another page through the focus-induced observer');
+const restored = grid._nodes.find((n) => n.key === 'load:table');
+assert.ok(restored, 'the appended page lost Load more');
+assert.equal(restored.focusOpts?.preventScroll, true,
+  'the restored control was focused without preventScroll');
+
+// A genuine user scroll still loads exactly one page.
+io.cb([{ isIntersecting: true }]);
+await tick();
+assert.equal(globalThis.__calls.length, before + 2, 'a real scroll loaded more than one page');
+console.log('load more single page ok');
+""")
+
+
+# ── H: every legend status has a glossary row and a HELP entry ──────────────
+# Regression: the glossary listed a fixed status set, so the server's unknown
+# state (and any future state) rendered in the legend but had no explanation.
+
+def test_glossary_status_rows_cover_the_legend_vocabulary(tmp_path):
+    help_src = _read("help.js")
+    assert "STATUS_LEGEND.map" in help_src, "the glossary keys are not derived from the legend"
+    assert "export const _GLOSSARY_STATUS_KEY = {" not in help_src, (
+        "a second status-key table came back"
+    )
+
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "state.mjs").write_text(
+        "export const state = { statusLabels: { online: 'Online', degraded: 'Degraded',"
+        " error: 'Offline', unknown: 'Not tested yet' } };\n"
+        "export const _NOTIF_OPTS = [];\n", encoding="utf-8")
+    (stubs / "format.mjs").write_text(
+        "export const tierScaleHTML = () => '';\n"
+        "export const FRESHNESS_TIERS = [];\n"
+        "export const TIER_DOT_BG = {};\n"
+        "export const STATUS_DOT = { online: '', degraded: '', error: '', testing: '', unknown: '' };\n",
+        encoding="utf-8")
+    status = _read("status.js")
+    status = status.replace("'./state.js'", "'./stubs/state.mjs'")
+    status = status.replace("'./format.js'", "'./stubs/format.mjs'")
+    (tmp_path / "status.mjs").write_text(status, encoding="utf-8")
+    (tmp_path / "utils-real.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    help = _read("help.js")
+    help = help.replace("'./utils.js'", "'./utils-real.mjs'")
+    help = help.replace("'./format.js'", "'./stubs/format.mjs'")
+    help = help.replace("'./status.js'", "'./status.mjs'")
+    help = help.replace("'./state.js'", "'./stubs/state.mjs'")
+    help += "\nexport { _GLOSSARY_STATUS_KEY, HELP_CATEGORIES };\n"
+    (tmp_path / "help.mjs").write_text(help, encoding="utf-8")
+
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.document = {
+  addEventListener() {}, getElementById: () => null,
+  querySelector: () => null, querySelectorAll: () => [],
+};
+globalThis.window = { innerWidth: 1280, addEventListener() {}, removeEventListener() {} };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+const G = await import('./help.mjs');
+const U = await import('./utils-real.mjs');
+const S = await import('./status.mjs');
+
+const statusCat = G.HELP_CATEGORIES.find((c) => c.id === 'status');
+assert.ok(statusCat, 'the status glossary category is missing');
+for (const key of S.STATUS_LEGEND) {
+  const glossary = key === 'error' ? 'offline' : key;
+  assert.equal(G._GLOSSARY_STATUS_KEY[glossary], key, 'the legend key has no glossary row: ' + key);
+  assert.ok(statusCat.keys.includes(glossary), 'the category omits ' + glossary);
+  assert.ok(U.HELP[glossary], 'the glossary row has no HELP text: ' + glossary);
+}
+assert.ok(U.HELP.unknown, 'the not-tested state has no explanation');
+console.log('glossary vocabulary ok');
+""")
+
+
+# ── B: the archived badge tells the truth about what was kept ───────────────
+# Regression: three HELP entries said "historical data is preserved" for every
+# archived model, including one whose rows had never existed or had been pruned.
+
+def test_online_legend_names_both_status_owners():
+    """The glossary said status refreshes on benchmark runs only.
+
+    backend/db.py::_derive_status_from_result answers online/error for a health
+    result too, and health_check.interval is far shorter than the benchmark
+    interval, so a model is marked offline on the next health check — about a
+    minute later, not an hour. The same glossary's uptime and scores rows
+    already name health checks, so the page contradicted itself.
+
+    The readings claim is scoped for the same reason: the card's TTFT tile is
+    `_latestTTFT()` — the newer of the last benchmark and the last health check —
+    so only the OTHER readings come from the last benchmark.
+    """
+    db = (ROOT / "backend" / "db.py").read_text(encoding="utf-8")
+    block = re.search(r"def _derive_status_from_result\(.*?\n(?=def )", db, re.S).group(0)
+    assert "if test_type == TEST_HEALTH:" in block
+    assert 'return "online", None' in block, "health checks no longer flip the status"
+
+    online = re.search(r"online: '([^']+)'", _read("utils.js")).group(1)
+    assert "health check" in online, "the legend still implies benchmarks are the only status source: " + online
+    assert "benchmark" in online, "the legend stopped naming benchmarks: " + online
+    assert "TTFT" in online, "the legend does not name the TTFT tile's source: " + online
+    assert re.search(r"(other|remaining) readings[^.]*benchmark", online, re.I), (
+        "the legend does not scope its benchmark claim to the benchmark-sourced readings: " + online
+    )
+
+
+def test_archived_tooltip_only_claims_rows_that_exist(tmp_path):
+    utils = _read("utils.js")
+    assert "export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null } = {})" in utils
+    for stale in ("archivedManual: '", "archivedAuto: '", "archived: 'This model or provider"):
+        assert stale not in utils, f"the vague archived HELP entry survived: {stale}"
+
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const T = await import('./stubs/tooltips.mjs');
+const U = await import('./utils-real.mjs');
+
+const kept = { id: 'Old::r', provider: 'Old', model_id: 'r', name: 'Kept rows',
+               archived: true, archived_by: 'auto' };
+const empty = { id: 'Gone::n', provider: 'Gone', model_id: 'n', name: 'No rows',
+                archived: true, archived_by: 'manual' };
+D.applyProvidersData({
+  Old: { api_url: 'https://old.test', models: [kept] },
+  Gone: { api_url: 'https://gone.test', models: [empty] },
+});
+S.state.metrics = {
+  'Old::r': { archived: true, archived_by: 'auto', data_start_epoch: 1700000000 },
+  'Gone::n': { archived: true, archived_by: 'manual', data_start_epoch: null },
+};
+S.state.fetchedProviders = new Set(['Old', 'Gone']);
+S.state._providerDataAt = { Old: Date.now(), Gone: Date.now() };
+globalThis.localStorage.getItem = () => '[]';
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+globalThis.__sections([]);
+D.buildProviderSections();
+
+const keptTip = T.tips.get('arch-p-Old') || '';
+const emptyTip = T.tips.get('arch-p-Gone') || '';
+assert.ok(keptTip.includes('Recorded test rows are kept'), keptTip);
+assert.ok(keptTip.includes('Auto-archived'), keptTip);
+assert.ok(!keptTip.includes('historical data is preserved'), keptTip);
+assert.ok(emptyTip.includes('No test records are stored for this model.'), emptyTip);
+assert.ok(!emptyTip.includes('Recorded test rows are kept'), emptyTip);
+assert.ok(!emptyTip.includes('historical data is preserved'), emptyTip);
+assert.ok(emptyTip.includes('Remove the archived flag'), 'the manual re-enable hint is missing');
+
+// The old per-source HELP keys are gone; the one status explanation remains.
+assert.ok(U.HELP.unknown, 'the not-tested state has no HELP entry');
+assert.equal(U.HELP.archived, undefined);
+assert.equal(U.HELP.archivedAuto, undefined);
+assert.equal(U.HELP.archivedManual, undefined);
+console.log('archived tooltip truth ok');
+""")
+
+
+# ── Auto-archive timing is the server's, not a guessed cadence ──────────────
+# Regression: the archived tooltip said only "after being offline for an
+# extended period", so the dashboard never explained why 60 of 64 models were
+# archived or that a successful recheck can restore one.
+
+def test_auto_archive_tooltip_explains_the_server_cadence(tmp_path):
+    utils = _read("utils.js")
+    assert "export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null } = {})" in utils
+    dom = _read("dom.js")
+    assert "offlineSeconds: state.autoArchiveOfflineSeconds" in dom
+    assert "recheckSeconds: state.autoArchiveRecheckSeconds" in dom
+
+    _write_dom_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const T = await import('./stubs/tooltips.mjs');
+const U = await import('./utils-real.mjs');
+const F = await import('./stubs/format-real.mjs');
+
+// Raw seconds run through the existing duration formatter.
+const auto = U.archivedTip('auto', true, { offlineSeconds: 7200, recheckSeconds: 300 });
+assert.equal(F.fmtSince(Date.now() - 7200 * 1000), '2h', 'fmtSince lost the duration owner');
+assert.ok(auto.includes('Auto-archived after 2h offline'), auto);
+assert.ok(auto.includes('Rechecked every 5m'), auto);
+assert.ok(auto.includes('a successful check restores it'), auto);
+assert.ok(auto.includes('Recorded test rows are kept'), auto);
+
+const disabled = U.archivedTip('auto', false, { offlineSeconds: 7200, recheckSeconds: null });
+assert.ok(disabled.includes('Auto-archived after 2h offline'), disabled);
+assert.ok(disabled.includes('Automatic rechecks are disabled'), disabled);
+assert.ok(!/every/i.test(disabled), disabled);
+assert.ok(disabled.includes('archived: false is set manually in the config'), disabled);
+assert.ok(disabled.includes('No test records are stored for this model.'), disabled);
+assert.ok(!disabled.includes('Recorded test rows are kept'), disabled);
+
+const manual = U.archivedTip('manual', true);
+assert.ok(manual.includes('Manually archived via models.yaml.'), manual);
+assert.ok(manual.includes('Recorded test rows are kept'), manual);
+assert.ok(!/recheck|every|offline/i.test(manual), manual);
+
+// The badge passes the server cadence through state -> fmtSeconds.
+S.state.autoArchiveOfflineSeconds = 7200;
+S.state.autoArchiveRecheckSeconds = 300;
+const kept = { id: 'Old::r', provider: 'Old', model_id: 'r', name: 'R', archived: true, archived_by: 'auto' };
+D.applyProvidersData({ Old: { api_url: 'https://old.test', models: [kept] } });
+S.state.metrics = { 'Old::r': { archived: true, archived_by: 'auto', data_start_epoch: 1700000000 } };
+S.state.fetchedProviders = new Set(['Old']);
+S.state._providerDataAt = { Old: Date.now() };
+globalThis.localStorage.getItem = () => '[]';
+const container = globalThis.__makeEl();
+globalThis.__byId.set('provider-sections', container);
+globalThis.__sections([]);
+D.buildProviderSections();
+const tip = T.tips.get('arch-p-Old') || '';
+assert.ok(tip.includes('2h') && tip.includes('5m'), tip);
+assert.ok(tip.includes('a successful check restores it'), tip);
+assert.ok(tip.includes('Recorded test rows are kept'), tip);
+
+S.state.autoArchiveRecheckSeconds = null;
+D.buildProviderSections();
+const disabledTip = T.tips.get('arch-p-Old') || '';
+assert.ok(disabledTip.includes('Automatic rechecks are disabled'), disabledTip);
+assert.ok(!/every/i.test(disabledTip), disabledTip);
+console.log('archive timing tip ok');
+""")
+
+
+# ── The tooltip and the installed-window shell ──────────────────────────────
+
+def test_tooltip_wraps_unbreakable_provider_text():
+    """The tooltip received arbitrary provider text with no wrap property.
+
+    `#help-tip` declared `max-width` but no `overflow-wrap`/`word-break`, so a
+    long URL or model id painted on one line outside the tooltip background —
+    while every other long-text surface in the page wraps. The viewport clamp in
+    tooltips.js moves the box; it cannot pull overflowing glyphs back inside it.
+    """
+    body = " ".join(_rule_bodies("#help-tip"))
+    assert body, "#help-tip has no rule"
+    wrap = re.search(r"(?:overflow-wrap|word-break)\s*:\s*([a-z-]+)", body)
+    assert wrap, "#help-tip has no wrap rule: " + body
+    assert wrap.group(1) in ("anywhere", "break-word"), wrap.group(0)
+    # The project's other free-text surfaces keep the same promise.
+    kv = " ".join(_rule_bodies(".kv-value"))
+    audit = " ".join(_rule_bodies(".audit-pre"))
+    assert re.search(r"overflow-wrap|word-break", kv + audit)
+
+
+def test_installed_window_respects_safe_area_insets():
+    """The manifest ships a black-translucent standalone status bar.
+
+    Without `viewport-fit=cover` every `env(safe-area-inset-*)` is zero, and
+    with it the sticky bars, the modal and the compact notification sheet would
+    otherwise sit under the status bar, the notch and the home indicator. env()
+    is 0 wherever the browser already reserves the space, so an ordinary tab
+    keeps today's geometry.
+    """
+    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    meta = re.search(r'<meta name="viewport"[^>]*>', html).group(0)
+    assert "viewport-fit=cover" in meta, "the viewport never exposes the safe-area insets"
+    checks = {
+        r"header\.float-bar\s*\{[^}]*padding-top:\s*env\(safe-area-inset-top": "header top inset",
+        r"footer\.float-bar\s*\{[^}]*padding-bottom:\s*env\(safe-area-inset-bottom": "footer bottom inset",
+        r"#modal\s*\{[^}]*padding-top:\s*max\(0\.25rem,\s*env\(safe-area-inset-top": "modal top inset",
+        r"#modal\s*\{[^}]*padding-bottom:\s*max\(0\.25rem,\s*env\(safe-area-inset-bottom": "modal bottom inset",
+        r"#notif-panel\s*\{[^}]*padding-bottom:\s*env\(safe-area-inset-bottom": "compact sheet bottom inset",
+    }
+    missing = [label for pattern, label in checks.items() if not re.search(pattern, html)]
+    assert not missing, "safe-area padding missing: " + ", ".join(missing)
+    # The desktop modal keeps its p-4 geometry rather than collapsing to p-1.
+    assert re.search(r"#modal\s*\{[^}]*padding-top:\s*max\(1rem,\s*env\(safe-area-inset-top", html)

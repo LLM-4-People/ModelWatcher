@@ -302,10 +302,43 @@ def test_documented_conditional_get_contract():
 
 
 @pytest.mark.parametrize("path", ["/api/providers", "/frontend/js/app.js"])
-def test_documented_304_has_no_body(path):
+def test_documented_304_has_no_body(path, fresh_db):
+    # A database-backed endpoint must run against an open database: reads after
+    # close() are refused instead of implicitly recreating the file.
     client = _client()
     first = client.get(path, headers={"Accept-Encoding": "identity"})
     assert first.status_code == 200
     second = client.get(path, headers={"If-None-Match": first.headers["etag"]})
     assert second.status_code == 304
     assert second.content == b""
+
+
+# ── the parser-level body 400 is documented on every body route ─────────────
+
+PARSE_BODY_400 = "There was an error parsing the body"
+BODY_ROUTES = (
+    ("post", "/api/push/subscribe"),
+    ("put", "/api/push/preferences"),
+    ("post", "/api/push/test"),
+    ("post", "/api/client-error"),
+)
+
+
+def test_every_body_route_documents_the_parser_level_400():
+    """FastAPI answers an undecodable body before the handler runs, so that 400
+    is not a handler cause; the endpoint lists must not deny it exists."""
+    from backend import main
+
+    assert PARSE_BODY_400 in main._BODY_PARSE_400, "the shared sentence lost the literal"
+    assert PARSE_BODY_400 in _flat(API_DOC), "the global Error format rule lost the literal"
+    spec = _client().get("/api/openapi.json").json()
+    for method, path in BODY_ROUTES:
+        description = spec["paths"][path][method]["responses"]["400"]["description"]
+        assert PARSE_BODY_400 in description, (path, description)
+
+
+def test_api_md_qualifies_both_body_400_lists_with_the_global_rule():
+    push = _section("### Push request validation")
+    assert "the JSON parser cannot decode" in push and "#conventions" in push
+    client_error = _section("### POST /api/client-error")
+    assert "parser-level `400`" in client_error and "#conventions" in client_error

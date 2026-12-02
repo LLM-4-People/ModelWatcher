@@ -2,18 +2,51 @@
 // roving tab stop, month navigation, and viewport-aware placement. Range state,
 // presets, eligibility and fetching stay in modal-ranges.js; this module only
 // reports the chosen window through callbacks.
-import { esc, isMobileViewport, watchBreakpoint, _localDateISO } from './utils.js';
+import { esc, isMobileViewport, watchBreakpoint, popoverPlacement, _localDateISO } from './utils.js';
 
 let _popover = null;
 let _trigger = null;
 let _watchUnwatch = null;
 let _outsideClickHandler = null;
+// The modal panel this popover was opened from, plus the attributes it already
+// carried. The popover is its own aria-modal dialog rendered on <body>, so the
+// dialog underneath leaves the accessibility tree and the tab order for as long
+// as the calendar owns the interaction.
+let _modalPanel = null;
+let _panelWasInert = false;
+let _panelWasAriaHidden = false;
 
 export function isDatePickerOpen() { return !!_popover; }
 export function getDatePickerElement() { return _popover; }
 
 function _setExpanded(el, value) {
   if (el) el.setAttribute('aria-expanded', value ? 'true' : 'false');
+}
+
+// One owner for entering/leaving the outer dialog's inert projection. The
+// popover is not reparented into #modal: the panel clips its overflow and a
+// backdrop-filter would become its containing block, and reparenting into a
+// scrolled dialog moves the box. A popover that is a sibling dialog in the
+// document instead makes the modal panel inert while it is open.
+function _enterModalScope(anchor) {
+  const panel = anchor && typeof anchor.closest === 'function' ? anchor.closest('#modal-panel') : null;
+  if (!panel) return;
+  _modalPanel = panel;
+  _panelWasInert = panel.hasAttribute('inert');
+  _panelWasAriaHidden = panel.getAttribute('aria-hidden') === 'true';
+  panel.setAttribute('inert', '');
+  panel.setAttribute('aria-hidden', 'true');
+}
+
+function _leaveModalScope() {
+  const panel = _modalPanel;
+  _modalPanel = null;
+  if (panel) {
+    if (!_panelWasInert) panel.removeAttribute('inert');
+    if (!_panelWasAriaHidden) panel.removeAttribute('aria-hidden');
+  }
+  _panelWasInert = false;
+  _panelWasAriaHidden = false;
 }
 
 export function closeDatePicker({ restoreFocus = true } = {}) {
@@ -24,6 +57,9 @@ export function closeDatePicker({ restoreFocus = true } = {}) {
   if (_outsideClickHandler) { document.removeEventListener('click', _outsideClickHandler); _outsideClickHandler = null; }
   document.removeEventListener('keydown', _datePickerEscHandler, true);
   _trigger = null;
+  // Restore the dialog underneath before focusing its trigger: a focus() call
+  // on a control inside an inert subtree is a no-op.
+  _leaveModalScope();
   _setExpanded(trigger, false);
   if (wasOpen && restoreFocus && trigger && trigger.isConnected) trigger.focus();
 }
@@ -133,13 +169,15 @@ const _DATE_POPOVER_PAD = 8;
 export function _datePopoverPlacement(anchorRect, viewport, mobile, popHeight = 0) {
   if (mobile) return { mode: 'sheet', cssText: 'position:fixed;bottom:0;left:0;right:0;' };
   const w = viewport.width;
-  const h = viewport.height;
   const rect = anchorRect || { top: 0, left: 0, width: 0, height: 0, bottom: 0 };
   const popW = Math.min(_DATE_POPOVER_W, Math.max(0, w - _DATE_POPOVER_PAD * 2));
-  let top = rect.bottom + 6;
+  // Vertical placement is the shared viewport rule: the picker prefers the gap
+  // below its trigger and flips above when the measured panel would not fit.
+  const placed = popoverPlacement(rect, viewport, popHeight, {
+    gap: 6, margin: _DATE_POPOVER_PAD, flip: true,
+  });
+  const top = placed.top;
   let left = rect.left + rect.width / 2 - popW / 2;
-  if (popHeight > 0 && top + popHeight > h - _DATE_POPOVER_PAD) top = rect.top - popHeight - 6;
-  if (top < _DATE_POPOVER_PAD) top = _DATE_POPOVER_PAD;
   if (left + popW > w - _DATE_POPOVER_PAD) left = w - popW - _DATE_POPOVER_PAD;
   if (left < _DATE_POPOVER_PAD) left = _DATE_POPOVER_PAD;
   return { mode: 'popover', top: Math.round(top), left: Math.round(left), width: popW };
@@ -203,6 +241,9 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
   const pop = document.createElement('div');
   pop.className = 'date-range-popover';
   pop.setAttribute('role', 'dialog');
+  // The popover owns the interaction while it is open: one named, modal dialog
+  // layered above the detail dialog (whose panel is marked inert below).
+  pop.setAttribute('aria-modal', 'true');
   pop.setAttribute('aria-label', 'Select date range');
 
   const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -367,7 +408,14 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
       let until = null;
       if (selEnd) {
         const [ey, em, ed] = selEnd.split('-').map(Number);
-        until = new Date(ey, em - 1, ed, 23, 59, 59).getTime() / 1000;
+        // The last instant of the selected local day: next local midnight
+        // minus one microsecond. Every server bound is inclusive
+        // (ts_epoch <= until), so ending at 23:59:59.000 silently dropped the
+        // final second's fractional-timestamp records while the label claimed
+        // the whole day. new Date(y, m-1, d+1) rolls the calendar in local
+        // time, so a 23 h/25 h DST day still ends at its own midnight.
+        const nextMidnight = new Date(ey, em - 1, ed + 1).getTime() / 1000;
+        until = nextMidnight - 1e-6;
       }
       // Close in `finally`: a throwing consumer must not leave an orphaned
       // popover whose trigger still advertises aria-expanded.
@@ -385,6 +433,7 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
   // Append before placing: desktop measures the real height; compact uses CSS.
   pop.style.cssText = 'position:fixed;top:-9999px;left:0;';
   document.body.appendChild(pop);
+  _enterModalScope(anchor);
 
   _popover = pop;
   _trigger = anchor;

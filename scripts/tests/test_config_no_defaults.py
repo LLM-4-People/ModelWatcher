@@ -6,6 +6,7 @@ values (reliability weights 0.5/0.5 vs config 0.75/0.25).
 import ast
 import copy
 import pathlib
+import re
 
 import pytest
 
@@ -254,6 +255,59 @@ def test_archived_retention_days_is_configured_not_defaulted():
 
     assert "archived_retention_days" in vars(st.c), "reload_config() did not map the setting onto c"
     assert st.c.archived_retention_days is None
+
+
+# ── Live-row retention accepts the same explicit "keep forever" opt-out ─────
+# ``retention_days`` is normally a positive integer day count, but ``null`` is
+# a first-class policy: no time-based purge runs for live models and the
+# operator owns the resulting storage growth. Anything else (zero, negative,
+# a string, a fraction, a bool, non-finite) is a config error, and the message
+# names the field so a rejected hot reload explains itself.
+
+_RETENTION_DAYS = "metrics.retention_days"
+
+
+@pytest.mark.parametrize("value", [None, 1, 90, 3650])
+def test_retention_days_accepts_null_or_a_positive_int(value):
+    from backend import config_validation
+
+    cfg = _app_cfg()
+    cfg["metrics"]["retention_days"] = value
+    if value is not None:
+        # The cold tier may not keep raw rows longer than live retention would
+        # (the documented cross-field rule), and it cannot be shorter than the
+        # raw-only readers' windows. Retention this short only admits the
+        # disabled form, so keep this test about the retention type itself.
+        cfg["metrics"]["raw_detail_window_seconds"] = None
+    config_validation.validate_app_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, "90", 1.5, True, False, float("inf"), float("nan"), 10**400],
+)
+def test_retention_days_rejects_every_other_spelling(value):
+    from backend import config_validation
+
+    cfg = _app_cfg()
+    cfg["metrics"]["retention_days"] = value
+    with pytest.raises(ValueError, match=re.escape(_RETENTION_DAYS)) as excinfo:
+        config_validation.validate_app_config(cfg)
+    assert "must be" in str(excinfo.value)
+
+
+def test_retention_days_template_opts_out_with_null():
+    """The shipped template declares the opt-out; ``reload_config`` maps it."""
+    from backend import state as st
+    from backend.config import reload_config
+
+    cfg = _app_cfg()
+    assert cfg["metrics"]["retention_days"] is None
+
+    reload_config()
+
+    assert "retention_days" in vars(st.c), "reload_config() did not map the setting onto c"
+    assert st.c.retention_days is None
 
 
 # ── audits.yaml follows the same fail-fast policy as app.yaml/models.yaml ────

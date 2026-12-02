@@ -33,9 +33,38 @@ case " $* " in
   *" config --quiet "*)
     [ "${FAKE_COMPOSE_BAD:-0}" = 1 ] && { echo 'compose error: env file not found' >&2; exit 1; }
     exit 0 ;;
-  *" config --images "*) [ -n "${FAKE_IMAGES:-}" ] && printf '%s\n' "$FAKE_IMAGES"; exit 0 ;;
+  *" config --no-env-resolution "*)
+    [ "${FAKE_COMPOSE_NO_ENV_RESOLUTION:-0}" = 1 ] && {
+      printf 'unknown flag: --no-env-resolution\n' >&2
+      exit 1
+    }
+    [ -n "${FAKE_COMPOSE_ENV_FILES:-}" ] && printf '%s\n' "$FAKE_COMPOSE_ENV_FILES"
+    exit 0 ;;
+  *" config --images "*) [ -n "${FAKE_IMAGES:-}" ] && printf '%s\n' "$FAKE_IMAGES" | tail -n1; exit 0 ;;
   *" images -q "*) [ -n "${FAKE_IMAGE_ID:-}" ] && printf '%s\n' "$FAKE_IMAGE_ID"; exit 0 ;;
   *" ps -q "*) [ -n "${FAKE_CONTAINER_ID:-}" ] && printf '%s\n' "$FAKE_CONTAINER_ID"; exit 0 ;;
+  *" run "*)
+    # `config_preflight` pins the candidate with a one-run compose override.
+    # Record each -f file's image line so a test can assert the identity.
+    previous=""
+    for argument in "$@"; do
+      if [ "$previous" = "-f" ] && [ -f "$argument" ]; then
+        sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "$argument" >> "${CONFIG_CHECK_IMAGE_LOG:-/dev/null}"
+      fi
+      previous=$argument
+    done
+    case "${FAKE_CONFIG_CHECK:-ok}" in
+      ok) exit 0 ;;
+      invalid)
+        printf 'time="2026-12-01T00:00:00Z" level=warning msg="compose progress noise"\n' >&2
+        printf 'config preflight failed: ValueError: app.yaml: testing.max_stream_bytes is required\n' >&2
+        exit 1 ;;
+      long)
+        printf 'config preflight failed: ValueError: %s\n' "$(printf 'x%.0s' {1..500})" >&2
+        exit 1 ;;
+      *) printf 'docker: Error response from daemon: failed to start preflight container\n' >&2
+         exit "${FAKE_CONFIG_CHECK_RC:-125}" ;;
+    esac ;;
   *" image inspect "*)
     case " $* " in
       *"org.opencontainers.image.revision"*)
@@ -83,11 +112,29 @@ FAKE_ID = """#!/bin/sh
 exec /usr/bin/id "$@"
 """
 FAKE_GETENT = """#!/bin/sh
+# Model one account whose primary group name differs from the user name
+# (testuser -> users) and a nobody/nogroup account. Any other account is
+# delegated to the real user database, so an unknown user still fails through
+# the installer's own `getent passwd` guard.
 case "$1" in
-  passwd) printf '%s\n' "${2:-user}:x:1000:1000::/home/${2:-user}:/bin/bash" ;;
-  group) printf '%s\n' 'docker:x:999:' ;;
+  passwd)
+    case "${2:-}" in
+      testuser) printf '%s\n' 'testuser:x:1000:1000::/home/testuser:/bin/bash'; exit 0 ;;
+      nobody) printf '%s\n' 'nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin'; exit 0 ;;
+    esac
+    exec __REAL_GETENT__ passwd "${2:-}" ;;
+  group)
+    case "${2:-}" in
+      users) printf '%s\n' 'users:x:100:'; exit 0 ;;
+      nogroup) printf '%s\n' 'nogroup:x:65534:'; exit 0 ;;
+      docker) printf '%s\n' 'docker:x:999:'; exit 0 ;;
+    esac
+    # Only those three groups exist: `testuser` has no group of its own, so a
+    # user:user chown fails here exactly as it would on a host whose account
+    # uses nobody/nogroup, an LDAP/AD group, or a shared users group.
+    exit 2 ;;
 esac
-exit 0
+exit 2
 """
 FAKE_SUDO = """#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${SUDO_LOG:-/dev/null}"
@@ -112,6 +159,13 @@ exit 0
 """
 FAKE_CHOWN = """#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${CHOWN_LOG:-/dev/null}"
+spec=$1
+group=""
+case "$spec" in *:*) group=${spec#*:} ;; esac
+if [ -n "$group" ] && ! getent group "$group" >/dev/null 2>&1; then
+  printf 'chown: invalid group: %s\n' "$spec" >&2
+  exit 1
+fi
 exit 0
 """
 FAKE_GIT = r"""#!/usr/bin/env bash
@@ -183,6 +237,30 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+def compose_env_listing(*, block=(), mapping=()) -> str:
+    """Compose-normalized `config --no-env-resolution` output for two services.
+
+    ``block`` renders the plain ``- PATH`` list form and ``mapping`` the
+    ``- path: PATH`` (+ ``required: false``) form, so the installer's parser is
+    exercised against both shapes Compose has emitted. Paths are printed
+    verbatim; tests pass absolute paths, as Compose resolves them.
+    """
+    lines = [
+        "services:",
+        "  modelwatcher:",
+        "    image: testproj-modelwatcher",
+    ]
+    if block:
+        lines.append("    env_file:")
+        lines.extend(f"      - {path}" for path in block)
+    lines.extend(["  sidecar:", "    image: sidecar-image"])
+    if mapping:
+        lines.append("    env_file:")
+        for path in mapping:
+            lines.extend([f"      - path: {path}", "        required: false"])
+    return "\n".join(lines) + "\n"
+
+
 def make_world(tmp_path: Path) -> dict:
     if shutil.which("git") is None or shutil.which("bash") is None:
         pytest.skip("git and bash are required")
@@ -202,15 +280,21 @@ def make_world(tmp_path: Path) -> dict:
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "Test")
     (repo / "scripts" / "deploy").mkdir(parents=True)
-    for name in ("update.sh", "install.sh"):
-        dest = repo / "scripts" / "deploy" / name
-        dest.write_text((ROOT / "scripts" / "deploy" / name).read_text())
-        dest.chmod(0o755)
+    # Copy the whole deploy directory: update.sh runs check_config.py from the
+    # checkout, so a hand-listed pair would silently omit a new helper.
+    for source in sorted((ROOT / "scripts" / "deploy").iterdir()):
+        if not source.is_file():
+            continue
+        dest = repo / "scripts" / "deploy" / source.name
+        dest.write_bytes(source.read_bytes())
+        dest.chmod(0o755 if source.suffix == ".sh" else 0o644)
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, body in {
         "docker": FAKE_DOCKER, "curl": FAKE_CURL, "id": FAKE_ID,
-        "getent": FAKE_GETENT, "sudo": FAKE_SUDO, "systemctl": FAKE_SYSTEMCTL,
+        "getent": FAKE_GETENT.replace(
+            "__REAL_GETENT__", shutil.which("getent") or "/usr/bin/getent"
+        ), "sudo": FAKE_SUDO, "systemctl": FAKE_SYSTEMCTL,
         "journalctl": FAKE_JOURNALCTL, "chown": FAKE_CHOWN, "crontab": FAKE_CRONTAB,
         "test": FAKE_TEST,
         "git": FAKE_GIT.replace("__REAL_GIT__", shutil.which("git") or "/usr/bin/git"),
@@ -221,6 +305,17 @@ def make_world(tmp_path: Path) -> dict:
     compose.write_text(
         "services:\n  modelwatcher:\n    image: testproj-modelwatcher\n"
         "  sidecar:\n    image: sidecar-image\n"
+    )
+    # What `docker compose ... config --no-env-resolution` reports for that
+    # world: two services, the plain block-list form and the `- path:` mapping
+    # form. The files do not exist until a test creates them, so every other
+    # test sees "no env_file to check".
+    env_listing = compose_env_listing(
+        block=[
+            str(tmp_path / "deploy" / ".env.one"),
+            str(tmp_path / "deploy" / ".env.two"),
+        ],
+        mapping=[str(tmp_path / "deploy" / ".env.modelwatcher")],
     )
     units = tmp_path / "units"
     units.mkdir()
@@ -250,9 +345,11 @@ def make_world(tmp_path: Path) -> dict:
             "FAKE_IMAGE_ID": "sha256:0123456789abcdef",
             "FAKE_CONTAINER_ID": "container123",
             "FAKE_CONTAINER_IMAGE": "testproj-modelwatcher",
-            "FAKE_IMAGES": "sidecar-image\ntestproj-modelwatcher",
+            "FAKE_IMAGES": "testproj-modelwatcher",
+            "FAKE_COMPOSE_ENV_FILES": env_listing,
             "FAKE_REVISION": "1111111111111111111111111111111111111111",
             "FAKE_UP_COUNT": str(tmp_path / "up.count"),
+            "CONFIG_CHECK_IMAGE_LOG": str(tmp_path / "config-check-image.log"),
         }
     )
     return {
@@ -309,6 +406,27 @@ def head(world, rev: str = "HEAD") -> str:
 
 def marker(world) -> Path:
     return Path(world["env"]["MW_STATE_FILE"])
+
+
+def failure_record(world) -> Path:
+    """The image-mode failed-target record update.sh derives from the marker."""
+    return Path(world["env"]["MW_STATE_FILE"] + ".failed")
+
+
+def failure_fields(path: Path) -> dict[str, str]:
+    """Parse the one-key-per-line failure record (last value wins)."""
+    fields: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key:
+            fields[key] = value
+    return fields
+
+
+def write_compose(world, body: str) -> Path:
+    """Replace the world's compose file with a test-specific document."""
+    world["compose"].write_text(body)
+    return world["compose"]
 
 
 def install(world, *args, _timeout=None, **overrides):

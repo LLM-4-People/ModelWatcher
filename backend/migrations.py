@@ -26,6 +26,7 @@ To add a new migration:
 import sqlite3
 import time
 
+from backend import coldstore
 from backend.state import log, log_error
 
 _SCHEMA_MIGRATIONS_TABLE = """
@@ -665,6 +666,19 @@ def _migration_type_index_tiebreak(conn: sqlite3.Connection):
     db_module.ensure_type_index(conn)
 
 
+def _migration_cold_chunks(conn: sqlite3.Connection):
+    """Create the folded-history chunk table (pure DDL).
+
+    The cold tier keeps every stored field of every test result older than the
+    raw window, compressed per (model, test_type, period). The DDL is owned by
+    ``backend.coldstore`` so a fresh database (``db.SCHEMA_SQL``) and an
+    upgraded one cannot disagree; there is no DML here, so the migration and
+    its ledger row commit together like any other.
+    """
+    for statement in coldstore.COLD_CHUNKS_DDL:
+        conn.execute(statement)
+
+
 def _migration_last_result_id(conn: sqlite3.Connection):
     """Exact per-model replay watermark for the startup reconciler.
 
@@ -806,9 +820,39 @@ _MIGRATIONS: list[tuple[int, str, object]] = [
     (37, "drop_unused_indexes_final",   _migration_drop_unused_indexes_final),
     (38, "type_index_tiebreak",         _migration_type_index_tiebreak),
     (39, "last_result_id",              _migration_last_result_id),
+    (40, "cold_chunks",                 _migration_cold_chunks),
 ]
 
 _LATEST_VERSION = _MIGRATIONS[-1][0]
+
+
+def refuse_future_schema(conn: sqlite3.Connection) -> None:
+    """Refuse a ledger newer than this build supports, before any DML.
+
+    One rule with two call sites: ``db.init()`` asks on a read-only connection
+    *before* the layout conversion can rewrite the file, and
+    ``run_migrations()`` asks on the setup connection before it applies a
+    pending migration. A database with no ledger table yet (fresh file, or a
+    schema older than the ledger) has nothing to refuse.
+    """
+    try:
+        row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e).lower():
+            return
+        raise
+    newest = (row[0] if row else None) or 0
+    # A build must refuse a schema it predates, before any migration DML.
+    # Downgrading is never safe to guess: a newer migration may have dropped or
+    # renamed a column, changed a representation, or added invariants the old
+    # code cannot maintain. The zero-touch updater restores only the image, so
+    # this path is reachable across a rollback that crosses a migration.
+    if newest > _LATEST_VERSION:
+        raise RuntimeError(
+            f"database schema v{newest} is newer than this build supports "
+            f"(v{_LATEST_VERSION}); the database was migrated by a newer "
+            "release - run that release, or restore a pre-upgrade backup"
+        )
 
 
 def run_migrations(conn: sqlite3.Connection):
@@ -822,6 +866,7 @@ def run_migrations(conn: sqlite3.Connection):
     """
     conn.execute(_SCHEMA_MIGRATIONS_TABLE)
     conn.execute(_SCHEMA_MARKERS_TABLE)
+    refuse_future_schema(conn)
 
     applied = {
         row[0] for row in

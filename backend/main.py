@@ -19,11 +19,12 @@ import backend.db_probe as db_probe
 import backend.db_push
 import backend.push_service as push_service
 import backend.state as st
-from backend import favicons, push_routes, routes
+from backend import favicons, notifications, push_routes, routes
 from backend.config import apply_db_changes, config_watcher, reload_config
 from backend.http_utils import GZIP_COMPRESS_LEVEL, ConditionalStaticFiles
 from backend.metrics import make_cache_entry
 from backend.middleware import (
+    LIVENESS_PATH,
     ConnectionLimiterMiddleware,
     HeadMethodMiddleware,
     QValueGZipMiddleware,
@@ -86,16 +87,29 @@ def _query_400_description(owner: str, causes) -> str:
 # F7: the OpenAPI 400 lists are generated from the tables next to the validators.
 _METRICS_400_DESCRIPTION = _query_400_description("routes.METRICS_PARAM_ERRORS", routes.METRICS_PARAM_ERRORS)
 _AUDIT_400_DESCRIPTION = _query_400_description("routes.AUDIT_PARAM_ERRORS", routes.AUDIT_PARAM_ERRORS)
+# FastAPI's pre-handler JSON-parse 400 is not a handler cause; docs/API.md quotes this text.
+_BODY_PARSE_400 = "A body the JSON parser cannot decode at all (for example an integer past CPython's digit limit) is answered before the handler runs with the generic 400 `There was an error parsing the body`, which is not a handler cause."
 _PUSH_400_DESCRIPTION = (
-    "Invalid push request. Each push route returns the subset of these shared causes "
-    "(`push_routes.PUSH_REQUEST_ERRORS`, including the endpoint grammar in `push_service.PUSH_ENDPOINT_ERRORS`) "
-    f"that applies to the fields it accepts: {_cause_list(push_routes.PUSH_REQUEST_ERRORS)}."
+    "Invalid push request. Each push route returns the subset of these shared causes that applies to the fields it accepts "
+    f"(`push_routes.PUSH_REQUEST_ERRORS`, including the endpoint grammar in `push_service.PUSH_ENDPOINT_ERRORS`): {_cause_list(push_routes.PUSH_REQUEST_ERRORS)}. {_BODY_PARSE_400}"
 )
 # /api/push/validate takes `client_id` from the query string, where the declared
 # max_length owns the length bound (422), so only the character checks are
 # reachable 400 causes there. The body routes keep the shared table.
-_PUSH_VALIDATE_400_DESCRIPTION = _query_400_description(
-    "push_routes.PUSH_VALIDATE_ERRORS", push_routes.PUSH_VALIDATE_ERRORS)
+_PUSH_VALIDATE_400_DESCRIPTION = _query_400_description("push_routes.PUSH_VALIDATE_ERRORS", push_routes.PUSH_VALIDATE_ERRORS)
+# /api/notifications spends the same client-id grammar (one cause set, one
+# message per cause) and adds the `since` parser's cause, which notifications.py
+# owns. Generating both from their owners keeps this description exact.
+_NOTIFICATIONS_400_DESCRIPTION = (
+    _PUSH_VALIDATE_400_DESCRIPTION
+    + f" The `since` parser adds `{notifications.ERR_SINCE}`."
+)
+# /api/model-info's only handler 400 is an explicitly empty key; the declared
+# query bound answers an over-long key with 422 before the handler runs.
+_MODEL_INFO_400_DESCRIPTION = (
+    "Invalid model (empty `?model=`). A longer key is rejected by the declared "
+    f"{MAX_MODEL_KEY_LEN}-character query bound with 422."
+)
 
 
 def _async_exception_handler(loop, context):
@@ -144,7 +158,15 @@ async def _persist_startup_analysis():
             reliability_to_persist[mk] = rs
 
     if trends_to_persist:
-        await asyncio.to_thread(db.persist_trends, trends_to_persist, reliability_to_persist)
+        persisted, cancelled = await db.run_write(
+            db.persist_trends, trends_to_persist, reliability_to_persist
+        )
+        if cancelled:
+            raise asyncio.CancelledError
+        if persisted is False:
+            # The replay is the restart contract: serving with unpersisted
+            # trends would show a different arrow after the next restart.
+            raise RuntimeError("startup trend persistence did not commit")
 
 
 async def _startup():
@@ -172,6 +194,8 @@ async def _startup():
             "pages will load without styles; rebuild with `npm run build:css`"
         )
 
+    # Opens the store and creates the db-owned write executor, so it cannot
+    # run on that executor: the boot sequence stays on the default one.
     await asyncio.to_thread(db.init)
     if not await apply_db_changes(result):
         # The runtime registry is live but SQLite is not. Serving would publish
@@ -184,7 +208,13 @@ async def _startup():
             False,
         )
         raise SystemExit("FATAL: database registry sync failed at startup")
-    await asyncio.to_thread(db.reconcile_model_state)
+    # A durable replay that rewrites model_state rows: it must not queue behind
+    # the default executor's read work, and a refusal must abort startup.
+    reconciled, cancelled = await db.run_write(db.reconcile_model_state)
+    if cancelled:
+        raise asyncio.CancelledError
+    if reconciled is False:
+        raise RuntimeError("FATAL: startup state reconciliation did not commit")
 
     # Save reset_epoch keys - applied after model_cache is populated
     pending_reset_keys = result.get("reset_keys", set())
@@ -322,10 +352,18 @@ async def _startup():
 
     push_service.init_vapid()
 
-    await asyncio.to_thread(push_service.cleanup_invalid_push_subs)
+    cleaned, cancelled = await db.run_write(push_service.cleanup_invalid_push_subs)
+    if cancelled:
+        raise asyncio.CancelledError
+    if cleaned is False:
+        raise RuntimeError("FATAL: push subscription cleanup did not commit")
 
-    stale_push_subs = await asyncio.to_thread(
+    stale_push_subs, cancelled = await db.run_write(
         backend.db_push.delete_stale_push_subs, st.c.notif_push_retention_days)
+    if cancelled:
+        raise asyncio.CancelledError
+    if stale_push_subs is False:
+        raise RuntimeError("FATAL: stale push-subscription purge did not commit")
     if stale_push_subs:
         st.log.info("Startup: deleted %d stale push subscriptions (retention=%dd)",
                     stale_push_subs, st.c.notif_push_retention_days)
@@ -353,6 +391,11 @@ async def _startup():
         favicons.start_favicon_fetch()
         from backend import model_info as _mi
         _mi.start_model_info_fetch()
+        # Lossless cold tier: fold complete periods older than the raw window
+        # into compressed chunks. Tracked like every background task, so
+        # shutdown drains it; it runs on the db write executor, never on the
+        # event loop and never inside the scheduler's cleanup block.
+        st.create_task(db.cold_fold_loop(), name="cold_fold")
 
     st.log.info("Startup complete - %d models registered", len(st.model_registry))
 
@@ -363,8 +406,8 @@ async def _shutdown():
     Every step is isolated: a failing batcher stop, task cancellation, or client
     close is logged with context and must not skip the remaining steps. The DB
     close runs in a ``finally`` so the write connection and read pool are always
-    released. Ordering is preserved: batchers flush before the HTTP client and
-    the DB close, because a flush dispatches notifications and webhooks.
+    released. Order: notify, cancel producers, drain both batchers, close WebSockets,
+    drain tasks, then client/DB - a stalled close cannot delay durable work.
     """
     st._shutting_down = True
 
@@ -428,7 +471,6 @@ async def _shutdown():
 
     try:
         await step("ws shutdown notify", _notify_clients)
-        await step("ws close_all", lambda: ws_mgr.close_all(code=1001, reason="server restarting"))
 
         for name, task in (("scheduler", st._scheduler_task),
                            ("config_watcher", st._config_watcher_task)):
@@ -441,11 +483,12 @@ async def _shutdown():
         # gone, late records take the immediate-write path while the DB is open.
         await step("write batcher stop", _stop_write_batcher)
         await step("broadcast batcher stop", _stop_broadcast_batcher)
+        await step("ws close_all", lambda: ws_mgr.close_all(code=1001, reason="server restarting"))
         await step("background task drain", _drain_background_tasks)
         await step("push executor stop", _stop_push_executor)
         await step("http client close", _close_http_client)
     finally:
-        await step("db close", lambda: asyncio.to_thread(db.close))
+        await step("db close", lambda: asyncio.to_thread(db.close))  # closes store, retires executor
 
 
 @asynccontextmanager
@@ -491,6 +534,12 @@ class ErrorResponse(BaseModel):
     """Error body: ``{"error": "<message>"}``."""
 
     error: str = Field(description="Human-readable error message.")
+
+
+class DeployVersion(BaseModel):
+    """Body of ``/api/deploy-version``: the newest frontend file's mtime."""
+
+    version: float = Field(description="Modification time (Unix epoch) of the newest frontend file.")
 
 
 # Every 400/404/422/429/500 response is built from that shape
@@ -600,17 +649,35 @@ async def _http_exception_handler(request: Request, exc: StarletteHTTPException)
     return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)}, headers=headers or None)
 
 
+_LOCATION_CONTAINERS = frozenset({"query", "body", "path", "header", "cookie"})
+
+
+def _validation_detail(errors) -> str:
+    """One-line 422 message from Pydantic's first error.
+
+    Only string ``loc`` parts name a field. A ``json_invalid`` error's ``loc``
+    is ``("body", <byte offset>)``, so stringifying every part published the
+    offset as a field name ("Invalid 15: ...") and changed with the malformed
+    input. A body-level failure (non-object JSON) has no field part at all, so
+    it is described as a body failure instead of printing the bare sentence.
+    """
+    if not errors:
+        return "Validation error"
+    first = errors[0]
+    loc = first.get("loc", ())
+    parts = [part for part in loc
+             if isinstance(part, str) and part not in _LOCATION_CONTAINERS]
+    msg = first.get("msg", "Validation error")
+    if parts:
+        return f"Invalid {'.'.join(parts)}: {msg}"
+    if loc:
+        return f"Invalid request body: {msg}"
+    return msg
+
+
 @app.exception_handler(RequestValidationError)
 async def _validation_exception_handler(request: Request, exc: RequestValidationError):
-    errors = exc.errors()
-    if errors:
-        first = errors[0]
-        loc = ".".join(str(p) for p in first.get("loc", []) if p not in ("query", "body", "path"))
-        msg = first.get("msg", "Validation error")
-        detail = f"Invalid {loc}: {msg}" if loc else msg
-    else:
-        detail = "Validation error"
-    return JSONResponse(status_code=422, content={"error": detail})
+    return JSONResponse(status_code=422, content={"error": _validation_detail(exc.errors())})
 
 
 # ── Middleware (outer → inner) ────────────────────────────────────────────────
@@ -628,8 +695,8 @@ app.add_middleware(SecurityHeadersMiddleware)
 # ── Frontend assets (excluded from OpenAPI schema) ──────────────────────────
 
 @app.get(f"{st.c.static_url_prefix}/tailwind.min.css", include_in_schema=False)
-def _built_css():
-    return routes.built_css()
+def _built_css(request: Request):
+    return routes.built_css(request)
 
 
 @app.get(f"{st.c.static_url_prefix}/manifest.json", include_in_schema=False)
@@ -676,7 +743,8 @@ def _get_config(request: Request):
 
 
 @app.get("/api/deploy-version", tags=["Config"], summary="Get deployment version",
-         description="Returns the modification time (as a string) of the newest frontend file; it changes on each deploy. Polled by the frontend to detect updates.")
+         description="Returns the modification time (as a number) of the newest frontend file; it changes on each deploy. Polled by the frontend to detect updates.",
+         response_model=DeployVersion)
 def _deploy_version():
     return routes.deploy_version()
 
@@ -685,7 +753,7 @@ def _deploy_version():
          description="Receives error reports from the browser's `window.onerror` and `unhandledrejection` handlers. "
                      "Rate-limited per IP.",
          responses={
-             400: {"description": "Blank message (a missing `message` field is rejected by request validation with 422)"},
+             400: {"description": "Blank message (a missing `message` field is rejected by request validation with 422). " + _BODY_PARSE_400},
              429: {"description": "Rate limited"},
          })
 async def _client_error(request: Request, body: ClientErrorBody):
@@ -733,7 +801,7 @@ def _health_check():
     return routes.health_check()
 
 
-@app.get("/livez", tags=["Health"], summary="Process liveness probe",
+@app.get(LIVENESS_PATH, tags=["Health"], summary="Process liveness probe",
          description="Returns `200 {\"status\":\"alive\"}` while the process can serve requests, "
                      "and `503` once shutdown has begun. Never depends on provider state, so an "
                      "orchestrator will not restart the container during an upstream outage.",
@@ -758,7 +826,7 @@ async def _get_audit(request: Request,
                      "`?model=X`: full model_info detail for a single model. "
                      "`?model=X&history=1`: same + probe history.",
          responses={
-             400: {"description": "Invalid model (empty, over `MAX_MODEL_KEY_LEN`, or containing a NUL)"},
+             400: {"description": _MODEL_INFO_400_DESCRIPTION},
              404: {"description": "Model not found"},
          })
 async def _get_model_info(request: Request, model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model detail mode."),
@@ -848,7 +916,7 @@ async def _push_validate(request: Request,
                      "Rate-limited per IP on the shared client-id lookup budget (`validate_per_minute`), "
                      "the same budget `/api/push/validate` spends, so alternating the two cannot double it.",
          responses={
-             400: {"description": "Invalid client_id or since parameter"},
+             400: {"description": _NOTIFICATIONS_400_DESCRIPTION},
              429: {"description": "Rate limited"},
          })
 def _get_notifications(request: Request,

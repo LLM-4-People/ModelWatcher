@@ -33,9 +33,19 @@ from backend.security import (
 from backend.state import MODEL_INFO_FIELDS as _METADATA_FIELDS
 from backend.state import log, log_error
 
-_HF_SEARCH_URL = "https://huggingface.co/api/models"
-_HF_MODEL_URL = "https://huggingface.co/api/models/{model_id}"
-_HF_README_URL = "https://huggingface.co/{model_id}/raw/main/README.md"
+# One owner for the HuggingFace origin. Every endpoint below is a path
+# template resolved against it at call time, so a mirror, an enterprise
+# endpoint, or a test server is a single value - no second host literal can
+# drift from the first.
+_HF_BASE = "https://huggingface.co"
+_HF_SEARCH_PATH = "/api/models"
+_HF_MODEL_PATH = "/api/models/{model_id}"
+_HF_RAW_PATH = "/{model_id}/raw/main/{file}"
+
+
+def _hf_url(path: str, **parts) -> str:
+    """Resolve one HuggingFace endpoint against the single base owner."""
+    return _HF_BASE.rstrip("/") + path.format(**parts)
 
 _SERVED_BY_NAMES = frozenset({
     "vllm", "tgi", "triton", "ollama", "llamacpp", "llama.cpp",
@@ -141,6 +151,31 @@ def _fmt_params(n: int) -> str:
     if n >= 1_000_000:
         return f"{n / 1_000_000:.0f}M"
     return str(n)
+
+
+# One plausibility bound for a parameter count. It is a bound on the *derived
+# display text* (the field is formatted, not stored as a measurement), so it
+# lives here rather than in _CANONICAL_NUMERIC_BOUNDS, whose entries are column
+# values. 1e15 is already junk: the largest real models are ~1e13.
+_MAX_PARAM_COUNT = 1_000_000_000_000_000
+
+
+def _param_count_from_number(v) -> str | None:
+    """Format a provider-supplied parameter count, or None when implausible.
+
+    The bound is checked *before* ``int()`` and before any float conversion:
+    ``_fmt_params(10**400)`` overflows float division, and even
+    ``math.isfinite(10**400)`` raises ``OverflowError``, so a huge int must be
+    rejected by an int-space comparison. A bool is an int subclass (``True``
+    would become "1") and NaN/inf are not counts, so both are rejected too.
+    """
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if not (1 <= v <= _MAX_PARAM_COUNT):
+        return None
+    return _fmt_params(int(v))
 
 
 def _as_int(v) -> int | None:
@@ -304,9 +339,6 @@ def _quantization_from_str(v) -> str | None:
     return _QUANT_ALIASES.get(v.lower(), v)
 
 
-_MAX_PARAM_COUNT = 1_000_000_000_000_000  # 1e15; beyond this a count is junk
-
-
 def _param_count_from_str(v) -> str | None:
     if not isinstance(v, str) or not v.strip():
         return None
@@ -315,7 +347,7 @@ def _param_count_from_str(v) -> str | None:
     if n is not None:
         # A 400-digit integer parses fine but is not a parameter count; it must
         # not reach _fmt_params (and must never fall through to float()).
-        return _fmt_params(n) if 0 < n <= _MAX_PARAM_COUNT else None
+        return _param_count_from_number(n)
     try:
         val = float(s)
     except (ValueError, TypeError):
@@ -368,8 +400,7 @@ _SUFFIX_RULES: list[FieldRule] = [
     FieldRule("max_context_length", "context_window", _as_int, 1),
     FieldRule("max_output_tokens", "output_context", _as_int, 1),
     FieldRule("general.architecture", "architecture", None, 1),
-    FieldRule("general.parameter_count", "param_count",
-              lambda v: _fmt_params(int(v)) if isinstance(v, (int, float)) and v > 0 else None, 1),
+    FieldRule("general.parameter_count", "param_count", _param_count_from_number, 1),
     FieldRule("embedding_length", "_skip", None, 0),
 ]
 
@@ -480,10 +511,10 @@ _RULES: list[FieldRule] = [
     FieldRule("metadata.provider", "owner", None, 1),
 
     FieldRule("details.parameter_size", "param_count", _param_count_from_str, 1),
-    FieldRule("total_params", "param_count", lambda v: _fmt_params(int(v)) if isinstance(v, (int, float)) and v > 0 else None),
-    FieldRule("num_params", "param_count", lambda v: _fmt_params(int(v)) if isinstance(v, (int, float)) and v > 0 else None),
-    FieldRule("parameter_count", "param_count", lambda v: _fmt_params(int(v)) if isinstance(v, (int, float)) and v > 0 else None),
-    FieldRule("params", "param_count", lambda v: _fmt_params(int(v)) if isinstance(v, (int, float)) and v > 0 else None),
+    FieldRule("total_params", "param_count", _param_count_from_number),
+    FieldRule("num_params", "param_count", _param_count_from_number),
+    FieldRule("parameter_count", "param_count", _param_count_from_number),
+    FieldRule("params", "param_count", _param_count_from_number),
 
     FieldRule("served_by", "served_by", None),
     FieldRule("server", "served_by", None),
@@ -513,10 +544,17 @@ for _r in _RULES:
     _RULE_INDEX.setdefault(_r.pattern, []).append(_r)
 
 
-_PER_TOKEN_PRICING_PATHS = frozenset({
-    "pricing.prompt", "pricing.input", "pricing.completion", "pricing.output",
-    "pricing.input_cache_read", "pricing.cached_input",
-})
+# The undo half of the per-token -> per-million conversion. Derived from the
+# rule table so a per-token price cannot be added without it: `reasoning_price`
+# used to be missing here and published a $1/M provider price as 1,000,000
+# (or dropped $3/M and above through the canonical bounds check). Membership is
+# tested against the *winning* rule's own pattern, never against a set that
+# outlives the rule that populated it.
+_PER_TOKEN_PRICING_PATHS = frozenset(
+    rule.pattern
+    for rule in (*_RULES, *_SUFFIX_RULES)
+    if rule.transform is _per_token_to_per_m
+)
 
 _CACHE_PRICING_PATHS = frozenset({
     "pricing.input_cache_read", "pricing.cached_input",
@@ -531,8 +569,12 @@ for _sr in _SUFFIX_RULES:
     _SUFFIX_INDEX.setdefault(_sr.pattern, []).append(_sr)
 
 
-def _apply_rule(rule: FieldRule, path: str, value, best: dict, per_token_pricing_used: set,
-                pricing_unit_holder: list) -> str | None:
+def _apply_rule(rule: FieldRule, value, best: dict, pricing_unit_holder: list) -> str | None:
+    """Apply one rule to ``best``, keeping the winning priority and its source path.
+
+    The source path is stored beside the value so a later consumer can ask which
+    rule produced the surviving value (the per-million undo needs exactly that).
+    """
     canonical = rule.canonical
 
     if canonical == "_skip":
@@ -548,7 +590,7 @@ def _apply_rule(rule: FieldRule, path: str, value, best: dict, per_token_pricing
             for k, v in mapped.items():
                 existing = best.get(k)
                 if existing is None or existing[0] < 0:
-                    best[k] = (0, v)
+                    best[k] = (0, v, "")
         return None
 
     if rule.transform:
@@ -563,10 +605,30 @@ def _apply_rule(rule: FieldRule, path: str, value, best: dict, per_token_pricing
 
     existing = best.get(canonical)
     if existing is None or rule.priority > existing[0]:
-        best[canonical] = (rule.priority, transformed)
-        if path in _PER_TOKEN_PRICING_PATHS:
-            per_token_pricing_used.add(canonical)
+        # (priority, value, source pattern) travel together: replacing the value
+        # replaces its provenance too, so the undo below can never act on a
+        # rule that no longer owns the field.
+        best[canonical] = (rule.priority, transformed, rule.pattern)
     return canonical
+
+
+def _apply_pricing_unit(best: dict[str, tuple[int, object, str]], pricing_unit) -> dict[str, object]:
+    """Project the winning values, undoing a per-token price once when declared.
+
+    ``per_million_tokens`` says the provider already quoted per million, so a
+    *per-token* rule's 1e6 multiplier has to be undone. The decision is made per
+    field from the winning rule's own path: a set accumulated while a
+    lower-priority per-token rule held the field outlived the per-million rule
+    that replaced it and divided the survivor a second time (0.5 -> 0). A
+    per-million winner was never multiplied, so it is published verbatim.
+    """
+    undo_per_million = pricing_unit == "per_million_tokens"
+    info: dict[str, object] = {}
+    for canonical, (_priority, value, source) in best.items():
+        if undo_per_million and source in _PER_TOKEN_PRICING_PATHS and isinstance(value, (int, float)):
+            value = value / 1_000_000
+        info[canonical] = value
+    return info
 
 
 def extract_model_info(flat: dict[str, object]) -> dict:
@@ -575,10 +637,9 @@ def extract_model_info(flat: dict[str, object]) -> dict:
     Resolves competing field sources by priority, applies unit-conversion
     transforms, and infers supports_cache from cache pricing presence.
     """
-    info: dict[str, object] = {}
-    best: dict[str, tuple[int, object]] = {}
+    # canonical -> (winning priority, value, pattern of the rule that won)
+    best: dict[str, tuple[int, object, str]] = {}
     pricing_unit_holder = [None]
-    per_token_pricing_used: set[str] = set()
     cache_pricing_present_as_null = False
 
     for path, value in flat.items():
@@ -594,7 +655,7 @@ def extract_model_info(flat: dict[str, object]) -> dict:
         if rules:
             for rule in rules:
                 if rule.pattern == path:
-                    _apply_rule(rule, path, value, best, per_token_pricing_used, pricing_unit_holder)
+                    _apply_rule(rule, value, best, pricing_unit_holder)
                     matched = True
 
         if not matched and "." in path:
@@ -605,7 +666,7 @@ def extract_model_info(flat: dict[str, object]) -> dict:
             if suffix_rules:
                 for sr in suffix_rules:
                     if sr.pattern == tail:
-                        _apply_rule(sr, path, value, best, per_token_pricing_used, pricing_unit_holder)
+                        _apply_rule(sr, value, best, pricing_unit_holder)
                         matched = True
                         break
 
@@ -616,18 +677,10 @@ def extract_model_info(flat: dict[str, object]) -> dict:
                 if suffix_rules2:
                     for sr in suffix_rules2:
                         if sr.pattern == compound:
-                            _apply_rule(sr, path, value, best, per_token_pricing_used, pricing_unit_holder)
+                            _apply_rule(sr, value, best, pricing_unit_holder)
                             break
 
-    pricing_unit = pricing_unit_holder[0]
-
-    for canonical, (_, value) in best.items():
-        info[canonical] = value
-
-    if pricing_unit == "per_million_tokens":
-        for key in per_token_pricing_used:
-            if key in info and isinstance(info[key], (int, float)):
-                info[key] = info[key] / 1_000_000
+    info = _apply_pricing_unit(best, pricing_unit_holder[0])
 
     # One validation point for the canonical numeric contract. Transforms can
     # overflow a finite input to inf (per-token multipliers), so this runs
@@ -1393,7 +1446,7 @@ def clear_hf_cache():
 
 
 async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
-    url = _HF_MODEL_URL.format(model_id=model_id)
+    url = _hf_url(_HF_MODEL_PATH, model_id=model_id)
     try:
         client = st.get_http_client()
         resp = await _metadata_get(client, url, timeout,
@@ -1434,9 +1487,9 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
 
         safetensors = data.get("safetensors")
         if isinstance(safetensors, dict):
-            total = safetensors.get("total")
-            if isinstance(total, (int, float)) and total > 0 and "param_count" not in result:
-                result["param_count"] = _fmt_params(int(total))
+            formatted = _param_count_from_number(safetensors.get("total"))
+            if formatted and "param_count" not in result:
+                result["param_count"] = formatted
 
         created_at = data.get("createdAt")
         if created_at and isinstance(created_at, str) and "created" not in result:
@@ -1457,7 +1510,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
         async def _fetch_config():
             if not has_config:
                 return None
-            url = f"https://huggingface.co/{model_id}/raw/main/config.json"
+            url = _hf_url(_HF_RAW_PATH, model_id=model_id, file="config.json")
             try:
                 resp = await _metadata_get(client, url, timeout, follow_redirects=True, kind="HF config")
                 if resp.status_code != 200:
@@ -1473,7 +1526,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
         async def _fetch_tokenizer():
             if "tokenizer" in result:
                 return None
-            url = f"https://huggingface.co/{model_id}/raw/main/tokenizer_config.json"
+            url = _hf_url(_HF_RAW_PATH, model_id=model_id, file="tokenizer_config.json")
             try:
                 resp = await _metadata_get(client, url, timeout, follow_redirects=True, kind="HF tokenizer")
                 if resp.status_code != 200:
@@ -1487,7 +1540,7 @@ async def _fetch_hf_model(model_id: str, timeout: float) -> dict | None:
                 return None
 
         async def _fetch_readme():
-            url = _HF_README_URL.format(model_id=model_id)
+            url = _hf_url(_HF_RAW_PATH, model_id=model_id, file="README.md")
             try:
                 resp = await _metadata_get(
                     client, url, timeout, follow_redirects=True, truncate=True, kind="HF README")
@@ -1553,10 +1606,11 @@ async def _search_hf_models(model_id: str, timeout: float) -> str | None:
     if not mid_tokens:
         return None
 
+    search_url = _hf_url(_HF_SEARCH_PATH)
     try:
         client = st.get_http_client()
         params = {"search": search_name, "sort": "downloads", "direction": "-1", "limit": "10"}
-        resp = await _metadata_get(client, _HF_SEARCH_URL, timeout, params=params,
+        resp = await _metadata_get(client, search_url, timeout, params=params,
                                    headers={"Accept": "application/json"},
                                    kind="HF search")
         if resp.status_code != 200:
@@ -1585,7 +1639,7 @@ async def _search_hf_models(model_id: str, timeout: float) -> str | None:
     except Exception as e:
         _log_metadata_error(
             f"Model info: HF model search failed for {single_line(model_id)}",
-            e, url=_HF_SEARCH_URL, kind="HF search")
+            e, url=search_url, kind="HF search")
         return None
 
 
@@ -1655,7 +1709,7 @@ async def _fetch_hf_for_model(model_id: str, timeout: float, existing: dict | No
 
     if result:
         _hf_canonical_cache[cache_key] = result
-    elif not timed_out and not _host_unstable(_metadata_origin(_HF_SEARCH_URL)):
+    elif not timed_out and not _host_unstable(_metadata_origin(_hf_url(_HF_SEARCH_PATH))):
         # A budget timeout or a transport/TLS/decode failure is transient by
         # definition: it says nothing about whether the model exists, so it
         # must not become a negative cache entry. Only a completed lookup that
@@ -1674,28 +1728,52 @@ def _info_changed(new_info: dict, cached: dict) -> bool:
     return False
 
 
-async def _write_model_info(model_id: str, data: dict, overwrite: bool):
-    """Persist model info to SQLite and update the in-memory cache."""
+async def write_model_info(model_id: str, data: dict, overwrite: bool,
+                           force: frozenset[str] | tuple[str, ...] = ()):
+    """Persist model metadata and mirror the row the database actually holds.
+
+    ``db.update_model_info`` is the observation store's only writer and returns
+    the attempted fields as they were stored (``RETURNING``), never the payload
+    it was asked to write. Mirroring that return value is what keeps
+    ``model_info_cache`` - and therefore ``/api/model-info`` - equal to the
+    durable row instead of advertising a value a fill-only write ignored or a
+    future restart would drop. A registry-owned ``models.yaml`` value is not
+    returned at all; it is applied by ``stats.build_model_info_summary`` /
+    ``build_model_info_detail``.
+
+    This is the one "persist + mirror" helper: every fetch path and the
+    scheduler's probe path call it, so the cache has a single writer. The write
+    runs on the db-owned executor through ``run_write``; a write that does not
+    commit is logged there and mirrors nothing, so the cache never advertises a
+    row the store refused.
+    """
     import backend.db as db
-    await asyncio.to_thread(db.update_model_info, model_id, data, overwrite)
-    st.model_info_cache.setdefault(model_id, {}).update(data)
+    applied, cancelled = await db.run_write(
+        db.update_model_info, model_id, data, overwrite, force
+    )
+    if cancelled:
+        raise asyncio.CancelledError
+    if applied:
+        st.model_info_cache.setdefault(model_id, {}).update(applied)
 
 
-async def _write_model_info_guarded(model_id: str, data: dict, overwrite: bool) -> bool:
+async def _write_model_info_guarded(model_id: str, data: dict, overwrite: bool,
+                                    force: frozenset[str] | tuple[str, ...] = ()) -> bool:
     """Persist one model's metadata without letting it abort the whole pass.
 
-    ``_write_model_info`` is awaited in plain loops. One value that sqlite3 or
+    ``write_model_info`` is awaited in plain loops. One value that sqlite3 or
     orjson rejects (a lone surrogate in a description) raised out of
     ``fetch_model_info_for_keys``/``fetch_all_model_info`` and lost every later
     model's update until the next reload. The failure is per model: log it and
     keep going.
     """
     try:
-        await _write_model_info(model_id, data, overwrite)
+        await write_model_info(model_id, data, overwrite, force)
         return True
     except (TypeError, ValueError, UnicodeError, OverflowError) as e:
         log_error(f"Model info: {single_line(model_id)} metadata is unstorable - skipped", e)
         return False
+
 
 
 async def _enrich_hf(entries: list[dict], fields: frozenset) -> int:
@@ -1748,6 +1826,32 @@ _HF_SHARABLE_FIELDS = frozenset(("description", "architecture", "param_count",
 _HF_PLACEHOLDER_RE = re.compile(r"^[📖📄📚📑🔗💡]\s*(Check out|Read|See|Refer to)", re.IGNORECASE)
 
 
+def _sharable_fill(cached: dict, source: dict) -> tuple[dict, frozenset[str]]:
+    """Fields the target may borrow, and the ones it deliberately replaces.
+
+    A description is borrowed when the target has none, or when it is only the
+    HuggingFace placeholder and the source is longer. In the placeholder case
+    the caller owns a *replacement*, not a gap fill, so it is returned in the
+    bounded ``force`` set: a fill-only write would otherwise keep the
+    placeholder and the decision would be silently dropped.
+    """
+    fill = {}
+    force: frozenset[str] = frozenset()
+    for k in _HF_SHARABLE_FIELDS:
+        if k == "description":
+            existing = cached.get("description")
+            source_desc = source.get("description")
+            if source_desc and (
+                not existing
+                or (_HF_PLACEHOLDER_RE.match(existing) and len(source_desc) > len(existing))
+            ):
+                fill[k] = source_desc
+                force = frozenset(("description",))
+        elif cached.get(k) is None and source.get(k) is not None:
+            fill[k] = source[k]
+    return fill, force
+
+
 async def _share_hf_descriptions(entries: list[dict]) -> int:
     """Share descriptions across providers for models resolving to the same base HF model.
 
@@ -1757,10 +1861,12 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
     the same base model ID (e.g. zai-org/glm-5.1 when this model is
     zai-org/glm-5.1-fp8), borrow its description and other sharable fields.
 
-    If the target already has a description but it's significantly shorter than
-    the source (< 40% of source length), replace it - handles quant variants
-    that get a useless blog-link description from HF while the base model has a
-    real description from a provider.
+    A description is replaced only when the target has none or it is the
+    HuggingFace placeholder ("📖 Check out the model card for details.") and
+    the source is longer. There is no length-ratio rule: a short but real
+    description is left alone, because overwriting authored text from a
+    heuristic would be a silent data change (the earlier docstring claimed a
+    "< 40% of source" rule the code never had).
     """
     base_to_entries: dict[str, list[dict]] = {}
     for entry in entries:
@@ -1787,17 +1893,10 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
             if entry["id"] == best_source_key:
                 continue
             cached = st.model_info_cache.get(entry["id"], {})
-            fill = {}
-            for k in _HF_SHARABLE_FIELDS:
-                if k == "description":
-                    existing_desc = cached.get("description")
-                    if not existing_desc or (_HF_PLACEHOLDER_RE.match(existing_desc) and len(best_desc) > len(existing_desc)):
-                        fill[k] = best_source_cache[k]
-                elif cached.get(k) is None and best_source_cache.get(k) is not None:
-                    fill[k] = best_source_cache[k]
+            fill, force = _sharable_fill(cached, best_source_cache)
             if not fill:
                 continue
-            if not await _write_model_info_guarded(entry["id"], fill, False):
+            if not await _write_model_info_guarded(entry["id"], fill, False, force):
                 continue
             updated += 1
     for entry in entries:
@@ -1819,17 +1918,10 @@ async def _share_hf_descriptions(entries: list[dict]) -> int:
                     source_desc = g_desc
             if not source:
                 continue
-            fill = {}
-            for k in _HF_SHARABLE_FIELDS:
-                if k == "description":
-                    existing_desc = cached.get("description")
-                    if not existing_desc or (_HF_PLACEHOLDER_RE.match(existing_desc) and len(source_desc) > len(existing_desc)):
-                        fill[k] = source_desc
-                elif cached.get(k) is None and source.get(k) is not None:
-                    fill[k] = source[k]
+            fill, force = _sharable_fill(cached, source)
             if not fill:
                 continue
-            if not await _write_model_info_guarded(entry["id"], fill, False):
+            if not await _write_model_info_guarded(entry["id"], fill, False, force):
                 continue
             updated += 1
             break

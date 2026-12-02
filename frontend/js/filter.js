@@ -5,13 +5,14 @@
 import { state, LS } from './state.js';
 import { slug, esc, logError, logInfo, logTag, dotHTML, setHTML, setText, withPreservedFocus, restoreFocusIfInside } from './utils.js';
 import { refreshVisibleCharts } from './chart.js';
-import { STATUS_DOT, TIER_TEXT, TIER_BG, scoreTiers, fmtScoreValue, displayScore, SCORE_UNIT } from './format.js';
+import { TIER_TEXT, TIER_BG, scoreTiers, fmtScoreValue, displayScore, SCORE_UNIT, REGISTRY_COPY } from './format.js';
+import { statusChips, statusMatchesFilter, normalizeStatusFilter } from './status.js';
 
 // ── Filter state ──────────────────────────────────────────────────────────
 
 export const filter = {
   search: '',             // lowercase search query
-  status: 'all',          // 'all' | 'online' | 'degraded' | 'offline' | 'archived'
+  status: 'all',          // one of statusChips() keys; 'all' until chosen
   consistencyRange: 'all', // 'all' | score-range key (a band's lower bound, e.g. '80')
   speedRange: 'all',
   reliabilityRange: 'all',
@@ -22,14 +23,9 @@ export const filter = {
 
 const SEARCH_DEBOUNCE_MS = 150;
 
-// Filter definitions - used for both rendering and chip labels
-const STATUS_DEFS = [
-  { key: 'all',      label: 'All',      dot: 'bg-text-faint' },
-  { key: 'online',   label: 'Online',   dot: STATUS_DOT.online },
-  { key: 'degraded', label: 'Degraded', dot: STATUS_DOT.degraded },
-  { key: 'offline',  label: 'Offline',  dot: STATUS_DOT.error },
-  { key: 'archived', label: 'Archived', dot: 'bg-surface-400' },
-];
+// The status chips are built by status.js (`statusChips()`) because their
+// labels arrive with /api/config after this module loads. Each chip key is
+// static, so saved filters remain addressable.
 // Score range options derive from state.colorThresholds.tiers through
 // scoreTiers() - the same ordered list scoreColor() walks to pick a card's
 // colour. They are built on first use, not at module load, because /api/config
@@ -163,18 +159,8 @@ function _matchesSearch(entry) {
   return filter.search.split(/\s+/).filter(Boolean).every(t => h.includes(t));
 }
 
-function _matchesStatusValue(entry, metrics, value) {
-  if (value === 'all') return true;
-  if (value === 'archived') return !!entry.archived;
-  // Non-archived statuses: exclude archived models
-  if (entry.archived) return false;
-  const s = metrics?.status || 'unknown';
-  if (value === 'offline') return s === 'error' || s === 'unknown';
-  return s === value;
-}
-
 function _matchesStatus(entry, metrics) {
-  return _matchesStatusValue(entry, metrics, filter.status);
+  return statusMatchesFilter(filter.status, entry, metrics);
 }
 
 function _matchesScoreRange(metrics, scoreKey, rangeKey) {
@@ -342,7 +328,7 @@ function _load() {
     if (!raw) return;
     const s = JSON.parse(raw);
     filter.search    = s.search    || '';
-    filter.status    = s.status    || 'all';
+    filter.status    = normalizeStatusFilter(s.status || 'all');
     // Migrate old minConsistency/minSpeed/minReliability (numbers) to range keys
     if (s.consistencyRange != null) filter.consistencyRange = s.consistencyRange;
     else if (s.minConsistency > 0) filter.consistencyRange = String(s.minConsistency);
@@ -364,7 +350,7 @@ function _load() {
 function _renderStatusOptions() {
   const container = document.getElementById('filter-status');
   if (!container) return;
-  setHTML(container, STATUS_DEFS.map(d => {
+  setHTML(container, statusChips().map(d => {
     const isActive = d.key === filter.status;
     return `<button type="button" data-status="${d.key}"${isActive ? ' class="active"' : ''} aria-pressed="${isActive}">${dotHTML(d.dot)}${d.label}</button>`;
   }).join(''));
@@ -491,29 +477,69 @@ function _syncSeg(selector, attr, isActive) {
 
 // ── UI: result count + active filter chips ────────────────────────────────
 
+// One sentence for the visible count and the live announcement, so the two
+// surfaces cannot drift.
+function _countText(visible, total) {
+  return `${visible} of ${total} models`;
+}
+
 function _updateCount(visible, total) {
   const el = document.getElementById('filter-count');
   const footer = document.getElementById('filter-footer');
   if (!el || !footer) return;
   const active = filterActive();
-  setText(el, active ? `${visible} of ${total} models` : '');
+  const text = _countText(visible, total);
+  setText(el, active ? text : '');
   footer.hidden = !active;
+  // WCAG 4.1.3: the visible count lives in a footer that is hidden whenever no
+  // filter is active, so it cannot be the live owner. This region is always
+  // rendered; the shared write-if-changed setter keeps a poll that re-renders
+  // the same result silent, and the cleared case announces the restored total
+  // instead of going quiet on the last "0 of N models".
+  const live = document.getElementById('filter-status-live');
+  if (live && (active || live.textContent)) setText(live, text);
 }
 
 function _updateEmptyState(visible, total) {
   const el = document.getElementById('filter-empty');
   if (!el) return;
-  // Keep the skeleton as the loading state; only explain a settled empty result.
-  const loading = !!document.getElementById('skeleton');
-  const show = !loading && visible === 0 && (total === 0 || filterActive());
-  el.hidden = !show;
-  if (!show) return;
-  const title = el.querySelector('div');
+  // Three settled outcomes, read from the data the fetch actually returned:
+  // while the registry is still loading the static skeleton is the state; a
+  // failed load must never read as an empty configuration; an empty registry is
+  // a real answer from the server. `state.registryLoad` is written where the
+  // result is known (app.js's fetch, dom.applyProvidersData); this surface only
+  // chooses the words.
+  const load = state.registryLoad || 'loading';
+  const none = total === 0;
+  const failed = load === 'failed' && none;
+  const show = load !== 'loading' && visible === 0 && (none || filterActive());
+  if (!show) { el.hidden = true; return; }
+  const title = document.getElementById('filter-empty-title');
+  const body = document.getElementById('filter-empty-body');
   const clear = document.getElementById('filter-empty-clear');
+  const reload = document.getElementById('filter-empty-reload');
   if (title) {
-    title.textContent = total === 0 ? 'No models configured' : 'No models match these filters';
+    title.textContent = failed ? REGISTRY_COPY.failedTitle
+      : none ? REGISTRY_COPY.none
+      : 'No models match these filters';
   }
-  if (clear) clear.hidden = total === 0 || !filterActive();
+  // A registry with no models is a configuration state, not a filtered one:
+  // "clear a filter" was a dead end with nothing to clear. A failed load is
+  // neither: it names the server and offers the retry, never the YAML advice.
+  if (body) {
+    body.textContent = failed ? REGISTRY_COPY.failedBody
+      : none ? REGISTRY_COPY.noneBody
+      : 'Try clearing a filter or broadening your search.';
+  }
+  if (clear) clear.hidden = failed || none || !filterActive();
+  if (reload) {
+    reload.hidden = !(failed || none);
+    reload.textContent = failed ? REGISTRY_COPY.retry : REGISTRY_COPY.reload;
+  }
+  // Reveal only after the panel is complete: the message (and its action) is
+  // set at reveal time instead of shipping pre-populated markup that is then
+  // unhidden around text the reader already had.
+  el.hidden = false;
 }
 
 function _updateChips() {
@@ -522,7 +548,7 @@ function _updateChips() {
   const chips = [];
   if (filter.search)         chips.push({ label: `"${filter.search}"`,  clear: 'search' });
   if (filter.status !== 'all') {
-    const d = STATUS_DEFS.find(s => s.key === filter.status);
+    const d = statusChips().find(s => s.key === filter.status);
     chips.push({ label: d?.label || filter.status, clear: 'status' });
   }
   for (const m of SCORE_METRICS) {
@@ -605,7 +631,7 @@ function _otherDimsSignature(dimId) {
 }
 
 function _dimensionOptions(dimId) {
-  if (dimId === 'status')    return STATUS_DEFS.map(d => d.key).filter(k => k !== 'all');
+  if (dimId === 'status')    return statusChips().map(d => d.key).filter(k => k !== 'all');
   if (dimId === 'context')   return CONTEXT_DEFS.map(d => d.key).filter(k => k !== 'all');
   if (dimId === 'paramSize') return PARAM_DEFS.map(d => d.key).filter(k => k !== 'all');
   if (dimId === 'caps')      return CAP_DEFS.map(d => d.key);
@@ -615,7 +641,7 @@ function _dimensionOptions(dimId) {
 function _matchesExcept(entry, dimId) {
   const m = state.metrics[entry.id];
   if (!_matchesSearch(entry)) return false;
-  if (dimId !== 'status' && !_matchesStatusValue(entry, m, filter.status)) return false;
+  if (dimId !== 'status' && !statusMatchesFilter(filter.status, entry, m)) return false;
   if (!_matchesScoreFilters(m, _SCORE_METRIC_BY_FILTER_KEY.has(dimId) ? dimId : null)) return false;
   if (dimId !== 'context' && !_matchesContextValue(entry, filter.context)) return false;
   if (dimId !== 'paramSize' && !_matchesParamValue(entry, filter.paramSize)) return false;
@@ -624,7 +650,7 @@ function _matchesExcept(entry, dimId) {
 }
 
 function _dimensionOptionMatches(dimId, entry, value) {
-  if (dimId === 'status')    return _matchesStatusValue(entry, state.metrics[entry.id], value);
+  if (dimId === 'status')    return statusMatchesFilter(value, entry, state.metrics[entry.id]);
   if (dimId === 'context')   return _matchesContextValue(entry, value);
   if (dimId === 'paramSize') return _matchesParamValue(entry, value);
   if (dimId === 'caps')      return !!entry[value];
@@ -674,7 +700,7 @@ function _updateDisabledOptions() {
   };
 
   // Status: skip "all" (always available) and current selection
-  for (const d of STATUS_DEFS) {
+  for (const d of statusChips()) {
     if (d.key === 'all' || d.key === filter.status) continue;
     _setBtnDisabled(
       document.querySelector(`#filter-status [data-status="${d.key}"]`),
@@ -850,6 +876,11 @@ function _wireEvents() {
   // mid-bubble and would make bar.contains(e.target) return false.
   bar.addEventListener('click', e => {
     e.stopPropagation();
+    // A chip painted as unavailable for the current selection stays focusable
+    // (ARIA permits focus on disabled controls) but is inert on every activation
+    // path: Enter and Space on a <button> dispatch this same click, so one guard
+    // here covers pointer, keyboard, and assistive technology.
+    if (e.target.closest('[aria-disabled="true"]')) return;
     if (e.target.closest('#filter-status-toggle')) {
       _togglePanel('filter-status-panel');
       return;

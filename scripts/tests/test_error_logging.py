@@ -20,9 +20,9 @@ import ast
 import logging
 import pathlib
 import re
-import subprocess
 
 import pytest
+from _frontend_harness import run_node_script
 
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 FRONTEND = pathlib.Path(__file__).resolve().parents[2] / "frontend"
@@ -464,6 +464,7 @@ export const LS = {
 """,
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
+export const topModalDialog = () => null;
 export const logs = [];
 export const logError = (tag, err) => logs.push(['error', String(tag), String(err && err.message || err)]);
 export const logWarn = (tag, err) => logs.push(['warn', String(tag), String(err && err.message || err)]);
@@ -475,6 +476,26 @@ export const parseModelKey = (k) => ({ provider: '', model: String(k) });
 export const initSheetDrag = () => {};
 export const BP_SM = 640;
 export const isMobileViewport = () => globalThis.window.innerWidth < BP_SM;
+// Mirrors utils.popoverPlacement: this harness replaces the real module's
+// loggers, so the placement helper is restated here rather than imported. The
+// notification panel reads top/maxHeight/right from the returned object.
+export const popoverPlacement = (triggerRect, viewport, panelHeight, { gap = 8, margin = 8, flip = false } = {}) => {
+  const rect = triggerRect || {};
+  const vw = Math.max(0, Number(viewport?.width) || 0);
+  const vh = Math.max(0, Number(viewport?.height) || 0);
+  const height = Math.max(0, Number(panelHeight) || 0);
+  const rectTop = Number(rect.top) || 0;
+  const rectBottom = Number.isFinite(rect.bottom) ? Number(rect.bottom) : rectTop;
+  const rectRight = Number.isFinite(rect.right) ? Number(rect.right) : 0;
+  let top = rectBottom + gap;
+  if (flip && height > 0 && top + height > vh - margin) top = rectTop - height - gap;
+  top = Math.max(margin, height > 0 ? Math.min(top, vh - height - margin) : top);
+  return {
+    top,
+    maxHeight: Math.max(0, vh - top - margin),
+    right: Math.max(margin, vw - rectRight),
+  };
+};
 export const watchBreakpoint = () => () => {};
 export const setBodyLock = () => {};
 export const restoreFocusIfInside = () => false;
@@ -609,11 +630,8 @@ assert.equal(window._pushSub, subscription, 'the subscription was dropped from t
 assert.ok(U.logs.some(l => l[0] === 'error'), 'the parse failure was not logged above debug: ' + JSON.stringify(U.logs));
 console.log('push parse ok');
 """, encoding="utf-8")
-    proc = subprocess.run(
-        ["node", str(tmp_path / "run.mjs")], cwd=tmp_path, capture_output=True, text=True, timeout=120,
-    )
-    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
-    assert "push parse ok" in proc.stdout
+    stdout = run_node_script(tmp_path / "run.mjs", cwd=tmp_path)
+    assert "push parse ok" in stdout
 
 
 def test_log_error_false_suppresses_exception_context():

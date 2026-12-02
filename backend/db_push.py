@@ -11,15 +11,29 @@ import orjson
 
 import backend.db as db
 from backend.state import log, log_error
+from backend.validation import canonical_key_matches
 
 # Result codes for upsert_push_sub_bounded. Callers map these to HTTP statuses.
+# The subscribe ownership decision is inside that function's transaction, so
+# these five codes are the whole outcome contract:
+#   OK         row written; no prior row, or the same client_id resubscribed
+#   RECLAIMED  row written; another client owned it and its keys matched
+#   CONFLICT   another client owns it and the keys do not match; nothing written
+#   FULL       the global cap cannot admit a new row
+#   UNAVAILABLE the write connection is closed
 PUSH_SUBSCRIBE_OK = "ok"
+PUSH_SUBSCRIBE_RECLAIMED = "reclaimed"
+PUSH_SUBSCRIBE_CONFLICT = "conflict"
 PUSH_SUBSCRIBE_FULL = "full"
 PUSH_SUBSCRIBE_UNAVAILABLE = "unavailable"
 
 
 class _PushTableFull(Exception):
     """Internal: the global cap cannot admit a new row without evicting a recent one."""
+
+
+class _PushOwnershipConflict(Exception):
+    """Internal: another client owns this endpoint and the keys do not match."""
 
 
 def _serialize_prefs(prefs) -> str:
@@ -56,18 +70,54 @@ def prefs_with_grounding(prefs, created_at) -> dict:
     return {**prefs, "enabled_at": enabled_at}
 
 
+def _stored_row(conn, endpoint: str):
+    """Return ``(client_id, p256dh, auth, created_at)`` for the stored row, or None.
+
+    One projection of the row for the two decisions made against it: the
+    grounding anchor (``created_at``) and endpoint ownership (``client_id`` and
+    the stored key material).
+    """
+    row = conn.execute(
+        "SELECT client_id, p256dh, auth, created_at FROM push_subscriptions WHERE endpoint = ?",
+        (endpoint,),
+    ).fetchone()
+    if row is None:
+        return None
+    return (row[0] or "", row[1] or "", row[2] or "", row[3])
+
+
 def _stored_created_at(conn, endpoint: str, fallback):
     """Return ``(row_exists, created_at)`` after the pending upsert.
 
     The upsert never rewrites ``created_at`` on conflict, so the grounding
     anchor must come from the stored value rather than the caller's ``now``.
     """
-    row = conn.execute(
-        "SELECT created_at FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
-    ).fetchone()
+    row = _stored_row(conn, endpoint)
     if row is None:
         return False, fallback
-    return True, (row[0] if row[0] is not None else fallback)
+    return True, (row[3] if row[3] is not None else fallback)
+
+
+def _claim_endpoint(conn, endpoint: str, client_id: str, p256dh: str, auth: str):
+    """Decide endpoint ownership inside the caller's write transaction.
+
+    Returns ``(exists, reclaimed, created_at)``. A row owned by another
+    ``client_id`` is only taken over when the presented key material matches the
+    stored material canonically - the key possession proof a resubscribe has.
+    Otherwise ``_PushOwnershipConflict`` rolls the transaction back having
+    written nothing. Deciding this outside the transaction let two racing
+    subscribes both pass and the later commit silently take the row.
+    """
+    row = _stored_row(conn, endpoint)
+    if row is None:
+        return False, False, None
+    owner, stored_p256dh, stored_auth, created_at = row
+    if owner == client_id:
+        return True, False, created_at
+    if not (canonical_key_matches(stored_p256dh, p256dh, 65, "p256dh")
+            and canonical_key_matches(stored_auth, auth, 16, "auth")):
+        raise _PushOwnershipConflict
+    return True, True, created_at
 
 
 def _load_prefs(raw) -> dict:
@@ -105,7 +155,9 @@ def get_push_sub_on_write(endpoint: str) -> dict | None:
     Reads from _write_conn directly (not via _read_conn) to avoid WAL snapshot
     visibility races - a fresh read connection can get a snapshot from before
     a recent commit, so an upsert immediately followed by a read would miss
-    the just-written row. Must be called under _write_lock.
+    the just-written row. Acquires _write_lock internally; do not hold it
+    across an await when calling (that is the one hazard the lock exists to
+    prevent).
     """
     if db._write_conn is None:
         return None
@@ -213,11 +265,19 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
                             prefs: dict, created_at: float, last_active: float,
                             max_per_client: int, max_total: int,
                             retention_days: int) -> str:
-    """Upsert one endpoint, enforcing the per-client and global storage caps.
+    """Upsert one endpoint, enforcing ownership and the storage caps.
 
-    Everything happens in one transaction: the upsert, the per-client trim, and
-    the global prune. A full table raises to roll the whole subscribe back, so
-    the caller can reject it without leaving a half-applied change behind.
+    Everything happens in one transaction: the ownership decision, the upsert,
+    the per-client trim, and the global prune. Returns one of the five
+    ``PUSH_SUBSCRIBE_*`` codes; a refusal raises internally so the whole
+    subscribe rolls back and nothing is half-applied.
+
+    Ownership: an endpoint owned by another ``client_id`` is only taken over
+    when the stored key material canonically matches the presented keys
+    (``RECLAIMED``); otherwise nothing is written (``CONFLICT``). Reading the
+    row in a separate transaction let two racing subscribes both pass the check
+    and the second silently take the endpoint without any key proof.
+
     Global eviction only considers rows inactive for ``retention_days``; a row
     that is still active is never sacrificed to admit an unknown subscriber.
     An endpoint that already exists is always accepted (a re-subscribe), even
@@ -225,10 +285,12 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
     """
     if db._write_conn is None:
         return PUSH_SUBSCRIBE_UNAVAILABLE
+    reclaimed = False
     try:
         with db._write_lock, db._write_transaction():
-            exists, created = _stored_created_at(
-                db._write_conn, endpoint, created_at)
+            exists, reclaimed, stored_created = _claim_endpoint(
+                db._write_conn, endpoint, client_id, p256dh, auth)
+            created = stored_created if stored_created is not None else created_at
             db._write_conn.execute(
                 "INSERT INTO push_subscriptions (endpoint, p256dh, auth, client_id, prefs, created_at, last_active) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?) "
@@ -266,11 +328,15 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
                 ).fetchone()[0]
                 if total > max_total and not exists:
                     raise _PushTableFull
+    except _PushOwnershipConflict:
+        # No log line: the endpoint URL is a bearer capability and this branch
+        # is reachable by any unauthenticated caller (the route answers 409).
+        return PUSH_SUBSCRIBE_CONFLICT
     except _PushTableFull:
         log.warning("Push subscription table is full (%d >= %d) - rejecting new subscriber",
                     total, max_total)
         return PUSH_SUBSCRIBE_FULL
-    return PUSH_SUBSCRIBE_OK
+    return PUSH_SUBSCRIBE_RECLAIMED if reclaimed else PUSH_SUBSCRIBE_OK
 
 
 def update_push_sub_prefs(endpoint: str, prefs_delta: dict, last_active: float) -> int:

@@ -311,7 +311,7 @@ def test_archived_retention_clears_a_purged_last_test(fresh_db, monkeypatch):
         ],
     )
     try:
-        db.delete_old_results(now - 3650 * DAY)
+        db.delete_old_results(now - 3650 * DAY, db.cache_stamp())
 
         ce = model_cache[key]
         assert ce["last_test"] is None, "a purged benchmark is still the last test"

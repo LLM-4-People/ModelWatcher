@@ -167,3 +167,129 @@ def test_concurrent_invalidations_stay_visible(monkeypatch, case, path, body):
         assert final_dirty is True, (
             "an invalidation that landed after the last publication must stay visible"
         )
+
+
+# ── Filtered /api/metrics bodies are labelled with the generation they were
+#    built from, never with a version read after an invalidation ──────────────
+#
+# The filtered branch used to read ``dirty`` and then, in a separate statement,
+# ``version``. A writer invalidating between those reads made the (still old)
+# cached body get filed under the new version, so the following rebuild
+# published that same version and ``_observe_metrics_version`` never dropped the
+# entry: every later filtered poll served the pre-write body until the next
+# invalidation. The two cases below interpose the write at those two boundaries.
+
+FILTER_URL = "/api/metrics?providers=P"
+FILTER_CACHE_KEY = (("P",), ("P",), False, False)
+
+
+def _metrics_body(extra: str | None) -> dict:
+    body = {
+        "providers": {"P": {"models": [{"id": "P::m1"}], "api_url": None,
+                            "logo": None, "title": None},
+                      "Q": {"models": [{"id": "Q::q1"}], "api_url": None,
+                            "logo": None, "title": None},
+                      "R": {"models": [{"id": "R::r1"}], "api_url": None,
+                            "logo": None, "title": None}},
+        "P::m1": {"id": "P::m1", "provider": "P", "model_id": "m1"},
+        "Q::q1": {"id": "Q::q1", "provider": "Q", "model_id": "q1"},
+        "R::r1": {"id": "R::r1", "provider": "R", "model_id": "r1"},
+    }
+    if extra is not None:
+        body["providers"]["P"]["models"].append({"id": extra})
+        body[extra] = {"id": extra, "provider": "P", "model_id": extra.split("::")[1]}
+    return body
+
+
+class _InvalidateOnVersionRead(dict):
+    """A cache whose version read lands a writer's invalidation first.
+
+    ``arm()`` makes the next read of ``version`` behave exactly like a writer
+    that ran between the filtered branch's dirty check and its version read:
+    the invalidation is complete before the value is returned.
+    """
+
+    def __init__(self, source: dict, invalidate):
+        super().__init__(source)
+        self.invalidate = invalidate
+        self._armed = False
+
+    def arm(self) -> None:
+        self._armed = True
+
+    def get(self, key, default=None):
+        if key == "version" and self._armed:
+            self._armed = False
+            self.invalidate()
+        return super().get(key, default)
+
+
+def _install_metrics(monkeypatch) -> tuple[dict, dict, TestClient]:
+    from backend import routes
+    from backend import state as st
+
+    cache = _InvalidateOnVersionRead(st.response_cache(), st.invalidate_metrics_cache)
+    monkeypatch.setattr(st, "metrics_cache", cache)
+    monkeypatch.setattr(routes, "_filtered_metrics_cache", {})
+    monkeypatch.setattr(routes, "_filtered_metrics_version", -1)
+    source = {"extra": None}
+    monkeypatch.setattr(routes, "build_summary_response",
+                        lambda **kwargs: _metrics_body(source["extra"]))
+    return cache, source, TestClient(app)
+
+
+def test_filtered_poll_after_a_rebuild_cannot_serve_the_pre_write_body(monkeypatch):
+    from backend import state as st
+
+    cache, source, client = _install_metrics(monkeypatch)
+
+    first = client.get(FILTER_URL, headers=IDENTITY)
+    assert first.status_code == 200
+    assert "P::m2" not in json.loads(first.content)
+
+    # A result write lands: the source gains a model, and the invalidation is
+    # placed between the route's dirty check and its version read.
+    source["extra"] = "P::m2"
+    cache.arm()
+    second = client.get(FILTER_URL, headers=IDENTITY)
+    assert second.status_code == 200
+
+    # The rebuild below publishes the version the racy request mis-filed the
+    # pre-write body under. The entry must not be servable after it.
+    third = client.get(FILTER_URL, headers=IDENTITY)
+    assert third.status_code == 200
+    assert "P::m2" in json.loads(third.content), (
+        "a filtered body built before the invalidation was served after the "
+        "rebuild that published its version"
+    )
+    with st.RESPONSE_CACHE_LOCK:
+        assert cache["dirty"] is False
+
+
+def test_invalidation_during_filtering_is_not_stored_under_the_old_version(monkeypatch):
+    """A write that lands while the filtered body is being built must not be filed."""
+    from backend import routes
+    from backend import state as st
+
+    cache, _source, client = _install_metrics(monkeypatch)
+    assert client.get(FILTER_URL, headers=IDENTITY).status_code == 200
+    assert FILTER_CACHE_KEY in routes._filtered_metrics_cache
+
+    real_etag = routes.compute_etag
+    # A second filter shape misses the memo, so this request builds and stores
+    # its own entry. The write lands at the serialisation boundary.
+    second_key = (("P", "Q"), ("P", "Q"), False, False)
+
+    def etag_after_invalidation(body):
+        # The version was read; the write lands before the entry is stored.
+        st.invalidate_metrics_cache()
+        return real_etag(body)
+
+    monkeypatch.setattr(routes, "compute_etag", etag_after_invalidation)
+    response = client.get("/api/metrics?providers=P,Q", headers=IDENTITY)
+    assert response.status_code == 200
+    with st.RESPONSE_CACHE_LOCK:
+        assert cache["version"] == 1
+    assert second_key not in routes._filtered_metrics_cache, (
+        "a body built at version 0 was stored after version 1 was published"
+    )

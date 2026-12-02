@@ -48,12 +48,12 @@ html.dark::after {
 
 [id^="card-"] {
   /* Explicit CSS owner for the documented card radius; the card markup also
-     carries `rounded-xl`. DESIGN.md's rounded.card is gated against this. */
+     carries `rounded-xl`. DESIGN.md's rounded.card is gated against this.
+     `content-visibility` / `contain-intrinsic-size` live in index.html's inline
+     block (plain CSS, so the value applies without a rebuild) and are not
+     declared here: one owner for the placeholder height. */
   border-radius: 12px;
   box-shadow: var(--shadow-card);
-  contain: layout style;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 280px;
 }
 
 /* ── Theme transition (applied briefly during switch) ── */

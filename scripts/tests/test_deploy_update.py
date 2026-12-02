@@ -17,12 +17,15 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 from _deploy_harness import (
     INSTALL,
     ROOT,
     UPDATE,
     calls,
     env,
+    failure_fields,
+    failure_record,
     head,
     ilog,
     install,
@@ -1002,10 +1005,21 @@ def test_install_chowns_only_the_top_level_env(world):
     other.chmod(0o644)
     result = install(world, "--no-first-run", FAKE_ENV_UNREADABLE="1")
     assert result.returncode == 0, result.stderr
-    assert ilog(world, "chown.log") == [f"testuser:testuser {envfile}"]
+    assert ilog(world, "chown.log") == [f"testuser {envfile}"]
     assert f"made {envfile} readable by testuser" in result.stdout
     assert (envfile.stat().st_mode & 0o777) == 0o600
     assert (other.stat().st_mode & 0o777) == 0o644
+
+
+def test_env_repair_accepts_a_primary_group_that_differs_from_the_user(world):
+    """nobody's primary group is nogroup: a user:user chown would be invalid."""
+    envfile = world["compose"].parent / ".env"
+    envfile.write_text("A=1\n")
+    result = install(world, "--no-first-run", "--user", "nobody", FAKE_ENV_UNREADABLE="1")
+    assert result.returncode == 0, result.stderr
+    assert ilog(world, "chown.log") == [f"nobody {envfile}"]
+    assert (envfile.stat().st_mode & 0o777) == 0o600
+    assert (world["units"] / "modelwatcher-update.service").exists()
 
 
 def test_install_propagates_interval_mode_and_health_url(world):
@@ -1098,6 +1112,477 @@ def test_install_uninstall_removes_the_units(world):
     assert "daemon-reload" in systemctl
 
 
+def test_uninstall_honours_a_plain_custom_unit_name(world):
+    """The shared guard must not over-reject the names systemd accepts."""
+    assert install(world, "--no-first-run", MW_UNIT="custom-update").returncode == 0
+    assert sorted(path.name for path in world["units"].iterdir()) == [
+        "custom-update.service",
+        "custom-update.timer",
+    ]
+    result = install(world, "--uninstall", MW_UNIT="custom-update")
+    assert result.returncode == 0, result.stderr
+    assert list(world["units"].iterdir()) == []
+    assert "disable --now custom-update.timer" in ilog(world, "systemctl.log")
+
+
+# MW_UNIT is an environment default, and the systemd uninstall branch is a root
+# `rm -f`. A path component (or a systemctl option) must be refused before either
+# mode branches, so uninstall cannot delete outside MW_UNIT_DIR; an explicitly
+# empty name is refused too, because only an unset variable takes the default.
+REFUSED_UNIT_NAMES = ("", "../outside/victim", "/tmp/outside/victim", "update/../victim", "-dash")
+
+
+@pytest.mark.parametrize("unit", REFUSED_UNIT_NAMES)
+def test_uninstall_refuses_a_unit_name_the_guard_rejects(world, unit):
+    assert install(world, "--no-first-run").returncode == 0
+    installed = sorted(path.name for path in world["units"].iterdir())
+    assert installed == ["modelwatcher-update.service", "modelwatcher-update.timer"]
+    outside = world["tmp"] / "outside"
+    outside.mkdir()
+    for suffix in (".service", ".timer"):
+        (outside / f"victim{suffix}").write_text("victim\n")
+    before = ilog(world, "systemctl.log")
+
+    result = install(world, "--uninstall", MW_UNIT=unit)
+
+    assert result.returncode == 2, result.stderr
+    assert "MW_UNIT" in result.stderr
+    assert not any("disable" in line for line in ilog(world, "systemctl.log")[len(before):])
+    assert sorted(path.name for path in world["units"].iterdir()) == installed
+    assert sorted(path.name for path in outside.iterdir()) == ["victim.service", "victim.timer"]
+
+
+@pytest.mark.parametrize("unit", REFUSED_UNIT_NAMES)
+def test_install_refuses_the_same_unit_names(world, unit):
+    result = install(world, "--no-first-run", MW_UNIT=unit)
+
+    assert result.returncode == 2, result.stderr
+    assert "MW_UNIT" in result.stderr
+    assert list(world["units"].iterdir()) == []
+    assert ilog(world, "systemctl.log") == []
+
+
+def test_a_relative_unit_directory_is_refused(world):
+    """MW_UNIT_DIR reaches the same `rm -f`/write pair, so it is resolved first."""
+    result = install(world, "--no-first-run", MW_UNIT_DIR="units")
+
+    assert result.returncode == 2, result.stderr
+    assert "MW_UNIT_DIR" in result.stderr
+    assert list(world["units"].iterdir()) == []
+
+
+def test_uninstall_refuses_a_unit_file_symlinked_outside_the_directory(world):
+    """The plain-name pattern cannot see a symlink; the resolved check can.
+
+    A symlinked unit whose target lives elsewhere is refused rather than
+    deleted through, so the same pair of files can never be reached from a
+    name the guard accepted.
+    """
+    outside = world["tmp"] / "outside"
+    outside.mkdir()
+    target = outside / "victim.service"
+    target.write_text("victim\n")
+    link = world["units"] / "linked.service"
+    link.symlink_to(target)
+
+    result = install(world, "--uninstall", MW_UNIT="linked")
+
+    assert result.returncode == 2, result.stderr
+    assert "MW_UNIT resolves outside MW_UNIT_DIR" in result.stderr
+    assert link.is_symlink()
+    assert target.read_text() == "victim\n"
+
+
+# ---------------------------------------------------------------------------
+# Image mode: a failed target backs off instead of bouncing the service
+# ---------------------------------------------------------------------------
+
+
+def _backoff(**overrides) -> dict:
+    base = {"MW_RETRY_BASE_SECONDS": "3600", "MW_RETRY_MAX_SECONDS": "21600"}
+    base.update(overrides)
+    return base
+
+
+def _next_attempt(record: Path) -> int:
+    return int(failure_fields(record)["next_eligible_epoch"])
+
+
+def test_image_failed_target_backs_off_without_touching_the_service(world):
+    deployed = _first_image_deploy(world)
+    args = _image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
+    )
+    first = run_update(world, **args)
+    assert first.returncode == 1
+    assert "start failed" in first.stderr
+
+    record = failure_record(world)
+    fields = failure_fields(record)
+    assert list(fields) == [
+        "target_digest", "attempts", "next_eligible_epoch", "last_error",
+    ]
+    assert record.read_text().count("\n") == 4
+    assert fields["target_digest"] == DIGEST_B
+    assert fields["attempts"] == "1"
+    assert fields["last_error"]
+    assert _next_attempt(record) > int(time.time()) + 500
+    assert marker(world).read_text().strip() == deployed
+
+    # Tick 2 sees the same target inside its backoff: exit 0, no mutation.
+    before = len(calls(world))
+    second = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
+    ))
+    assert second.returncode == 0, second.stderr
+    assert "backing off" in second.stdout
+    assert DIGEST_B in second.stdout and "MW_FORCE=1" in second.stdout
+    assert _no_stop_up_tag(calls(world)[before:])
+    assert failure_fields(record)["attempts"] == "1"
+    assert marker(world).read_text().strip() == deployed
+
+
+def test_image_backoff_retries_when_nothing_is_running(world):
+    """A failed first start leaves no container; the backoff must not gate it.
+
+    The record still owns the schedule for a running service, but protecting a
+    service that is not there leaves the deployment down for the whole window.
+    """
+    args = _image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+        FAKE_UP_FAIL_TIMES="2",
+        MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
+    )
+    first = run_update(world, **args)
+    assert first.returncode == 1
+    assert "no previous running image" in first.stdout
+    record = failure_record(world)
+    assert failure_fields(record)["attempts"] == "1"
+
+    before = len(calls(world))
+    second = run_update(world, **args)
+    assert second.returncode == 1
+    calls_ = calls(world)[before:]
+    assert any(" stop " in f" {c} " for c in calls_), calls_
+    assert any(" up " in f" {c} " for c in calls_), calls_
+    assert "not running; retrying now" in second.stdout
+    assert "backing off" not in second.stdout + second.stderr
+    assert failure_fields(record)["attempts"] == "2"
+    assert not marker(world).exists()
+
+
+def test_image_backoff_retries_a_running_but_unhealthy_service(world):
+    """Docker never restarts an unhealthy container; the updater must retry it."""
+    deployed = _first_image_deploy(world)
+    fail_b = _image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
+    )
+    assert run_update(world, **fail_b).returncode == 1
+    record = failure_record(world)
+    assert failure_fields(record)["attempts"] == "1"
+
+    before = len(calls(world))
+    second = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        MW_HEALTH_URL="http://127.0.0.1:9/livez", FAKE_HEALTH_FAIL="1",
+        MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
+    ))
+    assert second.returncode == 1
+    assert "running but not healthy" in second.stdout
+    assert "retrying now" in second.stdout
+    assert "backing off" not in second.stdout + second.stderr
+    calls_ = calls(world)[before:]
+    assert any(" stop " in f" {c} " for c in calls_), calls_
+    assert any(" up " in f" {c} " for c in calls_), calls_
+    assert failure_fields(record)["attempts"] == "2"
+    assert marker(world).read_text().strip() == deployed
+
+
+def test_image_backoff_force_retries_and_doubles_the_delay(world):
+    _first_image_deploy(world)
+    args = _image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        **_backoff(),
+    )
+    assert run_update(world, **args).returncode == 1
+    record = failure_record(world)
+    first_next = _next_attempt(record)
+
+    before = len(calls(world))
+    forced = run_update(world, **args, MW_FORCE="1")
+    assert forced.returncode == 1
+    assert sum(1 for c in calls(world)[before:] if " stop " in f" {c} ") == 1
+    fields = failure_fields(record)
+    assert fields["attempts"] == "2"
+    # min(3600 * 2**(2-1), 21600) = 7200s, not another 3600s.
+    assert int(fields["next_eligible_epoch"]) >= first_next + 3600
+
+    # Stand-in for the deadline passing: rewrite it into the past and the next
+    # tick retries without MW_FORCE.
+    stale = fields["next_eligible_epoch"]
+    record.write_text(
+        record.read_text().replace(
+            f"next_eligible_epoch={stale}", "next_eligible_epoch=0"
+        )
+    )
+    before = len(calls(world))
+    expired = run_update(world, **args)
+    assert expired.returncode == 1
+    assert sum(1 for c in calls(world)[before:] if " stop " in f" {c} ") == 1
+    assert failure_fields(record)["attempts"] == "3"
+
+
+def test_image_backoff_resets_on_a_changed_target_and_clears_on_success(world):
+    _first_image_deploy(world)
+    fail_b = _image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1", **_backoff(),
+    )
+    assert run_update(world, **fail_b).returncode == 1
+    record = failure_record(world)
+    assert failure_fields(record)["attempts"] == "1"
+
+    # A changed target starts a new retry budget instead of inheriting B's.
+    fail_c = _image(
+        FAKE_DIGEST=DIGEST_C, FAKE_IMAGES=DIGEST_C,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1", **_backoff(),
+    )
+    before = len(calls(world))
+    assert run_update(world, **fail_c).returncode == 1
+    assert sum(1 for c in calls(world)[before:] if " stop " in f" {c} ") == 1
+    fields = failure_fields(record)
+    assert fields["target_digest"] == DIGEST_C
+    assert fields["attempts"] == "1"
+
+    # Stand-in for C's backoff expiring; the retry now succeeds.
+    stale = fields["next_eligible_epoch"]
+    record.write_text(
+        record.read_text().replace(
+            f"next_eligible_epoch={stale}", "next_eligible_epoch=0"
+        )
+    )
+    ok = _image(
+        FAKE_DIGEST=DIGEST_C, FAKE_IMAGES=DIGEST_C, FAKE_CONTAINER_IMAGE=DIGEST_A,
+    )
+    result = run_update(world, **ok)
+    assert result.returncode == 0, result.stderr
+    assert marker(world).read_text().strip() == DIGEST_C
+    assert not record.exists()
+    assert calls(world, "git_log") == []
+
+
+def test_failure_record_preflight_refuses_a_symlink_before_docker(world):
+    victim = world["tmp"] / "failure-victim.txt"
+    victim.write_text("IMPORTANT DATA\n")
+    os.symlink(victim, failure_record(world))
+
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+    ))
+
+    assert result.returncode == 2
+    assert "refusing symlinked failure record" in result.stderr
+    assert calls(world) == []
+    assert victim.read_text() == "IMPORTANT DATA\n"
+    assert not marker(world).exists()
+
+
+def test_build_mode_ignores_a_stray_failure_record_symlink(world):
+    victim = world["tmp"] / "build-victim.txt"
+    victim.write_text("KEEP\n")
+    os.symlink(victim, failure_record(world))
+
+    result = run_update(world)
+
+    assert result.returncode == 0, result.stderr
+    assert marker(world).read_text().strip() == head(world)
+    assert victim.read_text() == "KEEP\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("MW_RETRY_BASE_SECONDS", "soon"), ("MW_RETRY_MAX_SECONDS", "-1")],
+)
+def test_retry_settings_must_be_whole_seconds(world, name, value):
+    result = run_update(world, **{name: value})
+    assert result.returncode == 2
+    assert name in result.stderr
+    assert calls(world) == []
+
+
+def test_failure_record_error_is_single_line_and_bounded(world):
+    _first_image_deploy(world)
+    url = "http://health.test/" + "x" * 300 + "\nINJECTED=1"
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        MW_HEALTH_URL=url, FAKE_HEALTH_FAIL="1",
+        MW_RETRY_BASE_SECONDS="60", MW_RETRY_MAX_SECONDS="60",
+    ))
+    assert result.returncode == 1
+    record = failure_record(world)
+    assert len(record.read_text().splitlines()) == 4
+    fields = failure_fields(record)
+    assert fields["last_error"].startswith("health check failed at")
+    assert "INJECTED" not in fields["last_error"]
+    assert len(fields["last_error"]) == 200
+
+
 def test_compose_files_allow_a_graceful_shutdown():
     for name in ("compose.modelwatcher.yaml", "compose.modelwatcher.build.yaml"):
         assert "stop_grace_period: 60s" in (ROOT / name).read_text(), name
+
+
+def test_compose_commands_exec_uvicorn_so_stop_reaches_the_app():
+    """`docker compose stop` signals PID 1 only.
+
+    `sh -c "uvicorn …"` leaves dash as PID 1, and dash does not forward SIGTERM
+    to a foreground child, so the lifespan drain (write batcher, SQLite close,
+    WAL checkpoint) never runs and `stop_grace_period` is decorative. The image
+    CMD execs for the same reason; every compose command that launches uvicorn
+    must too.
+    """
+    checked: list[str] = []
+    for name in ("compose.modelwatcher.yaml", "compose.modelwatcher.build.yaml"):
+        document = yaml.safe_load((ROOT / name).read_text())
+        command = document["services"]["modelwatcher"].get("command")
+        if command is None:
+            continue  # inherits the image CMD (test_release_tooling pins it)
+        checked.append(name)
+        assert command[:2] == ["sh", "-c"], f"{name}: {command}"
+        assert command[2].startswith("exec uvicorn "), f"{name}: {command[2]}"
+    assert "compose.modelwatcher.build.yaml" in checked, "the build command was not exercised"
+
+
+# ---------------------------------------------------------------------------
+# Config preflight: the candidate image validates the mounted config before
+# anything is stopped, in both modes and with the candidate's own identity.
+# ---------------------------------------------------------------------------
+
+
+def _preflight_calls(world) -> list[str]:
+    return [c for c in calls(world) if " run --rm --no-deps -T " in f" {c} "]
+
+
+def _preflight_call(world) -> str:
+    matches = _preflight_calls(world)
+    assert len(matches) == 1, matches
+    return matches[0]
+
+
+def _stop_index(world) -> int:
+    return next(
+        i for i, c in enumerate(calls(world)) if " stop " in f" {c} "
+    )
+
+
+def _assert_no_preflight_residue(world) -> None:
+    assert list(Path(world["env"]["MW_STATE_FILE"]).parent.glob("deployed.preflight.*")) == []
+
+
+def test_build_mode_validates_the_mounted_config_before_the_first_stop(world):
+    result = run_update(world)
+    assert result.returncode == 0, result.stderr
+
+    check = _preflight_call(world)
+    assert "--entrypoint python3" in check
+    assert "MW_DATA_DIR=/tmp/modelwatcher-config-check" in check
+    assert "MW_DISABLE_TESTS=1" in check
+    assert "check_config.py:/opt/modelwatcher-config-check.py:ro" in check
+    assert "/opt/modelwatcher-config-check.py" in check
+    # The one-run override pins exactly the built reference.
+    assert ilog(world, "config-check-image.log")[-1] == "testproj-modelwatcher"
+    assert calls(world).index(check) < _stop_index(world)
+    assert "validating the deployed config with testproj-modelwatcher" in result.stdout
+    assert marker(world).read_text().strip() == head(world)
+    _assert_no_preflight_residue(world)
+
+
+def test_image_mode_validates_the_pulled_digest_before_stop(world):
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+        FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+    ))
+    assert result.returncode == 0, result.stderr
+
+    check = _preflight_call(world)
+    assert ilog(world, "config-check-image.log")[-1] == DIGEST_A
+    assert calls(world).index(check) < _stop_index(world)
+    assert f"validating the deployed config with {DIGEST_A}" in result.stdout
+    assert marker(world).read_text().strip() == DIGEST_A
+    _assert_no_preflight_residue(world)
+
+
+def test_image_invalid_config_refuses_before_stop_and_keeps_the_marker(world):
+    deployed = _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        FAKE_CONFIG_CHECK="invalid",
+    ))
+    assert result.returncode == 1
+    assert "config preflight failed" in result.stderr
+    assert "testing.max_stream_bytes is required" in result.stderr
+    assert "was not stopped and the marker is unchanged" in result.stderr
+    # One bounded reason: the compose progress line is not part of it.
+    assert "level=warning" not in result.stderr
+    calls_ = calls(world)[before:]
+    assert not any(" stop " in f" {c} " for c in calls_)
+    assert not any(" up " in f" {c} " for c in calls_)
+    assert marker(world).read_text().strip() == deployed
+    # A refused config is not a failed target: nothing is recorded and the
+    # rollback record is not planted, so fixing the document retries next tick.
+    assert not failure_record(world).exists()
+    assert not _rollback_record(world).exists()
+    _assert_no_preflight_residue(world)
+
+
+def test_build_invalid_config_refuses_after_the_build_and_before_stop(world):
+    before = len(calls(world))
+    result = run_update(world, FAKE_CONFIG_CHECK="invalid")
+    assert result.returncode == 1
+    assert "config preflight failed" in result.stderr
+    calls_ = calls(world)[before:]
+    assert any(" build " in f" {c} " for c in calls_), calls_
+    assert not any(" stop " in f" {c} " for c in calls_)
+    assert not any(" up " in f" {c} " for c in calls_)
+    assert not marker(world).exists()
+    _assert_no_preflight_residue(world)
+
+
+def test_config_preflight_tool_failure_refuses_instead_of_deploying(world):
+    deployed = _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        FAKE_CONFIG_CHECK="tool",
+    ))
+    assert result.returncode == 1
+    assert "config preflight failed" in result.stderr
+    assert "failed to start preflight container" in result.stderr
+    assert "was not stopped and the marker is unchanged" in result.stderr
+    assert not any(" stop " in f" {c} " for c in calls(world)[before:])
+    assert marker(world).read_text().strip() == deployed
+    assert not failure_record(world).exists()
+    _assert_no_preflight_residue(world)
+
+
+def test_config_preflight_reason_is_one_bounded_line(world):
+    _first_image_deploy(world)
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        FAKE_CONFIG_CHECK="long",
+    ))
+    assert result.returncode == 1
+    reasons = [line for line in result.stderr.splitlines() if "config preflight failed" in line]
+    assert len(reasons) == 1, reasons
+    reason = reasons[0].split(f"config preflight failed for {DIGEST_B}: ", 1)[1]
+    reason = reason.split("; modelwatcher was not stopped", 1)[0]
+    assert len(reason) == 200
+    assert reason.endswith("x" * 50)

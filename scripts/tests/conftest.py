@@ -10,7 +10,9 @@ backend.state computes DATA_DIR at import time.
 """
 import os
 import shutil
+import sys
 import tempfile
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -67,6 +69,178 @@ _PROCESS_GLOBALS = (
     "config_changed",
     "_wake_event",
 )
+
+_RUNNING_SETS = ("running_tests", "running_health", "running_audit", "running_probe")
+
+
+def _restore_dict(saved: dict, target: dict) -> None:
+    """Restore membership and per-entry content in place.
+
+    The dict object and the surviving entries keep their identity, so modules
+    that imported the object keep observing the same map; entries a test added
+    are removed and every saved entry's content is put back.
+    """
+    target.clear()
+    for key, entry in saved.items():
+        restored = target.setdefault(key, {})
+        restored.clear()
+        restored.update(entry)
+
+
+def _push_pools_unusable(holder) -> bool:
+    """Whether a push pool holder cannot accept work from the next test.
+
+    ``_PushPools.shutdown()`` is terminal, so a closed holder (or an absent
+    one) must be replaced rather than reused. The holder is looked up lazily
+    and the flag is read, not reset: there is no production reset API.
+    """
+    return holder is None or bool(getattr(holder, "_closed", True))
+
+
+def _usable_push_pools(push_service, holder):
+    """Return a usable holder, installing a fresh one when it is terminal."""
+    if _push_pools_unusable(holder):
+        holder = push_service._PushPools()
+        push_service._push_pools = holder
+    return holder
+
+
+@pytest.fixture(autouse=True)
+def restore_shared_state():
+    """Undo mutations of the process-global caches and scheduler handles.
+
+    Snapshotted before the test and restored after it, never reset before it:
+    a module/session fixture that deliberately seeds state is preserved, and a
+    test that depends on a value its own setup produced still sees it. The
+    fixture only removes state, so it cannot mask an order dependency between
+    two tests inside one file - it makes the second test fail instead.
+
+    Derived response caches (``metrics_cache``/``providers_cache``/
+    ``model_info_response_cache``) are deliberately not reset here: they are
+    memoised bodies whose warm copy some tests consume. ``model_cache`` entry
+    content (scores/card buckets) is covered by the entry restore below.
+    """
+    from backend import state as st
+
+    db = sys.modules.get("backend.db")
+    routes = sys.modules.get("backend.routes")
+    scheduler = sys.modules.get("backend.scheduler")
+    push_service = sys.modules.get("backend.push_service")
+
+    cache_obj = st.model_cache
+    saved_cache = {key: dict(entry) for key, entry in cache_obj.items()}
+    registry_obj = st.model_registry
+    saved_registry = [dict(entry) for entry in registry_obj]
+    archived_obj = st._archived_model_keys
+    saved_archived = dict(archived_obj)
+    running = {name: (getattr(st, name), set(getattr(st, name))) for name in _RUNNING_SETS}
+    if db is not None:
+        with db._archiving_lock:
+            archiving_obj = db._archiving_keys
+            saved_archiving = set(archiving_obj)
+        deferred_obj = db._deferred_archives
+        saved_deferred = dict(deferred_obj)
+    else:
+        archiving_obj = saved_archiving = None
+        deferred_obj = saved_deferred = None
+    if scheduler is not None:
+        backoff_obj = scheduler._DISPATCH_BACKOFF
+        saved_backoff = dict(backoff_obj)
+    else:
+        backoff_obj = saved_backoff = None
+    saved_healthy = st._healthy_model_count
+    saved_runs = (st.last_run_time, st.next_run_time)
+    info_obj = st.model_info_cache
+    saved_info = {key: dict(entry) for key, entry in info_obj.items()}
+    rtt_obj = st.provider_rtt_history
+    saved_rtt = {name: (samples, deque(samples)) for name, samples in rtt_obj.items()}
+    filtered_obj = routes._filtered_metrics_cache if routes is not None else None
+    saved_push_pools = None
+    if push_service is not None:
+        # Heal a holder a previous test's shutdown closed before this test
+        # runs: only a test about shutdown should ever observe a terminal one.
+        saved_push_pools = _usable_push_pools(
+            push_service, getattr(push_service, "_push_pools", None))
+
+    yield
+
+    _restore_dict(saved_cache, cache_obj)
+    st.model_cache = cache_obj
+
+    # The registry is the one membership owner: a test that appends a probe
+    # model (``test_db_integrity`` does) used to leak it into every later
+    # module, so a test asserting registry counts without reloading became
+    # order-dependent. Restore membership and each entry's content in place.
+    registry_obj.clear()
+    registry_obj.extend(dict(entry) for entry in saved_registry)
+    st.model_registry = registry_obj
+
+    archived_obj.clear()
+    archived_obj.update(saved_archived)
+    st._archived_model_keys = archived_obj
+
+    for name, (saved_obj, saved_values) in running.items():
+        current = getattr(st, name)
+        current.clear()
+        current.update(saved_values)
+        if current is not saved_obj:
+            saved_obj.clear()
+            saved_obj.update(saved_values)
+        setattr(st, name, saved_obj)
+
+    # A module imported during the test starts with empty globals: clearing to
+    # the pre-test snapshot is the only state it can have inherited.
+    db = sys.modules.get("backend.db") or db
+    if db is not None:
+        with db._archiving_lock:
+            db._archiving_keys.clear()
+            db._archiving_keys.update(saved_archiving or ())
+            if archiving_obj is not None:
+                db._archiving_keys = archiving_obj
+        db._deferred_archives.clear()
+        db._deferred_archives.update(saved_deferred or {})
+        if deferred_obj is not None:
+            db._deferred_archives = deferred_obj
+
+    scheduler = sys.modules.get("backend.scheduler") or scheduler
+    if scheduler is not None:
+        scheduler._DISPATCH_BACKOFF.clear()
+        scheduler._DISPATCH_BACKOFF.update(saved_backoff or {})
+        if backoff_obj is not None:
+            scheduler._DISPATCH_BACKOFF = backoff_obj
+
+    st._healthy_model_count = saved_healthy
+    st.last_run_time, st.next_run_time = saved_runs
+
+    _restore_dict(saved_info, info_obj)
+    st.model_info_cache = info_obj
+
+    rtt_obj.clear()
+    for name, (saved_samples, contents) in saved_rtt.items():
+        saved_samples.clear()
+        saved_samples.extend(contents)
+        rtt_obj[name] = saved_samples
+    st.provider_rtt_history = rtt_obj
+
+    # A pure memo keyed by filter shape: a stale entry can outlive a direct
+    # ``model_cache`` mutation that did not bump the cache version. Clearing
+    # only forces a rebuild; it never touches the database.
+    routes = sys.modules.get("backend.routes") or routes
+    if routes is not None:
+        routes._filtered_metrics_cache.clear()
+        if filtered_obj is not None:
+            routes._filtered_metrics_cache = filtered_obj
+
+    # Push pools became terminal with the push hardening: main._shutdown()
+    # closes the module-global holder, and the old accidental revival is gone.
+    # Restore the pre-test holder, or replace it with a fresh one when the test
+    # (or the holder it saved) left it closed/absent.
+    push_service = sys.modules.get("backend.push_service") or push_service
+    if push_service is not None:
+        holder = saved_push_pools
+        if _push_pools_unusable(holder):
+            holder = push_service._PushPools()
+        push_service._push_pools = holder
 
 
 @pytest.fixture(autouse=True)

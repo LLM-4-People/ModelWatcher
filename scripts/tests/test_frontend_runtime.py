@@ -6,36 +6,18 @@ score tooltip without its unit, a swallowed service-worker resubscribe, and any
 catch block that neither logs nor re-throws.
 """
 import json
-import os
 import re
-import shutil
-import subprocess
+import time
 from pathlib import Path
 
 import pytest
+from _frontend_harness import _read, brace_body, strip_comments
+from _frontend_harness import run_node as _run_node
 from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 JS = ROOT / "frontend" / "js"
 SW = ROOT / "frontend" / "sw.js"
-
-_NODE = shutil.which("node")
-
-
-def _read(name: str) -> str:
-    return (JS / name).read_text(encoding="utf-8")
-
-
-def _run_node(tmp_path: Path, source: str) -> str:
-    if not _NODE:
-        pytest.skip("node is required for the executable frontend contracts")
-    (tmp_path / "run.mjs").write_text(source, encoding="utf-8")
-    proc = subprocess.run(
-        [_NODE, str(tmp_path / "run.mjs")],
-        cwd=tmp_path, capture_output=True, text=True, timeout=120,
-    )
-    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\n{proc.stdout}"
-    return proc.stdout
 
 
 # ── D2: a failed construction must not poison the canvas for the session ─────
@@ -55,6 +37,9 @@ export const logError = () => {};
 export const logWarn = () => {};
 export const logDebug = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const esc = (v) => String(v ?? '');
+export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+export const fmtSeconds = (s) => String(s);
 """,
     "chart-plugins.mjs": """
 export const evenTimeTicksPlugin = { id: 'evenTimeTicks' };
@@ -66,17 +51,26 @@ export const glowPlugin = { id: 'glow' };
 """,
     "chart-helpers.mjs": """
 export const _buildDatasets = () => [];
-export const _axisConfig = () => ({});
 export const chartOptions = () => ({ scales: { x: {} } });
+export const _phId = (id) => 'ph-' + id;
+export const chartPhHTML = () => '';
+export const chartAriaLabel = () => '';
+""",
+    "chart-scale.mjs": """
+export const _axisConfig = () => ({});
 export const _dataRange = () => ({ min: null, max: null });
 export const _transformCardBuckets = () => [];
 export const _transformModalBuckets = () => [];
 export const _calculateBuckets = () => 10;
 export const _hasCardViewData = () => false;
 export const _readParentSize = () => ({ w: 300, h: 150 });
-export const _phId = (id) => 'ph-' + id;
-export const chartPhHTML = () => '';
 """,
+    "theme.mjs": """
+export const chartColors = () => ({ tick: '#999' });
+""",
+    # Overwritten with the real module by _write_chart_harness; the inline
+    # harnesses in this file only need the export to exist.
+    "format.mjs": "export const emptyChartText = () => 'No data yet';\n",
 }
 
 _CHART_PRELUDE = r"""
@@ -91,10 +85,13 @@ const canvasFor = (id) => (canvases[id] ||= {
   classList: { add() {}, remove() {} },
 });
 const placeholderFor = (id) => (placeholders[id] ||= {
+  dataset: {},
   classList: {
     hidden: false,
     add() { this.hidden = true; },
     remove() { this.hidden = false; },
+    toggle(c, on) { if (c === 'pointer-events-none') this.noPointer = on; },
+    contains(c) { return c === 'hidden' ? this.hidden : false; },
   },
 });
 globalThis.document = {
@@ -109,6 +106,9 @@ globalThis.cancelAnimationFrame = () => {};
 globalThis.__failMessage = null;
 globalThis.__failNext = false;
 class FakeChart {
+  // Chart.js publishes these defaults; chart.js applies the page font/color to
+  // them, so the fake must model the same surface.
+  static defaults = { font: {}, color: '#666' };
   constructor(ctx, cfg) {
     const canvas = ctx.canvas;
     if (claimed.has(canvas)) throw new Error('Canvas is already in use: ' + canvas.id);
@@ -141,8 +141,14 @@ def _write_chart_harness(tmp_path: Path) -> None:
     stubs.mkdir()
     for name, body in _CHART_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    # The real format.js owns the empty-state text; a stub copy would let it
+    # drift from what the page prints.
+    fmt = _read("format.js")
+    fmt = fmt.replace("'./state.js'", "'./state.mjs'")
+    fmt = fmt.replace("'./utils.js'", "'./utils.mjs'")
+    (stubs / "format.mjs").write_text(fmt, encoding="utf-8")
     src = _read("chart.js")
-    for target in ("state", "utils", "chart-plugins", "chart-helpers"):
+    for target in ("state", "utils", "chart-plugins", "chart-helpers", "chart-scale", "theme", "format"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "chart.mjs").write_text(src, encoding="utf-8")
 
@@ -199,7 +205,50 @@ console.log('cold-cache recovery ok');
 """)
 
 
-# ── D2b: a rebuilt canvas must not inherit the previous modal's chart ────────
+# ── One bucket is data with no line to draw, not an empty model ─────────────
+# Regression: `initChart()` treated every `buckets.length < 2` response as
+# "No data yet" even though one benchmark row exists and its tiles are rendered.
+
+def test_init_chart_explains_a_single_bucket_without_overwriting_a_richer_state(tmp_path):
+    _write_chart_harness(tmp_path)
+    _run_node(tmp_path, _CHART_PRELUDE + r"""
+const C = await import('./chart.mjs');
+const one = [{ timestamp: '2026-01-01T00:00:00.000Z', count: 1, tps: 42 }];
+
+// Card placeholder: the default auto state becomes the too-few state.
+C.initChart('card-chart', one, false, 'speed', 'P::m');
+const cardPh = placeholders['ph-card-chart'];
+assert.equal(cardPh.textContent, 'Not enough samples to plot');
+assert.equal(cardPh.dataset.state, 'tooFew');
+assert.equal(cardPh.classList.hidden, false);
+assert.equal(FakeChart.getChart(canvases['card-chart']), null,
+  'one bucket must not construct a chart');
+
+// Full placeholder: the pending label becomes the too-few state too.
+const modalPh = placeholderFor('ph-modal-chart');
+modalPh.textContent = 'Loading chart\u2026';
+modalPh.dataset.state = 'auto';
+C.initChart('modal-chart', one, true, 'speed', 'P::m');
+assert.equal(modalPh.textContent, 'Not enough samples to plot');
+assert.equal(modalPh.dataset.state, 'tooFew');
+
+// A caller that already knows a richer fact keeps its explanation.
+const archived = placeholderFor('ph-arch-chart');
+archived.textContent = 'Archived \u2014 recorded history is in the detail view';
+archived.dataset.state = 'archived';
+C.initChart('arch-chart', one, false, 'speed', 'P::m');
+assert.equal(archived.textContent, 'Archived \u2014 recorded history is in the detail view');
+assert.equal(archived.dataset.state, 'archived');
+
+const failed = placeholderFor('ph-fail-chart');
+failed.textContent = 'Could not load this chart';
+failed.dataset.state = 'failed';
+C.initChart('fail-chart', one, false, 'speed', 'P::m');
+assert.equal(failed.textContent, 'Could not load this chart');
+assert.equal(failed.dataset.state, 'failed');
+console.log('single bucket state ok');
+""")
+
 # Regression: `updateChartView` trusted `state.charts[canvasId]` without checking
 # that the chart still owns the canvas now in the document. `openModal` rebuilds
 # #modal-body (a new `<canvas id="modal-chart">`) and then a range fetch updated
@@ -243,6 +292,43 @@ console.log('modal canvas replacement ok');
 """)
 
 
+# ── A model archived mid-session releases its live card chart ───────────────
+# Regression: `state.applyArchivedProjection` drops `card_buckets`, but the
+# already-painted sparkline instance stayed on the canvas, so an archived card
+# kept presenting a live-looking series until a full provider rebuild.
+
+def test_archiving_releases_the_live_card_chart_only(tmp_path):
+    dom = _read("dom.js")
+    chart = _read("chart.js")
+    assert "releaseCardChart(entry.id, emptyChartText({ archived: true, hasData: data.data_start_epoch != null }), 'archived')" in dom
+    assert "export function releaseCardChart(modelId, html, phState = 'auto')" in chart
+    assert "const canvasId = `chart-${slug(modelId)}`;" in chart
+
+    _write_chart_harness(tmp_path)
+    _run_node(tmp_path, _CHART_PRELUDE + r"""
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+let cardDestroyed = 0;
+let modalDestroyed = 0;
+S.state.charts['chart-P__m'] = { destroy() { cardDestroyed += 1; } };
+S.state.charts['modal-chart'] = { destroy() { modalDestroyed += 1; } };
+
+C.releaseCardChart('P::m', 'Archived — recorded history is in the detail view');
+assert.equal(cardDestroyed, 1, 'the live card chart was not destroyed');
+assert.equal(S.state.charts['chart-P__m'], undefined, 'the released chart stayed registered');
+assert.equal(modalDestroyed, 0, 'archiving a card destroyed the open modal chart');
+assert.ok(S.state.charts['modal-chart'], 'the modal chart lost its registration');
+assert.equal(document.getElementById('ph-chart-P__m').innerHTML,
+  'Archived — recorded history is in the detail view');
+
+// A card that never had a chart (or no model at all) is a harmless no-op.
+S.state.charts['chart-Q__n'] = { destroy() { cardDestroyed += 10; } };
+C.releaseCardChart('', 'x');
+assert.equal(cardDestroyed, 1, 'an empty model key touched a chart');
+console.log('archive card chart release ok');
+""")
+
+
 # ── D4: one malformed bucket row must not abort the transform ────────────────
 _HELPER_STUBS = {
     "state.mjs": """
@@ -255,6 +341,7 @@ export const CC = {
 """,
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
+export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
 export const BP_SM = 640;
 export const isMobileViewport = () => false;
 export const isTouchDevice = () => false;
@@ -299,9 +386,15 @@ export function displayValue(metric, raw, dec = null) {
   return rounded;
 }
 export const fmtMsCompactPlain = (v) => String(v);
+export const fmtTps = (v) => v + ' t/s';
+export const fmtTTFT = (v) => v + 's';
+export const fmtMsCompact = (v) => v + 'ms';
+export const fmtBatching = (v) => v + '\u00d7';
+export const fmtDateTime = (ts) => new Date(ts).toISOString().slice(0, 16);
 export const fmtScore = (score) => (score == null
   ? '--'
   : Math.round(score) + '<span class="text-xs">pts</span>');
+export const emptyChartText = () => 'No data yet';
 """,
     "tooltips.mjs": """
 export function showTip(html) { globalThis.__tip = html; }
@@ -337,7 +430,12 @@ def _write_helper_harness(tmp_path: Path) -> None:
     src = _read("chart-helpers.js")
     for target in ("state", "utils", "format", "tooltips", "theme", "chart-plugins", "chart-palette"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./chart-scale.js'", "'./chart-scale.mjs'")
     (tmp_path / "chart-helpers.mjs").write_text(src, encoding="utf-8")
+    scale = _read("chart-scale.js")
+    for target in ("state", "utils", "format"):
+        scale = scale.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "chart-scale.mjs").write_text(scale, encoding="utf-8")
 
 
 def test_malformed_bucket_rows_are_dropped_not_thrown(tmp_path):
@@ -348,25 +446,26 @@ def test_malformed_bucket_rows_are_dropped_not_thrown(tmp_path):
     _run_node(tmp_path, r"""
 import assert from 'node:assert/strict';
 const H = await import('./chart-helpers.mjs');
-const rows = H._transformModalBuckets([null, { ts: 'oops' }, { ts: 1000, tps: 5 }]);
+const S = await import('./chart-scale.mjs');
+const rows = S._transformModalBuckets([null, { ts: 'oops' }, { ts: 1000, tps: 5 }]);
 assert.equal(rows.length, 1, 'malformed rows were not dropped');
 assert.equal(rows[0]._ts, 1000);
 assert.equal(rows[0].tps, 5);
 assert.equal(rows[0].timestamp, new Date(1000 * 1000).toISOString());
 
 // Numeric strings are accepted, because the server has sent them.
-const numeric = H._transformModalBuckets([{ ts: '2000', tps: 3 }]);
+const numeric = S._transformModalBuckets([{ ts: '2000', tps: 3 }]);
 assert.equal(numeric.length, 1);
 assert.equal(numeric[0]._ts, 2000);
 
 // An all-malformed payload is an empty result, not an exception: the caller's
 // bucket-count guard then shows the placeholder state.
-assert.deepEqual(H._transformModalBuckets([null, { ts: 'oops' }]), []);
-assert.deepEqual(H._transformModalBuckets(null), []);
-assert.deepEqual(H._transformModalBuckets([undefined, 42, {}, { ts: NaN }]), []);
+assert.deepEqual(S._transformModalBuckets([null, { ts: 'oops' }]), []);
+assert.deepEqual(S._transformModalBuckets(null), []);
+assert.deepEqual(S._transformModalBuckets([undefined, 42, {}, { ts: NaN }]), []);
 
 // The flat card transform shares the boundary.
-assert.deepEqual(H._transformCardBuckets([null, { ts: 'x' }, { ts: 1000, tps: 5 }], 'speed').length, 1);
+assert.deepEqual(S._transformCardBuckets([null, { ts: 'x' }, { ts: 1000, tps: 5 }], 'speed').length, 1);
 console.log('malformed buckets ok');
 """)
 
@@ -379,14 +478,15 @@ def test_failure_only_buckets_extend_the_x_domain(tmp_path):
     _run_node(tmp_path, r"""
 import assert from 'node:assert/strict';
 const H = await import('./chart-helpers.mjs');
+const S = await import('./chart-scale.mjs');
 
 // Health: a failed check at t=1000 (no TTFT) and a success at t=1200.
-const health = H._transformModalBuckets([
+const health = S._transformModalBuckets([
   { ts: 1000, count: 2, available_rate: 0, ttft_ms: null },
   { ts: 1200, count: 2, available_rate: 1, ttft_ms: 30 },
 ]);
 assert.equal(health[0].failure_count, 2);
-const domain = H._dataRange(health, 'health');
+const domain = S._dataRange(health, 'health');
 assert.equal(domain.min, 1000 * 1000, 'the domain started at the last successful point');
 assert.equal(domain.max, 1200 * 1000);
 const datasets = H._buildDatasets(health, true, 'health');
@@ -398,11 +498,11 @@ assert.ok(failure, 'the failure marker dataset is missing');
 assert.equal(failure.data.filter(v => v != null).length, 1);
 
 // Speed: a failed benchmark bucket (no TPS) must widen the domain the same way.
-const speed = H._transformModalBuckets([
+const speed = S._transformModalBuckets([
   { ts: 5000, count: 1, available_rate: 0, tps: null, ttft_ms: null },
   { ts: 9000, count: 1, available_rate: 1, tps: 40, ttft_ms: 20 },
 ]);
-const sDomain = H._dataRange(speed, 'speed');
+const sDomain = S._dataRange(speed, 'speed');
 assert.equal(sDomain.min, 5000 * 1000);
 assert.equal(sDomain.max, 9000 * 1000);
 const tps = H._buildDatasets(speed, true, 'speed').find(d => d.label === 'TPS');
@@ -517,18 +617,6 @@ _LOG_CALL = re.compile(
 _CROSS_OWNER_EXEMPT = {("api.js", "() => false")}
 
 
-def _brace_body(src: str, open_brace: int) -> str:
-    depth = 0
-    for i in range(open_brace, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[open_brace + 1:i]
-    return src[open_brace + 1:]
-
-
 def _paren_body(src: str, open_paren: int) -> str:
     depth = 0
     for i in range(open_paren, len(src)):
@@ -539,12 +627,6 @@ def _paren_body(src: str, open_paren: int) -> str:
             if depth == 0:
                 return src[open_paren + 1:i]
     return src[open_paren + 1:]
-
-
-def _strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text.strip()
 
 
 def test_every_frontend_catch_logs_or_rethrows():
@@ -559,12 +641,12 @@ def test_every_frontend_catch_logs_or_rethrows():
     for path in files:
         src = path.read_text(encoding="utf-8")
         for match in re.finditer(r"catch\s*(?:\([^)]*\))?\s*\{", src):
-            body = _strip_comments(_brace_body(src, match.end() - 1))
+            body = strip_comments(brace_body(src, match.end() - 1))
             if not _LOG_CALL.search(body):
                 offenders.append((path.name, src[:match.start()].count("\n") + 1,
                                   "catch {" + " ".join(body.split())[:80] + "}"))
         for match in re.finditer(r"\.catch\(", src):
-            handler = _strip_comments(_paren_body(src, match.end() - 1))
+            handler = strip_comments(_paren_body(src, match.end() - 1))
             if _LOG_CALL.search(handler):
                 continue
             if (path.name, handler) in _CROSS_OWNER_EXEMPT:
@@ -594,17 +676,6 @@ export const LS = {
   CHART_VIEW: 'mw_chart_view',
 };
 """,
-    "utils.mjs": """
-export const logError = () => {};
-export const logTag = (...a) => a.filter(Boolean).join(' ');
-export const esc = (v) => String(v ?? '');
-export const isMobileViewport = () => window.innerWidth < 640;
-export const watchBreakpoint = () => () => {};
-export const _localDateISO = (val) => {
-  const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
-""",
     "api.mjs": """
 export const fetchChartData = async () => null;
 """,
@@ -613,6 +684,7 @@ export const _transformModalBuckets = () => [];
 export const _calculateBuckets = () => 10;
 export const initChart = () => {};
 export const updateChartView = () => false;
+export const setChartPlaceholder = () => null;
 """,
 }
 
@@ -622,8 +694,15 @@ def _write_range_harness(tmp_path: Path) -> None:
     stubs.mkdir()
     for name, body in _RANGE_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    # Production placement/formatter code: the picker's vertical math is now
+    # `utils.popoverPlacement`, so the harness must run the shipped rule.
+    (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    fmt = _read("format.js")
+    fmt = fmt.replace("'./state.js'", "'./state.mjs'")
+    fmt = fmt.replace("'./utils.js'", "'./utils.mjs'")
+    (stubs / "format.mjs").write_text(fmt, encoding="utf-8")
     src = _read("modal-ranges.js")
-    for target in ("state", "utils", "api", "chart"):
+    for target in ("state", "utils", "api", "chart", "format"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     src = src.replace("'./datepicker.js'", "'./datepicker.mjs'")
     (tmp_path / "modal-ranges.mjs").write_text(src, encoding="utf-8")
@@ -717,6 +796,7 @@ export const logDebug = () => {};
 export const logWarn = () => {};
 export const logInfo = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
+export const setWSStatusText = () => '';
 """,
 }
 
@@ -810,8 +890,18 @@ def test_apply_config_tolerates_a_missing_config(tmp_path):
 import assert from 'node:assert/strict';
 const S = await import('./state.mjs');
 assert.doesNotThrow(() => S.applyConfig(null), 'applyConfig(null) threw');
-S.applyConfig({ benchmark_interval_seconds: 1234 });
+assert.equal(S.state.autoArchiveRecheckSeconds, null, 'a missing config invented a recheck cadence');
+S.applyConfig({
+  benchmark_interval_seconds: 1234,
+  auto_archive_offline_seconds: 7200,
+  auto_archive_recheck_seconds: 300,
+});
 assert.equal(S.state.benchmarkInterval, 1234);
+assert.equal(S.state.autoArchiveOfflineSeconds, 7200);
+assert.equal(S.state.autoArchiveRecheckSeconds, 300);
+S.applyConfig({ auto_archive_recheck_seconds: null });
+assert.equal(S.state.autoArchiveRecheckSeconds, null, 'null did not disable rechecks');
+assert.equal(S.state.autoArchiveOfflineSeconds, 7200, 'an absent field cleared the offline window');
 console.log('cfg guard ok');
 """)
 
@@ -824,7 +914,9 @@ def test_phase_two_compares_the_cache_rendered_registry():
     could survive the whole session."""
     app = _read("app.js")
     cache_capture = app.index("cachedKeys = modelKeys();")
-    network_apply = app.index("applyProvidersData(providersData);")
+    # The network registry apply is the one inside init's Phase 2 (`registry`
+    # is the fetch outcome; the cache render applies its copy earlier).
+    network_apply = app.index("applyProvidersData(registry.providers);")
     assert cache_capture < network_apply, (
         "the cache-rendered key set must be captured before the network providers replace it"
     )
@@ -897,6 +989,334 @@ console.log('metrics freshness ok');
 """)
 
 
+def test_a_failed_registry_fetch_is_recorded_and_retried_with_a_warm_cache(tmp_path):
+    """F12-3a: a cache render made a failed `/api/providers` invisible.
+
+    `setRegistryLoad('failed')` ran only when nothing was rendered, so with a
+    warm Phase-1 cache the network answer never reached the load state, and the
+    recovery tick was gated on `_backendDown` (three consecutive failures). One
+    transient registry failure therefore pinned the page to its cached registry
+    for the session: the retired model kept its card and its count. The tick now
+    also covers "the registry has never answered" and reruns the same owner.
+    """
+    _write_app_harness(tmp_path)
+    stubs = tmp_path / "app" / "stubs"
+    # The load fact is written where the result is known (dom.setRegistryLoad),
+    # so the stub must record it into the shared state like production does.
+    (stubs / "state.mjs").write_text(
+        "export const state = { providerOrder: [], metrics: {}, fetchedProviders: new Set(),\n"
+        "  _deployVersion: null, _backendDown: false, clientRTT: null, registryLoad: 'loading' };\n"
+        "export function setMetrics() {}\n"
+        "export function applyConfig() {}\n"
+        "export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };\n",
+        encoding="utf-8")
+    (stubs / "api.mjs").write_text("""
+export { deployVersionAction } from '../../api/api.mjs';
+export const calls = { providers: 0, metrics: 0 };
+export const api = async () => null;
+export const probeBackend = async () => true;
+export const probeLiveness = async () => true;
+export const fetchProviderMetrics = async () => { calls.metrics++; return null; };
+export const fetchProviders = async () => { calls.providers++; return { ok: false, unchanged: false, providers: null }; };
+export const fetchModelInfoCapabilities = async () => null;
+export const trackFail = () => { (globalThis.__trackFail ??= []).push(1); };
+""", encoding="utf-8")
+    (stubs / "cache.mjs").write_text("""
+export async function cacheGet(key) {
+  if (key === 'providers_full') return { P: { api_url: 'https://p.test', models: [
+    { id: 'P::live', provider: 'P', model_id: 'live', name: 'live' },
+    { id: 'P::retired', provider: 'P', model_id: 'retired', name: 'retired' } ] } };
+  return null;
+}
+export async function cacheSet() {}
+""", encoding="utf-8")
+    (stubs / "dom.mjs").write_text("""
+import { state } from './state.mjs';
+export const registry = { load: [] };
+export function renderSchedule() {}
+export function toggleProvider() {}
+export function toggleAllProviders() {}
+export function applyProvidersData(p) { if (p) state.registryLoad = 'ready'; }
+export function modelKeys() { return new Set(); }
+export function buildProviderSections() {}
+export function setScheduleUI() {}
+export function mergeModelInfo() {}
+export function setRegistryLoad(s) { registry.load.push(s); state.registryLoad = s; }
+""", encoding="utf-8")
+    (stubs / "ws.mjs").write_text("""
+import { fetchProviders } from './api.mjs';
+export function connectWS() {}
+export function updateWSStatus() {}
+export function refreshCardBuckets() {}
+export function syncRegistry() {
+  (globalThis.__syncRegistry ??= []).push(1);
+  return fetchProviders(null).then(p => (p.ok ? { changed: true, metrics: null } : null));
+}
+""", encoding="utf-8")
+    _run_node(tmp_path, _APP_PRELUDE + r"""
+await import('./app/app.mjs');
+const API = await import('./app/stubs/api.mjs');
+const DOM = await import('./app/stubs/dom.mjs');
+const S = await import('./app/stubs/state.mjs');
+const tick = () => new Promise(r => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 30; i++) await tick(); };
+await settle();
+
+assert.equal(API.calls.providers, 1, 'init() did not ask for the registry exactly once');
+assert.equal(S.state.registryLoad, 'failed',
+  'a warm-cache render hid the failed registry load: ' + JSON.stringify(DOM.registry.load));
+assert.deepEqual(DOM.registry.load, ['failed'], 'the cache apply recorded a successful load');
+
+// Drive every interval init() registered except the 60 s deploy poll. Three
+// rounds must reach the registry: one failed attempt is not a settled page.
+const timers = globalThis.__intervals.filter(i => i.ms !== 60000);
+const intervalsBefore = globalThis.__intervals.length;
+for (let round = 0; round < 3; round++) {
+  for (const t of timers) t.cb();
+  await settle();
+}
+assert.equal(globalThis.__intervals.length, intervalsBefore,
+  'the retry registered a second timer family');
+assert.equal(globalThis.__intervals.filter(i => i.ms === 15000).length, 1,
+  'the page owns more than one recovery tick');
+assert.ok(API.calls.providers > 1,
+  'the failed registry fetch was never retried: ' + API.calls.providers);
+assert.equal(API.calls.providers, 4, 'the retry did not run once per recovery tick');
+assert.equal((globalThis.__syncRegistry || []).length, 3,
+  'the retry did not go through the registry owner (syncRegistry)');
+console.log('failed registry load retried ok');
+""")
+
+
+def test_a_polled_snapshot_clears_the_server_owned_keys_it_omits(tmp_path):
+    """F12-1: the server ships a nullable field only when it is non-None.
+
+    `setMetrics` merged every incoming entry additively, so `health_error` (and
+    the degradation timestamps) outlived the check that produced them: a health
+    check that failed and later succeeded kept printing the failed one on the
+    card and in the modal until a reload. The entry is the server's full
+    projection, so an omitted server-owned key is empty and must not survive;
+    every client-maintained (`_EPHEMERAL`) value must, because the poll never
+    ships it and is not ordered against the socket.
+    """
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    src = _read("state.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "state.mjs").write_text(src, encoding="utf-8")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const S = await import('./state.mjs');
+const entry = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [entry];
+S.state._modelMap = { 'P::a': entry };
+S.state.providerOrder = ['P'];
+S.state.providerSummaries = {};
+
+// Poll 1: a health check failed, so every nullable field is present.
+S.setMetrics({ 'P::a': {
+  status: 'error', health_error: 'Connection timed out', degraded_source: 'benchmark',
+  degraded_since: 10, tps_degraded_since: 11, ttft_degraded_since: 12,
+  health_ts_epoch: 2000, health_success: false, last_benchmark_epoch: 1000,
+} });
+let m = S.state.metrics['P::a'];
+assert.equal(m.health_error, 'Connection timed out');
+assert.equal(m.degraded_since, 10);
+
+// Client-maintained mirrors the poll never ships must not be dropped.
+m.retry_attempt = 2; m.retry_total = 3; m.testing = true; m.testing_type = 'benchmark';
+m.last_probe_result = { supports_tools: true }; m.last_success_test = { tps: 5 };
+m.card_buckets = [{ ts: 1 }];
+
+// Poll 2: same generation (epochs equal), the next health check succeeded, so
+// the server omits all five nullable keys.
+S.setMetrics({ 'P::a': {
+  status: 'online', health_ts_epoch: 2100, health_success: true,
+  last_benchmark_epoch: 1000, last_success_epoch: 1000,
+} });
+m = S.state.metrics['P::a'];
+for (const k of ['health_error', 'degraded_source', 'degraded_since', 'tps_degraded_since', 'ttft_degraded_since']) {
+  assert.equal(k in m, false, k + ' survived the poll that stopped sending it');
+}
+assert.equal(m.retry_attempt, 2, 'a poll dropped a client-owned retry marker');
+assert.equal(m.retry_total, 3);
+assert.equal(m.testing, true, 'a poll dropped a client-owned testing flag');
+assert.equal(m.testing_type, 'benchmark');
+assert.deepEqual(m.last_probe_result, { supports_tools: true }, 'a poll dropped the probe slot');
+assert.deepEqual(m.last_success_test, { tps: 5 }, 'a poll dropped the success slot');
+assert.deepEqual(m.card_buckets, [{ ts: 1 }], 'a poll dropped the sparkline payload');
+
+// An OLDER snapshot may not clear anything: the displayed generation wins.
+S.setMetrics({ 'P::a': { status: 'error', health_error: 'stale', health_ts_epoch: 100,
+                         last_benchmark_epoch: 50 } });
+m = S.state.metrics['P::a'];
+assert.equal('health_error' in m, false, 'an older snapshot re-introduced a cleared field');
+assert.equal(m.health_ts_epoch, 2100, 'an older snapshot overwrote the displayed generation');
+
+// A newer snapshot that carries the field again installs it...
+S.setMetrics({ 'P::a': { status: 'error', health_error: 'Connection reset',
+                         health_ts_epoch: 2200, last_benchmark_epoch: 1000 } });
+assert.equal(S.state.metrics['P::a'].health_error, 'Connection reset');
+// ...and an archive projection still removes it on both poll and broadcast.
+S.setMetrics({ 'P::a': { status: 'error', health_error: 'Connection reset', archived: true,
+                         health_ts_epoch: 2300, last_benchmark_epoch: 1000 } });
+assert.equal('health_error' in S.state.metrics['P::a'], false, 'an archived entry kept a health error');
+console.log('server-omitted merge rule ok');
+""")
+
+
+def test_a_partial_metrics_poll_never_recomputes_an_unasked_provider(tmp_path):
+    """R2-4-01: the ownership set is scoped by the REQUEST, not the body.
+
+    `setMetrics` replaced `_serverProviderSummaries` with the payload's
+    providers, so the routine single-provider fetch (the lazy provider render,
+    "expand all") demoted every other provider to "not server-owned" and
+    `recalcCounts()` rebuilt that header from the cached registry — which may be
+    older than the last full payload. A retired model then inflated `total`
+    (reproduced 1 -> 2). A partial answer may add ownership; only a full poll
+    may withdraw it.
+    """
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    state_src = _read("state.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "state.mjs").write_text(state_src, encoding="utf-8")
+    api_src = _read("api.js").replace("'./state.js'", "'./state.mjs'") \
+                           .replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "api.mjs").write_text(api_src, encoding="utf-8")
+
+    # The wiring: both partial call sites ask the one request-shape owner.
+    dom = _read("dom.js")
+    assert "setMetrics(metricsData, requestedMetricsScope([providerName]))" in dom, (
+        "the lazy provider render still feeds a single-provider body to setMetrics as full"
+    )
+    assert "setMetrics(data, requestedMetricsScope(unfetched))" in dom, (
+        "expand-all still feeds a subset body to setMetrics as full"
+    )
+
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const S = await import('./state.mjs');
+const A = await import('./api.mjs');
+
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+// The registry lists two P models; the server's last payload already dropped
+// the retired one (its total is 1). A registry-derived recompute would say 2.
+const pLive = { id: 'P::live', provider: 'P', model_id: 'live', name: 'live' };
+const pRetired = { id: 'P::retired', provider: 'P', model_id: 'retired', name: 'retired' };
+const q1 = { id: 'Q::q1', provider: 'Q', model_id: 'q1', name: 'q1' };
+S.state.models = [pLive, pRetired, q1];
+S.state._modelMap = { 'P::live': pLive, 'P::retired': pRetired, 'Q::q1': q1 };
+S.state.providerOrder = ['P', 'Q'];
+
+// Full poll: the server's own counts for both providers.
+S.setMetrics({
+  providers: { P: { counts: counts({ online: 1 }), total: 1, scores: { consistency: 80 } },
+               Q: { counts: counts({ degraded: 1 }), total: 1 } },
+  'P::live': { status: 'online' },
+  'Q::q1': { status: 'degraded' },
+});
+assert.equal(S.state.providerSummaries.P.total, 1);
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1 }));
+assert.deepEqual([...S.state._serverProviderSummaries].sort(), ['P', 'Q']);
+assert.deepEqual(S.state._counts, counts({ online: 1, degraded: 1 }));
+
+// A routine single-provider poll for Q. P was not asked about: its header is
+// the server's answer from the last full payload, not a registry recompute.
+S.setMetrics({
+  providers: { Q: { counts: counts({ online: 1 }), total: 1 } },
+  'Q::q1': { status: 'online' },
+}, 'partial');
+assert.equal(S.state.providerSummaries.P.total, 1,
+  'a partial poll recomputed a provider it never asked about (retired model counted)');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1 }),
+  'a partial poll rewrote another provider\'s counts');
+assert.deepEqual(S.state.providerSummaries.P.scores, { consistency: 80 },
+  'a partial poll dropped another provider\'s scores');
+assert.ok(S.state._serverProviderSummaries.has('P'),
+  'a partial poll withdrew P from the server-owned set');
+assert.deepEqual(S.state.providerSummaries.Q.counts, counts({ online: 1 }),
+  'a partial poll did not update the provider it did carry');
+
+// The request-shape owner: all providers = full, any subset = partial.
+assert.equal(A.requestedMetricsScope(['P', 'Q']), 'full');
+assert.equal(A.requestedMetricsScope(['Q']), 'partial');
+assert.equal(A.requestedMetricsScope(['P', 'Q', 'R']), 'partial');
+assert.equal(A.requestedMetricsScope([]), 'partial');
+
+// A full poll replaces the ownership set: a provider the body omits is no
+// longer server-owned, so the all-archived zero projection can take over.
+S.setMetrics({
+  providers: { Q: { counts: counts({ online: 1 }), total: 1 } },
+  'Q::q1': { status: 'online' },
+});
+assert.deepEqual([...S.state._serverProviderSummaries], ['Q'],
+  'a full poll did not prune the ownership of a provider it did not carry');
+console.log('metrics scope ok');
+""")
+
+
+def test_archived_projection_never_carries_card_buckets_forward(tmp_path):
+    """R2-2 amplifier: a filtered response could inject ``card_buckets`` into an
+    archived entry, and the merge carried it into every later canonical poll
+    that omits the key. The server withholds it for archived models on purpose,
+    so the client projection drops it while a live entry that raced a rebuild
+    still keeps its previously received series."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "utils.mjs").write_text("export const _EPHEMERAL = [];\n", encoding="utf-8")
+    src = _read("state.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "state.mjs").write_text(src, encoding="utf-8")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const S = await import('./state.mjs');
+const archived = { id: 'P::archived', provider: 'P', model_id: 'archived', name: 'Archived' };
+const live = { id: 'P::live', provider: 'P', model_id: 'live', name: 'Live' };
+S.state.models = [archived, live];
+S.state._modelMap = { 'P::archived': archived, 'P::live': live };
+S.state.providerOrder = ['P'];
+S.state.providerSummaries = {};
+const injected = { shared: [{ ts: 1, count: 1 }], speed: [{ tps: 10 }], consistency: [], scores: [] };
+
+// 1) A filtered body (the old server shape) arrives on a clean page with the
+// archived entry already carrying the synthesized key.
+S.setMetrics({ 'P::archived': {
+  status: 'unknown', archived: true, archived_by: 'auto',
+  last_test: { tps: 10 }, last_benchmark_epoch: 100, card_buckets: injected,
+} });
+assert.equal('card_buckets' in S.state.metrics['P::archived'], false,
+  'the archived projection kept an injected sparkline');
+
+// 2) An archived entry that already held the key from an earlier live state
+// must not carry it into the incoming canonical snapshot that omits it.
+S.state.metrics['P::archived'] = {
+  status: 'online', last_test: { tps: 10 }, last_benchmark_epoch: 100,
+  card_buckets: injected,
+};
+S.setMetrics({ 'P::archived': {
+  status: 'unknown', archived: true, archived_by: 'auto',
+  last_test: { tps: 11 }, last_benchmark_epoch: 200,
+} });
+assert.equal('card_buckets' in S.state.metrics['P::archived'], false,
+  'the merge resurrected card_buckets onto an archived entry');
+assert.equal(S.state.metrics['P::archived'].last_test.tps, 11,
+  'the newer canonical measurements were not applied');
+
+// 3) A live entry that raced a rebuild still keeps its series.
+S.state.metrics['P::live'] = {
+  status: 'online', last_test: { tps: 10 }, last_benchmark_epoch: 100,
+  card_buckets: injected,
+};
+S.setMetrics({ 'P::live': {
+  status: 'online', last_test: { tps: 11 }, last_benchmark_epoch: 200,
+} });
+assert.deepEqual(S.state.metrics['P::live'].card_buckets, injected,
+  'a live entry lost the series its snapshot omitted');
+assert.equal(S.state.metrics['P::live'].last_test.tps, 11);
+console.log('archived card_buckets projection ok');
+""")
+
+
 # ── A superseded socket must never write the live connection state ───────────
 
 _WS_STUBS = {
@@ -912,6 +1332,7 @@ export const adjustCount = () => {};
 export const applyConfig = () => {};
 export const carryFullAuditResult = (prev, next) => next ?? prev;
 export const applyArchivedProjection = () => [];
+export const reconcileArchivedSummaries = () => [];
 """,
     "utils.mjs": """
 export const isOK = () => true;
@@ -922,16 +1343,19 @@ export const logDebug = () => {};
 export const cap = (s) => String(s ?? '');
 export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const stripEphemeral = (m) => m;
+export const setWSStatusText = () => '';
 """,
     "api.mjs": """
 export const events = [];
 export const api = async () => null;
 export const fetchProviderMetrics = async () => null;
+export const fetchModelInfoCapabilities = async () => null;
 export function recoverBackend() { events.push('recover'); }
 export const probeBackend = async () => false;
+export const probeLiveness = async () => false;
 export function trackFail() { events.push('trackFail'); }
 """,
-    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\nexport const buildProviderSections = () => {};\nexport const modelKeys = () => new Set();\n",
+    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\nexport const buildProviderSections = () => {};\nexport const modelKeys = () => new Set();\nexport const mergeModelInfo = () => {};\nexport const setRegistryLoad = () => {};\n",
     "help.mjs": "export const renderHelpLegends = () => {};\n",
     "notifications.mjs": """
 export const handleNotification = () => {};
@@ -1293,9 +1717,10 @@ console.log('lazy close ok');
 _APP_STUBS = {
     "state.mjs": """
 export const state = {
-  providerOrder: [], metrics: {}, fetchedProviders: new Set(),
-  _deployVersion: null, _backendDown: false, clientRTT: null,
+  providerOrder: [], metrics: {}, fetchedProviders: new Set(), ws: null,
+  _deployVersion: null, _backendDown: false, clientRTT: null, registryLoad: 'loading',
 };
+export const _etags = {};
 export function setMetrics() {}
 export function applyConfig() {}
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
@@ -1304,17 +1729,21 @@ export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
 export const logError = () => {};
 export const logWarn = () => {};
 export const logInfo = () => {};
+export const logDebug = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const reportClientError = () => {};
 export const stripEphemeral = (x) => x;
+export const setWSStatusText = () => '';
 """,
     "api.mjs": """
 export { deployVersionAction } from '../../api/api.mjs';
 export const api = (...args) => globalThis.__api(...args);
-export const probeBackend = async () => false;
+export const probeBackend = (...a) => (globalThis.__probeBackend ? globalThis.__probeBackend(...a) : false);
+export const probeLiveness = async () => false;
 export const fetchProviderMetrics = async () => null;
-export const fetchProviders = async () => null;
+export const fetchProviders = async () => ({ ok: false, unchanged: false, providers: null });
 export const fetchModelInfoCapabilities = async () => null;
+export const trackFail = () => { (globalThis.__trackFail ??= []).push(1); };
 """,
     "tooltips.mjs": "export function initTooltips() {}\n",
     "chart.mjs": """
@@ -1323,6 +1752,7 @@ export function invalidateBucketCache() {}
 export function _fetchMetaClear() {}
 """,
     "dom.mjs": """
+import { state } from './state.mjs';
 export function renderSchedule() {}
 export function toggleProvider() {}
 export function toggleAllProviders() {}
@@ -1331,6 +1761,9 @@ export function modelKeys() { return new Set(); }
 export function buildProviderSections() {}
 export function setScheduleUI() {}
 export function mergeModelInfo() {}
+// The load fact is written by the owner (dom.setRegistryLoad) into the shared
+// state module, exactly like production; a no-op stub hid the retry decision.
+export function setRegistryLoad(s) { state.registryLoad = s; }
 """,
     "modal-loader.mjs": """
 export function openModal() {}
@@ -1352,9 +1785,13 @@ export function setCloseNotifPanel() {}
 export function renderHelpLegends() {}
 """,
     "ws.mjs": """
-export function connectWS() {}
+export function connectWS() { (globalThis.__connectWS ??= []).push(1); }
 export function updateWSStatus() {}
 export function refreshCardBuckets() {}
+export function syncRegistry() {
+  (globalThis.__syncRegistry ??= []).push(1);
+  return globalThis.__syncRegistryResult ?? Promise.resolve({ changed: false, metrics: {} });
+}
 """,
     "theme.mjs": "export function initTheme() {}\n",
     "frame.mjs": "export function scheduleUI() {}\n",
@@ -1413,6 +1850,155 @@ def _write_app_harness(tmp_path: Path) -> None:
     ):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (app_dir / "app.mjs").write_text(src, encoding="utf-8")
+
+
+def _write_storm_harness(tmp_path: Path) -> None:
+    """The real app.js AND the real api.js sharing one state/utils stub.
+
+    The recovery contract is about two independent failure domains, so the
+    transport owner must be production code: a stubbed `trackFail`/`fetch` pair
+    could hide the doubled accounting the defect was made of.
+    """
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name in ("state", "utils", "tooltips", "chart", "dom", "modal-loader",
+                 "notifications", "prefs", "help", "ws", "theme", "frame", "cache", "filter"):
+        (stubs / f"{name}.mjs").write_text(_APP_STUBS[f"{name}.mjs"], encoding="utf-8")
+    api = _read("api.js").replace("'./state.js'", "'./stubs/state.mjs'") \
+                          .replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "api.mjs").write_text(api, encoding="utf-8")
+    src = _read("app.js").replace("'./api.js'", "'./api.mjs'")
+    for target in ("state", "utils", "tooltips", "chart", "dom", "modal-loader",
+                   "notifications", "prefs", "help", "ws", "theme", "frame", "cache", "filter"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "app.mjs").write_text(src, encoding="utf-8")
+    # `syncRegistry`'s registry half is the fetch + the load fact; the rest of
+    # ws.js (sockets, message routing) is not part of this contract. The fetch is
+    # the production one so its accounting is the real accounting.
+    (stubs / "ws.mjs").write_text("""
+import { fetchProviders } from '../api.mjs';
+import { setRegistryLoad } from './dom.mjs';
+export function connectWS() { (globalThis.__connectWS ??= []).push(1); }
+export function updateWSStatus() {}
+export function refreshCardBuckets() {}
+export function syncRegistry() {
+  (globalThis.__syncRegistry ??= []).push(1);
+  return fetchProviders(null).then((r) => {
+    if (!r.ok) { setRegistryLoad('failed'); return null; }
+    return { changed: false, metrics: null };
+  });
+}
+""", encoding="utf-8")
+
+
+_STORM_PRELUDE = _APP_PRELUDE + r"""
+// The banner and its live region are counted: the defect announced
+// "Server unreachable" and then silence on alternating ticks, forever.
+const mkCounter = () => {
+  let value = '';
+  let writes = 0;
+  return {
+    classList: { toggle() {}, add() {}, remove() {} },
+    attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute() {},
+    get textContent() { return value; },
+    set textContent(v) { value = String(v); writes += 1; },
+    get writes() { return writes; }, get value() { return value; },
+  };
+};
+globalThis.__banner = mkCounter();
+globalThis.__live = mkCounter();
+globalThis.__wsDot = mkCounter();
+globalThis.document = {
+  addEventListener() {},
+  getElementById: (id) => (id === 'backend-down-banner' ? globalThis.__banner
+    : id === 'backend-status-live' ? globalThis.__live
+    : id === 'ws-status' ? globalThis.__wsDot : null),
+};
+const ok = (body) => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => body });
+const status = (code) => ({ ok: false, status: code, headers: { get: () => null }, json: async () => ({}) });
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
+"""
+
+
+def test_a_registry_only_failure_never_toggles_the_outage_ui(tmp_path):
+    """R2-4-03: three failure writers for one fact.
+
+    With /api/providers 500 and /livez 200, the 15 s tick cleared the down state
+    via the liveness probe, the retry's own `trackFail()` re-armed it, and
+    `connectWS()` replaced a healthy socket: the banner and its live region
+    flipped every 15 s (reproduced: 4 reconnects and 7 alternating writes in 8
+    ticks). The registry now owns its own load fact and touches neither the
+    backend-wide accounting nor the transport; a genuine outage still raises and
+    clears the banner through the data path.
+    """
+    _write_storm_harness(tmp_path)
+    _run_node(tmp_path, _STORM_PRELUDE + r"""
+// /api/providers fails; every other route (liveness, config, metrics, model
+// info) answers. That is a route misconfiguration, not an unreachable server.
+let providersCalls = 0;
+globalThis.fetch = async (url) => {
+  const u = String(url);
+  if (u === '/livez') return ok({ status: 'alive' });
+  if (u.startsWith('/api/providers')) { providersCalls++; return status(500); }
+  if (u.startsWith('/api/metrics')) return ok({ providers: {} });
+  return ok({});
+};
+
+await import('./app.mjs');
+const S = await import('./stubs/state.mjs');
+await settle();
+
+assert.equal(S.state.registryLoad, 'failed', 'the failed registry load was not recorded');
+assert.equal(S.state._backendDown, false, 'a registry-only failure armed the outage banner');
+assert.equal(S.state._apiFailStreak, 0, 'a registry-only failure fed the backend-wide streak');
+assert.equal(globalThis.__banner.writes, 0, 'a registry-only failure wrote the banner');
+assert.equal(globalThis.__live.writes, 0, 'a registry-only failure wrote the live region');
+const wsBefore = (globalThis.__connectWS || []).length;
+
+const recovery = globalThis.__intervals.filter((i) => i.ms === 15000);
+assert.equal(recovery.length, 1);
+for (let i = 0; i < 8; i++) {
+  recovery[0].cb();
+  await settle();
+  assert.equal(S.state._backendDown, false, `tick ${i}: the registry retry armed the outage banner`);
+  assert.equal(S.state._apiFailStreak, 0, `tick ${i}: the registry retry fed the backend-wide streak`);
+  assert.equal((globalThis.__connectWS || []).length, wsBefore,
+    `tick ${i}: the registry retry rebuilt a healthy socket`);
+  assert.equal(globalThis.__banner.writes, 0, `tick ${i}: the banner flipped`);
+  assert.equal(globalThis.__live.writes, 0, `tick ${i}: the live region flipped`);
+}
+assert.equal((globalThis.__syncRegistry || []).length, 8,
+  'the retry did not run once per tick');
+assert.equal(providersCalls, 9, 'the registry was not retried once per tick');
+assert.equal(S.state.registryLoad, 'failed', 'a failed registry pass closed the retry gate');
+
+// A genuine outage still raises the banner from the data path, and recovery
+// clears it once - through the liveness probe, not through the registry.
+globalThis.fetch = async () => { throw new Error('unreachable'); };
+S.state.providerOrder = ['P'];
+const poll = globalThis.__intervals.filter((i) => i.ms === 30000);
+for (let i = 0; i < 3; i++) { for (const t of poll) t.cb(); await settle(); }
+assert.equal(S.state._backendDown, true, 'a real outage never raised the banner');
+assert.equal(globalThis.__banner.value, 'Server unreachable - retrying automatically');
+assert.equal(globalThis.__live.value, 'Server unreachable - retrying automatically');
+
+// The outage is over: the next tick probes liveness, clears the down state and
+// reopens the transport, which a real outage left closed.
+S.state.ws = null;
+globalThis.fetch = async (url) => (String(url) === '/livez' ? ok({ status: 'alive' }) : ok({}));
+const bannerWritesBefore = globalThis.__banner.writes;
+recovery[0].cb();
+await settle();
+await settle();
+assert.equal(S.state._backendDown, false, 'recovery did not clear the outage state');
+assert.equal(globalThis.__banner.value, '', 'recovery did not clear the banner');
+assert.equal(globalThis.__live.value, '', 'recovery did not clear the live region');
+assert.equal(globalThis.__banner.writes, bannerWritesBefore + 1,
+  'recovery wrote the banner more than once');
+assert.ok((globalThis.__connectWS || []).length > wsBefore,
+  'recovery did not reopen a socket that the outage closed');
+console.log('registry-only failure isolation ok');
+""")
 
 
 def test_deploy_poll_reloads_exactly_once_for_a_changed_version(tmp_path):
@@ -1518,6 +2104,69 @@ console.log('deploy poll ok');
 """)
 
 
+# ── Recovery re-runs the registry owner, not an empty provider list ────────
+# Regression: the recovery poll fetched metrics for `state.providerOrder`, which
+# is only filled by the initial provider fetch. A page that went down before that
+# fetch resolved recovered with an empty list and stayed blank forever.
+
+def test_backend_recovery_rebuilds_the_dashboard_from_the_registry(tmp_path):
+    src = _read("app.js")
+    assert "fetchProviderMetrics(state.providerOrder, { detailProviders" not in src, (
+        "recovery still fetches metrics for a provider list that may be empty"
+    )
+    assert "syncRegistry()" in src, "recovery does not run the one registry owner"
+
+    _write_app_harness(tmp_path)
+    _run_node(tmp_path, _APP_PRELUDE + r"""
+const A = await import('./app/app.mjs');
+const S = await import('./app/stubs/state.mjs');
+await new Promise((r) => setImmediate(r));
+await new Promise((r) => setImmediate(r));
+const recovery = globalThis.__intervals.filter((i) => i.ms === 15000);
+assert.equal(recovery.length, 1, 'init() did not register exactly one recovery poll');
+
+globalThis.__probeBackend = async () => true;
+globalThis.__syncRegistry = [];
+globalThis.__trackFail = [];
+globalThis.__connectWS = [];   // init() opened the first socket; count only later opens
+S.state._backendDown = true;
+S.state.ws = { readyState: 1 };   // a live socket that answered the probe
+S.state.registryLoad = 'ready';   // refreshModelList (stubbed) owns the success fact
+recovery[0].cb();
+await new Promise((r) => setImmediate(r));
+await new Promise((r) => setImmediate(r));
+assert.equal(globalThis.__syncRegistry.length, 1, 'recovery did not run the registry owner');
+assert.equal(globalThis.__trackFail.length, 0, 'a successful recovery pass re-armed the down state');
+assert.equal((globalThis.__connectWS || []).length, 0,
+  'recovery rebuilt a socket that was open and answering the liveness probe');
+assert.equal(S.state.registryLoad, 'ready', 'a successful registry pass recorded a failure');
+
+// The transport is actually down (no socket object): recovery owns the reopen.
+S.state._backendDown = true;
+S.state.ws = null;
+globalThis.__connectWS = [];
+recovery[0].cb();
+await new Promise((r) => setImmediate(r));
+await new Promise((r) => setImmediate(r));
+assert.equal(globalThis.__connectWS.length, 1, 'recovery did not reopen a dead transport');
+
+// A registry pass that still cannot reach the route re-arms the load fact so the
+// next tick retries, and never touches the backend-wide accounting: a route-only
+// failure says nothing about reachability.
+globalThis.__syncRegistryResult = Promise.resolve(null);
+S.state._backendDown = false;
+S.state.registryLoad = 'failed';
+recovery[0].cb();
+await new Promise((r) => setImmediate(r));
+await new Promise((r) => setImmediate(r));
+assert.equal(globalThis.__syncRegistry.length, 3);
+assert.equal(S.state.registryLoad, 'failed', 'a failed registry pass cleared the retry gate');
+assert.equal(globalThis.__trackFail.length, 0,
+  'a failed registry pass fed the backend-wide failure accounting');
+console.log('recovery registry ok');
+""")
+
+
 # ── Cold views: the loader replays every queued bucket list ─────────────────
 # Regression: `openModal()` starts the chart loader and the range fetch
 # concurrently. For the saved health view the buckets arrived while Chart was
@@ -1537,6 +2186,7 @@ const canvasFor = (id) => (canvases[id] ||= {
   classList: { add() {}, remove() {} },
 });
 const placeholderFor = (id) => (placeholders[id] ||= {
+  dataset: {},
   classList: {
     hidden: false,
     add() { this.hidden = true; },
@@ -1572,6 +2222,7 @@ let ctorCalls = 0;
 class FakeChart {
   static registry = new Map();
   static LogarithmicScale = {};
+  static defaults = { font: {}, color: '#666' };
   static register() {}
   static getChart(cv) { return FakeChart.registry.get(cv); }
   constructor(ctx, cfg) {
@@ -1632,23 +2283,16 @@ def test_every_view_builds_when_the_vendor_bundle_arrives_late(tmp_path):
     for name, body in _CHART_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
     src = _read("chart.js")
-    for target in ("state", "utils", "chart-plugins", "chart-helpers"):
+    for target in ("state", "utils", "chart-plugins", "chart-helpers", "chart-scale", "theme", "format"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "chart.mjs").write_text(src, encoding="utf-8")
 
     for view in ("speed", "consistency", "scores", "health"):
-        if not _NODE:
-            pytest.skip("node is required for the executable frontend contracts")
-        (tmp_path / "run.mjs").write_text(_COLD_CHART_PRELUDE + _COLD_CHART_BODY, encoding="utf-8")
-        proc = subprocess.run(
-            [_NODE, str(tmp_path / "run.mjs")],
-            cwd=tmp_path, capture_output=True, text=True, timeout=120,
-            env={**os.environ, "CHART_VIEW": view},
+        output = _run_node(
+            tmp_path, _COLD_CHART_PRELUDE + _COLD_CHART_BODY,
+            env={"CHART_VIEW": view},
         )
-        assert proc.returncode == 0, (
-            f"{view}: cold-view harness failed:\n{proc.stderr}\n{proc.stdout}"
-        )
-        assert f"cold chart ok: {view}" in proc.stdout
+        assert f"cold chart ok: {view}" in output
 
 
 # ── A5-3: the date adapter is part of vendor readiness ─────────────────────
@@ -1670,6 +2314,7 @@ const canvasFor = (id) => (canvases[id] ||= {
   classList: { add() {}, remove() {} },
 });
 const placeholderFor = (id) => (placeholders[id] ||= {
+  dataset: {},
   innerHTML: '',
   classList: {
     hidden: false,
@@ -1692,6 +2337,7 @@ const constructions = [];
 const makeChart = (label) => class FakeChart {
   static registry = new Map();
   static LogarithmicScale = {};
+  static defaults = { font: {}, color: '#666' };
   static register() {}
   static getChart(cv) { return FakeChart.registry.get(cv); }
   constructor(ctx, cfg) {
@@ -1723,7 +2369,7 @@ def _write_adapter_harness(tmp_path: Path) -> None:
     for name, body in _CHART_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
     src = _read("chart.js")
-    for target in ("state", "utils", "chart-plugins", "chart-helpers"):
+    for target in ("state", "utils", "chart-plugins", "chart-helpers", "chart-scale", "theme", "format"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "chart.mjs").write_text(src, encoding="utf-8")
 
@@ -1732,8 +2378,6 @@ def test_every_view_waits_for_the_date_adapter_not_only_the_bundle(tmp_path):
     """Chart defined + adapter pending: queue, then build exactly once."""
     _write_adapter_harness(tmp_path)
     for view in _ADAPTER_VIEWS:
-        if not _NODE:
-            pytest.skip("node is required for the executable frontend contracts")
         out = _run_node(tmp_path, _ADAPTER_PRELUDE + rf"""
 const view = {view!r};
 const C = await import('./chart.mjs');
@@ -2056,8 +2700,10 @@ _A5_2_STUBS = {
     "api.mjs": """
 export const api = async () => null;
 export function fetchProviderMetrics(...a) { return globalThis.__fetchProviderMetrics(...a); }
+export const fetchModelInfoCapabilities = async () => null;
 export function recoverBackend() { globalThis.__recovered = true; }
 export const probeBackend = async () => false;
+export const probeLiveness = async () => false;
 export function trackFail() { globalThis.__tracked = true; }
 """,
     "dom.mjs": """
@@ -2066,6 +2712,8 @@ export const refreshModelList = async () => globalThis.__refreshModelList ? glob
 export const renderSchedule = () => {};
 export const buildProviderSections = () => { globalThis.__buildCalls = (globalThis.__buildCalls || 0) + 1; };
 export const modelKeys = () => new Set(state.models.map(m => m.id));
+export const mergeModelInfo = () => {};
+export const setRegistryLoad = () => {};
 """,
     "help.mjs": "export const renderHelpLegends = () => {};\n",
     "notifications.mjs": """
@@ -2144,7 +2792,14 @@ S.state.models = [a, b];
 S.state._modelMap = { 'P::a': a, 'P::b': b };
 S.state.metrics = {
   'P::a': { status: 'error', degraded_source: 'benchmark', degraded_since: 10,
-            tps_degraded_since: 11, ttft_degraded_since: 12, testing: true, testing_type: 'benchmark' },
+            tps_degraded_since: 11, ttft_degraded_since: 12, testing: true, testing_type: 'benchmark',
+            // A retained degraded benchmark and the off-card status surfaces.
+            // The archive projection must strip the presentation group while
+            // keeping the numeric measurements the modal reads.
+            last_test: { tps: 120.6, success: true, available: true,
+                         degraded: true, degraded_reason: 'critical_tier',
+                         critical_metrics: ['tps'] },
+            health_error: 'HTTP 429', retry_attempt: 1, retry_total: 2 },
   'P::b': { status: 'online' },
 };
 S.state.providerSummaries = { P: {
@@ -2153,6 +2808,9 @@ S.state.providerSummaries = { P: {
 } };
 S.recalcCounts();
 assert.deepEqual(S.state._counts, { online: 1, degraded: 0, error: 1, testing: 1 });
+// A partial archive confirms its derived counts with the server; this harness
+// owns no transport, so the stub answers nothing.
+globalThis.__fetchProviderMetrics = async () => null;
 
 send({ type: 'archive', models: { 'P::a': 'auto' } });
 assert.equal(a.archived, true, 'the registry entry did not learn it was archived');
@@ -2163,6 +2821,15 @@ assert.equal(m.status, 'unknown', 'the metrics object still reported a live stat
 assert.equal(m.testing, false, 'an archived model still reported a running test');
 for (const f of ['degraded_source', 'degraded_since', 'tps_degraded_since', 'ttft_degraded_since']) {
   assert.equal(f in m, false, f + ' survived the archived projection');
+}
+// R4-1: an archived card has no degradation presentation, but the modal still
+// owns every retained number.
+assert.equal(m.last_test.tps, 120.6, 'the archived projection dropped a retained measurement');
+for (const f of ['degraded', 'degraded_reason', 'critical_metrics']) {
+  assert.equal(f in m.last_test, false, f + ' survived the archived last_test projection');
+}
+for (const f of ['health_error', 'retry_attempt', 'retry_total']) {
+  assert.equal(f in m, false, f + ' survived the archived current-status projection');
 }
 assert.deepEqual(S.state._counts, { online: 1, degraded: 0, error: 0, testing: 0 },
   'the fleet counts still include the archived model');
@@ -2185,21 +2852,60 @@ S.state.models.push(c);
 S.state._modelMap['P::c'] = c;
 S.state.metrics['P::c'] = { status: 'online' };
 send({ type: 'result_batch', results: { 'P::c': {
-  record: { test_type: 'benchmark', available: true, success: true, timestamp: '2026-01-01T00:00:00.000Z' },
+  record: { test_type: 'benchmark', available: true, success: true, timestamp: '2026-01-01T00:00:00.000Z',
+            tps: 88.8, degraded: true, degraded_reason: 'critical_tier', critical_metrics: ['tps'] },
   uptime_pct: 99, test_type: 'benchmark', status: 'unknown', archived: true, archived_by: 'auto',
 } } });
 assert.equal(c.archived, true, 'the batch reconstruction dropped archived');
 assert.equal(c.archived_by, 'auto');
 assert.equal(S.state.metrics['P::c'].status, 'unknown');
+assert.equal(S.state.metrics['P::c'].last_test.tps, 88.8,
+  'the batch projection dropped a retained measurement');
+for (const f of ['degraded', 'degraded_reason', 'critical_metrics']) {
+  assert.equal(f in S.state.metrics['P::c'].last_test, false,
+    'result_batch kept last_test.' + f + ' on an archived card');
+}
 
 // A single archived result does too.
 delete c.archived; delete c.archived_by;
 S.state.metrics['P::c'] = { status: 'online' };
 send({ type: 'result', model: 'P::c', test_type: 'benchmark', status: 'unknown',
   archived: true, archived_by: 'manual',
-  record: { test_type: 'benchmark', available: true, success: true, timestamp: '2026-01-01T00:00:01.000Z' } });
+  record: { test_type: 'benchmark', available: true, success: true, timestamp: '2026-01-01T00:00:01.000Z',
+            tps: 77.7, degraded: true, degraded_reason: 'critical_tier', critical_metrics: ['tps'] } });
 assert.equal(c.archived_by, 'manual');
 assert.equal(S.state.metrics['P::c'].status, 'unknown');
+assert.equal(S.state.metrics['P::c'].last_test.tps, 77.7,
+  'the single-result projection dropped a retained measurement');
+for (const f of ['degraded', 'degraded_reason', 'critical_metrics']) {
+  assert.equal(f in S.state.metrics['P::c'].last_test, false,
+    'an archived result kept last_test.' + f + ' on the card');
+}
+// The history payload is the raw record, never the card projection.
+const archivedModal = globalThis.__scheduled
+  .map(d => d.modal).filter(m => m && m.modelId === 'P::c').pop();
+assert.ok(archivedModal, 'the archived result scheduled no modal payload');
+assert.equal(archivedModal.record.degraded, true, 'the history record lost its degraded flag');
+
+// A later envelope that omits archived/archived_by must keep the source and
+// project the record anyway: the registry already knows the model is archived.
+send({ type: 'result', model: 'P::c', test_type: 'benchmark', status: 'unknown',
+  record: { test_type: 'benchmark', available: true, success: true, timestamp: '2026-01-01T00:00:02.000Z',
+            tps: 66.6, degraded: true, degraded_reason: 'critical_tier', critical_metrics: ['tps'] } });
+assert.equal(c.archived_by, 'manual', 'a source-less replay erased the archive source');
+assert.equal('degraded' in S.state.metrics['P::c'].last_test, false,
+  'an in-flight archived result re-armed the degraded card');
+
+// A live model keeps its degraded presentation.
+const e = { id: 'P::e', provider: 'P', model_id: 'e', name: 'E' };
+S.state.models.push(e);
+S.state._modelMap['P::e'] = e;
+S.state.metrics['P::e'] = { status: 'online' };
+send({ type: 'result', model: 'P::e', test_type: 'benchmark', status: 'degraded',
+  record: { test_type: 'benchmark', available: true, success: true, timestamp: '2026-01-01T00:00:03.000Z',
+            tps: 55.5, degraded: true, degraded_reason: 'critical_tier', critical_metrics: ['tps'] } });
+assert.equal(S.state.metrics['P::e'].last_test.degraded, true,
+  'the live degraded presentation was stripped');
 
 // The 5 min bucket refresh is the only collection fetch a WS page makes: a
 // bucket-only copy left the card archived-invisible, so it reconciles too.
@@ -2217,6 +2923,298 @@ assert.equal(d.archived, true, 'the bucket refresh did not reconcile archived st
 assert.equal(S.state.metrics['P::d'].status, 'unknown');
 assert.equal('degraded_since' in S.state.metrics['P::d'], false);
 console.log('archive ws projection ok');
+""")
+
+
+def test_a_partial_archive_reconciles_the_server_provider_summary(tmp_path):
+    """R2-4-02: the server omits an archived model from its provider summary.
+
+    A runtime auto-archive carries no replacement summary, and the 30 s metrics
+    poll is skipped while the socket is live, so a server-sent header kept
+    counting the archived model (reproduced: total stayed 2 after one of two
+    models was archived) and kept its pre-archive score medians. The archive
+    event now reconciles the exact counts locally and confirms the medians with
+    one targeted, partial-scoped fetch for the affected providers.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const model = (p, n) => ({ id: `${p}::${n}`, provider: p, model_id: n, name: n });
+const pa = model('P', 'a'), pb = model('P', 'b'), pe = model('P', 'e');
+const qc = model('Q', 'c'), qd = model('Q', 'd');
+S.state.models = [pa, pb, pe, qc, qd];
+S.state._modelMap = Object.fromEntries(S.state.models.map(e => [e.id, e]));
+S.state.providerOrder = ['P', 'Q'];
+
+// The server's last full payload. `gone` lists the models whose canonical
+// projection is archived: the server withholds their live status.
+const poll = ({ p, pOnline, pDegraded, q, qOnline, qDegraded, gone = [] } = {}) => {
+  const archived = Object.fromEntries(gone.map(k => [k, { archived: true, archived_by: 'auto', status: 'unknown' }]));
+  return {
+    providers: {
+      P: { counts: counts({ online: pOnline, degraded: pDegraded }), total: p,
+           scores: { consistency: 70, speed: 60 }, trends: { consistency_score: { direction: 'stable', change: 0.5 } }, since_ts: 100 },
+      Q: { counts: counts({ online: qOnline, degraded: qDegraded }), total: q,
+           scores: { consistency: 50 }, trends: {}, since_ts: 100 },
+    },
+    'P::a': { status: 'online' }, 'P::b': { status: 'degraded' }, 'P::e': { status: 'online' },
+    'Q::c': { status: 'online' }, 'Q::d': { status: 'degraded' },
+    ...archived,
+  };
+};
+S.setMetrics(poll({ p: 3, pOnline: 2, pDegraded: 1, q: 2, qOnline: 1, qDegraded: 1 }));
+assert.equal(S.state.providerSummaries.P.total, 3);
+assert.ok(S.state.providerSummaries.P.scores);
+
+const fetches = [];
+const responses = [
+  { providers: { P: { counts: counts({ online: 1, degraded: 1 }), total: 2, scores: { consistency: 75 } } } },
+  { providers: { P: { counts: counts({ online: 1 }), total: 1, scores: { consistency: 76 } },
+                 Q: { counts: counts({ degraded: 1 }), total: 1, scores: { consistency: 51 } } } },
+];
+globalThis.__fetchProviderMetrics = async (names, options) => {
+  fetches.push({ names, options });
+  return responses.shift();
+};
+
+// One archive in a three-model provider: the header must be truthful
+// immediately, before the confirming fetch resolves.
+send({ type: 'archive', models: { 'P::a': 'auto' } });
+assert.equal(S.state.providerSummaries.P.total, 2,
+  'the provider header still counted the archived model');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1, degraded: 1 }),
+  'the archived model kept its live status bucket');
+assert.equal('scores' in S.state.providerSummaries.P, false,
+  'the pre-archive score medians survived (the server excludes archived models)');
+assert.equal('trends' in S.state.providerSummaries.P, false);
+assert.equal(S.state.providerSummaries.Q.total, 2, 'an unaffected provider was rewritten');
+
+await tick();
+await tick();
+assert.equal(fetches.length, 1, 'a partial archive did not confirm with exactly one fetch');
+assert.deepEqual(fetches[0].names, ['P'], 'the confirming fetch asked for the wrong providers');
+assert.equal(fetches[0].options.cardBuckets, true);
+assert.deepEqual(S.state.providerSummaries.P.scores, { consistency: 75 },
+  'the confirming fetch medians were not applied');
+assert.ok(S.state._serverProviderSummaries.has('Q'),
+  'the targeted, partial fetch withdrew another provider server ownership');
+
+// A later full poll agrees with what the page derived.
+S.setMetrics(poll({ p: 2, pOnline: 1, pDegraded: 1, q: 2, qOnline: 1, qDegraded: 1, gone: ['P::a'] }));
+assert.equal(S.state.providerSummaries.P.total, 2);
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1, degraded: 1 }));
+
+// A batch archive that leaves a live sibling in both providers reconciles both
+// and confirms them with one fetch, never one per key.
+fetches.length = 0;
+send({ type: 'archive', models: { 'P::b': 'auto', 'Q::c': 'auto' } });
+assert.equal(S.state.providerSummaries.P.total, 1, 'P still counted its archived second model');
+assert.equal(S.state.providerSummaries.Q.total, 1, 'Q still counted its archived model');
+assert.deepEqual(S.state.providerSummaries.Q.counts, counts({ degraded: 1 }));
+await tick();
+await tick();
+assert.equal(fetches.length, 1, 'a batch archive fetched once per provider instead of once');
+assert.deepEqual([...fetches[0].names].sort(), ['P', 'Q']);
+assert.deepEqual(S.state.providerSummaries.Q.scores, { consistency: 51 });
+
+// An all-archived provider keeps the zero-live projection and its fast path
+// stays network-free: the server would omit it exactly as recalcCounts does.
+fetches.length = 0;
+send({ type: 'archive', models: { 'Q::d': 'auto' } });
+assert.equal(S.state.providerSummaries.Q.total, 0);
+assert.deepEqual(S.state.providerSummaries.Q.counts, counts({}));
+assert.equal('scores' in S.state.providerSummaries.Q, false);
+assert.equal(S.state._serverProviderSummaries.has('Q'), false,
+  'an all-archived provider stayed server-owned');
+await tick();
+await tick();
+assert.equal(fetches.length, 0, 'an all-archived batch still fetched metrics');
+console.log('partial archive summary ok');
+""")
+
+
+def test_reconcile_archived_summaries_is_symmetric(tmp_path):
+    """R2-4-02 follow-up: the reconcile only subtracted.
+
+    `archived: false` in models.yaml reaches the page through /api/providers ->
+    applyProvidersData -> adoptRegistryArchives, whose projection contains
+    `false` — and `reconcileArchivedSummaries` skipped it, so the header kept
+    the pre-unarchive total (reproduced: total stayed 1 while the provider had
+    two live models) whenever the follow-up metrics fetch failed. An unarchive
+    adds exactly `total` by one and moves no status bucket: the server's
+    `compute_provider_summaries` sums online/degraded/error only, and a model
+    that was archived has no live status. The transition guard keeps repeats
+    from counting twice, so archive -> unarchive -> archive cannot drift.
+    """
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    src = _read("state.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "state.mjs").write_text(src, encoding="utf-8")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const S = await import('./state.mjs');
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+S.state.models = [a, b];
+S.state._modelMap = { 'P::a': a, 'P::b': b };
+S.state.providerOrder = ['P'];
+S.state.metrics = { 'P::a': { status: 'online' }, 'P::b': { status: 'degraded' } };
+S.setMetrics({ providers: { P: { counts: counts({ online: 1, degraded: 1 }), total: 2,
+  scores: { consistency: 70 }, trends: { consistency_score: { direction: 'stable', change: 1 } }, since_ts: 100 } } });
+
+// The two owners in the order the socket uses them.
+const apply = (projection) => {
+  const providers = S.reconcileArchivedSummaries(projection);
+  S.applyArchivedProjection(projection);
+  return providers;
+};
+const ps = () => S.state.providerSummaries.P;
+
+// Archive: the model's own bucket, its testing slot and the total go; the
+// medians are dropped (the server excludes it, so they are no longer true).
+assert.deepEqual(apply({ 'P::a': 'auto' }), ['P']);
+assert.equal(ps().total, 1);
+assert.deepEqual(ps().counts, counts({ degraded: 1 }));
+assert.equal('scores' in ps(), false);
+assert.equal('trends' in ps(), false);
+assert.equal('since_ts' in ps(), false);
+
+// A repeat of the same archive is a no-op, not a second subtraction.
+apply({ 'P::a': 'auto' });
+assert.equal(ps().total, 1, 'a repeated archive subtracted twice');
+assert.deepEqual(ps().counts, counts({ degraded: 1 }));
+
+// Unarchive: the total gains the model back, no status bucket moves (an
+// archived model is in none of online/degraded/error until a poll says so).
+apply({ 'P::a': false });
+assert.equal(ps().total, 2, 'a manual unarchive left the header one model short');
+assert.deepEqual(ps().counts, counts({ degraded: 1 }), 'an unarchive moved a status bucket');
+
+// A repeat of the same unarchive is a no-op, not a second addition.
+apply({ 'P::a': false });
+assert.equal(ps().total, 2, 'a repeated unarchive added twice');
+
+// Round trip: no drift.
+apply({ 'P::a': 'auto' });
+assert.equal(ps().total, 1, 'the archive after an unarchive did not subtract');
+apply({ 'P::a': false });
+assert.equal(ps().total, 2, 'the second unarchive did not add');
+apply({ 'P::a': 'auto' });
+assert.equal(ps().total, 1, 'archive -> unarchive -> archive drifted');
+
+// A batch archives one model and unarchives the other in one pass: the total
+// nets out, each model counted exactly once.
+apply({ 'P::a': false, 'P::b': 'auto' });
+assert.equal(ps().total, 1, 'a mixed batch did not net out');
+assert.deepEqual(ps().counts, counts({}), 'a mixed batch moved the wrong bucket');
+
+// All-archived zero projection, then an unarchive from it: one live model, not
+// zero (the server would count it in total and in no status bucket).
+apply({ 'P::a': 'auto' });
+assert.equal(ps().total, 0, 'the all-archived provider kept a live total');
+assert.deepEqual(ps().counts, counts({}));
+apply({ 'P::b': false });
+assert.equal(ps().total, 1, 'an unarchive from the zero projection kept the header at zero');
+assert.deepEqual(ps().counts, counts({}));
+console.log('symmetric archive reconcile ok');
+""")
+
+
+def test_archive_unarchive_refreshes_metrics_once_per_message(tmp_path):
+    """An unarchive broadcast (`false`) must fetch the server's current status
+    exactly once and gain the model back in the header immediately; a partial
+    archive confirms its exact local counts once. One fetch per message, never
+    per key."""
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A', archived: true, archived_by: 'auto' };
+const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+S.state.models = [a, b];
+S.state._modelMap = { 'P::a': a, 'P::b': b };
+S.state.providerOrder = ['P'];
+S.state.metrics = {
+  'P::a': { archived: true, archived_by: 'auto', status: 'unknown', data_start_epoch: 1 },
+  'P::b': { status: 'online' },
+};
+// The server's last payload counted only the live model.
+S.setMetrics({ providers: { P: { counts: counts({ online: 1 }), total: 1, scores: { consistency: 40 }, trends: {}, since_ts: 100 } } });
+assert.equal(S.state.providerSummaries.P.total, 1);
+
+const responses = [
+  { providers: { P: { counts: counts({ online: 1 }), total: 2, scores: { consistency: 45 } } },
+    'P::a': { status: 'online', data_start_epoch: 1, last_benchmark_epoch: 200,
+              last_test: { tps: 42, success: true, available: true } } },
+  { providers: { P: { counts: counts({ online: 1 }), total: 1, scores: { consistency: 50 } } } },
+  { providers: { P: { counts: counts({ online: 1 }), total: 1 } } },
+];
+let fetches = 0;
+globalThis.__fetchProviderMetrics = async () => {
+  fetches++;
+  return responses.shift();
+};
+
+const scheduled = () => globalThis.__scheduled || [];
+let before = scheduled().length;
+send({ type: 'archive', models: { 'P::a': false } });
+// Immediately, before the fetch resolves: the header gains the model back (the
+// server's total counts every live model) and no status bucket moves, because an
+// archived model is in none of online/degraded/error. The medians cannot be
+// recomputed locally, so they are gone until the fetch answers.
+assert.equal(S.state.providerSummaries.P.total, 2,
+  'a manual unarchive left the provider header one model short');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1 }),
+  'an unarchive moved a status bucket it cannot know');
+assert.equal('scores' in S.state.providerSummaries.P, false,
+  'the pre-unarchive medians survived');
+await tick();
+await tick();
+assert.equal(fetches, 1, 'an unarchive did not fetch the server metrics exactly once');
+assert.equal(S.state.providerSummaries.P.total, 2, 'the confirming fetch disagreed with the local total');
+assert.deepEqual(S.state.providerSummaries.P.scores, { consistency: 45 },
+  'the confirming fetch medians were not applied');
+assert.equal(S.state.metrics['P::a'].status, 'online',
+  'the card kept the archived "unknown" projection after the unarchive');
+assert.equal(a.archived, undefined, 'the registry entry stayed archived');
+assert.equal(scheduled().length, before + 1, 'the unarchive did not schedule UI');
+
+// A partial archive (a live sibling remains) reconciles exactly, then confirms
+// once: two renders (the exact one and the server's) for one message.
+before = scheduled().length;
+send({ type: 'archive', models: { 'P::b': 'auto' } });
+assert.equal(S.state.providerSummaries.P.total, 1, 'the partial archive kept a stale total');
+await tick();
+await tick();
+assert.equal(fetches, 2, 'a partial archive did not confirm exactly once');
+assert.equal(S.state.providerSummaries.P.total, 1);
+assert.deepEqual(S.state.providerSummaries.P.scores, { consistency: 50 });
+assert.equal(scheduled().length, before + 2, 'a partial archive scheduled the wrong number of passes');
+
+before = scheduled().length;
+send({ type: 'archive', models: { 'P::a': false, 'P::b': 'auto' } });
+await tick();
+await tick();
+assert.equal(fetches, 3, 'a mixed message must fetch once, not once per key');
+assert.equal(scheduled().length, before + 1, 'a mixed message scheduled more than one UI pass');
+assert.ok(scheduled().pop().models.includes('P::a'), 'the unarchived model was not in the UI payload');
+console.log('unarchive refresh ok');
 """)
 
 
@@ -2292,8 +3290,11 @@ console.log('ws registry sync ok');
 
 
 def test_auto_archive_broadcasts_one_event_per_persisted_batch(monkeypatch):
-    """The server half: one event carrying the keys actually archived, and
-    nothing when `archive_models` defers (flush/prune failure or busy model)."""
+    """One event carries every persisted key, not one event per key.
+
+    A per-key broadcast would pass a single-model fixture, so the batch has
+    three keys; the deferred case must still announce nothing.
+    """
     import asyncio
     import time
 
@@ -2301,13 +3302,15 @@ def test_auto_archive_broadcasts_one_event_per_persisted_batch(monkeypatch):
     import backend.state as st
     from backend.metrics import make_cache_entry
 
-    key = "P::offline"
+    keys = ["P::offline-a", "P::offline-b", "P::offline-c"]
     now = time.time()
     monkeypatch.setattr(st, "model_registry", [
-        {"id": key, "provider": "P", "model_id": "offline", "name": "offline"},
+        {"id": key, "provider": "P", "model_id": key.split("::")[1], "name": key}
+        for key in keys
     ])
     monkeypatch.setattr(st, "model_cache", {
-        key: make_cache_entry(status="error", degraded_since=now - 1000),
+        key: make_cache_entry(status="error", degraded_since=now - 1000)
+        for key in keys
     })
     monkeypatch.setattr(st, "_archived_model_keys", {})
     for name in ("running_tests", "running_health", "running_audit", "running_probe"):
@@ -2322,15 +3325,17 @@ def test_auto_archive_broadcasts_one_event_per_persisted_batch(monkeypatch):
 
     monkeypatch.setattr(sch.ws_mgr, "broadcast", fake_broadcast)
 
-    async def archive_all(keys, source):
+    async def archive_all(batch, source):
         assert source == "auto"
-        return set(keys)
+        return set(batch)
 
     monkeypatch.setattr(sch.db, "archive_models", archive_all)
     asyncio.run(sch.apply_auto_archive())
     events = [m for m in sent if m.get("type") == "archive"]
     assert len(events) == 1, f"expected exactly one archive event, got {events}"
-    assert events[0]["models"] == {key: "auto"}
+    assert events[0]["models"] == dict.fromkeys(keys, "auto"), (
+        "one batch must carry every key and its own source"
+    )
     assert sent.count(events[0]) == 1
 
     # A deferred archive persists nothing, so it announces nothing.
@@ -2353,7 +3358,11 @@ def test_auto_archive_broadcasts_one_event_per_persisted_batch(monkeypatch):
 
 _FORMAT_STUBS = {
     "state.mjs": "export const state = { colorThresholds: {} };\n",
-    "utils.mjs": "export const esc = (v) => String(v ?? '');\n",
+    "utils.mjs": (
+        "export const esc = (v) => String(v ?? '');\n"
+        "export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n"
+        "export const fmtSeconds = (s) => String(s);\n"
+    ),
 }
 
 
@@ -2437,8 +3446,9 @@ def test_exact_marker_counts_beat_rounded_rates(tmp_path):
     _run_node(tmp_path, r"""
 import assert from 'node:assert/strict';
 const H = await import('./chart-helpers.mjs');
+const S = await import('./chart-scale.mjs');
 
-const [big] = H._transformModalBuckets([{
+const [big] = S._transformModalBuckets([{
   ts: 1000, count: 2501, available_rate: 1.0, degraded_rate: 0.001,
   failure_count: 1, degraded_count: 2,
 }]);
@@ -2447,20 +3457,20 @@ assert.equal(big.failure_count, 1, 'the exact failure count was rounded away');
 assert.equal(big.degraded_count, 2, 'the exact degraded count was reconstructed from a rate');
 
 // Legacy payload: no integer counts, so the rate reconstruction still applies.
-const [legacy] = H._transformModalBuckets([
+const [legacy] = S._transformModalBuckets([
   { ts: 1000, count: 2501, available_rate: 1.0, degraded_rate: 0.001 },
 ]);
 assert.equal(legacy.failure_count, 0);
 assert.equal(legacy.degraded_count, 3);
 
 // Two failures round the published rate to 0.999; the integer is authoritative.
-const [two] = H._transformModalBuckets([
+const [two] = S._transformModalBuckets([
   { ts: 1000, count: 2501, available_rate: 0.999, failure_count: 2 },
 ]);
 assert.equal(two.failure_count, 2);
 
 // The card transform shares the same boundary.
-const [card] = H._transformCardBuckets([
+const [card] = S._transformCardBuckets([
   { ts: 1000, count: 2501, available_rate: 1.0, failure_count: 1, degraded_count: 2 },
 ], 'speed');
 assert.equal(card.failure_count, 1);
@@ -2476,6 +3486,7 @@ def test_scores_bucket_carries_both_populations(tmp_path):
     _run_node(tmp_path, r"""
 import assert from 'node:assert/strict';
 const H = await import('./chart-helpers.mjs');
+const S = await import('./chart-scale.mjs');
 
 const shared = [{
   ts: 1000, count: 1, available_rate: 1.0, degraded_rate: 0.0,
@@ -2485,14 +3496,14 @@ const scores = [{
   consistency_score: 90, speed_score: 80, reliability_score: 8.3,
   check_count: 6, check_failure_count: 5, check_degraded_count: 0,
 }];
-const [card] = H._transformCardBuckets({ shared, scores }, 'scores');
+const [card] = S._transformCardBuckets({ shared, scores }, 'scores');
 assert.equal(card.count, 1, 'the benchmark series count was overwritten');
 assert.equal(card.check_count, 6, 'the all-check population was lost');
 assert.equal(card.check_failure_count, 5);
 assert.equal(card.check_degraded_count, 0);
 assert.equal(card.rs, 8.3);
 
-const [modal] = H._transformModalBuckets([{
+const [modal] = S._transformModalBuckets([{
   ts: 1000, count: 1, consistency_score: 90, speed_score: 80, reliability_score: 8.3,
   check_count: 6, check_failure_count: 5, check_degraded_count: 0,
 }]);
@@ -2521,7 +3532,7 @@ assert.ok(!globalThis.__tip.includes('1 tests in period'),
   'the scores tooltip printed the benchmark count beside the all-check R: ' + globalThis.__tip);
 
 // A non-scores view still counts its own plotted samples.
-const [speed] = H._transformModalBuckets([{ ts: 1000, count: 3, tps: 10, ttft_ms: 200 }]);
+const [speed] = S._transformModalBuckets([{ ts: 1000, count: 3, tps: 10, ttft_ms: 200 }]);
 chart._buckets = [speed];
 chart._view = 'speed';
 H.externalTooltip({
@@ -2543,9 +3554,10 @@ def test_health_view_can_show_a_degraded_check(tmp_path):
     _run_node(tmp_path, r"""
 import assert from 'node:assert/strict';
 const H = await import('./chart-helpers.mjs');
+const S = await import('./chart-scale.mjs');
 
 // 9 clean + 1 degraded health finals.
-const [degraded] = H._transformModalBuckets([
+const [degraded] = S._transformModalBuckets([
   { ts: 1000, count: 10, available_rate: 1.0, degraded_rate: 0.1 },
 ]);
 assert.equal(degraded.degraded_count, 1, 'the degraded health check was dropped');
@@ -2560,13 +3572,13 @@ const failures = datasets.find((d) => d.label === 'Failure');
 assert.equal(failures.data.filter((v) => v != null).length, 0);
 
 // Exact integer counts are preferred when the server sends them.
-const [exact] = H._transformModalBuckets([
+const [exact] = S._transformModalBuckets([
   { ts: 1000, count: 10, available_rate: 1.0, degraded_rate: 0.1, degraded_count: 1, failure_count: 0 },
 ]);
 assert.equal(exact.degraded_count, 1);
 
 // A failed health final still reconstructs from the rate (legacy payload).
-const [failed] = H._transformModalBuckets([
+const [failed] = S._transformModalBuckets([
   { ts: 1000, count: 10, available_rate: 0.9 },
 ]);
 assert.equal(failed.failure_count, 1);
@@ -2574,14 +3586,7 @@ console.log('health degraded markers ok');
 """)
 
 
-def test_date_picker_reports_apply_and_clear_through_callbacks(tmp_path):
-    """The split's boundary: the calendar hands back a window, not a range key.
-
-    Apply must report local-day start and end-of-day, then close and restore
-    focus; Clear must run the caller's default-range rule (the picker has none).
-    """
-    _write_range_harness(tmp_path)
-    _run_node(tmp_path, r"""
+_PICKER_PRELUDE = r"""
 import assert from 'node:assert/strict';
 const mk = (name) => ({
   name, handlers: {}, classList: { contains: () => false },
@@ -2623,6 +3628,31 @@ globalThis.document = {
 globalThis.window = { innerWidth: 1280, innerHeight: 800 };
 const D = await import('./datepicker.mjs');
 
+function pick(sy, sm, sd, ey, em, ed) {
+  let applied = null;
+  D.openDatePicker({
+    anchor: trigger,
+    initial: {
+      since: new Date(sy, sm - 1, sd).getTime() / 1000,
+      until: new Date(ey, em - 1, ed).getTime() / 1000,
+    },
+    onApply: (s, u) => { applied = { s, u }; },
+    onClear: () => {},
+  });
+  applyBtn.handlers.click({ stopPropagation() {} });
+  assert.ok(applied, 'Apply never called onApply');
+  return applied;
+}
+"""
+
+def test_date_picker_reports_apply_and_clear_through_callbacks(tmp_path):
+    """The split's boundary: the calendar hands back a window, not a range key.
+
+    Apply must report local-day start and end-of-day, then close and restore
+    focus; Clear must run the caller's default-range rule (the picker has none).
+    """
+    _write_range_harness(tmp_path)
+    _run_node(tmp_path, _PICKER_PRELUDE + r"""
 let applied = null;
 D.openDatePicker({
   anchor: trigger,
@@ -2636,7 +3666,9 @@ D.openDatePicker({
 applyBtn.handlers.click({ stopPropagation() {} });
 assert.ok(applied, 'Apply never called onApply');
 assert.equal(applied.s, new Date(2026, 2, 10).getTime() / 1000);
-assert.equal(applied.u, new Date(2026, 2, 20, 23, 59, 59).getTime() / 1000);
+const nextMidnight = new Date(2026, 2, 21).getTime() / 1000;
+assert.ok(applied.u >= nextMidnight - 1e-3 && applied.u < nextMidnight,
+  `Apply must end at the last instant of the local day (got ${applied.u}, next midnight ${nextMidnight})`);
 assert.equal(D.isDatePickerOpen(), false, 'Apply left the popover open');
 assert.equal(trigger.focused, true, 'Apply did not restore focus to the trigger');
 
@@ -2651,6 +3683,124 @@ assert.equal(cleared, 1, 'Clear did not call onClear');
 assert.equal(D.isDatePickerOpen(), false, 'Clear left the popover open');
 console.log('picker callbacks ok');
 """)
+
+
+@pytest.mark.parametrize(
+    "tz, start, end, expected_hours",
+    [
+        # Spring forward: the local day is 23 hours long.
+        ("America/New_York", (2026, 3, 8), (2026, 3, 8), 23),
+        # Fall back: the local day is 25 hours long.
+        ("Europe/Berlin", (2026, 10, 25), (2026, 10, 25), 25),
+    ],
+)
+def test_custom_range_end_is_the_last_instant_of_the_local_day(
+    tmp_path, tz, start, end, expected_hours,
+):
+    """The inclusive bound is next local midnight minus 1e-6, DST included.
+
+    Pre-fix the picker sent 23:59:59.000, so a record with a fractional
+    timestamp in the final second was excluded from the chart and the table
+    while the range label claimed the whole day.
+    """
+    _write_range_harness(tmp_path)
+    source = _PICKER_PRELUDE + r"""
+const [sy, sm, sd] = __START__;
+const [ey, em, ed] = __END__;
+const applied = pick(sy, sm, sd, ey, em, ed);
+const dayStart = new Date(sy, sm - 1, sd).getTime() / 1000;
+const nextMidnight = new Date(ey, em - 1, ed + 1).getTime() / 1000;
+assert.equal(applied.s, dayStart);
+assert.ok(applied.u < nextMidnight, `until ${applied.u} reached next midnight`);
+assert.equal(applied.u, nextMidnight - 1e-6);
+console.log(JSON.stringify({
+  since: applied.s, until: applied.u, nextMidnight,
+  hours: Math.round((nextMidnight - dayStart) / 3600),
+}));
+"""
+    source = source.replace("__START__", json.dumps(list(start)))
+    source = source.replace("__END__", json.dumps(list(end)))
+    row = json.loads(_run_node(tmp_path, source, env={"TZ": tz}))
+    assert row["until"] == pytest.approx(row["nextMidnight"] - 1e-6, abs=1e-9)
+    assert row["hours"] == expected_hours
+    # The 1e-6 epsilon is reachable at a 2026 epoch (ULP ~2.4e-7): the bound is
+    # a distinct representable instant, one microsecond below the day's end.
+    assert row["nextMidnight"] - row["until"] >= 9e-7
+
+
+def test_legacy_custom_range_bound_is_re_resolved(tmp_path):
+    """A saved 23:59:59.000 bound must not survive as "unchanged".
+
+    The picker now sends next local midnight - 1e-6, only 0.999999 s later than
+    the legacy value, so the old 1 s tolerance returned early and kept the
+    short bound in localStorage and in the next query.
+    """
+    _write_range_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+globalThis.window = { innerWidth: 1280 };
+globalThis.document = {
+  getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+};
+const R = await import('./modal-ranges.mjs');
+const since = new Date(2026, 2, 10).getTime() / 1000;
+const legacy = new Date(2026, 2, 20, 23, 59, 59).getTime() / 1000;
+R._applyCustomRange(since, legacy, 'chart');
+assert.equal(store.get('mw_chart_until'), String(legacy));
+const fixed = new Date(2026, 2, 21).getTime() / 1000 - 1e-6;
+R._applyCustomRange(since, fixed, 'chart');
+assert.equal(store.get('mw_chart_until'), String(fixed),
+  'the legacy one-second-short bound was treated as unchanged');
+console.log('legacy range re-resolved');
+""")
+
+
+def test_custom_range_end_includes_the_final_second_of_the_day(fresh_db, tmp_path):
+    """A row at 23:59:59.500 or .9995 belongs to the selected day.
+
+    End-to-end: the real picker's bound drives the real SQLite history query.
+    Pre-fix the bound was 23:59:59.000 and neither row was returned.
+    """
+    db = fresh_db
+    _write_range_harness(tmp_path)
+    out = _run_node(tmp_path, _PICKER_PRELUDE + r"""
+// pick() takes 1-based months; new Date() is 0-based (month 2 = March).
+const applied = pick(2026, 3, 10, 2026, 3, 20);
+const nextMidnight = new Date(2026, 2, 21).getTime() / 1000;
+console.log(JSON.stringify({ until: applied.u, nextMidnight }));
+""", env={"TZ": "America/New_York"})
+    window = json.loads(out)
+    until = window["until"]
+    # Anchor on the true end of the selected local day, not on the bound the
+    # picker happened to send: pre-fix `until` was one second short, so a row
+    # at 23:59:59.5 was outside it.
+    next_midnight = window["nextMidnight"]
+
+    rows_at = {
+        "23:59:59.500": next_midnight - 0.5,
+        "23:59:59.9995": next_midnight - 0.0005,
+        "next midnight": next_midnight,
+    }
+    key = "R9::custom-range"
+    for ts in rows_at.values():
+        db.insert_result(key, {
+            "ts_epoch": ts,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+            "test_type": "benchmark", "available": True, "success": True,
+            "degraded": False, "tps": 10.0, "ttft_ms": 100.0,
+        })
+    db.commit()
+
+    got = db.get_model_history(key, limit=10, until=until)
+    assert sorted(r["ts_epoch"] for r in got) == sorted(
+        [rows_at["23:59:59.500"], rows_at["23:59:59.9995"]]
+    ), "the selected local day lost its final second"
 
 
 def test_date_popover_placement_is_one_rule_for_both_viewports(tmp_path):

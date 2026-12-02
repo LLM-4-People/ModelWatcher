@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Compute the next release tag and its GitHub release body.
+
+Releases are automatic: a push to the public mirror's ``main`` runs CI, the
+image publish workflow, and then the release job. The mirror is rebuilt into one
+commit per sync, and the operator writes that commit's message, so the message
+is the release input:
+
+- a subject with ``!`` before the colon, or a body line containing
+  ``BREAKING CHANGE``, is a major change;
+- a conventional ``feat`` subject is a minor change;
+- any other subject - ``fix``, ``chore``, a hand-written sync summary - is a
+  patch change.
+
+Only tags spelled ``v<major>.<minor>.<patch>`` are releases; every other tag is
+ignored rather than guessed at. With no release tag the first version is
+``v0.1.0``. A computed tag that already exists is refused: two commits must
+never answer to one version, and a release tag is immutable once published.
+
+The command prints the tag on stdout and, when asked, writes the notes body and
+the ``tag``/``previous``/``bump``/``skip`` step outputs for the workflow.
+Standard library only: this runs before any dependency install.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+BREAKING_RE = re.compile(r"\bBREAKING CHANGE\b")
+CONVENTIONAL_RE = re.compile(r"^(?P<type>[A-Za-z][A-Za-z0-9-]*)(?:\([^)]*\))?(?P<bang>!)?:")
+
+BREAKING_GROUP = "Breaking changes"
+FEATURE_GROUP = "Features"
+FIX_GROUP = "Fixes"
+OTHER_GROUP = "Other changes"
+GROUPS = (BREAKING_GROUP, FEATURE_GROUP, FIX_GROUP, OTHER_GROUP)
+
+
+class VersionError(Exception):
+    """A release version cannot be computed safely."""
+
+
+@dataclass(frozen=True)
+class Commit:
+    """One commit's release-relevant text: a one-line subject and its body."""
+
+    subject: str
+    body: str = ""
+
+
+def parse_tag(tag: str) -> tuple[int, int, int] | None:
+    """Return the version tuple for a release tag, or None for any other tag."""
+    match = TAG_RE.match(tag.strip())
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def highest_tag(tags: list[str] | tuple[str, ...]) -> str | None:
+    """Return the highest ``vX.Y.Z`` tag, ignoring malformed tags entirely.
+
+    Several tags may point at one commit; the highest version is the release
+    baseline, so a second tag cannot make the next release repeat a version.
+    """
+    valid = [(parsed, tag) for tag in tags if isinstance(tag, str) and (parsed := parse_tag(tag))]
+    return max(valid)[1] if valid else None
+
+
+def conventional_type(subject: str) -> str | None:
+    """Return a conventional-commit type (``feat``/``fix``/...) or None."""
+    match = CONVENTIONAL_RE.match(subject.strip())
+    return match.group("type").lower() if match else None
+
+
+def classify(subject: str, body: str = "") -> str:
+    """Classify one commit as ``major``, ``minor``, or ``patch``.
+
+    The rules are deliberately narrow. ``!`` must sit before the colon
+    (``feat(api)!: ...``); ``BREAKING CHANGE`` must appear in the body. A
+    subject that merely contains the word "feat" mid-sentence stays a patch,
+    so a hand-written sync summary cannot promote a release by accident.
+    """
+    head, separator, _ = subject.partition(":")
+    if separator and head.rstrip().endswith("!"):
+        return "major"
+    if BREAKING_RE.search(body or ""):
+        return "major"
+    if conventional_type(subject) == "feat":
+        return "minor"
+    return "patch"
+
+
+def bump(kind: str, current: tuple[int, int, int] | None) -> tuple[int, int, int]:
+    """Return the next version tuple for a bump kind."""
+    if current is None:
+        return (0, 1, 0)
+    major, minor, patch = current
+    if kind == "major":
+        return (major + 1, 0, 0)
+    if kind == "minor":
+        return (major, minor + 1, 0)
+    return (major, minor, patch + 1)
+
+
+def version_text(version: tuple[int, int, int]) -> str:
+    return "v{}.{}.{}".format(*version)
+
+
+def next_version(
+    tags: list[str] | tuple[str, ...],
+    commits: list[Commit],
+    previous: str | None = None,
+) -> tuple[str, str | None, str]:
+    """Return ``(tag, previous_tag, bump_kind)`` for the released commits.
+
+    ``previous`` overrides the computed baseline; a malformed explicit value is
+    an error, never silently ignored. A computed tag that already exists raises
+    ``VersionError`` so the workflow stops instead of republishing a version.
+    """
+    tags = list(tags)
+    if previous is None:
+        previous = highest_tag(tags)
+    elif parse_tag(previous) is None:
+        raise VersionError(f"previous tag {previous!r} is not v<major>.<minor>.<patch>")
+
+    kinds = {classify(commit.subject, commit.body) for commit in commits} or {"patch"}
+    if previous is None:
+        tag = "v0.1.0"
+        kind = "initial"
+    else:
+        kind = "major" if "major" in kinds else "minor" if "minor" in kinds else "patch"
+        tag = version_text(bump(kind, parse_tag(previous)))
+
+    if tag in tags:
+        raise VersionError(
+            f"release tag {tag} already exists; fetch the remote tags "
+            f"(`git fetch --tags --force origin`) and let this run use the next "
+            f"version, or delete the erroneous local tag - a published release "
+            f"tag is never reused"
+        )
+    return tag, previous, kind
+
+
+def group_of(commit: Commit) -> str:
+    """Return the notes section a commit belongs to (never empty for a commit)."""
+    if classify(commit.subject, commit.body) == "major":
+        return BREAKING_GROUP
+    kind = conventional_type(commit.subject)
+    if kind == "feat":
+        return FEATURE_GROUP
+    if kind == "fix":
+        return FIX_GROUP
+    return OTHER_GROUP
+
+
+def render_notes(
+    tag: str,
+    previous: str | None,
+    commits: list[Commit],
+    *,
+    image: str | None = None,
+    commit: str | None = None,
+    run_url: str | None = None,
+) -> str:
+    """Render grouped release notes plus the stable artifact block."""
+    lines = [f"## {tag}", ""]
+    lines.append(f"Changes since {previous}:" if previous else "Initial release.")
+    lines.append("")
+
+    buckets = {name: [] for name in GROUPS}
+    seen: set[str] = set()
+    for item in commits:
+        subject = " ".join(item.subject.split())
+        if not subject or subject in seen:
+            continue
+        seen.add(subject)
+        buckets[group_of(item)].append(f"- {subject}")
+    for name in GROUPS:
+        if buckets[name]:
+            lines.extend([f"### {name}", "", *buckets[name], ""])
+    if not seen:
+        lines.extend(["No commits to summarise.", ""])
+
+    if image or commit or run_url:
+        lines.extend(["---", ""])
+        if image:
+            lines.append(f"Image: {image}")
+        if commit:
+            lines.append(f"Commit: {commit}")
+        if run_url:
+            lines.append(f"Workflow run: {run_url}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# --- git plumbing -----------------------------------------------------------
+
+
+def git(repo: Path | str, *args: str) -> str:
+    """Run git and return stdout, raising VersionError with a usable message."""
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise VersionError(f"git {' '.join(args)} failed: {detail}")
+    return result.stdout
+
+
+def read_tags(repo: Path | str) -> list[str]:
+    return [line for line in git(repo, "tag", "--list", "v*").splitlines() if line]
+
+
+def read_commit(repo: Path | str, ref: str) -> Commit:
+    raw = git(repo, "show", "-s", "--format=%s%x00%b", ref)
+    subject, _, body = raw.partition("\0")
+    return Commit(subject.strip(), body.strip())
+
+
+def is_ancestor(repo: Path | str, ancestor: str, descendant: str) -> bool:
+    result = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def read_commits(repo: Path | str, since: str | None, until: str) -> list[Commit]:
+    """Read commits in ``since..until``, or the single ``until`` commit.
+
+    A previous tag outside the released lineage is not a usable range: the old
+    v1.0.x tags point at local-main commits the mirror never contained, so
+    ``tag..until`` would list every mirror commit ever made. In that case the
+    released commit alone describes the change.
+    """
+    if since is None or not is_ancestor(repo, since, until):
+        return [read_commit(repo, until)]
+    raw = git(repo, "log", "--format=%x1e%s%x00%b", f"{since}..{until}")
+    commits = []
+    for record in raw.split("\x1e"):
+        record = record.strip("\n")
+        if not record:
+            continue
+        subject, _, body = record.partition("\0")
+        commits.append(Commit(subject.strip(), body.strip()))
+    return commits
+
+
+def tags_pointing_at(repo: Path | str, ref: str) -> list[str]:
+    return [line for line in git(repo, "tag", "--list", "--points-at", ref).splitlines() if line]
+
+
+def remote_tag_exists(repo: Path | str, remote: str, tag: str) -> bool:
+    """Ask the remote whether the tag exists; an unreachable remote is an error."""
+    result = subprocess.run(
+        ["git", "-C", str(repo), "ls-remote", "--tags", remote, f"refs/tags/{tag}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"exit {result.returncode}"
+        raise VersionError(f"git ls-remote {remote} failed: {detail}")
+    return bool(result.stdout.strip())
+
+
+# --- command line -----------------------------------------------------------
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Compute the next release tag and notes.")
+    parser.add_argument("--repo", default=".", help="git checkout to read tags and commits from")
+    parser.add_argument("--since", help="previous release tag (default: highest existing tag)")
+    parser.add_argument("--until", default="HEAD", help="commit being released (default: HEAD)")
+    parser.add_argument("--remote", help="also refuse a tag that already exists on this remote")
+    parser.add_argument("--image", help="immutable image reference for the notes block")
+    parser.add_argument("--commit", help="released commit SHA for the notes block")
+    parser.add_argument("--run-url", help="workflow run URL for the notes block")
+    parser.add_argument("--notes-file", help="write the release body here")
+    parser.add_argument("--github-output", help="append tag/previous/bump/skip to this step output")
+    return parser
+
+
+def _run(args: argparse.Namespace) -> int:
+    repo = Path(args.repo)
+    if args.since is not None and parse_tag(args.since) is None:
+        raise VersionError(f"previous tag {args.since!r} is not v<major>.<minor>.<patch>")
+
+    target = git(repo, "rev-parse", "--verify", f"{args.until}^{{commit}}").strip()
+    tags = read_tags(repo)
+    if args.since is not None:
+        # A mistyped baseline would silently bump from a version that never
+        # existed; require the named tag to be real.
+        git(repo, "rev-parse", "--verify", f"refs/tags/{args.since}^{{commit}}")
+    previous = args.since or highest_tag(tags)
+    released = [tag for tag in tags_pointing_at(repo, target) if parse_tag(tag)]
+    if released:
+        print(
+            f"next_version: commit {target} is already released as "
+            f"{', '.join(sorted(released))}; nothing to release",
+            file=sys.stderr,
+        )
+        if args.github_output:
+            Path(args.github_output).write_text(
+                f"tag={highest_tag(released)}\nprevious={previous or ''}\nbump=skip\nskip=true\n",
+                encoding="utf-8",
+            )
+        return 0
+
+    commits = read_commits(repo, previous, target)
+    tag, previous, kind = next_version(tags, commits, previous=previous)
+    if args.remote and remote_tag_exists(repo, args.remote, tag):
+        raise VersionError(
+            f"release tag {tag} already exists on {args.remote}; fetch the "
+            f"remote tags and let this run use the next version"
+        )
+
+    notes = render_notes(
+        tag,
+        previous,
+        commits,
+        image=args.image,
+        commit=args.commit or target,
+        run_url=args.run_url,
+    )
+    if args.notes_file:
+        Path(args.notes_file).write_text(notes, encoding="utf-8")
+    if args.github_output:
+        Path(args.github_output).write_text(
+            f"tag={tag}\nprevious={previous or ''}\nbump={kind}\nskip=false\n",
+            encoding="utf-8",
+        )
+    print(tag)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        return _run(args)
+    except VersionError as exc:
+        print(f"next_version: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

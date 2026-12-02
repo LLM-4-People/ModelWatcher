@@ -9,13 +9,16 @@ in ``security``.
 """
 
 import hashlib
+import os
 import re
 import time
 
 import orjson
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette._utils import get_route_path
 from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse, Response
 from starlette.staticfiles import NotModifiedResponse, StaticFiles
 
@@ -143,8 +146,12 @@ def etag_response(request: Request, data=None, *, body=None, etag=None,
     -- ``gzip_body`` lets a cache owner serve bytes compressed once instead of
     paying GZipMiddleware's compression on every request. The ETag always
     describes the identity entity, so ``If-None-Match`` works for both codings.
-    Script responses pass ``media_type="application/javascript"`` so the 200 and
-    the 304 have one content type.
+
+    The 200s carry the caller's ``media_type``; the 304 does not. RFC 9110
+    §15.4.5 says a 304 SHOULD NOT generate representation metadata beyond
+    ``ETag``/``Vary`` (the cache headers are the middleware's), and omitting the
+    media type gives every conditional GET in the app one 304 shape: the API and
+    rewritten-JS routes answer exactly what the static mount does.
 
     Conditional GETs are decided by ``etag_matches`` (weak comparison, lists,
     ``*``, repeated field lines), and every representation (200 identity, 200
@@ -161,13 +168,33 @@ def etag_response(request: Request, data=None, *, body=None, etag=None,
         etag = compute_etag(body)
     vary = {"Vary": "Accept-Encoding"}
     if etag_matches(", ".join(request.headers.getlist("if-none-match")), etag):
-        return Response(status_code=304, media_type=media_type,
-                        headers={"ETag": etag, **vary})
+        return Response(status_code=304, headers={"ETag": etag, **vary})
     if gzip_body is not None and accepts_gzip(request.headers.get("accept-encoding", "")):
         return Response(content=gzip_body, media_type=media_type,
                         headers={"ETag": etag, "Content-Encoding": "gzip", **vary})
     return Response(content=body, media_type=media_type,
                     headers={"ETag": etag, **vary})
+
+
+# Files under the frontend directory whose URL space belongs to a dedicated
+# route (``/``, ``/sw.js``, ``/frontend/manifest.json``, ``/frontend/js/*``):
+# those routes substitute placeholders or rewrite imports, so the raw file must
+# never also be reachable through the static mount.
+_TEMPLATE_OWNERS = frozenset({"index.html", "sw.js", "manifest.json"})
+
+
+def is_canonical_asset_path(path: str) -> bool:
+    """True when ``path`` is the one spelling of an asset URL.
+
+    A canonical URL path starts with ``/``, has no empty/``.``/``..`` segment
+    and does not end with ``/``. ``StaticFiles.get_path`` collapses those
+    spellings before lookup, so without this predicate ``/a//b.js`` and
+    ``/a/b.js/`` would each serve a resource under a URL the app never emits -
+    and the cache policy, which reads the URL, would classify them differently.
+    """
+    if not path.startswith("/") or path.endswith("/"):
+        return False
+    return all(seg and seg not in (".", "..") for seg in path.split("/")[1:])
 
 
 class ConditionalStaticFiles(StaticFiles):
@@ -185,7 +212,29 @@ class ConditionalStaticFiles(StaticFiles):
     carries no non-empty one, the date-based ``If-Modified-Since`` rule is the
     framework's. A non-matching ``If-None-Match`` must not fall through to that
     date check: RFC 9110 §13.1.3 gives it precedence.
+
+    ``get_response`` additionally serves exactly one URL spelling per file.
+    ``StaticFiles.get_path`` collapses ``//``, ``.`` and ``..`` with
+    ``normpath``, so before this guard ``/frontend//manifest.json`` and
+    ``/frontend/./index.html`` reached a second serving path: templates came
+    back raw (unsubstituted placeholders) and the cache policy, which reads the
+    URL, granted them the 30-day static-asset policy. The dedicated routes own
+    ``index.html``/``sw.js``/``manifest.json``/``js/**`` (they substitute
+    placeholders and add ``?v=`` to imports), so the mount rejects them and any
+    non-canonical spelling with the shared 404.
     """
+
+    async def get_response(self, path, scope):
+        # ``get_route_path`` is Mount's own root_path arithmetic, and ``path``
+        # arrives already normalised, so equality is exact: any difference is a
+        # second spelling of the same URL.
+        route_path = get_route_path(scope)
+        expected = "/" + str(path).replace(os.sep, "/")
+        if not is_canonical_asset_path(route_path) or route_path != expected:
+            raise HTTPException(status_code=404)
+        if path in _TEMPLATE_OWNERS or path == "js" or path.startswith("js/"):
+            raise HTTPException(status_code=404)
+        return await super().get_response(path, scope)
 
     def file_response(self, full_path, stat_result, scope, status_code: int = 200) -> Response:
         request_headers = Headers(scope=scope)

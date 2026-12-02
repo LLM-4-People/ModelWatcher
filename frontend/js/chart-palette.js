@@ -4,7 +4,7 @@
 // palette). A theme switch rewrites existing datasets, their gradient source,
 // endpoint dots, and series-colored axes through the hook registered with theme.js.
 // Palette resolution and repaint are one cohesive responsibility, kept out of the
-// dataset/axis/transform builders in chart-helpers.js.
+// dataset builders in chart-helpers.js and the axis/bucket math in chart-scale.js.
 import { state } from './state.js';
 import { chartColors, setDatasetRecolor } from './theme.js';
 import { _hexToRgba, _ZONE_TIERS, _SCORE_THRESHOLDS } from './chart-plugins.js';
@@ -15,14 +15,16 @@ const _SERIES_ROLE = {
   cs: 'scoreC', ss: 'scoreS', rs: 'scoreR',
 };
 
-// Each full-chart axis is titled and ticked in its series' color, so a theme
-// switch must repaint those too or the line and its axis would describe
-// different palettes.
+// Each full-chart axis is titled and ticked in its series' text-safe hue, so a
+// theme switch must repaint those too or the line and its axis would describe
+// different palettes. Axis labels are small text (9-11px), so they resolve
+// through `--chart-label-cc-*` and keep the 4.5:1 requirement; the dataset
+// itself stays on the series color.
 const _VIEW_AXIS_ROLE = {
-  speed: { 'y-left': 'tps', 'y-right': 'ttft' },
-  consistency: { 'y-left': 'tails', 'y-right': 'batching' },
+  speed: { 'y-left': 'labelTps', 'y-right': 'labelTtft' },
+  consistency: { 'y-left': 'labelTails', 'y-right': 'labelBatching' },
   scores: { 'y-left': 'scoreS' },
-  health: { 'y-left': 'batching' },
+  health: { 'y-left': 'labelBatching' },
 };
 
 export function _lineColor(key) {

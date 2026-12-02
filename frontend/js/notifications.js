@@ -2,7 +2,7 @@
 // are the single enforcement point; client-side handleNotification applies
 // partial defense-in-depth (master toggle + popups + recovery grounding).
 import { state, _NOTIF_OPTS, LS } from './state.js';
-import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, isMobileViewport, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus } from './utils.js';
+import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, topModalDialog, isMobileViewport, popoverPlacement, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus } from './utils.js';
 import { TIER_TEXT, TIER_BG, timeAgo } from './format.js';
 import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -477,12 +477,23 @@ function _applyNotifPanelMode() {
     panel.style.left = '';
     panel.style.right = '';
     panel.style.bottom = '';
+    panel.style.maxHeight = '';
   } else {
+    // The desktop popover is anchored below its trigger, but the viewport is the
+    // limit: a landscape phone is wider than --bp-sm yet shorter than the
+    // panel's 500 px CSS cap, and without this clamp the bottom of the panel is
+    // unreachable. The shared rule raises the panel to the viewport margin and
+    // reports the room that remains; the CSS cap stays the owner of the natural
+    // height, so the inline cap is only written when the viewport is smaller.
     const r = trigger.getBoundingClientRect();
-    panel.style.top = (r.bottom + 8) + 'px';
+    panel.style.maxHeight = '';
+    const naturalHeight = panel.offsetHeight || 0;
+    const placed = popoverPlacement(r, { width: window.innerWidth, height: window.innerHeight }, naturalHeight);
+    panel.style.top = placed.top + 'px';
     panel.style.left = 'auto';
-    panel.style.right = (window.innerWidth - r.right) + 'px';
+    panel.style.right = placed.right + 'px';
     panel.style.bottom = 'auto';
+    panel.style.maxHeight = placed.maxHeight < naturalHeight ? placed.maxHeight + 'px' : '';
   }
   if (backdrop) backdrop.classList.toggle('open', isSheet);
   _setPanelModal(!!(backdrop && isSheet));
@@ -527,6 +538,7 @@ export function closeNotifPanel() {
   panel.style.right = '';
   panel.style.left = '';
   panel.style.bottom = '';
+  panel.style.maxHeight = '';
   panel.style.transform = '';
   panel.style.transition = '';
   if (backdrop) backdrop.classList.remove('open');
@@ -541,6 +553,7 @@ document.addEventListener('keydown', (e) => {
   const panel = document.getElementById('notif-panel');
   if (!panel || !panel.classList.contains('open')) return;
   if (panel.getAttribute('aria-modal') !== 'true') return;
+  if (topModalDialog() !== panel) return;
   trapTabIn(panel, e);
 });
 

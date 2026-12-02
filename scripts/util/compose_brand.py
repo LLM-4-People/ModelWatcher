@@ -212,7 +212,14 @@ def build_icons(master: Image.Image, frontend: Path = FRONTEND) -> None:
 
     maskable = _tile(512, opaque=True)
     _paste_mark(maskable, master, _maskable_width(master))
-    maskable.convert("RGB").save(frontend / "icon-maskable-512.png", optimize=True)
+    maskable = maskable.convert("RGB")
+    maskable.save(frontend / "icon-maskable-512.png", optimize=True)
+    # iOS composites transparency on black, so an apple-touch icon must be
+    # opaque. It reuses the maskable tile (mark already inside the safe circle)
+    # downscaled to the 180px size iOS asks for.
+    maskable.resize((180, 180), Image.LANCZOS).save(
+        frontend / "apple-touch-icon-180.png", optimize=True
+    )
 
     badge = Image.new("L", (96 * 4, 96 * 4), 0)
     draw = ImageDraw.Draw(badge)

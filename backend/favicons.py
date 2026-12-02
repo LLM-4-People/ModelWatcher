@@ -450,8 +450,8 @@ async def _request_pinned(client, url: str, host: str, addresses: list[str],
     Each attempt rewrites the request to one address, keeps the original host
     as the ``Host`` header and TLS ``sni_hostname``, and never resolves the
     name again. A connection failure on one address falls through to the next
-    (all of them passed the public-address check); the response body is still
-    streamed and cut at ``max_bytes``.
+    (all of them passed the public-address check); the body is decoded
+    incrementally and cut at ``max_bytes`` of decoded bytes (no expansion first).
 
     Returns ``((status, headers, body), None)`` or ``(None, reason)``.
     """
@@ -467,10 +467,11 @@ async def _request_pinned(client, url: str, host: str, addresses: list[str],
                 if resp.status_code in _REDIRECT_CODES:
                     return (resp.status_code, dict(resp.headers), b""), None
                 body = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > max_bytes:
+                piece_cap = max(1, min(max_bytes, st.BODY_PIECE_CAP))
+                async for chunk in st.iter_decoded_pieces(resp, piece_cap):
+                    if len(body) + len(chunk) > max_bytes:
                         return None, "body exceeds size cap"
+                    body.extend(chunk)
                 return (resp.status_code, dict(resp.headers), bytes(body)), None
         except (httpx.HTTPError, OSError) as e:
             reason = f"connection to {address} failed"
@@ -486,14 +487,14 @@ async def _fetch_bounded(client, url: str, allowed_hosts, timeout, max_bytes: in
     the socket connects to the exact address that was checked, so a hostname
     that answers a public address for validation and an internal one for the
     connection is never followed. Each redirect hop repeats resolution +
-    validation + pinning. The body is read in chunks and cut at ``max_bytes``
-    while streaming - the full response is never buffered first.
+    validation + pinning. The body is decoded incrementally and charged against
+    ``max_bytes``; neither the expansion nor the full response is buffered first.
 
     Returns ``(response, None)`` or ``(None, reason)``.
     """
     current = url
     for _hop in range(_MAX_REDIRECTS + 1):
-        addresses, reason = await asyncio.to_thread(_outbound_addresses, current, allowed_hosts)
+        addresses, reason = await asyncio.to_thread(_outbound_addresses, current, allowed_hosts)  # blocking DNS
         if reason:
             st.log.debug("Favicon: refused %s - %s", safe_url(current), single_line(reason))
             return None, reason
@@ -520,8 +521,8 @@ async def _fetch_homepage(client: httpx.AsyncClient, domain: str, timeout: httpx
     final_url is the URL after the validated redirect chain - may be a
     different host inside the provider's scope (e.g. umans.ai → app.umans.ai).
     Every hop passes ``_validate_outbound_url``, so the homepage can never be
-    followed to an internal or third-party address. The body is streamed and
-    cut at _MAX_HTML_BYTES; a page larger than that is treated as no homepage.
+    followed to an internal or third-party address. The body is decoded
+    incrementally and cut at _MAX_HTML_BYTES; larger pages are no homepage.
     """
     try:
         resp, reason = await _fetch_bounded(client, domain, allowed_hosts, timeout, _MAX_HTML_BYTES,
@@ -703,15 +704,21 @@ def _client_and_domain(base_url: str) -> tuple[httpx.AsyncClient, str, httpx.Tim
     return st.get_http_client(), root_url(base_url), httpx.Timeout(_FETCH_TIMEOUT, connect=5)
 
 
-async def _save_title(provider_name: str, base_url: str, title: str | None, *, mark_fetched: bool = False) -> None:
-    """Persist a page title to SQLite (fire-and-forget fallback when no icon found)."""
-    if title or mark_fetched:
-        await asyncio.to_thread(db.upsert_provider, provider_name, base_url,
-                                page_title=title,
-                                last_fetched_at=time.time() if mark_fetched else None)
-        if title:
-            st.invalidate_providers_cache()
-            st.invalidate_model_info_response_cache()
+async def _persist_provider_row(provider_name: str, api_url: str | None = None, *,
+                                page_title: str | None = None,
+                                logo_path: str | None = None) -> None:
+    """Write one provider row on the db-owned executor; a refusal raises."""
+    committed, cancelled = await db.run_write(
+        db.upsert_provider, provider_name, api_url,
+        page_title=page_title, logo_path=logo_path, last_fetched_at=time.time(),
+    )
+    if cancelled:
+        raise asyncio.CancelledError
+    if committed is False:
+        raise RuntimeError("provider metadata write did not commit")
+    if page_title or logo_path:
+        st.invalidate_providers_cache()
+        st.invalidate_model_info_response_cache()
 
 
 async def fetch_provider_favicon(provider_name: str, base_url: str) -> str | None:
@@ -728,19 +735,17 @@ async def fetch_provider_favicon(provider_name: str, base_url: str) -> str | Non
         resp, icon_url, title = await _fetch_icon(client, domain, timeout, provider_name, allowed_hosts)
 
         if resp is None:
-            await _save_title(provider_name, base_url, title, mark_fetched=True)
+            await _persist_provider_row(provider_name, base_url, page_title=title)
             return None
 
         if len(resp.content) > _MAX_ICON_BYTES:
             st.log.info("Favicon: %s too large (%d bytes, limit %d)", provider_name, len(resp.content), _MAX_ICON_BYTES)
-            await _save_title(provider_name, base_url, title, mark_fetched=True)
+            await _persist_provider_row(provider_name, base_url, page_title=title)
             return None
 
         content = resp.content
         is_svg = _is_svg(content)
         slug = _provider_slug(provider_name)
-
-        _remove_cached_icons(slug)
 
         filepath = None
         if is_svg:
@@ -748,8 +753,11 @@ async def fetch_provider_favicon(provider_name: str, base_url: str) -> str | Non
             if len(processed) > _MAX_STORED_SVG_BYTES:
                 st.log.info("Favicon: %s SVG too large to store (%d bytes, limit %d)", provider_name,
                             len(processed), _MAX_STORED_SVG_BYTES)
-                await _save_title(provider_name, base_url, title, mark_fetched=True)
+                await _persist_provider_row(provider_name, base_url, page_title=title)
                 return None
+            # The candidate is storable: only now replace the previous variants,
+            # so a refused fetch cannot leave the provider with no icon at all.
+            _remove_cached_icons(slug)
             filepath = _favicon_path(slug, ".svg")
             filepath.write_bytes(processed)
             st.log.debug("Favicon: saved %s (svg, %d bytes)%s", provider_name, len(processed),
@@ -758,27 +766,26 @@ async def fetch_provider_favicon(provider_name: str, base_url: str) -> str | Non
             # Decode/downscale off the event loop: a 4000×4000 icon took 0.29 s
             # of synchronous Pillow work, which froze every dashboard update.
             processed = await asyncio.to_thread(_process_raster, content)
-            if processed:
-                filepath = _favicon_path(slug, ".png")
-                filepath.write_bytes(processed)
-                st.log.debug("Favicon: saved %s (png, %d→%d bytes)%s", provider_name, len(content), len(processed),
-                             "" if icon_url == f"{domain}/favicon.ico" else f" [from {safe_url(icon_url or '')}]")
-            else:
+            if not processed:
                 st.log.warning("Favicon: %s - Pillow unavailable or processing failed, skipping", provider_name)
-                await _save_title(provider_name, base_url, title, mark_fetched=True)
+                await _persist_provider_row(provider_name, base_url, page_title=title)
                 return None
+            _remove_cached_icons(slug)
+            filepath = _favicon_path(slug, ".png")
+            filepath.write_bytes(processed)
+            st.log.debug("Favicon: saved %s (png, %d→%d bytes)%s", provider_name, len(content), len(processed),
+                         "" if icon_url == f"{domain}/favicon.ico" else f" [from {safe_url(icon_url or '')}]")
 
-        await asyncio.to_thread(db.upsert_provider, provider_name, base_url,
-                                page_title=title, logo_path=filepath.name if filepath else None,
-                                last_fetched_at=time.time())
-        st.invalidate_providers_cache()
-        st.invalidate_model_info_response_cache()
+        await _persist_provider_row(provider_name, base_url, page_title=title,
+                                    logo_path=filepath.name if filepath else None)
         return filepath.name if filepath else None
 
     except Exception as e:
         st.log_error(f"Favicon: failed for {provider_name}", e)
         try:
-            await asyncio.to_thread(db.upsert_provider, provider_name, last_fetched_at=time.time())
+            await _persist_provider_row(provider_name)
+        except asyncio.CancelledError:
+            raise
         except Exception as e2:
             st.log_error(f"Favicon: failed to update provider fetch time for {provider_name}", e2)
         return None
@@ -843,12 +850,7 @@ async def _fetch_provider_title(provider_name: str, base_url: str) -> None:
         homepage, _ = await _fetch_homepage(client, domain, timeout,
                                             _declared_hosts(provider_name, base_url))
         title = _extract_title(homepage) if homepage else None
-        await asyncio.to_thread(db.upsert_provider, provider_name,
-                                page_title=title,
-                                last_fetched_at=time.time())
-        if title:
-            st.invalidate_providers_cache()
-            st.invalidate_model_info_response_cache()
+        await _persist_provider_row(provider_name, page_title=title)
     except Exception as e:
         st.log_error(f"Favicon: title fetch failed for {provider_name}", e)
 

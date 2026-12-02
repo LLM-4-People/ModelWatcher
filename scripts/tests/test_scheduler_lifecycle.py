@@ -33,9 +33,11 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _config_helpers import configured as _configured  # noqa: F401 - pytest fixture
 from starlette.testclient import TestClient
 
 import backend.audit as audit
+import backend.db_probe as db_probe
 import backend.models as models_mod
 import backend.scheduler as sch
 import backend.state as st
@@ -50,16 +52,6 @@ from backend.state import TEST_AUDIT, TEST_BENCHMARK, TEST_HEALTH, TEST_PROBE
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 OLD = time.time() - 7200  # older than every interval used here
-
-
-@pytest.fixture(autouse=True)
-def _configured():
-    """Populate ``c`` from the suite's temp configs.
-
-    Unlike the app, the test process never imports ``backend.main``, so
-    ``c`` starts empty; every test here reads real config keys.
-    """
-    reload_config()
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -622,6 +614,55 @@ def test_startup_does_not_archive_a_fresh_outage(tmp_path, temp_configs, monkeyp
         check.close()
     assert [r[0] for r in rows] == ["benchmark", "health"], \
         "the failure that documents the outage was pruned"
+
+
+def test_a_zero_result_model_is_never_auto_archived(fresh_db, monkeypatch):
+    """An unknown outage start is not evidence of a long outage.
+
+    Startup forces a model with no retained rows to ``status="unknown"`` and
+    leaves ``degraded_since=None``; a zero-row model has never produced a
+    measurement that could document an outage. ``_model_offline_for`` requires
+    BOTH ``status == "error"`` and a known start, so neither half alone can
+    archive a model (deriving the start from the last successful timestamp, as
+    startup once did, archived minutes-old failures). The negative control
+    proves the same call path still archives a real, dated outage.
+    """
+    import backend.db as db
+
+    monkeypatch.setattr(db, "write_batcher", None)
+    monkeypatch.setattr(st.c, "auto_archive_enabled", True)
+    monkeypatch.setattr(st.c, "auto_archive_offline_duration", 0)
+    now = time.time()
+
+    never = "Never::tested"
+    _wire_one_model(monkeypatch, never,
+                    make_cache_entry(status="unknown", degraded_since=None))
+    asyncio.run(sch.apply_auto_archive())
+    assert st._archived_model_keys == {}, (
+        "a model with no results and no known outage start was auto-archived"
+    )
+
+    # The worst shape a bad startup derivation can produce: an error status
+    # with no outage start. Status alone is not evidence of an old outage.
+    _wire_one_model(monkeypatch, never,
+                    make_cache_entry(status="error", degraded_since=None))
+    assert sch._model_offline_for(never, 0, now) is False, (
+        "an unknown outage start must not read as an arbitrarily old outage"
+    )
+    asyncio.run(sch.apply_auto_archive())
+    assert st._archived_model_keys == {}, (
+        "an error model with no outage start was auto-archived"
+    )
+
+    # Negative control: a real, dated outage is archived by the same path.
+    offline = "Offline::old"
+    _wire_one_model(monkeypatch, offline,
+                    make_cache_entry(status="error", degraded_since=now - 10_000))
+    assert sch._model_offline_for(offline, 1, now) is True
+    asyncio.run(sch.apply_auto_archive())
+
+    assert st._archived_model_keys == {offline: "auto"}
+    assert db.load_all_archived() == {offline: "auto"}
 
 
 def test_scheduler_stops_dispatching_while_the_write_batcher_is_saturated(monkeypatch):
@@ -1399,3 +1440,104 @@ def test_run_test_refuses_a_key_reserved_for_archiving(fresh_db, temp_configs, m
     )
     assert (state["archived"], state["archived_by"]) == (1, "auto")
     assert st._archived_model_keys.get(key) == "auto"
+
+
+def test_cleanup_with_unlimited_live_retention_logs_and_keeps_rows(fresh_db, monkeypatch, caplog):
+    """``retention_days: null`` runs the cleanup block without a cutoff.
+
+    The archived bound still prunes (which is what emits the log line and
+    proves the block ran), while the live/time-based test, audit and probe
+    purges are skipped and the log prints ``retention=unlimited`` instead of
+    ``None`` (or raising on ``now - None``).
+    """
+    key = "P::unlimited"
+    now = time.time()
+
+    def _record(ts, test_type="benchmark"):
+        return {
+            "ts_epoch": ts,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+            "test_type": test_type,
+            "available": True,
+            "success": True,
+            "degraded": False,
+        }
+
+    for off in (700, 10):
+        fresh_db.insert_result(key, _record(now - off * 86400))
+    fresh_db.upsert_model_state(key, {
+        "status": "online", "total_tests": 2, "total_success": 2,
+        "first_ts_epoch": now - 700 * 86400,
+    })
+    db_probe.insert_audit_result(key, {"ts_epoch": now - 700 * 86400, "suites": []})
+    db_probe.insert_probe_result(key, {"ts_epoch": now - 700 * 86400})
+    fresh_db.set_archived({key}, True, "manual")
+    fresh_db.commit()
+
+    _wire_one_model(monkeypatch, key, make_cache_entry(
+        status="online",
+        first_ts_epoch=now - 700 * 86400,
+        last_benchmark_epoch=now,
+        last_health_epoch=now,
+        last_audit_epoch=now,
+        last_probe_epoch=now,
+    ))
+    monkeypatch.setattr(st.c, "initial_delay", 0)
+    monkeypatch.setattr(st.c, "benchmark_interval", 3600)
+    monkeypatch.setattr(st.c, "benchmark_stagger", False)
+    monkeypatch.setattr(st.c, "health_enabled", False)
+    monkeypatch.setattr(st.c, "probe_enabled", False)
+    monkeypatch.setattr(st.c, "audit_enabled", False)
+    monkeypatch.setattr(st.c, "cleanup_interval", 0)
+    monkeypatch.setattr(st.c, "auto_archive_enabled", False)
+    monkeypatch.setattr(st.c, "retention_days", None)
+    monkeypatch.setattr(st.c, "archived_retention_days", 30)
+    monkeypatch.setattr(sch.db, "write_batcher", None)
+    monkeypatch.setattr(st, "scheduler_running", False)
+    monkeypatch.setattr(st, "_wake_event", None)
+    monkeypatch.setattr(st, "config_changed", None)
+    monkeypatch.setattr(st, "last_run_time", None)
+    monkeypatch.setattr(st, "next_run_time", None)
+
+    def cleanup_lines():
+        return [
+            record.getMessage() for record in caplog.records
+            if record.name == "modelwatcher" and "DB cleanup" in record.getMessage()
+        ]
+
+    async def scenario():
+        task = asyncio.create_task(sch.scheduler())
+        try:
+            for _ in range(400):
+                if any("retention=unlimited" in line for line in cleanup_lines()):
+                    break
+                assert not task.done(), "the scheduler loop raised during cleanup"
+                await asyncio.sleep(0.005)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    with caplog.at_level(logging.INFO, logger="modelwatcher"):
+        asyncio.run(scenario())
+
+    lines = cleanup_lines()
+    assert any("deleted 1 old results (retention=unlimited)" in line for line in lines), lines
+
+    with fresh_db._ReadConn() as conn:
+        ages = [
+            round((now - row["ts_epoch"]) / 86400)
+            for row in conn.execute(
+                "SELECT ts_epoch FROM test_results WHERE model_key = ? ORDER BY ts_epoch",
+                (key,),
+            ).fetchall()
+        ]
+        audit = conn.execute(
+            "SELECT COUNT(*) FROM audit_results WHERE model_key = ?", (key,)
+        ).fetchone()[0]
+        probe = conn.execute(
+            "SELECT COUNT(*) FROM probe_results WHERE model_key = ?", (key,)
+        ).fetchone()[0]
+
+    assert ages == [10.0], "the archived bound no longer pruned the archived row"
+    assert (audit, probe) == (1, 1), "a null live cutoff must skip the audit/probe purges"

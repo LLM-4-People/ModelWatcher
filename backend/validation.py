@@ -8,7 +8,7 @@ points that are well-formed but NOT on the P-256 curve.
 import base64
 import re
 
-MAX_KEY_LEN = 256  # also used for model_key length checks
+MAX_PUSH_KEY_LEN = 256  # longest accepted base64url push key text
 _B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -40,7 +40,7 @@ def validate_push_key(key: str, expected_bytes: int, label: str) -> str | None:
 
     if not key:
         return f"Missing {label} key"
-    if len(key) > MAX_KEY_LEN:
+    if len(key) > MAX_PUSH_KEY_LEN:
         return f"{label} key too long"
 
     unpadded = key.rstrip("=")
@@ -78,3 +78,17 @@ def canonical_b64url(key: str, expected_bytes: int, label: str) -> tuple[str, st
     unpadded = key.rstrip("=")
     raw = base64.urlsafe_b64decode(unpadded + "=" * (-len(unpadded) % 4))
     return base64.urlsafe_b64encode(raw).decode().rstrip("="), None
+
+
+def canonical_key_matches(stored: str, canonical: str, expected_bytes: int, label: str) -> bool:
+    """True when stored key material equals the presented canonical value.
+
+    Padding is not identity, and a legacy row may still carry it, so the stored
+    value is validated and re-encoded before comparison. ``canonical`` is the
+    caller's already-canonical incoming value (``canonical_b64url`` output).
+    Used where key possession is the proof of ownership of an existing row.
+    """
+    if not stored:
+        return False
+    stored_canonical, err = canonical_b64url(stored, expected_bytes, label)
+    return err is None and stored_canonical == canonical

@@ -200,13 +200,91 @@ def warm_caches():
     saved_config = dict(routes._config_cache)
     st.invalidate_metrics_cache()
     st.metrics_cache["data"] = None
-    routes._config_cache.update({"raw": None, "etag": None, "expires": 0.0})
+    routes._config_cache.update({"body": None, "expires": 0.0})
     try:
         yield
     finally:
         st.metrics_cache.clear()
         st.metrics_cache.update(saved)
         routes._config_cache.update(saved_config)
+
+
+def test_config_cache_publishes_one_body_etag_pair(monkeypatch):
+    """Round-12 L8: raw/etag were separate keys, so a reader could pair them.
+
+    Thread A pauses inside ``compute_etag`` after its raw body is published;
+    thread B publishes a different ``app_name``; A resumes and serves. With
+    separate keys A's ETag described B's body and the cache was left mixed.
+    Every served body must carry its own ETag, and the published pair must
+    agree after both threads finish.
+    """
+    import threading
+
+    from backend import http_utils, routes
+    from backend import state as st
+
+    class _Request:
+        class _Headers:
+            @staticmethod
+            def getlist(_name):
+                return []
+
+            @staticmethod
+            def get(_name, _default=""):
+                return _default
+
+        headers = _Headers()
+
+    saved_name = st.c.app_name
+    saved_cache = dict(routes._config_cache)
+    real_etag = http_utils.compute_etag
+    entered = threading.Event()
+    release = threading.Event()
+    paused = []
+    a_thread = []
+
+    def pausing_etag(body):
+        if threading.current_thread() is a_thread[0] and not paused:
+            paused.append(True)
+            entered.set()
+            release.wait(5)
+        return real_etag(body)
+
+    served = {}
+
+    def run_a():
+        routes._config_cache["expires"] = 0.0
+        response = routes.get_config(_Request())
+        served["A"] = (response.body, response.headers["etag"])
+
+    monkeypatch.setattr(routes, "compute_etag", pausing_etag)
+    try:
+        st.c.app_name = "BUILD-A"
+        routes._config_cache.update({"body": None, "expires": 0.0})
+        thread = threading.Thread(target=run_a)
+        a_thread.append(thread)
+        thread.start()
+        assert entered.wait(5), "thread A never reached compute_etag"
+
+        st.c.app_name = "BUILD-B"
+        routes._config_cache["expires"] = 0.0
+        response_b = routes.get_config(_Request())
+        served["B"] = (response_b.body, response_b.headers["etag"])
+
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive()
+        published = routes._config_cache["body"]
+    finally:
+        release.set()
+        st.c.app_name = saved_name
+        routes._config_cache.update(saved_cache)
+
+    for name, (body, etag) in served.items():
+        assert json.loads(body)["app_name"] in {"BUILD-A", "BUILD-B"}
+        assert etag == real_etag(body), f"thread {name} served a foreign ETag"
+    raw, etag = published
+    assert etag == real_etag(raw), "the published (body, etag) pair mixes generations"
 
 
 @pytest.mark.parametrize("path", ["/api/config", "/api/metrics"])
@@ -322,6 +400,43 @@ def test_stale_built_css_warns_once_until_rebuilt(monkeypatch, tmp_path, caplog)
     assert _css_logs(caplog) == []
 
 
+def test_built_css_revalidates_with_an_etag(monkeypatch, tmp_path):
+    """The ~56 KB bundle must answer a conditional GET like every JS module.
+
+    ``built_css`` returned a bare ``Response``, so it carried no validator:
+    with ``Cache-Control: no-cache`` every page load re-downloaded the whole
+    stylesheet while ``/frontend/js/app.js`` answered 304.
+    """
+    frontend, artifact = _fake_frontend(tmp_path)
+    artifact.write_bytes(b"/* bundle v1 */")
+    os.utime(artifact, (3_000_000, 3_000_000))
+    for source in frontend.rglob("*"):
+        if source.is_file():
+            os.utime(source, (2_000_000, 2_000_000))
+    _point_stylesheet_at(monkeypatch, frontend, artifact)
+
+    client = _client()
+    first = client.get(f"{STATIC_PREFIX}/tailwind.min.css")
+    assert first.status_code == 200
+    assert first.content == b"/* bundle v1 */"
+    etag = first.headers.get("etag")
+    assert etag, "the built stylesheet must carry a validator"
+
+    second = client.get(f"{STATIC_PREFIX}/tailwind.min.css",
+                        headers={"If-None-Match": etag})
+    assert second.status_code == 304
+    assert second.content == b""
+    for header in ("content-type", "content-length", "content-encoding"):
+        assert header not in second.headers, (header, dict(second.headers))
+
+    artifact.write_bytes(b"/* bundle v2 */")
+    third = client.get(f"{STATIC_PREFIX}/tailwind.min.css",
+                       headers={"If-None-Match": etag})
+    assert third.status_code == 200
+    assert third.content == b"/* bundle v2 */"
+    assert third.headers["etag"] != etag, "a changed bundle must change its ETag"
+
+
 # ── Chart buckets serve `ts`, never the internal cell start ─────────────────
 
 
@@ -374,7 +489,15 @@ _STATIC_ETAG_VECTORS = (0, 1, 2, 3, 4, 6, 8, 9, 11, 13, 14)
 
 
 @pytest.mark.parametrize("path", _NEGOTIATED_PATHS)
-def test_etag_match_vectors_over_http(path):
+def test_etag_match_vectors_over_http(path, fresh_db):
+    if path == "/api/providers":
+        # The body is built from the database. Force a rebuild so the case
+        # cannot depend on a providers_cache another test warmed earlier (a
+        # cold run used to fail with "database is closed" before the first
+        # request could read the registry rows).
+        from backend import state as st
+
+        st.invalidate_providers_cache()
     client = _client()
     etag = _first_etag(client, path)
     for value, expected in _etag_vectors(etag):
@@ -412,8 +535,13 @@ def test_200_and_304_agree_on_the_representation_headers(path):
     gzipped = client.get(path, headers={"Accept-Encoding": "gzip"})
     conditional = client.get(path, headers={"If-None-Match": identity.headers["etag"]})
     assert conditional.status_code == 304
-    for header in ("etag", "vary", "cache-control", "content-type"):
+    for header in ("etag", "vary", "cache-control"):
         assert conditional.headers.get(header) == identity.headers.get(header), (path, header)
+    # §15.4.5 also asks a 304 not to generate representation metadata: the
+    # media type, length and coding describe the 200's entity, not the cache
+    # validator, and the static mount has always omitted them.
+    for absent in ("content-type", "content-length", "content-encoding"):
+        assert absent not in conditional.headers, (path, absent)
     assert conditional.headers["vary"] == "Accept-Encoding"
     assert conditional.content == b"", "a 304 must carry no body"
     # The identity ETag describes both codings; gzip only changes the body.
@@ -606,8 +734,12 @@ def test_request_body_cap_is_inclusive():
     assert rejected.headers.get("x-content-type-options") == "nosniff"
 
 
-def test_bucketed_charts_do_not_serve_bucket_ts():
-    """The builder strips `bucket_ts`; the reference must not promise it."""
+def test_bucketed_charts_do_not_serve_bucket_ts(fresh_db):
+    """The builder strips `bucket_ts`; the reference must not promise it.
+
+    ``build_chart_response`` reads the health table for its cross-type overlay,
+    so the database must be open (a read after close is refused).
+    """
     from backend.metrics import make_cache_entry
     from backend.state import model_cache
 

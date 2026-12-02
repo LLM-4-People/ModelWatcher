@@ -222,6 +222,44 @@ def test_provider_magnitude_above_threshold_keeps_the_majority_direction():
     assert out["change"] == 8.0
 
 
+@pytest.mark.parametrize(
+    "directions, distances, expected",
+    [
+        # Two of three models call the provider stable; the one mover must not
+        # set the arrow (pre-fix: "improving 5.3").
+        (["stable", "stable", "improving"], [4.9, 4.9, 6.0], "stable"),
+        # Three of four improving is a strict majority of every valid model.
+        (["improving"] * 3 + ["stable"], [6.0, 6.5, 7.0, 4.0], "improving"),
+        # 2/2: no strict majority, the documented stable-at-mean-distance state.
+        (["improving", "improving", "degrading", "degrading"],
+         [6.0, 6.5, 6.0, 6.5], "stable"),
+        # All stable stays stable whatever the mean distance.
+        (["stable", "stable"], [6.0, 6.0], "stable"),
+        # A 2-improving / 1-degrading / 1-stable set is a plurality, not a
+        # majority, and must not read improving.
+        (["improving", "improving", "degrading", "stable"],
+         [6.0, 6.5, 6.0, 4.0], "stable"),
+    ],
+)
+def test_provider_magnitude_direction_needs_a_majority_of_all_valid_models(
+    directions, distances, expected,
+):
+    """Stable votes are votes: ``improving > valid/2`` or stable.
+
+    The magnitude aggregate counted stable models in the mean but not in the
+    vote, so a single mover pulled the whole provider arrow.
+    """
+    trends = [
+        _trend(direction, distance)
+        for direction, distance in zip(directions, distances, strict=True)
+    ]
+    out = _median_trend(trends, signed=False, metric="reliability_score")
+    assert out["direction"] == expected, out
+    assert out["change"] == round(sum(distances) / len(distances), 1)
+    assert out["data_points"] == 3 * len(trends)
+
+
+
 def test_provider_direction_equals_a_unanimous_model_direction():
     """Every model says stable (+4.6); the provider arrow must agree."""
     reload_config()
