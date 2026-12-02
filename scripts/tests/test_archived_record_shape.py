@@ -257,3 +257,19 @@ def test_history_rows_keep_the_raw_degraded_measurement(fresh_db, monkeypatch):
     assert row["degraded_reason"] == "critical_tier"
     assert row["critical_metrics"] == ["stall_count", "tps"]
     assert row["tps"] == 24.5
+
+
+def test_history_envelope_names_the_provider_for_a_model_with_no_rows(fresh_db, monkeypatch):
+    """The envelope's provider is the model key's, not the page's.
+
+    Pre-fix, ``provider`` was captured from the first row, so a registered model
+    whose requested test type had no rows yet answered ``provider: null`` — the
+    key (``Archive::live``) already said which provider it belongs to.
+    """
+    _install(monkeypatch, KEY_LIVE, None)
+
+    body = build_history_response(KEY_LIVE, None, 5, "benchmark")
+
+    assert body["history"] == []
+    assert body["provider"] == "Archive"
+

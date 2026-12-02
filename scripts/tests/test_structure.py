@@ -46,7 +46,7 @@ FILE_ALLOWLIST: dict[str, int] = {
     "backend/routes.py": 962,
     "backend/scheduler.py": 1835,
     "backend/state.py": 1073,
-    "backend/stats.py": 2662,
+    "backend/stats.py": 2664,
     "backend/streaming.py": 2030,
     "frontend/js/dom.js": 1218,
     "frontend/js/filter.js": 999,

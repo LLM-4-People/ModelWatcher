@@ -376,8 +376,9 @@ surfaced behind them. Each item below changed an owner and left a gate:
   parsed response (tools, JSON, vision), so `thinking` and `response_meta.reasoning_field`
   can no longer disagree; only a JSON-mode shape rejection (400/422) is a negative
   structured-output verdict, while 401/403/404/408/429 are inconclusive and write
-  nothing; `reasoning_price` is rescaled from per-token metadata by the rule-derived
-  path set; the audit's reasoning skip delegates to `state.normalize_thinking`, so
+  nothing; a per-token price field is rescaled exactly once by the rule-derived path
+  set while a per-million field name is published verbatim, and a per-million price
+  above 10,000 is dropped at ingestion; the audit's reasoning skip delegates to `state.normalize_thinking`, so
   `effort`/`budget:N` run the reasoning evals; and the critical-metric tooltip prints
   TPS through the same `displayValue` rule as the tile and the notification.
 - **Frontend behaviour.** `setMetrics` deletes the five server-omitted keys an incoming

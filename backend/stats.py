@@ -2472,12 +2472,14 @@ def build_history_response(model_key: str, before: float | None = None,
     has_more = len(rows) > cap
     history = rows[:cap]
 
-    provider_name = None
+    # The provider is a fact of the model key, not of the page. Deriving it from
+    # the first row answered `provider: null` for a registered model whenever its
+    # page was empty (a test type with no rows yet) or its rows predated the
+    # column, and the envelope could disagree with the registry entry the 404
+    # check above just resolved. `parse_model_key` is the key grammar's owner.
+    provider_name, _ = parse_model_key(model_key)
     for row in history:
-        if provider_name is None:
-            provider_name = row.pop("provider", None)
-        else:
-            row.pop("provider", None)
+        row.pop("provider", None)
         row.pop("model_key", None)
 
     response = {
