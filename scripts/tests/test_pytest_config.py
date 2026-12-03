@@ -2,16 +2,18 @@
 
 R12-F1: ``--strict-config`` and ``--strict-markers`` sat in
 ``[tool.pytest.ini_options] addopts``, and ``docs/DEVELOPMENT.md`` claimed they
-made an unknown option (or marker) a hard error. On pytest 9 that is inert:
-``Config.parse()`` calls ``determine_setup(override_ini=...)`` **before** it
-appends the ``addopts`` arguments, so a strictness flag that arrives through
-``addopts`` never reaches the ini ``_validate_config_options()`` reads. An
+made an unknown option (or marker) a hard error. On pytest 9.0 that was inert:
+``Config.parse()`` called ``determine_setup(override_ini=...)`` **before** it
+appended the ``addopts`` arguments, so a strictness flag that arrived through
+``addopts`` never reached the ini ``_validate_config_options()`` read. An
 unknown ini key warned and exited 0, and an unregistered marker warned and
 exited 0 - the exact failure the comment promised to prevent.
 
-The guarantee is only real on the command line, so this module pins both halves:
-the CLI flags really fail a bad ini, and the CI invocation really carries them.
-It fails if CI drops a flag, which is the regression the comment cannot catch.
+pytest 9.1 fixed that ordering: both spellings now fail. Either is therefore
+effective, but the guarantee still lives on the command line - the one reviewed
+command that runs the suite carries both flags, and ``addopts`` stays the
+approved quiet flag so it cannot silently reshape a run. This module pins both
+halves: each spelling fails a bad ini, and the CI invocation carries the flags.
 """
 from __future__ import annotations
 
@@ -189,8 +191,8 @@ def _run_pytest(tmp_path: Path, ini: str, filename: str = "test_ok.py",
     )
 
 
-def test_unknown_ini_key_fails_only_from_the_command_line(tmp_path):
-    """``addopts`` alone warns; the same flag on the CLI is exit 4."""
+def test_unknown_ini_key_fails_from_addopts_and_cli(tmp_path):
+    """Both spellings fail an unknown key with exit 4 (pytest >= 9.1)."""
     ini = textwrap.dedent(
         """\
         [tool.pytest.ini_options]
@@ -199,9 +201,9 @@ def test_unknown_ini_key_fails_only_from_the_command_line(tmp_path):
         """
     )
     addopts_only = _run_pytest(tmp_path / "addopts", ini)
-    assert addopts_only.returncode == 0, addopts_only.stdout + addopts_only.stderr
+    assert addopts_only.returncode == 4, addopts_only.stdout + addopts_only.stderr
     assert "Unknown config option: bogus_key_xyz" in addopts_only.stdout + addopts_only.stderr, (
-        "the fixture did not reproduce the ignored unknown key")
+        "the fixture did not reproduce the unknown key")
 
     from_cli = _run_pytest(tmp_path / "cli", ini, "test_ok.py", _TRIVIAL_TEST,
                            "--strict-config")
@@ -209,12 +211,12 @@ def test_unknown_ini_key_fails_only_from_the_command_line(tmp_path):
     assert "Unknown config option: bogus_key_xyz" in from_cli.stdout + from_cli.stderr
 
 
-def test_unregistered_marker_fails_only_from_the_command_line(tmp_path):
-    """The same ordering defect applies to marker strictness (exit 2, not 0)."""
+def test_unregistered_marker_fails_from_addopts_and_cli(tmp_path):
+    """Marker strictness fails from either source (exit 2, not 0)."""
     ini = '[tool.pytest.ini_options]\naddopts = "-q --strict-markers"\n'
     addopts_only = _run_pytest(tmp_path / "addopts", ini, "test_ok.py", _MARKED_TEST)
-    assert addopts_only.returncode == 0, addopts_only.stdout + addopts_only.stderr
-    assert "PytestUnknownMarkWarning" in addopts_only.stdout + addopts_only.stderr
+    assert addopts_only.returncode == 2, addopts_only.stdout + addopts_only.stderr
+    assert "not found in `markers` configuration option" in addopts_only.stdout + addopts_only.stderr
 
     from_cli = _run_pytest(tmp_path / "cli", ini, "test_ok.py", _MARKED_TEST,
                            "--strict-markers")
@@ -240,11 +242,11 @@ def test_ci_runs_the_suite_with_the_strict_flags():
     command = suite_commands[0]
     assert re.search(r"--timeout=\d+", command), command
     assert "--strict-config" in command, (
-        "CI no longer passes --strict-config; an unknown ini option would pass "
-        f"silently (pytest 9 ignores it through addopts): {command}")
+        "CI no longer passes --strict-config; an unknown ini option would stop "
+        f"being a gate: {command}")
     assert "--strict-markers" in command, (
-        "CI no longer passes --strict-markers; an unregistered marker would pass "
-        f"silently (pytest 9 ignores it through addopts): {command}")
+        "CI no longer passes --strict-markers; an unregistered marker would stop "
+        f"being a gate: {command}")
 
 
 def test_addopts_is_exactly_the_approved_allowlist():

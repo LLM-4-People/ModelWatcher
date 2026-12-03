@@ -1,12 +1,10 @@
 [tool.pytest.ini_options]
 testpaths = ["scripts/tests"]
-# --strict-config/--strict-markers are deliberately NOT here: pytest 9 resolves
-# ini overrides before it appends addopts, so a flag that arrives through
-# addopts never reaches the ini it is supposed to validate (an unknown option
-# or marker stays a warning, exit 0). They take effect only on the command
-# line, so the real gate is the CI invocation in .github/workflows/ci.yml
-# (`--timeout=60 --strict-config --strict-markers`); test_pytest_config.py
-# fails if that line drops them.
+# --strict-config/--strict-markers stay out of addopts: the one reviewed
+# command that runs the suite owns them (see .github/workflows/ci.yml), and
+# addopts is pinned to the approved quiet flag so it can never silently shrink
+# or reshape a run. Since pytest 9.1 the flags are effective from either
+# source; test_pytest_config.py proves both spellings and the CI invocation.
 addopts = "-q"
 timeout = 600
 markers = [

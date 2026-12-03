@@ -5,7 +5,7 @@ fastapi>=0.165.0,<1
 # Imported directly by backend/schemas.py for the request-body models; FastAPI
 # only guarantees it transitively, so declare the contract we rely on.
 pydantic>=2.14.4,<3
-uvicorn[standard]>=0.54.0,<1
+uvicorn[standard]>=0.55.0,<1
 # Imported directly by backend/main.py (middleware, static files) and
 # backend/routes.py (Response). FastAPI pins it, so keep the range compatible
 # rather than exact; the direct import is what we declare here.
