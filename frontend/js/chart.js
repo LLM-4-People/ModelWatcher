@@ -766,6 +766,9 @@ export function switchCardView(view) {
     chart._view = view;
     chart.data.labels = buckets.map(b => b.timestamp);
     chart.data.datasets = _buildDatasets(buckets, false, view);
+    // Only this branch rebuilt the series, so only this branch owns the name.
+    // A chart skipped above for lack of view data keeps the name it still plots.
+    _nameCanvas(chart.canvas, buckets, false, view);
     const range = _dataRange(buckets, view);
     chart.options.scales.x.min = range.min;
     chart.options.scales.x.max = range.max;

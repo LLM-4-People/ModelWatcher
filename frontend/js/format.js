@@ -240,8 +240,9 @@ export function tierScaleHTML(tipKey) {
     if (metric === 'effective_itl_tail_ratio') return `${v}×`;
     if (metric === 'chunk_token_ratio') return `${v}×`;
     if (metric === 'burst_arrival_pct') return `${v}%`;
-    if (metric === 'total_latency_ms') return v >= 1000 ? `${v / 1000}s` : `${v}ms`;
-    if (metric === 'ttft') return v >= 1000 ? `${v / 1000}s` : `${v}ms`;
+    // Thresholds print through the latency formatter, never a raw v / 1000:
+    // the legend and the tile must spell "1.00s" the same way.
+    if (metric === 'total_latency_ms' || metric === 'ttft') return fmtLatency(v);
     return `${v}ms`;
   };
   for (let i = 0; i < tiers.length && i < ts.length; i++) {
@@ -392,14 +393,38 @@ export function fmtContext(n) {
   return String(n);
 }
 
+// Prices arrive as USD per 1M tokens and may be any finite value >= 0, so the
+// formatter must stay monotonic: a sub-$1 price never prints as "$1", and a
+// nonzero price never prints as zero. Values at or above $1 keep the familiar
+// two-decimal/integer shape; below $1 four significant digits are shown (at
+// least two decimal places), and a value that would round up to the next unit
+// is pinned just below it, mirroring displayValue's unit-boundary rule.
+function _trimPriceFraction(text) {
+  const [whole, fraction = ''] = text.split('.');
+  if (!fraction) return whole;
+  const trimmed = fraction.replace(/0+$/, '');
+  return `${whole}.${trimmed.length >= 2 ? trimmed : trimmed.padEnd(2, '0')}`;
+}
+
 export function fmtPrice(dollars) {
   if (dollars == null) return '--';
-  if (dollars === 0) return '$0';
-  if (dollars >= 100) return '$' + Math.round(dollars);
-  if (dollars >= 1) return '$' + dollars.toFixed(2);
-  if (dollars >= 0.01) return '$' + dollars.toFixed(2);
-  if (dollars >= 0.001) return '$' + dollars.toFixed(3);
-  return '$' + dollars.toFixed(4);
+  const n = Number(dollars);
+  if (!Number.isFinite(n) || n < 0) return '--';
+  if (n === 0) return '$0';
+  if (n >= 100) return '$' + Math.round(n);
+  if (n >= 1) return '$' + n.toFixed(2);
+  const decimals = 3 - Math.floor(Math.log10(n));
+  let text;
+  if (decimals > 100) {
+    // toFixed caps at 100 decimals. Assemble the same four significant digits
+    // in plain decimal so a tiny real price still never becomes "$0".
+    const [mantissa, power] = n.toExponential(3).split('e');
+    text = '0.' + '0'.repeat(-Number(power) - 1) + mantissa.replace('.', '');
+  } else {
+    text = n.toFixed(decimals);
+    if (Number(text) >= 1) text = (1 - 10 ** -decimals).toFixed(decimals);
+  }
+  return '$' + _trimPriceFraction(text);
 }
 
 export function fmtPricePair(inputPrice, outputPrice) {
@@ -452,11 +477,15 @@ function fmtTpsPlain(val) {
 // The ms display rule (one decimal at or above 1 ms, three below it) is applied
 // by displayValue, which also owns the 999.96 -> 999.9 unit-boundary clamp.
 // From 1ms up, the printed text and the tier colour therefore read one number.
-function _fmtMsNumber(v) {
+export function _fmtMsNumber(v) {
   if (!Number.isFinite(v) || v < 0) return '--';
   if (v === 0) return '0';
   if (v >= 1) {
-    const rounded = Math.round(v * 10) / 10;
+    const scaled = v * 10;
+    // A finite value can still overflow the one-decimal scaling; print the
+    // same placeholder as a non-finite input instead of "Infinity".
+    if (!Number.isFinite(scaled)) return '--';
+    const rounded = Math.round(scaled) / 10;
     return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
   }
   if (v < 0.001) return '<0.001';
@@ -470,13 +499,17 @@ function _fmtMsNumber(v) {
 // (OK), so the reader saw a 5000 ms (Bad) number in the OK colour. Four
 // decimals round-trip displayValue's 0.1 ms resolution; trailing zeros are
 // trimmed but at least two decimals stay, so whole seconds still read "5.00".
-function _fmtSeconds(seconds) {
-  const trimmed = seconds.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+// `maxDecimals` lets a compact surface (chart axes) cap the printed
+// resolution: an axis tick is a scale mark, not a measurement, and 4-decimal
+// ticks ("1.0598s") read as noise beside a two-decimal tile.
+export function _fmtSeconds(seconds, maxDecimals = 4) {
+  const fixed = seconds.toFixed(maxDecimals);
+  const trimmed = fixed.replace(/0+$/, '').replace(/\.$/, '');
   const decimals = trimmed.includes('.') ? trimmed.split('.')[1].length : 0;
   return decimals >= 2 ? trimmed : seconds.toFixed(2);
 }
 
-function _fmtMs(ms) {
+export function _fmtMs(ms) {
   if (ms == null) return { n: '--', unit: '' };
   const v = displayValue('ttft', ms);
   if (v < 1000) return { n: _fmtMsNumber(v), unit: 'ms' };
@@ -506,7 +539,9 @@ export function fmtMsCompact(v, dec = 1) {
 export function fmtMsCompactPlain(v, dec = 1) {
   if (v == null) return '--';
   const shown = displayValue('raw_p99_itl_ms', v, dec);
-  return shown >= 1000 ? _fmtSeconds(shown / 1000) + 's' : _fmtMsNumber(shown) + 'ms';
+  return shown >= 1000
+    ? _fmtSeconds(shown / 1000, Math.max(2, dec)) + 's'
+    : _fmtMsNumber(shown) + 'ms';
 }
 
 export function fmtUptime(pct) {
@@ -524,15 +559,27 @@ export function fmtTail(val) {
   return `${displayValue('effective_itl_tail_ratio', val).toFixed(1)}<span class="text-xs font-normal text-text-faint">\u00d7</span>`;
 }
 
+function _tsMillis(ts) {
+  if (ts == null) return NaN;
+  const ms = ts instanceof Date ? ts.getTime() : new Date(ts).getTime();
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
 export function timeAgo(ts) {
-  if (!ts) return 'never';
-  const diff = (Date.now() - new Date(ts).getTime()) / 1000;
+  // One parse, one invalid answer. `new Date('not-a-date').getTime()` is NaN,
+  // and the old code fed that straight into fmtSeconds, printing
+  // "NaNmo ago"; a future clock produced "0s ago".
+  const ms = _tsMillis(ts);
+  if (!Number.isFinite(ms)) return 'never';
+  const diff = (Date.now() - ms) / 1000;
+  if (diff <= 0) return 'just now';
   return `${fmtSeconds(diff)} ago`;
 }
 
 export function fmtSince(ts) {
-  if (!ts) return '';
-  const diff = (Date.now() - new Date(ts).getTime()) / 1000;
+  const ms = _tsMillis(ts);
+  if (!Number.isFinite(ms)) return '';
+  const diff = (Date.now() - ms) / 1000;
   if (diff <= 0) return '';
   return fmtSeconds(diff);
 }
@@ -658,6 +705,31 @@ const EMPTY_CHART_TEXT = {
   failed: 'Could not load this chart',
 };
 
+// Where the surface changes what a sentence means. The card sits outside the
+// detail view, so "recorded history is in the detail view" points somewhere to
+// go. The modal *is* that view, so the same sentence names a place the reader
+// is already looking at; it points at the History table below the chart instead.
+//
+// The modal also plots two series families from two endpoints. Its empty
+// sentence therefore names the active view, which is the renderer's own state:
+// once a window is empty, the payload cannot say which family has no rows.
+const EMPTY_CHART_SURFACE_TEXT = {
+  modal: {
+    archivedRows: {
+      benchmark: 'No benchmark data to plot for this archived model \u2014 see History below',
+      health: 'No health-check data to plot for this archived model \u2014 see History below',
+    },
+  },
+};
+
+function _surfaceChartText(facts, kind) {
+  const entry = EMPTY_CHART_SURFACE_TEXT[facts.surface]?.[kind];
+  if (!entry) return '';
+  if (typeof entry === 'string') return entry;
+  // Every non-health view (speed, consistency, scores) plots benchmark buckets.
+  return entry[facts.view === 'health' ? 'health' : 'benchmark'] || '';
+}
+
 function _emptyChartKind({ failed = false, archived = false, hasData = false, windowEmpty = false, tooFew = false } = {}) {
   if (failed) return 'failed';
   if (archived) return hasData ? 'archivedRows' : 'archivedNoRows';
@@ -672,7 +744,8 @@ function _emptyChartKind({ failed = false, archived = false, hasData = false, wi
 }
 
 export function emptyChartText(facts = {}) {
-  return EMPTY_CHART_TEXT[_emptyChartKind(facts)];
+  const kind = _emptyChartKind(facts);
+  return _surfaceChartText(facts, kind) || EMPTY_CHART_TEXT[kind];
 }
 
 // The placeholder's data-state is the explicit contract between a caller that
@@ -715,7 +788,7 @@ export function metricCellHTML({ label, tipKey, colorVar, valueCls, valueHTML, i
   const wrapperCls = wrapperOverride || _baseWrapperCls;
   const valSizeCls = 'text-base';
   const labelSpacing = 'mb-0.5';
-  const labelCls = `text-[10px] uppercase tracking-wider ${labelSpacing} tip-label`;
+  const labelCls = `text-[10px] font-medium uppercase tracking-wider ${labelSpacing} tip-label`;
   // The inline color is a var with no JS copy of the value: tokens.css is the
   // only owner, and a fallback here would be a second, silently stale palette.
   const colorStyle = colorVar ? `style="color:var(--chart-label-cc-${colorVar})"` : '';

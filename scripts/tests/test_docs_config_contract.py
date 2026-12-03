@@ -324,7 +324,12 @@ providers:
 # real True as the one-shot reset directive. The stripper must recognise the
 # same vocabulary, otherwise `reset_epoch: True` (the spelling a YAML dump of a
 # Python True emits) survives the rewrite and fires on every later reload.
-RESET_EPOCH_TRUE_SPELLINGS = ("true", "True", "TRUE", "yes", "Yes", "on", "On")
+RESET_EPOCH_TRUE_SPELLINGS = (
+    "true", "True", "TRUE", "yes", "Yes", "on", "On",
+    # YAML's explicit boolean tag: PyYAML resolves it to a real True, so
+    # the stripper must remove it too.
+    "!!bool true", "!!bool True",
+)
 RESET_EPOCH_FALSE_SPELLINGS = ("false", "False", "no", "Off")
 
 
@@ -820,3 +825,42 @@ def test_max_range_is_documented_and_shipped_in_the_template():
     section = CONFIGURATION.read_text(encoding="utf-8").split("### `time_ranges`", 1)[1].split("#### Eligible ranges", 1)[0]
     assert '"max"' in section
     assert "at most one" in section
+
+
+def test_reset_epoch_flow_style_is_rewritten_in_place(tmp_path, monkeypatch):
+    """A flow mapping is a scalar span, not a documented permanent caveat.
+
+    A flow-style directive applies (the loader sees a real boolean) and the
+    node-marked rewriter flips the value's own columns, so the next reload
+    sees ``false`` instead of firing the reset again.
+    """
+    import backend.config as cfg
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    override = tmp_path / "models-flow.yaml"
+    override.write_text(
+        "providers:\n"
+        '  - name: "Flow"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - {id: "flow", reset_epoch: true}\n',
+        encoding="utf-8",
+    )
+
+    fixture_models = os.environ["MW_MODELS_YAML"]
+    fixture_config_dir = cfg.CONFIG_DIR
+    monkeypatch.setattr(cfg, "CONFIG_DIR", config_dir)
+    monkeypatch.setenv("MW_MODELS_YAML", str(override))
+    try:
+        assert cfg.reload_config()["reset_keys"] == {"Flow::flow"}
+        cfg._strip_reset_epoch_from_yaml()
+        remaining = override.read_text(encoding="utf-8")
+        assert '      - {id: "flow", reset_epoch: false}\n' in remaining, remaining
+        assert cfg.reload_config()["reset_keys"] == set(), (
+            "the rewritten flow mapping still forces a retest"
+        )
+    finally:
+        cfg.CONFIG_DIR = fixture_config_dir
+        os.environ["MW_MODELS_YAML"] = fixture_models
+        cfg.reload_config()

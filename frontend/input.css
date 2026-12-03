@@ -90,7 +90,7 @@ html.theme-transitioning *::after {
   --color-danger-700: var(--color-danger-700);
   --color-teal-400: var(--color-teal-400);
   --color-teal-500: var(--color-teal-500);
-  --color-base: var(--color-base);
+  --color-page: var(--color-page);
   --color-raised: var(--color-raised);
   --color-overlay: var(--color-overlay);
   --color-panel-bg: var(--color-panel-bg);

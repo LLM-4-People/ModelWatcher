@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Mirror the current `main` tree onto the public GitHub branch.
 #
-# The public branch is an orphan history (the old commits contain secrets that
-# GitHub push protection rejects), so it is rebuilt from `main`'s tree on every
-# sync. Updating files is not enough: a file deleted on `main` must be deleted
+# The public branch is a mirror lineage, not `main`'s full history (the later
+# commits contain secrets that GitHub push protection rejects), so its tree is
+# rebuilt from `main` on every sync and committed on the previous public tip.
+# Updating files is not enough: a file deleted on `main` must be deleted
 # from the public tree too, or CI there runs a test that no longer exists (that
 # is exactly how the retired frontend contract test kept failing on GitHub).
 #
@@ -29,6 +30,13 @@
 # Environment: MAIN_REF (default main), GITHUB_REMOTE (default github),
 # GITHUB_BRANCH (default main).
 set -euo pipefail
+
+# The one URL/authority renderer: `git fetch`/`git push` echo the whole remote
+# (including userinfo or a query token) when they fail, so both go through its
+# git_logged() wrapper rather than printing git's raw stderr.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../deploy/url_scrub.sh
+. "$SCRIPT_DIR/../deploy/url_scrub.sh"
 
 MAIN_REF="${MAIN_REF:-main}"
 GITHUB_REMOTE="${GITHUB_REMOTE:-github}"
@@ -94,7 +102,7 @@ if ! git var GIT_AUTHOR_IDENT >/dev/null 2>&1 || ! git var GIT_COMMITTER_IDENT >
   exit 1
 fi
 
-git fetch --quiet "$GITHUB_REMOTE" "$GITHUB_BRANCH"
+git_logged fetch --quiet "$GITHUB_REMOTE" "$GITHUB_BRANCH"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/mw-gh-sync.XXXXXX")"
 cleanup() { git worktree remove --force "$TMP" >/dev/null 2>&1 || true; }
@@ -137,6 +145,6 @@ if [[ "$tip_before" == "$tip_after" ]]; then
   echo "sync_github_tree: $GITHUB_REMOTE/$GITHUB_BRANCH already up to date at $(git -C "$TMP" rev-parse --short HEAD)"
   exit 0
 fi
-git -C "$TMP" push --quiet "$GITHUB_REMOTE" "HEAD:$GITHUB_BRANCH"
+git_logged -C "$TMP" push --quiet "$GITHUB_REMOTE" "HEAD:$GITHUB_BRANCH"
 echo "sync_github_tree: pushed $(git -C "$TMP" rev-parse --short HEAD) to $GITHUB_REMOTE/$GITHUB_BRANCH"
 

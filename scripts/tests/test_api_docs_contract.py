@@ -233,6 +233,26 @@ def test_push_400_causes_are_published_and_documented(fresh_db, monkeypatch):
     assert not missing, f"docs/API.md does not document these causes: {missing}"
 
 
+def test_every_push_write_refusal_is_documented():
+    """Each push writer's 500 has its own message; the reference names all three.
+
+    The preferences route's refusal was absent from ``docs/API.md`` while its
+    OpenAPI description already declared it, so a reader of the reference could
+    not know a prefs write can 500. Pin the message owners into their sections.
+    """
+    from backend import push_routes
+
+    documented = {
+        "### POST /api/push/subscribe": push_routes.ERR_SAVE_SUB_FAILED,
+        "### DELETE /api/push/subscribe": push_routes.ERR_REMOVE_SUB_FAILED,
+        "### PUT /api/push/preferences": push_routes.ERR_UPDATE_PREFS_FAILED,
+    }
+    for heading, message in documented.items():
+        section = " ".join(_section(heading).split())
+        assert message in section, f"{heading} does not document {message!r}"
+        assert "`500`" in section or "500" in section, heading
+
+
 def test_push_cause_contract_has_a_negative_control():
     from backend.push_routes import PUSH_REQUEST_ERRORS
 

@@ -17,9 +17,21 @@ import pytest
 from _config_helpers import loaded_config as _loaded_config  # noqa: F401 - pytest fixture
 
 from backend import db, migrations
+from backend import state as st
 from backend.config import reload_config
 from backend.metrics import ensure_model, make_cache_entry
 from backend.state import model_cache
+
+
+def _enable_deletion(monkeypatch):
+    """Opt this module's mechanism tests into the pre-round-12 deletions.
+
+    They pin the prune/purge transactions themselves; the shipped defaults
+    (archive and registry omission keep every row) are covered by
+    ``test_retention_policy.py``.
+    """
+    monkeypatch.setattr(st.c, "auto_archive_prune_failures", True)
+    monkeypatch.setattr(st.c, "purge_removed_models", True)
 
 
 def _state_kwargs(status="online", total_tests=1, total_success=1):
@@ -424,6 +436,10 @@ class _StreamOnlyCursor:
 
 
 class _StreamOnlyConnection:
+    # ``_cold_rows()`` treats a connection already inside a transaction as
+    # caller-owned; this fake is not, so the bridge takes its own snapshot.
+    in_transaction = False
+
     def __init__(self, conn):
         self._conn = conn
 
@@ -842,6 +858,7 @@ def test_failed_commit_rolls_back_and_a_retried_batch_does_not_duplicate(fresh_d
 
 def test_delete_removed_entries_failure_rolls_back_every_table(fresh_db, monkeypatch):
     """A failing second DELETE used to leave both models deleted for readers."""
+    _enable_deletion(monkeypatch)
     db.insert_result("Gone::a", _record(1000.0))
     db.insert_result("Gone::b", _record(1001.0))
     db.upsert_model_state("Gone::a", _state_kwargs())
@@ -864,6 +881,8 @@ def test_delete_removed_entries_failure_rolls_back_every_table(fresh_db, monkeyp
 
 def test_delete_old_results_failure_keeps_retained_rows(fresh_db, monkeypatch):
     """The DELETE ran before the first_ts_epoch UPDATE failed; rollback must undo it."""
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     db.insert_result("P::m", _record(1000.0))
     # The start repair runs only for a model whose stored start the purge could
     # have deleted (below the cutoff): that is the UPDATE this test makes fail.
@@ -916,6 +935,7 @@ def test_set_archived_failure_archives_nothing(fresh_db, monkeypatch):
 
 def test_prune_failure_rolls_back_the_archive_flag(fresh_db, monkeypatch):
     """The trailing DELETE and the flag share one transaction."""
+    _enable_deletion(monkeypatch)
     db.insert_result("P::m", _record(1000.0, available=True, success=True))
     db.insert_result("P::m", _record(2000.0, available=False, success=False))
     db.upsert_model_state("P::m", _state_kwargs())
@@ -949,6 +969,7 @@ def test_archive_flushes_buffered_rows_before_pruning(fresh_db, monkeypatch):
     from backend import scheduler
     from backend import state as st
 
+    _enable_deletion(monkeypatch)
     key = "P::m"
     st.model_registry.append({"id": key, "provider": "P", "model_id": "m", "name": "m"})
     st._archived_model_keys.pop(key, None)
@@ -1011,6 +1032,7 @@ def test_manual_archive_holds_the_batcher_barrier(fresh_db, monkeypatch):
     from backend import state as st
 
     reload_config()
+    _enable_deletion(monkeypatch)
     key = "Manual::archive"
     now = time.time()
     db.insert_result(key, _record(now - 10))
@@ -1104,6 +1126,7 @@ def test_failed_archive_persist_leaves_history_and_flag_untouched(fresh_db, monk
     reload_config()
     from backend import state as st
 
+    _enable_deletion(monkeypatch)
     monkeypatch.setattr(st, "_archived_model_keys", {})
     key = "P::archive-atomic"
     now = time.time()
@@ -1147,6 +1170,7 @@ def test_archive_reservation_blocks_dispatch_until_the_prune_finishes(fresh_db, 
     from backend import state as st
 
     reload_config()
+    _enable_deletion(monkeypatch)
     key = "P::reserve"
     now = time.time()
     db.insert_result(key, _record(now - 10))
@@ -1219,6 +1243,7 @@ def test_cancelled_archive_drains_the_worker_and_publishes_before_raising(fresh_
     reload_config()
     from backend import state as st
 
+    _enable_deletion(monkeypatch)
     monkeypatch.setattr(st, "_archived_model_keys", {})
     key = "P::cancel-archive"
     now = time.time()
@@ -1355,6 +1380,7 @@ def test_running_test_defers_the_archive_and_survives_the_barrier(fresh_db, monk
     from backend import state as st
 
     reload_config()
+    _enable_deletion(monkeypatch)
     busy, steady = "P::busy", "P::steady"
     now = time.time()
     for key in (busy, steady):
@@ -1524,9 +1550,10 @@ def test_recent_history_row_shape_satisfies_every_consumer(fresh_db):
     assert health["error"] == "HTTP 500"
 
 
-def test_pruned_last_test_is_reloaded_in_full(fresh_db):
+def test_pruned_last_test_is_reloaded_in_full(fresh_db, monkeypatch):
     """last_test must keep its full field set after the trimmed history prune."""
     reload_config()
+    _enable_deletion(monkeypatch)
     now = time.time()
     db.insert_result("P::prune", _record(
         now - 20, available=True, success=True, critical_metrics=["tps"],
@@ -1598,6 +1625,8 @@ def test_failed_write_compensation_preserves_a_concurrent_retention_update(
     """
     monkeypatch.setattr(db, "write_batcher", None)
     reload_config()
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     now = time.time()
     key = "P::compensation"
     model_cache.pop(key, None)
@@ -1628,6 +1657,7 @@ def test_failed_write_compensation_preserves_a_concurrent_retention_update(
         return False
 
     monkeypatch.setattr(db, "_persist_record", gated_failed_persist)
+    adopted_history = db.load_all_recent_history()[key]
 
     async def scenario():
         task = asyncio.ensure_future(db.record_result_async(
@@ -1656,7 +1686,8 @@ def test_failed_write_compensation_preserves_a_concurrent_retention_update(
         assert (entry["total_tests"], entry["total_success"]) == (8, 8)
         assert entry["status"] == "online"
         assert entry["_write_seq"] == 0
-        assert entry["recent_history"] == history, "the appended record survived the rollback"
+        assert entry["recent_history"] == adopted_history, \
+            "the appended record survived the rollback"
         assert entry["first_ts_epoch"] == pytest.approx(
             db.get_all_model_states()[key]["first_ts_epoch"]
         )
@@ -1760,6 +1791,16 @@ def test_recreated_cache_entry_adopts_the_durable_state(fresh_db, monkeypatch):
     try:
         persisted = db.get_persisted_state(key)
         assert persisted["write_seq"] == 100
+        # Prior measurements inside the uptime/recent-history window. The
+        # re-added entry must adopt them, or its first write computes uptime
+        # from the single new row and persists 100%.
+        for index, available in enumerate((True, True, False, True)):
+            db.insert_result(
+                key,
+                _record(now - 1800 + index * 300, available=available,
+                        success=available),
+            )
+        db.commit()
         model_cache[key] = make_cache_entry()  # re-created: no _write_seq
         # A clean health success cannot clear benchmark-owned degradation, so the
         # seeded previous status is what keeps the model degraded and grounded.
@@ -1772,7 +1813,7 @@ def test_recreated_cache_entry_adopts_the_durable_state(fresh_db, monkeypatch):
         try:
             stored = conn.execute(
                 "SELECT status, degraded_source, degraded_since, total_tests, "
-                "total_success, write_seq, first_ts_epoch "
+                "total_success, write_seq, first_ts_epoch, uptime_pct "
                 "FROM model_state WHERE model_key = ?", (key,),
             ).fetchone()
             rows = conn.execute(
@@ -1780,7 +1821,7 @@ def test_recreated_cache_entry_adopts_the_durable_state(fresh_db, monkeypatch):
             ).fetchone()[0]
         finally:
             conn.close()
-        assert rows == 1
+        assert rows == 5
         assert model_cache[key]["_write_seq"] == 101
         assert stored[5] == 101, "the state update was rejected by the ordering guard"
         assert stored[0] == model_cache[key]["status"] == "degraded"
@@ -1790,6 +1831,23 @@ def test_recreated_cache_entry_adopts_the_durable_state(fresh_db, monkeypatch):
             model_cache[key]["total_tests"], model_cache[key]["total_success"],
         ) == (101, 101), "lifetime counters shrank to the recreated entry's count"
         assert stored[6] == pytest.approx(now - 10 * 86400, abs=2)
+        # Four of the five in-window checks were reachable (3 prior + the new
+        # health success); the adopted history is what makes this the SQL
+        # window rate instead of a one-record 100%.
+        assert stored[7] == 80.0, "adoption lost the re-added model's prior checks"
+        assert len(model_cache[key]["recent_history"]) == 5
+
+        # A restart-equivalent reconcile reads the same window back from SQL.
+        model_cache.pop(key, None)
+        db.reconcile_model_state()
+        conn = sqlite3.connect(str(fresh_db._db_path))
+        try:
+            reconciled = conn.execute(
+                "SELECT uptime_pct FROM model_state WHERE model_key = ?", (key,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert reconciled == 80.0, "a restart disagrees with the adopted uptime"
 
         # A genuinely new model has no durable row: it starts at 0, the read
         # returns nothing, and the first write lands normally.
@@ -2078,6 +2136,8 @@ def test_lifetime_counters_survive_retention_and_reconcile(fresh_db, monkeypatch
     """
     monkeypatch.setattr(db, "write_batcher", None)
     reload_config()
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     key = "Lifetime::counters"
     model_cache.pop(key, None)
     model_cache[key] = make_cache_entry()
@@ -2126,6 +2186,8 @@ def test_restart_after_a_full_purge_keeps_lifetime_counters(fresh_db, monkeypatc
     """
     monkeypatch.setattr(db, "write_batcher", None)
     reload_config()
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     key = "Lifetime::full-purge"
     model_cache.pop(key, None)
     model_cache[key] = make_cache_entry()
@@ -2463,16 +2525,13 @@ def test_cleanup_scan_uses_a_set_difference_and_stays_linear(fresh_db):
     statements: list[str] = []
     conn.set_trace_callback(statements.append)
     try:
-        started = time.monotonic()
         removed = fresh_db.delete_removed_entries({f"P::m{i}" for i in range(50)}, {"P"})
-        elapsed = time.monotonic() - started
     finally:
         conn.set_trace_callback(None)
 
     assert removed["results"] == 0
     assert not any("NOT IN" in sql and "test_results" in sql for sql in statements), \
         "the cleanup scan still evaluates a per-row parameter list"
-    assert elapsed < 5.0, f"cleanup of 100k rows took {elapsed:.2f}s"
 
 
 # ── degraded_since is durable ──────────────────────────────────────────────
@@ -2538,6 +2597,7 @@ def test_prune_keeps_the_recomputed_degraded_since_in_the_cache(fresh_db, monkey
     degraded_since unconditionally, so cache and model_state disagreed.
     """
     reload_config()
+    _enable_deletion(monkeypatch)
     monkeypatch.setattr(db, "write_batcher", None)
     key = "Prune::degraded-since"
     now = time.time()
@@ -2731,6 +2791,8 @@ def test_retention_reconciles_the_cached_start_and_range_memos(fresh_db, monkeyp
 
     reload_config()
     monkeypatch.setattr(db, "write_batcher", None)
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     key = "Retention::start"
     now = time.time()
     old_ts, recent_ts = now - 10 * 86400, now - 3600
@@ -2891,7 +2953,7 @@ def test_seq_zero_durable_row_is_still_adopted(fresh_db, monkeypatch):
 # ── NULL-safe archived retention ────────────────────────────────────────────
 
 
-def test_null_archived_key_cannot_disable_all_retention(fresh_db):
+def test_null_archived_key_cannot_disable_all_retention(fresh_db, monkeypatch):
     """``NOT IN`` is NULL-sensitive: one NULL archived key nulls the predicate.
 
     A ``model_state`` row with ``model_key IS NULL`` and ``archived = 1`` (a
@@ -2906,6 +2968,8 @@ def test_null_archived_key_cannot_disable_all_retention(fresh_db):
     from backend import db_probe
 
     reload_config()
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     now = time.time()
     live, archived = "Retention::live", "Retention::archived"
     day = 86400.0

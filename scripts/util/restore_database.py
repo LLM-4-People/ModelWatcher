@@ -7,8 +7,9 @@ file is a restored backup. The documented restore procedure is therefore:
 stop the service, **remove ``metrics.db-wal``/``metrics.db-shm`` first**, then
 put the backup in place. This tool performs the "remove the pair" half safely:
 
-* it never deletes or opens the main database file (opening it would replay the
-  pair this tool exists to remove);
+* it never opens the main file with SQLite (opening it would replay the pair
+  this tool exists to remove) and never writes or deletes it; its only access to
+  the main file is one raw read-only header check;
 * it refuses while another process holds the database or its pair open;
 * it refuses a symlinked or non-regular pair entry (a link could point at a
   file outside the data directory);
@@ -147,9 +148,10 @@ def _identity(path: Path) -> tuple[int, int] | None:
 
 def _remove(main: Path, *, dry_run: bool, assume_yes: bool) -> int:
     if main.is_symlink():
-        # A symlinked main path is allowed only when it resolves to a file; the
-        # pair is created next to the *name*, so a swapped target would be a
-        # different database. Refuse rather than guess.
+        # A symlinked main path points at a different name than the one the
+        # pair is created beside, so a swapped target would be a different
+        # database. Refuse it (as with every pair entry); only the one raw
+        # read-only header check below touches the main path.
         return _fail(f"{main} is a symbolic link; point at the real database file")
     if not main.exists():
         return _fail(f"{main} does not exist")
@@ -162,7 +164,10 @@ def _remove(main: Path, *, dry_run: bool, assume_yes: bool) -> int:
         return _fail("; ".join(problems))
 
     print(f"Restore helper for {main}")
-    print(f"  main: {_display_size(main.stat().st_size)} (never touched by this tool)")
+    print(
+        f"  main: {_display_size(main.stat().st_size)} "
+        "(one raw read-only header check; never opened as a database, written, or deleted)"
+    )
     if not existing:
         print("  no -wal/-shm pair present; the database is already safe to restore")
         return 0

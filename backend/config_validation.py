@@ -49,11 +49,15 @@ _MAX_DURATION_SECONDS = _MAX_DAYS * 86_400
 # is stored, bound, or compared somewhere; the default upper bound keeps an
 # absurd value from reaching a SQLite bind or an integer conversion.
 _MAX_SQLITE_INT = 2**63 - 1
-# Characters that cannot appear in a path or a provider name: control,
-# format (zero-width/bidi), and line/paragraph separators. ``str.isprintable``
-# and ``isspace`` do not cover the format characters, so both grammars read
-# this one set.
-_TEXT_CONTROL_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
+# Characters that cannot appear in a path, provider name, URL, or identifier:
+# control, format (zero-width/bidi), lone surrogates (``Cs`` - valid in a Python
+# str, never in UTF-8, so SQLite and orjson reject them after the document was
+# accepted), and line/paragraph separators. ``str.isprintable`` and ``isspace``
+# do not cover the format characters, so every grammar reads this one set.
+# ``security.UNSAFE_TEXT_CATEGORIES`` is the matching runtime rule; the two
+# cannot import each other at load time (this module stays backend-free for the
+# preflight), so both are pinned by the same tests.
+_TEXT_CONTROL_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 
 # time_ranges default slots: slot name in c.time_range_defaults -> YAML flag.
 # Each flag is optional on an entry but exactly one entry must set it, so every
@@ -105,12 +109,23 @@ COLOR_METRIC_KEYS = (
     "chunk_token_ratio", "burst_arrival_pct", "chunk_token_cv",
 )
 
+# The one tier palette. Each entry is a complete class-name key in
+# ``frontend/js/format.js`` ``TIER_KEYS`` (the contract test keeps the two sets
+# equal); a colour outside it renders no tier styling at all, so it is a
+# document error instead of a silently grey dashboard.
+TIER_COLORS = (
+    "accent-400", "success-400", "warn-400", "danger-400", "danger-700",
+    "teal-400",
+)
+
 # Metadata keys models.build_model_registry() copies into a registry entry
 # (models._META_KEYS is this set intersected with MODEL_INFO_FIELDS; the
 # test_model_metadata_vocabulary_is_one_set contract keeps them equal).
-# db.batch_sync_registry() then persists them with COALESCE over metadata
-# fetched from provider APIs/HuggingFace, so a wrong type here becomes a
-# published capability or price rather than a config error.
+# db.batch_sync_registry() deliberately does NOT persist them: the declaration
+# is the sole authority for a configured fact, overlaid at the published
+# projection by models.registry_metadata_overrides()/stats, while model_info
+# keeps observations only. A wrong type here is therefore a config error at
+# load, never a silently published capability or price.
 MODEL_METADATA_KEYS = (
     "context_window", "output_context", "supports_cache", "supports_vision",
     "supports_tools", "supports_structured_output", "input_price",
@@ -152,13 +167,15 @@ APP_KEYS: dict[str, KeySpec] = {
         "write_batch_max_pending",
         "raw_detail_window_seconds", "cold_chunk_period_seconds",
         "cold_fold_max_rows", "cold_fold_batch_chunks", "cold_codec",
-        "cold_codec_level", "cold_cache_mb",
+        "cold_codec_level", "cold_cache_mb", "purge_removed_models",
     )),
     "stalls": KeySpec((
         "visible_threshold_ms", "hiccup_threshold_ms", "hiccup_multiplier",
         "batching_log_threshold",
     )),
-    "auto_archive": KeySpec(("enabled", "offline_duration", "recheck_interval")),
+    "auto_archive": KeySpec((
+        "enabled", "offline_duration", "recheck_interval", "prune_failures",
+    )),
     "websocket": KeySpec((
         "allowed_origins", "send_timeout_seconds", "max_connections",
         "max_connections_per_ip",
@@ -290,6 +307,38 @@ def _validate_string(path: str, value, *, allow_empty: bool = False, prefix: str
         raise ValueError(f"{prefix} {path} must be a string")
     if not allow_empty and not value.strip():
         raise ValueError(f"{prefix} {path} must not be empty")
+    # A lone surrogate survives YAML and every Python string operation but no
+    # UTF-8 encoder, so accepting one defers the failure to SQLite, orjson, or
+    # the HTTP response - after the document is live. Newlines stay allowed
+    # here because the prompt suffix is deliberately multi-line.
+    if any(unicodedata.category(ch) == "Cs" for ch in value):
+        raise ValueError(
+            f"{prefix} {path} must not contain lone surrogate characters "
+            f"(they cannot be encoded as UTF-8)"
+        )
+
+
+def _validate_display_text(path: str, value, *, allow_empty: bool = False,
+                           prefix: str = "app.yaml:") -> None:
+    """Text printed on a page/log line or used as a mapping key.
+
+    The app name/description reach the page title, the header, log lines, and
+    the push fallback; an audits suite name is a mapping key that reaches
+    ``/api/config`` and every log line that names a suite. A control character
+    forges a log line and a line separator splits the title, so this is the
+    strict one-line rule. Other document strings keep their own grammar
+    (prompts are multi-line by design).
+    """
+    _validate_string(path, value, allow_empty=allow_empty, prefix=prefix)
+    if any(
+        unicodedata.category(ch) in _TEXT_CONTROL_CATEGORIES
+        or (ch.isspace() and ch != " ")
+        for ch in value
+    ):
+        raise ValueError(
+            f"{prefix} {path} must be a single line without control, format, "
+            f"or line-separator characters"
+        )
 
 
 def _validate_bool(path: str, value, *, prefix: str = "app.yaml:"):
@@ -425,13 +474,17 @@ def _validate_app_section(app: dict) -> None:
     _check_keys("app.yaml:", "app", app, APP_KEYS["app"])
     for key in APP_KEYS["app"].required:
         if key == "description":
-            _validate_string(f"app.{key}", app[key], allow_empty=True)
+            _validate_display_text(f"app.{key}", app[key], allow_empty=True)
         elif key == "static_url_prefix":
             validate_static_url_prefix(app[key])
+        elif key == "site_url":
+            validate_site_url(app[key])
+        elif key == "vapid_email":
+            validate_vapid_email(app[key])
         elif key == "debug":
             _validate_bool(f"app.{key}", app[key])
         else:
-            _validate_string(f"app.{key}", app[key])
+            _validate_display_text(f"app.{key}", app[key])
 
 
 # Top-level paths owned by the API, the WebSocket endpoint, the health probes
@@ -590,6 +643,11 @@ def _validate_metrics_section(metrics: dict, testing: dict) -> None:
     if retention_days is not None:
         _validate_int("metrics.retention_days", retention_days,
                       min_value=1, max_value=_MAX_DAYS)
+    # Registry omissions are maintenance, not retention: a model absent from
+    # models.yaml (a typo, a temporarily commented entry) must not become a
+    # measurement deletion. ``false`` keeps every per-model row and prunes only
+    # the provider metadata cache; ``true`` restores the pre-round-12 purge.
+    _validate_bool("metrics.purge_removed_models", metrics["purge_removed_models"])
     # Reclamation trigger and per-pass bound: percent of page_count that may be
     # free before cleanup runs incremental_vacuum, and the maximum fraction of
     # the file one pass may reclaim. 0 disables reclamation outright.
@@ -643,53 +701,26 @@ def _validate_metrics_section(metrics: dict, testing: dict) -> None:
 COLD_CODECS = {"zlib": (0, 9), "lzma": (0, 9)}
 
 
-def _validate_cold_storage_section(metrics: dict, testing: dict) -> None:
-    """Validate the cold tier and prove it never loses an unchunked row.
+def _validate_raw_window_cover(metrics: dict, window: int, period: int) -> None:
+    """Prove the raw window covers every raw-only reader and the fold.
 
-    ``raw_detail_window_seconds`` is the only opt-out: ``null`` disables
-    folding entirely (today's behaviour). Any other value keeps that many
-    seconds of raw rows and folds complete older periods into chunks, so three
-    invariants must hold or a purge would delete a row before it was ever
-    encoded: the window must cover the uptime window and the in-memory
-    history, both of which read raw rows only; and, when live retention is
-    bounded, the fold must reach every row retention would delete.
+    A partial trailing period could never complete, and retention must never
+    delete a row the fold has not reached; both are sizing contracts, not
+    runtime clamps, so a document that violates them is rejected.
     """
-    window = metrics["raw_detail_window_seconds"]
-    period = metrics["cold_chunk_period_seconds"]
-    max_rows = metrics["cold_fold_max_rows"]
-    _validate_int("metrics.cold_chunk_period_seconds", period, min_value=3600)
-    _validate_int("metrics.cold_fold_max_rows", max_rows, min_value=100)
-    _validate_int("metrics.cold_fold_batch_chunks",
-                  metrics["cold_fold_batch_chunks"], min_value=1)
-    codec = metrics["cold_codec"]
-    if codec not in COLD_CODECS:
-        raise ValueError(
-            "app.yaml: metrics.cold_codec must be one of "
-            f"{', '.join(sorted(COLD_CODECS))} (got {codec!r})"
-        )
-    low, high = COLD_CODECS[codec]
-    _validate_int("metrics.cold_codec_level", metrics["cold_codec_level"],
-                  min_value=low, max_value=high)
-    _validate_int("metrics.cold_cache_mb", metrics["cold_cache_mb"], min_value=0)
-    health = testing["health_check"]
-    if health["enabled"] and period / health["interval"] > max_rows:
-        raise ValueError(
-            "app.yaml: metrics.cold_chunk_period_seconds "
-            f"({period}s) at testing.health_check.interval "
-            f"({health['interval']}s) needs "
-            f"{int(period // health['interval']) + 1} rows per chunk, above "
-            f"metrics.cold_fold_max_rows ({max_rows}); shorten the period or "
-            "raise the row bound"
-        )
-    if window is None:
-        return
-    _validate_int("metrics.raw_detail_window_seconds", window, min_value=3600)
     if period > window:
         raise ValueError(
             "app.yaml: metrics.cold_chunk_period_seconds "
             f"({period}s) must be <= metrics.raw_detail_window_seconds "
             f"({window}s); a period longer than the raw window could never "
             "complete before retention"
+        )
+    if window % period:
+        raise ValueError(
+            "app.yaml: metrics.cold_chunk_period_seconds "
+            f"({period}s) must divide metrics.raw_detail_window_seconds "
+            f"({window}s) exactly ({window} % {period} = {window % period}); "
+            "a partial trailing period could never complete before retention"
         )
     if window < metrics["uptime_window"]:
         raise ValueError(
@@ -712,6 +743,119 @@ def _validate_cold_storage_section(metrics: dict, testing: dict) -> None:
             f"({retention_days}d); retention would delete rows this fold never "
             "chunks"
         )
+
+
+def _validate_live_cap_ceiling(max_rows: int, retries: int) -> None:
+    """The live fold cap must not exceed the decode tier's absolute ceiling.
+
+    ``coldstore.decoded_limits()`` multiplies ``metrics.cold_fold_max_rows`` by
+    ``1 + max_retries`` for retry rows, and a stored ``decode_row_cap`` above
+    ``state.MAX_DECODE_ROWS`` is treated as corruption. A document whose live
+    cap is above that ceiling could encode a chunk no reader may decode, and a
+    pre-v42 chunk above it could never be backfilled, so it is refused here.
+    The import is lazy: ``config_validation`` must not import ``state`` at load
+    time (``state.history_cap`` is read the same way).
+    """
+    from backend.state import MAX_DECODE_ROWS
+
+    retries = max(0, retries)
+    live_cap = max_rows * (1 + retries)
+    if live_cap <= MAX_DECODE_ROWS:
+        return
+    raise ValueError(
+        "app.yaml: metrics.cold_fold_max_rows "
+        f"({max_rows}) x (1 + testing.max_retries ({retries})) = {live_cap} "
+        "live fold row(s) exceeds the absolute decode ceiling "
+        f"state.MAX_DECODE_ROWS ({MAX_DECODE_ROWS}); a chunk that large could "
+        "never declare a readable decode_row_cap. Lower "
+        "metrics.cold_fold_max_rows or testing.max_retries so the product is "
+        f"at most {MAX_DECODE_ROWS}, or keep the current value"
+    )
+
+
+def _validate_cold_storage_section(metrics: dict, testing: dict) -> None:
+    """Validate the cold tier and prove it never loses an unchunked row.
+
+    ``raw_detail_window_seconds`` is the only opt-out: ``null`` disables
+    folding entirely (today's behaviour). Any other value keeps that many
+    seconds of raw rows and folds complete older periods into chunks, so three
+    invariants must hold or a purge would delete a row before it was ever
+    encoded: the window must cover the uptime window and the in-memory
+    history, both of which read raw rows only; it must be a whole number of
+    chunk periods (a partial trailing period could never complete); and, when
+    live retention is bounded, the fold must reach every row retention would
+    delete. The row ceiling is per chunk and chunks are per
+    ``(kind, model_key, test_type, period)``, so it must admit the larger of
+    the benchmark and health row counts a period produces - never their sum,
+    which no chunk holds (the ``1 + max_retries`` runtime factor covers retry
+    rows). The check is skipped when folding is disabled, because no chunk can
+    be produced.
+    """
+    window = metrics["raw_detail_window_seconds"]
+    period = metrics["cold_chunk_period_seconds"]
+    max_rows = metrics["cold_fold_max_rows"]
+    # The floor is one fact shared with `coldstore`'s pre-config decode, so
+    # raising it here cannot leave the decoder reading a lower value.
+    from backend.state import COLD_FOLD_MAX_ROWS_FLOOR
+    _validate_int("metrics.cold_chunk_period_seconds", period, min_value=3600)
+    _validate_int("metrics.cold_fold_max_rows", max_rows,
+                  min_value=COLD_FOLD_MAX_ROWS_FLOOR)
+    _validate_int("metrics.cold_fold_batch_chunks",
+                  metrics["cold_fold_batch_chunks"], min_value=1)
+    codec = metrics["cold_codec"]
+    if codec not in COLD_CODECS:
+        raise ValueError(
+            "app.yaml: metrics.cold_codec must be one of "
+            f"{', '.join(sorted(COLD_CODECS))} (got {codec!r})"
+        )
+    low, high = COLD_CODECS[codec]
+    _validate_int("metrics.cold_codec_level", metrics["cold_codec_level"],
+                  min_value=low, max_value=high)
+    _validate_int("metrics.cold_cache_mb", metrics["cold_cache_mb"], min_value=0)
+    health = testing["health_check"]
+    benchmark = testing["benchmark"]
+    # A chunk is per ``(kind, model_key, test_type, period)``: the fold produces
+    # a separate benchmark chunk and health chunk for the same (model, period),
+    # so the nominal ceiling must admit each type's contribution *separately*.
+    # The bound is the larger contribution, never their sum.
+    # Ceil division for both contributions and the printed estimate: an exact
+    # multiple (86400 s / 300 s = 288) fits at 288 rows.
+    contributors = []
+    if health["enabled"]:
+        contributors.append((
+            "health",
+            -(-period // health["interval"]),
+            "testing.health_check.interval",
+            health["interval"],
+        ))
+    contributors.append((
+        "benchmark",
+        -(-period // benchmark["interval"]),
+        "testing.benchmark.interval",
+        benchmark["interval"],
+    ))
+    kind, needed_rows, setting, interval = max(contributors, key=lambda item: item[1])
+    if window is None:
+        return
+    _validate_live_cap_ceiling(max_rows, testing["max_retries"])
+    _validate_int("metrics.raw_detail_window_seconds", window, min_value=3600)
+    if needed_rows > max_rows:
+        # Name the decisive contributor and, when both types fold, the other
+        # one for diagnosis - never a sum, which no chunk ever holds.
+        other_detail = "".join(
+            f"; the other test type needs {rows} {other_kind} row(s) at "
+            f"{other_setting} ({other_interval}s)"
+            for other_kind, rows, other_setting, other_interval in contributors
+            if other_kind != kind
+        )
+        raise ValueError(
+            "app.yaml: metrics.cold_chunk_period_seconds "
+            f"({period}s) needs {needed_rows} rows in one {kind} chunk - "
+            f"{needed_rows} {kind} row(s) at {setting} ({interval}s)"
+            f"{other_detail} - above metrics.cold_fold_max_rows ({max_rows}); "
+            "shorten the period or raise the row bound"
+        )
+    _validate_raw_window_cover(metrics, window, period)
 
 
 # Measured heap cost of one ``db._history_record()`` projection carrying a
@@ -774,6 +918,10 @@ def _validate_auto_archive_section(auto_archive: dict) -> None:
     _validate_mapping("auto_archive", auto_archive)
     _check_keys("app.yaml:", "auto_archive", auto_archive, APP_KEYS["auto_archive"])
     _validate_bool("auto_archive.enabled", auto_archive["enabled"])
+    # Archiving preserves history; only an explicit opt-in may delete the
+    # trailing failures that document why the model went offline. The prune (if
+    # enabled) stays in the same transaction as the archived flag.
+    _validate_bool("auto_archive.prune_failures", auto_archive["prune_failures"])
     _validate_positive_duration("auto_archive.offline_duration", auto_archive["offline_duration"])
     # ``null`` is the explicit "never recheck" opt-out, so a missing key (caught
     # by _check_keys above) and a null value must stay distinguishable.
@@ -880,7 +1028,7 @@ def _validate_notification_webhooks(notif: dict) -> None:
         _validate_mapping(path, webhook)
         _check_keys("app.yaml:", path, webhook, APP_KEYS["notifications.webhooks"])
         _validate_string(f"{path}.url", webhook["url"])
-        _validate_webhook_url(f"{path}.url", webhook["url"])
+        _validate_absolute_url(f"{path}.url", webhook["url"])
         if "name" in webhook:
             _validate_string(f"{path}.name", webhook["name"])
         if "secret" in webhook:
@@ -895,11 +1043,12 @@ def _validate_notification_webhooks(notif: dict) -> None:
             _validate_webhook_events(idx, webhook["events"])
 
 
-# A webhook is delivered by ``notifications.send_webhook()`` through httpx, so
-# the document value must already be an absolute HTTP(S) URL. Anything else
-# loaded fine and then failed at send time with one warning while the event was
-# lost.
-_WEBHOOK_URL_SCHEMES = frozenset(("http", "https"))
+# An outbound URL - a webhook, a provider/model endpoint, or the public site
+# origin interpolated into CSP ``base-uri`` - is consumed by httpx or a browser,
+# so the document value must already be an absolute HTTP(S) URL. Anything else
+# loaded fine and then failed at send/serve time (one warning while the event
+# was lost) or carried a header/metadata directive into a response.
+_URL_SCHEMES = frozenset(("http", "https"))
 
 # The host grammar is the DNS one: every label is 1-63 letters, digits or
 # interior hyphens, the name is 253 characters at most, and there is at least
@@ -917,8 +1066,8 @@ _HOST_LABEL_MAX_LEN = 63
 _IPV4_SHAPED_RE = re.compile(r"[0-9.]+\Z")
 
 
-def _webhook_url_context(scheme: str, host: str | None = None) -> str:
-    """The only value-derived text a webhook URL failure may print.
+def _url_context(scheme: str, host: str | None = None) -> str:
+    """The only value-derived text a URL failure may print.
 
     A webhook path is a bearer capability, so the message never echoes the URL.
     The scheme is always safe; the host is printed only when it is printable
@@ -932,7 +1081,7 @@ def _webhook_url_context(scheme: str, host: str | None = None) -> str:
     return f" (scheme {scheme!r})"
 
 
-def _validate_webhook_host(path: str, scheme: str, parts) -> None:
+def _validate_url_host(path: str, scheme: str, parts, prefix: str) -> None:
     """Reject a host that httpx or the resolver would refuse after dispatch.
 
     Accepts exactly three spellings: a DNS name whose IDN form IDNA-encodes to
@@ -944,13 +1093,13 @@ def _validate_webhook_host(path: str, scheme: str, parts) -> None:
     class this validator exists to refuse.
     """
     host = parts.hostname
-    context = _webhook_url_context(scheme, host)
+    context = _url_context(scheme, host)
     if not host:
-        raise ValueError(f"app.yaml: {path} must name a host (scheme {scheme!r})")
+        raise ValueError(f"{prefix} {path} must name a host (scheme {scheme!r})")
     # Also keeps the empty final label out of the grammar below.
     if host.endswith("."):
         raise ValueError(
-            f"app.yaml: {path} must name the host without a trailing dot{context}"
+            f"{prefix} {path} must name the host without a trailing dot{context}"
         )
     # A ``[...]`` literal is the only legal spelling of a colon-bearing host;
     # urlsplit already removes the brackets, so a colon here means the document
@@ -960,7 +1109,7 @@ def _validate_webhook_host(path: str, scheme: str, parts) -> None:
             ipaddress.IPv6Address(host)
         except ValueError:
             raise ValueError(
-                f"app.yaml: {path} must use a bracketed IPv6 literal when the host "
+                f"{prefix} {path} must use a bracketed IPv6 literal when the host "
                 f"contains a colon{context}"
             ) from None
         return
@@ -969,7 +1118,7 @@ def _validate_webhook_host(path: str, scheme: str, parts) -> None:
             ipaddress.IPv4Address(host)
         except ValueError:
             raise ValueError(
-                f"app.yaml: {path} must use a dotted IPv4 address when the host is all "
+                f"{prefix} {path} must use a dotted IPv4 address when the host is all "
                 f"digits and dots{context}"
             ) from None
         return
@@ -990,26 +1139,41 @@ def _validate_webhook_host(path: str, scheme: str, parts) -> None:
         )
     ):
         raise ValueError(
-            f"app.yaml: {path} must name a valid DNS host - 1-63 letters, digits or "
+            f"{prefix} {path} must name a valid DNS host - 1-63 letters, digits or "
             f"interior hyphens per label, 253 characters at most{context}"
         )
 
 
-def _validate_webhook_url(path: str, url: str) -> None:
-    """Validate one webhook URL as an absolute HTTP(S) request target.
+def _validate_absolute_url(
+    path: str,
+    url,
+    *,
+    prefix: str = "app.yaml:",
+    allow_query: bool = True,
+) -> None:
+    """Validate one outbound URL as an absolute HTTP(S) request target.
 
-    The URL is a bearer capability: a Slack/Discord path authenticates the
-    post, so it must not carry credentials of its own (``user:pass@``) and no
-    message may echo the value. Every failure therefore names the field and the
-    rule and prints only the scheme (and the host, which never contains
-    userinfo, via ``_webhook_url_context``). The host and port rules are
-    separate because ``urlsplit`` accepts any netloc and validates neither: the
-    host grammar lives in ``_validate_webhook_host`` and only ``.port`` raises
-    for a non-numeric or out-of-range value.
+    This is the one URL grammar: the webhook, provider, model-endpoint, and
+    site-origin fields all call it, with ``prefix`` naming the document that
+    owns the field (``models.yaml:`` for a provider entry) so a failure names
+    ``models.yaml: providers[i].provider_url``. A webhook path is a bearer
+    capability, so no message echoes the value; every failure names the field
+    and the rule and prints only the scheme (and the host, which never contains
+    userinfo, via ``_url_context``). The host and port rules are separate because
+    ``urlsplit`` accepts any netloc and validates neither: the host grammar
+    lives in ``_validate_url_host`` and only ``.port`` raises for a non-numeric
+    or out-of-range value.
+
+    ``allow_query=False`` is for a value that must be an origin/homepage
+    (``app.site_url``, ``provider_url``); an API or model-info endpoint may
+    carry a query. A fragment is never part of a request target, so it is
+    always refused instead of being sent by one client and stripped by another.
     """
+    if not isinstance(url, str) or not url:
+        raise ValueError(f"{prefix} {path} must be an absolute http(s) URL")
     if any(ch.isspace() or unicodedata.category(ch) in _TEXT_CONTROL_CATEGORIES for ch in url):
         raise ValueError(
-            f"app.yaml: {path} must not contain whitespace or control characters"
+            f"{prefix} {path} must not contain whitespace or control characters"
         )
     try:
         parts = urlsplit(url)
@@ -1018,25 +1182,29 @@ def _validate_webhook_url(path: str, url: str) -> None:
         # ``urlsplit``'s message is not shown: it is the one path that could
         # echo the raw value, and the value may carry a capability.
         raise ValueError(
-            f"app.yaml: {path} must be an absolute http(s) URL with a parseable authority"
+            f"{prefix} {path} must be an absolute http(s) URL with a parseable authority"
         ) from None
-    if scheme not in _WEBHOOK_URL_SCHEMES:
+    if scheme not in _URL_SCHEMES:
         raise ValueError(
-            f"app.yaml: {path} must use the http or https scheme (got {scheme!r})"
+            f"{prefix} {path} must use the http or https scheme (got {scheme!r})"
         )
     if parts.username is not None or parts.password is not None:
         raise ValueError(
-            f"app.yaml: {path} must not contain credentials (userinfo) - the URL is a "
+            f"{prefix} {path} must not contain credentials (userinfo) - the URL is a "
             f"bearer capability, so a secret cannot travel in the document "
             f"(scheme {scheme!r})"
         )
-    _validate_webhook_host(path, scheme, parts)
+    if "#" in url:
+        raise ValueError(f"{prefix} {path} must not contain a fragment")
+    if not allow_query and "?" in url:
+        raise ValueError(f"{prefix} {path} must not contain a query string")
+    _validate_url_host(path, scheme, parts, prefix)
     # An empty port (``host:``) is ``None`` to ``.port`` and the scheme default
     # to httpx, so only the authority spelling shows it.
     if parts.netloc.rpartition("@")[2].endswith(":"):
         raise ValueError(
-            f"app.yaml: {path} must not end the authority with an empty port "
-            f"- omit it instead{_webhook_url_context(scheme, parts.hostname)}"
+            f"{prefix} {path} must not end the authority with an empty port "
+            f"- omit it instead{_url_context(scheme, parts.hostname)}"
         )
     # ``urlsplit`` defers the port grammar to this accessor: a non-numeric or
     # out-of-range port raises here and would only fail later, inside httpx,
@@ -1048,13 +1216,130 @@ def _validate_webhook_url(path: str, url: str) -> None:
         port = parts.port
     except ValueError:
         raise ValueError(
-            f"app.yaml: {path} must use a port in 1-65535"
-            f"{_webhook_url_context(scheme, parts.hostname)}"
+            f"{prefix} {path} must use a port in 1-65535"
+            f"{_url_context(scheme, parts.hostname)}"
         ) from None
     if port is not None and not 1 <= port <= 65535:
         raise ValueError(
-            f"app.yaml: {path} must use a port in 1-65535"
-            f"{_webhook_url_context(scheme, parts.hostname)}"
+            f"{prefix} {path} must use a port in 1-65535"
+            f"{_url_context(scheme, parts.hostname)}"
+        )
+
+
+def validate_site_url(url) -> None:
+    """Validate ``app.site_url`` as the public origin the app advertises.
+
+    The value is interpolated into the CSP ``base-uri`` directive, used to build
+    the Open Graph URL, and shipped in webhook/push payloads. It must therefore
+    be an absolute http(s) URL whose host passes the same grammar as every
+    outbound URL, with no credentials, query, fragment, or trailing slash; the
+    CSP builder emits only its origin regardless, so a directive can never be
+    carried in through it.
+    """
+    _validate_absolute_url("app.site_url", url, allow_query=False)
+    if url.endswith("/"):
+        raise ValueError(
+            "app.yaml: app.site_url must not end with '/' - name the origin without "
+            "a trailing slash"
+        )
+
+
+def validate_vapid_email(value) -> None:
+    """Validate ``app.vapid_email`` with the web-push consumer's grammar.
+
+    ``push_service`` puts this value in the VAPID JWT ``sub`` claim, and
+    ``py_vapid`` refuses the claim at sign time when the value is not exactly a
+    ``mailto:`` mailbox or a bare ``https://`` origin. A value that only looked
+    URL-shaped (a bare email, ``https://host/path``) therefore loaded cleanly
+    and then made every push fail, one warning per notification, with nothing
+    in the document to explain it. The accepted set is a subset of
+    ``py_vapid._check_sub``'s:
+
+    * ``mailto:`` plus exactly one ``@``, a non-empty local part and a domain
+      that is ``localhost`` or a dotted name;
+    * ``https://`` plus a host that is ``localhost`` or dotted (no port, no
+      bracket literal), with no path (not even ``/``), query, fragment, or
+      userinfo, because ``py_vapid`` anchors on the origin.
+
+    The function imports nothing from ``py_vapid`` so the document validator
+    stays importable without the optional push dependency; the contract test
+    executes the accepted/rejected examples against the real package when it
+    is installed.
+    """
+    field = "app.vapid_email"
+    if not isinstance(value, str) or not value:
+        raise ValueError(
+            f"app.yaml: {field} must be a non-empty mailto: mailbox or https:// origin"
+        )
+    if any(ch.isspace() or unicodedata.category(ch) in _TEXT_CONTROL_CATEGORIES for ch in value):
+        raise ValueError(f"app.yaml: {field} must not contain whitespace or control characters")
+    lower = value.lower()
+    if lower.startswith("mailto:"):
+        mailbox = value[len("mailto:"):]
+        match = _VAPID_MAILBOX_RE.fullmatch(mailbox)
+        if match is None:
+            raise ValueError(
+                f"app.yaml: {field} must be a mailto: mailbox - one '@', a "
+                "non-empty local part, and a 'localhost' or dotted domain"
+            )
+        return
+    if lower.startswith("https://"):
+        _validate_absolute_url(field, value, allow_query=False)
+        parts = urlsplit(value)
+        host = parts.hostname or ""
+        if parts.path or parts.query or parts.fragment:
+            raise ValueError(
+                f"app.yaml: {field} must be a bare https:// origin - no path, "
+                "query, or fragment"
+            )
+        if parts.port is not None or ":" in host or "[" in value:
+            raise ValueError(
+                f"app.yaml: {field} must name the origin without a port or an "
+                "address literal (py_vapid accepts a host only)"
+            )
+        if host.lower() != "localhost" and "." not in host:
+            raise ValueError(
+                f"app.yaml: {field} must name 'localhost' or a dotted host - "
+                "py_vapid refuses a single-label origin"
+            )
+        return
+    raise ValueError(
+        f"app.yaml: {field} must be a mailto: mailbox or an https:// origin "
+        "(got another scheme)"
+    )
+
+
+# A mailbox's local part is anything but whitespace or a second '@'; the
+# domain is ``localhost`` or two or more dot-separated labels. Both stay
+# inside py_vapid's pattern (ASCII labels only, so no IDN spelling that its
+# own regex would refuse).
+_VAPID_MAILBOX_RE = re.compile(
+    r"[^\s@]+@(?:localhost|[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)+)\Z",
+    re.IGNORECASE,
+)
+
+
+def _validate_hf_id(path: str, value) -> None:
+    """Validate a HuggingFace id as exactly ``namespace/repo``.
+
+    ``model_info._hf_url`` interpolates it into a path under the single
+    HuggingFace base, and the enrichment path resolves both segments. A value
+    with extra segments, a missing segment, a dot segment, a backslash, or
+    embedded whitespace/controls addresses a different resource (or no path at
+    all) and only fails later as a silent metadata miss.
+    """
+    _validate_string(path, value, prefix="models.yaml:")
+    if any(ch.isspace() or unicodedata.category(ch) in _TEXT_CONTROL_CATEGORIES for ch in value):
+        raise ValueError(
+            f"models.yaml: {path} must not contain whitespace or control characters"
+        )
+    if "\\" in value:
+        raise ValueError(f"models.yaml: {path} must not contain a backslash")
+    segments = value.split("/")
+    if len(segments) != 2 or any(not segment or segment in (".", "..") for segment in segments):
+        raise ValueError(
+            f"models.yaml: {path} must be exactly 'namespace/repo' with two "
+            f"non-empty segments and no '.' or '..'"
         )
 
 
@@ -1098,6 +1383,11 @@ def _validate_color_thresholds_section(color_thresholds: dict, notif: dict) -> N
         _check_keys("app.yaml:", path, tier, APP_KEYS["color_thresholds.tiers"])
         for key in APP_KEYS["color_thresholds.tiers"].required:
             _validate_string(f"{path}.{key}", tier[key])
+        if tier["color"] not in TIER_COLORS:
+            raise ValueError(
+                f"app.yaml: {path}.color must be one of "
+                f"{', '.join(TIER_COLORS)} (got {tier['color']!r})"
+            )
     max_tier_idx = len(tiers) - 1
     if notif["degraded_tps_tier"] > max_tier_idx or notif["degraded_ttft_tier"] > max_tier_idx:
         raise ValueError(f"app.yaml: notification degraded tier indexes must be between 0 and {max_tier_idx}")
@@ -1115,6 +1405,22 @@ def _validate_color_metric(metric: str, color_thresholds: dict, tier_count: int)
         raise ValueError(f"app.yaml: color_thresholds.{metric}.thresholds must have {tier_count} values")
     for idx, threshold in enumerate(thresholds):
         _validate_number(f"color_thresholds.{metric}.thresholds[{idx}]", threshold)
+    # The last entry is the catch-all sentinel (``tier_idx`` falls through to
+    # the worst tier after it), so only the graded boundaries must be ordered.
+    # A higher-is-better metric descends from best to worst; a lower-is-better
+    # metric ascends. A duplicate or reversed pair collapses two tiers and
+    # makes the published boundary disagree with the tier the value lands in.
+    higher = metric_cfg["higher_is_better"]
+    for idx in range(1, len(thresholds) - 1):
+        previous, current = thresholds[idx - 1], thresholds[idx]
+        ordered = current < previous if higher else current > previous
+        if not ordered:
+            direction = "decreasing" if higher else "increasing"
+            raise ValueError(
+                f"app.yaml: color_thresholds.{metric}.thresholds[{idx}] must be "
+                f"strictly {direction} because higher_is_better is "
+                f"{str(higher).lower()} (got {current} after {previous})"
+            )
 
 
 def _validate_scores_section(scores: dict) -> None:
@@ -1316,6 +1622,13 @@ def _validate_audit_suites(cfg: dict) -> None:
     if not suites:
         raise ValueError("audits.yaml: audits.audit.suites must contain at least one suite")
     for suite_name, suite_cfg in suites.items():
+        # The name is a JSON key shipped through `/api/config` and named in
+        # error/log lines. A non-string key breaks orjson; a lone surrogate
+        # breaks the same encoder; a newline forges a line. Validate before the
+        # path interpolates it.
+        _validate_display_text(
+            "audits.audit.suites name", suite_name, prefix="audits.yaml:"
+        )
         _validate_audit_suite(suite_name, suite_cfg)
     if cfg["enabled"] and not any(s["enabled"] for s in suites.values()):
         raise ValueError(
@@ -1473,8 +1786,8 @@ def _metadata_numeric_bounds(key: str) -> tuple[int, int] | tuple[float, float]:
     ``model_info._CANONICAL_NUMERIC_BOUNDS`` is the single numeric contract the
     metadata ingestion path applies before a value can reach SQLite or a
     response; reading it here (lazily, like the ``stats`` vocabulary import)
-    makes a document override fail at load with its path instead of passing
-    validation and then overflowing ``db.batch_sync_registry``.
+    makes a document override fail at load with its path instead of publishing
+    an absurd value through the registry-override projection.
     """
     from backend import model_info
 
@@ -1485,9 +1798,11 @@ def _validate_model_metadata(path: str, model: dict) -> None:
     """Validate the metadata overrides against their consumer.
 
     ``models.build_model_registry`` stores ``supports_*`` as 1/0 and the rest
-    verbatim; ``db.batch_sync_registry`` then writes them over fetched
-    metadata. A quoted ``"false"`` is the dangerous case: it is truthy in
-    Python, so an operator disabling a capability would instead claim it.
+    verbatim, and ``models.registry_metadata_overrides()`` applies exactly
+    those declared keys over the published projection (the observation store
+    is never rewritten). A quoted ``"false"`` is the dangerous case: it is
+    truthy in Python, so an operator disabling a capability would instead
+    claim it.
     Counts and prices also use the consumer's numeric bounds, so an absurd
     value is a document error naming its path rather than a SQLite overflow
     that aborts the whole registry sync.
@@ -1540,7 +1855,12 @@ def _validate_request_options(path: str, options) -> None:
 
 
 def validate_models_config(cfg: dict) -> None:
-    """Validate models.yaml structure - provider/model field presence, types, and uniqueness."""
+    """Validate models.yaml structure - provider/model field presence, types, and uniqueness.
+
+    The model-id character rule runs here too, so every consumer of this
+    function (startup, hot reload through ``validate_documents``, and the
+    deploy preflight) enforces it without a separate call.
+    """
     if not isinstance(cfg, dict):
         raise ValueError(f"models.yaml: root must be a mapping (got {type(cfg).__name__})")
     _check_keys("models.yaml:", "", cfg, MODELS_ROOT_KEYS)
@@ -1552,6 +1872,34 @@ def validate_models_config(cfg: dict) -> None:
     seen_provider_names: set[str] = set()
     for idx, provider in enumerate(providers):
         _validate_provider_entry(idx, provider, seen_provider_names)
+    validate_model_identifiers(cfg)
+
+
+def validate_model_identifiers(models_doc: dict) -> None:
+    """Reject a model id that cannot be logged or put on the wire unaltered.
+
+    A model id is one half of every model key, a WebSocket identifier, a query
+    parameter, and a value written into log lines. The provider-name contract
+    already rejects control/format/line-separator characters; the id half was
+    only checked for "non-empty string", so ``"m\nFORGED"`` produced extra log
+    lines from every sink that echoed it. The same rule applies here, and the
+    error names the document path instead of rewriting the value.
+
+    This lives in the pure validator, not ``backend.models``: the loader must
+    not import a new symbol from a module a fast-forward may not have written
+    yet, and the deploy preflight must run the rule too.
+    """
+    for p_idx, provider in enumerate(models_doc.get("providers", [])):
+        for m_idx, model in enumerate(provider.get("models", [])):
+            model_id = model.get("id")
+            if isinstance(model_id, str) and any(
+                unicodedata.category(ch) in _TEXT_CONTROL_CATEGORIES for ch in model_id
+            ):
+                raise ValueError(
+                    "models.yaml: "
+                    f"providers[{p_idx}].models[{m_idx}].id contains "
+                    "control/format/line-separator characters"
+                )
 
 
 def validate_history_budget(app_cfg: dict, models_cfg: dict) -> None:
@@ -1613,8 +1961,19 @@ def validate_benchmark_stagger(app_cfg: dict, models_cfg: dict) -> None:
 def _validate_provider_entry(idx: int, provider, seen_provider_names: set[str]) -> None:
     _validate_mapping(f"models.providers[{idx}]", provider, prefix="models.yaml:")
     _check_keys("models.yaml:", f"providers[{idx}]", provider, PROVIDER_KEYS)
-    for key in ("name", "api_url"):
-        _validate_string(f"models.providers[{idx}].{key}", provider[key], prefix="models.yaml:")
+    _validate_string(f"models.providers[{idx}].name", provider["name"], prefix="models.yaml:")
+    # The provider api_url is a request *base*: the streaming client appends
+    # ``/chat/completions`` or ``/messages`` to its path and keeps its query.
+    # A query is therefore allowed (Azure-style ``?api-version=...``) and a
+    # fragment is refused; every other rule is the shared absolute-URL grammar
+    # model-level api_url already uses, so a bare host, a non-http scheme, or
+    # credentials cannot load and then fail after a dispatch.
+    _validate_absolute_url(
+        f"providers[{idx}].api_url",
+        provider["api_url"],
+        prefix="models.yaml:",
+        allow_query=True,
+    )
     # ``bool("false")`` is True: models.build_model_registry archives on
     # truthiness, and config.apply_reset_epochs compares ``is True``. Only a
     # real YAML boolean can express the directive, so a quoted/1/0 value is
@@ -1629,6 +1988,18 @@ def _validate_provider_entry(idx: int, provider, seen_provider_names: set[str]) 
     seen_provider_names.add(p_name)
     if "api_key" in provider:
         _validate_string(f"models.providers[{idx}].api_key", provider["api_key"], allow_empty=True, prefix="models.yaml:")
+    # Optional outbound URLs: an absolute HTTP(S) target with no credentials,
+    # no fragment, and no whitespace/control. provider_url is a homepage
+    # (origin-shaped), so a query is refused there; models_url and
+    # model_info_url are request targets and may carry one.
+    for field in ("provider_url", "models_url", "model_info_url"):
+        if field in provider:
+            _validate_absolute_url(
+                f"providers[{idx}].{field}",
+                provider[field],
+                prefix="models.yaml:",
+                allow_query=field != "provider_url",
+            )
     if "headers" in provider:
         _validate_headers(f"models.providers[{idx}].headers", provider["headers"])
     if "request_options" in provider:
@@ -1665,6 +2036,10 @@ def _validate_model_entry(idx: int, midx: int, model, provider_name: str, seen_m
     for flag in ("archived", "auto_archive", "reset_epoch"):
         if flag in model:
             _validate_bool(f"{path}.{flag}", model[flag], prefix="models.yaml:")
+    if "api_url" in model:
+        _validate_absolute_url(f"{path}.api_url", model["api_url"], prefix="models.yaml:")
+    if "hf_id" in model:
+        _validate_hf_id(f"{path}.hf_id", model["hf_id"])
     if "request_options" in model:
         _validate_request_options(
             f"models.providers[{idx}].models[{midx}].request_options",

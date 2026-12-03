@@ -135,7 +135,7 @@ _DEFAULT_EXECUTOR_ALLOWLIST = {
     "prune_orphan_favicons": "filesystem unlink of orphaned icon files",
     "gzip.compress": "CPU: pre-compresses a cached response body",
     "webpush": "blocking HTTPS delivery of one push message (network)",
-    "get_persisted_state": "one indexed read adopted before a write",
+    "_read_adoption_snapshot": "one indexed state read + its recent-history window, adopted before a write",
     "get_providers_grouped": "reads + serialisation of the provider registry",
     "build_chart_response": "reads + bucketed chart aggregation",
     "build_history_response": "reads + history page projection",
@@ -160,6 +160,7 @@ _DEFAULT_EXECUTOR_ALLOWLIST = {
     "db_probe.get_probe_history": "read: probe history",
     "db_push.get_push_sub_by_client": "read: newest subscription for a client",
     "db_push.get_push_sub_on_write": "read on the write connection (visibility, not effect)",
+    "_db.max_cold_chunk_row_count": "read: largest stored cold chunk row count for the reload guard",
     "backend.db_push.all_push_subs": "read: every subscription for startup maintenance",
 }
 
@@ -170,15 +171,6 @@ def _parents(tree: ast.AST) -> dict[ast.AST, ast.AST]:
         for child in ast.iter_child_nodes(node):
             parents[child] = node
     return parents
-
-
-def _enclosing_function(node: ast.AST, parents: dict[ast.AST, ast.AST]):
-    current = node
-    while current in parents:
-        current = parents[current]
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return current
-    return None
 
 
 def _is_run_write_argument(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
@@ -228,25 +220,76 @@ def test_no_durable_writer_runs_on_the_default_executor():
     assert not offenders, "\n".join(offenders)
 
 
+def _body_nodes(fn: ast.AST):
+    """Nodes in a function's own body, never inside a nested def/lambda.
+
+    A nested helper is a separate function node; its writer calls are checked
+    only when the graph reaches it (or it is handed to ``run_write``), exactly
+    like any other helper. Walking through it here made ``_write`` inside
+    ``_persist_record`` look reachable even though it is only passed to
+    ``run_write``.
+    """
+    stack = list(fn.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _calls_in(fn: ast.AST) -> set[str]:
+    return {
+        _call_name(node.func)
+        for node in _body_nodes(fn)
+        if isinstance(node, ast.Call)
+    }
+
+
+def _reachable_from_async(tree: ast.AST) -> set[ast.AST]:
+    """Every function reachable from an async entry point through calls.
+
+    A coroutine may hand work to a synchronous helper (the config watcher's
+    ``reload_config`` -> ``_refresh_cached_analysis`` chain). The helper is not
+    async, so the direct-call rule never saw the durable write inside it, and a
+    blocking ``persist_trends`` there ran on the event loop. This closure walks
+    module-local calls by name from every ``async def`` through synchronous
+    helpers, so the same rule applies at the point the write actually happens.
+    """
+    functions: dict[str, list[ast.AST]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.setdefault(node.name, []).append(node)
+    roots = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)]
+    reachable: set[ast.AST] = set(roots)
+    pending = list(roots)
+    while pending:
+        current = pending.pop()
+        for name in _calls_in(current):
+            for target in functions.get(name, ()):
+                if target not in reachable:
+                    reachable.add(target)
+                    pending.append(target)
+    return reachable
+
+
 def test_async_callers_reach_a_durable_writer_only_through_run_write():
-    """No coroutine may call a blocking writer directly (or via to_thread)."""
+    """No coroutine - or synchronous helper it calls - blocks on a writer."""
     writers = _durable_writers()
     offenders: list[str] = []
     for path in sorted(BACKEND.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         parents = _parents(tree)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or _call_name(node.func) not in writers:
-                continue
-            owner = _enclosing_function(node, parents)
-            if not isinstance(owner, ast.AsyncFunctionDef):
-                continue
-            if _is_run_write_argument(node, parents):
-                continue
-            offenders.append(
-                f"{path.relative_to(ROOT)}:{node.lineno} {_call_name(node.func)}() "
-                f"in async {owner.name}"
-            )
+        for owner in _reachable_from_async(tree):
+            for node in _body_nodes(owner):
+                if not isinstance(node, ast.Call) or _call_name(node.func) not in writers:
+                    continue
+                if _is_run_write_argument(node, parents):
+                    continue
+                offenders.append(
+                    f"{path.relative_to(ROOT)}:{node.lineno} {_call_name(node.func)}() "
+                    f"reachable from async {owner.name}"
+                )
     assert not offenders, "\n".join(offenders)
 
 

@@ -138,6 +138,75 @@ def test_merge_is_verified_too(foldable, monkeypatch):
         assert conn.execute("SELECT row_count FROM cold_chunks").fetchone()[0] == 4
 
 
+def test_a_stray_row_with_an_older_stamp_merges_in_ts_id_order(foldable):
+    """A raw row can arrive with a newer id but an older timestamp.
+
+    ``encode_verified`` requires nondecreasing ``(ts_epoch, id)``; sorting the
+    merge by id alone put that row last, so every merge of it raised
+    ``ColdVerifyError`` and the group backed off forever while the raw row
+    stayed beside its chunk.
+    """
+    start = foldable["p1"]
+    h.seed({KEY: [h.record(start + 100), h.record(start + 200)]})
+    assert h.fold()["chunks"] == 1
+    h.seed({KEY: [h.record(start + 50)]})  # newer id, older ts_epoch
+
+    result = h.fold()
+
+    assert result["merged"] == 1
+    assert h.raw_count(KEY) == 0
+    codec, level = cold_db.cold_codec()
+    with db._ReadConn() as conn:
+        columns = cold_db.cold_columns(conn)
+        chunk = coldstore.get_chunk(
+            conn, coldstore.KIND_TEST_RESULT, KEY, "benchmark", start)
+        assert chunk is not None
+        decoded = coldstore.decode_chunk(chunk, columns)
+        assert [row["ts_epoch"] for row in decoded] == [
+            start + 50, start + 100, start + 200,
+        ]
+        # The same rule the merge writer must satisfy, checked on the decoded
+        # rows so an id-only sort cannot hide behind a timestamp-only check.
+        coldstore.encode_verified(
+            decoded, KEY, "benchmark", columns=columns, codec=codec, level=level,
+        )
+
+
+def test_a_period_change_that_shares_a_start_is_refused_not_mixed(
+    foldable, monkeypatch,
+):
+    """A shorter period can land on an old chunk's start; never rewrite it.
+
+    Mixing the rows would store a chunk whose ``max_ts`` lies outside its
+    declared ``period_seconds``, so every reader quarantines it. The refusal
+    keeps the raw rows and the old chunk intact.
+    """
+    start = foldable["p1"]
+    # The day chunk already holds a row far past the first hour, so a merge
+    # under a 1-hour period would write a chunk whose max_ts is outside it.
+    h.seed({KEY: [h.record(start + 60), h.record(start + 70_000)]})
+    assert h.fold()["chunks"] == 1
+
+    h.configure(monkeypatch, window=30 * h.DAY, period=3_600)
+    h.seed({KEY: [h.record(start + 120)]})  # same period_start, 1-hour period
+    result = h.fold()
+
+    assert result["chunks"] == 0
+    assert result["merged"] == 0
+    assert h.raw_count(KEY) == 1, "the refused stray row must stay raw"
+    refusals = cold_db.cold_fold_refusals()
+    assert len(refusals) == 1
+    assert "86400s chunk" in refusals[0]["last_error"]
+    assert "new period is 3600s" in refusals[0]["last_error"]
+    assert "rebuilt cold tier" in refusals[0]["last_error"]
+    with db._ReadConn() as conn:
+        chunk = coldstore.get_chunk(
+            conn, coldstore.KIND_TEST_RESULT, KEY, "benchmark", start)
+        assert chunk["period_seconds"] == 86_400
+        assert chunk["row_count"] == 2
+        assert len(coldstore.decode_chunk(chunk, cold_db.cold_columns(conn))) == 2
+
+
 def test_a_failure_in_a_later_group_does_not_roll_back_the_first(foldable, monkeypatch):
     """One poison period is isolated: the others fold, it stays raw and backs off."""
     rows = []
@@ -197,6 +266,48 @@ def test_a_post_write_refusal_removes_the_chunk(foldable, monkeypatch):
     assert "refused after the write" in refusals[0]["last_error"]
 
 
+def test_a_data_shaped_encode_failure_is_one_group_refusal(foldable):
+    """A BLOB in a folded column refuses only its period, not the whole pass.
+
+    ``orjson`` raises ``TypeError`` for bytes, and the fold used to catch only
+    ``ColdStoreError``, so one imported/restored poison row aborted the pass
+    before every later healthy group. The encode contract now converts that
+    data-shaped failure to ``ColdEncodingError``.
+    """
+    p1, p2 = foldable["p1"], foldable["p2"]
+    h.seed({KEY: [h.record(p1 + 60), h.record(p1 + 120)]})
+    h.seed({KEY: [h.record(p2 + 60, tps=43.0), h.record(p2 + 120, tps=44.0)]})
+    with db._write_lock:
+        db._write_conn.execute(
+            "UPDATE test_results SET ttft_ms = X'00' "
+            "WHERE model_key = ? AND ts_epoch < ?", (KEY, p1 + 86_400))
+        db._write_conn.commit()
+
+    result = h.fold()
+
+    assert result == {"enabled": True, "chunks": 1, "rows": 2, "merged": 0}
+    assert h.chunk_count() == 1, "the healthy later period did not fold"
+    assert h.raw_count(KEY) == 2, "the poison period must keep every raw row"
+    refusals = cold_db.cold_fold_refusals()
+    assert len(refusals) == 1
+    assert refusals[0]["period_start"] == p1
+    assert refusals[0]["attempts"] == 1
+    assert "cannot be encoded" in refusals[0]["last_error"]
+    delay = refusals[0]["next_retry_epoch"] - time.time()
+    assert 0 < delay <= cold_db._REFUSAL_BASE_DELAY + 1
+
+    # Removing the poison lets the retry (past its backoff) fold the period.
+    with db._write_lock:
+        db._write_conn.execute(
+            "UPDATE test_results SET ttft_ms = 100.0 "
+            "WHERE model_key = ? AND ts_epoch < ?", (KEY, p1 + 86_400))
+        db._write_conn.commit()
+    retry_at = refusals[0]["next_retry_epoch"] + 1
+    assert h.fold(now=retry_at)["chunks"] == 1
+    assert h.raw_count(KEY) == 0
+    assert cold_db.cold_fold_refusals() == []
+
+
 def test_maintenance_runs_once_per_pass_with_counts(foldable, monkeypatch):
     start = foldable["p1"]
     h.seed({KEY: [h.record(start + 60 * i) for i in range(3)]})
@@ -242,20 +353,56 @@ def test_cache_is_invalidated_by_a_rewrite(foldable):
     start = foldable["p1"]
     h.seed({KEY: [h.record(start + 60 * i) for i in range(3)]})
     h.fold()
+    coldstore.cache().clear()
     with db._ReadConn() as conn:
         chunk = conn.execute("SELECT * FROM cold_chunks").fetchone()
         first = coldstore.decode_cached(chunk, cold_db.cold_columns())
     assert first is not None
+    assert coldstore.cache().usage()[0] == 1
     with db._write_lock:
         coldstore.replace_chunk_rows(
             db._write_conn, chunk, first[:1], columns=cold_db.cold_columns(),
             codec="zlib", level=9, project=db._row_to_dict,
         )
         db._write_conn.commit()
+    # The digest makes the old entry unreachable, but only invalidation frees
+    # its bytes: a stale decode otherwise sits in the bounded cache until LRU.
+    assert coldstore.cache().usage() == (0, 0)
     with db._ReadConn() as conn:
         updated = conn.execute("SELECT * FROM cold_chunks").fetchone()
         assert updated["row_count"] == 1
         assert coldstore.decode_cached(updated, cold_db.cold_columns()) != first
+
+
+def test_the_decoded_cache_key_includes_the_payload_digest(foldable):
+    """Same period and same metadata, different rows: the digest separates them.
+
+    A key without the digest would serve the first decode for the second
+    chunk, which is how a payload rewrite with unchanged bounds (same count,
+    timestamps, and ids) silently returns stale measurements.
+    """
+    columns = cold_db.cold_columns(db._write_conn)
+    stamps = [foldable["p1"] + 60, foldable["p1"] + 120]
+    rows_a = [dict(h.record(stamps[0]), id=1, tps=10.0),
+              dict(h.record(stamps[1]), id=2, tps=11.0)]
+    rows_b = [dict(h.record(stamps[0]), id=1, tps=20.0),
+              dict(h.record(stamps[1]), id=2, tps=21.0)]
+    chunk_a = coldstore.encode_rows(
+        rows_a, KEY, "benchmark", columns=columns, codec="zlib", level=9,
+    )
+    chunk_b = coldstore.encode_rows(
+        rows_b, KEY, "benchmark", columns=columns, codec="zlib", level=9,
+    )
+    for field in ("row_count", "min_ts", "max_ts", "min_id", "max_id",
+                  "max_success_ts"):
+        assert chunk_a[field] == chunk_b[field], field
+    assert chunk_a["payload_sha256"] != chunk_b["payload_sha256"]
+
+    coldstore.cache().clear()
+    first = coldstore.decode_cached(chunk_a, columns)
+    second = coldstore.decode_cached(chunk_b, columns)
+    assert [row["tps"] for row in first] == [10.0, 11.0]
+    assert [row["tps"] for row in second] == [20.0, 21.0]
 
 
 def test_a_poison_group_does_not_block_the_rest_and_recovers(fresh_db, monkeypatch):
@@ -367,7 +514,7 @@ def test_a_corrupt_oldest_chunk_keeps_the_stored_start_and_reconciles(quarantine
     assert len(errors) == 1, "one ERROR per damaged chunk per generation"
     assert QKEY in errors[0]
     assert "benchmark" in errors[0]
-    assert "payload does not decompress" in errors[0]
+    assert "payload" in errors[0], "the cause must name the damaged payload"
 
 
 def test_a_corrupt_retry_only_newest_chunk_is_trusted_not_fatal(quarantine):
@@ -567,13 +714,19 @@ def _fold_chunk_with_straddling_cutoff(key: str, cutoff: float, period: float):
 
 
 def test_a_corrupt_chunk_at_the_cutoff_does_not_stop_other_purges(quarantine, caplog):
-    """Retention commits every raw/clean-chunk delete around the damaged one."""
+    """Retention commits every clean-chunk delete around the damaged one."""
     bad, healthy = "Quarantine::retention-bad", "Quarantine::retention-ok"
     period = _period(quarantine, 36)
     cutoff = period + 3600
     _fold_chunk_with_straddling_cutoff(bad, cutoff, period)
-    # Seeded after the fold so it stays raw and the raw DELETE has work.
-    h.seed({healthy: [h.record(cutoff - 100)]})
+    # A healthy folded period wholly before the cutoff: its chunk is deleted by
+    # identity, proving the damaged chunk did not abort the pass. A raw row on
+    # another model is seeded after the fold and must survive: with folding
+    # enabled the fold - not retention - owns raw deletion.
+    healthy_period = period - 2 * DAY
+    h.seed({healthy: [h.record(healthy_period + 60)]})
+    assert h.fold()["chunks"] == 1
+    h.seed({"Quarantine::raw": [h.record(cutoff - 100)]})
     _corrupt(period, bad)
 
     caplog.clear()
@@ -581,8 +734,14 @@ def test_a_corrupt_chunk_at_the_cutoff_does_not_stop_other_purges(quarantine, ca
         first = db.delete_old_results(cutoff, db.cache_stamp())
         second = db.delete_old_results(cutoff, db.cache_stamp())
 
-    assert first >= 1 and second >= 0
-    assert h.raw_count(healthy) == 0, "the healthy model's expired row must go"
+    assert first >= 1 and second == 0
+    assert h.raw_count("Quarantine::raw") == 1, (
+        "retention must not delete a raw row the fold never encoded")
+    with db._ReadConn() as conn:
+        healthy_left = conn.execute(
+            "SELECT COUNT(*) FROM cold_chunks WHERE model_key = ?", (healthy,)
+        ).fetchone()[0]
+    assert healthy_left == 0, "the healthy expired chunk must be deleted"
     with db._ReadConn() as conn:
         rows = conn.execute(
             "SELECT row_count FROM cold_chunks WHERE model_key = ?", (bad,)
@@ -596,7 +755,9 @@ def test_a_corrupt_chunk_at_the_cutoff_does_not_stop_other_purges(quarantine, ca
     assert len(errors) == 1, "one ERROR per damaged chunk per generation"
 
 
-def test_a_corrupt_archive_candidate_is_skipped_and_the_batch_continues(quarantine):
+def test_a_corrupt_archive_candidate_is_skipped_and_the_batch_continues(
+        quarantine, monkeypatch):
+    monkeypatch.setattr(st.c, "auto_archive_prune_failures", True)
     bad, good = "Quarantine::archive-bad", "Quarantine::archive-ok"
     period = _period(quarantine, 41)
     h.seed({bad: [h.record(period, available=True, success=True),
@@ -622,7 +783,7 @@ def test_a_corrupt_archive_candidate_is_skipped_and_the_batch_continues(quaranti
     assert [entry["model_key"] for entry in cold_db.cold_corrupt_chunks()] == [bad]
 
 
-def test_a_refused_archive_prune_restores_its_raw_delete(quarantine):
+def test_a_refused_archive_prune_restores_its_raw_delete(quarantine, monkeypatch):
     """The per-model savepoint restores a DELETE that already ran.
 
     ``_prune_one_model_locked`` runs the raw ``DELETE`` *before*
@@ -631,6 +792,7 @@ def test_a_refused_archive_prune_restores_its_raw_delete(quarantine):
     puts the refused model's raw rows back. Seeding both rows cold (the test
     above) hides the loss; this case keeps one trailing failure raw.
     """
+    monkeypatch.setattr(st.c, "auto_archive_prune_failures", True)
     bad, good = "Quarantine::prune-bad", "Quarantine::prune-ok"
     period = _period(quarantine, 41)
     h.seed({bad: [h.record(period, available=True, success=True),
@@ -675,6 +837,7 @@ def test_a_refused_archive_prune_restores_its_raw_delete(quarantine):
 
 def test_a_deferred_archive_retry_succeeds_after_the_chunk_is_repaired(
         quarantine, monkeypatch):
+    monkeypatch.setattr(st.c, "auto_archive_prune_failures", True)
     key = "Quarantine::archive-retry"
     period = _period(quarantine, 41)
     h.seed({key: [h.record(period, available=True, success=True),

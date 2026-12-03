@@ -130,7 +130,8 @@ LABEL org.opencontainers.image.title="${OCI_TITLE}" \
       org.opencontainers.image.description="${OCI_DESCRIPTION}" \
       org.opencontainers.image.source="${OCI_SOURCE}" \
       org.opencontainers.image.version="${OCI_VERSION}" \
-      org.opencontainers.image.revision="${OCI_REVISION}"
+      org.opencontainers.image.revision="${OCI_REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 # Production: no --reload (config hot-reload handled by watchfiles on config dir).
 # `exec` makes uvicorn PID 1; without it `sh` stays PID 1, does not forward

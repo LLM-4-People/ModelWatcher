@@ -46,6 +46,20 @@ _ANTHROPIC_BASIC_TOOL = {
 # durable supports_structured_output=false row.
 _JSON_SHAPE_REJECTED_STATUSES = frozenset((400, 422))
 
+# Anthropic message content block types the capability parsers can read. A
+# `content` list holding none of these shapes (for example `[]`, `[{}]`, or
+# `["text"]` from a broken proxy) proves nothing: every parser would report
+# the absence of its own signal, turning one degenerate 200 into a false
+# negative for reasoning, vision, and structured output at once.
+_ANTHROPIC_INSPECTABLE_BLOCK_TYPES = frozenset(
+    {"text", "image", "tool_use", "thinking", "redacted_thinking"}
+)
+
+# Anthropic block types that carry reasoning. `redacted_thinking` is a
+# reasoning block whose text the provider withheld (encrypted), so its
+# presence is evidence that the model reasons, not evidence that it does not.
+_ANTHROPIC_REASONING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
 
 def _is_anthropic(api_url: str) -> bool:
     return "anthropic" in api_url.lower()
@@ -97,10 +111,6 @@ def _apply_token_params(body: dict, max_tokens: int, token_param: str) -> None:
         body["max_tokens"] = max_tokens
 
 
-def _base_url(api_url: str) -> str:
-    return api_url.rstrip("/")
-
-
 def _provider_for(model_key: str) -> dict | None:
     import backend.models as models
     return models.get_provider_for(model_key)
@@ -150,18 +160,43 @@ def _probe_failure_reason(statuses: list[int]) -> str:
     return "no probe responses"
 
 
+def _anthropic_content_is_inspectable(content: object) -> bool:
+    """Whether an Anthropic ``content`` list holds at least one readable block.
+
+    ``[]``, ``[{}]``, and non-dict entries are degenerate answers: no parser
+    can read them, so they must leave every capability undecided instead of
+    becoming a simultaneous "no reasoning", "no vision", and "no structured
+    output" verdict. A block counts when it is a dict carrying a known
+    content-block type, a text field, or an image/document source shape.
+    """
+    if not isinstance(content, list):
+        return False
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if isinstance(block_type, str) and block_type in _ANTHROPIC_INSPECTABLE_BLOCK_TYPES:
+            return True
+        if isinstance(block.get("text"), str):
+            return True
+        if isinstance(block.get("source"), dict):
+            return True
+    return False
+
+
 def _inspectable_payload(resp: object, is_anthropic: bool) -> bool:
     """Whether a parsed 200 body has a shape the capability parsers can read.
 
-    A degenerate payload (``{}``, ``{"choices": []}``, ``{"choices": [{}]}``)
-    proves nothing: returning ``False`` for it would turn a broken proxy into a
+    A degenerate payload (``{}``, ``{"choices": []}``, ``{"choices": [{}]}``,
+    or an Anthropic body whose ``content`` is empty or blockless) proves
+    nothing: returning ``False`` for it would turn a broken proxy into a
     negative capability verdict and overwrite a declared capability. Only a
     real message/content shape may yield ``False``.
     """
     if not isinstance(resp, dict):
         return False
     if is_anthropic:
-        return isinstance(resp.get("content"), list)
+        return _anthropic_content_is_inspectable(resp.get("content"))
     choices = resp.get("choices")
     return (
         isinstance(choices, list)
@@ -176,14 +211,25 @@ def _reasoning_text_observed(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _positive_count_observed(value: object) -> bool:
+    """A provider token count is evidence only when it is a positive finite number.
+
+    ``bool`` is an ``int`` subclass, so a flag (``True``) must never be read as
+    a one-token count: it would claim a cache hit or a reasoning budget the
+    provider never reported. An int is finite by construction; ``math.isfinite``
+    is only asked about a float, because it raises ``OverflowError`` for an
+    integer beyond float range (a JSON number a provider can send).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return value > 0
+    return math.isfinite(value) and value > 0
+
+
 def _reasoning_tokens_observed(value: object) -> bool:
     """A reasoning-token count is evidence only when it is a positive finite number."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value > 0
-    )
+    return _positive_count_observed(value)
 
 
 def _first_reasoning_field(msg: dict) -> str | None:
@@ -238,7 +284,7 @@ async def _probe_tools(client, base_url: str, headers: dict, model_id: str,
             "tools": [_ANTHROPIC_BASIC_TOOL],
             "messages": [{"role": "user", "content": "What time is it?"}],
         }
-        resp, status = await _probe_request(client, f"{base_url}/messages", headers, body, timeout)
+        resp, status = await _probe_request(client, st.join_endpoint(base_url, "/messages"), headers, body, timeout)
     else:
         body = {
             "model": model_id,
@@ -246,7 +292,7 @@ async def _probe_tools(client, base_url: str, headers: dict, model_id: str,
             "tools": [_BASIC_TOOL],
         }
         _apply_token_params(body, max_tokens, token_param)
-        resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
+        resp, status = await _probe_request(client, st.join_endpoint(base_url, "/chat/completions"), headers, body, timeout)
     if resp is None:
         return None, None, status
     if not _inspectable_payload(resp, is_anthropic):
@@ -313,7 +359,7 @@ async def _probe_vision(client, base_url: str, headers: dict, model_id: str,
                 ],
             }],
         }
-        resp, status = await _probe_request(client, f"{base_url}/messages", headers, body, timeout)
+        resp, status = await _probe_request(client, st.join_endpoint(base_url, "/messages"), headers, body, timeout)
     else:
         body = {
             "model": model_id,
@@ -326,7 +372,7 @@ async def _probe_vision(client, base_url: str, headers: dict, model_id: str,
             }],
         }
         _apply_token_params(body, max_tokens, token_param)
-        resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
+        resp, status = await _probe_request(client, st.join_endpoint(base_url, "/chat/completions"), headers, body, timeout)
     if resp is None:
         return None, None, status
     if not _inspectable_payload(resp, is_anthropic):
@@ -363,7 +409,7 @@ async def _probe_json_mode(client, base_url: str, headers: dict, model_id: str,
                 },
             }],
         }
-        resp, status = await _probe_request(client, f"{base_url}/messages", headers, body, timeout)
+        resp, status = await _probe_request(client, st.join_endpoint(base_url, "/messages"), headers, body, timeout)
     else:
         body = {
             "model": model_id,
@@ -371,7 +417,7 @@ async def _probe_json_mode(client, base_url: str, headers: dict, model_id: str,
             "response_format": {"type": "json_object"},
         }
         _apply_token_params(body, max_tokens, token_param)
-        resp, status = await _probe_request(client, f"{base_url}/chat/completions", headers, body, timeout)
+        resp, status = await _probe_request(client, st.join_endpoint(base_url, "/chat/completions"), headers, body, timeout)
     if resp is None:
         if status in _JSON_SHAPE_REJECTED_STATUSES:
             return False, None, status
@@ -396,8 +442,11 @@ def _detect_reasoning(resp: dict, is_anthropic: bool = False) -> str | None:
     if is_anthropic:
         content = resp.get("content", [])
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "thinking":
-                return "thinking_block"
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if isinstance(block_type, str) and block_type in _ANTHROPIC_REASONING_BLOCK_TYPES:
+                return block_type
         return None
     msg = resp["choices"][0]["message"]
     field = _first_reasoning_field(msg)
@@ -417,20 +466,15 @@ def _detect_cache(resp: dict, is_anthropic: bool = False) -> bool | None:
         return None
     if is_anthropic:
         for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
-            v = usage.get(key)
-            if isinstance(v, (int, float)) and v > 0:
+            if _positive_count_observed(usage.get(key)):
                 return True
         return None
     ptd = usage.get("prompt_tokens_details")
-    if isinstance(ptd, dict):
-        ct = ptd.get("cached_tokens")
-        if isinstance(ct, (int, float)) and ct > 0:
-            return True
-    cr = usage.get("cache_read_input_tokens")
-    if isinstance(cr, (int, float)) and cr > 0:
+    if isinstance(ptd, dict) and _positive_count_observed(ptd.get("cached_tokens")):
         return True
-    ph = usage.get("prompt_cache_hit_tokens")
-    if isinstance(ph, (int, float)) and ph > 0:
+    if _positive_count_observed(usage.get("cache_read_input_tokens")):
+        return True
+    if _positive_count_observed(usage.get("prompt_cache_hit_tokens")):
         return True
     return None
 
@@ -457,7 +501,7 @@ def _response_meta_fields(resp: dict, is_anthropic: bool = False) -> dict:
         if isinstance(usage, dict):
             for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
                 v = usage.get(key)
-                if isinstance(v, (int, float)) and v > 0:
+                if _positive_count_observed(v):
                     meta[key] = v
         model = resp.get("model")
         if isinstance(model, str) and model:
@@ -489,13 +533,13 @@ def _response_meta_fields(resp: dict, is_anthropic: bool = False) -> dict:
         ptd = usage.get("prompt_tokens_details")
         if isinstance(ptd, dict):
             ct = ptd.get("cached_tokens")
-            if isinstance(ct, (int, float)) and ct > 0:
+            if _positive_count_observed(ct):
                 meta["cached_tokens"] = ct
         cr = usage.get("cache_read_input_tokens")
-        if isinstance(cr, (int, float)) and cr > 0:
+        if _positive_count_observed(cr):
             meta["cache_read_input_tokens"] = cr
         ph = usage.get("prompt_cache_hit_tokens")
-        if isinstance(ph, (int, float)) and ph > 0:
+        if _positive_count_observed(ph):
             meta["prompt_cache_hit_tokens"] = ph
     return meta
 
@@ -519,7 +563,7 @@ async def run_probe_test(model_key: str) -> dict:
     api_key = provider_cfg.get("api_key", "")
     model_id = provider_cfg.get("model_id", "")
     custom_headers = provider_cfg.get("headers")
-    base = _base_url(api_url)
+    base = api_url
     is_a = _is_anthropic(api_url)
     headers = _build_headers(api_key, is_a, custom_headers)
     client = st.get_http_client()

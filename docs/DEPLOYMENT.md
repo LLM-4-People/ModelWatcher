@@ -50,7 +50,7 @@ This guide covers deploying ModelWatcher with Docker Compose, including nginx re
 mkdir modelwatcher && cd modelwatcher
 mkdir -p config data
 # The container runs as uid/gid 1000 and a bind mount keeps host ownership.
-sudo chown 1000:1000 data
+sudo chown -R 1000:1000 data
 ```
 
 ### 2. create environment and config files
@@ -122,7 +122,7 @@ All runtime values (`PORT`, `restart`, `TZ`, `FORWARDED_ALLOW_IPS`, the optional
 
 | Mount | Mode | Purpose |
 |-------|------|---------|
-| `./config:/app/config:rw` | read-write | Config files. `config.py` strips a `reset_epoch` line set to any YAML true spelling (`true`/`yes`/`on`, any case) from `models.yaml` in-place after processing. Hot-reloaded by `watchfiles` without container restart. A read-only mount is tolerated: the in-memory reset still applies and the rewrite is skipped with a warning. |
+| `./config:/app/config:rw` | read-write | Config files. `config.py` flips a `reset_epoch` value set to any YAML true spelling (`true`/`yes`/`on`, any case, anchored/aliased/flow included) to `false` in `models.yaml` in-place after processing, preserving the document's structure. Hot-reloaded by `watchfiles` without container restart. A read-only mount is tolerated: the in-memory reset still applies and the rewrite is skipped with a warning. |
 | `./data:/app/data:rw` | read-write | SQLite database (`metrics.db` + WAL files), VAPID keys, cached favicons. Must be writable by uid 1000 - see below. |
 
 ### The `data/` directory must be owned by uid 1000
@@ -138,7 +138,7 @@ prerequisite, not automation:
 
 ```bash
 mkdir -p data
-sudo chown 1000:1000 data
+sudo chown -R 1000:1000 data
 ```
 
 If you cannot chown the host directory (e.g. a root-squashed NFS share), run the
@@ -169,12 +169,14 @@ replace the files at all:
   WARNING naming all three paths and the frame count, but the replay has already
   happened, so the warning is a diagnostic, not a guard;
 - run `python3 scripts/util/restore_database.py [MAIN_DB]` to perform that
-  removal safely. It never opens or deletes the main file (opening it would
-  replay the pair), refuses while another process holds the database or its
-  pair open, refuses symlinked or non-regular pair entries, and re-checks each
-  entry's identity immediately before removing it; `--dry-run` prints the plan,
-  and a destructive run requires `--yes` (or interactive confirmation). Exit
-  codes: `0` removed (or already clean), `1` refused/failed, `2` usage;
+  removal safely. It never opens the main file with SQLite (opening it would
+  replay the pair) and never writes or deletes it; its only access to the main
+  file is one raw read-only header check. It refuses while another process holds
+  the database or its pair open, refuses symlinked or non-regular pair entries,
+  and re-checks each entry's identity immediately before removing it;
+  `--dry-run` prints the plan, and a destructive run requires `--yes` (or
+  interactive confirmation). Exit codes: `0` removed (or already clean), `1`
+  refused/failed, `2` usage;
 - keep uvicorn `--reload` to development hosts. A reload supervisor can open a
   second writer against the same file, which is exactly the replacement the
   guard has to recover from.
@@ -261,6 +263,14 @@ server {
 
     ssl_certificate /path/to/cert.pem;
     ssl_certificate_key /path/to/key.pem;
+
+    # TLS terminates here, so the proxy owns HSTS (the app only sees HTTP).
+    # Add includeSubDomains only when every subdomain is HTTPS too.
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    # Match the app's 1 MiB request cap and buffer before proxying.
+    client_max_body_size 1m;
+    proxy_request_buffering on;
 
     # ModelWatcher backend
     location / {
@@ -394,9 +404,12 @@ the switch is visible) unless `--no-first-run` is passed. `OnActiveSec=2min`
 schedules the first tick two minutes after the timer is activated — not two
 minutes after boot — so installing on a host that has been up for hours still
 gets the delay `--no-first-run` promises. After that, `OnUnitActiveSec` repeats
-every `--interval` (default `5min`, 30 s jitter). Re-running the installer
-restarts the timer, so the two-minute delay is measured from that install rather
-than from an earlier activation. The timer is monotonic: there is no
+every `--interval` (default `5min`, 30 s jitter). `--interval` is an integer
+with at most one unit; a value above `18446744073708s` (the largest whole second
+systemd's parser accepts) is refused before any arithmetic,
+because a wrapped value would silently become a much shorter schedule.
+Re-running the installer restarts the timer, so the two-minute delay is measured
+from that install rather than from an earlier activation. The timer is monotonic: there is no
 `OnCalendar` and no `Persistent=true`, so a tick missed while the host was down
 is not caught up; the next activation starts a fresh two-minute delay. Cron mode
 has the same property naturally: a run missed while the host was down is not
@@ -404,17 +417,25 @@ replayed.
 
 ```bash
 sudo scripts/deploy/install.sh \
-  --compose-file /path/to/compose.modelwatcher.yml \
+  --compose-file /path/to/compose.modelwatcher.yaml \
   --project jadorais \
   --service modelwatcher
 ```
 
 With `--schedule cron` the installer writes one tagged block into the invoking
 user's crontab (no `sudo`, and it refuses to run as root because root's crontab
-is the wrong one), rounds `--interval` up to whole minutes and then to whole
-hours/days so the schedule never runs more often than requested, and appends
-update output to `${XDG_STATE_HOME:-$HOME/.local/state}/modelwatcher/update.log`
-(`--log PATH` overrides). It then runs the same first update synchronously.
+is the wrong one), rounds `--interval` up through exact cadences whose minimum
+gap is at least the request, and appends update output to
+`${XDG_STATE_HOME:-$HOME/.local/state}/modelwatcher/update.log` (`--log PATH`
+overrides). The ladder is: a minute step that divides 60 (1, 2, 3, 4, 5, 6, 10,
+12, 15, 20, 30, 60), an hour step that divides 24 (2, 3, 4, 6, 8, 12, 24), then
+weekly, then monthly. The wrap-around forms that run more often than requested
+are never emitted: `*/45` (minutes 0 and 45, a 15-minute gap) and `0 0 */7`
+(the 29th then the 1st, a three-day gap) both round up instead. The shortest
+month is February, so the monthly rung's minimum is 28 days; a request above 28
+days is refused in cron mode with an error telling the operator to use
+`--schedule systemd`, because no cron expression can guarantee that gap. It then
+runs the same first update synchronously.
 Every value the installed line interpolates passes one safety check: a literal
 newline would split the crontab entry and an unescaped `%` is a newline/stdin
 boundary to cron even inside quotes, so both are refused with exit 2 before the
@@ -423,7 +444,7 @@ passed as flags.
 
 ```bash
 scripts/deploy/install.sh --schedule cron \
-  --compose-file /path/to/compose.modelwatcher.yml \
+  --compose-file /path/to/compose.modelwatcher.yaml \
   --project jadorais \
   --service modelwatcher
 ```
@@ -461,8 +482,26 @@ every preflight command runs as that user with `sudo -H` (that user's `HOME`,
 not root's), `GIT_TERMINAL_PROMPT=0` and the askpass helpers disabled, under a
 30 s timeout — a private remote therefore fails with an actionable credential
 message instead of waiting at a username prompt; the message names only the
-remote's `scheme://host[:port]`, never userinfo, a query, or a fragment. Cron
-mode already runs as that user, so it calls the same commands with the same
+remote's `scheme://host[:port]`, never userinfo, a query, or a fragment. Git's
+own stderr is captured and scrubbed through that same origin renderer before it
+reaches the log, so a remote's path or query token cannot leak even when git
+echoes the URL it failed to open. The scrubber recognises every `scheme://`
+spelling a remote can use (`https`, `ssh`, `git`, ...), not only http(s), and
+also redacts a bare authority-shaped `user[:pass]@host` token, which the
+`git://` transport prints without any URL in the message. A quote inside a
+git-quoted path or query belongs to the URL run, so a legal `'` cannot end the
+scrub early and leak the rest of the token. An scp-style remote is split at the
+first colon outside a bracketed IPv6 literal before userinfo is removed, so
+`[2001:db8::1]:org/repo.git` keeps its whole host and a path containing `@` is
+never mistaken for an authority. The CI gate's owner/repo is derived by the
+same helper: only a `github.com` path with exactly two safe segments yields a
+slug (a query, fragment, extra path segment, a bare `.`/`..` segment, or
+userinfo yields none), and an explicit `--github-repo` that fails the slug rule
+is discarded before the scheduler interpolation guards, so neither the unit nor
+the cron line can persist a remote's path or query text.
+`scripts/util/sync_github_tree.sh` routes its own `git fetch` and `git push`
+through the same `git_logged` scrubbing wrapper. Cron mode already runs as that user, so it
+calls the same commands with the same
 prompt suppression and the scheduled `MW_CRON_PATH`, which is also the path the
 installed job uses. The updater holds `.git/modelwatcher-update.lock` for its
 whole run; a second tick exits 0 with "another update is already running;
@@ -489,7 +528,10 @@ What one tick does in build mode (the default), in order:
    `skipped`, `action_required`, a missing run, a pending run, and an
    unreadable API response all print "waiting for the next tick" and exit 0
    without merging or building. The gate reads the GitHub Actions API
-   (`actions/workflows/<MW_CI_WORKFLOW>/runs?head_sha=<commit>&per_page=1`);
+   (`actions/workflows/<MW_CI_WORKFLOW>/runs?head_sha=<commit>&event=push&per_page=1`);
+   the `event=push` filter is deliberate: an unfiltered list returns the newest
+   run for the SHA whatever triggered it, so a green `pull_request` run could
+   satisfy the gate while the merge commit's push run was red or absent.
    **a Gitea or other non-GitHub origin cannot provide it**, so the installer
    detects that and disables the gate with a warning. `--no-ci-gate` disables
    it explicitly.
@@ -527,6 +569,17 @@ A hand-run `update.sh` has no default at all - `MW_HEALTH_URL` empty makes
 `check_health()` return success immediately - so set it for every manual run or
 the health gate and rollback-on-unhealthy are silently disabled. `--health-url
 none` is the explicit opt-out for a deployment that wants no health gate.
+
+The URL is persisted verbatim in the installed unit's `Environment=` line or
+in the cron command, because the scheduled updater must make the same request;
+an authenticated or pathed health endpoint therefore keeps working. The unit
+file is mode 0644, so treat that entry as readable local state rather than
+secret storage. When the URL carries anything beyond `scheme://host[:port]`
+(a path, query, or userinfo), the installer prints one warning naming only the
+origin and what is persisted - never the value. Every check log line, failure
+error, and `${MW_STATE_FILE}.failed` record names only the origin, so a
+credential in the URL never reaches a log or a state file. A hand-run
+`update.sh` uses `MW_HEALTH_URL` as given and also reports only its origin.
 
 #### Config preflight (both modes)
 
@@ -597,17 +650,28 @@ commit. The updater pulls on every tick, compares
 `docker image inspect --format '{{index .RepoDigests 0}}' <service image>` with
 the marker, and:
 
-- **unchanged digest** — logs `already deployed <digest>` and exits 0 without
-  stopping or recreating the container;
+- **unchanged digest and a running container** — logs `already deployed
+  <digest>` and exits 0 without stopping or recreating the container. The exact
+  fast-path condition is: the pulled digest equals the marker, `MW_FORCE` is not
+  `1`, and `compose ps -q <service>` is non-empty. It is one read-only container
+  query; the fast path deliberately makes no health request;
+- **unchanged digest with no running container** — logs that the service is not
+  running and falls through to the normal preflight, stop, `up --wait`, and
+  health-check sequence, so a removed or stopped container is recreated on the
+  next tick instead of being reported as already deployed;
 - **changed digest** — before the pull, captures the running container's image
-  id and RepoDigest (a missing container means there is no rollback target);
-  after the pull it runs the [config preflight](#config-preflight-both-modes)
-  against the pulled digest, then records the rollback target in
+  id and RepoDigest. When no container is running it falls back to the
+  `previous_image_id` (and, when it is a real 64-hex digest, `previous_digest`)
+  in the rollback record left by an interrupted tick; every value is validated
+  before it can reach Docker, and an unusable record is ignored with one
+  warning. After the pull it runs the
+  [config preflight](#config-preflight-both-modes) against the pulled digest,
+  then records the rollback target in
   `.git/modelwatcher-update.deployed.rollback`. It then stops with the same
   60 s grace, starts with `up --wait`, runs the health check, and writes the
   digest to `.git/modelwatcher-update.deployed` only after success. The
-  rollback record is removed after the marker is written, and a tick that finds
-  the digest already deployed removes a stale record.
+  rollback record is removed after the marker is written; a tick that finds the
+  digest already deployed **and the container running** removes a stale record.
 
 No `git fetch`, merge, dirty-tree, or CI check runs in this mode; the deployed
 identity is the image digest. `MW_BRANCH` must be `-` (the updater refuses a
@@ -658,12 +722,16 @@ While the pulled digest equals `target_digest`, the deadline has not passed,
 `backing off <n>s until <time>` and exits 0 **without stopping or starting the
 service**; that running container is left alone. Before backing off, the gate
 checks that a container exists (`compose ps -q`) and, when `MW_HEALTH_URL` is
-set, that the health check passes. A failed first start leaves no container,
-and Docker never restarts an unhealthy container by itself, so in either case
-the gate logs `<service> is not running; retrying now` (or `... running but not
-healthy ...; retrying now`) and runs the normal deploy path instead of exiting
-0 - otherwise a failed first install, a removed container, or a running but
-unhealthy release would stay down for the whole window. The delay doubles per
+set, that the health check passes. These conditions run only after the
+equal-digest fast path above, and that path requires the same non-empty
+`compose ps -q` result, so an unchanged digest with a removed container cannot
+exit early: it reaches the normal deploy path and is recreated. A failed first
+start leaves no container, and Docker never restarts an unhealthy container by
+itself, so in either case the gate logs `<service> is not running; retrying now`
+(or `... running but not healthy ...; retrying now`) and runs the normal deploy
+path instead of exiting 0 - otherwise a failed first install, a removed
+container, or a running but unhealthy release would stay down for the whole
+window. The delay doubles per
 consecutive failure: `min(base * 2**(attempts-1), cap)`, with
 `MW_RETRY_BASE_SECONDS` (default `900`, 15 minutes) and
 `MW_RETRY_MAX_SECONDS` (default `21600`, 6 hours) read from the updater's
@@ -702,7 +770,7 @@ SIGTERM path and the same 60 s drain.
 
 ```bash
 sudo scripts/deploy/install.sh \
-  --compose-file /path/to/compose.modelwatcher.yml \
+  --compose-file /path/to/compose.modelwatcher.yaml \
   --project jadorais \
   --service modelwatcher \
   --mode image
@@ -758,8 +826,12 @@ scripts/deploy/install.sh --schedule cron --uninstall  # remove the cron entry
 
 ### Required config keys and hot reload
 
-`config/app.yaml` is validated as a whole and every key is required — the code
-has no silent defaults. Because the config watcher hot-reloads on save, a release
+`config/app.yaml` is validated as a whole: every **required** key must be
+present, and the code has no silent default for a missing one. A few keys are
+explicitly optional and may be omitted - for example
+`testing.benchmark.anthropic_thinking_budget` (absent or `null` disables
+Anthropic extended thinking); `config_validation.KeySpec.optional` is the
+authoritative list. Because the config watcher hot-reloads on save, a release
 that adds a required key makes the running server reject the new document: the
 watcher logs one `FATAL: invalid config hot-reload rejected` error naming the file
 and cause, keeps serving the last valid configuration, and keeps watching.
@@ -811,19 +883,31 @@ Round 11 adds three more required keys, also shipped in `config/app.yaml.example
 
 Add all three to a deployment's `config/app.yaml` before pulling a release that requires them. `server.max_connections` keeps its existing meaning (the HTTP cap); do not lower it to compensate for the WS cap.
 
-Round 12 adds seven more required keys for the lossless cold tier, all shipped in `config/app.yaml.example`:
+Round 12 adds nine more required keys, all shipped in `config/app.yaml.example`: seven for the lossless cold tier and two deletion gates.
+
+Cold tier:
 
 - `metrics.raw_detail_window_seconds` - seconds of raw `test_results` history to keep (example `2592000`, 30 days; `null` disables folding and keeps today's behaviour). A number must be `>= metrics.uptime_window`, `>= metrics.recent_history`, and, when `retention_days` is numeric, `<= retention_days`, because uptime and the in-memory history read raw rows only and retention must never delete a row the fold never encoded.
-- `metrics.cold_chunk_period_seconds` - chunk period (example `86400`, one day; `>= 3600` and `<= raw_detail_window_seconds`). With health checks enabled, `period / testing.health_check.interval` must not exceed `cold_fold_max_rows` (the message names the `period // interval + 1` estimate).
-- `metrics.cold_fold_max_rows` - largest row count one chunk may produce (example `5000`, `>= 100`); document-owned and validated, not read at runtime.
+- `metrics.cold_chunk_period_seconds` - chunk period (example `86400`, one day; `>= 3600` and `<= raw_detail_window_seconds`). A chunk holds one test type per model, so the row bound must admit the **larger** of `ceil(period / benchmark.interval)` and, when health checks are enabled, `ceil(period / health_check.interval)`; the check is skipped when folding is disabled. **The period is part of the stored chunk identity and is fixed for the process lifetime:** a startup with a different `metrics.cold_chunk_period_seconds` refuses to boot (before migrations run, so the schema ledger is untouched), and a hot reload rejects any change to the running period before applying it (restart required), both naming the configured period, the stored period(s), and the remedy (the boot message also names the chunk count and refuses a chunk whose timestamp bounds lie outside its own period). Restore the previous period; changing it requires an empty or rebuilt cold tier and a restart. The live store is uniform (`86400`), so the example value stays valid.
+- `metrics.cold_fold_max_rows` - nominal row ceiling for one chunk (example `5000`, `>= 100`). The value is mirrored to `c.cold_fold_max_rows`, and `coldstore.decoded_limits()` derives the hard decode bounds from it: `cold_fold_max_rows x (1 + testing.max_retries)` rows (retry attempts are stored rows too, so a real chunk can exceed the nominal estimate) and `cold_fold_max_rows x 8 KiB` decoded bytes. The validator proves the larger per-type contribution (`ceil(period / interval)`) fits this ceiling; the retry factor is a runtime-only allowance. The live cap `cold_fold_max_rows x (1 + max_retries)` must also stay at or below `state.MAX_DECODE_ROWS` (1,000,000), or a chunk could declare a `decode_row_cap` every reader refuses (the read budget itself is capped at the same ceiling, even with folding disabled); migration v42 refuses to backfill a legacy chunk above that ceiling and records nothing, so export/rebuild the cold tier or restore the pre-upgrade database in that case.
 - `metrics.cold_fold_batch_chunks` - periods folded per pass (example `8`, `>= 1`).
 - `metrics.cold_codec` - `zlib` or `lzma` (example `zlib`); stored per chunk, so changing it never strands old chunks.
 - `metrics.cold_codec_level` - compression level `0`–`9` (example `9`).
 - `metrics.cold_cache_mb` - decoded-chunk cache budget in MB (example `64`, `>= 0`; `0` disables the cache).
 
-Add all seven before pulling a release that requires them. Rollout is additive: migration v40 creates `cold_chunks` on the next start, and the background fold loop begins moving complete periods older than the configured window; until a period folds, its rows stay raw, so the tier can be enabled on an existing database without a reload or a manual step. If you only want the new code without folding, set `raw_detail_window_seconds: null` in the document (all seven keys are still required). Take a pre-upgrade backup with `VACUUM INTO` before the first v40 start (see [Database backups and the live file](#database-backups-and-the-live-file)): the migration only creates a table, but a rollback across it restores the older image, which refuses the newer schema without that backup. After folding has run, `python3 scripts/util/verify_cold_store.py --audit` is the read-only integrity check; on a copy taken before v40 it exits **3** (no cold tier to verify), which is distinct from exit 1 (a damaged chunk). `--dry-run` proves the next due periods encode losslessly without writing.
+Deletion gates:
 
-A schema migration runs inside `db.init()` at process start, so it does not apply on a hot reload: the additive, nullable ones take effect on the next server start, and startup derives any legacy values. Round 5 added v35 (`model_state.degraded_since`). Round 7 added v36 (`model_state.write_seq`, the write-ordering guard) and v37 (`drop_unused_indexes_final`), and `db.init()` also enforces the unused-index end state (`db.UNUSED_INDEXES`) on every boot after migrations, so a database that once recreated `idx_results_provider_ts` or `idx_results_model_ts` converges without waiting for a new ledger version. Round 8 adds v38 (`type_index_tiebreak`, converging `idx_results_model_type_ts` on `(model_key, test_type, ts_epoch DESC, id DESC)`; `db.ensure_type_index()` re-checks the shape on every boot) and v39 (`last_result_id`, the nullable `model_state` watermark that lets startup trust a matching state row instead of replaying every retained row; the first boot after v39 replays once because every watermark is NULL). Round 12 adds v40 (`cold_chunks`, the lossless cold tier and its overlap index; it is pure DDL, so the first boot after it only creates the table and the fold loop starts filling it). The boot is intentionally fail-loud: if the `write_seq` column or a `DROP INDEX`/index rebuild cannot be applied (a read-only, locked, or corrupt database), the process refuses to start instead of running without the guard. The boot classifier names the cause: a locked/in-use database says "database is in use by another process" and asks you to stop the other process (it does **not** advise removing the file), an I/O error names the mount and disk, and only a malformed/not-a-database error gets the restore-or-remove text. `run_migrations()` also reads the ledger immediately after opening: a database whose applied version is newer than the build is refused before any DML with `database schema v{newest} is newer than this build supports (v{latest}); the database was migrated by a newer release`. A rollback that crosses a migration therefore needs a pre-upgrade **database backup restored together with the image**; the updater's rollback is image-only, so the older build fails loudly and the service stays down - intended, not a bug. Until the restart the new code runs against the older schema only as far as it explicitly does.
+- `metrics.purge_removed_models` - required boolean (example `false`). `false` keeps every per-model row (`test_results`, `cold_chunks`, `audit_results`, `probe_results`, `model_info`, `model_state`) for a model absent from `models.yaml` and prunes only the providers metadata cache, so a registry typo or a temporarily commented entry does not destroy its history; `true` restores the pre-round-12 hard delete, which runs on every config load and every cleanup cycle.
+- `auto_archive.prune_failures` - required boolean (example `false`). `false` archives without deleting anything, keeping the trailing failures as the record of why the model went offline; `true` restores the pre-round-12 prune of every row after the last success, in the same transaction as the archived flag (a failed prune leaves the model unarchived).
+
+`auto_archive.recheck_interval` is required too, and is easy to miss because
+`null` is a valid value: it sets the cadence of the low-frequency health recheck
+that can restore an auto-archived model (example `6h`; duration syntax; `null`
+disables rechecks and leaves archives manual).
+
+Add all nine keys and `auto_archive.recheck_interval` before pulling a release that requires them. Rollout is additive: migration v40 creates `cold_chunks` on the next start, and the background fold loop begins moving complete periods older than the configured window; until a period folds, its rows stay raw, so the tier can be enabled on an existing database without a reload or a manual step. If you only want the new code without folding, set `raw_detail_window_seconds: null` in the document (all seven cold-tier keys are still required). Take a pre-upgrade backup with `VACUUM INTO` before the first v40 start (see [Database backups and the live file](#database-backups-and-the-live-file)): the migration only creates a table, but a rollback across it restores the older image, which refuses the newer schema without that backup. After folding has run, `python3 scripts/util/verify_cold_store.py --audit` is the read-only integrity check; on a copy taken before v40 it exits **3** (no cold tier to verify), which is distinct from exit 1 (a damaged chunk). `--dry-run` proves the next due periods encode losslessly without writing.
+
+A schema migration runs inside `db.init()` at process start, so it does not apply on a hot reload: the additive, nullable ones take effect on the next server start, and startup derives any legacy values. Round 5 added v35 (`model_state.degraded_since`). Round 7 added v36 (`model_state.write_seq`, the write-ordering guard) and v37 (`drop_unused_indexes_final`), and `db.init()` also enforces the unused-index end state (`db.UNUSED_INDEXES`) on every boot after migrations, so a database that once recreated `idx_results_provider_ts` or `idx_results_model_ts` converges without waiting for a new ledger version. Round 8 adds v38 (`type_index_tiebreak`, converging `idx_results_model_type_ts` on `(model_key, test_type, ts_epoch DESC, id DESC)`; `db.ensure_type_index()` re-checks the shape on every boot) and v39 (`last_result_id`, the nullable `model_state` watermark that lets startup trust a matching state row instead of replaying every retained row; the first boot after v39 replays once because every watermark is NULL). Round 12 adds v40 (`cold_chunks`, the lossless cold tier and its overlap index; it is pure DDL, so the first boot after it only creates the table and the fold loop starts filling it) and v41 (`model_info_price_bounds`, data-only: it nulls every stored `model_info` price outside the canonical bound, i.e. the rows written before the per-million fix, so the loader stops warning about them). Round 14 adds v42 (`cold_decode_row_cap`, the decode ceiling stored with each chunk so a later legal cap reduction cannot make intact history unreadable; it backfills each stored chunk's `decode_row_cap` from that chunk's own `row_count`, refuses a legacy chunk whose rows exceed the absolute `MAX_DECODE_ROWS` ceiling before recording the version, and is a no-op on an already-v42 database). The boot is intentionally fail-loud: if the `write_seq` column or a `DROP INDEX`/index rebuild cannot be applied (a read-only, locked, or corrupt database), the process refuses to start instead of running without the guard. The boot classifier names the cause: a locked/in-use database says "database is in use by another process" and asks you to stop the other process (it does **not** advise removing the file), an I/O error names the mount and disk, and only a malformed/not-a-database error gets the restore-or-remove text. `run_migrations()` also reads the ledger immediately after opening: a database whose applied version is newer than the build is refused before any DML with `database schema v{newest} is newer than this build supports (v{latest}); the database was migrated by a newer release`. A rollback that crosses a migration therefore needs a pre-upgrade **database backup restored together with the image**; the updater's rollback is image-only, so the older build fails loudly and the service stays down - intended, not a bug. Until the restart the new code runs against the older schema only as far as it explicitly does.
 
 ### Image tags
 
@@ -881,7 +965,7 @@ digest, so you may pin that digest deliberately instead of following `latest`.
 ### Releasing a version
 
 Pushing `main` through the mirror **is** the release. The mirror rebuilds
-`main`'s tree into a new commit on the public orphan lineage; that commit's
+`main`'s tree into a new commit on the public mirror lineage; that commit's
 message is the version input, and the workflow creates the release tag at the
 exact commit it built. One command, no tag, no second step:
 
@@ -931,7 +1015,7 @@ rules, and `test_next_version.py` pins this table):
 
 | Message | Bump | Example after `v1.0.4` |
 |---------|------|------------------------|
-| `!` before the colon, or `BREAKING CHANGE` in the body | major | `v2.0.0` |
+| `!` before the colon, a `BREAKING CHANGE:`/`BREAKING-CHANGE:` header, or either spelling in the body | major | `v2.0.0` |
 | conventional `feat` (`feat:`, `feat(scope):`) | minor | `v1.1.0` |
 | everything else - `fix:`, `chore:`, a hand-written summary | patch | `v1.0.5` |
 
@@ -961,9 +1045,11 @@ workflow by hand with the same version rule:
 gh workflow run docker-publish.yml -f sha=<commit> -f release=true
 ```
 
-Without `release: true` the dispatch publishes the `sha-<commit>` image only and
-creates no release. With `release: true` the commit still needs a completed,
-successful CI run for that exact commit (a push or manual CI run; a
+Without `release: true` the dispatch creates no GitHub release. It publishes the
+`sha-<commit>` image, and it also moves `latest` when the dispatched commit is
+the current `main` head and its CI run is verified; otherwise only
+`sha-<commit>` is published. With `release: true` the commit still needs a
+completed, successful CI run for that exact commit (a push or manual CI run; a
 pull-request run does not count), so a dispatch cannot be used to release a
 commit that never passed the gate. Use an older commit on `main` (or another
 branch that has its own successful CI run): the release checkout fetches every
@@ -1011,7 +1097,7 @@ npm run build:css
 python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8080 --loop uvloop
 ```
 
-The Docker image exports `UVICORN_WS_PING_INTERVAL=30`, `UVICORN_WS_PING_TIMEOUT=90`, and `UVICORN_WS_MAX_SIZE=65536` in its `ENV` block, and uvicorn reads those names automatically. A bare-metal run has none of them, so uvicorn's own defaults apply (20 s for both keepalives, 16 MiB for one inbound frame) unless you export the three variables first; the app's 10 KB frame cap still rejects an oversized text or binary frame and closes with 1009, but uvicorn has already materialised it at its own ceiling. `python3 -m backend.main` reads the two ping names and forwards them only when present.
+The Docker image exports `UVICORN_WS_PING_INTERVAL=30`, `UVICORN_WS_PING_TIMEOUT=90`, and `UVICORN_WS_MAX_SIZE=65536` in its `ENV` block, and uvicorn reads those names automatically. A bare-metal run has none of them, so uvicorn's own defaults apply (20 s for both keepalives, 16 MiB for one inbound frame) unless you export the three variables first; the app's 10,240-character / 10 KiB receive cap still rejects an oversized text or binary frame and closes with 1009, but uvicorn has already materialised it at its own ceiling. `python3 -m backend.main` reads the two ping names and forwards them only when present.
 
 **Audits require `node_modules/.bin/synbad`** (installed by `npm install`, or set `SYNBAD_BIN`). Without it, audits silently skip - the scheduler logs a warning once per hour. If audits stop working (e.g., after `git clean -fdx` or a fresh clone), re-run `npm install`.
 

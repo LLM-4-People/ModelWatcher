@@ -3,11 +3,13 @@
 ``backend/db.py`` keeps the integration points - the writer transaction
 ``fold_cold_once()`` owns, the ``cold_fold_loop()`` executor pacing, the public
 readers, retention orchestration, and ``init``/``close`` - and calls into this
-module for everything that only the compressed tier knows how to do. This
-module imports stdlib, ``backend.state``, and ``backend.coldstore`` only: the
+module for everything that only the compressed tier knows how to do. At module
+load it imports stdlib, ``backend.state``, and ``backend.coldstore`` only: the
 writer connection, its lock, and the two cross-cutting callables (the served-row
 projection and the log sanitizer) are arguments, so it adds no import edge and
-can never form a cycle with ``db``.
+can never form a cycle with ``db``. ``backend.security`` is imported lazily
+inside ``_sanitize_text()`` (for ``single_line``), which is why it is not in
+that load-time list.
 
 ``test_results`` keeps the recent window raw: uptime, ``recent_history``, the
 interrupted-retry cursor, and the newest-slot loaders read it directly.
@@ -138,8 +140,32 @@ def cold_corrupt_chunks() -> list[dict]:
 
 def _bounded_cause(exc: Exception, sanitize) -> str:
     """One line naming a decode failure, bounded like every external message."""
-    text = sanitize(str(exc), 300) if sanitize is not None else str(exc)
+    text = _sanitize_text(str(exc), 300, sanitize)
     return " ".join(text.split())[:300]
+
+
+def _sanitize_text(text: str, limit: int = 300, sanitize=None) -> str:
+    """One line of external text for a log record.
+
+    Every caller may pass the database's ``single_line`` (the normal writer
+    path does). ``cold_db``'s documented load-time edges are ``state`` and
+    ``coldstore``, so the fallback resolves the shared rule lazily instead of
+    adding a third edge. The rule is applied unconditionally, even when a
+    caller supplies a sanitizer: a log sink must not depend on its caller's
+    choice to be line-safe. A missing callable is never allowed to crash the
+    sink, which is what passing ``sanitize=None`` from a tolerant read path
+    used to do.
+    """
+    if sanitize is not None:
+        text = sanitize(text, limit)
+    from backend.security import single_line
+
+    return single_line(text, limit)
+
+
+def _log_key(value, sanitize=None) -> str:
+    """A model key or test type rendered for exactly one log line."""
+    return _sanitize_text(str(value), st.MAX_MODEL_KEY_LEN, sanitize)
 
 
 def _quarantine_chunk(chunk, exc: Exception, sanitize=None) -> None:
@@ -148,6 +174,9 @@ def _quarantine_chunk(chunk, exc: Exception, sanitize=None) -> None:
     The one owner of the corrupt-chunk log line: repeated aggregate passes and
     restart-free retries must not flood the log with the same period. The
     counter still moves, so ``cold_corrupt_chunks()`` shows it is being hit.
+    ``model_key``/``test_type`` are data read from disk: they are single-lined
+    here so a key carrying a newline, ESC, NUL, or U+2028 cannot forge extra
+    log lines.
     """
     key = (chunk["kind"], chunk["model_key"], chunk["test_type"],
            chunk["period_start"])
@@ -174,7 +203,8 @@ def _quarantine_chunk(chunk, exc: Exception, sanitize=None) -> None:
         # One line per damaged chunk per generation; logged outside the lock.
         st.log.error(
             "Cold chunk quarantined %s %s period=%s: %s",
-            entry["model_key"], entry["test_type"],
+            _log_key(entry["model_key"], sanitize),
+            _log_key(entry["test_type"], sanitize),
             int(entry["period_start"]), entry["cause"],
         )
 
@@ -185,10 +215,14 @@ def _decode_or_quarantine(chunk, columns, sanitize=None):
     The one owner of the startup/aggregate/retention policy: a corrupt payload
     is recorded and skipped, never raised. Exactness readers keep calling
     ``coldstore.decode_cached`` directly so a damaged page cannot be served.
+    ``ColdStoreError`` is the intended refusal vocabulary, but a payload only
+    has to be *digest-valid* to reach here, so any conversion failure is a
+    corrupt chunk too - catching ``Exception`` (never ``BaseException``) keeps
+    a shape bug from refusing the boot without swallowing a cancellation.
     """
     try:
         return coldstore.decode_cached(chunk, columns)
-    except coldstore.ColdStoreError as exc:
+    except Exception as exc:
         _quarantine_chunk(chunk, exc, sanitize)
         return None
 
@@ -301,6 +335,13 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
                 conn, where_sql, where_params, chunks, window_until):
             return False
     conn.execute("CREATE TEMP TABLE cold_rows AS SELECT * FROM test_results WHERE 0")
+    # Index before the rows arrive: the in-loop page-budget count queries the
+    # union with the reader's ``model_key``/``ts_epoch`` predicate, so an index
+    # created after the loop left every budget check scanning the temp table.
+    conn.execute("CREATE INDEX temp.idx_cold_ts ON cold_rows (ts_epoch, id)")
+    conn.execute(
+        "CREATE INDEX temp.idx_cold_model_ts ON cold_rows (model_key, ts_epoch, id)"
+    )
     columns = [row[1] for row in conn.execute("PRAGMA table_info(cold_rows)")]
     placeholders = ",".join("?" for _ in columns)
     insert = (
@@ -331,8 +372,6 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
             "<" if oldest_first else ">=", page_limit,
         ):
             break
-    conn.execute("CREATE INDEX temp.idx_cold_ts ON cold_rows (ts_epoch, id)")
-    conn.execute("CREATE INDEX temp.idx_cold_model_ts ON cold_rows (model_key, ts_epoch)")
     return True
 
 
@@ -359,31 +398,45 @@ def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
     policy: quarantine a damaged chunk and union what is readable.
 
     Never nest two bridges on one connection: the temp table name is fixed.
+
+    The bridge is one snapshot, not two. A folding writer commits between the
+    chunk lookup and the caller's query, and the reader must not observe that
+    commit halfway: the period being folded has its raw rows deleted and its
+    chunk inserted in one transaction, so a reader that selected chunks before
+    the commit and queried rows after it used to lose that period from the
+    page. When this call owns the transaction it therefore issues
+    ``BEGIN DEFERRED`` *before* the metadata lookup and holds the read snapshot
+    through the caller's query; the caller's exit commits or rolls it back on
+    every path. The one caller-owned transaction (prune/archive, migrations)
+    passes ``owns_transaction=False`` and keeps its own boundary untouched;
+    a connection that is already in a transaction is treated the same way.
     """
-    chunks = coldstore.overlapping_chunks(
-        conn, COLD_KIND, model_key=model_key, test_type=test_type,
-        since=since, until=until, finals_only=finals_only,
-        oldest_first=oldest_first,
-    )
-    if not chunks or not _fill_cold_rows(
-            conn, chunks, page, oldest_first=oldest_first, window_until=until,
-            tolerant=tolerant):
-        yield RAW_SOURCE
-        return
-    # A read connection runs with the driver's legacy isolation level, so the
-    # INSERT above opened an implicit transaction. Left open it would pin this
-    # connection's snapshot of the main database and the next pooled checkout
-    # would keep serving pre-commit rows - end it before yielding the source.
-    # A caller-owned transaction (prune/archive, migrations) passes
-    # ``owns_transaction=False``: the temp rows join it and committing here
-    # would publish half of the caller's work.
-    if owns_transaction:
-        conn.commit()
+    owns = bool(owns_transaction) and not conn.in_transaction
+    if owns:
+        # Deferred, so the first read - the chunk metadata - pins the snapshot
+        # before a fold can move a period between the two statements.
+        conn.execute("BEGIN DEFERRED")
     try:
-        yield "(SELECT * FROM test_results UNION ALL SELECT * FROM temp.cold_rows)"
+        chunks = coldstore.overlapping_chunks(
+            conn, COLD_KIND, model_key=model_key, test_type=test_type,
+            since=since, until=until, finals_only=finals_only,
+            oldest_first=oldest_first,
+        )
+        if not chunks or not _fill_cold_rows(
+                conn, chunks, page, oldest_first=oldest_first,
+                window_until=until, tolerant=tolerant):
+            yield RAW_SOURCE
+            return
+        try:
+            yield "(SELECT * FROM test_results UNION ALL SELECT * FROM temp.cold_rows)"
+        finally:
+            conn.execute("DROP TABLE IF EXISTS temp.cold_rows")
+    except BaseException:
+        if owns and conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
-        conn.execute("DROP TABLE IF EXISTS temp.cold_rows")
-        if owns_transaction:
+        if owns and conn.in_transaction:
             conn.commit()
 
 
@@ -395,13 +448,17 @@ def _data_start_epoch(conn, model_key: str):
 def _data_start_epoch_state(conn, model_key: str) -> tuple:
     """Oldest row of a model and whether every needed chunk was readable.
 
-    ``min_ts`` metadata covers final rows only, so the oldest period is
-    decoded: a model whose first row was a retry must keep the same start after
-    a fold. A period holds one chunk **per test type**, and their ``min_ts``
-    can disagree (health every 300 s, benchmarks less often), so every chunk of
-    the oldest period is decoded - at most one per test type - and the minimum
-    wins. Periods are disjoint and ordered, so the scan stops at the first
-    later period.
+    ``min_ts`` metadata covers final rows only, so the chunk that may hold the
+    oldest row is decoded. A period holds one chunk **per test type**, and
+    their ``min_ts`` can disagree (health every 300 s, benchmarks less often),
+    so every chunk at that start is decoded and the minimum wins.
+
+    Chunks are ordered by ``period_start``, but period lengths are per chunk:
+    after a period change an older-start weekly chunk can hold only newer rows
+    while a later-start daily chunk holds the oldest one. The scan therefore
+    stops only when the suffix minimum period start of the remaining chunks is
+    at or after the best row already found - never on "a different
+    period_start" - so a later-start chunk is still decoded when it can win.
 
     Returns ``(best, complete)``. ``complete`` is False when a chunk this scan
     needed could not be decoded (it is quarantined): ``best`` is then only a
@@ -418,9 +475,9 @@ def _data_start_epoch_state(conn, model_key: str) -> tuple:
         oldest_first=True,
     )
     if chunks:
-        oldest = chunks[0]["period_start"]
-        for chunk in chunks:
-            if chunk["period_start"] != oldest:
+        remaining_start = _remaining_edges(chunks, oldest_first=True)
+        for index, chunk in enumerate(chunks):
+            if best is not None and remaining_start[index] >= best:
                 break
             decoded = _decode_or_quarantine(chunk, cold_columns(conn))
             if decoded is None:
@@ -437,8 +494,7 @@ def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
                    success_final: bool = False, floor_ts=None):
     """Newest cold row for a model, decoded only when metadata cannot decide.
 
-    ``floor_ts`` is the raw candidate this must beat; a chunk whose newest
-    usable row is older is skipped without decoding. ``success_final`` asks
+    ``floor_ts`` is the raw candidate this must beat. ``success_final`` asks
     for the success-slot definition (reachable, successful, not a retry) and
     walks ``max_success_ts`` instead of ``max_ts``; a chunk that only holds
     retry successes is skipped in favour of the previous one.
@@ -448,28 +504,36 @@ def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
     and decoding it is the only way to see them: the raw query this loader
     mirrors has no retry filter, and a process that died between its last retry
     record and its final result leaves exactly that period.
+
+    The chunks are ordered by ``period_start``, but a period length is per
+    chunk: after a ``cold_chunk_period_seconds`` change an older-start weekly
+    chunk can reach past a newer-start daily one and hold the newer row. The
+    scan may therefore stop only when the suffix maximum period end of every
+    remaining chunk cannot beat the row already found - never on
+    ``period_start`` alone - and only after a successful decode, so a
+    quarantined newest chunk cannot hide the older readable ones.
     """
     chunks = coldstore.overlapping_chunks(
         conn, COLD_KIND, model_key=model_key, test_type=test_type,
         finals_only=False,
     )
+    if not chunks:
+        return None
+    remaining_edge = _remaining_edges(chunks, oldest_first=False)
     best = None
-    newest_period = None
-    for chunk in chunks:
+    for index, chunk in enumerate(chunks):
+        if best is not None and remaining_edge[index] <= best[0][0]:
+            # No remaining chunk can hold a row after the newest readable one.
+            break
         bound = chunk["max_success_ts"] if success_final else chunk["max_ts"]
         if bound is None:
             if success_final:
                 continue
             bound = chunk["period_start"] + chunk["period_seconds"]
         if floor_ts is not None and bound < floor_ts:
-            break
-        if not success_final and newest_period is not None \
-                and chunk["period_start"] < newest_period:
-            # Every remaining chunk is older; both test types of the newest
-            # period were already examined.
-            break
-        if not success_final and newest_period is None:
-            newest_period = chunk["period_start"]
+            # This chunk cannot beat the raw candidate. An older-start chunk
+            # with a longer span still can, so keep scanning.
+            continue
         decoded = _decode_or_quarantine(chunk, cold_columns(conn))
         if decoded is None:
             continue
@@ -492,18 +556,28 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
 
     Chunks wholly inside the window contribute their stored bound. The one
     chunk the window cuts contributes only after a decode (its filtered
-    extent is not derivable), and the scan stops as soon as the disjoint,
-    ordered periods guarantee no later chunk can improve the answer. At most
-    one decode per edge, and none when the window starts before every chunk.
+    extent is not derivable), and every chunk is considered: period lengths
+    are per chunk, so an older-start weekly chunk can reach past a newer-start
+    daily one and hold the newer edge. The scan stops only when the suffix
+    extreme period bound of the remaining chunks cannot improve ``best`` - for
+    ``min`` no remaining row can start before that suffix minimum
+    ``period_start``, for ``max`` none can end after the suffix maximum period
+    end. At most one decode per edge, and none when the window already proves
+    the answer.
     """
     ordered = chunks if edge == "min" else list(reversed(chunks))
-    for chunk in ordered:
+    bounds = _remaining_edges(ordered, oldest_first=(edge == "min"))
+    for index, chunk in enumerate(ordered):
         low, high = chunk["min_ts"], chunk["max_ts"]
         if low is None or high is None:
             continue
         if edge == "min":
-            if until is not None and low > until:
+            if best is not None and bounds[index] >= best:
                 return best
+            if until is not None and bounds[index] > until:
+                return best
+            if until is not None and low > until:
+                continue
             if since is not None and high < since:
                 continue
             if since is not None and low < since:
@@ -513,27 +587,28 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
                     and r["ts_epoch"] >= since
                     and (until is None or r["ts_epoch"] <= until)
                 ]
-                if stamps:
-                    low = min(stamps)
-                    best = low if best is None else min(best, low)
+                if stamps and (best is None or min(stamps) < best):
+                    best = min(stamps)
                 continue
-            return low if best is None else min(best, low)
-        if since is not None and high < since:
-            return best
-        if until is not None and low > until:
-            continue
-        if until is not None and high > until:
-            stamps = [
-                r["ts_epoch"] for r in coldstore.decode_cached(chunk, cold_columns(conn))
-                if r.get("retry_attempt") is None and r.get("ts_epoch") is not None
-                and r["ts_epoch"] <= until
-                and (since is None or r["ts_epoch"] >= since)
-            ]
-            if stamps:
-                high = max(stamps)
-                best = high if best is None else max(best, high)
-            continue
-        return high if best is None else max(best, high)
+            best = low if best is None else min(best, low)
+        else:
+            if best is not None and bounds[index] <= best:
+                return best
+            if since is not None and bounds[index] < since:
+                return best
+            if until is not None and low > until:
+                continue
+            if until is not None and high > until:
+                stamps = [
+                    r["ts_epoch"] for r in coldstore.decode_cached(chunk, cold_columns(conn))
+                    if r.get("retry_attempt") is None and r.get("ts_epoch") is not None
+                    and r["ts_epoch"] <= until
+                    and (since is None or r["ts_epoch"] >= since)
+                ]
+                if stamps and (best is None or max(stamps) > best):
+                    best = max(stamps)
+                continue
+            best = high if best is None else max(best, high)
     return best
 
 
@@ -571,6 +646,15 @@ def _fold_group(conn, group, period: int, codec: str, level: int,
     ).fetchall()
     if not rows:
         return 0, 0, False
+    row_cap, _ = coldstore.decoded_limits()
+    if len(rows) > row_cap:
+        # The document promises one period fits this many rows (retry
+        # headroom included). Refuse the group before encoding it rather than
+        # writing a chunk the live configuration's readers would consider
+        # oversized; the raw rows stay and the refusal backs off.
+        raise coldstore.ColdEncodingError(
+            f"{model_key} {test_type} period={int(start)}: {len(rows)} row(s) "
+            f"exceed the live {row_cap}-row fold cap")
     chunk = coldstore.encode_verified(
         rows, model_key, test_type, columns=cold_columns(conn),
         codec=codec, level=level, project=project,
@@ -588,7 +672,8 @@ def _fold_group(conn, group, period: int, codec: str, level: int,
         # manual insert). Say so instead of silently absorbing it.
         st.log.warning(
             "Cold chunk %s %s %s already held rows; merged %d stray raw row(s)",
-            model_key, test_type, start, len(rows),
+            _log_key(model_key), _log_key(test_type),
+            start, len(rows),
         )
     deleted = conn.execute(
         "DELETE FROM test_results WHERE model_key = ? AND test_type = ? "
@@ -597,7 +682,8 @@ def _fold_group(conn, group, period: int, codec: str, level: int,
     if deleted != len(rows):
         st.log.error(
             "Cold fold %s %s %s encoded %d row(s) but deleted %d",
-            model_key, test_type, start, len(rows), deleted,
+            _log_key(model_key), _log_key(test_type),
+            start, len(rows), deleted,
         )
     return deleted, len(rows), merged
 
@@ -610,7 +696,7 @@ def _cold_fold_refusal_delay(attempts: int) -> float:
 def _record_cold_fold_refusal(key: tuple, exc: Exception, now_ts: float,
                               sanitize) -> None:
     """Remember one refused group, logging it once per backoff window."""
-    message = sanitize(str(exc), 300)
+    message = _sanitize_text(str(exc), 300, sanitize)
     with _registry_lock:
         previous = _refusals.get(key)
         attempts = (previous["attempts"] if previous else 0) + 1
@@ -628,7 +714,8 @@ def _record_cold_fold_refusal(key: tuple, exc: Exception, now_ts: float,
         }
     st.log.error(
         "Cold fold refused %s %s period=%s (attempt %d, next retry in %.0fs): %s",
-        key[0], key[1], int(key[2]), attempts, delay, message,
+        _log_key(key[0], sanitize), _log_key(key[1], sanitize),
+        int(key[2]), attempts, delay, message,
     )
 
 
@@ -722,6 +809,14 @@ def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
     through is rewritten without the expired rows. Archived models use their
     own bound, exactly like ``test_results``; a ``None`` bound keeps that
     population untouched.
+
+    The selection reads identity and accounting metadata only, never
+    ``payload``: a multi-year store can hold hundreds of megabytes of expired
+    payload in thousands of chunks, and materialising all of it under the
+    writer lock only to delete it was an avoidable OOM. Whole chunks are
+    batch-deleted by identity; only the chunks a cutoff actually cuts through
+    fetch their payload (one ``get_chunk`` per straddler), which is at most one
+    per model and test type.
     """
     bounds = [value for value in (live_cutoff, archived_cutoff) if value is not None]
     if not bounds:
@@ -730,23 +825,37 @@ def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
         row["model_key"] for row in conn.execute(
             "SELECT model_key FROM model_state WHERE archived = 1").fetchall()
     }
-    chunks = conn.execute(
-        "SELECT * FROM cold_chunks WHERE kind = ? AND period_start < ? "
+    chunks = list(conn.execute(
+        "SELECT kind, model_key, test_type, period_start, period_seconds, "
+        "row_count FROM cold_chunks WHERE kind = ? AND period_start < ? "
         "ORDER BY period_start ASC", (COLD_KIND, max(bounds)),
-    ).fetchall()
+    ))
     codec, level = cold_codec()
     removed = 0
+    expired = []
     for chunk in chunks:
         cutoff = archived_cutoff if chunk["model_key"] in archived else live_cutoff
         if cutoff is None:
             continue
         end = chunk["period_start"] + chunk["period_seconds"]
         if end <= cutoff:
-            removed += coldstore.delete_chunk(conn, chunk)
+            expired.append(chunk)
             continue
         if chunk["period_start"] >= cutoff:
             continue
-        decoded = _decode_or_quarantine(chunk, cold_columns(conn))
+        # Materialise the straddler's payload one chunk at a time, and release
+        # the whole-chunk deletes before rewriting so the decoded cache holds
+        # only the chunk in hand.
+        if expired:
+            removed += coldstore.delete_chunks(conn, expired)
+            expired.clear()
+        full = coldstore.get_chunk(
+            conn, COLD_KIND, chunk["model_key"], chunk["test_type"],
+            chunk["period_start"],
+        )
+        if full is None:
+            continue
+        decoded = _decode_or_quarantine(full, cold_columns(conn))
         if decoded is None:
             # Retention must not be blocked by one unreadable chunk: its rows
             # stay until an operator repairs it, every other chunk and every
@@ -757,7 +866,9 @@ def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
             if row.get("ts_epoch") is not None and row["ts_epoch"] >= cutoff
         ]
         removed += coldstore.replace_chunk_rows(
-            conn, chunk, kept, columns=cold_columns(conn), codec=codec,
+            conn, full, kept, columns=cold_columns(conn), codec=codec,
             level=level, project=project,
         )
+    if expired:
+        removed += coldstore.delete_chunks(conn, expired)
     return removed

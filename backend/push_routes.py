@@ -91,6 +91,17 @@ PUSH_REQUEST_ERRORS = frozenset({
 # PUSH_REQUEST_ERRORS for the JSON-body routes, whose fields are not bounded).
 PUSH_VALIDATE_ERRORS = frozenset({ERR_NULL_BYTES, ERR_CLIENT_ID_CHARS})
 
+# Every non-400 body the adapter returns, named once. main.py's OpenAPI
+# response descriptions interpolate these constants, so a published cause and
+# the body the handler actually returns cannot drift apart.
+ERR_PUSH_UNAVAILABLE = "Push not available"
+ERR_SAVE_SUB_FAILED = "Failed to save subscription"
+ERR_SUB_LIMIT = "Push subscription limit reached"
+ERR_ENDPOINT_CONFLICT = "Endpoint already registered to another client"
+ERR_REMOVE_SUB_FAILED = "Failed to remove subscription"
+ERR_UPDATE_PREFS_FAILED = "Failed to update preferences"
+ERR_DELIVERY_FAILED = "Push delivery failed"
+
 
 def _has_null(s: str) -> bool:
     return "\x00" in s
@@ -145,7 +156,7 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
     unauthenticated caller.
     """
     if not push_available:
-        return error_response("Push not available", 503)
+        return error_response(ERR_PUSH_UNAVAILABLE, 503)
     rl = check_rate_limit(_subscribe_times, client_ip(request), 60, c.notif_rate_limit_subscribe)
     if rl:
         return rl
@@ -175,11 +186,11 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
         raise asyncio.CancelledError
     if status is False or status == db_push.PUSH_SUBSCRIBE_UNAVAILABLE:
         log_error("Push subscription write failed")
-        return error_response("Failed to save subscription", 500)
+        return error_response(ERR_SAVE_SUB_FAILED, 500)
     if status == db_push.PUSH_SUBSCRIBE_FULL:
-        return error_response("Push subscription limit reached", 503)
+        return error_response(ERR_SUB_LIMIT, 503)
     if status == db_push.PUSH_SUBSCRIBE_CONFLICT:
-        return error_response("Endpoint already registered to another client", 409)
+        return error_response(ERR_ENDPOINT_CONFLICT, 409)
     if status == db_push.PUSH_SUBSCRIBE_RECLAIMED:
         log.info("Push subscription client_id reclaimed: %s for %s",
                  push_service.sub_hash(client_id), push_service.ep_origin(endpoint))
@@ -224,7 +235,7 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
         if cancelled:
             raise asyncio.CancelledError
         if deleted is False:
-            return error_response("Failed to remove subscription", 500)
+            return error_response(ERR_REMOVE_SUB_FAILED, 500)
         if deleted > 0:
             log.info("Push subscription(s) removed: %d for client %s", deleted, push_service.sub_hash(client_id))
     elif endpoint:
@@ -232,7 +243,7 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
         if cancelled:
             raise asyncio.CancelledError
         if deleted is False:
-            return error_response("Failed to remove subscription", 500)
+            return error_response(ERR_REMOVE_SUB_FAILED, 500)
         if deleted > 0:
             log.info("Push subscription removed: %s", push_service.ep_origin(endpoint))
     else:
@@ -288,7 +299,7 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
         raise asyncio.CancelledError
     if updated is False:
         # A refused write is not "unchanged": the prefs did not persist.
-        return error_response("Failed to update preferences", 500)
+        return error_response(ERR_UPDATE_PREFS_FAILED, 500)
     # Constant response: an "updated" count or a 404 made this an
     # unauthenticated existence oracle and leaked subscription ownership.
     return orjson_response({"ok": True})
@@ -297,7 +308,7 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
 async def handle_push_test(request: Request, body: PushTestBody):
     """POST /api/push/test - Send a test push notification. Rate limited globally."""
     if not push_available or not push_service.vapid_private:
-        return error_response("Push not available", 503)
+        return error_response(ERR_PUSH_UNAVAILABLE, 503)
     rl = check_rate_limit(_push_test_times, GLOBAL_RATE_LIMIT_KEY, 60, c.notif_rate_limit_push_test, "Rate limited - max test pushes per minute exceeded")
     if rl:
         return rl
@@ -337,7 +348,7 @@ async def handle_push_test(request: Request, body: PushTestBody):
                 raise asyncio.CancelledError from None
             push_service.invalidate_push_subs_cache()
             log.info("Removed expired push subscription during test: %s", push_service.sub_hash(endpoint))
-        return error_response("Push delivery failed", 502)
+        return error_response(ERR_DELIVERY_FAILED, 502)
 
 
 async def handle_push_validate(request: Request, client_id: str = ""):
@@ -371,5 +382,5 @@ async def handle_push_validate(request: Request, client_id: str = ""):
 def handle_vapid_key():
     """GET /api/vapid-key - Return VAPID public key for web push."""
     if not push_available or not push_service.vapid_public:
-        return error_response("Push not available", 503)
+        return error_response(ERR_PUSH_UNAVAILABLE, 503)
     return {"public_key": push_service.vapid_public}

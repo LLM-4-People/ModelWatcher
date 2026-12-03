@@ -30,6 +30,8 @@ from backend.metrics import make_cache_entry
 from backend.notifications import (
     _build_notif_body,
     _fmt_metric_value,
+    _fmt_ms_number,
+    _fmt_seconds,
     _fmt_tps,
     _fmt_ttft,
 )
@@ -257,6 +259,7 @@ def test_range_reliability_is_the_exact_bucket_value(
     available, total, degraded, expected,
 ):
     """1-dp availability made the range badge 51.7 while its bucket said 51.8."""
+    reload_config()
     records = [
         _record(1000.0, available=i < available, degraded=i < degraded)
         for i in range(total)
@@ -623,7 +626,6 @@ def test_display_value_never_raises_on_a_finite_huge_value():
     for metric in ("tps", "uptime", "ttft", "raw_p99_itl_ms"):
         for raw in (1e308, -1e308, 1.8e307, -1.8e307, 1.7e308, -1.7e308):
             assert display_value(metric, raw) == raw, (metric, raw)
-            assert display_value(metric, raw) == display_value(metric, raw)
     # The integer path (dec=0) must not raise either.
     assert display_value("stall_count", 1e308) == 1e308
     assert display_value("stall_count", -1e308) == -1e308
@@ -634,7 +636,10 @@ def test_display_value_never_raises_on_a_finite_huge_value():
 
 # ── cross-language display contract ─────────────────────────────────────────
 
-_DISPLAY_HARNESS = r"""
+# One browser prelude for every executed format.js contract. The modules under
+# test import state.js/utils.js, so only the browser globals they touch are
+# stubbed; no production formatting rule is copied into the harness.
+_FRONTEND_STUBS = r"""
 const _storage = new Map();
 globalThis.localStorage = {
   getItem: (k) => (_storage.has(k) ? _storage.get(k) : null),
@@ -655,7 +660,9 @@ globalThis.window = {
 };
 globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
 globalThis.getComputedStyle = () => ({ getPropertyValue: () => '#123456' });
+"""
 
+_DISPLAY_HARNESS = _FRONTEND_STUBS + r"""
 const [formatUrl, payload] = process.argv.slice(2);
 const { state } = await import(new URL('./state.js', formatUrl).href);
 const { displayValue, _tierColor, TIER_TEXT } = await import(formatUrl);
@@ -668,6 +675,35 @@ const out = table.map(([metric, value]) => {
 });
 console.log(JSON.stringify(out));
 """
+
+# Calls any exported format.js function by name with a JSON argument list, so
+# each contract executes the production implementation it names.
+_FORMAT_CALLS_HARNESS = _FRONTEND_STUBS + r"""
+const [formatUrl, payload] = process.argv.slice(2);
+const { calls, config } = JSON.parse(payload);
+const { state } = await import(new URL('./state.js', formatUrl).href);
+if (config) state.colorThresholds = config;
+const F = await import(formatUrl);
+const out = calls.map(([name, ...args]) => {
+  const fn = F[name];
+  if (typeof fn !== 'function') throw new Error(`format.js does not export ${name}`);
+  return fn(...args);
+});
+console.log(JSON.stringify(out));
+"""
+
+
+def _format_in_js(tmp_path, calls, config=None):
+    """Execute named format.js exports with JSON arguments; return their outputs."""
+    harness = tmp_path / "format_calls.mjs"
+    harness.write_text(_FORMAT_CALLS_HARNESS, encoding="utf-8")
+    format_url = (
+        Path(__file__).resolve().parents[2] / "frontend" / "js" / "format.js"
+    ).as_uri()
+    stdout = run_node_script(
+        harness, args=[format_url, json.dumps({"calls": calls, "config": config})],
+    )
+    return json.loads(stdout)
 
 
 def test_frontend_and_backend_display_value_agree(tmp_path):
@@ -726,6 +762,229 @@ def test_frontend_and_backend_display_value_agree(tmp_path):
         assert row["tier"] == expected, (metric, value, row, idx)
 
 
+# ── 53: bucket rounding is the display rule, not a second rounding ──────────
+
+def test_bucket_value_is_the_tile_number_at_a_unit_boundary(fresh_db, tmp_path):
+    """Pre-fix: 999.96 bucketed to 1000.0 and printed "1.00s" beside "999.9ms";
+    29.95 bucketed to 29.9 (half-even) and printed "29.9 t/s" beside "30.0 t/s".
+
+    Buckets now round through the field→metric mapping
+    (``RESULT_KEY_TO_THRESHOLD``, the same owner ``find_critical_metrics`` uses),
+    so the centre and the observed band print the tile's number on the RAM and
+    SQL readers alike.
+    """
+    reload_config()
+    key = "Parity::bucket-display"
+    rows = [_record(1000.0, tps=29.95, ttft=999.96)]
+    for row in rows:
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        _install(key, rows)
+        ram = stats_mod.build_chart_response(
+            key, 1000.0, 1, "card", "benchmark", "speed",
+        )["buckets"][0]
+        _install(key, [])
+        sql = stats_mod.build_chart_response(
+            key, 999.0, 1, "card", "benchmark", "speed",
+        )["buckets"][0]
+        for bucket in (ram, sql):
+            assert bucket["ttft_ms"] == display_value("ttft", 999.96) == 999.9, bucket
+            assert bucket["tps"] == display_value("tps", 29.95) == 30.0, bucket
+        out = _format_in_js(tmp_path, [
+            ["fmtTTFT", ram["ttft_ms"]], ["fmtTTFT", 999.96],
+            ["fmtTps", ram["tps"]], ["fmtTps", 29.95],
+            ["fmtTTFT", sql["ttft_ms"]], ["fmtTps", sql["tps"]],
+        ])
+        assert out[0] == out[1], out
+        assert out[2] == out[3], out
+        assert out[4] == out[1], out
+        assert out[5] == out[3], out
+    finally:
+        model_cache.pop(key, None)
+
+    key = "Parity::bucket-band"
+    band_rows = [
+        _record(1000.0, tps=29.95, ttft=999.96),
+        _record(1010.0, tps=29.95, ttft=999.96),
+    ]
+    for row in band_rows:
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        _install(key, band_rows)
+        ram = stats_mod.build_chart_response(
+            key, 1000.0, 1, "card", "benchmark", "speed",
+        )["buckets"][0]
+        _install(key, [])
+        sql = stats_mod.build_chart_response(
+            key, 999.0, 1, "card", "benchmark", "speed",
+        )["buckets"][0]
+        calls = []
+        for bucket in (ram, sql):
+            for edge in ("band_low", "band_high"):
+                assert bucket[f"ttft_ms_{edge}"] == display_value("ttft", 999.96) == 999.9, bucket
+                assert bucket[f"tps_{edge}"] == display_value("tps", 29.95) == 30.0, bucket
+                calls.append(["fmtTTFT", bucket[f"ttft_ms_{edge}"]])
+                calls.append(["fmtTps", bucket[f"tps_{edge}"]])
+        calls.extend((["fmtTTFT", 999.96], ["fmtTps", 29.95]))
+        out = _format_in_js(tmp_path, calls)
+        tile = out[-2:]
+        for i in range(0, len(out) - 2, 2):
+            assert out[i] == tile[0], out
+            assert out[i + 1] == tile[1], out
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── 54: one display rule for the composite score family ─────────────────────
+
+@pytest.mark.parametrize("field", ["consistency_score", "speed_score"])
+def test_composite_score_publishes_one_number_on_every_path(fresh_db, field):
+    """A `.x5` composite score printed 50.2 on RAM and the badge, 50.3 on SQL.
+
+    Pre-fix ``_aggregate_modal_bucket`` and ``range_scores`` used Python's
+    half-even ``round(…, 1)``, while the SQL reader and the card bucket use
+    ``round_bucket_value`` (half-up). The fixture makes the first cell's
+    two-record mean exactly 50.25 and the six-record median the same 50.25,
+    so one response published a 50.2 range badge beside 50.3 buckets.
+    """
+    reload_config()
+    key = f"Parity::score-round-{field}"
+    # First cell: (50.0 + 50.5) / 2 == 50.25 exactly. Far records make the
+    # six-record median (three middle values on each side) exactly 50.25 too.
+    values = [50.0, 50.5, 50.25, 50.25, 50.25, 50.25]
+    stamps = [1000.0, 1010.0, 50_000.0, 50_010.0, 50_020.0, 50_030.0]
+    rows = [_record(ts, **{field: value}) for ts, value in zip(stamps, values, strict=True)]
+    for row in rows:
+        db.insert_result(key, row)
+    db.commit()
+    try:
+        entry = make_cache_entry(
+            recent_history=rows, first_ts_epoch=stamps[0], uptime_pct=100.0,
+            _scores_version=1,
+        )
+        model_cache[key] = entry
+        expected = stats_mod.round_bucket_value(50.25, field)
+        assert expected == 50.3, "the display rule must round .x5 up"
+
+        card = stats_mod.cached_card_buckets(entry)["scores"][0][field]
+        badge_key = "consistency" if field == "consistency_score" else "speed"
+        badge = stats_mod.cached_range_scores(entry)[badge_key]
+        ram = stats_mod.build_chart_response(
+            key, 1000.0, 6, "modal", "benchmark", "scores",
+        )["buckets"][0][field]["avg"]
+
+        entry["recent_history"] = []
+        entry["_scores_version"] += 1
+        sql = stats_mod.build_chart_response(
+            key, 999.0, 6, "modal", "benchmark", "scores",
+        )["buckets"][0][field]["avg"]
+
+        assert (card, ram, sql, badge) == (expected, expected, expected, expected), (
+            f"one composite score, four numbers: card={card} ram={ram} "
+            f"sql={sql} badge={badge} expected={expected}"
+        )
+    finally:
+        model_cache.pop(key, None)
+
+
+# ── 54: one executed ms→s contract for the two formatting families ──────────
+_MS_S_FORMAT_TABLE = [
+    None, 0, 0.0004, 0.02, 0.4, 1, 1.25, 2.45, 29.95, 500,
+    999.9, 999.96, 1000, 1000.04, 1234.5, 2999.6, 4996, 59999, 60000, 123456.7,
+]
+
+
+def test_frontend_and_backend_ms_formatters_agree(tmp_path):
+    """The notification and dashboard ms/s formatters run on one table.
+
+    Pre-fix the two families had only separate literal tests, and the inner
+    ballooned value used Python's half-even ``round`` (1.25 -> "1.2", 29.95 ->
+    "29.9") while format.js used ``Math.round`` ("1.3", "30.0"). The table also
+    carries the unit boundary (999.96 -> "999.9ms", 1000/1000.04 -> seconds)
+    and null.
+    """
+    calls = []
+    expected = []
+    for ms in _MS_S_FORMAT_TABLE:
+        if ms is not None:
+            calls.append(["_fmtMsNumber", ms])
+            expected.append(_fmt_ms_number(ms))
+            calls.append(["_fmtSeconds", ms / 1000.0])
+            expected.append(_fmt_seconds(ms / 1000.0))
+        calls.append(["_fmtMs", ms])
+        expected.append(_fmt_ttft(ms) or "--")
+    out = _format_in_js(tmp_path, calls)
+    composed = []
+    for call, value in zip(calls, out, strict=True):
+        if call[0] == "_fmtMs":
+            n, unit = value["n"], value["unit"]
+            composed.append(f"{n}{unit}" if unit else n)
+        else:
+            composed.append(value)
+    assert composed == expected, [
+        (call, got, want)
+        for call, got, want in zip(calls, composed, expected, strict=True)
+        if got != want
+    ]
+
+
+def test_price_formatter_never_hides_or_inflates_a_price(tmp_path):
+    """A nonzero price stays nonzero, and a sub-$1 price never prints as $1.
+
+    Pre-fix: 0.999 -> "$1.00", 0.015 -> "$0.01" (33% low), 0.00004 and 1e-7
+    -> "$0.0000" (a real price rendered as zero), -1 -> "$-1.00".
+    """
+    table = [
+        (None, "--"),
+        (0, "$0"),
+        (0.006, "$0.006"),
+        (0.06, "$0.06"),
+        (0.15, "$0.15"),
+        (1, "$1.00"),
+        (4, "$4.00"),
+        (99.9, "$99.90"),
+        (100, "$100"),
+        (10000, "$10000"),
+        (0.5, "$0.50"),
+        (0.001, "$0.001"),
+        (0.999, "$0.999"),
+        (0.015, "$0.015"),
+        (0.00004, "$0.00004"),
+        (5e-7, "$0.0000005"),
+        (1e-7, "$0.0000001"),
+        (-1, "--"),
+    ]
+    out = _format_in_js(tmp_path, [["fmtPrice", value] for value, _ in table])
+    failures = [
+        (value, got, expected)
+        for (value, expected), got in zip(table, out, strict=True)
+        if got != expected
+    ]
+    assert failures == [], failures
+    pair = _format_in_js(tmp_path, [
+        ["fmtPricePair", 0.15, 4],
+        ["fmtPricePair", None, None],
+    ])
+    assert pair == ["$0.15/$4.00", ""]
+
+
+def test_tier_scale_prints_through_the_shared_latency_formatter(tmp_path):
+    """The TTFT tier legend used a raw threshold/1000; it must use fmtLatency."""
+    reload_config()
+    boundaries = c.color_thresholds["ttft"]["thresholds"]
+    calls = [["tierScaleHTML", "ttft"]] + [["fmtLatency", v] for v in boundaries]
+    out = _format_in_js(tmp_path, calls, config=c.color_thresholds)
+    html, labels = out[0], out[1:]
+    assert html.startswith("<br>")
+    for boundary, label in zip(boundaries, labels, strict=True):
+        if boundary:
+            assert label in html, (boundary, label, html)
+    last = max(boundaries)
+    assert "\u2265" + labels[boundaries.index(last)] in html, html
+
+
 # ── R9-04: one precision owner for every critical-metric token ──────────────
 
 _CRITICAL_RECORD = {
@@ -741,28 +1000,7 @@ _CRITICAL_RECORD = {
     "chunk_token_cv": 1.235,
 }
 
-_CRITICAL_HARNESS = r"""
-const _storage = new Map();
-globalThis.localStorage = {
-  getItem: (k) => (_storage.has(k) ? _storage.get(k) : null),
-  setItem: (k, v) => { _storage.set(k, String(v)); },
-  removeItem: (k) => { _storage.delete(k); },
-  clear: () => { _storage.clear(); },
-};
-globalThis.document = {
-  addEventListener() {}, removeEventListener() {}, getElementById() { return null; },
-  querySelectorAll() { return []; },
-  documentElement: { classList: { toggle() {} } },
-};
-globalThis.window = {
-  innerWidth: 1000, __APP_NAME__: 'test', __LOG_LEVEL__: 3,
-  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {},
-                       addListener() {}, removeListener() {} }),
-  addEventListener() {}, removeEventListener() {},
-};
-globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
-globalThis.getComputedStyle = () => ({ getPropertyValue: () => '#123456' });
-
+_CRITICAL_HARNESS = _FRONTEND_STUBS + r"""
 const [formatUrl, payload] = process.argv.slice(2);
 const { record, labels, metrics, config } = JSON.parse(payload);
 const { state } = await import(new URL('./state.js', formatUrl).href);
@@ -907,3 +1145,47 @@ def test_critical_metric_display_spec_covers_every_classified_key():
         if name not in _DISPLAY_SPEC
     ]
     assert missing == [], f"no display spec for {missing}"
+
+
+# ── Round 14: axis seconds are scale marks, not measurements ───────────────
+
+def test_compact_axis_seconds_and_time_helpers_never_print_nan(tmp_path):
+    """Two production formatters printed the wrong thing.
+
+    ``fmtMsCompactPlain`` delegated to ``_fmtSeconds`` without a cap, so a
+    consistency/health axis tick printed ``1.0598s``/``4.0949s`` four times
+    over. ``timeAgo('not-a-date')`` printed ``NaNmo ago`` and a future epoch
+    printed ``0s ago``. The axis keeps at most two decimals; the measurement
+    formatter (``fmtTTFT``) still round-trips all four.
+    """
+    axis_values = [1000, 1059.8, 1500, 2000, 4094.9, 5999.9, 10000]
+    calls = [
+        ["fmtMsCompactPlain", 4094.9, 1],
+        ["fmtTTFT", 4094.9],
+        ["fmtMsCompactPlain", 1059.8, 1],
+        ["timeAgo", "not-a-date"],
+        ["timeAgo", None],
+        ["timeAgo", "2099-01-01T00:00:00Z"],
+        ["timeAgo", 9999999999999],
+        ["timeAgo", "2020-01-01T00:00:00Z"],
+        ["fmtSince", "not-a-date"],
+        ["fmtSince", None],
+        ["fmtSince", "2099-01-01T00:00:00Z"],
+        *[["fmtMsCompactPlain", value, 1] for value in axis_values],
+    ]
+    out = _format_in_js(tmp_path, calls)
+
+    assert out[0] == "4.09s", out[0]
+    assert "4.0949" in out[1], out[1]
+    assert out[2] == "1.06s", out[2]
+    assert out[3] == "never", out[3]
+    assert out[4] == "never", out[4]
+    assert out[5] == "just now", out[5]
+    assert out[6] == "just now", out[6]
+    assert out[7].endswith(" ago") and "NaN" not in out[7], out[7]
+    assert out[8] == "" and out[9] == "" and out[10] == "", out[8:11]
+
+    for value, label in zip(axis_values, out[11:], strict=True):
+        assert not re.search(r"\.\d{4}s", label), f"axis value {value} printed {label!r}"
+        assert re.fullmatch(r"(?:\d+\.\d{2}|\d+)s", label), (value, label)
+    assert not any(re.search(r"NaN|Invalid", str(value)) for value in out), out

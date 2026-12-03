@@ -2,7 +2,7 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state, LS } from './state.js';
-import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, kvRow, kvSep, kvGrids, setHTML, trapTabIn, topModalDialog, withPreservedFocus, HELP } from './utils.js';
+import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, kvRow, kvSep, kvGrids, setHTML, setBodyLock, trapTabIn, topModalDialog, withPreservedFocus, HELP } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, fmtMetricPercent, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure, cancelPendingChart } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
@@ -437,6 +437,11 @@ export function _modalInfoHTML(entry, data) {
 // ── Modal open/close ────────────────────────────────────────────────────────
 
 let _returnFocusEl = null;
+// `utils.setBodyLock` tracks owners in one Set, so a help panel or the mobile
+// notification sheet that is also open keeps its own lock when this dialog
+// closes. The dialog owns the page scroll for its whole lifetime, including a
+// model switch while it stays open.
+const _MODAL_LOCK_OWNER = 'modal';
 
 // The scroll container is static markup in index.html, so it keeps the previous
 // model's offset across opens. Every rebuild of #modal-body (and the deferred
@@ -454,15 +459,20 @@ export function openModal(key) {
   cancelPendingChart('modal-chart');
   const modalEl = document.getElementById('modal');
   // The focus-return target belongs to the first opener for the dialog's whole
-  // lifetime. A toast paints above the modal (z-index 55 over 50) and opens
-  // another model while the dialog is already open; capturing again would
-  // replace the card button that opened it with #modal-close inside the panel,
-  // and close would try to focus a control in the now-hidden dialog.
+  // lifetime. openModal can run again while the dialog is already open (for
+  // example a notification action); capturing again would replace the control
+  // that opened it with one inside the panel, and close would try to focus a
+  // node in the now-hidden dialog. A toast is layered below the open modal
+  // (#modal:not(.hidden) ~ #toast-container), so it cannot intercept a click
+  // aimed at the close button.
   if (!modalEl || modalEl.classList.contains('hidden')) {
     _returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   }
   const entry = state._modelMap[key] || state.models.find(m => m.id === key);
   if (!entry) return;
+  // First open locks; a switch to another model re-adds the same owner (a
+  // no-op), so the background never becomes scrollable under the dialog.
+  setBodyLock(_MODAL_LOCK_OWNER, true);
   _openModelKey = entry.id;
   setRangeOpenModelKey(entry.id);
   setHistOpenModelKey(entry.id);
@@ -714,6 +724,9 @@ export function openModal(key) {
 }
 
 export function closeModal() {
+  // Every close path (Escape, backdrop, the close button, a lazy-loader close)
+  // reaches this function; release only this dialog's owner.
+  setBodyLock(_MODAL_LOCK_OWNER, false);
   resetRangeState();
   resetHistoryState();
   setRangeOpenModelKey(null);

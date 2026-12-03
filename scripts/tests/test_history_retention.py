@@ -13,9 +13,11 @@ Pre-fix behaviour, reproduced with the batch probe:
 import asyncio
 import time
 
+import _cold_helpers as h
 import pytest
+from _record_fixture import benchmark_record as _record
 
-from backend import db, db_probe
+from backend import coldstore, db, db_probe
 from backend import scheduler as sch
 from backend import state as st
 from backend import stats as stats_mod
@@ -30,22 +32,6 @@ from backend.stats import (
 )
 
 DAY = 86400.0
-
-
-def _record(ts, *, test_type="benchmark", available=True):
-    return {
-        "ts_epoch": float(ts),
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
-        "test_type": test_type,
-        "available": available,
-        "success": available,
-        "degraded": False,
-        "ttft_ms": 100.0 if available else None,
-        "tps": 50.0 if available else None,
-        "consistency_score": 80.0,
-        "speed_score": 70.0,
-        "request_id": f"r{ts}",
-    }
 
 
 def _state(model_key, first_ts, *, total=1):
@@ -95,6 +81,7 @@ def test_retention_keeps_archived_history_and_clears_dead_starts(fresh_db, monke
     # default (``archived_retention_days: null``), and this test must not
     # silently change meaning if the template picks a bound.
     monkeypatch.setattr(c, "archived_retention_days", None)
+    monkeypatch.setattr(c, "raw_detail_window_seconds", None)
     assert db.archived_retention_cutoff() is None
     now = time.time()
     archived = "Retention::archived"
@@ -166,8 +153,10 @@ def test_retention_keeps_archived_history_and_clears_dead_starts(fresh_db, monke
     assert _compute_history_ranges_uncached(model_cache[archived]) == []
 
 
-def test_retention_clears_first_ts_when_no_rows_survive(fresh_db):
+def test_retention_clears_first_ts_when_no_rows_survive(fresh_db, monkeypatch):
     reload_config()
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(c, "raw_detail_window_seconds", None)
     now = time.time()
     key = "Retention::empty"
     db.insert_result(key, _record(now - 200 * DAY))
@@ -350,6 +339,8 @@ def test_configured_archived_retention_prunes_only_old_archived_rows(
     fresh_db, monkeypatch,
 ):
     reload_config()
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(c, "raw_detail_window_seconds", None)
     now = time.time()
     archived = "Retention::bounded-archived"
     live = "Retention::bounded-live"
@@ -565,6 +556,8 @@ def test_a_null_retention_pass_does_not_invalidate_the_metrics_cache(fresh_db, m
 def test_null_live_retention_still_applies_the_archived_bound(fresh_db, monkeypatch):
     """The two bounds are independent: archived rows can stay bounded."""
     reload_config()
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(c, "raw_detail_window_seconds", None)
     now = time.time()
     archived = "Retention::unlimited-archived"
     live = "Retention::unlimited-live"
@@ -589,3 +582,97 @@ def test_null_live_retention_still_applies_the_archived_bound(fresh_db, monkeypa
     assert _ages(live) == [700.0, 10.0]
     assert _first_ts(live) == pytest.approx(now - 700 * DAY, abs=2)
     assert model_cache[live]["first_ts_epoch"] == pytest.approx(now - 700 * DAY, abs=2)
+
+
+# ── Cold-tier retention ────────────────────────────────────────────────────
+# The first finite retention run on a multi-year store selected every expired
+# chunk's payload and materialised the whole list under the writer lock
+# (measured: 140,160 rows / 960 MB payload / +1 GiB RSS). The purge only needs
+# each chunk's identity and row count; only the chunk a cutoff cuts through
+# needs its payload.
+
+def _cold_periods(start: float, count: int) -> list[float]:
+    return [start + index * DAY for index in range(count)]
+
+
+def _cold_seed(key: str, periods: list[float], tps: float) -> None:
+    h.seed({key: [h.record(period + delta, tps=tps)
+                  for period in periods for delta in (60, 120)]})
+
+
+def test_cold_purge_reads_metadata_only_and_decodes_one_straddler_per_model(
+        fresh_db, monkeypatch):
+    """Metadata-only selection, one decode per straddler, per-population bound.
+
+    An unreadable straddler is quarantined and skipped like the raw tier's
+    policy, while its readable neighbours are deleted and trimmed.
+    """
+    live = "Purge::live"
+    corrupt = "Purge::corrupt"
+    archived = "Purge::archived"
+    reload_config()
+    h.configure(monkeypatch, window=30 * DAY, period=86_400, batch=64)
+    now = time.time()
+    start = float(int((now - 120 * DAY) // 86_400) * 86_400)
+    live_periods = _cold_periods(start, 11)
+    corrupt_periods = live_periods
+    archived_periods = live_periods[:3]
+    _cold_seed(live, live_periods, 40.0)
+    _cold_seed(corrupt, corrupt_periods, 41.0)
+    _cold_seed(archived, archived_periods, 42.0)
+    db.set_archived({archived}, True, "manual")
+    db.commit()
+    assert h.fold()["chunks"] == len(live_periods) + len(corrupt_periods) + len(
+        archived_periods)
+    with db._write_lock:
+        db._write_conn.execute(
+            "UPDATE cold_chunks SET payload = X'00' WHERE model_key = ? "
+            "AND period_start = ?", (corrupt, corrupt_periods[-1]))
+        db._write_conn.commit()
+
+    cutoff = live_periods[-1] + 90
+    decoded = []
+    original_get_chunk = coldstore.get_chunk
+
+    def counting_get_chunk(conn, kind, model_key, test_type, period_start):
+        decoded.append((model_key, period_start))
+        return original_get_chunk(conn, kind, model_key, test_type, period_start)
+
+    monkeypatch.setattr(coldstore, "get_chunk", counting_get_chunk)
+    statements = []
+    conn = db._write_conn
+    conn.set_trace_callback(statements.append)
+    try:
+        deleted = db.delete_old_results(
+            cutoff, db.cache_stamp(),
+            archived_cutoff_epoch=archived_periods[0])
+    finally:
+        conn.set_trace_callback(None)
+
+    # Ten whole periods per live model, plus the readable straddler's expired
+    # row. The corrupt straddler keeps both rows.
+    assert deleted == 10 * 2 + 1 + 10 * 2
+    assert sorted(decoded) == sorted(
+        [(live, live_periods[-1]), (corrupt, corrupt_periods[-1])]), decoded
+
+    with db._ReadConn() as reader:
+        left = {
+            row["model_key"]: (row["row_count"], row["min_ts"], row["max_ts"])
+            for row in reader.execute(
+                "SELECT model_key, row_count, min_ts, max_ts FROM cold_chunks")
+        }
+        archived_chunks = reader.execute(
+            "SELECT COUNT(*) FROM cold_chunks WHERE model_key = ?",
+            (archived,)).fetchone()[0]
+    assert left[live] == (1, live_periods[-1] + 120, live_periods[-1] + 120)
+    assert left[corrupt] == (2, corrupt_periods[-1] + 60,
+                             corrupt_periods[-1] + 120)
+    assert archived_chunks == len(archived_periods)
+
+    selects = [sql for sql in statements if "FROM cold_chunks" in sql]
+    assert selects, statements
+    bulk = [sql for sql in selects
+            if "period_start <" in sql and "row_count" in sql]
+    assert len(bulk) == 1, selects
+    assert "SELECT *" not in bulk[0], bulk[0]
+    assert "payload" not in bulk[0], bulk[0]

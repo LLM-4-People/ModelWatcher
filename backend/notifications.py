@@ -9,6 +9,7 @@ history, and WebSocket broadcast.
 import asyncio
 import collections
 import hmac
+import math
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -369,13 +370,24 @@ def _fmt_ms_number(v: float) -> str:
     At or above 1 ms the value is already at display precision (0.1 ms); below
     it, the raw 2-3 decimal signal is kept (0.02 ms is real), and a positive
     value below resolution never collapses to "0".
+
+    Rounding matches ``format.js::_fmtMsNumber`` (``Math.round``): half-up, not
+    Python's half-even ``round``. The two disagreed on values that were not
+    already pre-rounded by ``display_value`` (1.25 -> "1.2" vs "1.3", 29.95 ->
+    "29.9" vs "30.0"), and the executed parity table in
+    ``test_measurement_parity.py`` now holds them together.
     """
-    if v < 0:
+    if v is None or not math.isfinite(v) or v < 0:
         return "--"
     if v == 0:
         return "0"
     if v >= 1:
-        rounded = round(v, 1)
+        scaled = v * 10
+        # A finite value can still overflow the one-decimal scaling; print the
+        # same placeholder as a non-finite input instead of "Infinity".
+        if not math.isfinite(scaled):
+            return "--"
+        rounded = math.floor(scaled + 0.5) / 10
         return str(int(rounded)) if float(rounded).is_integer() else f"{rounded:.1f}"
     if v < 0.001:
         return "<0.001"
@@ -698,13 +710,20 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
         log.info("Notification: %s (%s) %s", split_event, event_type, model_key)
 
         tier_labels = [t.get("label", str(i)) for i, t in enumerate(c.color_thresholds.get("tiers", []))]
-        title = _build_notif_title(provider_name, model_name, split_event)
+        # A recovery into degraded is titled by what the body says; the
+        # delivery, toggle, and grounding event stays the split recovery.
+        partial = (event_type in ("recovered", "partially_recovered")
+                   and (degradation or {}).get("new_status") == "degraded")
+        display_event = "partially_recovered" if partial else split_event
+        title = _build_notif_title(provider_name, model_name, display_event)
         body = _build_notif_body(split_event, degradation, tier_labels)
 
         _dispatch_push(title, body, tag=f"mw-{model_key}", event_type=split_event,
                        model_key=model_key, degradation=degradation)
         _dispatch_webhooks(split_event, model_key, provider_name, model_name, uptime_pct, degradation)
         entry = _record_in_app_history(notif_id, split_event, model_key, title, body, degradation)
+        if display_event != split_event:
+            entry["display_type"] = display_event
         await _broadcast_ws_notification(split_event, model_key, degradation, entry)
     except Exception as e:
         log_error(f"Notification dispatch failed for {model_key}", e)
@@ -863,7 +882,7 @@ def build_notifications_payload(since: str | None = None, client_id: str | None 
         client_sub.get("prefs"), client_sub.get("created_at")) if client_sub else None
     if prefs:
         def _history_filter(n):
-            _std_keys = {"id", "timestamp", "model_key", "event_type", "message", "body"}
+            _std_keys = {"id", "timestamp", "model_key", "event_type", "message", "body", "display_type"}
             deg = {k: v for k, v in n.items() if k not in _std_keys and v is not None} or None
             return should_notify(prefs, n.get("event_type", ""), n.get("model_key", ""), deg)
         history = [n for n in history if _history_filter(n)]

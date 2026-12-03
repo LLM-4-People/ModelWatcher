@@ -27,7 +27,7 @@ import sqlite3
 import time
 
 from backend import coldstore
-from backend.state import log, log_error
+from backend.state import MAX_DECODE_ROWS, log, log_error
 
 _SCHEMA_MIGRATIONS_TABLE = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -777,6 +777,106 @@ def _migration_drop_unused_indexes(conn: sqlite3.Connection):
     conn.execute("DROP INDEX IF EXISTS idx_results_provider_ts")
 
 
+def _migration_model_info_price_bounds(conn: sqlite3.Connection):
+    """Null every stored model_info price the canonical contract rejects.
+
+    ``extract_model_info`` has bounded a price at ingestion since the
+    per-million fix, but that rule only guarded new values: a row written
+    before it kept its price forever, and a model the provider no longer lists
+    is never refetched, so ``/api/model-info`` published it. The live database
+    held ``Umans::umans-glm-5.2`` at 1,400,000 / 4,400,000 per million. The
+    reader now drops such a value and warns; this migration removes it from the
+    row so a later build that reads the column directly cannot republish it.
+
+    Only price columns are touched, the predicate matches a value still outside
+    its inclusive bound (so a re-run is a no-op), and the postcondition proves
+    none remains before ``run_migrations`` records the version.
+    """
+    from backend import model_info
+
+    columns = table_columns(conn, "model_info")
+    bounds = [
+        (key, low, high)
+        for key, low, high in model_info.PRICE_BOUNDS
+        if key in columns
+    ]
+    if not bounds:
+        return
+
+    nulled = 0
+    for key, low, high in bounds:
+        cursor = conn.execute(
+            f"UPDATE model_info SET {key} = NULL "
+            f"WHERE {key} IS NOT NULL AND NOT ({key} >= ? AND {key} <= ?)",
+            (low, high),
+        )
+        nulled += cursor.rowcount
+    if nulled:
+        log.info("Repaired model_info: nulled %d out-of-bound price value(s)", nulled)
+
+    remaining = [
+        key for key, low, high in bounds
+        if conn.execute(
+            f"SELECT 1 FROM model_info WHERE {key} IS NOT NULL "
+            f"AND NOT ({key} >= ? AND {key} <= ?) LIMIT 1",
+            (low, high),
+        ).fetchone()
+    ]
+    if remaining:
+        message = (
+            "model_info price-bound repair is incomplete; still out of bound: "
+            + ", ".join(remaining)
+        )
+        log_error(message)
+        raise RuntimeError(message)
+
+
+def _migration_cold_decode_row_cap(conn: sqlite3.Connection):
+    """Record the row ceiling each stored chunk was written under.
+
+    A chunk encoded under a larger ``metrics.cold_fold_max_rows`` /
+    ``testing.max_retries`` must stay readable after a legal reduction, so the
+    ceiling becomes a property of the stored payload instead of a live-only
+    decode bound. Existing rows have no recorded promise: they were written
+    under this build's predecessor, whose live cap was at least ``row_count``,
+    so backfilling from ``row_count`` is the smallest promise that decodes
+    them exactly. The postcondition is checked before the ledger row commits.
+    """
+    _migrate_columns(conn, "cold_chunks",
+                     [("decode_row_cap", "INTEGER NOT NULL DEFAULT 0")])
+    # A pre-v42 chunk with more rows than the absolute ceiling would be
+    # backfilled to a ``decode_row_cap`` every reader refuses as corruption.
+    # Refuse the migration before writing anything: the version row stays
+    # uncommitted, so the operator can export/rebuild or restore the
+    # pre-upgrade database and retry.
+    largest = conn.execute(
+        "SELECT MAX(row_count) FROM cold_chunks").fetchone()[0]
+    if largest is not None and int(largest) > MAX_DECODE_ROWS:
+        message = (
+            f"cold_chunks contains a chunk with row_count {int(largest)}, "
+            f"above the {MAX_DECODE_ROWS}-row absolute decode ceiling; "
+            "migration v42 cannot backfill a decode_row_cap no reader may "
+            "accept. Export and rebuild the cold tier, or restore the "
+            "pre-upgrade database"
+        )
+        log_error(message)
+        raise RuntimeError(message)
+    conn.execute(
+        "UPDATE cold_chunks SET decode_row_cap = row_count "
+        "WHERE decode_row_cap < row_count"
+    )
+    remaining = conn.execute(
+        "SELECT COUNT(*) FROM cold_chunks WHERE decode_row_cap < row_count"
+    ).fetchone()[0]
+    if remaining:
+        message = (
+            "cold_chunks decode_row_cap backfill is incomplete; "
+            f"{remaining} row(s) still declare less than row_count"
+        )
+        log_error(message)
+        raise RuntimeError(message)
+
+
 _MIGRATIONS: list[tuple[int, str, object]] = [
     (1,  "test_type",                   _migration_test_type),
     (2,  "first_ts_epoch",             _migration_first_ts_epoch),
@@ -821,6 +921,8 @@ _MIGRATIONS: list[tuple[int, str, object]] = [
     (38, "type_index_tiebreak",         _migration_type_index_tiebreak),
     (39, "last_result_id",              _migration_last_result_id),
     (40, "cold_chunks",                 _migration_cold_chunks),
+    (41, "model_info_price_bounds",     _migration_model_info_price_bounds),
+    (42, "cold_decode_row_cap",         _migration_cold_decode_row_cap),
 ]
 
 _LATEST_VERSION = _MIGRATIONS[-1][0]

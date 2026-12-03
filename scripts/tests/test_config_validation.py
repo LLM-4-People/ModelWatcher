@@ -211,7 +211,7 @@ def test_every_published_provider_is_selectable_through_the_filter(fresh_db):
                 f"provider {name!r} was published by /api/providers but its own "
                 "exact name selected no summary"
             )
-            model_keys = {key for key in body if key != "providers"}
+            model_keys = {key for key in body if key not in ("providers", "_snapshot_ts")}
             assert model_keys == {f"{name}::selectable-contract"}, name
     finally:
         st.model_cache.clear()
@@ -435,6 +435,35 @@ def test_audits_yaml_rejects_unknown_keys():
     doc = {"audit": {"enabled": False, "interval": 60}, "extra": 1}
     with pytest.raises(ValueError, match=re.escape("unknown key 'extra'")):
         config_validation.validate_audits_config(doc)
+
+
+@pytest.mark.parametrize(("name", "rule"), [
+    ("\ud800", "lone surrogate"),
+    ("bad\nname", "must be a single line"),
+    (1, "must be a string"),
+    ("", "must not be empty"),
+])
+def test_audits_suite_names_are_json_safe_mapping_keys(name, rule):
+    """A suite key reaches `/api/config` and the log lines that name a suite.
+
+    The suite *values* were validated; the name was not, so a crafted key was
+    accepted by the document validator and the preflight and then failed in
+    ``orjson.dumps`` (lone surrogate) or with ``Dict key must be str`` (int).
+    """
+    suite = {"enabled": True, "stream": True, "count": 1,
+             "url": "https://example.invalid/synbad"}
+    doc = {"audit": {"enabled": True, "interval": 60, "suites": {name: dict(suite)}}}
+    with pytest.raises(ValueError, match=rule):
+        config_validation.validate_audits_config(doc)
+
+
+def test_an_ordinary_audits_suite_name_is_still_accepted():
+    suite = {"enabled": True, "stream": True, "count": 1,
+             "url": "https://example.invalid/synbad"}
+    cfg = config_validation.validate_audits_config(
+        {"audit": {"enabled": True, "interval": 60, "suites": {"synbad-2": dict(suite)}}}
+    )
+    assert list(cfg["suites"]) == ["synbad-2"]
 
 
 def test_unknown_key_errors_quote_a_non_string_key_safely():
@@ -1366,7 +1395,7 @@ BAD_WEBHOOK_URLS = [
     # Host spellings ``urlsplit``/``idna`` let through: httpx raises
     # ``InvalidURL`` at request construction, or the resolver fails, before a
     # byte leaves, and ``send_webhook()`` drops the event behind one warning.
-    ("https://ho\ud800st/x", "valid DNS host"),
+    ("https://ho\ud800st/x", "lone surrogate"),
     ("https://ho%6fks.example/x", "valid DNS host"),
     ("https://host\\evil/x", "valid DNS host"),
     ("https://ho|st/x", "valid DNS host"),
@@ -1406,7 +1435,9 @@ def test_webhook_url_must_be_an_absolute_http_target(url, rule):
     # A host failure prints the (ASCII) host at most: the path/query, which is
     # the bearer capability, never reaches the message.
     ("https://ho%6fks.example/a-secret-path", "valid DNS host"),
-    ("https://ho\ud800st/a-secret-path", "valid DNS host"),
+    # A lone surrogate is now refused by the document-string rule before the
+    # IDNA/DNS grammar sees it, with the same non-echo guarantee.
+    ("https://ho\ud800st/a-secret-path", "lone surrogate"),
 ])
 def test_webhook_url_error_never_echoes_the_value(url, rule):
     doc = _app_doc()
@@ -1460,8 +1491,8 @@ def test_webhook_url_idn_is_validated_in_its_ascii_form():
     doc["notifications"]["webhooks"] = [{"name": "OK", "url": "https://bücher.example/x"}]
     config_validation.validate_app_config(doc)
     assert "bücher.example".encode("idna").decode("ascii") == "xn--bcher-kva.example"
-    # A Unicode label that IDNA cannot encode is refused, not passed to httpx.
-    doc["notifications"]["webhooks"][0]["url"] = "https://ho\ud800st/x"
+    # A label IDNA rejects (over 63 bytes) is refused, not passed to httpx.
+    doc["notifications"]["webhooks"][0]["url"] = "https://" + "a" * 64 + ".example/x"
     with pytest.raises(ValueError, match="valid DNS host"):
         config_validation.validate_app_config(doc)
 
@@ -1481,3 +1512,445 @@ def test_the_host_httpx_could_not_build_is_never_accepted_by_the_loader(tmp_path
         ),
     ):
         pytest.fail("a host httpx cannot build must be refused at load")
+
+
+# ── Round 12: deletion is an explicit opt-in ────────────────────────────────
+
+RETENTION_GATES = (
+    ("metrics", "purge_removed_models",
+     "metrics.registry omissions may prune providers but never measurements."),
+    ("auto_archive", "prune_failures",
+     "auto_archive.an archive must not delete the failures that explain it."),
+)
+
+
+@pytest.mark.parametrize(("section", "key", "_reason"), RETENTION_GATES)
+def test_retention_gates_default_to_false_in_the_shipped_example(section, key, _reason):
+    """The template is the deployment default: both gates ship off."""
+    doc = _app_doc()
+    assert doc[section][key] is False, (section, key, doc[section])
+
+
+@pytest.mark.parametrize(("section", "key", "_reason"), RETENTION_GATES)
+@pytest.mark.parametrize("value", [True, False])
+def test_retention_gates_accept_real_booleans(section, key, _reason, value):
+    doc = _app_doc()
+    doc[section][key] = value
+    config_validation.validate_app_config(doc)
+
+
+@pytest.mark.parametrize(("section", "key", "_reason"), RETENTION_GATES)
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None])
+def test_retention_gates_reject_a_non_boolean(section, key, _reason, value):
+    """``bool("false")`` is ``True``: a quoted string must not opt into deletion."""
+    doc = _app_doc()
+    doc[section][key] = value
+    path = f"{section}.{key}"
+    with pytest.raises(ValueError, match=re.escape(path)):
+        config_validation.validate_app_config(doc)
+
+
+@pytest.mark.parametrize(("section", "key", "_reason"), RETENTION_GATES)
+def test_retention_gates_are_required_not_defaulted(section, key, _reason):
+    doc = _app_doc()
+    del doc[section][key]
+    with pytest.raises(ValueError, match=rf"{section}\.{key} is required"):
+        config_validation.validate_app_config(doc)
+
+
+# ── Round 13: site_url grammar, tier palette, monotonic thresholds, and the
+# ── models.yaml URL/hf_id vocabulary ───────────────────────────────────────
+
+
+def _url_models_doc() -> dict:
+    return {
+        "providers": [{
+            "name": "P",
+            "api_url": "https://p.invalid/v1",
+            "provider_url": "https://p.invalid",
+            "models_url": "https://p.invalid/models",
+            "model_info_url": "https://p.invalid/models/{model_id}",
+            "models": [{
+                "id": "m",
+                "hf_id": "org/model",
+                "api_url": "https://p.invalid/v1",
+            }],
+        }],
+    }
+
+
+BAD_SITE_URLS = [
+    ("https://example.invalid\n", "whitespace or control characters"),
+    ("https://example.invalid; default-src *", "whitespace or control characters"),
+    ("https://example.invalid;script-src", "valid DNS host"),
+    ("javascript:alert(1)", "http or https"),
+    ("not a url", "whitespace or control characters"),
+    ("not-a-url", "http or https"),
+    ("https://example.invalid/", "must not end with '/'"),
+    ("https://user:pass@example.invalid", "credentials"),
+    ("https://example.invalid?x=1", "query string"),
+    ("https://example.invalid#fragment", "fragment"),
+    (42, "must be an absolute http(s) URL"),
+]
+
+
+@pytest.mark.parametrize(("value", "rule"), BAD_SITE_URLS)
+def test_site_url_is_an_origin_shaped_absolute_http_url(value, rule):
+    """The value becomes the CSP base-uri origin, so its shape is a header rule."""
+    doc = _app_doc()
+    doc["app"]["site_url"] = value
+    with pytest.raises(ValueError) as excinfo:
+        config_validation.validate_app_config(doc)
+    message = str(excinfo.value)
+    assert "app.site_url" in message, message
+    assert rule in message, message
+
+
+@pytest.mark.parametrize("value", [
+    "https://example.invalid",
+    "http://localhost:8080",
+    "https://stats.example.invalid:8443/dashboard",
+    "https://bücher.example",
+])
+def test_site_url_accepts_an_absolute_http_url_without_a_trailing_slash(value):
+    doc = _app_doc()
+    doc["app"]["site_url"] = value
+    config_validation.validate_app_config(doc)
+
+
+def test_a_lone_surrogate_is_refused_before_it_reaches_storage_or_http():
+    """``Cs`` is valid in Python, never in UTF-8.
+
+    A YAML ``\\uD800`` passed every document check, then failed in
+    ``orjson.dumps`` (registry sync, ``/api/config``) or ``HTMLResponse``
+    (``/``), so a hot reload published a registry it could not serialise and a
+    restore could refuse boot. The boundary now rejects it, and the same
+    category is part of the identifier/URL grammar.
+    """
+    doc = _app_doc()
+    doc["app"]["name"] = "MW\ud800"
+    with pytest.raises(ValueError, match="lone surrogate"):
+        config_validation.validate_app_config(doc)
+
+    doc = _app_doc()
+    doc["app"]["site_url"] = "https://example.invalid/\ud800"
+    with pytest.raises(ValueError, match=r"app\.site_url.*control characters"):
+        config_validation.validate_app_config(doc)
+
+    with pytest.raises(ValueError, match="lone surrogate"):
+        config_validation.validate_models_config(_models_doc("P", "\ud800"))
+
+    models = _url_models_doc()
+    models["providers"][0]["models"][0]["hf_id"] = "org/\ud800"
+    with pytest.raises(ValueError, match=r"providers\[0\]\.models\[0\]\.hf_id"):
+        config_validation.validate_models_config(models)
+
+
+@pytest.mark.parametrize("value", [
+    "MW\nFORGED",
+    "MW\tFORGED",
+    "MW\u2028FORGED",
+    "MW\u200bFORGED",
+])
+def test_the_app_name_is_one_printable_line(value):
+    """The name reaches the page title, logs, and the push fallback."""
+    doc = _app_doc()
+    doc["app"]["name"] = value
+    with pytest.raises(ValueError, match=r"app\.name must be a single line"):
+        config_validation.validate_app_config(doc)
+
+
+def test_a_multiline_prompt_suffix_is_still_accepted():
+    """The strict display-text rule must not leak into deliberately multi-line copy."""
+    doc = _app_doc()
+    doc["testing"]["benchmark"]["prompts"]["suffix"] = "first line\nsecond line"
+    config_validation.validate_app_config(doc)
+
+
+def test_csp_base_uri_is_the_validated_origin_not_the_raw_value(monkeypatch):
+    from backend import state as st
+    from backend.middleware import _csp
+
+    monkeypatch.setattr(st.c, "site_url", "https://Stats.Example.invalid:8443/dashboard")
+    csp = _csp("test-nonce")
+    assert "base-uri https://stats.example.invalid:8443;" in csp, csp
+    assert "/dashboard" not in csp, csp
+
+    # Defense in depth: even a runtime value that bypassed validation cannot
+    # inject a directive. ``urlsplit`` keeps the junk in the netloc, so the
+    # origin predicate refuses it; a value with no usable origin falls back to
+    # the page's own origin.
+    monkeypatch.setattr(st.c, "site_url", "https://example.invalid\n; script-src *")
+    csp = _csp("test-nonce")
+    assert "base-uri 'self';" in csp, csp
+    assert "\n" not in csp, csp
+    assert "script-src *" not in csp, csp
+
+    monkeypatch.setattr(st.c, "site_url", "javascript:alert(1)")
+    csp = _csp("test-nonce")
+    assert "base-uri 'self';" in csp, csp
+
+
+def test_the_tier_palette_is_one_allowlist_across_python_and_javascript():
+    source = (ROOT / "frontend" / "js" / "format.js").read_text(encoding="utf-8")
+    match = re.search(r"const TIER_KEYS\s*=\s*\[(.*?)\];", source, re.DOTALL)
+    assert match, "format.js no longer declares TIER_KEYS"
+    js_keys = set(re.findall(r"'([^']+)'", match.group(1)))
+    assert js_keys == set(config_validation.TIER_COLORS)
+
+
+def test_every_tier_color_must_come_from_the_palette():
+    doc = _app_doc()
+    doc["color_thresholds"]["tiers"][0]["color"] = "blue-400"
+    with pytest.raises(ValueError, match=r"color_thresholds\.tiers\[0\]\.color"):
+        config_validation.validate_app_config(doc)
+
+    for color in config_validation.TIER_COLORS:
+        doc = _app_doc()
+        doc["color_thresholds"]["tiers"][0]["color"] = color
+        config_validation.validate_app_config(doc)
+
+
+def test_thresholds_must_be_strictly_monotonic_in_the_severity_direction():
+    doc = _app_doc()
+    doc["color_thresholds"]["tps"]["thresholds"] = [100, 50, 60, 15, 0]
+    with pytest.raises(ValueError, match=r"tps\.thresholds\[2\].*strictly decreasing"):
+        config_validation.validate_app_config(doc)
+
+    doc = _app_doc()
+    doc["color_thresholds"]["ttft"]["thresholds"] = [1000, 3000, 2500, 10000, 0]
+    with pytest.raises(ValueError, match=r"ttft\.thresholds\[2\].*strictly increasing"):
+        config_validation.validate_app_config(doc)
+
+    # Equality is not strict: a repeated boundary collapses two tiers.
+    doc = _app_doc()
+    doc["color_thresholds"]["tps"]["thresholds"] = [100, 50, 50, 15, 0]
+    with pytest.raises(ValueError, match=r"tps\.thresholds\[2\]"):
+        config_validation.validate_app_config(doc)
+
+
+def test_the_final_threshold_is_a_catch_all_sentinel_exempt_from_ordering():
+    doc = _app_doc()
+    # The last entry is only the fall-through boundary; ``tier_idx`` returns the
+    # worst tier after it, so its magnitude is not part of the graded order.
+    doc["color_thresholds"]["tps"]["thresholds"] = [100, 50, 30, 15, 999]
+    config_validation.validate_app_config(doc)
+
+
+BAD_MODEL_URLS = [
+    ("providers[0].provider_url", 42, "must be an absolute http(s) URL"),
+    ("providers[0].provider_url", "provider.example", "http or https"),
+    ("providers[0].provider_url", "https://user:pass@p.invalid", "credentials"),
+    ("providers[0].provider_url", "https://p.invalid?x=1", "query string"),
+    ("providers[0].provider_url", "https://p.invalid/#x", "fragment"),
+    ("providers[0].models_url", "ftp://p.invalid/models", "http or https"),
+    ("providers[0].model_info_url", "https://p.invalid/{model_id}#x", "fragment"),
+    ("providers[0].models[0].api_url", "javascript:alert(1)", "http or https"),
+    ("providers[0].models[0].api_url", "not-a-url", "http or https"),
+    # The provider api_url is a request base, not merely a string: the same
+    # absolute-URL grammar model-level api_url uses applies here.
+    ("providers[0].api_url", "ftp://p.invalid/v1", "http or https"),
+    ("providers[0].api_url", "file:///etc/passwd", "http or https"),
+    ("providers[0].api_url", "javascript:alert(1)", "http or https"),
+    ("providers[0].api_url", "p.invalid/v1", "http or https"),
+    ("providers[0].api_url", "https://user:pass@p.invalid/v1", "credentials"),
+    ("providers[0].api_url", "https://p.invalid/v1#frag", "fragment"),
+    ("providers[0].api_url", "https://p.invalid/v1\r\nX-Injected: 1",
+     "whitespace or control characters"),
+]
+
+
+def _set_models_path(doc: dict, path: str, value) -> None:
+    """Assign ``value`` at a ``providers[0]...`` path in a models document."""
+    parts = re.findall(r"[^.\[\]]+|\[\d+\]", path)
+    node = doc
+    for part in parts[:-1]:
+        node = node[int(part[1:-1])] if part.startswith("[") else node[part]
+    last = parts[-1]
+    assert not last.startswith("["), "a URL path never ends in an index"
+    node[last] = value
+
+
+@pytest.mark.parametrize(("path", "value", "rule"), BAD_MODEL_URLS)
+def test_optional_models_urls_use_the_one_absolute_url_grammar(path, value, rule):
+    doc = _url_models_doc()
+    _set_models_path(doc, path, value)
+    with pytest.raises(ValueError) as excinfo:
+        config_validation.validate_models_config(doc)
+    message = str(excinfo.value)
+    assert f"models.yaml: {path}" in message, message
+    assert rule in message, message
+
+
+def test_models_urls_may_carry_a_query_but_never_a_fragment():
+    doc = _url_models_doc()
+    doc["providers"][0]["models_url"] = "https://p.invalid/models?key=abc"
+    doc["providers"][0]["model_info_url"] = "https://p.invalid/models/{model_id}?key=abc"
+    doc["providers"][0]["models"][0]["api_url"] = "https://p.invalid/v1?key=abc"
+    config_validation.validate_models_config(doc)
+
+
+def test_provider_api_url_is_a_query_bearing_request_base():
+    """The provider base keeps a query for the streaming client to preserve.
+
+    Azure-style deployments put the API version in the query. The validator
+    must accept that shape (and still refuse a fragment/credentials), because
+    ``_build_stream_request`` appends the endpoint to the path before it.
+    """
+    doc = _url_models_doc()
+    doc["providers"][0]["api_url"] = "https://p.invalid/v1?api-version=2024-06-01"
+    config_validation.validate_models_config(doc)
+
+
+BAD_HF_IDS = [
+    "",
+    "org",
+    "org/",
+    "/model",
+    "org/model/extra",
+    "org//model",
+    "org/..",
+    "../model",
+    r"org\model",
+    "org/mod el",
+    "org/mod\nel",
+]
+
+
+@pytest.mark.parametrize("hf_id", BAD_HF_IDS)
+def test_hf_id_is_exactly_one_namespace_and_one_repo_segment(hf_id):
+    doc = _url_models_doc()
+    doc["providers"][0]["models"][0]["hf_id"] = hf_id
+    with pytest.raises(ValueError, match=r"providers\[0\]\.models\[0\]\.hf_id"):
+        config_validation.validate_models_config(doc)
+
+
+def test_hf_id_accepts_an_ordinary_namespace_repo_pair():
+    doc = _url_models_doc()
+    doc["providers"][0]["models"][0]["hf_id"] = "Qwen/Qwen3-32B"
+    config_validation.validate_models_config(doc)
+
+
+# ── Round 14: the VAPID subject grammar and falsy document roots ────────────
+
+VAPID_ACCEPTED = (
+    "mailto:you@example.com",
+    "mailto:admin+tag@sub.example.co.uk",
+    "mailto:a@localhost",
+    "mailto:YOU@EXAMPLE.COM",
+    "https://example.com",
+    "https://stats.ai4fun.dev",
+    "https://localhost",
+    "https://127.0.0.1",
+    "https://sub-domain.example.com",
+)
+
+# Every one of these is refused by ``py_vapid._check_sub`` as well; the
+# contract test below executes that claim against the installed package.
+VAPID_REJECTED = (
+    "",
+    "you@example.com",
+    "mailto:",
+    "mailto:@example.com",
+    "mailto:a@b",
+    "mailto:a@example..com",
+    "https://example.com/path",
+    "https://example.com/",
+    "https://example.com?x=1",
+    "https://example.com#f",
+    "https://user:pass@example.com",
+    "https://example",
+    "https://example.com:8443",
+    "https://[::1]",
+    "ftp://example.com",
+    "javascript:alert(1)",
+)
+
+# Our grammar is deliberately stricter than py_vapid's `.+` local part: these
+# are refused here even though the consumer's regex would accept some of them.
+VAPID_STRICTER_REJECTIONS = (
+    "mailto:a b@example.com",
+    "mailto:a@@example.com",
+    "mailto:a@example.com extra",
+    "https://example.com\n",
+)
+
+
+@pytest.mark.parametrize("value", VAPID_ACCEPTED)
+def test_vapid_email_accepts_the_consumer_grammar(value):
+    config_validation.validate_vapid_email(value)
+
+
+@pytest.mark.parametrize("value", VAPID_REJECTED + VAPID_STRICTER_REJECTIONS)
+def test_vapid_email_rejects_anything_py_vapid_would_refuse(value):
+    with pytest.raises(ValueError, match=r"app\.vapid_email"):
+        config_validation.validate_vapid_email(value)
+    doc = _app_doc()
+    doc["app"]["vapid_email"] = value
+    with pytest.raises(ValueError, match=r"app\.vapid_email"):
+        config_validation.validate_app_config(doc)
+
+
+def test_vapid_email_contract_with_the_push_consumer():
+    """Accepted values sign; rejected values cannot (the silent-push failure)."""
+    py_vapid = pytest.importorskip("py_vapid")
+    for value in VAPID_ACCEPTED:
+        assert py_vapid._check_sub(value) is True, value
+    for value in VAPID_REJECTED:
+        assert py_vapid._check_sub(value) is False, value
+
+
+FALSY_ROOTS = (
+    ("false\n", "bool"),
+    ("0\n", "int"),
+    ("[]\n", "list"),
+    ('""\n', "str"),
+)
+
+
+@pytest.mark.parametrize(("content", "type_name"), FALSY_ROOTS)
+def test_load_yaml_keeps_a_falsy_root_for_the_validator(tmp_path, monkeypatch,
+                                                        content, type_name):
+    """``safe_load(...) or {}`` turned every falsy root into an empty document.
+
+    For app.yaml/models.yaml that produced the ordinary missing-section error
+    (or an empty namespace), and for the optional audits.yaml it silently
+    disabled auditing: saving ``false`` looked like "audit: null".
+    """
+    path = tmp_path / "doc.yaml"
+    path.write_text(content, encoding="utf-8")
+    monkeypatch.setenv("MW_APP_YAML", str(path))
+
+    loaded = config._load_yaml("app.yaml")
+    assert not isinstance(loaded, dict), loaded
+    with pytest.raises(ValueError, match=re.escape(
+            f"app.yaml: root must be a mapping (got {type_name})")):
+        config_validation.validate_app_config(loaded)
+
+
+@pytest.mark.parametrize("name,env_name,validator", [
+    ("models.yaml", "MW_MODELS_YAML", "validate_models_config"),
+    ("audits.yaml", "MW_AUDITS_YAML", "validate_audits_config"),
+])
+@pytest.mark.parametrize(("content", "type_name"), FALSY_ROOTS)
+def test_every_optional_document_rejects_a_falsy_root(
+        tmp_path, monkeypatch, name, env_name, validator, content, type_name):
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    monkeypatch.setenv(env_name, str(path))
+
+    loaded = config._load_yaml(name)
+    with pytest.raises(ValueError, match=re.escape(
+            f"{name}: root must be a mapping (got {type_name})")):
+        getattr(config_validation, validator)(loaded)
+
+
+def test_only_an_empty_file_maps_to_an_empty_document(tmp_path, monkeypatch):
+    path = tmp_path / "audits.yaml"
+    path.write_text("", encoding="utf-8")
+    monkeypatch.setenv("MW_AUDITS_YAML", str(path))
+    assert config._load_yaml("audits.yaml") == {}
+
+    path.write_text("audit: null\n", encoding="utf-8")
+    assert config._load_yaml("audits.yaml") == {"audit": None}
+    assert config_validation.validate_audits_config({"audit": None}) == {}

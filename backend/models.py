@@ -5,7 +5,14 @@ config lookup by model key. The registry is the single source of truth
 for which models exist and which provider they belong to.
 """
 
-from backend.state import MODEL_INFO_FIELDS, _archived_model_keys, ensure_scheme, model_registry, models_cfg
+from backend.state import (
+    ARCHIVED_BY_VALUES,
+    MODEL_INFO_FIELDS,
+    _archived_model_keys,
+    ensure_scheme,
+    model_registry,
+    models_cfg,
+)
 
 _provider_by_name: dict[str, dict] = {}
 
@@ -179,7 +186,7 @@ def get_providers_grouped(providers: set[str] | None = None) -> dict:
             if entry["id"] in _archived_model_keys:
                 m["archived"] = True
                 src = _archived_model_keys[entry["id"]]
-                if src:
+                if isinstance(src, str) and src in ARCHIVED_BY_VALUES:
                     m["archived_by"] = src
             model_entries.append(m)
         result[name] = {

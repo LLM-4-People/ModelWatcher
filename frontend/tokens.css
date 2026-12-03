@@ -70,7 +70,7 @@
   --color-teal-500: #14b8a6;
 
   /* Surfaces */
-  --color-base: #f8fafc;
+  --color-page: #f8fafc;
   --color-raised: #ffffff;
   --color-overlay: #f1f5f9;
   --color-panel-bg: #ffffff;
@@ -79,6 +79,14 @@
 
   /* Text (all >= 4.5:1 on base/raised/overlay/panel-bg — see design-token test) */
   --color-text-primary: #0f172a;
+  /* Retired-bundle guard: a pre-rename tailwind.min.css still contains
+     `.text-base { color: var(--color-base) }`. The colour was retired with the
+     collision fix; without this alias that stale rule paints metric values in
+     the page field colour (1.05:1). It sits outside `@theme`, so Tailwind
+     generates no colour utility for it; `test_design_tokens.py` pins it as the
+     only surviving spelling. The dark block repeats it because the stale
+     bundle's own `.dark` declaration would otherwise win. */
+  --color-base: var(--color-text-primary);
   --color-text-secondary: #334155;
   --color-text-muted: #55606f;
   --color-text-faint: #5b6676;
@@ -86,6 +94,11 @@
   /* Borders */
   --color-border-default: rgba(203, 213, 225, .6);
   --color-border-strong: #cbd5e1;
+  /* Unfilled step of the five-step tier meter. The meter is a 7 px rule on the
+     raised surface, so WCAG 1.4.11 requires 3:1 there; --color-border-default
+     is a 1.26:1 hairline and cannot carry the scale. Same value in both themes
+     (3.64:1 on light raised, 4.69:1 on dark raised). */
+  --color-meter-track: #7c8798;
 
   /* Focus / brand */
   --color-focus-ring: #2563eb;
@@ -117,6 +130,10 @@
   --color-chart-tooltip-item: #55606f;
   --color-chart-tooltip-info: #5b6676;
   --color-chart-zone-label: rgba(100, 116, 139, .5);
+  /* Opaque marker for the dashed tier-threshold line and its 10px label. The
+     translucent `--chart-zone-base-*` alphas stay for zone fills only: a text
+     label must clear 4.5:1 and a 1px line 3:1 against the raised chart band. */
+  --color-chart-threshold: #475569;
 
   /* Chart CC line colours */
   --chart-cc-tps: #0891b2;
@@ -235,7 +252,7 @@
   color-scheme: dark;
 
   /* Surfaces */
-  --color-base: #0c1220;
+  --color-page: #0c1220;
   --color-raised: #141c2b;
   --color-overlay: #1e293b;
   --color-panel-bg: #1e293b;
@@ -247,6 +264,7 @@
      `faint` is sized against the worst composite (12% neutral over the panel),
      not the flat panel: 10-12 px unit and timestamp text sits in hovered rows. */
   --color-text-primary: #e2e8f0;
+  --color-base: var(--color-text-primary);
   --color-text-secondary: #cbd5e1;
   --color-text-muted: #94a3b8;
   --color-text-faint: #93a2b5;
@@ -275,6 +293,7 @@
   --color-chart-tooltip-item: #94a3b8;
   --color-chart-tooltip-info: #94a3b8;
   --color-chart-zone-label: rgba(148, 163, 184, .5);
+  --color-chart-threshold: #b6c2d1;
 
   /* Chart CC line colours */
   --chart-cc-tps: #06b6d4;
@@ -327,7 +346,10 @@
   --color-tier-success: #4ade80;
   --color-tier-warn: #fbbf24;
   --color-tier-danger: #f87171;
-  --color-tier-danger-dark: #ff6b6b;
+  /* 4.36 ΔE00 from Bad and 5.64:1 on raised / 4.83:1 on overlay. The old
+     #ff6b6b sat 1.64 ΔE00 from Bad: at 11 px the two tier words were
+     distinguishable only by position, not by colour. */
+  --color-tier-danger-dark: #ff5c5c;
   --color-tier-teal: #2dd4bf;
   /* tier-bg / tier-border auto-derive from above via color-mix / var() */
 
@@ -357,3 +379,4 @@
   --color-chip-border-default: #475569;
   --color-chip-border-hover: #64748b;
 }
+

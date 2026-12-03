@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _workflow_contracts import compose_paths
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
@@ -34,7 +35,7 @@ QUALITY = DOCS / "QUALITY.md"
 AGENTS = ROOT / "AGENTS.md"
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 README = SCRIPTS / "README.md"
-COMPOSE_FILES = sorted(ROOT.glob("compose*.yaml"))
+COMPOSE_FILES = compose_paths(ROOT)
 
 SUITE_RE = re.compile(r"`(test_[A-Za-z0-9_]+\.py)`")
 # A documented suite is a *table row*: the row is the operational index, while
@@ -161,17 +162,15 @@ def test_deployment_does_not_claim_health_restarts_the_container():
 
 def test_compose_files_are_present_to_audit():
     """The parametrized restart gate below must never pass vacuously."""
-    assert COMPOSE_FILES, "no compose*.yaml file found at the repository root"
+    assert COMPOSE_FILES, "no compose file (compose*.yml or compose*.yaml) found at the repository root"
 
 
-@pytest.mark.parametrize("path", COMPOSE_FILES, ids=lambda p: p.name)
-def test_compose_restart_policy_never_consults_health(path):
-    """No compose service may express a health-based restart condition."""
+def _compose_restart_errors(path: Path) -> list[str]:
+    """Health-based restart conditions in either compose-file spelling."""
     text = _text(path)
-    assert not re.search(
-        r"restart\s*:.*(health|healthy|unhealthy)", text, re.IGNORECASE,
-    ), f"{path.name} wires health into a restart policy"
-
+    errors = []
+    if re.search(r"restart\s*:.*(health|healthy|unhealthy)", text, re.IGNORECASE):
+        errors.append(f"{path.name} wires health into a restart policy")
     services = (yaml.safe_load(text) or {}).get("services", {})
     for name, service in services.items():
         restart = service.get("restart")
@@ -180,9 +179,23 @@ def test_compose_restart_policy_never_consults_health(path):
         value = str(restart).strip()
         if value.startswith("$"):
             continue  # "${restart}" from .env; the value is a plain policy there
-        assert VALID_RESTART.match(value), (
-            f"{path.name}:{name} restart={value!r} is not a process-exit policy"
-        )
+        if not VALID_RESTART.match(value):
+            errors.append(f"{path.name}:{name} restart={value!r} is not a process-exit policy")
+    return errors
+
+
+@pytest.mark.parametrize("path", COMPOSE_FILES, ids=lambda p: p.name)
+def test_compose_restart_policy_never_consults_health(path):
+    """No compose service may express a health-based restart condition."""
+    errors = _compose_restart_errors(path)
+    assert not errors, "\n".join(errors)
+
+
+def test_yml_compose_suffix_is_collected_and_rejected(tmp_path):
+    path = tmp_path / "compose.escape.yml"
+    path.write_text("services:\n  x:\n    restart: until-healthy\n", encoding="utf-8")
+    assert compose_paths(tmp_path) == [path]
+    assert _compose_restart_errors(path), "the .yml spelling escaped the restart gate"
 
 
 # --- scripts/README.md ------------------------------------------------------
@@ -573,6 +586,20 @@ def test_structure_ratchet_numbers_and_javascript_coverage_are_documented():
     assert f"{file_cap}-line production cap" in quality
     assert f"production Python functions stay at {function_cap}" in quality
     assert "JavaScript function length is not measured" in quality
+    # The policy may name the gate, never a point-in-time "green" state: the
+    # round-12 record claimed the ratchet was green while --check was red, and
+    # no test read that sentence. The pin is the only owner of the verdict.
+    # `_flat` removes line wrapping, so the window is sentence-scoped: a
+    # legitimate "green gate" sentence elsewhere in the record must not match.
+    assert not re.search(
+        r"ratchet[^.]{0,160}\b(?:green|clean|passing)\b"
+        r"|\b(?:green|clean|passing)\b[^.]{0,160}ratchet",
+        quality, re.I,
+    ), (
+        "docs/QUALITY.md must not assert a point-in-time green state for the "
+        "structure ratchet; the pin is the gate, the allowlist is the evidence"
+    )
+    assert "pin_structure.py --check" in quality
 
 
 def test_score_weight_keys_are_derived_from_the_scoring_tables():

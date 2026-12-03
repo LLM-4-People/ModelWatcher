@@ -21,7 +21,10 @@ import { initFilter, refreshScoreRanges } from './filter.js';
 function _applyCfg(cfg) {
   // `api()` returns null for 304 as well as for transport/backend-down, so every
   // caller (init, recovery poll) can pass a missing config. One guard here.
-  if (!cfg) return;
+  // A missing answer still renders the schedule: the header shows the em-dash
+  // placeholder instead of an empty box, and `applyConfig` never runs, so no
+  // cadence is invented.
+  if (!cfg) { renderSchedule(); return; }
   applyConfig(cfg);
   if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
   renderSchedule();
@@ -162,7 +165,14 @@ if ('serviceWorker' in navigator) {
 // offline banner and rebuilt a healthy socket every 15 s.
 function _retryRegistryLoad() {
   return syncRegistry()
-    .then(r => { if (!r) setRegistryLoad('failed'); })
+    .then(r => {
+      // A discriminated outcome: a 304 is `{status:'unchanged'}` and a failure
+      // is `{status:'failed'}`. `null` is only a legacy/stand-in return, so it
+      // falls back to the load fact the registry owner wrote — a 304 records
+      // 'ready', a real failure records 'failed'.
+      const failed = r ? r.status === 'failed' : state.registryLoad === 'failed';
+      if (failed) setRegistryLoad('failed');
+    })
     .catch(e => { logError(logTag('App', '\u2190', 'Error', 'RecoverySync'), e); setRegistryLoad('failed'); });
 }
 
@@ -191,7 +201,10 @@ async function init() {
   let cachedKeys = null;
   if (cachedConfig) { _applyCfg(cachedConfig); }
   if (cachedProviders) {
-    applyProvidersData(cachedProviders);
+    // A first paint, not a live answer: a stamped `/api/metrics` body applied by
+    // a socket-driven refresh may already be displayed, and this cached copy is
+    // older by construction. Its archive flags defer to that body.
+    applyProvidersData(cachedProviders, { source: 'cache' });
     if (cachedCaps) mergeModelInfo(cachedCaps);
     if (cachedMetrics) {
       setMetrics(cachedMetrics);
@@ -217,7 +230,8 @@ async function init() {
     fetchProviders(null),
     fetchModelInfoCapabilities(),
   ]);
-  if (cfg) { cacheSet('config', cfg, 3600); _applyCfg(cfg); }
+  if (cfg) cacheSet('config', cfg, 3600);
+  _applyCfg(cfg);
   if (registry.providers) {
     applyProvidersData(registry.providers);
     cacheSet('providers_full', registry.providers, 3600);

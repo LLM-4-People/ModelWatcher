@@ -1,6 +1,6 @@
 # Third-party notices
 
-ModelWatcher is released under the [MIT License](LICENSE). Its repository and its container image also redistribute the components below, each under its own license. This file is the notice that accompanies every copy.
+ModelWatcher is released under the [MIT License](LICENSE). This file is the notice for the components the repository redistributes directly: the self-hosted frontend assets and the production npm tree (`package-lock.json` is the authoritative inventory, checked by `scripts/tests/test_third_party_notices.py`). The container image additionally installs Python dependencies from `requirements.lock` and serves the compiled Tailwind bundle; each carries its own license metadata in the image and lock files, and `pip`/npm retain their license files in the installed trees.
 
 ## Inter
 

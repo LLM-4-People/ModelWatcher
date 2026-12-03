@@ -8,8 +8,10 @@
 #
 # Required:
 #   name       Provider display name (used in model keys: "ProviderName::model_id", must be unique)
-#   api_url    Base API URL (endpoint paths /chat/completions or /messages are appended;
-#              "anthropic" in the URL triggers the Anthropic streaming path; https:// added if missing)
+#   api_url    Base API URL. Must be an absolute http(s) URL with a valid host and no
+#              credentials or fragment; a query is allowed and preserved (endpoint paths
+#              /chat/completions or /messages are appended to the path before it).
+#              "anthropic" in the URL triggers the Anthropic streaming path.
 #   api_key    API key via ${VAR_NAME} env var (unresolved vars stay as literal ${...} strings)
 #   models     Non-empty list of model objects (see model fields below)
 #
@@ -40,7 +42,9 @@
 #   hf_id            Override HuggingFace model ID for metadata enrichment (e.g., "org/Model-Name")
 #                    Only needed when the model ID/name can't be auto-matched to HuggingFace
 #   api_url          Per-model API URL override (when a provider routes different models through
-#                    different endpoints). Normalized (https:// added if missing).
+#                    different endpoints). Same grammar as the provider-level api_url: absolute
+#                    http(s), valid host, no credentials/fragment, query allowed and preserved.
+#                    No scheme is inferred here.
 #   request_options  Per-model overrides merged on top of provider-level request_options
 #   archived         true/false/omit (same semantics as provider-level archived)
 #   auto_archive     false - exempt this model from auto-archiving

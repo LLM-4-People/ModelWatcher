@@ -95,13 +95,15 @@ def _config_path(name: str) -> Path:
     return CONFIG_DIR / env_name if env_name else CONFIG_DIR / name
 
 
-def _load_yaml(name: str, *, required: bool = True) -> dict:
+def _load_yaml(name: str, *, required: bool = True) -> object:
     """Load a YAML config file with env var resolution.
 
     A missing file raises ``FileNotFoundError`` - the only signal an optional
     caller may treat as "absent". A present file that does not parse raises
     ``ValueError`` naming the file and its resolved path, the same fail-fast
-    contract the validators use.
+    contract the validators use. The root is returned as loaded (only an empty
+    document becomes ``{}``), so a falsy non-mapping root reaches the validator
+    that names it instead of being mistaken for an empty file.
     """
     p = _config_path(name)
     if not p.exists():
@@ -112,9 +114,17 @@ def _load_yaml(name: str, *, required: bool = True) -> dict:
         raise FileNotFoundError(f"Required config file not found: {p}")
     try:
         with open(p) as f:
-            data = yaml.safe_load(f) or {}
+            data = yaml.safe_load(f)
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         raise ValueError(f"{name}: failed to parse {p}: {e}") from e
+    # Only an empty document (``None``) means "no content". A falsy root such
+    # as ``false``, ``0``, ``[]``, or ``""`` is a malformed document: the
+    # validator rejects it with the same ``root must be a mapping`` error a
+    # non-empty wrong-typed root gets. The old ``or {}`` turned every falsy
+    # root into an empty document, silently disabling the file (for the
+    # optional audits.yaml, auditing simply stopped).
+    if data is None:
+        data = {}
     return _resolve_env_vars(data, file=name)
 
 
@@ -137,11 +147,80 @@ def _audits_error_with_path(exc: ValueError, audits_path) -> ValueError:
     return exc
 
 
-def reload_config(log_changes: bool = False) -> dict:
+def _check_cold_store_cap(app_cfg: dict, cold_store_max_rows: int | None) -> None:
+    """Refuse a reload whose live fold cap cannot hold the stored chunks.
+
+    The live encode cap is ``metrics.cold_fold_max_rows * (1 + testing.max_retries)``
+    (``coldstore.decoded_limits()``; ``cold_db._fold_group`` refuses a group above
+    it). A reduction below the largest stored chunk's ``row_count`` would make the
+    next fold of a comparable period refuse and back off forever, so a hot reload
+    is rejected before any mutation. Reads stay safe either way: a chunk carries
+    the ``decode_row_cap`` it was written under, and ``coldstore.chunk_limits()``
+    honours the larger of that and the live value.
+
+    ``cold_store_max_rows`` is supplied by the watcher from
+    ``db.max_cold_chunk_row_count()``; ``None`` skips the guard, which is the
+    startup path (the database is not open at module import or lifespan step 2)
+    and the path a failed store read takes.
+    """
+    if cold_store_max_rows is None:
+        return
+    max_rows = app_cfg["metrics"]["cold_fold_max_rows"]
+    retries = app_cfg["testing"]["max_retries"]
+    live_cap = max_rows * (1 + retries)
+    if live_cap >= cold_store_max_rows:
+        return
+    raise ValueError(
+        f"app.yaml: metrics.cold_fold_max_rows ({max_rows}) x "
+        f"(1 + testing.max_retries ({retries})) = {live_cap} live fold "
+        f"row(s) is below the largest stored cold chunk "
+        f"({cold_store_max_rows} rows); the next fold of a comparable period "
+        "would refuse and back off forever. Raise "
+        "metrics.cold_fold_max_rows or testing.max_retries, or keep the "
+        "current value."
+    )
+
+
+def _check_cold_period_startup_only(app_cfg: dict) -> None:
+    """Refuse a reload that changes the cold chunk period.
+
+    ``cold_chunks`` identity is ``(kind, model_key, test_type, period_start)``
+    and ``period_seconds`` is not in the key, so rows folded under two periods
+    cannot share one store: a new sub-period can share an existing chunk's
+    start, and the merge would write rows outside that chunk's period and
+    delete the raw rows in the same transaction, leaving a chunk every decode
+    refuses (permanently when ``retention_days: null`` never prunes it). The
+    running period therefore never changes. It is fixed for the process
+    lifetime, the startup check compares it with the durable store, and a
+    restart is the only hand-off. This also removes the read-then-apply race a
+    stored-period guard would have against a fold that is already in flight: a
+    fold always commits the period the process booted with.
+    """
+    current = getattr(st.c, "cold_chunk_period_seconds", None)
+    if current is None:
+        return
+    period = app_cfg["metrics"]["cold_chunk_period_seconds"]
+    if period == current:
+        return
+    raise ValueError(
+        f"app.yaml: metrics.cold_chunk_period_seconds ({period}s) differs from "
+        f"the running period ({current}s); the chunk period is part of the "
+        "stored chunk identity and is fixed for the process lifetime. Restart "
+        "the service to apply it; with stored chunks, a different period also "
+        "requires restoring the previous period or rebuilding the cold tier"
+    )
+
+
+def reload_config(log_changes: bool = False, *,
+                  cold_store_max_rows: int | None = None) -> dict:
     """Load YAML config, validate, populate the runtime namespace, and rebuild the registry.
 
     Every document and cross-document check runs before the first mutation;
     a rejected reload leaves ``c``, ``app_cfg``, ``models_cfg`` and the registry untouched.
+
+    ``cold_store_max_rows`` is the largest ``cold_chunks.row_count`` on disk
+    (``db.max_cold_chunk_row_count()``), read by the watcher so a candidate cap
+    below it is refused; startup passes nothing (see ``_check_cold_store_cap``).
 
     Returns a dict with added/removed model keys, provider names, and reset_epoch keys
     for apply_db_changes() to sync SQLite and dispatch notifications. Mutates app_cfg,
@@ -165,6 +244,11 @@ def reload_config(log_changes: bool = False) -> dict:
                                         console_log_levels=st.CONSOLE_LOG_LEVELS)
     except ValueError as e:
         raise _audits_error_with_path(e, audits_path) from e
+    # The documents are valid; this cross-check is against the durable store,
+    # so it stays here (after validation, before the first mutation) and is not
+    # part of the pure validator sequence the deploy preflight can run.
+    _check_cold_store_cap(new_app_cfg, cold_store_max_rows)
+    _check_cold_period_startup_only(new_app_cfg)
     new_audit_enabled = audits_cfg["enabled"] if audits_cfg else False
     new_audit_interval = audits_cfg["interval"] if audits_cfg else None
     new_audit_suites = normalize_audit_suites(audits_cfg.get("suites") or {}) if audits_cfg else {}
@@ -221,20 +305,23 @@ def reload_config(log_changes: bool = False) -> dict:
     old_model_names = {e["id"]: e["name"] for e in model_registry} if model_registry else {}
     old_provider_names = {e.get("name") for e in models_cfg.get("providers", [])} if models_cfg else set()
 
-    app_cfg.clear()
-    app_cfg.update(new_app_cfg)
-    models_cfg.clear()
-    models_cfg.update(new_models_cfg)
-
-    # Normalize provider api_urls - ensure all have a scheme (https://)
-    for provider in models_cfg.get("providers", []):
+    # Normalize every candidate URL on ``new_models_cfg`` before the first
+    # mutation. ``ensure_scheme`` accepts strings only, and a value that fails
+    # here used to leave ``app_cfg``/``models_cfg`` replaced while ``c`` and the
+    # registry still described the previous document. Every URL field is
+    # validated absolute first (provider ``api_url`` included), so each arm is
+    # an identity today; they stay as runtime defense-in-depth so a future
+    # grammar relaxation cannot silently skip normalization on the candidate.
+    for provider in new_models_cfg.get("providers", []):
         raw_url = provider.get("api_url", "")
         normalized = ensure_scheme(raw_url)
         if normalized != raw_url:
             provider["api_url"] = normalized
             if log_changes:
                 log.info("Normalized provider URL: %s → %s", safe_url(raw_url), safe_url(normalized))
-        # Also normalize provider_url if specified
+        # The optional URLs are validated absolute, so these arms are identity
+        # today; they stay so a future grammar relaxation cannot silently skip
+        # normalization on the candidate.
         raw_purl = provider.get("provider_url")
         if raw_purl:
             normalized_purl = ensure_scheme(raw_purl)
@@ -242,7 +329,6 @@ def reload_config(log_changes: bool = False) -> dict:
                 provider["provider_url"] = normalized_purl
                 if log_changes:
                     log.info("Normalized provider_url: %s → %s", safe_url(raw_purl), safe_url(normalized_purl))
-        # Normalize per-model api_url overrides
         for m in provider.get("models", []):
             raw_murl = m.get("api_url")
             if raw_murl:
@@ -251,6 +337,11 @@ def reload_config(log_changes: bool = False) -> dict:
                     m["api_url"] = normalized_murl
                     if log_changes:
                         log.info("Normalized model %s api_url: %s → %s", m.get("id", "?"), safe_url(raw_murl), safe_url(normalized_murl))
+
+    app_cfg.clear()
+    app_cfg.update(new_app_cfg)
+    models_cfg.clear()
+    models_cfg.update(new_models_cfg)
 
     # Apply app.yaml values to the runtime config namespace - no fallbacks; YAML is the sole source of truth
     app_section = new_app_cfg["app"]
@@ -314,13 +405,17 @@ def reload_config(log_changes: bool = False) -> dict:
     c.retention_days = metrics_cfg["retention_days"]
     # Days to keep an archived model's rows; None keeps them forever.
     c.archived_retention_days = metrics_cfg["archived_retention_days"]
-    # Cold tier: seconds of raw rows kept before complete periods are folded
-    # into compressed chunks (None disables folding), the period/chunk sizing,
-    # and the decoded-chunk cache budget. ``cold_fold_max_rows`` is
-    # document-owned: the validator proves each period fits it and nothing
-    # reads it at runtime, so it has no ``c`` mirror.
+    # Registry omissions are not retention: ``False`` (the shipped default)
+    # keeps every row for a model missing from models.yaml and prunes only the
+    # provider metadata cache.
+    c.purge_removed_models = metrics_cfg["purge_removed_models"]
+    # Cold tier: raw window, period/chunk sizing, decode bounds, and cache
+    # budget. ``cold_fold_max_rows`` is mirrored because coldstore derives its
+    # hard decode row/byte caps from it, not only because the validator proves
+    # the nominal period fits it.
     c.raw_detail_window_seconds = metrics_cfg["raw_detail_window_seconds"]
     c.cold_chunk_period_seconds = metrics_cfg["cold_chunk_period_seconds"]
+    c.cold_fold_max_rows = metrics_cfg["cold_fold_max_rows"]
     c.cold_fold_batch_chunks = metrics_cfg["cold_fold_batch_chunks"]
     c.cold_codec = metrics_cfg["cold_codec"]
     c.cold_codec_level = metrics_cfg["cold_codec_level"]
@@ -354,6 +449,9 @@ def reload_config(log_changes: bool = False) -> dict:
 
     auto_archive_cfg = new_app_cfg["auto_archive"]
     c.auto_archive_enabled = auto_archive_cfg["enabled"]
+    # Archiving preserves history unless ``auto_archive.prune_failures`` opts
+    # into deleting the trailing failures after the last success.
+    c.auto_archive_prune_failures = auto_archive_cfg["prune_failures"]
     c.auto_archive_offline_duration = parse_duration(auto_archive_cfg["offline_duration"])
     recheck = auto_archive_cfg["recheck_interval"]
     c.auto_archive_recheck_interval = None if recheck is None else parse_duration(recheck)
@@ -457,6 +555,7 @@ def reload_config(log_changes: bool = False) -> dict:
     # dispatch backoff: the edit may be the fix.
     import backend.scheduler as _sched
     _sched.apply_concurrency_limits()
+    _sched.apply_batcher_limits()
     _sched.reset_dispatch_backoff()
     st.reset_http_client()
 
@@ -483,9 +582,13 @@ def reload_config(log_changes: bool = False) -> dict:
 
     # A score-config change (color thresholds or score weights) and a
     # retention-window change both invalidate answers computed from the old
-    # settings; the helper owns every entry refresh, the durable write and the
-    # one collection-cache invalidation.
-    _refresh_cached_analysis(old_score_config, old_recent_history_seconds, old_history_cap)
+    # settings; the helper owns every entry refresh and the one
+    # collection-cache invalidation. It is synchronous and in-memory only - the
+    # durable cache write belongs to the async post-apply path, which can flush
+    # the write batcher and await the db-owned executor first.
+    trends_map, reliability_map = _refresh_cached_analysis(
+        old_score_config, old_recent_history_seconds, old_history_cap
+    )
 
     if log_changes:
         parts = []
@@ -512,18 +615,28 @@ def reload_config(log_changes: bool = False) -> dict:
             log.info("Config reloaded: no runtime changes")
 
     current_provider_names = {e.get("name") for e in models_cfg.get("providers", [])}
-    return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys}
+    return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys, "trends": trends_map, "reliability": reliability_map}
 
 
-def _refresh_cached_analysis(old_score_config: tuple, old_recent_history_seconds, old_history_cap) -> None:
+def _refresh_cached_analysis(
+    old_score_config: tuple, old_recent_history_seconds, old_history_cap
+) -> tuple[dict[str, str], dict[str, float]]:
     """Refresh cached scores after a score-config or retention-window change.
 
     ``reload_config()`` calls this once, after the new document is applied.
     Both branches share ``stats.refresh_entry_analysis`` (the one per-entry
-    owner); this function only owns the retention trim, the durable half
-    (``persist_trends``) and the single collection-cache invalidation. A
-    reload that changes neither input touches no memo, and an invalid document
-    never reaches here because validation runs before any mutation.
+    owner); this function only owns the retention trim and the single
+    collection-cache invalidation, and **returns** the refreshed maps so the
+    caller can persist them asynchronously. A reload that changes neither
+    input touches no memo, and an invalid document never reaches here because
+    validation runs before any mutation.
+
+    It must stay synchronous and store-free: ``config_watcher`` calls
+    ``reload_config()`` on the event-loop thread, and a durable write here
+    acquired ``db._write_lock`` on that thread - blocking HTTP, WebSocket, and
+    liveness for the length of an unrelated commit. The durable half is
+    ``_persist_reload_analysis()`` in the async post-apply path, which flushes
+    the write batcher first and then awaits ``db.run_write``.
     """
     now = time.time()
     old_thresholds, old_consistency, old_speed, old_avail, old_quality = old_score_config
@@ -542,14 +655,14 @@ def _refresh_cached_analysis(old_score_config: tuple, old_recent_history_seconds
     cap = st.history_cap(c.recent_history_seconds, c.health_interval,
                          c.benchmark_interval, c.health_enabled)
     history_cap_changed = cap != old_history_cap
+    trends_map: dict[str, str] = {}
+    reliability_map: dict[str, float] = {}
     if not (score_config_changed or history_window_changed or history_cap_changed) or not model_cache:
-        return
-    from backend.db import _serialize_trends, persist_trends
+        return trends_map, reliability_map
+    from backend.db import _serialize_trends
     from backend.stats import refresh_entry_analysis
 
     cutoff = now - c.recent_history_seconds
-    trends_map: dict[str, str] = {}
-    reliability_map: dict[str, float] = {}
     for model_key, entry in list(model_cache.items()):
         if history_window_changed or history_cap_changed:
             rh = entry.get("recent_history")
@@ -567,26 +680,82 @@ def _refresh_cached_analysis(old_score_config: tuple, old_recent_history_seconds
             trends_map[model_key] = serialized
         if entry.get("reliability_score") is not None:
             reliability_map[model_key] = entry["reliability_score"]
-    # The durable half is a cache: every entry above is already refreshed in
-    # memory, and the next result write (or the next startup) persists it
-    # again. A locked, read-only, or full database must not turn an otherwise
-    # applied reload into a watcher crash - the new runtime config is live, and
-    # aborting here left it live while broadcasting nothing. Only the durable
-    # store's own failure classes are contained; a programming error still
-    # propagates. ``persist_trends`` does not log the failure itself, so this
-    # is the only line emitted for it.
-    affected = len(set(trends_map) | set(reliability_map))
+    st.invalidate_metrics_cache()
+    return trends_map, reliability_map
+
+
+def _persist_trends_captured(trends_map: dict[str, str], reliability_map: dict[str, float]) -> Exception | None:
+    """Run on the db-owned executor; return the failure instead of raising it.
+
+    ``run_write`` logs and swallows an exception raised by its target. Return
+    the exception as the result so the caller can keep the durable store's
+    failure classes contained in one context line while a programming error
+    still propagates. The write itself is unchanged - this is
+    ``db.persist_trends`` behind a capture, not a second implementation.
+    """
+    from backend.db import persist_trends
+
     try:
         persist_trends(trends_map, reliability_map)
-    except (sqlite3.Error, OSError) as e:
+    except Exception as e:
+        return e
+    return None
+
+
+async def _persist_reload_analysis(trends_map: dict[str, str], reliability_map: dict[str, float]) -> None:
+    """Persist the analysis a reload refreshed, after draining the batcher.
+
+    A buffered pre-reload result snapshot carries the *old* trend map and an
+    older ``write_seq``. If it committed after this write it would overwrite
+    the reload's analysis (``persist_trends`` updates the row directly and
+    does not advance the sequence). Flushing first is what orders the two: the
+    old snapshot commits, the reload's analysis is written last, and any later
+    result write recomputes the analysis from the new config anyway.
+
+    A failed flush means that ordering cannot be established, so the durable
+    write is skipped: the in-memory trends are already live and the next
+    result write (or startup) persists them. Only the durable store's failure
+    classes are contained; a programming error propagates.
+    """
+    if not (trends_map or reliability_map):
+        return
+    import backend.db as db
+
+    affected = len(set(trends_map) | set(reliability_map))
+    batcher = db.write_batcher
+    if batcher is not None and not await batcher.flush():
+        log_error(
+            f"Trend cache persistence (persist_trends) skipped for {affected} "
+            f"model(s) - the write batcher could not flush its pre-reload "
+            f"snapshot; the in-memory trends stay live and are retried at the "
+            f"next result write or startup",
+            False,
+        )
+        return
+    error, cancelled = await db.run_write(
+        _persist_trends_captured, trends_map, reliability_map
+    )
+    if isinstance(error, (sqlite3.Error, OSError)):
         log_error(
             f"Trend cache persistence (persist_trends) failed for {affected} "
             f"model(s) - the reload is applied and the in-memory trends stay "
             f"live; the write is retried at the next result write or startup: "
-            f"{single_line(str(e))}",
+            f"{single_line(str(error))}",
             False,
         )
-    st.invalidate_metrics_cache()
+    elif isinstance(error, Exception):
+        raise error
+    elif error is not None:
+        # run_write refused before invoking the target (the executor is
+        # closed) and reports that as ``False`` rather than an exception.
+        log_error(
+            f"Trend cache persistence (persist_trends) skipped for {affected} "
+            f"model(s) - the db write executor is closed; the in-memory trends "
+            f"stay live and are retried at startup",
+            False,
+        )
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def _yaml_filter(change: Change, path: str) -> bool:
@@ -594,17 +763,257 @@ def _yaml_filter(change: Change, path: str) -> bool:
     return path.endswith((".yaml", ".yml"))
 
 
-_RESET_EPOCH_RE = re.compile(r"""^[ \t]*(?:"reset_epoch"|'reset_epoch'|reset_epoch)[ \t]*:[ \t]*(?:true|yes|on)[ \t]*(?:#.*)?$""", re.MULTILINE | re.IGNORECASE)  # quotes / space before ':' are the same key the loader pops
+def _reset_epoch_value_position(
+    lines: list[str], key_line: int, key_end_col: int,
+) -> tuple[int, int] | None:
+    """``(line, column)`` of the first value character after the key's colon.
+
+    A plain scalar or alias may start on the following line (blank and comment
+    lines in between are skipped), so the key's own line is not enough. The
+    composed value node cannot answer this for an alias: its marks name the
+    anchor's definition, which may be on the same line as a different key or
+    on another line entirely. Returns ``None`` when the key has no value, which
+    cannot be a true boolean directive.
+    """
+    current = key_line
+    pos = key_end_col
+    while current < len(lines):
+        line = lines[current]
+        if current == key_line:
+            colon = line.find(":", pos)
+            if colon < 0:
+                return None
+            pos = colon + 1
+        else:
+            pos = 0
+        while pos < len(line) and line[pos] in " \t":
+            pos += 1
+        if pos < len(line) and line[pos] != "#":
+            return current, pos
+        current += 1
+    return None
+
+
+def _reset_epoch_anchor_in_range(
+    anchors: list[tuple[int, int]],
+    start: tuple[int, int], end: tuple[int, int],
+) -> tuple[int, int] | None:
+    """Position of the anchor token between two source positions.
+
+    An anchor may precede the scalar on its line (``&flag true``) or sit on the
+    key's line with the scalar on the next one (``reset_epoch: &flag`` followed
+    by ``true``), and a tag may precede it (``!!bool &flag true``). Between the
+    first value character and the scalar content there is nothing but this
+    value's own decoration, so the token scan cannot attribute an unrelated
+    anchor from a later key or a comment to it.
+    """
+    candidates = [position for position in anchors if start <= position < end]
+    return candidates[-1] if candidates else None
+
+
+def _reset_epoch_block_value_span(
+    lines: list[str], node,
+) -> tuple[int, int, int] | None:
+    """Span of a block scalar's text when it resolves to exactly its value.
+
+    A ``!!bool`` tag with strip chomping (``>-``/``|-``) is the one block form
+    PyYAML accepts as a real boolean, and its content is plain text on one of
+    the following lines. The block's resolved value must be the whole content,
+    so the first occurrence of it inside the block is the token to flip.
+    """
+    if not node.value:
+        return None
+    first = node.start_mark.line + 1
+    last = min(node.end_mark.line, len(lines) - 1)
+    for index in range(first, last + 1):
+        column = lines[index].find(node.value)
+        if column >= 0:
+            return index, column, column + len(node.value)
+    return None
+
+
+def _reset_epoch_directive_spans(
+    text: str,
+) -> dict[int, list[tuple[int, int, str]]]:
+    """Source spans of ``reset_epoch`` values, with their replacement, per line.
+
+    Nodes carry source marks, so this is the structural answer to "is this a
+    directive or text?": a ``reset_epoch: true`` line inside a literal block,
+    a folded block, or a multi-line quoted scalar is content, whatever it
+    looks like. Every structural spelling of the value is reachable:
+    ``true``/``yes``/``on`` in any case, the explicit ``!!bool`` tag, an
+    anchor (``&flag true``), a tag or anchor with the scalar on the following
+    line, a flow mapping, a value written on the following line, and an alias
+    reference.
+
+    A directive value may own an anchor that a sibling key aliases
+    (``reset_epoch: &flag true, archived: *flag``). Flipping the shared node
+    would silently turn that sibling off, so each non-directive alias of a
+    directive-owned anchor is inlined with ``true`` - the value it already
+    resolved to - instead. Alias references that are themselves directives are
+    flipped like any other directive spelling. The tokenizer owns the alias
+    boundary: an alias name may contain a character a text regex would confuse
+    with the surrounding mapping syntax.
+    """
+    try:
+        root = yaml.compose(text)
+        tokens = list(yaml.scan(text))
+    except yaml.YAMLError:
+        return {}
+    if root is None:
+        return {}
+    lines = text.splitlines()
+    anchors = [
+        (token.start_mark.line, token.start_mark.column)
+        for token in tokens if isinstance(token, yaml.AnchorToken)]
+    aliases = {
+        (token.start_mark.line, token.start_mark.column): token.end_mark.column
+        for token in tokens if isinstance(token, yaml.AliasToken)}
+    found: dict[int, list[tuple[int, int, str]]] = {}
+    directive_alias_spans: set[tuple[int, int, int]] = set()
+    owners: set[tuple[int, int]] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, yaml.MappingNode):
+            for key_node, value_node in node.value:
+                stack.append(value_node)
+                if not (
+                    isinstance(key_node, yaml.ScalarNode)
+                    and key_node.value == "reset_epoch"
+                    and isinstance(value_node, yaml.ScalarNode)
+                    and value_node.tag == "tag:yaml.org,2002:bool"
+                    and value_node.value.lower() in {"true", "yes", "on"}
+                ):
+                    continue
+                if value_node.style in {"|", ">"}:
+                    # A block scalar is a directive only with an explicit bool
+                    # tag and strip chomping (its value is then exactly the
+                    # boolean); flip the content token, not the indicator.
+                    block = _reset_epoch_block_value_span(lines, value_node)
+                    if block is None:
+                        continue
+                    block_line, block_start, block_end = block
+                    anchor = _reset_epoch_anchor_in_range(
+                        anchors,
+                        (key_node.start_mark.line, key_node.end_mark.column),
+                        (block_line, block_start))
+                    if anchor:
+                        owners.add(anchor)
+                    found.setdefault(block_line, []).append(
+                        (block_start, block_end, "false"))
+                    continue
+                line = key_node.start_mark.line
+                located = _reset_epoch_value_position(
+                    lines, line, key_node.end_mark.column)
+                if located is None:
+                    continue
+                ref_line, ref_col = located
+                if lines[ref_line][ref_col] == "*":
+                    # Alias: the value node is the anchor's definition, so
+                    # rewrite only this reference and leave the anchor alone.
+                    # The token's own marks are the exact boundary; an alias
+                    # name may legally contain a colon, which a text regex
+                    # cannot distinguish from the mapping separator.
+                    alias_end = aliases.get((ref_line, ref_col))
+                    if alias_end is not None:
+                        found.setdefault(ref_line, []).append(
+                            (ref_col, alias_end, "false"))
+                        directive_alias_spans.add(
+                            (ref_line, ref_col, alias_end))
+                    continue
+                end_line = value_node.end_mark.line
+                end = value_node.end_mark.column
+                if value_node.style in {'"', "'"}:
+                    start = end - len(value_node.value) - 2
+                    expected = (
+                        f"{value_node.style}{value_node.value}{value_node.style}")
+                else:
+                    start = end - len(value_node.value)
+                    expected = value_node.value
+                if end_line != ref_line:
+                    # A tag or anchor on the key line may decorate a scalar
+                    # written on the following line; only that decoration can
+                    # explain the node ending elsewhere.
+                    if lines[ref_line][ref_col] not in "&!":
+                        continue
+                    value_line = end_line
+                else:
+                    value_line = ref_line
+                if start < 0 or lines[value_line][start:end] != expected:
+                    continue
+                anchor = _reset_epoch_anchor_in_range(
+                    anchors, (ref_line, ref_col), (value_line, start))
+                if anchor:
+                    owners.add(anchor)
+                found.setdefault(value_line, []).append(
+                    (start, end, "false"))
+        elif isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+    if owners:
+        # Only now is the resolution needed: find every alias whose nearest
+        # preceding definition is an anchor owned by a directive value, and
+        # keep that sibling at the value it already had.
+        live_anchors: dict[str, tuple[int, int]] = {}
+        for token in tokens:
+            if isinstance(token, yaml.AnchorToken):
+                live_anchors[token.value] = (
+                    token.start_mark.line, token.start_mark.column)
+            elif isinstance(token, yaml.AliasToken):
+                span = (token.start_mark.line, token.start_mark.column,
+                        token.end_mark.column)
+                if span in directive_alias_spans:
+                    continue
+                if live_anchors.get(token.value) not in owners:
+                    continue
+                found.setdefault(span[0], []).append((span[1], span[2], "true"))
+    return found
+
+
+def _strip_reset_epoch_text(text: str) -> str:
+    """Flip every structural true ``reset_epoch`` value to ``false`` in place.
+
+    The rewrite never deletes a line. Deleting one would orphan a sequence
+    entry's remaining keys or empty an anchored mapping used by a merge key,
+    and both made the next reload unparseable. Flipping the scalar keeps the
+    key, dash, indentation, quoting, anchor, tag, and comment exactly where the
+    operator wrote them; the current reload already consumed the true value in
+    memory, so the rewrite only changes what the next reload sees. A sibling
+    that aliases the directive's own anchor is inlined with ``true`` so it
+    keeps the value it already had.
+    """
+    spans = _reset_epoch_directive_spans(text)
+    if not spans:
+        return text
+    lines = text.splitlines(keepends=True)
+    for index, line_spans in spans.items():
+        line = lines[index]
+        content = line.rstrip("\r\n")
+        ending = line[len(content):]
+        for start, end, replacement in sorted(set(line_spans), reverse=True):
+            content = content[:start] + replacement + content[end:]
+        lines[index] = content + ending
+    return "".join(lines)
 
 
 def _strip_reset_epoch_from_yaml():
-    """Remove reset_epoch lines (any YAML spelling of the key or of true) from models.yaml.
+    """Rewrite every true `reset_epoch` value to `false` in models.yaml.
 
     The path is resolved the same way the loader resolves it (``MW_MODELS_YAML``
     wins over ``CONFIG_DIR/models.yaml``), so the file that was loaded is the
     file that is rewritten. Writing ``CONFIG_DIR/models.yaml`` while an override
     was loaded left the directive in the loaded file, forcing a retest on every
     later reload, and rewrote an unrelated file.
+
+    The rewrite is node-marked (``_strip_reset_epoch_text``): only a scalar
+    PyYAML reports as the value of a true ``reset_epoch`` key is touched, so a
+    line inside a literal (``|``) or folded (``>``) block scalar, or inside a
+    multi-line quoted scalar, is data - a model name can contain
+    ``reset_epoch: true`` - and is never treated as a directive. The value is
+    flipped to ``false`` in place, so a sequence-entry mapping, an anchored
+    mapping consumed by a merge key, an anchor on the value, a flow mapping,
+    and an alias reference all keep their structure and parse on the next
+    reload.
 
     The reset itself already took effect in memory (``apply_reset_epochs`` runs
     first), so a config directory mounted read-only must not abort startup. Only
@@ -614,7 +1023,7 @@ def _strip_reset_epoch_from_yaml():
     try:
         with open(path, 'r+') as f:
             text = f.read()
-            new_text = _RESET_EPOCH_RE.sub("", text)
+            new_text = _strip_reset_epoch_text(text)
             if new_text != text:
                 f.seek(0)
                 f.write(new_text)
@@ -794,6 +1203,13 @@ async def apply_db_changes(result: dict) -> bool:
 
     db_ok = await _sync_db_registry()
 
+    # reload_config() refreshed the in-memory analysis and returned the maps;
+    # persist them here, where a flush and the db-owned executor are available.
+    # The flush is the ordering barrier against a pre-reload buffered snapshot.
+    await _persist_reload_analysis(
+        result.get("trends") or {}, result.get("reliability") or {}
+    )
+
     if added:
         try:
             from backend import model_info
@@ -841,8 +1257,29 @@ async def config_watcher():
             async for changes in awatch(str(CONFIG_DIR), watch_filter=_yaml_filter):
                 changed_files = [os.path.basename(p) for _, p in changes]
                 log.info("Config files changed: %s", changed_files)
+                # The cold-cap guard needs the durable store's current shape
+                # before the candidate is applied. A failed read must not turn
+                # a valid reload into a crash: one bounded warning and skip
+                # that guard for this tick. The period needs no read: it is
+                # fixed for the process lifetime and the startup check owns the
+                # comparison with the store.
+                from backend import db as _db
                 try:
-                    result = reload_config(log_changes=True)
+                    cold_store_max_rows = await asyncio.to_thread(
+                        _db.max_cold_chunk_row_count)
+                except Exception as e:
+                    log.warning(
+                        "Config reload: could not read the largest stored "
+                        "cold chunk - skipping the cold-cap guard for this "
+                        "reload: %s",
+                        single_line(str(e), 300),
+                    )
+                    cold_store_max_rows = None
+                try:
+                    result = reload_config(
+                        log_changes=True,
+                        cold_store_max_rows=cold_store_max_rows,
+                    )
                 except (ValueError, OSError, SystemExit, ArithmeticError) as e:
                     # Validation is pre-mutation, so the live config is still
                     # the last valid one. One line, not a traceback, per save:
@@ -854,6 +1291,13 @@ async def config_watcher():
                         f"the previous configuration: {e}",
                         False,
                     )
+                    continue
+                except Exception as e:
+                    # A bug here must not consume the restart budget: keep the
+                    # traceback and keep watching.
+                    log_error(
+                        "Unexpected error during config hot-reload - keeping the "
+                        "previous configuration and continuing to watch", e)
                     continue
 
                 try:
@@ -868,8 +1312,8 @@ async def config_watcher():
                     )
                     db_ok = False
 
-                from backend.routes import _config_cache
-                _config_cache["expires"] = 0
+                from backend.routes import invalidate_config_cache
+                invalidate_config_cache()
                 if db_ok:
                     await ws_mgr.broadcast({"type": "config_updated"})
                 else:

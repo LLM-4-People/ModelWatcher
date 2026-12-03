@@ -39,6 +39,10 @@
 # image is restored where possible); 2 = usage/configuration error.
 set -euo pipefail
 
+MW_DEPLOY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=url_scrub.sh
+. "$MW_DEPLOY_DIR/url_scrub.sh"
+
 log() { printf '%s modelwatcher-update: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 2; }
 
@@ -61,6 +65,11 @@ die() { log "ERROR: $*" >&2; exit 2; }
 # disables the backoff (a failed target is then retried every tick).
 : "${MW_RETRY_BASE_SECONDS:=900}"
 : "${MW_RETRY_MAX_SECONDS:=21600}"
+
+# The functional URL drives curl; every log line, error, and durable failure
+# record names only its origin, so a credential in userinfo, path, or query
+# cannot reach an operator log or a state file.
+health_origin="$(remote_origin "$MW_HEALTH_URL")"
 
 case "$MW_MODE" in build|image) ;; *) die "MW_MODE must be build or image" ;; esac
 if [ "$MW_MODE" = "image" ] && [ "$MW_BRANCH" != "-" ]; then
@@ -173,6 +182,16 @@ run() {
   fi
 }
 
+# The one "is the service up" predicate for the equal-identity fast path and the
+# failed-target gate. `compose ps -q` lists running containers only, which is
+# exactly the question: a stopped or removed container must take the deploy path
+# so it is recreated. The call is read-only and bounded to one daemon request.
+service_running() {
+  local container_id
+  container_id="$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  [ -n "$container_id" ]
+}
+
 # The compose file must resolve before anything is touched. This is read-only,
 # so it also runs under MW_DRY_RUN. It catches a missing .env value, an
 # unreadable env_file, or broken YAML at the owner, before any git mutation.
@@ -185,13 +204,13 @@ image_mode=0
 if [ "$MW_MODE" = "image" ]; then image_mode=1; fi
 
 if [ "$image_mode" = "0" ]; then
-  old_rev="$(git rev-parse HEAD)" || die "cannot resolve HEAD in $MW_REPO"
+  old_rev="$(git_logged rev-parse HEAD)" || die "cannot resolve HEAD in $MW_REPO"
   if [ "$MW_BRANCH" != "-" ]; then
-    if ! run git fetch --quiet --prune origin "$MW_BRANCH"; then
+    if ! run git_logged fetch --quiet --prune origin "$MW_BRANCH"; then
       log "ERROR: git fetch origin/$MW_BRANCH failed; refusing to update" >&2
       exit 1
     fi
-    if ! new_rev="$(git rev-parse --verify --quiet "origin/$MW_BRANCH")"; then
+    if ! new_rev="$(git_logged rev-parse --verify --quiet "origin/$MW_BRANCH")"; then
       log "ERROR: origin/$MW_BRANCH does not resolve; fetch it first or check MW_BRANCH" >&2
       exit 1
     fi
@@ -202,7 +221,7 @@ if [ "$image_mode" = "0" ]; then
   # A deployment checkout may only move forward to the fetched commit. Local
   # commits, a reset onto an unrelated branch, or a rewritten origin would
   # otherwise stay live while the marker short-circuit reported success.
-  if [ "$MW_BRANCH" != "-" ] && ! git merge-base --is-ancestor "$old_rev" "$new_rev"; then
+  if [ "$MW_BRANCH" != "-" ] && ! git_logged merge-base --is-ancestor "$old_rev" "$new_rev"; then
     log "ERROR: HEAD $old_rev is not an ancestor of origin/$MW_BRANCH $new_rev (local commits or a rewritten branch); refusing to update" >&2
     exit 1
   fi
@@ -210,27 +229,39 @@ if [ "$image_mode" = "0" ]; then
   # A dirty tracked tree means the checkout is not a pure deployment copy.
   # Refuse even when the marker matches: with a bind mount those edits are live,
   # and with an image build they were baked into the running release.
-  if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  if [ -n "$(git_logged status --porcelain --untracked-files=no)" ]; then
     log "ERROR: tracked files are modified in $MW_REPO; refusing to update" >&2
-    git status --short --untracked-files=no | sed 's/^/  /' >&2
+    git_logged status --short --untracked-files=no | sed 's/^/  /' >&2
     exit 1
   fi
 
   deployed_rev="$(cat "$MW_STATE_FILE" 2>/dev/null || true)"
+  recovering=0
   if [ "$deployed_rev" = "$new_rev" ] && [ "$old_rev" = "$new_rev" ] && [ "$MW_FORCE" != "1" ]; then
-    log "already deployed $new_rev"
-    exit 0
+    if service_running; then
+      log "already deployed $new_rev"
+      exit 0
+    fi
+    # The marker says this commit was deployed, but nothing is serving it: a
+    # removed or stopped container is not "already deployed". Fall through to
+    # the normal build/preflight/start sequence so the next tick repairs it.
+    recovering=1
+    log "already deployed $new_rev but $MW_SERVICE is not running; recreating it"
   fi
   # A failed build/start leaves HEAD at new_rev but the marker behind, so the
   # next tick retries the build instead of reporting "up to date" forever.
-  if [ "$old_rev" = "$new_rev" ]; then
+  if [ "$old_rev" = "$new_rev" ] && [ "$recovering" = "0" ]; then
     log "retrying deployment of $new_rev (last success: ${deployed_rev:-none})"
   fi
 
   # A commit is deployable only after its CI run succeeded. Waiting is not a
   # failure: the timer retries, and nothing is merged or built meanwhile.
   if [ "$MW_REQUIRE_CI" = "1" ] && [ -n "$MW_GITHUB_REPO" ] && [ "$MW_BRANCH" != "-" ]; then
-    api="https://api.github.com/repos/$MW_GITHUB_REPO/actions/workflows/$MW_CI_WORKFLOW/runs?head_sha=$new_rev&per_page=1"
+    # `event=push` is load-bearing: without it GitHub returns the newest run for
+    # the SHA whatever triggered it, so a green `pull_request` run could satisfy
+    # the gate while the push run for the merged commit is red or absent. The
+    # updater follows a branch, so only the push run is the merge gate.
+    api="https://api.github.com/repos/$MW_GITHUB_REPO/actions/workflows/$MW_CI_WORKFLOW/runs?head_sha=$new_rev&event=push&per_page=1"
     if ! ci_json="$(curl -fsS --max-time 15 -H 'Accept: application/vnd.github+json' "$api")"; then
       log "CI status unavailable for $new_rev; waiting for the next tick"
       exit 0
@@ -247,12 +278,12 @@ if [ "$image_mode" = "0" ]; then
 
   if [ "$MW_BRANCH" != "-" ] && [ "$old_rev" != "$new_rev" ]; then
     log "fast-forwarding $old_rev -> $new_rev"
-    if ! run git merge --ff-only --quiet "origin/$MW_BRANCH"; then
+    if ! run git_logged merge --ff-only --quiet "origin/$MW_BRANCH"; then
       log "ERROR: fast-forward to $new_rev failed (an untracked file would be overwritten, or the checkout diverged); refusing to deploy" >&2
       exit 1
     fi
-    if [ "$MW_DRY_RUN" != "1" ] && [ "$(git rev-parse HEAD)" != "$new_rev" ]; then
-      log "ERROR: HEAD is $(git rev-parse --short HEAD) after the merge, expected $new_rev; refusing to deploy" >&2
+    if [ "$MW_DRY_RUN" != "1" ] && [ "$(git_logged rev-parse HEAD)" != "$new_rev" ]; then
+      log "ERROR: HEAD is $(git_logged rev-parse --short HEAD) after the merge, expected $new_rev; refusing to deploy" >&2
       exit 1
     fi
   fi
@@ -312,10 +343,10 @@ stop_and_start() {
 check_health() {
   [ -n "$MW_HEALTH_URL" ] || return 0
   if [ "$MW_DRY_RUN" = "1" ]; then
-    log "DRY-RUN: would check $MW_HEALTH_URL"
+    log "DRY-RUN: would check $health_origin"
     return 0
   fi
-  log "checking $MW_HEALTH_URL"
+  log "checking $health_origin"
   curl -fsS --max-time 10 "$MW_HEALTH_URL" >/dev/null
 }
 
@@ -389,7 +420,7 @@ deploy_and_verify() {
     return 1
   fi
   if ! check_health; then
-    log "ERROR: health check failed at $MW_HEALTH_URL" >&2
+    log "ERROR: health check failed at $health_origin" >&2
     rollback || true
     return 1
   fi
@@ -407,6 +438,69 @@ rollback_reference=""
 rollback_revision=""
 rollback_marker=""
 
+# A local image id as Docker prints it: `sha256:` plus hexadecimal. A shortened
+# id is accepted (Docker resolves it) because the harness and a hand-written
+# record may carry one, but nothing outside that alphabet can reach `docker tag`.
+is_image_id() {
+  local value=$1 hex
+  case "$value" in
+    sha256:*) hex=${value#sha256:} ;;
+    *) return 1 ;;
+  esac
+  case "$hex" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#hex}" -ge 7 ] && [ "${#hex}" -le 64 ]
+}
+
+# A registry digest reference: safe reference characters, `@sha256:`, and
+# exactly 64 lowercase hex. It is used only in log text, but the shape check
+# also keeps a record from injecting terminal control or a forged log line.
+is_digest() {
+  local value=$1 hex
+  case "$value" in
+    ''|*[!A-Za-z0-9._:/@%+-]*) return 1 ;;
+    *@sha256:*) ;;
+    *) return 1 ;;
+  esac
+  hex=${value##*@sha256:}
+  case "$hex" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#hex}" -eq 64 ]
+}
+
+# The container is the authority while it exists. After a crash between `stop`
+# and `up` it does not, and the rollback record written before the stop is the
+# only evidence of the image that was running. Every value is validated before
+# it can reach a docker command; an unusable record is ignored once and leaves
+# the caller on its existing "no previous image" path.
+capture_from_rollback_record() {
+  local line key value image_id="" digest=""
+  [ -f "$MW_ROLLBACK_FILE" ] || return 0
+  if [ -L "$MW_ROLLBACK_FILE" ]; then
+    log "WARNING: ignoring symlinked rollback record $MW_ROLLBACK_FILE" >&2
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      previous_image_id) image_id=$value ;;
+      previous_digest) digest=$value ;;
+    esac
+  done < "$MW_ROLLBACK_FILE"
+  if [ -z "$image_id" ] || ! is_image_id "$image_id"; then
+    log "WARNING: ignoring rollback record $MW_ROLLBACK_FILE: previous_image_id is missing or malformed" >&2
+    return 0
+  fi
+  rollback_image_id=$image_id
+  if [ -n "$digest" ] && is_digest "$digest"; then
+    rollback_digest=$digest
+  fi
+  log "using the rollback record's previous image $rollback_image_id (no running container)"
+}
+
 capture_image_rollback() {
   local container_id info digest revision
   rollback_image_id=""
@@ -415,7 +509,10 @@ capture_image_rollback() {
   rollback_revision=""
   rollback_marker="$(cat "$MW_STATE_FILE" 2>/dev/null || true)"
   container_id="$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
-  [ -n "$container_id" ] || return 0
+  if [ -z "$container_id" ]; then
+    capture_from_rollback_record
+    return 0
+  fi
   rollback_image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
   if [ -z "$rollback_image_id" ]; then
     rollback_image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
@@ -516,7 +613,7 @@ restore_image_rollback() {
     return 1
   fi
   if ! check_health; then
-    log "ERROR: the restored $MW_SERVICE container is not healthy at $MW_HEALTH_URL" >&2
+    log "ERROR: the restored $MW_SERVICE container is not healthy at $health_origin" >&2
     return 1
   fi
   return 0
@@ -546,9 +643,9 @@ deploy_image_and_verify() {
     return 1
   fi
   if ! check_health; then
-    log "ERROR: health check failed at $MW_HEALTH_URL for $identity" >&2
+    log "ERROR: health check failed at $health_origin for $identity" >&2
     finish_image_rollback
-    record_image_failure "health check failed at $MW_HEALTH_URL"
+    record_image_failure "health check failed at $health_origin"
     return 1
   fi
   return 0
@@ -679,12 +776,12 @@ image_backoff_gate() {
   [ "$failed_next_eligible" -gt "$now" ] || return 0
   # Cheap exits stay cheap: the container and health probes only run for a
   # target that is otherwise inside its backoff window.
-  if [ -z "$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null)" ]; then
+  if ! service_running; then
     log "$MW_SERVICE is not running; retrying now"
     return 0
   fi
   if [ -n "$MW_HEALTH_URL" ] && ! check_health; then
-    log "$MW_SERVICE is running but not healthy at $MW_HEALTH_URL; retrying now"
+    log "$MW_SERVICE is running but not healthy at $health_origin; retrying now"
     return 0
   fi
   remaining=$((failed_next_eligible - now))
@@ -734,12 +831,18 @@ if [ "$image_mode" = "1" ]; then
     esac
     deployed_rev="$(cat "$MW_STATE_FILE" 2>/dev/null || true)"
     if [ "$deployed_rev" = "$identity" ] && [ "$MW_FORCE" != "1" ]; then
-      # A record is only useful while a release is pending; a kill between the
-      # marker write and the cleanup must not leave it behind forever.
-      rm -f "$MW_ROLLBACK_FILE" || log "WARNING: could not remove the stale rollback record $MW_ROLLBACK_FILE" >&2
-      rm -f "$MW_FAILED_FILE" || log "WARNING: could not remove the stale failure record $MW_FAILED_FILE" >&2
-      log "already deployed $identity (revision ${image_revision:-unknown})"
-      exit 0
+      if service_running; then
+        # A record is only useful while a release is pending; a kill between the
+        # marker write and the cleanup must not leave it behind forever.
+        rm -f "$MW_ROLLBACK_FILE" || log "WARNING: could not remove the stale rollback record $MW_ROLLBACK_FILE" >&2
+        rm -f "$MW_FAILED_FILE" || log "WARNING: could not remove the stale failure record $MW_FAILED_FILE" >&2
+        log "already deployed $identity (revision ${image_revision:-unknown})"
+        exit 0
+      fi
+      # The digest is unchanged but nothing is serving it. A removed or stopped
+      # container is not "already deployed"; fall through to preflight, start,
+      # and the health check so this tick repairs it.
+      log "already deployed $identity (revision ${image_revision:-unknown}) but $MW_SERVICE is not running; recreating it"
     fi
     # The target is known and it is not the deployed one. While it is the
     # recorded failed target and its backoff has not expired, do not touch the
@@ -797,5 +900,5 @@ if [ "$image_mode" = "1" ]; then
   rm -f "$MW_FAILED_FILE" || log "WARNING: could not remove the failure record $MW_FAILED_FILE" >&2
   log "deployed $identity ($MW_MODE, revision ${image_revision:-unknown})"
 else
-  log "deployed $(git rev-parse --short HEAD) ($MW_MODE)"
+  log "deployed $(git_logged rev-parse --short HEAD) ($MW_MODE)"
 fi

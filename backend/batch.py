@@ -70,6 +70,64 @@ class PeriodicBatcher:
     def __init__(self, flush_interval: float = 2.0):
         self._flush_interval = flush_interval
         self._task: asyncio.Task | None = None
+        # One wake handle for live retunes: a wait bounded by _flush_interval
+        # instead of a bare sleep, so shortening the interval interrupts the
+        # current wait instead of leaving the old cadence in force until it
+        # expires.
+        self._wake = asyncio.Event()
+
+    def set_flush_interval(self, seconds: float) -> None:
+        """Apply a reloaded flush interval to the running loop, now.
+
+        The running loop waits on ``_wake`` with the current interval as its
+        timeout, so setting the event ends that wait immediately: a shortened
+        interval (e.g. 3600 s -> 5 s) takes effect on this iteration instead of
+        after the old sleep expires. A retune that arrives while a flush is in
+        flight is coalesced into the following wait (see ``_flush_loop``), so
+        it cannot turn one reload into back-to-back flushes.
+        """
+        seconds = float(seconds)
+        if not seconds > 0:
+            raise ValueError(f"flush interval must be > 0 (got {seconds})")
+        self._flush_interval = seconds
+        self._wake.set()
+
+    def set_buffer_limits(self, max_buffer: int, max_pending: int) -> None:
+        """Apply reloaded buffer trigger / capacity to a batcher that buffers.
+
+        ``PeriodicBatcher`` owns this contract for every subclass with a
+        row/document buffer (today ``WriteBatcher``); a batcher without one
+        (``BroadcastBatcher``) has no capacity bound and ignores it. The
+        update happens under the subclass's ``_buf_lock`` when there is one, so
+        ``add()`` never observes the trigger and the cap from two different
+        reloads.
+
+        A held slot is never revoked: lowering ``max_pending`` leaves buffered
+        and in-flight work untouched and simply refuses the next ``add()``
+        until a flush drains below the new cap. Raising it admits work
+        immediately. ``max_pending >= max_buffer`` is the same cross-field
+        invariant the document validator enforces; an impossible pair is
+        rejected here instead of creating a batcher that rejects rows its own
+        trigger was supposed to batch.
+        """
+        if not hasattr(self, "_max_buffer") or not hasattr(self, "_max_pending"):
+            return
+        max_buffer = int(max_buffer)
+        max_pending = int(max_pending)
+        if max_buffer < 1:
+            raise ValueError(f"max_buffer must be >= 1 (got {max_buffer})")
+        if max_pending < max_buffer:
+            raise ValueError(
+                f"max_pending must be >= max_buffer (got {max_pending} < {max_buffer})"
+            )
+        lock = getattr(self, "_buf_lock", None)
+        if lock is None:
+            self._max_buffer = max_buffer
+            self._max_pending = max_pending
+            return
+        with lock:
+            self._max_buffer = max_buffer
+            self._max_pending = max_pending
 
     def start(self):
         if self._task is None or self._task.done():
@@ -90,11 +148,30 @@ class PeriodicBatcher:
     async def flush(self):
         raise NotImplementedError
 
+    async def _wait_for_retune(self) -> None:
+        """Wait one flush interval, returning early when the interval changes.
+
+        A retune sets ``_wake`` so the running loop does not wait out the old
+        interval; the timeout is the normal cadence, not a failure, so it
+        returns deliberately instead of logging. The event is cleared only
+        when it actually woke the loop, leaving a retune that arrives mid-
+        flush to the coalescing clear after ``flush()``.
+        """
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout=self._flush_interval)
+        except TimeoutError:
+            return
+        self._wake.clear()
+
     async def _flush_loop(self):
         while True:
             try:
-                await asyncio.sleep(self._flush_interval)
+                await self._wait_for_retune()
                 await self.flush()
+                # Coalesce a retune that arrived mid-flush into the next wait.
+                # Leaving it set would make the loop flush again immediately,
+                # and the new interval is already the one it should honour.
+                self._wake.clear()
             except asyncio.CancelledError:
                 break
             except Exception:

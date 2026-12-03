@@ -5,6 +5,7 @@ self-contained concern. Imports the shared write connection and lock
 from backend.db.
 """
 
+import threading
 import time
 
 import orjson
@@ -183,15 +184,58 @@ def delete_old_audit_results(cutoff_epoch: float,
 
 
 def _audit_row_to_dict(row) -> dict:
-    """Convert an audit row; only attach suites when the query selected them."""
+    """Convert an audit row; only attach suites when the query selected them.
+
+    ``suites_json`` is stored JSON that can arrive from an import or a damaged
+    database, and the startup loader reads it for every model. An unguarded
+    ``orjson.loads`` turned one malformed row into a boot refusal. A row that
+    cannot be decoded (or whose ``suites`` is not the documented list) serves
+    an empty suite list after one bounded log line, and the read re-applies the
+    same shape/sanitisation rule the writer used so a non-list value or unsafe
+    text is never published.
+    """
     d = dict(row)
     d.pop("id", None)
     if "success" in d and d["success"] is not None:
         d["success"] = bool(d["success"])
     if "suites_json" in d:
         sj = d.pop("suites_json")
-        d["suites"] = orjson.loads(sj) if sj else []
+        d["suites"] = _stored_suites(sj, d.get("model_key"))
     return {k: v for k, v in d.items() if v is not None}
+
+
+_SUITES_DECODE_LOGGED: set[tuple[str, str]] = set()
+_SUITES_DECODE_LOCK = threading.Lock()
+
+
+def _stored_suites(raw, model_key=None) -> list:
+    """Read one stored ``suites_json`` value under the stored-JSON rule."""
+    if not raw:
+        return []
+    try:
+        parsed = orjson.loads(raw)
+    except Exception as exc:
+        _note_suites_drop("undecodable", model_key, exc)
+        return []
+    if not isinstance(parsed, list):
+        _note_suites_drop("not a list", model_key, None)
+        return []
+    return sanitize_json_text(parsed, MAX_PROVIDER_TEXT_LEN)
+
+
+def _note_suites_drop(cause: str, model_key, exc: Exception | None) -> None:
+    """One line per cause per process: a page of bad rows is not a log flood."""
+    key = (cause, str(model_key) if model_key is not None else "")
+    with _SUITES_DECODE_LOCK:
+        if key in _SUITES_DECODE_LOGGED or len(_SUITES_DECODE_LOGGED) >= 64:
+            return
+        _SUITES_DECODE_LOGGED.add(key)
+    log.error(
+        "Stored audit suites_json %s for model %s%s - serving an empty suite list",
+        cause,
+        single_line(str(model_key), MAX_PROVIDER_TEXT_LEN),
+        f" ({type(exc).__name__})" if exc is not None else "",
+    )
 
 
 # ── Probe results ──────────────────────────────────────────────────────────────

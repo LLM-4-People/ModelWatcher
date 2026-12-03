@@ -1,6 +1,6 @@
 """Release versions are computed from the pushed commit message, not a human tag.
 
-The public mirror is an orphan history rebuilt by
+The public mirror is a separate lineage rebuilt by
 ``scripts/util/sync_github_tree.sh``; one sync is one commit whose message the
 operator writes. The workflow that publishes the image therefore owns the
 release tag, and this suite pins the whole rule table: a breaking change is a
@@ -46,6 +46,30 @@ VERSION_CASES = [
         "breaking-change-body-is-a-major",
         ["v1.0.4"],
         [("chore: rework storage", "BREAKING CHANGE: the on-disk layout moved")],
+        "v2.0.0",
+    ),
+    (
+        "breaking-change-subject-is-a-major",
+        ["v1.0.4"],
+        [("BREAKING CHANGE: remove the v1 API", "")],
+        "v2.0.0",
+    ),
+    (
+        "breaking-change-hyphen-subject-is-a-major",
+        ["v1.0.4"],
+        [("BREAKING-CHANGE: remove the v1 API", "")],
+        "v2.0.0",
+    ),
+    (
+        "breaking-change-hyphen-body-is-a-major",
+        ["v1.0.4"],
+        [("chore: rework storage", "BREAKING-CHANGE: the on-disk layout moved")],
+        "v2.0.0",
+    ),
+    (
+        "bang-still-wins-over-a-conventional-subject",
+        ["v1.0.4"],
+        [("feat(api)!: drop the old field", "")],
         "v2.0.0",
     ),
     ("no-tag-starts-at-0-1-0", [], [("feat: first release", "")], "v0.1.0"),
@@ -145,6 +169,33 @@ def test_highest_tag_ignores_malformed_and_non_release_tags():
     assert NV.highest_tag(["v1.0.4", "v1.10.0", "v1.9.9", "v2.0", "v2.0.0-rc1"]) == "v1.10.0"
     assert NV.highest_tag([]) is None
     assert NV.highest_tag(["latest", "v1"]) is None
+
+
+@pytest.mark.parametrize("suffix", ["\u2028", "\u2029", "\n", "\r"])
+def test_parse_tag_requires_the_whole_raw_value(suffix):
+    """Unicode line separators are not whitespace a version may absorb."""
+    assert NV.parse_tag("v1.0.5") == (1, 0, 5)
+    assert NV.parse_tag("v1.0.5" + suffix) is None
+    assert NV.highest_tag(["v1.0.5" + suffix]) is None
+
+
+def test_a_bang_in_the_header_is_classified_before_every_other_rule():
+    assert NV.classify("feat(api)!: drop the old field") == "major"
+    assert NV.classify("fix!: change behaviour", "BREAKING CHANGE: also this") == "major"
+    assert NV.classify("feat: add a field") == "minor"
+
+
+def test_duplicate_subjects_each_get_a_release_note():
+    """Classification sees both commits, so the notes must not collapse them."""
+    notes = NV.render_notes(
+        "v1.0.5",
+        "v1.0.4",
+        [
+            NV.Commit("fix: repair the poller"),
+            NV.Commit("fix: repair the poller", "The first attempt covered one path."),
+        ],
+    )
+    assert notes.count("- fix: repair the poller") == 2
 
 
 def test_notes_group_changes_without_empty_sections():
@@ -277,7 +328,7 @@ def test_cli_starts_at_v0_1_0_without_a_release_tag(tmp_path):
 
 
 def test_cli_uses_the_single_released_commit_when_the_tag_is_outside_the_lineage(tmp_path):
-    """v1.0.x tags may predate the mirror's orphan branch; do not replay it."""
+    """v1.0.x tags may predate the mirror lineage; do not replay it."""
     repo = _repo(tmp_path)
     _git(repo, "checkout", "-q", "-b", "old-release")
     (repo / "old.txt").write_text("old\n", encoding="utf-8")
@@ -305,6 +356,39 @@ def test_cli_skips_a_commit_that_is_already_released(tmp_path):
     fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
     assert fields["skip"] == "true"
     assert fields["bump"] == "skip"
+
+
+MALFORMED_TAG = "v1.2.3\u2028"
+
+
+def test_read_tags_keeps_a_malformed_tag_as_one_name(tmp_path):
+    """A Unicode line separator must not split a tag name into a valid release."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    _git(repo, "tag", MALFORMED_TAG)
+    assert NV.read_tags(repo) == ["v1.0.4", MALFORMED_TAG]
+    assert NV.tags_pointing_at(repo, "HEAD") == ["v1.0.4", MALFORMED_TAG]
+
+
+def test_a_malformed_tag_is_neither_a_base_nor_an_existing_release(tmp_path):
+    """The planner mints from the valid tag; the report never names the truncated one."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    _git(repo, "tag", MALFORMED_TAG)
+    tags = NV.read_tags(repo)
+    assert NV.highest_tag(tags) == "v1.0.4"
+    assert NV.next_version(tags, [NV.Commit("fix: repair the poller")]) == (
+        "v1.0.5",
+        "v1.0.4",
+        "patch",
+    )
+    output = tmp_path / "github-output"
+    result = _run(repo, "--github-output", str(output))
+    assert result.returncode == 0, result.stderr
+    assert "v1.2.3" not in result.stderr
+    assert "already released as v1.0.4" in result.stderr
+    fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert fields == {"tag": "v1.0.4", "previous": "v1.0.4", "bump": "skip", "skip": "true"}
 
 
 def test_cli_refuses_a_version_that_exists_only_on_the_remote(tmp_path):

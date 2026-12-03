@@ -34,6 +34,7 @@ from datetime import UTC, datetime, timedelta
 
 import orjson
 
+import backend.state as st
 from backend.state import c, parse_model_key, utc_now_iso
 
 KIND_TEST_RESULT = "test_result"
@@ -53,6 +54,11 @@ CREATE TABLE IF NOT EXISTS cold_chunks (
     codec               TEXT NOT NULL,
     encoding_version    INTEGER NOT NULL,
     row_count           INTEGER NOT NULL,
+    -- Row ceiling this payload was written under. A legal future reduction of
+    -- metrics.cold_fold_max_rows / testing.max_retries must not make an intact
+    -- chunk unreadable, so the decoder honours the larger of the live cap and
+    -- this stored property. Backfilled from row_count by migration v42.
+    decode_row_cap      INTEGER NOT NULL DEFAULT 0,
     min_ts              REAL,
     max_ts              REAL,
     min_id              INTEGER NOT NULL,
@@ -75,10 +81,103 @@ _CODECS = {
     "zlib": lambda data, level: zlib.compress(data, level),
     "lzma": lambda data, level: lzma.compress(data, preset=level),
 }
-_DECODERS = {
-    "zlib": zlib.decompress,
-    "lzma": lzma.decompress,
-}
+
+# One decoded row costs at most this many bytes: every text column is already
+# bounded (``error`` 512, ``error_trace`` 2000, ``request_id`` 256,
+# ``model_key`` 256, ``timestamp`` ~32, the rest are numbers), so a legitimate
+# encoded row measures well under 4 KiB even with a full trace. The ceiling is
+# deliberately generous; its only job is to bound a hostile expansion.
+_DECODED_ROW_BYTES = 8 * 1024
+# The read bridge binds decoded values into a table whose columns are
+# SQLite INTEGERs; a Python int outside this range raises OverflowError at
+# execute time, before the served-row projection can drop it.
+_SQLITE_INT_MIN = -(2 ** 63)
+_SQLITE_INT_MAX = 2 ** 63 - 1
+# ``metrics.cold_fold_max_rows`` is document-owned; its floor is owned by
+# ``state.COLD_FOLD_MAX_ROWS_FLOOR``. A process that decodes before config is
+# loaded (a unit test calling this module directly) uses that floor instead of
+# inventing a second default.
+_ROW_CAP_FLOOR = st.COLD_FOLD_MAX_ROWS_FLOOR
+# Absolute ceiling for the row property a stored chunk may declare. Even a
+# hostile or corrupted ``decode_row_cap`` cannot raise the decode budget past
+# this: at 8 KiB per row it bounds one decode to 8 GiB of declared width, and
+# the byte cap check still refuses the payload before inflation allocates it.
+# ``state.MAX_DECODE_ROWS`` is the one owner; this alias exists only for the
+# module-local readers and the tests that import the private name.
+_MAX_DECODE_ROWS = st.MAX_DECODE_ROWS
+# Every metadata column a chunk advertises, verified against the decoded rows.
+_METADATA_FIELDS = (
+    "row_count", "min_ts", "max_ts", "min_id", "max_id", "max_success_ts",
+)
+
+
+def decoded_limits() -> tuple[int, int]:
+    """``(row cap, decoded byte cap)`` for one chunk payload under live config.
+
+    The row cap is the configured nominal ceiling times ``(1 + max_retries)``:
+    retry attempts are stored rows too, and a health check on an outage path
+    can contribute one row per attempt, so a legitimate period can exceed the
+    validator's nominal ``period / health_interval`` estimate. The byte cap is
+    the nominal ceiling times the schema's bounded row width, so a hostile
+    expansion is bounded by the same document value the validator proved the
+    nominal period fits, while the extra retry rows stay well inside it at the
+    real ~383-byte row size.
+
+    Reads use :func:`chunk_limits` instead: the live value alone would make a
+    legal reduction unread a chunk that was written under a larger ceiling.
+    """
+    try:
+        nominal = int(c.cold_fold_max_rows)
+    except (AttributeError, TypeError, ValueError):
+        nominal = 0
+    if nominal < 1:
+        nominal = _ROW_CAP_FLOOR
+    try:
+        retries = int(c.max_retries)
+    except (AttributeError, TypeError, ValueError):
+        retries = 0
+    # The absolute ceiling is absolute: a document that skips the validator's
+    # live-cap check (folding disabled) must not hand a stored chunk a decode
+    # budget above it. The byte cap keeps its nominal-ceiling derivation.
+    return (
+        min(nominal * (1 + max(0, retries)), _MAX_DECODE_ROWS),
+        min(nominal * _DECODED_ROW_BYTES, _MAX_DECODE_ROWS * _DECODED_ROW_BYTES),
+    )
+
+
+def stored_decode_row_cap(meta) -> int:
+    """The validated row ceiling a chunk was written under (0 when absent).
+
+    This is a stored property, not live configuration: a payload is always
+    accompanied by the ceiling its writer promised, so lowering
+    ``cold_fold_max_rows``/``max_retries`` never invalidates intact data. A
+    value above the absolute ceiling is corruption, not a budget.
+    """
+    value = _get(meta, "decode_row_cap")
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ColdChunkCorrupt(
+            f"chunk decode_row_cap {value!r} is not a non-negative integer")
+    if value > _MAX_DECODE_ROWS:
+        raise ColdChunkCorrupt(
+            f"chunk decode_row_cap {value} exceeds the {_MAX_DECODE_ROWS} "
+            "absolute ceiling")
+    return value
+
+
+def chunk_limits(meta) -> tuple[int, int]:
+    """``(row cap, decoded byte cap)`` for one stored chunk.
+
+    The effective row ceiling is the larger of the live cap and the chunk's
+    own recorded ceiling; the byte cap is that same row count times the
+    bounded row width. A legal config reduction therefore still reads every
+    chunk written before it, while a fresh chunk records the live ceiling so
+    new writes are bounded by the current document.
+    """
+    live_rows, _ = decoded_limits()
+    effective_rows = max(live_rows, stored_decode_row_cap(meta))
+    return effective_rows, effective_rows * _DECODED_ROW_BYTES
 
 
 class ColdStoreError(Exception):
@@ -212,8 +311,18 @@ def _payload_columns(rows, columns) -> list[str]:
 
 
 def encode_rows(rows, model_key: str, test_type: str, *, columns,
-                codec: str = "zlib", level: int = 9) -> dict:
-    """Encode one chunk. Returns its chunk metadata plus ``payload`` bytes."""
+                codec: str, level: int, row_cap: int | None = None) -> dict:
+    """Encode one chunk. Returns its chunk metadata plus ``payload`` bytes.
+
+    A stored value orjson cannot represent (a BLOB in a folded column from an
+    import or a restored database) is a data-shaped refusal, not a bug in the
+    fold: it becomes ``ColdEncodingError`` so the caller's per-group savepoint
+    rolls back only that period and records a bounded refusal.
+
+    ``row_cap`` is the promise a rewrite inherits (a merge or trim of an
+    existing chunk), so a legal configuration reduction cannot make the
+    rebuilt payload fail its own verification.
+    """
     if not rows:
         raise ColdEncodingError("refusing to encode an empty chunk")
     encoder = _CODECS.get(codec)
@@ -221,21 +330,33 @@ def encode_rows(rows, model_key: str, test_type: str, *, columns,
         raise ColdEncodingError(f"unknown codec {codec!r}")
     _check_finite(rows, columns)
     cols = _payload_columns(rows, columns)
-    body = []
-    for row in rows:
-        body.append([
-            _timestamp_delta(_get(row, "ts_epoch"), _get(row, "timestamp"))
-            if col == "_t" else _get(row, col)
-            for col in cols
-        ])
-    raw = orjson.dumps({"v": ENCODING_VERSION, "cols": cols, "rows": body})
+    try:
+        body = []
+        for row in rows:
+            body.append([
+                _timestamp_delta(_get(row, "ts_epoch"), _get(row, "timestamp"))
+                if col == "_t" else _get(row, col)
+                for col in cols
+            ])
+        raw = orjson.dumps({"v": ENCODING_VERSION, "cols": cols, "rows": body})
+    except (TypeError, ValueError, OverflowError, UnicodeError) as exc:
+        raise ColdEncodingError(
+            f"{model_key} {test_type}: a stored value cannot be encoded "
+            f"({type(exc).__name__})") from exc
     payload = encoder(raw, level)
+    live_cap, _ = decoded_limits()
+    # The promise this payload is readable under. A live configuration above
+    # the absolute ceiling is still honoured at read time (the live cap
+    # participates in the max), but the stored property itself never exceeds
+    # the ceiling a corrupted value could abuse.
+    promised = max(len(rows), live_cap, int(row_cap or 0))
     return {
         "kind": KIND_TEST_RESULT,
         "model_key": model_key,
         "test_type": test_type,
         "codec": codec,
         "encoding_version": ENCODING_VERSION,
+        "decode_row_cap": min(_MAX_DECODE_ROWS, promised),
         "payload_len": len(payload),
         "payload_sha256": hashlib.sha256(raw).digest(),
         "payload": payload,
@@ -243,19 +364,234 @@ def encode_rows(rows, model_key: str, test_type: str, *, columns,
     }
 
 
-def _decompress(meta) -> bytes:
-    codec = _get(meta, "codec")
-    decoder = _DECODERS.get(codec)
-    if decoder is None:
-        raise ColdChunkCorrupt(f"unknown codec {codec!r}")
+def _inflate(codec: str, payload: bytes, cap: int) -> bytes:
+    """Decompress with a hard output cap; refuse an over-cap or truncated stream.
+
+    Plain ``zlib.decompress``/``lzma.decompress`` materialise the whole
+    expansion before any check: a 156 KB lzma payload expanded to 1 GiB and
+    allocated ~2.1 GiB of RSS, an OOM kill under the deployed 512 MB container.
+    Both inflaters accept ``max_length``, so the output never grows past
+    ``cap + 1`` bytes and the +1 is what proves the ceiling was crossed.
+    """
     try:
-        raw = decoder(_get(meta, "payload"))
-    except Exception as e:
-        raise ColdChunkCorrupt(f"payload does not decompress as {codec}") from e
+        if codec == "zlib":
+            inflater = zlib.decompressobj()
+            raw = inflater.decompress(payload, cap + 1)
+            pending = bool(inflater.unconsumed_tail)
+        else:
+            inflater = lzma.LZMADecompressor()
+            raw = inflater.decompress(payload, max_length=cap + 1)
+            # ``needs_input`` is False when the output limit stopped the
+            # decoder with more expansion still pending.
+            pending = not inflater.needs_input
+    except (zlib.error, lzma.LZMAError, EOFError, ValueError) as exc:
+        raise ColdChunkCorrupt(f"payload does not decompress as {codec}") from exc
+    if len(raw) > cap or pending:
+        raise ColdChunkCorrupt(
+            f"decoded payload exceeds the {cap}-byte cold-chunk cap")
+    if inflater.unused_data:
+        raise ColdChunkCorrupt(
+            f"payload has trailing bytes after the {codec} stream")
+    if not inflater.eof:
+        raise ColdChunkCorrupt(f"payload is a truncated {codec} stream")
+    return raw
+
+
+def _decompress(meta) -> bytes:
+    """Decode one payload under the byte cap, length check, and digest."""
+    codec = _get(meta, "codec")
+    if codec not in _CODECS:
+        raise ColdChunkCorrupt(f"unknown codec {codec!r}")
+    payload = _get(meta, "payload")
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise ColdChunkCorrupt("payload is not a byte string")
+    payload = bytes(payload)
+    declared_len = _get(meta, "payload_len")
+    if (isinstance(declared_len, bool) or not isinstance(declared_len, int)
+            or declared_len != len(payload)):
+        raise ColdChunkCorrupt(
+            f"payload length {len(payload)} disagrees with payload_len "
+            f"{declared_len!r}")
+    _, byte_cap = chunk_limits(meta)
+    if len(payload) > byte_cap:
+        # Compressed data larger than its own decoded ceiling cannot be a
+        # legitimate chunk; refuse before spending the inflate budget on it.
+        raise ColdChunkCorrupt(
+            f"payload is larger than its {byte_cap}-byte decoded cap")
+    raw = _inflate(codec, payload, byte_cap)
     expected = _get(meta, "payload_sha256")
-    if expected is not None and hashlib.sha256(raw).digest() != bytes(expected):
+    if expected is None or hashlib.sha256(raw).digest() != bytes(expected):
         raise ColdChunkCorrupt("payload digest does not match the stored sha256")
     return raw
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value) -> bool:
+    return (not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value))
+
+
+def _same_metadata(left, right) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
+    return left == right
+
+
+def _document_rows(document, columns, meta) -> tuple[list, list]:
+    """Validate the payload's outer shape and return ``(cols, raw_rows)``."""
+    if not isinstance(document, dict):
+        raise ColdChunkCorrupt(
+            f"payload document is a {type(document).__name__}, not an object")
+    if document.get("v") != ENCODING_VERSION:
+        raise ColdChunkCorrupt(
+            f"payload version {document.get('v')!r} disagrees")
+    cols = document.get("cols")
+    if not isinstance(cols, list) or not cols:
+        raise ColdChunkCorrupt("payload columns are missing")
+    known = set(columns) | {"_t"}
+    for col in cols:
+        if not isinstance(col, str) or col not in known:
+            raise ColdChunkCorrupt(f"payload names an unknown column {col!r}")
+    if len(set(cols)) != len(cols):
+        raise ColdChunkCorrupt("payload repeats a column name")
+    if "id" not in cols:
+        raise ColdChunkCorrupt("payload columns are missing the row id")
+    if "_t" not in cols:
+        raise ColdChunkCorrupt("payload columns are missing the timestamp delta")
+    if "provider" in cols or "timestamp" in cols:
+        raise ColdChunkCorrupt(
+            "payload carries a column the encoding reconstructs")
+    raw_rows = document.get("rows")
+    if not isinstance(raw_rows, list) or not raw_rows:
+        raise ColdChunkCorrupt("payload rows are missing")
+    row_cap, _ = chunk_limits(meta)
+    if len(raw_rows) > row_cap:
+        raise ColdChunkCorrupt(
+            f"payload row count {len(raw_rows)} exceeds the {row_cap} row cap")
+    return cols, raw_rows
+
+
+def _decode_row(values, cols, columns, model_key, test_type, provider) -> dict:
+    """Validate one row's width, values, and identity, and build its dict."""
+    if not isinstance(values, list):
+        raise ColdChunkCorrupt(
+            f"payload row is a {type(values).__name__}, not a list")
+    if len(values) != len(cols):
+        raise ColdChunkCorrupt(
+            f"row width {len(values)} disagrees with {len(cols)} columns")
+    stored = dict.fromkeys(columns)
+    stored["model_key"] = model_key
+    stored["provider"] = provider
+    stored["test_type"] = test_type
+    delta = None
+    for col, value in zip(cols, values, strict=True):
+        if isinstance(value, (list, dict)):
+            # Every stored column is a SQLite scalar (or NULL); the cold read
+            # bridge binds these values straight into the table's column
+            # types. A container is not bindable, so a digest-valid payload
+            # carrying one used to raise sqlite3.ProgrammingError from a read
+            # path that only catches ColdStoreError.
+            raise ColdChunkCorrupt(
+                f"payload column {col!r} carries a {type(value).__name__}, "
+                "not a stored scalar")
+        if (isinstance(value, int) and not isinstance(value, bool)
+                and not (_SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX)):
+            # SQLite INTEGER is signed 64-bit (a REAL can hold a larger float,
+            # but a Python int in this range is not bindable at all).
+            raise ColdChunkCorrupt(
+                f"payload column {col!r} integer is outside the SQLite range")
+        if col == "_t":
+            if not _is_int(value):
+                raise ColdChunkCorrupt("timestamp delta is not an integer")
+            delta = value
+        elif col == "model_key":
+            if value != model_key:
+                raise ColdChunkCorrupt(
+                    "payload model_key disagrees with the chunk key")
+        elif col == "test_type":
+            if value != test_type:
+                raise ColdChunkCorrupt(
+                    "payload test_type disagrees with the chunk metadata")
+        elif col == "id":
+            if not _is_int(value):
+                raise ColdChunkCorrupt("row id is not an integer")
+            stored["id"] = value
+        elif col == "ts_epoch":
+            if not _is_number(value):
+                raise ColdChunkCorrupt("row ts_epoch is not a finite number")
+            stored["ts_epoch"] = value
+        else:
+            stored[col] = value
+    if stored.get("ts_epoch") is None:
+        raise ColdChunkCorrupt("row is missing its timestamp")
+    stored["timestamp"] = _stamp_from_delta(stored["ts_epoch"], delta)
+    return stored
+
+
+def _verify_metadata(meta, rows) -> None:
+    """Recompute every metadata claim from the decoded rows.
+
+    The readers that trust these columns (chart range edges, the archive prune
+    cutoff, the newest-slot loaders) never see the payload, so a forged bound
+    must be refused here, where a tolerant path can quarantine it and an
+    exactness path can raise.
+    """
+    summary = summarize(rows)
+    for field in _METADATA_FIELDS:
+        if not _same_metadata(_get(meta, field), summary[field]):
+            raise ColdChunkCorrupt(
+                f"chunk metadata {field}={_get(meta, field)!r} disagrees "
+                f"with the decoded rows ({summary[field]!r})")
+    period_start = _get(meta, "period_start")
+    period_seconds = _get(meta, "period_seconds")
+    if _is_number(period_start) and _is_number(period_seconds):
+        low = float(period_start)
+        high = low + float(period_seconds)
+        for field in ("min_ts", "max_ts", "max_success_ts"):
+            value = _get(meta, field)
+            if value is not None and not (low <= value < high):
+                raise ColdChunkCorrupt(
+                    f"chunk metadata {field}={value!r} lies outside its period")
+        min_ts, max_ts = summary["min_ts"], summary["max_ts"]
+        if min_ts is not None and max_ts is not None and min_ts > max_ts:
+            raise ColdChunkCorrupt("chunk min_ts is after max_ts")
+
+
+def _decode_document(document, meta, columns) -> list[dict]:
+    """Validate the payload's shape and cross-check it against the chunk row.
+
+    A digest proves the bytes were not altered, not that they describe a usable
+    chunk: a top-level array, a row of the wrong width, a string timestamp, or
+    metadata that disagrees with the rows all reached readers as an
+    ``AttributeError``/``TypeError`` (quarantine caught only ``ColdStoreError``)
+    or as a wrong answer. Every check here raises ``ColdChunkCorrupt``, which is
+    the one class both the tolerant and the exactness paths understand.
+    """
+    cols, raw_rows = _document_rows(document, columns, meta)
+    declared_count = _get(meta, "row_count")
+    if not _is_int(declared_count) or declared_count != len(raw_rows):
+        raise ColdChunkCorrupt(
+            f"chunk row_count {declared_count!r} disagrees with "
+            f"{len(raw_rows)} decoded row(s)")
+    model_key = _get(meta, "model_key")
+    test_type = _get(meta, "test_type")
+    if not isinstance(model_key, str) or not model_key:
+        raise ColdChunkCorrupt("chunk model_key is not a non-empty string")
+    if not isinstance(test_type, str) or not test_type:
+        raise ColdChunkCorrupt("chunk test_type is not a non-empty string")
+    provider = parse_model_key(model_key)[0]
+    rows = [
+        _decode_row(values, cols, columns, model_key, test_type, provider)
+        for values in raw_rows
+    ]
+    _verify_metadata(meta, rows)
+    return rows
 
 
 def decode_chunk(meta, columns) -> list[dict]:
@@ -269,42 +605,31 @@ def decode_chunk(meta, columns) -> list[dict]:
         raise
     except Exception as e:
         raise ColdChunkCorrupt("payload is not valid JSON") from e
-    if document.get("v") != ENCODING_VERSION:
-        raise ColdChunkCorrupt(f"payload version {document.get('v')!r} disagrees")
-    cols = document.get("cols")
-    if not isinstance(cols, list) or "id" not in cols:
-        raise ColdChunkCorrupt("payload columns are missing the row id")
-    model_key = _get(meta, "model_key")
-    provider = parse_model_key(model_key)[0]
-    rows = []
-    for values in document.get("rows", ()):
-        stored = dict.fromkeys(columns)
-        stored["model_key"] = model_key
-        stored["provider"] = provider
-        stored["test_type"] = _get(meta, "test_type")
-        if len(values) != len(cols):
-            raise ColdChunkCorrupt(
-                f"row width {len(values)} disagrees with {len(cols)} columns")
-        for col, value in zip(cols, values, strict=True):
-            if col == "_t":
-                stored["timestamp"] = _stamp_from_delta(stored["ts_epoch"], value)
-            else:
-                stored[col] = value
-        rows.append(stored)
-    return rows
+    try:
+        return _decode_document(document, meta, columns)
+    except ColdChunkCorrupt:
+        raise
+    except Exception as e:
+        # Any conversion failure is a corrupt chunk too: callers on the
+        # tolerant path quarantine it, and an exactness reader must not serve
+        # a half-decoded page.
+        raise ColdChunkCorrupt(
+            f"payload shape is invalid ({type(e).__name__})") from e
 
 
 def encode_verified(rows, model_key: str, test_type: str, *, columns,
-                    codec: str = "zlib", level: int = 9, project=None) -> dict:
+                    codec: str, level: int, project=None,
+                    row_cap: int | None = None) -> dict:
     """Encode, decode, and compare every field of every row.
 
     The comparison is the fold's whole safety argument: a chunk may only
     replace raw rows after its own payload reproduces them. ``project`` is the
     database's ``_row_to_dict``, so the served shape is proved too, not only
     the stored columns. Any mismatch raises and the caller rolls back.
+    ``row_cap`` carries a rewrite's inherited promise (see ``encode_rows``).
     """
     chunk = encode_rows(rows, model_key, test_type, columns=columns,
-                        codec=codec, level=level)
+                        codec=codec, level=level, row_cap=row_cap)
     decoded = decode_chunk(chunk, columns)
     if len(decoded) != len(rows):
         raise ColdVerifyError(
@@ -391,14 +716,16 @@ def _identity(chunk) -> tuple:
 
 _INSERT_SQL = (
     "INSERT INTO cold_chunks (kind, model_key, test_type, period_start, "
-    "period_seconds, codec, encoding_version, row_count, min_ts, max_ts, "
-    "min_id, max_id, max_success_ts, payload_len, payload_sha256, payload) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "period_seconds, codec, encoding_version, row_count, decode_row_cap, "
+    "min_ts, max_ts, min_id, max_id, max_success_ts, payload_len, "
+    "payload_sha256, payload) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _UPDATE_SQL = (
     "UPDATE cold_chunks SET period_seconds = ?, codec = ?, encoding_version = ?, "
-    "row_count = ?, min_ts = ?, max_ts = ?, min_id = ?, max_id = ?, "
-    "max_success_ts = ?, payload_len = ?, payload_sha256 = ?, payload = ? "
+    "row_count = ?, decode_row_cap = ?, min_ts = ?, max_ts = ?, "
+    "min_id = ?, max_id = ?, max_success_ts = ?, payload_len = ?, "
+    "payload_sha256 = ?, payload = ? "
     "WHERE kind = ? AND model_key = ? AND test_type = ? AND period_start = ?"
 )
 
@@ -407,8 +734,8 @@ def _insert_params(chunk) -> tuple:
     return (
         chunk["kind"], chunk["model_key"], chunk["test_type"],
         chunk["period_start"], chunk["period_seconds"], chunk["codec"],
-        chunk["encoding_version"], chunk["row_count"], chunk["min_ts"],
-        chunk["max_ts"], chunk["min_id"], chunk["max_id"],
+        chunk["encoding_version"], chunk["row_count"], chunk["decode_row_cap"],
+        chunk["min_ts"], chunk["max_ts"], chunk["min_id"], chunk["max_id"],
         chunk["max_success_ts"], chunk["payload_len"],
         chunk["payload_sha256"], chunk["payload"],
     )
@@ -417,8 +744,9 @@ def _insert_params(chunk) -> tuple:
 def _update_params(chunk) -> tuple:
     return (
         chunk["period_seconds"], chunk["codec"], chunk["encoding_version"],
-        chunk["row_count"], chunk["min_ts"], chunk["max_ts"], chunk["min_id"],
-        chunk["max_id"], chunk["max_success_ts"], chunk["payload_len"],
+        chunk["row_count"], chunk["decode_row_cap"], chunk["min_ts"],
+        chunk["max_ts"], chunk["min_id"], chunk["max_id"],
+        chunk["max_success_ts"], chunk["payload_len"],
         chunk["payload_sha256"], chunk["payload"],
         chunk["kind"], chunk["model_key"], chunk["test_type"],
         chunk["period_start"],
@@ -440,13 +768,45 @@ def insert_or_merge_chunk(conn, chunk: dict, rows, *, columns, codec: str,
     if existing is None:
         conn.execute(_INSERT_SQL, _insert_params(chunk))
         return "inserted"
+    # The period is durable identity, not per-chunk metadata to rewrite: a
+    # shorter period can share an old chunk's ``period_start``, and merging
+    # would put rows outside the new period into a chunk whose row advertises
+    # that new period (every read then refuses the bound). Refuse and leave the
+    # raw rows for the operator; the boot/reload guard is what prevents a new
+    # configuration from reaching this state.
+    existing_period = int(existing["period_seconds"] or 0)
+    new_period = int(chunk["period_seconds"] or 0)
+    if existing_period and new_period and existing_period != new_period:
+        raise ColdEncodingError(
+            f"{chunk['model_key']} {chunk['test_type']} "
+            f"period_start={int(chunk['period_start'])} already holds a "
+            f"{existing_period}s chunk, but the new period is {new_period}s; "
+            "the chunk period is durable identity and a merge would mix rows "
+            "outside the new period. Restore the previous period; changing it "
+            "requires an empty or rebuilt cold tier"
+        )
     merged = {_get(row, "id"): row for row in decode_chunk(existing, columns)}
     for row in rows:
         merged[_get(row, "id")] = row
-    ordered = [merged[key] for key in sorted(merged)]
+    # ``encode_verified`` requires the decoded rows in ``(ts_epoch, id)``
+    # order. Sorting by id alone let a stray raw row with an older timestamp
+    # but a newer id sit at the end, so every merge of it raised and the group
+    # backed off forever while its raw row stayed.
+    ordered = sorted(
+        merged.values(),
+        key=lambda row: (_get(row, "ts_epoch"), _get(row, "id")),
+    )
     rebuilt = encode_verified(
         ordered, chunk["model_key"], chunk["test_type"], columns=columns,
         codec=codec, level=level, project=project,
+        row_cap=int(existing["decode_row_cap"] or 0),
+    )
+    # The merge inherits both promises: the chunk that is already stored was
+    # legally readable under its own ceiling, and the new batch under the live
+    # one. Lowering either config afterwards must not invalidate the result.
+    rebuilt["decode_row_cap"] = max(
+        int(rebuilt["decode_row_cap"]),
+        int(existing["decode_row_cap"] or 0),
     )
     rebuilt["period_start"] = chunk["period_start"]
     rebuilt["period_seconds"] = chunk["period_seconds"]
@@ -469,6 +829,14 @@ def replace_chunk_rows(conn, chunk, rows, *, columns, codec: str,
     rebuilt = encode_verified(
         rows, chunk["model_key"], chunk["test_type"], columns=columns,
         codec=codec, level=level, project=project,
+        row_cap=int(chunk["decode_row_cap"] or 0),
+    )
+    # A trim only removes rows; it never lowers the ceiling the surviving
+    # payload was promised under (the chunk may still exceed a reduced live
+    # config, and its replacement must remain readable).
+    rebuilt["decode_row_cap"] = max(
+        int(rebuilt["decode_row_cap"]),
+        int(chunk["decode_row_cap"] or 0),
     )
     rebuilt["period_start"] = chunk["period_start"]
     rebuilt["period_seconds"] = chunk["period_seconds"]
@@ -477,22 +845,35 @@ def replace_chunk_rows(conn, chunk, rows, *, columns, codec: str,
     return removed
 
 
+def delete_chunks(conn, chunks) -> int:
+    """Delete chunk rows and their cache entries; returns the rows removed.
+
+    One statement for the whole list, so retention does not pay a transaction
+    round-trip per expired chunk. ``delete_chunk`` is the single-chunk form.
+    """
+    identities = [_identity(chunk) for chunk in chunks]
+    if not identities:
+        return 0
+    conn.executemany(
+        "DELETE FROM cold_chunks WHERE kind = ? AND model_key = ? "
+        "AND test_type = ? AND period_start = ?", identities,
+    )
+    for identity in identities:
+        invalidate(*identity)
+    return sum(int(chunk["row_count"] or 0) for chunk in chunks)
+
+
 def delete_chunk(conn, chunk) -> int:
     """Delete one chunk row and its cache entry; returns its row count."""
-    conn.execute(
-        "DELETE FROM cold_chunks WHERE kind = ? AND model_key = ? "
-        "AND test_type = ? AND period_start = ?", _identity(chunk),
-    )
-    invalidate(*_identity(chunk))
-    return int(chunk["row_count"] or 0)
+    return delete_chunks(conn, [chunk])
 
 
 # ── Decoded-chunk cache ────────────────────────────────────────────────────
 
 # One decoded row costs a dict plus its values; the estimate charges the
-# payload twice and 1 KiB per row so a chunk counts at its real order of
+# payload twice and 2 KiB per row so a chunk counts at its real order of
 # magnitude rather than its compressed size.
-_ROW_BYTES_ESTIMATE = 1024
+_ROW_BYTES_ESTIMATE = 2048
 
 
 class _ChunkCache:
@@ -521,11 +902,26 @@ class _ChunkCache:
 
     @staticmethod
     def key(chunk) -> tuple:
-        digest = _get(chunk, "payload_sha256") or b""
+        """Cache identity includes every metadata field the row carries.
+
+        The digest names the payload, not the columns beside it: metadata
+        tampering (a forged ``min_ts``, ``row_count``, or ``max_success_ts``)
+        keeps the digest, so a digest-only key would serve a cached decode and
+        skip ``decode_chunk``'s cross-check. Including the metadata tuple makes
+        any change a miss, so the next read re-decodes and refuses it.
+        """
+        digest = _get(chunk, "payload_sha256")
+        if not isinstance(digest, (bytes, bytearray, memoryview)):
+            digest = b""
         return (
             _get(chunk, "kind"), _get(chunk, "model_key"),
             _get(chunk, "test_type"), _get(chunk, "period_start"),
-            _get(chunk, "encoding_version"), bytes(digest)[:8],
+            _get(chunk, "encoding_version"), bytes(digest),
+            _get(chunk, "payload_len"), _get(chunk, "row_count"),
+            _get(chunk, "decode_row_cap"),
+            _get(chunk, "min_ts"), _get(chunk, "max_ts"),
+            _get(chunk, "min_id"), _get(chunk, "max_id"),
+            _get(chunk, "max_success_ts"),
         )
 
     def get(self, key):
@@ -606,6 +1002,8 @@ def decode_cached(chunk, columns) -> list[dict]:
     if rows is not None:
         return rows
     rows = decode_chunk(chunk, columns)
-    size = len(rows) * _ROW_BYTES_ESTIMATE + int(_get(chunk, "payload_len") or 0) * 2
+    payload_len = _get(chunk, "payload_len")
+    stored_bytes = payload_len if _is_int(payload_len) else 0
+    size = len(rows) * _ROW_BYTES_ESTIMATE + stored_bytes * 2
     store.put(key, rows, size)
     return rows

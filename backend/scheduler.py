@@ -150,6 +150,31 @@ def apply_concurrency_limits() -> None:
             del _provider_gates[name]
 
 
+def apply_batcher_limits() -> None:
+    """Apply the configured write-batch limits to the live batchers.
+
+    Called on every applied config reload alongside ``apply_concurrency_limits``
+    (the startup call precedes batcher construction, where both are ``None``
+    and there is nothing to update). The batcher objects are never replaced:
+    rebuilding one would drop whatever it has buffered, and a reload must not
+    lose a test result. ``set_flush_interval`` and ``set_buffer_limits`` are
+    the live owners; the pending cap is lowered in place and drains instead of
+    revoking a held slot.
+    """
+    interval = st.c.write_batch_interval
+    for batcher in (db.write_batcher, broadcast_batcher):
+        # Only a real PeriodicBatcher owns the loop/setters. A test double or a
+        # legacy stand-in has no live loop to retune, so it is left untouched
+        # rather than assumed to implement the contract.
+        if isinstance(batcher, PeriodicBatcher):
+            batcher.set_flush_interval(interval)
+    write_batcher = db.write_batcher
+    if isinstance(write_batcher, PeriodicBatcher):
+        write_batcher.set_buffer_limits(
+            st.c.write_batch_max_buffer, st.c.write_batch_max_pending
+        )
+
+
 # ── Retry helpers ──────────────────────────────────────────────────────────────
 
 
@@ -459,6 +484,10 @@ async def _broadcast_result(model_key: str, record: dict, uptime_pct: float | No
     msg = {
         "type": "result",
         "model": model_key,
+        # The client's ordering clock: the same server time a /api/metrics
+        # snapshot carries as `_snapshot_ts`. A poll built before this event can
+        # then never overwrite it, whether or not the entry has epochs.
+        "_ts_epoch": time.time(),
         "record": wire_record,
         "uptime_pct": entry.get("uptime_pct") if changed is None else uptime_pct,
         "test_type": record.get("test_type", TEST_BENCHMARK),
@@ -537,7 +566,8 @@ async def _clear_testing_state(model_key: str, test_type: str,
     if invalidate:
         st.invalidate_metrics_cache()
     if broadcast and test_type not in (TEST_HEALTH, TEST_AUDIT, TEST_PROBE):
-        await ws_mgr.broadcast({"type": "testing", "model": model_key, "testing": False, "test_type": test_type})
+        await ws_mgr.broadcast({"type": "testing", "model": model_key, "testing": False,
+                                "test_type": test_type, "_ts_epoch": time.time()})
 
 
 async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
@@ -609,7 +639,8 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
                     st.model_cache[model_key]["testing_benchmark"] = True
                 st.invalidate_metrics_cache()
                 if test_type != TEST_HEALTH:
-                    await ws_mgr.broadcast({"type": "testing", "model": model_key, "testing": True, "test_type": test_type})
+                    await ws_mgr.broadcast({"type": "testing", "model": model_key, "testing": True,
+                                            "test_type": test_type, "_ts_epoch": time.time()})
 
                 # Resume an interrupted retry cycle or start fresh.
                 total_attempts = 1 + st.c.max_retries
@@ -812,6 +843,23 @@ def _registry_entry(model_key: str) -> dict | None:
     return None
 
 
+def _recheck_eligible_entry(entry: dict) -> bool:
+    """Whether one registry entry is a dormant auto model that may be probed.
+
+    The entry-taking half of the eligibility rule, so a full candidate scan
+    stays O(registry) instead of looking up each archived key with a linear
+    registry search.
+    """
+    if st.c.auto_archive_recheck_interval is None:
+        return False
+    model_key = entry["id"]
+    if model_key not in st._archived_model_keys:
+        return False
+    if st._archived_model_keys[model_key] not in ("auto", None):
+        return False
+    return not (entry.get("auto_archive") is False or "archived" in entry)
+
+
 def _recheck_eligible(model_key: str) -> bool:
     """Whether an archived key is a dormant auto model that may be probed.
 
@@ -823,23 +871,20 @@ def _recheck_eligible(model_key: str) -> bool:
     intent (``auto_archive: false`` opt-out, ``archived: true`` manual archive,
     ``archived: false`` unarchive directive), is never probed.
     """
-    if st.c.auto_archive_recheck_interval is None:
-        return False
-    if model_key not in st._archived_model_keys:
-        return False
-    if st._archived_model_keys[model_key] not in ("auto", None):
-        return False
     entry = _registry_entry(model_key)
-    if entry is None:
-        return False
-    return not (entry.get("auto_archive") is False or "archived" in entry)
+    return entry is not None and _recheck_eligible_entry(entry)
 
 
 def _recheck_candidates() -> list[str]:
-    """Archived keys eligible for a resurrection probe, in registry order."""
+    """Archived keys eligible for a resurrection probe, in registry order.
+
+    One registry pass: the old form called ``_recheck_eligible`` (which looks
+    its key up with a linear scan) once per archived entry, so a large dormant
+    population made every scheduler loop O(archived x models).
+    """
     return [
         entry["id"] for entry in st.model_registry
-        if entry["id"] in st._archived_model_keys and _recheck_eligible(entry["id"])
+        if _recheck_eligible_entry(entry)
     ]
 
 
@@ -886,7 +931,8 @@ def _test_type_available(test_type: str) -> bool:
     return True
 
 
-def _is_dispatchable(model_key: str, test_type: str = TEST_BENCHMARK) -> bool:
+def _is_dispatchable(model_key: str, test_type: str = TEST_BENCHMARK, *,
+                     registry_entry: dict | None = None) -> bool:
     """One owner of "this model may start a test of this type right now".
 
     Excludes a test already running for any type and a model whose archive
@@ -894,6 +940,10 @@ def _is_dispatchable(model_key: str, test_type: str = TEST_BENCHMARK) -> bool:
     during the prune would land after it and never be pruned. An archived model
     is admitted for health only when it is an eligible auto recheck; every
     other test type (and every manual archive) stays excluded.
+
+    ``registry_entry`` lets a caller that already holds the entry skip the
+    linear registry lookup. Membership and eligibility still come from this
+    function, so a fast path cannot drift from the rule.
     """
     if (
         model_key in st.running_tests
@@ -904,7 +954,11 @@ def _is_dispatchable(model_key: str, test_type: str = TEST_BENCHMARK) -> bool:
     ):
         return False
     if model_key in st._archived_model_keys:
-        return test_type == TEST_HEALTH and _recheck_eligible(model_key)
+        if test_type != TEST_HEALTH:
+            return False
+        if registry_entry is not None:
+            return _recheck_eligible_entry(registry_entry)
+        return _recheck_eligible(model_key)
     return True
 
 
@@ -933,9 +987,12 @@ def _iter_candidates(test_type: str = TEST_BENCHMARK,
         live = list(live)
     if test_type != TEST_HEALTH:
         return live
+    live_set = set(live)
+    recheck_entries = {entry["id"]: entry for entry in st.model_registry}
     rechecks = [
         key for key in _recheck_candidates()
-        if key not in live and _is_dispatchable(key, TEST_HEALTH)
+        if key not in live_set
+        and _is_dispatchable(key, TEST_HEALTH, registry_entry=recheck_entries.get(key))
     ]
     return live + rechecks
 
@@ -980,7 +1037,7 @@ async def _announce_archived(models: dict[str, str | bool]) -> None:
     """
     if not models:
         return
-    await ws_mgr.broadcast({"type": "archive", "models": dict(models)})
+    await ws_mgr.broadcast({"type": "archive", "models": dict(models), "_ts_epoch": time.time()})
 
 
 def _recheck_confirms_reachable(record: dict) -> bool:
@@ -1290,6 +1347,9 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     audit_due = _due_tests(TEST_AUDIT, und)
     probe_due = _due_tests(TEST_PROBE, und)
     due_providers = {mk: parse_model_key(mk)[0] for mk in bench_due + health_due + audit_due + probe_due}
+    # Health is the only queue that can hold an archived recheck; hand the
+    # dispatch check the entry so it does not rescan the registry per key.
+    health_entries = {entry["id"]: entry for entry in st.model_registry}
     inflight = _provider_inflight()
     bench_count = 0
     health_count = 0
@@ -1303,7 +1363,8 @@ def _dispatch_due(undispatched: list[str] | None = None) -> int:
     for mk in health_due:
         if global_slots <= 0:
             break
-        if not _is_dispatchable(mk, TEST_HEALTH):
+        if not _is_dispatchable(mk, TEST_HEALTH,
+                                registry_entry=health_entries.get(mk)):
             continue
         provider = due_providers[mk]
         capacity = get_provider_concurrency(provider)
@@ -1431,6 +1492,7 @@ async def _run_audit_managed(model_key: str):
             "type": "audit_result",
             "model": model_key,
             "result": audit_stripped,
+            "_ts_epoch": time.time(),
         })
     except asyncio.CancelledError:
         # Do not touch last_audit_epoch or last_audit_result: a shutdown is not
@@ -1521,6 +1583,17 @@ async def _persist_probe_metadata(model_key: str, info_updates: dict) -> None:
     st.invalidate_model_info_response_cache()
 
 
+def _log_probe_success(model_key: str, result: dict, info_updates: dict) -> None:
+    """One sanitized success line naming every capability the probe observed."""
+    cap_str = ", ".join(
+        f"{k}={'✓' if v else '✗'}" if isinstance(v, bool) else f"{k}={v}"
+        for k, v in info_updates.items()
+    )
+    st.log.info("Probe %s: %s (%.1fs)", model_key,
+                scrub_urls(cap_str, 512) or "no changes",
+                result.get("duration_ms", 0) / 1000)
+
+
 async def _run_probe_managed(model_key: str):
     """Run a capability probe for a model. Like audit - no status changes, no retries."""
     from backend.probe import run_probe_test
@@ -1549,14 +1622,7 @@ async def _run_probe_managed(model_key: str):
 
             if info_updates:
                 await _persist_probe_metadata(model_key, info_updates)
-
-            cap_str = ", ".join(
-                f"{k}={'✓' if v else '✗'}" if isinstance(v, bool) else f"{k}={v}"
-                for k, v in info_updates.items()
-            )
-            st.log.info("Probe %s: %s (%.1fs)", model_key,
-                        scrub_urls(cap_str, 512) or "no changes",
-                        result.get("duration_ms", 0) / 1000)
+            _log_probe_success(model_key, result, info_updates)
         else:
             st.log.info("Probe %s: failed - %s", model_key,
                         scrub_urls(str(result.get("error") or "unknown"), 200))
@@ -1576,6 +1642,7 @@ async def _run_probe_managed(model_key: str):
             "type": "probe_result",
             "model": model_key,
             "result": stripped,
+            "_ts_epoch": time.time(),
         })
     except asyncio.CancelledError:
         # Do not update last_probe_epoch: a shutdown or restart is not a completed

@@ -209,9 +209,10 @@ class ConditionalStaticFiles(StaticFiles):
     ``/frontend/js/*`` but 200 on a mounted file.
 
     ``If-None-Match`` is decided only by ``etag_matches``; when the request
-    carries no non-empty one, the date-based ``If-Modified-Since`` rule is the
-    framework's. A non-matching ``If-None-Match`` must not fall through to that
-    date check: RFC 9110 §13.1.3 gives it precedence.
+    carries no ``If-None-Match`` field line at all, the date-based
+    ``If-Modified-Since`` rule is the framework's. A present but non-matching
+    ``If-None-Match`` - including an empty value - must not fall through to that
+    date check: RFC 9110 §13.1.3 gives the field precedence once it is present.
 
     ``get_response`` additionally serves exactly one URL spelling per file.
     ``StaticFiles.get_path`` collapses ``//``, ``.`` and ``..`` with
@@ -244,9 +245,9 @@ class ConditionalStaticFiles(StaticFiles):
         # must carry the Vary its 200 would have (RFC 9110 §15.4.5), and
         # NotModifiedResponse only copies a fixed header set from this response.
         response.headers["vary"] = "Accept-Encoding"
-        condition = ", ".join(request_headers.getlist("if-none-match"))
-        if condition:
-            if etag_matches(condition, response.headers["etag"]):
+        conditions = request_headers.getlist("if-none-match")
+        if conditions:
+            if etag_matches(", ".join(conditions), response.headers["etag"]):
                 return NotModifiedResponse(response.headers)
             return response
         if self.is_not_modified(response.headers, request_headers):

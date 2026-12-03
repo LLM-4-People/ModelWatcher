@@ -91,6 +91,17 @@ function _okTipCell(h, symbol, tipContent, copyable) {
   return `<span data-tip-id="${esc(id)}" role="img" aria-label="${esc(plainText(full))}"${copyAttr}>${symbol}</span>`;
 }
 
+// The mobile summary is a value grid: the column headers exist only on the
+// table surface, so each summary value carries its own label in a visually
+// hidden span. The OK glyph alone gave the row an accessible name of
+// "04:46 592.3ms 193.3t/s 0 ✓"; the state is now spelled out and the visible
+// glyph is hidden from assistive tech so it is not announced twice.
+function _okAccState(h) {
+  if (h.retry_attempt) return `retry ${h.retry_attempt}/${h.retry_total || '?'}`;
+  if (h.degraded) return 'degraded';
+  return h.success ? '\u2713' : 'failed';
+}
+
 function _accMessageHTML(h) {
   const rid = h.request_id ? `<div class="mt-0.5 text-text-muted">req: ${esc(h.request_id)}</div>` : '';
   if (h.retry_attempt) {
@@ -235,12 +246,12 @@ function _hdrHTML(c) {
     // header cell (that is where assistive tech reads it).
     const tip = c.tip ? ` data-tip="${c.tip}"` : '';
     const indicator = `<span class="sort-ind" aria-hidden="true">${_sortIndicator(c.sort)}</span>`;
-    return `<th class="${cls.join(' ')}" data-sort="${c.sort}" data-sort-label="${label.replace(/\u00a0/g, ' ')}" aria-sort="none"><button type="button" class="hist-sort-btn" data-focus-key="sort:${c.sort}"${tip}>${label}${indicator}</button></th>`;
+    return `<th scope="col" class="${cls.join(' ')}" data-sort="${c.sort}" data-sort-label="${label.replace(/\u00a0/g, ' ')}" aria-sort="none"><button type="button" class="hist-sort-btn" data-focus-key="sort:${c.sort}"${tip}>${label}${indicator}</button></th>`;
   }
   // The header text is its own name; the tooltip is an enhancement, not a
   // reason to add a second tab stop beside the sortable columns' buttons.
   const tipAttr = c.tip ? ` data-tip="${c.tip}"` : '';
-  return `<th class="${cls.join(' ')}"${tipAttr}>${label}</th>`;
+  return `<th scope="col" class="${cls.join(' ')}"${tipAttr}>${label}</th>`;
 }
 
 function _cellHTML(c, h) {
@@ -251,9 +262,18 @@ function _cellHTML(c, h) {
   return `<td class="${cls.join(' ')}">${c.cell(h)}</td>`;
 }
 
+// The table's accessible name follows the active tab. It is a caption, not an
+// `aria-label` on `#history-grid`: this owner renders the headers on every tab
+// switch and page append, so the name cannot go stale, while the modal's
+// visible "History" label stays the only printed one. `visually-hidden` keeps
+// the caption out of the layout.
+function _captionHTML() {
+  return `<caption class="visually-hidden">${_historyTab === 'health' ? 'Health' : 'Benchmark'} history</caption>`;
+}
+
 export function _headerHTML() {
   const cols = _activeCols();
-  return `<thead><tr>${cols.map(_hdrHTML).join('')}</tr></thead>`;
+  return `${_captionHTML()}<thead><tr>${cols.map(_hdrHTML).join('')}</tr></thead>`;
 }
 
 function _dayLabel(ts) {
@@ -324,7 +344,12 @@ export function _accordionItems(history) {
       const summaryCols = summaryColDefs.map(c => {
         const dyn = c.tdCls ? c.tdCls(h) : '';
         const cls = ['font-mono', dyn].filter(Boolean).join(' ');
-        return `<span class="${cls}">${_stripHtml(c.cell(h))}</span>`;
+        const label = _colLabel(c).replace(/\u00a0/g, ' ');
+        const value = _stripHtml(c.cell(h));
+        const content = c.id === 'ok'
+          ? `<span class="visually-hidden">${esc(label)}: ${_okAccState(h)}</span><span aria-hidden="true">${value}</span>`
+          : `<span class="visually-hidden">${esc(label)}: </span>${value}`;
+        return `<span class="${cls}">${content}</span>`;
       }).join('');
     const hasDetail = msgHTML.length > 0 || detailHTML.length > 0;
     const rowKey = _rowKey(h);

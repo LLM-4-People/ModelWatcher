@@ -176,8 +176,12 @@ def snapshot(key: str, *, window_since: float) -> dict:
         test_type: [_dump(page) for page in history_walk(key, test_type)]
         for test_type in ("benchmark", "health")
     }
+    # The envelope's build stamp is a transport ordering fact, not data: it
+    # changes between two snapshots by design, so the identity dump drops it.
+    summary = stats_mod.build_summary_response()
+    summary.pop("_snapshot_ts", None)
     return {
-        "summary": _dump(stats_mod.build_summary_response()),
+        "summary": _dump(summary),
         "charts": charts,
         "history": histories,
         "rows": _dump(db.get_model_history(key, 500)),

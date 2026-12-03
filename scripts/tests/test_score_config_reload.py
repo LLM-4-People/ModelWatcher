@@ -6,12 +6,14 @@ only when ``metrics.recent_history`` changed, so editing a threshold (or a
 weight) left every entry serving the old number until the next recorded
 result - up to one benchmark interval, or forever on an idle model.
 
-These tests use a real ``reload_config()`` against a temporary app.yaml, not a
-direct helper call: the wiring (both branches, persistence, one cache
+These tests use a real ``reload_config()`` plus the async ``apply_db_changes``
+post-apply path against a temporary app.yaml, not a direct helper call: the
+wiring (both branches, in-memory refresh, the flushed durable write, one cache
 invalidation) is the thing under test.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import os
 import pathlib
@@ -116,6 +118,13 @@ def _seed(fresh_db):
     return key, entry
 
 
+def _reload_and_persist():
+    """Reload, then run the async post-apply path that owns the durable write."""
+    result = config.reload_config()
+    assert asyncio.run(config.apply_db_changes(result)) is True
+    return result
+
+
 def _persisted(fresh_db, key):
     with fresh_db._ReadConn() as conn:
         row = conn.execute(
@@ -154,7 +163,7 @@ def test_threshold_change_refreshes_memos_scores_and_persistence(fresh_db, app_y
     st.metrics_cache["dirty"] = False
 
     _rewrite(app_yaml, UPTIME_LINE, NEW_UPTIME_LINE)
-    config.reload_config()
+    _reload_and_persist()
 
     _assert_refreshed(entry, key, fresh_db, old_version, old_r)
     assert entry["_cached_scores"] is not old_memo
@@ -178,7 +187,7 @@ def test_reliability_weight_change_refreshes_the_same_faces(fresh_db, app_yaml):
         "    quality_weight: 0.25",
         "    quality_weight: 0.50",
     )
-    config.reload_config()
+    _reload_and_persist()
 
     _assert_refreshed(entry, key, fresh_db, old_version, old_r)
     assert st.c.scores_reliability_avail_weight == 0.50
@@ -198,7 +207,7 @@ def test_consistency_weight_change_still_refreshes_every_derived_answer(fresh_db
         "    weights: { stall_count: 0.10, effective_itl_tail_ratio: 0.20, "
         "chunk_token_ratio: 0.30, burst_arrival_pct: 0.40 }",
     )
-    config.reload_config()
+    _reload_and_persist()
 
     assert entry["_scores_version"] == old_version + 1
     assert entry["_cached_scores"] is None
@@ -239,7 +248,7 @@ def test_recent_history_change_trims_and_refreshes(fresh_db, app_yaml):
     assert "recent_history: 2d" in text
     app_yaml.write_text(text.replace("recent_history: 2d", "recent_history: 1h", 1),
                         encoding="utf-8")
-    config.reload_config()
+    _reload_and_persist()
 
     trimmed = entry["recent_history"]
     cutoff = time.time() - 3600

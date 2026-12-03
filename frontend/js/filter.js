@@ -259,11 +259,21 @@ const _newlyVisibleProviders = new Set();
 
 export function applyFilter() {
   const bar = document.getElementById('filter-bar');
-  if (!bar || bar.hidden) return; // not initialized yet
+  // Inert is the pre-init state (the bar reserves its box but is not yet
+  // wired); `hidden` is gone precisely because it cannot reserve layout. The
+  // optional call keeps the module's minimal-DOM harness (a plain object with
+  // no attributes API) working, exactly as the old `.hidden` read did.
+  if (!bar || bar.hasAttribute?.('inert')) return; // not initialized yet
 
   let visible = 0;
   const total = state.models.length;
   const sectionVisible = {};
+  // Matches whose provider is collapsed (its cards are deferred, so the page
+  // is not showing them even though the data model matches). The count names
+  // them instead of reading "55 of 64" beside a handful of cards.
+  let hiddenMatches = 0;
+  const hiddenProviders = new Set();
+  const collapsedCache = new Map();
 
   _newlyVisibleProviders.clear();
 
@@ -276,6 +286,10 @@ export function applyFilter() {
     if (match) {
       visible++;
       sectionVisible[entry.provider] = true;
+      if (_isProviderCollapsed(entry.provider, collapsedCache)) {
+        hiddenMatches++;
+        hiddenProviders.add(entry.provider);
+      }
     }
     const card = document.getElementById('card-' + slug(entry.id));
     if (!card) continue; // deferred/collapsed provider - section visibility already set above
@@ -299,10 +313,24 @@ export function applyFilter() {
   // are actually near the viewport (not all pending charts in the container).
   if (_newlyVisibleProviders.size) refreshVisibleCharts();
 
-  _updateCount(visible, total);
+  _updateCount(visible, total, hiddenMatches, hiddenProviders.size);
   _updateEmptyState(visible, total);
   _updateChips();
   _updateDisabledOptions();
+}
+
+// The presentation fact applyProviderCollapse owns is the content's class; a
+// missing section (first paint, a provider not rendered yet) is not collapsed.
+// Cached per provider because every matching model asks the same question.
+function _isProviderCollapsed(provider, cache) {
+  if (cache.has(provider)) return cache.get(provider);
+  const section = document.getElementById('section-' + slug(provider));
+  const content = section && typeof section.querySelector === 'function'
+    ? section.querySelector('.provider-content')
+    : null;
+  const collapsed = !!(content && content.classList && content.classList.contains('collapsed'));
+  cache.set(provider, collapsed);
+  return collapsed;
 }
 
 // ── Persistence ───────────────────────────────────────────────────────────
@@ -478,17 +506,21 @@ function _syncSeg(selector, attr, isActive) {
 // ── UI: result count + active filter chips ────────────────────────────────
 
 // One sentence for the visible count and the live announcement, so the two
-// surfaces cannot drift.
-function _countText(visible, total) {
-  return `${visible} of ${total} models`;
+// surfaces cannot drift. A collapsed provider defers its cards, so the count
+// names the matches the page is not rendering instead of implying they are
+// visible.
+function _countText(visible, total, hiddenMatches = 0, hiddenProviders = 0) {
+  const base = `${visible} of ${total} models`;
+  if (!hiddenMatches) return base;
+  return `${base} \u00b7 ${hiddenMatches} in ${hiddenProviders} collapsed provider${hiddenProviders === 1 ? '' : 's'}`;
 }
 
-function _updateCount(visible, total) {
+function _updateCount(visible, total, hiddenMatches = 0, hiddenProviders = 0) {
   const el = document.getElementById('filter-count');
   const footer = document.getElementById('filter-footer');
   if (!el || !footer) return;
   const active = filterActive();
-  const text = _countText(visible, total);
+  const text = _countText(visible, total, hiddenMatches, hiddenProviders);
   setText(el, active ? text : '');
   footer.hidden = !active;
   // WCAG 4.1.3: the visible count lives in a footer that is hidden whenever no
@@ -970,7 +1002,12 @@ export function initFilter() {
   // The empty-state panel is a sibling of the filter bar, so its button cannot be
   // reached by the bar's delegated click handler.
   document.getElementById('filter-empty-clear')?.addEventListener('click', _clearAll);
-  bar.hidden = false;
+  // The bar reserved its final box from first paint; revealing it is a paint
+  // state change only, so no layout shift follows. `hidden` could not be used:
+  // its UA display:none collapses the box and an author rule cannot beat it.
+  bar.classList?.remove('filter-bar-pending');
+  bar.removeAttribute?.('inert');
+  bar.removeAttribute?.('aria-hidden');
   applyFilter();
   logInfo(logTag('Filter', '\u2192', 'Init'));
 }

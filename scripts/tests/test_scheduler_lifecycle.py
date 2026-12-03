@@ -1352,6 +1352,7 @@ def test_run_test_refuses_a_key_reserved_for_archiving(fresh_db, temp_configs, m
 
     key = "Arch::m"
     _wire_run_test_provider(temp_configs, monkeypatch, key)
+    monkeypatch.setattr(st.c, "auto_archive_prune_failures", True)
     sent = _capture_broadcasts(monkeypatch)
     streamed = []
 
@@ -1490,6 +1491,9 @@ def test_cleanup_with_unlimited_live_retention_logs_and_keeps_rows(fresh_db, mon
     monkeypatch.setattr(st.c, "audit_enabled", False)
     monkeypatch.setattr(st.c, "cleanup_interval", 0)
     monkeypatch.setattr(st.c, "auto_archive_enabled", False)
+    # Raw age deletion is the documented folding-disabled opt-out; this test
+    # pins the archived bound's raw purge and its cleanup log line.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     monkeypatch.setattr(st.c, "retention_days", None)
     monkeypatch.setattr(st.c, "archived_retention_days", 30)
     monkeypatch.setattr(sch.db, "write_batcher", None)

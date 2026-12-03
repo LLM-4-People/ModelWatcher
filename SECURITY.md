@@ -45,7 +45,7 @@ ModelWatcher is a self-hosted monitoring dashboard. When deploying:
 - **HTTPS** is required for web push notifications (VAPID protocol). Use a reverse proxy (nginx, Caddy, Traefik) with TLS.
 - **VAPID keys** are auto-generated on first run in `data/vapid_private.pem` and `data/vapid_public.txt`. Back these up - if lost, all existing push subscriptions become invalid.
 - **SQLite database** (`data/metrics.db`) contains test results and push subscription endpoints. Protect the `data/` directory with appropriate filesystem permissions. Set `MW_DATA_DIR` to relocate all mutable state (database, VAPID keys, favicons) when the default path is not appropriate.
-- **Rate limiting** is applied to push subscribe, preferences, validate, test, and client error endpoints. Adjust in `config/app.yaml` under `notifications.rate_limits`.
+- **Rate limiting** is applied to push subscribe/unsubscribe, preferences, validate, test, client error, and notification-history endpoints. Subscription validation and history share one per-IP lookup budget. Adjust in `config/app.yaml` under `notifications.rate_limits`.
 - **Request body size** is limited to 1MB by `MAX_REQUEST_BODY_BYTES` in `backend/state.py`.
-- **WebSocket connections** are origin-checked and connection-limited. Configure `websocket.allowed_origins` and `server.max_connections` in `config/app.yaml`.
+- **WebSocket connections** are origin-checked and connection-limited. Configure `websocket.allowed_origins`, `websocket.max_connections`, and `websocket.max_connections_per_ip` in `config/app.yaml`; `server.max_connections` bounds in-flight HTTP requests, not the socket count.
 - **Error messages** are template-based (never pass through raw provider error messages) and PII-scrubbed via regex patterns for API keys, org IDs, and UUIDs.

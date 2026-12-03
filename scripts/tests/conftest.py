@@ -106,6 +106,25 @@ def _usable_push_pools(push_service, holder):
 
 
 @pytest.fixture(autouse=True)
+def loaded_config():
+    """Every test starts from the runtime config a served process has.
+
+    The app calls ``reload_config()`` before anything serves, but a test module
+    run alone used to start with an empty ``c``: the first file to drive a
+    route or the WebSocket endpoint failed on a missing attribute only because
+    no sibling module had loaded config first. Loading it once here (and not
+    resetting it between tests) makes a solo file run match the deployment
+    without discarding a test's own config mutations.
+    """
+    from backend import state as st
+
+    if not hasattr(st.c, "app_name"):
+        from backend.config import reload_config
+
+        reload_config()
+
+
+@pytest.fixture(autouse=True)
 def restore_shared_state():
     """Undo mutations of the process-global caches and scheduler handles.
 

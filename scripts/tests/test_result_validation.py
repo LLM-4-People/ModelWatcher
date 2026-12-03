@@ -302,6 +302,46 @@ def test_openai_reasoning_tokens_gigantic_is_dropped_and_result_survives(monkeyp
     orjson.dumps(result)
 
 
+def test_overflowing_completion_tokens_falls_back_and_still_records_a_row(
+        fresh_db, monkeypatch):
+    """``10**400`` raised from ``math.isfinite`` and lost the whole result.
+
+    The function's contract is "reject an unusable usage field and let the
+    caller fall back"; the end-to-end proof is that the stream completes, uses
+    the local token accounting, and the row is stored (pre-fix ``run_test``
+    classified the OverflowError as an internal error and recorded nothing).
+    """
+    key = _MODEL_KEY
+    resp = _Resp([
+        _sse({"choices": [{"delta": {"content": "hello "}}]}),
+        _sse({"choices": [{"delta": {"content": "world"}}]}),
+        _sse({"choices": [{"delta": {}}],
+              "usage": {"completion_tokens": 10**400}}),
+        b"data: [DONE]\n\n",
+    ])
+
+    result = _run_stream(monkeypatch, _PROVIDER, resp)
+
+    assert result["success"] is True and result["available"] is True
+    assert result["completion_tokens"] is None, "an unstorable usage field must be dropped"
+    # Two content chunks -> the chunk fallback keeps the measurement usable.
+    assert result["token_count"] == 2
+    assert result["tps"] is not None
+    result["timestamp"] = "2026-11-30T00:00:00Z"
+    result["ts_epoch"] = 1.0
+    result["test_type"] = st.TEST_BENCHMARK
+    ensure_model(key)  # _run_stream's reload_config prunes a pre-seeded entry
+
+    asyncio.run(db.record_result_async(key, result, True, st.model_cache))
+
+    rows = db.get_model_history(key, limit=5)
+    assert len(rows) == 1, "the fallback result did not reach SQLite"
+    # The served projection drops None fields; the rejected usage value is not
+    # a fabricated measurement on the row.
+    assert "completion_tokens" not in rows[0]
+    assert rows[0]["token_count"] == 2
+
+
 def test_openai_finish_reason_number_and_surrogate_are_dropped(monkeypatch):
     for bad in (10**30, "\ud800", ["stop"], {"why": "stop"}):
         resp = _Resp([

@@ -120,7 +120,8 @@ def test_provider_filter_is_shared_across_endpoints(fresh_db, case):
         metrics_body = client.get("/api/metrics", params=params).json()
 
         summary_selected = set(metrics_body["providers"])
-        model_selected = {key.split("::")[0] for key in metrics_body if key != "providers"}
+        model_selected = {key.split("::")[0] for key in metrics_body
+                          if key not in ("providers", "_snapshot_ts")}
 
         assert set(providers_body) == expected, (case, raw)
         assert summary_selected == expected, (case, raw)
@@ -137,15 +138,15 @@ def test_detail_providers_keeps_its_summaries_only_contract(fresh_db):
         client = _client()
         for empty in ("", ","):
             body = client.get("/api/metrics", params={"detail_providers": empty}).json()
-            assert set(body) == {"providers"}, empty
+            assert set(body) == {"providers", "_snapshot_ts"}, empty
             assert set(body["providers"]) == set(names), empty
 
         spaced = client.get(
             "/api/metrics", params={"detail_providers": f"{first}, {second}"}).json()
         tight = client.get(
             "/api/metrics", params={"detail_providers": f"{first},{second}"}).json()
-        spaced_models = {key for key in spaced if key != "providers"}
-        tight_models = {key for key in tight if key != "providers"}
+        spaced_models = {key for key in spaced if key not in ("providers", "_snapshot_ts")}
+        tight_models = {key for key in tight if key not in ("providers", "_snapshot_ts")}
         assert spaced_models == tight_models
         assert spaced_models == {
             f"{first}::filter-contract", f"{second}::filter-contract",
@@ -207,6 +208,45 @@ def warm_caches():
         st.metrics_cache.clear()
         st.metrics_cache.update(saved)
         routes._config_cache.update(saved_config)
+
+
+def test_config_invalidation_shares_the_publication_lock():
+    """A reload landing inside the CAS window must not be lost.
+
+    `get_config` compares and publishes under `RESPONSE_CACHE_LOCK`. A bare
+    invalidation write could land after the comparison evaluated true and be
+    overwritten by the older body for the full 10 s TTL. The one invalidator
+    now takes the same lock, which this test observes as a block.
+    """
+    import threading
+
+    from backend import routes
+    from backend import state as st
+
+    saved_cache = dict(routes._config_cache)
+    started = threading.Event()
+    finished = threading.Event()
+
+    def invalidate():
+        started.set()
+        routes.invalidate_config_cache()
+        finished.set()
+
+    try:
+        routes._config_cache.update({"body": ("OLD", "etag"), "expires": 123.0})
+        with st.RESPONSE_CACHE_LOCK:
+            thread = threading.Thread(target=invalidate)
+            thread.start()
+            assert started.wait(5), "the invalidator never started"
+            assert not finished.wait(0.2), (
+                "the config invalidation did not wait for the cache lock")
+        thread.join(5)
+        assert finished.is_set(), "the invalidator did not finish after the unlock"
+        assert routes._config_cache["expires"] == 0
+        assert routes._config_cache["body"] == ("OLD", "etag"), (
+            "invalidation must not clear the published pair")
+    finally:
+        routes._config_cache.update(saved_cache)
 
 
 def test_config_cache_publishes_one_body_etag_pair(monkeypatch):
@@ -517,7 +557,11 @@ def test_static_asset_etag_semantics_are_the_control(index):
 
 
 @pytest.mark.parametrize("path", _NEGOTIATED_PATHS)
-def test_repeated_if_none_match_field_lines_are_combined(path):
+def test_repeated_if_none_match_field_lines_are_combined(path, fresh_db):
+    if path == "/api/providers":
+        from backend import state as st
+
+        st.invalidate_providers_cache()
     client = _client()
     etag = _first_etag(client, path)
     response = client.get(path, headers=[
@@ -528,8 +572,12 @@ def test_repeated_if_none_match_field_lines_are_combined(path):
 
 
 @pytest.mark.parametrize("path", _NEGOTIATED_PATHS)
-def test_200_and_304_agree_on_the_representation_headers(path):
+def test_200_and_304_agree_on_the_representation_headers(path, fresh_db):
     """RFC 9110 §15.4.5: a 304 carries the ETag/Vary/Cache-Control of the 200."""
+    if path == "/api/providers":
+        from backend import state as st
+
+        st.invalidate_providers_cache()
     client = _client()
     identity = client.get(path, headers={"Accept-Encoding": "identity"})
     gzipped = client.get(path, headers={"Accept-Encoding": "gzip"})

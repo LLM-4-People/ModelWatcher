@@ -1841,7 +1841,7 @@ def test_ep_origin_never_raises_and_renders_one_bounded_line(endpoint):
 def test_ep_origin_uses_a_stable_placeholder_for_an_unparseable_value():
     assert push_service.ep_origin("https://[::1") == "invalid-endpoint"
     assert push_service.ep_origin(None) == "invalid-endpoint"
-    assert push_service.ep_origin("https://[::1") == push_service.ep_origin("https://[::1")
+    assert push_service.ep_origin("not a url") == "invalid-endpoint"
 
 
 @pytest.mark.parametrize("identifier", [None, 12345, b"bytes", "\ud800", "c_\ud800"])

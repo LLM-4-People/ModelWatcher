@@ -11,10 +11,12 @@ import threading
 import traceback
 import zlib
 from collections import deque
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -228,6 +230,9 @@ model_registry: list = []
 # Maps model_key -> archive source: 'manual' (models.yaml directive),
 # 'auto' (scheduler auto-archive), or None (archived before source tracking).
 # Membership checks (`key in _archived_model_keys`) work unchanged.
+# The only values a served ``archived_by`` may carry; a stored value outside
+# this set is corruption and is projected away instead of published.
+ARCHIVED_BY_VALUES = frozenset(("manual", "auto"))
 _archived_model_keys: dict = {}
 
 
@@ -482,6 +487,17 @@ MAX_PROVIDER_TEXT_LEN = 4096
 # dict/list and never needs more than this. Unbounded, a 14 MB provider listing
 # cost ~130 MB of peak RSS. One capped reader serves every metadata call site.
 MAX_METADATA_BODY_BYTES = 2_000_000
+# Absolute ceiling for the row count a stored cold chunk may declare (and for
+# the live fold cap `cold_fold_max_rows x (1 + max_retries)`). At the schema's
+# 8 KiB bounded row width this bounds one decode to 8 GiB of declared width;
+# the payload byte cap still refuses a hostile expansion before inflation.
+# `coldstore` and `config_validation` both read this one value.
+MAX_DECODE_ROWS = 1_000_000
+# Document floor for `metrics.cold_fold_max_rows`. `coldstore.decoded_limits()`
+# decodes before a document may be loaded (a unit test or a direct module
+# call), so it uses the same floor instead of inventing a second default; the
+# validator rejects a smaller value in app.yaml.
+COLD_FOLD_MAX_ROWS_FLOOR = 100
 
 
 class BodyTooLargeError(ValueError):
@@ -608,6 +624,11 @@ async def iter_decoded_pieces(resp, piece_cap: int):
                 # stream must fail instead of spinning here.
                 raise httpx.DecodingError("malformed compressed body")
             data = tail
+    if not decoder.eof:
+        # A stream cut at a valid boundary still inflates to a shorter body; the
+        # decoder knows it never saw the end marker, so refuse instead of
+        # publishing a truncated document as complete.
+        raise httpx.DecodingError("truncated compressed body")
     tail = decoder.flush()
     for i in range(0, len(tail), piece_cap):
         yield tail[i:i + piece_cap]
@@ -838,6 +859,14 @@ def history_cap(seconds: float, health_interval: float, benchmark_interval: floa
 
 CHART_VIEWS = ("speed", "consistency", "scores", "health")
 
+# The `/api/metrics` collection envelope carries two keys beside the per-model
+# entries: its provider summaries (`providers`) and the server build stamp
+# (`_snapshot_ts`) the client orders the body against live events by. Every
+# consumer that iterates the body as a model map (provider extraction, filtered
+# projection, stripped representation) reads this set instead of spelling the
+# envelope shape a second time.
+METRICS_ENVELOPE_KEYS = frozenset(("providers", "_snapshot_ts"))
+
 EVENT_LABELS = {
     "offline": "Offline",
     "recovered": "Recovered",
@@ -1049,6 +1078,43 @@ def ensure_scheme(url: str) -> str:
     if "://" not in url.split("?")[0].split("#")[0]:
         return f"https://{url}"
     return url
+
+
+def _query_string(query: Mapping[str, object] | str | None) -> str:
+    """Normalize one optional query argument to bare ``k=v&...`` text."""
+    if not query:
+        return ""
+    if isinstance(query, str):
+        return query[1:] if query.startswith("?") else query
+    return urlencode(query, doseq=True)
+
+
+def join_endpoint(
+    base_url: str,
+    endpoint: str,
+    *,
+    query: Mapping[str, object] | str | None = None,
+) -> str:
+    """Join an API base with its endpoint path, keeping and merging the base query.
+
+    The defect this replaces: ``f"{base_url}{endpoint}"`` treated a query string
+    as part of the path, so ``https://host/v1?api-version=2024`` became
+    ``https://host/v1?api-version=2024/chat/completions`` - the request went to
+    ``/v1`` with a corrupted ``api-version`` value instead of
+    ``/v1/chat/completions``. Parse the base, append the endpoint to its *path*
+    after trimming a trailing slash (an empty path lets the endpoint begin the
+    path), preserve the base query verbatim, merge any extra ``query`` (a mapping
+    is encoded exactly once, a raw string loses its optional leading ``?``,
+    key order is preserved), and drop the fragment - a fragment is never part of
+    a request target. An empty base is returned unchanged, never raised.
+    """
+    if not base_url:
+        return base_url
+    parts = urlsplit(base_url)
+    path = f"{parts.path.rstrip('/')}{endpoint}"
+    extra = _query_string(query)
+    merged = "&".join(part for part in (parts.query, extra) if part)
+    return urlunsplit((parts.scheme, parts.netloc, path, merged, ""))
 
 
 # ── Optional dependencies ───────────────────────────────────────────────────

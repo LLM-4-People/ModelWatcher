@@ -18,6 +18,14 @@ concurrently under ONE aggregate deadline instead of N per-connection budgets.
 On the pre-fix tree the broadcast test raises ``TimeoutError`` from its own
 ``wait_for``, the ``run_test`` test never reaches the stubbed stream, the
 timed-out send has already been uncounted, and 20 parked closes spend ~2.0 s.
+
+A refused handshake is an admission too. Every refusal used to be ``accept()``ed
+and then charged, with no cap check around the refusal itself: an unauthenticated
+forbidden-origin flood could accept sockets without bound, and on the legacy
+``--ws websockets`` backend four charged refusals from one IP filled ``_closing``
+until a real client from that IP was refused. A refusal now takes a slot only
+while both caps can hold one; otherwise it is closed before ``accept()`` (HTTP
+403, immediate EOF, no accepted socket). The in-budget path keeps the 4403 close.
 """
 from __future__ import annotations
 
@@ -348,6 +356,41 @@ def test_oversized_binary_frame_closes_1009_and_exits(monkeypatch):
     assert ws.received == 1, "the receive loop kept reading after the oversized frame"
 
 
+def test_an_oversized_frame_close_is_bounded_by_the_send_budget(monkeypatch):
+    """The endpoint's own closes spend ``ws_send_timeout`` too.
+
+    A peer that trips the frame cap and then stops reading parks ``close()`` on
+    the same write drain as a failed broadcast send. Before this owner existed,
+    only broadcast and shutdown closes were bounded; the endpoint task (and its
+    admission slot) stayed for the transport's 90 s ping timeout.
+    """
+    import backend.websocket as ws_mod
+
+    monkeypatch.setattr(ws_mod, "is_allowed_origin", lambda _origin: True)
+    monkeypatch.setattr(st.c, "ws_send_timeout", 0.1, raising=False)
+    gate = asyncio.Event()
+    closed: list[tuple[int, str]] = []
+
+    class _StuckCloseScripted(_ScriptedWS):
+        async def close(self, code: int = 1000, reason: str = ""):
+            closed.append((code, reason))
+            await gate.wait()
+
+    ws = _StuckCloseScripted([
+        {"type": "websocket.receive", "bytes": b"x" * (1024 * 1024)},
+    ])
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.wait_for(ws_mod.websocket_endpoint(ws), 1.0)
+        return loop.time() - started
+
+    elapsed = asyncio.run(scenario())
+    assert [code for code, _reason in closed] == [1009], closed
+    assert elapsed < 0.5, f"the endpoint waited {elapsed:.2f}s on an unbounded close"
+
+
 def test_small_binary_frame_is_skipped_not_closed(monkeypatch):
     """An undersized binary frame stays tolerated, not redefined as a command."""
     import backend.websocket as ws_mod
@@ -421,6 +464,339 @@ def test_rejected_handshake_releases_both_caps(monkeypatch):
         assert await mgr.connect(ok, "A") is ok
 
     asyncio.run(scenario())
+
+
+class _RejectedWS:
+    """An accepted socket whose close parks until the test releases it."""
+
+    def __init__(self, host: str):
+        self.headers = {}
+        self.client = SimpleNamespace(host=host)
+        self.accepted = False
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def accept(self):
+        self.accepted = True
+
+    async def close(self, code: int = 1000, reason: str = ""):
+        self.closing.set()
+        await self.release.wait()
+
+
+class _AcceptFailsAfter101(_RejectedWS):
+    """accept() raises after the 101 left the server."""
+
+    client_state = SimpleNamespace(name="CONNECTED")
+
+    async def accept(self):
+        self.accepted = True
+        raise RuntimeError("simulated accept failure")
+
+
+@pytest.mark.parametrize("kind", ["origin", "admission", "accept-failure"])
+def test_a_rejected_handshake_is_charged_until_its_close_finishes(monkeypatch, kind):
+    """An accepted-then-refused socket costs a slot while its close is parked.
+
+    The endpoint accepts before it can send a 4403 close frame, and
+    ``close_bounded`` waits for the peer. Those sockets used to exist outside
+    both admission caps for up to ``websocket.send_timeout_seconds``, so a peer
+    that never completed the closing handshake could hold accepted sockets
+    over the memory budget.
+    """
+    import backend.websocket as ws_mod
+
+    monkeypatch.setattr(st.c, "ws_send_timeout", 0.05, raising=False)
+    mgr = WSManager()
+    monkeypatch.setattr(ws_mod, "ws_mgr", mgr)
+    ws = _AcceptFailsAfter101("203.0.113.7") if kind == "accept-failure" else _RejectedWS("203.0.113.7")
+
+    async def refuse(_ws, _ip):
+        return AdmissionReject.MAX_CONNECTIONS
+
+    if kind == "origin":
+        monkeypatch.setattr(ws_mod, "is_allowed_origin", lambda origin: False)
+    else:
+        monkeypatch.setattr(ws_mod, "is_allowed_origin", lambda origin: True)
+    if kind == "admission":
+        monkeypatch.setattr(mgr, "connect", refuse)
+
+    async def scenario():
+        task = asyncio.create_task(ws_mod.websocket_endpoint(ws))
+        await asyncio.wait_for(ws.closing.wait(), 1)
+        assert mgr._charged() == 1, "a parked rejection was not charged globally"
+        assert mgr._charged_for("203.0.113.7") == 1, "a parked rejection was not charged to its IP"
+        ws.release.set()
+        if kind == "accept-failure":
+            with pytest.raises(RuntimeError, match="simulated accept failure"):
+                await asyncio.wait_for(task, 1)
+        else:
+            await asyncio.wait_for(task, 1)
+        assert mgr._charged() == 0, "the rejection charge survived endpoint exit"
+        assert mgr._charged_for("203.0.113.7") == 0
+
+    asyncio.run(scenario())
+
+
+def test_refusal_flood_cannot_accept_past_either_cap(monkeypatch):
+    """16 forbidden-origin refusals from one IP occupy at most one cap's worth.
+
+    Pre-fix every refusal called ``accept()`` and was charged afterwards with no
+    cap check, so a peer whose closes never completed grew the accepted
+    population without bound. A refusal is now measured against both caps:
+    handshakes over budget are closed before ``accept()`` (HTTP 403 in
+    production), occupy no slot, and never reach the close-parking path.
+    """
+    import backend.websocket as ws_mod
+
+    monkeypatch.setattr(st.c, "ws_send_timeout", 2, raising=False)
+    monkeypatch.setattr(st.c, "ws_max_connections", 4, raising=False)
+    monkeypatch.setattr(st.c, "ws_max_connections_per_ip", 4, raising=False)
+    monkeypatch.setattr(ws_mod, "is_allowed_origin", lambda _origin: False)
+    mgr = WSManager()
+    monkeypatch.setattr(ws_mod, "ws_mgr", mgr)
+    ip = "203.0.113.7"
+
+    async def scenario():
+        peers = [_RejectedWS(ip) for _ in range(16)]
+        tasks = {ws: asyncio.create_task(ws_mod.websocket_endpoint(ws)) for ws in peers}
+        observed: list[tuple[int, int, int]] = []
+        try:
+            for _ in range(1000):
+                await asyncio.sleep(0)
+                observed.append(
+                    (mgr._charged(), mgr._charged_for(ip), len(mgr._closing))
+                )
+                if all(ws.closing.is_set() for ws in peers):
+                    break
+            assert all(ws.closing.is_set() for ws in peers), \
+                "not every refusal reached its close"
+
+            accepted = [ws for ws in peers if ws.accepted]
+            assert len(accepted) == 4, \
+                f"{len(accepted)} of 16 refusals accepted past the cap"
+            assert mgr._charged() == 4
+            assert mgr._charged_for(ip) == 4
+            assert len(mgr._closing) == 4
+            for ws in peers:
+                if ws.accepted:
+                    continue
+                assert ws not in mgr._closing and ws not in mgr.connections, \
+                    "an over-cap refusal was charged"
+
+            # A legitimate handshake takes the slot as soon as one is released.
+            first = accepted[0]
+            first.release.set()
+            await asyncio.wait_for(tasks[first], 2)
+            assert mgr._charged() == 3
+            legit = _FastWS("198.51.100.9")
+            assert await mgr.connect(legit, "198.51.100.9") is legit, \
+                "a legitimate handshake was refused after a slot freed"
+            assert mgr._charged() == 4
+            mgr.disconnect(legit)
+        finally:
+            for ws in peers:
+                ws.release.set()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+        assert mgr._charged() == 0, "the refusal charge outlived endpoint exit"
+        assert mgr.connections == [] and mgr._closing == {}
+        assert mgr._live_by_ip == {} and mgr._reserved_by_ip == {}
+        assert mgr._reservations == 0
+        assert max(global_n for global_n, _ip_n, _closing_n in observed) <= 4
+        assert max(ip_n for _global_n, ip_n, _closing_n in observed) <= 4
+        assert max(closing_n for _global_n, _ip_n, closing_n in observed) <= 4
+
+    asyncio.run(scenario())
+
+
+def test_per_ip_refusal_budget_is_isolated(monkeypatch):
+    """One peer's refusals cannot spend another peer's per-IP refusal budget."""
+    import backend.websocket as ws_mod
+
+    monkeypatch.setattr(st.c, "ws_send_timeout", 2, raising=False)
+    monkeypatch.setattr(st.c, "ws_max_connections", 10, raising=False)
+    monkeypatch.setattr(st.c, "ws_max_connections_per_ip", 2, raising=False)
+    monkeypatch.setattr(ws_mod, "is_allowed_origin", lambda _origin: False)
+    mgr = WSManager()
+    monkeypatch.setattr(ws_mod, "ws_mgr", mgr)
+
+    async def scenario():
+        a = [_RejectedWS("198.51.100.1") for _ in range(4)]
+        b = [_RejectedWS("198.51.100.2") for _ in range(4)]
+        tasks = {
+            ws: asyncio.create_task(ws_mod.websocket_endpoint(ws))
+            for ws in [*a, *b]
+        }
+        try:
+            for _ in range(1000):
+                await asyncio.sleep(0)
+                if all(ws.closing.is_set() for ws in [*a, *b]):
+                    break
+            assert [ws.accepted for ws in a] == [True, True, False, False]
+            assert [ws.accepted for ws in b] == [True, True, False, False]
+            assert mgr._charged_for("198.51.100.1") == 2
+            assert mgr._charged_for("198.51.100.2") == 2
+            assert mgr._charged() == 4
+            assert await mgr.connect(
+                _FastWS("198.51.100.1"), "198.51.100.1",
+            ) is AdmissionReject.MAX_CONNECTIONS_PER_IP, \
+                "A's extra refusals did not count against A"
+            assert await mgr.connect(
+                _FastWS("198.51.100.2"), "198.51.100.2",
+            ) is AdmissionReject.MAX_CONNECTIONS_PER_IP
+            other = _FastWS("198.51.100.3")
+            assert await mgr.connect(other, "198.51.100.3") is other, \
+                "a third IP was blocked by two saturated peers"
+            mgr.disconnect(other)
+        finally:
+            for ws in [*a, *b]:
+                ws.release.set()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+        assert mgr._charged() == 0
+        assert mgr._live_by_ip == {} and mgr._reserved_by_ip == {}
+        assert mgr._closing == {} and mgr._reservations == 0
+
+    asyncio.run(scenario())
+
+
+_SUBPROCESS_APP = """
+import sys
+
+import backend.state as st
+import backend.websocket as ws_mod
+from backend.websocket import WSManager
+from starlette.applications import Starlette
+from starlette.routing import WebSocketRoute
+
+mgr = WSManager()
+
+
+class _Charge:
+    client = None
+
+
+# One charged refusal already occupies the global cap: every later refusal is
+# over budget and must be denied before accept.
+mgr.charge_rejected(_Charge(), "198.51.100.1")
+ws_mod.ws_mgr = mgr
+
+st.c.ws_max_connections = 1
+st.c.ws_max_connections_per_ip = 1
+st.c.ws_send_timeout = 0.5
+st.c.allowed_ws_origins = {"http://allowed.invalid"}
+
+app = Starlette(routes=[WebSocketRoute("/ws", ws_mod.websocket_endpoint)])
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=int(sys.argv[1]),
+        log_level="error",
+        lifespan="off",
+        ws="websockets-sansio",
+    )
+"""
+
+
+def _ws_handshake(port: int, origin: str) -> bytes:
+    import base64
+    import os
+    import socket
+
+    key = base64.b64encode(os.urandom(16)).decode()
+    request = (
+        "GET /ws HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        f"Origin: {origin}\r\n"
+        "\r\n"
+    ).encode()
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        received = bytearray()
+        try:
+            while len(received) <= 65536:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                received.extend(data)
+        except TimeoutError:
+            # A 101 that never closes is the pre-fix behaviour; keep what
+            # arrived so the assertion reports it instead of a bare timeout.
+            pass
+    return bytes(received)
+
+
+def test_uvicorn_denies_over_cap_refusals_before_accept(tmp_path):
+    """Pinned uvicorn answers an over-cap refusal with 403, never 101.
+
+    The pre-accept close is the whole point of the fix - an accepted refusal's
+    transport outlives the endpoint task on uvicorn 0.55, so accepting it is
+    exactly the unbounded socket the cap is meant to refuse. This runs the real
+    handler over a real socket to pin the platform's framing (HTTP 403 + EOF),
+    which a fake ``accept``/``close`` cannot prove.
+    """
+    import os
+    import socket
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("websockets")
+    pytest.importorskip("uvicorn.protocols.websockets.websockets_sansio_impl")
+
+    script = tmp_path / "ws_refusal_app.py"
+    script.write_text(_SUBPROCESS_APP, encoding="utf-8")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    log_path = tmp_path / "uvicorn.log"
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = repo_root + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    with open(log_path, "w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, str(script), str(port)],
+            env=env, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                        break
+                except OSError:
+                    if proc.poll() is not None or time.monotonic() > deadline:
+                        raise AssertionError(
+                            "uvicorn did not start:\n" + log_path.read_text(encoding="utf-8")
+                        ) from None
+                    time.sleep(0.05)
+
+            responses = [_ws_handshake(port, "http://evil.invalid") for _ in range(5)]
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    first_lines = [response.split(b"\r\n", 1)[0] for response in responses]
+    assert all(b" 403 " in line for line in first_lines), first_lines
+    assert not any(b" 101 " in line for line in first_lines), first_lines
 
 
 def test_close_all_uses_one_aggregate_deadline(monkeypatch):
@@ -564,3 +940,39 @@ def test_run_test_is_not_parked_by_a_stuck_client(fresh_db, monkeypatch):
     assert provider_active == 0, "the provider permit was not released"
     assert key not in st.running_tests
     assert any(code == 1013 for code, _reason in stuck.closed), stuck.closed
+
+
+@pytest.mark.parametrize(
+    ("frame", "unit"),
+    [
+        ({"text": "\u00e9" * 10241}, "characters"),
+        ({"bytes": b"x" * 10241}, "bytes"),
+    ],
+)
+def test_oversized_frame_warning_names_the_measured_unit(monkeypatch, caplog, frame, unit):
+    """The text cap counts characters; the binary cap counts bytes.
+
+    A text frame of 10,241 `é` characters is 20,482 UTF-8 bytes. The old
+    warning always said "bytes", so the operator read a byte count the handler
+    never measured. The cap and the 1009 close were already correct.
+    """
+    import backend.websocket as ws_mod
+
+    monkeypatch.setattr(ws_mod, "is_allowed_origin", lambda _origin: True)
+    monkeypatch.setattr(st.c, "ws_send_timeout", 0.1, raising=False)
+    ws = _ScriptedWS([{"type": "websocket.receive", **frame}])
+
+    with caplog.at_level(logging.WARNING, logger=st.log.name):
+        asyncio.run(ws_mod.websocket_endpoint(ws))
+
+    assert [code for code, _reason in ws.closed] == [1009]
+    offset = 10241
+    if unit == "characters":
+        assert offset == len(frame["text"])
+        assert len(frame["text"].encode()) == 2 * offset
+        expected = f"oversized text message ({offset} characters"
+    else:
+        expected = f"oversized binary message ({offset} bytes"
+    message = next(record.getMessage() for record in caplog.records
+                   if "oversized" in record.getMessage())
+    assert expected in message

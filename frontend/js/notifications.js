@@ -150,10 +150,24 @@ function _clearNotifHistory() {
 
 // --- Shared read-ID management ---
 
+// One tolerant reader for the persisted read-id list. A corrupt value
+// (`not-json`) or a non-array (`{}`) must degrade to "no ids read" instead of
+// throwing: the refresh path calls this inside a promise callback, where a
+// throw aborted the whole history/badge update.
+function _readReadIds() {
+  try {
+    const ids = JSON.parse(localStorage.getItem(LS.NOTIF_READ_IDS) || '[]');
+    return Array.isArray(ids) ? ids : [];
+  } catch (e) {
+    logError(logTag('Notif', '←', 'Error', 'ReadIdsRead'), e);
+    return [];
+  }
+}
+
 function _markNotifRead(id) {
   if (!id) return;
   try {
-    const ids = JSON.parse(localStorage.getItem(LS.NOTIF_READ_IDS) || '[]');
+    const ids = _readReadIds();
     if (!ids.includes(id)) {
       ids.push(id);
       if (ids.length > _MAX_READ_IDS) ids.splice(0, ids.length - _MAX_READ_IDS);
@@ -229,10 +243,11 @@ async function _syncPushPrefs() {
 
 // --- Notification type helpers ---
 
-function _notifTypeLabel(evt, action) {
-  if (evt === 'provider_changed') return action === 'removed' ? 'Provider Removed' : 'Provider Added';
-  if (evt === 'model_changed') return action === 'removed' ? 'Model Removed' : 'Model Added';
-  return state.eventLabels[evt] || evt;
+function _notifTypeLabel(evt, action, displayType) {
+  const type = displayType || evt;
+  if (type === 'provider_changed') return action === 'removed' ? 'Provider Removed' : 'Provider Added';
+  if (type === 'model_changed') return action === 'removed' ? 'Model Removed' : 'Model Added';
+  return state.eventLabels[type] || type;
 }
 
 function _notifSeverity(evt, action) {
@@ -243,8 +258,14 @@ function _notifSeverity(evt, action) {
   return 'recovered';
 }
 
-function _notifIconInfo(evt, action) {
-  const sev = _notifSeverity(evt, action);
+function _notifIconInfo(evt, action, displayType) {
+  // Severity follows the words the server ships: a recovery into degraded is
+  // delivered as `recovered_offline` (its toggle and grounding event) but
+  // displayed as `partially_recovered` (still degraded). Without the display
+  // vocabulary it fell into the `recovered` branch and painted a green check
+  // beside text that said "Current: Degraded". `className` stays the raw
+  // event type so existing CSS hooks do not move.
+  const sev = _notifSeverity(displayType || evt, action);
   return {
     icon: sev === 'added' ? '+' : sev === 'removed' ? '−' : sev === 'recovered' ? '✓' : sev === 'degraded' ? '⚠' : '✕',
     className: evt,
@@ -282,7 +303,7 @@ export function handleNotification(notif) {
     try {
       const { provider } = parseModelKey(notif.model_key);
       const model = _displayName(notif.model_key);
-      const title = [provider, model, _notifTypeLabel(notif.event_type, notif.action)].filter(Boolean).join(' - ');
+      const title = [provider, model, _notifTypeLabel(notif.event_type, notif.action, notif.display_type)].filter(Boolean).join(' - ');
       const tag = 'mw-' + notif.model_key + (notif.action ? `-${notif.action}` : '');
       new Notification(title, { body: notif.body || '', icon: (window.__STATIC_PREFIX__ || '/frontend') + '/icon-192.png', tag });
     } catch (e) { logError(logTag('Notif', '\u2190', 'Error', 'BrowserNotify'), e); }
@@ -299,16 +320,16 @@ function _notifPermission() { return _HAS_NOTIFICATION ? Notification.permission
 function showToast(notif) {
   const container = document.getElementById('toast-container');
   if (!container) return;
-  const { icon, className, severity } = _notifIconInfo(notif.event_type, notif.action);
+  const { icon, className, severity } = _notifIconInfo(notif.event_type, notif.action, notif.display_type);
   const { provider } = parseModelKey(notif.model_key);
   const model = _displayName(notif.model_key);
   const el = document.createElement('div');
   el.className = 'toast';
   // Per-toast ARIA live region is NOT needed - #toast-container has role="status" aria-live="polite" aria-atomic="false"
   // (Roselli: live region must exist in DOM statically, not on dynamic children)
-  const ariaLabel = [provider, model, _notifTypeLabel(notif.event_type, notif.action)].filter(Boolean).join(' - ');
+  const ariaLabel = [provider, model, _notifTypeLabel(notif.event_type, notif.action, notif.display_type)].filter(Boolean).join(' - ');
   el.setAttribute('aria-label', ariaLabel);
-  el.innerHTML = `<div class="toast-icon ${esc(className)} sev-${severity}">${icon}</div><div class="toast-body"><div class="toast-header"><span class="toast-type t-${severity}">${esc(_notifTypeLabel(notif.event_type, notif.action))}</span><button class="toast-dismiss" aria-label="Dismiss">&times;</button></div>${provider ? `<div class="toast-provider">${esc(provider)}</div>` : ''}<div class="toast-model">${esc(model)}</div>${notif.body ? `<div class="toast-detail">${esc(notif.body)}</div>` : ''}</div>`;
+  el.innerHTML = `<div class="toast-icon ${esc(className)} sev-${severity}">${icon}</div><div class="toast-body"><div class="toast-header"><span class="toast-type t-${severity}">${esc(_notifTypeLabel(notif.event_type, notif.action, notif.display_type))}</span><button class="toast-dismiss" aria-label="Dismiss">&times;</button></div>${provider ? `<div class="toast-provider">${esc(provider)}</div>` : ''}<div class="toast-model">${esc(model)}</div>${notif.body ? `<div class="toast-detail">${esc(notif.body)}</div>` : ''}</div>`;
   el.addEventListener('click', (e) => {
     if (e.target.classList.contains('toast-dismiss')) { dismissToast(el); return; }
     dismissToast(el);
@@ -345,14 +366,19 @@ function dismissToast(el) {
 
 function updateNotifBadge() {
   const badge = document.getElementById('notif-badge');
-  if (!badge) return;
-  if (state._notifUnread > 0) {
-    setText(badge, state._notifUnread > 99 ? '99+' : String(state._notifUnread));
-    badge.classList.add('visible');
-  } else {
-    setText(badge, '');
-    badge.classList.remove('visible');
+  if (badge) {
+    if (state._notifUnread > 0) {
+      setText(badge, state._notifUnread > 99 ? '99+' : String(state._notifUnread));
+      badge.classList.add('visible');
+    } else {
+      setText(badge, '');
+      badge.classList.remove('visible');
+    }
   }
+  // The badge is `aria-hidden`: the bell's accessible name is the only surface
+  // that tells assistive tech the unread count, so the two must move together.
+  // `_updateBellIcon` is idempotent, and every count change already lands here.
+  _updateBellIcon();
 }
 
 // --- Empty state ---
@@ -394,12 +420,12 @@ function renderNotifDropdownList() {
     return;
   }
   setHTML(list, state._notifHistory.slice().sort((a, b) => Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0)).slice(0, _MAX_DROPDOWN_ITEMS).map(n => {
-    const { icon, className, severity } = _notifIconInfo(n.event_type, n.action);
+    const { icon, className, severity } = _notifIconInfo(n.event_type, n.action, n.display_type);
     const { provider } = parseModelKey(n.model_key);
     const model = _displayName(n.model_key);
     // A real <button> inside a list item: the list owns the semantics, the
     // button owns activation (Enter/Space come for free) and the focus ring.
-    return `<li><button type="button" class="notif-dropdown-item unread ni-${severity}" data-model="${esc(n.model_key)}" data-notif-id="${esc(n.id || '')}"><div class="notif-list-icon ${className} sev-${severity}" aria-hidden="true">${icon}</div><div class="notif-item-content"><div class="notif-item-row"><span class="notif-item-type t-${severity}">${esc(_notifTypeLabel(n.event_type, n.action))}</span><span class="notif-item-time" data-ts="${n.timestamp || ''}">${timeAgo(n.timestamp)}</span></div>${provider ? `<div class="notif-item-provider">${esc(provider)}</div>` : ''}<div class="notif-item-model">${esc(model)}</div>${n.body ? `<div class="notif-item-body">${esc(n.body)}</div>` : ''}</div></button></li>`;
+    return `<li><button type="button" class="notif-dropdown-item unread ni-${severity}" data-model="${esc(n.model_key)}" data-notif-id="${esc(n.id || '')}"><span class="visually-hidden">Unread: </span><div class="notif-list-icon ${className} sev-${severity}" aria-hidden="true">${icon}</div><div class="notif-item-content"><div class="notif-item-row"><span class="notif-item-type t-${severity}">${esc(_notifTypeLabel(n.event_type, n.action, n.display_type))}</span><span class="notif-item-time" data-ts="${n.timestamp || ''}">${timeAgo(n.timestamp)}</span></div>${provider ? `<div class="notif-item-provider">${esc(provider)}</div>` : ''}<div class="notif-item-model">${esc(model)}</div>${n.body ? `<div class="notif-item-body">${esc(n.body)}</div>` : ''}</div></button></li>`;
   }).join(''));
   list.querySelectorAll('.notif-dropdown-item').forEach(item => {
     item.addEventListener('click', () => _activateNotifItem(item));
@@ -720,7 +746,15 @@ function _renderTierPicker(containerId, activeIdx, settingKey, metric, focusActi
     return `<button type="button" class="${cls}" role="radio" aria-checked="${on}" tabindex="${on ? '0' : '-1'}" data-idx="${i}" data-focus-key="tier:${settingKey}:${i}">${label}</button>`;
   }).join('');
   withPreservedFocus(container, () => setHTML(container, html)); // focus follows the keyed chip
-  if (focusActive) container.querySelector(`[data-idx="${activeIdx}"]`)?.focus();
+  const active = container.querySelector('[aria-checked="true"]');
+  if (focusActive) active?.focus();
+  // The track scrolls; without this the selected tier could sit outside the
+  // visible run at 320-390 px (Bad/Critical were 50 px past the edge), so the
+  // control showed no selected state at all. Center it in the run.
+  if (active) {
+    container.scrollLeft = (active.offsetLeft - container.offsetLeft)
+      - (container.clientWidth - active.offsetWidth) / 2;
+  }
   const opts = container.querySelectorAll('.tier-seg-opt');
   opts.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
@@ -984,7 +1018,7 @@ export function refreshNotifHistory() {
     if (!cfg) return;
     state._notifServerConfig = cfg;
     const serverHistory = cfg.history || [];
-    const readIds = new Set(JSON.parse(localStorage.getItem(LS.NOTIF_READ_IDS) || '[]'));
+    const readIds = new Set(_readReadIds());
     const serverItems = serverHistory.filter(n => {
       if (!n || !n.id) return false;
       if (readIds.has(n.id)) return false;

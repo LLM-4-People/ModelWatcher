@@ -276,6 +276,147 @@ def test_v36_adds_write_seq_to_a_legacy_schema(tmp_path):
         conn.close()
 
 
+def test_v42_backfills_the_stored_decode_row_cap(tmp_path):
+    """A pre-v42 chunk's promise starts at its own row count.
+
+    Dropping the column and re-running the ledger must recreate it, fill every
+    existing row, and record the version in the same transaction. The decoder
+    may then raise the effective cap by the live one, never lower it.
+    """
+    conn = _migrated_conn(tmp_path, "decode_cap.db")
+    try:
+        conn.execute(
+            "INSERT INTO cold_chunks (kind, model_key, test_type, period_start, "
+            "period_seconds, codec, encoding_version, row_count, min_ts, max_ts, "
+            "min_id, max_id, max_success_ts, payload_len, payload_sha256, payload) "
+            "VALUES ('test_result', 'P::legacy', 'benchmark', 0, 86400, 'zlib', 1, "
+            "7, 0, 60, 1, 7, 60, 1, X'00', X'00')"
+        )
+        conn.execute("ALTER TABLE cold_chunks DROP COLUMN decode_row_cap")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 42")
+        conn.commit()
+
+        assert "decode_row_cap" not in migrations.table_columns(conn, "cold_chunks")
+        migrations.run_migrations(conn)
+
+        assert "decode_row_cap" in migrations.table_columns(conn, "cold_chunks")
+        assert conn.execute(
+            "SELECT decode_row_cap FROM cold_chunks WHERE model_key = 'P::legacy'"
+        ).fetchone()[0] == 7
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 42"
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_v42_refuses_an_incomplete_backfill(tmp_path):
+    """The postcondition runs before the version row commits."""
+    conn = _migrated_conn(tmp_path, "decode_cap_bad.db")
+    try:
+        conn.execute(
+            "INSERT INTO cold_chunks (kind, model_key, test_type, period_start, "
+            "period_seconds, codec, encoding_version, row_count, min_ts, max_ts, "
+            "min_id, max_id, max_success_ts, payload_len, payload_sha256, payload) "
+            "VALUES ('test_result', 'P::legacy', 'benchmark', 0, 86400, 'zlib', 1, "
+            "7, 0, 60, 1, 7, 60, 1, X'00', X'00')"
+        )
+        conn.execute("ALTER TABLE cold_chunks DROP COLUMN decode_row_cap")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 42")
+        # Stand in for a partial backfill: the migration's UPDATE succeeds but
+        # the row's promise is reverted before the postcondition reads it.
+        conn.execute(
+            "CREATE TRIGGER decode_cap_revert "
+            "AFTER UPDATE OF decode_row_cap ON cold_chunks "
+            "BEGIN UPDATE cold_chunks SET decode_row_cap = 0 "
+            "WHERE kind = NEW.kind AND model_key = NEW.model_key "
+            "AND test_type = NEW.test_type AND period_start = NEW.period_start; END"
+        )
+        conn.commit()
+
+        with pytest.raises(RuntimeError, match="backfill is incomplete"):
+            migrations.run_migrations(conn)
+
+        versions = {
+            row[0] for row in conn.execute("SELECT version FROM schema_migrations")
+        }
+        assert 42 not in versions
+        assert conn.in_transaction is False
+    finally:
+        conn.close()
+
+
+def test_v42_refuses_a_chunk_above_the_absolute_ceiling(tmp_path):
+    """A legacy chunk above the ceiling cannot be backfilled to an unreadable cap.
+
+    ``row_count = 1_000_001`` would record ``decode_row_cap = 1_000_001``,
+    which every reader refuses as corruption. The migration refuses before the
+    UPDATE and records nothing, so the operator can export/rebuild or restore
+    the pre-upgrade database and retry.
+    """
+    from backend.state import MAX_DECODE_ROWS
+
+    conn = _migrated_conn(tmp_path, "decode_cap_ceiling.db")
+    try:
+        conn.execute(
+            "INSERT INTO cold_chunks (kind, model_key, test_type, period_start, "
+            "period_seconds, codec, encoding_version, row_count, min_ts, max_ts, "
+            "min_id, max_id, max_success_ts, payload_len, payload_sha256, payload) "
+            "VALUES ('test_result', 'P::legacy', 'benchmark', 0, 86400, 'zlib', 1, "
+            "?, 0, 60, 1, 7, 60, 1, X'00', X'00')",
+            (MAX_DECODE_ROWS + 1,),
+        )
+        conn.execute("ALTER TABLE cold_chunks DROP COLUMN decode_row_cap")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 42")
+        conn.commit()
+
+        with pytest.raises(RuntimeError) as excinfo:
+            migrations.run_migrations(conn)
+
+        message = str(excinfo.value)
+        assert str(MAX_DECODE_ROWS + 1) in message, message
+        assert f"{MAX_DECODE_ROWS}-row absolute decode ceiling" in message, message
+        assert "restore the pre-upgrade database" in message, message
+        assert "decode_row_cap" not in migrations.table_columns(conn, "cold_chunks")
+        versions = {
+            row[0] for row in conn.execute("SELECT version FROM schema_migrations")
+        }
+        assert 42 not in versions
+        assert conn.in_transaction is False
+    finally:
+        conn.close()
+
+
+def test_v42_backfills_a_chunk_exactly_at_the_absolute_ceiling(tmp_path):
+    """The ceiling itself is legal: ``decode_row_cap`` may equal it."""
+    from backend.state import MAX_DECODE_ROWS
+
+    conn = _migrated_conn(tmp_path, "decode_cap_exact.db")
+    try:
+        conn.execute(
+            "INSERT INTO cold_chunks (kind, model_key, test_type, period_start, "
+            "period_seconds, codec, encoding_version, row_count, min_ts, max_ts, "
+            "min_id, max_id, max_success_ts, payload_len, payload_sha256, payload) "
+            "VALUES ('test_result', 'P::legacy', 'benchmark', 0, 86400, 'zlib', 1, "
+            "?, 0, 60, 1, 7, 60, 1, X'00', X'00')",
+            (MAX_DECODE_ROWS,),
+        )
+        conn.execute("ALTER TABLE cold_chunks DROP COLUMN decode_row_cap")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 42")
+        conn.commit()
+
+        migrations.run_migrations(conn)
+
+        assert conn.execute(
+            "SELECT decode_row_cap FROM cold_chunks WHERE model_key = 'P::legacy'"
+        ).fetchone()[0] == MAX_DECODE_ROWS
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 42"
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
 def test_db_init_upgrades_a_v35_database_to_write_seq(tmp_path):
     """The deployment is at v35; db.init must add the column before serving."""
     from backend import db

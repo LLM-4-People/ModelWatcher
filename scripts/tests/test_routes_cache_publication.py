@@ -293,3 +293,200 @@ def test_invalidation_during_filtering_is_not_stored_under_the_old_version(monke
     assert second_key not in routes._filtered_metrics_cache, (
         "a body built at version 0 was stored after version 1 was published"
     )
+
+
+# ── /api/config: the TTL body is published with a compare-and-set, never
+#    last-writer-wins ─────────────────────────────────────────────────────────
+#
+# ``get_config`` used to read ``body`` and ``expires`` in two separate
+# statements and then assign both. Two requests that both missed the TTL could
+# finish in either order, so a build that sampled the previous config replaced a
+# newer one and every later reader got that superseded body for the whole TTL.
+# ``config.reload_config`` invalidates by setting ``expires = 0``; the same
+# last-writer-wins store swallowed an invalidation that landed mid-build. The
+# route now takes one locked snapshot of the pair and publishes only onto the
+# entry it sampled.
+
+class _ConfigRequest:
+    """Minimal request surface for a direct ``get_config`` call."""
+
+    class _Headers:
+        @staticmethod
+        def getlist(_name):
+            return []
+
+        @staticmethod
+        def get(_name, _default=""):
+            return _default
+
+    headers = _Headers()
+
+
+def _config_name(body: bytes) -> str:
+    return json.loads(body)["app_name"]
+
+
+def _pausing_etag(routes, real_etag, thread_holder, entered, release, paused):
+    """compute_etag that parks the designated builder until ``release``."""
+
+    def pausing(body):
+        if threading.current_thread() is thread_holder[0] and not paused:
+            paused.append(True)
+            entered.set()
+            release.wait(5)
+        return real_etag(body)
+
+    return pausing
+
+
+def test_a_superseded_config_build_cannot_replace_a_newer_publication(monkeypatch):
+    """The cache must keep the newer generation, not whoever wrote last."""
+    from backend import routes
+    from backend import state as st
+
+    saved_name = st.c.app_name
+    saved_cache = dict(routes._config_cache)
+    real_etag = routes.compute_etag
+    entered, release = threading.Event(), threading.Event()
+    a_thread, paused = [], []
+    served = {}
+
+    def run_a():
+        served["A"] = routes.get_config(_ConfigRequest())
+
+    monkeypatch.setattr(
+        routes, "compute_etag",
+        _pausing_etag(routes, real_etag, a_thread, entered, release, paused))
+    try:
+        st.c.app_name = "CFG-OLD"
+        routes._config_cache.update({"body": None, "expires": 0.0})
+        thread = threading.Thread(target=run_a)
+        a_thread.append(thread)
+        thread.start()
+        assert entered.wait(5), "thread A never reached compute_etag"
+
+        # A config reload lands while A is mid-build: the newer generation is
+        # built and published by B before A can publish.
+        st.c.app_name = "CFG-NEW"
+        routes._config_cache["expires"] = 0.0
+        served["B"] = routes.get_config(_ConfigRequest())
+        assert _config_name(served["B"].body) == "CFG-NEW"
+
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive()
+
+        after = routes.get_config(_ConfigRequest())
+    finally:
+        release.set()
+        st.c.app_name = saved_name
+        routes._config_cache.update(saved_cache)
+
+    assert _config_name(served["A"].body) == "CFG-OLD", (
+        "A must answer with the generation it read")
+    assert _config_name(after.body) == "CFG-NEW", (
+        "the superseded build replaced the newer publication")
+    assert after.headers["etag"] == real_etag(after.body)
+
+
+def test_an_invalidation_during_a_config_build_is_not_swallowed(monkeypatch):
+    """``reload_config()``'s ``expires = 0`` must survive a concurrent build."""
+    from backend import routes
+    from backend import state as st
+
+    saved_name = st.c.app_name
+    saved_cache = dict(routes._config_cache)
+    real_etag = routes.compute_etag
+    entered, release = threading.Event(), threading.Event()
+    a_thread, paused = [], []
+    served = {}
+
+    def run_a():
+        served["A"] = routes.get_config(_ConfigRequest())
+
+    monkeypatch.setattr(
+        routes, "compute_etag",
+        _pausing_etag(routes, real_etag, a_thread, entered, release, paused))
+    try:
+        stale = json.dumps({"app_name": "CFG-OLD"}).encode()
+        st.c.app_name = "CFG-OLD"
+        # A populated but expired entry: the sampled expiry is non-zero, so the
+        # reload's write is observable.
+        routes._config_cache.update(
+            {"body": (stale, real_etag(stale)), "expires": time.monotonic() - 100})
+        thread = threading.Thread(target=run_a)
+        a_thread.append(thread)
+        thread.start()
+        assert entered.wait(5), "thread A never reached compute_etag"
+
+        st.c.app_name = "CFG-NEW"
+        routes._config_cache["expires"] = 0.0  # config.reload_config's hook
+
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive()
+
+        after = routes.get_config(_ConfigRequest())
+    finally:
+        release.set()
+        st.c.app_name = saved_name
+        routes._config_cache.update(saved_cache)
+
+    assert _config_name(served["A"].body) == "CFG-OLD", (
+        "A must answer with the generation it read")
+    assert _config_name(after.body) == "CFG-NEW", (
+        "the build published over an invalidation that landed while it ran")
+
+
+def test_a_build_from_the_invalidation_sentinel_is_revalidated(monkeypatch):
+    """Even an unobservable invalidation cannot buy the built body a full TTL.
+
+    ``reload_config()`` invalidates by writing ``expires = 0``. When the build
+    already sampled that same sentinel, a second reload mid-build writes the
+    identical value and a compare-and-set cannot see it. The publication is
+    therefore left already due, so the next request revalidates instead of
+    serving a body that may straddle the reload for ten seconds.
+    """
+    from backend import routes
+    from backend import state as st
+
+    saved_name = st.c.app_name
+    saved_cache = dict(routes._config_cache)
+    real_etag = routes.compute_etag
+    entered, release = threading.Event(), threading.Event()
+    a_thread, paused = [], []
+    served = {}
+
+    def run_a():
+        served["A"] = routes.get_config(_ConfigRequest())
+
+    monkeypatch.setattr(
+        routes, "compute_etag",
+        _pausing_etag(routes, real_etag, a_thread, entered, release, paused))
+    try:
+        st.c.app_name = "CFG-OLD"
+        routes._config_cache.update({"body": None, "expires": 0.0})
+        thread = threading.Thread(target=run_a)
+        a_thread.append(thread)
+        thread.start()
+        assert entered.wait(5), "thread A never reached compute_etag"
+
+        # The reload lands while A builds, but the cache already held the
+        # invalidation sentinel, so its write is indistinguishable.
+        st.c.app_name = "CFG-NEW"
+        routes._config_cache["expires"] = 0.0
+
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive()
+
+        after = routes.get_config(_ConfigRequest())
+    finally:
+        release.set()
+        st.c.app_name = saved_name
+        routes._config_cache.update(saved_cache)
+
+    assert _config_name(served["A"].body) == "CFG-OLD", (
+        "A must answer with the generation it read")
+    assert _config_name(after.body) == "CFG-NEW", (
+        "an unobservable invalidation was trusted for the full TTL")

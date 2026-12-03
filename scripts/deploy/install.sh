@@ -11,6 +11,10 @@
 # the update cycle (lock, marker, fetch/pull, stop -t 60, up, health, rollback).
 set -euo pipefail
 
+MW_DEPLOY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=url_scrub.sh
+. "$MW_DEPLOY_DIR/url_scrub.sh"
+
 die() { printf 'install: ERROR: %s\n' "$*" >&2; exit 2; }
 say() { printf 'install: %s\n' "$*"; }
 
@@ -23,9 +27,9 @@ say() { printf 'install: %s\n' "$*"; }
 # this one predicate, so a value added to either interpolation list cannot skip
 # the guard.
 refuse_percent() {
-  local scheduler=$1 value=$2 hint=${3:-}
+  local scheduler=$1 name=$2 value=$3 hint=${4:-}
   case "$value" in
-    *%*) die "$scheduler mode cannot represent a percent sign in '$value'${hint:+ ($hint)}" ;;
+    *%*) die "$scheduler mode cannot represent a percent sign in $name${hint:+ ($hint)}" ;;
   esac
 }
 
@@ -78,6 +82,7 @@ MW_HEALTH_URL="http://127.0.0.1:8080/livez"
 MW_RUN_USER="${SUDO_USER:-$(stat -c '%U' "$MW_REPO")}"
 MW_USER_SET=0
 MW_GITHUB_REPO=""
+MW_GITHUB_REPO_SET=0
 MW_REQUIRE_CI=1
 MW_FIRST_RUN=1
 MW_UNINSTALL=0
@@ -143,6 +148,22 @@ render_cron_env() {
   printf '%s' "${parts[*]}"
 }
 
+# Documentation= is a space-separated URI list, so a repository directory with
+# a space would split the link, a '#' would start a fragment, and a '?' would
+# start a query that swallows the rest of the path. Percent-encode the path
+# (% first, then the characters that break the URI) and double every percent
+# for the unit file, because systemd expands `%` specifiers in Documentation=
+# as well; the expanded value is the encoded URL.
+documentation_url() {
+  local path=$1
+  path=${path//%/%25}
+  path=${path// /%20}
+  path=${path//#/%23}
+  path=${path//\?/%3F}
+  path=${path//%/%%}
+  printf 'file://%s/docs/DEPLOYMENT.md' "$path"
+}
+
 # Write one unit file atomically: render into a private temporary in the same
 # directory (the rename must stay on one filesystem), then move it into place.
 # Writing the destination in place truncates the previous unit before the new
@@ -163,18 +184,19 @@ write_unit_file() {
   fi
 }
 
-# Every value interpolated into the installed cron line, NUL-separated so an
-# embedded newline reaches the guard as part of its own value instead of
-# splitting the record. The environment values are derived from the one
-# assignment owner above, so a value added to the line cannot skip the guard;
-# cron_line_values() is the only list the newline/percent check reads.
+# Every value interpolated into the installed cron line, as NAME=value rows and
+# NUL-separated so an embedded newline reaches the guard as part of its own
+# value instead of splitting the record. The environment values are derived
+# from the one assignment owner above, so a value added to the line cannot skip
+# the guard; cron_line_values() is the only list the newline/percent check
+# reads. The name lets the refusal message identify the field without echoing a
+# value that may itself be a credential.
 cron_line_values() {
   local row
-  local -a values=("$MW_CRON_PATH" "$MW_UPDATE_SCRIPT" "$MW_LOG")
+  printf '%s\0' "MW_CRON_PATH=$MW_CRON_PATH" "MW_UPDATE_SCRIPT=$MW_UPDATE_SCRIPT" "MW_LOG=$MW_LOG"
   while IFS= read -r row; do
-    values+=("${row#*=}")
+    printf '%s\0' "$row"
   done < <(updater_env_assignments; updater_marker_assignments)
-  printf '%s\0' "${values[@]}"
 }
 
 # Run a preflight command as the deploying user with that user's HOME and
@@ -192,65 +214,18 @@ as_user() {
   fi
 }
 
-# Render a git remote as a log-safe origin. A remote URL may embed a credential
-# (https://user:token@host/path) and may carry a query or fragment, so a fatal
-# message must never interpolate the raw value. This helper keeps only
-# scheme://host[:port] and never emits userinfo, query, or fragment; CR/LF are
-# flattened so one remote cannot forge log lines. It also accepts scp-style
-# [user@]host:path, bare local paths, and bracketed IPv6 literals.
-remote_origin() {
-  local value=$1 scheme rest host port
-  value=${value//$'\n'/}
-  value=${value//$'\r'/}
-  case "$value" in
-    *://*)
-      scheme=${value%%://*}
-      rest=${value#*://}
-      rest=${rest%%[/?#]*}       # authority only: drop path, query, fragment
-      rest=${rest##*@}           # drop userinfo before splitting the port
-      host=$rest
-      port=""
-      case "$rest" in
-        \[*\]:*)
-          host=${rest%:*}
-          port=${rest##*:}
-          ;;
-        \[*\])
-          ;;
-        *:*:*)
-          # An unbracketed IPv6 literal cannot carry a port; keep it whole.
-          ;;
-        *:*)
-          host=${rest%%:*}
-          port=${rest##*:}
-          ;;
-      esac
-      case "$port" in
-        ''|*[!0-9]*) printf '%s://%s\n' "$scheme" "$host" ;;
-        *) printf '%s://%s:%s\n' "$scheme" "$host" "$port" ;;
-      esac
-      ;;
-    /*|./*|../*)
-      # A bare local path carries no userinfo, query, or fragment.
-      printf '%s\n' "$value"
-      ;;
-    *@*:*)
-      host=${value#*@}
-      # A bracketed IPv6 host keeps its brackets through the closing ']'; the
-      # first colon belongs to the address, not to the scp path separator.
-      case "$host" in
-        \[*\]:*) printf '%s\n' "${host%%]:*}]" ;;
-        \[*\])   printf '%s\n' "$host" ;;
-        *)       printf '%s\n' "${host%%:*}" ;;
-      esac
-      ;;
-    *:*)
-      printf '%s\n' "${value%%:*}"
-      ;;
-    *)
-      printf '%s\n' "$value"
-      ;;
-  esac
+# The preflight's git calls print only their stdout to a caller; stderr is
+# captured and scrubbed here before it reaches the operator, because git can
+# echo the remote URL (including userinfo or a query token) when the remote is
+# unreadable. A successful call's warnings are preserved, scrubbed, and the
+# status is passed through unchanged.
+run_preflight_git() {
+  local err rc=0
+  err="$(as_user git "$@" 2>&1 >/dev/null)" || rc=$?
+  if [ -n "$err" ]; then
+    printf '%s\n' "$err" | scrub_urls >&2
+  fi
+  return "$rc"
 }
 
 # Report every env_file path Compose resolves for the project. Discovery is
@@ -377,12 +352,30 @@ strip_cron_block() {
 }
 
 # A begin without its end used to be treated as "delete through EOF", which
-# would take unrelated entries with it. Refuse to rewrite an unbalanced block.
+# would take unrelated entries with it, and a reversed pair (end before begin)
+# had equal counts, so it passed the count check and then deleted everything
+# after the stray begin. Validate the sequence, not only the counts.
 validate_cron_block() {
-  local content=$1 begins ends
-  begins="$(printf '%s\n' "$content" | grep -cxF "$MW_CRON_BEGIN" || true)"
-  ends="$(printf '%s\n' "$content" | grep -cxF "$MW_CRON_END" || true)"
-  if [ "$begins" != "$ends" ]; then
+  local content=$1 begins ends ok
+  [ -n "$content" ] || return 0
+  read -r begins ends ok < <(
+    printf '%s\n' "$content" | awk -v begin="$MW_CRON_BEGIN" -v end="$MW_CRON_END" '
+      BEGIN { ok = 1 }
+      $0 == begin {
+        begins++
+        if (ends > 0 || begins > 1) ok = 0
+      }
+      $0 == end {
+        ends++
+        if (begins == 0 || ends > 1) ok = 0
+      }
+      END {
+        if (begins != ends) ok = 0
+        print begins + 0, ends + 0, ok + 0
+      }
+    '
+  )
+  if [ "$ok" != "1" ]; then
     die "refusing to rewrite a malformed ModelWatcher cron block ($begins begin marker(s), $ends end marker(s)); fix the crontab by hand"
   fi
 }
@@ -399,8 +392,25 @@ cron_uninstall() {
   say "removed the ModelWatcher cron entry for $(id -un)"
 }
 
+# The largest whole-second timespan systemd accepts (its parser reports the
+# next second as out of range; systemd-analyze timespan is the reference).
+# Keeping the interval inside it also keeps every unit multiplication and the
+# cron minute rounding inside bash's signed 64-bit arithmetic. The digits are
+# compared as decimal strings before any arithmetic, so an oversized value is
+# refused instead of wrapping to a small one (which used to become an
+# every-minute cron entry).
+_MW_MAX_INTERVAL_SECONDS=18446744073708
+
+# Compare two leading-zero-free non-negative decimal strings without arithmetic.
+_decimal_le() {
+  local left=$1 right=$2
+  if (( ${#left} < ${#right} )); then return 0; fi
+  if (( ${#left} > ${#right} )); then return 1; fi
+  [[ "$left" < "$right" || "$left" == "$right" ]]
+}
+
 interval_to_seconds() {
-  local value=$1 num unit mult
+  local value=$1 num unit mult max_num
   if ! [[ "$value" =~ ^([0-9]+)([a-z]+)?$ ]]; then
     die "--interval must look like 30s, 5min or 1h"
   fi
@@ -414,36 +424,67 @@ interval_to_seconds() {
     w|week)   mult=604800 ;;
     *) die "--interval unit must be s/sec, m/min, h/hr, d/day or w/week" ;;
   esac
+  # Strip leading zeros so a long but small value ("000...5") is judged by its
+  # value, not its spelling. The positive check has already rejected all zeros.
+  num=${num#"${num%%[!0]*}"}
+  [ -n "$num" ] || num=0
+  max_num=$((_MW_MAX_INTERVAL_SECONDS / mult))
+  if ! _decimal_le "$num" "$max_num"; then
+    die "--interval is too large: $value exceeds the supported maximum of ${_MW_MAX_INTERVAL_SECONDS}s"
+  fi
   printf '%s' "$((10#$num * mult))"
 }
 
-# Cron cannot express an arbitrary minute count above 59. Under an hour use a
-# minute step; an hour or more is rounded UP to whole hours and then whole days,
-# so the schedule never runs more often than requested.
+# Cron's step syntax wraps at the end of its field: `*/45` fires at minute 0
+# and 45 (a 15-minute gap), and `0 0 */7` fires on the 29th then the 1st (a
+# three-day gap after a seven-day request). Every rung below is therefore an
+# exact cadence whose *minimum* gap is at least the request, rounding UP:
+#   - a minute step that divides 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60);
+#   - an hour step that divides 24 (2, 3, 4, 6, 8, 12, 24);
+#   - weekly, for a request above one day and at most seven days;
+#   - monthly, for a request up to 28 days (February is the shortest month).
+# No cron expression can promise a minimum gap above 28 days, so cron mode
+# refuses and points at systemd rather than installing a schedule that runs
+# more often than the operator asked for.
+_CRON_MINUTE_STEPS=(1 2 3 4 5 6 10 12 15 20 30 60)
+_CRON_HOUR_STEPS=(2 3 4 6 8 12 24)
+_CRON_MAX_MINUTES=$((28 * 24 * 60))
 cron_schedule() {
-  local minutes=$1 hours days
-  if (( minutes < 60 )); then
-    if (( minutes == 1 )); then
-      printf '* * * * *'
-    else
-      printf '*/%d * * * *' "$minutes"
-    fi
-    return 0
+  local minutes=$1 step hours
+  if (( minutes > _CRON_MAX_MINUTES )); then
+    die "cron mode cannot guarantee a minimum gap above 28 days; use --schedule systemd or an interval of 28 days or less"
+  fi
+  if (( minutes <= 60 )); then
+    for step in "${_CRON_MINUTE_STEPS[@]}"; do
+      if (( minutes <= step )); then
+        if (( step == 1 )); then
+          printf '* * * * *'
+        elif (( step == 60 )); then
+          printf '0 * * * *'
+        else
+          printf '*/%d * * * *' "$step"
+        fi
+        return 0
+      fi
+    done
   fi
   hours=$(((minutes + 59) / 60))
-  if (( hours < 24 )); then
-    if (( hours == 1 )); then
-      printf '0 * * * *'
-    else
-      printf '0 */%d * * *' "$hours"
-    fi
-    return 0
+  if (( hours <= 24 )); then
+    for step in "${_CRON_HOUR_STEPS[@]}"; do
+      if (( hours <= step )); then
+        if (( step == 24 )); then
+          printf '0 0 * * *'
+        else
+          printf '0 */%d * * *' "$step"
+        fi
+        return 0
+      fi
+    done
   fi
-  days=$(((hours + 23) / 24))
-  if (( days == 1 )); then
-    printf '0 0 * * *'
+  if (( minutes <= 7 * 24 * 60 )); then
+    printf '0 0 * * 0'
   else
-    printf '0 0 */%d * *' "$days"
+    printf '0 0 1 * *'
   fi
 }
 
@@ -460,7 +501,7 @@ while [ $# -gt 0 ]; do
     --health-url)   MW_HEALTH_URL="${2:?}"; shift 2 ;;
     --user)         MW_RUN_USER="${2:?}"; MW_USER_SET=1; shift 2 ;;
     --repo)         MW_REPO="${2:?}"; shift 2 ;;
-    --github-repo)  MW_GITHUB_REPO="${2:?}"; shift 2 ;;
+    --github-repo)  MW_GITHUB_REPO="${2:?}"; MW_GITHUB_REPO_SET=1; shift 2 ;;
     --no-ci-gate)   MW_REQUIRE_CI=0; shift ;;
     --no-first-run) MW_FIRST_RUN=0; shift ;;
     --uninstall)    MW_UNINSTALL=1; shift ;;
@@ -476,8 +517,12 @@ Usage: sudo scripts/deploy/install.sh --compose-file PATH [options]
                         ignores --branch and deploys the image digest)
   --branch NAME         branch to follow (default: main, '-' disables git)
   --interval SPAN       update period (default: 5min). systemd uses the timespan
-                        as written. cron rounds up: seconds to whole minutes,
-                        then to whole hours (24h+ to whole days), minimum 1min.
+                        as written. cron rounds up to whole minutes, then
+                        through exact cadences whose minimum gap is at least the
+                        request: minute steps that divide 60, hour steps that
+                        divide 24, then weekly, then monthly. cron refuses
+                        requests above 28 days; use systemd for those. Both
+                        modes refuse a value above 18446744073708s.
   --schedule MODE       systemd (default) or cron. cron mode must run as the
                         deploying user with no sudo and writes only that user's
                         crontab; systemd mode requires root.
@@ -570,6 +615,27 @@ if [ -z "$MW_PROJECT" ]; then
 fi
 [ -n "$MW_PROJECT" ] || die "could not derive --project; pass it explicitly"
 
+# An explicit --github-repo is persisted into the unit/cron line, so validate
+# its slug shape before any interpolation guard can echo it. A URL or a
+# rejected value is discarded here and never reaches the guard that would
+# otherwise quote the credential it contains; github_slug_valid() owns the
+# segment rule, so the explicit and origin-derived paths cannot disagree.
+if [ -n "$MW_GITHUB_REPO" ] && ! github_slug_valid "$MW_GITHUB_REPO"; then
+  say "warning: --github-repo is not a valid owner/repo slug; CI gate disabled"
+  MW_GITHUB_REPO=""
+fi
+
+# The installed unit/cron entry carries the health URL verbatim, because the
+# scheduled updater must make the same request (including any credential). The
+# file is not secret storage, so name what is persisted once and show only the
+# origin: a log line or an error must never echo the value.
+if [ -n "$MW_HEALTH_URL" ]; then
+  health_origin="$(remote_origin "$MW_HEALTH_URL")"
+  if [ "$MW_HEALTH_URL" != "$health_origin" ]; then
+    say "warning: the health URL is stored in the installed schedule entry; its userinfo, path, or query is readable there (origin: $health_origin)"
+  fi
+fi
+
 [ -n "$MW_INTERVAL" ] || die "--interval must not be empty"
 if ! [[ "$MW_INTERVAL" =~ ^[0-9]+([smhdw]|min|sec|hr|day|week)?$ ]]; then
   die "--interval must look like 30s, 5min or 1h (systemd timespan)"
@@ -577,6 +643,9 @@ fi
 if [[ "$MW_INTERVAL" =~ ^0+([smhdw]|min|sec|hr|day|week)?$ ]]; then
   die "--interval must be positive"
 fi
+# One parse validates the range in both modes. systemd writes the value as
+# written, while cron converts it below; neither may see a wrapped number.
+interval_seconds="$(interval_to_seconds "$MW_INTERVAL")"
 # A newline would split the cron line and a systemd Environment= value. A double
 # quote would end the unit's quoted value; cron single-quotes it safely.
 for value in "$MW_REPO" "$MW_COMPOSE_FILE" "$MW_PROJECT" "$MW_SERVICE" "$MW_BRANCH" \
@@ -587,12 +656,17 @@ for value in "$MW_REPO" "$MW_COMPOSE_FILE" "$MW_PROJECT" "$MW_SERVICE" "$MW_BRAN
   esac
 done
 if [ "$MW_SCHEDULE" = "systemd" ]; then
-  for value in "$MW_REPO" "$MW_COMPOSE_FILE" "$MW_PROJECT" "$MW_SERVICE" "$MW_BRANCH" \
-               "$MW_HEALTH_URL" "$MW_RUN_USER" "$MW_UNIT" "$MW_GITHUB_REPO" "$MW_INTERVAL"; do
+  for row in "MW_REPO=$MW_REPO" "MW_COMPOSE_FILE=$MW_COMPOSE_FILE" \
+             "MW_PROJECT=$MW_PROJECT" "MW_SERVICE=$MW_SERVICE" \
+             "MW_BRANCH=$MW_BRANCH" "MW_HEALTH_URL=$MW_HEALTH_URL" \
+             "MW_RUN_USER=$MW_RUN_USER" "MW_UNIT=$MW_UNIT" \
+             "MW_GITHUB_REPO=$MW_GITHUB_REPO" "MW_INTERVAL=$MW_INTERVAL"; do
+    name=${row%%=*}
+    value=${row#*=}
     case "$value" in
       *'"'*) die "paths and names must not contain a double quote or newline" ;;
     esac
-    refuse_percent systemd "$value" "remove the '%', or use --schedule cron"
+    refuse_percent systemd "$name" "$value" "remove the '%', or use --schedule cron"
   done
 else
   cron_user="$(id -un)"
@@ -607,10 +681,12 @@ else
   # Check every value the installed line interpolates through one predicate, so
   # a value added to cron_line_values() cannot skip the guard.
   MW_LOG="$(readlink -m "$MW_LOG")"
-  while IFS= read -r -d '' value; do
-    refuse_percent cron "$value"
+  while IFS= read -r -d '' row; do
+    name=${row%%=*}
+    value=${row#*=}
+    refuse_percent cron "$name" "$value"
     case "$value" in
-      *$'\n'*) die "cron mode cannot represent a newline in '$value'" ;;
+      *$'\n'*) die "cron mode cannot represent a newline in $name" ;;
     esac
   done < <(cron_line_values)
   mkdir -p "$(dirname "$MW_LOG")" || die "could not create the log directory: $(dirname "$MW_LOG")"
@@ -627,27 +703,26 @@ getent group docker >/dev/null || die "the docker group does not exist"
 origin_url=""
 if [ "$MW_MODE" != "image" ]; then
   origin_url="$(as_user git -C "$MW_REPO" remote get-url origin 2>/dev/null || true)"
-  if [ -z "$MW_GITHUB_REPO" ]; then
-    case "$origin_url" in
-      *github.com[:/]*)
-        slug="${origin_url#*github.com}"
-        slug="${slug#:}"
-        slug="${slug#/}"
-        slug="${slug%.git}"
-        slug="${slug%/}"
-        MW_GITHUB_REPO="$slug"
-        ;;
-    esac
+  # An explicit --github-repo keeps its meaning: a rejected value disables the
+  # gate, it does not silently fall back to the origin's slug. Only an absent
+  # option derives the slug from the remote.
+  if [ "$MW_GITHUB_REPO_SET" = "0" ] && [ -n "$origin_url" ]; then
+    MW_GITHUB_REPO="$(github_slug "$origin_url")"
   fi
+fi
+# A slug is persisted into the unit and the cron line, so validate it before it
+# can carry a remote's path or query text. github_slug_valid() is the same rule
+# github_slug() applies, including the '.'/'..' refusal that keeps the CI API
+# URL from normalizing to a repository that does not exist.
+if [ -n "$MW_GITHUB_REPO" ] && ! github_slug_valid "$MW_GITHUB_REPO"; then
+  say "warning: the configured GitHub owner/repo is not a valid slug; CI gate disabled"
+  MW_GITHUB_REPO=""
 fi
 # The gate calls the GitHub Actions API; anything else (including a Gitea
 # origin) must not silently wait forever, so disable it with a clear warning.
 if [ "$MW_REQUIRE_CI" = "1" ]; then
   if [ -z "$MW_GITHUB_REPO" ]; then
-    say "warning: origin is not a GitHub checkout; CI gate disabled"
-    MW_REQUIRE_CI=0
-  elif ! [[ "$MW_GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-    say "warning: '$MW_GITHUB_REPO' is not a GitHub owner/repo slug; CI gate disabled"
+    say "warning: no GitHub owner/repo is available; CI gate disabled"
     MW_REQUIRE_CI=0
   fi
 fi
@@ -744,9 +819,10 @@ while IFS= read -r env_path; do
   fi
 done < <(compose_env_paths)
 if [ "$MW_MODE" != "image" ]; then
-  as_user git -C "$MW_REPO" rev-parse --verify HEAD >/dev/null || die "git checkout is not usable"
+  run_preflight_git -C "$MW_REPO" rev-parse --verify HEAD \
+    || die "git checkout is not usable"
   if [ "$MW_BRANCH" != "-" ]; then
-    if ! as_user git -C "$MW_REPO" ls-remote --exit-code origin "$MW_BRANCH" >/dev/null; then
+    if ! run_preflight_git -C "$MW_REPO" ls-remote --exit-code origin "$MW_BRANCH"; then
       if [ "$MW_SCHEDULE" = "cron" ]; then
         die "cannot read origin/$MW_BRANCH as $MW_RUN_USER within ${MW_PREFLIGHT_TIMEOUT}s (remote: $(remote_origin "${origin_url:-origin}")); make that git credential readable by the user and test with: git -C $MW_REPO ls-remote origin $MW_BRANCH"
       fi
@@ -756,10 +832,14 @@ if [ "$MW_MODE" != "image" ]; then
 fi
 
 if [ "$MW_SCHEDULE" = "cron" ]; then
-  interval_seconds="$(interval_to_seconds "$MW_INTERVAL")"
   cron_minutes=$(((interval_seconds + 59) / 60))
   (( cron_minutes >= 1 )) || cron_minutes=1
-  cron_expr="$(cron_schedule "$cron_minutes")"
+  # Run the helper in this shell, not in a command substitution: above the
+  # 28-day ceiling it exits with the operator-facing error, and a `die` inside
+  # `$(...)` would only end the substitution, leaving an empty schedule.
+  cron_tmp_init
+  cron_schedule "$cron_minutes" >"$MW_CRON_TMP/schedule"
+  cron_expr="$(<"$MW_CRON_TMP/schedule")"
   cron_env="$(render_cron_env)"
   cron_line="$cron_expr PATH=$(sh_quote "$MW_CRON_PATH") $cron_env"
   cron_line+=" $(sh_quote "$MW_UPDATE_SCRIPT") >> $(sh_quote "$MW_LOG") 2>&1"
@@ -770,7 +850,7 @@ if [ "$MW_SCHEDULE" = "cron" ]; then
   [ -n "$new_crontab" ] && new_crontab+=$'\n'
   new_crontab+="$MW_CRON_BEGIN"$'\n'"$cron_line"$'\n'"$MW_CRON_END"
   install_crontab "$new_crontab"
-  say "cron entry enabled: every $cron_minutes minute(s) ($cron_expr) as $MW_RUN_USER"
+  say "cron entry enabled: $cron_expr (requested every $cron_minutes minute(s)) as $MW_RUN_USER"
   say "log: $MW_LOG"
 else
   unit_dir="$MW_UNIT_DIR"
@@ -783,7 +863,7 @@ else
   write_unit_file "$unit_dir/$MW_UNIT.service" <<EOF || die "could not write $unit_dir/$MW_UNIT.service"
 [Unit]
 Description=ModelWatcher auto-update ($MW_PROJECT/$MW_SERVICE)
-Documentation=file://$MW_REPO/docs/DEPLOYMENT.md
+Documentation=$(documentation_url "$MW_REPO")
 Wants=network-online.target
 After=network-online.target docker.service
 

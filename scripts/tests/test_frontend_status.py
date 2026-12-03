@@ -277,3 +277,28 @@ assert.equal(St.statusLabel(undefined), 'Not tested yet');
 assert.equal(St.statusLabel(null), 'Not tested yet');
 console.log('missing status ok');
 """)
+
+
+def test_a_model_without_measurements_filters_as_untested_not_a_type_error(tmp_path):
+    """`metrics` is optional: the registry arrives before the first metrics poll.
+
+    A non-optional read throws a TypeError inside the filter predicate, which
+    aborts the whole filter pass and hides every card instead of selecting the
+    never-tested state.
+    """
+    _write_status_harness(tmp_path)
+    _run_plain_node(tmp_path, _PRELUDE + r"""
+const St = await import('./status.mjs');
+const live = { id: 'P::m', provider: 'P', model_id: 'm', name: 'M' };
+
+assert.equal(St.statusMatchesFilter('unknown', live), true,
+  'a model without a metrics entry is not treated as never tested');
+assert.equal(St.statusMatchesFilter('offline', live), false,
+  'a model without a metrics entry matched Offline');
+assert.equal(St.statusMatchesFilter('all', live), true);
+assert.equal(St.statusMatchesFilter('archived', live), false);
+
+// The same predicate with an explicitly undefined third argument.
+assert.equal(St.statusMatchesFilter('unknown', live, undefined), true);
+console.log('missing metrics filter ok');
+""")

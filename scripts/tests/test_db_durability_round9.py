@@ -279,6 +279,8 @@ def test_archived_retention_clears_a_purged_last_test(fresh_db, monkeypatch):
 
     reload_config()
     monkeypatch.setattr(c, "archived_retention_days", 10)
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(c, "raw_detail_window_seconds", None)
     now = time.time()
     key = "Retention::round9"
     old_bench, recent_health = now - 50 * DAY, now - DAY

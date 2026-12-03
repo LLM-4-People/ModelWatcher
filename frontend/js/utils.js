@@ -378,9 +378,9 @@ export function initSheetDrag({ handleSelector, panelId, closeFn, threshold = 60
 // ── Layout constants read from their CSS owner ──────────────────────────────
 // `index.html` declares `--bp-sm` in `:root`. Browser media queries cannot
 // consume a custom property, so the property is the declaration of record and
-// the layout contract test enforces that every @media width and every consumer
-// below agrees with it. Read once and cached: this is a fixed layout constant,
-// not theme state.
+// the layout contract test enforces that every @media width in index.html and
+// input.css, and every consumer below, agrees with it. Read once and cached:
+// this is a fixed layout constant, not theme state.
 const _cssPxCache = new Map();
 function _cssPx(name) {
   if (_cssPxCache.has(name)) return _cssPxCache.get(name);
@@ -495,13 +495,22 @@ export function setBodyLock(owner, locked) {
 
 // ── One containment-based focus-restore rule ────────────────────────────────
 // A panel that closes must not steal focus from the control the user just
-// clicked (an outside click moved focus there), but a keyboard close or a
-// backdrop click leaves focus inside the panel, which is about to be hidden.
-// Both cases are one question: was focus inside the closing scope? Call this
-// BEFORE the scope is hidden so `contains` still sees the live control.
+// clicked (an outside click moved focus there), but a keyboard close, the close
+// button, or a scrim press leaves focus inside the panel — or on the document
+// body, because a scrim is not focusable — and that is about to be hidden. All
+// three cases are one question: did focus go to a real control somewhere else?
+// Focus on `<body>`/`<html>` moved nowhere meaningful, so it still belongs to
+// the opener; a focused control outside the scope keeps it.
+// Call this BEFORE the scope is hidden so `contains` still sees the live control.
 export function restoreFocusIfInside(scope, target) {
-  const active = typeof document !== 'undefined' ? document.activeElement : null;
-  if (!scope || !active || typeof scope.contains !== 'function' || !scope.contains(active)) return false;
+  const doc = typeof document !== 'undefined' ? document : null;
+  const active = doc ? doc.activeElement : null;
+  if (!scope || !active || typeof scope.contains !== 'function') return false;
+  // A scrim press parks activeElement on <body> (Chrome) or <html>; neither can
+  // be "outside" in the sense that matters, because the press did not focus
+  // another control.
+  const focusWentNowhere = active === doc.body || active === doc.documentElement;
+  if (!focusWentNowhere && !scope.contains(active)) return false;
   if (!target || target.isConnected === false || typeof target.focus !== 'function') return false;
   try { target.focus({ preventScroll: true }); } catch (e) { logWarn('Focus restore failed', e); return false; }
   return true;
@@ -576,6 +585,10 @@ export const _EPHEMERAL = ['testing', 'testing_type', 'testing_audit', 'retry_at
 export function stripEphemeral(metrics) {
   const cleaned = {};
   for (const [k, v] of Object.entries(metrics)) {
+    // The envelope's build stamp orders the live page against live events; a
+    // body cached from a previous session is only a first paint, and a server
+    // clock that stepped backwards must not let it block the fresh polls.
+    if (k === '_snapshot_ts') continue;
     const rest = { ...(v || {}) };
     for (const e of _EPHEMERAL) delete rest[e];
     cleaned[k] = rest;

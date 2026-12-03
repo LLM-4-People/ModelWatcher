@@ -121,11 +121,12 @@ class _SilentWS:
         return None
 
 
-def _install_probe(monkeypatch, handler, errors=None):
+def _install_probe(monkeypatch, handler, errors=None, provider=None):
     """Point the probe at a deterministic fake transport."""
     client = _FakeClient(handler)
     monkeypatch.setattr(st, "get_http_client", lambda: client)
-    monkeypatch.setattr(probe, "_provider_for", lambda model_key: _PROVIDER)
+    provider = _PROVIDER if provider is None else provider
+    monkeypatch.setattr(probe, "_provider_for", lambda model_key: provider)
     monkeypatch.setattr(st.c, "test_timeout", 5, raising=False)
     monkeypatch.setattr(st.c, "probe_max_tokens", 32, raising=False)
     if errors is not None:
@@ -1294,6 +1295,71 @@ def test_reasoning_tokens_need_a_positive_finite_number():
     assert probe._detect_reasoning(resp(3)) == "hidden"
 
 
+# ── A boolean cache count is not evidence ───────────────────────────────────
+#
+# `bool` is an `int` subclass, so `prompt_cache_hit_tokens: true` satisfied
+# `isinstance(v, (int, float)) and v > 0` and claimed `supports_cache=true`.
+# The same explicit bool rejection the reasoning-token count applies now covers
+# every cache spelling, and a malformed flag writes no response metadata either.
+
+
+@pytest.mark.parametrize(
+    "resp, is_anthropic",
+    [
+        ({"usage": {"cache_read_input_tokens": True}}, True),
+        ({"usage": {"cache_creation_input_tokens": True}}, True),
+        ({"usage": {"prompt_tokens_details": {"cached_tokens": True}}}, False),
+        ({"usage": {"cache_read_input_tokens": True}}, False),
+        ({"usage": {"prompt_cache_hit_tokens": True}}, False),
+    ],
+    ids=[
+        "anthropic-cache-read",
+        "anthropic-cache-creation",
+        "openai-cached-tokens",
+        "cache-read",
+        "deepseek-prompt-cache-hit",
+    ],
+)
+def test_a_boolean_cache_count_is_not_evidence(resp, is_anthropic):
+    assert probe._detect_cache(resp, is_anthropic) is None
+
+
+@pytest.mark.parametrize(
+    "resp, is_anthropic",
+    [
+        ({"usage": {"cache_read_input_tokens": 7}}, True),
+        ({"usage": {"prompt_tokens_details": {"cached_tokens": 7}}}, False),
+        ({"usage": {"prompt_cache_hit_tokens": 7}}, False),
+    ],
+    ids=["anthropic", "openai", "deepseek"],
+)
+def test_a_positive_cache_count_is_evidence(resp, is_anthropic):
+    assert probe._detect_cache(resp, is_anthropic) is True
+
+
+def test_a_cache_count_beyond_float_range_is_checked_without_overflow():
+    """A JSON integer past float range is positive, not an OverflowError.
+
+    ``math.isfinite`` converts an int to float and raises for a 400-digit value,
+    which would turn a provider-supplied count into an internal probe error.
+    """
+    assert probe._positive_count_observed(10**400) is True
+    assert probe._detect_cache({"usage": {"prompt_cache_hit_tokens": 10**400}}) is True
+
+
+@pytest.mark.parametrize(
+    "resp, is_anthropic",
+    [
+        ({"usage": {"cache_read_input_tokens": True}}, True),
+        ({"usage": {"prompt_tokens_details": {"cached_tokens": True}}}, False),
+        ({"usage": {"prompt_cache_hit_tokens": True}}, False),
+    ],
+    ids=["anthropic", "openai", "deepseek"],
+)
+def test_response_meta_omits_a_boolean_cache_count(resp, is_anthropic):
+    assert probe._extract_response_meta(resp, is_anthropic) == {}
+
+
 # ── FIX 16: the probe reads the streaming parser's reasoning vocabulary ──────
 #
 # `thinking_content` is reasoning to `streaming.parse_openai_chunk`, but the
@@ -1431,6 +1497,103 @@ def test_inspectable_non_answer_is_a_real_negative_verdict(monkeypatch, content)
     assert result["supports_vision"] is False
     assert result["supports_structured_output"] is False
     assert scheduler._probe_info_updates(result)["supports_vision"] is False
+
+
+# ── Anthropic content blocks: degenerate payloads and redacted reasoning ─────
+#
+# The Anthropic branch of `_inspectable_payload` accepted any `content` list,
+# including `[]` and `[{}]`. A broken proxy answering 200 with an empty message
+# therefore proved "no reasoning", "no vision", and "no structured output" at
+# once, and `_probe_info_updates` wrote those clears over declared
+# capabilities. Separately, `redacted_thinking` is a reasoning block whose
+# text the provider withheld; treating it as "no reasoning" vetoed a declared
+# Thinking value exactly like the degenerate payload did.
+
+_ANTHROPIC_PROVIDER = {**_PROVIDER, "api_url": "https://api.anthropic.com/v1"}
+
+_ANTHROPIC_DEGENERATE_PAYLOADS = [
+    {"content": []},
+    {"content": [{}]},
+    {"content": [{"foo": "bar"}]},
+    {"content": ["text"]},
+    {"content": "It is noon."},
+    {},
+]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    _ANTHROPIC_DEGENERATE_PAYLOADS,
+    ids=["empty-content", "empty-block", "unknown-block", "non-dict-block",
+         "content-not-a-list", "no-content-key"],
+)
+def test_degenerate_anthropic_200_leaves_every_capability_undecided(monkeypatch, payload):
+    """A blockless Anthropic 200 proves nothing and must write no capability."""
+    _install_probe(
+        monkeypatch, lambda url, kwargs: _Resp(200, payload), provider=_ANTHROPIC_PROVIDER
+    )
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["success"] is True
+    assert result["supports_vision"] is None
+    assert result["supports_structured_output"] is None
+    assert result["thinking"] is None
+    assert scheduler._probe_info_updates(result) == {}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": "It is noon."}],
+        [{}, {"type": "text", "text": "It is noon."}],
+    ],
+    ids=["text-block", "text-block-beside-an-empty-one"],
+)
+def test_anthropic_text_block_is_a_real_negative_verdict(monkeypatch, content):
+    """One genuine block is inspectable; the absent signals are then real negatives."""
+    _install_probe(
+        monkeypatch, lambda url, kwargs: _Resp(200, {"content": content}),
+        provider=_ANTHROPIC_PROVIDER,
+    )
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["supports_vision"] is False
+    assert result["supports_structured_output"] is False
+    assert result["thinking"] is False
+    updates = scheduler._probe_info_updates(result)
+    assert updates["supports_vision"] is False
+    assert updates["supports_structured_output"] is False
+    assert "thinking" not in updates
+
+
+def test_anthropic_redacted_thinking_block_is_reasoning(monkeypatch):
+    """A redacted block is reasoning; it must not veto a declared Thinking value.
+
+    The provider withheld the reasoning text, not the fact that the model
+    reasons. `reasoning_field` names the block type, like the OpenAI branch
+    names the message field it read.
+    """
+    body = {
+        "content": [{"type": "redacted_thinking", "data": "opaque-redacted-payload"}],
+        "stop_reason": "end_turn",
+    }
+    _install_probe(
+        monkeypatch, lambda url, kwargs: _Resp(200, body), provider=_ANTHROPIC_PROVIDER
+    )
+
+    result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+    assert result["thinking"] is True
+    assert result["reasoning_field"] == "redacted_thinking"
+    assert scheduler._probe_info_updates(result)["thinking"] == "enabled"
+
+    monkeypatch.setattr(st, "model_info_cache", {_MODEL_KEY: {"thinking": "enabled"}})
+    monkeypatch.setattr(
+        st, "model_cache", {_MODEL_KEY: {"last_probe_result": st.strip_internal(result)}}
+    )
+    assert stats.build_model_info_detail(_MODEL_KEY)["thinking"] == "enabled"
 
 
 # ── FIX 16: provider metadata strings are bounded at every layer ─────────────

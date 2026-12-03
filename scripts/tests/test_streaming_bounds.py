@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import gzip
 import json
 import random
 import time
 import tracemalloc
+import zlib
 from pathlib import Path
 
 import httpx
@@ -156,6 +158,94 @@ def test_complete_event_cap_covers_an_overrun_in_the_delimiter_piece(cap, reject
             _collect(_Chunks(chunks), cap)
     else:
         assert _collect(_Chunks(chunks), cap) == [(None, "x" * 900 + "y" * 200)]
+
+
+# ── The per-event cap is monotonic at its own boundary ──────────────────────
+#
+# The pre-buffer guard counted the first `\n` of a split `\n\n` terminator as
+# event content, so with a 1024-byte cap a 1023-byte event was rejected while
+# 1022 and 1024 were accepted, and a 1024-byte event delivered one byte at a
+# time was rejected. The guard now admits the two-byte terminator a legal
+# event may still be waiting for; the content check after assembly (and for
+# the unresolved tail) remains the exact cap.
+
+
+def _block(content_bytes: int) -> bytes:
+    """One SSE event whose complete block (delimiter excluded) is *content_bytes*."""
+    return b"data: " + b"x" * (content_bytes - len(b"data: ")) + b"\n\n"
+
+
+@pytest.mark.parametrize("length", [1022, 1023, 1024])
+@pytest.mark.parametrize("delivery", ["whole", "byte-at-a-time"])
+def test_a_legal_event_at_the_cap_assembles_at_every_chunk_alignment(length, delivery):
+    data = _block(length)
+    chunks = (
+        [data[i:i + 1] for i in range(len(data))]
+        if delivery == "byte-at-a-time" else [data]
+    )
+
+    assert _collect(_Chunks(chunks), 1024) == [
+        (None, "x" * (length - len(b"data: ")))
+    ]
+
+
+@pytest.mark.parametrize("delivery", ["whole", "byte-at-a-time"])
+def test_one_byte_over_the_event_cap_is_rejected_at_every_alignment(delivery):
+    data = _block(1025)
+    chunks = (
+        [data[i:i + 1] for i in range(len(data))]
+        if delivery == "byte-at-a-time" else [data]
+    )
+
+    with pytest.raises(streaming.ProviderProtocolError,
+                       match=r"SSE event exceeds 1024 bytes"):
+        _collect(_Chunks(chunks), 1024)
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    ["whole", "first-byte", "after-first-newline", "byte-at-a-time"],
+)
+def test_consecutive_cap_sized_events_assemble_at_every_alignment(delivery):
+    """A terminator straddling the join drains the first event, not the second.
+
+    The pre-copy bound counted the first event's tail plus the second event's
+    bytes as one unterminated event when the first ``\\n`` sat in the buffer and
+    the second arrived in the piece. Both events are exactly at the cap, so
+    neither may be rejected and neither may be truncated.
+    """
+    first = _block(1024)
+    second = b"data: " + b"y" * (1024 - len(b"data: ")) + b"\n\n"
+    data = first + second
+    if delivery == "whole":
+        chunks = [data]
+    elif delivery == "first-byte":
+        chunks = [data[:1], data[1:]]
+    elif delivery == "after-first-newline":
+        # Ends the first chunk after the first half of the split terminator.
+        chunks = [data[:1025], data[1025:]]
+    else:
+        chunks = [data[i:i + 1] for i in range(len(data))]
+
+    assert _collect(_Chunks(chunks), 1024) == [
+        (None, "x" * (1024 - len(b"data: "))),
+        (None, "y" * (1024 - len(b"data: "))),
+    ]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"data: " + b"x" * (1025 - len(b"data: ")),
+        b"x" * 1025,
+    ],
+    ids=["data-line", "no-prefix"],
+)
+def test_an_unterminated_line_past_the_cap_is_rejected(data):
+    """A stream that ends without ``\\n\\n`` is still bounded by the content cap."""
+    with pytest.raises(streaming.ProviderProtocolError,
+                       match=r"SSE event exceeds 1024 bytes"):
+        _collect(_Chunks([data]), 1024)
 
 
 def test_many_small_events_stream_past_the_single_event_cap():
@@ -519,3 +609,69 @@ def test_chunking_fuzz_matches_the_whole_stream_parse():
         one_byte = [stream[i:i + 1] for i in range(len(stream))]
         assert _collect(_Chunks(one_byte), cap) == reference, (
             f"seed {seed}: 1-byte split changed the parse")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Truncated compressed transport bodies are refused, not served short
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class _RawChunks:
+    """A wire-level response: coded bytes plus the header naming the coding."""
+
+    def __init__(self, chunks, coding: str):
+        self._chunks = chunks
+        self.headers = {"content-encoding": coding}
+        self.status_code = 200
+
+    async def aiter_raw(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            yield chunk
+
+
+def _wire(payload: bytes, coding: str, cut: int = 0) -> _RawChunks:
+    body = payload[:len(payload) - cut] if cut else payload
+    # Split so the decoder spans several reads, as a real socket does.
+    step = max(1, len(body) // 3)
+    return _RawChunks([body[i:i + step] for i in range(0, len(body), step)], coding)
+
+
+def _drain(resp) -> bytes:
+    async def consume():
+        return b"".join([piece async for piece in st.iter_decoded_pieces(resp, 64 * 1024)])
+
+    return asyncio.run(consume())
+
+
+def test_a_complete_gzip_body_decodes_to_the_exact_plaintext():
+    plain = b"data: hello\n\n" * 100
+    coded = gzip.compress(plain)
+    assert _drain(_wire(coded, "gzip")) == plain
+
+
+@pytest.mark.parametrize("coding", ["gzip", "deflate"])
+def test_a_truncated_compressed_body_is_refused(coding):
+    plain = b"data: hello\n\n" * 100
+    compress = gzip.compress if coding == "gzip" else zlib.compress
+    coded = compress(plain)
+    # Cut into the deflate payload, not only the trailer: the decoder must not
+    # publish the bytes it could inflate before the stream ended.
+    truncated = _wire(coded, coding, cut=max(9, len(coded) // 4))
+
+    with pytest.raises(httpx.DecodingError, match="truncated"):
+        _drain(truncated)
+
+    # The same refusal reaches read_capped_body's parser mode, so a JSON body
+    # cut mid-stream can never be parsed as complete.
+    with pytest.raises(httpx.DecodingError, match="truncated"):
+        asyncio.run(st.read_capped_body(_wire(coded, coding, cut=max(9, len(coded) // 4)),
+                                        1024 * 1024))
+
+
+def test_a_truncated_identity_body_is_not_flagged_as_truncated():
+    """Only a coded stream carries an end marker; identity is length-bounded."""
+    assert _drain(_wire(b"data: ok\n\n", "identity")) == b"data: ok\n\n"

@@ -126,6 +126,17 @@ export function _calendarDayLabel(iso) {
   return d.toLocaleDateString([], { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 }
 
+// The one sentence a selection change is announced with. It is pure so the
+// wording can be tested without a live region, and it is called only from the
+// day-click path: `render()` also runs on arrow/month navigation, and a status
+// region inside that rebuilt markup would chatter on every keystroke.
+export function _selectionAnnouncement(selStart, selEnd) {
+  if (!selStart) return 'No dates selected.';
+  if (!selEnd) return `Start date selected: ${_calendarDayLabel(selStart)}. Choose an end date.`;
+  if (selStart === selEnd) return `Date selected: ${_calendarDayLabel(selStart)}.`;
+  return `Range selected: ${_calendarDayLabel(selStart)} to ${_calendarDayLabel(selEnd)}.`;
+}
+
 // One day cell's markup: the class and `disabled` come from the same predicate,
 // so a disabled cell is never focusable. Exactly one cell is a tab stop.
 export function _calendarDayCellHTML(iso, day, { todayISO, minISO, isStart = false, isEnd = false, isInRange = false, tabbable = false } = {}) {
@@ -246,6 +257,20 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
   pop.setAttribute('aria-modal', 'true');
   pop.setAttribute('aria-label', 'Select date range');
 
+  // Two persistent children of the dialog: `render()` rewrites only the content
+  // box, so a status announcement below is a text *change* inside a node that
+  // stays in the accessibility tree. Rebuilding the live region with the rest
+  // of the markup would re-announce the same summary on every month/arrow
+  // navigation, which is why the region lives outside the rendered subtree.
+  const content = document.createElement('div');
+  const live = document.createElement('div');
+  live.className = 'visually-hidden';
+  live.setAttribute('role', 'status');
+  live.setAttribute('aria-live', 'polite');
+  live.setAttribute('aria-atomic', 'true');
+  pop.appendChild(content);
+  pop.appendChild(live);
+
   const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   const dayNames = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 
@@ -349,7 +374,7 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
       : !selEnd ? `${fmtDate(selStart)} \u2192 now`
       : `${fmtDate(selStart)} \u2192 ${fmtDate(selEnd)}`;
 
-    pop.innerHTML = `
+    content.innerHTML = `
       <div class="cal-header">
         <button class="cal-nav" data-cal-dir="-1" aria-label="Previous month">&#8249;</button>
         <span class="cal-month" id="cal-month-label" aria-live="polite">${monthNames[viewMonth]} ${viewYear}</span>
@@ -397,6 +422,9 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
           selEnd = iso;
         }
         render();
+        // The visible summary was just rebuilt with the same facts; this is the
+        // only path that announces them (a click covers Enter/Space too).
+        live.textContent = _selectionAnnouncement(selStart, selEnd);
       });
     });
 

@@ -19,6 +19,7 @@ import math
 import re
 import ssl
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -104,6 +105,16 @@ _CANONICAL_NUMERIC_BOUNDS = {
     "moe_intermediate_size": (1, 100_000_000),
 }
 
+# The price columns, derived from the one numeric contract. Ingestion rounds
+# them, the read-path sanitiser drops them, and the v41 repair migration nulls
+# them; all three read this tuple instead of restating a second price list.
+PRICE_FIELDS = tuple(
+    key for key in _CANONICAL_NUMERIC_BOUNDS if key.endswith("_price")
+)
+PRICE_BOUNDS = tuple(
+    (key, *_CANONICAL_NUMERIC_BOUNDS[key]) for key in PRICE_FIELDS
+)
+
 
 def _valid_numeric(value, low, high) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -111,6 +122,65 @@ def _valid_numeric(value, low, high) -> bool:
     if not math.isfinite(value):
         return False
     return low <= value <= high
+
+
+def _out_of_bound_prices(info: dict) -> list[tuple[str, object]]:
+    """Price entries in *info* that the canonical contract rejects.
+
+    The comparison behind :func:`bounded_prices`: a finite number inside the
+    inclusive bound. It never warns or repairs anything itself.
+    """
+    return [
+        (key, info[key]) for key, low, high in PRICE_BOUNDS
+        if key in info and not _valid_numeric(info[key], low, high)
+    ]
+
+
+# ``(model_key, field)`` pairs the serving projection has already reported.
+# ``stats.build_model_info_detail()`` runs on every request, so without this a
+# single warm cache entry would log on every poll. The set is bounded by the
+# stored rows (one entry per model and price field) because only a row or a
+# registered config override can put a price in front of the projection.
+_served_price_warnings: set[tuple[str, str]] = set()
+
+
+def bounded_prices(info: dict, *, model_key: str, warn_once: bool = False) -> dict:
+    """Drop every canonical price in *info* that its bound rejects.
+
+    One owner for the stored and served price rule. Ingestion drops an
+    out-of-bound field through the same ``_CANONICAL_NUMERIC_BOUNDS`` table,
+    ``db.load_all_model_info()`` applies it to a stored row, and
+    ``stats.build_model_info_detail()`` applies it again at the serving
+    projection: a hot code deploy never re-runs the lifespan, so a
+    ``model_info_cache`` filled before the bound existed (and a row the v41
+    repair migration has not reached yet) would otherwise publish the value.
+    Fields are removed, never coerced or zeroed.
+
+    ``warn_once`` is the serving behaviour: the pair ``(model_key, field)`` is
+    reported at most once per process, because the projection runs per request.
+    The loader runs once per process start and leaves it False, so a bad row is
+    named on every boot until the migration repairs it.
+    """
+    rejected = _out_of_bound_prices(info)
+    if not rejected:
+        return info
+    for key, _value in rejected:
+        del info[key]
+    if warn_once:
+        reported = [
+            (key, value) for key, value in rejected
+            if (model_key, key) not in _served_price_warnings
+        ]
+        _served_price_warnings.update((model_key, key) for key, _ in rejected)
+    else:
+        reported = rejected
+    if reported:
+        log.warning(
+            "Dropped out-of-bound price(s) for %s: %s",
+            single_line(model_key),
+            ", ".join(f"{key}={value!r}" for key, value in reported),
+        )
+    return info
 
 
 _HF_ORG_PREFIXES = (
@@ -194,7 +264,15 @@ def _as_int(v) -> int | None:
 
 
 def _as_float(v) -> float | None:
-    """Coerce to a finite float. NaN and +/-inf are not metadata values."""
+    """Coerce to a finite float. NaN and +/-inf are not metadata values.
+
+    ``bool`` is an ``int`` subclass, so ``float(True)`` is ``1.0``: a provider
+    flag would become a real price or date. Every numeric field (the identity
+    price rules, the unit-conversion transforms, and ``created``) goes through
+    here, so the rejection is applied once at the owner rather than per rule.
+    """
+    if isinstance(v, bool):
+        return None
     try:
         f = float(v)
     except (ValueError, TypeError, OverflowError):
@@ -262,6 +340,14 @@ def _cents_to_dollar(v) -> float | None:
     f = _as_float(v)
     if f is not None:
         return f / 100
+    return None
+
+
+def _microcents_to_dollar(v) -> float | None:
+    """Wafer quotes one millionth of a cent: 1,000,000 microcents = $0.01."""
+    f = _as_float(v)
+    if f is not None:
+        return f / 100_000_000
     return None
 
 
@@ -406,6 +492,18 @@ class FieldRule:
         self.priority = priority
 
 
+# The payload-level unit aliases, declared once. Both spellings are the same
+# observation and carry the same priority, so `_precedence()`'s pattern
+# tie-break (not the provider's JSON key order) decides the winner when a
+# payload declares both. The winning unit decides whether the winning
+# per-token price rule's 1e6 multiplier is undone; an absent declaration is
+# absent, never a fallback.
+_PRICING_UNIT_RULES: tuple[FieldRule, ...] = (
+    FieldRule("pricing.unit", "_pricing_unit", None),
+    FieldRule("metadata.pricing.unit", "_pricing_unit", None),
+)
+
+
 _SUFFIX_RULES: list[FieldRule] = [
     FieldRule("context_length", "context_window", _as_int, 1),
     FieldRule("max_context_length", "context_window", _as_int, 1),
@@ -426,6 +524,10 @@ _RULES: list[FieldRule] = [
     FieldRule("wafer.context_length", "context_window", _as_int, 1),
     FieldRule("max_completion_tokens", "output_context", _as_int),
     FieldRule("max_output_tokens", "output_context", _as_int),
+    # Autoloops nests the limits one level deeper (`max_context_length.value`,
+    # `max_length.value`); the suffix rules above only see the bare names.
+    FieldRule("max_context_length.value", "context_window", _as_int, 1),
+    FieldRule("max_length.value", "output_context", _as_int, 1),
     FieldRule("top_provider.max_completion_tokens", "output_context", _as_int, 1),
     FieldRule("metadata.limits.max_output_tokens", "output_context", _as_int, 1),
 
@@ -464,24 +566,35 @@ _RULES: list[FieldRule] = [
     # per token (Engy). Rescaling the bare names as per token published a $1/M
     # price as 1,000,000 and dropped every $4/M output through the bound above.
     # A unit-bearing spelling outranks both families, so a payload that states
-    # its unit always wins.
+    # its unit always wins. CoralBricks and RunInfra publish those unit-bearing
+    # cache spellings too (`cached_input_per_m`, `cached_input_price_usd_per_mtok`).
     FieldRule("pricing.prompt", "input_price", _per_token_to_per_m),
     FieldRule("pricing.input", "input_price", _as_float),
+    FieldRule("pricing.input_per_m", "input_price", _as_float, 2),
     FieldRule("pricing.input_per_million_tokens_usd", "input_price", _as_float, 2),
     FieldRule("metadata.pricing.input_per_million", "input_price", _as_float, 1),
     FieldRule("wafer.pricing.input_cents_per_million", "input_price", _cents_to_dollar, 1),
 
     FieldRule("pricing.completion", "output_price", _per_token_to_per_m),
     FieldRule("pricing.output", "output_price", _as_float),
+    FieldRule("pricing.output_per_m", "output_price", _as_float, 2),
     FieldRule("pricing.output_per_million_tokens_usd", "output_price", _as_float, 2),
     FieldRule("metadata.pricing.output_per_million", "output_price", _as_float, 1),
     FieldRule("wafer.pricing.output_cents_per_million", "output_price", _cents_to_dollar, 1),
 
     FieldRule("pricing.input_cache_read", "cache_price", _per_token_to_per_m),
     FieldRule("pricing.cached_input", "cache_price", _as_float),
+    FieldRule("pricing.cached_input_per_m", "cache_price", _as_float, 2),
+    FieldRule("pricing.cached_input_price_usd_per_mtok", "cache_price", _as_float, 2),
+    FieldRule("pricing.cached_input_price", "cache_price", _as_float, 1),
     FieldRule("pricing.cached_input_per_million_tokens_usd", "cache_price", _as_float, 2),
     FieldRule("pricing.cacheReadInputPer1kTokens", "cache_price", _per_1k_to_per_m),
     FieldRule("wafer.pricing.cache_read_cents_per_million", "cache_price", _cents_to_dollar, 1),
+    # Wafer's precise field is one millionth of a cent per million tokens. It
+    # outranks the cents field: DeepSeek publishes 800,000 microcents (0.008)
+    # beside 1 cent (0.01), and the rounded cents price was 25% high.
+    FieldRule("wafer.pricing.cache_read_microcents_per_million", "cache_price",
+              _microcents_to_dollar, 2),
     FieldRule("metadata.pricing.cached_input_per_million", "cache_price", _as_float, 1),
 
     FieldRule("pricing.internal_reasoning", "reasoning_price", _per_token_to_per_m),
@@ -543,8 +656,7 @@ _RULES: list[FieldRule] = [
     FieldRule("engine", "served_by", None),
     FieldRule("inference_engine", "served_by", None),
 
-    FieldRule("pricing.unit", "_pricing_unit", None),
-    FieldRule("metadata.pricing.unit", "_pricing_unit", None),
+    *_PRICING_UNIT_RULES,
     FieldRule("pricing.currency", "_skip", None),
     FieldRule("metadata.pricing.currency", "_skip", None),
     FieldRule("wafer.pricing.currency", "_skip", None),
@@ -577,13 +689,15 @@ _PER_TOKEN_PRICING_PATHS = frozenset(
     if rule.transform is _per_token_to_per_m
 )
 
-_CACHE_PRICING_PATHS = frozenset({
-    "pricing.input_cache_read", "pricing.cached_input",
-    "pricing.cached_input_per_million_tokens_usd",
-    "pricing.cacheReadInputPer1kTokens",
-    "wafer.pricing.cache_read_cents_per_million",
-    "metadata.pricing.cached_input_per_million",
-})
+# The present-as-null probe set for cache pricing is derived from the same
+# table: a payload that publishes a cache field as null still declares that the
+# model has a cache, so the input price is used as its fallback below. A second
+# hand-maintained list also missed every spelling added after it was written.
+_CACHE_PRICING_PATHS = frozenset(
+    rule.pattern
+    for rule in (*_RULES, *_SUFFIX_RULES)
+    if rule.canonical == "cache_price"
+)
 
 
 _SUFFIX_INDEX: dict[str, list[FieldRule]] = {}
@@ -591,18 +705,31 @@ for _sr in _SUFFIX_RULES:
     _SUFFIX_INDEX.setdefault(_sr.pattern, []).append(_sr)
 
 
-def _apply_rule(rule: FieldRule, value, best: dict, pricing_unit_holder: list) -> str | None:
+def _precedence(priority: int, pattern: str) -> tuple[int, str]:
+    """The total order that decides a canonical field when rules compete.
+
+    Priority first (higher wins), then the rule's own pattern text. The pattern
+    is the tie-break rather than ``flat`` insertion order because that order is
+    the provider's JSON key order: a payload carrying both a per-token
+    `pricing.prompt` and a per-million `pricing.input` used to publish whichever
+    arrived first. An empty pattern is a derived mapping (``owned_by``) and
+    ranks below every explicit rule.
+    """
+    return (-priority, pattern or "\uffff")
+
+
+def _apply_rule(rule: FieldRule, value, best: dict) -> str | None:
     """Apply one rule to ``best``, keeping the winning priority and its source path.
 
     The source path is stored beside the value so a later consumer can ask which
     rule produced the surviving value (the per-million undo needs exactly that).
+    A payload-level unit declaration is an observation like any price: it
+    competes on the same priority table and keeps its provenance, so a
+    conflicting alias cannot be decided by the provider's JSON key order.
     """
     canonical = rule.canonical
 
     if canonical == "_skip":
-        return None
-    if canonical == "_pricing_unit":
-        pricing_unit_holder[0] = value
         return None
     if canonical == "_huggingface_id":
         return None
@@ -626,12 +753,56 @@ def _apply_rule(rule: FieldRule, value, best: dict, pricing_unit_holder: list) -
         transformed = value
 
     existing = best.get(canonical)
-    if existing is None or rule.priority > existing[0]:
+    if existing is None or _precedence(rule.priority, rule.pattern) < _precedence(
+        existing[0], existing[2]
+    ):
         # (priority, value, source pattern) travel together: replacing the value
         # replaces its provenance too, so the undo below can never act on a
         # rule that no longer owns the field.
         best[canonical] = (rule.priority, transformed, rule.pattern)
     return canonical
+
+
+# Autoloops publishes each price inside a modality array entry, with the role
+# and unit in sibling fields of the same entry:
+#   "input_modalities": [{"type": "text", "pricing": [
+#       {"type": "prompt", "unit": "token", "cost_usd": 1.41e-7}]}]
+# `_flatten()` turns that into `input_modalities[0].pricing[0].cost_usd`, which
+# names no role and no unit; a dotted-path rule cannot see the siblings, so this
+# named extractor reads all three fields and feeds them through `_apply_rule`
+# (the same competition, bounds, and provenance as every table rule). Only the
+# `token` unit is accepted: a `cost_usd` in any other unit is left unmatched
+# rather than guessed at. The entry's own `unit` is the authoritative
+# declaration, so the payload-level `pricing.unit` undo does not apply here.
+_MODALITY_PRICING_PATH_RE = re.compile(
+    r"^(?P<entry>.+_modalities\[\d+\]\.pricing\[\d+\])\.cost_usd$"
+)
+_MODALITY_PRICING_ROLES = {
+    "prompt": ("input_price", _per_token_to_per_m),
+    "completion": ("output_price", _per_token_to_per_m),
+    "cached_prompt": ("cache_price", _per_token_to_per_m),
+}
+
+
+def _apply_modality_pricing(flat: dict[str, object], best: dict) -> None:
+    for path, value in flat.items():
+        match = _MODALITY_PRICING_PATH_RE.match(path)
+        if not match:
+            continue
+        entry = match.group("entry")
+        role = flat.get(f"{entry}.type")
+        unit = flat.get(f"{entry}.unit")
+        if not isinstance(role, str) or not isinstance(unit, str):
+            continue
+        if unit.strip().lower() != "token" or value is None:
+            continue
+        mapping = _MODALITY_PRICING_ROLES.get(role)
+        if mapping is None:
+            continue
+        canonical, transform = mapping
+        # Priority 2: the entry states its own unit, like the other
+        # unit-bearing pricing spellings.
+        _apply_rule(FieldRule(path, canonical, transform, 2), value, best)
 
 
 def _apply_pricing_unit(best: dict[str, tuple[int, object, str]], pricing_unit) -> dict[str, object]:
@@ -643,6 +814,8 @@ def _apply_pricing_unit(best: dict[str, tuple[int, object, str]], pricing_unit) 
     lower-priority per-token rule held the field outlived the per-million rule
     that replaced it and divided the survivor a second time (0.5 -> 0). A
     per-million winner was never multiplied, so it is published verbatim.
+    ``pricing_unit`` is the value of the unit observation that won the
+    ``_pricing_unit`` competition; an absent declaration is ``None``.
     """
     undo_per_million = pricing_unit == "per_million_tokens"
     info: dict[str, object] = {}
@@ -653,6 +826,38 @@ def _apply_pricing_unit(best: dict[str, tuple[int, object, str]], pricing_unit) 
     return info
 
 
+# The five canonical price columns; the rounding and the bound pass below both
+# iterate this one tuple, so a new price column cannot be added to one and not
+# the other.
+
+
+def _finalize_prices(info: dict, cache_pricing_present_as_null: bool) -> None:
+    """Apply the canonical bounds, the six-decimal rounding, and cache inference.
+
+    One validation point for the numeric contract: transforms can overflow a
+    finite input to inf (per-token multipliers), so the bounds run before the
+    rounding that used to raise on NaN/inf. A payload that publishes a cache
+    field as ``null`` still declares a cache, so the input price becomes its
+    fallback and ``supports_cache`` follows.
+    """
+    for key, (low, high) in _CANONICAL_NUMERIC_BOUNDS.items():
+        if key in info and not _valid_numeric(info[key], low, high):
+            del info[key]
+
+    for key in PRICE_FIELDS:
+        if key in info and isinstance(info[key], float):
+            rounded = round(info[key], 6)
+            info[key] = int(rounded) if rounded == int(rounded) else rounded
+
+    if "cache_price" in info and "supports_cache" not in info:
+        info["supports_cache"] = 1
+
+    if "cache_price" not in info and cache_pricing_present_as_null and "input_price" in info:
+        info["cache_price"] = info["input_price"]
+        if "supports_cache" not in info:
+            info["supports_cache"] = 1
+
+
 def extract_model_info(flat: dict[str, object]) -> dict:
     """Match flattened provider-API field paths against the rule registry and return canonical model info.
 
@@ -661,7 +866,6 @@ def extract_model_info(flat: dict[str, object]) -> dict:
     """
     # canonical -> (winning priority, value, pattern of the rule that won)
     best: dict[str, tuple[int, object, str]] = {}
-    pricing_unit_holder = [None]
     cache_pricing_present_as_null = False
 
     for path, value in flat.items():
@@ -677,7 +881,7 @@ def extract_model_info(flat: dict[str, object]) -> dict:
         if rules:
             for rule in rules:
                 if rule.pattern == path:
-                    _apply_rule(rule, value, best, pricing_unit_holder)
+                    _apply_rule(rule, value, best)
                     matched = True
 
         if not matched and "." in path:
@@ -688,7 +892,7 @@ def extract_model_info(flat: dict[str, object]) -> dict:
             if suffix_rules:
                 for sr in suffix_rules:
                     if sr.pattern == tail:
-                        _apply_rule(sr, value, best, pricing_unit_holder)
+                        _apply_rule(sr, value, best)
                         matched = True
                         break
 
@@ -699,34 +903,14 @@ def extract_model_info(flat: dict[str, object]) -> dict:
                 if suffix_rules2:
                     for sr in suffix_rules2:
                         if sr.pattern == compound:
-                            _apply_rule(sr, value, best, pricing_unit_holder)
+                            _apply_rule(sr, value, best)
                             break
 
-    info = _apply_pricing_unit(best, pricing_unit_holder[0])
-
-    # One validation point for the canonical numeric contract. Transforms can
-    # overflow a finite input to inf (per-token multipliers), so this runs
-    # before the price rounding that used to raise on NaN/inf.
-    for key, (low, high) in _CANONICAL_NUMERIC_BOUNDS.items():
-        if key in info and not _valid_numeric(info[key], low, high):
-            del info[key]
-
-    _PRICE_KEYS = ("input_price", "output_price", "cache_price", "reasoning_price", "image_price")
-    for key in _PRICE_KEYS:
-        if key in info and isinstance(info[key], float):
-            rounded = round(info[key], 6)
-            if rounded == int(rounded):
-                info[key] = int(rounded)
-            else:
-                info[key] = rounded
-
-    if "cache_price" in info and "supports_cache" not in info:
-        info["supports_cache"] = 1
-
-    if "cache_price" not in info and cache_pricing_present_as_null and "input_price" in info:
-        info["cache_price"] = info["input_price"]
-        if "supports_cache" not in info:
-            info["supports_cache"] = 1
+    _apply_modality_pricing(flat, best)
+    unit_observation = best.pop("_pricing_unit", None)
+    pricing_unit = unit_observation[1] if unit_observation else None
+    info = _apply_pricing_unit(best, pricing_unit)
+    _finalize_prices(info, cache_pricing_present_as_null)
 
     # One ingestion choke point for the free-text contract: every FieldRule
     # (description/display_name at any path priority) is bounded here, before
@@ -1022,6 +1206,21 @@ def _detect_provider_tag(api_url: str) -> str:
     return ""
 
 
+def _provider_root_url(api_url: str) -> str:
+    """The provider root for alternate endpoints, keeping the base query.
+
+    The base path loses its ``/v1`` suffix. Parsing the URL first is what keeps
+    a query string out of that suffix test: slicing the raw string dropped a
+    query entirely (``https://host/v1?key=x`` became ``https://host``) and left
+    the alternate endpoint without its required parameter.
+    """
+    parts = urlsplit(api_url)
+    path = parts.path.rstrip("/")
+    if "/v1" in path:
+        path = path.rsplit("/v1", 1)[0]
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
 async def _fetch_list_endpoint(client, url: str, headers: dict, timeout: float) -> list[dict]:
     try:
         resp = await _metadata_get(client, url, timeout, headers=headers,
@@ -1075,8 +1274,8 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
         return {}
 
     custom_models_url = provider_cfg.get("models_url")
-    base_url = api_url.rstrip("/")
-    root_url = base_url.rsplit("/v1", 1)[0] if "/v1" in base_url else base_url
+    base_url = api_url
+    root_url = _provider_root_url(base_url)
     headers = _build_headers(api_key, provider_cfg.get("headers"))
     client = st.get_http_client()
     timeout = _metadata_timeout()
@@ -1085,17 +1284,18 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
     if custom_models_url:
         urls_to_try.append(custom_models_url)
     else:
-        urls_to_try.append(f"{base_url}/models")
+        urls_to_try.append(st.join_endpoint(base_url, "/models"))
 
     ptag = _detect_provider_tag(api_url)
 
     detailed_param = _DETAILED_QUERY_PARAMS.get(ptag)
     if detailed_param and not custom_models_url:
-        urls_to_try.insert(0, f"{base_url}/models{detailed_param}")
+        urls_to_try.insert(0, st.join_endpoint(
+            base_url, "/models", query=detailed_param.lstrip("?")))
 
     alt_paths = _ALT_LIST_ENDPOINTS.get(ptag, [])
     for alt in alt_paths:
-        urls_to_try.append(f"{root_url}{alt}")
+        urls_to_try.append(st.join_endpoint(root_url, alt))
 
     all_raw: dict[str, dict] = {}
     seen_ids: set[str] = set()
@@ -1154,7 +1354,7 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
                 result[model_id] = existing
 
     if ptag == "ollama" and not detail_url_template:
-        ollama_show_url = f"{root_url}/api/show"
+        ollama_show_url = st.join_endpoint(root_url, "/api/show")
         for entry in st.model_registry:
             if entry["provider"] != provider_name:
                 continue
@@ -1196,8 +1396,7 @@ async def fetch_provider_models(provider_name: str, provider_cfg: dict) -> dict[
         model_api_url = entry.get('api_url')
         if not model_api_url:
             continue  # no per-model URL to try
-        model_base = model_api_url.rstrip('/')
-        models_url = f'{model_base}/models'
+        models_url = st.join_endpoint(model_api_url, "/models")
         fetched = await _fetch_list_endpoint(client, models_url, headers, timeout)
         if not fetched:
             continue
@@ -1245,9 +1444,10 @@ async def _fetch_per_model_details(client, base_url: str, headers: dict,
             missing_fields = _METADATA_FIELDS - set(existing.keys())
             if not missing_fields:
                 return
+        detail_url = st.join_endpoint(base_url, f"/models/{model_id}")
         try:
             async with sem:
-                resp = await _metadata_get(client, f"{base_url}/models/{model_id}",
+                resp = await _metadata_get(client, detail_url,
                                            timeout, headers=headers,
                                            kind="model detail")
             if resp.status_code != 200:
@@ -1268,7 +1468,7 @@ async def _fetch_per_model_details(client, base_url: str, headers: dict,
             _log_metadata_error(
                 f"Model info: per-model detail fetch failed for "
                 f"{provider_name}/{single_line(model_id)}", e,
-                url=f"{base_url}/models/{model_id}", kind="model detail")
+                url=detail_url, kind="model detail")
 
     await asyncio.gather(*[_fetch_one(mid) for mid in registered_ids])
 

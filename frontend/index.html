@@ -35,11 +35,13 @@
 <style>
   /* Layout constants — ONE owner for the values CSS and JS both consume.
      Media queries cannot read `var()`, so these properties are the declaration
-     of record and scripts/tests/test_frontend_layout_contract.py enforces that
-     every @media width below equals --bp-sm (or --bp-sm - 1) and that a JS
+     of record and scripts/tests/test_frontend_layout_contract.py enforces the
+     layout @media widths below against --bp-sm (or --bp-sm - 1). The card's
+     343/420 px container queries and the two component widths (420 px score
+     spacing, 480 px tooltip cap) are named exceptions the same test pins. A JS
      module reads the property instead of restating the number. */
-  :root { --bp-sm: 640px; --date-popover-w: 268px; }
-  body { font-variant-numeric: tabular-nums; }
+  :root { --bp-sm: 640px; --date-popover-w: 268px; --card-head-h: 3.75rem; --card-scores-h: 2.5625rem; --card-stats-value-h: 2.0625rem; }
+  body { background: var(--color-page); font-variant-numeric: tabular-nums; }
   /* The manifest asks for a black-translucent status bar, so an installed iOS
      window lays the page out under the status bar and the home indicator. With
      viewport-fit=cover the env() values are the real insets; wherever the
@@ -101,8 +103,14 @@
     font-size: 10px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
     color: var(--color-status-testing); white-space: nowrap;
   }
-    .score-group { display: none; align-items: center; gap: 3px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--color-border-default); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  @media (min-width: 420px) { .score-group { display: inline-flex; } }
+    /* Composite C/S/R scores are a primary readout, so they render at every
+       card width. The old `display:none` default plus a 420 px reveal hid them
+       on every phone. A narrow group may wrap a score item onto a second line
+       (the card grid absorbs the extra height); `max-width:100%` keeps it
+       inside #scores-*, and `row-gap` keeps a wrapped line readable. The 420 px
+       query still owns the roomier spacing and the provider separator. */
+    .score-group { display: inline-flex; flex-wrap: wrap; justify-content: center; align-items: center; column-gap: 3px; row-gap: 2px; max-width: 100%; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--color-border-default); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  @media (min-width: 420px) { .score-group { gap: 3px; padding: 3px 8px; } }
   .provider-score-sep { display: none; width: 1px; height: 14px; background: var(--color-border-default); flex-shrink: 0; }
   @media (min-width: 420px) { .provider-score-sep { display: inline-block; } }
   .card-open {
@@ -132,16 +140,41 @@
       a visible separator, instead of the fleet count orphaning onto a third
       line at 320. The separator exists only when the schedule has text. */
    /* Compact: title/actions share the top row, the meta line spans the bar.
-     Desktop: the meta returns under the wordmark, beside the action column, so
-     the bar keeps its 56px content height instead of growing a third row. */
+     Desktop: the meta returns under the wordmark, beside the action column,
+     instead of growing a third row. Its reserved height is owned by the
+     min-height rules below, not by this layout comment. */
   .float-bar-inner.header-bar { flex-direction: column; align-items: stretch; }
   .header-main { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  /* The compact title group must be able to shrink: a long app name is
+     ellipsized by `#repo-link + a`, but without `min-width: 0` the flex item's
+     automatic minimum is its content's min-content width, so the title pushed
+     the action cluster past a 320 px viewport (343 px measured with
+     "Tst - ModelWatcher"). The desktop grid's `minmax(0, 1fr)` column already
+     supplies the floor, so this base rule is its one owner. */
+  .header-main > div:first-child { min-width: 0; }
   .header-meta { gap: 2px 8px; margin-top: 2px; }
+  /* Reserve the meta line's maximum height before its text arrives. The
+     schedule and the fleet counts are filled asynchronously (config +
+     registry), and an empty meta line used to grow the sticky header
+     47 -> 71 -> 105 px at 320, shifting everything below on first load. The
+     compact box is the wrapped two-line height; the desktop box is the two-row
+     schedule + fleet height. Both are the worst case for their layout, so the
+     transient "testing" segment or a count crossing a digit boundary can
+     change the text without moving the page. A min-height never releases the
+     space; only the declared compact breakpoint is used, so no second layout
+     breakpoint is introduced. */
+  .header-meta { min-height: 60px; }
+  @media (min-width: 640px) { .header-meta { min-height: 42px; } }
+  /* Counts wrap at group boundaries. Each group keeps its glyph, number, word
+     and separator in one nowrap box, so a wrap can never split "9" from
+     "online" or leave a separator alone; `#fleet-summary` is the wrap owner. */
+  #fleet-summary { flex-wrap: wrap; row-gap: 2px; }
+  .fleet-count { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   @media (min-width: 640px) {
     .float-bar-inner.header-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto;
       grid-template-areas: "title actions" "meta actions"; align-items: start; }
     .header-main { display: contents; }
-    .header-main > div:first-child { grid-area: title; min-width: 0; }
+    .header-main > div:first-child { grid-area: title; }
     .header-main > div:last-child { grid-area: actions; align-self: center; }
     .header-meta { grid-area: meta; }
   }
@@ -156,7 +189,7 @@
       color, so the scale survives grayscale and protanopia. The count is the
       signal; the hue is redundant. */
    .tier-meter { display: inline-flex; align-items: center; gap: 1px; margin-left: 4px; vertical-align: middle; }
-   .tier-meter i { display: block; width: 2px; height: 7px; background: var(--color-border-default); }
+   .tier-meter i { display: block; width: 2px; height: 7px; background: var(--color-meter-track); }
    .tier-meter i.on { background: currentColor; }
    /* The sticky header must not cover the section the skip link targets. */
    #provider-sections { scroll-margin-top: 6.5rem; }
@@ -168,12 +201,67 @@
    #repo-link + a { min-width: 0; }
    #repo-link + a h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-  /* Card offscreen work. `auto 300px` is the measured card height (277-317 px
-     across 320-1440; the mean rounds to 300), used only as the placeholder
-     scroll estimate before a card has been rendered once; `auto` then remembers
-     the real size. The rule moved here from input.css so it applies without a
-     Tailwind rebuild (plain CSS in this inline block loads after the bundle). */
-  [id^="card-"] { contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 300px; }
+  /* A card must never leave the accessibility tree. `[id^="card-"]` also
+     matched `#card-desc-*` (the model-name button's description), so Chrome
+     dropped that description and skipped every off-screen card's whole
+     subtree: measured at 768x1024, 4 of 13 card buttons were in the AX tree
+     and none exposed a description; with the rule removed, 13 of 13 were
+     exposed and 9 described. Removing it was also cheaper: a 60-step
+     full-grid scroll spent 1.15 s on the main thread with the rule and 0.59 s
+     without (30 vs 0 layouts, 141 vs 124 style recalcs), because Chrome
+     re-rendered each card as it entered. Lazy charts (IntersectionObserver +
+     120 s destroy) stay the performance owner; the card keeps only inline-size
+     containment, which is what the compact badge rule below queries.
+
+     The retired rule is not hypothetical: it lived in `frontend/input.css`
+     until c50aae5 moved it into this block, so the deployed
+     `/frontend/tailwind.min.css` (built before that move; verified live today
+     as `[id^=card-]{… content-visibility:auto; contain-intrinsic-size:auto
+     280px}`, 40,305 bytes) still serves it. This inline block is emitted with
+     the no-cache index.html and comes after that bundle, so the neutralizer
+     wins without a Tailwind rebuild. It targets the card by its data attribute
+     and the description by its own id prefix: the broad `card-` prefix that
+     caused the defect is not reintroduced. */
+  [data-model-key], [id^="card-desc-"] { contain: none; content-visibility: visible; contain-intrinsic-size: none; }
+  [data-model-key] { container-type: inline-size; }
+  /* One card measure rhythm at every width and zoom. The heading reserves the
+     optional metadata line and the score strip reserves the score group plus
+     its "Since ..." line, so a model without either does not lift its measures
+     above its neighbours'. Each tile reserves the value line AND the tier
+     meter line, and the meter is a block of its own, so a long value cannot
+     wrap the meter onto a line on one card and not another. The four tiles
+     share one row grid with equal tracks; four across while a track fits the
+     longest label, two-by-two below. The chart is a fixed 9rem, so every
+     card's measures start and its sparkline begins at the same y. */
+  .card-head { min-height: var(--card-head-h); }
+  .card-scores { min-height: var(--card-scores-h); }
+  .card-stats { grid-auto-rows: 1fr; }
+  .card-stats > div { justify-content: flex-start; }
+  .card-stats > div > div:last-child {
+    min-height: var(--card-stats-value-h);
+    /* A value beyond the fleet's real maxima (a 7-digit t/s, a 100000 s
+       latency) must not spill into the neighbouring tile; the full value
+       stays in the tile's accessible description. */
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .card-stats .tier-meter { display: flex; margin: 2px auto 0; }
+  /* Four tracks need 4 x 5rem + 3 x 0.5rem = 21.5rem; below that the longest
+     label wraps and the tile row grows by a line, so the grid becomes two
+     equal rows instead. 21.5rem = 344px at the default root size. */
+  @container (max-width: 343px) {
+    .card-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  /* At 768 px a 348 px column left the title 112 px beside a 212 px
+     capabilities badge and 3 of 13 titles truncated. Capabilities are already
+     in the name button's description, so the secondary badge yields to the
+     name on a narrow *card*. This is a container query on the card's own
+     inline size, not a viewport guess: the 578 px single-column phone and the
+     470+ px desktop columns keep the badge, while 300-370 px phone cards and
+     348 px tablet cards drop it (0 truncations measured at 320/360/390/768). */
+  @container (max-width: 420px) { .badge-caps { display: none; } }
   ::-webkit-scrollbar { width: 6px; }
   ::-webkit-scrollbar-track { background: var(--color-scrollbar-track); }
   ::-webkit-scrollbar-thumb { background: var(--color-scrollbar-thumb); border-radius: 4px; }
@@ -207,17 +295,35 @@
      4 px micro radius. Declared before the outline rule so the outline rule is
      the last :focus-visible declaration for these controls. */
   .card-open:focus-visible, .acc-btn:focus-visible, #modal-close:focus-visible { border-radius: 4px; }
+  /* The card's name button sits inside the card's `overflow:hidden` shell, so
+     an outside ring on the button is clipped to an L/underline on the edges
+     that coincide with the card border. The shell is the control the user sees
+     focused, so it owns an inset ring; the name button keeps the keyboard
+     target and its semantics. `:has()` is the only selector that can style the
+     ancestor without changing the card markup. */
+  [data-model-key]:has(.card-open:focus-visible) {
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: -2px;
+    border-radius: 12px;
+  }
+  /* Progressive fallback for a browser without :has(): an inset ring on the
+     button itself is fully inside its own box, so it cannot be clipped by the
+     card either. Modern browsers never enter this block. */
+  .card-open:focus-visible { outline: none; }
+  @supports not selector(:has(*)) {
+    .card-open:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; border-radius: 4px; }
+  }
   /* One outside focus ring for every control. The ring is deliberately not
      scoped to tooltip attributes or a panel: coverage is a property of the
      control, not of whether it happens to carry data-tip. The only exceptions
      are the clipped <th> sort buttons below and the inset tier track. */
-  .card-open:focus-visible,
   [data-tip]:focus-visible, [data-tip-id]:focus-visible,
   .cal-day:focus-visible, .cal-nav:focus-visible,
   .help-tab:focus-visible, .help-close-btn:focus-visible,
   .acc-btn:focus-visible, #modal-close:focus-visible,
   .notif-close-btn:focus-visible,
   .provider-link:focus-visible, .header-home-link:focus-visible, .skip-link:focus-visible,
+  .footer-link:focus-visible,
   .notif-empty-cta:focus-visible,
   #notif-panel :is(button, a, [role="button"]):not(.tier-seg-opt):focus-visible {
     outline: 2px solid var(--color-focus-ring);
@@ -225,6 +331,10 @@
   }
   /* The tabpanel is a scroll region: an outside ring would be clipped. */
   .help-tab-content:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; }
+  /* The results region is the skip link's target and is programmatically
+     focusable (tabindex="-1"). It spans the page, so an outside ring would be
+     clipped by the viewport; it takes the inset treatment too. */
+  #provider-sections:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; }
   [data-sort]:focus:not(:focus-visible) { outline: none; }
   [data-sort]:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; border-radius: 4px; }
   .sort-ind { font-size: 0.65em; opacity: 0.4; margin-left: 2px; letter-spacing: -0.05em; }
@@ -283,6 +393,12 @@
     min-height: 36px; padding: 2px 4px;
     cursor: pointer; touch-action: manipulation;
   }
+  /* At 320 px the toggle, the name, the C/S/R score group, and the live counts
+     cannot share one line: without wrapping, the count row grew past the
+     viewport (measured 35 px of horizontal page overflow once scores were
+     restored). Wrapping keeps every fact and only grows the header on the
+     phones that need it. */
+  @media (max-width: 639px) { .provider-header { flex-wrap: wrap; row-gap: 2px; } }
   .provider-header:hover { color: var(--color-text-secondary); }
   /* The provider name is a real h2 (document outline); it must not add heading
      margins or a second font size on top of the link's own type classes. */
@@ -453,7 +569,13 @@
   .modal-header-badges .badge-chip { white-space: nowrap; }
   @media (max-width: 639px) {
     .modal-header-row { flex-wrap: wrap; padding-bottom: 0.5rem; gap: 0.5rem; }
-    .modal-header-title { flex: 1 1 100%; }
+    /* The title owns the full first row and the close button is absolutely
+       positioned in the top-right corner (44 px hit box, 4 px inset). Reserve
+       its 48 px plus an 8 px gap so a long name/status line can never run under
+       it; the fixed 320 px measurement in the round-14 report proves the
+       clearance. Desktop is unchanged: .modal-header-right already carries the
+       reservation there. */
+    .modal-header-title { flex: 1 1 100%; padding-right: 56px; overflow: hidden; }
     .modal-header-right { flex-wrap: wrap; margin-left: 0; flex-shrink: 1; align-items: flex-start; gap: 0.5rem; margin-top: 0; }
     .modal-header-badges { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
     .modal-header-badges .badge-chip { margin-top: 0; }
@@ -509,6 +631,12 @@
     display: flex; flex-direction: column; gap: 8px;
     pointer-events: none; max-width: 360px; width: calc(100vw - 32px);
   }
+  /* While the detail modal is open its panel and close button are the top
+     layer. A toast painted above the modal intercepted clicks aimed at the
+     close button (44 x 23 px of it at 1440), so the modal stayed open and the
+     toast was dismissed instead. The sibling selector needs no JS state; the
+     mobile bottom placement is unchanged. */
+  #modal:not(.hidden) ~ #toast-container { z-index: 40; }
   .toast {
     pointer-events: auto; padding: 12px 16px; border-radius: 12px;
     background: var(--color-panel-bg); border: 1px solid var(--color-border-default);
@@ -521,7 +649,6 @@
   .toast-icon.offline { background: color-mix(in srgb, var(--color-notif-offline) 25%, transparent); color: var(--color-notif-offline); }
   .toast-icon.recovered, .toast-icon.recovered_offline, .toast-icon.recovered_degraded, .toast-icon.recovered_tps, .toast-icon.recovered_ttft { background: color-mix(in srgb, var(--color-notif-recovered) 25%, transparent); color: var(--color-notif-recovered); }
   .toast-icon.provider_changed, .toast-icon.model_changed { background: color-mix(in srgb, var(--color-notif-added) 25%, transparent); color: var(--color-notif-added); }
-  .toast-icon.provider_changed.sev-removed, .toast-icon.model_changed.sev-removed { background: color-mix(in srgb, var(--color-notif-removed) 25%, transparent); color: var(--color-notif-removed); }
   .toast-body { flex: 1; min-width: 0; }
   .toast-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .toast-type { font-size: 12px; font-weight: 700; letter-spacing: 0.02em; }
@@ -752,7 +879,18 @@
   .notif-list-icon.degraded, .notif-list-icon.degraded_tps, .notif-list-icon.degraded_ttft { background: color-mix(in srgb, var(--color-notif-degraded) 25%, transparent); color: var(--color-notif-degraded); }
   .notif-list-icon.recovered, .notif-list-icon.recovered_offline, .notif-list-icon.recovered_degraded, .notif-list-icon.recovered_tps, .notif-list-icon.recovered_ttft { background: color-mix(in srgb, var(--color-notif-recovered) 25%, transparent); color: var(--color-notif-recovered); }
   .notif-list-icon.provider_changed, .notif-list-icon.model_changed { background: color-mix(in srgb, var(--color-notif-added) 25%, transparent); color: var(--color-notif-added); }
-  .notif-list-icon.provider_changed.sev-removed, .notif-list-icon.model_changed.sev-removed { background: color-mix(in srgb, var(--color-notif-removed) 25%, transparent); color: var(--color-notif-removed); }
+
+  /* Severity owns the icon colour; the event class owns the glyph and the
+     data hooks. Severity follows the server's display vocabulary, so a
+     recovery into degraded keeps `recovered_offline` (existing hooks do not
+     move) while carrying `sev-degraded`: without this block the icon stayed
+     recovery-green beside its amber chip and body. One rule per severity,
+     after both base surfaces, so equal specificity resolves to the severity. */
+  .toast-icon.sev-offline, .notif-list-icon.sev-offline { background: color-mix(in srgb, var(--color-notif-offline) 25%, transparent); color: var(--color-notif-offline); }
+  .toast-icon.sev-degraded, .notif-list-icon.sev-degraded { background: color-mix(in srgb, var(--color-notif-degraded) 25%, transparent); color: var(--color-notif-degraded); }
+  .toast-icon.sev-recovered, .notif-list-icon.sev-recovered { background: color-mix(in srgb, var(--color-notif-recovered) 25%, transparent); color: var(--color-notif-recovered); }
+  .toast-icon.sev-added, .notif-list-icon.sev-added { background: color-mix(in srgb, var(--color-notif-added) 25%, transparent); color: var(--color-notif-added); }
+  .toast-icon.sev-removed, .notif-list-icon.sev-removed { background: color-mix(in srgb, var(--color-notif-removed) 25%, transparent); color: var(--color-notif-removed); }
 
   /* Dropdown footer */
   .notif-dropdown-footer { padding: 6px 16px; border-top: 1px solid var(--color-border-default); flex-shrink: 0; }
@@ -815,9 +953,17 @@
   .tier-seg {
     display: inline-flex; gap: 0; max-width: 100%;
     border: 1px solid var(--color-border-default); border-radius: 8px; overflow: hidden;
-    overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none;
+    /* The track scrolls rather than wrapping: five tier chips do not fit at
+       320-390 px, and a wrapped track would change the settings row height at
+       every width. A thin, always-painted scrollbar is the affordance that the
+       hidden end of the scale exists; the active chip is also scrolled into
+       view when the picker renders (notifications.js::_renderTierPicker). */
+    overflow-x: auto; scrollbar-width: thin;
+    scrollbar-color: var(--color-scrollbar-thumb) transparent;
   }
-  .tier-seg::-webkit-scrollbar { display: none; }
+  .tier-seg::-webkit-scrollbar { display: block; height: 4px; }
+  .tier-seg::-webkit-scrollbar-track { background: transparent; }
+  .tier-seg::-webkit-scrollbar-thumb { background: var(--color-scrollbar-thumb); border-radius: 4px; }
   .tier-seg-opt {
     padding: 7px 10px; font-size: 11px; font-weight: 500;
     border: none; border-right: 1px solid var(--color-border-default);
@@ -909,6 +1055,11 @@
     border: 1px solid var(--color-border-default);
     border-radius: 12px;
   }
+  /* The bar is inert and invisible until initFilter() wires it, but it still
+     occupies its final box: `hidden` would collapse it (the UA [hidden] rule
+     cannot be overridden) and revealing it later shifted everything below by
+     its full height. visibility keeps the box; inert keeps focus out. */
+  .filter-bar-pending { visibility: hidden; }
   .filter-controls {
     display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   }
@@ -922,7 +1073,7 @@
   .filter-search {
     width: 100%; padding: 5px 8px 5px 28px;
     font-size: 13px; line-height: 1.4;
-    background: var(--color-base);
+    background: var(--color-page);
     border: 1px solid var(--color-border-default);
     border-radius: 8px; color: var(--color-text-primary);
     outline: none; transition: border-color .15s, box-shadow .15s;
@@ -937,7 +1088,7 @@
   #filter-bar button:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 1px; }
   .filter-seg {
     display: inline-flex; gap: 0;
-    background: var(--color-base);
+    background: var(--color-page);
     border: 1px solid var(--color-border-default);
     border-radius: 8px;
     overflow-x: auto; overflow-y: hidden;
@@ -979,7 +1130,7 @@
   .filter-status-opts button {
     display: inline-flex; align-items: center; gap: 6px;
     padding: 5px 12px; font-size: 12px; font-weight: 500;
-    background: var(--color-base); color: var(--color-text-muted);
+    background: var(--color-page); color: var(--color-text-muted);
     border: 1px solid var(--color-border-default); border-radius: 999px;
     cursor: pointer; transition: background .15s, color .15s, border-color .15s;
   }
@@ -1002,7 +1153,7 @@
   .filter-specs-btn {
     display: inline-flex; align-items: center; gap: 4px;
     padding: 5px 10px; font-size: 11px; font-weight: 500;
-    background: var(--color-base); color: var(--color-text-muted);
+    background: var(--color-page); color: var(--color-text-muted);
     border: 1px solid var(--color-border-default); border-radius: 8px;
     cursor: pointer; transition: background .15s, color .15s, border-color .15s;
   }
@@ -1070,7 +1221,11 @@
     .filter-specs-btn { padding: 8px 12px; font-size: 12px; }
     /* Score tabs: larger touch targets */
     .filter-score-tab { padding: 8px 12px; font-size: 12px; min-height: 36px; }
-    /* Segmented controls: horizontal scroll, larger touch targets */
+    /* Segmented controls: wrap at narrow widths. Horizontal scrolling with a
+       hidden scrollbar left the last option half-clipped ("≥1M" read "≥1",
+       ">500B" read ">50") with no affordance; a popover may grow vertically,
+       and every option must be fully visible and focusable. */
+    .filter-seg { flex-wrap: wrap; overflow: visible; }
     .filter-seg button { padding: 8px 12px; font-size: 12px; min-height: 36px; }
     /* Status options: pill chips with adequate touch area */
     .filter-status-opts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 6px; }
@@ -1089,7 +1244,7 @@
   }
 </style>
 </head>
-<body class="bg-base text-text-primary min-h-screen">
+<body class="text-text-primary min-h-screen">
 
 <a href="#provider-sections" class="skip-link">Skip to models</a>
 
@@ -1139,10 +1294,14 @@
 <main class="w-full px-0 sm:px-6 pr-1.5 pb-2 pt-2">
 
   <div class="flex items-center justify-between mb-1">
+    <!-- The card view pills are desktop-only: the compact sparkline already
+         names its current view, and every modal view pill renders at every
+         width (modal.js maps all CHART_VIEWS), so the modal is the phone's
+         view-switching surface. -->
     <div id="chart-view-pills" class="sm-only items-center gap-1.5"></div>
     <div id="provider-toggles" class="sm-only items-center gap-2 text-text-faint"></div>
   </div>
-  <div id="filter-bar" class="filter-bar" role="region" aria-label="Filter models" hidden>
+  <div id="filter-bar" class="filter-bar filter-bar-pending" role="region" aria-label="Filter models" inert aria-hidden="true">
     <div class="filter-controls">
       <div class="filter-search-wrap">
         <svg class="filter-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
@@ -1227,7 +1386,7 @@
     <div id="modal-panel" class="bg-raised rounded-2xl flex flex-col overflow-hidden max-h-[90vh]">
       <div class="modal-header-row">
         <div class="modal-header-title">
-          <h2 id="modal-title" class="text-base font-semibold text-text-primary" aria-live="polite"></h2>
+          <h2 id="modal-title" class="text-lg font-semibold tracking-tight text-text-primary" aria-live="polite"></h2>
         </div>
         <div class="modal-header-right">
           <div id="modal-chk" class="modal-header-chk"></div>

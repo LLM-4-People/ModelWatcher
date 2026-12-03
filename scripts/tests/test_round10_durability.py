@@ -38,27 +38,13 @@ from pathlib import Path
 
 import pytest
 from _config_helpers import loaded_config as _loaded_config  # noqa: F401 - pytest fixture
+from _record_fixture import benchmark_record as _record
 
 from backend import config, db, db_probe, migrations, scheduler, storage
 from backend import state as st
 from backend.metrics import make_cache_entry
 
 DAY = 86400.0
-
-
-def _record(ts, *, test_type="benchmark", request_id=None, available=True):
-    return {
-        "ts_epoch": float(ts),
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
-        "test_type": test_type,
-        "available": available,
-        "success": available,
-        "degraded": False,
-        "ttft_ms": 100.0 if available else None,
-        "tps": 50.0 if available else None,
-        "provider": "Provider",
-        "request_id": request_id or f"r{ts}",
-    }
 
 
 def _empty_read_pool():
@@ -348,6 +334,8 @@ def test_f4_future_schema_must_be_refused_before_any_migration(tmp_path):
 
 
 def test_f5_retention_sync_must_not_clear_a_newer_first_ts(fresh_db, monkeypatch):
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     model = "F5::model"
     now = time.time()
     old = now - 200 * DAY
@@ -644,8 +632,19 @@ def test_restore_tool_dry_run_changes_nothing(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "dry run" in result.stdout
+    assert "one raw read-only header check" in result.stdout
+    assert "never touched by this tool" not in result.stdout
     assert wal.exists() and shm.exists()
     assert main.read_bytes() == before
+
+    # The documented claim matches the one raw read: no SQLite open (which would
+    # replay the pair), no write, no delete -- but not "never opened" either.
+    tool_text = RESTORE_TOOL.read_text()
+    deployment_text = (REPO_ROOT / "docs" / "DEPLOYMENT.md").read_text()
+    for text in (tool_text, deployment_text):
+        assert "one raw read-only header check" in text
+        assert "never deletes or opens the main database file" not in text
+        assert "It never opens or deletes the main file" not in text
 
 
 def test_restore_tool_refuses_a_symlinked_pair(tmp_path):

@@ -18,6 +18,7 @@ tree or a provider network.
 """
 import asyncio
 import copy
+import inspect
 import os
 import time
 from pathlib import Path
@@ -201,6 +202,26 @@ def test_manual_archives_and_explicit_registry_intent_are_never_candidates(monke
     assert sch._due_tests(TEST_HEALTH) == expected
 
 
+def test_candidate_scan_reads_the_registry_once(monkeypatch):
+    """A dormant fleet must not make every loop O(archived x models).
+
+    ``_recheck_candidates`` used to call ``_recheck_eligible`` per archived
+    entry, and that helper finds its entry with a linear registry scan. The
+    candidate pass now decides from the entry it is already holding, so it must
+    never reach ``_registry_entry``.
+    """
+    _configure(monkeypatch)
+    auto, live = "P::auto", "P::live"
+    _wire(monkeypatch, [_registry(auto), _registry(live)], archived={auto: "auto"})
+
+    def _no_lookup(_key):
+        raise AssertionError("candidate scan fell back to a per-key registry search")
+
+    monkeypatch.setattr(sch, "_registry_entry", _no_lookup)
+    assert sch._recheck_candidates() == [auto]
+    assert sch._iter_candidates(TEST_HEALTH, [live]) == [live, auto]
+
+
 def test_recheck_dispatchability_is_health_only_and_respects_reservations(monkeypatch):
     _configure(monkeypatch)
     key, manual = "P::dormant", "P::manual"
@@ -238,6 +259,45 @@ def test_recheck_dispatchability_is_health_only_and_respects_reservations(monkey
     assert sch._dispatch_due([key]) == 1
     assert created == [f"health:{key}"]
     assert st.running_health == {key}
+
+
+def test_dispatch_reads_each_archived_entry_once(monkeypatch):
+    """Health dispatch must not rescan the registry for an archived recheck.
+
+    ``_dispatch_due`` decided each due key through ``_is_dispatchable`` without
+    its entry, and the archived branch fell back to a linear ``_registry_entry``
+    lookup: O(archived x models) every scheduler cycle with rechecks enabled.
+    """
+    _configure(monkeypatch)
+    key = "P::dormant"
+    _wire(
+        monkeypatch,
+        [_registry(key)],
+        archived={key: "auto"},
+        cache={key: make_cache_entry(status="error", last_health_epoch=0)},
+    )
+    monkeypatch.setattr(st.c, "max_concurrent_tests", 4)
+    created = []
+
+    def fake_create_task(coro, name=None):
+        created.append(name)
+        coro.close()
+
+    monkeypatch.setattr(st, "create_task", fake_create_task)
+
+    def _no_lookup(_key):
+        raise AssertionError("dispatch fell back to a per-key registry search")
+
+    monkeypatch.setattr(sch, "_registry_entry", _no_lookup)
+    assert sch._dispatch_due([key]) == 1
+    assert created == [f"health:{key}"]
+
+
+def test_candidate_membership_uses_a_set(monkeypatch):
+    """Excluding a live key from the rechecks must not scan the live list."""
+    source = inspect.getsource(sch._iter_candidates)
+    assert "live_set = set(live)" in source
+    assert "key not in live_set" in source
 
 
 # ── Resurrection: durable first, one broadcast ─────────────────────────────
@@ -284,7 +344,12 @@ def test_successful_recheck_restores_after_the_durable_write(fresh_db, monkeypat
     assert refreshed == [entry]
     assert invalidated == ["metrics", "providers"]
     assert order == ["flush", "broadcast"], "queued result must precede the restore"
-    assert broadcasts == [{"type": "archive", "models": {key: False}}]
+    assert len(broadcasts) == 1
+    message = broadcasts[0]
+    assert message["type"] == "archive"
+    assert message["models"] == {key: False}
+    # Every live event carries the one server clock.
+    assert isinstance(message["_ts_epoch"], (int, float))
 
 
 def test_failed_unarchive_leaves_the_model_archived_and_announces_nothing(fresh_db, monkeypatch):
@@ -365,7 +430,11 @@ def test_run_test_health_success_restores_the_archived_model(fresh_db, monkeypat
     asyncio.run(sch.run_test(key, TEST_HEALTH))
 
     archive_msgs = [m for m in broadcasts if m.get("type") == "archive"]
-    assert archive_msgs == [{"type": "archive", "models": {key: False}}]
+    assert len(archive_msgs) == 1
+    message = archive_msgs[0]
+    assert message["type"] == "archive"
+    assert message["models"] == {key: False}
+    assert isinstance(message["_ts_epoch"], (int, float))
     assert writes == [({key}, False, None)]
     assert key not in st._archived_model_keys
     assert db.load_all_archived() == {}
@@ -549,3 +618,19 @@ def test_a_revive_cannot_announce_before_the_archived_batch_is_delivered(
     assert early is False, "the revive completed before the archived batch was delivered"
     assert restored is True
     assert order == ["batch-start", "batch-delivered", "live"]
+
+
+def test_architecture_names_the_split_eligibility_owner():
+    """The documented predicate must be the one the code dispatches through.
+
+    The eligibility rule split into an entry-taking owner plus a key wrapper so
+    a full candidate scan is O(registry). The architecture page is the public
+    contract for that owner and must not describe the old per-key predicate.
+    """
+    text = " ".join(
+        (Path(__file__).resolve().parents[2] / "docs" / "ARCHITECTURE.md")
+        .read_text(encoding="utf-8").split()
+    )
+    assert "`_recheck_eligible_entry(entry)` is the one eligibility rule" in text
+    assert "registry_entry=entry" in text
+    assert "re-filters a caller's live list" not in text

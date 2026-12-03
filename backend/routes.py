@@ -48,6 +48,19 @@ _client_error_times: dict[str, list[float]] = {}
 _metrics_rebuild_lock = asyncio.Lock()
 _model_info_rebuild_lock = asyncio.Lock()
 _config_cache: dict = {"body": None, "expires": 0.0}  # body = (raw, etag), one pair
+_CONFIG_TTL_SECONDS = 10.0
+
+
+def invalidate_config_cache() -> None:
+    """Mark the /api/config body stale under the publication lock.
+
+    `get_config` compares and publishes under `state.RESPONSE_CACHE_LOCK`, so
+    the invalidation must take the same lock: a bare write could land between
+    the comparison and the publication and be overwritten by the older body
+    for the full TTL.
+    """
+    with st.RESPONSE_CACHE_LOCK:
+        _config_cache["expires"] = 0.0
 # Filtered /api/metrics bodies, keyed by filter shape + cache version:
 # re-serialising on every poll (including 304s) cost ~5 ms.
 _FILTERED_METRICS_MAX = 8
@@ -105,7 +118,7 @@ async def _metrics_generation() -> tuple[int, bool, bool]:
 def _all_provider_names(data: dict) -> set[str]:
     """Providers a full metrics body covers: summaries plus model-key prefixes."""
     names = set(data.get("providers") or ())
-    names.update(st.parse_model_key(k)[0] for k in data if k != "providers")
+    names.update(st.parse_model_key(k)[0] for k in data if k not in st.METRICS_ENVELOPE_KEYS)
     return names
 
 
@@ -223,6 +236,7 @@ def _safe_frontend_file(path_suffix: str, *, required_root=None, suffixes: froze
 _JS_FROM_RE = re.compile(r"""(from\s+)(['"])(\.[^'"]+\.js)\2""")
 _JS_DYNAMIC_RE = re.compile(r"""(import\(\s*)(['"])(\.[^'"]+\.js)\2""")
 _js_rewrite_cache: dict[str, tuple[float, float, bytes]] = {}
+_module_preload_cache: tuple[float, tuple[str, ...]] | None = None
 
 
 def _scan_js_tree() -> float:
@@ -276,6 +290,49 @@ def _rewrite_js_imports(content: bytes, path_suffix: str, js_mtime: float) -> by
     text = _JS_FROM_RE.sub(_replacer, text)
     text = _JS_DYNAMIC_RE.sub(_replacer, text)
     return text.encode("utf-8")
+
+
+def _module_preload_order(js_mtime: float) -> list[str]:
+    """Every statically imported module, dependencies first, entry excluded.
+
+    The page preloads the graph it is about to execute, but the graph has one
+    owner: ``app.js``'s static imports. A hand-written list drifted (it omitted
+    ``filter.js`` and preloaded the entry module itself), so it is derived here
+    from the same ``_JS_FROM_RE`` the server uses to rewrite those imports.
+    Dynamic imports (the lazy modal and chart vendor) are deliberately absent.
+    """
+    global _module_preload_cache
+    if _module_preload_cache is not None and _module_preload_cache[0] == js_mtime:
+        return list(_module_preload_cache[1])
+    order: list[str] = []
+    seen: set[str] = set()
+
+    def visit(suffix: str) -> None:
+        if suffix in seen:
+            return
+        seen.add(suffix)
+        try:
+            text = (st.FRONTEND_DIR / suffix).read_text(encoding="utf-8")
+        except OSError:
+            return
+        parent = suffix.rsplit("/", 1)[0] if "/" in suffix else ""
+        for match in _JS_FROM_RE.finditer(text):
+            stack = parent.split("/") if parent else []
+            for part in match.group(3).split("/"):
+                if part == ".":
+                    continue
+                if part == "..":
+                    if stack:
+                        stack.pop()
+                    continue
+                stack.append(part)
+            visit("/".join(stack))
+        if suffix != "js/app.js":
+            order.append(suffix)
+
+    visit("js/app.js")
+    _module_preload_cache = (js_mtime, tuple(order))
+    return order
 
 
 def serve_js(request: Request, path_suffix: str) -> Response:
@@ -498,21 +555,10 @@ def index(request: Request):
 
     html = _get_prefix_re(r'(srcset=")([^"]+)"').sub(_srcset_replacer, html)
 
-    _MODULE_PRELOAD_ORDER = [
-        "state", "utils",
-        "format", "api",
-        "tooltips", "cache",
-        "chart", "dom",
-        "modal-loader",
-        "prefs", "notifications",
-        "help", "ws",
-        "frame", "theme",
-        "app",
-    ]
     preload_tags = []
-    for m in _MODULE_PRELOAD_ORDER:
-        v = _file_version(f"js/{m}.js", js_mtime)
-        preload_tags.append(f'<link rel="modulepreload" href="{prefix}/js/{m}.js?v={v}">')
+    for suffix in _module_preload_order(js_mtime):
+        v = _file_version(suffix, js_mtime)
+        preload_tags.append(f'<link rel="modulepreload" href="{prefix}/{suffix}?v={v}">')
     preload_block = "\n".join(preload_tags)
     html = html.replace('<script type="module"', preload_block + "\n<script type=\"module\"", 1)
     if nonce:
@@ -687,11 +733,11 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
         skip_models = detail_selected is not None and not detail_selected
         filtered = {}
         for k, v in cached_data.items():
-            if k == "providers":
-                if provider_set:
+            if k in st.METRICS_ENVELOPE_KEYS:
+                if k == "providers" and provider_set:
                     filtered["providers"] = {pn: ps for pn, ps in v.items() if pn in provider_set}
                 else:
-                    filtered["providers"] = v
+                    filtered[k] = v
                 continue
             if skip_models:
                 continue
@@ -734,11 +780,12 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
 def get_config(request: Request):
     """Merged config endpoint - intervals, thresholds, labels, time ranges. ETag-cached (10s TTL)."""
     now = time.monotonic()
-    # One read of the published (raw, etag) pair: a reader may see a newer body
-    # with the previous expiry (it rebuilds harmlessly) but can never pair this
-    # generation's body with another generation's ETag.
-    snap = _config_cache["body"]
-    if snap is None or now >= _config_cache["expires"]:
+    # One locked read of the published pair: no reader can pair one
+    # generation's body with another generation's ETag, and the build below
+    # knows exactly which entry it sampled.
+    with st.RESPONSE_CACHE_LOCK:
+        snap, expires = _config_cache["body"], _config_cache["expires"]
+    if snap is None or now >= expires:
         last_ago = round(now - st.last_run_time) if st.last_run_time else None
         next_in = round(st.next_run_time - now) if st.next_run_time else None
         raw = orjson.dumps({
@@ -762,8 +809,25 @@ def get_config(request: Request):
             "event_labels": st.EVENT_LABELS,
             "metric_labels": st.METRIC_LABELS, "status_labels": st.STATUS_LABELS,
         })
-        snap = _config_cache["body"] = (raw, compute_etag(raw))
-        _config_cache["expires"] = now + 10
+        etag = compute_etag(raw)
+        # Compare-and-set publication. A build that sampled an older
+        # generation, or whose invalidation (`invalidate_config_cache()` from
+        # config.reload_config) landed while it built, must never replace the
+        # entry it did not observe: last-writer-wins handed every later reader
+        # that superseded body for the whole TTL. Losing the race only means
+        # this answer is not cached; the request still gets the config it read.
+        #
+        # A build that sampled the sentinel cannot prove a reload did not land
+        # while it ran, because the second invalidation writes the same 0. Its
+        # publication is therefore left already due (negative TTL): the next
+        # request revalidates instead of trusting an unobservable generation
+        # for the full TTL. A normal build inherits the TTL.
+        ttl = _CONFIG_TTL_SECONDS if expires else -1.0
+        with st.RESPONSE_CACHE_LOCK:
+            if _config_cache["body"] is snap and _config_cache["expires"] == expires:
+                _config_cache["body"] = (raw, etag)
+                _config_cache["expires"] = time.monotonic() + ttl
+        snap = (raw, etag)
     return etag_response(request, body=snap[0], etag=snap[1])
 
 

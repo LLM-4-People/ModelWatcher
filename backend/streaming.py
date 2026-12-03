@@ -217,8 +217,20 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
             piece = normalizer.feed(piece)
 
             # An unterminated event already at the cap cannot be followed by
-            # this piece. Reject before copying it into the buffer.
-            if b"\n\n" not in piece and len(buf) + len(piece) > event_cap:
+            # this piece. The bound admits the two-byte terminator a legal
+            # event of exactly `event_cap` content may still be waiting for:
+            # the first `\n` can sit in the tail and the second can arrive in
+            # this piece, so `len(buf)` is not the content length. A
+            # terminator can also straddle the join (the tail ends with the
+            # first `\n`, this piece starts with the second): that event
+            # drains before the tail is measured, so its bytes must not count
+            # against the pre-copy bound either. The exact cap is applied
+            # below, after assembly, and to the unresolved tail. Rejecting
+            # before the copy keeps one huge chunk near the cap instead of at
+            # the chunk size.
+            joins_terminator = buf.endswith(b"\n") and piece.startswith(b"\n")
+            if (not joins_terminator and b"\n\n" not in piece
+                    and len(buf) + len(piece) > event_cap + 2):
                 raise ProviderProtocolError(f"SSE event exceeds {event_cap} bytes")
 
             buf.extend(piece)
@@ -239,10 +251,13 @@ async def aiter_sse_events(resp, activity_timeout: float = 30, frame_tracker: di
                     yield (ev_name, ev_data)
             if start:
                 del buf[:start]
-            # The unterminated tail is one incomplete event. Reject it at the
-            # cap instead of growing the buffer for the whole testing.timeout
-            # window.
-            if len(buf) > event_cap:
+            # The unterminated tail is one incomplete event. Measure its
+            # content exactly as the assembly check does: a trailing newline
+            # can be the first half of a split terminator, so it is not
+            # content. Reject an over-cap line instead of growing the buffer
+            # for the whole testing.timeout window.
+            tail_content = len(buf) - (1 if buf.endswith(b"\n") else 0)
+            if tail_content > event_cap:
                 raise ProviderProtocolError(f"SSE event exceeds {event_cap} bytes")
 
         # After processing every piece of this transport chunk: if >=2 events
@@ -800,10 +815,12 @@ def extract_completion_tokens(usage_info: dict | None, is_anthropic: bool, max_t
     """Extract and validate completion token count from provider usage info.
 
     Provider-reported completion_tokens are frequently unreliable. Rejects
-    non-object usage, a non-numeric/bool/NaN/inf value, None, <=0, and values
-    exceeding max_tokens * 1.2 (implausible). Returns None for rejected values
-    so callers fall back to tiktoken/chunk count - a sloppy usage field degrades
-    the token estimate, it does not fail the test.
+    non-object usage, a non-numeric/bool/NaN/inf value, a value outside
+    SQLite's integer range (an int of ``10**400`` is not a measurement and
+    ``math.isfinite`` would raise on it), None, <=0, and values exceeding
+    max_tokens * 1.2 (implausible). Returns None for rejected values so callers
+    fall back to tiktoken/chunk count - a sloppy usage field degrades the token
+    estimate, it does not fail the test.
     """
     if max_tokens is None:
         max_tokens = c.benchmark_target_tokens
@@ -817,11 +834,17 @@ def extract_completion_tokens(usage_info: dict | None, is_anthropic: bool, max_t
         log.warning("Ignoring non-numeric %s (%s) - falling back to local token count",
                     field, type(raw).__name__)
         return None
-    if not math.isfinite(raw) or raw <= 0:
+    # ``math.isfinite(10**400)`` raises OverflowError (an int is converted to
+    # float first), which escaped the stream as an internal error and recorded
+    # no row at all - the opposite of this function's "reject and fall back"
+    # contract. ``_finite_number`` rejects an over-range int without converting
+    # it to float; the bool/NaN/inf/negative cases keep the same answer.
+    count = _finite_number(raw, integer=True)
+    if count is None or count <= 0:
         return None
-    if max_tokens > 0 and raw > max_tokens * 1.2:
+    if max_tokens > 0 and count > max_tokens * 1.2:
         return None
-    return int(raw)
+    return count
 
 
 # ── Network RTT ──────────────────────────────────────────────────────────────
@@ -1677,6 +1700,11 @@ class _StreamState:
                 self.thinking_end_time = now
 
 
+def _endpoint_url(base_url: str, endpoint: str) -> str:
+    """Join an API base with its endpoint path through the one URL owner."""
+    return st.join_endpoint(base_url, endpoint)
+
+
 def _build_stream_request(
     provider: dict, prompt: str, test_type: str
 ) -> tuple[str, dict, dict, int, bool, int]:
@@ -1686,7 +1714,7 @@ def _build_stream_request(
     Anthropic uses x-api-key + /messages; OpenAI uses Bearer + /chat/completions.
     Health checks use health_max_tokens and skip thinking params and logprobs.
     """
-    base_url = provider["api_url"].rstrip("/")
+    base_url = provider["api_url"]
     # Defense-in-depth: bare hostnames are invalid but some providers ship
     # them - normalizing to https:// prevents httpx crashes.
     if base_url and "://" not in base_url:
@@ -1733,7 +1761,7 @@ def _build_stream_request(
     if is_anthropic:
         headers["x-api-key"] = api_key
         headers.pop("Authorization", None)
-        url = f"{base_url}/messages"
+        url = _endpoint_url(base_url, "/messages")
         body = {
             "model": model_id,
             "max_tokens": max_tokens,
@@ -1746,7 +1774,7 @@ def _build_stream_request(
                 "budget_tokens": min(max_tokens - 1, c.anthropic_thinking_budget),
             }
     else:
-        url = f"{base_url}/chat/completions"
+        url = _endpoint_url(base_url, "/chat/completions")
         body = {
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],

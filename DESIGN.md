@@ -24,7 +24,7 @@ colors:
   text-muted-dark: "#94a3b8"
   text-faint-light: "#5b6676"
   text-faint-dark: "#93a2b5"
-  signal-red-critical-dark: "#ff6b6b"
+  signal-red-critical-dark: "#ff5c5c"
   border-light: "#cbd5e1"
   border-dark: "#475569"
 typography:
@@ -32,23 +32,23 @@ typography:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
     fontSize: "18px"
     fontWeight: 600
-    lineHeight: 1.4
-    letterSpacing: "-0.01em"
+    lineHeight: 1.56
+    letterSpacing: "-0.025em"
   title:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
     fontSize: "16px"
     fontWeight: 600
-    lineHeight: 1.4
+    lineHeight: 1.5
   body:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
     fontSize: "14px"
     fontWeight: 400
-    lineHeight: 1.5
+    lineHeight: 1.43
   label:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
     fontSize: "10px"
     fontWeight: 500
-    lineHeight: 1.2
+    lineHeight: 1.5
     letterSpacing: "0.05em"
   micro:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
@@ -58,8 +58,8 @@ typography:
   control:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
     fontSize: "13px"
-    fontWeight: 600
-    lineHeight: 1.4
+    fontWeight: 500
+    lineHeight: 1.5
   mono:
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
     fontSize: "12px"
@@ -69,7 +69,7 @@ typography:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
     fontSize: "16px"
     fontWeight: 700
-    lineHeight: 1.3
+    lineHeight: 1.5
     fontFeature: "tabular-nums"
 rounded:
   micro: "4px"
@@ -185,7 +185,7 @@ five hues collapse to two or three; see **The No-Color-Only Rule**.
   Every step is at least 4.5:1 on all four surfaces in its own theme.
 - **Signal green / amber / red** (`#15803d`, `#b45309`, `#b91c1c` light; `#86efac`,
   `#fde68a`, `#fca5a5` dark): online, degraded, offline (the `error` state). Critical
-  severity uses `#991b1b` light and `#ff6b6b` dark, so the worst tier is distinct from
+  severity uses `#991b1b` light and `#ff5c5c` dark, so the worst tier is distinct from
   the bad tier — on navy, severity escalates by heat (brighter, more saturated red),
   because darkening red would drop it under 4.5:1.
 
@@ -214,18 +214,22 @@ Two consumers load the one file:
 - `frontend/input.css` imports it once (`@import "./tokens.css";`) so a Tailwind v4
   build bundles the values, then keeps only the `@theme inline` utility mapping.
 - `frontend/index.html` links it as a stylesheet after `tailwind.min.css`, so runtime
-  values are correct even when the deployed bundle is stale.
+  values are correct even when the deployed bundle is stale. The one token a stale
+  bundle can still inject is the retired `--color-base`; the file declares a
+  runtime alias beside its text tokens that gives that declaration the primary
+  text colour, outside `@theme` so no utility is generated from it.
 
 `scripts/tests/test_design_tokens.py` enforces single ownership, the `:root` → `.dark`
 order, 4.5:1 for every text token pair in both themes, the no-opacity rule, and this
 file's frontmatter palette against `tokens.css` (the frontmatter is documentation, never
 a second owner).
 
-**One bootstrap exception.** `index.html`'s pre-paint block repeats the page field and
-strong text colours (`html` / `html.dark`). A stylesheet cannot be read before it loads,
-and a wrong field colour for one frame is the flash that block exists to prevent. The
-gate pins those literals to the same tokens, so they cannot drift; every other colour is
-declared once, here.
+**Bootstrap exceptions.** `index.html`'s pre-paint block repeats the page field and
+strong text colours (`html` / `html.dark`), and the routes bootstrap paints the bell's
+FOUC state with the accent pair (`--color-accent-600` / `--color-accent-400`). A
+stylesheet cannot be read before it loads, and a wrong field colour for one frame is the
+flash that block exists to prevent. The gate pins those literals to the same tokens, so
+they cannot drift; every other colour is declared once, here.
 
 **One chart exception.** `state.js`'s `CC` seed is a module-load fallback for an
 unstyled canvas. `theme.js` overwrites every field from the `--chart-cc-*` tokens before
@@ -245,25 +249,64 @@ voices in this document; the CSS tokens are `--chart-cc-tps` / `--chart-cc-batch
 as instrumentation because of consistency, not because it is condensed or monospaced.
 
 ### Hierarchy
-- **Headline** (600, 18 px, 1.4): app name and modal model name. Never larger; the
-  data is the hero.
-- **Title** (600, 16 px, 1.4): metric values, provider names, section heads, and the
-  card name. The card name inherits the 16 px title size and takes its 600 weight from
-  the `font-semibold` utility; `.card-open` sets family/size/line-height only, because
-  a `font:` shorthand would reset both the weight and the size.
-- **Body** (400, 14 px, 1.5): descriptions, settings labels, history text.
-- **Label** (500, 10 px, 0.05em, uppercase): metric labels, table headers, day
-  separators. Always paired with a value directly below or beside it.
+- **Headline** (600, 18 px, 1.56, -0.025em): app name and modal model name. Never
+  larger; the data is the hero. Below 640 px the app name drops to 16 px/1.5
+  (`.float-bar h1`) so the action row stays on one line.
+- **Title** (600, 16 px, 1.5): the model card name. It inherits the 16 px title
+  size and takes its 600 weight from the `font-semibold` utility; `.card-open` sets
+  family/size/line-height only, because a `font:` shorthand would reset both the
+  weight and the size.
+- **Section head** (600, 14 px): provider names are uppercase 14 px/600 with a
+  20 px line box (`text-sm font-semibold`); panel titles are 14 px/600/21 px
+  (`.help-header h2`, `.notif-panel-title`). A deliberate step below the card
+  name, so a provider heading never competes with the model it contains.
+- **Body** (400, 14 px, 1.43): the default body role. Shipped dense controls
+  name their own size: the filter search is 13 px/1.4 (14 px/1.4 compact), and
+  settings and help descriptions use the denser Micro role below.
+- **Label** (500, 10 px, 0.05em, uppercase): metric labels. Table headers and
+  day separators are the denser variant (700, 10 px, 0.06em). Always paired with
+  a value directly below or beside it.
 - **Data** (700, 16 px, tabular): every number that can change. Units render one step
   smaller and in the faint color, never at full strength.
-- **Micro** (400, 11 px): audit output, dense table text, secondary chips.
-- **Control** (600, 13 px): buttons, accordion headers, and the four primary controls
-  in a panel. One step above body, so a control always reads as actionable.
-- **Mono** (400, 12 px): model ids and raw audit payloads only. Not a costume for
-  "technical"; it marks machine identifiers.
+- **Micro** (400, 11 px, 1.4): settings descriptions and notification bodies.
+  Help descriptions, audit output, filter chips, and secondary chips keep the
+  11 px size with 1.5 leading (16.5 px); capability chips add the 500 weight.
+- **Control** (500, 13 px, 1.5): settings labels. One step above the dense chips,
+  so a labelled setting reads as the row's subject.
+- **Dense control** (500, 11 px, 1.5): filter spec buttons and tier options; 12 px
+  at compact widths. The operator scans many chips per row, so the control text
+  sits one step under Control rather than at it.
+- **Chart pill** (400, 10 px, 1): chart view and range pills; 11 px/1 at compact
+  widths, where the pill also grows to a 32 px touch target.
+- **Table** (400, 12 px, 1.5): history cells and the model-info grid. The header
+  above a table cell stays at the 10 px Label scale.
+- **Mono** (400, 12 px, 1.5): machine identifiers - model ids and provider request
+  ids. Not a costume for "technical"; audit output is Micro above.
 - **Sort indicator** (0.65 em of its 10 px header, 6.5 px): the asc/desc arrow glyph in
   sortable table headers. It is an icon-sized mark, not body text, so it scales with the
   header instead of joining the type ramp.
+
+### Shipped role scale
+The dense operator scale is deliberate: each surface keeps the size its job needs
+instead of every row claiming the generic Body step. These are the shipped
+triplets; `test_design_tokens.py::test_type_scale_role_surfaces` reads the same
+owners and fails when one drifts.
+
+| Surface | Role | Size / weight / leading | Owner |
+|---|---|---|---|
+| Provider name | Section head | 14 / 600 / 20 uppercase | `.provider-link` on the provider link (or its fallback span), with `text-sm font-semibold`, inside `.provider-heading` |
+| Panel and section titles | Section head | 14 / 600 / 21 | `.help-header h2`, `.notif-panel-title` |
+| Model card name | Title | 16 / 600 / 24 | `.card-open` + `font-semibold` |
+| Modal model name | Headline | 18 / 600 / 28 | `#modal-title` (`text-lg font-semibold`) |
+| Metric value | Data | 16 / 700 / 24 tabular | card and modal metric cells |
+| Settings label | Control | 13 / 500 / 19.5 | `.notif-setting-label` |
+| Settings description | Micro | 11 / 400 / 15.4 | `.notif-setting-desc` |
+| Help description | Micro | 11 / 400 / 16.5 | `.help-item-desc` |
+| Filter and tier options | Dense control | 11 / 500 / 16.5 (12 / 500 / 18 compact) | `.filter-specs-btn`, `.tier-seg-opt` |
+| Chart view and range pills | Chart pill | 10 / 400 / 10 (11 / 400 / 11 compact) | `.chart-view-pill` |
+| History cell | Table | 12 / 400 / 18 | `.hist-table td` |
+| Model-info row | Table | 12 / 400 / 18 | `.kv-grid` |
+| Model id line | Mono | 12 / 400 / 18 | `text-xs font-mono` on the id line |
 
 ### Named Rules
 **The Unit Always Shows Rule.** A bare number is a bug. `45.2` is not TPS; `45.2 t/s`
@@ -276,15 +319,19 @@ figures, so updates never shift layout.
 
 A sticky header and footer frame a scrolling field of provider sections. Cards flow in
 a `repeat(auto-fill, minmax(340px, 1fr))` grid with a 10 px gap; below the compact
-breakpoint (`--bp-sm`, 640 px) the grid collapses to one column and secondary chrome
-(column toggle, score badges under 420 px) drops away rather than shrinking. Provider
-sections are separated by a 3 px inset accent rail, not by boxes inside boxes.
+breakpoint (`--bp-sm`, 640 px) the grid collapses to one column. Secondary chrome
+adapts rather than shrinking: the history table's column toggle gives way to the
+mobile accordion, while composite C/S/R scores stay visible at every width and wrap
+inside the card. Provider sections are separated by a 3 px inset accent rail, not by
+boxes inside boxes.
 
 The compact breakpoint (`--bp-sm`) and the date popover's width (`--date-popover-w`,
 268 px) are declared once, in `index.html`'s inline `:root`. Media queries cannot read a
 custom property, so the declaration is the record and a contract test enforces that
-every `@media` width and every JavaScript consumer agrees with it; a second literal
-owner is a defect.
+every layout `@media` width in `index.html` and `input.css`, and every JavaScript
+consumer, agrees with it; the card
+container queries (343/420 px) and the two component widths (420/480 px) are named,
+test-pinned exceptions, and a second owner of a layout breakpoint is a defect.
 
 Both anchored overlays share one placement rule. The panel keeps an 8 px viewport
 margin; the date picker may flip above its trigger when the measured panel does not fit
@@ -299,9 +346,12 @@ notch, a rounded corner, or the home indicator never covers a control or the las
 of a table.
 
 The detail dialog is capped at 896 px and 300 px chart height, with an eight-column
-metric grid on desktop, four at `sm`, two on phones. Spacing follows a 2/4/8/10/12/24
-rhythm: hairline separations, compact intra-group gaps, and 24 px between sections.
-More space above a heading than below it, always.
+metric grid on desktop, four at `sm`, two on phones. Layout spacing is a compact 2 px
+base: 4/6/8 px intra-group steps, 10 px between cards, 8 px between tiles, and 24 px between sections,
+with a single 56 px block for the filter empty state and the modal header's
+close-button clearance. Values outside that set are control geometry (1/3/5/7/9 px
+hairlines and icon insets), not layout rhythm. More space above a heading than below
+it, always.
 
 ## Elevation & Depth
 
@@ -316,8 +366,14 @@ ring; those are the only glows in the system, and each one maps to a real condit
   model card and static panel.
 - **Card hover** (`0 8px 30px rgba(0,0,0,.12)`): pointer hover only, with a 150 ms
   ease-out.
-- **Panel** (`0 20px 60px rgba(0,0,0,.15)` light, `rgba(6,10,22,.55)` dark): dialogs,
-  popovers, the notification sheet.
+- **Floating panel** (`0 16px 48px var(--color-panel-shadow)`): the notification
+  sheet and the date-range popover.
+- **Transient overlay** (`0 8px 24px var(--color-panel-shadow)`): toasts and tooltips.
+- **Help drawer** (`-8px 0 32px var(--color-panel-shadow)`): the side panel;
+  below 640 px the same panel becomes a bottom sheet with `0 -8px 32px`, the
+  upward mirror of the same elevation.
+- **Modal**: no shadow; the opaque dialog separates from the page through the
+  `--color-overlay-bg` backdrop, so it does not need a second elevation cue.
 
 ### Named Rules
 **The Earned Glow Rule.** A glow means something is happening: online, degraded,
@@ -328,10 +384,11 @@ error, archived, or testing. If the state is not live, the surface is flat.
 Corners are soft but not playful: 4 px for inline marks, 6 px for chips, 8 px for
 controls and inputs, 12 px for cards and tiles, 16 px for dialogs, 24 px for the mobile
 sheet's top corners, fully round for status dots, toggles, and the notification badge.
-Focus-ring corners follow the control's own radius: rectangular controls — cards,
-chart-view buttons, and the history table's sort and day buttons — use `rounded.micro`
-(4 px), while round controls keep theirs. No radius outside the scale (the retired
-3 px ring) is allowed. UI chrome, inputs, and chips use 1 px hairlines at low opacity;
+Focus-ring corners follow the control's own radius: rectangular controls —
+chart-view buttons and the history table's sort and day buttons — use `rounded.micro`
+(4 px), the card shell follows the card's 12 px radius (only its no-`:has()` button
+fallback uses the 4 px corner), and round controls keep theirs. No radius outside
+the scale (the retired 3 px ring) is allowed. UI chrome, inputs, and chips use 1 px hairlines at low opacity;
 cards carry no border. The only thicker line is the 3 px provider rail. No clipping
 paths, no skewed panels, no nested card stacks.
 
@@ -343,20 +400,30 @@ paths, no skewed panels, no nested card stacks.
   carried by the status glow (and the testing ring), never by a border: on a full page
   of cards a frame around each one would read as a grid of boxes and out-shout the glow
   that is the actual state signal.
-- **Structure:** name + model id + optional capability badges on top; four metric
-  tiles (TTFT, TPS, P99 ITL, Uptime) in a fixed four-column row; 144 px chart.
+- **Structure:** a reserved heading slot (name + model id + optional metadata and up
+  to two badge rows), a reserved score line (the C/S/R group and its `Since …` line),
+  four metric tiles (TTFT, TPS, P99 ITL, Uptime) in one equal-height row while a track
+  fits the longest label and two equal rows below 344 px of card content width, then
+  a 144 px chart.
 - **States:** online/degraded/error/archived glows, testing ring, hover lift, keyboard
   focus ring. A failed benchmark shows em dashes, never stale values.
-- **Rule:** tiles never reflow. Missing values keep the tile height and show `—`.
+- **Rule:** tiles never reflow. Missing values keep the tile height and show `—`. The
+  heading, score, value, and tier-meter lines are reserved by `.card-head`,
+  `.card-scores`, and `.card-stats` (the `--card-*` heights in `:root`), so a model
+  without metadata/scores, or with a longer value, cannot move its measures above or
+  below its neighbours' at any viewport or zoom. The tile grid owns equal tracks
+  (`grid-auto-rows: 1fr`) and switches to two columns by a container query, never by a
+  viewport guess.
 - **Tier cue:** a five-step meter beside the value (filled steps = tier index). The
   tier word lives in the modal tile's accessible name and in the card description. The
   modal's tiles are focusable and show the tier-scale tooltip on focus; the card's tiles
   are not, because the model-name button is the card's single keyboard stop and carries
   the same four readings (label, value, unit, tier) in its description. The card tile
   row is therefore `aria-hidden`: a readout is announced once, from the description.
-  An archived card is the exception: its description names the archive state (manual or
-  automatic) and whether rows exist, never a retired metric, because the four values on
-  screen are retained history rather than current facts.
+  An archived card is the exception: its four tiles show em dashes and its description
+  names the archive state (manual or automatic) and whether rows exist, never a retired
+  metric. Retained measurements are inspected in the modal and history table, not on
+  the card, so a retired reading cannot be mistaken for a current one.
 
 ### Loading, empty, and failed states
 The registry region has one load state, owned where the fetch result is known, and the
@@ -379,8 +446,11 @@ describe the same registry two ways.
   `--color-text-muted` (6.39:1 light / 6.65:1 dark on the raised bar), adds a 1 px
   dashed outline, and is announced with `aria-disabled="true"`; it is never faded
   with `opacity`.
-- **Status:** degraded and offline badges replace score badges but never hide
-  capability badges; the card must still say what the model can do.
+- **Status:** degraded and offline badges replace score badges, and capabilities stay
+  in the name button's description even when a narrow card hides the secondary
+  capability chip. The archive word wins over a stale local status, so the heading
+  never stacks a status, capability, and archive chip; two rows is the slot's design
+  maximum and the card must still say what the model can do.
 
 ### Buttons and controls
 - **Shape:** 6–8 px radius, 8×14 px padding, 12–13 px semibold text.
@@ -391,7 +461,11 @@ describe the same registry two ways.
   themes and on every control including icon buttons. Segmented controls inset the
   ring (`outline-offset: -2px`) because their track scrolls and would clip an
   outside ring; the ring clears 3:1 on the chip surface and on every selected
-  tier tint in both themes.
+  tier tint in both themes. A card's name button sits inside the card's
+  `overflow:hidden` shell, so the **card shell** owns the inset ring
+  (`[data-model-key]:has(.card-open:focus-visible)`, `outline-offset: -2px`) and the
+  button keeps only a no-`:has()` inset fallback; an outside ring on the button
+  painted an L/underline on the two edges that coincide with the card border.
 - **Mobile:** minimum 32 px height for pills, tabs, toggles, and load-more; 38 px
   calendar days; header icon buttons 36 px.
 
@@ -408,7 +482,7 @@ describe the same registry two ways.
   rail, and a per-status count (`●n`, `▲n`) whose accessible name reads the count and
   the state (`"<n> online"`), with an `<n> archived` label whenever the provider has
   archived models (`"<n> archived"` when it has no live count). An archived provider
-  dims its header with `--color-text-faint` (5.56:1 light / 6.21:1 dark) and brightens
+  dims its header with `--color-text-faint` (5.56:1 light / 7.19:1 dark) and brightens
   to secondary on hover — never with `opacity`.
 - **Footer:** sticky, translucent page-color strip with backdrop blur and a 1 px top
   border carrying only the `© <app> — MIT License` line; the schedule lives in the
@@ -437,11 +511,16 @@ accessibility tree, not only in pixels.
   Escape, outside click), and focus returns to the popover's trigger only after the
   panel is interactive again. A dialog underneath therefore never keeps a Tab stop or a
   screen-reader stop while a higher one owns the interaction.
-- **Focus returns to the first opener.** The detail dialog remembers the control that
-  opened it for the dialog's whole lifetime. A toast can paint above it and open another
-  model without closing it; recapturing there would make close try to focus a control
-  inside the hidden dialog, so the original card button (or, if it was filtered away,
-  the results landmark) receives focus.
+- **Focus returns to the first opener.** The detail dialog remembers the focused control
+  that opened it for the dialog's whole lifetime. Opening another model without closing
+  the dialog (for example from a notification action) must not recapture it; recapturing
+  there would make close try to focus a control inside the hidden dialog. A keyboard
+  activation therefore returns to the card button, while a pointer click on the card
+  body has no focused opener and returns to the results landmark
+  (`#provider-sections`), which is programmatically focusable and never hidden behind
+  the dialog. While the dialog is open, the toast layer sits below it
+  (`#modal:not(.hidden) ~ #toast-container`, z-index 40 under 50), so a toast can never
+  cover the close button or swallow the click aimed at it.
 - **Only real controls are controls.** A clean health-history row has nothing to reveal,
   so its mobile accordion row is a plain element: no button semantics, no `tabindex`, no
   `aria-expanded`, no focus key. A row with detail is a real `<button>` with

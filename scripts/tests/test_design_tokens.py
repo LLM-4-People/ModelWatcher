@@ -9,6 +9,8 @@ rule that text is never dimmed with `opacity`.
 """
 from __future__ import annotations
 
+import json
+import math
 import re
 from pathlib import Path
 
@@ -28,7 +30,7 @@ PROPERTY_RE = re.compile(r"([\w-]+)\s*:\s*([^;]+);")
 TOKEN_DECL_RE = re.compile(r"--(?:color|chart)-[\w-]+\s*:")
 
 AA_NORMAL = 4.5
-SURFACES = ("base", "raised", "overlay", "panel-bg")
+SURFACES = ("page", "raised", "overlay", "panel-bg")
 
 # Token -> surfaces it paints text on. Every pair must reach AA_NORMAL: all of
 # these tokens style 10-16 px text somewhere in the UI (labels, values, badges,
@@ -56,13 +58,13 @@ TEXT_TOKEN_SURFACES: dict[str, tuple[str, ...]] = {
     "--color-notif-added": SURFACES,
     "--color-notif-removed": SURFACES,
     # Chart text is painted by canvas on the card/panel surface, never on overlay.
-    "--color-chart-tick": ("base", "raised", "panel-bg"),
-    "--color-chart-legend": ("base", "raised", "panel-bg"),
-    "--chart-label-cc-tps": ("base", "raised", "panel-bg"),
-    "--chart-label-cc-ttft": ("base", "raised", "panel-bg"),
-    "--chart-label-cc-uptime": ("base", "raised", "panel-bg"),
-    "--chart-label-cc-tails": ("base", "raised", "panel-bg"),
-    "--chart-label-cc-batching": ("base", "raised", "panel-bg"),
+    "--color-chart-tick": ("page", "raised", "panel-bg"),
+    "--color-chart-legend": ("page", "raised", "panel-bg"),
+    "--chart-label-cc-tps": ("page", "raised", "panel-bg"),
+    "--chart-label-cc-ttft": ("page", "raised", "panel-bg"),
+    "--chart-label-cc-uptime": ("page", "raised", "panel-bg"),
+    "--chart-label-cc-tails": ("page", "raised", "panel-bg"),
+    "--chart-label-cc-batching": ("page", "raised", "panel-bg"),
     "--color-chart-tooltip-title": ("chart-tooltip-bg",),
     "--color-chart-tooltip-item": ("chart-tooltip-bg",),
     "--color-chart-tooltip-info": ("chart-tooltip-bg",),
@@ -121,10 +123,10 @@ FRONTMATTER_COLOUR_TOKENS: dict[str, tuple[str, str]] = {
     "signal-red": ("--color-status-error", "light"),
     "signal-red-critical": ("--color-tier-danger-dark", "light"),
     "signal-red-critical-dark": ("--color-tier-danger-dark", "dark"),
-    "field-navy": ("--color-base", "dark"),
+    "field-navy": ("--color-page", "dark"),
     "raised-navy": ("--color-raised", "dark"),
     "overlay-navy": ("--color-overlay", "dark"),
-    "paper": ("--color-base", "light"),
+    "paper": ("--color-page", "light"),
     "raised-paper": ("--color-raised", "light"),
     "overlay-paper": ("--color-overlay", "light"),
     "text-strong-light": ("--color-text-primary", "light"),
@@ -1143,9 +1145,11 @@ def test_fouc_paint_and_theme_colour_match_the_token_owner() -> None:
     """The pre-paint literals are copies; they must equal tokens.css values.
 
     `index.html` paints the page background/text before tokens.css and JS load,
-    and the routes bootstrap updates `<meta name="theme-color">` for the active
-    theme. Those values cannot reference CSS variables at parse time, so they
-    are gated here instead of drifting silently from the token owner.
+    and the routes bootstrap paints the bell's FOUC state and updates
+    `<meta name="theme-color">` for the active theme. The static meta is the
+    pre-bootstrap copy of the dark surface. Those values cannot reference CSS
+    variables at parse time, so they are gated here instead of drifting
+    silently from the token owner.
     """
     light, dark = _theme_tokens()
     html = INDEX_PATH.read_text(encoding="utf-8")
@@ -1159,10 +1163,22 @@ def test_fouc_paint_and_theme_colour_match_the_token_owner() -> None:
     )
     assert expected_light in html, "index.html pre-paint light values drifted from tokens.css"
     assert expected_dark in html, "index.html pre-paint dark values drifted from tokens.css"
+    assert (
+        f'<meta name="theme-color" content="{dark["--color-surface-900"]}">'
+        in html
+    ), "index.html pre-bootstrap theme-color drifted from tokens.css"
 
     routes = (ROOT / "backend" / "routes.py").read_text(encoding="utf-8")
     theme_color = f'd?"{dark["--color-surface-900"]}":"{light["--color-surface-50"]}"'
     assert theme_color in routes, "routes bootstrap theme-color drifted from tokens.css"
+    assert (
+        "html.bell-fouc-on #notify-btn,html.bell-fouc-active #notify-btn"
+        f"{{color:{light['--color-accent-600']}}}"
+    ) in routes, "routes bell FOUC light colour drifted from tokens.css"
+    assert (
+        "html.dark.bell-fouc-on #notify-btn,html.dark.bell-fouc-active #notify-btn"
+        f"{{color:{dark['--color-accent-400']}}}"
+    ) in routes, "routes bell FOUC dark colour drifted from tokens.css"
 
 
 # ── Painted-pair table ──────────────────────────────────────────────────────
@@ -1181,7 +1197,7 @@ PAINTED_PAIRS: tuple[tuple[str, str, str, int | None, str, float], ...] = (
     ("41 default provider chip", "--color-text-primary", "--color-accent-500", 20, "raised", AA_NORMAL),
     ("41 default provider chip on panel", "--color-text-primary", "--color-accent-500", 20, "panel-bg", AA_NORMAL),
     # 44: the offline banner.
-    ("44 offline banner", "--color-text-primary", "--color-danger-700", 20, "base", AA_NORMAL),
+    ("44 offline banner", "--color-text-primary", "--color-danger-700", 20, "page", AA_NORMAL),
 )
 
 
@@ -1602,6 +1618,43 @@ def test_no_infinite_animation_dims_foreground_text() -> None:
 
 # ── A6-09: the switch paints one 3:1 pair in both themes ────────────────────
 
+def test_theme_independent_tokens_have_one_declaration() -> None:
+    """A dark copy of a theme-independent token is a second owner.
+
+    The meter track and the toggle pair are identical in both themes by
+    design; declaring them again under `.dark` let a mutated dark copy drift
+    while every merged-token contrast test still passed.
+    """
+    tokens = TOKENS_PATH.read_text(encoding="utf-8")
+    html = INDEX_PATH.read_text(encoding="utf-8")
+    input_css = (ROOT / "frontend" / "input.css").read_text(encoding="utf-8")
+    for token in (
+        "--color-meter-track",
+        "--color-toggle-track",
+        "--color-toggle-on",
+    ):
+        declaration = f"{token}:"
+        assert tokens.count(declaration) == 1, f"{token} has a second owner"
+        assert declaration not in html and declaration not in input_css
+
+
+def test_design_gallery_typography_metadata_matches_the_roles() -> None:
+    """Gallery metadata must not restate the retired type hierarchy."""
+    data = json.loads(
+        (ROOT / ".impeccable" / "design.json").read_text(encoding="utf-8"))
+    meta = data["extensions"]["typographyMeta"]
+    title = meta["title"]["purpose"]
+    assert "16 px" in title and "Card model name" in title
+    assert "Card and modal" not in title, (
+        "the modal name is Headline (18 px), not Title (16 px)"
+    )
+    headline = meta["headline"]["purpose"]
+    assert "modal model name" in headline and "18px" in headline
+    body = meta["body"]["purpose"].lower()
+    assert "settings labels" not in body and "history" not in body
+    assert "10px" in meta["label"]["purpose"]
+
+
 def test_toggle_states_clear_three_to_one_in_both_themes() -> None:
     light, dark = _theme_tokens()
     for token in ("--color-toggle-track", "--color-toggle-on"):
@@ -1859,3 +1912,388 @@ def test_no_raw_hex_palette_outside_the_documented_seed() -> None:
             text = allowed.sub("", text)
         offenders += [f"{path.name}: {m}" for m in re.findall(r"#[0-9a-fA-F]{6}\b", text)]
     assert not offenders, "a raw colour literal leaked back into JS: " + ", ".join(offenders)
+
+
+def test_the_retired_base_colour_survives_only_as_a_stale_bundle_guard() -> None:
+    """A pre-rename bundle still paints `.text-base` with `--color-base`.
+
+    The token was retired with the collision fix, so without an alias that
+    stale rule resolves to the bundle's own page colour and every metric value
+    disappears (measured 1.05:1 light, 1.10:1 dark). The guard must stay
+    outside `@theme` so no colour utility is generated, resolve to a text token
+    in both scopes, and remain the only consumer spelling in the tree.
+    """
+    tokens = TOKENS_PATH.read_text(encoding="utf-8")
+    input_css = INPUT_PATH.read_text(encoding="utf-8")
+    assert "--color-base" not in input_css, (
+        "the retired token must not be mapped into @theme; that regenerates the "
+        "`.text-base` colour utility the rename removed"
+    )
+    light_tokens, dark_tokens = _theme_tokens()
+    assert light_tokens.get("--color-base") == "var(--color-text-primary)", (
+        "the light stale-bundle guard must resolve --color-base to the primary text colour"
+    )
+    assert dark_tokens.get("--color-base") == "var(--color-text-primary)", (
+        "the dark stale-bundle guard must repeat the alias: the stale bundle's own "
+        "`.dark` declaration would otherwise win over this file's `:root`"
+    )
+    assert len(re.findall(r"--color-base\s*:", tokens)) == 2, (
+        "the retired token may be declared exactly once per theme, as the guard"
+    )
+    for path in (INDEX_PATH, *sorted(JS_DIR.glob("*.js"))):
+        assert "--color-base" not in path.read_text(encoding="utf-8"), (
+            f"{path.name} still consumes the retired token; nothing may paint with it"
+        )
+
+
+# ── Round 14: meter contrast, tier separation, specimen and role scale ──────
+
+def _rule_body(css: str, selector: str, media: str | None = None,
+               required: str | None = None) -> str:
+    """The first declaration body whose selector list contains ``selector``.
+
+    ``media`` selects a grouping at-rule by substring (``max-width: 639px``);
+    ``None`` means the ungrouped base rule. Selector lists are split on commas
+    so ``.help-header h2, .notif-panel-title`` answers for either member.
+    """
+    for context, prelude, body in _style_rules(css):
+        names = [name.strip() for name in prelude.split(",")]
+        if selector not in names:
+            continue
+        joined = " ".join(context)
+        if media is None and joined:
+            continue
+        if media is not None and media not in joined:
+            continue
+        if required is not None and not re.search(rf"(?<![\w-]){required}\s*:", body):
+            continue
+        return body
+    raise AssertionError(f"no `{selector}` rule" + (f" in @media {media}" if media else ""))
+
+
+def test_tier_meter_track_reaches_three_to_one() -> None:
+    """The unfilled meter step is a 1.4.11 graphic, not a decorative hairline.
+
+    Pre-fix it used ``--color-border-default``: 1.26:1 on raised in both themes,
+    so four of the five severity steps disappeared against the card and the
+    scale read as one filled bar.
+    """
+    light, dark = _theme_tokens()
+    rows = []
+    for theme, tokens in (("light", light), ("dark", dark)):
+        track = tokens.get("--color-meter-track")
+        assert track, f"{theme}: --color-meter-track is not declared"
+        raised = _parse_hex(_surface_value(tokens, "raised"))
+        painted = _composite(tokens, "--color-meter-track", "raised")
+        ratio = _rgb_contrast(painted, raised)
+        rows.append(f"{theme:5s} | {track} on raised | {ratio:.2f}:1")
+        assert ratio >= 3.0, (
+            f"{theme} meter track is {ratio:.2f}:1 on raised; WCAG 1.4.11 needs 3:1"
+        )
+    rule = _rule_body(INDEX_PATH.read_text(), ".tier-meter i")
+    assert "background: var(--color-meter-track)" in rule, (
+        "the unfilled meter step must paint the 3:1 track token, not a border hairline"
+    )
+    print("\nTier meter track contrast\n" + "\n".join(rows))
+
+
+def test_design_gallery_metric_tile_contrast() -> None:
+    """The gallery specimen is documentation, but it must be readable.
+
+    ``.impeccable/design.json`` shipped a dark tile with light-theme text:
+    #0f172a on #141c2b measured 1.05:1. No shipped surface uses these classes;
+    the specimen is corrected here and gated so a future edit cannot reintroduce
+    an unreadable example.
+    """
+    gallery = ROOT / ".impeccable" / "design.json"
+    data = json.loads(gallery.read_text(encoding="utf-8"))
+    component = next(c for c in data["components"] if c.get("name") == "Metric tile")
+    css = component["css"]
+
+    def colour(selector: str, prop: str) -> str:
+        body = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", css)
+        assert body, f"specimen has no {selector} rule"
+        value = re.search(rf"{prop}\s*:\s*(#[0-9a-fA-F]{{6}})", body.group(1))
+        assert value, f"{selector} has no literal {prop}"
+        return value.group(1)
+
+    background = colour(".ds-tile", "background")
+    pairs = {
+        ".ds-tile-label": colour(".ds-tile-label", "color"),
+        ".ds-tile-value": colour(".ds-tile-value", "color"),
+        ".ds-unit": colour(".ds-unit", "color"),
+    }
+    failures = []
+    for selector, fg in pairs.items():
+        ratio = contrast_ratio(fg, background)
+        if ratio < AA_NORMAL:
+            failures.append(f"{selector}: {fg} on {background} = {ratio:.2f}:1")
+    assert not failures, (
+        "the design gallery's metric tile is unreadable (4.5:1 needed):\n"
+        + "\n".join(failures)
+    )
+
+
+# ── CIEDE2000 (Sharma et al. 2005), for perceptual separation ───────────────
+
+def _srgb_to_lab(value: str) -> tuple[float, float, float]:
+    r, g, b = (channel / 255 for channel in _parse_hex(value))
+
+    def linear(channel: float) -> float:
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (linear(channel) for channel in (r, g, b))
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+
+    def pivot(t: float) -> float:
+        return t ** (1 / 3) if t > 216 / 24389 else (841 / 108) * t + 4 / 29
+
+    fx, fy, fz = pivot(x), pivot(y), pivot(z)
+    return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
+
+
+def ciede2000(first: str, second: str) -> float:
+    l1, a1, b1 = _srgb_to_lab(first)
+    l2, a2, b2 = _srgb_to_lab(second)
+    c1, c2 = math.hypot(a1, b1), math.hypot(a2, b2)
+    c_bar = (c1 + c2) / 2
+    g = 0.5 * (1 - math.sqrt(c_bar**7 / (c_bar**7 + 25**7)))
+    a1p, a2p = (1 + g) * a1, (1 + g) * a2
+    c1p, c2p = math.hypot(a1p, b1), math.hypot(a2p, b2)
+
+    def hue(a: float, b: float) -> float:
+        return math.degrees(math.atan2(b, a)) % 360 if (a or b) else 0.0
+
+    h1p, h2p = hue(a1p, b1), hue(a2p, b2)
+    dlp = l2 - l1
+    dcp = c2p - c1p
+    if c1p * c2p == 0:
+        dhp = 0.0
+    elif abs(h2p - h1p) <= 180:
+        dhp = h2p - h1p
+    elif h2p > h1p:
+        dhp = h2p - h1p - 360
+    else:
+        dhp = h2p - h1p + 360
+    dhp = 2 * math.sqrt(c1p * c2p) * math.sin(math.radians(dhp / 2))
+    lbarp, cbarp = (l1 + l2) / 2, (c1p + c2p) / 2
+    if c1p * c2p == 0:
+        hbarp = h1p + h2p
+    elif abs(h1p - h2p) <= 180:
+        hbarp = (h1p + h2p) / 2
+    elif h1p + h2p < 360:
+        hbarp = (h1p + h2p + 360) / 2
+    else:
+        hbarp = (h1p + h2p - 360) / 2
+    t = (1
+         - 0.17 * math.cos(math.radians(hbarp - 30))
+         + 0.24 * math.cos(math.radians(2 * hbarp))
+         + 0.32 * math.cos(math.radians(3 * hbarp + 6))
+         - 0.20 * math.cos(math.radians(4 * hbarp - 63)))
+    dtheta = 30 * math.exp(-(((hbarp - 275) / 25) ** 2))
+    rc = 2 * math.sqrt(cbarp**7 / (cbarp**7 + 25**7))
+    sl = 1 + 0.015 * (lbarp - 50) ** 2 / math.sqrt(20 + (lbarp - 50) ** 2)
+    sc, sh = 1 + 0.045 * cbarp, 1 + 0.015 * cbarp * t
+    rt = -math.sin(math.radians(2 * dtheta)) * rc
+    return math.sqrt(
+        (dlp / sl) ** 2 + (dcp / sc) ** 2 + (dhp / sh) ** 2
+        + rt * (dcp / sc) * (dhp / sh)
+    )
+
+
+def test_dark_tier_bad_and_critical_are_perceptually_distinct() -> None:
+    """Bad and Critical must differ by more than position in dark mode.
+
+    Pre-fix ``--color-tier-danger`` #f87171 and ``--color-tier-danger-dark``
+    #ff6b6b measured ΔE00 1.64 with this suite's CIEDE2000 implementation. At 11 px the two tier words were effectively
+    the same colour, so the fifth step existed only as a position in a row.
+    """
+    _light, dark = _theme_tokens()
+    bad = dark["--color-tier-danger"]
+    critical = dark["--color-tier-danger-dark"]
+    delta = ciede2000(bad, critical)
+    # The shipped pair measures 4.36; the floor below it still catches a
+    # change that would undo the round-14 separation (the pre-fix pair was
+    # 1.64), while leaving room for the implementation's float noise.
+    assert delta >= 4.3, (
+        f"dark Bad {bad} and Critical {critical} are only ΔE00 {delta:.2f} apart"
+    )
+    # The non-colour cues stay: the five-step meter, the Critical underline,
+    # and the tier word are owned elsewhere (test_tier_severity_has_a_non_color_cue).
+    print(f"\nDark tier separation: {bad} vs {critical} = ΔE00 {delta:.2f}")
+
+
+def test_chart_seed_is_the_dark_token_palette() -> None:
+    """The pre-theme CC seed must not drift from the token owner.
+
+    ``CC`` exists for a canvas painted before ``theme.js`` reads the CSS
+    variables. Documenting it as a fallback is not enough: the exemption in
+    the literal scan would let the eight seed colours drift from
+    ``tokens.css`` silently. Pin the copy to the dark palette so the one-owner
+    rule has a failing gate.
+    """
+    _light, dark = _theme_tokens()
+    source = (ROOT / "frontend" / "js" / "state.js").read_text(encoding="utf-8")
+    line = next(
+        row for row in source.splitlines()
+        if row.startswith("export const CC = {")
+    )
+    seed = dict(re.findall(r"(\w+): '(#[0-9a-fA-F]{6})'", line))
+    assert len(seed) == 8, f"the CC seed changed shape: {seed}"
+    for field, value in seed.items():
+        token = f"--chart-cc-{field}"
+        assert token in dark, f"CC field {field} has no {token} token"
+        assert value.lower() == dark[token].lower(), (
+            f"CC.{field} is {value} but {token} is {dark[token]}")
+
+
+
+# Tailwind v4's documented default type utilities used by the shipped markup.
+# These are framework values, not app tokens; the app reuses the utilities and
+# the table below pins which surface reads which one.
+_TW_TEXT = {
+    "text-sm": (14, 20),
+    "text-xs": (12, 18),
+    "text-base": (16, 24),
+    "text-lg": (18, 28),
+}
+_TW_WEIGHT = {"font-semibold": 600, "font-medium": 500, "font-bold": 700}
+
+
+def _type_triplet(body: str, default_size: int | None = None) -> tuple[float, int, float]:
+    declarations = {name: value.strip() for name, value in PROPERTY_RE.findall(body)}
+    if "font-size" in declarations:
+        raw = declarations["font-size"]
+        assert raw.endswith("px"), f"expected px size, got {raw!r}"
+        size = float(raw[:-2])
+    else:
+        assert default_size is not None, "no font-size and no inherited size supplied"
+        size = float(default_size)
+    weight = int(declarations.get("font-weight", "400"))
+    leading = declarations.get("line-height", "1.5")
+    line_height = size * float(leading) if not leading.endswith("px") else float(leading[:-2])
+    return size, weight, line_height
+
+
+def _surface_triplet(selector: str, media: str | None = None) -> tuple[float, int, float]:
+    # `.tier-seg-opt` and `.filter-specs-btn` also appear in the shared
+    # touch-action list, so select the rule that actually declares the type.
+    # A compact rule usually overrides only the size, so merge base + override
+    # the way the cascade does rather than inventing the inherited weight.
+    css = INDEX_PATH.read_text()
+    bodies = []
+    if media is not None:
+        bodies.append(_rule_body(css, selector, None, "font-size"))
+    bodies.append(_rule_body(css, selector, media, "font-size"))
+    return _type_triplet(";".join(bodies))
+
+
+def test_type_scale_role_surfaces() -> None:
+    """The shipped dense role scale is documented, not accidental.
+
+    Pre-fix DESIGN.md called settings descriptions Body (14/400) and controls
+    600/13; the shipped surfaces are 11/400 and 11-13/500. Each surface below
+    is read from its CSS owner (or the utility classes on its markup) and
+    compared with the documented triplet, so a future type drift fails here
+    instead of silently changing the page's hierarchy.
+    """
+    dom = (JS_DIR / "dom.js").read_text(encoding="utf-8")
+
+    # Utility-driven surfaces: resolve the classes the markup actually carries.
+    provider_classes = re.search(r"providerName\(provider, url, '([^']+)'", dom)
+    assert provider_classes, "provider heading no longer names its utility classes"
+    provider_tokens = provider_classes.group(1).split()
+    provider_size, provider_leading = _TW_TEXT[
+        next(token for token in provider_tokens if token in _TW_TEXT)
+    ]
+    provider_weight = _TW_WEIGHT[
+        next(token for token in provider_tokens if token in _TW_WEIGHT)
+    ]
+
+    card_button = re.search(r'class="card-open([^"]*)"', dom)
+    assert card_button, "the card name button is no longer built in dom.js"
+    assert "font-semibold" in card_button.group(1)
+    title_size = _design_frontmatter()["typography"]["title"]["fontSize"]
+    title_size_px = float(str(title_size).replace("px", ""))
+
+    metric_value = 'text-base font-bold'
+    assert metric_value in dom, "the metric value no longer reads the data scale"
+    metric_size, metric_leading = _TW_TEXT["text-base"]
+
+    modal_title = re.search(r'id="modal-title" class="([^"]+)"', INDEX_PATH.read_text(encoding="utf-8"))
+    assert modal_title, "the modal title no longer carries its utility classes"
+    modal_tokens = modal_title.group(1).split()
+    modal_size, modal_leading = _TW_TEXT[
+        next(token for token in modal_tokens if token in _TW_TEXT)
+    ]
+    modal_weight = _TW_WEIGHT[
+        next(token for token in modal_tokens if token in _TW_WEIGHT)
+    ]
+
+    model_id = re.search(r'class="(text-xs font-mono[^"]*)"', dom)
+    assert model_id, "the model id line no longer uses the mono utility"
+    id_size, id_leading = _TW_TEXT["text-xs"]
+
+    cases = [
+        ("provider name", (provider_size, provider_weight, provider_leading)),
+        ("panel title", _surface_triplet(".help-header h2")),
+        ("card name", (title_size_px, 600, title_size_px * 1.5)),
+        ("modal name", (modal_size, modal_weight, modal_leading)),
+        ("metric value", (metric_size, 700, metric_leading)),
+        ("settings label", _surface_triplet(".notif-setting-label")),
+        ("settings description", _surface_triplet(".notif-setting-desc")),
+        ("help description", _surface_triplet(".help-item-desc")),
+        ("filter option", _surface_triplet(".filter-specs-btn")),
+        ("filter option compact", _surface_triplet(".filter-specs-btn", "max-width: 639px")),
+        ("tier option", _surface_triplet(".tier-seg-opt")),
+        ("tier option compact", _surface_triplet(".tier-seg-opt", "max-width: 639px")),
+        ("chart pill", _surface_triplet(".chart-view-pill")),
+        ("chart pill compact", _surface_triplet(".chart-view-pill", "max-width: 639px")),
+        ("history cell", _surface_triplet(".hist-table td")),
+        ("model-info row", _surface_triplet(".kv-grid")),
+        ("model id", (id_size, 400, id_leading)),
+        ("audit output", _surface_triplet(".audit-pre")),
+    ]
+    expected = {
+        "provider name": (14, 600, 20),
+        "panel title": (14, 600, 21),
+        "card name": (16, 600, 24),
+        "modal name": (18, 600, 28),
+        "metric value": (16, 700, 24),
+        "settings label": (13, 500, 19.5),
+        "settings description": (11, 400, 15.4),
+        "help description": (11, 400, 16.5),
+        "filter option": (11, 500, 16.5),
+        "filter option compact": (12, 500, 18),
+        "tier option": (11, 500, 16.5),
+        "tier option compact": (12, 500, 18),
+        "chart pill": (10, 400, 10),
+        "chart pill compact": (11, 400, 11),
+        "history cell": (12, 400, 18),
+        "model-info row": (12, 400, 18),
+        "model id": (12, 400, 18),
+        "audit output": (11, 400, 16.5),
+    }
+    print("\nShipped type roles (size / weight / leading)")
+    failures = []
+    for name, measured in cases:
+        want = expected[name]
+        print(f"{name:24s} | {measured[0]:g} / {measured[1]} / {measured[2]:g}")
+        if tuple(round(value, 3) for value in measured) != tuple(
+            round(float(value), 3) for value in want
+        ):
+            failures.append(f"{name}: measured {measured}, documented {want}")
+    assert not failures, "type role drift:\n" + "\n".join(failures)
+    # DESIGN.md's table is the prose owner of the same triplets; the string is
+    # pinned so a doc edit cannot describe a scale the CSS no longer ships.
+    design = DESIGN_PATH.read_text(encoding="utf-8")
+    for row in (
+        "| Provider name | Section head | 14 / 600 / 20 uppercase |",
+        "| Settings label | Control | 13 / 500 / 19.5 |",
+        "| Settings description | Micro | 11 / 400 / 15.4 |",
+        "| Chart view and range pills | Chart pill | 10 / 400 / 10 (11 / 400 / 11 compact) |",
+        "| History cell | Table | 12 / 400 / 18 |",
+    ):
+        assert row in design, f"DESIGN.md lost the shipped role row: {row}"

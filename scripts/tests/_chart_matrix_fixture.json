@@ -1,0 +1,412 @@
+{
+ "_generated_by": "scripts/tests/_chart_matrix.py recorded at bfd2bd6 for test_chart_onepass.py; edit the matrix, never the hashes",
+ "base": 1700000000.0,
+ "buckets": 12,
+ "cases": {
+  "Matrix::m0|benchmark|consistency|all": {
+   "bytes": 3277,
+   "sha256": "1567d22f68cc3685dccfa5fa6ff3ec34b9ab000b5ea4db79cf9b838857247911"
+  },
+  "Matrix::m0|benchmark|consistency|mid": {
+   "bytes": 2723,
+   "sha256": "1a06a2f6b8a444300e6f13370924c70619f617ffdc9906db6ae0d9b9e319e6b9"
+  },
+  "Matrix::m0|benchmark|consistency|raw": {
+   "bytes": 1414,
+   "sha256": "1666a68dcc54ce9f7f39a124c095bd2e23decd462a485450c49907c726dc4b31"
+  },
+  "Matrix::m0|benchmark|scores|all": {
+   "bytes": 3607,
+   "sha256": "be59f28d66c8db8966c5bcbf476e857524a5d72197c6e971d4013ea009f1f993"
+  },
+  "Matrix::m0|benchmark|scores|mid": {
+   "bytes": 2986,
+   "sha256": "550ac9ff5ec441f3a1f941d9d8b541359abb59c1510cacf9768550d71d9e1159"
+  },
+  "Matrix::m0|benchmark|scores|raw": {
+   "bytes": 1544,
+   "sha256": "096ed251828c10f47546a99020d6295ec817b0a25c18d5c85c57680fa78f16a4"
+  },
+  "Matrix::m0|benchmark|speed|all": {
+   "bytes": 3281,
+   "sha256": "b8e55b6be2b488023abc29f40644db8b16f60e40c8774d76c6de3a5741d61fd6"
+  },
+  "Matrix::m0|benchmark|speed|mid": {
+   "bytes": 2726,
+   "sha256": "739f24cc58f854a2ddea0b746c867e244441100b4c853e5b58e37913de990e61"
+  },
+  "Matrix::m0|benchmark|speed|raw": {
+   "bytes": 1414,
+   "sha256": "1666a68dcc54ce9f7f39a124c095bd2e23decd462a485450c49907c726dc4b31"
+  },
+  "Matrix::m0|health|health|all": {
+   "bytes": 964,
+   "sha256": "8bae8e365e8d169ac62985d7600dfa0351add216546462e0e209a6391e9e705d"
+  },
+  "Matrix::m0|health|health|mid": {
+   "bytes": 796,
+   "sha256": "bfb233d4249d7e220b771310c19bdff08562ff86f121d892378726bc188a4c92"
+  },
+  "Matrix::m0|health|health|raw": {
+   "bytes": 794,
+   "sha256": "26a07e2c43f9baf470b792bf0e1e0cfddedad3884351996e0b53ccde2ab82a95"
+  },
+  "Matrix::m1|benchmark|consistency|all": {
+   "bytes": 3275,
+   "sha256": "e6a9622115770d58f9bf91803f85e92c7504de01aed3a71edde69d540ab5a3b5"
+  },
+  "Matrix::m1|benchmark|consistency|mid": {
+   "bytes": 2711,
+   "sha256": "aca11e72644631c06cc86ea23d9da6cd40aa40cb9c4bdb16d2feb043cb9cf5a2"
+  },
+  "Matrix::m1|benchmark|consistency|raw": {
+   "bytes": 1410,
+   "sha256": "4b06c981d34473493c1403dd7bc0602a6ad4f071afd34c37f1d77e353589a52d"
+  },
+  "Matrix::m1|benchmark|scores|all": {
+   "bytes": 3604,
+   "sha256": "4b71c40bd65bf2062d908a0e5e3a1e15667f783e33c4d7a4901edb7adc865573"
+  },
+  "Matrix::m1|benchmark|scores|mid": {
+   "bytes": 2973,
+   "sha256": "c0fc8553fa082f0a7a8fb70ea485cd3c89d61dcba6d1e9053475558a01357392"
+  },
+  "Matrix::m1|benchmark|scores|raw": {
+   "bytes": 1540,
+   "sha256": "cac8c82316922421c31771539ce5023f3dd9736a6c402315f3bc64e786e146e8"
+  },
+  "Matrix::m1|benchmark|speed|all": {
+   "bytes": 3280,
+   "sha256": "a6fd47d982ef24a90d62e933652a148fe2c5f61374d1cb73f6af72b7f1f35b0c"
+  },
+  "Matrix::m1|benchmark|speed|mid": {
+   "bytes": 2715,
+   "sha256": "8b89efb0188ddc650dae6ca8cf2c48c21b04489bf6f034b0c8f9e24d67e8b296"
+  },
+  "Matrix::m1|benchmark|speed|raw": {
+   "bytes": 1410,
+   "sha256": "4b06c981d34473493c1403dd7bc0602a6ad4f071afd34c37f1d77e353589a52d"
+  },
+  "Matrix::m1|health|health|all": {
+   "bytes": 964,
+   "sha256": "97b5446be0782cff82cdad451a36aa52d4f633fb08f0b1f27630f7bc00cf6945"
+  },
+  "Matrix::m1|health|health|mid": {
+   "bytes": 796,
+   "sha256": "325cb65d35cf27ec3f2f048808981d454309d632e3cc2ee462735ee6b850058c"
+  },
+  "Matrix::m1|health|health|raw": {
+   "bytes": 628,
+   "sha256": "2707e46d5f7dd6c01c70896fed169c5584d01f7bdc14bf5b936a09526d585ef5"
+  },
+  "Matrix::m2|benchmark|consistency|all": {
+   "bytes": 3283,
+   "sha256": "5e164687ed47b0cd731040000c051aa026ab2e230c6498dd7e4af502a5beb4d4"
+  },
+  "Matrix::m2|benchmark|consistency|mid": {
+   "bytes": 2711,
+   "sha256": "e6d4cea1457e85ce6cd1ca14425b88bf99d313dfcc076ceb1ddc0a56fa5a1f6d"
+  },
+  "Matrix::m2|benchmark|consistency|raw": {
+   "bytes": 1410,
+   "sha256": "5a11899f3b31933e00aec78885f2e1d20ceed1a74731eba67156893c18092bb3"
+  },
+  "Matrix::m2|benchmark|scores|all": {
+   "bytes": 3611,
+   "sha256": "7fb40fc4f263d66646de5b18eb43f1d171b6ec6b02fb1121484e9aa4c2477f83"
+  },
+  "Matrix::m2|benchmark|scores|mid": {
+   "bytes": 2972,
+   "sha256": "c998db1f9e9c70e9003ddb6d5e682a6ad6322d43f83ace2bfcc770d7bf3a1a53"
+  },
+  "Matrix::m2|benchmark|scores|raw": {
+   "bytes": 1540,
+   "sha256": "90d7464b087657ffdf369a337eb4ba171c01f3068ee7cd85f3487c65dad13b87"
+  },
+  "Matrix::m2|benchmark|speed|all": {
+   "bytes": 3287,
+   "sha256": "41107ffe17cd0dd8eef298fc350f5a15e0a2c4a6972267ff01a5035b63ff2ffd"
+  },
+  "Matrix::m2|benchmark|speed|mid": {
+   "bytes": 2715,
+   "sha256": "86c881e7ba7c30fc408d7e6115abbdd4402e763c8347e820ad432766646c036e"
+  },
+  "Matrix::m2|benchmark|speed|raw": {
+   "bytes": 1410,
+   "sha256": "5a11899f3b31933e00aec78885f2e1d20ceed1a74731eba67156893c18092bb3"
+  },
+  "Matrix::m2|health|health|all": {
+   "bytes": 970,
+   "sha256": "ab0ec7e71659831ae4e4e14ad54c82d6503ff2a5afbbf7187d28fd6f5c87be6b"
+  },
+  "Matrix::m2|health|health|mid": {
+   "bytes": 798,
+   "sha256": "aea38f351b0f72c3cd586db6fc99a37430789d43e34768795fd966b0235366b0"
+  },
+  "Matrix::m2|health|health|raw": {
+   "bytes": 628,
+   "sha256": "7c9565cbde88312641d6507bd6e0c7aa38744383d85a8dfa9f505cb2a3b70db5"
+  },
+  "Matrix::m3|benchmark|consistency|all": {
+   "bytes": 3282,
+   "sha256": "271801cdd41ea80487b74d3eb92237bd569e5a38393bad0bc08325fe6442783e"
+  },
+  "Matrix::m3|benchmark|consistency|mid": {
+   "bytes": 2717,
+   "sha256": "8b2d109a08f532fc2ca0c28407ccb6980d27a7f0f24393c833d672449325bcc4"
+  },
+  "Matrix::m3|benchmark|consistency|raw": {
+   "bytes": 1410,
+   "sha256": "6daf2d47d7e92dc6a935375940e3079faab36d79330346a2b1eabc1cae1b6a7b"
+  },
+  "Matrix::m3|benchmark|scores|all": {
+   "bytes": 3609,
+   "sha256": "c16b22acdb1af509342c80ab555df174d6ca7d10a9c2e96a59422fb9ffeb32ed"
+  },
+  "Matrix::m3|benchmark|scores|mid": {
+   "bytes": 2978,
+   "sha256": "f0c620874cf1621c9a1fa38e5e07705729dc7a79cb25f6092366fc73d3610604"
+  },
+  "Matrix::m3|benchmark|scores|raw": {
+   "bytes": 1540,
+   "sha256": "8524da49f0f53a5308747243a3c17bbe783e473b12c223a349bae5535a8e7a6b"
+  },
+  "Matrix::m3|benchmark|speed|all": {
+   "bytes": 3284,
+   "sha256": "1b13c44695baac7eaecfafee2965174d7b4699a75bfc286df4ac581353100a8d"
+  },
+  "Matrix::m3|benchmark|speed|mid": {
+   "bytes": 2719,
+   "sha256": "bb5fd584b7e717761af1a4f24ba822e7aa0b2f5d22894922677fe3697d1cdfa2"
+  },
+  "Matrix::m3|benchmark|speed|raw": {
+   "bytes": 1410,
+   "sha256": "6daf2d47d7e92dc6a935375940e3079faab36d79330346a2b1eabc1cae1b6a7b"
+  },
+  "Matrix::m3|health|health|all": {
+   "bytes": 969,
+   "sha256": "031934b2b611afdbe65f27dedd161b641157480cb27f64f2cb6a8812a30b2554"
+  },
+  "Matrix::m3|health|health|mid": {
+   "bytes": 798,
+   "sha256": "1fea5dee271af2e1baa2cb577254734a8a6ead3a865a6c1a5e862c0454e6ce81"
+  },
+  "Matrix::m3|health|health|raw": {
+   "bytes": 628,
+   "sha256": "cfaaa72056fcea193686802ca2fa7c51673fe9ccd423f7ade08c08ad3300d9fc"
+  },
+  "Matrix::m4|benchmark|consistency|all": {
+   "bytes": 3288,
+   "sha256": "a1df53b532e1106498cdc3dd0d1a8b36916f1b40990fa6e70ad533cea7db90da"
+  },
+  "Matrix::m4|benchmark|consistency|mid": {
+   "bytes": 2724,
+   "sha256": "2872b5fc988f277a5f1078152c1c528c4082c9de828f4349231a41c5b8edfd76"
+  },
+  "Matrix::m4|benchmark|consistency|raw": {
+   "bytes": 1410,
+   "sha256": "307f8ae8092484748244a84ac37ad2d8752e7afd3697aafc7ad80dfb5d2be876"
+  },
+  "Matrix::m4|benchmark|scores|all": {
+   "bytes": 3615,
+   "sha256": "d21b7102eebb4b355a54e06c066b6f5a60436ea5e08678ed5e593cc8bbfce2aa"
+  },
+  "Matrix::m4|benchmark|scores|mid": {
+   "bytes": 2985,
+   "sha256": "262c63daf9a6de0e4f307056afa64c915d78f54306427c51a93366a13428656e"
+  },
+  "Matrix::m4|benchmark|scores|raw": {
+   "bytes": 1540,
+   "sha256": "c53572d8158a4e3a87bb9d3e2e402c37c3db9200f9da23bc53941225cb5bb6de"
+  },
+  "Matrix::m4|benchmark|speed|all": {
+   "bytes": 3290,
+   "sha256": "fbe152672a8bc6d13073c9d2247dfc63e23248c46015d2910cba93d299fbd49a"
+  },
+  "Matrix::m4|benchmark|speed|mid": {
+   "bytes": 2725,
+   "sha256": "e8047325d7a645c5a3731c3f44bb81993f400cbd2a4cba2916e0c2c3bc2f786e"
+  },
+  "Matrix::m4|benchmark|speed|raw": {
+   "bytes": 1410,
+   "sha256": "307f8ae8092484748244a84ac37ad2d8752e7afd3697aafc7ad80dfb5d2be876"
+  },
+  "Matrix::m4|health|health|all": {
+   "bytes": 976,
+   "sha256": "a109bb8cd9fbfdd93348eb208f0e5df1b0054facc799dfd47ea466505529989c"
+  },
+  "Matrix::m4|health|health|mid": {
+   "bytes": 801,
+   "sha256": "9d67252430b5ddb332584690faa94f49f7aaf7582547061cab43da3187cb44d1"
+  },
+  "Matrix::m4|health|health|raw": {
+   "bytes": 628,
+   "sha256": "e834335343474746eb2d311d0a95603d987b509e83eed9095c94c692b15add02"
+  },
+  "Matrix::m5|benchmark|consistency|all": {
+   "bytes": 3296,
+   "sha256": "2158f56d6028d0c4c27ea7414b91914c2462f7a837c5b1454eaf1ab563ce760d"
+  },
+  "Matrix::m5|benchmark|consistency|mid": {
+   "bytes": 2726,
+   "sha256": "32a90a7eb59a7b743db05db85adb6f04dfa9a9e28f359158ac4ca6f4ea862897"
+  },
+  "Matrix::m5|benchmark|consistency|raw": {
+   "bytes": 1410,
+   "sha256": "839fe4d1018c35149a17be613da88d61fbdebed7f8c41b88881feae82e712ee3"
+  },
+  "Matrix::m5|benchmark|scores|all": {
+   "bytes": 3626,
+   "sha256": "c2941b3274f3b11a42f3b1d0af1654af5b5e89f26e07f535f6e90fd2ac5105cb"
+  },
+  "Matrix::m5|benchmark|scores|mid": {
+   "bytes": 2989,
+   "sha256": "b5cd2a23158c081e400fa0cf9383307f2fca3cd7902a7f98aa5337b7dac9a3fc"
+  },
+  "Matrix::m5|benchmark|scores|raw": {
+   "bytes": 1540,
+   "sha256": "4ba947c9a470bb5864e7463a8d37ad7bacabafff10e294ca7c82ab702915d6c6"
+  },
+  "Matrix::m5|benchmark|speed|all": {
+   "bytes": 3298,
+   "sha256": "08bc5e3e60076efcff968ff470fb50ab8bb685aeee8654787c7d023cd9fd16d8"
+  },
+  "Matrix::m5|benchmark|speed|mid": {
+   "bytes": 2727,
+   "sha256": "a0da04b1ca1980467b41d4f179afa0ad49f588493e071f379a5650ad9d043db7"
+  },
+  "Matrix::m5|benchmark|speed|raw": {
+   "bytes": 1410,
+   "sha256": "839fe4d1018c35149a17be613da88d61fbdebed7f8c41b88881feae82e712ee3"
+  },
+  "Matrix::m5|health|health|all": {
+   "bytes": 970,
+   "sha256": "852c9bee223a761bd6b22cc93703b3d72080e08348d455870304909b8e404c47"
+  },
+  "Matrix::m5|health|health|mid": {
+   "bytes": 799,
+   "sha256": "632735f1ea8102e8723f6e5df8c2c4e2b1c18330a2f34036f21e2ec6eeec7b8a"
+  },
+  "Matrix::m5|health|health|raw": {
+   "bytes": 628,
+   "sha256": "7bdeaf4284828551861bfa9fa02cdea8e095e8a57a1b8fcc27496d5da84d3d79"
+  },
+  "Matrix::m6|benchmark|consistency|all": {
+   "bytes": 7809,
+   "sha256": "b14ba093faf01a6566cb4bdb07fe79cc717c118f49ee43dc57495b344071d463"
+  },
+  "Matrix::m6|benchmark|consistency|mid": {
+   "bytes": 7807,
+   "sha256": "c3b4896627d03dcc00c6624053dd2c3f6f194a0dd3c14b630ac6af7eac259f5a"
+  },
+  "Matrix::m6|benchmark|consistency|raw": {
+   "bytes": 176,
+   "sha256": "cae0bc34677da4a0cf170cf0c2b72b88907452dd72e5ab40a7182d25464d7cd5"
+  },
+  "Matrix::m6|benchmark|scores|all": {
+   "bytes": 8666,
+   "sha256": "b0f24c7314cec56de0bbbd46afff32b1d468e5528a0ead027c5bfc77ce81a4a5"
+  },
+  "Matrix::m6|benchmark|scores|mid": {
+   "bytes": 8652,
+   "sha256": "be62f21ae8103419a1e93d4f881d5f96167c94e9affb794d26df2780a7b4ae73"
+  },
+  "Matrix::m6|benchmark|scores|raw": {
+   "bytes": 176,
+   "sha256": "cae0bc34677da4a0cf170cf0c2b72b88907452dd72e5ab40a7182d25464d7cd5"
+  },
+  "Matrix::m6|benchmark|speed|all": {
+   "bytes": 7809,
+   "sha256": "f1b8f02fe8879118b6b11a17392aca895e395e9a02944f6343c3d278ab201d91"
+  },
+  "Matrix::m6|benchmark|speed|mid": {
+   "bytes": 7807,
+   "sha256": "330093a981e9205fcdc5d37d48bd803c552b384bbeb878c624cc2b59919f7bef"
+  },
+  "Matrix::m6|benchmark|speed|raw": {
+   "bytes": 176,
+   "sha256": "cae0bc34677da4a0cf170cf0c2b72b88907452dd72e5ab40a7182d25464d7cd5"
+  },
+  "Matrix::m6|health|health|all": {
+   "bytes": 2308,
+   "sha256": "7394275498226f6bad0413d60e102b10e9339d1128207b10e43d43d1ec73139c"
+  },
+  "Matrix::m6|health|health|mid": {
+   "bytes": 2298,
+   "sha256": "33905e0595bd39c173ddd9608ae6b7d55f52481601a6fcb5d311dd422c11fa7d"
+  },
+  "Matrix::m6|health|health|raw": {
+   "bytes": 128,
+   "sha256": "583caeb3414de9d06d9f4ba3148f65920bd0a733ed074af0dd320ec65b2dd736"
+  },
+  "Matrix::m7|benchmark|consistency|all": {
+   "bytes": 7768,
+   "sha256": "d9f60fa18d44260fc2b4373626826ed1c6c39d74514f3bfa36a17b32bf05f00f"
+  },
+  "Matrix::m7|benchmark|consistency|mid": {
+   "bytes": 7768,
+   "sha256": "bd033cddf38a42ab605d3daf2c0e5f521e4cf346a266d2fd471b79a1b57b4647"
+  },
+  "Matrix::m7|benchmark|consistency|raw": {
+   "bytes": 1410,
+   "sha256": "2c7459d6711153bc48bfb7295d7298ac6c39d65ece5897955108d22775186ccc"
+  },
+  "Matrix::m7|benchmark|scores|all": {
+   "bytes": 8613,
+   "sha256": "97cd0fcc7ce8faad2a2b8807dfdcde0c460414e43d6e95be988b9940bf0ca7e8"
+  },
+  "Matrix::m7|benchmark|scores|mid": {
+   "bytes": 8613,
+   "sha256": "7073b1a87f8ca3d4ff0c127f298eaefb970eaf68e105e4af271676a987685e18"
+  },
+  "Matrix::m7|benchmark|scores|raw": {
+   "bytes": 1540,
+   "sha256": "cee45d9aec09fec1908c60fe4e22827b140ab6db84fea80e7f61d1fb486a7808"
+  },
+  "Matrix::m7|benchmark|speed|all": {
+   "bytes": 7781,
+   "sha256": "ac918eebc5b2033046a8ed6a61647686b6896fc5a0b05ac94c318b2417131bec"
+  },
+  "Matrix::m7|benchmark|speed|mid": {
+   "bytes": 7781,
+   "sha256": "152fce5d9012ce397359210378b4a977b512776f7aff4a4cb8ddd2202d35a5b6"
+  },
+  "Matrix::m7|benchmark|speed|raw": {
+   "bytes": 1410,
+   "sha256": "2c7459d6711153bc48bfb7295d7298ac6c39d65ece5897955108d22775186ccc"
+  },
+  "Matrix::m7|health|health|all": {
+   "bytes": 2285,
+   "sha256": "c95c12a0fa23674d89d6832c6f303d5d41be3b280f78a6747877207c6e3bf320"
+  },
+  "Matrix::m7|health|health|mid": {
+   "bytes": 2285,
+   "sha256": "590b69b9d7ef97b68d72ea6bbe498b07d8e0c0f73790a1fa224302152953e1b3"
+  },
+  "Matrix::m7|health|health|raw": {
+   "bytes": 628,
+   "sha256": "ee98106ce04565a6019731c6a20296d0d54c31f837c48a64f27ef715fdcf2ad1"
+  }
+ },
+ "models": [
+  "Matrix::m0",
+  "Matrix::m1",
+  "Matrix::m2",
+  "Matrix::m3",
+  "Matrix::m4",
+  "Matrix::m5",
+  "Matrix::m6",
+  "Matrix::m7"
+ ],
+ "now": 1703456000.0,
+ "ranges": {
+  "all": null,
+  "mid": 1700432000.0,
+  "raw": 1703448800.0
+ },
+ "views": [
+  "speed",
+  "consistency",
+  "scores"
+ ]
+}

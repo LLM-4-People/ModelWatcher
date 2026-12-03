@@ -222,7 +222,7 @@ function _renderHistEmptyNote(count) {
 // already holds: `data_start_epoch` (retained rows exist), the registry archive
 // flag, and whether the request was bounded or failed. A failed fetch offers the
 // caller's own fetch owner again; it is never reported as "no data".
-function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew }) {
+function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew, view }) {
   if (_openModelKey !== modelId) return;
   const entry = state._modelMap?.[modelId];
   const data = state.metrics?.[modelId] || {};
@@ -232,6 +232,14 @@ function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew }) {
     hasData: data.data_start_epoch != null,
     windowEmpty: since != null || until != null,
     tooFew: !!tooFew,
+    // This renderer only paints the detail view's chart: the word owner uses
+    // the surface to point at the History table below instead of at "the detail
+    // view", which is where the reader already is.
+    surface: 'modal',
+    // The requested view is the renderer's own state. An empty window cannot
+    // say whether it lacks benchmark or health rows, so the caller that knows
+    // which fetch failed must pass it through.
+    view,
   };
   const text = emptyChartText(facts);
   const phState = emptyChartState(facts);
@@ -483,22 +491,27 @@ export function _fetchForRange(modelId, rangeKey, view) {
   const retry = () => _fetchForRange(modelId, _timeRange, requestedView);
   const failed = () => {
     if (_openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
-    _renderChartEmpty(modelId, { failed: true, since, until, retry });
+    _renderChartEmpty(modelId, { failed: true, since, until, retry, view: requestedView });
   };
   // A down backend short-circuits before any request; that is not "no data".
   if (state._backendDown) {
-    _renderChartEmpty(modelId, { failed: true, since, until, retry });
+    _renderChartEmpty(modelId, { failed: true, since, until, retry, view: requestedView });
     endFetch();
     return;
   }
   fetchChartData(modelId, since, _calculateBuckets(), 'modal', 'benchmark', requestedView, until).then(data => {
     if (_openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
-    if (!data) { _renderChartEmpty(modelId, { failed: true, since, until, retry }); return; }
+    if (!data) {
+      _renderChartEmpty(modelId, { failed: true, since, until, retry, view: requestedView });
+      return;
+    }
     const buckets = _transformModalBuckets(data.buckets);
     if (buckets.length < 2) {
       // A completed response with nothing to plot is an empty state, never a
       // permanent "Loading chart…". One bucket is data with no line to draw.
-      _renderChartEmpty(modelId, { failed: false, since, until, tooFew: buckets.length === 1 });
+      _renderChartEmpty(modelId, {
+        failed: false, since, until, tooFew: buckets.length === 1, view: requestedView,
+      });
       return;
     }
     if (_modalBucketsFn) _modalBucketsFn(buckets);
@@ -517,20 +530,22 @@ export function _fetchHealthForRange(modelId, since, switchChart = true) {
   const seq = beginFetch();
   const retry = () => _fetchHealthForRange(modelId, since, true);
   if (state._backendDown) {
-    if (switchChart) _renderChartEmpty(modelId, { failed: true, since, until, retry });
+    if (switchChart) _renderChartEmpty(modelId, { failed: true, since, until, retry, view: 'health' });
     endFetch();
     return;
   }
   fetchChartData(modelId, since, _calculateBuckets(), 'modal', 'health', 'health', until).then(data => {
     if (_openModelKey !== modelId || !isFetchCurrent(seq, 'health')) return;
     if (!data) {
-      if (switchChart) _renderChartEmpty(modelId, { failed: true, since, until, retry });
+      if (switchChart) _renderChartEmpty(modelId, { failed: true, since, until, retry, view: 'health' });
       return;
     }
     _healthBuckets = _transformModalBuckets(data.buckets);
     if (_healthBuckets.length < 2) {
       if (switchChart) {
-        _renderChartEmpty(modelId, { failed: false, since, until, tooFew: _healthBuckets.length === 1 });
+        _renderChartEmpty(modelId, {
+          failed: false, since, until, tooFew: _healthBuckets.length === 1, view: 'health',
+        });
       }
       return;
     }
@@ -540,7 +555,7 @@ export function _fetchHealthForRange(modelId, since, switchChart = true) {
   }).catch(e => {
     logError(logTag('Modal', '\u2190', 'Error', 'HealthFetch'), e);
     if (switchChart && _openModelKey === modelId && isFetchCurrent(seq, 'health')) {
-      _renderChartEmpty(modelId, { failed: true, since, until, retry });
+      _renderChartEmpty(modelId, { failed: true, since, until, retry, view: 'health' });
     }
   })
   .finally(endFetch);

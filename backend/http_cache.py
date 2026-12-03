@@ -41,7 +41,7 @@ from fastapi import Request
 from starlette.responses import Response
 
 from backend import http_utils
-from backend.state import RESPONSE_CACHE_LOCK
+from backend.state import METRICS_ENVELOPE_KEYS, RESPONSE_CACHE_LOCK
 
 _FULL_FIELDS = ("raw", "etag", "gzip_raw")
 _STRIPPED_FIELDS = ("stripped_raw", "stripped_etag", "gzip_stripped")
@@ -95,9 +95,9 @@ def _snapshot(cache: dict, fields: tuple[str, ...]) -> tuple:
 
 
 def _strip_card_buckets(data: dict) -> dict:
-    """Drop per-model ``card_buckets``; provider summaries pass through."""
+    """Drop per-model ``card_buckets``; the envelope sections pass through."""
     return {
-        key: (value if key == "providers"
+        key: (value if key in METRICS_ENVELOPE_KEYS
               else {mk: mv for mk, mv in value.items() if mk != "card_buckets"})
         for key, value in data.items()
     }

@@ -391,8 +391,10 @@ test('TTFT seconds print enough precision to round-trip the classified value', (
   assert.equal(fmtTTFT(9999.6), '9.9996<span class="text-xs font-normal text-text-faint">s</span>');
   assert.equal(fmtTTFT(10000), '10.00<span class="text-xs font-normal text-text-faint">s</span>');
   assert.equal(fmtLatency(4996), '4.996s');
-  // The compact formatters share the seconds rule once a value reaches 1000ms.
-  assert.equal(fmtMsCompactPlain(4996, 1), '4.996s');
+  // The plain compact formatter feeds chart axes and tooltips: a scale mark,
+  // capped at two decimals. The measurement surfaces (fmtTTFT/fmtLatency and
+  // the HTML fmtMsCompact) keep the four-decimal round trip asserted above.
+  assert.equal(fmtMsCompactPlain(4996, 1), '5.00s');
   assert.equal(fmtMsCompact(4996, 1),
     '4.996<span class="text-xs font-normal text-text-faint">s</span>');
 });

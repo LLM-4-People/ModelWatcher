@@ -243,11 +243,55 @@ class _CrossBuckets:
         self._buckets = buckets
 
     def query_bucketed_history(self, model_key, since, bucket_width, test_type,
-                               detail, view, until=None):
+                               detail, view, until=None, read=None):
         return self._buckets
 
-    def query_bucketed_health(self, model_key, since, bucket_width, flat=False, until=None):
+    def query_bucketed_health(self, model_key, since, bucket_width, flat=False,
+                              until=None, read=None):
         return self._buckets
+
+
+def test_cross_type_ttft_band_edges_keep_the_display_precision():
+    """A merged edge is the observed value at the console's precision.
+
+    The overlay re-rounded the widened band with Python ``round(x, 1)``, so a
+    0.25 ms health TTFT published 0.2 while the health view printed 0.25. The
+    sub-millisecond signal the display spec preserves must survive the merge in
+    both the flat card shape and the nested modal shape.
+    """
+    reload_config()
+    width = 10.0
+    start = 1000.0
+    cross = [{
+        "bucket_ts": start, "ts": start, "ttft_ms": 0.25,
+        "ttft_ms_band_low": 0.25, "ttft_ms_band_high": 0.25,
+    }]
+    card = [{
+        "bucket_ts": start, "ts": start, "ttft_ms": 5.0,
+        "ttft_ms_band_low": 5.0, "ttft_ms_band_high": 5.0,
+    }]
+    stats_mod._attach_cross_ttft(
+        card, "Chart::subms", start - width, start + width, width,
+        "card", "health", _CrossBuckets(cross),
+    )
+    assert card[0]["ttft_ms_band_low"] == 0.25
+    assert card[0]["ttft_ms_band_high"] == 5.0
+
+    cross_modal = [{
+        "bucket_ts": start, "ts": start,
+        "ttft_ms": {"avg": 0.25, "band_low": 0.25, "band_high": 0.25},
+    }]
+    modal = [{
+        "bucket_ts": start, "ts": start,
+        "ttft_ms": {"avg": 5.0, "band_low": 5.0, "band_high": 5.0},
+    }]
+    stats_mod._attach_cross_ttft(
+        modal, "Chart::subms", start - width, start + width, width,
+        "modal", "health", _CrossBuckets(cross_modal),
+    )
+    assert modal[0]["ttft_ms"]["band_low"] == 0.25
+    assert modal[0]["ttft_ms"]["band_high"] == 5.0
+    assert stats_mod.display_value("ttft_ms", 0.25) == 0.25
 
 
 def test_overlay_attach_work_is_linear_in_buckets_and_items(monkeypatch):
@@ -482,6 +526,58 @@ def test_health_view_publishes_no_card_window_scores_or_trends(fresh_db, monkeyp
 
         assert body["scores"] is None, body["scores"]
         assert body["trends"] == {}, body["trends"]
+    finally:
+        model_cache.pop(key, None)
+
+
+@pytest.mark.parametrize("path", ["ram", "sql"])
+@pytest.mark.parametrize("window", ["empty", "health-only"])
+def test_modal_benchmark_range_without_benchmarks_publishes_no_card_trends(
+        fresh_db, path, window):
+    """A benchmark modal range with no rows borrowed the card-window trend map.
+
+    The RAM and SQL branches both fell back to ``entry["trends"]`` when
+    ``range_records`` was empty, so a selected range with no benchmark rows
+    (an empty window, or a window holding only health checks) published the
+    card window's arrows and ``since_ts`` - values describing a different
+    range. The range answer is ``{}`` for C/S; the exact in-range counts may
+    still contribute the reliability trend alone (with its own ``since_ts``).
+    """
+    reload_config()
+    key = f"Chart::trends-{path}-{window}"
+    card_trends = {
+        "consistency_score": {"direction": "improving", "change": 1.0,
+                              "unit": "pts", "data_points": 8},
+        "speed_score": {"direction": "degrading", "change": -2.0,
+                        "unit": "pts", "data_points": 8},
+        "since_ts": 500.0,
+    }
+    history = [_record(500, tps=50.0, ttft=100.0)]
+    if path == "ram" and window == "health-only":
+        history += [_record(1000 + i, test_type="health", tps=None, ttft=90.0)
+                    for i in range(5)]
+    _install(key, history if path == "ram" else [], first_ts=500.0)
+    model_cache[key]["trends"] = dict(card_trends)
+    try:
+        if path == "sql" and window == "health-only":
+            for i in range(5):
+                db.insert_result(key, _record(1000 + i, test_type="health",
+                                              tps=None, ttft=90.0))
+            db.commit()
+
+        body = build_chart_response(key, 1000.0, 4, "modal", "benchmark", "speed", 1200.0)
+        trends = body["trends"]
+
+        assert "consistency_score" not in trends, trends
+        assert "speed_score" not in trends, trends
+        assert trends.get("since_ts") != card_trends["since_ts"], trends
+        if window == "empty":
+            assert trends == {}, trends
+        else:
+            # The range has five final checks, enough for the exact R trend.
+            assert set(trends) <= {"reliability_score", "since_ts"}, trends
+            assert trends["since_ts"] == 1000.0, trends
+            assert trends["reliability_score"]["direction"] == "stable", trends
     finally:
         model_cache.pop(key, None)
 

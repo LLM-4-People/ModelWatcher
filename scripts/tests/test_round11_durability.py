@@ -39,6 +39,7 @@ import time
 
 import pytest
 from _config_helpers import loaded_config as _loaded_config  # noqa: F401 - pytest fixture
+from _record_fixture import benchmark_record as _record
 
 from backend import config, db, db_probe, scheduler
 from backend import state as st
@@ -57,21 +58,6 @@ def _isolate_cache():
         st.model_cache.pop(key, None)
     st._archived_model_keys.clear()
     st._archived_model_keys.update(saved_archived)
-
-
-def _record(ts, *, test_type="benchmark", request_id=None, available=True):
-    return {
-        "ts_epoch": float(ts),
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
-        "test_type": test_type,
-        "available": available,
-        "success": available,
-        "degraded": False,
-        "ttft_ms": 100.0 if available else None,
-        "tps": 50.0 if available else None,
-        "provider": "Provider",
-        "request_id": request_id or f"r{ts}",
-    }
 
 
 def _install_single_model_registry(model_key: str, *, archived: bool | None):
@@ -163,6 +149,8 @@ def _seed_entry(model_key, records):
 
 def test_p21_retention_sync_must_keep_a_buffered_writer_slot(fresh_db, monkeypatch):
     """The purge cannot see a row still in ``WriteBatcher``; the cache owns it."""
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     model = "R11::buffered"
     now = time.time()
     old = now - 200 * DAY
@@ -212,8 +200,9 @@ def test_p21_delete_old_results_requires_the_event_loop_stamp():
     )
 
 
-def test_p21_archive_prune_must_still_lower_a_slot(fresh_db):
+def test_p21_archive_prune_must_still_lower_a_slot(fresh_db, monkeypatch):
     """The retention guard is direction-scoped: the prune keeps its rule."""
+    monkeypatch.setattr(st.c, "auto_archive_prune_failures", True)
     model = "R11::prune-direction"
     now = time.time()
     db.insert_result(model, _record(now - 100, request_id="ok"))
@@ -250,6 +239,8 @@ def test_a1_archive_during_the_retention_window_clears_the_slot(
     fresh_db, monkeypatch
 ):
     """The cutoff comes from the purge transaction, not the post-commit flag."""
+    # Raw age deletion is the documented folding-disabled opt-out.
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
     model = "R11::archive"
     now = time.time()
     old = now - 200 * DAY
@@ -335,9 +326,11 @@ def test_p22_retry_archives_return_sources_and_announce_one_shape(
         assert db.load_all_archived() == {model: source}
 
         asyncio.run(scheduler._announce_archived(archived))
-        assert recorder.messages == [
-            {"type": "archive", "models": {model: source}}
-        ]
+        assert len(recorder.messages) == 1
+        message = recorder.messages[0]
+        assert message["type"] == "archive"
+        assert message["models"] == {model: source}
+        assert isinstance(message["_ts_epoch"], (int, float))
     finally:
         st._archived_model_keys.pop(model, None)
         db.clear_deferred_archives()
@@ -372,9 +365,11 @@ def test_p22_retry_announces_one_batch_with_each_keys_own_source(
         assert db.load_all_archived() == sources
 
         asyncio.run(scheduler._announce_archived(archived))
-        assert recorder.messages == [
-            {"type": "archive", "models": sources}
-        ]
+        assert len(recorder.messages) == 1
+        message = recorder.messages[0]
+        assert message["type"] == "archive"
+        assert message["models"] == sources
+        assert isinstance(message["_ts_epoch"], (int, float))
     finally:
         for key in sources:
             st._archived_model_keys.pop(key, None)

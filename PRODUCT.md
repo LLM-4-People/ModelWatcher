@@ -63,8 +63,8 @@ without rebuilding the pipeline.
 - The dashboard is a read-only public surface by default: there are no accounts, no
   sessions, and no write APIs beyond push subscriptions and notification preferences
   scoped to a browser-generated client id, the test-push endpoint (`POST /api/push/test`,
-  which delivers a real notification to the caller's own subscription), and the
-  rate-limited client-error log sink.
+  which delivers a real notification to the stored subscription it names; the endpoint
+  URL is itself the bearer capability), and the rate-limited client-error log sink.
 - Operators keep the tab open on a second monitor and rely on web push when they are
   away. Mobile use is real but secondary: a phone check after a push notification.
 - Tests cost real money and real rate-limit budget, so cadence, token ceilings, and
@@ -91,7 +91,10 @@ Confirmed behavior, all of it enforced by code:
   one server-side preference function; webhooks use their own per-event toggles and
   provider/model allowlist.
 - Models can be archived by a `models.yaml` directive, or automatically after a
-  configured offline duration; archived models keep their history and stop testing.
+  configured offline duration; archived models keep their history. Benchmarks,
+  probes, and audits stop, but an auto-archived model still gets a health recheck
+  at `auto_archive.recheck_interval` and is restored when it answers. A manual
+  archive is never probed.
 
 Constraints that future work must respect:
 

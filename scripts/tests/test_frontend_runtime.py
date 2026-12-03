@@ -14,6 +14,7 @@ import pytest
 from _frontend_harness import _read, brace_body, strip_comments
 from _frontend_harness import run_node as _run_node
 from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
+from test_frontend_ui_contract import _DOM_PRELUDE, _run_plain_node, _write_archived_harness
 
 ROOT = Path(__file__).resolve().parents[2]
 JS = ROOT / "frontend" / "js"
@@ -289,6 +290,80 @@ assert.ok(live, 'initChart did not register the replacement canvas');
 assert.equal(live.canvas, newCanvas);
 assert.equal(FakeChart.getChart(newCanvas), live);
 console.log('modal canvas replacement ok');
+""")
+
+
+# ── A card view switch must rename the canvas it repaints ────────────────────
+# Regression: `switchCardView` swapped datasets and `_view` but never called the
+# naming owner, so a live chart could plot consistency while its accessible name
+# still said "Speed sparkline". The name belongs to the branch that actually
+# rebuilt the datasets: a chart skipped for lack of view data keeps its own.
+
+def test_switch_card_view_renames_the_canvas_it_rebuilt(tmp_path):
+    _write_chart_harness(tmp_path)
+    stubs = tmp_path / "stubs"
+    (stubs / "chart-helpers.mjs").write_text(
+        _CHART_STUBS["chart-helpers.mjs"].replace(
+            "export const chartAriaLabel = () => '';",
+            "export const chartAriaLabel = (buckets, view) => `${view} sparkline`;",
+        ),
+        encoding="utf-8",
+    )
+    (stubs / "chart-scale.mjs").write_text(
+        _CHART_STUBS["chart-scale.mjs"]
+        .replace("export const _transformCardBuckets = () => [];",
+                 "export const _transformCardBuckets = (cb, view) => (cb && cb[view]) || [];")
+        .replace("export const _hasCardViewData = () => false;",
+                 "export const _hasCardViewData = (cb, view) => !!(cb && cb[view]);"),
+        encoding="utf-8",
+    )
+    _run_node(tmp_path, _CHART_PRELUDE + r"""
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+const C = await import('./chart.mjs');
+const S = await import('./stubs/state.mjs');
+const bucket = (ts, n) => ({ timestamp: ts, count: 2, tps: n, ttft_ms: n, raw_p99_itl_ms: n });
+const pair = (n) => [
+  bucket('2026-01-01T00:00:00.000Z', n),
+  bucket('2026-01-01T00:01:00.000Z', n + 1),
+];
+const mkChart = (id, modelId) => {
+  const attrs = {};
+  const canvas = {
+    id, attrs,
+    setAttribute(k, v) { attrs[k] = String(v); },
+    removeAttribute(k) { delete attrs[k]; },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+  };
+  return {
+    canvas, _modelId: modelId, _full: false, _view: 'speed', _buckets: [], _bucketed: false,
+    data: { labels: [], datasets: [] }, options: { scales: { x: {} } },
+    updates: 0, update() { this.updates += 1; },
+  };
+};
+
+S.state.metrics['P::m'] = { card_buckets: { speed: pair(10), consistency: pair(20) } };
+const swapped = mkChart('chart-P__m', 'P::m');
+S.state.charts['chart-P__m'] = swapped;
+
+// This model has no consistency buckets, so the switch must leave its name alone.
+S.state.metrics['Q::m'] = { card_buckets: { speed: pair(30) } };
+const skipped = mkChart('chart-Q__m', 'Q::m');
+S.state.charts['chart-Q__m'] = skipped;
+
+C.switchCardView('consistency');
+assert.equal(swapped._view, 'consistency', 'the switch did not claim the new view');
+assert.equal(swapped.updates, 1, 'the switched chart did not repaint');
+assert.equal(swapped.canvas.getAttribute('role'), 'img', 'the repainted canvas carries no image role');
+assert.equal(swapped.canvas.getAttribute('aria-label'), 'consistency sparkline',
+  'the canvas kept the old view name: ' + swapped.canvas.getAttribute('aria-label'));
+assert.equal(skipped.canvas.getAttribute('aria-label'), null,
+  'a chart skipped for lack of view data was relabelled');
+console.log('card view naming ok');
 """)
 
 
@@ -877,7 +952,10 @@ def test_apply_config_tolerates_a_missing_config(tmp_path):
     """Regression: `_applyCfg(await api('/api/config'))` dereferenced cfg on a
     304 (`api()` returns null by contract) and threw from the recovery timer."""
     app = _read("app.js")
-    assert "function _applyCfg(cfg) {\n  // `api()` returns null for 304 as well as for transport/backend-down, so every\n  // caller (init, recovery poll) can pass a missing config. One guard here.\n  if (!cfg) return;\n" in app
+    assert "function _applyCfg(cfg) {" in app
+    assert "if (!cfg) { renderSchedule(); return; }" in app, (
+        "a missing config must render the schedule placeholder and stop before applyConfig"
+    )
     assert "_applyCfg(c)" in app, "the recovery path must keep calling the guarded owner"
 
     stubs = tmp_path / "stubs"
@@ -925,9 +1003,16 @@ def test_phase_two_compares_the_cache_rendered_registry():
 
 
 def test_metrics_merge_keeps_the_newer_snapshot(tmp_path):
-    """`setMetrics` field-merged every incoming entry, so a Phase-2/reconnect
-    poll that started before a WS result could leave `last_test` older than
-    `last_success_test` while scores and uptime came from the poll."""
+    """The sequence the measurement-epoch guess used to protect, kept.
+
+    `setMetrics` once field-merged every incoming entry, so a Phase-2/reconnect
+    poll that started before a WS result left `last_test` older than
+    `last_success_test` while scores and uptime came from the poll. The guess
+    compared the newest measurement epoch inside an entry; it is replaced by the
+    envelope's server build stamp, which also orders the cases the guess could
+    not see. This is the original sequence: older rejected, equal merged, newer
+    wins, first load installs.
+    """
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     (stubs / "utils.mjs").write_text("export const _EPHEMERAL = [];\n", encoding="utf-8")
@@ -941,14 +1026,14 @@ S.state.models = [entry];
 S.state._modelMap = { 'P::a': entry };
 S.state.providerOrder = ['P'];
 S.state.providerSummaries = {};
-S.setMetrics({ 'P::a': {
+S.setMetrics({ _snapshot_ts: 200, 'P::a': {
   status: 'online', last_test: { tps: 111.1 }, last_success_test: { tps: 111.1 },
   scores: { consistency: 99, speed: 99, reliability: 99 }, uptime_pct: 99.9,
   last_benchmark_epoch: 200, last_success_epoch: 200, health_ts_epoch: 150,
 } });
 
-// Older (all three epochs behind the displayed entry): measurements survive.
-S.setMetrics({ 'P::a': {
+// Older build: measurements survive, but an archive it carries still applies.
+S.setMetrics({ _snapshot_ts: 100, 'P::a': {
   status: 'online', last_test: { tps: 222.2 }, scores: { consistency: 50, speed: 50, reliability: 50 },
   uptime_pct: 50, health_ts_epoch: 100, last_success_epoch: 100, last_benchmark_epoch: 100,
   archived: true, archived_by: 'auto',
@@ -961,15 +1046,15 @@ assert.equal(m.last_benchmark_epoch, 200);
 assert.equal(entry.archived, true, 'a stale snapshot that carries an archive must still apply it');
 assert.equal(entry.archived_by, 'auto');
 
-// Equal epoch: a merge is allowed.
-S.setMetrics({ 'P::a': {
+// Equal stamp: a merge is allowed.
+S.setMetrics({ _snapshot_ts: 200, 'P::a': {
   status: 'online', last_test: { tps: 333.3 }, scores: { consistency: 88, speed: 88, reliability: 88 },
   uptime_pct: 88, last_benchmark_epoch: 200, last_success_epoch: 200, health_ts_epoch: 150,
 } });
 assert.equal(S.state.metrics['P::a'].last_test.tps, 333.3, 'an equal snapshot must merge');
 
 // Newer: the incoming snapshot wins.
-S.setMetrics({ 'P::a': {
+S.setMetrics({ _snapshot_ts: 300, 'P::a': {
   status: 'online', last_test: { tps: 444.4 }, scores: { consistency: 77, speed: 77, reliability: 77 },
   uptime_pct: 77, last_benchmark_epoch: 300, last_success_epoch: 300, health_ts_epoch: 320,
 } });
@@ -977,7 +1062,7 @@ assert.equal(S.state.metrics['P::a'].last_test.tps, 444.4, 'a newer snapshot was
 
 // First load: no current entry means the payload installs unconditionally.
 S.state.metrics = {};
-S.setMetrics({ 'P::a': { status: 'online', last_test: { tps: 555.5 }, last_benchmark_epoch: 400 } });
+S.setMetrics({ _snapshot_ts: 400, 'P::a': { status: 'online', last_test: { tps: 555.5 }, last_benchmark_epoch: 400 } });
 assert.equal(S.state.metrics['P::a'].last_test.tps, 555.5);
 
 // recalcCounts owns membership: a metrics key with no registry entry is dropped.
@@ -986,6 +1071,88 @@ S.recalcCounts();
 assert.equal('P::ghost' in S.state.metrics, false, 'an unregistered metrics key survived recalcCounts');
 assert.deepEqual(S.state._counts, { online: 1, degraded: 0, error: 0, testing: 0 });
 console.log('metrics freshness ok');
+""")
+
+
+def test_set_metrics_ignores_a_missing_payload(tmp_path):
+    """`api()` returns null for a 304 and for transport failure; neither is data.
+
+    `setMetrics` runs on both paths, and a null payload used to throw before it
+    could be ignored, dropping the poll loop into its error handler and leaving
+    the page on stale data.
+    """
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "utils.mjs").write_text("export const _EPHEMERAL = [];\n", encoding="utf-8")
+    src = _read("state.js").replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "state.mjs").write_text(src, encoding="utf-8")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const S = await import('./state.mjs');
+S.state.models = [{ id: 'P::a', provider: 'P', model_id: 'a' }];
+S.state._modelMap = { 'P::a': { id: 'P::a', provider: 'P', model_id: 'a' } };
+S.state.metrics = { 'P::a': { status: 'online', tps: 42.0 } };
+const before = S.state.metrics;
+const shape = JSON.stringify(before);
+
+S.setMetrics(null);
+S.setMetrics(undefined);
+
+assert.equal(S.state.metrics, before, 'a missing payload replaced the metrics map');
+assert.equal(JSON.stringify(S.state.metrics), shape, 'a missing payload mutated metrics');
+console.log('missing metrics payload ok');
+""")
+
+
+def test_a_missing_config_still_renders_the_schedule_placeholder(tmp_path):
+    """A cold load with `/api/config` down left #schedule-info empty.
+
+    ``init()`` only called ``_applyCfg`` when the fetch returned a body, and
+    ``_applyCfg`` was the only init-time caller of ``renderSchedule()``. The
+    header therefore showed an empty box instead of the documented em-dash
+    placeholder. The render is now unconditional; ``applyConfig`` still runs
+    only for a real body, so no cadence is invented.
+    """
+    _write_app_harness(tmp_path)
+    stubs = tmp_path / "app" / "stubs"
+    (stubs / "state.mjs").write_text("""
+export const state = {
+  providerOrder: [], metrics: {}, fetchedProviders: new Set(), ws: null,
+  _deployVersion: null, _backendDown: false, clientRTT: null, registryLoad: 'loading',
+  healthInterval: null, benchmarkInterval: null, auditInterval: null, probeInterval: null,
+};
+export const _etags = {};
+export function setMetrics() {}
+export function applyConfig(cfg) { (globalThis.__applied ??= []).push(cfg); }
+export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
+""", encoding="utf-8")
+    (stubs / "dom.mjs").write_text("""
+import { state } from './state.mjs';
+export function renderSchedule() {
+  (globalThis.__schedule ??= []).push([state.healthInterval, state.benchmarkInterval]);
+}
+export function toggleProvider() {}
+export function toggleAllProviders() {}
+export function applyProvidersData() {}
+export function modelKeys() { return new Set(); }
+export function buildProviderSections() {}
+export function setScheduleUI() {}
+export function mergeModelInfo() {}
+export function setRegistryLoad(s) { state.registryLoad = s; }
+""", encoding="utf-8")
+    _run_node(tmp_path, _APP_PRELUDE + r"""
+globalThis.__api = async () => null;
+await import('./app/app.mjs');
+const tick = () => new Promise(r => setImmediate(r));
+for (let i = 0; i < 30; i++) await tick();
+
+assert.equal((globalThis.__schedule || []).length, 1,
+  'init() did not render the schedule when /api/config was unavailable');
+assert.deepEqual(globalThis.__schedule[0], [null, null],
+  'the placeholder render must not claim an interval before config lands');
+assert.equal(globalThis.__applied, undefined,
+  'applyConfig ran without a config body');
+console.log('missing config schedule placeholder ok');
 """)
 
 
@@ -1114,7 +1281,7 @@ S.state.providerOrder = ['P'];
 S.state.providerSummaries = {};
 
 // Poll 1: a health check failed, so every nullable field is present.
-S.setMetrics({ 'P::a': {
+S.setMetrics({ _snapshot_ts: 1000, 'P::a': {
   status: 'error', health_error: 'Connection timed out', degraded_source: 'benchmark',
   degraded_since: 10, tps_degraded_since: 11, ttft_degraded_since: 12,
   health_ts_epoch: 2000, health_success: false, last_benchmark_epoch: 1000,
@@ -1130,7 +1297,7 @@ m.card_buckets = [{ ts: 1 }];
 
 // Poll 2: same generation (epochs equal), the next health check succeeded, so
 // the server omits all five nullable keys.
-S.setMetrics({ 'P::a': {
+S.setMetrics({ _snapshot_ts: 1500, 'P::a': {
   status: 'online', health_ts_epoch: 2100, health_success: true,
   last_benchmark_epoch: 1000, last_success_epoch: 1000,
 } });
@@ -1147,18 +1314,19 @@ assert.deepEqual(m.last_success_test, { tps: 5 }, 'a poll dropped the success sl
 assert.deepEqual(m.card_buckets, [{ ts: 1 }], 'a poll dropped the sparkline payload');
 
 // An OLDER snapshot may not clear anything: the displayed generation wins.
-S.setMetrics({ 'P::a': { status: 'error', health_error: 'stale', health_ts_epoch: 100,
-                         last_benchmark_epoch: 50 } });
+S.setMetrics({ _snapshot_ts: 1200, 'P::a': {
+  status: 'error', health_error: 'stale', health_ts_epoch: 100,
+  last_benchmark_epoch: 50 } });
 m = S.state.metrics['P::a'];
 assert.equal('health_error' in m, false, 'an older snapshot re-introduced a cleared field');
 assert.equal(m.health_ts_epoch, 2100, 'an older snapshot overwrote the displayed generation');
 
 // A newer snapshot that carries the field again installs it...
-S.setMetrics({ 'P::a': { status: 'error', health_error: 'Connection reset',
+S.setMetrics({ _snapshot_ts: 1800, 'P::a': { status: 'error', health_error: 'Connection reset',
                          health_ts_epoch: 2200, last_benchmark_epoch: 1000 } });
 assert.equal(S.state.metrics['P::a'].health_error, 'Connection reset');
 // ...and an archive projection still removes it on both poll and broadcast.
-S.setMetrics({ 'P::a': { status: 'error', health_error: 'Connection reset', archived: true,
+S.setMetrics({ _snapshot_ts: 1900, 'P::a': { status: 'error', health_error: 'Connection reset', archived: true,
                          health_ts_epoch: 2300, last_benchmark_epoch: 1000 } });
 assert.equal('health_error' in S.state.metrics['P::a'], false, 'an archived entry kept a health error');
 console.log('server-omitted merge rule ok');
@@ -1256,6 +1424,670 @@ console.log('metrics scope ok');
 """)
 
 
+# ── One server-time watermark orders every payload and live event ──────────
+# The client used to order copies of a model by guessing from measurement
+# timestamps (benchmark/health/success epochs). That guess cannot see a test
+# start, an audit, or a first result with no epochs at all, and it never gated
+# the provider summaries merged beside the entries. The server now stamps the
+# collection envelope (`_snapshot_ts`) and every model-scoped WS event
+# (`_ts_epoch`) with its own clock; `state._serverStamp[model]` /
+# `state._serverStampAll` keep the newest accepted stamp.
+
+
+def test_one_server_watermark_orders_payloads_and_events(tmp_path):
+    """A payload is accepted only when its stamp is at least the displayed one.
+
+    The per-model stamp is independent (an older envelope may still carry the
+    newest data for a model no live event has touched), while the provider
+    summaries are one envelope-wide fact. A live event advances both.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+S.state.models = [a, b];
+S.state._modelMap = { 'P::a': a, 'P::b': b };
+S.state.providerOrder = ['P'];
+S.state.metrics = {};
+S.state.providerSummaries = {};
+S.state._serverProviderSummaries = new Set();
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.recalcCounts();
+
+S.setMetrics({ _snapshot_ts: 100,
+  providers: { P: { counts: counts({ online: 1 }), total: 2 } },
+  'P::a': { status: 'online', last_benchmark_epoch: 10 },
+  'P::b': { status: 'online', last_benchmark_epoch: 10 } });
+assert.equal(S.state._serverStamp['P::a'], 100, 'the accepted payload did not record its stamp');
+assert.equal(S.state._serverStampAll, 100);
+assert.equal('_snapshot_ts' in S.state.metrics, false,
+  'the envelope stamp was installed as a model entry');
+
+// An equal stamp is a tie, not an older copy: last arrival wins.
+S.setMetrics({ _snapshot_ts: 100, 'P::a': { status: 'degraded', last_benchmark_epoch: 20 } });
+assert.equal(S.state.metrics['P::a'].status, 'degraded', 'an equal-stamp payload was rejected');
+
+// Older than the displayed generation: neither the entry nor the summary moves.
+S.setMetrics({ _snapshot_ts: 90,
+  providers: { P: { counts: counts({ online: 2 }), total: 2 } },
+  'P::a': { status: 'error', last_benchmark_epoch: 30 },
+  'P::b': { status: 'error', last_benchmark_epoch: 30 } });
+assert.equal(S.state.metrics['P::a'].status, 'degraded', 'an older payload overwrote the model');
+assert.equal(S.state.metrics['P::b'].status, 'online', 'an older payload overwrote a second model');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1 }),
+  'an older payload rewrote the provider header');
+
+// A newer payload wins.
+S.setMetrics({ _snapshot_ts: 110,
+  providers: { P: { counts: counts({ error: 1 }), total: 2 } },
+  'P::a': { status: 'error', last_benchmark_epoch: 40 } });
+assert.equal(S.state.metrics['P::a'].status, 'error', 'a newer payload was rejected');
+assert.equal(S.state.metrics['P::b'].status, 'online', 'a model the body omitted was rewritten');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ error: 1 }));
+
+// A live event at 200 orders a poll built at 190: the model it names and the
+// summaries it moves are older, but a model the event never touched may still
+// take that payload's newer entry.
+send({ type: 'testing', model: 'P::b', testing: true, test_type: 'benchmark', _ts_epoch: 200 });
+S.setMetrics({ _snapshot_ts: 190,
+  providers: { P: { counts: counts({ online: 1 }), total: 2 } },
+  'P::a': { status: 'online', last_benchmark_epoch: 50 },
+  'P::b': { status: 'online', testing: false, last_benchmark_epoch: 50 } });
+assert.equal(S.state.metrics['P::a'].status, 'online',
+  'an untouched model lost its newer entry because another model had a live event');
+assert.equal(S.state.metrics['P::b'].testing, true,
+  'a poll built before a test start cleared the running test');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ error: 1, testing: 1 }),
+  'a poll built before a live event rewrote the provider header');
+
+// A body with no stamp (a cached first paint read from IndexedDB) cannot order
+// itself against the stamped answers the page already displays: every model
+// carrying a stamp is treated as stale for that body. It still installs a model
+// with no displayed stamp, and it never moves the watermark.
+S.setMetrics({ 'P::a': { status: 'degraded', last_benchmark_epoch: 1, archived: true, archived_by: 'auto' } });
+assert.equal(S.state.metrics['P::a'].status, 'online', 'an unstamped payload rewrote a stamped entry');
+assert.equal(S.state.metrics['P::a'].last_benchmark_epoch, 50,
+  'an unstamped payload rewrote a stamped measurement');
+assert.equal('archived' in S.state.metrics['P::a'], false,
+  'an unstamped payload archived an entry a stamped answer had shown live');
+assert.equal('archived' in S.state._modelMap['P::a'], false,
+  'an unstamped payload rewrote the registry owner');
+assert.equal(S.state._serverStamp['P::a'], 190, 'an unstamped payload moved the watermark');
+console.log('server watermark ok');
+""")
+
+
+def test_a_cached_first_paint_cannot_rewrite_a_newer_live_answer(tmp_path):
+    """The production page order: `connectWS()` runs before the Phase-1 await.
+
+    A socket-driven HTTP refresh (`config_updated` -> refreshModelList /
+    _refreshAllMetrics, or a reconnect's syncRegistry) can land a stamped
+    `/api/metrics` body while the IndexedDB read is still pending. When that read
+    resolves, `stripEphemeral(cached)` has no `_snapshot_ts`, so the old merge
+    treated it as orderless and overwrote the newer status, TPS, fleet counts,
+    provider summary, and archive projection on both owners. A body with no stamp
+    now fills only models that have no displayed stamp, and it cannot replace a
+    server-owned provider summary; a genuine first load still installs.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const S = await import('./state.mjs');
+const U = await import('./stubs/utils.mjs');
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const live = { id: 'P::live', provider: 'P', model_id: 'live', name: 'Live' };
+const archived = { id: 'P::stale', provider: 'P', model_id: 'stale', name: 'Stale',
+                   archived: true, archived_by: 'auto' };
+const fresh = { id: 'P::new', provider: 'P', model_id: 'new', name: 'New' };
+S.state.models = [live, archived, fresh];
+S.state._modelMap = { 'P::live': live, 'P::stale': archived, 'P::new': fresh };
+S.state.providerOrder = ['P'];
+S.state.metrics = {};
+S.state.providerSummaries = {};
+S.state._serverProviderSummaries = new Set();
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.recalcCounts();
+
+// The live answer a socket-driven refresh installs while the cache read pends.
+S.setMetrics({ _snapshot_ts: 500,
+  providers: { P: { counts: counts({ online: 1 }), total: 2,
+                    scores: { consistency: 88 }, trends: { consistency_score: { direction: 'stable', change: 1 } },
+                    since_ts: 490 } },
+  'P::live': { status: 'online', tps: 120.5, last_benchmark_epoch: 480,
+               last_test: { tps: 120.5, success: true, available: true } },
+  'P::stale': { status: 'unknown', archived: true, archived_by: 'auto', tps: 5, data_start_epoch: 100 } });
+assert.equal(S.state.metrics['P::live'].status, 'online');
+assert.equal(S.state.metrics['P::stale'].archived, true);
+assert.equal(S.state._modelMap['P::stale'].archived, true);
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1 }));
+const countsBefore = { ...S.state._counts };
+
+// The Phase-1 body: exactly what `cacheSet('metrics_initial', stripEphemeral(...))`
+// stored before those values moved. `stripEphemeral` removes `_snapshot_ts`.
+S.setMetrics(U.stripEphemeral({
+  _snapshot_ts: 400,
+  providers: { P: { counts: counts({ error: 1 }), total: 1, scores: { consistency: 10 } } },
+  'P::live': { status: 'error', tps: 10, last_benchmark_epoch: 100,
+               last_test: { tps: 10, success: false } },
+  'P::stale': { status: 'online', tps: 8, last_benchmark_epoch: 90 },
+}));
+const lm = S.state.metrics['P::live'];
+assert.equal(lm.status, 'online', 'a cached first paint rewrote the newer live status');
+assert.equal(lm.tps, 120.5, 'a cached first paint rewrote newer measurements');
+assert.equal(lm.last_benchmark_epoch, 480, 'a cached first paint rewrote the newer epoch');
+assert.equal(lm.last_test.tps, 120.5, 'a cached first paint rewrote the newer last_test');
+const sm = S.state.metrics['P::stale'];
+assert.equal(sm.status, 'unknown', 'a cached first paint resurrected a live status on an archived model');
+assert.equal(sm.tps, 5, 'a cached first paint rewrote an archived measurement');
+assert.equal(sm.archived, true, 'a cached first paint cleared the metrics archive flag');
+assert.equal(S.state._modelMap['P::stale'].archived, true,
+  'a cached first paint cleared the registry archive flag');
+assert.equal(S.state._modelMap['P::stale'].archived_by, 'auto',
+  'a cached first paint erased the archive source');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1 }),
+  'a cached first paint replaced the server-owned provider counts');
+assert.equal(S.state.providerSummaries.P.total, 2,
+  'a cached first paint replaced the server-owned provider total');
+assert.deepEqual(S.state.providerSummaries.P.scores, { consistency: 88 },
+  'a cached first paint replaced the server-owned score medians');
+assert.deepEqual(S.state._counts, countsBefore,
+  'a cached first paint moved the fleet counts');
+assert.equal(S.state._serverStampAll, 500, 'a cached first paint moved the envelope watermark');
+assert.equal(S.state._serverStamp['P::live'], 500, 'a cached first paint moved a model watermark');
+assert.equal(S.state._serverStamp['P::stale'], 500, 'a cached first paint moved a model watermark');
+
+// A model the stamped body never carried has no displayed stamp, so the cached
+// first paint still fills it (the first-load path is not a casualty of the fix).
+S.setMetrics(U.stripEphemeral({ 'P::new': { status: 'online', tps: 42 } }));
+assert.equal(S.state.metrics['P::new'].status, 'online', 'a first-load model was rejected');
+assert.equal(S.state.metrics['P::new'].tps, 42, 'a first-load model lost its measurements');
+assert.equal(S.state._serverStamp['P::new'], undefined,
+  'an unstamped first paint invented a server stamp');
+assert.equal(S.state._serverStampAll, 500, 'a first load moved the envelope watermark');
+assert.equal(S.state.metrics['P::live'].tps, 120.5, 'the first-load body rewrote a stamped entry');
+console.log('cached first paint ordered ok');
+""")
+
+
+def test_a_cached_registry_apply_cannot_clear_a_stamped_archive(tmp_path):
+    """Phase 1 also re-applies the cached `/api/providers` copy.
+
+    When a socket-driven refresh has already displayed a stamped metrics body,
+    the cached registry (from before the archive) must not project its older
+    live flag onto either owner. A network registry answer keeps the documented
+    behaviour: the registry owns the flag and an unarchive clears it immediately.
+    """
+    _write_archived_harness(tmp_path)
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [a, b] } });
+
+// A stamped answer shows B archived and A live.
+S.setMetrics({ _snapshot_ts: 500,
+  providers: { P: { counts: counts({ online: 1 }), total: 1 } },
+  'P::a': { status: 'online', last_benchmark_epoch: 480 },
+  'P::b': { status: 'unknown', archived: true, archived_by: 'auto' } });
+assert.equal(S.state._modelMap['P::b'].archived, true);
+assert.equal(S.state.metrics['P::b'].archived, true);
+
+// The cached registry predates the archive, so it says B is live and A archived.
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [
+  { id: 'P::a', provider: 'P', model_id: 'a', name: 'A', archived: true, archived_by: 'manual' },
+  { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' },
+] } }, { source: 'cache' });
+assert.equal(S.state._modelMap['P::b'].archived, true,
+  'a cached registry apply cleared an archive a stamped answer displayed');
+assert.equal(S.state._modelMap['P::b'].archived_by, 'auto',
+  'a cached registry apply erased the archive source');
+assert.equal(S.state.metrics['P::b'].archived, true,
+  'a cached registry apply cleared the metrics owner');
+assert.equal('archived' in S.state._modelMap['P::a'], false,
+  'a cached registry apply archived a model the stamped answer showed live');
+assert.equal('archived' in S.state.metrics['P::a'], false,
+  'a cached registry apply archived a live metrics entry');
+
+// The network registry still owns the flag: an unarchive clears both owners.
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [
+  { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' },
+  { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' },
+] } });
+assert.equal('archived' in S.state._modelMap['P::b'], false,
+  'a live registry unarchive no longer clears the registry owner');
+assert.equal('archived' in S.state.metrics['P::b'], false,
+  'a live registry unarchive no longer clears the metrics owner');
+console.log('cached registry archive ordered ok');
+""")
+
+
+def test_a_poll_before_a_test_start_cannot_clear_the_testing_pair(tmp_path):
+    """F5: the server ships `testing:false` on every idle entry.
+
+    `testing`/`testing_type` were carried as client-owned fields only when the
+    key was absent, so a poll built before a test started cleared a live flag
+    and left the incoherent pair `testing:false, testing_type:"benchmark"`.
+    The watermark rejects that poll; an authoritative newer poll clears the
+    pair together.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [a];
+S.state._modelMap = { 'P::a': a };
+S.state.providerOrder = ['P'];
+S.state.metrics = {};
+S.state.providerSummaries = {};
+S.state._serverProviderSummaries = new Set();
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.recalcCounts();
+
+S.setMetrics({ _snapshot_ts: 100,
+  providers: { P: { counts: counts({ online: 1 }), total: 1 } },
+  'P::a': { status: 'online', last_benchmark_epoch: 90 } });
+
+send({ type: 'testing', model: 'P::a', testing: true, test_type: 'benchmark', _ts_epoch: 200 });
+let m = S.state.metrics['P::a'];
+assert.equal(m.testing, true);
+assert.equal(m.testing_type, 'benchmark');
+assert.equal(S.state._counts.testing, 1);
+assert.equal(S.state.providerSummaries.P.counts.testing, 1);
+
+// Built before the test started, delivered after it started.
+S.setMetrics({ _snapshot_ts: 150,
+  providers: { P: { counts: counts({ online: 1 }), total: 1 } },
+  'P::a': { status: 'online', testing: false, last_benchmark_epoch: 100 } });
+m = S.state.metrics['P::a'];
+assert.equal(m.testing, true, 'a poll built before a test start cleared the running test');
+assert.equal(m.testing_type, 'benchmark', 'the testing pair lost its type');
+assert.equal(S.state._counts.testing, 1, 'the fleet lost the running test');
+assert.equal(S.state.providerSummaries.P.counts.testing, 1,
+  'the provider header lost the running test');
+
+// The result lands, then an idle poll built after it: the pair clears together.
+send({ type: 'result', model: 'P::a', status: 'online', uptime_pct: 99, _ts_epoch: 220,
+  record: { test_type: 'benchmark', available: true, success: true,
+            timestamp: '2026-01-01T00:00:00.000Z', tps: 5 } });
+S.setMetrics({ _snapshot_ts: 250,
+  providers: { P: { counts: counts({ online: 1 }), total: 1 } },
+  'P::a': { status: 'online', testing: false, last_benchmark_epoch: 220 } });
+m = S.state.metrics['P::a'];
+assert.equal(m.testing, false, 'an idle poll built after the result did not clear the flag');
+assert.equal(m.testing_type, null,
+  'testing:false kept a stale testing_type ("benchmark")');
+console.log('testing pair ordered by the watermark ok');
+""")
+
+
+def test_a_source_less_archived_result_leaves_the_counts_unchanged(tmp_path):
+    """F6: the `result` branch applied its count delta before deciding archived.
+
+    A late envelope for an archived model (no `archived` field of its own, but
+    the registry already knows) bumped the model's status bucket in the fleet
+    and in the server-owned provider summary, then projected the card back to
+    Unknown — a header that counted a live status the card did not show.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A', archived: true, archived_by: 'auto' };
+const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+S.state.models = [a, b];
+S.state._modelMap = { 'P::a': a, 'P::b': b };
+S.state.providerOrder = ['P'];
+S.state.metrics = {
+  'P::a': { status: 'unknown', archived: true, archived_by: 'auto', last_test: { tps: 10 } },
+  'P::b': { status: 'degraded' },
+};
+S.state.providerSummaries = { P: { counts: counts({ degraded: 1 }), total: 1 } };
+S.state._serverProviderSummaries = new Set(['P']);
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.recalcCounts();
+assert.deepEqual(S.state._counts, counts({ degraded: 1 }));
+
+send({ type: 'result', model: 'P::a', status: 'online', uptime_pct: 50,
+  record: { test_type: 'benchmark', available: true, success: true,
+            timestamp: '2026-01-01T00:00:00.000Z', tps: 99 } });
+
+const m = S.state.metrics['P::a'];
+assert.equal(m.status, 'unknown', 'an archived card reported the live status again');
+assert.equal(m.archived, true);
+assert.deepEqual(S.state._counts, counts({ degraded: 1 }),
+  'the fleet counted a live status for an archived model');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ degraded: 1 }),
+  'the provider header counted a live status for an archived model');
+assert.equal(S.state.providerSummaries.P.total, 1,
+  'the provider total grew for a model the server already excludes');
+console.log('archived result counts unchanged ok');
+""")
+
+
+def test_an_older_audit_cannot_replace_a_newer_one(tmp_path):
+    """F7: the freshness guess ignored `last_audit_epoch`.
+
+    A poll built before an audit shared the displayed benchmark epoch, so the
+    guard saw a tie and merged the older audit over the newer one, dropping the
+    full suites the modal had loaded. The watermark orders the whole payload.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [a];
+S.state._modelMap = { 'P::a': a };
+S.state.providerOrder = ['P'];
+S.state.metrics = {};
+S.state.providerSummaries = {};
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.recalcCounts();
+
+S.setMetrics({ _snapshot_ts: 200, 'P::a': {
+  status: 'online', last_benchmark_epoch: 150,
+  last_audit_epoch: 500,
+  last_audit_result: { ts_epoch: 500, passed: 1, total: 1, suites: [{ name: 'synbad', evals: [1] }] },
+} });
+assert.equal(S.state.metrics['P::a'].last_audit_epoch, 500);
+
+S.setMetrics({ _snapshot_ts: 100, 'P::a': {
+  status: 'online', last_benchmark_epoch: 150,
+  last_audit_epoch: 400,
+  last_audit_result: { ts_epoch: 400, passed: 0, total: 1 },
+} });
+const m = S.state.metrics['P::a'];
+assert.equal(m.last_audit_epoch, 500, 'an older poll replaced the newer audit epoch');
+assert.equal(m.last_audit_result.ts_epoch, 500, 'an older poll replaced the newer audit result');
+assert.ok(m.last_audit_result.suites?.length,
+  'the full audit suites were lost to an older stripped poll');
+console.log('older audit rejected ok');
+""")
+
+
+def test_an_all_null_stamp_poll_cannot_wipe_a_displayed_result(tmp_path):
+    """F8: an entry with no benchmark/health/success epoch bypassed the guard.
+
+    A poll built before a model's first result carries no measurement epochs at
+    all, so the old freshness comparison had nothing to compare and let it merge
+    over the just-arrived result: status back to Unknown, `last_test` null.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [a];
+S.state._modelMap = { 'P::a': a };
+S.state.providerOrder = ['P'];
+S.state.metrics = { 'P::a': { status: 'unknown', health_ts_epoch: 1 } };
+S.state.providerSummaries = {};
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.recalcCounts();
+
+send({ type: 'result', model: 'P::a', status: 'online', uptime_pct: 100, _ts_epoch: 200,
+  record: { test_type: 'benchmark', available: true, success: true,
+            timestamp: '2026-01-01T00:00:00.000Z', tps: 42 } });
+assert.equal(S.state.metrics['P::a'].status, 'online');
+
+S.setMetrics({ _snapshot_ts: 150, 'P::a': {
+  status: 'unknown', last_test: null,
+  last_benchmark_epoch: null, health_ts_epoch: null, last_success_epoch: null,
+} });
+const m = S.state.metrics['P::a'];
+assert.equal(m.status, 'online', 'an all-null-stamp poll reset the displayed status');
+assert.equal(m.last_test?.tps, 42, 'an all-null-stamp poll wiped the displayed result');
+assert.equal(m.last_benchmark_epoch, Date.parse('2026-01-01T00:00:00.000Z') / 1000);
+console.log('all-null-stamp poll rejected ok');
+""")
+
+
+def test_refresh_card_buckets_applies_the_body_it_fetched(tmp_path):
+    """F2: the 5 min bucket refresh hand-copied two fields.
+
+    It receives a full collection body carrying the server's current statuses,
+    provider summaries and archive flags, but applied only `card_buckets` and
+    `archived`: a server status learned there was discarded, and an archive
+    learned only there left the header counting it. The body now goes through
+    the one merge, under the same watermark.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [a];
+S.state._modelMap = { 'P::a': a };
+S.state.providerOrder = ['P'];
+S.state.metrics = { 'P::a': { status: 'error', last_benchmark_epoch: 10 } };
+S.state.providerSummaries = {};
+S.state._serverProviderSummaries = new Set();
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.recalcCounts();
+
+globalThis.__fetchProviderMetrics = async () => ({
+  _snapshot_ts: 300,
+  providers: { P: { counts: counts({ online: 1 }), total: 1 } },
+  'P::a': { status: 'online', last_benchmark_epoch: 20,
+            card_buckets: { speed: [{ ts: 1, tps: 5 }] } },
+});
+W.refreshCardBuckets(true);
+await tick();
+assert.equal(S.state.metrics['P::a'].status, 'online',
+  'the bucket refresh discarded the body status it fetched');
+assert.equal(S.state.metrics['P::a'].card_buckets.speed[0].tps, 5);
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1 }),
+  'the bucket refresh discarded the server provider summary it fetched');
+assert.equal(S.state.providerSummaries.P.total, 1);
+
+// An older bucket body cannot undo the newer one either.
+globalThis.__fetchProviderMetrics = async () => ({
+  _snapshot_ts: 100,
+  providers: { P: { counts: counts({ degraded: 1 }), total: 1 } },
+  'P::a': { status: 'degraded', card_buckets: { speed: [] } },
+});
+W.refreshCardBuckets(true);
+await tick();
+assert.equal(S.state.metrics['P::a'].status, 'online', 'a stale bucket body rewrote the status');
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1 }),
+  'a stale bucket body rewrote the provider header');
+assert.equal(S.state.metrics['P::a'].card_buckets.speed[0].tps, 5,
+  'a stale bucket body blanked the sparkline');
+console.log('bucket refresh applies the body ok');
+""")
+
+
+def test_a_304_registry_sync_still_refetches_metrics(tmp_path):
+    """F4: `syncRegistry` returned on a 304 before the metrics refetch.
+
+    A result missed while the socket was down therefore survived the reconnect,
+    because the registry being current said nothing about the measurements.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [a];
+S.state._modelMap = { 'P::a': a };
+S.state.providerOrder = ['P'];
+S.state.metrics = { 'P::a': { status: 'error' } };
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.state.registryLoad = 'loading';
+// The registry owner's 304 branch: the rendered copy is proven current, so no
+// body applies and the load fact becomes 'ready'.
+globalThis.__refreshModelList = async () => { S.state.registryLoad = 'ready'; return null; };
+let fetched = 0;
+globalThis.__fetchProviderMetrics = async () => {
+  fetched++;
+  return { _snapshot_ts: 50, 'P::a': { status: 'online', last_benchmark_epoch: 1 } };
+};
+const r = await W.syncRegistry();
+assert.equal(r.status, 'unchanged', 'a 304 registry answer was reported as ' + JSON.stringify(r));
+assert.equal(fetched, 1, 'a 304 registry sync skipped the metrics refetch');
+assert.equal(S.state.metrics['P::a'].status, 'online',
+  'the result missed during the disconnect was not healed');
+assert.equal(S.state.registryLoad, 'ready');
+console.log('304 still refetches metrics ok');
+""")
+
+
+def test_a_304_registry_retry_ends_ready_and_does_not_rearm(tmp_path):
+    """F3: `syncRegistry` answered null for both a 304 and a failure.
+
+    `_retryRegistryLoad` read null as failure and re-armed itself forever, so
+    `registryLoad` never left "failed" and the page polled the registry every
+    15 s even after a 304 proved it current.
+    """
+    _write_app_harness(tmp_path)
+    _run_node(tmp_path, _APP_PRELUDE + r"""
+await import('./app/app.mjs');
+const S = await import('./app/stubs/state.mjs');
+const DOM = await import('./app/stubs/dom.mjs');
+const tick = () => new Promise(r => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 30; i++) await tick(); };
+await settle();
+
+// init() landed as 'failed' (the registry stub answers nothing); arm the retry.
+S.state.registryLoad = 'failed';
+const before = (globalThis.__syncRegistry || []).length;
+// The pre-contract 304 answer: the registry owner records the proven-current
+// copy as 'ready' and returns nothing. Treating that as a failure is the bug.
+globalThis.__syncRegistryHandler = () => {
+  DOM.setRegistryLoad('ready');
+  return Promise.resolve(null);
+};
+const retry = globalThis.__intervals.find(i => i.ms === 15000);
+retry.cb();
+await settle();
+assert.equal(S.state.registryLoad, 'ready',
+  'a 304 registry retry was recorded as a failed load: ' + S.state.registryLoad);
+assert.equal((globalThis.__syncRegistry || []).length, before + 1,
+  'the retry did not run once');
+retry.cb();
+await settle();
+assert.equal((globalThis.__syncRegistry || []).length, before + 1,
+  'a registry proven current still re-armed the 15 s retry');
+console.log('304 registry retry settles ready ok');
+""")
+
+
+def test_scores_and_trends_follow_one_null_rule(tmp_path):
+    """One rule for poll and WS: the envelope owns `scores`/`trends`, null included.
+
+    The poll replaced them unconditionally while the socket kept the old value
+    on null, so the same server answer (an explicit "no score yet") produced two
+    different cards depending on which transport delivered it.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const W = await import('./ws.mjs');
+const S = await import('./state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+const send = (msg) => ws.onmessage({ data: JSON.stringify(msg) });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [a];
+S.state._modelMap = { 'P::a': a };
+S.state.providerOrder = ['P'];
+S.state.metrics = {};
+S.state.providerSummaries = {};
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+S.recalcCounts();
+
+S.setMetrics({ _snapshot_ts: 100, 'P::a': {
+  status: 'online', last_benchmark_epoch: 10,
+  scores: { consistency: 9 }, trends: { consistency_score: { direction: 'up', change: 1 } },
+} });
+assert.equal(S.state.metrics['P::a'].scores.consistency, 9);
+
+send({ type: 'result', model: 'P::a', status: 'online', uptime_pct: 99, scores: null, trends: null,
+  _ts_epoch: 110,
+  record: { test_type: 'benchmark', available: true, success: true,
+            timestamp: '2026-01-01T00:00:00.000Z', tps: 5 } });
+assert.equal(S.state.metrics['P::a'].scores, null,
+  'a WS result with no score kept the previous scores');
+assert.equal(S.state.metrics['P::a'].trends, null,
+  'a WS result with no trends kept the previous trends');
+
+S.setMetrics({ _snapshot_ts: 120, 'P::a': {
+  status: 'online', last_benchmark_epoch: 20,
+  scores: { consistency: 1 }, trends: {},
+} });
+assert.equal(S.state.metrics['P::a'].scores.consistency, 1);
+S.setMetrics({ _snapshot_ts: 130, 'P::a': {
+  status: 'online', last_benchmark_epoch: 30, scores: null, trends: null,
+} });
+assert.equal(S.state.metrics['P::a'].scores, null, 'a poll with no score kept the previous scores');
+assert.equal(S.state.metrics['P::a'].trends, null);
+console.log('scores/trends null rule ok');
+""")
+
+
+def test_a_cached_body_cannot_carry_a_server_stamp(tmp_path):
+    """`stripEphemeral` is what app.js writes into IndexedDB.
+
+    The envelope's `_snapshot_ts` orders the live page; a body cached from a
+    previous session is only a first paint, so it must not install a watermark
+    (a server clock that stepped backwards would then block the fresh polls).
+    `_EPHEMERAL` carries the rest of the client-owned fields unchanged.
+    """
+    _run_node(tmp_path, f"""
+import assert from 'node:assert/strict';
+const U = await import('{(JS / "utils.js").as_uri()}');
+const cached = U.stripEphemeral({{
+  _snapshot_ts: 123,
+  'P::a': {{ status: 'online', testing: true, testing_type: 'benchmark',
+            retry_attempt: 2, card_buckets: {{ speed: [] }} }},
+}});
+assert.equal('_snapshot_ts' in cached, false,
+  'the cached body carried the envelope build stamp');
+assert.equal('testing' in cached['P::a'], false, 'the cached body kept a live testing flag');
+assert.equal('testing_type' in cached['P::a'], false);
+assert.equal('retry_attempt' in cached['P::a'], false);
+assert.equal(cached['P::a'].status, 'online', 'the cached entry lost its server fields');
+assert.deepEqual(cached['P::a'].card_buckets, {{ speed: [] }});
+console.log('cached body stamp dropped ok');
+""")
+
+
 def test_archived_projection_never_carries_card_buckets_forward(tmp_path):
     """R2-2 amplifier: a filtered response could inject ``card_buckets`` into an
     archived entry, and the merge carried it into every later canonical poll
@@ -1333,6 +2165,7 @@ export const applyConfig = () => {};
 export const carryFullAuditResult = (prev, next) => next ?? prev;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];
+export const noteServerEvent = () => true;
 """,
     "utils.mjs": """
 export const isOK = () => true;
@@ -1354,6 +2187,7 @@ export function recoverBackend() { events.push('recover'); }
 export const probeBackend = async () => false;
 export const probeLiveness = async () => false;
 export function trackFail() { events.push('trackFail'); }
+export const requestedMetricsScope = () => 'full';
 """,
     "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\nexport const buildProviderSections = () => {};\nexport const modelKeys = () => new Set();\nexport const mergeModelInfo = () => {};\nexport const setRegistryLoad = () => {};\n",
     "help.mjs": "export const renderHelpLegends = () => {};\n",
@@ -1790,6 +2624,7 @@ export function updateWSStatus() {}
 export function refreshCardBuckets() {}
 export function syncRegistry() {
   (globalThis.__syncRegistry ??= []).push(1);
+  if (globalThis.__syncRegistryHandler) return globalThis.__syncRegistryHandler();
   return globalThis.__syncRegistryResult ?? Promise.resolve({ changed: false, metrics: {} });
 }
 """,
@@ -2705,6 +3540,10 @@ export function recoverBackend() { globalThis.__recovered = true; }
 export const probeBackend = async () => false;
 export const probeLiveness = async () => false;
 export function trackFail() { globalThis.__tracked = true; }
+// Every collection fetch in these contracts asks for the whole provider list,
+// so the request-shape owner answers 'full'; the real rule is exercised by
+// test_a_partial_metrics_poll_never_recomputes_an_unasked_provider.
+export const requestedMetricsScope = () => 'full';
 """,
     "dom.mjs": """
 import { state } from '../state.mjs';
@@ -3602,6 +4441,7 @@ const pop = {
   className: '', innerHTML: '', style: {}, offsetHeight: 0, isConnected: true,
   setAttribute() {}, remove() { this.isConnected = false; },
   contains() { return false; },
+  appendChild() {},
   addEventListener() {},
   querySelector(sel) {
     if (sel === '.drp-apply' || sel === '.drp-apply:not([disabled])') return applyBtn;

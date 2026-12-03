@@ -147,6 +147,16 @@ def test_layout_constants_are_declared_once_in_css():
     assert props.get("--date-popover-w") == 268, "the popover width property moved or changed"
     assert css.count("--bp-sm:") == 1
     assert css.count("--date-popover-w:") == 1
+    # The three card heights are one rhythm (60/41/33 px at 16 px root); a
+    # second declaration or a changed value must fail here, not silently
+    # reflow one card.
+    for name, value in (
+        ("--card-head-h", "3.75rem"),
+        ("--card-scores-h", "2.5625rem"),
+        ("--card-stats-value-h", "2.0625rem"),
+    ):
+        assert f"{name}: {value};" in css, f"{name} moved or changed"
+        assert css.count(f"{name}:") == 1, f"{name} has a second owner"
     # Media queries cannot read var(), so the declaration of record documents
     # that this test, not the browser, is what keeps the literals honest.
     assert "Media queries cannot read" in css
@@ -156,11 +166,53 @@ def test_layout_constants_are_declared_once_in_css():
 def test_compact_media_queries_follow_the_declared_breakpoint():
     css = _index()
     bp = int(_root_props(css)["--bp-sm"])
-    mins, maxs = _media_widths(css)
+    input_css = (ROOT / "frontend" / "input.css").read_text(encoding="utf-8")
+    sources = (css, input_css)
+    mins: set[int] = set()
+    maxs: set[int] = set()
+    for source in sources:
+        source_mins, source_maxs = _media_widths(source)
+        mins |= source_mins
+        maxs |= source_maxs
     # 420 reveals the provider score group and 480 caps the tooltip; neither is
     # a layout breakpoint. Any new width is a deliberate decision, not drift.
     assert mins == {420, bp}, f"unexpected min-width media queries: {sorted(mins)}"
     assert maxs == {480, bp - 1}, f"unexpected max-width media queries: {sorted(maxs)}"
+    # input.css owns the one-column mobile grid and the hidden column toggle;
+    # it must be read by this contract, not only index.html's inline block.
+    assert _media_widths(input_css) == (set(), {bp - 1}), (
+        "input.css grew a media width the layout contract does not pin")
+
+
+def test_named_component_and_container_widths_stay_pinned():
+    """The prose calls 343/420 container and 420/480 media widths pinned.
+
+    The media numbers are already pinned by the set equality above; this pins
+    what each named exception does, including the 420 px container query, so
+    changing it to another width cannot pass as a "named exception".
+    """
+    css = _index()
+    assert css.count("@container (max-width: 343px)") == 1
+    assert css.count("@container (max-width: 420px)") == 1
+    narrow = re.search(
+        r"@container \(max-width: 343px\) \{\s*\.card-stats \{(.*?)\}\s*\}",
+        css, re.S)
+    assert narrow and "repeat(2, minmax(0, 1fr))" in narrow.group(1), (
+        "the 343px container query no longer makes the tile grid 2x2")
+    caps = re.search(
+        r"@container \(max-width: 420px\) \{\s*\.badge-caps \{(.*?)\}\s*\}",
+        css, re.S)
+    assert caps and "display: none" in caps.group(1), (
+        "the 420px container query no longer hides the secondary capability badge")
+    score_sep = re.search(
+        r"@media \(min-width: 420px\) \{ \.provider-score-sep \{([^}]*)\}",
+        css)
+    assert score_sep and "display: inline-block" in score_sep.group(1), (
+        "the 420px media query no longer reveals the provider score separator")
+    help_tip = re.search(
+        r"@media \(max-width: 480px\) \{ #help-tip \{([^}]*)\}", css)
+    assert help_tip and "max-width: calc(100vw - 16px)" in help_tip.group(1), (
+        "the 480px media query no longer caps the help tooltip on a phone")
 
 
 def test_javascript_reads_the_breakpoint_from_css():
@@ -218,6 +270,89 @@ def test_card_title_check_detects_the_font_shorthand():
 
 
 # ── Shape and focus-radius scale ────────────────────────────────────────────
+
+
+def test_card_measure_block_keeps_one_rhythm_at_every_width():
+    """A missing metadata or score line used to lift a card's statistics.
+
+    The heading reserves the optional third line and the score strip reserves
+    one line, so the tile row starts at the same y whether a model has context
+    metadata/scores or not. The tile row owns equal tracks and becomes 2x2
+    before a track is too narrow for the longest label, so values do not wrap
+    a tier meter onto a second line on one card but not another. The chart is
+    fixed, so equal measures mean an equal sparkline origin as well.
+    """
+    css = _strip_css_comments(_index())
+    assert "--card-head-h: 3.75rem" in css
+    assert "--card-scores-h: 2.5625rem" in css
+    assert "--card-stats-value-h: 2.0625rem" in css
+    assert "min-height: var(--card-head-h)" in _rule(css, ".card-head"), (
+        "the card heading does not reserve the optional metadata line"
+    )
+    assert "min-height: var(--card-scores-h)" in _rule(css, ".card-scores"), (
+        "the score strip does not reserve the score and 'Since' lines"
+    )
+    assert "min-height: var(--card-stats-value-h)" in _rule(
+        css, ".card-stats > div > div:last-child"
+    ), (
+        "a tile does not reserve the value and tier-meter lines"
+    )
+    assert "grid-auto-rows: 1fr" in _rule(css, ".card-stats"), (
+        "the tile rows are not equal tracks"
+    )
+    assert "display: flex" in _rule(css, ".card-stats .tier-meter"), (
+        "the tier meter still rides inline with the value and can wrap"
+    )
+    narrow = re.search(r"@container \(max-width: 343px\) \{(.*?)\n  \}", css, re.S)
+    assert narrow and "grid-template-columns: repeat(2, minmax(0, 1fr))" in narrow.group(1), (
+        "the tile row does not become two equal columns before the label wraps"
+    )
+    dom = _strip_js_comments(_read("dom.js"))
+    assert 'class="card-head flex items-start justify-between shrink-0"' in dom
+    assert 'class="card-scores flex justify-center mb-1 mt-1"' in dom
+    assert 'class="card-stats grid grid-cols-4 gap-2 text-center"' in dom
+    assert "scoresEl.className = 'card-scores flex justify-center mb-1 mt-1';" in dom, (
+        "a live score update does not keep the reserved score line"
+    )
+    assert "scoresEl.className = sg ?" not in dom, (
+        "the score wrapper still collapses its reserved line on an empty score"
+    )
+
+
+def test_card_value_line_clips_instead_of_spilling_into_the_next_tile():
+    """A value wider than its 80 px track must not overlap its neighbour.
+
+    The measured fleet maxima fit (68 px t/s, 61 px ms, 60 px seconds), but a
+    provider metric far beyond them must still keep the shared geometry: the
+    value line ellipsizes inside its own track and the full number stays in
+    the tile's accessible description. Without this rule the text overflowed
+    horizontally into the gap and the next tile while the height stayed 33 px.
+    """
+    css = _strip_css_comments(_index())
+    rule = _rule(css, ".card-stats > div > div:last-child")
+    for declaration in (
+        "max-width: 100%",
+        "white-space: nowrap",
+        "overflow: hidden",
+        "text-overflow: ellipsis",
+    ):
+        assert declaration in rule, f"the value line does not clip ({declaration})"
+
+
+def test_card_badge_slot_has_a_two_chip_maximum():
+    """A stale status beside an archived chip used to make a third badge row.
+
+    The heading reserves exactly two 24.5 px chip rows; a third row would push
+    that card's measures down and break the shared rhythm. The archive word is
+    authoritative (the server projects an archived status as ``unknown``), and
+    capabilities remain in the name button's description.
+    """
+    dom = _strip_js_comments(_read("dom.js"))
+    top = dom[dom.index("function topBadges"):dom.index("export { topBadges")]
+    assert "if (archived) return archived + caps;" in top
+    assert "if (statusBadge) return statusBadge + caps + archived;" not in top, (
+        "a stale status can still add a third badge row above the measures"
+    )
 
 
 def test_border_radii_stay_on_the_design_scale():
@@ -452,6 +587,33 @@ def test_header_logo_keeps_its_square_box_at_the_narrowest_width():
     )
 
 
+def test_compact_header_first_child_can_shrink_a_long_app_name():
+    """F3: the compact title group had an automatic min-content floor.
+
+    At 320 px, `app.name: "Tst - ModelWatcher"` measured `scrollWidth` 343
+    (23 px overflow): the title link ellipsizes, but its flex ancestor
+    (`header-main`'s first child) kept `min-width: auto`, so the row's
+    minimum width was the full title. The base compact rule owns
+    `min-width: 0`; the desktop grid only places the same child (its
+    `minmax(0, 1fr)` column already supplies the floor).
+    """
+    html = _strip_css_comments(_index())
+    blocks = re.findall(r"\.header-main > div:first-child\s*\{([^}]*)\}", html)
+    assert len(blocks) == 2, (
+        "the compact and desktop header rows must each place the title group: " + html
+    )
+    compact, desktop = blocks
+    assert "min-width: 0" in compact, (
+        "the compact title group cannot shrink below its content, so a long app name overflows: " + compact
+    )
+    assert "min-width" not in desktop, (
+        "the desktop rule restates the base shrink floor: " + desktop
+    )
+    assert "grid-area: title" in desktop, "the desktop title group lost its grid placement"
+    title = _rule(_index(), "#repo-link + a h1 {")
+    assert "text-overflow: ellipsis" in title, "the shrinking title lost its ellipsis"
+
+
 # ── Round 11: audit findings at their layout/semantics owners ───────────────
 
 def test_history_range_rows_wrap_instead_of_clipping():
@@ -660,3 +822,104 @@ def test_modal_uses_the_one_viewport_predicate():
         assert not re.search(r"innerWidth\s*(?:<=|>=|<|>)\s*BP_SM", body), (
             f"{name} keeps a second viewport predicate"
         )
+
+
+# ── Round 14: modal title clearance, tier-track affordance, tile gap ────────
+
+def _exact_rule(css: str, selector: str) -> str:
+    """The first rule whose selector is exactly ``selector`` (not a prefix).
+
+    ``_rule`` uses ``str.index`` and would match ``.tier-seg`` inside the
+    shared ``.tier-seg-opt`` touch-action list.
+    """
+    match = re.search(rf"(?m)^\s*{re.escape(selector)}\s*\{{", css)
+    assert match, f"no `{selector}` rule"
+    return brace_body(css, css.index("{", match.start()))
+
+
+def _rule_in_media(css: str, selector: str, media: str) -> str:
+    """The declaration body of ``selector`` inside the nearest matching @media."""
+    for match in re.finditer(rf"(?m)^\s*{re.escape(selector)}\s*\{{", css):
+        body = brace_body(css, css.index("{", match.start()))
+        media_start = css.rfind("@media", 0, match.start())
+        if media_start != -1 and media in css[media_start:match.start()]:
+            return body
+    raise AssertionError(f"no `{selector}` rule inside @media {media}")
+
+
+def test_mobile_modal_title_reserves_the_close_button():
+    """At 320 px a long title ran under the absolutely-positioned close button.
+
+    Measured pre-fix: title content right 326.3 px, close left 268 px. The
+    desktop header reserves 56 px on ``.modal-header-right``; the mobile
+    full-width title row reserved none. The phone rule now pads the title by
+    the close button's 44 px hit box + 4 px inset + 8 px gap.
+    """
+    css = _strip_css_comments(_index())
+    mobile = _rule_in_media(css, ".modal-header-title", "max-width: 639px")
+    assert "padding-right: 56px" in mobile, (
+        "the mobile title row must reserve the close button's footprint"
+    )
+    assert "overflow: hidden" in mobile, "a long title must clip inside its reservation"
+
+    base = _exact_rule(css, ".modal-header-title")
+    assert "padding-right" not in base, (
+        "desktop already reserves 56 px on .modal-header-right; a second "
+        "reservation would shrink the desktop title twice"
+    )
+
+    close = _exact_rule(css, "#modal-close")
+    assert "right: 4px" in close
+    markup = _index()
+    button = re.search(r'<button id="modal-close"[^>]*>', markup)
+    assert button and "min-w-11 min-h-11" in button.group(0), (
+        "the close button no longer owns its 44 px hit box"
+    )
+    # 44 px box + 4 px inset + 8 px separation = the 56 px reservation.
+    assert 56 == 44 + 4 + 8
+
+
+def test_tier_picker_has_a_visible_scroll_affordance():
+    """Five tier chips scroll, but the track must say so.
+
+    Pre-fix ``scrollbar-width: none`` and ``::-webkit-scrollbar { display: none }``
+    hid the overflow at every width, so Bad/Critical sat 50 px past the edge
+    with no cue; the picker also never scrolled the selected chip into view.
+    """
+    css = _strip_css_comments(_index())
+    track = _exact_rule(css, ".tier-seg")
+    assert "overflow-x: auto" in track, "the track must keep its horizontal scroll"
+    assert "scrollbar-width: thin" in track
+    assert "scrollbar-width: none" not in track
+    assert "-ms-overflow-style: none" not in track
+    assert "scrollbar-color: var(--color-scrollbar-thumb) transparent" in track
+
+    webkit = _exact_rule(css, ".tier-seg::-webkit-scrollbar")
+    assert "display: none" not in webkit, "WebKit must paint the 4 px scrollbar"
+    assert "height: 4px" in webkit
+
+    picker = _js_function(_read("notifications.js"), "_renderTierPicker")
+    assert 'container.querySelector(\'[aria-checked="true"]\')' in picker, (
+        "the picker must find the selected chip after the rebuild"
+    )
+    assert "container.scrollLeft" in picker, "the selected chip is not scrolled into view"
+    assert "clientWidth" in picker and "offsetWidth" in picker, (
+        "centering needs the track and chip widths"
+    )
+
+
+def test_design_tile_gap_prose_matches_the_shipped_grid():
+    """DESIGN.md said "10/12 px tile gaps"; the shipped card is 10 px between
+    cards (``gap-2.5``) and 8 px between tiles (``gap-2``). The prose now states
+    the two owners and this test derives them from the markup."""
+    design = DESIGN.read_text(encoding="utf-8")
+    dom = _read("dom.js")
+    card = re.search(r'class="card-stats[^"]*gap-([\d.]+)', dom)
+    grid = re.search(r'class="model-grid grid gap-([\d.]+)', dom)
+    assert card and grid, "the card/grid gap classes moved"
+    # Tailwind's default spacing unit is 0.25rem (4 px per step).
+    tile_gap = 4 * float(card.group(1))
+    card_gap = 4 * float(grid.group(1))
+    assert (card_gap, tile_gap) == (10.0, 8.0), (card_gap, tile_gap)
+    assert f"{card_gap:g} px between cards, {tile_gap:g} px between tiles" in design
+    assert "10/12 px tile gaps" not in design

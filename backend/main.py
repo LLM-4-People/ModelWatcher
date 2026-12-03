@@ -30,6 +30,7 @@ from backend.middleware import (
     QValueGZipMiddleware,
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
+    ServerTimingMiddleware,
     apply_security_headers,
 )
 from backend.scheduler import probe_epoch_for_attempt, scheduler
@@ -87,11 +88,28 @@ def _query_400_description(owner: str, causes) -> str:
 # F7: the OpenAPI 400 lists are generated from the tables next to the validators.
 _METRICS_400_DESCRIPTION = _query_400_description("routes.METRICS_PARAM_ERRORS", routes.METRICS_PARAM_ERRORS)
 _AUDIT_400_DESCRIPTION = _query_400_description("routes.AUDIT_PARAM_ERRORS", routes.AUDIT_PARAM_ERRORS)
-# FastAPI's pre-handler JSON-parse 400 is not a handler cause; docs/API.md quotes this text.
-_BODY_PARSE_400 = "A body the JSON parser cannot decode at all (for example an integer past CPython's digit limit) is answered before the handler runs with the generic 400 `There was an error parsing the body`, which is not a handler cause."
+# FastAPI's pre-handler JSON-parse 400 is not a handler cause; docs/API.md quotes
+# this text. ``BODY_PARSE_400_MESSAGE`` is the one owner of the wording the
+# framework answers with; the contract test drives a real undecodable body and
+# requires the response body to equal it, so a framework reword fails here
+# instead of silently rotting this sentence.
+BODY_PARSE_400_MESSAGE = "There was an error parsing the body"
+_BODY_PARSE_400 = (
+    "A body the JSON parser cannot decode at all (for example an integer past "
+    f"CPython's digit limit) is answered before the handler runs with the "
+    f"generic 400 `{BODY_PARSE_400_MESSAGE}`, which is not a handler cause."
+)
 _PUSH_400_DESCRIPTION = (
     "Invalid push request. Each push route returns the subset of these shared causes that applies to the fields it accepts "
     f"(`push_routes.PUSH_REQUEST_ERRORS`, including the endpoint grammar in `push_service.PUSH_ENDPOINT_ERRORS`): {_cause_list(push_routes.PUSH_REQUEST_ERRORS)}. {_BODY_PARSE_400}"
+)
+# The durable-write refusals are one class: db.run_write() returns False when
+# the store cannot accept the write (shutdown, or a failed transaction), and
+# every write route answers the same 500 in the shared body shape. One sentence,
+# interpolated into each route's declared 500.
+_PUSH_WRITE_REFUSED = (
+    "The durable store refused the write (for example while shutting down or "
+    "after a failed transaction); the request can be retried."
 )
 # /api/push/validate takes `client_id` from the query string, where the declared
 # max_length owns the length bound (422), so only the character checks are
@@ -685,10 +703,13 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 # add_middleware() prepends, so the LAST registration is the OUTERMOST wrapper.
 # Security headers must be outermost: every response, including the 413 from the
 # body limiter and the 503 from the connection limiter, must carry
-# nosniff/frame-options/cache policy.
+# nosniff/frame-options/cache policy. Server-Timing is registered just inside
+# it so the timing header is added after every other header decision and still
+# covers the whole handler stack (it only appends a header, never removes one).
 app.add_middleware(QValueGZipMiddleware, minimum_size=500, compresslevel=GZIP_COMPRESS_LEVEL)
 app.add_middleware(RequestSizeLimitMiddleware)
 app.add_middleware(ConnectionLimiterMiddleware)
+app.add_middleware(ServerTimingMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 
 
@@ -838,7 +859,7 @@ async def _get_model_info(request: Request, model: str = Query(default=None, max
 
 @app.get("/api/vapid-key", tags=["Notifications"], summary="Get VAPID public key",
          description="Returns the VAPID public key for web push subscriptions.",
-         responses={503: {"description": "Push not available"}})
+         responses={503: {"description": push_routes.ERR_PUSH_UNAVAILABLE}})
 def _vapid_key():
     return push_routes.handle_vapid_key()
 
@@ -848,10 +869,10 @@ def _vapid_key():
                      "Returns 409 if endpoint already registered to a different client.",
          responses={
              400: {"description": _PUSH_400_DESCRIPTION},
-             409: {"description": "Endpoint already registered to another client"},
+             409: {"description": push_routes.ERR_ENDPOINT_CONFLICT},
              429: {"description": "Rate limited"},
-             500: {"description": "Failed to save subscription"},
-             503: {"description": "Push not available, or a NEW endpoint cannot be admitted while the table is at `notifications.push.max_total` with no stale row old enough to evict. Re-subscribing an endpoint that already exists is always accepted."},
+             500: {"description": f"{push_routes.ERR_SAVE_SUB_FAILED}. {_PUSH_WRITE_REFUSED}"},
+             503: {"description": f"{push_routes.ERR_PUSH_UNAVAILABLE}, or a NEW endpoint cannot be admitted while the table is at `notifications.push.max_total` with no stale row old enough to evict ({push_routes.ERR_SUB_LIMIT}). Re-subscribing an endpoint that already exists is always accepted."},
          })
 async def _push_subscribe(request: Request, body: PushSubscribeBody):
     return await push_routes.handle_push_subscribe(request, body)
@@ -864,6 +885,7 @@ async def _push_subscribe(request: Request, body: PushSubscribeBody):
          responses={
              400: {"description": _PUSH_400_DESCRIPTION},
              429: {"description": "Rate limited"},
+             500: {"description": f"{push_routes.ERR_REMOVE_SUB_FAILED}. {_PUSH_WRITE_REFUSED}"},
          })
 async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
     return await push_routes.handle_push_unsubscribe(request, body)
@@ -878,6 +900,7 @@ async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
          responses={
              400: {"description": _PUSH_400_DESCRIPTION + " A non-object `prefs` body is rejected by request validation with 422."},
              429: {"description": "Rate limited"},
+             500: {"description": f"{push_routes.ERR_UPDATE_PREFS_FAILED}. {_PUSH_WRITE_REFUSED}"},
          })
 async def _push_update_prefs(request: Request, body: PushUpdatePrefsBody):
     return await push_routes.handle_push_update_prefs(request, body)
@@ -888,8 +911,8 @@ async def _push_update_prefs(request: Request, body: PushUpdatePrefsBody):
          responses={
              400: {"description": _PUSH_400_DESCRIPTION},
              429: {"description": "Rate limited"},
-             502: {"description": "Push delivery failed"},
-             503: {"description": "Push not available"},
+             502: {"description": push_routes.ERR_DELIVERY_FAILED},
+             503: {"description": push_routes.ERR_PUSH_UNAVAILABLE},
          })
 async def _push_test(request: Request, body: PushTestBody):
     return await push_routes.handle_push_test(request, body)

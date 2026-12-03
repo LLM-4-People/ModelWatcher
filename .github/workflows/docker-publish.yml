@@ -11,6 +11,8 @@ on:
   # A deliberate manual rebuild. `sha` builds an older commit on purpose;
   # `release: false` (the default) publishes the image without creating a
   # version, so an operator can validate a build before minting a release.
+  # `latest` moves separately: only when the built commit is the verified
+  # current main head (see the tag step below).
   # Nothing in this repository publishes an image from a tag push: tags are
   # created by the release job at the commit the image was built from.
   workflow_dispatch:
@@ -20,7 +22,7 @@ on:
         required: false
         type: string
       release:
-        description: "Create a GitHub release for the built commit"
+        description: "Create a GitHub release (latest still requires a verified current main head)"
         required: false
         default: false
         type: boolean

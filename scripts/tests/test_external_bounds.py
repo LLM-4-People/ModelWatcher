@@ -10,6 +10,7 @@ import logging
 import os
 import unicodedata
 
+import pytest
 from starlette.datastructures import Headers
 
 import backend.state as st
@@ -134,31 +135,31 @@ def test_stream_error_body_is_capped_and_still_yields_template_and_request_id(mo
 
 # ── Config reload logs never print URL credentials ─────────────────────────
 #
-# The scheme-normalization lines at INFO printed the raw and normalized URLs,
-# including `?api_key=SECRET`, `?token=...`, and a per-model override.
+# A provider base URL may carry a query (Azure-style `?api-version=...`), so the
+# configured value can itself be a credential carrier: `?api_key=SECRET`. It is
+# accepted and preserved, and the reload must never print the value - only a
+# validation failure that names the field may reach an operator, and that
+# message prints the scheme, never the URL.
 
 
 _MODELS_WITH_QUERY_SECRETS = """\
 providers:
   - name: "LeakProv"
-    api_url: "api.example/v1?api_key=SECRET"
+    api_url: "https://api.example/v1?api_key=SECRET"
     api_key: "k"
-    provider_url: "provider.example/home?token=SECRET2"
+    provider_url: "https://provider.example/home"
     models:
       - id: "m1"
-        api_url: "model.example/v1?api_key=SECRET3"
+        api_url: "https://model.example/v1"
 """
 
 
-def test_config_reload_never_logs_url_query_credentials(tmp_path, caplog):
-    models_path = tmp_path / "models.yaml"
-    models_path.write_text(_MODELS_WITH_QUERY_SECRETS, encoding="utf-8")
-
+def _reload_models(models_path):
     original = os.environ.get("MW_MODELS_YAML")
     try:
         os.environ["MW_MODELS_YAML"] = str(models_path)
-        with caplog.at_level(logging.INFO, logger="modelwatcher"):
-            config.reload_config(log_changes=True)
+        config.reload_config(log_changes=True)
+        return st.models_cfg["providers"][0]["api_url"]
     finally:
         if original is None:
             os.environ.pop("MW_MODELS_YAML", None)
@@ -166,17 +167,38 @@ def test_config_reload_never_logs_url_query_credentials(tmp_path, caplog):
             os.environ["MW_MODELS_YAML"] = original
         config.reload_config()
 
+
+def test_config_reload_never_logs_url_query_credentials(tmp_path, caplog):
+    models_path = tmp_path / "models.yaml"
+    models_path.write_text(_MODELS_WITH_QUERY_SECRETS, encoding="utf-8")
+
+    with caplog.at_level(logging.INFO, logger="modelwatcher"):
+        applied_api_url = _reload_models(models_path)
+
     messages = [record.getMessage() for record in caplog.records]
     leaks = [message for message in messages if "SECRET" in message]
     assert not leaks, f"credentials reached the log: {leaks}"
 
-    joined = "\n".join(messages)
-    assert "Normalized provider URL:" in joined, "the scheme-normalization message disappeared"
-    assert "Normalized provider_url:" in joined
-    assert "Normalized model m1 api_url:" in joined
-    assert "https://api.example/v1" in joined
-    assert "https://provider.example/home" in joined
-    assert "https://model.example/v1" in joined
+    # The document spells the scheme, so normalization is an identity and the
+    # query survives verbatim in the applied registry (the streaming client
+    # preserves it). There is no "Normalized" line to leak.
+    assert applied_api_url == "https://api.example/v1?api_key=SECRET"
+    assert "Normalized provider URL:" not in "\n".join(messages)
+
+
+def test_bare_host_provider_url_is_refused_without_echoing_its_query(tmp_path):
+    """A bare host is no longer inferred, and the refusal prints no value."""
+    models_path = tmp_path / "models.yaml"
+    models_path.write_text(
+        _MODELS_WITH_QUERY_SECRETS.replace(
+            "https://api.example/v1", "api.example/v1"
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"providers\[0\]\.api_url") as excinfo:
+        _reload_models(models_path)
+    assert "SECRET" not in str(excinfo.value), "the rejected URL reached the error"
 
 
 # ── Push endpoint: cheap length bound before any character scan ────────────

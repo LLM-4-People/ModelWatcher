@@ -17,15 +17,17 @@
     },
     "typographyMeta": {
       "headline": { "displayName": "Headline", "purpose": "App name and modal model name. Never larger than 18px." },
-      "title": { "displayName": "Title", "purpose": "Metric values, provider names, section heads." },
-      "body": { "displayName": "Body", "purpose": "Descriptions, settings labels, history text." },
+      "title": { "displayName": "Title", "purpose": "Card model name, 16 px semibold; the modal name is Headline." },
+      "body": { "displayName": "Body", "purpose": "Default prose; dense controls, tables, and chips name their own roles." },
       "label": { "displayName": "Label", "purpose": "Metric labels and table headers, uppercase 10px." },
       "data": { "displayName": "Data", "purpose": "Any number that can change; tabular figures." }
     },
     "shadows": [
       { "name": "card-rest", "value": "0 1px 3px rgba(0,0,0,.06), 0 1px 2px rgba(0,0,0,.04)", "purpose": "Every model card and static panel." },
       { "name": "card-hover", "value": "0 8px 30px rgba(0,0,0,.12)", "purpose": "Pointer hover lift, 150ms ease-out." },
-      { "name": "panel", "value": "0 20px 60px rgba(0,0,0,.15)", "purpose": "Dialogs, popovers, the notification sheet." }
+      { "name": "floating-panel", "value": "0 16px 48px rgba(0,0,0,.15)", "purpose": "The notification sheet and the date-range popover." },
+      { "name": "transient-overlay", "value": "0 8px 24px rgba(0,0,0,.15)", "purpose": "Toasts and tooltips." },
+      { "name": "help-drawer", "value": "-8px 0 32px rgba(0,0,0,.15)", "purpose": "The help panel; a bottom sheet with 0 -8px 32px below 640px." }
     ],
     "motion": [
       { "name": "ease-out", "value": "cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "Default state transitions." },
@@ -44,14 +46,14 @@
       "refersTo": "card-model",
       "description": "One endpoint: name, model id, capability badges, four metric tiles, sparkline.",
       "html": "<div class=\"ds-card\"><div class=\"ds-card-head\"><div><div class=\"ds-card-name\">Qwen3 32B</div><div class=\"ds-card-id\">qwen3-32b</div></div><div class=\"ds-score\">C 82 · S 74 · R 91</div></div><div class=\"ds-tiles\"><div class=\"ds-tile\"><div class=\"ds-tile-label\">TTFT</div><div class=\"ds-tile-value\">0.42<span class=\"ds-unit\">s</span></div></div><div class=\"ds-tile\"><div class=\"ds-tile-label\">TPS</div><div class=\"ds-tile-value\">84.1<span class=\"ds-unit\">t/s</span></div></div><div class=\"ds-tile\"><div class=\"ds-tile-label\">P99 ITL</div><div class=\"ds-tile-value\">31<span class=\"ds-unit\">ms</span></div></div><div class=\"ds-tile\"><div class=\"ds-tile-label\">Uptime</div><div class=\"ds-tile-value\">99.5<span class=\"ds-unit\">%</span></div></div></div></div>",
-      "css": ".ds-card { background: #141c2b; border: 1px solid rgba(51,65,85,.5); border-radius: 12px; padding: 12px 12px 0; box-shadow: 0 1px 3px rgba(6,10,22,.25); color: #e2e8f0; font-family: Inter, system-ui, sans-serif; transition: transform .15s cubic-bezier(.16,1,.3,1), box-shadow .15s; } .ds-card:hover { transform: translateY(-2px); box-shadow: 0 8px 30px rgba(6,10,22,.55); } .ds-card-head { display: flex; justify-content: space-between; gap: 8px; } .ds-card-name { font-size: 14px; font-weight: 600; } .ds-card-id { font-size: 12px; color: #94a3b8; font-variant-numeric: tabular-nums; } .ds-score { font-size: 11px; color: #94a3b8; white-space: nowrap; } .ds-tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; margin-top: 10px; }"
+      "css": ".ds-card { background: #141c2b; border: 1px solid rgba(51,65,85,.5); border-radius: 12px; padding: 12px 12px 0; box-shadow: 0 1px 3px rgba(6,10,22,.25); color: #e2e8f0; font-family: Inter, system-ui, sans-serif; transition: transform .15s cubic-bezier(.16,1,.3,1), box-shadow .15s; } .ds-card:hover { transform: translateY(-2px); box-shadow: 0 8px 30px rgba(6,10,22,.55); } .ds-card-head { display: flex; justify-content: space-between; gap: 8px; } .ds-card-name { font-size: 16px; font-weight: 600; } .ds-card-id { font-size: 12px; color: #94a3b8; font-variant-numeric: tabular-nums; } .ds-score { font-size: 11px; color: #94a3b8; white-space: nowrap; } .ds-tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; margin-top: 10px; }"
     },
     {
       "name": "Metric tile",
       "kind": "custom",
       "description": "Label above a value with its unit one step smaller; the height never changes when a value is missing.",
       "html": "<div class=\"ds-tile\"><div class=\"ds-tile-label\">TPS</div><div class=\"ds-tile-value\">84.1<span class=\"ds-unit\">t/s</span></div></div>",
-      "css": ".ds-tile { background: #141c2b; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; text-align: center; font-family: Inter, system-ui, sans-serif; } .ds-tile-label { font-size: 10px; font-weight: 500; letter-spacing: .05em; text-transform: uppercase; color: #55606f; margin-bottom: 2px; } .ds-tile-value { font-size: 16px; font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; color: #0f172a; } .ds-unit { font-size: 12px; font-weight: 400; color: #5b6676; margin-left: 2px; }"
+      "css": ".ds-tile { background: #141c2b; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; text-align: center; font-family: Inter, system-ui, sans-serif; } .ds-tile-label { font-size: 10px; font-weight: 500; letter-spacing: .05em; text-transform: uppercase; color: #94a3b8; margin-bottom: 2px; } .ds-tile-value { font-size: 16px; font-weight: 700; line-height: 1.5; font-variant-numeric: tabular-nums; color: #e2e8f0; } .ds-unit { font-size: 12px; font-weight: 400; color: #93a2b5; margin-left: 2px; }"
     },
     {
       "name": "Badge chip",
@@ -80,7 +82,7 @@
       "kind": "custom",
       "description": "Top-right transient alert; the only surface with a colored accent bar, and it uses a glyph rather than color alone.",
       "html": "<div class=\"ds-toast\"><span class=\"ds-toast-icon\">\u2715</span><div><div class=\"ds-toast-title\">OpenAI \u2013 gpt-4o \u2013 Offline</div><div class=\"ds-toast-body\">Connection timed out</div></div></div>",
-      "css": ".ds-toast { display: flex; gap: 8px; align-items: flex-start; width: 320px; padding: 10px 12px; border-radius: 12px; background: #1e293b; border: 1px solid rgba(51,65,85,.6); box-shadow: 0 20px 60px rgba(6,10,22,.55); color: #e2e8f0; font-family: Inter, system-ui, sans-serif; } .ds-toast-icon { color: #f87171; font-size: 12px; line-height: 18px; } .ds-toast-title { font-size: 12px; font-weight: 600; } .ds-toast-body { font-size: 11px; color: #94a3b8; margin-top: 2px; }"
+      "css": ".ds-toast { display: flex; gap: 8px; align-items: flex-start; width: 320px; padding: 10px 12px; border-radius: 12px; background: #1e293b; border: 1px solid rgba(51,65,85,.6); box-shadow: 0 8px 24px rgba(6,10,22,.55); color: #e2e8f0; font-family: Inter, system-ui, sans-serif; } .ds-toast-icon { color: #f87171; font-size: 12px; line-height: 18px; } .ds-toast-title { font-size: 12px; font-weight: 600; } .ds-toast-body { font-size: 11px; color: #94a3b8; margin-top: 2px; }"
     }
   ],
   "narrative": {

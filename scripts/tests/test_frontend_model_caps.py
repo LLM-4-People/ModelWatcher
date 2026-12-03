@@ -24,6 +24,7 @@ export const applyConfig = () => {};
 export const carryFullAuditResult = (_prev, fresh) => fresh;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];
+export const noteServerEvent = () => true;
 """,
     "utils.mjs": """
 export const isOK = (r) => !!r && r.success !== false;
@@ -48,6 +49,7 @@ export function recoverBackend() {}
 export function probeBackend() { return Promise.resolve(false); }
 export function probeLiveness() { return Promise.resolve(false); }
 export function trackFail() {}
+export const requestedMetricsScope = () => 'full';
 """,
     "dom.mjs": """
 import { state } from './state.mjs';

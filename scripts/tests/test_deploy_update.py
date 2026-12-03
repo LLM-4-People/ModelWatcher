@@ -112,6 +112,26 @@ def test_install_help_lists_the_contract():
     assert "update.log" in result.stdout
 
 
+def test_update_scrubs_git_stderr_urls(world):
+    query_token = "s3cr3t-query-token"
+    path_token = "private-path-token"
+    stderr = (
+        "fatal: unable to access "
+        f"'https://user:{query_token}@nonexistent.invalid/{path_token}/repo.git"
+        f"?token={query_token}': SSL certificate problem"
+    )
+
+    result = run_update(world, FAKE_GIT_STDERR=stderr)
+
+    assert result.returncode == 1, result.stderr
+    combined = result.stdout + result.stderr
+    assert query_token not in combined
+    assert path_token not in combined
+    assert "https://nonexistent.invalid" in result.stderr
+    assert "git fetch origin/main failed" in result.stderr
+    assert "fatal: unable to access" in result.stderr
+
+
 def test_update_requires_repo():
     result = subprocess.run(
         ["bash", str(UPDATE)], env={"PATH": os.environ["PATH"]},
@@ -150,6 +170,30 @@ def test_second_run_is_a_noop_but_a_dirty_tree_is_refused(world):
     assert "tracked files are modified" in result.stderr
     assert "already deployed" not in result.stdout
     assert not mutating(calls(world)[before:])
+
+
+def test_marker_match_with_a_running_container_stays_fast(world):
+    """The equal-identity fast path still requires a service to be running."""
+    assert run_update(world).returncode == 0
+    before = len(calls(world))
+    result = run_update(world)
+    assert result.returncode == 0, result.stderr
+    assert "already deployed" in result.stdout
+    assert _no_stop_up_tag(calls(world)[before:])
+    assert not any(" build " in f" {c} " for c in calls(world)[before:])
+
+
+def test_marker_match_with_a_removed_container_recreates_it(world):
+    """A marker equality alone must not hide a missing container forever."""
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    before = len(calls(world))
+    result = run_update(world, FAKE_CONTAINER_ID="", FAKE_IMAGE_ID="")
+    assert result.returncode == 0, result.stderr
+    assert "is not running; recreating" in result.stdout
+    calls_ = calls(world)[before:]
+    assert sum(1 for c in calls_ if " up " in f" {c} ") == 1, calls_
+    assert marker(world).read_text().strip() == deployed
 
 
 def test_diverged_local_commit_is_refused(world):
@@ -294,6 +338,31 @@ def test_stop_failure_warns_and_start_continues(world):
     assert "WARNING: stop failed" in result.stderr
     assert any(" up " in f" {c} " for c in calls(world))
     assert marker(world).read_text().strip() == head(world)
+
+
+def test_health_url_credential_never_reaches_logs_or_the_failure_record(world):
+    """The functional URL still drives curl; only its origin is reported."""
+    secret = "s3cr3t-health"
+    url = f"https://user:{secret}@health.test/livez?token={secret}"
+    image = _image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_B,
+    )
+
+    dry = run_update(world, **image, MW_HEALTH_URL=url, MW_DRY_RUN="1")
+    assert dry.returncode == 0, dry.stderr
+    assert secret not in dry.stdout + dry.stderr
+    assert "DRY-RUN: would check https://health.test" in dry.stdout
+
+    failed = run_update(world, **image, MW_HEALTH_URL=url, FAKE_HEALTH_FAIL="1")
+    assert failed.returncode == 1, failed.stderr
+    combined = failed.stdout + failed.stderr
+    assert secret not in combined
+    assert "https://health.test" in failed.stderr
+    fields = failure_fields(failure_record(world))
+    assert secret not in fields["last_error"]
+    assert fields["last_error"].startswith("health check failed at https://health.test")
+    # The authenticated/pathed URL is still what the health request sends.
+    assert any(url in line for line in ilog(world, "curl.log"))
 
 
 @pytest.mark.parametrize("prior_image", [True, False])
@@ -480,7 +549,8 @@ def test_marker_preflight_happy_path_writes_and_moves_the_marker_once(world):
     assert not list(marker(world).parent.glob(marker(world).name + ".*"))
 
     # The unchanged tick takes the already-deployed path and does not rewrite it.
-    second = run_update(world, **args)
+    # The container that the first tick started is running now.
+    second = run_update(world, **{**args, "FAKE_CONTAINER_ID": "container123"})
     assert second.returncode == 0, second.stderr
     assert "already deployed" in second.stdout
     moves = [
@@ -570,6 +640,30 @@ def test_ci_pending_missing_and_unreadable_responses_wait(world, ci_json, curl_f
     assert not marker(world).exists()
 
 
+def test_ci_gate_ignores_a_newer_green_pull_request_run(world):
+    """The gate asks for the push run, not the newest run for the SHA.
+
+    GitHub's unfiltered list is ordered by run recency, so a green
+    `pull_request` run could satisfy the gate while the merge commit's `push`
+    run was red. The updater deploys a branch, so only `event=push` counts.
+    """
+    head_ = head(world)
+    push(world, "two\n", "two")
+    green_pr = '{"workflow_runs":[{"event":"pull_request","conclusion":"success"}]}'
+    red_push = '{"workflow_runs":[{"event":"push","conclusion":"failure"}]}'
+    result = run_update(
+        world, MW_REQUIRE_CI="1", MW_GITHUB_REPO="owner/repo",
+        FAKE_CI_NEWEST_JSON=green_pr,
+        FAKE_CI_PUSH_JSON=red_push,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "failure" in result.stdout and "waiting for the next tick" in result.stdout
+    assert head(world) == head_
+    assert not any(" build " in f" {c} " for c in calls(world))
+    assert not marker(world).exists()
+    assert "event=push" in calls(world, "curl_log")[0]
+
+
 def test_ci_success_deploys_and_queries_the_commit(world):
     new_rev = push(world, "two\n", "two")
     result = run_update(world, MW_REQUIRE_CI="1", MW_GITHUB_REPO="owner/repo")
@@ -577,6 +671,7 @@ def test_ci_success_deploys_and_queries_the_commit(world):
     calls_ = calls(world, "curl_log")
     assert len(calls_) == 1, calls_
     assert f"head_sha={new_rev}" in calls_[0]
+    assert "event=push" in calls_[0]
     assert "per_page=1" in calls_[0] and "workflows/ci.yml/runs" in calls_[0]
     assert any(" build " in f" {c} " for c in calls(world))
     assert marker(world).read_text().strip() == new_rev
@@ -631,6 +726,85 @@ def test_image_mode_deploys_by_digest_and_restarts_only_on_change(world):
     assert marker(world).read_text().strip() == DIGEST_B
     assert not _rollback_record(world).exists()
     assert calls(world, "git_log") == []
+
+
+def test_image_equal_digest_with_a_removed_container_recreates_it(world):
+    """A removed container is repaired even while the digest is unchanged."""
+    _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_CONTAINER_ID="", FAKE_IMAGE_ID="",
+        MW_HEALTH_URL="http://health.test/livez",
+    ))
+    assert result.returncode == 0, result.stderr
+    assert f"already deployed {DIGEST_A}" in result.stdout
+    assert "is not running; recreating" in result.stdout
+    calls_ = calls(world)[before:]
+    assert sum(1 for c in calls_ if " up " in f" {c} ") == 1, calls_
+    assert len(calls(world, "curl_log")) == 1
+    assert marker(world).read_text().strip() == DIGEST_A
+
+
+def test_image_equal_digest_with_a_running_container_stays_fast(world):
+    _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(FAKE_DIGEST=DIGEST_A))
+    assert result.returncode == 0, result.stderr
+    assert f"already deployed {DIGEST_A}" in result.stdout
+    assert _no_stop_up_tag(calls(world)[before:])
+    assert calls(world, "curl_log") == []
+
+
+def test_image_crash_record_supplies_the_missing_rollback_target(world):
+    """A crash between stop and start leaves the record as the only target."""
+    deployed = _first_image_deploy(world)
+    fail_b = _image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+    )
+    assert run_update(world, **fail_b).returncode == 1
+    record = _rollback_record(world)
+    assert record.exists()
+    assert "previous_image_id=sha256:0123456789abcdef" in record.read_text()
+
+    # No container now: the next tick cannot capture one, so the record is the
+    # only source for the previous image. The bad target fails again.
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_ID="", FAKE_IMAGE_ID="", FAKE_UP_FAIL_TIMES="1",
+    ))
+    assert result.returncode == 1
+    assert "using the rollback record" in result.stdout
+    assert "no previous running image" not in result.stdout
+    # The harness digest is too short to be a real 64-hex digest, so the record's
+    # validated image id is the one named in the rollback line.
+    assert f"rolled back to sha256:0123456789abcdef from {DIGEST_B}" in result.stderr
+    calls_ = calls(world)[before:]
+    assert "image tag sha256:0123456789abcdef testproj-modelwatcher:rollback" in calls_
+    ups = [c for c in calls_ if " up " in f" {c} "]
+    assert len(ups) == 2 and "--force-recreate" in ups[1]
+    assert marker(world).read_text().strip() == deployed
+
+
+def test_image_malformed_rollback_record_is_ignored_once(world):
+    deployed = _first_image_deploy(world)
+    victim = world["tmp"] / "rollback-injection"
+    record = _rollback_record(world)
+    record.write_text(
+        f"previous_image_id=sha256:0123;touch {victim}\n"
+        "previous_digest=not@sha256:valid\n"
+    )
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_ID="", FAKE_IMAGE_ID="", FAKE_UP_FAIL_TIMES="1",
+    ))
+    assert result.returncode == 1
+    assert result.stderr.count("ignoring rollback record") == 1
+    assert "no previous image is available" in result.stderr
+    assert not victim.exists()
+    assert not any("sha256:0123" in c for c in calls(world))
+    assert marker(world).read_text().strip() == deployed
 
 
 def test_image_deploy_logs_the_oci_revision_once_from_the_identity_inspect(world):
@@ -1035,6 +1209,20 @@ def test_install_propagates_interval_mode_and_health_url(world):
     assert "OnUnitActiveSec=10min" in timer
 
 
+def test_install_warns_but_never_echoes_a_credentialed_health_url(world):
+    """The unit needs the working URL; the install log names only its origin."""
+    secret = "s3cr3t-health"
+    url = f"https://user:{secret}@health.test/livez?token={secret}"
+    result = install(world, "--no-first-run", "--mode", "image", "--health-url", url)
+    assert result.returncode == 0, result.stderr
+    service = (world["units"] / "modelwatcher-update.service").read_text()
+    assert f'Environment="MW_HEALTH_URL={url}"' in service
+    combined = result.stdout + result.stderr
+    assert secret not in combined
+    assert "https://health.test" in result.stdout
+    assert "health URL is stored in the installed schedule entry" in result.stdout
+
+
 @pytest.mark.parametrize(
     ("args", "require_ci", "repo", "warning"),
     [
@@ -1429,9 +1617,11 @@ def test_failure_record_error_is_single_line_and_bounded(world):
     record = failure_record(world)
     assert len(record.read_text().splitlines()) == 4
     fields = failure_fields(record)
-    assert fields["last_error"].startswith("health check failed at")
+    # The reason names the origin only: the long path (and the newline that
+    # would forge a record field) is dropped before the bound applies.
+    assert fields["last_error"] == "health check failed at http://health.test"
     assert "INJECTED" not in fields["last_error"]
-    assert len(fields["last_error"]) == 200
+    assert len(fields["last_error"]) <= 200
 
 
 def test_compose_files_allow_a_graceful_shutdown():

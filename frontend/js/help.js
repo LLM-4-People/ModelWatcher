@@ -1,6 +1,6 @@
 // Help/reference panel with Legend + Glossary tabs. Uses callback pattern
 // (setCloseNotifPanel) instead of importing notifications.js to avoid a cycle.
-import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, topModalDialog, toggleCollapsible, isMobileViewport, watchBreakpoint, setBodyLock, restoreFocusIfInside } from './utils.js';
+import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, topModalDialog, toggleCollapsible, watchBreakpoint, setBodyLock, restoreFocusIfInside } from './utils.js';
 import { tierScaleHTML, FRESHNESS_TIERS, TIER_DOT_BG } from './format.js';
 import { STATUS_LEGEND, STATUS_VIEW, statusViewLabel } from './status.js';
 import { state, _NOTIF_OPTS } from './state.js';
@@ -127,10 +127,12 @@ const _CLOSE_FALLBACK_MS = 320;
 
 function _panelEl() { return document.getElementById('help-panel'); }
 
-// The help panel's scrim is a compact-layout affordance, not a property of the
-// panel. One applier owns it and runs on open plus every breakpoint crossing;
-// the old open-time snapshot left a full-page scrim behind the 400 px desktop
-// panel after a mobile -> desktop crossing.
+// The help panel declares modal semantics (aria-modal, body lock, focus trap),
+// so its scrim is present on every viewport while it is open. It used to be a
+// compact-only affordance; on desktop the panel was modal but transparent to
+// pointer events, so a click aimed at a card behind it closed Help and opened
+// the model modal in the same gesture. One applier owns the scrim on open and
+// on every breakpoint crossing.
 const _HELP_LOCK_OWNER = 'help-panel';
 
 // A control counts as focusable only when it actually renders: `display:none`
@@ -159,7 +161,10 @@ function _setTriggerExpanded(expanded) {
 function _applyHelpScrimMode() {
   if (!_open) return;
   const backdrop = document.getElementById('help-backdrop');
-  if (backdrop) backdrop.classList.toggle('open', isMobileViewport());
+  // Present on every viewport: the dialog is modal, so the scrim must both
+  // consume outside clicks and close Help. It is the top layer above the cards
+  // (z 59) and below the panel (z 60).
+  if (backdrop) backdrop.classList.add('open');
   const panel = _panelEl();
   if (!panel) return;
   // Crossing the breakpoint can hide the control that had focus (the close
@@ -229,9 +234,9 @@ export function closeHelpPanel() {
   const backdrop = document.getElementById('help-backdrop');
   const btn = document.getElementById('help-btn');
   // Containment rule (shared with the notification sheet, filter panels and
-  // date popover): Escape / the close button / the scrim leave focus inside the
-  // panel and it returns to the opener; a click on a real outside control has
-  // already moved focus there and must keep it.
+  // date popover): Escape / the close button leave focus inside the panel, a
+  // scrim press parks it on <body>, and both return to the opener; a click on a
+  // real outside control has already moved focus there and must keep it.
   restoreFocusIfInside(panel, btn);
   if (panel) panel.classList.remove('open');
   if (backdrop) backdrop.classList.remove('open');

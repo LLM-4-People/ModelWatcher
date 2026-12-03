@@ -25,9 +25,16 @@ import backend.state as st
 import backend.stats as stats
 import backend.storage as storage
 from backend.batch import PeriodicBatcher
+from backend.coltypes import (
+    DB_INTERNAL_KEYS,
+    note_projection_drop,
+    stored_record_projection,
+)
 from backend.security import single_line
 from backend.state import (
+    ARCHIVED_BY_VALUES,
     DATA_DIR,
+    MAX_MODEL_KEY_LEN,
     TEST_BENCHMARK,
     TEST_HEALTH,
     c,
@@ -57,7 +64,6 @@ _db_name = os.environ.get("MW_DB_NAME", "metrics.db")
 SQLITE_PATH = DATA_DIR / _db_name
 _db_path = SQLITE_PATH
 
-_DB_INTERNAL = frozenset(("error_trace", "id", "rn", "trends_json"))
 
 # The success-slot contract shared by the startup loaders and post-delete projection.
 _SUCCESS_FINAL_FILTER = (
@@ -129,15 +135,20 @@ def _history_record(record: dict) -> dict:
 
     The live append path and ``load_all_recent_history`` both pass through it,
     so a record's shape cannot depend on whether it came from SQLite or a live
-    test. None-valued fields are absent; availability flags are real booleans.
+    test. Every value crosses the same stored-row contract as a served row
+    (``stored_record_projection``) before the narrow column list is taken, so an
+    imported or corrupted row cannot publish a string metric that
+    ``stats.entry_trends``/``build_summary_response`` cannot sort. The
+    projection is idempotent, so the already-normalized live record is
+    validated again for free. None-valued fields are absent; availability
+    flags are real booleans (both owned by the projection).
     """
+    validated = stored_record_projection(record)
     projected = {}
     for key in _RECENT_HISTORY_COLS:
-        value = record.get(key)
+        value = validated.get(key)
         if value is not None:
-            projected[key] = (
-                bool(value) if key in ("available", "success", "degraded") else value
-            )
+            projected[key] = value
     return projected
 
 
@@ -277,24 +288,22 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
 
     Strips DB-internal fields (error_trace, id, rn) and null-valued fields
     so data from SQLite is already in its final form - no post-processing
-    needed at serve time.
+    needed at serve time. Every value also passes
+    ``stored_record_projection``: the normal write path is already normalized,
+    but an imported or corrupted row must not reach a response as a string
+    metric or a log-forging archived value.
     """
     d = dict(row)
     cm = d.pop("critical_metrics", None)
     if cm is not None:
         try:
             d["critical_metrics"] = orjson.loads(cm)
-        except Exception as e:
-            log_error("Corrupt critical_metrics JSON in DB, setting to None", e)
+        except Exception:
+            note_projection_drop("critical_metrics", cm, "decodable JSON")
             d["critical_metrics"] = None
-    # Convert integer booleans back to bool for API compatibility
-    for key in ("available", "success", "degraded",
-                "itl_reliable", "effective_itl_tail_ratio_estimated"):
-        if key in d and d[key] is not None:
-            v = d[key]
-            d[key] = bool(int(v)) if isinstance(v, str) else bool(v)
+    d = stored_record_projection(d)
     # Strip DB-internal keys and null values - data from SQLite is ready to serve
-    d = {k: v for k, v in d.items() if k not in _DB_INTERNAL and v is not None}
+    d = {k: v for k, v in d.items() if k not in DB_INTERNAL_KEYS and v is not None}
     return d
 
 
@@ -641,10 +650,29 @@ _closed = True
 _reopen_error: str | None = None
 
 
+def _decode_text(raw: bytes) -> str:
+    """Decode a stored TEXT cell without letting one bad byte refuse the read.
+
+    sqlite3's default factory is strict UTF-8 and raises during ``fetch`` -
+    before ``coltypes`` can project the row - so a restored, imported, or
+    bit-rotted cell could refuse startup and every history/chart request for
+    that model. Replacement decoding keeps the row readable, and the projection
+    then single-lines and bounds the value like any other external text.
+    """
+    return raw.decode("utf-8", "replace")
+
+
+def _connect(path, **kwargs) -> sqlite3.Connection:
+    """Open a database connection with the one text-decoding rule."""
+    conn = sqlite3.connect(path, **kwargs)
+    conn.text_factory = _decode_text
+    return conn
+
+
 def _open_write_conn():
     """Open the one long-lived writer. The caller owns ``_write_lock``."""
     global _write_conn, _wal_identity
-    conn = sqlite3.connect(str(_db_path), check_same_thread=False)
+    conn = _connect(str(_db_path), check_same_thread=False)
     _apply_pragmas(conn)
     conn.row_factory = sqlite3.Row
     _write_conn = conn
@@ -878,6 +906,7 @@ def _recover_if_wal_replaced() -> bool | None:
 _REQUIRED_MODEL_STATE_COLUMNS = (
     "degraded_since", "archived_by", "write_seq", "last_result_id",
 )
+_REQUIRED_COLD_CHUNK_COLUMNS = ("decode_row_cap",)
 
 
 def _close_quietly(conn):
@@ -885,6 +914,90 @@ def _close_quietly(conn):
     if conn is not None:
         with contextlib.suppress(Exception):
             conn.close()
+
+
+def _stored_cold_periods(conn) -> tuple[int, ...]:
+    """Distinct ``cold_chunks.period_seconds`` values on ``conn``, sorted."""
+    rows = conn.execute(
+        "SELECT DISTINCT period_seconds FROM cold_chunks ORDER BY period_seconds"
+    ).fetchall()
+    return tuple(int(row[0]) for row in rows)
+
+
+def _check_stored_cold_bounds(conn) -> None:
+    """Refuse a boot whose stored chunk metadata lies outside its own period.
+
+    The one path that can produce this is a pre-guard period change: the merge
+    wrote rows from a new sub-period into a chunk that already existed at the
+    same ``period_start``, then deleted the raw rows. Every exactness read then
+    refuses that chunk as ``ColdChunkCorrupt``, so booting would serve a store
+    that raises on history and charts. The metadata is enough to detect it
+    without decoding: ``min_ts``/``max_ts``/``max_success_ts`` must lie inside
+    ``[period_start, period_start + period_seconds)``.
+
+    Builds written before this guard are the only ones that can fail; a valid
+    chunk always satisfies the bound. Repair is restoring the pre-upgrade
+    database pair or rebuilding the cold tier from an export.
+    """
+    bad = conn.execute(
+        "SELECT COUNT(*) FROM cold_chunks WHERE "
+        "(min_ts IS NOT NULL AND (min_ts < period_start "
+        " OR min_ts >= period_start + period_seconds)) "
+        "OR (max_ts IS NOT NULL AND (max_ts < period_start "
+        " OR max_ts >= period_start + period_seconds)) "
+        "OR (max_success_ts IS NOT NULL AND (max_success_ts < period_start "
+        " OR max_success_ts >= period_start + period_seconds))"
+    ).fetchone()[0]
+    if not bad:
+        return
+    raise RuntimeError(
+        f"cold_chunks has {bad} chunk(s) whose stored timestamp bounds lie "
+        "outside their own period; a pre-guard period change merged rows into "
+        "a shared chunk and the raw rows were already deleted, so those "
+        "chunks cannot be decoded. Restore the pre-upgrade database pair or "
+        "rebuild the cold tier from an export"
+    )
+
+
+def _check_stored_cold_period(conn) -> None:
+    """Refuse a boot whose configured chunk period differs from the store.
+
+    ``cold_chunks`` identity is ``(kind, model_key, test_type, period_start)``;
+    ``period_seconds`` is not in the key. A new sub-period can therefore share
+    an already stored chunk's start, and the merge would write rows outside
+    that chunk's period - a chunk every decode refuses, with the raw rows
+    already deleted. The period is fixed for the process lifetime.
+
+    Runs on the boot connection before migrations and the writer, so a
+    config typo cannot advance the schema ledger and then refuse. A
+    fresh/empty store or an unloaded config passes; the check is
+    unconditional otherwise, because the stored period stays durable identity
+    even while folding is disabled - a later hot reload may enable folding,
+    and only this boot check can compare the document with the store.
+    """
+    period = getattr(c, "cold_chunk_period_seconds", None)
+    if period is None:
+        return
+    stored = _stored_cold_periods(conn)
+    configured = int(period)
+    if not stored or stored == (configured,):
+        return
+    count = conn.execute("SELECT COUNT(*) FROM cold_chunks").fetchone()[0]
+    stored_text = ", ".join(f"{value}s" for value in stored)
+    if len(stored) == 1:
+        remedy = (
+            f"Restore the previous period ({stored_text}); changing it "
+            "requires an empty or rebuilt cold tier")
+    else:
+        remedy = (
+            "The store mixes periods; restore the pre-upgrade database or "
+            "rebuild the cold tier from an export")
+    raise RuntimeError(
+        f"cold_chunks stores {count} chunk(s) with period(s) {stored_text} "
+        f"but app.yaml configures metrics.cold_chunk_period_seconds = "
+        f"{configured}s; the chunk period is part of the stored chunk identity "
+        f"and is fixed for the process lifetime. {remedy}"
+    )
 
 
 def _bootstrap_schema(tmp: sqlite3.Connection, migrations):
@@ -896,6 +1009,13 @@ def _bootstrap_schema(tmp: sqlite3.Connection, migrations):
     as the layout conversion instead of a raw traceback.
     """
     tmp.executescript(SCHEMA_SQL)
+    # Durable-identity checks run before migrations: a config typo must not
+    # advance the schema ledger and only then refuse the boot (rolling back to
+    # the previous image across a migration requires the database pair). The
+    # cold table exists from SCHEMA_SQL even on a pre-v40 file, so the checks
+    # read an empty table there and pass.
+    _check_stored_cold_period(tmp)
+    _check_stored_cold_bounds(tmp)
     migrations.run_migrations(tmp)
     # A recorded version is trusted by the ledger, so the boot must also
     # verify the columns the unconditional writer statements name. Running
@@ -908,6 +1028,19 @@ def _bootstrap_schema(tmp: sqlite3.Connection, migrations):
             "model_state is missing required column(s) after migrations: "
             + ", ".join(missing)
             + " - every result write would fail; restore the database from a "
+            "backup or re-run migrations against a repaired schema"
+        )
+    # Same trust boundary for the cold table: the chunk writer names
+    # decode_row_cap unconditionally, and without it every fold fails.
+    cold_columns = migrations.table_columns(tmp, "cold_chunks")
+    cold_missing = [
+        col for col in _REQUIRED_COLD_CHUNK_COLUMNS if col not in cold_columns
+    ]
+    if cold_missing:
+        raise RuntimeError(
+            "cold_chunks is missing required column(s) after migrations: "
+            + ", ".join(cold_missing)
+            + " - every cold fold would fail; restore the database from a "
             "backup or re-run migrations against a repaired schema"
         )
     # The drop migrations are one-shot; enforce the unused-index end state
@@ -948,7 +1081,7 @@ def _refuse_future_schema(path: Path) -> None:
         uri = f"{path.resolve().as_uri()}?mode=ro"
     except ValueError:  # pragma: no cover - non-absolute or malformed path
         uri = f"file:{path}?mode=ro"
-    probe = sqlite3.connect(uri, uri=True)
+    probe = _connect(uri, uri=True)
     try:
         migrations.refuse_future_schema(probe)
     finally:
@@ -1035,7 +1168,7 @@ def init(db_path: Path | None = None):
                 # convergence: refusing after the VACUUM would leave the newer
                 # file physically rewritten by the older build.
                 _refuse_future_schema(path)
-                tmp = sqlite3.connect(str(path))
+                tmp = _connect(str(path))
                 current_ps, auto_vacuum = storage.converge_layout(tmp)
                 _apply_pragmas(tmp)
                 _bootstrap_schema(tmp, migrations)
@@ -1182,7 +1315,7 @@ def _read_conn(*, register: bool = False) -> sqlite3.Connection:
             reduced = attempt > 0
             conn = None
             try:
-                conn = sqlite3.connect(str(_db_path), check_same_thread=False)
+                conn = _connect(str(_db_path), check_same_thread=False)
                 _apply_pragmas(conn, read_only=True, reduced=reduced)
                 conn.row_factory = sqlite3.Row
                 if register:
@@ -1270,6 +1403,106 @@ class _ReadConn:
             except Exception as e:
                 log_error("WAL replacement recovery failed", e)
         return False
+
+
+class ChartRead:
+    """One chart response's read snapshot and materialized cold row set.
+
+    ``conn`` and ``source`` are the connection and ``FROM`` source every
+    sub-query of one response reads; ``source`` is ``test_results`` when no
+    cold chunk overlaps the window and the raw-plus-cold union otherwise.
+    Holding both here, instead of re-opening a bridge per sub-query, is what
+    makes a chart response decode each overlapping chunk once and read one
+    snapshot.
+    """
+
+    __slots__ = ("conn", "model_key", "since", "source", "until")
+
+    def __init__(self, conn, source, model_key, since, until):
+        self.conn = conn
+        self.source = source
+        self.model_key = model_key
+        self.since = since
+        self.until = until
+
+
+@contextlib.contextmanager
+def chart_read(model_key: str, since: float | None, until: float | None = None):
+    """Yield the one :class:`ChartRead` a chart response uses.
+
+    Every sub-query of one chart build - the primary range, the cross-type
+    overlay, the range/total reliability counts, and the capped record fetch
+    for C/S - passes this object instead of opening its own read connection and
+    cold bridge. The window is the caller's full request range: every
+    sub-query's own bounds are at or inside it (the overlay bound is the newest
+    plotted cell end, capped by ``until``), so one materialization covers all
+    of them and no sub-query can silently fall back to raw rows.
+
+    The transaction boundaries are ``cold_db._cold_rows``'s: ``BEGIN DEFERRED``
+    before the chunk lookup pins one snapshot through the whole response, and
+    the exit commits or rolls it back on success, error, and cancellation. The
+    scope is synchronous and is opened and closed inside the one thread call
+    that builds the response; it is never held across an ``await`` or a
+    request.
+    """
+    with _ReadConn() as conn:
+        if conn.in_transaction:
+            # A pooled reader must never carry a previous request's snapshot
+            # into this response; the bridge can only own its own boundary
+            # when the connection starts outside a transaction.
+            conn.rollback()
+        with cold_db._cold_rows(
+                conn, model_key=model_key, since=since, until=until,
+                finals_only=True, owns_transaction=True) as source:
+            yield ChartRead(conn, source, model_key, since, until)
+
+
+@contextlib.contextmanager
+def raw_read(model_key: str, since: float | None, until: float | None = None):
+    """Yield a :class:`ChartRead` that reads raw rows only.
+
+    A chart whose range ``recent_history`` already covers is served from RAM,
+    but its cross-type overlay is still one SQL read. That window is inside the
+    raw tier by the validated invariant ``raw_detail_window_seconds >=
+    recent_history``, so the response must not even look at ``cold_chunks``:
+    this scope opens one read connection and one ``BEGIN DEFERRED`` snapshot and
+    yields ``test_results`` as the source. The transaction is committed or
+    rolled back on every exit path, exactly like ``chart_read``.
+    """
+    with _ReadConn() as conn:
+        if conn.in_transaction:
+            conn.rollback()
+        conn.execute("BEGIN DEFERRED")
+        try:
+            yield ChartRead(conn, cold_db.RAW_SOURCE, model_key, since, until)
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            if conn.in_transaction:
+                conn.commit()
+
+
+@contextlib.contextmanager
+def _chart_source(read, *, model_key, test_type=None, since=None, until=None,
+                  finals_only=True, page=None, oldest_first=False):
+    """Yield ``(conn, source)`` for one reader, reusing a chart read if given.
+
+    A chart response passes its single :class:`ChartRead`, so every reader runs
+    against the one materialized set and the one snapshot. A standalone caller
+    keeps its own pooled connection and cold bridge exactly as before, which
+    also keeps the cheap raw-only and metadata-edge paths for callers that are
+    not a chart build.
+    """
+    if read is not None:
+        yield read.conn, read.source
+        return
+    with _ReadConn() as conn, cold_db._cold_rows(
+            conn, model_key=model_key, test_type=test_type, since=since,
+            until=until, finals_only=finals_only, page=page,
+            oldest_first=oldest_first) as source:
+        yield conn, source
 
 
 # ── Write transaction boundaries ───────────────────────────────────────────
@@ -1506,13 +1739,10 @@ _COLD_FOLD_BACKLOG_DELAY = 0.5
 
 
 def fold_cold_once(now: float | None = None) -> dict:
-    """One bounded fold pass: the oldest due periods, one transaction.
+    """One bounded fold pass, one transaction per folded group.
 
-    Every selected group is read, encoded, decoded, compared field by field,
-    written, and deleted inside this transaction. A verification failure, a
-    non-finite float, an unusable timestamp, or a crash rolls back that group
-    only (its raw rows stay and it is retried after a backoff), so one
-    unencodable period cannot stop the rest of the fleet from folding.
+    A refused group rolls back alone; earlier commits survive, and a direct
+    ``_write_lock`` waiter is released between groups.
     Returns ``{"enabled", "chunks", "rows", "merged"}``.
     """
     now_ts = time.time() if now is None else now
@@ -1531,9 +1761,10 @@ def fold_cold_once(now: float | None = None) -> dict:
     # remembered refusals so a full batch of foldable groups is still found.
     limit = batch + min(cold_db.refusal_count(), batch)
     chunks = rows_deleted = merged = 0
-    with _write_lock, _write_transaction():
-        for group in cold_db._fold_due_groups(
-                _write_conn, window_start, period, limit):
+    with _write_lock:
+        groups = cold_db._fold_due_groups(_write_conn, window_start, period, limit)
+    for group in groups:
+        with _write_lock, _write_transaction():
             outcome = cold_db._fold_one_group(
                 _write_conn, group, period, codec, level, now_ts,
                 project=_row_to_dict, sanitize=single_line,
@@ -1554,6 +1785,43 @@ def fold_cold_once(now: float | None = None) -> dict:
         )
     return {"enabled": True, "chunks": chunks, "rows": rows_deleted,
             "merged": merged}
+
+
+def max_cold_chunk_row_count() -> int:
+    """Largest ``cold_chunks.row_count`` on disk, or 0 when the tier is empty.
+
+    Read-only observability for the configuration guard: a live
+    ``metrics.cold_fold_max_rows`` reduction below this value is legal for
+    reads (each chunk carries its own decode ceiling), but it means the
+    document no longer describes the data already stored. The coordinator
+    refuses such a reload rather than letting the next fold refuse every
+    period. Never raises for an empty or closed database.
+    """
+    return _max_cold_chunk_column("row_count")
+
+
+def max_cold_chunk_decode_rows() -> int:
+    """Largest stored ``cold_chunks.decode_row_cap``, or 0 when empty.
+
+    The decode ceiling each stored payload promised, for the same config guard
+    and for operators: this is what a reduction must not silently invalidate.
+    """
+    return _max_cold_chunk_column("decode_row_cap")
+
+
+def _max_cold_chunk_column(column: str) -> int:
+    """``MAX(column)`` over the cold store; 0 when there is nothing to report."""
+    if column not in ("row_count", "decode_row_cap"):
+        raise ValueError(f"unsupported cold_chunks column {column!r}")
+    if _write_conn is None:
+        return 0
+    with _ReadConn() as conn:
+        row = conn.execute(
+            f"SELECT MAX({column}) FROM cold_chunks WHERE kind = ?",
+            (cold_db.COLD_KIND,),
+        ).fetchone()
+    value = row[0] if row is not None else None
+    return int(value) if value else 0
 
 
 async def cold_fold_loop():
@@ -1683,15 +1951,19 @@ class PruneOutcome(dict):
 
 
 def prune_trailing_failures_and_set_archived(model_keys, source: str) -> dict[str, int]:
-    """Prune trailing failures and archive the same models in ONE transaction.
+    """Prune trailing failures (when opted in) and archive in ONE transaction.
 
     Archiving is a durable decision with two effects: the trailing failures are
-    replaced by the last success, and the model is marked archived. Two
-    transactions let a failed or cancelled second step leave the first one
-    committed - history deleted, model never archived - so the archive path
-    spends one lock hold and one commit on both. The cache sync runs after the
-    commit (it reads history and computes scores) and only when the whole unit
-    succeeded. Must be called from the thread executor.
+    replaced by the last success when ``auto_archive.prune_failures`` is
+    ``true``, and the model is marked archived. Two transactions let a failed
+    or cancelled second step leave the first one committed - history deleted,
+    model never archived - so the archive path spends one lock hold and one
+    commit on both. The prune defaults to ``false``: archiving then persists
+    the flag only and deletes no row (raw or cold), because the trailing
+    failures are the record of why the model went offline. Either way the
+    cache sync runs after the commit (it reads history and computes scores) and
+    only when the whole unit succeeded. Must be called from the thread
+    executor.
 
     A model whose prune needs an unreadable cold chunk is skipped on its own
     savepoint: its raw delete and state recompute roll back, the other models
@@ -1704,14 +1976,20 @@ def prune_trailing_failures_and_set_archived(model_keys, source: str) -> dict[st
         # A no-op here would look like "nothing to prune" and let the caller
         # publish an archived projection the database never accepted.
         raise sqlite3.ProgrammingError("database write connection is closed")
+    # One read: a concurrent reload must not split this archive between the two
+    # behaviours.
+    prune_failures = st.c.auto_archive_prune_failures
     with _write_lock, _write_transaction():
         # Start the transaction before the first savepoint: a SAVEPOINT opened
         # outside one becomes the transaction, and releasing it would commit
         # each model's prune before the archived flag is written.
         _write_conn.execute("BEGIN IMMEDIATE")
-        deleted, cutoffs, recompute, skipped = _prune_trailing_failures_locked(
-            model_keys, _write_conn
-        )
+        if prune_failures:
+            deleted, cutoffs, recompute, skipped = _prune_trailing_failures_locked(
+                model_keys, _write_conn
+            )
+        else:
+            deleted, cutoffs, recompute, skipped = {}, {}, {}, set()
         archived = set(model_keys) - skipped
         if archived:
             _set_archived_locked(archived, True, source, _write_conn)
@@ -1719,7 +1997,9 @@ def prune_trailing_failures_and_set_archived(model_keys, source: str) -> dict[st
     if skipped:
         st.log.warning(
             "%s-archive: skipped %d model(s) with an unreadable cold chunk: %s",
-            source, len(skipped), ", ".join(sorted(skipped)),
+            single_line(str(source), 32), len(skipped),
+            ", ".join(sorted(single_line(str(key), MAX_MODEL_KEY_LEN)
+                             for key in skipped)),
         )
     return PruneOutcome(deleted, skipped)
 
@@ -1817,12 +2097,20 @@ def load_all_archived() -> dict[str, str | None]:
     """Return {model_key: archived_by} for all archived=1 rows.
 
     ``archived_by`` is 'manual', 'auto', or None (rows archived before the
-    source-tracking migration).  Must be called from thread executor.
+    source-tracking migration). A stored value outside that allowlist is
+    corruption: membership (the archive decision) is preserved but the source
+    becomes None, so the served projection can only ever publish an approved
+    word. Must be called from thread executor.
     """
     with _ReadConn() as conn:
-        return {r["model_key"]: r["archived_by"] for r in conn.execute(
-            "SELECT model_key, archived_by FROM model_state WHERE archived = 1"
-        ).fetchall()}
+        return {
+            r["model_key"]: (
+                r["archived_by"] if r["archived_by"] in ARCHIVED_BY_VALUES else None
+            )
+            for r in conn.execute(
+                "SELECT model_key, archived_by FROM model_state WHERE archived = 1"
+            ).fetchall()
+        }
 
 
 def _running_model_keys() -> set[str]:
@@ -2487,7 +2775,8 @@ def get_model_history(model_key: str, limit: int = 500,
                       before_id: int | None = None,
                       columns: tuple | None = None,
                       sort: str | None = None,
-                      finals_only: bool = False) -> list[dict]:
+                      finals_only: bool = False,
+                      read: ChartRead | None = None) -> list[dict]:
     """Get recent test results for a model, newest-first by default.
 
     Filters: test_type, since (>=), until (<=), before (< for cursor
@@ -2513,16 +2802,14 @@ def get_model_history(model_key: str, limit: int = 500,
     # disagree about which rows a page contains.
     page = (where, tuple(params), limit) if order in _CURSOR_ORDERS else None
     params.append(limit)
-    with _ReadConn() as conn:
-        with cold_db._cold_rows(
-            conn, model_key=model_key, test_type=test_type, since=lower,
+    with _chart_source(
+            read, model_key=model_key, test_type=test_type, since=lower,
             until=upper, finals_only=False, page=page,
-            oldest_first=ascending,
-        ) as source:
-            rows = conn.execute(
-                f"SELECT {select} FROM {source} WHERE {where} ORDER BY {order} LIMIT ?",
-                params,
-            ).fetchall()
+            oldest_first=ascending) as (conn, source):
+        rows = conn.execute(
+            f"SELECT {select} FROM {source} WHERE {where} ORDER BY {order} LIMIT ?",
+            params,
+        ).fetchall()
         result = []
         for row in rows:
             item = _row_to_dict(row)
@@ -2536,7 +2823,8 @@ def get_model_history(model_key: str, limit: int = 500,
 
 
 def query_time_range(model_key: str, test_type: str, since: float,
-                     until: float | None = None) -> tuple[float, float] | None:
+                     until: float | None = None,
+                     read: ChartRead | None = None) -> tuple[float, float] | None:
     """Return (min_ts_epoch, max_ts_epoch) for a model's test results since `since`.
     If until is specified, only return results with ts_epoch <= until.
     Returns None if no results found.
@@ -2546,17 +2834,32 @@ def query_time_range(model_key: str, test_type: str, since: float,
     rows this query filters), and only the chunk the window cuts is decoded to
     find the exact filtered edge. Without the cold arm an all-time chart of an
     archived model reported ``data_until = 0`` and plotted nothing.
+
+    ``read`` is the chart response's one materialization: its union already
+    holds every cold row of the window, so its own MIN/MAX is the exact answer
+    and the metadata edge scan is skipped (that scan is what makes a
+    standalone call cheap).
     """
     until_clause = "AND ts_epoch <= ?" if until is not None else ""
     until_args: tuple = (until,) if until is not None else ()
-    with _ReadConn() as conn:
+
+    def _bounds(conn, source):
         row = conn.execute(
             f"SELECT MIN(ts_epoch) AS mn, MAX(ts_epoch) AS mx "
-            f"FROM test_results WHERE model_key = ? AND ts_epoch >= ? "
+            f"FROM {source} WHERE model_key = ? AND ts_epoch >= ? "
             f"AND test_type = ? AND retry_attempt IS NULL {until_clause}",
             (model_key, since, test_type, *until_args)).fetchone()
         mn = row["mn"] if row else None
         mx = row["mx"] if row else None
+        return mn, mx
+
+    if read is not None:
+        mn, mx = _bounds(read.conn, read.source)
+        if mn is not None and mx is not None:
+            return (mn, mx)
+        return None
+    with _ReadConn() as conn:
+        mn, mx = _bounds(conn, cold_db.RAW_SOURCE)
         chunks = coldstore.overlapping_chunks(
             conn, cold_db.COLD_KIND, model_key=model_key, test_type=test_type,
             since=since, until=until, oldest_first=True,
@@ -2573,16 +2876,17 @@ def _sql_bucket_stats(row, prefix: str) -> dict | None:
     """Shape one modal SQL bucket metric with the shared aggregation policy.
 
     Centre is the arithmetic mean, band is the observed min/max, and every
-    value is rounded by ``round_bucket_value`` so the RAM path emits the same
-    numbers for the same records.
+    value is rounded by ``round_bucket_value(..., prefix)`` so the RAM path
+    emits the same display number for the same records (``prefix`` names the
+    field, which is how the display rule finds the metric).
     """
     avg = row[prefix + "_avg"]
     if avg is None:
         return None
     return {
-        "avg": round_bucket_value(avg),
-        "band_low": round_bucket_value(row[prefix + "_band_low"]),
-        "band_high": round_bucket_value(row[prefix + "_band_high"]),
+        "avg": round_bucket_value(avg, prefix),
+        "band_low": round_bucket_value(row[prefix + "_band_low"], prefix),
+        "band_high": round_bucket_value(row[prefix + "_band_high"], prefix),
     }
 
 
@@ -2631,7 +2935,8 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                             test_type: str = "benchmark",
                             detail: str = "card",
                             view: str = "speed",
-                            until: float | None = None) -> list[dict]:
+                            until: float | None = None,
+                            read: ChartRead | None = None) -> list[dict]:
     """SQL-based bucketed aggregation for ranges exceeding recent_history.
 
     One aggregation policy for every bucketed path (see
@@ -2649,24 +2954,20 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
         return []
     until_clause = "AND ts_epoch <= ?" if until is not None else ""
     until_args: tuple = (until,) if until is not None else ()
-    with _ReadConn() as conn, cold_db._cold_rows(
-        conn, model_key=model_key, test_type=test_type, since=since,
-        until=until,
-    ) as source:
+    with _chart_source(
+            read, model_key=model_key, test_type=test_type, since=since,
+            until=until) as (conn, source):
         if detail == "card":
             base_cols = _BUCKET_RATE_COLS
             # Same field list, same band rule as the RAM aggregator: scores are
             # a single composite value (no observed min/max band).
             fields = _card_view_fields(view)
             select_parts: list[str] = []
-            aliases: list[str] = []
             for field in fields:
                 select_parts.append(f"AVG({field}) AS {field}")
-                aliases.append(field)
                 if view != "scores":
                     select_parts.append(f"MIN({field}) AS {field}_band_low")
                     select_parts.append(f"MAX({field}) AS {field}_band_high")
-                    aliases.extend((f"{field}_band_low", f"{field}_band_high"))
             extra = (", " + ", ".join(select_parts)) if select_parts else ""
             rows = conn.execute(f"""
                 SELECT
@@ -2686,8 +2987,17 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                      "failure_count": r["failure_count"],
                      "degraded_count": r["degraded_count"],
                      "count": r["count"]}
-                for alias in aliases:
-                    b[alias] = round_bucket_value(r[alias])
+                for field in fields:
+                    # The field names the metric whose display rule rounds the
+                    # centre and both band edges (see round_bucket_value).
+                    b[field] = round_bucket_value(r[field], field)
+                    if view != "scores":
+                        b[field + "_band_low"] = round_bucket_value(
+                            r[field + "_band_low"], field,
+                        )
+                        b[field + "_band_high"] = round_bucket_value(
+                            r[field + "_band_high"], field,
+                        )
                 result.append(b)
             return result
         else:  # modal
@@ -2726,8 +3036,8 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
                     "chunk_token_ratio": _sql_bucket_stats(r, "chunk_token_ratio"),
                     "stall_count": _sql_bucket_stats(r, "stall_count"),
                     "effective_itl_tail_ratio": _sql_bucket_stats(r, "effective_itl_tail_ratio"),
-                    "consistency_score": {"avg": round_bucket_value(r["consistency_score_avg"])} if r["consistency_score_avg"] is not None else None,
-                    "speed_score": {"avg": round_bucket_value(r["speed_score_avg"])} if r["speed_score_avg"] is not None else None,
+                    "consistency_score": {"avg": round_bucket_value(r["consistency_score_avg"], "consistency_score")} if r["consistency_score_avg"] is not None else None,
+                    "speed_score": {"avg": round_bucket_value(r["speed_score_avg"], "speed_score")} if r["speed_score_avg"] is not None else None,
                     "available_rate": r["available_rate"],
                     "degraded_rate": r["degraded_rate"],
                     "failure_count": r["failure_count"],
@@ -2739,7 +3049,8 @@ def query_bucketed_history(model_key: str, since: float, bucket_width: float,
 
 
 def query_bucketed_health(model_key: str, since: float, bucket_width: float,
-                            flat: bool = False, until: float | None = None) -> list[dict]:
+                            flat: bool = False, until: float | None = None,
+                            read: ChartRead | None = None) -> list[dict]:
     """SQL-based bucketed aggregation for health check results.
 
     Same policy as the benchmark buckets (mean centre, observed min/max band,
@@ -2751,9 +3062,9 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
         return []
     until_clause = "AND ts_epoch <= ?" if until is not None else ""
     until_args: tuple = (until,) if until is not None else ()
-    with _ReadConn() as conn, cold_db._cold_rows(
-        conn, model_key=model_key, test_type="health", since=since, until=until,
-    ) as source:
+    with _chart_source(
+            read, model_key=model_key, test_type="health", since=since,
+            until=until) as (conn, source):
         if flat:
             rows = conn.execute(f"""
                 SELECT
@@ -2775,9 +3086,9 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
             """, (*_cell_params(bucket_width), model_key, since, *until_args)).fetchall()
             return [
                 {"bucket_ts": r["bucket_ts"], "ts": r["ts"],
-                 "ttft_ms": round_bucket_value(r["ttft_ms"]),
-                 "ttft_ms_band_low": round_bucket_value(r["ttft_ms_band_low"]),
-                 "ttft_ms_band_high": round_bucket_value(r["ttft_ms_band_high"]),
+                 "ttft_ms": round_bucket_value(r["ttft_ms"], "ttft_ms"),
+                 "ttft_ms_band_low": round_bucket_value(r["ttft_ms_band_low"], "ttft_ms"),
+                 "ttft_ms_band_high": round_bucket_value(r["ttft_ms_band_high"], "ttft_ms"),
                  "available_rate": r["available_rate"],
                  "degraded_rate": r["degraded_rate"],
                  "failure_count": r["failure_count"],
@@ -2806,9 +3117,9 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
         return [
             {"bucket_ts": r["bucket_ts"], "ts": r["ts"],
              "ttft_ms": {
-                 "avg": round_bucket_value(r["ttft_ms_avg"]),
-                 "band_low": round_bucket_value(r["ttft_ms_band_low"]),
-                 "band_high": round_bucket_value(r["ttft_ms_band_high"]),
+                 "avg": round_bucket_value(r["ttft_ms_avg"], "ttft_ms"),
+                 "band_low": round_bucket_value(r["ttft_ms_band_low"], "ttft_ms"),
+                 "band_high": round_bucket_value(r["ttft_ms_band_high"], "ttft_ms"),
              } if r["ttft_ms_avg"] is not None else None,
              "available_rate": r["available_rate"],
              "degraded_rate": r["degraded_rate"],
@@ -2820,16 +3131,17 @@ def query_bucketed_health(model_key: str, since: float, bucket_width: float,
 
 
 def query_markers_bucketed(model_key: str, test_type: str, since: float,
-                           until: float, bucket_width: float) -> list[dict]:
+                           until: float, bucket_width: float,
+                           read: ChartRead | None = None) -> list[dict]:
     """Bucketed failure/degraded marker counts for cross-type chart overlay.
 
     Returns only buckets with failures or degraded results (HAVING clause).
     """
     if bucket_width <= 0 or until is None:
         return []
-    with _ReadConn() as conn, cold_db._cold_rows(
-        conn, model_key=model_key, test_type=test_type, since=since, until=until,
-    ) as source:
+    with _chart_source(
+            read, model_key=model_key, test_type=test_type, since=since,
+            until=until) as (conn, source):
         rows = conn.execute(f"""
             SELECT {_SQL_CELL} AS bucket_ts,
                    SUM(CASE WHEN NOT available THEN 1 ELSE 0 END) AS failure_count,
@@ -2845,7 +3157,8 @@ def query_markers_bucketed(model_key: str, test_type: str, since: float,
 
 
 def query_bucketed_reliability(model_key: str, since: float, bucket_width: float,
-                                until: float | None = None) -> list[dict]:
+                                until: float | None = None,
+                                read: ChartRead | None = None) -> list[dict]:
     """Exact per-cell counts of every final check (benchmark + health).
 
     The scores view's R is scoped to all final checks; this is the SQL half of
@@ -2858,9 +3171,8 @@ def query_bucketed_reliability(model_key: str, since: float, bucket_width: float
         return []
     until_clause = "AND ts_epoch <= ?" if until is not None else ""
     until_args: tuple = (until,) if until is not None else ()
-    with _ReadConn() as conn, cold_db._cold_rows(
-        conn, model_key=model_key, since=since, until=until,
-    ) as source:
+    with _chart_source(
+            read, model_key=model_key, since=since, until=until) as (conn, source):
         rows = conn.execute(f"""
             SELECT {_SQL_CELL} AS bucket_ts,
                    COUNT(*) AS count,
@@ -2912,7 +3224,8 @@ def _baseline_counts(conn, where: str, params: tuple, n: int, totals,
 
 
 def query_range_reliability(model_key: str, since: float,
-                            until: float | None = None) -> dict:
+                            until: float | None = None,
+                            read: ChartRead | None = None) -> dict:
     """Exact all-final counts for a range and the trend's 75/25 split.
 
     The modal record fetch is capped at ``metrics.history_query_limit``, so R
@@ -2931,9 +3244,8 @@ def query_range_reliability(model_key: str, since: float,
         f"{until_clause}"
     )
     params = (model_key, since, *until_args)
-    with _ReadConn() as conn, cold_db._cold_rows(
-        conn, model_key=model_key, since=since, until=until,
-    ) as source:
+    with _chart_source(
+            read, model_key=model_key, since=since, until=until) as (conn, source):
         totals = conn.execute(f"""
             SELECT COUNT(*) AS count,
                    COALESCE(SUM(CASE WHEN available THEN 1 ELSE 0 END), 0) AS available,
@@ -3046,8 +3358,20 @@ def load_all_model_info() -> dict[str, dict]:
 
     Only includes metadata fields (context_window, pricing, capabilities).
     Called at startup to populate model_info_cache.
+
+    A stored price the canonical contract rejects
+    (``model_info._CANONICAL_NUMERIC_BOUNDS``) is dropped here, not only at
+    ingestion: a row written before the per-million fix kept its value, and a
+    model the provider no longer lists is never refetched, so
+    ``/api/model-info`` served it forever. This is the one loader behind
+    ``model_info_cache``, so the drop covers the summary and the detail
+    projection. One WARNING per model names the row and the dropped fields -
+    enough to find it without printing the rest of its metadata. The durable
+    copy is repaired by migration v41.
     """
+    from backend import model_info
     from backend.state import MODEL_INFO_FIELDS, normalize_thinking
+
     with _ReadConn() as conn:
         rows = conn.execute("SELECT * FROM model_info").fetchall()
         result = {}
@@ -3065,6 +3389,7 @@ def load_all_model_info() -> dict[str, dict]:
                         v = normalize_thinking(v)
                     if v is not None:
                         info[k] = v
+            model_info.bounded_prices(info, model_key=mk)
             if info:
                 result[mk] = info
         return result
@@ -3277,6 +3602,41 @@ def load_all_last_successful_health_results() -> dict[str, dict]:
                           cold_test_type="health", cold_success=True)
 
 
+def load_recent_history_for_model(model_key: str, *, limit: int | None = None,
+                                  cutoff: float | None = None,
+                                  conn=None) -> list[dict]:
+    """One model's in-memory recent-history window, oldest-first.
+
+    The single projection and query shared by the startup bulk loader and the
+    durable-adoption path (``_seed_entry_from_db``): a cache entry recreated
+    mid-process must see the same records the startup loader would have built
+    it with, or its first uptime calculation would count only the new row and
+    report 100%.
+
+    Raw rows only, by invariant: validation requires
+    ``metrics.raw_detail_window_seconds >= metrics.recent_history``, so every
+    row this window can contain is still in ``test_results``.
+    """
+    if limit is None:
+        limit = _effective_history_cap()
+    if cutoff is None:
+        cutoff = time.time() - c.recent_history_seconds
+    select = ", ".join(_RECENT_HISTORY_COLS)
+    sql = (
+        f"SELECT {select} FROM test_results "
+        "WHERE model_key = ? AND ts_epoch >= ? "
+        "ORDER BY ts_epoch DESC, id DESC LIMIT ?"
+    )
+    params = (model_key, cutoff, limit)
+    if conn is None:
+        with _ReadConn() as reader:
+            rows = reader.execute(sql, params).fetchall()
+    else:
+        rows = conn.execute(sql, params).fetchall()
+    # recent_history is oldest-first; the query walks newest-first.
+    return [_history_record(dict(r)) for r in reversed(rows)]
+
+
 def load_all_recent_history(limit: int | None = None) -> dict[str, list[dict]]:
     """Get the last N test results per model (benchmarks + health).
 
@@ -3294,18 +3654,11 @@ def load_all_recent_history(limit: int | None = None) -> dict[str, list[dict]]:
         limit = _effective_history_cap()
     cutoff = time.time() - c.recent_history_seconds
     result: dict[str, list[dict]] = {}
-    select = ", ".join(_RECENT_HISTORY_COLS)
     with _ReadConn() as conn:
         model_keys = _model_keys_with_results(conn, cutoff)
         for mk in model_keys:
-            rows = conn.execute(
-                f"SELECT {select} FROM test_results "
-                "WHERE model_key = ? AND ts_epoch >= ? "
-                "ORDER BY ts_epoch DESC, id DESC LIMIT ?",
-                (mk, cutoff, limit),
-            ).fetchall()
-            # recent_history is oldest-first; the query walks newest-first.
-            result[mk] = [_history_record(dict(r)) for r in reversed(rows)]
+            result[mk] = load_recent_history_for_model(
+                mk, limit=limit, cutoff=cutoff, conn=conn)
     return result
 
 
@@ -3399,17 +3752,55 @@ def cache_stamp() -> dict[str, tuple]:
     }
 
 
+def _purge_expired_raw_rows(conn, cutoff_epoch, archived_cutoff_epoch) -> int:
+    """Raw age deletes for the folding-disabled opt-out (caller owns the txn).
+
+    With folding enabled this is never called: raw rows leave only inside the
+    fold's verified chunk transaction. The two predicates and their
+    ``NOT_ARCHIVED_SQL`` boundary are unchanged from the historical purge.
+    """
+    deleted = 0
+    if cutoff_epoch is not None:
+        deleted = conn.execute(
+            f"DELETE FROM test_results WHERE ts_epoch < ? AND {NOT_ARCHIVED_SQL}",
+            (cutoff_epoch,),
+        ).rowcount
+    if archived_cutoff_epoch is not None:
+        deleted += conn.execute(
+            "DELETE FROM test_results WHERE ts_epoch < ? AND model_key IN ("
+            "  SELECT model_key FROM model_state "
+            "  WHERE archived = 1 AND model_key IS NOT NULL)",
+            (archived_cutoff_epoch,),
+        ).rowcount
+    return deleted
+
+
 def delete_old_results(cutoff_epoch: float | None,
                        cache_stamp: dict[str, tuple],
                        archived_cutoff_epoch: float | None = None) -> int:
-    """Delete test results past either retention bound; the two are independent.
+    """Delete cold history past either retention bound; the two are independent.
+
+    With folding enabled (``metrics.raw_detail_window_seconds`` is not
+    ``None``) raw ``test_results`` rows are **never** deleted here: the fold is
+    the only owner of that delete, and it removes a period only inside the
+    transaction that stores and verifies its chunk. Age-based deletion would
+    race the period-based fold - at ``retention_days == raw window`` it always
+    won - and a refused fold would silently lose the rows it never encoded.
+    The bounds still apply to ``cold_chunks`` through ``_purge_cold``, so data
+    beyond retention is removed after it has been encoded; a period the fold
+    keeps refusing stays raw until an operator repairs it.
+
+    With folding disabled (``raw_detail_window_seconds: null``) the raw rows
+    are the only tier, so this is the documented lossy opt-out and both
+    cutoffs delete them exactly as before.
 
     ``cutoff_epoch`` bounds **live** models and comes from
-    ``metrics.retention_days``; ``None`` is that setting's "keep every raw row
-    forever" opt-out and skips the live delete entirely. ``archived_cutoff_epoch``
-    bounds **archived** models (retained history): the default ``None`` resolves
-    ``metrics.archived_retention_days`` here, and an explicit epoch overrides
-    the policy (tests). ``NOT_ARCHIVED_SQL`` selects live models.
+    ``metrics.retention_days``; ``None`` is that setting's "keep every row
+    forever" opt-out and skips the live delete entirely.
+    ``archived_cutoff_epoch`` bounds **archived** models (retained history):
+    the default ``None`` resolves ``metrics.archived_retention_days`` here, and
+    an explicit epoch overrides the policy (tests). ``NOT_ARCHIVED_SQL``
+    selects live models.
 
     ``cache_stamp`` (from ``db.cache_stamp()`` on the event loop) is the
     pre-purge compare-and-set token for the post-commit cache sync; it is
@@ -3428,23 +3819,16 @@ def delete_old_results(cutoff_epoch: float | None,
         return 0
     if archived_cutoff_epoch is None:
         archived_cutoff_epoch = archived_retention_cutoff()
+    fold_owns_raw = getattr(c, "raw_detail_window_seconds", None) is not None
     with _write_lock, _write_transaction():
-        deleted = 0
-        if cutoff_epoch is not None:
-            deleted = _write_conn.execute(
-                f"DELETE FROM test_results WHERE ts_epoch < ? AND {NOT_ARCHIVED_SQL}",
-                (cutoff_epoch,),
-            ).rowcount
-        if archived_cutoff_epoch is not None:
-            deleted += _write_conn.execute(
-                "DELETE FROM test_results WHERE ts_epoch < ? AND model_key IN ("
-                "  SELECT model_key FROM model_state "
-                "  WHERE archived = 1 AND model_key IS NOT NULL)",
-                (archived_cutoff_epoch,),
-            ).rowcount
+        deleted = (
+            0 if fold_owns_raw
+            else _purge_expired_raw_rows(
+                _write_conn, cutoff_epoch, archived_cutoff_epoch)
+        )
         # The cold tier is history, not an exemption: the same two bounds apply
         # to chunks (whole chunks before the bound are dropped, the one the
-        # bound cuts through is rewritten). Committed with the raw deletes, so
+        # bound cuts through is rewritten). Committed with any raw deletes, so
         # a failed rewrite leaves both tiers untouched.
         deleted += cold_db._purge_cold(
             _write_conn, cutoff_epoch, archived_cutoff_epoch,
@@ -3452,7 +3836,8 @@ def delete_old_results(cutoff_epoch: float | None,
         if not deleted:
             # Nothing was past either bound: there is no projection to repair
             # and no cache to synchronise. ``retention_days: null`` lands here
-            # on every pass when the archived bound is null too.
+            # on every pass when the archived bound is null too, and so does a
+            # folding build whose raw rows are all still inside the window.
             return 0
         before, starts = _rederive_starts_after_purge(
             cutoff_epoch, archived_cutoff_epoch)
@@ -3606,9 +3991,21 @@ def delete_removed_entries(registered_model_keys: set[str], registered_provider_
     computed in Python; the SQL ``NOT IN (?, ...)`` form made the scan
     O(rows x models) under the write lock. The read and deletes share one
     transaction, so the stale set cannot change between them.
+
+    Deletion is opt-in. ``metrics.purge_removed_models`` defaults to
+    ``false``: a registry omission (a typo, a temporarily commented entry) is
+    configuration drift, not a retention decision, so every per-model row is
+    kept and only the provider metadata cache - a TTL cache, not a
+    measurement - is pruned. With ``true`` the historical behaviour returns
+    and the unregistered models' rows are deleted. Both shapes return the same
+    counts; the disabled shape reports zero model/result/info deletions so the
+    callers' logs stay truthful.
     """
     if _write_conn is None:
         return {"models": 0, "results": 0, "providers": 0, "model_info": 0}
+    # One read: a concurrent reload must not split this call between the two
+    # behaviours.
+    purge_models = st.c.purge_removed_models
     with _write_lock, _write_transaction():
         observed: set[str] = set()
         for table in ("model_state", "model_info", "test_results", "cold_chunks",
@@ -3620,22 +4017,29 @@ def delete_removed_entries(registered_model_keys: set[str], registered_provider_
         model_count = 0
         result_count = 0
         info_count = 0
-        for k in stale:
-            _write_conn.execute("DELETE FROM model_state WHERE model_key = ?", (k,))
-            r = _write_conn.execute("DELETE FROM test_results WHERE model_key = ?", (k,))
-            # The decoded-chunk cache is keyed by (model, type, period), not by
-            # existence in the table: a bulk removal would otherwise keep every
-            # removed model's payloads resident until LRU eviction.
-            coldstore.invalidate_model(cold_db.COLD_KIND, k)
-            cold = _write_conn.execute(
-                "DELETE FROM cold_chunks WHERE kind = ? AND model_key = ?",
-                (cold_db.COLD_KIND, k))
-            _write_conn.execute("DELETE FROM audit_results WHERE model_key = ?", (k,))
-            _write_conn.execute("DELETE FROM probe_results WHERE model_key = ?", (k,))
-            i = _write_conn.execute("DELETE FROM model_info WHERE model_key = ?", (k,))
-            model_count += 1
-            result_count += r.rowcount + cold.rowcount
-            info_count += i.rowcount
+        if purge_models:
+            for k in stale:
+                _write_conn.execute("DELETE FROM model_state WHERE model_key = ?", (k,))
+                r = _write_conn.execute("DELETE FROM test_results WHERE model_key = ?", (k,))
+                # The decoded-chunk cache is keyed by (model, type, period), not by
+                # existence in the table: a bulk removal would otherwise keep every
+                # removed model's payloads resident until LRU eviction.
+                coldstore.invalidate_model(cold_db.COLD_KIND, k)
+                cold = _write_conn.execute(
+                    "DELETE FROM cold_chunks WHERE kind = ? AND model_key = ?",
+                    (cold_db.COLD_KIND, k))
+                _write_conn.execute("DELETE FROM audit_results WHERE model_key = ?", (k,))
+                _write_conn.execute("DELETE FROM probe_results WHERE model_key = ?", (k,))
+                i = _write_conn.execute("DELETE FROM model_info WHERE model_key = ?", (k,))
+                model_count += 1
+                result_count += r.rowcount + cold.rowcount
+                info_count += i.rowcount
+        elif stale:
+            st.log.info(
+                "Orphan purge disabled (metrics.purge_removed_models: false): "
+                "kept every row for %d unregistered model(s)",
+                len(stale),
+            )
 
         # Stale providers
         stale_providers = [row["name"] for row in
@@ -4002,8 +4406,10 @@ def _effective_history_cap() -> int:
 
 
 def _extract_ts(record: dict) -> float:
-    """Extract timestamp from a record dict, falling back to current time."""
-    return float(record.get("_ts_epoch") or record.get("ts_epoch") or time.time())
+    """Timestamp from a record; epoch 0 is real, only ``None`` is missing."""
+    ts = record.get("_ts_epoch")
+    ts = record.get("ts_epoch") if ts is None else ts
+    return float(time.time() if ts is None else ts)
 
 
 def _append_history(entry, record):
@@ -4150,6 +4556,21 @@ def get_persisted_state(model_key: str) -> dict | None:
     return dict(row) if row else None
 
 
+def _read_adoption_snapshot(model_key: str):
+    """Durable state row plus the recent-history window for one re-created entry.
+
+    One read pair on the loop's default executor: the state row owns counters,
+    status, outage start, and the write sequence, while the history window is
+    what makes the first post-adoption ``calc_uptime_pct()`` fast path agree
+    with the SQL window (a re-added model's prior results must not be
+    forgotten). ``None`` means no durable row exists.
+    """
+    persisted = get_persisted_state(model_key)
+    if not persisted:
+        return None, None
+    return persisted, load_recent_history_for_model(model_key)
+
+
 async def _seed_entry_from_db(model_key: str, entry: dict) -> bool:
     """Adopt the durable state row before a cache entry's first write.
 
@@ -4159,19 +4580,26 @@ async def _seed_entry_from_db(model_key: str, entry: dict) -> bool:
     row with the recreated entry's lifetime counters (0 + 1), status
     ("unknown"), and lost outage start.
 
-    Returns False when the read cannot be established after one retry. The
+    The same read adopts the recent-history window through the startup
+    loader's own projection. Without it a removed-then-re-added model (kept by
+    ``metrics.purge_removed_models: false``) recomputed uptime from the single
+    new row and persisted 100% over the SQL window's real rate.
+
+    Returns False when either read cannot be established after one retry. The
     caller must then fail the write before staging, because a snapshot stamped
     without adoption is dropped by the ordering guard. An absent row is a
     successful adoption of nothing: the entry starts at write_seq = 0.
     """
     if "_write_seq" in entry:
         return True
-    persisted = None
+    persisted = history = None
     for attempt in range(2):
         try:
             # A read stays on the loop's default executor: the write executor
             # must not serialize chart/history reads behind a commit.
-            persisted = await asyncio.to_thread(get_persisted_state, model_key)
+            persisted, history = await asyncio.to_thread(
+                _read_adoption_snapshot, model_key
+            )
             break
         except Exception as e:
             if attempt == 0:
@@ -4204,6 +4632,10 @@ async def _seed_entry_from_db(model_key: str, entry: dict) -> bool:
     start = _known_ts(persisted.get("first_ts_epoch"))
     if start is not None:
         entry["first_ts_epoch"] = start
+    # Replace, not merge: an unprojected entry cannot own a buffered row (the
+    # first write stamps ``_write_seq`` before its durable await), so the
+    # durable window is the complete truth for this entry.
+    entry["recent_history"] = history or []
     return True
 
 

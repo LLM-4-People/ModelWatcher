@@ -15,7 +15,7 @@ import time
 import pytest
 
 import backend.push_service as push_service
-from backend import notifications
+from backend import db, notifications
 from backend import scheduler as sch
 from backend import state as st
 from backend.config import reload_config
@@ -563,6 +563,84 @@ def test_offline_still_bypasses_the_status_cooldown(cooldown_env):
             key, "offline", 0.0,
             degradation={"prev_status": "online", "new_status": "error"}))
     assert _history_count() == 2, "offline was throttled by the status cooldown"
+
+
+# ── A recovery into degraded is worded as such, not "Recovered" ────────────
+
+
+def _subscriber(**overrides) -> dict:
+    prefs = {"enabled": True, "recovered": True, "recovered_offline": True,
+             "providers": [],
+             "enabled_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                         time.gmtime(time.time() - 86400))}
+    prefs.update(overrides)
+    return prefs
+
+
+def test_recovery_into_degraded_is_titled_partially_recovered(
+        notif_env, monkeypatch):
+    """error→degraded was titled "Recovered" while its body said Degraded.
+
+    ``event_type``/delivery stay ``recovered_offline`` (the ``recovered``
+    parent, the subscriber toggle, and grounding keep their meaning); the
+    title and the in-app type chip say "Partially Recovered" through the
+    server-owned ``display_type``.
+    """
+    key = "Notify::partial-recovery"
+    monkeypatch.setattr(db, "write_batcher", None)
+    monkeypatch.setattr(sch, "broadcast_batcher", None)
+    monkeypatch.setattr(notifications, "_dispatch_push", lambda *a, **k: None)
+    ts = time.time()
+    st.model_cache[key] = make_cache_entry(
+        status="error", degraded_since=ts - 600)
+    record = {
+        "test_type": "benchmark", "available": True, "success": True,
+        "degraded": True, "degraded_reason": "critical_tier",
+        "critical_metrics": ["tps"], "tps": 5.0, "ttft_ms": 9000.0,
+        "stall_count": 20, "ts_epoch": ts,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+    }
+
+    async def scenario():
+        uptime, changed, prev_status, degraded_since = await db.record_result_async(
+            key, dict(record), True, st.model_cache)
+        assert (changed, prev_status) == ("recovered", "error")
+        await sch._broadcast_result(
+            key, dict(record), uptime, changed, prev_status, degraded_since)
+
+    try:
+        asyncio.run(scenario())
+        entry = notifications._notif_history[-1]
+    finally:
+        st.model_cache.pop(key, None)
+
+    assert entry["event_type"] == "recovered_offline", entry
+    assert entry["display_type"] == "partially_recovered", entry
+    assert entry["message"].endswith("Partially Recovered"), entry["message"]
+    assert "Current: Degraded" in entry["body"], entry["body"]
+
+    degradation = {"degraded_since": ts - 600, "prev_status": "error",
+                   "new_status": "degraded", "prev_tier": 3,
+                   "current_tier": 1, "degraded_tier": 2}
+    parent_off = _subscriber(recovered=False)
+    for split in ("recovered_offline", "recovered_degraded", "partially_recovered"):
+        parent_off.pop(split, None)
+    assert push_service.should_notify(
+        _subscriber(), "recovered_offline", key, degradation)
+    assert not push_service.should_notify(
+        parent_off, "recovered_offline", key, degradation), (
+            "the coarse recovered toggle no longer gates the split event")
+    assert not push_service.should_notify(
+        _subscriber(recovered=True, recovered_offline=False),
+        "recovered_offline", key, degradation), (
+            "an explicit recovered_offline:false no longer gates the split event")
+
+    notifications._notif_history.clear()
+    monkeypatch.setitem(st.c.notif_events, "recovered", False)
+    asyncio.run(notifications.notify_status_change(
+        key, "partially_recovered", 50.0, degradation=degradation))
+    assert not notifications._notif_history, (
+        "config recovered:false no longer suppresses the split recovery")
 
 
 # ── Webhook event toggles inherit the parent recovery key ─────────────────

@@ -27,11 +27,12 @@ from test_frontend_ui_contract import (
 )
 
 from backend.metrics import make_cache_entry
-from backend.state import model_cache
+from backend.state import c, model_cache
 from backend.stats import (
     _median_trend,
     _score_trend_entry,
     build_chart_response,
+    build_history_response,
     build_summary_response,
     compute_trends,
     entry_trends,
@@ -734,3 +735,31 @@ assert.equal(F.fmtMetricPercent('burst_arrival_pct', null), null);
 assert.equal(F.fmtMetricPercent('burst_arrival_pct', 'not-a-number'), null);
 console.log('metric percent precision ok');
 """)
+
+
+def test_history_page_size_is_capped_at_the_configured_query_limit(fresh_db):
+    """The request's ``limit`` may not exceed ``metrics.history_query_limit``.
+
+    Without the cap a client can ask the query for an unbounded page; the
+    response's own ``has_more`` then describes a page the server never agreed
+    to serve. The cap is a bound, not a default: the request here is larger
+    than the config and the response is exactly the configured size.
+    """
+    from backend.config import reload_config
+
+    reload_config()
+    key = "History::cap"
+    cap = c.history_query_limit
+    t0 = 1_500_000.0
+    for index in range(cap + 60):
+        fresh_db.insert_result(key, _record(t0 + index))
+    fresh_db.commit()
+    model_cache[key] = make_cache_entry()
+    try:
+        body = build_history_response(key, limit=cap + 50)
+    finally:
+        model_cache.pop(key, None)
+
+    assert "error" not in body, body
+    assert len(body["history"]) == cap
+    assert body["has_more"] is True

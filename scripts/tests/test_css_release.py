@@ -194,6 +194,25 @@ def test_prose_and_hex_are_not_class_candidates():
         assert fragment not in used
 
 
+def test_an_interpolated_element_id_is_not_a_utility_class():
+    """``content-${slug}`` is an id prefix, not a utility class.
+
+    The extractor follows a ``class="${content}"`` expression to every
+    declaration with that name, including a shadowed ``const content =
+    getElementById(`content-${slug}`)``. The bare ``content-`` tail then made
+    the release gate demand a selector no real Tailwind build emits.
+    """
+    checker = _checker()
+    source = {"dom.js": """
+function a(content) { el.innerHTML = `<div class="${content}">`; }
+function b(providerSlug) { const content = document.getElementById(`content-${providerSlug}`); }
+"""}
+    used = checker.extract_from_sources(source)
+    assert "content-" in used, "extraction is intentionally broad; the filter owns the call"
+    assert not checker.is_utility("content-"), "an incomplete template literal is not a utility"
+    assert not any(checker.is_utility(token) for token in used), used
+
+
 @pytest.mark.parametrize(
     "token",
     [

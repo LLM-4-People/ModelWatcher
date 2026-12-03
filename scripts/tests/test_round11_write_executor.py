@@ -84,3 +84,56 @@ def test_reentrant_init_retires_the_previous_write_executor(fresh_db, tmp_path):
 
     ok, cancelled = asyncio.run(db.run_write(lambda: True))
     assert (ok, cancelled) == (True, False)
+
+
+def test_cancelled_caller_drains_the_write_to_commit(fresh_db):
+    """A cancellation must wait for the durable outcome, never report failure.
+
+    ``run_write`` re-shields the same future after every ``CancelledError``, so
+    the caller learns the real result with ``cancelled=True`` and re-raises.
+    Returning early (``return False, cancelled``) instead tells the caller the
+    write failed while the worker goes on to commit - the durable row and the
+    reported outcome diverge, and a shutdown can race a write it thinks it
+    stopped.
+    """
+    key = "Drain::archived"
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow_write():
+            loop.call_soon_threadsafe(started.set)
+            try:
+                if not release.wait(5.0):
+                    raise AssertionError("the test never released the write")
+                return db.set_archived({key}, True, "manual")
+            finally:
+                finished.set()
+
+        task = asyncio.create_task(db.run_write(slow_write))
+        try:
+            await started.wait()
+            task.cancel()
+            # Let the task observe the cancellation and enter the drain loop;
+            # awaiting the shielded future then parks it until the worker ends.
+            for _ in range(3):
+                await asyncio.sleep(0)
+            release.set()
+            outcome = await task
+        finally:
+            release.set()
+            assert finished.wait(5.0), "the write never settled"
+        return outcome
+
+    result, cancelled = asyncio.run(scenario())
+    assert (result, cancelled) == (True, True)
+    with db._ReadConn() as conn:
+        row = conn.execute(
+            "SELECT archived, archived_by FROM model_state WHERE model_key = ?",
+            (key,),
+        ).fetchone()
+    assert row is not None and row["archived"] == 1
+    assert row["archived_by"] == "manual"

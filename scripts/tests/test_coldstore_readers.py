@@ -16,6 +16,7 @@ import _cold_helpers as h
 import pytest
 
 from backend import cold_db, coldstore, db
+from backend import state as st
 from backend.config import reload_config
 from backend.state import model_cache
 
@@ -107,6 +108,7 @@ def test_a_fully_cold_old_model_offers_only_all_time(fully_cold):
 
 
 def test_prune_across_a_chunk_boundary(fully_cold, monkeypatch):
+    monkeypatch.setattr(st.c, "auto_archive_prune_failures", True)
     start = fully_cold["periods"][-1]
     db.upsert_model_state(KEY, {"status": "degraded",
                                 "first_ts_epoch": fully_cold["periods"][0] + 60})
@@ -168,7 +170,8 @@ def test_archived_cutoff_applies_to_chunks(fully_cold):
     assert low >= cutoff
 
 
-def test_delete_removed_entries_deletes_chunks(fully_cold):
+def test_delete_removed_entries_deletes_chunks(fully_cold, monkeypatch):
+    monkeypatch.setattr(st.c, "purge_removed_models", True)
     assert h.chunk_count() > 0
     result = db.delete_removed_entries(set(), {"Cold"})
     assert result["models"] == 1
@@ -600,7 +603,8 @@ def test_verify_tool_reports_a_database_without_the_cold_tier(fresh_db, monkeypa
     assert "no cold tier" in result.stdout
 
 
-def test_delete_removed_entries_evicts_decoded_chunks(fully_cold):
+def test_delete_removed_entries_evicts_decoded_chunks(fully_cold, monkeypatch):
+    monkeypatch.setattr(st.c, "purge_removed_models", True)
     coldstore.cache().clear()
     assert db.get_model_history(KEY, 100)
     assert coldstore.cache().usage()[0] > 0

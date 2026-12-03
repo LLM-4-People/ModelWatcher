@@ -25,7 +25,7 @@ function _readAllStyles() {
   CC.scoreC = v('--chart-cc-scoreC');
   CC.scoreS = v('--chart-cc-scoreS');
   CC.scoreR = v('--chart-cc-scoreR');
-  const baseColor = v('--color-base');
+  const baseColor = v('--color-page');
   _ccCache = {
     // The series palette is part of the same snapshot as the chrome colors:
     // datasets resolve it here at build time, and a theme switch repaints them
@@ -58,6 +58,9 @@ function _readAllStyles() {
     tooltipItem: v('--color-chart-tooltip-item'),
     tooltipInfo: v('--color-chart-tooltip-info'),
     zoneLabel: v('--color-chart-zone-label'),
+    // Opaque threshold marker (dashed tier line + label). The translucent zone
+    // alphas are fills only, so they cannot be reused for 10px text.
+    threshold: v('--color-chart-threshold'),
     zoneBaseAccent: v('--chart-zone-base-accent'),
     zoneBaseSuccess: v('--chart-zone-base-success'),
     zoneBaseWarn: v('--chart-zone-base-warn'),

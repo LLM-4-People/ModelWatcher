@@ -2,9 +2,9 @@
 // backoff (3s→60s); backend-down backoff clamped to min 15s. Staleness detection
 // force-reconnects if no message in 5 min. Routes result/audit/probe/notification
 // messages to the appropriate state mutations and UI scheduling.
-import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries } from './state.js';
+import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries, noteServerEvent } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral, setWSStatusText } from './utils.js';
-import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail } from './api.js';
+import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail, requestedMetricsScope } from './api.js';
 import { refreshModelList, renderSchedule, buildProviderSections, modelKeys, mergeModelInfo } from './dom.js';
 import { renderHelpLegends } from './help.js';
 import { handleNotification, refreshNotifHistory, syncNotifSettingsUI } from './notifications.js';
@@ -39,29 +39,20 @@ function _isSuccessfulResult(record) {
 export function refreshCardBuckets(force) {
   if (!force && Date.now() - _lastCardBucketRefresh < _CARD_BUCKET_MIN_MS) return;
   _lastCardBucketRefresh = Date.now();
-  fetchProviderMetrics(state.providerOrder, { cardBuckets: true }).then(metrics => {
+  const asked = state.providerOrder;
+  fetchProviderMetrics(asked, { cardBuckets: true }).then(metrics => {
     if (!metrics) return;
-    const updated = [];
-    for (const [key, data] of Object.entries(metrics)) {
-      if (data.card_buckets && state.metrics[key]) {
-        state.metrics[key].card_buckets = data.card_buckets;
-        clearModelChartCache(key);
-        updated.push(key);
-      }
-    }
     // This is the only collection fetch a WS-connected page makes (the 30 s
-    // poll returns while the socket is live), so it is also the reconciliation
-    // path for an archive the page never heard about: a bucket-only copy left
-    // the card on Offline and counted in the fleet total.
-    const archived = {};
-    for (const [key, data] of Object.entries(metrics)) {
-      archived[key] = data.archived ? (data.archived_by ?? true) : false;
-    }
-    const projected = applyArchivedProjection(archived);
-    if (projected.length) invalidateFilterCache();
-    if (updated.length || projected.length) {
-      scheduleUI({ models: updated.length ? updated : projected, summary: true, providers: true });
-    }
+    // poll returns while the socket is live), so its body is the server's
+    // current answer for every card: statuses, provider summaries and archive
+    // flags, not just the sparklines. Hand-reading `card_buckets`/`archived`
+    // discarded a newer status and left the header counting an archive it had
+    // just learned. Apply the body through the one merge, under its watermark.
+    setMetrics(metrics, requestedMetricsScope(asked));
+    const models = Object.keys(metrics);
+    for (const k of models) clearModelChartCache(k);
+    invalidateFilterCache();
+    scheduleUI({ models, summary: true, providers: true });
   }).catch(e => logError(logTag('API', '←', 'Error', 'CardBucketRefresh'), e));
 }
 
@@ -109,16 +100,29 @@ function _membershipChanged(beforeModels, beforeProviders) {
   return false;
 }
 
+// The registry is the owner of the answer's *status*, and the load fact
+// (`state.registryLoad`, written by `refreshModelList` where the fetch result is
+// known) is the owner of whether anything answered at all. `refreshModelList`
+// returns the body or nothing, and nothing used to mean both "304, the rendered
+// copy is current" and "the fetch failed": the retry re-armed forever after a
+// 304 and the metrics refetch never ran because of the early return.
+// `status` is `changed` (a body was applied), `unchanged` (304: the rendered
+// registry is current) or `failed` (nothing answered). The `changed` boolean in
+// the result keeps its old meaning: registry membership moved.
 export function syncRegistry() {
   if (_registrySyncInFlight) return _registrySyncInFlight;
   _registrySyncInFlight = (async () => {
     const beforeModels = modelKeys();
     const beforeProviders = new Set(state.providerOrder);
     const providers = await refreshModelList({ rebuild: false });
-    if (!providers) return null;
-    cacheSet('providers_full', providers, 3600);
+    const status = providers ? 'changed' : state.registryLoad === 'failed' ? 'failed' : 'unchanged';
+    if (status === 'failed') return { status, changed: false, metrics: null };
+    if (providers) cacheSet('providers_full', providers, 3600);
     const changed = _membershipChanged(beforeModels, beforeProviders);
     if (changed) buildProviderSections();
+    // A 304 proves the rendered registry is current; it says nothing about the
+    // measurements, which may have moved while the socket was down. The refresh
+    // is not conditional on the registry having changed.
     const metrics = await fetchProviderMetrics(state.providerOrder, { cardBuckets: true });
     if (metrics) {
       cacheSet('metrics_initial', stripEphemeral(metrics), 300);
@@ -131,7 +135,7 @@ export function syncRegistry() {
       }
       scheduleUI({ models: Object.keys(metrics), summary: true, providers: true });
     }
-    return { changed, metrics };
+    return { status, changed, metrics };
   })().finally(() => { _registrySyncInFlight = null; });
   return _registrySyncInFlight;
 }
@@ -186,6 +190,9 @@ function handleWS(msg) {
     return;
   }
   if (msg.type === 'testing') {
+    // A poll built before this start must not clear it: the event advances the
+    // model's (and the envelope's) watermark, and the poll is then rejected.
+    if (!noteServerEvent(msg.model, msg._ts_epoch)) return;
     if (!state.metrics[msg.model]) state.metrics[msg.model] = {};
     const prev = state.metrics[msg.model].status;
     const prevTesting = !!state.metrics[msg.model].testing;
@@ -197,7 +204,22 @@ function handleWS(msg) {
     if (testType !== 'health') scheduleUI({ models: [msg.model], summary: true, providers: true });
   }
   if (msg.type === 'result') {
+    // The same watermark orders a live result against a poll built before it.
+    // A stale replay may still carry an archive fact (that direction is always
+    // truth); it must not move measurements or counts.
+    const fresh = noteServerEvent(msg.model, msg._ts_epoch);
+    if (!fresh) {
+      const archivedEntry = state._modelMap[msg.model];
+      if (msg.archived || archivedEntry?.archived) {
+        const projection = { [msg.model]: msg.archived_by ?? archivedEntry?.archived_by ?? true };
+        reconcileArchivedSummaries(projection);
+        applyArchivedProjection(projection);
+        scheduleUI({ models: [msg.model], summary: true, providers: true });
+      }
+      return;
+    }
     const prev = state.metrics[msg.model];
+    const hadMetrics = !!prev;
     if (!prev) state.metrics[msg.model] = {};
     const prevStatus = prev?.status || 'unknown';
     const prevTesting = !!prev?.testing;
@@ -205,19 +227,31 @@ function handleWS(msg) {
     const testType = msg.test_type || msg.record?.test_type || 'benchmark';
     const isHealth = testType === 'health';
     const modal = { modelId: msg.model, record: msg.record, testType };
+    const nextStatus = msg.status || 'unknown';
+    // Decide `archived` before any count delta. A result for a model the
+    // registry (or the envelope) already calls archived is a retained history
+    // measurement: it may not add a live status bucket, and its arrival must
+    // not move the provider header. The summary reconcile runs first because it
+    // needs the model's pre-projection status, exactly like the `archive` event.
+    const archivedEntry = state._modelMap[msg.model];
+    const archivedNow = !!(msg.archived || archivedEntry?.archived || state.metrics[msg.model].archived);
+    const projection = archivedNow
+      ? { [msg.model]: msg.archived_by ?? archivedEntry?.archived_by ?? true }
+      : null;
+    if (projection && hadMetrics) reconcileArchivedSummaries(projection);
 
     if (isRetry) {
       if (!isHealth) {
         state.metrics[msg.model].retry_attempt = msg.record.retry_attempt;
         state.metrics[msg.model].retry_total = msg.record.retry_total;
       }
-      state.metrics[msg.model].status = msg.status || 'unknown';
+      state.metrics[msg.model].status = nextStatus;
       state.metrics[msg.model].degraded_source = msg.degraded_source ?? null;
       state.metrics[msg.model].uptime_pct = msg.uptime_pct;
-      adjustCount(msg.model, prevStatus, msg.status || 'unknown', prevTesting, state.metrics[msg.model].testing_type === 'benchmark');
-      scheduleUI({ models: [msg.model], summary: true, providers: true, modal });
+      if (!projection) {
+        adjustCount(msg.model, prevStatus, nextStatus, prevTesting, state.metrics[msg.model].testing_type === 'benchmark');
+      }
     } else {
-      const nextStatus = msg.status || 'unknown';
       if (nextStatus !== prevStatus) logInfo(logTag('Model', '←', 'Status', msg.model, `${prevStatus} → ${nextStatus}`));
       const nowOk = isOK(msg.record);
       if (isHealth) {
@@ -236,7 +270,9 @@ function handleWS(msg) {
         state.metrics[msg.model].health_ttft_ms = msg.record.ttft_ms ?? null;
         state.metrics[msg.model].health_request_id = msg.record.request_id ?? null;
         if (nowOk) state.metrics[msg.model].health_success_epoch = _tsEpoch(msg.record);
-        adjustCount(msg.model, prevStatus, nextStatus, prevTesting, state.metrics[msg.model].testing_type === 'benchmark');
+        if (!projection) {
+          adjustCount(msg.model, prevStatus, nextStatus, prevTesting, state.metrics[msg.model].testing_type === 'benchmark');
+        }
       } else {
         Object.assign(state.metrics[msg.model], {
           last_test: msg.record,
@@ -257,24 +293,22 @@ function handleWS(msg) {
         state.metrics[msg.model].health_error = nowOk ? null : (msg.record.error || null);
         state.metrics[msg.model].health_request_id = msg.record.request_id ?? null;
         state.metrics[msg.model].last_benchmark_epoch = _tsEpoch(msg.record);
-        adjustCount(msg.model, prevStatus, nextStatus, prevTesting, false);
+        if (!projection) adjustCount(msg.model, prevStatus, nextStatus, prevTesting, false);
       }
-      // A model is archived on the envelope (`msg.archived`) or already in the
-      // registry projection. Project on either side: a late/out-of-order
-      // result must not re-assign a degraded `last_test` onto an archived card.
-      // The history payload above still receives the raw record.
-      const archivedEntry = state._modelMap[msg.model];
-      if (msg.archived || archivedEntry?.archived) {
-        applyArchivedProjection({
-          [msg.model]: msg.archived_by ?? archivedEntry?.archived_by ?? true,
-        });
-      }
-      if (msg.scores != null) state.metrics[msg.model].scores = msg.scores;
-      if (msg.trends != null) state.metrics[msg.model].trends = msg.trends;
+      // The archive projection runs after the writes so the retained
+      // measurement lands on `last_test`, then the presentation group and every
+      // live-status surface are replaced by the one archived projection. The
+      // history payload above still receives the raw record.
+      // One rule for poll and WS: the envelope owns scores/trends, including an
+      // explicit null (the server answered "not enough data yet"). Keeping the
+      // old value on null made the same server answer render two ways.
+      state.metrics[msg.model].scores = msg.scores ?? null;
+      state.metrics[msg.model].trends = msg.trends ?? null;
       clearModelChartCache(msg.model, getCardView());
       scheduleUI({ models: [msg.model], summary: true, providers: true, modal });
       if (!isHealth) scheduleCardBucketRefresh();
     }
+    if (projection) applyArchivedProjection(projection);
   }
   if (msg.type === 'result_batch') {
     // Batched result messages - process each model's result individually
@@ -286,7 +320,8 @@ function handleWS(msg) {
       // Reconstruct as individual result message and process
       handleWS({ type: 'result', model: mk, record: rmsg.record, uptime_pct: rmsg.uptime_pct,
         test_type: rmsg.test_type, status: rmsg.status, degraded_source: rmsg.degraded_source ?? null,
-        archived: rmsg.archived, archived_by: rmsg.archived_by, scores: rmsg.scores, trends: rmsg.trends });
+        archived: rmsg.archived, archived_by: rmsg.archived_by, scores: rmsg.scores, trends: rmsg.trends,
+        _ts_epoch: rmsg._ts_epoch });
     }
     return;
   }
@@ -298,6 +333,10 @@ function handleWS(msg) {
     // live. A `false` entry is a successful re-probe unarchive; the health
     // envelope that preceded it still carried the archived projection, so the
     // server's current metrics are the only truthful source for its status.
+    //
+    // The event also advances every named model's watermark, so a poll built
+    // before it cannot clear the projection when it lands later.
+    for (const key of Object.keys(msg.models || {})) noteServerEvent(key, msg._ts_epoch);
     //
     // The summary reconcile runs first: it needs the model's own last status,
     // which the projection is about to replace with 'unknown'.
@@ -349,6 +388,10 @@ function handleWS(msg) {
   }
   if (msg.type === 'audit_result') {
     if (!msg.model || !state.metrics[msg.model]) return;
+    // An audit is a live event like a result: ordered by the same clock so a
+    // poll built before it cannot restore the previous audit (and lose the full
+    // suites the modal fetched).
+    if (!noteServerEvent(msg.model, msg._ts_epoch)) return;
     const ar = msg.result;
     if (ar) {
       // Same carry rule as the poll merge: keep a full cached result (suites +
@@ -366,6 +409,7 @@ function handleWS(msg) {
   }
   if (msg.type === 'probe_result') {
     if (!msg.model || !state.metrics[msg.model]) return;
+    if (!noteServerEvent(msg.model, msg._ts_epoch)) return;
     const pr = msg.result;
     if (pr) {
       state.metrics[msg.model].last_probe_result = pr;

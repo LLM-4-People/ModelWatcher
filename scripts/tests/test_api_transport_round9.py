@@ -21,6 +21,7 @@ rejected by both.
 """
 from __future__ import annotations
 
+import posixpath
 import re
 from pathlib import Path
 
@@ -193,6 +194,26 @@ def test_static_asset_keeps_the_date_based_conditional(client):
         "a non-matching If-None-Match overrides a satisfied If-Modified-Since")
 
 
+def test_a_present_empty_if_none_match_still_suppresses_the_date_check(client):
+    """Presence, not truthiness, decides RFC 9110 precedence.
+
+    An empty ``If-None-Match`` value is a field that is present and does not
+    match, so the date validator must be ignored and the representation served.
+    The old truthiness check joined the field lines and treated ``""`` as
+    absent, answering 304 for a client that supplied no matching entity tag.
+    """
+    first = client.get(STATIC_PATH, headers={"Accept-Encoding": "identity"})
+    assert first.status_code == 200
+    response = client.get(STATIC_PATH, headers=[
+        (b"if-none-match", b""),
+        (b"if-modified-since", first.headers["last-modified"].encode("latin-1")),
+    ])
+    assert response.request.headers.get("if-none-match") == ""
+    assert response.status_code == 200, (
+        "an empty If-None-Match is present and non-matching, so it wins over "
+        "If-Modified-Since")
+
+
 # ── A2-2: the cursor 400 causes are published ───────────────────────────────
 
 
@@ -275,6 +296,42 @@ def test_absent_type_still_defaults_to_card(client, cached_model):
     assert set(history.json()) == {"provider", "has_more", "history"}
 
 
+def test_metrics_envelope_carries_one_server_snapshot_stamp(client, cached_model):
+    """The collection body is a snapshot the client orders against live events.
+
+    A `/api/metrics` answer carries the statuses, scores and provider summaries
+    of one build. The client used to guess the order of two copies from the
+    measurement epochs inside an entry, which cannot see a test start, an audit,
+    or a first result with no epochs; the envelope now carries the server's own
+    build time, and a live WS event carries the same clock. The stamp is part of
+    the cached identity: a conditional poll answers 304, and the next rebuild
+    advances it.
+    """
+    import time
+
+    st.invalidate_metrics_cache()
+    response = client.get("/api/metrics")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    stamp = body.get("_snapshot_ts")
+    assert isinstance(stamp, (int, float)) and not isinstance(stamp, bool), (
+        f"the metrics envelope has no numeric server stamp: {stamp!r}")
+    assert abs(stamp - time.time()) < 60, (
+        f"the envelope stamp is not server time: {stamp}")
+    for key in body:
+        assert key in ("providers", "_snapshot_ts") or "::" in key, (
+            f"the envelope grew a key the client would read as a model: {key!r}")
+
+    cached = client.get("/api/metrics", headers={"If-None-Match": response.headers["etag"]})
+    assert cached.status_code == 304, cached.text
+
+    st.invalidate_metrics_cache()
+    rebuilt = client.get("/api/metrics")
+    assert rebuilt.status_code == 200
+    assert rebuilt.json()["_snapshot_ts"] > stamp, (
+        "a rebuild reused the previous build's stamp: a late copy could still win")
+
+
 def test_empty_type_is_rejected_in_collection_mode(client):
     response = client.get("/api/metrics", params={"type": ""})
     assert response.status_code == 400
@@ -282,6 +339,44 @@ def test_empty_type_is_rejected_in_collection_mode(client):
 
 
 # ── A2-4: a missing JS module uses the shared error body ────────────────────
+
+
+def _static_module_closure() -> set[str]:
+    """Independent walk of app.js's static imports (the preload contract)."""
+    closure: set[str] = set()
+    seen: set[str] = {"js/app.js"}
+
+    def visit(rel: str) -> None:
+        text = (st.FRONTEND_DIR / rel).read_text(encoding="utf-8")
+        parent = rel.rsplit("/", 1)[0]
+        for specifier in re.findall(r"""from\s+['"](\.[^'"]+\.js)['"]""", text):
+            child = posixpath.normpath(posixpath.join(parent, specifier))
+            closure.add(child)
+            if child not in seen:
+                seen.add(child)
+                visit(child)
+
+    visit("js/app.js")
+    return closure
+
+
+def test_index_preloads_exactly_the_static_module_graph(client):
+    """The preload list is generated from app.js, not hand-copied.
+
+    The hand-written order omitted ``filter.js`` (a direct import) and
+    preloaded the entry module itself. The generated set must equal the static
+    closure, contain no duplicates, and leave the dynamic imports lazy.
+    """
+    html = client.get("/").text
+    prefix = re.escape(st.c.static_url_prefix)
+    tags = re.findall(
+        rf'<link rel="modulepreload" href="{prefix}/([^"?]+\.js)\?v=', html)
+    assert tags, "the page no longer preloads its modules"
+    assert len(tags) == len(set(tags)), "a module is preloaded twice"
+    assert "js/app.js" not in tags, "the entry module preloads itself"
+    assert "js/filter.js" in tags, "a direct app.js import is missing"
+    assert "js/modal.js" not in tags, "a lazy modal became eager"
+    assert set(tags) == _static_module_closure()
 
 
 @pytest.mark.parametrize("path", [

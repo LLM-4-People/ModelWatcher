@@ -845,15 +845,28 @@ CARD_VIEW_METRICS = {
 }
 
 
-def round_bucket_value(value: float | None) -> float | None:
+def round_bucket_value(value: float | None, field: str | None = None) -> float | None:
     """Round a bucket aggregate to the console's display precision.
 
     Shared by the RAM aggregator and the SQL readers so the two paths emit the
-    same number for the same records. One decimal is what the tiles and chart
-    tooltips print; a different rounding on either side would rebuild the very
-    disagreement the shared aggregation policy removes.
+    same number for the same records. ``field`` is the bucket's result field
+    (``tps``, ``ttft_ms``, ...); the existing ``RESULT_KEY_TO_THRESHOLD`` map
+    names the configured metric it prints through, and ``display_value`` then
+    owns the rounding - half-up like the frontend, with the latency family's
+    sub-millisecond signal and unit-boundary pin. A plain ``round(value, 1)``
+    was half-even and printed 999.96 as 1000.0 ("1.00s") beside a tile that
+    printed "999.9ms", and 29.95 as 29.9 beside a tile that printed "30.0".
+
+    A field with no classified metric (the composite score pair) still rounds
+    at the console's one-decimal precision through the same owner, so it cannot
+    fall back to Python's half-even rule.
     """
-    return None if value is None else round(value, 1)
+    if value is None:
+        return None
+    metric = RESULT_KEY_TO_THRESHOLD.get(field) if field else None
+    if metric is not None:
+        return display_value(metric, value)
+    return display_value(field or "", value, 1)
 
 
 def round_bucket_rate(value: float | None) -> float | None:
@@ -888,7 +901,7 @@ def _publish_exact_counts(bucket: dict, available_rate: float | None,
         bucket["degraded_count"] = round(degraded_rate * count)
 
 
-def _bucket_stats(vals: list[float]) -> dict | None:
+def _bucket_stats(vals: list[float], field: str) -> dict | None:
     """Centre and observed band for one metric in one time cell.
 
     One aggregation policy for every bucketed chart path - card sparkline,
@@ -898,15 +911,16 @@ def _bucket_stats(vals: list[float]) -> dict | None:
     same records quoted two different TPS values for the same interval and a
     batch-response outlier could plot above the top of its own band.
 
-    Rounding happens here (1 decimal, the console's display precision) so the
-    RAM and SQL paths emit byte-identical centres. ``None`` for an empty list.
+    ``field`` selects the display spec (``round_bucket_value``). Centre and both
+    bands use that one rule, so a band edge cannot print a number the tile never
+    shows. ``None`` for an empty list.
     """
     if not vals:
         return None
     return {
-        "avg": round_bucket_value(_mean(vals)),
-        "band_low": round_bucket_value(min(vals)),
-        "band_high": round_bucket_value(max(vals)),
+        "avg": round_bucket_value(_mean(vals), field),
+        "band_low": round_bucket_value(min(vals), field),
+        "band_high": round_bucket_value(max(vals), field),
     }
 
 
@@ -946,7 +960,7 @@ def _aggregate_card_bucket(records: list[dict], bucket_start: float,
         vdata: dict = {}
         for field in fields:
             vals = [r[field] for r in records if r.get(field) is not None]
-            stats = _bucket_stats(vals)
+            stats = _bucket_stats(vals, field)
             vdata[field] = stats["avg"] if stats else None
             if stats and vname != "scores":
                 vdata[field + "_band_low"] = stats["band_low"]
@@ -1058,7 +1072,7 @@ def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
     on whether its range was served from RAM or SQL.
     """
     def _pstats(key):
-        return _bucket_stats([r[key] for r in records if r.get(key) is not None])
+        return _bucket_stats([r[key] for r in records if r.get(key) is not None], key)
 
     avail_count = sum(1 for r in records if r.get("available"))
     degraded_count = sum(1 for r in records if r.get("degraded"))
@@ -1087,8 +1101,18 @@ def _aggregate_modal_bucket(records: list[dict], bucket_start: float,
     base["effective_itl_tail_ratio"] = _pstats("effective_itl_tail_ratio")
     cs_vals = [r["consistency_score"] for r in records if r.get("consistency_score") is not None]
     ss_vals = [r["speed_score"] for r in records if r.get("speed_score") is not None]
-    base["consistency_score"] = {"avg": round(_mean(cs_vals), 1)} if cs_vals else None
-    base["speed_score"] = {"avg": round(_mean(ss_vals), 1)} if ss_vals else None
+    # Composite scores publish through the same display rule as every other
+    # bucket metric (half-up, one decimal). A plain ``round(mean, 1)`` is
+    # half-even, so a cell mean of 50.25 published 50.2 here while the SQL
+    # reader's ``round_bucket_value`` published 50.3 for the same records.
+    base["consistency_score"] = (
+        {"avg": round_bucket_value(_mean(cs_vals), "consistency_score")}
+        if cs_vals else None
+    )
+    base["speed_score"] = (
+        {"avg": round_bucket_value(_mean(ss_vals), "speed_score")}
+        if ss_vals else None
+    )
     base["reliability_score"] = {"avg": _bucket_reliability(available_rate, degraded_rate)} if records else None
 
     return base
@@ -1377,7 +1401,7 @@ def _attach_markers(bucket_data: list[dict], markers: list[dict],
 
 def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
                        since: float, until: float, bucket_width: float,
-                       detail: str, cross_type: str, db) -> None:
+                       detail: str, cross_type: str, db, read=None) -> None:
     """Merge cross-type TTFT into primary ttft_ms.
 
     Where primary ttft_ms is null, fills from cross-type TTFT (gap-fill).
@@ -1387,7 +1411,9 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
     Both series are joined by integer cell index on the same absolute grid the
     SQL aggregation uses (see ``_cell_index``). The benchmark query is bounded
     by ``until`` exactly like the health query, so a benchmark after the
-    selected range cannot expand a bucket.
+    selected range cannot expand a bucket. ``read`` is the chart response's one
+    materialization, so the cross-type read is a sub-query of the same snapshot
+    rather than a second cold materialization.
 
     cross_type: "benchmark" -> query benchmark TTFT (for health view);
                 "health"    -> query health TTFT (for speed view).
@@ -1396,10 +1422,12 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
         return
     if cross_type == "benchmark":
         cross_buckets = db.query_bucketed_history(model_key, since, bucket_width,
-                                                   "benchmark", detail, "speed", until=until)
+                                                   "benchmark", detail, "speed", until=until,
+                                                   read=read)
     else:
         cross_buckets = db.query_bucketed_health(model_key, since, bucket_width,
-                                                   flat=(detail == "card"), until=until)
+                                                   flat=(detail == "card"), until=until,
+                                                   read=read)
     if not cross_buckets:
         return
     cross_map: dict[int, dict] = {}
@@ -1447,13 +1475,15 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
                 if existing_low is None:
                     b["ttft_ms_band_low"] = c_low
                 else:
-                    b["ttft_ms_band_low"] = round(min(existing_low, c_low), 1)
+                    b["ttft_ms_band_low"] = round_bucket_value(
+                        min(existing_low, c_low), "ttft_ms")
             if c_high is not None:
                 existing_high = b.get("ttft_ms_band_high")
                 if existing_high is None:
                     b["ttft_ms_band_high"] = c_high
                 else:
-                    b["ttft_ms_band_high"] = round(max(existing_high, c_high), 1)
+                    b["ttft_ms_band_high"] = round_bucket_value(
+                        max(existing_high, c_high), "ttft_ms")
         elif detail == "modal":
             existing = b.get("ttft_ms")
             if isinstance(existing, dict):
@@ -1461,10 +1491,14 @@ def _attach_cross_ttft(bucket_data: list[dict], model_key: str,
                 c_high = cross.get("ttft_ms_band_high")
                 if c_low is not None:
                     e_low = existing.get("band_low")
-                    existing["band_low"] = round(min(e_low, c_low), 1) if e_low is not None else c_low
+                    existing["band_low"] = (
+                        round_bucket_value(min(e_low, c_low), "ttft_ms")
+                        if e_low is not None else c_low)
                 if c_high is not None:
                     e_high = existing.get("band_high")
-                    existing["band_high"] = round(max(e_high, c_high), 1) if e_high is not None else c_high
+                    existing["band_high"] = (
+                        round_bucket_value(max(e_high, c_high), "ttft_ms")
+                        if e_high is not None else c_high)
 
 
 
@@ -1581,8 +1615,12 @@ def range_scores(records: list[dict], *, reliability_records: list[dict]) -> dic
     """
     c_vals = [r["consistency_score"] for r in records if r.get("consistency_score") is not None] if records else []
     s_vals = [r["speed_score"] for r in records if r.get("speed_score") is not None] if records else []
-    consistency = round(_median(c_vals), 1) if c_vals else None
-    speed = round(_median(s_vals), 1) if s_vals else None
+    # The range badge is a bucket-family aggregate, so it publishes through the
+    # one display rule (half-up) instead of Python's half-even ``round``: the
+    # same six records must print one number on the badge, the card bucket, and
+    # the RAM/SQL modal buckets.
+    consistency = round_bucket_value(_median(c_vals), "consistency_score") if c_vals else None
+    speed = round_bucket_value(_median(s_vals), "speed_score") if s_vals else None
     reliability = compute_range_reliability(reliability_records) if reliability_records else None
     return {
         "consistency": consistency,
@@ -2139,15 +2177,75 @@ def _status_projection(model_key: str, entry: dict) -> dict:
     Non-archived models get just the cached status; their metadata is added by
     the collection builder, which owns the field set.
     """
-    from backend.state import _archived_model_keys
+    from backend.state import ARCHIVED_BY_VALUES, _archived_model_keys
 
     if model_key in _archived_model_keys:
         projected = {"status": "unknown", "archived": True}
         source = _archived_model_keys.get(model_key)
-        if source:
+        # ``archived_by`` is a stored string: only the two known sources are
+        # served. A corrupt/imported value ('manual\nFORGED', an int, an
+        # object) is omitted rather than echoed to every /api/metrics client.
+        if isinstance(source, str) and source in ARCHIVED_BY_VALUES:
             projected["archived_by"] = source
         return projected
     return {"status": entry.get("status", "unknown")}
+
+
+def _summary_entry(entry: dict, projection: dict, scores: dict | None,
+                   is_archived: bool, testing_type: str | None,
+                   include_card_buckets: bool) -> dict:
+    """The per-model collection entry, with archived presentation projected.
+
+    One dict shape for every model: the numeric measurements always stay, the
+    presentation group (degradation, health error, testing) is conditional, and
+    an archived model replaces the group with its source.
+    """
+    lt = entry.get("last_test") or {}
+    if is_archived:
+        lt = archived_last_test(lt)
+    d = {
+        "status": projection["status"],
+        "testing": False if is_archived else testing_type is not None,
+        "uptime_pct": entry.get("uptime_pct"),
+        "last_benchmark_epoch": entry.get("last_benchmark_epoch"),
+        "last_success_epoch": entry.get("last_success_epoch"),
+        "data_start_epoch": entry.get("first_ts_epoch"),
+        "available_ranges": _compute_available_ranges(entry),
+        "history_ranges": _compute_history_ranges(entry),
+        "health_enabled": c.health_enabled,
+        "health_ts_epoch": entry.get("last_health_epoch"),
+        "health_success": entry.get("last_health_success"),
+        "health_ttft_ms": entry.get("last_health_ttft_ms"),
+        "health_request_id": entry.get("last_health_request_id"),
+        "health_success_epoch": entry.get("last_health_success_epoch"),
+        "scores": scores,
+        "trends": ui_trends(entry.get("trends", {})),
+        "last_test": lt,
+        "last_audit_result": lightweight_audit(entry.get("last_audit_result")),
+        "last_audit_epoch": entry.get("last_audit_epoch"),
+    }
+    if is_archived:
+        d.update({key: projection[key] for key in ("archived", "archived_by") if key in projection})
+    he = entry.get("last_health_error")
+    if he is not None and not is_archived:
+        d["health_error"] = he
+    ds = entry.get("degraded_source")
+    if ds is not None and not is_archived:
+        d["degraded_source"] = ds
+    dgs = entry.get("degraded_since")
+    if dgs is not None and not is_archived:
+        d["degraded_since"] = dgs
+    tds = entry.get("tps_degraded_since")
+    if tds is not None and not is_archived:
+        d["tps_degraded_since"] = tds
+    ttftds = entry.get("ttft_degraded_since")
+    if ttftds is not None and not is_archived:
+        d["ttft_degraded_since"] = ttftds
+    if testing_type is not None and not is_archived:
+        d["testing_type"] = testing_type
+    if include_card_buckets and not is_archived:
+        d["card_buckets"] = cached_card_buckets(entry)
+    return d
 
 
 def build_summary_response(providers: list[str] | None = None, detail_providers: list[str] | None = None, include_card_buckets: bool = False) -> dict:
@@ -2155,7 +2253,8 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
 
     Returns {model_key: {status, testing, testing_type, scores, trends,
     last_test, card_buckets, ...}, "providers": {name: {scores, trends,
-    since_ts, counts, total}}}, filtered by provider names if specified.
+    since_ts, counts, total}}, "_snapshot_ts": <server build time>}, filtered
+    by provider names if specified.
 
     providers controls which provider summaries are returned (and per-model
     data when detail_providers is not set). detail_providers, if set (even
@@ -2163,9 +2262,16 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
     providers get headers/scores without the per-model payload; pass
     detail_providers=[] for summaries-only (no per-model data at all).
     last_success_test is excluded - not used by cards or modal.
+
+    ``_snapshot_ts`` is the client's one ordering fact for two copies of this
+    body and for a live WS event, which carries the same server clock as
+    ``_ts_epoch``. It is taken before any entry is read, so a payload can never
+    claim to be newer than the state it describes; both sides then compare
+    server time only, never the browser clock.
     """
     from backend.state import model_cache
 
+    snapshot_ts = time.time()
     safe = {}
     model_filter = detail_providers if detail_providers is not None else providers
     skip_models = detail_providers is not None and not detail_providers
@@ -2181,54 +2287,13 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
             provider_accum.setdefault(pname, []).append((entry, scores))
         if skip_models or not in_model_filter:
             continue
-        lt = entry.get("last_test") or {}
-        if is_archived:
-            lt = archived_last_test(lt)
         testing_type = _testing_type(entry)
-        d = {
-            "status": projection["status"],
-            "testing": False if is_archived else testing_type is not None,
-            "uptime_pct": entry.get("uptime_pct"),
-            "last_benchmark_epoch": entry.get("last_benchmark_epoch"),
-            "last_success_epoch": entry.get("last_success_epoch"),
-            "data_start_epoch": entry.get("first_ts_epoch"),
-            "available_ranges": _compute_available_ranges(entry),
-            "history_ranges": _compute_history_ranges(entry),
-            "health_enabled": c.health_enabled,
-            "health_ts_epoch": entry.get("last_health_epoch"),
-            "health_success": entry.get("last_health_success"),
-            "health_ttft_ms": entry.get("last_health_ttft_ms"),
-            "health_request_id": entry.get("last_health_request_id"),
-            "health_success_epoch": entry.get("last_health_success_epoch"),
-            "scores": scores,
-            "trends": ui_trends(entry.get("trends", {})),
-            "last_test": lt,
-            "last_audit_result": lightweight_audit(entry.get("last_audit_result")),
-            "last_audit_epoch": entry.get("last_audit_epoch"),
-        }
-        if is_archived:
-            d.update({key: projection[key] for key in ("archived", "archived_by") if key in projection})
-        he = entry.get("last_health_error")
-        if he is not None and not is_archived:
-            d["health_error"] = he
-        ds = entry.get("degraded_source")
-        if ds is not None and not is_archived:
-            d["degraded_source"] = ds
-        dgs = entry.get("degraded_since")
-        if dgs is not None and not is_archived:
-            d["degraded_since"] = dgs
-        tds = entry.get("tps_degraded_since")
-        if tds is not None and not is_archived:
-            d["tps_degraded_since"] = tds
-        ttftds = entry.get("ttft_degraded_since")
-        if ttftds is not None and not is_archived:
-            d["ttft_degraded_since"] = ttftds
-        if testing_type is not None and not is_archived:
-            d["testing_type"] = testing_type
-        if include_card_buckets and not is_archived:
-            d["card_buckets"] = cached_card_buckets(entry)
-        safe[k] = d
+        safe[k] = _summary_entry(
+            entry, projection, scores, is_archived, testing_type,
+            include_card_buckets,
+        )
     safe["providers"] = compute_provider_summaries(providers, pre_accumulated=provider_accum)
+    safe["_snapshot_ts"] = snapshot_ts
     return safe
 
 
@@ -2285,103 +2350,128 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
     data_until = 0  # Max timestamp in chart data, for bounding cross-type markers
     bucket_width = 0
 
-    if is_health_view:
-        # Health data is not in recent_history - always query SQL.
-        health_range = db.query_time_range(model_key, "health", since, until)
-        _, _, bucket_width = _bucket_params(*health_range, buckets) if health_range else (0, 0, 1)
-        bucket_data = db.query_bucketed_health(model_key, since, bucket_width, flat=(detail == "card"), until=until)
-        # Exact marker counts come from the reader's exact (pre-rounding)
-        # ratio. The rates themselves are rounded once, at the publication
-        # boundary after the cross-type marker merge below, which recomputes
-        # them from the exact counts; rounding here would let the merge publish
-        # a raw 2/3 as 0.6666666666666666.
-        for b in bucket_data:
-            _publish_exact_counts(b, b.get("available_rate"), b.get("degraded_rate"))
-        bucket_data = _trim_empty_buckets(bucket_data)
-        # No benchmark records are loaded here, so neither range value exists.
-        scores = trends = None
-        if health_range:
-            data_until = health_range[1]
-    elif history_covers:
-        # RAM-based bucketing (data-range-aware)
-        ts_vals = [r.get("_ts_epoch") or r.get("ts_epoch") or 0 for r in range_records
-                   if r.get("_ts_epoch") or r.get("ts_epoch")]
-        # The requested count is the grid's cell count, not a hint: capping it
-        # at the record count changed every cell width and made the RAM path
-        # disagree with SQL on ts/count/bands/R for buckets > records. Both
-        # paths honour the request; empty cells are omitted by the shared
-        # filters, so a 20-bucket chart with 3 records still plots 3 points.
-        effective_buckets = max(buckets, 1)
-        if ts_vals:
-            _, _, bucket_width = _bucket_params(min(ts_vals), max(ts_vals), effective_buckets)
-            data_until = max(ts_vals)
-        bucket_data = compute_bucketed_history(range_records, effective_buckets, detail, view)
-        scores = range_scores(range_records, reliability_records=all_records)
-        trends = compute_trends(range_records, reliability_records=all_records) if detail == "modal" and range_records else entry.get("trends", {})
-        if view == "scores" and bucket_width > 0:
-            _apply_scores_reliability(
-                bucket_data, _cell_check_counts(all_records, bucket_width),
-                bucket_width, detail,
-            )
+    # A SQL-backed response owns one read snapshot and one materialized cold row
+    # set (``db.chart_read``): the primary range, the cross-type overlay, and
+    # the reliability counts are sub-queries of it. A RAM-backed response takes
+    # ``db.raw_read`` instead: its one overlay query runs on the same snapshot
+    # but over raw rows only, so a covered range never looks at cold metadata.
+    if is_health_view or not history_covers:
+        read_scope = db.chart_read(model_key, since, until)
     else:
-        # SQL-based bucketing - compute bucket width from actual data range
-        bench_range = db.query_time_range(model_key, test_type or "benchmark", since, until)
-        _, _, bucket_width = _bucket_params(*bench_range, buckets) if bench_range else (0, 0, 1)
-        bucket_data = db.query_bucketed_history(model_key, since, bucket_width, test_type, detail, view, until=until)
-        bucket_data = _trim_empty_buckets(bucket_data)
-        # Published rates are rounded once; reliability is computed from the
-        # exact SQL rates so the RAM and SQL paths agree on R.
-        _finalize_sql_buckets(bucket_data, detail, view)
-        # Also load raw benchmark records for C/S. That fetch is capped at
-        # `history_query_limit`, but R's scope is every final check in the
-        # range, so R and its trend come from the exact two-step count read
-        # below (never from a same-size all-check record fetch that would be
-        # discarded). The window is the newest finals; an ascending LIMIT
-        # would describe the oldest rows of a long range.
-        cap = c.history_query_limit
-        range_records = db.get_model_history(
-            model_key, cap, test_type="benchmark", since=since, until=until,
-            columns=_RANGE_RECORD_COLUMNS, sort="-time", finals_only=True,
-        )
-        range_records.reverse()
-        counts = db.query_range_reliability(model_key, since, until)
-        scores = range_scores(range_records, reliability_records=range_records)
-        scores["reliability"] = _reliability_from_counts(counts)
-        trends = compute_trends(range_records, reliability_records=[]) if detail == "modal" and range_records else entry.get("trends", {})
-        if detail == "modal":
-            # The R trend splits the exact all-check windows, so it describes
-            # the complete range even when the benchmark list is capped or
-            # absent. A window too small for the trend floor contributes no
-            # arrow (the capped-list fallback could not have produced one
-            # either: an empty recent window means a single final check).
-            trends = _exact_reliability_trend(counts, trends)
-        if bench_range:
-            data_until = bench_range[1]
-        if view == "scores" and bucket_width > 0:
-            # All-check cell counts from SQLite: the SQL half of the same map
-            # ``_cell_check_counts`` builds for RAM.
-            cell_counts = {
-                row["bucket_ts"]: (row["count"], row["available_count"], row["degraded_count"])
-                for row in db.query_bucketed_reliability(model_key, since, bucket_width, until=until)
-            }
-            cell_counts = {
-                _cell_index(bucket_ts, bucket_width): counts
-                for bucket_ts, counts in cell_counts.items()
-            }
-            _apply_scores_reliability(bucket_data, cell_counts, bucket_width, detail)
-
-    # Attach cross-type overlay data, bounded by the newest plotted primary
-    # cell (not the newest primary record) so a cross-type check inside the last
-    # cell is included. A user-selected `until` still caps the bound.
-    overlay_until = _overlay_until(data_until, bucket_width, until)
-    if bucket_data and overlay_until and bucket_width > 0:
-        since_val = since if since else 0
+        read_scope = db.raw_read(model_key, since, until)
+    with read_scope as read:
         if is_health_view:
-            bench_markers = db.query_markers_bucketed(model_key, "benchmark", since_val, overlay_until, bucket_width)
-            _attach_markers(bucket_data, bench_markers, bucket_width)
-            _attach_cross_ttft(bucket_data, model_key, since_val, overlay_until, bucket_width, detail, "benchmark", db)
-        elif view == "speed":
-            _attach_cross_ttft(bucket_data, model_key, since_val, overlay_until, bucket_width, detail, "health", db)
+            # Health data is not in recent_history - always query SQL.
+            health_range = db.query_time_range(model_key, "health", since, until, read=read)
+            _, _, bucket_width = _bucket_params(*health_range, buckets) if health_range else (0, 0, 1)
+            bucket_data = db.query_bucketed_health(model_key, since, bucket_width, flat=(detail == "card"), until=until, read=read)
+            # Exact marker counts come from the reader's exact (pre-rounding)
+            # ratio. The rates themselves are rounded once, at the publication
+            # boundary after the cross-type marker merge below, which recomputes
+            # them from the exact counts; rounding here would let the merge publish
+            # a raw 2/3 as 0.6666666666666666.
+            for b in bucket_data:
+                _publish_exact_counts(b, b.get("available_rate"), b.get("degraded_rate"))
+            bucket_data = _trim_empty_buckets(bucket_data)
+            # No benchmark records are loaded here, so neither range value exists.
+            scores = trends = None
+            if health_range:
+                data_until = health_range[1]
+        elif history_covers:
+            # RAM-based bucketing (data-range-aware)
+            ts_vals = [r.get("_ts_epoch") or r.get("ts_epoch") or 0 for r in range_records
+                       if r.get("_ts_epoch") or r.get("ts_epoch")]
+            # The requested count is the grid's cell count, not a hint: capping it
+            # at the record count changed every cell width and made the RAM path
+            # disagree with SQL on ts/count/bands/R for buckets > records. Both
+            # paths honour the request; empty cells are omitted by the shared
+            # filters, so a 20-bucket chart with 3 records still plots 3 points.
+            effective_buckets = max(buckets, 1)
+            if ts_vals:
+                _, _, bucket_width = _bucket_params(min(ts_vals), max(ts_vals), effective_buckets)
+                data_until = max(ts_vals)
+            bucket_data = compute_bucketed_history(range_records, effective_buckets, detail, view)
+            scores = range_scores(range_records, reliability_records=all_records)
+            # Modal trends describe exactly this range. A range with no
+            # benchmark rows has no range-scoped C/S window, so it must not
+            # borrow the entry's card-window map; ``compute_trends`` still
+            # computes the R trend from the in-range final checks.
+            trends = (
+                compute_trends(range_records, reliability_records=all_records)
+                if detail == "modal" else {}
+            )
+            if view == "scores" and bucket_width > 0:
+                _apply_scores_reliability(
+                    bucket_data, _cell_check_counts(all_records, bucket_width),
+                    bucket_width, detail,
+                )
+        else:
+            # SQL-based bucketing - compute bucket width from actual data range
+            bench_range = db.query_time_range(model_key, test_type or "benchmark", since, until, read=read)
+            _, _, bucket_width = _bucket_params(*bench_range, buckets) if bench_range else (0, 0, 1)
+            bucket_data = db.query_bucketed_history(model_key, since, bucket_width, test_type, detail, view, until=until, read=read)
+            bucket_data = _trim_empty_buckets(bucket_data)
+            # Published rates are rounded once; reliability is computed from the
+            # exact SQL rates so the RAM and SQL paths agree on R.
+            _finalize_sql_buckets(bucket_data, detail, view)
+            # Also load raw benchmark records for C/S. That fetch is capped at
+            # `history_query_limit`, but R's scope is every final check in the
+            # range, so R and its trend come from the exact two-step count read
+            # below (never from a same-size all-check record fetch that would be
+            # discarded). The window is the newest finals; an ascending LIMIT
+            # would describe the oldest rows of a long range.
+            cap = c.history_query_limit
+            range_records = db.get_model_history(
+                model_key, cap, test_type="benchmark", since=since, until=until,
+                columns=_RANGE_RECORD_COLUMNS, sort="-time", finals_only=True,
+                read=read,
+            )
+            range_records.reverse()
+            counts = db.query_range_reliability(model_key, since, until, read=read)
+            scores = range_scores(range_records, reliability_records=range_records)
+            scores["reliability"] = _reliability_from_counts(counts)
+            # Same rule on the SQL path: the card window's stored map describes
+            # a different range. Only the range-scoped benchmark windows are
+            # computed here; no rows means no C/S window, and the exact counts
+            # below may still contribute the R trend alone.
+            trends = (
+                compute_trends(range_records, reliability_records=[])
+                if detail == "modal" else {}
+            )
+            if detail == "modal":
+                # The R trend splits the exact all-check windows, so it describes
+                # the complete range even when the benchmark list is capped or
+                # absent. A window too small for the trend floor contributes no
+                # arrow (the capped-list fallback could not have produced one
+                # either: an empty recent window means a single final check).
+                trends = _exact_reliability_trend(counts, trends)
+            if bench_range:
+                data_until = bench_range[1]
+            if view == "scores" and bucket_width > 0:
+                # All-check cell counts from SQLite: the SQL half of the same map
+                # ``_cell_check_counts`` builds for RAM.
+                cell_counts = {
+                    row["bucket_ts"]: (row["count"], row["available_count"], row["degraded_count"])
+                    for row in db.query_bucketed_reliability(model_key, since, bucket_width, until=until, read=read)
+                }
+                cell_counts = {
+                    _cell_index(bucket_ts, bucket_width): counts
+                    for bucket_ts, counts in cell_counts.items()
+                }
+                _apply_scores_reliability(bucket_data, cell_counts, bucket_width, detail)
+
+        # Attach cross-type overlay data, bounded by the newest plotted primary
+        # cell (not the newest primary record) so a cross-type check inside the last
+        # cell is included. A user-selected `until` still caps the bound.
+        overlay_until = _overlay_until(data_until, bucket_width, until)
+        if bucket_data and overlay_until and bucket_width > 0:
+            since_val = since if since else 0
+            if is_health_view:
+                bench_markers = db.query_markers_bucketed(model_key, "benchmark", since_val, overlay_until, bucket_width, read=read)
+                _attach_markers(bucket_data, bench_markers, bucket_width)
+                _attach_cross_ttft(bucket_data, model_key, since_val, overlay_until, bucket_width, detail, "benchmark", db, read=read)
+            elif view == "speed":
+                _attach_cross_ttft(bucket_data, model_key, since_val, overlay_until, bucket_width, detail, "health", db, read=read)
 
     if is_health_view:
         # One publication boundary for health rates: the cross-type merge above
@@ -2635,6 +2725,7 @@ def build_model_info_detail(model_key: str) -> dict | None:
     data. Used by GET /api/model-info?model=X - NOT cached (fresh per request).
     Probe history is fetched separately in the route handler when history=1.
     """
+    from backend import model_info
     from backend.models import registry_metadata_overrides
     from backend.state import model_cache, model_info_cache, strip_internal
 
@@ -2647,6 +2738,12 @@ def build_model_info_detail(model_key: str) -> dict | None:
 
     merged = _merge_declared_and_probe(mi, probe, registry_metadata_overrides(model_key))
     latest = {**mi, **merged}
+    # The serving half of the price bound: a hot code deploy never re-runs the
+    # lifespan, so a cache filled before the bound existed (and a row the v41
+    # repair has not reached) would otherwise be published from here. Applied
+    # after the declaration overlay, so a config override is bounded by the
+    # same rule; reported once per model and field, not once per request.
+    model_info.bounded_prices(latest, model_key=model_key, warn_once=True)
     # A probe that positively observed no reasoning must clear the declared
     # claim even though the declared dict still contains it.
     if "thinking" not in merged:

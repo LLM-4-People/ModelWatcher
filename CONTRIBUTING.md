@@ -50,7 +50,7 @@ Thank you for your interest in contributing. This guide covers the essentials.
 
 - Explain **why**, not **what** - the code already shows what it does
 - Use sentence case for all comments and markdown headers
-- No em dashes (U+2014/U+2013) - use regular hyphens
+- Use regular hyphens in UI copy, identifiers, and file names; Markdown prose may use an em dash for a parenthetical aside and an en dash only in a numeric range. Never type a double hyphen as a substitute.
 - Keep comments minimal - only non-obvious decisions and gotchas
 - Log backend errors with `log_error()` (never a silent `except`) and browser errors with `logError()`; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#observability)
 

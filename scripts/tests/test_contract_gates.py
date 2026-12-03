@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _config_helpers import configured as _configured  # noqa: F401 - pytest fixture
 from fastapi import FastAPI, Request
 from starlette.testclient import TestClient
 

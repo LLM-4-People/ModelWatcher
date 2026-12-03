@@ -3,6 +3,14 @@
 The WSManager tracks live connections and per-connection notification
 prefs, enabling server-side filtering of broadcasts. The endpoint
 handler is binary-safe, message-size-limited, and rate-limits prefs sync.
+
+A refused handshake is itself an admission decision: it is accepted (so the
+peer can see the 4403 close code) only while both WS caps can hold one more
+charged socket. When either cap is already full the close is sent before
+``accept()``, which the server answers with ``HTTP 403`` and an immediate EOF -
+no socket is accepted and no slot is charged. An accepted refusal's transport
+can outlive the endpoint task for the server's own close-drain window (about
+10 s on uvicorn 0.55), which is why an over-cap refusal must never accept.
 """
 
 import asyncio
@@ -52,6 +60,19 @@ class WSManager:
     def _charged_for(self, client_ip: str | None) -> int:
         return self._live_by_ip.get(client_ip, 0) + self._reserved_by_ip.get(client_ip, 0)
 
+    def _over_cap(self, client_ip: str | None) -> AdmissionReject | None:
+        """The cap this admission would exceed, or ``None`` when a slot is free.
+
+        One predicate for both admissions and refusals: a refusal is a socket
+        the server would otherwise accept and charge, so it must be measured
+        against the same population as a live connection.
+        """
+        if self._charged() >= c.ws_max_connections:
+            return AdmissionReject.MAX_CONNECTIONS
+        if self._charged_for(client_ip) >= c.ws_max_connections_per_ip:
+            return AdmissionReject.MAX_CONNECTIONS_PER_IP
+        return None
+
     def _release_reservation(self, client_ip: str | None):
         self._reservations -= 1
         left = self._reserved_by_ip.get(client_ip, 0) - 1
@@ -67,29 +88,52 @@ class WSManager:
         elif left == 0:
             self._live_by_ip.pop(client_ip, None)
 
+    def charge_rejected(self, ws: WebSocket, client_ip: str | None = None):
+        """Charge a just-accepted socket whose handshake is being refused.
+
+        Only an in-budget refusal is accepted, so it can send a close code and
+        then park in ``close_bounded`` until the peer completes the closing
+        handshake or the budget expires. Without this charge those sockets
+        existed outside both caps during that window, so a peer that never
+        completed a close could hold accepted sockets over the memory budget.
+        They are not broadcast targets; ``disconnect`` releases them when the
+        endpoint task exits, exactly like a retired live socket.
+        """
+        if ws in self.connections or ws in self._closing:
+            return
+        self._closing[ws] = client_ip
+        self._live_by_ip[client_ip] = self._live_by_ip.get(client_ip, 0) + 1
+
+    async def _close_accepted_unregistered(self, ws: WebSocket, client_ip: str | None):
+        """Close a socket whose ``accept()`` raised after the 101 left the server.
+
+        Such a socket is open but unregistered; without this it would keep a
+        capability outside both caps. Charging it keeps the population honest
+        until ``disconnect`` releases it.
+        """
+        if getattr(getattr(ws, "client_state", None), "name", "") != "CONNECTED":
+            return
+        self.charge_rejected(ws, client_ip)
+        try:
+            await self.close_bounded(ws, 1011, "connection not registered")
+        finally:
+            self.disconnect(ws)
+
     async def connect(self, ws: WebSocket, client_ip: str | None = None):
         # Two populations, two caps: ``server.max_connections`` bounds in-flight
         # HTTP requests, these bound connected sockets (their ~31 KB each is a
         # cost the HTTP count cannot see). ``_closing`` is counted because a
         # dropped socket keeps its buffer until its endpoint task exits.
-        if self._charged() >= c.ws_max_connections:
-            return AdmissionReject.MAX_CONNECTIONS
-        if self._charged_for(client_ip) >= c.ws_max_connections_per_ip:
-            return AdmissionReject.MAX_CONNECTIONS_PER_IP
+        rejection = self._over_cap(client_ip)
+        if rejection is not None:
+            return rejection
         self._reservations += 1
         self._reserved_by_ip[client_ip] = self._reserved_by_ip.get(client_ip, 0) + 1
         try:
             await ws.accept()
         except BaseException:
             self._release_reservation(client_ip)
-            # accept() can raise after the 101 left the server (a transport
-            # error, or a cancellation inside its send). Such a socket is open
-            # but unregistered: close it instead of orphaning the capability.
-            if getattr(getattr(ws, "client_state", None), "name", "") == "CONNECTED":
-                try:
-                    await ws.close(code=1011, reason="connection not registered")
-                except Exception as e:
-                    log.warning("WS close after a failed accept failed: %s", e)
+            await self._close_accepted_unregistered(ws, client_ip)
             raise
         # accept() returned and nothing yields between here and the append, so
         # this connection cannot be left accepted-but-unregistered by a
@@ -100,12 +144,60 @@ class WSManager:
         self._release_reservation(client_ip)
         return ws
 
+    async def refuse(self, ws: WebSocket, client_ip: str | None, reason: str):
+        """Refuse a handshake, accepting it only while both caps hold a slot.
+
+        A refusal used to be accepted unconditionally so the peer could receive
+        the 4403 close code, and nothing charged it against admission. An
+        unauthenticated flood of forbidden origins could therefore accept
+        sockets without bound: under the pinned uvicorn the app-level charge is
+        gone as soon as the endpoint returns but the accepted transport stays
+        resident for its own close-drain window (about 10 s), so an attacker
+        paid nothing; under the legacy websockets backend the charge was held
+        for the whole close budget, so a flood from one IP could fill
+        ``_closing`` and lock a real client out.
+
+        A refusal is now measured against both caps like any other socket. It
+        is accepted (preserving the 4403 close code the forbidden-origin and
+        admission paths have always sent) only while a slot is free; otherwise
+        it is closed before ``accept()``, which the server answers with
+        ``HTTP 403`` and an immediate EOF - no accepted socket, no charge.
+
+        An accepted refusal is charged exactly once and released by
+        ``disconnect`` when this helper returns; the transport's post-return
+        lifetime is outside the app's accounting (see the module docstring),
+        which is why an over-cap refusal never accepts at all.
+        """
+        over = self._over_cap(client_ip)
+        if over is not None:
+            await self.close_bounded(ws, 4403, reason)
+            return
+        # Reserve before the await for the same reason ``connect`` does: two
+        # concurrent refusals must not both pass the same free slot.
+        self._reservations += 1
+        self._reserved_by_ip[client_ip] = self._reserved_by_ip.get(client_ip, 0) + 1
+        try:
+            await ws.accept()
+        except BaseException:
+            self._release_reservation(client_ip)
+            await self._close_accepted_unregistered(ws, client_ip)
+            raise
+        # Release the reservation before charging: both statements are
+        # synchronous, so the population is exact at every await boundary and
+        # never counts the same slot twice.
+        self._release_reservation(client_ip)
+        self.charge_rejected(ws, client_ip)
+        try:
+            await self.close_bounded(ws, 4403, reason)
+        finally:
+            self.disconnect(ws)
+
     def disconnect(self, ws: WebSocket):
         """The endpoint task exited: release the socket's charge from both sets.
 
         This is the only place ``_closing`` is drained. A close task that times
         out does not prove the endpoint exited - the task may still hold the
-        socket and its buffer - so ``_close_quietly`` never uncharges it.
+        socket and its buffer - so ``close_bounded`` never uncharges it.
         """
         if ws in self.connections:
             self.connections.remove(ws)
@@ -130,7 +222,7 @@ class WSManager:
         self.connections.remove(ws)
         self._prefs.pop(ws, None)
         self._closing[ws] = self._ips.pop(ws, None)
-        st.create_task(self._close_quietly(ws, code, reason))
+        st.create_task(self.close_bounded(ws, code, reason))
 
     def set_prefs(self, ws: WebSocket, prefs: dict):
         """Store sanitized notification preferences for a WS connection."""
@@ -201,21 +293,24 @@ class WSManager:
         for ws in failed:
             self._retire(ws, 1011, "send failed")
 
-    async def _close_quietly(self, ws: WebSocket, code: int, reason: str):
-        """Best-effort close for a dropped connection; never awaited by a caller.
+    async def close_bounded(self, ws: WebSocket, code: int, reason: str):
+        """Close one managed socket under the shared per-send budget.
 
-        It spends the same configured per-send budget (``c.ws_send_timeout``):
-        closing a paused socket parks on the same write drain as the send that
-        timed out, and because this is scheduled the caller never waits on it.
-        A timeout here does not release the admission charge: the endpoint task
-        still owns the socket, so only ``disconnect`` uncharges it.
+        Every app-initiated close goes through this owner: a dropped
+        connection's scheduled close, the endpoint's origin/admission
+        rejections, the oversized-frame 1009, and the handler-error 1011. A
+        paused peer parks ``close()`` on the same write drain as a failed send,
+        so an unbounded close would hold the endpoint task (and its admission
+        slot) for the transport's ping timeout instead of
+        ``websocket.send_timeout_seconds``.
         """
         try:
             await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=c.ws_send_timeout)
         except TimeoutError:
-            log.warning("WS close for a dropped connection did not complete; leaving the socket to the peer")
+            log.warning("WS close (code %d) did not complete within %gs; leaving the socket to the peer",
+                        code, c.ws_send_timeout)
         except Exception as e:
-            log.warning("WS close for a dropped connection failed: %s", e)
+            log.warning("WS close (code %d) failed: %s", code, e)
 
     async def shutdown_notify(self, reason: str = "restart"):
         """Best-effort broadcast of a server_shutdown message before closing."""
@@ -291,14 +386,12 @@ async def websocket_endpoint(ws: WebSocket):
     if not is_allowed_origin(origin):
         st.log.warning("WS connection rejected - forbidden origin: %s",
                        scrub_urls(origin) or "none")
-        await ws.accept()
-        await ws.close(code=4403, reason="forbidden origin")
+        await ws_mgr.refuse(ws, _client_ip, "forbidden origin")
         return
     conn = await ws_mgr.connect(ws, _client_ip)
     if isinstance(conn, AdmissionReject):
         st.log.warning("WS connection rejected - %s (%s)", conn.value, _client_host)
-        await ws.accept()
-        await ws.close(code=4403, reason=conn.value)
+        await ws_mgr.refuse(ws, _client_ip, conn.value)
         return
     st.log.info("WS client connected (%s)", _client_host)
     _sync_prefs_times: list[float] = []
@@ -316,8 +409,14 @@ async def websocket_endpoint(ws: WebSocket):
                 payload = (msg["bytes"] if msg.get("bytes") is not None
                            else msg.get("text", ""))
                 if len(payload) > _MAX_WS_MESSAGE_SIZE:
-                    st.log.warning("WS oversized message (%d bytes, %s)", len(payload), _client_host)
-                    await ws.close(code=1009, reason="message too big")
+                    # Text is capped in characters and binary in bytes; naming
+                    # the measured unit keeps the warning honest for a
+                    # multi-byte text frame whose UTF-8 length is larger.
+                    kind, unit = (("binary", "bytes") if msg.get("bytes") is not None
+                                  else ("text", "characters"))
+                    st.log.warning("WS oversized %s message (%d %s, %s)",
+                                   kind, len(payload), unit, _client_host)
+                    await ws_mgr.close_bounded(ws, 1009, "message too big")
                     break
                 if msg.get("bytes") is not None:
                     continue  # undersized binary frame: tolerated, no JSON command
@@ -352,9 +451,6 @@ async def websocket_endpoint(ws: WebSocket):
             st.log.warning("WS client disconnected (%s, code %d)", _client_host, e.code)
     except Exception as e:
         st.log_error("WS handler error", e)
-        try:
-            await ws.close(code=1011, reason="internal error")
-        except Exception as e2:
-            st.log_error("WS close after handler error failed", e2)
+        await ws_mgr.close_bounded(ws, 1011, "internal error")
     finally:
         ws_mgr.disconnect(ws)

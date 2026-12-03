@@ -16,7 +16,9 @@ app:
   log_level: "info"
   # Public URL of the dashboard (used in CSP base-uri, webhook payloads, WS allowed origins)
   site_url: &site_url "https://your-domain.example.com"
-  # VAPID subject claim for web push (mailto: or https: URL)
+  # VAPID subject claim for web push: a mailto: mailbox (one @, non-empty
+  # local part, localhost or dotted domain) or a bare https:// origin
+  # (localhost/dotted host; no port, path, query, fragment, or userinfo).
   vapid_email: "mailto:you@your-domain.example.com"
 
 # Server connection limits (safety net - nginx is the primary limiter)
@@ -114,6 +116,12 @@ metrics:
   # exempt from retention_days, so this is the only bound on their rows.
   # null = keep archived rows forever (the pre-pruning behaviour).
   archived_retention_days: null
+  # Registry omissions are configuration drift, not retention. false (the
+  # shipped default) keeps every stored row for a model missing from
+  # models.yaml (a typo, a temporarily commented entry) and prunes only the
+  # provider metadata cache; true restores the historical hard delete of its
+  # test results, cold chunks, audit/probe rows, model info, and state.
+  purge_removed_models: false
   # ── Lossless cold storage ────────────────────────────────────────────────
   # Rows become one compressed chunk per (model, test_type, period) once the
   # period is complete and older than this many seconds. Every stored field,
@@ -129,9 +137,16 @@ metrics:
   # at the 300 s health interval a day is ~290 rows (~0.3 MB decoded) and a
   # year is ~365 chunks/model.
   cold_chunk_period_seconds: 86400
-  # Nominal row-count ceiling for one (model, type, period). The validator
-  # proves period / testing.health_check.interval fits it (86400 / 300 = 288).
-  # Not a runtime cap: retry rows are stored too, so a chunk can exceed it.
+  # Must divide raw_detail_window_seconds exactly (2592000 / 86400 = 30): a
+  # partial trailing period could never complete, so that slice of raw rows
+  # would never fold. The validator names both keys on a non-divisor.
+  # Nominal row-count ceiling for one (model, type, period). A chunk holds one
+  # test type, so the validator proves the LARGER per-type contribution fits:
+  # 86400 / 300 = 288 health rows vs 86400 / 7200 = 12 benchmark rows -> 288
+  # (health is omitted when health checks are disabled; benchmark rows still
+  # fold). The hard decode cap is this value x (1 + max_retries) rows and
+  # x 8 KiB decoded bytes; retry rows are stored too, so a chunk can exceed the
+  # nominal estimate while staying inside that decode cap.
   cold_fold_max_rows: 5000
   # Periods folded per pass (one transaction, one writer lock hold). A full
   # pass is followed immediately by another until the backlog drains.
@@ -208,6 +223,10 @@ auto_archive:
   # when the endpoint answers. Manual archives are never probed. Uses the same
   # duration syntax; `null` disables rechecks entirely (archives stay manual).
   recheck_interval: 6h
+  # Archiving preserves history. false (the shipped default) persists the
+  # archived flag without deleting anything; true deletes every row after the
+  # model's last success (raw and cold) in the same transaction as the flag.
+  prune_failures: false
 
 # Stall detection thresholds (inter-token latency)
 stalls:
@@ -283,7 +302,7 @@ notifications:
     api_response_cap: 30     # Max notifications returned by /api/notifications
   # Push subscription storage and dispatch bounds
   push:
-    max_per_client: 5        # Max stored subscriptions per client (oldest-activity rows pruned on subscribe)
+    max_per_client: 5        # Max stored subscriptions per (client_id, auth) key material (oldest-activity rows trimmed on subscribe)
     max_total: 1000          # Max stored subscriptions across all clients
     retention_days: 30       # Rows inactive longer than this are purged
     dispatch_concurrency: 8  # Parallel outbound push calls per notification

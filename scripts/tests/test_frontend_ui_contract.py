@@ -21,6 +21,8 @@ from _frontend_harness import (
 )
 from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
 
+from backend.state import EVENT_LABELS
+
 
 def test_tooltip_ids_are_stable_per_model():
     """Regression: `++_tipIdCounter` was never declared, so every card threw.
@@ -968,7 +970,7 @@ export const calls = { metrics: [], info: 0 };
 export function fetchProviderMetrics(names) {
   return new Promise((resolve) => calls.metrics.push({ names, resolve }));
 }
-export function fetchModelInfoCapabilities() { calls.info++; return Promise.resolve(null); }
+export function fetchModelInfoCapabilities() { calls.info++; return Promise.resolve(globalThis.__caps ?? null); }
 // The request-shape owner is production code; a stub copy would let the lazy
 // render pass the wrong scope and still pass every assertion here.
 export { requestedMetricsScope } from '../api-real.mjs';
@@ -985,7 +987,7 @@ export const registerTip = (id, html) => { tips.set(id, html); };
 export const registerTextTip = () => {};
 """,
     "filter.mjs": """
-export const applyFilter = () => {};
+export const applyFilter = () => { globalThis.__applyFilterCalls = (globalThis.__applyFilterCalls || 0) + 1; };
 export const invalidateFilterCache = () => {};
 """,
 }
@@ -1169,6 +1171,54 @@ console.log('server provider summary ownership ok');
 """)
 
 
+def test_a_stale_poll_cannot_rewrite_a_newer_provider_header(tmp_path):
+    """F1: the provider summaries were merged before entries were ordered.
+
+    `setMetrics` did `Object.assign(state.providerSummaries, ps)` first, then
+    classified model entries as stale. A late partial poll therefore restored
+    the older per-provider counts/total behind newer cards: live proof showed
+    an Aster header flip to "1 online, 1 degraded" while the card was Offline
+    and the fleet said otherwise. The summaries are one envelope-wide fact and
+    are accepted only under the same server watermark as the entries.
+    """
+    _write_card_metric_harness(tmp_path)
+    real_state = _read("state.js").replace("'./utils.js'", "'../utils-real.mjs'")
+    (tmp_path / "stubs" / "state.mjs").write_text(real_state, encoding="utf-8")
+    _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
+const D = await import('./dom.mjs');
+const S = await import('./stubs/state.mjs');
+const counts = (o) => ({ online: 0, degraded: 0, error: 0, testing: 0, ...o });
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+const b = { id: 'P::b', provider: 'P', model_id: 'b', name: 'B' };
+D.applyProvidersData({ P: { api_url: 'https://p.test', models: [a, b] } });
+
+// The newest server answer: the header and the cards agree.
+S.setMetrics({ _snapshot_ts: 200,
+  providers: { P: { counts: counts({ online: 1, degraded: 1 }), total: 2,
+                    scores: { consistency: 70 } } },
+  'P::a': { status: 'online', last_benchmark_epoch: 150 },
+  'P::b': { status: 'degraded', last_benchmark_epoch: 150 } });
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1, degraded: 1 }));
+
+// An older poll arrives late, carrying pre-result counts.
+S.setMetrics({ _snapshot_ts: 100,
+  providers: { P: { counts: counts({ online: 2 }), total: 2,
+                    scores: { consistency: 40 } } },
+  'P::a': { status: 'online', last_benchmark_epoch: 100 },
+  'P::b': { status: 'online', last_benchmark_epoch: 100 } });
+assert.deepEqual(S.state.providerSummaries.P.counts, counts({ online: 1, degraded: 1 }),
+  'a stale poll restored the older provider header');
+assert.equal(S.state.providerSummaries.P.total, 2, 'a stale poll rewrote the provider total');
+assert.deepEqual(S.state.providerSummaries.P.scores, { consistency: 70 },
+  'a stale poll restored older provider score medians');
+assert.equal(S.state.metrics['P::b'].status, 'degraded',
+  'a stale poll rewrote the card status the header counts');
+assert.deepEqual(S.state._counts, counts({ online: 1, degraded: 1 }),
+  'the fleet and the provider header now disagree');
+console.log('stale provider header rejected ok');
+""")
+
+
 def test_a_cleared_health_error_stops_printing_on_the_card(tmp_path):
     """F12-1 (reader half): the card/modal sentence is the string's only reader.
 
@@ -1255,7 +1305,7 @@ for (const m of ['ttft', 'tps', 'p99', 'up']) {
   assert.ok(tile(m), m + ' tile missing from first render');
   assert.equal(tile(m)[1], '&mdash;', m + ' did not paint an em dash');
 }
-assert.match(html, /class="grid grid-cols-4 gap-2 text-center" aria-hidden="true"/,
+assert.match(html, /class="card-stats grid grid-cols-4 gap-2 text-center" aria-hidden="true"/,
   'the visual tile row is not hidden from the accessibility tree');
 const desc = (html.match(/id="card-desc-P__m"[^>]*>([^<]*)</) || [])[1] || '';
 for (const label of ['TTFT', 'TPS', 'P99 ITL (raw)', 'Uptime']) {
@@ -1572,7 +1622,7 @@ def test_filter_result_is_announced_by_one_permanent_live_region(tmp_path):
         "the empty panel still ships pre-populated text"
     )
     filt = _read("filter.js")
-    assert "function _countText(visible, total)" in filt
+    assert "function _countText(visible, total, hiddenMatches = 0, hiddenProviders = 0)" in filt
     assert "getElementById('filter-status-live')" in filt
     assert "if (live && (active || live.textContent)) setText(live, text);" in filt
 
@@ -2448,6 +2498,7 @@ export const collapsibleHTML = () => ''; export const toggleCollapsible = () => 
 export const BP_SM = 640; export const kvRow = () => ''; export const kvSep = () => ''; export const kvGrids = () => '';
 export const isMobileViewport = () => window.innerWidth < BP_SM;
 export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
+export const setBodyLock = () => {};
 export const trapTabIn = () => false;
 export const topModalDialog = () => null;
 export const withPreservedFocus = (root, render) => render();
@@ -2825,6 +2876,42 @@ const accordion = H._accordionItems([row]);
 assert.match(accordion, /<button type="button" class="day-sep-acc"[^>]*data-day-toggle [^>]*aria-expanded="true"/,
   'the accordion day separator is not a focusable control: ' + accordion);
 console.log('history keyboard controls ok');
+""")
+
+
+def test_history_table_has_an_accessible_name_and_column_scope(tmp_path):
+    """Regression: `#history-grid` had no accessible name and its `<th>` cells
+    carried `aria-sort` without `scope="col"`, so a screen reader could not say
+    which table it was in (the modal has charts and three tab groups around it)
+    or which axis a header cell describes.
+
+    The name must follow the active tab, and the visible "History" label stays
+    the only printed one: the caption is visually hidden and lives in the same
+    owner that renders the headers, so a re-render cannot leave it stale.
+    """
+    history = _read("modal-history.js")
+    assert '<caption class="visually-hidden">' in history
+    assert 'scope="col"' in history
+
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+globalThis.fetch = () => new Promise(() => {});
+const H = await import('./modal-history.mjs');
+
+for (const [tab, word] of [['benchmark', 'Benchmark'], ['health', 'Health']]) {
+  H._setHistoryTab(tab);
+  const html = H._headerHTML();
+  assert.match(html, /^<caption class="visually-hidden">[^<]*<\/caption><thead>/,
+    tab + ': the caption is missing or not first in the table: ' + html.slice(0, 120));
+  const caption = html.match(/<caption[^>]*>([^<]*)<\/caption>/)[1];
+  assert.equal(caption, word + ' history', tab + ': the table name names the wrong tab');
+  const ths = [...html.matchAll(/<th\b([^>]*)>/g)];
+  assert.ok(ths.length >= 2, tab + ': no header cells rendered');
+  for (const [, tagAttrs] of ths) {
+    assert.match(tagAttrs, /scope="col"/, tab + ': a header cell has no column scope: ' + tagAttrs);
+  }
+}
+console.log('history table name ok');
 """)
 
 
@@ -3415,8 +3502,10 @@ def test_a_later_failed_registry_refresh_is_recorded_for_the_retry(tmp_path):
     _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
 const D = await import('./dom.mjs');
 const S = await import('./stubs/state.mjs');
-S.state.models = [{ id: 'P::a', provider: 'P', model_id: 'a', name: 'A' }];
-S.state._modelMap = { 'P::a': S.state.models[0] };
+const model = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A', supports_vision: false };
+S.state.models = [model];
+S.state._modelMap = { 'P::a': model };
+S.state._modelCaps = { 'P::a': { supports_vision: false } };
 S.state.providerOrder = ['P'];
 S.state.registryLoad = 'ready';
 
@@ -3427,13 +3516,22 @@ assert.equal(S.state.registryLoad, 'failed',
   'a failed later registry refresh was not recorded, so nothing retries it');
 
 // A 304 proves the rendered copy is current: never a load failure, and it must
-// not touch the registry it just revalidated.
+// not touch the registry it just revalidated. `/api/model-info` is a separate
+// conditional GET, so its changed answer must still be applied.
 S.state.registryLoad = 'ready';
 const modelsBefore = S.state.models;
+globalThis.__caps = { 'P::a': { supports_vision: true } };
+globalThis.__applyFilterCalls = 0;
 globalThis.__fetchProviders = async () => ({ ok: true, unchanged: true, providers: null });
 assert.equal(await D.refreshModelList({ rebuild: false }), null);
 assert.equal(S.state.registryLoad, 'ready', 'a 304 was recorded as a load failure');
 assert.equal(S.state.models, modelsBefore, 'a 304 replaced the rendered registry');
+assert.equal(S.state._modelCaps['P::a'].supports_vision, true,
+  'a 304 registry answer discarded a changed /api/model-info capability summary');
+assert.equal(S.state._modelMap['P::a'].supports_vision, true,
+  'the registry entry kept a stale capability after the 304');
+assert.equal(globalThis.__applyFilterCalls, 1,
+  'a changed capability summary did not re-run the filter after the 304');
 
 // A real answer applies the registry and settles as ready.
 const next = { P: { api_url: 'https://p.test', models: [
@@ -4004,6 +4102,161 @@ def test_notification_item_focus_ring_is_independent_of_unread_tint():
     assert list_rule and "padding: 4px 6px" in list_rule.group(1)
 
 
+def test_unread_notifications_are_named_and_the_bell_label_follows(tmp_path):
+    """Regression: the badge is `aria-hidden` and the bell's accessible name is
+    the only unread surface for assistive tech, but `_syncNotifUI` updated the
+    badge and never called the naming owner, so the label kept its old count.
+    Items were unread only through the background class, so a list item's
+    accessible name never said so either.
+    """
+    notif = _read("notifications.js")
+    assert '_updateBellIcon();' in notif
+    assert '<span class="visually-hidden">Unread: </span>' in notif
+
+    _write_notif_harness(tmp_path)
+    _run_plain_node(tmp_path, _NOTIF_PRELUDE + r"""
+const N = await import('./notifications.mjs');
+const S = await import('./state.js');
+N.initNotifSystem();
+S.state._notifSettings.enabled = true;
+S.state._notifSettings.popups = false;
+assert.ok(!(notifyBtn.getAttribute('aria-label') || '').includes('unread'),
+  'a fresh session already advertised unread mail');
+
+N.handleNotification({ id: 'n1', model_key: 'P::m', event_type: 'offline',
+  timestamp: new Date().toISOString() });
+assert.equal(S.state._notifUnread, 1, 'the notification did not land in the unread list');
+assert.match(notifyBtn.getAttribute('aria-label') || '', /, 1 unread$/,
+  'the bell label went stale: ' + notifyBtn.getAttribute('aria-label'));
+
+fire(notifyBtn, 'click');
+const list = document.getElementById('notif-dropdown-list');
+assert.ok(list.innerHTML.includes('<span class="visually-hidden">Unread: </span>'),
+  'the unread item is colour-only: ' + list.innerHTML);
+console.log('unread announcements ok');
+""")
+
+
+# ── Severity follows the server's display vocabulary ────────────────────────
+# Regression: a recovery into degraded is delivered as `recovered_offline`
+# (the toggle/grounding event) with `display_type: "partially_recovered"`, so
+# the chip and body say the model is still degraded. Severity read only the
+# delivery event, landed in the `recovered` branch, and painted the green ✓
+# beside "Current: Degraded" in both the toast and the list.
+
+def test_notification_severity_follows_the_server_display_type(tmp_path):
+    _write_notif_harness(tmp_path)
+    _run_plain_node(tmp_path, _NOTIF_PRELUDE + r"""
+const N = await import('./notifications.mjs');
+const S = await import('./state.js');
+S.state.eventLabels = """ + json.dumps(EVENT_LABELS) + r""";
+
+// The harness auto-creates generic elements; the toast owner appends and
+// inspects the container's children, so give it a real list to collect into.
+const container = document.getElementById('toast-container');
+const toasts = [];
+container.children = toasts;
+container.appendChild = (el) => { toasts.push(el); };
+document.createElement = () => makeEl();
+
+N.initNotifSystem();
+S.state._notifSettings.enabled = true;
+S.state._notifSettings.popups = true;
+S.state._notifSettings.degraded = true;
+fire(notifyBtn, 'click');            // opens the popover and renders the list
+const list = document.getElementById('notif-dropdown-list');
+
+function render(notif) {
+  S.state._notifHistory = [];
+  S.state._notifUnread = 0;
+  toasts.length = 0;
+  N.handleNotification(notif);
+  assert.equal(toasts.length, 1, 'the toast did not render');
+  return { toast: toasts[0].innerHTML, item: list.innerHTML };
+}
+
+const base = {
+  model_key: 'P::m', timestamp: new Date().toISOString(),
+  message: 'P - m - X', body: 'b',
+};
+
+// 1. The recovery into degraded must paint degraded, and keep its label.
+let out = render({ ...base, event_type: 'recovered_offline',
+                   display_type: 'partially_recovered' });
+assert.match(out.toast, /sev-degraded/, 'the toast painted a recovery check: ' + out.toast);
+assert.match(out.item, /sev-degraded/, 'the list item painted a recovery check: ' + out.item);
+assert.ok(out.toast.includes('\u26a0'), 'the toast kept the recovery icon: ' + out.toast);
+assert.ok(out.item.includes('\u26a0'), 'the list kept the recovery icon: ' + out.item);
+assert.match(out.toast, /Partially Recovered/, 'the toast chip lost the display label');
+assert.match(out.item, /Partially Recovered/, 'the list chip lost the display label');
+assert.ok(out.toast.includes('class="toast-icon recovered_offline sev-degraded"'),
+  'the CSS hook must stay the raw event type: ' + out.toast);
+
+// 2. Without display_type the split recovery keeps today's green mapping.
+out = render({ ...base, event_type: 'recovered_offline' });
+assert.match(out.toast, /sev-recovered/, out.toast);
+assert.match(out.item, /sev-recovered/, out.item);
+
+// 3. recovered_degraded is its own recovery semantics, not a partial status.
+out = render({ ...base, event_type: 'recovered_degraded' });
+assert.match(out.toast, /sev-recovered/, out.toast);
+assert.match(out.item, /sev-recovered/, out.item);
+
+// 4. Plain events are unchanged.
+for (const [evt, sev, icon] of [
+  ['recovered', 'recovered', '\u2713'],
+  ['degraded', 'degraded', '\u26a0'],
+  ['offline', 'offline', '\u2715'],
+]) {
+  out = render({ ...base, event_type: evt });
+  assert.match(out.toast, new RegExp('sev-' + sev), evt + ' toast: ' + out.toast);
+  assert.match(out.item, new RegExp('sev-' + sev), evt + ' list: ' + out.item);
+  assert.ok(out.toast.includes(icon), evt + ' toast lost its icon');
+}
+console.log('notification severity ok');
+""")
+
+
+def test_severity_class_paints_the_icon_on_both_surfaces():
+    """A partial recovery must not keep a recovery-green icon circle.
+
+    ``_notifSeverity()`` follows the server's display vocabulary, so
+    ``recovered_offline`` with ``display_type: partially_recovered`` carries
+    ``sev-degraded`` while the raw event class stays for its data hooks. The
+    event classes painted the icon, so the amber chip and glyph sat inside a
+    recovery-green circle. Severity is the colour owner: one rule per severity
+    painting both surfaces, placed after the event-class rules so equal
+    specificity resolves to the severity.
+    """
+    tokens = {
+        "offline": "var(--color-notif-offline)",
+        "degraded": "var(--color-notif-degraded)",
+        "recovered": "var(--color-notif-recovered)",
+        "added": "var(--color-notif-added)",
+        "removed": "var(--color-notif-removed)",
+    }
+    rules = _index_style_rules()
+    painted: dict[str, int] = {}
+    for index, (_context, selector, body) in enumerate(rules):
+        parts = {part.strip() for part in selector.split(",")}
+        for severity, token in tokens.items():
+            if (f".toast-icon.sev-{severity}" in parts
+                    and f".notif-list-icon.sev-{severity}" in parts):
+                assert severity not in painted, f"sev-{severity} is painted twice"
+                assert token in body, f"sev-{severity} does not use {token}: {body}"
+                painted[severity] = index
+    assert set(painted) == set(tokens), (
+        f"severity paint rules missing for: {sorted(set(tokens) - set(painted))}")
+    recovery_rules = [
+        index for index, (_context, selector, _body) in enumerate(rules)
+        if ".toast-icon.recovered_offline" in selector
+        or ".notif-list-icon.recovered_offline" in selector
+    ]
+    assert recovery_rules, "the recovery event-class rules disappeared"
+    assert painted["degraded"] > max(recovery_rules), (
+        "the severity rule precedes the recovery event rule and loses the cascade")
+
+
 # ── A5-1: a history response that wins the race renders into a real slot ────
 # Regression: `openModal` captured `_activeHistory()` before the deferred slot
 # existed and rendered that captured list one frame later. A response arriving
@@ -4481,7 +4734,13 @@ console.log('notif breakpoint mode ok');
 
 
 def test_breakpoint_crossing_reapplies_help_scrim_mode(tmp_path):
-    """The help backdrop was shown only when innerWidth < BP_SM at open time."""
+    """The help backdrop is the dialog's modal scrim on every viewport.
+
+    It used to be shown only below BP_SM, so a desktop dialog that declared
+    aria-modal still let outside clicks through to the cards behind it (a card
+    click closed Help and opened the model modal). The one applier now keeps
+    the scrim present across a breakpoint crossing instead of removing it.
+    """
     help = _read("help.js")
     assert "watchBreakpoint(() => _applyHelpScrimMode())" in help
     assert "function _applyHelpScrimMode()" in help
@@ -4493,14 +4752,15 @@ H.initHelpPanel();
 globalThis.__setViewport(1280);
 fire(helpBtn, 'click');
 assert.equal(H.isHelpPanelOpen(), true);
-assert.equal(backdrop.classList.contains('open'), false, 'the desktop panel showed the scrim');
+assert.equal(backdrop.classList.contains('open'), true, 'the desktop dialog lost its modal scrim');
 
 globalThis.__setViewport(375);
 assert.equal(backdrop.classList.contains('open'), true, 'the compact sheet has no scrim');
 assert.equal(document.body.classList.contains('overflow-hidden'), true);
 
 globalThis.__setViewport(1280);
-assert.equal(backdrop.classList.contains('open'), false, 'a full-page scrim survived the crossing');
+assert.equal(backdrop.classList.contains('open'), true,
+  'the modal scrim disappeared on the crossing back to desktop');
 assert.equal(document.body.classList.contains('overflow-hidden'), true,
   'the open panel lost its body lock');
 H.closeHelpPanel();
@@ -4675,7 +4935,7 @@ console.log('persistent bulk control ok');
 
 def test_card_has_one_tab_stop_and_one_description(tmp_path):
     dom = _read("dom.js")
-    assert '<h2 class="provider-heading">' in dom, 'the provider name is not a heading'
+    assert '<h2 class="provider-heading" id="pname-${providerSlug}">' in dom, 'the provider name is not a named heading'
     assert '<h3 class="card-title' in dom, 'the card name is not a heading'
     assert 'aria-describedby="${descId}"' in dom
     assert '<span id="${descId}" class="visually-hidden">' in dom
@@ -4697,7 +4957,7 @@ S.state._providerDataAt = { P: 1 };
 D.buildProviderSections();
 
 const html = container.innerHTML;
-assert.ok(html.includes('<h2 class="provider-heading">'), 'no provider heading in the render');
+assert.ok(html.includes('<h2 class="provider-heading" id="pname-P">'), 'no named provider heading in the render');
 assert.ok(html.includes('<h3 class="card-title'), 'no card heading in the render');
 assert.ok(html.includes('aria-describedby="card-desc-P__m"'), 'the card name has no description');
 assert.ok(html.includes('id="card-desc-P__m" class="visually-hidden"'), 'the description node is missing');
@@ -4842,6 +5102,132 @@ def test_calendar_is_a_labelled_grid_with_one_roving_tab_stop():
     assert "rovingISO = targetIso;" in ranges
     assert "rovingISO = iso;" in ranges
     assert "if (target == null)" not in ranges
+
+
+# ── The calendar's summary changes are announced, and only changes ──────────
+# Regression: `.drp-status` was plain text that `render()` rebuilt on every
+# month navigation, so selecting a range (the one state change a keyboard user
+# needs confirmed) produced no announcement at all.
+
+_PICKER_LIVE_HARNESS = r"""
+import assert from 'node:assert/strict';
+function mkNode(tag) {
+  const attrs = new Map();
+  const handlers = {};
+  const fakes = new Map();
+  const node = {
+    tagName: tag, className: '', innerHTML: '', textContent: '', style: {}, offsetHeight: 120,
+    children: [], parentNode: null, isConnected: true, offsetParent: {},
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    removeAttribute(k) { attrs.delete(k); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    appendChild(c) { node.children.push(c); c.parentNode = node; return c; },
+    addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+    removeEventListener() {},
+    querySelector(sel) {
+      if (['[data-cal-dir="-1"]', '[data-cal-dir="1"]', '.cal-grid', '.drp-apply', '.drp-clear'].includes(sel)) {
+        if (!fakes.has(sel)) {
+          fakes.set(sel, {
+            handlers: {},
+            addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); },
+            focus() {}, setAttribute() {},
+          });
+        }
+        return fakes.get(sel);
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+    contains: () => false,
+    focus() {},
+    getBoundingClientRect: () => ({ top: 100, left: 100, width: 120, height: 24, bottom: 124, right: 220 }),
+    getClientRects: () => [{ width: 1, height: 1 }],
+    remove() { node.removed = true; },
+    _fakes: fakes,
+  };
+  return node;
+}
+const body = mkNode('body');
+const trigger = mkNode('button');
+trigger.closest = () => null;
+globalThis.document = {
+  body, documentElement: mkNode('html'), activeElement: null,
+  createElement: (t) => mkNode(t),
+  getElementById: () => null,
+  querySelector: () => null, querySelectorAll: () => [],
+  addEventListener() {}, removeEventListener() {},
+};
+globalThis.window = {
+  innerWidth: 1280, innerHeight: 900,
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+};
+globalThis.getComputedStyle = () => ({ getPropertyValue: (p) => (p === '--date-popover-w' ? '268px' : '') });
+globalThis.requestAnimationFrame = (cb) => cb();
+
+const D = await import('./datepicker.mjs');
+"""
+
+
+def test_date_picker_announces_a_selection_change_only(tmp_path):
+    """The visible summary is rebuilt by every calendar render. A live region
+    around it would re-announce on every arrow/month navigation, so the picker
+    owns one persistent status node and writes it only from the selection path.
+    """
+    picker = _read("datepicker.js")
+    assert "live.setAttribute('role', 'status')" in picker
+    assert "live.setAttribute('aria-live', 'polite')" in picker
+
+    _write_ranges_harness(tmp_path)
+    _run_plain_node(tmp_path, _PICKER_LIVE_HARNESS + r"""
+const label = (y, m, d) => new Date(y, m - 1, d).toLocaleDateString(
+  [], { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+
+// The sentence owner is pure, so its wording is testable without a DOM.
+assert.equal(typeof D._selectionAnnouncement, 'function', 'no announcement owner');
+assert.equal(D._selectionAnnouncement('', ''), 'No dates selected.');
+assert.equal(D._selectionAnnouncement('2026-03-10', ''),
+  `Start date selected: ${label(2026, 3, 10)}. Choose an end date.`);
+assert.equal(D._selectionAnnouncement('2026-03-10', '2026-03-16'),
+  `Range selected: ${label(2026, 3, 10)} to ${label(2026, 3, 16)}.`);
+assert.equal(D._selectionAnnouncement('2026-03-10', '2026-03-10'),
+  `Date selected: ${label(2026, 3, 10)}.`);
+
+D.openDatePicker({
+  anchor: trigger,
+  initial: { since: new Date(2026, 2, 10).getTime() / 1000 },
+  onApply() {}, onClear() {},
+});
+const pop = D.getDatePickerElement();
+assert.ok(pop, 'the popover did not open');
+const live = pop.children.find(c => c.getAttribute('role') === 'status');
+assert.ok(live, 'the picker has no status live region');
+assert.equal(live.getAttribute('aria-live'), 'polite');
+assert.equal(live.getAttribute('aria-atomic'), 'true');
+assert.equal(live.className, 'visually-hidden', 'the live region is visible');
+assert.equal(live.textContent, '', 'the picker announced before any selection');
+
+const nextMonth = pop._fakes.get('[data-cal-dir="1"]');
+nextMonth.handlers.click[0]({ stopPropagation() {} });
+assert.equal(live.textContent, '', 'month navigation chattered into the live region');
+
+// A day click completes the range and is the one thing announced.
+const dayBtn = {
+  dataset: { drpDate: '2026-03-16' }, handlers: {},
+  addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); },
+};
+pop.querySelectorAll = (sel) => (String(sel).includes('[data-drp-date]') ? [dayBtn] : []);
+nextMonth.handlers.click[0]({ stopPropagation() {} }); // rebind against the day fixture
+assert.ok(dayBtn.handlers.click, 'the day cells got no click handler');
+dayBtn.handlers.click[0]({ stopPropagation() {} });
+assert.equal(live.textContent,
+  `Range selected: ${label(2026, 3, 10)} to ${label(2026, 3, 16)}.`);
+nextMonth.handlers.click[0]({ stopPropagation() {} });
+assert.equal(live.textContent,
+  `Range selected: ${label(2026, 3, 10)} to ${label(2026, 3, 16)}.`,
+  'a navigation re-render repeated the announcement');
+console.log('picker announcements ok');
+""")
 
 
 # ── A6-16: the backend-down transition is announced, not only revealed ──────
@@ -5094,8 +5480,23 @@ S.state.metrics['P::m'] = { data_start_epoch: 1000 };
 R._fetchForRange('P::m', null, 'speed');
 pending[pending.length - 1].resolve({ buckets: [] });
 await tick();
-assert.ok(globalThis.__chartPlaceholder.html.includes('recorded history is in the detail view'),
+assert.ok(globalThis.__chartPlaceholder.html.includes('see History below'),
   globalThis.__chartPlaceholder.html);
+assert.ok(!globalThis.__chartPlaceholder.html.includes('recorded history is in the detail view'),
+  'the modal pointed at the view it is already showing: ' + globalThis.__chartPlaceholder.html);
+
+// The health view fetches its own series family, so its empty state must name
+// health checks instead of borrowing the benchmark sentence.
+localStorage.setItem(S.LS.CHART_VIEW, 'health');
+R._fetchHealthForRange('P::m', null, true);
+pending[pending.length - 1].resolve({ buckets: [] });
+await tick();
+assert.ok(globalThis.__chartPlaceholder.html.includes(
+  'No health-check data to plot for this archived model \u2014 see History below'),
+  globalThis.__chartPlaceholder.html);
+assert.ok(!globalThis.__chartPlaceholder.html.includes('No benchmark data to plot'),
+  'the health view claimed no benchmark data: ' + globalThis.__chartPlaceholder.html);
+localStorage.setItem(S.LS.CHART_VIEW, 'speed');
 
 // A down backend never issues a request and never claims "no data".
 S.state._modelMap['P::m'] = { id: 'P::m', archived: false };
@@ -5117,6 +5518,49 @@ assert.ok(globalThis.__chartPlaceholder.html.includes('Not enough samples to plo
   globalThis.__chartPlaceholder.html);
 assert.equal(globalThis.__chartPlaceholder.phState, 'tooFew');
 console.log('chart empty/failure ok');
+""")
+
+
+def test_archived_modal_chart_names_the_surface_it_is_in(tmp_path):
+    """Regression: the archived-with-rows copy said "recorded history is in the
+    detail view" inside the detail view itself. The card keeps that sentence
+    (the history really is one click away); the modal names where to look next.
+    """
+    fmt = _read("format.js")
+    assert "No benchmark data to plot for this archived model" in fmt
+    ranges = _read("modal-ranges.js")
+    assert "surface: 'modal'" in ranges, "the modal does not tell the word owner where it is"
+
+    _run_node(tmp_path, r"""
+const F = await import('./stubs/format.mjs');
+
+// The card surface (no flag) keeps the historical sentence.
+assert.equal(F.emptyChartText({ archived: true, hasData: true }),
+  'Archived \u2014 recorded history is in the detail view', 'the card copy changed');
+// The modal surface points at the History table below the chart.
+assert.equal(F.emptyChartText({ archived: true, hasData: true, surface: 'modal' }),
+  'No benchmark data to plot for this archived model \u2014 see History below');
+// Every benchmark view plots benchmark buckets, so all three share that family.
+for (const view of ['speed', 'consistency', 'scores']) {
+  assert.equal(F.emptyChartText({ archived: true, hasData: true, surface: 'modal', view }),
+    'No benchmark data to plot for this archived model \u2014 see History below', view);
+}
+// The health view plots health checks. The view is the renderer's own state:
+// an empty payload cannot say which family it has no rows for.
+assert.equal(F.emptyChartText({ archived: true, hasData: true, surface: 'modal', view: 'health' }),
+  'No health-check data to plot for this archived model \u2014 see History below');
+// No surface keeps the card copy, whatever the view was.
+assert.equal(F.emptyChartText({ archived: true, hasData: true, view: 'health' }),
+  'Archived \u2014 recorded history is in the detail view', 'the card copy followed the view');
+// Only the archived-with-rows kind is surface-specific; a failure still wins and
+// an archived model with no rows keeps its truthful sentence.
+assert.equal(F.emptyChartText({ failed: true, archived: true, hasData: true, surface: 'modal' }),
+  'Could not load this chart');
+assert.equal(F.emptyChartText({ archived: true, surface: 'modal' }),
+  'Archived \u2014 no test records are stored');
+assert.equal(F.emptyChartState({ archived: true, hasData: true, surface: 'modal' }), 'archived',
+  'the placeholder state must not change with the surface');
+console.log('archived modal copy ok');
 """)
 
 
@@ -5477,3 +5921,51 @@ def test_installed_window_respects_safe_area_insets():
     assert not missing, "safe-area padding missing: " + ", ".join(missing)
     # The desktop modal keeps its p-4 geometry rather than collapsing to p-1.
     assert re.search(r"#modal\s*\{[^}]*padding-top:\s*max\(1rem,\s*env\(safe-area-inset-top", html)
+
+
+def test_corrupt_read_ids_do_not_abort_notification_refresh(tmp_path):
+    """A corrupt read-id list used to kill the whole history/badge update.
+
+    ``refreshNotifHistory`` parsed ``mw_notif_read_ids`` unguarded inside its
+    promise callback: ``not-json`` threw SyntaxError and ``{}`` threw
+    ``TypeError: object is not iterable``, both caught by the outer catch after
+    the history and badge had already been abandoned. One tolerant reader now
+    answers "no ids read" for either shape.
+    """
+    notif = _read("notifications.js")
+    assert notif.count("_readReadIds()") == 3, (
+        "one definition and both read sites (mark-read and refresh) must share "
+        "the tolerant reader"
+    )
+    assert notif.count("JSON.parse(localStorage.getItem(LS.NOTIF_READ_IDS)") == 1, (
+        "the raw parse must live only inside _readReadIds"
+    )
+
+    _write_notif_harness(tmp_path)
+    (tmp_path / "stubs" / "api.mjs").write_text(
+        "const cfg = { enabled: true, in_app: { history_size: 50 }, history: [\n"
+        "  { id: 'n1', timestamp: '2026-01-01T00:00:00Z', event_type: 'offline',\n"
+        "    model_key: 'P::m', message: 'P - m - Offline', body: 'offline' },\n"
+        "]};\n"
+        "export const api = async () => cfg;\n"
+        "export const pushValidateAction = () => 'keep';\n"
+        "export const validatePushSubscription = async () => 'unknown';\n",
+        encoding="utf-8",
+    )
+    _run_plain_node(tmp_path, _NOTIF_PRELUDE + r"""
+localStorage.setItem('mw_notif_settings', JSON.stringify({ enabled: true }));
+localStorage.setItem('mw_notif_read_ids', 'not-json');
+const N = await import('./notifications.mjs');
+N.initNotifSystem();
+N.refreshNotifHistory();
+await new Promise((resolve) => setImmediate(resolve));
+const badge = document.getElementById('notif-badge');
+assert.equal(badge.textContent, '1', 'the corrupt read-id list aborted the badge update');
+
+// The other corrupt shape: a parsed non-array. A refresh must still complete.
+localStorage.setItem('mw_notif_read_ids', '{}');
+N.refreshNotifHistory();
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(badge.textContent, '1', 'a non-array read-id list aborted the refresh');
+console.log('corrupt read ids tolerated');
+""")

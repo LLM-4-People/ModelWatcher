@@ -54,7 +54,9 @@ export function applyStatusDecor(el, data) {
 }
 
 export function providerName(name, url, extraClasses = '', logoSrc = '', title = '') {
-  const img = logoSrc ? `<img src="${esc(logoSrc)}" alt="${esc(name)} logo" class="provider-logo" loading="lazy">` : '';
+  // The logo sits beside the provider's own text; an alt here made every link
+  // and heading read "Aster logo Aster". It is decorative, so it has no name.
+  const img = logoSrc ? `<img src="${esc(logoSrc)}" alt="" class="provider-logo" loading="lazy">` : '';
   const cls = `provider-link transition-colors ${extraClasses}`.trim();
   const text = esc(name);
   let tipAttr = '';
@@ -394,12 +396,16 @@ function _providerArchivedSource(entries) {
 }
 
 function topBadges(lt, status, data, entry) {
-  const statusBadge = status === 'error' ? offlineBadge(lt, status, data, entry) : degradedBadge(lt, status, entry);
   const caps = capabilitiesBadge(entry || {});
   const archived = archivedBadge(entry || {}, data);
-  if (statusBadge) return statusBadge + caps + archived;
+  // The server projects an archived entry's status as "unknown"; a stale
+  // local status must not add a third badge row and overrun the reserved
+  // heading slot. The archive word wins, and capabilities stay because the
+  // name button's description also carries them. Two chips is the slot's
+  // design maximum at every card width.
   if (archived) return archived + caps;
-  return caps;
+  const statusBadge = status === 'error' ? offlineBadge(lt, status, data, entry) : degradedBadge(lt, status, entry);
+  return statusBadge ? statusBadge + caps : caps;
 }
 
 export { topBadges as cardBadges };
@@ -527,7 +533,7 @@ function buildCardDOM(entry, data) {
   const { isD, isE, isUnknown, isArchived, isBenchmarkTesting } = statusDecorState(data);
   const glowCls = (isBenchmarkTesting ? ' testing-pulse' : '') + (isArchived ? ' archived-glow' : isD ? ' degraded-glow' : isE ? ' error-glow' : isUnknown ? '' : ' online-glow');
   const descId = `card-desc-${safeId}`;
-  const nameTag = `<button type="button" class="card-open font-semibold text-sm transition-colors truncate" aria-describedby="${descId}">${esc(entry.name)}</button>`;
+  const nameTag = `<button type="button" class="card-open font-semibold transition-colors truncate" aria-describedby="${descId}">${esc(entry.name)}</button>`;
   // An archived model is not being tested: its retained benchmark/health
   // measurements are history, not current status. Keep the four-cell grid so
   // the card height does not collapse, but every cell reads "—". The modal is
@@ -544,7 +550,7 @@ function buildCardDOM(entry, data) {
   if (entry.description) registerTextTip(`mi-${safeId}`, entry.description);
   return `
   <div id="card-${safeId}" class="min-w-0 bg-raised rounded-xl card-hover cursor-pointer px-3 pt-3 pb-0 ${glowCls}" data-model-key="${esc(entry.id)}" role="group" aria-label="${esc(entry.name)} metrics">
-     <div class="flex items-start justify-between shrink-0">
+     <div class="card-head flex items-start justify-between shrink-0">
       <div class="flex flex-col min-w-0 overflow-hidden"${entry.description ? ` data-tip-id="mi-${safeId}"` : ''}>
         <h3 class="card-title flex items-center gap-2">
           ${nameTag}
@@ -558,8 +564,8 @@ function buildCardDOM(entry, data) {
       </div>
     </div>
     <span id="${descId}" class="visually-hidden">${esc(_cardDescription(entry, data, lt))}</span>
-    <div id="scores-${safeId}" class="${scoreHTML ? 'flex justify-center mb-1 mt-1' : 'mb-1'}">${scoreHTML || ''}</div>
-    <div class="grid grid-cols-4 gap-2 text-center" aria-hidden="true">
+    <div id="scores-${safeId}" class="card-scores flex justify-center mb-1 mt-1">${scoreHTML || ''}</div>
+    <div class="card-stats grid grid-cols-4 gap-2 text-center" aria-hidden="true">
       ${metricCellHTML({ label: metricLabel('ttft'), tipKey: 'ttft', colorVar: 'ttft', valueCls: showMetrics && ttftVal != null ? ttftColor(ttftVal) : 'text-text-faint', valueHTML: ttftHTML, id: `ttft-${safeId}`, metric: 'ttft', rawValue: showMetrics ? ttftVal : null })}
       ${metricCellHTML({ label: metricLabel('tps'), tipKey: 'tps', colorVar: 'tps', valueCls: showMetrics && lt.tps != null ? tpsColor(lt.tps) : 'text-text-faint', valueHTML: tpsHTML, id: `tps-${safeId}`, metric: 'tps', rawValue: showMetrics ? lt.tps : null })}
       ${metricCellHTML({ label: metricLabel('raw_p99_itl_ms'), tipKey: 'p99Itl', colorVar: 'tails', valueCls: showMetrics && p99Val != null ? p99ItlColor(p99Val) : 'text-text-faint', valueHTML: p99HTML, id: `p99-${safeId}`, metric: 'raw_p99_itl_ms', rawValue: showMetrics ? p99Val : null })}
@@ -615,7 +621,10 @@ export function updateCardDOM(modelId) {
   const scoresEl = document.getElementById(`scores-${safeId}`);
   if (scoresEl) {
     const sg = scoreBadges(data, entry);
-    scoresEl.className = sg ? 'flex justify-center mb-1 mt-1' : 'mb-1';
+    // Always keep the reserved score line: the class list must not collapse
+    // when a live update clears (or later gains) scores, or the tile row below
+    // moves and the card no longer lines up with its neighbours.
+    scoresEl.className = 'card-scores flex justify-center mb-1 mt-1';
     setHTML(scoresEl, sg || '');
   }
 
@@ -901,6 +910,9 @@ function applyProviderCollapse() {
       }
     }
   });
+  // The filter count names matches hidden behind a collapsed provider (its
+  // cards are deferred), so collapsing or expanding must re-announce it now.
+  applyFilter();
   const el = document.getElementById('provider-toggles');
   if (el) {
     const total = document.querySelectorAll('.provider-section').length;
@@ -962,17 +974,21 @@ function _providerSectionHTML(provider, entries, m, collapsed) {
   const gridAttr = isDeferred ? ` data-deferred="${entries.length}"` : '';
   const url = state.providerUrls[provider];
   const allArchived = _allArchived(entries);
+  // The region is named by the heading alone: pointing aria-labelledby at the
+  // whole header made the landmark read "Toggle Aster models Aster logo Aster
+  // 1 online". The heading's visually hidden " models" makes the name
+  // "Aster models" while the visible heading stays just the provider.
   return `
   <div class="mb-2 provider-section rounded-xl${allArchived ? ' provider-archived' : ''}" data-provider-slug="${providerSlug}" id="section-${providerSlug}">
     <div class="provider-header" id="header-${providerSlug}" data-provider-slug="${providerSlug}">
       <button class="provider-toggle" aria-expanded="${!isCollapsed}" aria-controls="content-${providerSlug}" aria-label="Toggle ${esc(provider)} models" tabindex="0">
         ${chevronSVG('provider-chevron', 16)}
       </button>
-      <h2 class="provider-heading">${providerName(provider, url, 'text-sm font-semibold text-text-secondary uppercase tracking-wider', state.providerLogos[provider], state.providerTitles[provider])}</h2>
+      <h2 class="provider-heading" id="pname-${providerSlug}">${providerName(provider, url, 'text-sm font-semibold text-text-secondary uppercase tracking-wider', state.providerLogos[provider], state.providerTitles[provider])}<span class="visually-hidden"> models</span></h2>
       ${allArchived ? _archivedBadgeHTML(`arch-p-${providerSlug}`, _providerArchivedSource(entries), entries.some(e => state.metrics[e.id]?.data_start_epoch != null)) : ''}
       ${providerCountBadges(counts, total, providerSlug, provider, allArchived)}
     </div>
-    <div id="content-${providerSlug}" class="provider-content${isCollapsed ? ' collapsed' : ''}" role="region" aria-labelledby="header-${providerSlug}">
+    <div id="content-${providerSlug}" class="provider-content${isCollapsed ? ' collapsed' : ''}" role="region" aria-labelledby="pname-${providerSlug}">
       <div class="provider-inner">
         <div class="model-grid grid gap-2.5 pt-2 pl-2 pr-1.5" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))"${gridAttr}>
           ${gridContent}
@@ -1052,8 +1068,15 @@ export function updateFleetSummary() {
   // visible sentence and the accessible name are then the same claim.
   const summary = [base, suffix].filter(Boolean).join(', ')
     || (models.length ? REGISTRY_COPY.noResults(models.length) : REGISTRY_COPY.none);
+  // Every count is one nowrap group with its own separator, so the narrow
+  // header can wrap at group boundaries instead of overflowing the viewport by
+  // the width of the last segment (337.6 px of text in a 320 px page). The
+  // separator belongs to the group before it, which keeps it from becoming an
+  // orphan flex item on a line of its own. The aria-label below still names
+  // every count, including a segment that wrapped.
   setHTML(el, parts.length
-    ? parts.join('<span class="text-text-faint" aria-hidden="true"> \u00b7 </span>')
+    ? parts.map((part, i) => `<span class="fleet-count">${part}${i < parts.length - 1
+      ? '<span class="text-text-faint" aria-hidden="true">\u00b7</span>' : ''}</span>`).join('')
     : `<span class="text-text-faint">${esc(summary)}</span>`);
   el.setAttribute('aria-label', summary);
 }
@@ -1115,7 +1138,12 @@ export function setRegistryLoad(status) {
   else if (typeof region.removeAttribute === 'function') region.removeAttribute('aria-busy');
 }
 
-export function applyProvidersData(providers) {
+// `source` is the registry copy's provenance ('live' or 'cache'), forwarded to
+// the one archive-projection owner. The Phase-1 IndexedDB first paint passes
+// 'cache' so it cannot erase an archive a stamped `/api/metrics` answer already
+// displayed; every network answer (initial load, refreshModelList, reconnect)
+// is 'live' and keeps the documented registry-owns-the-flag behaviour.
+export function applyProvidersData(providers, { source = 'live' } = {}) {
   if (providers) setRegistryLoad('ready');
   const oldMap = state._modelMap;
   state.providerOrder = Object.keys(providers || {}).sort((a, b) => a.localeCompare(b));
@@ -1140,7 +1168,7 @@ export function applyProvidersData(providers) {
   // A manual archive reaches the page here (`config_updated` -> refreshModelList)
   // with no `archive` event and no replacement summary, so the registry's flag is
   // projected exactly like the socket's before anything renders.
-  adoptRegistryArchives();
+  adoptRegistryArchives({ source });
   // One owner for "the client mirrors the configured registry": every per-model
   // or per-provider cache must drop entries the registry no longer has, or a
   // model removed by a config change keeps its metrics/caps for the session.
@@ -1153,6 +1181,11 @@ export function applyProvidersData(providers) {
 function _pruneToRegistry(modelKeys, providerNames) {
   for (const k of Object.keys(state.metrics)) {
     if (!modelKeys.has(k)) delete state.metrics[k];
+  }
+  // The ordering watermark is keyed by the same membership: a removed model
+  // that returns later is a new entry and must not inherit an old stamp.
+  for (const k of Object.keys(state._serverStamp || {})) {
+    if (!modelKeys.has(k)) delete state._serverStamp[k];
   }
   if (state._modelCaps) {
     for (const k of Object.keys(state._modelCaps)) {
@@ -1207,7 +1240,15 @@ export async function refreshModelList({ rebuild = true } = {}) {
   // page keeps the old registry silently for the session, while a 304 proves the
   // rendered copy is current and must never be recorded as a failure.
   if (!registry.ok) { setRegistryLoad('failed'); return null; }
-  if (registry.unchanged) { setRegistryLoad('ready'); return null; }
+  if (registry.unchanged) {
+    setRegistryLoad('ready');
+    // A 304 revalidates only the registry. `/api/model-info` is its own
+    // conditional GET, so a config reload can leave the provider list unchanged
+    // while capability/context fields did change; applying that answer here
+    // keeps the changed path's single merge from being the only one.
+    if (caps) mergeModelInfo(caps);
+    return null;
+  }
   const providers = registry.providers;
   if (!providers) return null;
   applyProvidersData(providers);

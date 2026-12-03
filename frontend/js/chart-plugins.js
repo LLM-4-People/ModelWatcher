@@ -65,13 +65,16 @@ export function metricHigherIsBetter(cfgKey) {
   return state.colorThresholds?.[cfgKey]?.higher_is_better;
 }
 
+// Tier-zone fills only. The old translucent `border` alpha was reused for the
+// threshold line and its 10px label, which measured 1.0-2.8:1 on the raised
+// band; the threshold marker now uses the opaque `cc.threshold` token instead.
 export const _ZONE_TIERS = {
-  'accent-400': { base: 'zoneBaseAccent',     fill: 0.14, border: 0.30 },
-  'success-400': { base: 'zoneBaseSuccess',   fill: 0.12, border: 0.30 },
-  'warn-400':    { base: 'zoneBaseWarn',      fill: 0.16, border: 0.35 },
-  'danger-400':  { base: 'zoneBaseDanger',    fill: 0.20, border: 0.35 },
-  'danger-700':  { base: 'zoneBaseDangerDark', fill: 0.26, border: 0.45 },
-  'teal-400':    { base: 'zoneBaseTeal',      fill: 0.12, border: 0.30 },
+  'accent-400': { base: 'zoneBaseAccent',     fill: 0.14 },
+  'success-400': { base: 'zoneBaseSuccess',   fill: 0.12 },
+  'warn-400':    { base: 'zoneBaseWarn',      fill: 0.16 },
+  'danger-400':  { base: 'zoneBaseDanger',    fill: 0.20 },
+  'danger-700':  { base: 'zoneBaseDangerDark', fill: 0.26 },
+  'teal-400':    { base: 'zoneBaseTeal',      fill: 0.12 },
 };
 
 // Which metric config, bucket field, and normalization each card view paints
@@ -238,11 +241,10 @@ export const thresholdPlugin = {
     const ts = cfg.thresholds;
     const ge = cfg.higher_is_better;
     const cc = _chartColors();
-    const borders = {};
-    for (const [tier, cfg] of Object.entries(_ZONE_TIERS)) {
-      const hex = (cc[cfg.base] || '').trim();
-      borders[tier] = /^#[0-9a-fA-F]{6}$/.test(hex) ? _hexToRgba(hex, cfg.border) : 'rgba(100,100,100,0.30)';
-    }
+    // One opaque text-safe token for line and label. A label is 10px text
+    // (4.5:1) and the 1px dashed line is a non-text graphic (3:1); the zone
+    // alphas are translucent fills and cannot satisfy either.
+    const color = cc.threshold || cc.legend;
     const labels = [];
 
     for (let i = 0; i < ts.length && i < tiers.length; i++) {
@@ -251,7 +253,6 @@ export const thresholdPlugin = {
       if (!isFinite(boundary)) continue;
       const yVal = scale.getPixelForValue(boundary);
       if (yVal < top || yVal > bottom) continue;
-      const color = borders[tiers[i].color] || cc.zoneLabel;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = 1;

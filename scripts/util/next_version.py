@@ -6,8 +6,9 @@ image publish workflow, and then the release job. The mirror is rebuilt into one
 commit per sync, and the operator writes that commit's message, so the message
 is the release input:
 
-- a subject with ``!`` before the colon, or a body line containing
-  ``BREAKING CHANGE``, is a major change;
+- a subject with ``!`` before the colon, a conventional ``BREAKING CHANGE:`` or
+  ``BREAKING-CHANGE:`` header, or a body line containing ``BREAKING CHANGE`` or
+  ``BREAKING-CHANGE``, is a major change;
 - a conventional ``feat`` subject is a minor change;
 - any other subject - ``fix``, ``chore``, a hand-written sync summary - is a
   patch change.
@@ -31,7 +32,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-BREAKING_RE = re.compile(r"\bBREAKING CHANGE\b")
+BREAKING_RE = re.compile(r"\bBREAKING[ -]CHANGE\b")
+# The breaking-change marker is a conventional header as well as a footer. The
+# header form may be written with a space or a hyphen in the type; both are
+# major, exactly like the footer spelling.
+BREAKING_HEADER_RE = re.compile(r"^BREAKING[ -]CHANGE(?:\([^)]*\))?!?:", re.IGNORECASE)
 CONVENTIONAL_RE = re.compile(r"^(?P<type>[A-Za-z][A-Za-z0-9-]*)(?:\([^)]*\))?(?P<bang>!)?:")
 
 BREAKING_GROUP = "Breaking changes"
@@ -54,8 +59,14 @@ class Commit:
 
 
 def parse_tag(tag: str) -> tuple[int, int, int] | None:
-    """Return the version tuple for a release tag, or None for any other tag."""
-    match = TAG_RE.match(tag.strip())
+    """Return the version tuple for a release tag, or None for any other tag.
+
+    The raw value must match exactly. ``str.strip()`` removes Unicode line
+    separators (U+2028/U+2029) as well as ``\\r\\n``, so a tag spelled
+    ``v1.0.5\\u2028`` used to parse as a release; a tag is a single token and
+    surrounding whitespace is not part of it.
+    """
+    match = TAG_RE.fullmatch(tag)
     return tuple(int(part) for part in match.groups()) if match else None
 
 
@@ -79,12 +90,16 @@ def classify(subject: str, body: str = "") -> str:
     """Classify one commit as ``major``, ``minor``, or ``patch``.
 
     The rules are deliberately narrow. ``!`` must sit before the colon
-    (``feat(api)!: ...``); ``BREAKING CHANGE`` must appear in the body. A
-    subject that merely contains the word "feat" mid-sentence stays a patch,
-    so a hand-written sync summary cannot promote a release by accident.
+    (``feat(api)!: ...``) and is checked first, so it always wins. A
+    conventional header whose type is ``BREAKING CHANGE`` or
+    ``BREAKING-CHANGE`` is major too, and either spelling is accepted in the
+    body. A subject that merely contains the word "feat" mid-sentence stays a
+    patch, so a hand-written sync summary cannot promote a release by accident.
     """
     head, separator, _ = subject.partition(":")
     if separator and head.rstrip().endswith("!"):
+        return "major"
+    if BREAKING_HEADER_RE.match(subject.strip()):
         return "major"
     if BREAKING_RE.search(body or ""):
         return "major"
@@ -171,12 +186,13 @@ def render_notes(
     lines.append("")
 
     buckets = {name: [] for name in GROUPS}
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for item in commits:
         subject = " ".join(item.subject.split())
-        if not subject or subject in seen:
+        key = (subject, item.body)
+        if not subject or key in seen:
             continue
-        seen.add(subject)
+        seen.add(key)
         buckets[group_of(item)].append(f"- {subject}")
     for name in GROUPS:
         if buckets[name]:
@@ -213,8 +229,19 @@ def git(repo: Path | str, *args: str) -> str:
     return result.stdout
 
 
+def _ref_lines(output: str) -> list[str]:
+    """Split git's one-ref-per-line output on ``"\\n"`` only.
+
+    A git ref name cannot contain a newline, but ``str.splitlines()`` also breaks
+    on U+2028/U+2029, vertical tab, form feed, NEL, and ``\\r``. Splitting a ref
+    there truncates a malformed tag into a valid-looking release before
+    ``parse_tag`` - the one validator - ever sees it.
+    """
+    return [line for line in output.split("\n") if line]
+
+
 def read_tags(repo: Path | str) -> list[str]:
-    return [line for line in git(repo, "tag", "--list", "v*").splitlines() if line]
+    return _ref_lines(git(repo, "tag", "--list", "v*"))
 
 
 def read_commit(repo: Path | str, ref: str) -> Commit:
@@ -255,7 +282,7 @@ def read_commits(repo: Path | str, since: str | None, until: str) -> list[Commit
 
 
 def tags_pointing_at(repo: Path | str, ref: str) -> list[str]:
-    return [line for line in git(repo, "tag", "--list", "--points-at", ref).splitlines() if line]
+    return _ref_lines(git(repo, "tag", "--list", "--points-at", ref))
 
 
 def remote_tag_exists(repo: Path | str, remote: str, tag: str) -> bool:

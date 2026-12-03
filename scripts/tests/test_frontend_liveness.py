@@ -291,6 +291,7 @@ export const applyConfig = () => {};
 export const carryFullAuditResult = (prev, next) => next ?? prev;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];
+export const noteServerEvent = () => true;
 """,
     "utils.mjs": """
 export const isOK = () => true;
@@ -311,6 +312,7 @@ export function recoverBackend() { globalThis.__recovered = true; }
 export const probeBackend = async () => globalThis.__live === true;
 export const probeLiveness = async () => globalThis.__live === true;
 export const trackFail = () => {};
+export const requestedMetricsScope = () => 'full';
 """,
     "dom.mjs": """
 export const refreshModelList = async () => null;

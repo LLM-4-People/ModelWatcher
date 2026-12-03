@@ -25,7 +25,7 @@ from pathlib import Path
 
 import backend.state as st
 from backend.models import get_provider_for
-from backend.security import scrub_pii, scrub_urls
+from backend.security import scrub_pii, scrub_urls, single_line
 from backend.state import parse_model_key
 
 _SUITE_RUNNERS: dict[str, Callable[[dict, str, str], Awaitable[dict]]] = {}
@@ -425,16 +425,46 @@ async def _collect_child_output(proc: asyncio.subprocess.Process,
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _synbad_command(base_url: str, model_id: str, params: dict) -> list[str]:
+    """Build the SynBad eval argv from the suite's resolved parameters."""
+    cmd = [_SYNBAD_BIN, "eval", "--env-var", "MW_AUDIT_API_KEY",
+           "--base-url", base_url, "--model", model_id]
+    if params["stream"]:
+        cmd.append("--stream")
+    if params["skip_reasoning"]:
+        cmd.append("--skip-reasoning")
+    if params["count"] and params["count"] > 1:
+        cmd.extend(["--count", str(params["count"])])
+    if params.get("reasoning_effort"):
+        cmd.extend(["--reasoning-effort", params["reasoning_effort"]])
+    if params.get("only"):
+        cmd.extend(["--only", params["only"]])
+    return cmd
+
+
 async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> dict:
     """Run SynBad eval suite via CLI subprocess."""
     if not os.path.isfile(_SYNBAD_BIN):
         return {**_ERR_BASE, "error": "synbad not installed"}
 
     api_key = provider.get("api_key", "")
-    base_url = provider.get("api_url", "").rstrip("/")
+    api_url = provider.get("api_url", "")
+    if "?" in api_url:
+        # SynBad appends its own eval paths to ``--base-url`` and has no way to
+        # carry a query, so a query-bearing base would silently request the
+        # wrong route. The literal test also catches the empty ``?`` spelling
+        # (``https://host/v1?``), which urlsplit reports as no query. Skip with
+        # one bounded line naming the provider; never echo the URL (its query
+        # is a capability).
+        provider_label = single_line(str(provider.get("name") or "unknown"), 64)
+        st.log.warning(
+            "SynBad audit skipped for %s: the audit runner cannot carry a base "
+            "query string", provider_label)
+        return {**_ERR_BASE, "error": "base url query string is not supported "
+                                     "by the audit runner"}
+    base_url = api_url.rstrip("/")
 
-    env = os.environ.copy()
-    env["MW_AUDIT_API_KEY"] = api_key
+    env = {**os.environ, "MW_AUDIT_API_KEY": api_key}
 
     suite_cfg = st.c.audit_suites.get("synbad", {})
     stream = suite_cfg.get("stream", True)
@@ -453,18 +483,7 @@ async def _run_synbad_suite(provider: dict, model_id: str, model_key: str) -> di
     if only:
         params["only"] = only
 
-    cmd = [_SYNBAD_BIN, "eval", "--env-var", "MW_AUDIT_API_KEY",
-           "--base-url", base_url, "--model", model_id]
-    if stream:
-        cmd.append("--stream")
-    if skip_reasoning:
-        cmd.append("--skip-reasoning")
-    if count and count > 1:
-        cmd.extend(["--count", str(count)])
-    if reasoning_effort:
-        cmd.extend(["--reasoning-effort", reasoning_effort])
-    if only:
-        cmd.extend(["--only", only])
+    cmd = _synbad_command(base_url, model_id, params)
 
     version = _get_synbad_version()
 

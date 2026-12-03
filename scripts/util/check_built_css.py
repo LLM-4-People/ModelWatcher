@@ -626,6 +626,11 @@ def is_utility(token: str) -> bool:
     base = _utility_base(token)
     if not base or base[0] in "0123456789":
         return False
+    # An interpolated id prefix (``content-${slug}``) is not a utility: every
+    # real utility names a value or a complete bare utility, so a trailing
+    # separator means the extractor met an incomplete template literal.
+    if base.endswith("-"):
+        return False
     return base in UTILITY_EXACT or base.startswith(UTILITY_ROOTS)
 
 

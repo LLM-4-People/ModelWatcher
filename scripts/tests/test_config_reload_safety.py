@@ -341,7 +341,504 @@ def test_reset_epoch_strips_every_yaml_key_spelling(tmp_path, monkeypatch):
         config.reload_config()
     # The rewriter anchors on the key, so a longer key is not the directive.
     unrelated = "x_reset_epoch: true\nreset_epoch_extra: true\n"
-    assert config._RESET_EPOCH_RE.sub("", unrelated) == unrelated
+    assert config._strip_reset_epoch_text(unrelated) == unrelated
+    # An alias used as a mapping key ends before its colon; the tokenizer's
+    # boundary is exact, so inlining a shared anchor cannot eat the separator.
+    shared = "entry:\n  reset_epoch: &f true\n  *f: value\n"
+    assert config._strip_reset_epoch_text(shared) == (
+        "entry:\n  reset_epoch: &f false\n  true: value\n")
+
+
+def test_reset_epoch_never_strips_inside_a_block_scalar(tmp_path, monkeypatch):
+    """A model name can *contain* ``reset_epoch: true`` as text.
+
+    The line-based rewriter removed it from a literal/folded block scalar,
+    silently corrupting the name and leaving the real directive's semantics
+    ambiguous. The rewrite is context-aware now: only a structural key line is
+    removed, while a more-indented block body (including blank lines) is data.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Block"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - id: "literal"\n'
+        "        name: |\n"
+        "          reset_epoch: true\n"
+        "          second line\n"
+        "        reset_epoch: true\n"
+        '      - id: "folded"\n'
+        "        name: >-\n"
+        "          reset_epoch: true\n"
+        "          is just a name\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        assert config.reload_config()["reset_keys"] == {"Block::literal"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "reset_epoch: true\n          second line" in remaining, remaining
+        assert "reset_epoch: true\n          is just a name" in remaining, remaining
+
+        parsed = yaml.safe_load(remaining)
+        literal, folded = parsed["providers"][0]["models"]
+        assert literal["name"] == "reset_epoch: true\nsecond line\n"
+        assert folded["name"] == "reset_epoch: true is just a name"
+        assert literal["reset_epoch"] is False, "the real directive survived the rewrite"
+        assert "reset_epoch" not in folded, "text inside a block scalar became a key"
+        assert config.reload_config()["reset_keys"] == set(), (
+            "a stripped file still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_reset_epoch_never_strips_inside_a_quoted_scalar(tmp_path, monkeypatch):
+    """A multi-line quoted name can contain the directive text as content.
+
+    The line scanner skipped indented block scalars but still deleted a line
+    inside a double-quoted scalar, silently shortening the name and dropping
+    its second half. The rewrite selects only the lines PyYAML reports as a
+    true ``reset_epoch`` key node, so quote style and line breaks cannot fool
+    it.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Quoted"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - id: "named"\n'
+        '        name: "first line\n'
+        "reset_epoch: true\n"
+        'second line"\n'
+        "        reset_epoch: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        assert config.reload_config()["reset_keys"] == {"Quoted::named"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "reset_epoch: true\nsecond line" in remaining, remaining
+
+        entry = yaml.safe_load(remaining)["providers"][0]["models"][0]
+        assert entry["name"] == "first line reset_epoch: true second line"
+        assert entry["reset_epoch"] is False, "the real directive survived the rewrite"
+        assert config.reload_config()["reset_keys"] == set(), (
+            "a stripped file still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_reset_epoch_sequence_entry_is_rewritten_not_deleted(tmp_path, monkeypatch):
+    """A model whose first key is the directive parses as ``- reset_epoch: true``.
+
+    Deleting that line would leave the entry's remaining mapping keys without
+    their sequence entry and corrupt the document. The rewriter must instead
+    flip the boolean in place, preserving the dash, indentation, key spelling,
+    and comment: the current reload consumed the directive in memory, and the
+    next reload pops a false value instead of forcing another retest.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Dash"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - reset_epoch: true   # first key\n'
+        '        id: "plain"\n'
+        '      - "reset_epoch" : true\n'
+        '        id: "quoted"\n'
+        '      - id: "second"\n'
+        "        reset_epoch: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        first = config.reload_config()
+        assert first["reset_keys"] == {"Dash::plain", "Dash::quoted", "Dash::second"}
+
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "      - reset_epoch: false   # first key\n" in remaining, remaining
+        assert '      - "reset_epoch" : false\n' in remaining, remaining
+        assert "reset_epoch: true" not in remaining, remaining
+
+        parsed = yaml.safe_load(remaining)
+        plain, quoted, second = parsed["providers"][0]["models"]
+        assert [m["id"] for m in (plain, quoted, second)] == ["plain", "quoted", "second"]
+        assert plain["reset_epoch"] is False
+        assert quoted["reset_epoch"] is False
+
+        assert config.reload_config()["reset_keys"] == set(), (
+            "the rewritten sequence entry still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_reset_epoch_anchors_and_aliases_keep_the_document_parseable(
+    tmp_path, monkeypatch,
+):
+    """Anchored values and merge keys are structure, not a line to delete.
+
+    The line rewriter left ``reset_epoch: &flag true`` untouched (the reset
+    re-fired on every reload) and deleted the directive from a sole-key
+    anchored mapping consumed by ``<<:``, leaving ``<<: &d`` with a null value
+    and an unparseable file. Both are rewritten structurally now: the scalar
+    becomes ``false``, the anchor stays, and an alias reference is flipped on
+    its own line instead of mutating the shared anchor.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Anchor"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    reset_epoch: &flag true\n"
+        "    models:\n"
+        '      - id: "direct"\n'
+        "        reset_epoch: *flag\n"
+        '      - <<: &defaults\n'
+        "          reset_epoch: true\n"
+        '        id: "merged"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        first = config.reload_config()
+        assert first["reset_keys"] == {"Anchor::direct", "Anchor::merged"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "reset_epoch: &flag false" in remaining, remaining
+        assert "reset_epoch: *flag" not in remaining, remaining
+        assert "reset_epoch: true" not in remaining, remaining
+        parsed = yaml.safe_load(remaining)
+        provider = parsed["providers"][0]
+        assert provider["reset_epoch"] is False
+        direct, merged = provider["models"]
+        assert direct["reset_epoch"] is False
+        assert merged["reset_epoch"] is False and merged["id"] == "merged"
+        assert config.reload_config()["reset_keys"] == set(), (
+            "the rewritten anchors still force a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_a_same_line_alias_flips_without_touching_its_sibling(
+    tmp_path, monkeypatch,
+):
+    """The value node of an alias names its anchor, which may share the line.
+
+    Treating the node's end mark as a direct value rewrote the *anchor's*
+    scalar (a sibling key such as ``archived``) and left the directive in
+    place. The token after the colon is the reference; only that flips.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Cross"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - {id: "m", archived: &flag true, reset_epoch: *flag}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        assert config.reload_config()["reset_keys"] == {"Cross::m"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "archived: &flag true" in remaining, remaining
+        assert "reset_epoch: false" in remaining, remaining
+        entry = yaml.safe_load(remaining)["providers"][0]["models"][0]
+        assert entry["archived"] is True, "the sibling anchor was flipped"
+        assert entry["reset_epoch"] is False
+        assert config.reload_config()["reset_keys"] == set(), (
+            "the same-line alias still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_two_aliases_of_one_anchor_do_not_rewrite_the_same_span_twice(
+    tmp_path, monkeypatch,
+):
+    """Two directives sharing an anchor each flip their own token.
+
+    Recording the anchor's span for both references applied the replacement
+    twice (``&f falsee``) and made the next reload unparseable. One directive
+    is the anchor's owner; the other is a next-line alias.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Dup"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - {id: "a", reset_epoch: &f true}\n'
+        '      - id: "b"\n'
+        "        reset_epoch:\n"
+        "          *f\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        first = config.reload_config()
+        assert first["reset_keys"] == {"Dup::a", "Dup::b"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "reset_epoch: &f false" in remaining, remaining
+        assert "reset_epoch:\n          false" in remaining, remaining
+        parsed = yaml.safe_load(remaining)["providers"][0]["models"]
+        assert [entry["reset_epoch"] for entry in parsed] == [False, False]
+        assert config.reload_config()["reset_keys"] == set(), (
+            "the aliased directives still force a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_an_anchored_directive_with_its_value_below_is_flipped(
+    tmp_path, monkeypatch,
+):
+    """An anchor or tag may end the key's line with the scalar below it.
+
+    PyYAML resolves ``reset_epoch: &flag`` (newline) ``true`` to a real
+    boolean, so the loader consumed the directive; the rewriter used the key
+    line's first value character as the scalar and skipped the next line. The
+    reset then re-fired on every reload. A sibling alias of that anchor must
+    also keep the value it already resolved to.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Anchored"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - id: "anchor"\n'
+        "        reset_epoch: &flag\n"
+        "          true\n"
+        '      - id: "tagged"\n'
+        "        reset_epoch: !!bool &other\n"
+        '          "true"\n'
+        "        archived: *other\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        assert config.reload_config()["reset_keys"] == {
+            "Anchored::anchor", "Anchored::tagged"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "reset_epoch: &flag\n          false" in remaining, remaining
+        assert "reset_epoch: !!bool &other\n          false" in remaining, remaining
+        parsed = yaml.safe_load(remaining)["providers"][0]["models"]
+        assert [entry["reset_epoch"] for entry in parsed] == [False, False]
+        assert parsed[1]["archived"] is True, "the sibling anchor was flipped"
+        assert config.reload_config()["reset_keys"] == set(), (
+            "an anchored directive still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_a_strip_chomped_block_scalar_directive_is_flipped(
+    tmp_path, monkeypatch,
+):
+    """A tagged block scalar with strip chomping resolves to a real bool.
+
+    ``!!bool >-`` followed by ``true`` on its own line is consumed by the
+    loader (the resolved value is exactly ``true``), so the content token is
+    the directive; the block indicator and indentation stay untouched.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Block"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - id: "fold"\n'
+        "        reset_epoch: !!bool >-\n"
+        "          true\n"
+        '      - id: "literal"\n'
+        "        reset_epoch: !!bool |-\n"
+        "          TRUE\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        assert config.reload_config()["reset_keys"] == {
+            "Block::fold", "Block::literal"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "reset_epoch: !!bool >-\n          false" in remaining, remaining
+        assert "reset_epoch: !!bool |-\n          false" in remaining, remaining
+        parsed = yaml.safe_load(remaining)["providers"][0]["models"]
+        assert [entry["reset_epoch"] for entry in parsed] == [False, False]
+        assert config.reload_config()["reset_keys"] == set(), (
+            "a block-scalar directive still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_a_sibling_alias_keeps_its_value_when_the_directive_owns_the_anchor(
+    tmp_path, monkeypatch,
+):
+    """Flipping a shared anchor must not turn an aliasing sibling off.
+
+    ``reset_epoch: &flag true, archived: *flag`` shares one scalar node, so
+    rewriting the node changed ``archived`` to false as well; the next reload
+    then read that as a force-unarchive. The directive flips and the sibling
+    alias is inlined with the true value it already had.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Shared"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - {id: "a", reset_epoch: &flag true, archived: *flag}\n'
+        '      - id: "b"\n'
+        "        reset_epoch: &second\n"
+        "          true\n"
+        "        archived: *second\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        assert config.reload_config()["reset_keys"] == {
+            "Shared::a", "Shared::b"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        parsed = yaml.safe_load(remaining)["providers"][0]["models"]
+        assert parsed[0]["reset_epoch"] is False
+        assert parsed[0]["archived"] is True, "the sibling alias was flipped"
+        assert parsed[1]["reset_epoch"] is False
+        assert parsed[1]["archived"] is True, "the sibling alias was flipped"
+        assert config.reload_config()["reset_keys"] == set(), (
+            "a shared anchor still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_next_line_and_tagged_quoted_true_values_are_flipped(
+    tmp_path, monkeypatch,
+):
+    """Accepted boolean spellings may not sit on the key's own line.
+
+    A plain scalar on the following line and an explicitly tagged quoted
+    ``"true"`` both parse as real booleans, so the loader consumed them; the
+    rewriter skipped both and every later reload re-fired the reset.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Leak"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - id: "next"\n'
+        "        reset_epoch:\n"
+        "          true\n"
+        '      - id: "tagged"\n'
+        '        reset_epoch: !!bool "true"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        assert config.reload_config()["reset_keys"] == {
+            "Leak::next", "Leak::tagged"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert "reset_epoch:\n          false" in remaining, remaining
+        assert "reset_epoch: !!bool false" in remaining, remaining
+        parsed = yaml.safe_load(remaining)["providers"][0]["models"]
+        assert [entry["reset_epoch"] for entry in parsed] == [False, False]
+        assert config.reload_config()["reset_keys"] == set(), (
+            "an accepted spelling still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
+
+
+def test_reset_epoch_flow_style_is_rewritten_in_place(tmp_path, monkeypatch):
+    """A flow mapping has a source span like any other scalar value.
+
+    The old caveat said a flow-style directive is applied but never stripped,
+    so it fired on every reload. The node-marked rewrite knows the value's
+    columns inside the mapping and flips exactly that token.
+    """
+    import yaml
+
+    original_models = os.environ["MW_MODELS_YAML"]
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "providers:\n"
+        '  - name: "Flow"\n'
+        '    api_url: "https://example.invalid/v1"\n'
+        "    models:\n"
+        '      - {id: "flow", reset_epoch: true}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MW_MODELS_YAML", str(models))
+    try:
+        assert config.reload_config()["reset_keys"] == {"Flow::flow"}
+        config._strip_reset_epoch_from_yaml()
+        remaining = models.read_text(encoding="utf-8")
+        assert '      - {id: "flow", reset_epoch: false}\n' in remaining, remaining
+        assert yaml.safe_load(remaining)["providers"][0]["models"][0][
+            "reset_epoch"] is False
+        assert config.reload_config()["reset_keys"] == set(), (
+            "the rewritten flow mapping still forces a retest"
+        )
+    finally:
+        os.environ["MW_MODELS_YAML"] = original_models
+        config.reload_config()
 
 
 def test_unresolved_env_placeholder_warns_with_variable_and_field(tmp_path, monkeypatch, caplog):
@@ -359,7 +856,11 @@ def test_unresolved_env_placeholder_warns_with_variable_and_field(tmp_path, monk
     monkeypatch.setenv("MW_MODELS_YAML", str(models))
     caplog.clear()
     try:
-        with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        with caplog.at_level(logging.WARNING, logger="modelwatcher"), \
+                pytest.raises(ValueError, match=r"providers\[0\]\.api_url"):
+            # An unresolved placeholder in the URL is now a field-level
+            # validation failure (the value is not an absolute URL), but the
+            # resolution warning must still name the variable and the field.
             config.reload_config()
     finally:
         os.environ["MW_MODELS_YAML"] = original_models
@@ -376,8 +877,9 @@ def test_unresolved_env_placeholder_warns_with_variable_and_field(tmp_path, monk
 # ── An applied reload clears no-progress dispatch backoff ───────────────────
 
 
-def _seed_backoff(key: str) -> None:
-    """Seed the real no-progress path for one model/type."""
+def _seed_backoff(key: str, monkeypatch) -> None:
+    """Seed the real no-progress path; the 50 ms floor would expire mid-test."""
+    monkeypatch.setattr(sch, "_MIN_LOOP_WAIT", 60.0)
     sch._note_dispatch_outcome(key, st.TEST_HEALTH, recorded=False)
 
 
@@ -393,7 +895,7 @@ def test_applied_reload_clears_no_progress_dispatch_backoff(app_yaml, monkeypatc
     monkeypatch.setattr(st.c, "health_enabled", True)
     monkeypatch.setattr(st.c, "health_interval", 300)
     try:
-        _seed_backoff(key)
+        _seed_backoff(key, monkeypatch)
         assert sch._due_tests(st.TEST_HEALTH, [key]) == []
         assert sch._next_due_in(st.TEST_HEALTH, [key]) > 0
 
@@ -421,7 +923,7 @@ def test_rejected_reload_keeps_no_progress_dispatch_backoff(app_yaml, monkeypatc
     monkeypatch.setattr(st.c, "health_enabled", True)
     monkeypatch.setattr(st.c, "health_interval", 300)
     try:
-        _seed_backoff(key)
+        _seed_backoff(key, monkeypatch)
         seeded = dict(sch._DISPATCH_BACKOFF)
         assert (key, st.TEST_HEALTH) in seeded
 
@@ -436,11 +938,223 @@ def test_rejected_reload_keeps_no_progress_dispatch_backoff(app_yaml, monkeypatc
         st.model_cache.update(saved_cache)
 
 
+# ── Live batcher limits: a reload must not keep constructor values ──────────
+
+
+def test_applied_reload_updates_both_live_batchers(app_yaml, monkeypatch):
+    """``write_batch_*`` landed on ``c`` while the running batchers kept
+    constructor values, so the reload was announced as applied but flushes and
+    capacity still followed the old document."""
+    config.reload_config()
+    write = db.WriteBatcher(flush_interval=2.0, max_buffer=200, max_pending=1000)
+    broadcast = sch.BroadcastBatcher(flush_interval=2.0)
+    monkeypatch.setattr(db, "write_batcher", write)
+    monkeypatch.setattr(sch, "broadcast_batcher", broadcast)
+    try:
+        _rewrite(app_yaml, "write_batch_interval: 2.0", "write_batch_interval: 7.5")
+        _rewrite(app_yaml, "write_batch_max_buffer: 200", "write_batch_max_buffer: 25")
+        _rewrite(app_yaml, "write_batch_max_pending: 1000", "write_batch_max_pending: 40")
+
+        config.reload_config()
+
+        assert st.c.write_batch_interval == 7.5
+        assert st.c.write_batch_max_buffer == 25
+        assert st.c.write_batch_max_pending == 40
+        assert write._flush_interval == 7.5
+        assert broadcast._flush_interval == 7.5
+        assert write._max_buffer == 25
+        assert write._max_pending == 40
+    finally:
+        config.reload_config()
+
+
+def test_lowering_the_pending_cap_drains_without_revoking_held_slots(fresh_db):
+    """The cap is a bound on new work, not a retraction of buffered work."""
+    from backend import streaming
+
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=200, max_pending=1000)
+    state = {"status": "online"}
+    for index in range(5):
+        record = streaming.make_result(
+            available=True, success=True, test_type=st.TEST_BENCHMARK,
+            timestamp="2026-11-30T00:00:00Z", ts_epoch=1.0 + index,
+        )
+        assert batcher.add(f"P::m{index}", record, dict(state)) == "buffered"
+
+    batcher.set_buffer_limits(max_buffer=2, max_pending=2)
+    assert batcher.pending_count() == 5, "a held slot was revoked"
+    assert batcher.is_saturated() is True
+    record = streaming.make_result(
+        available=True, success=True, test_type=st.TEST_BENCHMARK,
+        timestamp="2026-11-30T00:00:06Z", ts_epoch=2.0,
+    )
+    assert batcher.add("P::m6", record, dict(state)) == "rejected"
+
+    assert asyncio.run(batcher.flush()) is True
+    assert batcher.pending_count() == 0
+    assert len(db.get_model_history("P::m0", limit=5)) == 1
+    assert db.get_model_history("P::m6", limit=5) == []
+
+
+def test_an_impossible_capacity_pair_is_refused_not_applied(fresh_db):
+    batcher = db.WriteBatcher(flush_interval=2.0, max_buffer=10, max_pending=20)
+    with pytest.raises(ValueError, match=r"max_pending must be >= max_buffer"):
+        batcher.set_buffer_limits(max_buffer=30, max_pending=20)
+    assert (batcher._max_buffer, batcher._max_pending) == (10, 20)
+
+
+# ── Hot-reload analysis: in-memory on the loop, durable on the executor ─────
+
+
+def test_reload_refreshes_analysis_without_blocking_on_the_write_lock(
+        app_yaml, fresh_db, monkeypatch,
+):
+    """The watcher runs ``reload_config()`` on the event loop.
+
+    The old helper called ``db.persist_trends()`` there, which acquires
+    ``_write_lock``: one unrelated commit blocked HTTP, WebSocket, and
+    ``/livez`` for its duration. The reload must only refresh memory; the
+    write happens later, on the db-owned executor.
+    """
+    import threading
+
+    class _TrackingLock:
+        """Count acquisitions through the module attribute ``db._write_lock``.
+
+        A wall-clock bound here was a throughput ceiling: it failed under CPU
+        contention without proving the contract. The reload must not reach the
+        durable lock at all, so observing the acquisition is exact and
+        machine-speed independent. The proxy delegates to the real ``RLock``,
+        which keeps the later async write path working.
+        """
+
+        def __init__(self, inner):
+            self._inner = inner
+            self.acquired = 0
+
+        def acquire(self, *args, **kwargs):
+            self.acquired += 1
+            return self._inner.acquire(*args, **kwargs)
+
+        def release(self):
+            self._inner.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_exc_info):
+            self.release()
+
+    config.reload_config()
+    _seed_analysis_cache()
+    persisted: list[str] = []
+    threads: list[str] = []
+    real_run_write = db.run_write
+    seen_targets: list[str] = []
+
+    def _persist_spy(*_args, **_kwargs):
+        threads.append(threading.current_thread().name)
+        persisted.append("called")
+
+    async def _run_write_spy(fn, *args, **kwargs):
+        seen_targets.append(getattr(fn, "__name__", repr(fn)))
+        return await real_run_write(fn, *args, **kwargs)
+
+    _rewrite(app_yaml, "weights: { ttft_ms: 0.50, tps: 0.50 }",
+             "weights: { ttft_ms: 0.40, tps: 0.60 }")
+    original_lock = db._write_lock
+    tracked_lock = _TrackingLock(original_lock)
+    db._write_lock = tracked_lock
+    try:
+        result = config.reload_config()
+    finally:
+        db._write_lock = original_lock
+
+    assert tracked_lock.acquired == 0, (
+        "reload_config acquired the durable write lock on the event-loop thread"
+    )
+    assert result["trends"] or result["reliability"]
+
+    monkeypatch.setattr(db, "persist_trends", _persist_spy)
+    monkeypatch.setattr(db, "run_write", _run_write_spy)
+    assert asyncio.run(config.apply_db_changes(result)) is True
+    assert persisted == ["called"], "the async post-apply path never persisted"
+    assert "_persist_trends_captured" in seen_targets
+    assert threads and threads[0] != threading.main_thread().name, (
+        "the analysis write ran on the event-loop thread"
+    )
+
+
+def test_a_buffered_pre_reload_snapshot_cannot_overwrite_the_reload_analysis(
+        app_yaml, fresh_db, monkeypatch,
+):
+    """The batcher flush is the ordering barrier.
+
+    A buffered result snapshot carries the trend map from before the reload.
+    Persisting the refreshed analysis first and flushing afterwards let that
+    stale snapshot overwrite it (its ``write_seq`` is newer than the stored
+    row, and ``persist_trends`` does not advance the sequence).
+    """
+    from backend import streaming
+
+    config.reload_config()
+    key = st.model_registry[0]["id"]
+    old_trends = db._serialize_trends({"tps": {"direction": "stable", "change": 0.0}})
+    history = [
+        {"ts_epoch": 1.0 + index, "test_type": "benchmark", "available": True,
+         "success": True, "tps": 10.0 + index * 8.0,
+         "timestamp": "2026-11-30T00:00:00Z"}
+        for index in range(12)
+    ]
+    entry = make_cache_entry(
+        status="online", total_tests=12, total_success=12, reliability_score=50.0,
+        trends={"tps": {"direction": "stable", "change": 0.0}},
+        recent_history=history, _write_seq=0,
+    )
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    st.model_cache[key] = entry
+    asyncio.run(db.run_write(db.upsert_model_state, key, {
+        "status": "online", "trends_json": old_trends, "write_seq": 0,
+        "total_tests": 12, "total_success": 12,
+    }))
+
+    batcher = db.WriteBatcher(flush_interval=3600, max_buffer=200, max_pending=1000)
+    monkeypatch.setattr(db, "write_batcher", batcher)
+    record = streaming.make_result(
+        available=True, success=True, test_type=st.TEST_BENCHMARK,
+        timestamp="2026-11-30T00:00:00Z", ts_epoch=0.5,
+    )
+    assert batcher.add(key, record, {
+        "status": "online", "trends_json": old_trends, "write_seq": 1,
+        "total_tests": 12, "total_success": 12, "reliability_score": 50.0,
+    }) == "buffered"
+
+    try:
+        _rewrite(app_yaml, "weights: { ttft_ms: 0.50, tps: 0.50 }",
+                 "weights: { ttft_ms: 0.40, tps: 0.60 }")
+        result = config.reload_config()
+        refreshed = result["trends"][key]
+        assert refreshed != old_trends
+
+        assert asyncio.run(config.apply_db_changes(result)) is True
+        assert batcher.pending_count() == 0, "the pre-reload snapshot was not flushed"
+        assert asyncio.run(batcher.flush()) is True
+
+        stored = db.get_all_model_states()[key]["trends_json"]
+        assert stored == refreshed, (
+            "the buffered pre-reload snapshot overwrote the reload's analysis"
+        )
+    finally:
+        _restore_analysis_cache(saved)
+
+
 # ── R4: durable trend persistence is a contained cache failure ──────────────
 
 
 def _seed_analysis_cache():
-    """Install one registered cached model so the reload reaches persist_trends.
+    """Install one registered cached model so a reload refreshes its analysis.
 
     The key must come from the registry: ``reload_config()`` prunes cache
     entries for models the new document does not define, and that sweep runs
@@ -492,7 +1206,8 @@ def test_trend_persist_failure_is_contained_and_reload_applies(
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(fresh_db, "persist_trends", _fail)
             with caplog.at_level(logging.ERROR, logger="modelwatcher"):
-                config.reload_config()
+                result = config.reload_config()
+                assert asyncio.run(config.apply_db_changes(result)) is True
 
         assert st.c.scores_speed_weights == {"ttft_ms": 0.4, "tps": 0.6}
         assert st.c.health_interval == 301
@@ -517,9 +1232,9 @@ def test_trend_persist_failure_is_contained_and_reload_applies(
 
 
 def test_watcher_consumes_next_change_after_trend_persist_failure(
-    app_yaml, monkeypatch, caplog,
+    app_yaml, fresh_db, monkeypatch, caplog,
 ):
-    """The failure is contained inside reload_config, so awatch keeps running."""
+    """The failure is contained inside apply_db_changes, so awatch keeps running."""
     config.reload_config()
     saved = _seed_analysis_cache()
     payloads: list[dict] = []
@@ -548,15 +1263,11 @@ def test_watcher_consumes_next_change_after_trend_persist_failure(
         yield {(1, str(app_yaml))}
         await asyncio.sleep(30)
 
-    async def fake_apply(_result):
-        return True
-
     async def fake_broadcast(payload):
         payloads.append(payload)
 
     monkeypatch.setattr(config, "awatch", fake_awatch)
     monkeypatch.setattr(config, "reload_config", _counting_reload)
-    monkeypatch.setattr(config, "apply_db_changes", fake_apply)
     monkeypatch.setattr(config.ws_mgr, "broadcast", fake_broadcast)
     monkeypatch.setattr(db, "persist_trends", _fail_once)
     monkeypatch.setattr("backend.favicons.start_favicon_fetch", lambda: None)
@@ -603,18 +1314,24 @@ def test_trend_persist_programmer_error_still_propagates(
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(fresh_db, "persist_trends", _bug)
+            result = config.reload_config()
             with pytest.raises(RuntimeError, match="bug"):
-                config.reload_config()
+                asyncio.run(config.apply_db_changes(result))
     finally:
         _restore_analysis_cache(saved)
 
 
-def test_watcher_crash_path_unchanged_for_programmer_error(
+def test_watcher_crash_path_contains_an_exception_outside_the_reload(
     app_yaml, monkeypatch, caplog,
 ):
-    """A ``RuntimeError`` is a bug, not a store outage: the crash path stays."""
+    """An exception outside ``reload_config`` is still a watcher crash.
+
+    The reload's own unexpected errors are contained (one tracebacked line, the
+    watcher keeps watching - see ``test_config_round11``). A bug in the
+    post-apply path is outside that boundary: it consumes one restart, keeps
+    its traceback, and announces nothing.
+    """
     config.reload_config()
-    saved = _seed_analysis_cache()
     payloads: list[dict] = []
     reloads: list[int] = []
     real_reload = config.reload_config
@@ -623,43 +1340,32 @@ def test_watcher_crash_path_unchanged_for_programmer_error(
         reloads.append(1)
         return real_reload(**kwargs)
 
-    def _bug(*_args, **_kwargs):
-        raise RuntimeError("bug")
-
     async def fake_awatch(*_args, **_kwargs):
-        _rewrite(app_yaml, "weights: { ttft_ms: 0.50, tps: 0.50 }",
-                 "weights: { ttft_ms: 0.40, tps: 0.60 }")
         yield {(1, str(app_yaml))}
         await asyncio.sleep(30)
 
-    async def fake_apply(_result):
-        return True
+    async def _bug(_result):
+        raise RuntimeError("bug")
 
     async def fake_broadcast(payload):
         payloads.append(payload)
 
     monkeypatch.setattr(config, "awatch", fake_awatch)
     monkeypatch.setattr(config, "reload_config", _counting_reload)
-    monkeypatch.setattr(config, "apply_db_changes", fake_apply)
+    monkeypatch.setattr(config, "apply_db_changes", _bug)
     monkeypatch.setattr(config.ws_mgr, "broadcast", fake_broadcast)
-    monkeypatch.setattr(db, "persist_trends", _bug)
-    monkeypatch.setattr("backend.favicons.start_favicon_fetch", lambda: None)
-    monkeypatch.setattr("backend.model_info.start_model_info_fetch", lambda: None)
 
-    try:
-        async def run():
-            task = asyncio.create_task(config.config_watcher())
-            await asyncio.sleep(0.3)
-            alive = not task.done()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            return alive
+    async def run():
+        task = asyncio.create_task(config.config_watcher())
+        await asyncio.sleep(0.3)
+        alive = not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return alive
 
-        with caplog.at_level(logging.ERROR, logger="modelwatcher"):
-            alive = asyncio.run(run())
-    finally:
-        _restore_analysis_cache(saved)
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        alive = asyncio.run(run())
 
     assert alive, "the crash backoff never started"
     assert len(reloads) == 1
@@ -693,3 +1399,352 @@ def test_rejected_reload_never_reaches_trend_persistence(
         assert st.c.__dict__ == before_c
     finally:
         _restore_analysis_cache(saved)
+
+
+# ── A hot reload must not lower the live fold cap under stored chunks ──────
+# The live encode cap is ``cold_fold_max_rows * (1 + max_retries)``; a chunk
+# written under a larger cap keeps its own ``decode_row_cap`` for reads, but a
+# candidate cap below its ``row_count`` would make the next fold of a
+# comparable period refuse and back off forever. ``reload_config()`` takes the
+# largest stored row count as an explicit argument (the watcher reads
+# ``db.max_cold_chunk_row_count()``); the startup calls pass nothing.
+
+GUARD_KEY = "Guard::model"
+
+
+def _fold_a_500_row_chunk(monkeypatch) -> None:
+    """Fold one real 500-row health chunk through the production path."""
+    import _cold_helpers as h
+
+    from backend import cold_db, coldstore
+
+    config.reload_config()
+    cold_db.reset_generation()
+    coldstore.clear_cache()
+    # The fold uses the document's own 86400 s period: the period is fixed for
+    # the process lifetime, so a test helper must not move it away from the
+    # template (a later reload would be refused and the fixture could not
+    # restore the suite's config). 500 health rows over 2500 s fit one day.
+    h.configure(monkeypatch, window=30 * h.DAY, period=86_400)
+    monkeypatch.setattr(st.c, "cold_fold_max_rows", 5000)
+    monkeypatch.setattr(st.c, "max_retries", 3)
+    start = float(int((time.time() - 40 * h.DAY) // 86_400) * 86_400)
+    h.seed({GUARD_KEY: [
+        h.record(start + 5 * i, test_type="health", ttft_ms=100.0 + i)
+        for i in range(500)
+    ]})
+    assert h.fold()["rows"] == 500
+    assert db.max_cold_chunk_row_count() == 500
+
+
+def _lower_the_cold_cap(app_yaml) -> None:
+    """A document that is valid on its own but yields a 100-row live cap.
+
+    At the document's 86400 s period the health contribution (288) alone would
+    exceed a 100-row bound, so the valid low-cap document disables health
+    checks; the stored 500-row chunk still makes the candidate cap too small.
+    """
+    _rewrite(app_yaml, "cold_fold_max_rows: 5000", "cold_fold_max_rows: 100")
+    _rewrite(app_yaml, "max_retries: 3", "max_retries: 0")
+    _rewrite(
+        app_yaml,
+        "enabled: true           # true/false - enables lightweight health checks",
+        "enabled: false          # true/false - enables lightweight health checks",
+    )
+
+
+def test_a_cold_cap_reduction_below_a_stored_chunk_is_rejected(
+    fresh_db, app_yaml, monkeypatch,
+):
+    """max_rows=100 x (1 + 0) = 100 < 500 must raise before any mutation."""
+    _fold_a_500_row_chunk(monkeypatch)
+    before = _state_fingerprint()
+    _lower_the_cold_cap(app_yaml)
+
+    with pytest.raises(ValueError) as excinfo:
+        config.reload_config(cold_store_max_rows=db.max_cold_chunk_row_count())
+
+    message = str(excinfo.value)
+    for needle in (
+        "metrics.cold_fold_max_rows", "testing.max_retries",
+        "100", "500", "keep the current value",
+    ):
+        assert needle in message, message
+    assert _state_fingerprint() == before, "a rejected reload mutated runtime state"
+    assert st.c.cold_fold_max_rows == 5000
+    assert st.app_cfg["metrics"]["cold_fold_max_rows"] == 5000
+
+
+def test_a_cold_cap_that_still_covers_the_stored_chunk_applies(
+    fresh_db, app_yaml, monkeypatch,
+):
+    """max_rows=400 x (1 + 3) = 1600 >= 500, so the reload is applied."""
+    _fold_a_500_row_chunk(monkeypatch)
+    _rewrite(app_yaml, "cold_fold_max_rows: 5000", "cold_fold_max_rows: 400")
+
+    config.reload_config(cold_store_max_rows=db.max_cold_chunk_row_count())
+
+    assert st.c.cold_fold_max_rows == 400
+    assert st.app_cfg["metrics"]["cold_fold_max_rows"] == 400
+    assert st.c.max_retries == 3
+
+
+def test_no_stored_count_skips_the_guard(fresh_db, app_yaml, monkeypatch):
+    """None is the startup/test path: the chosen cap is accepted."""
+    _fold_a_500_row_chunk(monkeypatch)
+    _lower_the_cold_cap(app_yaml)
+
+    config.reload_config(cold_store_max_rows=None)
+
+    assert st.c.cold_fold_max_rows == 100
+    assert st.c.max_retries == 0
+
+
+def test_startup_reload_does_not_read_the_cold_store(
+    fresh_db, app_yaml, monkeypatch,
+):
+    """No argument is the startup path: no query, and the chosen cap is accepted."""
+    import inspect
+
+    parameter = inspect.signature(config.reload_config).parameters["cold_store_max_rows"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is None
+
+    _fold_a_500_row_chunk(monkeypatch)
+    _lower_the_cold_cap(app_yaml)
+
+    def _must_not_be_called():
+        raise AssertionError("a startup reload must not query the cold store")
+
+    monkeypatch.setattr(fresh_db, "max_cold_chunk_row_count", _must_not_be_called)
+    config.reload_config()  # no keyword argument
+
+    assert st.c.cold_fold_max_rows == 100
+
+
+def test_watcher_refuses_the_reduction_and_applies_the_next_save(
+    fresh_db, app_yaml, monkeypatch, caplog,
+):
+    """A guard rejection is one line, not a crash; the next save still applies."""
+    _fold_a_500_row_chunk(monkeypatch)
+    original = app_yaml.read_text(encoding="utf-8")
+    before = _state_fingerprint()
+    snapshots: dict[str, object] = {}
+    payloads: list[dict] = []
+
+    async def fake_awatch(*_args, **_kwargs):
+        _lower_the_cold_cap(app_yaml)
+        yield {(1, str(app_yaml))}
+        await asyncio.sleep(0.05)
+        snapshots["after_invalid"] = _state_fingerprint()
+        snapshots["payloads_after_invalid"] = list(payloads)
+        # Restore the original row bound and period; only the name changes, so
+        # the corrected save exercises cap recovery under the running period.
+        restored = original.replace(
+            'name: "ModelWatcher"', 'name: "Reloaded ModelWatcher"', 1)
+        app_yaml.write_text(restored, encoding="utf-8")
+        yield {(1, str(app_yaml))}
+        await asyncio.sleep(30)
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        broadcasts = _run_watcher(monkeypatch, fake_awatch, payloads)
+
+    messages = [record.getMessage() for record in caplog.records
+                if record.levelno >= logging.ERROR]
+    fatal = [message for message in messages
+             if "FATAL: invalid config hot-reload rejected" in message]
+    assert len(fatal) == 1, messages
+    assert "metrics.cold_fold_max_rows" in fatal[0], fatal[0]
+    assert "testing.max_retries" in fatal[0], fatal[0]
+    assert "500" in fatal[0], fatal[0]
+    assert not any("Config watcher crashed" in message for message in messages), messages
+
+    assert snapshots["payloads_after_invalid"] == [], (
+        "a refused cold-cap reduction was announced as applied")
+    assert snapshots["after_invalid"] == before, (
+        "a refused cold-cap reduction mutated runtime state")
+    assert st.app_cfg["app"]["name"] == "Reloaded ModelWatcher", (
+        "the watcher stopped after the refusal")
+    assert broadcasts == [{"type": "config_updated"}], broadcasts
+
+
+# ── The cold chunk period is fixed for the process lifetime ───────────
+# ``cold_chunks`` identity is (kind, model_key, test_type, period_start);
+# ``period_seconds`` is not in the key, so rows folded under two periods cannot
+# share one store (a new sub-period can share an existing chunk's start and the
+# merge never verifies). The running period therefore never changes: a reload
+# refuses any difference before mutation, and the startup check owns the
+# comparison with the durable store. No store read is involved, so a failed
+# read cannot bypass the rule and a first fold already in flight cannot commit
+# an old-period chunk behind an empty-store snapshot.
+
+
+def test_a_cold_period_change_is_rejected(fresh_db, app_yaml, monkeypatch):
+    """The running 86400 s period must not become a document's 3600 s."""
+    _fold_a_500_row_chunk(monkeypatch)
+    _rewrite(app_yaml, "cold_chunk_period_seconds: 86400",
+             "cold_chunk_period_seconds: 3600")
+    before = _state_fingerprint()
+
+    with pytest.raises(ValueError) as excinfo:
+        config.reload_config()
+
+    message = str(excinfo.value)
+    assert "metrics.cold_chunk_period_seconds" in message, message
+    assert "(3600s)" in message, message
+    assert "running period (86400s)" in message, message
+    assert "Restart the service" in message, message
+    assert _state_fingerprint() == before, "a rejected reload mutated runtime state"
+    assert st.c.cold_chunk_period_seconds == 86400
+
+
+def test_a_both_changed_reload_with_an_admissible_cap_refuses_the_period(
+    fresh_db, app_yaml, monkeypatch,
+):
+    """The guards are ordered: a cap that still fits passes, then the period fires."""
+    _fold_a_500_row_chunk(monkeypatch)
+    _rewrite(app_yaml, "cold_fold_max_rows: 5000", "cold_fold_max_rows: 400")
+    _rewrite(app_yaml, "cold_chunk_period_seconds: 86400",
+             "cold_chunk_period_seconds: 3600")
+
+    with pytest.raises(ValueError) as excinfo:
+        config.reload_config(cold_store_max_rows=db.max_cold_chunk_row_count())
+
+    message = str(excinfo.value)
+    assert "metrics.cold_chunk_period_seconds" in message, message
+    assert "running period (86400s)" in message, message
+    assert "metrics.cold_fold_max_rows" not in message, message
+
+
+def test_a_reload_with_the_same_period_applies(
+    fresh_db, app_yaml, monkeypatch,
+):
+    _fold_a_500_row_chunk(monkeypatch)
+    _rewrite(app_yaml, 'name: "ModelWatcher"', 'name: "Reloaded ModelWatcher"')
+
+    config.reload_config()
+
+    assert st.c.cold_chunk_period_seconds == 86400
+    assert st.app_cfg["app"]["name"] == "Reloaded ModelWatcher"
+
+
+def test_a_folding_change_applies_when_the_period_is_unchanged(
+    fresh_db, app_yaml, monkeypatch,
+):
+    """Disabling folding is hot-reloadable; the geometry owner is unchanged."""
+    _fold_a_500_row_chunk(monkeypatch)
+    _rewrite(app_yaml, "raw_detail_window_seconds: 2592000",
+             "raw_detail_window_seconds: null")
+
+    config.reload_config()
+
+    assert st.c.raw_detail_window_seconds is None
+    assert st.c.cold_chunk_period_seconds == 86400
+
+
+def test_watcher_refuses_the_period_change_and_applies_the_next_save(
+    fresh_db, app_yaml, monkeypatch, caplog,
+):
+    """A period change is one line, not a crash; a corrected save applies."""
+    _fold_a_500_row_chunk(monkeypatch)
+    before = _state_fingerprint()
+    snapshots: dict[str, object] = {}
+    payloads: list[dict] = []
+
+    _rewrite(app_yaml, "cold_chunk_period_seconds: 86400",
+             "cold_chunk_period_seconds: 3600")
+
+    async def fake_awatch(*_args, **_kwargs):
+        yield {(1, str(app_yaml))}  # candidate 3600 vs running 86400
+        await asyncio.sleep(0.05)
+        snapshots["after_invalid"] = _state_fingerprint()
+        snapshots["payloads_after_invalid"] = list(payloads)
+        _rewrite(app_yaml, "cold_chunk_period_seconds: 3600",
+                 "cold_chunk_period_seconds: 86400")
+        _rewrite(app_yaml, 'name: "ModelWatcher"',
+                 'name: "Reloaded ModelWatcher"')
+        yield {(1, str(app_yaml))}
+        await asyncio.sleep(30)
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        broadcasts = _run_watcher(monkeypatch, fake_awatch, payloads)
+
+    messages = [record.getMessage() for record in caplog.records
+                if record.levelno >= logging.ERROR]
+    fatal = [message for message in messages
+             if "FATAL: invalid config hot-reload rejected" in message]
+    assert len(fatal) == 1, messages
+    assert "metrics.cold_chunk_period_seconds" in fatal[0], fatal[0]
+    assert "(3600s)" in fatal[0], fatal[0]
+    assert "running period (86400s)" in fatal[0], fatal[0]
+    assert "Restart the service" in fatal[0], fatal[0]
+    assert not any("Config watcher crashed" in message for message in messages), messages
+
+    assert snapshots["payloads_after_invalid"] == [], (
+        "a refused cold-period change was announced as applied")
+    assert snapshots["after_invalid"] == before, (
+        "a refused cold-period change mutated runtime state")
+    assert st.app_cfg["app"]["name"] == "Reloaded ModelWatcher", (
+        "the watcher stopped after the refusal")
+    assert st.app_cfg["metrics"]["cold_chunk_period_seconds"] == 86400
+    assert broadcasts == [{"type": "config_updated"}], broadcasts
+
+
+def test_the_period_guard_needs_no_store_read(
+    fresh_db, app_yaml, monkeypatch, caplog,
+):
+    """A failed store read cannot skip the period rule: it has no read."""
+    _fold_a_500_row_chunk(monkeypatch)
+
+    def _fail():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(fresh_db, "max_cold_chunk_row_count", _fail)
+    _rewrite(app_yaml, "cold_chunk_period_seconds: 86400",
+             "cold_chunk_period_seconds: 3600")
+
+    async def fake_awatch(*_args, **_kwargs):
+        yield {(1, str(app_yaml))}
+        await asyncio.sleep(30)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        broadcasts = _run_watcher(monkeypatch, fake_awatch)
+
+    warnings = [record.getMessage() for record in caplog.records
+                if "skipping the cold-cap guard" in record.getMessage()]
+    assert len(warnings) == 1, [record.getMessage() for record in caplog.records]
+    assert "disk I/O error" in warnings[0], warnings[0]
+    assert broadcasts == [], broadcasts
+    assert st.c.cold_chunk_period_seconds == 86400, (
+        "a failed store read let the period change through")
+
+
+def test_watcher_skips_the_guard_when_the_stored_count_read_fails(
+    fresh_db, app_yaml, monkeypatch, caplog,
+):
+    """A failed read is one bounded warning; the valid reload still applies."""
+    _fold_a_500_row_chunk(monkeypatch)
+    _lower_the_cold_cap(app_yaml)
+
+    def _fail():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(fresh_db, "max_cold_chunk_row_count", _fail)
+
+    async def fake_awatch(*_args, **_kwargs):
+        yield {(1, str(app_yaml))}
+        await asyncio.sleep(30)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        broadcasts = _run_watcher(monkeypatch, fake_awatch)
+
+    warnings = [record.getMessage() for record in caplog.records
+                if "skipping the cold-cap guard" in record.getMessage()]
+    assert len(warnings) == 1, [record.getMessage() for record in caplog.records]
+    assert "disk I/O error" in warnings[0], warnings[0]
+    assert broadcasts == [{"type": "config_updated"}], broadcasts
+    assert st.c.cold_fold_max_rows == 100, "the valid reload did not apply"

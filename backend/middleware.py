@@ -5,7 +5,9 @@ SecurityHeadersMiddleware also sets per-path cache policies and injects
 CSP with a per-request nonce for HTML/SW responses.
 """
 
+import re
 import secrets
+import time
 
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
@@ -13,6 +15,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 import backend.state as st
 from backend.http_utils import accepts_gzip
+from backend.security import url_origin
 from backend.state import MAX_REQUEST_BODY_BYTES, c
 
 _BODY_TOO_LARGE = JSONResponse(status_code=413, content={"error": "Request body too large"})
@@ -235,6 +238,31 @@ def _cache_policy(path: str, query_string: bytes = b"") -> bytes:
     return _CACHE_REVALIDATE
 
 
+# An origin is the only value a CSP source expression may carry. This is not a
+# second URL grammar: ``app.site_url`` is validated at load, and this predicate
+# exists so a runtime value that somehow bypassed that validation still cannot
+# append a directive (``;``), split the header (whitespace/controls ``single_line``
+# leaves as spaces), or carry a path. Anything outside it falls back to 'self',
+# which is the page's own origin for ``base-uri``.
+_CSP_ORIGIN_RE = re.compile(r"https?://[A-Za-z0-9.\-:\[\]]+\Z")
+
+
+def _csp_base_uri() -> str:
+    """The origin ``base-uri`` trusts - never the raw configured value.
+
+    ``app.site_url`` is validator-owned (absolute http(s), no userinfo, no
+    query/fragment/trailing slash), and only its origin belongs in the header:
+    the raw value used to be interpolated, so a value that bypassed validation
+    could append a directive. ``url_origin`` collapses any non-origin path and
+    substitutes ``'self'`` for an unusable value; the charset predicate drops
+    an origin that still carries a directive separator.
+    """
+    base_uri = url_origin(c.site_url, "'self'")
+    if not _CSP_ORIGIN_RE.match(base_uri):
+        return "'self'"
+    return base_uri
+
+
 def _csp(nonce: str) -> str:
     return (
         f"default-src 'self'; "
@@ -247,7 +275,7 @@ def _csp(nonce: str) -> str:
         f"worker-src 'self'; "
         f"object-src 'none'; "
         f"frame-ancestors 'self'; "
-        f"base-uri {c.site_url};"
+        f"base-uri {_csp_base_uri()};"
     )
 
 
@@ -342,3 +370,47 @@ class SecurityHeadersMiddleware:
         except Exception as e:
             st.log_error("Unhandled exception in SecurityHeadersMiddleware", e)
             raise
+
+
+class ServerTimingMiddleware:
+    """Publish ``Server-Timing: app;dur=<ms>`` for API responses.
+
+    The one timing owner. It measures from the moment the request enters the
+    middleware stack to the moment the handler emits ``http.response.start``:
+    that covers the handler and its database work, never the socket write or
+    the client's read, and it stops before the body streams. Both a 200 and a
+    304 carry it because both emit a start message; an unhandled 500 is built
+    outside the user stack by Starlette's ``ServerErrorMiddleware`` and is
+    deliberately not timed here.
+
+    Only ``/api/`` responses carry the header. Static assets, the templated
+    index/service worker, and the static mount are cacheable content whose
+    headers must describe the entity, not this process's response time.
+    """
+
+    _API_PREFIX = "/api/"
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith(self._API_PREFIX):
+            await self.app(scope, receive, send)
+            return
+
+        started = time.perf_counter()
+
+        async def send_with_timing(message):
+            if message["type"] == "http.response.start":
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                headers = [
+                    (name, value) for name, value in message.get("headers", [])
+                    if name.lower() != b"server-timing"
+                ]
+                headers.append(
+                    (b"server-timing", f"app;dur={elapsed_ms:.1f}".encode("latin-1"))
+                )
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_timing)

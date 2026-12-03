@@ -101,6 +101,13 @@ case " $* " in
   *"api.github.com"*)
     [ "${FAKE_CURL_FAIL:-0}" = 1 ] && exit 22
     if [ -n "${FAKE_CI_JSON:-}" ]; then printf '%s\n' "$FAKE_CI_JSON"
+    elif [ -n "${FAKE_CI_NEWEST_JSON:-}" ]; then
+      # GitHub answers the event-filtered list from the event's own runs; an
+      # unfiltered list is the newest run for the SHA whatever triggered it.
+      case " $* " in
+        *"event=push"*) printf '%s\n' "${FAKE_CI_PUSH_JSON:-{\"workflow_runs\":[]\}}" ;;
+        *) printf '%s\n' "$FAKE_CI_NEWEST_JSON" ;;
+      esac
     else printf '%s\n' '{"workflow_runs":[{"conclusion":"success"}]}'; fi
     exit 0 ;;
   *) [ "${FAKE_HEALTH_FAIL:-0}" = 1 ] && exit 22; exit 0 ;;
@@ -173,6 +180,14 @@ printf '%s\n' "$*" >> "${GIT_LOG:-/dev/null}"
 printf '%s|HOME=%s|PROMPT=%s|ASKPASS=%s|SSH=%s\n' "$*" "$HOME" \
   "${GIT_TERMINAL_PROMPT:-}" "${GIT_ASKPASS:-}" "${SSH_ASKPASS:-}" \
   >> "${GIT_ENV_LOG:-/dev/null}"
+case " $* " in
+  *" ls-remote "*|*" fetch "*)
+    if [ -n "${FAKE_GIT_STDERR:-}" ]; then
+      printf '%s\n' "$FAKE_GIT_STDERR" >&2
+      exit "${FAKE_GIT_RC:-128}"
+    fi
+    ;;
+esac
 case " $* " in
   *" ls-remote "*) [ -n "${FAKE_GIT_SLEEP:-}" ] && exec sleep "$FAKE_GIT_SLEEP" ;;
 esac

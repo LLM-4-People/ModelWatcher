@@ -1,6 +1,6 @@
 """The public GitHub branch must mirror main's tree, deletions included.
 
-The public branch is an orphan history rebuilt from main. A sync that only
+The public branch is a separate mirror lineage rebuilt from main. A sync that only
 copies files leaves a file deleted on main alive on the public branch, where CI
 then runs a retired test against new code (observed: the split frontend contract
 test kept failing on GitHub after it was deleted on main). This suite drives the
@@ -14,8 +14,11 @@ never creates or pushes a tag.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "util" / "sync_github_tree.sh"
 
@@ -225,6 +228,50 @@ def test_the_sync_message_is_the_release_input(tmp_path):
     )
 
 
+FAKE_GIT = """#!/usr/bin/env bash
+case " $* " in
+  *" __STAGE__ "*)
+    printf '%s\\n' "fatal: unable to access 'https://user:SECRET-USER@invalid.invalid/private/SECRET-PATH/repo.git?token=SECRET-QUERY': SSL certificate problem" >&2
+    exit 128
+    ;;
+esac
+exec __REAL_GIT__ "$@"
+"""
+
+
+def _failing_git(tmp_path: Path, stage: str) -> Path:
+    bindir = tmp_path / "fake-git"
+    bindir.mkdir()
+    shim = bindir / "git"
+    shim.write_text(
+        FAKE_GIT.replace("__STAGE__", stage).replace(
+            "__REAL_GIT__", shutil.which("git") or "/usr/bin/git"
+        )
+    )
+    shim.chmod(0o755)
+    return bindir
+
+
+@pytest.mark.parametrize("stage", ["fetch", "push"])
+def test_git_stderr_is_scrubbed_for_fetch_and_push(tmp_path, stage):
+    """Both network calls echo the remote on failure; neither may leak it."""
+    repo, _ = _repo(tmp_path)
+    bindir = _failing_git(tmp_path, stage)
+    env = _script_env(tmp_path)
+    env["PATH"] = f"{bindir}:{env['PATH']}"
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "fix: sync"], cwd=repo, env=env,
+        capture_output=True, text=True, timeout=120,
+    )
+
+    assert result.returncode != 0, result.stdout
+    combined = result.stdout + result.stderr
+    for secret in ("SECRET-USER", "SECRET-PATH", "SECRET-QUERY"):
+        assert secret not in combined
+    assert "https://invalid.invalid" in result.stderr
+
+
 def test_requires_a_git_identity(tmp_path):
     repo, _ = _repo(tmp_path)
     for key in ("user.name", "user.email"):
@@ -251,3 +298,35 @@ def test_requires_a_git_identity(tmp_path):
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert "configure user.name and user.email" in result.stderr
     assert "Author identity unknown" not in result.stderr
+
+
+def test_the_public_branch_is_documented_as_a_mirror_lineage():
+    """The public branch shares early history; it is not an orphan history.
+
+    The live mirror shares `main`'s root and early clean commits, then grows by
+    one commit per sync. Calling it an orphan (or a single-commit history) made
+    the handoff describe a repository that does not exist; the mechanism itself
+    was always one commit on the previous public tip, which the tests above
+    pin. Every operator-facing description must name that lineage, and no
+    documentation page may revive the orphan wording.
+    """
+    root = Path(__file__).resolve().parents[2]
+    described = {
+        "scripts/util/sync_github_tree.sh": SCRIPT.read_text(encoding="utf-8")[:1200],
+        "docs/DEPLOYMENT.md": (root / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8"),
+        "docs/DEVELOPMENT.md": (root / "docs" / "DEVELOPMENT.md").read_text(encoding="utf-8"),
+        "scripts/README.md": (root / "scripts" / "README.md").read_text(encoding="utf-8"),
+    }
+    for name, text in described.items():
+        assert "mirror lineage" in text, f"{name} does not name the public mirror lineage"
+    scanned = {
+        **described,
+        **{
+            f"docs/{path.name}": path.read_text(encoding="utf-8")
+            for path in sorted((root / "docs").glob("*.md"))
+        },
+    }
+    for name, text in scanned.items():
+        assert "orphan branch" not in text.lower(), (
+            f"{name} calls the public branch an orphan"
+        )

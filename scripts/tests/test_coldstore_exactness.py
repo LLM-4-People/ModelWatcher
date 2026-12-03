@@ -35,14 +35,19 @@ def old_rows(fresh_db, monkeypatch):
 def _tampering_encoder(monkeypatch, *, recompute_digest: bool):
     original = coldstore.encode_rows
 
-    def encoded(rows, model_key, test_type, *, columns, codec="zlib", level=9):
+    def encoded(rows, model_key, test_type, *, columns, codec="zlib", level=9,
+                row_cap=None):
         chunk = original(rows, model_key, test_type, columns=columns,
-                         codec=codec, level=level)
+                         codec=codec, level=level, row_cap=row_cap)
         document = orjson.loads(zlib.decompress(chunk["payload"]))
         index = document["cols"].index("ttft_ms")
         document["rows"][0][index] = float(document["rows"][0][index]) + 1.0
         raw = orjson.dumps(document)
         chunk["payload"] = zlib.compress(raw, level)
+        # The tamper stays the only difference from a valid chunk: recompute
+        # the declared length so the digest check (not the length guard) is the
+        # refusal this fixture exercises.
+        chunk["payload_len"] = len(chunk["payload"])
         if recompute_digest:
             chunk["payload_sha256"] = hashlib.sha256(raw).digest()
         return chunk
@@ -119,6 +124,7 @@ def test_a_non_finite_float_refuses_only_its_group(fresh_db, monkeypatch):
                 "SELECT * FROM test_results WHERE model_key = ?", (KEY,)
             ).fetchall(),
             KEY, "benchmark", columns=cold_db.cold_columns(),
+            codec=cold_db.cold_codec()[0], level=cold_db.cold_codec()[1],
         )
     assert db.fold_cold_once()["chunks"] == 0
     assert h.chunk_count() == 0
@@ -140,6 +146,7 @@ def test_v1_payload_fixture_decodes(fresh_db):
         "rows": [[7, "F::m", 1000.0, 4, 1, 0]],
     }
     raw = orjson.dumps(document)
+    payload = zlib.compress(raw, 9)
     chunk = {
         "kind": coldstore.KIND_TEST_RESULT,
         "model_key": "F::m",
@@ -147,8 +154,15 @@ def test_v1_payload_fixture_decodes(fresh_db):
         "period_start": 0.0,
         "encoding_version": 1,
         "codec": "zlib",
-        "payload": zlib.compress(raw, 9),
+        "payload": payload,
+        "payload_len": len(payload),
         "payload_sha256": hashlib.sha256(raw).digest(),
+        "row_count": 1,
+        "min_ts": 1000.0,
+        "max_ts": 1000.0,
+        "min_id": 7,
+        "max_id": 7,
+        "max_success_ts": None,
     }
     rows = coldstore.decode_chunk(chunk, cold_db.cold_columns())
     assert rows[0]["id"] == 7
@@ -475,3 +489,169 @@ def test_mixed_period_page_walks_match_the_brute_force_window(
     assert _walk_pairs(key, "time", 2, since=since, until=until) == window
     assert _walk_pairs(key, "-time", 2, since=since, until=until) == list(
         reversed(window))
+
+
+# ── Mutation-audit prevention: chunk metadata and payload identity ─────────
+# These predicates are invisible on a normal success-only chunk: `and`/`or`
+# agree when every row succeeds, `min`/`max` agree when ids happen to ascend,
+# a wrong-width row is usually caught by the decoder's generic wrapper, and the
+# provider skip is only exercised when the stored row carries one.
+
+def test_max_success_ts_requires_both_reachable_and_successful(paged, monkeypatch):
+    """A reachable-but-failed row is not a success, and must not extend the prune.
+
+    The archive prune uses ``max_success_ts`` as its cutoff. ``or`` would let a
+    stream-error/reasoning-only row preserve the trailing failures the prune
+    exists to remove.
+    """
+    key = "Exact::success-metadata"
+    period = _period(paged, 41)
+    h.seed({key: [
+        h.record(period + 60, tps=42.0),
+        h.record(period + 120, available=True, success=False,
+                 error="stream error during thinking"),
+    ]})
+    assert h.fold()["chunks"] == 1
+    with db._ReadConn() as conn:
+        chunk = conn.execute("SELECT * FROM cold_chunks").fetchone()
+    assert chunk["max_success_ts"] == period + 60
+    assert chunk["row_count"] == 2
+
+    monkeypatch.setattr(h.c, "auto_archive_prune_failures", True)
+    db.prune_trailing_failures_and_set_archived({key}, "auto")
+    assert [
+        row["ts_epoch"]
+        for row in db.get_model_history(key, 10, sort="time",
+                                        columns=("id", "ts_epoch"))
+    ] == [period + 60]
+
+
+def test_min_id_is_the_smallest_row_id_not_the_largest(fresh_db):
+    """Ids need not follow timestamps, so the advertised range must use min/max."""
+    reload_config()
+    rows = [
+        dict(h.record(1000.0), id=10),
+        dict(h.record(2000.0), id=30),
+        dict(h.record(3000.0), id=20),
+    ]
+    columns = ("id", "ts_epoch", "timestamp", "available", "success",
+               "retry_attempt")
+    chunk = coldstore.encode_rows(
+        rows, "Meta::ids", "benchmark", columns=columns, codec="zlib", level=9,
+    )
+    assert (chunk["min_id"], chunk["max_id"]) == (10, 30)
+
+
+def test_a_row_of_the_wrong_width_is_a_named_corruption(paged):
+    """The width check must name the row disagreement, not a generic unpack fail.
+
+    ``decode_chunk`` wraps any conversion exception as ``ColdChunkCorrupt``, so
+    the class alone is not enough: the width branch is the diagnostic that says
+    which invariant broke, and a disabled branch degrades to "payload shape is
+    invalid (ValueError)".
+    """
+    key = "Exact::row-width"
+    period = _period(paged, 41)
+    columns = cold_db.cold_columns(db._write_conn)
+    rows = [dict(h.record(period + 60), id=1),
+            dict(h.record(period + 120), id=2)]
+    chunk = coldstore.encode_rows(
+        rows, key, "benchmark", columns=columns, codec="zlib", level=9,
+    )
+    document = orjson.loads(zlib.decompress(chunk["payload"]))
+    document["rows"][0].pop()
+    raw = orjson.dumps(document)
+    chunk["payload"] = zlib.compress(raw, 9)
+    chunk["payload_len"] = len(chunk["payload"])
+    chunk["payload_sha256"] = hashlib.sha256(raw).digest()
+    with pytest.raises(coldstore.ColdChunkCorrupt, match="row width"):
+        coldstore.decode_chunk(chunk, columns)
+
+
+def test_the_payload_cannot_name_the_provider(paged):
+    """The provider is reconstructed from the model key, never carried in the payload."""
+    key = "Exact::provider"
+    period = _period(paged, 41)
+    columns = cold_db.cold_columns(db._write_conn)
+    rows = [dict(h.record(period + 60), id=1, provider="Evil")]
+    chunk = coldstore.encode_rows(
+        rows, key, "benchmark", columns=columns, codec="zlib", level=9,
+    )
+    document = orjson.loads(zlib.decompress(chunk["payload"]))
+    assert "provider" not in document["cols"]
+    decoded = coldstore.decode_chunk(chunk, columns)
+    assert decoded[0]["provider"] == "Exact"
+    assert decoded[0]["provider"] != "Evil"
+
+    document["cols"].append("provider")
+    for values in document["rows"]:
+        values.append("Evil")
+    raw = orjson.dumps(document)
+    chunk["payload"] = zlib.compress(raw, 9)
+    chunk["payload_len"] = len(chunk["payload"])
+    chunk["payload_sha256"] = hashlib.sha256(raw).digest()
+    with pytest.raises(coldstore.ColdChunkCorrupt, match="reconstructs"):
+        coldstore.decode_chunk(chunk, columns)
+
+
+def test_a_raw_row_at_the_chunk_edge_takes_the_descending_fast_path(
+        paged, monkeypatch):
+    """``raw_min == edge`` is still "raw rows are newest".
+
+    The chunk's period end is exclusive, so a raw row starting exactly there is
+    newer than every folded row. ``>=`` returns the raw page without decoding;
+    ``>`` decodes a chunk it cannot need. The answer is identical either way,
+    so the observable contract is the decode count.
+    """
+    key = "Exact::raw-edge"
+    period = _period(paged, 41)
+    h.seed({key: [h.record(period + 60)]})
+    assert h.fold()["chunks"] == 1
+    edge = period + 86_400
+    h.seed({key: [h.record(edge)]})
+    coldstore.cache().clear()
+    decoded = []
+    original = coldstore.decode_cached
+
+    def counting(chunk, columns):
+        decoded.append(chunk["period_start"])
+        return original(chunk, columns)
+
+    monkeypatch.setattr(coldstore, "decode_cached", counting)
+    rows = db.get_model_history(key, 1)
+
+    assert [row["ts_epoch"] for row in rows] == [edge]
+    assert decoded == [], "a page whose raw rows are newest decoded a chunk"
+
+
+def test_a_chunk_ending_exactly_at_the_cutoff_is_deleted_without_a_decode(
+        fresh_db, monkeypatch):
+    """A period ending exactly at the cutoff is wholly expired, not a straddler.
+
+    ``period_end <= cutoff`` deletes the chunk by identity; ``<`` decodes it,
+    finds no surviving row, and deletes it too. The rows and the returned count
+    are identical, so the contract is that the boundary chunk takes the
+    metadata-only path.
+    """
+    reload_config()
+    h.configure(monkeypatch, window=30 * h.DAY)
+    now = time.time()
+    key = "Purge::edge"
+    start = float(int((now - 40 * h.DAY) // 86_400) * 86_400)
+    h.seed({key: [h.record(start + 60), h.record(start + 120)]})
+    assert h.fold()["chunks"] == 1
+    decoded = []
+    original = coldstore.get_chunk
+
+    def counting(*args, **kwargs):
+        decoded.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(coldstore, "get_chunk", counting)
+    deleted = db.delete_old_results(
+        start + 86_400, db.cache_stamp(),
+    )
+
+    assert deleted == 2
+    assert h.chunk_count() == 0
+    assert decoded == [], "a chunk ending at the cutoff was decoded"

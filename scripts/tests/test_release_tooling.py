@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 import yaml
+from _workflow_contracts import compose_paths, workflow_paths
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts" / "util" / "check_runtime_lock.py"
@@ -165,7 +166,7 @@ def test_the_pipeline_runs_ci_then_image_then_release():
     assert publish["jobs"]["release"]["needs"] == "build-and-push"
     # Nothing publishes from a tag: the release job creates the tag after the
     # publish, so the tag can never be an input that skips CI.
-    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+    for path in workflow_paths(ROOT):
         document = _workflow(path)
         for name, trigger in (document.get("on", document.get(True)) or {}).items():
             if name == "push" and isinstance(trigger, dict):
@@ -318,10 +319,23 @@ def test_data_directory_uid_contract_is_pinned_and_documented():
     assert "chown -R 1000:1000 data" in readme, (
         "README's quick start no longer states the documented data-directory owner"
     )
-    for compose in sorted(ROOT.glob("compose*.yaml")):
-        assert "chown 1000:1000 data" in compose.read_text(encoding="utf-8"), (
-            f"{compose.name}: the data-directory prerequisite no longer names 1000"
-        )
+    assert not _missing_data_owner(compose_paths(ROOT)), (
+        f"the data-directory prerequisite no longer names 1000: {_missing_data_owner(compose_paths(ROOT))}"
+    )
+
+
+def _missing_data_owner(paths: list[Path]) -> list[str]:
+    return [
+        path.name for path in paths
+        if "chown 1000:1000 data" not in path.read_text(encoding="utf-8")
+    ]
+
+
+def test_yml_compose_suffix_is_collected_and_rejected(tmp_path):
+    path = tmp_path / "compose.escape.yml"
+    path.write_text("services:\n  modelwatcher:\n    image: example\n", encoding="utf-8")
+    assert compose_paths(tmp_path) == [path]
+    assert _missing_data_owner(compose_paths(tmp_path)) == [path.name]
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +439,9 @@ def test_dockerfile_declares_unknown_oci_defaults_and_keeps_pinned_bases():
     for variable in ("OCI_SOURCE", "OCI_VERSION", "OCI_REVISION"):
         assert f'ARG {variable}=""' in text, f"{variable} must default to unknown"
     assert 'ARG OCI_TITLE="ModelWatcher"' in text
+    # The project's own license is a fixed fact, not an unknown default: a
+    # plain local build carries it too, and the pipeline label repeats it.
+    assert 'org.opencontainers.image.licenses="MIT"' in text
     assert "org.opencontainers.image.created" not in text
     for line in text.splitlines():
         if line.startswith("FROM "):

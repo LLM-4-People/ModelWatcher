@@ -14,16 +14,21 @@ The audit findings covered here:
   before its first test, or ``/api/metrics`` and ``/api/providers`` disagree;
   a removed model must leave ``model_info_cache`` too.
 * R5-4: an ``OverflowError`` is a rejected save, not a consumed watcher restart.
+* Round 13: a candidate URL error is refused before the first runtime mutation,
+  and an unexpected reload exception is contained instead of costing a restart.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
 import logging
+import os
 import re
+import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 
 import backend.state as st
 from backend import config, config_validation
@@ -269,3 +274,166 @@ def test_watcher_rejects_an_overflowing_save_and_keeps_watching(monkeypatch, cap
     messages = [record.getMessage() for record in caplog.records]
     assert any("invalid config hot-reload rejected" in message for message in messages), messages
     assert not any("Config watcher crashed" in message for message in messages), messages
+
+
+# ── Round 13: an unexpected reload exception is contained, not a restart ────
+
+
+def test_watcher_contains_an_unexpected_reload_exception(monkeypatch, caplog):
+    """A bug in the reload path must not consume the five-restart budget.
+
+    Expected document failures (``ValueError``/``OSError``/``SystemExit``/
+    ``ArithmeticError``) are one line without a traceback. Any other
+    ``Exception`` is a bug: it keeps its traceback for the operator, but the
+    watcher continues watching, so one bad save cannot end hot reload.
+    """
+    async def fake_awatch(*_args, **_kwargs):
+        yield {(1, "config/app.yaml")}
+        await asyncio.sleep(30)
+
+    def broken_reload(**_kwargs):
+        raise RuntimeError("reload bug")
+
+    monkeypatch.setattr(config, "awatch", fake_awatch)
+    monkeypatch.setattr(config, "reload_config", broken_reload)
+
+    async def run():
+        task = asyncio.create_task(config.config_watcher())
+        await asyncio.sleep(0.2)
+        assert not task.done(), "the watcher exited instead of containing the bug"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+        asyncio.run(run())
+
+    errors = [r for r in caplog.records if r.name == "modelwatcher" and r.levelno >= logging.ERROR]
+    contained = [r for r in errors if "Unexpected error during config hot-reload" in r.getMessage()]
+    assert len(contained) == 1, [r.getMessage() for r in errors]
+    assert contained[0].exc_info is not None, "an unexpected bug keeps its traceback"
+    assert "reload bug" in str(contained[0].exc_info[1])
+    assert not any("Config watcher crashed" in r.getMessage() for r in errors), [
+        r.getMessage() for r in errors
+    ]
+    assert not any("exceeded" in r.getMessage() for r in errors), [
+        r.getMessage() for r in errors
+    ]
+
+
+# ── Round 13: a candidate URL error is rejected before the first mutation ───
+
+
+@pytest.fixture
+def models_yaml(monkeypatch, tmp_path):
+    """A writable models.yaml copy; teardown reloads the suite's template."""
+    original = os.environ["MW_MODELS_YAML"]
+    target = tmp_path / "models.yaml"
+    shutil.copy(original, target)
+    monkeypatch.setenv("MW_MODELS_YAML", str(target))
+    try:
+        yield target
+    finally:
+        os.environ["MW_MODELS_YAML"] = original
+        config.reload_config()
+
+
+@pytest.fixture
+def app_yaml(monkeypatch, tmp_path):
+    """A writable app.yaml copy; teardown restores the template and reloads."""
+    original = os.environ["MW_APP_YAML"]
+    target = tmp_path / "ordering-app.yaml"
+    shutil.copy(original, target)
+    monkeypatch.setenv("MW_APP_YAML", str(target))
+    try:
+        yield target
+    finally:
+        os.environ["MW_APP_YAML"] = original
+        config.reload_config()
+
+
+def test_a_candidate_url_error_leaves_every_runtime_field_identical(models_yaml):
+    """A rejected candidate must not half-apply, even across repeated saves.
+
+    The pre-fix path published ``models_cfg`` *before* normalizing it; a
+    non-string ``provider_url`` then raised and left the rejected candidate in
+    ``models_cfg`` while ``c``, ``app_cfg`` and the registry still described the
+    previous config. The ordering guard (which patches the normalizer) lives in
+    ``test_candidate_normalization_runs_before_the_first_mutation``; this case
+    pins the validation-time half of the same atomicity rule.
+    """
+    config.reload_config()
+    before_c = copy.deepcopy(st.c.__dict__)
+    before_app = copy.deepcopy(st.app_cfg)
+    before_models = copy.deepcopy(st.models_cfg)
+    before_registry = copy.deepcopy(st.model_registry)
+
+    candidate = yaml.safe_load(models_yaml.read_text(encoding="utf-8"))
+    candidate["providers"][0]["provider_url"] = 3
+    models_yaml.write_text(yaml.safe_dump(candidate, sort_keys=False), encoding="utf-8")
+
+    for attempt in range(2):
+        with pytest.raises(ValueError, match=r"providers\[0\]\.provider_url"):
+            config.reload_config()
+
+        assert st.c.__dict__ == before_c, attempt
+        assert st.c.app_name == before_c["app_name"], attempt
+        assert st.app_cfg == before_app, attempt
+        assert st.models_cfg == before_models, attempt
+        assert st.model_registry == before_registry, attempt
+
+
+def test_candidate_normalization_runs_before_the_first_mutation(
+    monkeypatch, models_yaml, app_yaml
+):
+    """The ordering guard, independent of which URL grammar rejected the value.
+
+    A later validator relaxation must not be able to move normalization back
+    under ``app_cfg.clear()`` or ``models_cfg.clear()``. Both candidates differ
+    from the live document, because publishing an identical template is
+    invisible to an equality check.
+    """
+    config.reload_config()
+    before_c = copy.deepcopy(st.c.__dict__)
+    before_app = copy.deepcopy(st.app_cfg)
+    before_models = copy.deepcopy(st.models_cfg)
+    before_registry = copy.deepcopy(st.model_registry)
+
+    # The candidate MUST differ from the live document: with an identical
+    # template a "mutate models_cfg, then normalize" regression is invisible
+    # (clear + update writes the same bytes), and the ordering guard passed
+    # the exact reordering it exists to catch.
+    candidate = yaml.safe_load(models_yaml.read_text(encoding="utf-8"))
+    candidate["providers"][0]["models"].append(
+        {"id": "ordering-guard", "name": "Ordering Guard"}
+    )
+    models_yaml.write_text(yaml.safe_dump(candidate, sort_keys=False), encoding="utf-8")
+    guard_key = f"{candidate['providers'][0]['name']}::ordering-guard"
+
+    # The app document must differ too: an early `app_cfg.clear(); update()`
+    # was invisible while the only changed file was models.yaml.
+    app_candidate = yaml.safe_load(app_yaml.read_text(encoding="utf-8"))
+    guard_name = app_candidate["app"]["name"] + " ordering-guard"
+    app_candidate["app"]["name"] = guard_name
+    app_yaml.write_text(yaml.safe_dump(app_candidate, sort_keys=False), encoding="utf-8")
+
+    calls = []
+
+    def _boom(_url):
+        calls.append(_url)
+        raise RuntimeError("normalizer bug")
+
+    # Undo the patch before the fixture's teardown reload, which normalizes
+    # the restored template through the real function.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "ensure_scheme", _boom)
+        with pytest.raises(RuntimeError, match="normalizer bug"):
+            config.reload_config()
+
+    assert calls, "normalization never ran"
+    assert st.c.__dict__ == before_c
+    assert st.app_cfg == before_app, "the app candidate was published before normalization"
+    assert st.app_cfg["app"]["name"] != guard_name
+    assert st.models_cfg == before_models, "the candidate was published before normalization"
+    assert st.model_registry == before_registry
+    assert guard_key not in {e["id"] for e in st.model_registry}

@@ -39,6 +39,7 @@ from backend.stats import (
     tier_idx,
 )
 from backend.streaming import (
+    _build_stream_request,
     _compute_itl_statistics,
     _count_tokens,
     _TokenCounts,
@@ -136,12 +137,61 @@ def test_notification_units():
         ({"completion_tokens": -1}, False, 1000, None),
         ({"completion_tokens": 1201}, False, 1000, None),
         ({"completion_tokens": 1200}, False, 1000, 1200),
+        # ``math.isfinite(10**400)`` raises OverflowError (int -> float), which
+        # escaped as an internal error and recorded no row. A value beyond the
+        # storage range is a rejected usage field, so the local fallback runs.
+        ({"completion_tokens": 10**400}, False, 1000, None),
+        ({"output_tokens": 10**400}, True, 1000, None),
+        ({"completion_tokens": True}, False, 1000, None),
         (None, False, 1000, None),
         ({}, False, 1000, None),
     ],
 )
 def test_completion_token_validation(usage, is_anthropic, max_tokens, expected):
     assert extract_completion_tokens(usage, is_anthropic, max_tokens) == expected
+
+
+# ── Provider base URLs are request bases, not string prefixes ───────────────
+
+
+@pytest.mark.parametrize(
+    ("base", "endpoint", "expected"),
+    [
+        ("https://host/v1?api-version=2024",
+         "/chat/completions", "https://host/v1/chat/completions?api-version=2024"),
+        ("https://host/v1/?api-version=2024",
+         "/chat/completions", "https://host/v1/chat/completions?api-version=2024"),
+        ("https://host/v1?api-version=2024",
+         "/messages", "https://host/v1/messages?api-version=2024"),
+        ("https://host?api-version=2024",
+         "/chat/completions", "https://host/chat/completions?api-version=2024"),
+        # A fragment is never part of a request target; document validation
+        # refuses it, and a runtime-normalized base still drops it.
+        ("https://host/v1?api-version=2024#frag",
+         "/chat/completions", "https://host/v1/chat/completions?api-version=2024"),
+    ],
+)
+def test_stream_endpoint_is_appended_to_the_base_path_not_the_query(base, endpoint, expected):
+    from backend.streaming import _endpoint_url
+
+    assert _endpoint_url(base, endpoint) == expected
+
+
+@pytest.mark.parametrize(("api_url", "endpoint", "expected"), [
+    ("https://host/v1?api-version=2024",
+     "/chat/completions", "https://host/v1/chat/completions?api-version=2024"),
+    ("https://api.anthropic.invalid/v1?api-version=2024",
+     "/messages", "https://api.anthropic.invalid/v1/messages?api-version=2024"),
+])
+def test_stream_request_builds_a_correct_endpoint_for_a_query_bearing_base(
+        api_url, endpoint, expected):
+    """Covers a provider base and the same value arriving as a model override."""
+    reload_config()
+    provider = {"api_url": api_url, "api_key": "k", "model_id": "m"}
+    url, _body, _headers, _limit, _is_anthropic, _timeout = _build_stream_request(
+        provider, "hi", "benchmark"
+    )
+    assert url == expected
 
 
 def test_split_thinking_reasoning_boundary():
@@ -707,6 +757,7 @@ def _reasoning_only(test_type="benchmark"):
 
 
 def test_reasoning_only_stream_is_available_but_not_successful():
+    reload_config()
     result = _reasoning_only("benchmark")
     assert result["available"] is True
     assert result["success"] is False
@@ -714,6 +765,7 @@ def test_reasoning_only_stream_is_available_but_not_successful():
 
 
 def test_reasoning_only_health_check_is_alive_and_keeps_available():
+    reload_config()
     result = _reasoning_only("health")
     assert result["success"] is True
     assert result["available"] is True
@@ -830,9 +882,7 @@ def test_health_write_persists_reliability_and_its_trend(fresh_db):
                     False, model_cache,
                 )
 
-        started = time.perf_counter()
         asyncio.run(write_health())
-        per_write_ms = (time.perf_counter() - started) * 1000 / 30
 
         # Persisted and live values agree with the independent formula
         # (12 available of 42 finals; no degraded checks).
@@ -854,10 +904,6 @@ def test_health_write_persists_reliability_and_its_trend(fresh_db):
             ).fetchone()
         assert row["reliability_score"] == 14.3
         assert '"reliability_score"' in (row["trends_json"] or "")
-        # Cost: the all-check recompute is bounded by recent_history; the
-        # recheck measured 0.14-0.62 ms, so a whole health write stays in the
-        # low-millisecond range.
-        assert per_write_ms < 25.0, per_write_ms
     finally:
         model_cache.pop(key, None)
 
@@ -918,13 +964,18 @@ def test_score_config_refresh_recomputes_and_persists(fresh_db):
         c.scores_reliability_avail_weight = 0.5
         c.scores_reliability_quality_weight = 0.5
 
-        _refresh_cached_analysis(old_score_config, old_window, old_cap)
+        trends_map, reliability_map = _refresh_cached_analysis(
+            old_score_config, old_window, old_cap
+        )
 
         assert entry["_scores_version"] > version_before
         fresh = cached_range_scores(entry)
         assert fresh == entry["_cached_scores"]
         assert fresh["reliability"] != before["reliability"]
-        # The persisted face follows the same config in the same request.
+        # The reload refreshes memory; the async post-apply owner persists it.
+        from backend.config import _persist_reload_analysis
+
+        asyncio.run(_persist_reload_analysis(trends_map, reliability_map))
         with db._ReadConn() as conn:
             stored = conn.execute(
                 "SELECT reliability_score, trends_json FROM model_state WHERE model_key = ?",

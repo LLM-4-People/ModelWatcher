@@ -16,6 +16,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts" / "deploy" / "check_config.py"
 CONFIG = ROOT / "config"
@@ -121,3 +124,65 @@ def test_checker_refuses_a_data_dir_that_already_exists(tmp_path):
     assert "must not reuse deployment state" in result.stderr
     assert marker_file.read_bytes() == b"deployment database"
     assert sorted(path.name for path in data.iterdir()) == ["metrics.db"]
+
+
+# ── Round 13: the preflight runs the same URL/hf_id validation as startup ──
+
+
+def _set_path(document: dict, path: tuple, value) -> None:
+    node = document
+    for part in path[:-1]:
+        node = node[part]
+    node[path[-1]] = value
+
+
+F10_CASES = [
+    ("app.yaml", ("app", "site_url"), "javascript:alert(1)", "app.site_url"),
+    ("app.yaml", ("app", "site_url"), "https://example.invalid/", "must not end with '/'"),
+    ("models.yaml", ("providers", 0, "provider_url"), 42, "providers[0].provider_url"),
+    ("models.yaml", ("providers", 0, "provider_url"), "provider.example", "http or https"),
+    ("models.yaml", ("providers", 0, "models_url"), "ftp://api.example.com/models", "http or https"),
+    ("models.yaml", ("providers", 0, "model_info_url"),
+     "https://user:pass@api.example.com/models/{model_id}", "credentials"),
+    ("models.yaml", ("providers", 0, "model_info_url"),
+     "https://api.example.com/models/{model_id}#frag", "fragment"),
+    ("models.yaml", ("providers", 0, "models", 0, "api_url"),
+     "not-a-url", "http or https"),
+    ("models.yaml", ("providers", 0, "models", 0, "hf_id"),
+     "org/extra/repo", "hf_id"),
+]
+
+
+@pytest.mark.parametrize(("document_name", "path", "value", "expected"), F10_CASES)
+def test_checker_refuses_every_new_url_or_type_error(tmp_path, document_name, path, value, expected):
+    documents = _documents(tmp_path)
+    document = yaml.safe_load(documents[document_name].read_text(encoding="utf-8"))
+    _set_path(document, path, value)
+    documents[document_name].write_text(
+        yaml.safe_dump(document, sort_keys=False), encoding="utf-8"
+    )
+
+    result = _run(tmp_path, documents)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "config preflight failed" in result.stderr
+    assert expected in result.stderr, result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_checker_accepts_absolute_api_urls_with_a_query_string(tmp_path):
+    """The grammar allows a query on API/model-info URLs, never a fragment."""
+    documents = _documents(tmp_path)
+    document = yaml.safe_load(documents["models.yaml"].read_text(encoding="utf-8"))
+    provider = document["providers"][0]
+    provider["models_url"] = "https://api.example.com/v1/models?key=value"
+    provider["model_info_url"] = "https://api.example.com/v1/models/{model_id}?key=value"
+    provider["models"][0]["api_url"] = "https://api.example.com/v1?key=value"
+    provider["models"][0]["hf_id"] = "org/Model-Name"
+    documents["models.yaml"].write_text(
+        yaml.safe_dump(document, sort_keys=False), encoding="utf-8"
+    )
+
+    result = _run(tmp_path, documents)
+
+    assert result.returncode == 0, result.stdout + result.stderr

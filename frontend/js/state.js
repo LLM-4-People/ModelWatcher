@@ -103,6 +103,15 @@ export const state = {
   // recalcCounts derives a summary only for a provider the server omitted (it
   // drops a provider with no live models on purpose). See recalcCounts.
   _serverProviderSummaries: new Set(),
+  // The one ordering fact for server answers. Every `/api/metrics` collection
+  // body carries `_snapshot_ts` (the server's build time) and every model-scoped
+  // WS event carries `_ts_epoch` (the same clock). `_serverStamp` keeps the
+  // newest accepted stamp per model and `_serverStampAll` the newest for the
+  // envelope as a whole (its provider summaries). A server-owned field is
+  // accepted only when its stamp is at least the displayed one; see
+  // noteServerEvent and setMetrics.
+  _serverStamp: {},
+  _serverStampAll: null,
   _chartColorsDirty: true,
   _counts: { online: 0, degraded: 0, error: 0, testing: 0 },
   fetchedProviders: new Set(),
@@ -245,11 +254,32 @@ export function reconcileArchivedSummaries(models) {
 // like the socket event does, so the archived card and its provider header are
 // truthful before (and even if) the metrics refresh lands. Only a changed flag
 // is projected: an unchanged registry must not rewrite live metrics.
-export function adoptRegistryArchives() {
+//
+// `source` is the provenance of the registry copy, not a fact about the data.
+// 'live' is an answer fetched for this page (the manual-archive path above).
+// 'cache' is the Phase-1 IndexedDB first paint, which can resolve after a
+// socket-driven HTTP refresh already installed a stamped `/api/metrics` body.
+// For a model carrying a displayed server stamp, that body owns the archive
+// pair: the cached copy is older by construction, so it defers to the stamped
+// answer instead of projecting its own flag onto either owner.
+export function adoptRegistryArchives({ source = 'live' } = {}) {
   const projection = {};
   for (const m of state.models) {
     const live = state.metrics[m.id];
-    if (!live || !!m.archived === !!live.archived) continue;
+    if (!live) continue;
+    if (source === 'cache' && state._serverStamp[m.id] != null) {
+      if (live.archived) {
+        m.archived = true;
+        // A source-less `true` keeps the source the page already knows, exactly
+        // like applyArchivedProjection.
+        if (live.archived_by) m.archived_by = live.archived_by;
+      } else {
+        delete m.archived;
+        delete m.archived_by;
+      }
+      continue;
+    }
+    if (!!m.archived === !!live.archived) continue;
     projection[m.id] = m.archived ? (m.archived_by ?? true) : false;
   }
   if (!Object.keys(projection).length) return [];
@@ -326,11 +356,13 @@ export function applyArchivedProjection(models) {
 // (`backend/stats.py::build_summary_response`), so every server-owned key is
 // replaced by the incoming entry — and a server-owned key the entry omits is
 // cleared, because the server omits a nullable field when it is empty.
-// `_EPHEMERAL` (utils.js) is the other side and is carried across: retry
-// markers, testing flags, the probe/audit slots and the success slot are client
-// mirrors the poll never ships, so a poll cannot prove they ended (it is not
-// ordered against the socket: a snapshot built before a retry began can arrive
-// after it). Locally derived keys (`archived`/`archived_by`, `card_buckets`) are
+// `_EPHEMERAL` (utils.js) is the other side and is carried across for the keys
+// the poll never ships (retry markers, probe/audit slots, the success slot), so
+// their absence from a body is not evidence they ended. `testing`/
+// `testing_type` are the exception: an accepted envelope ships the pair and is
+// authoritative for it. A poll built before a live event that carried any of
+// these is rejected whole by the server-time watermark below.
+// Locally derived keys (`archived`/`archived_by`, `card_buckets`) are
 // projected below/above and never cleared here.
 //
 // These five are the keys the server ships only when non-None, so an additive
@@ -340,21 +372,41 @@ const _SERVER_OMITTED_KEYS = [
   'health_error', 'degraded_source', 'degraded_since', 'tps_degraded_since', 'ttft_degraded_since',
 ];
 
-// An entry's measurements come from one server generation. `last_benchmark_epoch`,
-// `health_ts_epoch`, and `last_success_epoch` are the timestamps of the newest
-// benchmark/health/success this entry describes; the newest of them is the
-// snapshot's identity for ordering two copies of the same model. A poll that
-// started before a WS result can arrive after it, so `setMetrics` must not let
-// the older generation overwrite the newer one field-by-field.
-function _entryFreshness(entry) {
-  let newest = null;
-  for (const key of ['last_benchmark_epoch', 'health_ts_epoch', 'last_success_epoch']) {
-    const value = entry?.[key];
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      newest = newest == null ? value : Math.max(newest, value);
-    }
+// ── One ordering fact for every server answer ───────────────────────────────
+// A `/api/metrics` collection body is a snapshot, and a model-scoped WS event is
+// a newer observation of the same server. Both now carry the server's own clock
+// (`_snapshot_ts` on the envelope, `_ts_epoch` on the event). Ordering copies by
+// their measurement timestamps was a guess: it could not see a test start, an
+// audit, or a first result with no epochs at all, and it never covered the
+// provider summaries merged beside the entries. `noteServerEvent` is the one
+// acceptance rule for a live event; the client never invents a stamp from its
+// own clock, so browser/server skew cannot enter the comparison.
+function _isStamp(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+// Accept a live event at server time `ts` for `model` (or for the envelope as a
+// whole when `model` is null) and advance the watermark. Returns false when the
+// event is older than what the page already shows, in which case nothing moves.
+export function noteServerEvent(model, ts) {
+  if (!_isStamp(ts)) return true; // an unstamped legacy event has no ordering
+  if (model) {
+    const stamp = state._serverStamp[model];
+    if (stamp != null && ts < stamp) return false;
+    state._serverStamp[model] = Math.max(stamp ?? ts, ts);
+  } else if (state._serverStampAll != null && ts < state._serverStampAll) {
+    return false;
   }
-  return newest;
+  state._serverStampAll = Math.max(state._serverStampAll ?? ts, ts);
+  return true;
+}
+
+// The envelope's build stamp is a transport fact, not a model. Read and remove
+// it in one place so no consumer can install it as an entry.
+function _takeEnvelopeStamp(metrics) {
+  const ts = metrics._snapshot_ts;
+  delete metrics._snapshot_ts;
+  return _isStamp(ts) ? ts : null;
 }
 
 // `scope` is a property of the REQUEST, never of the payload: 'full' when the
@@ -367,43 +419,79 @@ function _entryFreshness(entry) {
 // inflated `total`).
 export function setMetrics(metrics, scope = 'full') {
   if (!metrics) return;
+  const snapshotTs = _takeEnvelopeStamp(metrics);
   const ps = metrics.providers;
   if (ps) {
     delete metrics.providers;
-    Object.assign(state.providerSummaries, ps);
-    // The payload carries the server's own per-provider counts. They outrank a
-    // registry-derived recompute: the cached registry the page is still showing
-    // may be older than the poll that just answered, and a retired model would
-    // then inflate `total` against the server's own number. A partial answer can
-    // only add ownership; it may never withdraw a provider it did not cover.
-    const names = Object.keys(ps);
-    if (scope === 'partial') {
-      for (const name of names) state._serverProviderSummaries.add(name);
-    } else {
-      state._serverProviderSummaries = new Set(names);
+    // The summaries are one envelope-wide fact and were merged before entries
+    // were ever ordered, so a late older poll restored the previous counts,
+    // total, scores and trends behind newer cards. Under the watermark the
+    // whole section is accepted or dropped with its build. A body with no build
+    // stamp (a first paint from IndexedDB) cannot order itself at all: once a
+    // stamped answer has been displayed, the summary it carried outranks the
+    // cached copy, so the cached section is dropped rather than replacing it.
+    const summaryStale = state._serverStampAll != null
+      && (snapshotTs == null || snapshotTs < state._serverStampAll);
+    if (!summaryStale) {
+      Object.assign(state.providerSummaries, ps);
+      // The payload carries the server's own per-provider counts. They outrank a
+      // registry-derived recompute: the cached registry the page is still showing
+      // may be older than the poll that just answered, and a retired model would
+      // then inflate `total` against the server's own number. A partial answer can
+      // only add ownership; it may never withdraw a provider it did not cover.
+      const names = Object.keys(ps);
+      if (scope === 'partial') {
+        for (const name of names) state._serverProviderSummaries.add(name);
+      } else {
+        state._serverProviderSummaries = new Set(names);
+      }
+      if (snapshotTs != null) {
+        state._serverStampAll = Math.max(state._serverStampAll ?? snapshotTs, snapshotTs);
+      }
     }
   }
   // Keys whose incoming snapshot is older than what is already displayed. Their
   // measurements stay untouched; only the server-owned archive flag may be
   // applied (and only in the archive direction, so an older copy cannot erase an
-  // archive the newer generation already reported).
+  // archive the newer generation already reported). A body with no build stamp
+  // belongs here for every model that already carries one: it is a cached first
+  // paint, so it cannot be newer than the stamped answer the page is showing.
+  // It may still fill a model that has no displayed stamp (a first load), and it
+  // may never clear an archive.
   const stale = new Set();
+  const unstampedStale = new Set();
   if (state.metrics && state.metrics !== metrics) {
     for (const k of Object.keys(metrics)) {
       const prev = state.metrics[k];
       const incoming = metrics[k];
-      if (prev && incoming) {
-        const prevStamp = _entryFreshness(prev);
-        const incomingStamp = _entryFreshness(incoming);
-        if (prevStamp != null && incomingStamp != null && incomingStamp < prevStamp) {
+      const stamp = state._serverStamp[k];
+      if (snapshotTs != null) {
+        if (stamp != null && snapshotTs < stamp) {
           stale.add(k);
           continue;
         }
+      } else if (stamp != null) {
+        // Everything about this entry is already newer than the body: not only
+        // the measurements but the archive pair too, so the whole key is left
+        // alone instead of entering the add-only stale projection below.
+        unstampedStale.add(k);
+        continue;
+      }
+      if (prev && incoming) {
         for (const s of _SERVER_OMITTED_KEYS) {
           if (incoming[s] === undefined) delete prev[s];
         }
         for (const e of _EPHEMERAL) {
           if (prev[e] !== undefined && incoming[e] === undefined) incoming[e] = prev[e];
+        }
+        // `testing`/`testing_type` are one fact. The poll ships `testing` on
+        // every entry and `testing_type` only while a test runs, so the blind
+        // carry above left `testing:false` beside a stale `"benchmark"` burst.
+        // An accepted envelope is authoritative for the pair.
+        if (incoming.testing !== undefined) {
+          incoming.testing_type = incoming.testing
+            ? (incoming.testing_type ?? prev.testing_type ?? null)
+            : null;
         }
         if (incoming.last_audit_result !== undefined) {
           incoming.last_audit_result = carryFullAuditResult(prev.last_audit_result, incoming.last_audit_result);
@@ -417,18 +505,29 @@ export function setMetrics(metrics, scope = 'full') {
       }
     }
     for (const k of Object.keys(metrics)) {
-      if (stale.has(k)) continue;
+      if (stale.has(k) || unstampedStale.has(k)) continue;
       if (state.metrics[k]) Object.assign(state.metrics[k], metrics[k]);
       else state.metrics[k] = metrics[k];
+      if (snapshotTs != null) {
+        state._serverStamp[k] = Math.max(state._serverStamp[k] ?? snapshotTs, snapshotTs);
+      }
     }
   } else {
     state.metrics = metrics;
+    if (snapshotTs != null) {
+      for (const k of Object.keys(metrics)) {
+        state._serverStamp[k] = Math.max(state._serverStamp[k] ?? snapshotTs, snapshotTs);
+      }
+    }
   }
   // archived/archived_by are server-owned: the API omits them for a live model,
   // so the projection both applies and clears them on both owners. A stale
-  // snapshot may still add an archive (never miss one) but may not clear it.
+  // snapshot may still add an archive (never miss one) but may not clear it; a
+  // body with no build stamp cannot order itself against the displayed entry, so
+  // it leaves that entry's archive pair exactly as the stamped answer set it.
   const archived = {};
   for (const k of Object.keys(metrics)) {
+    if (unstampedStale.has(k)) continue;
     if (stale.has(k)) {
       if (metrics[k].archived) archived[k] = metrics[k].archived_by ?? true;
       continue;
@@ -463,6 +562,11 @@ export function recalcCounts() {
   const known = new Set(state.models.map(e => e.id));
   for (const k of Object.keys(state.metrics)) {
     if (!known.has(k)) delete state.metrics[k];
+  }
+  // The ordering watermark follows the same membership: a key the registry no
+  // longer has must not leave a stamp behind for a later model of that name.
+  for (const k of Object.keys(state._serverStamp)) {
+    if (!known.has(k)) delete state._serverStamp[k];
   }
   state._counts = countByStatus(state.models, state.metrics);
   for (const provider of Object.keys(state.providerSummaries)) {
