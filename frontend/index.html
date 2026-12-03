@@ -581,15 +581,15 @@
     .modal-header-badges .badge-chip { margin-top: 0; }
   }
   @keyframes cal-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
-  .cal-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .cal-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; flex: 0 0 auto; }
   .cal-month { font-size: 12px; font-weight: 600; color: var(--color-text-primary); }
   .cal-nav { width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; border-radius: 6px; border: none; background: transparent; color: var(--color-text-muted); font-size: 18px; cursor: pointer; line-height: 1; }
   .cal-nav:hover { background: var(--color-overlay); color: var(--color-text-primary); }
-  .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; text-align: center; }
+  .cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; text-align: center; overflow-y: auto; min-height: 0; }
   .cal-row { display: contents; }
   .cal-blank { display: block; }
   .cal-dow { font-size: 10px; color: var(--color-text-faint); padding: 2px 0; font-weight: 500; }
-  .cal-day { position: relative; width: 30px; height: 30px; border: none; border-radius: 8px; background: transparent; color: var(--color-text-primary); font-size: 12px; cursor: pointer; display: flex; align-items: center; justify-content: center; margin: 0 auto; font-family: inherit; }
+  .cal-day { position: relative; width: 30px; height: 30px; max-width: 100%; border: none; border-radius: 8px; background: transparent; color: var(--color-text-primary); font-size: 12px; cursor: pointer; display: flex; align-items: center; justify-content: center; margin: 0 auto; font-family: inherit; }
   .cal-day:hover { background: var(--color-overlay); }
   .cal-day.cal-today { font-weight: 700; color: var(--color-tier-accent); }
   .cal-day.cal-empty[disabled] { color: var(--color-text-faint); opacity: .35; cursor: default; pointer-events: none; }
@@ -607,12 +607,17 @@
   @media (max-width: 639px) {
     @keyframes cal-in-mobile { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
   }
-  .date-range-popover { z-index: 80; background: var(--color-panel-bg); border: 1px solid var(--color-border-default); border-radius: 12px; padding: 12px; width: var(--date-popover-w); box-shadow: 0 16px 48px var(--color-panel-shadow); animation: cal-in .15s ease-out; }
-  .drp-status { font-size: 11px; color: var(--color-text-muted); text-align: center; margin-bottom: 8px; min-height: 16px; }
+  /* Layout only: the height cap is computed from the measured panel and the
+     viewport in _applyDatePopoverMode, so a static max-height here would be a
+     second, wrong owner. The column lets the grid scroll while the month
+     header and the action row keep their full height. */
+  .date-range-popover { z-index: 80; background: var(--color-panel-bg); border: 1px solid var(--color-border-default); border-radius: 12px; padding: 12px; width: var(--date-popover-w); box-shadow: 0 16px 48px var(--color-panel-shadow); animation: cal-in .15s ease-out; display: flex; flex-direction: column; overflow: hidden; }
+  .drp-content { display: flex; flex-direction: column; min-height: 0; }
+  .drp-status { font-size: 11px; color: var(--color-text-muted); text-align: center; margin-bottom: 8px; min-height: 16px; flex: 0 0 auto; }
   .drp-status-complete { color: var(--color-text-primary); }
-  .drp-actions { display: flex; gap: 6px; justify-content: flex-end; }
+  .drp-actions { display: flex; gap: 6px; justify-content: flex-end; flex: 0 0 auto; }
   @media (max-width: 639px) {
-    .date-range-popover { width: 100%; border-radius: 16px 16px 0 0; padding: 16px; animation: cal-in-mobile .2s ease-out; }
+    .date-range-popover { width: 100%; border-radius: 16px 16px 0 0; padding: 16px; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); animation: cal-in-mobile .2s ease-out; }
   }
   /* Declared after both base animation rules so equal specificity resolves in
      favour of the reduce override. The early reduced-motion block cannot win

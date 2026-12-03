@@ -197,6 +197,13 @@ def is_canonical_asset_path(path: str) -> bool:
     return all(seg and seg not in (".", "..") for seg in path.split("/")[1:])
 
 
+# Extensions whose media type the app owns instead of the host's mime database.
+# The container image ships no /etc/mime.types and the stdlib has no .woff2
+# entry, so the self-hosted Inter font was served application/octet-stream.
+# One map beside the file response; the global mimetypes table is never mutated.
+_STATIC_MEDIA_TYPES = {".woff2": "font/woff2"}
+
+
 class ConditionalStaticFiles(StaticFiles):
     """``StaticFiles`` whose conditional GET uses the shared ``etag_matches``.
 
@@ -239,7 +246,9 @@ class ConditionalStaticFiles(StaticFiles):
 
     def file_response(self, full_path, stat_result, scope, status_code: int = 200) -> Response:
         request_headers = Headers(scope=scope)
-        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result)
+        media_type = _STATIC_MEDIA_TYPES.get(os.path.splitext(str(full_path))[1].lower())
+        response = FileResponse(full_path, status_code=status_code,
+                                stat_result=stat_result, media_type=media_type)
         # A file representation is negotiated by the compression middleware, so
         # the selector belongs on the 200 and on the 304 that replaces it: a 304
         # must carry the Vary its 200 would have (RFC 9110 §15.4.5), and

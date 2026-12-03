@@ -139,6 +139,7 @@ def restore_shared_state():
     memoised bodies whose warm copy some tests consume. ``model_cache`` entry
     content (scores/card buckets) is covered by the entry restore below.
     """
+    from backend import models as models_mod
     from backend import state as st
 
     db = sys.modules.get("backend.db")
@@ -150,6 +151,8 @@ def restore_shared_state():
     saved_cache = {key: dict(entry) for key, entry in cache_obj.items()}
     registry_obj = st.model_registry
     saved_registry = [dict(entry) for entry in registry_obj]
+    index_obj = models_mod._registry_by_id
+    saved_index = {key: dict(entry) for key, entry in index_obj.items()}
     archived_obj = st._archived_model_keys
     saved_archived = dict(archived_obj)
     running = {name: (getattr(st, name), set(getattr(st, name))) for name in _RUNNING_SETS}
@@ -193,6 +196,17 @@ def restore_shared_state():
     registry_obj.clear()
     registry_obj.extend(dict(entry) for entry in saved_registry)
     st.model_registry = registry_obj
+
+    # ``models._registry_by_id`` is the index derived from the registry, and
+    # the provider lookup plus the declared-metadata authority read it, so
+    # restoring the list alone left a test's fake key resolvable for every
+    # later test. Restore the same dict object in place. It is snapshotted and
+    # replayed faithfully rather than rebuilt from the list: the index is its
+    # own state, and a rebuild would paper over a divergence instead of
+    # restoring what the test found.
+    index_obj.clear()
+    index_obj.update({key: dict(entry) for key, entry in saved_index.items()})
+    models_mod._registry_by_id = index_obj
 
     archived_obj.clear()
     archived_obj.update(saved_archived)

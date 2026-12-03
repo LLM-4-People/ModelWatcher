@@ -53,6 +53,10 @@ case " $* " in
       fi
       previous=$argument
     done
+    # Deterministic signal window: a test waits for this marker before sending
+    # SIGTERM while the preflight is parked, so it never races the run.
+    [ -n "${FAKE_CONFIG_CHECK_STARTED:-}" ] && : > "$FAKE_CONFIG_CHECK_STARTED"
+    [ -n "${FAKE_CONFIG_CHECK_SLEEP:-}" ] && sleep "$FAKE_CONFIG_CHECK_SLEEP"
     case "${FAKE_CONFIG_CHECK:-ok}" in
       ok) exit 0 ;;
       invalid)
@@ -87,6 +91,14 @@ case " $* " in
   *" tag "*) [ "${FAKE_DOCKER_FAIL_TAG:-0}" = 1 ] && exit 1; exit 0 ;;
   *" stop "*) [ "${FAKE_DOCKER_FAIL_STOP:-0}" = 1 ] && exit 1; exit 0 ;;
   *" up "*)
+    # The digest-pinned rollback passes its one-run override as `-f`; park there
+    # when a test asks, so a signal lands while that mode-600 file exists.
+    case " $* " in
+      *.rollback.compose.*)
+        [ -n "${FAKE_ROLLBACK_UP_STARTED:-}" ] && : > "$FAKE_ROLLBACK_UP_STARTED"
+        [ -n "${FAKE_ROLLBACK_UP_SLEEP:-}" ] && sleep "$FAKE_ROLLBACK_UP_SLEEP"
+        ;;
+    esac
     n="$(cat "${FAKE_UP_COUNT:-/dev/null}" 2>/dev/null || echo 0)"; n=$((n + 1))
     printf '%s\n' "$n" > "${FAKE_UP_COUNT:-/dev/null}"
     [ "$n" -le "${FAKE_UP_FAIL_TIMES:-0}" ] && exit 1
@@ -389,12 +401,13 @@ def run_update(world, **overrides):
     )
 
 
-def popen_update(world, **overrides):
+def popen_update(world, *, new_session: bool = False, **overrides):
     merged = env(world, **overrides)
     Path(merged["FAKE_UP_COUNT"]).unlink(missing_ok=True)
     return subprocess.Popen(
         ["bash", str(UPDATE)], env=merged, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=new_session,
     )
 
 

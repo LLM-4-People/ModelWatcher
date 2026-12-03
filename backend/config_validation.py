@@ -1405,6 +1405,15 @@ def _validate_color_metric(metric: str, color_thresholds: dict, tier_count: int)
         raise ValueError(f"app.yaml: color_thresholds.{metric}.thresholds must have {tier_count} values")
     for idx, threshold in enumerate(thresholds):
         _validate_number(f"color_thresholds.{metric}.thresholds[{idx}]", threshold)
+        # No metric this map classifies can be negative: a negative TTFT
+        # boundary renders as a `<--ms` tier chip (format.js prints a bare
+        # placeholder for a negative latency), and a negative TPS/uptime
+        # boundary is a claim no observation can fall below. Zero stays legal as
+        # the shipped catch-all sentinel.
+        if threshold < 0:
+            raise ValueError(
+                f"app.yaml: color_thresholds.{metric}.thresholds[{idx}] must be non-negative"
+            )
     # The last entry is the catch-all sentinel (``tier_idx`` falls through to
     # the worst tier after it), so only the graded boundaries must be ordered.
     # A higher-is-better metric descends from best to worst; a lower-is-better

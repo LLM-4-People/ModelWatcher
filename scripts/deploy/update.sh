@@ -20,7 +20,11 @@
 # (scripts/deploy/check_config.py) after building or pulling and before the
 # stop, so a release the new image would refuse at startup cannot take the
 # service down. A refused preflight leaves the container and marker untouched,
-# records nothing, and exits 1.
+# records nothing, and exits 1; when the pull moved a tag reference, the tag is
+# put back on the running image so a later manual `up` cannot start the
+# refused candidate. The rollback target is preflighted the same way before it
+# is retagged or recreated, so an unbootable previous image is refused while
+# the failure is already being reported instead of after another doomed start.
 #
 # Image mode also records a failed target beside the marker
 # (`.git/modelwatcher-update.deployed.failed`, the marker path plus `.failed`)
@@ -38,6 +42,37 @@
 # concurrent tick, or a failed-target backoff); 1 = refused/failed (the previous
 # image is restored where possible); 2 = usage/configuration error.
 set -euo pipefail
+
+# Every temporary file this script creates is registered here as soon as mktemp
+# creates it, so one EXIT trap removes it on every path. SIGINT/SIGTERM clean the
+# same registry and then exit with the conventional 128+signal status instead of
+# resuming the tick: a signal during the config preflight (a `docker compose run`
+# that can take seconds) used to leave its mode-600 override in .git forever.
+# SIGKILL cannot be trapped and can still leave a file behind.
+temp_files=()
+
+register_temp_file() {
+  temp_files+=("$1")
+}
+
+cleanup_temp_files() {
+  local path
+  if [ "${#temp_files[@]}" -gt 0 ]; then
+    for path in "${temp_files[@]}"; do
+      rm -f -- "$path" 2>/dev/null || true
+    done
+  fi
+  temp_files=()
+}
+
+signal_exit() {
+  cleanup_temp_files
+  exit "$1"
+}
+
+trap cleanup_temp_files EXIT
+trap 'signal_exit 130' INT
+trap 'signal_exit 143' TERM
 
 MW_DEPLOY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=url_scrub.sh
@@ -368,9 +403,11 @@ service_image() {
 # inside its own container, opens no database, and imports no app entry point.
 # A failure is a refusal, not a failed target: nothing is recorded, the running
 # service and the marker are untouched, and the next tick retries as soon as the
-# document is fixed.
+# document is fixed. The optional stage ("deploy" by default, or "rollback")
+# selects the two messages that describe what the refusal protected; the check
+# itself is identical.
 config_preflight() {
-  local image=$1 checker override="" output reason
+  local image=$1 stage=${2:-deploy} checker override="" output reason note
   local -a check
   checker="$MW_REPO/scripts/deploy/check_config.py"
   if [ ! -f "$checker" ]; then
@@ -382,8 +419,8 @@ config_preflight() {
       log "ERROR: cannot create a compose override for the config preflight" >&2
       return 1
     }
+    register_temp_file "$override"
     if ! printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$image" >"$override"; then
-      rm -f "$override" || true
       log "ERROR: cannot write the config preflight compose override" >&2
       return 1
     fi
@@ -397,7 +434,13 @@ config_preflight() {
     -e MW_DISABLE_TESTS=1
     -v "$checker:/opt/modelwatcher-config-check.py:ro"
     "$MW_SERVICE" /opt/modelwatcher-config-check.py)
-  log "validating the deployed config with $image before stopping $MW_SERVICE"
+  if [ "$stage" = "rollback" ]; then
+    log "validating the deployed config with $image before restoring $MW_SERVICE"
+    note="the rollback was not attempted and the marker is unchanged"
+  else
+    log "validating the deployed config with $image before stopping $MW_SERVICE"
+    note="$MW_SERVICE was not stopped and the marker is unchanged"
+  fi
   if [ "$MW_DRY_RUN" = "1" ]; then
     run "${check[@]}"
     return 0
@@ -405,11 +448,9 @@ config_preflight() {
   if ! output="$("${check[@]}" 2>&1)"; then
     reason="$(printf '%s\n' "$output" | awk 'NF { line = $0 } END { print line }' \
       | tr -d '\r' | cut -c1-"$MW_CONFIG_CHECK_REASON_MAX")"
-    rm -f "$override" || log "WARNING: could not remove the config preflight override $override" >&2
-    log "ERROR: config preflight failed for $image: ${reason:-the checker produced no reason}; $MW_SERVICE was not stopped and the marker is unchanged" >&2
+    log "ERROR: config preflight failed for $image: ${reason:-the checker produced no reason}; $note" >&2
     return 1
   fi
-  rm -f "$override" || log "WARNING: could not remove the config preflight override $override" >&2
   return 0
 }
 
@@ -552,6 +593,7 @@ write_rollback_record() {
     log "ERROR: cannot create a temporary rollback record beside $MW_ROLLBACK_FILE" >&2
     return 1
   }
+  register_temp_file "$tmp"
   if ! {
     {
       printf 'previous_image_id=%s\n' "$rollback_image_id"
@@ -561,7 +603,6 @@ write_rollback_record() {
       printf 'previously_deployed=%s\n' "${rollback_marker:-none}"
     } >"$tmp" && mv -f "$tmp" "$MW_ROLLBACK_FILE"
   }; then
-    rm -f "$tmp" || true
     log "ERROR: could not write the rollback record $MW_ROLLBACK_FILE" >&2
     return 1
   fi
@@ -571,6 +612,13 @@ restore_image_rollback() {
   local rollback_tag override="" restored=0
   if [ -z "$rollback_image_id" ]; then
     log "no previous running image for $MW_SERVICE; cannot restore it" >&2
+    return 1
+  fi
+  # The restore target runs the same compose service and the same mounted
+  # config as the candidate, so it must pass the same check. Refuse it here,
+  # before the retag or recreate: an image the current documents cannot load
+  # would otherwise replace a failed start with a second failed start.
+  if ! config_preflight "$rollback_image_id" rollback; then
     return 1
   fi
   rollback_tag="${MW_PROJECT}-${MW_SERVICE}:rollback"
@@ -586,8 +634,8 @@ restore_image_rollback() {
         log "ERROR: cannot create a compose override for the rollback" >&2
         return 1
       }
+      register_temp_file "$override"
       if ! printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$rollback_tag" >"$override"; then
-        rm -f "$override" || true
         log "ERROR: cannot write the rollback compose override" >&2
         return 1
       fi
@@ -595,7 +643,6 @@ restore_image_rollback() {
       if run "${compose[@]}" -f "$override" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
         restored=1
       fi
-      rm -f "$override" || log "WARNING: could not remove the rollback compose override $override" >&2
       ;;
     *)
       if ! run docker image tag "$rollback_image_id" "$pull_name"; then
@@ -616,6 +663,30 @@ restore_image_rollback() {
     log "ERROR: the restored $MW_SERVICE container is not healthy at $health_origin" >&2
     return 1
   fi
+  return 0
+}
+
+# The pull moves a tag reference to the candidate before the preflight runs, so
+# a refused candidate would otherwise stay reachable through that tag: a later
+# manual `docker compose up` would start the release this tick refused. Put the
+# tag back on the image that was running when the tick started. A digest-pinned
+# reference cannot be retagged, and the original reference still names the image
+# the operator chose, so there is nothing to restore there.
+restore_refused_compose_tag() {
+  case "$pull_name" in
+    *@*)
+      log "the compose reference $pull_name is digest-pinned; no tag to restore after the refused preflight"
+      return 0 ;;
+  esac
+  if [ -z "$rollback_image_id" ] || ! is_image_id "$rollback_image_id"; then
+    log "no captured previous image is available to restore $pull_name after the refused preflight"
+    return 0
+  fi
+  if ! run docker image tag "$rollback_image_id" "$pull_name"; then
+    log "ERROR: could not restore the compose tag $pull_name to $rollback_image_id after the refused preflight" >&2
+    return 1
+  fi
+  log "restored the compose tag $pull_name to $rollback_image_id after the refused preflight"
   return 0
 }
 
@@ -657,8 +728,8 @@ write_marker() {
     log "ERROR: cannot create a temporary marker beside $MW_STATE_FILE" >&2
     exit 1
   }
+  register_temp_file "$tmp"
   if ! { printf '%s\n' "$value" >"$tmp" && mv -f "$tmp" "$MW_STATE_FILE"; }; then
-    rm -f "$tmp"
     log "ERROR: could not write the deploy marker $MW_STATE_FILE" >&2
     exit 1
   fi
@@ -709,6 +780,7 @@ write_failure_record() {
     log "ERROR: cannot create a temporary failure record beside $MW_FAILED_FILE" >&2
     return 1
   }
+  register_temp_file "$tmp"
   if ! {
     {
       printf 'target_digest=%s\n' "$target"
@@ -717,7 +789,6 @@ write_failure_record() {
       printf 'last_error=%s\n' "$error"
     } >"$tmp" && mv -f "$tmp" "$MW_FAILED_FILE"
   }; then
-    rm -f "$tmp" || true
     log "ERROR: could not write the failure record $MW_FAILED_FILE" >&2
     return 1
   fi
@@ -830,6 +901,9 @@ if [ "$image_mode" = "1" ]; then
       *) die "image mode resolved '$pull_name' to '$identity' for service '$MW_SERVICE' in $MW_COMPOSE_FILE, not a registry digest; use an 'image: registry/repo:tag' reference, or --mode build for a local build." ;;
     esac
     deployed_rev="$(cat "$MW_STATE_FILE" 2>/dev/null || true)"
+    # The marker holds the registry digest (`repo@sha256:...`). A legacy bare
+    # image id (`sha256:...`) never matches that shape, so it falls through and
+    # is replaced after the deploy instead of short-circuiting as deployed.
     if [ "$deployed_rev" = "$identity" ] && [ "$MW_FORCE" != "1" ]; then
       if service_running; then
         # A record is only useful while a release is pending; a kill between the
@@ -854,7 +928,13 @@ if [ "$image_mode" = "1" ]; then
     # The candidate is pulled; validate the deployment's mounted config with its
     # loader before the rollback record or any stop, so a release the new image
     # would refuse at startup cannot take the running service down.
-    config_preflight "$identity" || exit 1
+    if ! config_preflight "$identity"; then
+      # The pull already moved a tag reference to the refused candidate; put it
+      # back before exiting so a later manual `docker compose up` cannot start
+      # it. This never stops, recreates, or rewrites the marker.
+      restore_refused_compose_tag || true
+      exit 1
+    fi
   fi
   if [ -n "$rollback_image_id" ]; then
     log "rollback target: ${rollback_digest:-$rollback_image_id} (image $rollback_image_id, revision ${rollback_revision:-unknown})"

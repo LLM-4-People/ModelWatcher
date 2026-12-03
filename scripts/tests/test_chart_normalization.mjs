@@ -284,6 +284,44 @@ test('formatTooltipItem: valid transformed bucket still formats', () => {
   assert.equal(formatTooltipItem(ttftCtx), 'TTFT: 800ms (Min\u2013max: 700ms\u2013900ms)');
 });
 
+// Regression: the tooltip mean and band went through fmtMsCompactPlain, the
+// two-decimal axis cap. A 4996 ms point is coloured from 4996 (OK) but read
+// "5.00s" (the 5000 ms Bad string), and 999.96 read "1000ms" below the unit
+// boundary. A tooltip is a measurement surface; the axis keeps its own cap.
+test('tooltip and aria print the latency family at the measured resolution', () => {
+  const ttftCtx = (bucket) => ({
+    dataset: { label: 'TTFT', _metricKey: 'ttft', _bucketKey: 'ttft' },
+    dataIndex: 0,
+    chart: { _buckets: [bucket], _bucketed: false },
+  });
+
+  const [slow] = _transformModalBuckets([{
+    ts: 1000,
+    count: 1,
+    ttft_ms: { avg: 4996, band_low: 4800, band_high: 5100 },
+  }]);
+  assert.equal(
+    formatTooltipItem(ttftCtx(slow)),
+    'TTFT: 4.996s (Min\u2013max: 4.80s\u20135.10s)',
+  );
+
+  // The canvas name reuses fmtTTFT's number and unit, so it already round-trips
+  // 4996; this pins that the tooltip change did not touch the aria path.
+  const aria = chartAriaLabel([slow], 'speed', true);
+  assert.ok(aria.includes('TTFT median 4.996 s'), aria);
+
+  const [boundary] = _transformModalBuckets([{
+    ts: 1000,
+    count: 1,
+    ttft_ms: { avg: 999.96 },
+  }]);
+  assert.equal(formatTooltipItem(ttftCtx(boundary)), 'TTFT: 999.9ms');
+
+  // The axis is a scale mark, not a measurement: its two-decimal cap is the
+  // documented contract and must stay unchanged.
+  assert.equal(fmtMsCompactPlain(4094.9, 1), '4.09s');
+});
+
 test('_calculateBuckets: corrupt cache is replaced, width change recomputes', () => {
   const KEY = 'mw_buckets2_modal';
   localStorage.clear();

@@ -7,6 +7,8 @@ import { esc, isMobileViewport, watchBreakpoint, popoverPlacement, _localDateISO
 let _popover = null;
 let _trigger = null;
 let _watchUnwatch = null;
+let _resizeHandler = null;
+let _applyFrame = null;
 let _outsideClickHandler = null;
 // The modal panel this popover was opened from, plus the attributes it already
 // carried. The popover is its own aria-modal dialog rendered on <body>, so the
@@ -53,6 +55,7 @@ export function closeDatePicker({ restoreFocus = true } = {}) {
   const trigger = _trigger;
   const wasOpen = !!_popover;
   if (_watchUnwatch) { _watchUnwatch(); _watchUnwatch = null; }
+  _unwatchViewport();
   if (_popover) { _popover.remove(); _popover = null; }
   if (_outsideClickHandler) { document.removeEventListener('click', _outsideClickHandler); _outsideClickHandler = null; }
   document.removeEventListener('keydown', _datePickerEscHandler, true);
@@ -178,7 +181,16 @@ export const _DATE_POPOVER_W = _popoverWidth();
 const _DATE_POPOVER_PAD = 8;
 
 export function _datePopoverPlacement(anchorRect, viewport, mobile, popHeight = 0) {
-  if (mobile) return { mode: 'sheet', cssText: 'position:fixed;bottom:0;left:0;right:0;' };
+  if (mobile) {
+    // The sheet's bottom edge is the viewport's, so its only bound is the top
+    // margin: a short landscape phone must scroll its grid, not lose the month
+    // header above the screen. The height is measured and capped by the applier.
+    return {
+      mode: 'sheet',
+      cssText: 'position:fixed;bottom:0;left:0;right:0;',
+      maxHeight: Math.max(0, viewport.height - _DATE_POPOVER_PAD),
+    };
+  }
   const w = viewport.width;
   const rect = anchorRect || { top: 0, left: 0, width: 0, height: 0, bottom: 0 };
   const popW = Math.min(_DATE_POPOVER_W, Math.max(0, w - _DATE_POPOVER_PAD * 2));
@@ -191,11 +203,20 @@ export function _datePopoverPlacement(anchorRect, viewport, mobile, popHeight = 
   let left = rect.left + rect.width / 2 - popW / 2;
   if (left + popW > w - _DATE_POPOVER_PAD) left = w - popW - _DATE_POPOVER_PAD;
   if (left < _DATE_POPOVER_PAD) left = _DATE_POPOVER_PAD;
-  return { mode: 'popover', top: Math.round(top), left: Math.round(left), width: popW };
+  return {
+    mode: 'popover', top: Math.round(top), left: Math.round(left), width: popW,
+    maxHeight: Math.round(placed.maxHeight),
+  };
 }
 
-// Presentation is re-applied on open and every breakpoint crossing: leaving the
-// sheet's inline bottom/left/right after a crossing kept a bottom-left sheet.
+// Presentation is re-applied on open, every breakpoint crossing, and every
+// viewport resize: leaving the sheet's inline bottom/left/right after a crossing
+// kept a bottom-left sheet, and a compact rotation keeps the compact mode while
+// changing the room entirely (a sheet that fitted in portrait loses its header
+// in landscape). This is also the one owner of the height cap: the placement
+// rule says how much room remains, and the panel is capped only when it would
+// not fit, so a short viewport scrolls the calendar grid instead of clipping its
+// header and action row. CSS owns the column layout, never a second height.
 function _applyDatePopoverMode() {
   const pop = _popover;
   const trigger = _trigger;
@@ -211,13 +232,59 @@ function _applyDatePopoverMode() {
   const rect = trigger.getBoundingClientRect();
   const provisional = _datePopoverPlacement(rect, viewport, mobile, 0);
   if (provisional.mode === 'sheet') {
+    // The cssText assignment also clears any cap from the previous mode, so the
+    // measurement below is the natural height.
     pop.style.cssText = provisional.cssText;
+    if (pop.offsetHeight > provisional.maxHeight) pop.style.maxHeight = `${provisional.maxHeight}px`;
     return;
   }
   // Measure at the final width, then place with the real height.
   pop.style.cssText = `position:fixed;top:-9999px;left:0;width:${provisional.width}px;`;
   const placed = _datePopoverPlacement(rect, viewport, false, pop.offsetHeight);
   pop.style.top = `${placed.top}px`; pop.style.left = `${placed.left}px`;
+  if (pop.offsetHeight > placed.maxHeight) pop.style.maxHeight = `${placed.maxHeight}px`;
+}
+
+// One scheduled apply for both viewport triggers. A breakpoint crossing also
+// emits resize events, so scheduling through requestAnimationFrame coalesces
+// the watcher and the resize listener into one measurement per frame instead of
+// applying twice. No timer, no polling, no work per pixel: the listener only
+// arms this frame, and `_applyDatePopoverMode` reads the final size.
+function _scheduleDatePopoverApply() {
+  if (_applyFrame !== null) return;
+  if (typeof requestAnimationFrame !== 'function') {
+    _applyDatePopoverMode();
+    return;
+  }
+  _applyFrame = requestAnimationFrame(() => {
+    _applyFrame = null;
+    _applyDatePopoverMode();
+  });
+}
+
+// A closed popover owns no queued frame: a stale callback could otherwise apply
+// the previous viewport to the next open.
+function _cancelScheduledApply() {
+  if (_applyFrame === null) return;
+  if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(_applyFrame);
+  _applyFrame = null;
+}
+
+// The resize listener exists only while the popover is open. It is re-armed on
+// every open and removed on every close path, which all funnel through
+// closeDatePicker(); nothing survives the panel it belongs to.
+function _watchViewport() {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  _resizeHandler = () => _scheduleDatePopoverApply();
+  window.addEventListener('resize', _resizeHandler, { passive: true });
+}
+
+function _unwatchViewport() {
+  if (_resizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('resize', _resizeHandler);
+  }
+  _resizeHandler = null;
+  _cancelScheduledApply();
 }
 
 // The trigger is a toggle: a second click closes instead of closing and
@@ -263,6 +330,7 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
   // of the markup would re-announce the same summary on every month/arrow
   // navigation, which is why the region lives outside the rendered subtree.
   const content = document.createElement('div');
+  content.className = 'drp-content';
   const live = document.createElement('div');
   live.className = 'visually-hidden';
   live.setAttribute('role', 'status');
@@ -468,8 +536,13 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
   anchor.setAttribute('aria-haspopup', 'dialog');
   _setExpanded(anchor, true);
   _applyDatePopoverMode();
+  // The applier is also the "this anchor is gone" owner: when the trigger has
+  // left the DOM it closes the popover, so an open must stop here instead of
+  // arming the resize/matchMedia watchers for a panel that no longer exists.
+  if (!_popover) return;
   if (_watchUnwatch) _watchUnwatch();
-  _watchUnwatch = watchBreakpoint(() => _applyDatePopoverMode());
+  _watchUnwatch = watchBreakpoint(() => _scheduleDatePopoverApply());
+  _watchViewport();
 
   _outsideClickHandler = (e) => {
     if (_dateRangeOutsideClickCloses(_popover, e.target, _trigger)) {

@@ -1055,3 +1055,77 @@ assert.ok(!Object.values(snapshot()).some(v => v === 'undefined' || v === 'null'
   'a sentinel string reached localStorage: ' + JSON.stringify(snapshot()));
 console.log('no-config ranges ok');
 """)
+
+
+# ── F13: a refusal keeps the server's reason, not the retry copy ────────────
+# `fetchChartData`/`fetchHistory` used to collapse every non-2xx into `null`, so
+# a window over the server's hard row ceiling painted the generic "Could not
+# load this chart" with a Retry that would be refused again, and the Max preset
+# stayed advertised. The message now travels beside the null result.
+
+
+def test_a_refused_chart_prints_the_server_reason_without_a_retry(tmp_path):
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+const S = await import('./stubs/state.mjs');
+
+R.setOpenModelKey('P::m');
+S.state._modelMap['P::m'] = { id: 'P::m', archived: false };
+S.state.metrics['P::m'] = { data_start_epoch: 1000 };
+
+globalThis.__requestRefusal = 'Time range too large (limit 250,000 rows); choose a narrower time range';
+R._fetchForRange('P::m', null, 'speed');
+pending[0].resolve(null);
+await tick();
+let ph = globalThis.__chartPlaceholder;
+assert.equal(ph.interactive, false, 'a refusal offered a retry that would be refused again');
+assert.equal(ph.phState, 'failed');
+assert.ok(ph.html.includes('Time range too large (limit 250,000 rows); choose a narrower time range'),
+  ph.html);
+assert.ok(!ph.html.includes('Could not load this chart'),
+  'the generic retry copy won over the server reason: ' + ph.html);
+assert.ok(!ph.html.includes('Retry'), 'a refusal rendered a retry control: ' + ph.html);
+
+// The slot is cleared by the next request: a message-less failure is generic.
+globalThis.__requestRefusal = null;
+R._fetchForRange('P::m', null, 'speed');
+pending[1].resolve(null);
+await tick();
+ph = globalThis.__chartPlaceholder;
+assert.equal(ph.interactive, true);
+assert.ok(ph.html.includes('Could not load this chart'), ph.html);
+assert.ok(ph.html.includes('Retry'), ph.html);
+console.log('chart refusal ok');
+""")
+
+
+def test_a_refused_history_page_prints_the_server_reason(tmp_path):
+    _run_node(tmp_path, r"""
+const R = await import('./modal-ranges.mjs');
+
+const note = {
+  hidden: true, _text: '',
+  get textContent() { return this._text; },
+  set textContent(v) { this._text = v; },
+  set innerHTML(v) { this._text = v; },
+  querySelector() { return null; },
+};
+const baseGet = document.getElementById;
+document.getElementById = (id) => (id === 'hist-empty-note' ? note : baseGet(id));
+
+R.setOpenModelKey('P::m');
+globalThis.__requestRefusal = 'Time range too large (limit 250,000 rows); choose a narrower time range';
+R.setHistFetchStatus('failed');
+R._updateHistRangeLabel([]);
+assert.equal(note.hidden, false);
+assert.equal(note.textContent,
+  'Time range too large (limit 250,000 rows); choose a narrower time range');
+assert.ok(!note.textContent.includes('Could not load history'),
+  'the generic failure won over the server reason: ' + note.textContent);
+
+// With no message the generic failure and its retry remain.
+globalThis.__requestRefusal = null;
+R._updateHistRangeLabel([]);
+assert.ok(note.textContent.includes('Could not load history.'), note.textContent);
+console.log('history refusal ok');
+""")

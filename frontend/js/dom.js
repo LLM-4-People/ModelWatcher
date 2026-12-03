@@ -4,7 +4,7 @@
 import { state, recalcCounts, setMetrics, adoptRegistryArchives, LS } from './state.js';
 import { slug, esc, plainText, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText, archivedTip, archivedHistoryLine } from './utils.js';
 import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtScore, fmtScoreValue, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML, syncMetricCell, metricLabel, tierWord, emptyChartText, REGISTRY_COPY } from './format.js';
-import { STATUS_VIEW, statusViewLabel, statusSentence, cardStatusKey } from './status.js';
+import { STATUS_VIEW, statusLabel, statusViewLabel, statusSentence, cardStatusKey, ARCHIVED_LABELS } from './status.js';
 import { updateStatusLegend } from './help.js';
 import { observeChart, unobserveChartsInContainer, initPendingChartsInContainer, disconnectLazyChartObserver, CARD_VIEWS, getCardView, switchCardView, _fetchMetaClear, chartPhHTML, releaseCardChart } from './chart.js';
 import { fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities, requestedMetricsScope } from './api.js';
@@ -112,7 +112,7 @@ function _providerScoreBadges(provider) {
   return groupHTML || '';
 }
 
-function providerCountBadges(counts, total, slugStr, providerName, archivedOnly = false) {
+export function providerCountBadges(counts, total, slugStr, providerName, archivedOnly = false) {
   const idAttr = slugStr ? ` id="phealth-${slugStr}"` : '';
   const hasAny = _STATUS_ORDER.some(k => counts[k] > 0);
   const scoreHTML = providerName ? _providerScoreBadges(providerName) : '';
@@ -120,19 +120,21 @@ function providerCountBadges(counts, total, slugStr, providerName, archivedOnly 
   const archivedCount = providerName ? state.models.filter(e => e.provider === providerName && e.archived).length : 0;
   // A bare count says nothing about what it counts. Every archived count is
   // labelled in the visible text and name, so the header cannot read "2" beside
-  // two cards that are not live models.
-  const archivedBadge = archivedCount > 0 ? `<span class="text-text-faint">${archivedCount} archived</span>` : '';
+  // two cards that are not live models. The noun is the archived vocabulary's
+  // word (`statusSentence` lowercases the one owner), never a local literal.
+  const archivedWord = statusSentence('archived');
+  const archivedBadge = archivedCount > 0 ? `<span class="text-text-faint">${archivedCount} ${archivedWord}</span>` : '';
   if (!hasAny) {
     // A provider with no live models is omitted from the server summary, so the
     // only truthful label is the archived count itself.
     if (archivedOnly && archivedCount > 0) {
-      return `<span class="text-xs ml-auto flex items-center gap-2"${idAttr} role="group" aria-label="${archivedCount} archived"><span class="text-text-faint">${archivedCount} archived</span></span>`;
+      return `<span class="text-xs ml-auto flex items-center gap-2"${idAttr} role="group" aria-label="${archivedCount} ${archivedWord}"><span class="text-text-faint">${archivedCount} ${archivedWord}</span></span>`;
     }
     if (total === 0 && !scoreHTML && archivedCount === 0) return '';
     const tail = total || '';
     const ariaParts = [];
     if (total) ariaParts.push(`${total} model${total === 1 ? '' : 's'}`);
-    if (archivedCount > 0) ariaParts.push(`${archivedCount} archived`);
+    if (archivedCount > 0) ariaParts.push(`${archivedCount} ${archivedWord}`);
     const aria = ariaParts.length ? ` role="group" aria-label="${ariaParts.join(', ')}"` : '';
     return `<span class="text-xs ml-auto flex items-center gap-2"${aria}${idAttr}>${scoreHTML}${tail ? sep : ''}${tail}${archivedBadge}</span>`;
   }
@@ -141,7 +143,7 @@ function providerCountBadges(counts, total, slugStr, providerName, archivedOnly 
     .map(k => `<span class="${STATUS_TEXT[k]}"><span aria-hidden="true">${_STATUS_GLYPH[k]}</span>${counts[k]}</span>`)
     .join('');
   const ariaParts = [_countAriaLabel(counts)];
-  if (archivedCount > 0) ariaParts.push(`${archivedCount} archived`);
+  if (archivedCount > 0) ariaParts.push(`${archivedCount} ${archivedWord}`);
   const aria = ariaParts.filter(Boolean).join(', ');
   // role="group", not "img": the score badge inside is a focusable tooltip
   // target, and an img's descendants are presentational.
@@ -353,7 +355,7 @@ function offlineBadge(lt, status, data, entry) {
   const tsStr = eventTs ? fmtEventTime(eventTs) : '';
   const tipText = tsStr ? `${tsStr} · ${errText}` : errText;
   registerTextTip(tipId, tipText);
-  return `<span class="badge-chip" data-tip="offline" data-tip-id="${tipId}"><span class="text-text-muted">\u2717</span><span class="${STATUS_TEXT.error}">Offline</span></span>`;
+  return `<span class="badge-chip" data-tip="offline" data-tip-id="${tipId}"><span class="text-text-muted">\u2717</span><span class="${STATUS_TEXT.error}">${statusLabel('error')}</span></span>`;
 }
 
 function degradedBadge(lt, status, entry) {
@@ -363,7 +365,7 @@ function degradedBadge(lt, status, entry) {
   const tsStr = lt.timestamp ? fmtEventTime(lt.timestamp) : '';
   const tip = tsStr ? `<span class="text-text-muted">${esc(tsStr)}</span><br>${desc}` : desc;
   registerTip(tipId, tip);
-  return `<span class="badge-chip" data-tip="degraded" data-tip-id="${tipId}"><span class="text-text-muted">\u26a0</span><span class="${STATUS_TEXT.degraded}">Degraded</span></span>`;
+  return `<span class="badge-chip" data-tip="degraded" data-tip-id="${tipId}"><span class="text-text-muted">\u26a0</span><span class="${STATUS_TEXT.degraded}">${statusLabel('degraded')}</span></span>`;
 }
 
 // The archived badge's tooltip is the one archived wording owner
@@ -375,8 +377,9 @@ function _archivedBadgeHTML(tipId, source, hasRecords) {
   registerTip(tipId, archivedTip(source, hasRecords, {
     offlineSeconds: state.autoArchiveOfflineSeconds,
     recheckSeconds: state.autoArchiveRecheckSeconds,
+    word: statusLabel('archived'),
   }));
-  return `<span class="badge-chip badge-archived" data-tip-id="${tipId}"><span class="text-text-muted">\u2139</span><span class="text-text-faint">Archived</span></span>`;
+  return `<span class="badge-chip badge-archived" data-tip-id="${tipId}"><span class="text-text-muted">\u2139</span><span class="text-text-faint">${ARCHIVED_LABELS.archived}</span></span>`;
 }
 
 function archivedBadge(entry, data) {
@@ -556,7 +559,7 @@ function buildCardDOM(entry, data) {
           ${nameTag}
           <span id="testing-label-${safeId}" class="testing-label ${isBenchmarkTesting ? 'inline' : 'hidden'}" data-tip="testing">Testing</span>
         </h3>
-         <div class="text-xs font-mono text-text-muted ml-0 truncate">${esc(entry.model_id)}</div>
+         <div class="text-xs font-mono font-normal text-text-muted ml-0 truncate">${esc(entry.model_id)}</div>
         ${_modelInfoLine(entry, safeId)}
       </div>
       <div id="badges-${safeId}" class="flex flex-col gap-1 shrink-0 items-end">
@@ -1055,13 +1058,15 @@ export function updateFleetSummary() {
   const models = state.models || [];
   const archived = models.filter(m => m.archived).length;
   // A first-time visitor saw a bare "●4" over 60 dim archived cards. Label the
-  // number: the dot is decoration, the word is the meaning.
+  // number: the dot is decoration, the word is the meaning. The noun is the
+  // archived vocabulary's word, lowercased by `statusSentence`.
+  const archivedWord = statusSentence('archived');
   const parts = _STATUS_ORDER.filter(k => counts[k] > 0).map(k =>
     `<span class="${STATUS_TEXT[k]}" aria-hidden="true">${_STATUS_GLYPH[k]}</span><span class="${STATUS_TEXT[k]}">${counts[k]} ${statusViewLabel(k).toLowerCase()}</span>`
   );
-  if (archived > 0) parts.push(`<span class="text-text-faint">${archived} archived</span>`);
+  if (archived > 0) parts.push(`<span class="text-text-faint">${archived} ${archivedWord}</span>`);
   const base = _countAriaLabel(counts);
-  const suffix = archived > 0 ? `${archived} archived` : '';
+  const suffix = archived > 0 ? `${archived} ${archivedWord}` : '';
   // With a registry but no results, the truth is "N models · no results yet".
   // "No models configured" belongs only to the genuinely empty registry, and
   // the filter's empty state prints the same sentence from the same owner. The

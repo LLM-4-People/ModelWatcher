@@ -108,7 +108,11 @@ export function archivedHistoryLine(hasRecords) {
 // the server-owned fact (`data_start_epoch`), supplied by the badge renderer.
 // The auto-archive cadence is raw server seconds and is formatted here, so a
 // null `recheck` says rechecks are disabled rather than inventing one.
-export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null } = {}) {
+//
+// `word` is the archived status noun owned by status.js (`ARCHIVED_LABELS`).
+// utils.js is the leaf module and cannot import status.js, so the badge passes
+// the resolved word in the same options object.
+export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null, word = 'Archived' } = {}) {
   let why = 'This model is archived.';
   let enable = '';
   if (source === 'manual') {
@@ -125,7 +129,7 @@ export function archivedTip(source, hasRecords, { offlineSeconds = null, recheck
       why = `Auto-archived${after}. Automatic rechecks are disabled; it stays archived until archived: false is set manually in the config.`;
     }
   }
-  return `${why} Archived models are not tested. ${archivedHistoryLine(hasRecords)}${enable}`;
+  return `${why} ${word} models are not tested. ${archivedHistoryLine(hasRecords)}${enable}`;
 }
 
 const _P = () => (window.__APP_NAME__ || 'ModelWatcher') + ':';

@@ -230,6 +230,9 @@ model_registry: list = []
 # Maps model_key -> archive source: 'manual' (models.yaml directive),
 # 'auto' (scheduler auto-archive), or None (archived before source tracking).
 # Membership checks (`key in _archived_model_keys`) work unchanged.
+# Membership is written in place (readers hold this object) only through
+# publish_archived_models() (reload replace, batch add) and
+# unpublish_archived_model() (restore), whose refresh keeps readiness in step.
 # The only values a served ``archived_by`` may carry; a stored value outside
 # this set is corruption and is projected away instead of published.
 ARCHIVED_BY_VALUES = frozenset(("manual", "auto"))
@@ -459,9 +462,42 @@ _healthy_model_count: int = 0
 
 
 def update_healthy_model_count():
-    """Recompute count of models with status online or degraded."""
+    """Recompute the live-model count: online/degraded and not archived.
+
+    ``stats._status_projection()`` serves an archived model as
+    ``status: "unknown"``, so readiness must not count it either. The cached
+    status is deliberately kept (a restore returns to the last known state);
+    the key is excluded here instead. Every archive-map writer publishes
+    through ``publish_archived_models``/``unpublish_archived_model`` below, so
+    this counter cannot describe a membership the map no longer holds.
+    """
     global _healthy_model_count
-    _healthy_model_count = sum(1 for v in model_cache.values() if v.get("status") in ("online", "degraded"))
+    _healthy_model_count = sum(
+        1 for key, entry in model_cache.items()
+        if key not in _archived_model_keys and entry.get("status") in ("online", "degraded")
+    )
+
+
+def publish_archived_models(models: dict, *, replace: bool = False) -> None:
+    """Publish archive membership and refresh the readiness counter.
+
+    The one writer for the map's add/replace shapes: a config reload passes
+    ``replace=True`` with the whole durable map, while every archive batch
+    (manual, auto, or a deferred retry) adds its keys and source. Runs on the
+    event loop - publishing from the write executor would race the loop's
+    ``model_cache`` iteration in ``update_healthy_model_count()``.
+    """
+    if replace:
+        _archived_model_keys.clear()
+    _archived_model_keys.update(models)
+    update_healthy_model_count()
+
+
+def unpublish_archived_model(model_key: str) -> None:
+    """Remove one restored model from the archive map, then refresh readiness."""
+    if model_key in _archived_model_keys:
+        del _archived_model_keys[model_key]
+        update_healthy_model_count()
 
 
 # ── Input length limits (shared across routes) ───────────────────────────────
@@ -672,6 +708,22 @@ async def read_capped_body(resp, limit: int, *, truncate: bool = False) -> bytes
 # importing the HTTP layer.
 MAX_BUCKETS = 500
 MAX_HISTORY_LIMIT = 5000
+# Hard ceiling on the rows one chart/history read window may hold, counted
+# before a single cold chunk is decoded. It is a DoS/latency bound, not a
+# product knob: at the measured aggregation slopes (~30 us/row warm, ~50 us/row
+# cold) 250k rows is about 7 s warm / 12 s cold, and it is more than twice a
+# year of 5-minute health checks for one model. Deliberately a constant rather
+# than an app.yaml key: a third mandatory key would repeat the v1.2.x rollback
+# hazard, and the value is not operator-calibratable.
+MAX_WINDOW_ROWS = 250_000
+# One wording owner for the refusal. ``routes.METRICS_PARAM_ERRORS`` publishes
+# this exact sentence (the OpenAPI 400 list and docs/API.md quote it) and
+# stats.py returns it, so the enforced bound and the documented cause cannot
+# describe different limits.
+WINDOW_TOO_LARGE_ERROR = (
+    f"Time range too large (limit {MAX_WINDOW_ROWS:,} rows); "
+    "choose a narrower time range"
+)
 
 # Number of time cells a card sparkline is aggregated into. One owner shared by
 # the request contract (the `card_buckets` default) and the response builder

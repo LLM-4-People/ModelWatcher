@@ -1,13 +1,20 @@
 """FastAPI application factory, lifespan, middleware wiring, and route registration."""
 
 import asyncio
+import html
 import os
+import re
 import time
 from contextlib import asynccontextmanager, suppress
 
 import orjson
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.docs import (
+    get_redoc_html,
+    get_swagger_ui_html,
+    get_swagger_ui_oauth2_redirect_html,
+)
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -24,7 +31,13 @@ from backend.config import apply_db_changes, config_watcher, reload_config
 from backend.http_utils import GZIP_COMPRESS_LEVEL, ConditionalStaticFiles
 from backend.metrics import make_cache_entry
 from backend.middleware import (
+    DOCS_OAUTH2_REDIRECT_PATH,
+    DOCS_REDOC_PATH,
+    DOCS_SWAGGER_PATH,
     LIVENESS_PATH,
+    REDOC_JS_URL,
+    SWAGGER_UI_CSS_URL,
+    SWAGGER_UI_JS_URL,
     ConnectionLimiterMiddleware,
     HeadMethodMiddleware,
     QValueGZipMiddleware,
@@ -185,6 +198,23 @@ async def _persist_startup_analysis():
             # The replay is the restart contract: serving with unpersisted
             # trends would show a different arrow after the next restart.
             raise RuntimeError("startup trend persistence did not commit")
+
+
+def _publish_model_info(all_model_info: dict) -> None:
+    """Publish only the loaded metadata rows the registry still owns.
+
+    A removed model's rows are retained on purpose
+    (``metrics.purge_removed_models: false``), so the store can return a key
+    the registry no longer contains. The cache bounds the API's membership:
+    startup loads a row only for a registered key, and clears entries from a
+    previous in-process generation first.
+    """
+    registered = {entry["id"] for entry in st.model_registry if entry.get("id")}
+    st.model_info_cache.clear()
+    st.model_info_cache.update(
+        {key: row for key, row in all_model_info.items() if key in registered})
+    st.log.info("Loaded model info for %d models (%d retained outside the registry)",
+                len(st.model_info_cache), len(all_model_info) - len(st.model_info_cache))
 
 
 async def _startup():
@@ -365,8 +395,7 @@ async def _startup():
     )
 
     all_model_info = await asyncio.to_thread(db.load_all_model_info)
-    st.model_info_cache.update(all_model_info)
-    st.log.info("Loaded model info for %d models", len(all_model_info))
+    _publish_model_info(all_model_info)
 
     push_service.init_vapid()
 
@@ -537,12 +566,18 @@ _TAGS = [
     {"name": "Health", "description": "Service health check."},
 ]
 
+# The docs pages are registered below, not by FastAPI: the stock handlers emit a
+# bare inline <script> (no place for the per-request CSP nonce) and load floating
+# CDN majors. `docs_url=None`/`redoc_url=None` suppress FastAPI's copies, and the
+# OAuth2 redirect route is registered below because FastAPI only adds it while
+# `docs_url` is set. `openapi_url` stays FastAPI's, unchanged.
 app = _HeadAwareApp(
     title=st.c.app_name,
     lifespan=lifespan,
     default_response_class=JSONResponse,
-    docs_url="/api/docs",
-    redoc_url="/api/redoc",
+    docs_url=None,
+    redoc_url=None,
+    swagger_ui_oauth2_redirect_url=DOCS_OAUTH2_REDIRECT_PATH,
     openapi_url="/api/openapi.json",
     openapi_tags=_TAGS,
 )
@@ -747,6 +782,100 @@ def _index(request: Request):
 @app.get("/sw.js", include_in_schema=False)
 def _service_worker():
     return routes.service_worker()
+
+
+# ── API documentation pages (excluded from OpenAPI schema) ──────────────────
+#
+# The only HTML that runs third-party code. Both pages are built here so the
+# inline bootstrap carries the SecurityHeadersMiddleware nonce (FastAPI's
+# helpers accept no nonce parameter) and the assets stay pinned to the exact
+# versions `backend.middleware` uses for the CSP allow-list.
+
+# An inline script has no ``src``; a ``src`` script is authorised by the pinned
+# CDN origin rather than the nonce, so it must not be rewritten. The body is
+# captured too: the nonce is granted by content, not by tag shape.
+_INLINE_SCRIPT_RE = re.compile(
+    r"<script\b(?![^>]*\bsrc\s*=)(?![^>]*\bnonce\s*=)([^>]*)>(.*?)</script\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+# The reviewed bootstrap each generated page ships. FastAPI's builders splice
+# ``title`` into <title> unescaped, so the routes escape it first; these bodies
+# are what the templates emit after that, and they are the only scripts a nonce
+# may authorise.
+_DOCS_SWAGGER_BOOTSTRAP = ("const ui = SwaggerUIBundle(",)
+_DOCS_OAUTH2_BOOTSTRAP = ("'use strict';",)
+
+
+def _docs_url(request: Request, path: str) -> str:
+    """A root-relative URL under the app's mount point (FastAPI's own rule)."""
+    return request.scope.get("root_path", "").rstrip("/") + path
+
+
+def _nonce_inline_scripts(page: HTMLResponse, nonce: str, bootstraps=()) -> HTMLResponse:
+    """Authorise only the generated page's own bootstrap script.
+
+    ``bootstraps`` is the reviewed tuple of script-body prefixes FastAPI's
+    template emits for this page. A body that does not start with one of them
+    keeps no nonce attribute and is therefore blocked by the docs CSP: a future
+    template change fails closed here instead of turning this into a generic
+    script authorizer. An empty nonce means SecurityHeadersMiddleware did not
+    issue one, and the page is returned unchanged.
+    """
+    if not nonce:
+        return page
+    value = html.escape(nonce, quote=True)
+
+    def _authorised(match: re.Match) -> str:
+        if not match.group(2).lstrip().startswith(bootstraps):
+            return match.group(0)
+        return f'<script nonce="{value}"{match.group(1)}>{match.group(2)}</script>'
+
+    body = page.body.decode("utf-8")
+    rewritten = _INLINE_SCRIPT_RE.sub(_authorised, body)
+    if rewritten == body:
+        return page
+    return HTMLResponse(rewritten, status_code=page.status_code)
+
+
+@app.get(DOCS_SWAGGER_PATH, response_class=HTMLResponse, include_in_schema=False)
+def _swagger_ui(request: Request):
+    page = get_swagger_ui_html(
+        openapi_url=_docs_url(request, app.openapi_url),
+        # The builder splices the title raw into <title>; escape before it sees
+        # the value so a hostile configured app name is text, never markup.
+        title=html.escape(f"{app.title} - Swagger UI", quote=True),
+        swagger_js_url=SWAGGER_UI_JS_URL,
+        swagger_css_url=SWAGGER_UI_CSS_URL,
+        swagger_favicon_url=routes.static_asset_url(
+            "icon-32.png", request.scope.get("root_path", "")),
+        oauth2_redirect_url=_docs_url(request, DOCS_OAUTH2_REDIRECT_PATH),
+        swagger_ui_parameters=app.swagger_ui_parameters,
+        init_oauth=app.swagger_ui_init_oauth,
+    )
+    return _nonce_inline_scripts(
+        page, getattr(request.state, "csp_nonce", ""), _DOCS_SWAGGER_BOOTSTRAP)
+
+
+@app.get(DOCS_REDOC_PATH, response_class=HTMLResponse, include_in_schema=False)
+def _redoc(request: Request):
+    page = get_redoc_html(
+        openapi_url=_docs_url(request, app.openapi_url),
+        title=html.escape(f"{app.title} - ReDoc", quote=True),
+        redoc_js_url=REDOC_JS_URL,
+        redoc_favicon_url=routes.static_asset_url(
+            "icon-32.png", request.scope.get("root_path", "")),
+        with_google_fonts=False,
+    )
+    return _nonce_inline_scripts(page, getattr(request.state, "csp_nonce", ""))
+
+
+@app.get(DOCS_OAUTH2_REDIRECT_PATH, response_class=HTMLResponse, include_in_schema=False)
+def _swagger_ui_oauth2_redirect(request: Request):
+    return _nonce_inline_scripts(
+        get_swagger_ui_oauth2_redirect_html(),
+        getattr(request.state, "csp_nonce", ""),
+        _DOCS_OAUTH2_BOOTSTRAP,
+    )
 
 
 # ── Core API routes ──────────────────────────────────────────────────────────

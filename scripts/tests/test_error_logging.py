@@ -22,7 +22,7 @@ import pathlib
 import re
 
 import pytest
-from _frontend_harness import run_node_script
+from _frontend_harness import run_node_script, write_real_module
 
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 FRONTEND = pathlib.Path(__file__).resolve().parents[2] / "frontend"
@@ -464,6 +464,8 @@ export const LS = {
 """,
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
+export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+export const fmtSeconds = (s) => String(s);
 export const topModalDialog = () => null;
 export const logs = [];
 export const logError = (tag, err) => logs.push(['error', String(tag), String(err && err.message || err)]);
@@ -517,10 +519,6 @@ export const collapsibleHTML = () => '';
 export const toggleCollapsible = () => true;
 export const trapTabIn = () => false;
 """,
-    "format.mjs": """
-export const TIER_TEXT = {}; export const TIER_BG = {};
-export const timeAgo = (v) => String(v);
-""",
     "api.mjs": """
 export const api = (url) => Promise.resolve(globalThis.__apiResponse(url));
 export const pushValidateAction = (outcome) => (outcome === 'invalid' ? 'unsubscribe' : 'resync');
@@ -537,6 +535,13 @@ def _write_notifications_harness(tmp_path) -> None:
     stubs.mkdir()
     for name, body in _NOTIF_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    # The production formatter surface: a hand-kept export list lagged
+    # notifications.js's fmtLatency import and failed this unrelated logging
+    # contract with a Node SyntaxError. format.js is DOM-free, so run the real
+    # module against the same state/utils stubs.
+    write_real_module("format", stubs / "format.mjs", redirects={
+        "./state.js": "./state.mjs", "./utils.js": "./utils.mjs",
+    })
     src = (FRONTEND / "js" / "notifications.js").read_text(encoding="utf-8")
     _assert_stub_exports(src, _NOTIF_STUBS)
     for target in ("state", "utils", "format", "api", "cache", "modal-loader", "prefs"):

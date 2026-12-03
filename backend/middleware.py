@@ -2,7 +2,8 @@
 limiting, request size limiting, and security headers.
 
 SecurityHeadersMiddleware also sets per-path cache policies and injects
-CSP with a per-request nonce for HTML/SW responses.
+CSP with a per-request nonce for every HTML response (the app shell, the
+service worker, and the API documentation pages).
 """
 
 import re
@@ -279,6 +280,81 @@ def _csp(nonce: str) -> str:
     )
 
 
+# ── API documentation pages ─────────────────────────────────────────────────
+#
+# `/api/docs` and `/api/redoc` are the only pages this app serves that execute
+# third-party code. Their assets are therefore pinned to an exact version here,
+# where the policy that allows them is also owned: the stock FastAPI URLs float
+# a major (`swagger-ui-dist@5`, `redoc@2`), so a CDN refresh would silently
+# replace the code the page runs. `main.py`'s docs routes import these same
+# constants, so the page and its CSP cannot disagree about the one origin that
+# may be contacted.
+#
+# `/docs/oauth2-redirect` is the third page of the same Swagger surface. It is
+# one inline script, and it is registered by `main.py` because disabling
+# FastAPI's `docs_url` also disables FastAPI's copy of it, so it shares this
+# policy rather than reverting to a page with no CSP.
+SWAGGER_UI_DIST_VERSION = "5.36.0"
+REDOC_VERSION = "2.5.4"
+_DOCS_CDN_ORIGIN = "https://cdn.jsdelivr.net"
+SWAGGER_UI_JS_URL = (
+    f"{_DOCS_CDN_ORIGIN}/npm/swagger-ui-dist@{SWAGGER_UI_DIST_VERSION}/swagger-ui-bundle.js"
+)
+SWAGGER_UI_CSS_URL = (
+    f"{_DOCS_CDN_ORIGIN}/npm/swagger-ui-dist@{SWAGGER_UI_DIST_VERSION}/swagger-ui.css"
+)
+REDOC_JS_URL = f"{_DOCS_CDN_ORIGIN}/npm/redoc@{REDOC_VERSION}/bundles/redoc.standalone.js"
+
+DOCS_SWAGGER_PATH = "/api/docs"
+DOCS_REDOC_PATH = "/api/redoc"
+DOCS_OAUTH2_REDIRECT_PATH = "/docs/oauth2-redirect"
+DOCS_PATHS = frozenset({DOCS_SWAGGER_PATH, DOCS_REDOC_PATH, DOCS_OAUTH2_REDIRECT_PATH})
+
+# The one policy for the docs surface. Everything else stays as strict as the
+# app policy: scripts come from this origin (pinned assets), the inline
+# bootstrap runs on the per-request nonce, and nothing else may be contacted.
+# The bundle's stylesheet is a cross-origin document, so the CDN origin is a
+# `style-src` source too; `'unsafe-inline'` is required by the inline <style>
+# ReDoc's template emits (and by ReDoc's runtime style attributes). Swagger UI
+# draws its diagrams and icons as `data:` images, and both pages load the
+# self-hosted favicon, hence `img-src 'self' data:`.
+#
+# ReDoc additionally builds its search index in a worker from a Blob of its own
+# bundled code. Without `worker-src ... blob:` the browser blocks that worker
+# and search silently stops filtering (measured against redoc@2.5.4: the menu
+# returns the unfiltered tree for every query). The allowance is ReDoc-only and
+# does not admit third-party code: `script-src` still forbids blob: scripts, so
+# a worker can only be created by a script the policy already authorised.
+def _docs_csp(nonce: str, *, search_worker: bool = False) -> str:
+    worker_src = "worker-src 'self' blob:; " if search_worker else ""
+    return (
+        f"default-src 'self'; "
+        f"script-src 'self' 'nonce-{nonce}' {_DOCS_CDN_ORIGIN}; "
+        f"style-src 'self' 'unsafe-inline' {_DOCS_CDN_ORIGIN}; "
+        f"img-src 'self' data:; "
+        f"connect-src 'self'; "
+        f"font-src 'self'; "
+        f"object-src 'none'; "
+        f"frame-ancestors 'self'; "
+        f"{worker_src}"
+        f"base-uri {_csp_base_uri()};"
+    )
+
+
+def _csp_for(path: str, nonce: str) -> str:
+    """The one CSP selector: docs pages get the docs policy, all else the app one."""
+    if path == DOCS_REDOC_PATH:
+        return _docs_csp(nonce, search_worker=True)
+    if path in DOCS_PATHS:
+        return _docs_csp(nonce)
+    return _csp(nonce)
+
+
+def _needs_csp(path: str) -> bool:
+    """Every HTML surface with a script tag: the app shell, the SW, and the docs."""
+    return path in ("/", "/sw.js") or path in DOCS_PATHS
+
+
 def _merge_vary(headers: list) -> list:
     """Collapse every ``Vary`` header into one deduplicated value.
 
@@ -311,7 +387,8 @@ def apply_security_headers(headers, *, path: str, query_string: bytes = b"",
     ``headers`` is an iterable of ``[name, value]`` byte pairs (the ASGI shape).
     Existing cache-control/pragma/expires values are replaced so exactly one
     policy can apply. Error responses (status >= 400) always revalidate, so a
-    404 or 500 is never cached. A non-empty ``nonce`` adds the CSP for HTML/SW.
+    404 or 500 is never cached. A non-empty ``nonce`` adds the CSP for that
+    HTML surface; ``_csp_for()`` picks the app or docs policy by path.
     """
     effective_cache = _CACHE_REVALIDATE if status_code >= 400 else _cache_policy(path, query_string)
     out = [list(h) for h in headers
@@ -325,7 +402,7 @@ def apply_security_headers(headers, *, path: str, query_string: bytes = b"",
     out.append([b"x-frame-options", b"SAMEORIGIN"])
     out.append([b"referrer-policy", b"strict-origin-when-cross-origin"])
     if nonce:
-        out.append([b"content-security-policy", _csp(nonce).encode()])
+        out.append([b"content-security-policy", _csp_for(path, nonce).encode()])
     return out
 
 
@@ -335,9 +412,9 @@ class SecurityHeadersMiddleware:
     Differentiates cache policy by path: hashed assets (?v=) are immutable,
     JS/CSS revalidate, images long-cached, API routes private/no-cache.
     Forces no-cache on all error responses (status >= 400) so 404s and
-    5xxs are never cached. Injects a per-request CSP nonce for HTML and
-    SW responses. Only intercepts http.response.start - WebSocket
-    upgrades pass through untouched.
+    5xxs are never cached. Injects a per-request CSP nonce for every HTML
+    surface (``_needs_csp``) and the policy that fits it. Only intercepts
+    http.response.start - WebSocket upgrades pass through untouched.
     """
 
     def __init__(self, app):
@@ -350,8 +427,7 @@ class SecurityHeadersMiddleware:
 
         path = scope.get("path", "")
         query_string = scope.get("query_string", b"")
-        needs_csp = path in ("/", "/sw.js")
-        nonce = secrets.token_urlsafe(16) if needs_csp else ""
+        nonce = secrets.token_urlsafe(16) if _needs_csp(path) else ""
         scope.setdefault("state", {})["csp_nonce"] = nonce
 
         async def send_with_headers(message):

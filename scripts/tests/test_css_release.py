@@ -12,6 +12,7 @@ below still run.
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 import os
 import re
@@ -62,12 +63,16 @@ def _complete_css(checker, *, version: str | None = None, omit: set[str] | None 
     return banner + "".join(rules)
 
 
-def _assert_artifact_current(artifact: Path, *, release: bool) -> None:
+def _require_artifact(artifact: Path, *, release: bool) -> None:
     if not artifact.exists():
         message = f"no built CSS at {artifact} (run npm run build:css)"
         if release:
             pytest.fail(message)
         pytest.skip(message)
+
+
+def _assert_artifact_current(artifact: Path, *, release: bool) -> None:
+    _require_artifact(artifact, release=release)
     checker = _checker()
     assert checker.check_css_text(artifact.read_text(encoding="utf-8"), source=str(artifact)) == []
 
@@ -86,6 +91,109 @@ def test_release_mode_fails_when_the_artifact_is_missing(tmp_path, monkeypatch):
 def test_developer_mode_still_skips_a_missing_artifact(tmp_path):
     with pytest.raises(pytest.skip.Exception):
         _assert_artifact_current(tmp_path / "missing.css", release=False)
+
+
+# ── The type scale is a checked projection of the artifact ───────────────────
+# test_design_tokens.py owns the shared `(size, leading)` table every shipped
+# surface is measured against. Writing both that table and DESIGN.md by hand let
+# them drift from the compiled bundle (`text-xs` was pinned at 18 px leading
+# while the artifact renders `calc(1 / .75)` = 16 px), so the release gate reads
+# the artifact's own theme variables instead of trusting the copy.
+
+TYPE_SCALE_UTILITIES = ("text-xs", "text-sm", "text-base", "text-lg")
+_ROOT_FONT_PX = 16.0
+_SCALE_SIZE_RE = re.compile(r"--(text-(?:xs|sm|base|lg))\s*:\s*([^;]+);")
+_SCALE_LEADING_RE = re.compile(r"--(text-(?:xs|sm|base|lg))--line-height\s*:\s*([^;]+);")
+_CALC_RATIO_RE = re.compile(r"calc\(\s*([0-9.]+)\s*/\s*([0-9.]+)\s*\)")
+_PLAIN_NUMBER_RE = re.compile(r"[0-9.]+")
+
+
+def _length_px(raw: str, *, artifact: Path) -> float:
+    value = raw.strip()
+    if value.endswith("rem"):
+        return float(value[:-3]) * _ROOT_FONT_PX
+    if value.endswith("px"):
+        return float(value[:-2])
+    raise AssertionError(f"{artifact.name}: unsupported length {value!r}")
+
+
+def _leading_px(raw: str, size_px: float, *, artifact: Path) -> float:
+    """A bare number and `calc(a / b)` are ratios of the font size."""
+    value = raw.strip()
+    ratio = _CALC_RATIO_RE.fullmatch(value)
+    if ratio:
+        return size_px * float(ratio.group(1)) / float(ratio.group(2))
+    if _PLAIN_NUMBER_RE.fullmatch(value):
+        return size_px * float(value)
+    return _length_px(value, artifact=artifact)
+
+
+def _shared_type_scale() -> dict[str, tuple[float, float]]:
+    """The one table the design gate measures shipped surfaces against.
+
+    Read as a literal from its owner (`test_design_tokens.py`) instead of
+    importing that test module, so the check has no collection-order or
+    sys.path dependency and cannot run its other tests as a side effect.
+    """
+    source = (ROOT / "scripts" / "tests" / "test_design_tokens.py").read_text(encoding="utf-8")
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "_TW_TEXT"
+                for target in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError("test_design_tokens.py no longer defines the _TW_TEXT table")
+
+
+def _assert_type_scale(artifact: Path, *, release: bool) -> None:
+    _require_artifact(artifact, release=release)
+    css = artifact.read_text(encoding="utf-8")
+    sizes = {match.group(1): _length_px(match.group(2), artifact=artifact)
+             for match in _SCALE_SIZE_RE.finditer(css)}
+    leadings = {match.group(1): match.group(2) for match in _SCALE_LEADING_RE.finditer(css)}
+    table = _shared_type_scale()
+    assert set(table) == set(TYPE_SCALE_UTILITIES), (
+        f"the shared table covers {sorted(table)}, not the shipped utilities")
+    failures = []
+    for utility in TYPE_SCALE_UTILITIES:
+        assert utility in sizes, f"{artifact.name} declares no --{utility}"
+        assert utility in leadings, f"{artifact.name} declares no --{utility}--line-height"
+        measured = (sizes[utility],
+                    _leading_px(leadings[utility], sizes[utility], artifact=artifact))
+        expected = tuple(float(value) for value in table[utility])
+        if tuple(round(value, 3) for value in measured) != expected:
+            failures.append(f"{utility}: artifact {measured}, table {expected}")
+    assert not failures, (
+        "the shared type-scale table disagrees with the compiled bundle:\n"
+        + "\n".join(failures))
+
+
+def test_built_type_scale_matches_the_shared_table():
+    _assert_type_scale(ARTIFACT, release=os.environ.get(RELEASE_ENV) == "1")
+
+
+def test_type_scale_parser_reads_the_shipped_tailwind_theme_block(tmp_path):
+    """The projection above is exercised without needing a local build."""
+    artifact = tmp_path / "theme.css"
+    artifact.write_text("""
+:root, :host {
+  --text-xs: 0.75rem;
+  --text-xs--line-height: calc(1 / 0.75);
+  --text-sm: 0.875rem;
+  --text-sm--line-height: calc(1.25 / 0.875);
+  --text-base: 1rem;
+  --text-base--line-height: calc(1.5 / 1);
+  --text-lg: 1.125rem;
+  --text-lg--line-height: calc(1.75 / 1.125);
+}
+""", encoding="utf-8")
+    _assert_type_scale(artifact, release=False)
+
+
+def test_type_scale_keeps_the_release_missing_artifact_contract(tmp_path):
+    with pytest.raises(pytest.fail.Exception):
+        _assert_type_scale(tmp_path / "missing.css", release=True)
+    with pytest.raises(pytest.skip.Exception):
+        _assert_type_scale(tmp_path / "missing.css", release=False)
 
 
 def test_complete_bundle_passes():

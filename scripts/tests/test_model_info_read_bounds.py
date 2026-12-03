@@ -21,6 +21,7 @@ import sqlite3
 
 import pytest
 from _config_helpers import configured as _configured  # noqa: F401 - pytest fixture
+from _registry_fixtures import register_models
 
 from backend import migrations, model_info, stats
 from backend import state as st
@@ -44,6 +45,7 @@ def _seed(db, key: str, **fields) -> None:
 
 def _publish(db, key: str):
     """Populate the cache from the loader, exactly as startup does."""
+    register_models(key)
     st.model_info_cache.clear()
     st.model_info_cache.update(db.load_all_model_info())
     return stats.build_model_info_detail(key)
@@ -153,6 +155,7 @@ def _fresh_served_price_warnings():
 
 
 def _seed_cache(**fields):
+    register_models(WARM)
     st.model_info_cache[WARM] = {"display_name": "warm-cache", **fields}
 
 

@@ -25,6 +25,143 @@ def _read(name: str) -> str:
     return (JS / name).read_text(encoding="utf-8")
 
 
+# ── A harness stub must not lag a production import ──────────────────────────
+# A hand-kept `format.mjs` export list drifts the moment a shipped module adds a
+# legitimate import, and every unrelated test fails with a misleading Node
+# SyntaxError. format.js has no DOM/global dependency (only state.js and
+# utils.js), so the executable contracts write the production source with those
+# two leaf imports redirected. These helpers are the one owner of that copy and
+# of the static export comparison the guard test uses.
+
+_EXPORT_DECL_RE = re.compile(
+    r"(?:^|[;{}])\s*export\s+(?:async\s+)?"
+    r"(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)",
+    re.M,
+)
+_EXPORT_LIST_RE = re.compile(r"(?:^|[;{}])\s*export\s*\{([^}]*)\}", re.M)
+_NAMED_IMPORT_RE = re.compile(
+    r"import\s*\{([^}]*)\}\s*from\s*['\"]\./(?P<module>[A-Za-z0-9_-]+)\.js['\"]",
+    re.S,
+)
+_HARNESS_IMPORT_FROM_RE = re.compile(
+    r"^\s*(?:import|export)\b(?:(?!;)[\s\S])*?\bfrom\s+(['\"])(\.[^'\"]+)\1",
+    re.M,
+)
+_HARNESS_SIDE_EFFECT_IMPORT_RE = re.compile(
+    r"^\s*import\s+(['\"])(\.[^'\"]+)\1", re.M)
+_HARNESS_DYNAMIC_IMPORT_RE = re.compile(
+    r"\bimport\s*\(\s*(['\"])(\.[^'\"]+)\1\s*\)")
+
+
+def relative_import_specifiers(source: str) -> list[str]:
+    """Every relative module specifier a JS source references, once, in order.
+
+    Covers static ``import``/``export ... from`` (including a statement wrapped
+    across lines), side-effect imports, and dynamic ``import()``. Only relative
+    specifiers (``./`` or ``../``) are returned; package names are ignored.
+    """
+    specifiers: list[str] = []
+    for pattern in (_HARNESS_IMPORT_FROM_RE, _HARNESS_SIDE_EFFECT_IMPORT_RE,
+                    _HARNESS_DYNAMIC_IMPORT_RE):
+        specifiers.extend(match.group(2) for match in pattern.finditer(source))
+    return list(dict.fromkeys(specifiers))
+
+
+def unresolved_relative_imports(root: Path) -> list[tuple[Path, str]]:
+    """Every relative specifier under ``root`` whose target file does not exist.
+
+    The single resolution scan for generated harness trees: each ``.js``/
+    ``.mjs`` file is parsed, ``./`` and ``../`` are resolved against its own
+    directory, and a specifier without a suffix may resolve to its ``.js`` or
+    ``.mjs`` sibling. Returns ``(from_file, specifier)`` pairs in tree order.
+    """
+    missing: list[tuple[Path, str]] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix not in (".js", ".mjs"):
+            continue
+        for specifier in relative_import_specifiers(path.read_text(encoding="utf-8")):
+            target = path.parent / specifier
+            candidates = [target]
+            if target.suffix == "":
+                candidates += [target.with_suffix(".js"), target.with_suffix(".mjs")]
+            if not any(candidate.is_file() for candidate in candidates):
+                missing.append((path, specifier))
+    return missing
+
+
+def format_export_names(source: str) -> set[str]:
+    """The named exports a module declares, without executing it.
+
+    Handles declaration exports and ``export { ... }`` lists (format.js
+    re-exports ``fmtSeconds`` that way). Pure Python, so the guard is
+    deterministic and does not need a Node process to prove a link failure.
+    """
+    names = set(_EXPORT_DECL_RE.findall(source))
+    for group in _EXPORT_LIST_RE.findall(source):
+        for part in group.split(","):
+            part = part.strip()
+            if part:
+                names.add(part.rsplit(" as ", 1)[-1].strip())
+    return names
+
+
+def named_imports(source: str, module: str) -> set[str]:
+    """Every name ``source`` imports from ``./<module>.js``."""
+    names: set[str] = set()
+    for match in _NAMED_IMPORT_RE.finditer(source):
+        if match.group("module") != module:
+            continue
+        names |= {
+            part.strip().split(" as ", 1)[0].strip()
+            for part in match.group(1).split(",")
+            if part.strip()
+        }
+    return names
+
+
+def write_real_module(name: str, dest: Path, *, redirects: dict[str, str]) -> None:
+    """Copy a production module with only the listed relative imports redirected.
+
+    Every original relative import must be named in ``redirects`` and every
+    redirect must still match the source, so a new production import fails the
+    harness setup with the module and specifier named instead of writing a copy
+    that links against the wrong file.
+    """
+    src = _read(f"{name}.js")
+    found = set(relative_import_specifiers(src))
+    unredirected = sorted(found - set(redirects))
+    assert not unredirected, (
+        f"{name}.js imports {unredirected} with no harness redirect; "
+        "add them to this harness")
+    for specifier, replacement in redirects.items():
+        replaced = False
+        for quote in ("'", '"'):
+            old = f"{quote}{specifier}{quote}"
+            if old in src:
+                src = src.replace(old, f"{quote}{replacement}{quote}")
+                replaced = True
+        assert replaced, (
+            f"{name}.js no longer imports {specifier!r}; update the harness redirects")
+    dest.write_text(src, encoding="utf-8")
+
+
+def assert_harness_module_surface(module: str, consumer: str, harness: Path,
+                                  label: str) -> None:
+    """Assert a harness copy carries every real export ``consumer`` imports."""
+    wanted = named_imports(_read(consumer), module)
+    assert wanted, f"{consumer} no longer imports ./{module}.js"
+    real = format_export_names(_read(f"{module}.js"))
+    generated = format_export_names(harness.read_text(encoding="utf-8"))
+    assert not wanted - real, (
+        f"{consumer} imports names frontend/js/{module}.js does not export: "
+        f"{sorted(wanted - real)}"
+    )
+    assert not wanted - generated, (
+        f"the {label} harness {module} module is missing exports "
+        f"{consumer} requires: {sorted(wanted - generated)}"
+    )
+
+
 def brace_body(src: str, open_brace: int) -> str:
     """The text inside the braces that start at ``open_brace``.
 
@@ -156,6 +293,7 @@ export const LS = {
 """,
     "api.mjs": """
 export function fetchChartData(...a) { return globalThis.__fetchChartData(...a); }
+export function requestRefusal() { return globalThis.__requestRefusal ?? null; }
 """,
     "chart.mjs": """
 export function _transformModalBuckets(b) { return b; }
@@ -186,10 +324,9 @@ def _write_ranges_harness(tmp_path: Path) -> None:
     (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
     # The real format.js: the empty-state wording owner is production text, so a
     # stub would let the copy drift from what the page prints.
-    fmt = _read("format.js")
-    fmt = fmt.replace("'./state.js'", "'./state.mjs'")
-    fmt = fmt.replace("'./utils.js'", "'./utils.mjs'")
-    (stubs / "format.mjs").write_text(fmt, encoding="utf-8")
+    write_real_module("format", stubs / "format.mjs", redirects={
+        "./state.js": "./state.mjs", "./utils.js": "./utils.mjs",
+    })
     src = _read("modal-ranges.js")
     for target in ("state", "utils", "api", "chart", "format"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")

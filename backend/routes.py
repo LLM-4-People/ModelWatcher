@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+import html
+import json
 import re
 import time
 
@@ -127,6 +129,25 @@ def _all_provider_names(data: dict) -> set[str]:
 _PLACEHOLDER_PREFIX = "__STATIC_PREFIX__"
 _PLACEHOLDER_NAME = "__APP_NAME__"
 _PLACEHOLDER_DESC = "__APP_DESCRIPTION__"
+_PLACEHOLDER_SITE = "__SITE_URL__"
+_PLACEHOLDER_OG_IMAGE = "__OG_IMAGE_URL__"
+_PLACEHOLDER_CACHE_VERSION = "__CACHE_VERSION__"
+# The service worker's quoted literals are whole tokens: replacing the complete
+# literal (quotes included) makes the configured value JS data, never source.
+_SW_VERSIONED_ASSETS = ("icon-192.png", "badge-96.png")
+
+
+def _placeholder_re(tokens) -> re.Pattern:
+    """One single-pass alternation for a destination's placeholder vocabulary.
+
+    Longest token first, so a placeholder containing another one cannot win the
+    match. ``re.sub`` never rescans replacement text, which is what makes every
+    configured value expand exactly once: a name equal to a later token stays
+    that literal instead of being expanded again.
+    """
+    ordered = sorted(tokens, key=len, reverse=True)
+    return re.compile("|".join(re.escape(token) for token in ordered))
+
 
 # Pre-compiled regex patterns - rebuilt when static_url_prefix changes
 _prefix_re_cache: dict[str, re.Pattern] = {}
@@ -216,6 +237,20 @@ def _file_version(path_suffix: str, js_mtime: float | None = None) -> str:
         h = short_hash((h + str(jmt)).encode())
     _file_version_cache[path_suffix] = (mt, h, jmt)
     return h
+
+
+def static_asset_url(path_suffix: str, root_path: str = "") -> str:
+    """Root-relative URL for one frontend asset, versioned by its content hash.
+
+    The one owner of the ``?v=`` URL shape outside the index.html rewrite: a
+    long-cached asset referenced from generated HTML (the docs favicon) changes
+    URL when the file does, instead of staying stale for the asset cache
+    lifetime. ``root_path`` is the ASGI mount the request arrived under, so the
+    result stays root-relative under it.
+    """
+    rel = path_suffix.lstrip("/")
+    return (f"{root_path.rstrip('/')}{st.c.static_url_prefix}"
+            f"/{rel}?v={_file_version(rel)}")
 
 
 def _safe_frontend_file(path_suffix: str, *, required_root=None, suffixes: frozenset[str] | None = None):
@@ -369,22 +404,89 @@ def serve_js(request: Request, path_suffix: str) -> Response:
     return etag_response(request, body=body, media_type="application/javascript")
 
 
-_CACHE_VER_PLACEHOLDER = '__CACHE_VERSION__'
-
-
-def _replace_placeholders(text: str) -> str:
-    """Replace shared template placeholders with configured values."""
+def _placeholder_values() -> dict[str, str]:
+    """Configured values before a destination encodes them."""
     site_url = st.c.site_url.rstrip("/")
-    text = text.replace(_PLACEHOLDER_PREFIX, st.c.static_url_prefix)
-    text = text.replace(_PLACEHOLDER_NAME, st.c.app_name)
-    text = text.replace(_PLACEHOLDER_DESC, st.c.app_description)
-    text = text.replace("__SITE_URL__", site_url)
     # Crawlers require an absolute social-card URL.
-    text = text.replace(
-        "__OG_IMAGE_URL__",
-        f"{site_url}{st.c.static_url_prefix}/og-image.jpg?v={_file_version('og-image.jpg')}",
-    )
-    return text
+    og_image = (f"{site_url}{st.c.static_url_prefix}"
+                f"/og-image.jpg?v={_file_version('og-image.jpg')}")
+    return {
+        _PLACEHOLDER_PREFIX: st.c.static_url_prefix,
+        _PLACEHOLDER_NAME: st.c.app_name,
+        _PLACEHOLDER_DESC: st.c.app_description,
+        _PLACEHOLDER_SITE: site_url,
+        _PLACEHOLDER_OG_IMAGE: og_image,
+    }
+
+
+def _render_html(text: str) -> str:
+    """HTML destination: escape each configured value exactly once."""
+    values = _placeholder_values()
+    escaped = {
+        token: (value if token == _PLACEHOLDER_PREFIX
+                else html.escape(value, quote=True))
+        for token, value in values.items()
+    }
+    return _placeholder_re(escaped).sub(
+        lambda match: escaped[match.group(0)], text)
+
+
+def _render_manifest(text: str) -> bytes:
+    """JSON destination: substitute inside parsed values, then serialise."""
+    values = _placeholder_values()
+    pattern = _placeholder_re(values)
+    prefix = values[_PLACEHOLDER_PREFIX]
+
+    def _sub(value):
+        if isinstance(value, str):
+            return pattern.sub(lambda match: values[match.group(0)], value)
+        if isinstance(value, list):
+            return [_sub(item) for item in value]
+        if isinstance(value, dict):
+            return {key: _sub(item) for key, item in value.items()}
+        return value
+
+    data = _sub(json.loads(text))
+    for icon in data.get("icons", ()):
+        src = icon.get("src")
+        if isinstance(src, str) and src.startswith(prefix + "/"):
+            rel = src[len(prefix) + 1:].split("?", 1)[0]
+            icon["src"] = f"{prefix}/{rel}?v={_file_version(rel)}"
+    return orjson.dumps(data)
+
+
+def _render_service_worker(text: str) -> str:
+    """JS destination: one pass, whole quoted literals become JSON strings."""
+    prefix = st.c.static_url_prefix
+    values = {
+        _PLACEHOLDER_PREFIX: prefix,
+        _PLACEHOLDER_CACHE_VERSION: _asset_fingerprint(),
+        # The quotes are part of the token, so only the complete literal is
+        # replaced and a hostile name cannot escape the string.
+        f"'{_PLACEHOLDER_NAME}'": json.dumps(st.c.app_name),
+    }
+    for icon in _SW_VERSIONED_ASSETS:
+        values[f"'{_PLACEHOLDER_PREFIX}/{icon}'"] = json.dumps(
+            f"{prefix}/{icon}?v={_file_version(icon)}")
+    return _placeholder_re(values).sub(
+        lambda match: values[match.group(0)], text)
+
+
+def _script_json(value: str) -> str:
+    """JSON for an inline <script>: the value can never close the element."""
+    return (json.dumps(value).replace("<", "\\u003c")
+            .replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
+def _version_css_urls(markup: str) -> str:
+    """Append each file's own ?v= to quoted same-prefix url(...) references."""
+    prefix = st.c.static_url_prefix
+
+    def _replacer(m):
+        rel = m.group(3).split("?", 1)[0]
+        return f"{m.group(1)}{prefix}/{rel}?v={_file_version(rel)}{m.group(2)}"
+
+    return _get_prefix_re(r"""(url\(\s*(['"])){}/([^'")]+)\2""").sub(_replacer, markup)
 
 
 _METRICS_RESPONSE_TYPES = frozenset({"card", "modal", "history"})
@@ -412,6 +514,10 @@ _QUERY_ERRORS = {
     "model": "Invalid model",
     "card_buckets": "Invalid card_buckets",
     "detail_providers": "Invalid detail_providers",
+    # The window ceiling's refusal is owned by state (the bound and its one
+    # sentence); this table publishes it so the OpenAPI 400 list, docs/API.md,
+    # and the reachability contract carry exactly what the builder returns.
+    "window": st.WINDOW_TOO_LARGE_ERROR,
 }
 # Single-model-only parameters. Presence decides, not value: several have
 # non-None defaults, and a silently ignored collection filter looks like data.
@@ -520,11 +626,10 @@ def index(request: Request):
     """
     nonce = getattr(request.state, 'csp_nonce', '')
     prefix = st.c.static_url_prefix
-    # The version/rewrite/fingerprint caches are mtime-keyed and self-invalidate.
-    # Clearing them per request forced a full re-read, re-hash, and re-splice of
-    # every frontend file on every page view. Leave them warm.
+    # The version/rewrite/fingerprint caches are mtime-keyed and self-invalidate:
+    # clearing them per page view forced a full re-read, re-hash, and re-splice.
     html = (st.FRONTEND_DIR / "index.html").read_text()
-    html = _replace_placeholders(html)
+    html = _render_html(html)
     # One stat pass for the whole page: each JS version needs the shared JS mtime,
     # and recomputing it per file made a page view glob the js/ tree 17 times.
     js_mtime = _js_max_mtime()
@@ -554,6 +659,7 @@ def index(request: Request):
         return f'{m.group(1)}{", ".join(candidates)}"'
 
     html = _get_prefix_re(r'(srcset=")([^"]+)"').sub(_srcset_replacer, html)
+    html = _version_css_urls(html)
 
     preload_tags = []
     for suffix in _module_preload_order(js_mtime):
@@ -606,7 +712,7 @@ def index(request: Request):
         )
         html = html.replace(
             '</head>',
-            f'<script nonce="{nonce}">window.__STATIC_PREFIX__="{prefix}";window.__APP_NAME__={orjson.dumps(st.c.app_name).decode()};window.__LOG_LEVEL__={_console_level}</script></head>',
+            f'<script nonce="{nonce}">window.__STATIC_PREFIX__="{prefix}";window.__APP_NAME__={_script_json(st.c.app_name)};window.__LOG_LEVEL__={_console_level}</script></head>',
             1,
         )
         html = html.replace('<script type="module"', f'<script type="module" nonce="{nonce}"', 1)
@@ -614,20 +720,12 @@ def index(request: Request):
 
 
 def service_worker():
-    content = _replace_placeholders((st.FRONTEND_DIR / "sw.js").read_text())
-    content = content.replace(_CACHE_VER_PLACEHOLDER, _asset_fingerprint())
+    content = _render_service_worker((st.FRONTEND_DIR / "sw.js").read_text())
     return Response(content=content, media_type="application/javascript")
 
 
 def manifest():
-    content = _replace_placeholders((st.FRONTEND_DIR / "manifest.json").read_text())
-    # Add content-hash ?v= params to icon URLs so browsers re-fetch when icons change
-    def _icon_version(m):
-        prefix_part = m.group(1)
-        file_path = m.group(2)
-        v = _file_version(file_path)
-        return f'{prefix_part}{st.c.static_url_prefix}/{file_path}?v={v}"'
-    content = _get_prefix_re(r'("src":\s*"){}/([^"]+\.png)"').sub(_icon_version, content)
+    content = _render_manifest((st.FRONTEND_DIR / "manifest.json").read_text())
     return Response(content=content, media_type="application/manifest+json")
 
 

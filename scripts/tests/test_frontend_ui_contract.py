@@ -17,7 +17,11 @@ from _frontend_harness import (
     _run_plain_node,
     _write_history_harness,
     _write_ranges_harness,
+    assert_harness_module_surface,
+    format_export_names,
+    named_imports,
     run_node,
+    write_real_module,
 )
 from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
 
@@ -1008,10 +1012,9 @@ def _write_shadow_modules(tmp_path, stubs) -> None:
     real_api = _read("api.js").replace("'./state.js'", "'./state-real.mjs'") \
                               .replace("'./utils.js'", "'./utils-real.mjs'")
     (tmp_path / "api-real.mjs").write_text(real_api, encoding="utf-8")
-    real_fmt = _read("format.js")
-    real_fmt = real_fmt.replace("'./state.js'", "'./state.mjs'")
-    real_fmt = real_fmt.replace("'./utils.js'", "'./utils.mjs'")
-    (stubs / "format-real.mjs").write_text(real_fmt, encoding="utf-8")
+    write_real_module("format", stubs / "format-real.mjs", redirects={
+        "./state.js": "./state.mjs", "./utils.js": "./utils.mjs",
+    })
 
 
 def _write_dom_harness(tmp_path) -> None:
@@ -1023,10 +1026,9 @@ def _write_dom_harness(tmp_path) -> None:
     # status.js is a real presentation module (no DOM); it reads the server
     # vocabulary from state and the CSS classes from format, so it runs against
     # the same stubs the DOM module sees.
-    status = _read("status.js")
-    status = status.replace("'./state.js'", "'./stubs/state.mjs'")
-    status = status.replace("'./format.js'", "'./stubs/format.mjs'")
-    (tmp_path / "status.mjs").write_text(status, encoding="utf-8")
+    write_real_module("status", tmp_path / "status.mjs", redirects={
+        "./state.js": "./stubs/state.mjs", "./format.js": "./stubs/format.mjs",
+    })
     src = _read("dom.js")
     for target in ("state", "utils", "format", "help", "chart", "api", "tooltips", "filter"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
@@ -2485,13 +2487,19 @@ console.log('help accordion switch ok');
 
 _MODAL_STUBS = {
     "state.mjs": """
-export const state = { providerLogos: {}, providerUrls: {}, providerTitles: {}, metrics: {}, models: [], _modelCaps: null, charts: {} };
+export const state = {
+  colorThresholds: {},
+  statusLabels: { online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet' },
+  providerLogos: {}, providerUrls: {}, providerTitles: {}, metrics: {}, models: [],
+  _modelCaps: null, charts: {},
+};
 export const LS = {};
 """,
     "utils.mjs": """
 export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
 export const esc = (v) => String(v ?? '');
 export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+export const fmtSeconds = (s) => String(s);
 export const HELP = { customDateRange: 'Select a custom date range.' };
 export const logWarn = () => {}; export const logDebug = () => {}; export const logTag = (...a) => a.join(' ');
 export const collapsibleHTML = () => ''; export const toggleCollapsible = () => true;
@@ -2502,18 +2510,6 @@ export const setBodyLock = () => {};
 export const trapTabIn = () => false;
 export const topModalDialog = () => null;
 export const withPreservedFocus = (root, render) => render();
-""",
-    "format.mjs": """
-const s = (v) => String(v ?? '');
-export const _tierColor = () => ''; export const tpsColor = () => ''; export const ttftColor = () => '';
-export const uptimeColor = () => ''; export const p99ItlColor = () => ''; export const tailColor = () => '';
-export const batchingColor = () => ''; export const stallColor = () => '';
-export const fmtNum = s; export const fmtTps = s; export const fmtTTFT = s; export const fmtUptime = s;
-export const fmtTail = s; export const fmtBatching = s; export const fmtCritical = (m, v, t) => t;
-export const fmtMsCompact = s; export const fmtClock = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
-export const fmtEventTime = s; export const fmtMetricPercent = s; export const timeAgo = s; export const STATUS_TEXT = {};
-export const recordErrorText = () => ''; export const degradedDescHTML = () => '';
-export const metricCellHTML = () => ''; export const metricLabel = (m) => m; export const moeDetail = () => '';
 """,
     "chart.mjs": """
 export const _loadChartJS = () => Promise.resolve(); export const initChart = () => {}; export const updateChartView = () => {};
@@ -2571,9 +2567,16 @@ def _write_modal_harness(tmp_path) -> None:
     stubs.mkdir()
     for name, body in _MODAL_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    write_real_module("format", stubs / "format.mjs", redirects={
+        "./state.js": "./state.mjs", "./utils.js": "./utils.mjs",
+    })
+    write_real_module("status", tmp_path / "status.mjs", redirects={
+        "./state.js": "./stubs/state.mjs", "./format.js": "./stubs/format.mjs",
+    })
     src = _read("modal.js")
     for target in _MODAL_TARGETS:
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./status.js'", "'./status.mjs'")
     (tmp_path / "modal.mjs").write_text(src, encoding="utf-8")
 
 
@@ -2752,14 +2755,23 @@ def _write_modal_audit_harness(tmp_path) -> None:
         if name == "state.mjs":
             continue
         (stubs / name).write_text(body, encoding="utf-8")
+    # The audit harness runs the real state.js; format.js must read that same
+    # module (and the real utils.js beside it), not the plain-modal stubs.
+    write_real_module("format", stubs / "format.mjs", redirects={
+        "./state.js": "../state.mjs", "./utils.js": "../utils.js",
+    })
     # state.js and utils.js are the real modules (leaf chain): the merge owner
     # and the collapsible renderer must run as code.
     (tmp_path / "utils.js").write_text(_read("utils.js"), encoding="utf-8")
     state_src = _read("state.js")
     (tmp_path / "state.mjs").write_text(state_src, encoding="utf-8")
+    write_real_module("status", tmp_path / "status.mjs", redirects={
+        "./state.js": "./state.mjs", "./format.js": "./stubs/format.mjs",
+    })
     src = _read("modal.js").replace("'./state.js'", "'./state.mjs'")
     for target in ("format", "chart", "dom", "api", "tooltips", "modal-ranges", "modal-history"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./status.js'", "'./status.mjs'")
     # The picker uses the real module and the real utils chain, like state.js.
     (tmp_path / "datepicker.js").write_text(_read("datepicker.js"), encoding="utf-8")
     (tmp_path / "modal.mjs").write_text(src, encoding="utf-8")
@@ -3099,11 +3111,6 @@ console.log('history presets ok');
 # walked into the page behind the sheet.
 
 _NOTIF_STUBS = {
-    "format.mjs": """
-export const TIER_TEXT = {};
-export const TIER_BG = {};
-export const timeAgo = () => '';
-""",
     "api.mjs": """
 export const api = async () => null;
 export const pushValidateAction = () => 'keep';
@@ -3123,6 +3130,12 @@ def _write_notif_harness(tmp_path) -> None:
     stubs.mkdir()
     for name, body in _NOTIF_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    # notifications.js reads format.js at module link time; the production module
+    # (with its real state.js/utils.js beside this harness) is the only export
+    # list that cannot lag a new import.
+    write_real_module("format", stubs / "format.mjs", redirects={
+        "./state.js": "../state.js", "./utils.js": "../utils.js",
+    })
     # state.js and utils.js are the real leaf modules: the prefs store and the
     # focus-trap owner must run as code.
     (tmp_path / "state.js").write_text(_read("state.js"), encoding="utf-8")
@@ -3131,6 +3144,52 @@ def _write_notif_harness(tmp_path) -> None:
     for target in ("format", "api", "cache", "modal-loader", "prefs"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "notifications.mjs").write_text(src, encoding="utf-8")
+
+
+def test_harness_format_module_carries_every_import(tmp_path):
+    """A harness copy must not lag a production import again.
+
+    The hand-kept format stub did not export `_fmtMs`/`fmtLatency` and the modal
+    harness had no status module at all, so unrelated tests failed with a Node
+    SyntaxError/ERR_MODULE_NOT_FOUND that named the harness instead of the
+    missing symbol. Each harness now writes the real module with only its leaf
+    imports redirected; this guard compares the generated copy and the real
+    module against what the consumer imports and names any missing export. Pure
+    Python: a static export comparison is exactly the ES module link contract
+    and stays deterministic without a Node process.
+    """
+    cases = (
+        ("modal", _write_modal_harness, "modal.js", ("format", "status")),
+        ("audit-modal", _write_modal_audit_harness, "modal.js", ("format", "status")),
+        ("notifications", _write_notif_harness, "notifications.js", ("format",)),
+        ("dom", _write_dom_harness, "dom.js", ("format", "status")),
+        ("modal-runtime", _write_modal_runtime_harness, "modal.js", ("status",)),
+    )
+    for label, writer, consumer, modules in cases:
+        root = tmp_path / label
+        root.mkdir()
+        writer(root)
+        for module in modules:
+            harness = (root / "stubs" / f"{module}.mjs" if module == "format"
+                       else root / f"{module}.mjs")
+            assert_harness_module_surface(module, consumer, harness, label)
+
+
+def test_every_status_consumer_matches_the_real_module():
+    """Every production consumer imports only names the real status.js exports.
+
+    This is the production half of the harness guard: a consumer gaining an
+    import the presentation module does not publish fails here, with the symbol
+    named, instead of at Node link time.
+    """
+    real = format_export_names(_read("status.js"))
+    for consumer in ("modal.js", "dom.js", "chart-helpers.js", "filter.js", "help.js"):
+        wanted = named_imports(_read(consumer), "status")
+        assert wanted, f"{consumer} no longer imports ./status.js"
+        assert not wanted - real, (
+            f"{consumer} imports names frontend/js/status.js does not export: "
+            f"{sorted(wanted - real)}"
+        )
 
 
 _NOTIF_PRELUDE = r"""
@@ -3355,7 +3414,13 @@ def test_archived_projection_reaches_the_registry_and_counts(tmp_path):
     assert "statusMatchesFilter" in _read("filter.js"), (
         "filter.js does not delegate its status predicate to status.js"
     )
-    assert '${archivedCount} archived' in _read("dom.js"), "the provider header must label an archived count"
+    dom_src = _read("dom.js")
+    assert "const archivedWord = statusSentence('archived');" in dom_src, (
+        "the provider/fleet archived count must read the one archived vocabulary"
+    )
+    assert "${archivedCount} ${archivedWord}" in dom_src, (
+        "the provider header must label an archived count"
+    )
 
     _write_archived_harness(tmp_path)
     _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
@@ -4271,6 +4336,7 @@ export const state = {
   timeRanges: [], timeRangeDefaults: {},
   providerLogos: {}, providerUrls: {}, providerTitles: {},
   colorThresholds: { tiers: [] }, auditEnabled: false,
+  statusLabels: { online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet' },
   _backendDown: false, clientRTT: null,
 };
 export const LS = {
@@ -4327,6 +4393,7 @@ export const api = () => Promise.resolve(null);
 export const fetchModelInfoDetail = () => Promise.resolve(null);
 export const fetchChartData = () => Promise.resolve(null);
 export const fetchHistory = (...a) => globalThis.__fetchHistory(...a);
+export const requestRefusal = () => null;
 export const HISTORY_PAGE_SIZE = 50;
 """,
 }
@@ -4346,10 +4413,12 @@ def _write_modal_runtime_harness(tmp_path) -> None:
     (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
     # The wording owner is production text; the stub table re-exports it so the
     # empty state cannot drift from what the page prints.
-    fmt = _read("format.js")
-    fmt = fmt.replace("'./state.js'", "'./state.mjs'")
-    fmt = fmt.replace("'./utils.js'", "'./utils.mjs'")
-    (stubs / "format-real.mjs").write_text(fmt, encoding="utf-8")
+    write_real_module("format", stubs / "format-real.mjs", redirects={
+        "./state.js": "./state.mjs", "./utils.js": "./utils.mjs",
+    })
+    write_real_module("status", tmp_path / "status.mjs", redirects={
+        "./state.js": "./stubs/state.mjs", "./format.js": "./stubs/format.mjs",
+    })
     ranges = _read("modal-ranges.js")
     for target in ("state", "utils", "api", "chart", "format"):
         ranges = ranges.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
@@ -4369,6 +4438,7 @@ def _write_modal_runtime_harness(tmp_path) -> None:
     modal = modal.replace("'./modal-ranges.js'", "'./modal-ranges.mjs'")
     modal = modal.replace("'./datepicker.js'", "'./datepicker.mjs'")
     modal = modal.replace("'./modal-history.js'", "'./modal-history.mjs'")
+    modal = modal.replace("'./status.js'", "'./status.mjs'")
     (tmp_path / "modal.mjs").write_text(modal, encoding="utf-8")
 
 
@@ -5759,7 +5829,7 @@ def test_online_legend_names_both_status_owners():
 
 def test_archived_tooltip_only_claims_rows_that_exist(tmp_path):
     utils = _read("utils.js")
-    assert "export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null } = {})" in utils
+    assert "export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null, word = 'Archived' } = {})" in utils
     for stale in ("archivedManual: '", "archivedAuto: '", "archived: 'This model or provider"):
         assert stale not in utils, f"the vague archived HELP entry survived: {stale}"
 
@@ -5816,7 +5886,7 @@ console.log('archived tooltip truth ok');
 
 def test_auto_archive_tooltip_explains_the_server_cadence(tmp_path):
     utils = _read("utils.js")
-    assert "export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null } = {})" in utils
+    assert "export function archivedTip(source, hasRecords, { offlineSeconds = null, recheckSeconds = null, word = 'Archived' } = {})" in utils
     dom = _read("dom.js")
     assert "offlineSeconds: state.autoArchiveOfflineSeconds" in dom
     assert "recheckSeconds: state.autoArchiveRecheckSeconds" in dom

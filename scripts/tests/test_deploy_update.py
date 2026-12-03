@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import time
@@ -726,6 +727,23 @@ def test_image_mode_deploys_by_digest_and_restarts_only_on_change(world):
     assert marker(world).read_text().strip() == DIGEST_B
     assert not _rollback_record(world).exists()
     assert calls(world, "git_log") == []
+
+
+def test_bare_image_id_marker_is_replaced_not_treated_as_deployed(world):
+    """A legacy `sha256:<id>` marker is not a registry digest: it deploys."""
+    marker(world).write_text("sha256:0123456789abcdef\n")
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=IMAGE, FAKE_CONTAINER_IMAGE=IMAGE,
+        FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
+    ))
+    assert result.returncode == 0, result.stderr
+    calls_ = calls(world)[before:]
+    assert any(" pull " in f" {c} " for c in calls_), calls_
+    assert sum(1 for c in calls_ if " stop " in f" {c} ") == 1, calls_
+    assert sum(1 for c in calls_ if " up " in f" {c} ") == 1, calls_
+    assert "already deployed" not in result.stdout
+    assert marker(world).read_text().strip() == DIGEST_A
 
 
 def test_image_equal_digest_with_a_removed_container_recreates_it(world):
@@ -1676,6 +1694,35 @@ def _assert_no_preflight_residue(world) -> None:
     assert list(Path(world["env"]["MW_STATE_FILE"]).parent.glob("deployed.preflight.*")) == []
 
 
+def _docker_refusing_one_image(world, image: str) -> str:
+    """A docker stub whose preflight fails only for ``image``.
+
+    Every call is delegated to the world's fake docker (which records argv and
+    implements the compose verbs); only a compose ``run`` whose one-run override
+    pins ``image`` sets the harness's invalid-config mode. That makes the
+    candidate preflight pass while the rollback target's preflight refuses, so a
+    test can prove the rollback image is checked before it is tagged or run.
+    """
+    bindir = world["tmp"] / "image-refusal-bin"
+    bindir.mkdir()
+    stub = bindir / "docker"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'previous=""\n'
+        'image=""\n'
+        'for argument in "$@"; do\n'
+        '  if [ "$previous" = "-f" ] && [ -f "$argument" ]; then\n'
+        "    image=\"$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' \"$argument\")\"\n"
+        '  fi\n'
+        '  previous=$argument\n'
+        'done\n'
+        f'[ "$image" = {shlex.quote(image)} ] && export FAKE_CONFIG_CHECK=invalid\n'
+        f'exec {shlex.quote(str(world["tmp"] / "bin" / "docker"))} "$@"\n'
+    )
+    stub.chmod(0o755)
+    return f"{bindir}:{world['env']['PATH']}"
+
+
 def test_build_mode_validates_the_mounted_config_before_the_first_stop(world):
     result = run_update(world)
     assert result.returncode == 0, result.stderr
@@ -1709,11 +1756,17 @@ def test_image_mode_validates_the_pulled_digest_before_stop(world):
     _assert_no_preflight_residue(world)
 
 
-def test_image_invalid_config_refuses_before_stop_and_keeps_the_marker(world):
+@pytest.mark.parametrize(
+    ("service_image", "restores_tag"),
+    [(IMAGE, True), (DIGEST_B, False)],
+)
+def test_image_invalid_config_refuses_before_stop_and_keeps_the_marker(
+    world, service_image, restores_tag
+):
     deployed = _first_image_deploy(world)
     before = len(calls(world))
     result = run_update(world, **_image(
-        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=service_image, FAKE_CONTAINER_IMAGE=DIGEST_A,
         FAKE_CONFIG_CHECK="invalid",
     ))
     assert result.returncode == 1
@@ -1725,11 +1778,69 @@ def test_image_invalid_config_refuses_before_stop_and_keeps_the_marker(world):
     calls_ = calls(world)[before:]
     assert not any(" stop " in f" {c} " for c in calls_)
     assert not any(" up " in f" {c} " for c in calls_)
+    # The pull moved the compose tag before the preflight ran. A tag reference
+    # is put back on the image that was running; a digest-pinned reference has
+    # no tag to restore and is left alone.
+    tags = [c for c in calls_ if " tag " in f" {c} "]
+    if restores_tag:
+        assert tags == [f"image tag sha256:0123456789abcdef {IMAGE}"], tags
+        restored = [
+            line for line in result.stdout.splitlines()
+            if "restored the compose tag" in line
+        ]
+        assert len(restored) == 1, restored
+        assert IMAGE in restored[0] and "sha256:0123456789abcdef" in restored[0]
+    else:
+        assert tags == [], tags
+        assert "digest-pinned; no tag to restore" in result.stdout
     assert marker(world).read_text().strip() == deployed
     # A refused config is not a failed target: nothing is recorded and the
     # rollback record is not planted, so fixing the document retries next tick.
     assert not failure_record(world).exists()
     assert not _rollback_record(world).exists()
+    _assert_no_preflight_residue(world)
+
+
+def test_refused_preflight_still_exits_nonzero_when_the_tag_restore_fails(world):
+    """A failed retag is reported, but it cannot turn a refusal into a deploy."""
+    deployed = _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=IMAGE, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        FAKE_CONFIG_CHECK="invalid", FAKE_DOCKER_FAIL_TAG="1",
+    ))
+    assert result.returncode == 1
+    assert "config preflight failed" in result.stderr
+    assert "could not restore the compose tag" in result.stderr
+    calls_ = calls(world)[before:]
+    assert not any(" stop " in f" {c} " for c in calls_)
+    assert not any(" up " in f" {c} " for c in calls_)
+    assert marker(world).read_text().strip() == deployed
+    assert not failure_record(world).exists()
+    _assert_no_preflight_residue(world)
+
+
+def test_rollback_preflights_the_restored_image(world):
+    """An unbootable rollback target is refused before any retag or recreate."""
+    deployed = _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        PATH=_docker_refusing_one_image(world, "sha256:0123456789abcdef"),
+    ))
+    assert result.returncode == 1
+    assert "config preflight failed for sha256:0123456789abcdef" in result.stderr
+    assert "testing.max_stream_bytes is required" in result.stderr
+    assert "the rollback was not attempted and the marker is unchanged" in result.stderr
+    calls_ = calls(world)[before:]
+    assert not any(" tag " in f" {c} " for c in calls_), calls_
+    # Only the refused candidate's start; the rollback recreate never ran (it is
+    # the only path that adds --force-recreate).
+    ups = [c for c in calls_ if " up " in f" {c} "]
+    assert len(ups) == 1, calls_
+    assert "--force-recreate" not in ups[0], calls_
+    assert marker(world).read_text().strip() == deployed
     _assert_no_preflight_residue(world)
 
 
@@ -1776,3 +1887,107 @@ def test_config_preflight_reason_is_one_bounded_line(world):
     reason = reason.split("; modelwatcher was not stopped", 1)[0]
     assert len(reason) == 200
     assert reason.endswith("x" * 50)
+
+
+# ---------------------------------------------------------------------------
+# Signal cleanup: one EXIT/INT/TERM trap owns every temporary file. A tick
+# killed while the config preflight or a digest-pinned rollback is parked must
+# leave neither its mode-600 override nor a marker/failure record behind.
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_file(path: Path, label: str, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.02)
+    pytest.fail(f"timed out waiting for {label}: {path}")
+
+
+def _sigterm_update(proc: subprocess.Popen) -> tuple[str, str]:
+    """Send SIGTERM to the update's own process group and collect its output."""
+    assert proc.poll() is None, "the update exited before the signal"
+    os.killpg(proc.pid, signal.SIGTERM)
+    return proc.communicate(timeout=20)
+
+
+def _reap_update(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+
+
+def test_temp_cleanup_traps_one_owner_and_every_mktemp_is_registered():
+    lines = UPDATE.read_text().splitlines()
+    assert "trap cleanup_temp_files EXIT" in lines
+    assert "trap 'signal_exit 130' INT" in lines
+    assert "trap 'signal_exit 143' TERM" in lines
+    mktemps = [i for i, line in enumerate(lines) if '"$(mktemp ' in line]
+    assert mktemps, "update.sh no longer creates a temporary file"
+    for index in mktemps:
+        following = "\n".join(lines[index + 1:index + 8])
+        assert "register_temp_file" in following, (
+            f"unregistered temporary file at update.sh:{index + 1}: "
+            f"{lines[index].strip()}"
+        )
+
+
+def test_sigterm_during_config_preflight_removes_its_override(world):
+    started = world["tmp"] / "preflight.started"
+    proc = popen_update(
+        world, new_session=True,
+        FAKE_CONFIG_CHECK_STARTED=str(started),
+        FAKE_CONFIG_CHECK_SLEEP="30",
+    )
+    try:
+        _wait_for_file(started, "the config preflight")
+        stdout, stderr = _sigterm_update(proc)
+    finally:
+        _reap_update(proc)
+
+    assert "validating the deployed config with testproj-modelwatcher" in stdout
+    state_dir = marker(world).parent
+    preflight_residue = list(state_dir.glob("deployed.preflight.*"))
+    rollback_residue = list(state_dir.glob("deployed.rollback.compose.*"))
+    assert proc.returncode == 128 + signal.SIGTERM, (
+        proc.returncode, preflight_residue, rollback_residue, stdout, stderr
+    )
+    assert preflight_residue == []
+    assert rollback_residue == []
+    assert not marker(world).exists()
+    assert not failure_record(world).exists()
+    assert not any(" stop " in f" {c} " for c in calls(world))
+
+
+def test_sigterm_during_rollback_override_removes_it(world):
+    deployed = _first_image_deploy(world)
+    started = world["tmp"] / "rollback-up.started"
+    proc = popen_update(world, new_session=True, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        FAKE_ROLLBACK_UP_STARTED=str(started),
+        FAKE_ROLLBACK_UP_SLEEP="30",
+    ))
+    try:
+        _wait_for_file(started, "the rollback compose up")
+        stdout, stderr = _sigterm_update(proc)
+    finally:
+        _reap_update(proc)
+
+    assert "start failed" in stderr
+    rollback_ups = [
+        c for c in calls(world)
+        if " up " in f" {c} " and ".rollback.compose." in c
+    ]
+    assert len(rollback_ups) == 1, calls(world)
+    state_dir = marker(world).parent
+    preflight_residue = list(state_dir.glob("deployed.preflight.*"))
+    rollback_residue = list(state_dir.glob("deployed.rollback.compose.*"))
+    assert proc.returncode == 128 + signal.SIGTERM, (
+        proc.returncode, preflight_residue, rollback_residue, stdout, stderr
+    )
+    assert preflight_residue == []
+    assert rollback_residue == []
+    assert marker(world).read_text().strip() == deployed
+    assert not failure_record(world).exists()

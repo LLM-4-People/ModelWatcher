@@ -1,7 +1,7 @@
 # Quality and audit record
 
 This document records the round-5 quality audit of ModelWatcher and the round-6
-through round-24 follow-up audits: the domains that were audited, the findings each
+through round-25 follow-up audits: the domains that were audited, the findings each
 produced, how the fixes were approached, and the gate that prevents the same
 defects from returning. It is a record of evidence, not a claim that the code is
 defect-free.
@@ -19,6 +19,7 @@ defect-free.
   - [Round 12 follow-up](#round-12-follow-up) - Five angles over cold storage, the untouched backend, tests, release, and design
   - [Round 13 follow-up](#round-13-follow-up) - Eight angles plus an independent verification wave over the round-12 tree
   - [Rounds 15-24 follow-up](#rounds-15-24-follow-up) - Ten confirmation waves, every fix re-proven, and the final clean round
+  - [Round 25 follow-up](#round-25-follow-up) - Eight read-only scopes, a disjoint fix wave, and host-truth corrections
 - [Status by domain](#status-by-domain) - What was fixed and what remains tracked
 - [Fix approach](#fix-approach) - Owner-level fixes, not symptom masks
 - [Verification gate](#verification-gate) - Commands that must pass
@@ -585,6 +586,106 @@ measured total. The card and design numbers are browser-measured geometry and
 computed styles, not inspection. Round 24 re-ran the full nine-scope wave on
 the fixed tree and found no new item, so the record closes there.
 
+### Round 25 follow-up
+
+Eight read-only scopes covered the tree at `ce6c463`: backend core, frontend and
+design/identity, measurement and units, cold storage and durability, tests and
+gates, HTTP/WebSocket transport, deploy/CI/host truth, and performance and
+resources. Every reported item was independently rechecked against the tree
+before a writer touched it, writer scopes were kept disjoint (one owner per file
+set), and an independent fix-verification wave re-ran each proof after the fixes
+landed. The ledger's findings table has **22 rows: 2 high, 8 medium, and 12
+low**, and the merge produced **two integration test-gate defects**, so the audit
+wave records **24 items**. Of the 22 ledger findings, 19 are confirmed and
+fixed, D1 is a documentation correction, T5 is a documented edge limitation (the
+app contract is correct), and R2 is an accepted residual. The fix-verification
+wave then reproduced **17 further items**, all fixed in the same tree and listed
+below, so the round closed at 24 audit items plus 17 verification items. This
+records the tree, not the host: the live service still runs v1.2.0, and no
+round-25 fix is claimed as deployed.
+
+| Theme | Finding(s) | Severity | Fix owner and change |
+|-------|------------|----------|----------------------|
+| Readiness and archive | B1 | High | `state.publish_archived_models()` / `unpublish_archived_model()` refresh the healthy-model count from live membership, so an archived model's cached `online` status can no longer keep `/health` green. Every archive-map writer refreshes it; the loop side publishes after `db.set_archived()` commits, because that writer runs on the db thread. |
+| Registry membership | B2 | Medium | `stats.build_model_info_summary()` iterates the registry, `build_model_info_detail()` returns `None` for an unregistered key (the route's 404), and `main._publish_model_info()` bounds the startup cache to registered rows. The durable `model_info` row is retained, so membership and storage stay separate facts. |
+| Notification history concurrency | T1 | Medium | `notifications.py` appends and cap-pops under one lock and serves `history_snapshot()` for readers; a split recovery's `display_type` is set before the append makes the entry visible. This closes the sync-endpoint worker thread racing the event-loop writer (`deque mutated during iteration`, HTTP 500). |
+| Template encoding | T2 | Medium | Each destination encodes once: `_render_html()` (`html.escape`), `_render_manifest()` (parse, substitute, `orjson`), `_render_service_worker()` (JSON string literals), `_script_json()` (`<`, `>`, `&` as `\u003c`/`\u003e`/`\u0026`), plus versioned CSS `url(...)` references. A hostile `app.name`/description round-trips without breaking JSON, JS, or the page. |
+| Static asset versioning and MIME | T3 | Low | `_version_css_urls()` hashes every same-prefix CSS `url(...)`, the service worker's icon and badge carry their own `?v=`, and `_STATIC_MEDIA_TYPES` serves `.woff2` as `font/woff2` instead of relying on the host's MIME database (absent in the image). |
+| Docs CSP | T4 | Low | `/api/docs`, `/api/redoc`, and `/docs/oauth2-redirect` carry a docs-scoped nonce CSP, pin `swagger-ui-dist` 5.36.0 and `redoc` 2.5.4 exactly (no floating major), self-host the favicon, omit Google Fonts, grant only ReDoc `worker-src 'self' blob:`, and never grant `'unsafe-eval'`. The app-shell and service-worker policies are unchanged. |
+| Edge proxy conditional GET | T5 | Low | Documented limitation, not an app defect: the single-ETag/RFC 9110 contract is correct in the app, but the documented nginx edge answers two `If-None-Match` field lines with 400 before proxying and adds a second `Vary` token. Clients send one comma-separated field line; caches read `Vary` as a set. |
+| WAL reader generation | C1 | Low | `db._return_read_conn()` compares the pool generation inside the pool lock and closes a late or old-generation connection instead of pooling it, so a recovery that completes between checkout and return cannot leak a stale-generation reader. |
+| Brotli test dependency | R1 | Low | The trust-boundary test streams a `br` body through the production decoder (`httpx.ByteStream`), asserts the premise (`"br"` is not in `state._DECODABLE_CODINGS`), and passes with brotli installed or shadowed unimportable; the old eager `httpx.Response(content=...)` constructor tested nothing when brotli was absent. |
+| Pin-shape gate | R2 | Low | Accepted residual: the action-pin contract verifies each `uses:` value's 40-hex shape and version comment, not upstream. A committed manifest would duplicate the `uses:` line and cannot prove the remote, so the only correct upstream audit is a scheduled `git ls-remote` job. |
+| Date picker viewport | F1 | Medium | `_datePopoverPlacement()` propagates the shared `popoverPlacement()` `maxHeight` and returns the sheet cap (`viewport.height - 8`); `_applyDatePopoverMode()` is the sole applier, and CSS owns the flex/scroll layout and safe-area padding. Browser-measured at 568×320 and 900×280. |
+| Status vocabulary | F2 | Low | The card badges (`dom.js`), the modal's degraded/offline box heading (`modal.js`), and the chart's degraded marker legend (`chart-helpers.js`) resolve `statusLabel()` / `ARCHIVED_LABELS`; the marker is keyed by kind, not by its display word. A sentinel test executes the shipped modules with replacement words. |
+| Type scale | F3 | Low | The shipped model-id line is 12/400/16 (`.text-xs .font-mono .font-normal`), DESIGN.md records it and the 10 px request-id sub-line separately, and `test_css_release.py` verifies the table against the built bundle rather than the source template. |
+| Chart/history window | P1 | Medium | `state.MAX_WINDOW_ROWS` (250,000; a fixed safety bound, not a config key) bounds the records one chart window may aggregate. The RAM-covered chart path refuses after collecting `recent_history` and before any bucketing; the cold path enforces the same bound in `cold_db._cold_rows()` after the snapshot is pinned and before the first chunk is decoded when no page cursor bounds the read. The builders return the shared `WINDOW_TOO_LARGE_ERROR` 400 (also for a non-timeline history sort), and the frontend paints the refusal. |
+| Anthropic vision thinking | M1 | Medium | `probe._vision_response_text()` reads the text of a `thinking` block and never reads `redacted_thinking` (its `data` is opaque, not an answer). A readable answer without the secret writes a real `false`; a response with no readable text at all (redacted-only or empty) writes `None` and claims nothing, while a redacted block still proves thinking, so a gateway that puts the image description in reasoning is no longer recorded as blind. |
+| Latency formatters | M2, M3, M4 | Low | The tooltip mean/band, tier chips, and modal raw rows use the one latency owner (`fmtLatency` / `_fmtMs`): 4996 → `4.996s`, 999.96 → `999.9ms`, 1500 → `<1.50s` where the chip needs a boundary. Axis ticks keep the documented two-decimal scale cap (`fmtMsCompactPlain`). |
+| Deploy rollback guards | D2, D3, D4 | Medium, Medium, Low | `update.sh` preflights the captured rollback target before any retag or recreate; a refused preflight restores the compose tag when a previous image was captured and the retag succeeds (no captured image says so, and a digest reference logs that there is nothing to restore); the bare-ID marker behaviour is pinned so the first tick cannot mistake it for the deployed digest. |
+| Rollback identity record | D1 | High (documentation) | The handoff and host record no longer call `sha256:24a3be73...` v1.1.2: it is the 2026-07-31 local dev build (tag `jadorais-modelwatcher:rollback`, no OCI labels, migration ceiling v30, rejects the current and pre-patch `app.yaml`). The real v1.1.2 is `ghcr.io/llm-4-people/modelwatcher@sha256:1eb43ccd...` (local image `728c4d1b9862`, revision `2cf8fef`), and the three-part rollback unit is attached to it. |
+
+The two integration findings were test-infrastructure defects, not product
+behaviour. The `test_frontend_ui_contract` harness's `format.mjs` stub had
+drifted from the real exports (`_fmtMs`, `fmtLatency`), so 11 unrelated Node tests
+failed with a misleading `SyntaxError`; `_frontend_harness.py` now writes the
+production module with only its two leaf imports redirected and asserts the
+harness surface against the real export list, so the next legitimate export
+cannot break an unrelated suite. The same wave linked the real `status.js` into
+the modal, DOM, chart-helper, filter, and help trees, and
+`test_every_status_consumer_matches_the_real_module` checks every consumer's
+`./status.js` imports against its export list. A new resolution guard in
+`test_frontend_runtime.py` builds every generated harness tree through its real
+writer and scans each relative specifier, naming the tree, source, and missing
+target before Node runs. Separately,
+`conftest.restore_shared_state()` restored `state.model_registry` but not the
+derived `models._registry_by_id`, so a test's fake key stayed resolvable for
+later modules; the index is now snapshotted and restored in place, guarded by
+an ordered `test_registry_isolation.py` pair that fails when either restore is
+removed.
+
+#### Fix verification (17 items)
+
+The wave was instructed to break each fix rather than re-run its author's tests,
+and it did: every item below is a reproduced defect the audit had not reported.
+
+| Item | Owner | Change |
+|------|-------|--------|
+| Docs `<title>` injection | `main.py` docs routes | FastAPI splices the title raw and the nonce step authorized every inline script, so a config `app.name` of `</title><script>…` executed under the docs CSP. The title is escaped before the builder sees it, and the nonce is granted by reviewed bootstrap content, not tag shape, so a future template change fails closed. |
+| Placeholder re-expansion | `routes.py` renderers | Sequential replacement re-expanded a configured value containing a later token. One single-pass alternation per destination (longest token first, replacement text never rescanned); the service-worker cache version resolves in the same pass. |
+| Docs favicon stale | `routes.py` / `main.py` | The docs favicon had no `?v=` under a 30-day cache. One `static_asset_url()` owner versions it. |
+| nginx caveat link | `DEPLOYMENT.md` | The API.md link pointed at a section that did not state the two-field-line 400 or the duplicate `Vary`; both and the workaround are now there. |
+| Latency formatter totality | `format.js` | `NaN`/non-numeric printed `NaNs` in the tile/raw row and negatives `--ms`; both now print the shared `--` with no unit, matching the axis and tooltip. |
+| Archived surfaces | `status.js`, `dom.js`, `chart-helpers.js`, `utils.js`, `modal.js` | The filter chip, provider/fleet counts, marker tooltip noun and archived tooltip still named the state outside the vocabulary; all resolve `ARCHIVED_LABELS`/`statusSentence()`. Dead `isE` removed. |
+| Detached-anchor listeners | `datepicker.js` | An open with a detached anchor closed the popover internally, then installed the resize/MQL watchers anyway; the open now returns after the apply when no popover exists. |
+| Redacted-only vision | `probe.py` | A response with no readable text wrote a durable `supports_vision=false`; it now yields `None` (no claim) while a readable refusal stays `false` and a redacted block still proves thinking. |
+| Negative thresholds | `config_validation.py` | A negative color threshold rendered a `<--ms` chip; the validator now rejects it with the field path. |
+| RAM chart window | `stats.py` | The RAM-covered path (`raw_read`) bypassed `MAX_WINDOW_ROWS`; it now refuses the same 400 before bucketing, so the documented ceiling holds on both paths. |
+| `set_archived` caller hazard | `test_health_readiness.py` | A future caller could archive without publishing the readiness map. An AST contract pins the production callers to the two reviewed loop-side publishers. |
+| Notification id race | `notifications.py` | `+= 1` was not atomic; `itertools.count` makes a cross-thread duplicate impossible. |
+| Updater SIGTERM residue | `update.sh` | Preflight overrides survived a signal. One temp registry plus EXIT/INT/TERM handlers (130/143); SIGKILL remains untrappable and is a recorded residual. |
+| Harness resolution table | `test_frontend_runtime.py` | The scan built 13 of 24 writer trees; all 24 now build and must resolve every relative import. |
+| Deploy doc overclaims | `DEPLOYMENT.md`, `ARCHITECTURE.md`, `QUALITY.md` | "Restores the tag" and "names both digests on every failure path" were categorical; both are qualified with the captured-image and retag conditions. |
+| First-tick prerequisite | host `AGENTS.md`, handoff | The v1.2.1 recreate only happens when the two v1.2.x keys are already mounted; otherwise the preflight refuses and restores the tag. |
+| `archivedTip` signature | `utils.js` | The first fix read `word` from `arguments[2]` to avoid a pinned signature; the parameter is declared properly and the pin updated. |
+
+Every fix carries a pre-fix failure or reproduction and a post-fix passing test.
+The new modules are `test_health_readiness.py` (runtime archive, startup replay,
+the YAML directive, and the auto-archive revive), `test_model_info_membership.py`
+(the startup bound, the orphan 404, and the retained durable row),
+`test_notification_history_thread.py` (a deterministic writer/reader
+interleaving and `display_type` before publication), `test_template_encoding.py`
+(a hostile name in all four syntaxes, CSS/woff2 versioning and MIME, the service
+worker), `test_docs_csp.py` (policy, nonce rotation, exact pins, no
+`'unsafe-eval'`), `test_chart_row_budget.py` (pre-decode refusal, byte-identical
+output under the cap, the non-time sort, the one snapshot, a raw-only window),
+and `test_registry_isolation.py`. Existing modules were extended where the
+owner already lived: `test_trust_boundaries.py` (R1), `test_deploy_update.py`
+(D2-D4), `test_probe_metadata.py` (M1), `test_db_wal_replacement.py` (C1),
+`test_frontend_runtime.py`, `test_frontend_ui_contract.py`, and
+`test_chart_normalization.mjs` (F1, P1, M2-M4), `test_ssoT_labels.py` (F2), and
+`test_design_tokens.py` / `test_css_release.py` (F3).
+
 ## Status by domain
 
 | Domain | Status | What changed |
@@ -767,7 +868,7 @@ liveness harness. Their docstrings state the defect each one locks.
 ## Tracked residual work
 
 These are known, non-blocking items from the audits that remain after rounds 5, 6, and 7, and round 8,
-and the later follow-ups through round 24. They are tracked here so they are not
+and the later follow-ups through round 25. They are tracked here so they are not
 silently rediscovered as new findings.
 
 | Item | Domain | Why it is not release-blocking |
@@ -785,12 +886,17 @@ silently rediscovered as new findings.
 | `state.RESPONSE_CACHE_LOCK` is one process-wide lock shared by the `/api/metrics`, `/api/providers`, and `/api/model-info` publication paths (and by `invalidate_cache()`). | Performance | The critical sections are short field/flag updates (plus a snapshot copy); one lock is what guarantees an invalidation can never be overwritten by a superseded publish. Per-cache locks would be a second correctness surface for no measured gain, and the worst case is a brief publication serialization across endpoints. |
 | HEAD runs the same handler as GET: it builds or serves the cached body (a static file is read server-side), applies the same rate limits, and then drops the content frames. | API contract | This is the only way for status and every header to match GET, which RFC 9110 requires. The shim is outside `ServerErrorMiddleware`, so even a 500 answers HEAD correctly, and the GET work was already performed for the GET a HEAD mirrors. |
 | The deploy updater's image mode identifies a release by `docker image inspect --format '{{index .RepoDigests 0}}'`. A compose service without `image:` (or a local-only tag with no `RepoDigests`) is refused rather than deployed, so a build-only host must stay in `--mode build`. | Delivery | A digest is the registry-backed identity that actually changes on a publish; a local tag has no stable identity to compare against the marker. The refusal names the compose file and service before anything is stopped. |
+| The updater registers every temp file with one EXIT trap, and INT/TERM run the same cleanup, so its mode-600 `.preflight.*` and `.rollback.compose.*` overrides are removed on those paths; SIGKILL or the OOM killer cannot be trapped, so such a file can remain in `.git`. | Deploy | Hygiene only: every `mktemp` name is fresh and only the exact marker/failed-record paths are read, so a stranded file is never consumed. Its content repeats the image reference already in the compose file and carries no provider keys. |
 | `metrics.cold_chunk_period_seconds` is fixed for the process lifetime: startup refuses a store with a different period (and checks chunk bounds), and a hot reload refuses any change to the running period. | Durability | The chunk geometry is part of the durable identity, like a schema version, and a read-then-apply reload guard would race a first fold already in flight. The boot checks run before migrations so a refused boot leaves the schema ledger untouched. Changing the period deliberately means an empty or rebuilt cold tier and a restart; a silent mixed-period store would refuse or duplicate rows. The live store is uniform 86400 s. |
 | Starting with a lower live cold cap than the largest stored chunk's `row_count` is accepted (the database is not open when config loads). Reads stay exact through each chunk's stored `decode_row_cap`; a new comparable period folds only after the cap is raised, and the refusal is visible in `cold_db.cold_fold_refusals()`. | Durability | Reads cannot corrupt or lose data, and the hot-reload path refuses the reduction outright. Refusing boot on a legal stored value would require a DB read before the DB exists; the operator sees the fold refusal and raises the cap. |
 | A query-bearing provider `api_url` cannot be audited by SynBad: its CLI appends its own paths and has no query channel, so the audit is skipped with one provider-named warning instead of running against a malformed route. | Delivery | Streaming, probes, and model-info all preserve the query; the audit is the one external runner without a query contract. Skipping is truthful; the model still tests and charts. |
 | A chunk pruned before a stray raw row of the same period is folded is recreated by the fold and removed on the next cleanup pass (or kept while `retention_days: null`). | Durability | No data is lost and the rows stay readable; the prune is deferred by at most one cleanup interval, and a null retention bound intentionally keeps it. The merge order fix lets that fold succeed instead of backing off forever. |
-| `fmtMsCompactPlain()` prints seconds at two decimals everywhere it is used (chart axes, tooltips, threshold labels), while the measurement surfaces (`fmtTTFT`, `fmtLatency`, `fmtMsCompact`) keep four. | Measurement | A scale tick is not a measurement; two decimals remove the four-decimal axis noise while the tile, tooltip, tier, and parity tests still print the 0.1 ms value the classifier reads. |
+| `fmtMsCompactPlain()` keeps its two-decimal cap on the scale surfaces that own it (chart axis ticks and their tier-threshold labels), while the measurement surfaces — tooltip mean and min–max band (`fmtLatency`), tiles (`fmtTTFT`), and the modal raw rows (`_fmtMs`) — print the latency family's 0.1 ms value. | Measurement | A scale tick is not a measurement, so two decimals remove the axis noise; a tooltip is, so 4996 prints `4.996s` rather than the 5000 ms `5.00s` string and 999.96 stays `999.9ms`. The tier colour, the printed value, and the parity tests read the same number on every measurement surface. |
 | A card value far beyond the measured fleet maxima is ellipsized inside its 80 px track; the full number stays in the tile's accessible description. | Frontend | The shared card rhythm is the requirement, and the full value is not lost to assistive technology. The measured maxima fit without clipping. |
+| The documented nginx edge rejects a request carrying two `If-None-Match` field lines with 400 before it is proxied, and its response adds a second `Vary` token beside the app's. The app's own comparison combines every field line as RFC 9110 requires. | Transport | The app contract is correct and is the one the test suite pins. A client offering several tags should send one comma-separated field line, which both the app and nginx accept, and a cache should read `Vary` as a comma-separated set. Documented in `docs/API.md` rather than worked around in the server, which cannot see or fix a proxy's request parsing. |
+| The action-pin contract verifies shape, not upstream: every `uses:` value must be a 40-hex SHA with a version comment, but the gate cannot prove that SHA still names the same upstream commit. | CI | SHA pinning already removes tag-movement risk. A committed manifest was rejected because it duplicates every `uses:` line and still cannot verify the remote; the only correct upstream audit is a scheduled `git ls-remote` job, which is not worth the surface today. The dependency updater keeps the pins and comments current. |
+| `state.MAX_WINDOW_ROWS` counts the rows in a chart/history window before decode, so a window cut at its edge over-counts because a cut chunk contributes all of its rows (at most its boundary chunks), and a multi-year, always-health-checked model will eventually reach the ceiling and have Max refused. A timeline history page instead uses the direction-aware page budget and can decode up to one boundary chunk beyond its row limit, which is bounded but is not the 250,000-row gate. | Performance | This is the intended DoS/latency bound, not a measurement defect: a narrower range or a timeline-sorted page stays available, and a normal read under the cap is byte-identical to the recorded matrix. The alternative, a third mandatory `app.yaml` key, would repeat the v1.2.x rollback hazard for an operator-uncalibratable constant. |
+| When every model is archived, `/health` now answers 503 because readiness counts live models only. | Operations | Archived models are retained history, not live capacity, so 503 is the truthful answer; the container `HEALTHCHECK` probes `/livez` (process liveness), so an orchestrator does not restart a serving process. A live model restores 200, and the archive-map publishers refresh the count immediately. |
 
 Everything else in the audited domains has a landed fix and a gate entry. Any future
 finding should be added to the relevant domain's record, fixed at its owner, and

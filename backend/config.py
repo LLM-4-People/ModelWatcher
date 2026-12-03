@@ -1112,10 +1112,11 @@ async def _apply_registry_sync(db) -> None:
 
     current = await asyncio.to_thread(db.load_all_archived)
     await _apply_archive_intent(db, current)
-    # Full archived set is loaded back into memory afterwards.
+    # Full archived set is loaded back into memory afterwards. The one writer
+    # also refreshes the readiness counter, so /health cannot stay green on a
+    # model this reload archived.
     loaded = await asyncio.to_thread(db.load_all_archived)
-    st._archived_model_keys.clear()
-    st._archived_model_keys.update(loaded)
+    st.publish_archived_models(loaded, replace=True)
     st.invalidate_metrics_cache()
     st.invalidate_providers_cache()
 

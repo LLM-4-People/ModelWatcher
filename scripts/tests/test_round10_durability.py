@@ -139,7 +139,7 @@ def test_f2_transient_reopen_failure_must_not_wedge_the_pool(
     assert os.path.exists(db_path + "-wal")
 
     # Warm the pool so a pre-incident connection keeps the orphaned WAL open.
-    db._return_read_conn(db._read_conn())
+    db._return_read_conn(db._read_conn(), gen=db._pool_generation)
 
     # The restore/backup accident: the open pair is renamed aside, the writer
     # keeps committing to the orphaned WAL, and new connections see the new

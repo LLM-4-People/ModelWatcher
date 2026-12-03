@@ -280,8 +280,11 @@ as instrumentation because of consistency, not because it is condensed or monosp
   widths, where the pill also grows to a 32 px touch target.
 - **Table** (400, 12 px, 1.5): history cells and the model-info grid. The header
   above a table cell stays at the 10 px Label scale.
-- **Mono** (400, 12 px, 1.5): machine identifiers - model ids and provider request
-  ids. Not a costume for "technical"; audit output is Micro above.
+- **Mono** (400, 12 px, 1.33): machine identifiers - model ids. The provider
+  request-id sub-line inside the modal's error box is the same mono face at
+  10 px/1.5, one step below the role: it is metadata about a single record, not
+  an identifier the reader compares across rows. Not a costume for "technical";
+  audit output is Micro above.
 - **Sort indicator** (0.65 em of its 10 px header, 6.5 px): the asc/desc arrow glyph in
   sortable table headers. It is an icon-sized mark, not body text, so it scales with the
   header instead of joining the type ramp.
@@ -306,7 +309,7 @@ owners and fails when one drifts.
 | Chart view and range pills | Chart pill | 10 / 400 / 10 (11 / 400 / 11 compact) | `.chart-view-pill` |
 | History cell | Table | 12 / 400 / 18 | `.hist-table td` |
 | Model-info row | Table | 12 / 400 / 18 | `.kv-grid` |
-| Model id line | Mono | 12 / 400 / 18 | `text-xs font-mono` on the id line |
+| Model id line | Mono | 12 / 400 / 16 | `text-xs font-mono font-normal` on the id line |
 
 ### Named Rules
 **The Unit Always Shows Rule.** A bare number is a bug. `45.2` is not TPS; `45.2 t/s`

@@ -317,10 +317,21 @@ def _vision_response_text(resp: dict, is_anthropic: bool) -> str:
     if is_anthropic:
         parts = []
         for block in resp.get("content", []):
-            if isinstance(block, dict) and block.get("type") == "text":
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "text":
                 t = block.get("text", "")
-                if isinstance(t, str):
-                    parts.append(t)
+            elif block_type == "thinking":
+                # A gateway can deliver the image description in the same
+                # block it uses for reasoning. `redacted_thinking` is
+                # deliberately not read: its text is withheld, so its `data`
+                # field is an opaque provider payload, not an answer.
+                t = block.get("thinking", "")
+            else:
+                continue
+            if isinstance(t, str):
+                parts.append(t)
         return " ".join(parts).lower()
     choices = resp.get("choices")
     if isinstance(choices, list) and choices:
@@ -380,6 +391,12 @@ async def _probe_vision(client, base_url: str, headers: dict, model_id: str,
     text = _vision_response_text(resp, is_anthropic)
     if _VISION_SECRET.lower() in text:
         return True, resp, status
+    # Only readable evidence may assert a negative. A body whose only blocks
+    # carry no text (for example `redacted_thinking`, whose content the provider
+    # withheld) proves nothing about vision, so the probe makes no capability
+    # claim instead of writing a durable False from absent text.
+    if not text.strip():
+        return None, resp, status
     return False, resp, status
 
 

@@ -265,10 +265,20 @@ def test_multibyte_character_split_at_the_cap_still_yields_the_template(monkeypa
 
 
 def test_undecodable_content_encoding_is_a_provider_failure(monkeypatch):
-    """Content-Encoding: br without brotli raises httpx.DecodingError."""
+    """A coding outside the deployment's decoder set is a provider failure.
+
+    ``httpx.Response(content=...)`` decodes eagerly in its constructor and
+    httpx only registers a ``br`` decoder when the optional brotli package is
+    installed, so that shape tested nothing when brotli was absent. A streamed
+    body goes through the production read path (``read_capped_body`` ->
+    ``iter_decoded_pieces`` -> ``state._content_coding``), which refuses an
+    unsupported coding instead of yielding its bytes as identity text.
+    """
+    assert "br" not in st._DECODABLE_CODINGS
+
     def handler(request):
         return httpx.Response(500, headers={"content-encoding": "br"},
-                              content=b"not-brotli-at-all")
+                              stream=httpx.ByteStream(b"not-brotli-at-all"))
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(st, "get_http_client", lambda: client)

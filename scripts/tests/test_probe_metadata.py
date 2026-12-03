@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 import httpx
 import pytest
+from _registry_fixtures import register_models
 
 import backend.state as st
 from backend import (
@@ -39,6 +40,7 @@ _PROVIDER = {
     "model_id": "test-model",
 }
 _MODEL_KEY = "TestProv::test-model"
+_ANTHROPIC_PROVIDER = {**_PROVIDER, "api_url": "https://api.anthropic.com/v1"}
 
 
 class _Resp:
@@ -176,6 +178,7 @@ def test_uninformative_probe_keeps_declared_thinking_runtime_and_db(monkeypatch,
     model_cache = {_MODEL_KEY: {"last_probe_result": st.strip_internal(result)}}
     monkeypatch.setattr(st, "model_info_cache", model_info_cache)
     monkeypatch.setattr(st, "model_cache", model_cache)
+    register_models(_MODEL_KEY)
 
     assert stats.build_model_info_summary()[_MODEL_KEY]["thinking"] == "enabled"
     assert stats.build_model_info_detail(_MODEL_KEY)["thinking"] == "enabled"
@@ -210,6 +213,7 @@ def test_probe_prose_answer_keeps_declared_tools(monkeypatch, fresh_db):
     monkeypatch.setattr(
         st, "model_cache", {_MODEL_KEY: {"last_probe_result": st.strip_internal(result)}}
     )
+    register_models(_MODEL_KEY)
     assert stats.build_model_info_summary()[_MODEL_KEY]["supports_tools"] is True
     assert stats.build_model_info_detail(_MODEL_KEY)["supports_tools"] is True
 
@@ -686,6 +690,7 @@ def test_latest_probe_results_break_timestamp_ties_by_newest_id(fresh_db):
 def test_provider_declared_served_by_reaches_summary_and_detail(monkeypatch):
     monkeypatch.setattr(st, "model_info_cache", {_MODEL_KEY: {"served_by": "vllm", "thinking": "enabled"}})
     monkeypatch.setattr(st, "model_cache", {})
+    register_models(_MODEL_KEY)
 
     assert stats.build_model_info_summary()[_MODEL_KEY]["served_by"] == "vllm"
     assert stats.build_model_info_detail(_MODEL_KEY)["served_by"] == "vllm"
@@ -923,6 +928,7 @@ def test_model_info_history_keeps_thinking_false(fresh_db, monkeypatch):
 
     monkeypatch.setattr(st, "model_info_cache", {_MODEL_KEY: {"context_window": 8192}})
     monkeypatch.setattr(st, "model_cache", {_MODEL_KEY: {"status": "unknown"}})
+    register_models(_MODEL_KEY)
     db_probe.insert_probe_result(_MODEL_KEY, {"ts_epoch": time.time(), "provider": "P",
                                               "success": True, "thinking": False})
 
@@ -1405,6 +1411,145 @@ def test_vision_answer_delivered_in_thinking_content_still_counts(monkeypatch):
     assert result["supports_vision"] is True
 
 
+# ── Anthropic vision text inside a thinking block ────────────────────────────
+#
+# The Anthropic vision parser read only `type == "text"` blocks while the
+# OpenAI branch swept every reasoning field. A gateway that delivers the image
+# description inside a `thinking` block was reported supports_vision=False, and
+# `_probe_info_updates` persisted that clear over a declared capability in the
+# same response that reported thinking=True. The `thinking` text joins the
+# inspected text; `redacted_thinking` stays unread because its text is withheld
+# (its `data` field is an opaque provider payload, not model output).
+
+_THINKING_SECRET = f"The label reads {probe._VISION_SECRET}."
+_THINKING_REFUSAL = "I cannot inspect images."
+
+
+def _anthropic_vision_result(monkeypatch, content):
+    """Run the probe against an Anthropic provider whose vision answer is `content`."""
+    _install_probe(
+        monkeypatch,
+        _per_probe_handler({
+            "tools": {"content": [{"type": "text", "text": "It is noon."}]},
+            "json": {"content": [{"type": "text", "text": '{"ok": true}'}]},
+            "vision": {"content": content, "stop_reason": "end_turn"},
+        }),
+        provider=_ANTHROPIC_PROVIDER,
+    )
+    return asyncio.run(probe.run_probe_test(_MODEL_KEY))
+
+
+def test_anthropic_vision_answer_in_thinking_block_counts(monkeypatch):
+    content = [
+        {"type": "thinking", "thinking": _THINKING_SECRET, "signature": "sig"},
+        {"type": "text", "text": ""},
+    ]
+
+    result = _anthropic_vision_result(monkeypatch, content)
+    inspected = probe._vision_response_text({"content": content}, True)
+
+    assert result["supports_vision"] is True
+    assert scheduler._probe_info_updates(result)["supports_vision"] is True
+    assert probe._VISION_SECRET.lower() in inspected
+
+
+def test_anthropic_vision_answer_in_thinking_only_counts(monkeypatch):
+    content = [{"type": "thinking", "thinking": _THINKING_SECRET, "signature": "sig"}]
+
+    result = _anthropic_vision_result(monkeypatch, content)
+    inspected = probe._vision_response_text({"content": content}, True)
+
+    assert result["supports_vision"] is True
+    assert scheduler._probe_info_updates(result)["supports_vision"] is True
+    assert probe._VISION_SECRET.lower() in inspected
+
+
+def test_anthropic_thinking_refusal_with_text_refusal_stays_negative(monkeypatch):
+    content = [
+        {"type": "thinking", "thinking": _THINKING_REFUSAL, "signature": "sig"},
+        {"type": "text", "text": "I cannot display images."},
+    ]
+
+    result = _anthropic_vision_result(monkeypatch, content)
+    inspected = probe._vision_response_text({"content": content}, True)
+
+    assert result["supports_vision"] is False
+    assert scheduler._probe_info_updates(result)["supports_vision"] is False
+    assert probe._VISION_SECRET.lower() not in inspected
+
+
+def test_anthropic_redacted_thinking_data_is_never_read_as_vision(monkeypatch):
+    redacted_payload = f"opaque-{probe._VISION_SECRET}-redacted"
+    content = [
+        {"type": "redacted_thinking", "data": redacted_payload, "thinking": _THINKING_SECRET},
+        {"type": "text", "text": "I cannot display images."},
+    ]
+
+    result = _anthropic_vision_result(monkeypatch, content)
+    inspected = probe._vision_response_text({"content": content}, True)
+
+    assert result["supports_vision"] is False
+    assert scheduler._probe_info_updates(result)["supports_vision"] is False
+    assert probe._VISION_SECRET.lower() not in inspected
+    assert "opaque" not in inspected
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "thinking"},
+        {"type": "thinking", "thinking": None},
+        {"type": "thinking", "thinking": ["MW7X"]},
+    ],
+    ids=["missing", "null", "non-string"],
+)
+def test_anthropic_thinking_without_a_text_payload_is_not_vision(monkeypatch, block):
+    """A missing or non-string `thinking` value is not inspected and cannot count."""
+    content = [block, {"type": "text", "text": "I cannot display images."}]
+
+    result = _anthropic_vision_result(monkeypatch, content)
+
+    assert result["supports_vision"] is False
+    assert scheduler._probe_info_updates(result)["supports_vision"] is False
+
+
+def test_anthropic_text_block_with_the_secret_still_counts(monkeypatch):
+    content = [{"type": "text", "text": _THINKING_SECRET}]
+
+    result = _anthropic_vision_result(monkeypatch, content)
+
+    assert result["supports_vision"] is True
+    assert scheduler._probe_info_updates(result)["supports_vision"] is True
+
+
+def test_anthropic_redacted_only_vision_response_makes_no_claim(monkeypatch):
+    """Withheld text is not evidence that the model cannot see the image.
+
+    A `redacted_thinking` block is inspectable (it proves the response is real)
+    but its content is opaque, so the vision probe must leave the capability
+    undecided instead of writing a durable `supports_vision=false` clear.
+    """
+    content = [{"type": "redacted_thinking", "data": f"opaque-{probe._VISION_SECRET}-redacted"}]
+
+    result = _anthropic_vision_result(monkeypatch, content)
+
+    assert result["supports_vision"] is None
+    # The block is still reasoning evidence for the shared detection; only the
+    # vision verdict stays undecided.
+    assert result["thinking"] is True
+    assert "supports_vision" not in scheduler._probe_info_updates(result)
+
+
+def test_anthropic_empty_text_block_makes_no_vision_claim(monkeypatch):
+    """An inspectable body whose only text is empty proves nothing either."""
+    content = [{"type": "text", "text": "   "}]
+
+    result = _anthropic_vision_result(monkeypatch, content)
+
+    assert result["supports_vision"] is None
+    assert "supports_vision" not in scheduler._probe_info_updates(result)
+
+
 def test_probe_reads_the_streaming_parser_reasoning_vocabulary():
     """One owner: the probe imports the parser's vocabulary, it does not fork it."""
     assert probe.REASONING_FIELDS is streaming.REASONING_FIELDS
@@ -1486,17 +1631,30 @@ def test_degenerate_200_payload_does_not_clear_declared_capabilities(monkeypatch
     assert bool(row["supports_structured_output"]) is True
 
 
-@pytest.mark.parametrize("content", ["", "I cannot see any image."])
-def test_inspectable_non_answer_is_a_real_negative_verdict(monkeypatch, content):
-    """A parsed message that fails the probe is evidence, so False is allowed."""
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [("", None), ("I cannot see any image.", False)],
+    ids=["empty-answer", "readable-refusal"],
+)
+def test_inspectable_non_answer_is_a_real_negative_verdict(monkeypatch, content, expected):
+    """Only readable text can assert a negative; an empty answer claims nothing.
+
+    A parsed message that fails the probe with readable prose is evidence, so
+    False is allowed. An empty answer carries no readable text: it withholds
+    its evidence exactly like a `redacted_thinking` block, and the probe must
+    make no capability claim instead of writing a durable clear.
+    """
     body = {"choices": [{"message": {"content": content}}]}
     _install_probe(monkeypatch, lambda url, kwargs: _Resp(200, body))
 
     result = asyncio.run(probe.run_probe_test(_MODEL_KEY))
 
-    assert result["supports_vision"] is False
+    assert result["supports_vision"] is expected
     assert result["supports_structured_output"] is False
-    assert scheduler._probe_info_updates(result)["supports_vision"] is False
+    if expected is None:
+        assert "supports_vision" not in scheduler._probe_info_updates(result)
+    else:
+        assert scheduler._probe_info_updates(result)["supports_vision"] is False
 
 
 # ── Anthropic content blocks: degenerate payloads and redacted reasoning ─────
@@ -1508,8 +1666,6 @@ def test_inspectable_non_answer_is_a_real_negative_verdict(monkeypatch, content)
 # capabilities. Separately, `redacted_thinking` is a reasoning block whose
 # text the provider withheld; treating it as "no reasoning" vetoed a declared
 # Thinking value exactly like the degenerate payload did.
-
-_ANTHROPIC_PROVIDER = {**_PROVIDER, "api_url": "https://api.anthropic.com/v1"}
 
 _ANTHROPIC_DEGENERATE_PAYLOADS = [
     {"content": []},
@@ -1593,6 +1749,7 @@ def test_anthropic_redacted_thinking_block_is_reasoning(monkeypatch):
     monkeypatch.setattr(
         st, "model_cache", {_MODEL_KEY: {"last_probe_result": st.strip_internal(result)}}
     )
+    register_models(_MODEL_KEY)
     assert stats.build_model_info_detail(_MODEL_KEY)["thinking"] == "enabled"
 
 
@@ -1640,6 +1797,7 @@ def test_probe_history_cannot_amplify_oversized_metadata(fresh_db, monkeypatch):
         })
     monkeypatch.setattr(st, "model_info_cache", {"P::m": {"context_window": 8192}})
     monkeypatch.setattr(st, "model_cache", {})
+    register_models("P::m")
 
     response = asyncio.run(routes.get_model_info(None, model="P::m", history=1))
     rows = orjson.loads(response.body)["history"]
@@ -2018,6 +2176,7 @@ def test_provider_text_is_truncated_at_metadata_ingestion(fresh_db):
     assert len(title) == st.MAX_PROVIDER_TEXT_LEN
 
     key = "TestProv::bounded-text"
+    register_models(key)
     asyncio.run(asyncio.to_thread(db.update_model_info, key, info, True))
     stored = asyncio.run(asyncio.to_thread(db.load_all_model_info))[key]
     assert len(stored["description"]) == st.MAX_PROVIDER_TEXT_LEN
@@ -2109,6 +2268,7 @@ def test_bounded_free_text_reaches_sqlite_and_every_served_shape(fresh_db):
         st.MAX_PROVIDER_TEXT_LEN)
 
     key = "TestProv::bounded-free-text"
+    register_models(key)
     asyncio.run(asyncio.to_thread(db.update_model_info, key, info, True))
     stored = asyncio.run(asyncio.to_thread(db.load_all_model_info))[key]
     for name, value in stored.items():

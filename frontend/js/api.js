@@ -169,6 +169,39 @@ function _httpAnswer(path, res, account = true) {
   return null;
 }
 
+// A refusal is the server's own answer (a 4xx carrying the shared
+// `{"error": ...}` body), not a transport failure: the modal can print WHY the
+// chart or history request was not served instead of the generic retry copy.
+// One slot per request family and model, cleared when the next request starts,
+// so a late refusal for one model can never paint another model's note and a
+// success (or a failure with no message) leaves nothing stale behind.
+const _refusals = new Map();
+
+function _refusalKey(kind, modelKey) { return `${kind}\u0000${modelKey}`; }
+
+export function requestRefusal(kind, modelKey) {
+  return _refusals.get(_refusalKey(kind, modelKey)) || null;
+}
+
+function _setRefusal(kind, modelKey, message) {
+  const key = _refusalKey(kind, modelKey);
+  if (message) _refusals.set(key, message);
+  else _refusals.delete(key);
+}
+
+async function _refusalMessage(path, res) {
+  // A 304 is a conditional-GET success with an empty body, never a refusal.
+  if (res.status === 304) return null;
+  // The status line is logged by `_httpAnswer`; a 4xx body that is not the
+  // shared `{"error": ...}` shape (for example a proxy's HTML page) is a real
+  // protocol anomaly, so its parse failure is logged too rather than dropped.
+  const body = await res.json().catch(err => {
+    logError(logTag('API', '←', 'Error', 'RefusalBody', path), err);
+    return null;
+  });
+  return typeof body?.error === 'string' && body.error ? body.error : null;
+}
+
 export async function api(path, opts = {}) {
   if (state._backendDown) return null;
   logDebug(logTag('API', '→', 'Fetch', path));
@@ -323,6 +356,9 @@ export async function fetchModelInfoDetail(modelKey, includeHistory = false) {
 }
 
 export async function fetchChartData(modelKey, since, buckets, type = 'card', testType = 'benchmark', view = 'speed', until = null) {
+  // Clear this model's last chart refusal first: only the request in flight may
+  // leave a reason to show.
+  _setRefusal('chart', modelKey, null);
   if (state._backendDown) return null;
   const params = new URLSearchParams({model: modelKey, type, buckets: String(buckets), test_type: testType, view});
   if (since != null) params.set('since', String(since));
@@ -331,7 +367,10 @@ export async function fetchChartData(modelKey, since, buckets, type = 'card', te
   logDebug(logTag('API', '→', 'ChartData', `${modelKey} ${testType} ${type} ${view}`));
   try {
     const res = await fetch(url);
-    if (!res.ok) return _httpAnswer(url, res);
+    if (!res.ok) {
+      _setRefusal('chart', modelKey, await _refusalMessage(url, res));
+      return _httpAnswer(url, res);
+    }
     _onApiResult(true);
     return await res.json();
   } catch (err) {
@@ -344,6 +383,9 @@ export async function fetchChartData(modelKey, since, buckets, type = 'card', te
 export const HISTORY_PAGE_SIZE = 50;
 
 export async function fetchHistory(modelKey, before = null, limit = HISTORY_PAGE_SIZE, testType = 'benchmark', since = null, until = null, sort = null, beforeId = null) {
+  // Same rule as the chart fetch: only the request in flight may leave a
+  // refusal message for this model's history notice.
+  _setRefusal('history', modelKey, null);
   if (state._backendDown) return null;
   const params = new URLSearchParams({model: modelKey, type: 'history', limit: String(limit), test_type: testType});
   if (before != null) params.set('before', String(before));
@@ -357,7 +399,10 @@ export async function fetchHistory(modelKey, before = null, limit = HISTORY_PAGE
   logDebug(logTag('API', '→', 'History', `${modelKey} ${testType} before=${before} before_id=${beforeId} since=${since} until=${until} sort=${sort} limit=${limit}`));
   try {
     const res = await fetch(url);
-    if (!res.ok) return _httpAnswer(url, res);
+    if (!res.ok) {
+      _setRefusal('history', modelKey, await _refusalMessage(url, res));
+      return _httpAnswer(url, res);
+    }
     _onApiResult(true);
     return await res.json();
   } catch (err) {

@@ -512,6 +512,12 @@ export function _fmtSeconds(seconds, maxDecimals = 4) {
 export function _fmtMs(ms) {
   if (ms == null) return { n: '--', unit: '' };
   const v = displayValue('ttft', ms);
+  // Total like `_fmtMsNumber`, the axis and the tooltip: an unusable value
+  // prints one bare placeholder, never "NaNs" (NaN fell into the seconds
+  // branch) or "--ms" (a negative reached `_fmtMsNumber` with the unit
+  // appended). Server validation keeps these out of the JSON; the formatter
+  // still must not invent a unit for a value it cannot print.
+  if (!Number.isFinite(v) || v < 0) return { n: '--', unit: '' };
   if (v < 1000) return { n: _fmtMsNumber(v), unit: 'ms' };
   return { n: _fmtSeconds(v / 1000), unit: 's' };
 }
@@ -531,6 +537,9 @@ export function fmtLatency(ms) {
 export function fmtMsCompact(v, dec = 1) {
   if (v == null) return '--';
   const shown = displayValue('raw_p99_itl_ms', v, dec);
+  // The same totality rule as `_fmtMs`: a value that cannot be printed takes
+  // the bare placeholder, never a placeholder with a unit after it.
+  if (!Number.isFinite(shown) || shown < 0) return '--';
   const unit = shown >= 1000 ? 's' : 'ms';
   const n = shown >= 1000 ? _fmtSeconds(shown / 1000) : _fmtMsNumber(shown);
   return `${n}<span class="text-xs font-normal text-text-faint">${unit}</span>`;
@@ -539,6 +548,7 @@ export function fmtMsCompact(v, dec = 1) {
 export function fmtMsCompactPlain(v, dec = 1) {
   if (v == null) return '--';
   const shown = displayValue('raw_p99_itl_ms', v, dec);
+  if (!Number.isFinite(shown) || shown < 0) return '--';
   return shown >= 1000
     ? _fmtSeconds(shown / 1000, Math.max(2, dec)) + 's'
     : _fmtMsNumber(shown) + 'ms';

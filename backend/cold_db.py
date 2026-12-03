@@ -38,6 +38,24 @@ import backend.state as st
 
 COLD_KIND = coldstore.KIND_TEST_RESULT
 RAW_SOURCE = "test_results"
+
+
+class ColdWindowTooLarge(Exception):
+    """A read window holds more rows than the caller's latency budget allows.
+
+    Raised by :func:`_cold_rows` before any chunk is decoded, so refusing a
+    huge window costs one indexed ``COUNT`` instead of the aggregation it
+    avoids. ``rows`` is the conservative estimate (every whole overlapping
+    chunk plus the exact raw rows in the window) and ``limit`` the budget it
+    exceeded.
+    """
+
+    def __init__(self, rows: int, limit: int):
+        self.rows = rows
+        self.limit = limit
+        super().__init__(f"window holds {rows} rows (limit {limit})")
+
+
 # SQL spelling of coldstore.period_start(): FLOOR keeps a row that lands
 # exactly on a boundary in the period that starts there.
 _SQL_PERIOD = "FLOOR(ts_epoch / ?) * ?"
@@ -375,10 +393,58 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
     return True
 
 
+def _window_row_count(conn, *, model_key, test_type, since, until) -> int:
+    """Exact raw row count for one bridge window.
+
+    Same predicates ``overlapping_chunks`` uses for the window (model, test
+    type, ``[since, until]``), so the count and the chunk sum describe the same
+    rows. Retry rows count too: the estimate is a latency bound, and a retry
+    row is as expensive to aggregate as a final one.
+    """
+    conditions: list[str] = []
+    params: list = []
+    if model_key is not None:
+        conditions.append("model_key = ?")
+        params.append(model_key)
+    if test_type is not None:
+        conditions.append("test_type = ?")
+        params.append(test_type)
+    if since is not None:
+        conditions.append("ts_epoch >= ?")
+        params.append(since)
+    if until is not None:
+        conditions.append("ts_epoch <= ?")
+        params.append(until)
+    where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    return conn.execute(
+        f"SELECT COUNT(*) FROM test_results{where}", params
+    ).fetchone()[0]
+
+
+def _enforce_window_budget(conn, chunks, row_budget, *, model_key, test_type,
+                           since, until) -> None:
+    """Refuse a window that exceeds ``row_budget`` before decoding anything.
+
+    The estimate counts every row of every overlapping chunk (a chunk a window
+    cuts contributes all of it) plus the exact raw count for the same window.
+    It is deliberately conservative and runs inside the caller's snapshot, so a
+    fold commit cannot move a period between this count and the decode that
+    follows. The raw count runs even when ``chunks`` is empty (folding
+    disabled): what the ceiling bounds is the rows a read must aggregate, not
+    the storage tier they live in.
+    """
+    rows = sum(chunk["row_count"] for chunk in chunks)
+    rows += _window_row_count(
+        conn, model_key=model_key, test_type=test_type, since=since, until=until,
+    )
+    if rows > row_budget:
+        raise ColdWindowTooLarge(rows, row_budget)
+
+
 @contextlib.contextmanager
 def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
                finals_only=True, oldest_first=False, owns_transaction=True,
-               page=None, tolerant=False):
+               page=None, tolerant=False, row_budget=None):
     """Yield the ``FROM`` source a reader should use: raw, or raw plus chunks.
 
     When no chunk can hold a row in the requested window the reader keeps its
@@ -396,6 +462,14 @@ def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
     newer folded chunk); only the descending fast path checks that frontier
     before trusting the raw rows alone. ``tolerant`` is the startup repair's
     policy: quarantine a damaged chunk and union what is readable.
+
+    ``row_budget`` is the whole-window ceiling for readers with no page (a
+    modal chart's Max range, a non-time history sort). After the snapshot is
+    pinned and the chunk metadata selected, the whole overlapping chunk sum plus
+    the exact raw count is compared against it and ``ColdWindowTooLarge`` is
+    raised before the first decode. A paged read passes ``None``: its
+    direction-aware page budget already bounds the decode to what the page
+    needs.
 
     Never nest two bridges on one connection: the temp table name is fixed.
 
@@ -422,6 +496,11 @@ def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
             since=since, until=until, finals_only=finals_only,
             oldest_first=oldest_first,
         )
+        if row_budget is not None and page is None:
+            _enforce_window_budget(
+                conn, chunks, row_budget, model_key=model_key,
+                test_type=test_type, since=since, until=until,
+            )
         if not chunks or not _fill_cold_rows(
                 conn, chunks, page, oldest_first=oldest_first,
                 window_until=until, tolerant=tolerant):

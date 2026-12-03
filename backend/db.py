@@ -1287,7 +1287,8 @@ def _read_conn(*, register: bool = False) -> sqlite3.Connection:
     held*: ``_drain_readers`` closes the pool under that same lock, so it
     cannot observe zero readers while a connection has already left the pool.
     ``_ReadConn`` passes it; direct callers that hand the connection back with
-    ``_return_read_conn`` keep the unregistered form.
+    ``_return_read_conn`` keep the unregistered form and must pass the
+    generation they captured before the checkout.
     """
     global _read_active
     if _closed:
@@ -1336,19 +1337,26 @@ def _read_conn(*, register: bool = False) -> sqlite3.Connection:
         raise sqlite3.OperationalError("Read connection failed with reduced PRAGMAs")
 
 
-def _return_read_conn(conn: sqlite3.Connection | None, *, discard: bool = False):
+def _return_read_conn(
+    conn: sqlite3.Connection | None, *, discard: bool = False, gen: int,
+):
     """Return a read connection to the pool.
 
-    A discarded, errored, recycling, or post-close connection is closed instead
-    of pooled: after ``close()`` a late return would otherwise be served to the
-    next ``init()``. A connection checked out before a reopen is discarded via
-    its generation tag.
+    The generation tag is compared here, inside the pool lock, and nowhere
+    else: a recovery can complete between the caller's bookkeeping and this
+    call, bumping ``_pool_generation`` after the caller would have compared it.
+    Pooling a connection from the replaced generation is the defect that left
+    ``SELECT 1`` passing (it never touches the pager) and the next real query
+    failing with ``disk I/O error``. A discarded, errored, recycling,
+    stale-generation, or post-close connection is closed instead of pooled:
+    after ``close()`` a late return would otherwise be served to the next
+    ``init()``.
     """
     if conn is None:
         return
     with _read_pool_lock:
-        if (not discard and not _recycling and not _closed
-                and _write_conn is not None
+        if (not discard and gen == _pool_generation and not _recycling
+                and not _closed and _write_conn is not None
                 and len(_read_pool) < _READ_POOL_SIZE):
             _read_pool.append(conn)
             return
@@ -1379,16 +1387,17 @@ class _ReadConn:
         return self._conn
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        # A reopen while this connection was checked out makes it part of the
-        # old generation: close it instead of pooling it into the new one.
+        # The generation comparison belongs to ``_return_read_conn``: a reopen
+        # can complete after this exit's bookkeeping, so comparing here would
+        # read the generation before that bump and pool the stale connection.
         global _read_active
-        discard = self._discard or exc_type is not None or self._gen != _pool_generation
+        discard = self._discard or exc_type is not None
         conn, self._conn = self._conn, None
         with _read_pool_lock:
             if _read_active > 0:
                 _read_active -= 1
             _read_idle.notify_all()
-        _return_read_conn(conn, discard=discard)
+        _return_read_conn(conn, discard=discard, gen=self._gen)
         if (isinstance(exc_val, sqlite3.OperationalError)
                 and "disk I/O error" in str(exc_val)
                 and time.monotonic() - _last_recovery_attempt
@@ -1444,6 +1453,11 @@ def chart_read(model_key: str, since: float | None, until: float | None = None):
     scope is synchronous and is opened and closed inside the one thread call
     that builds the response; it is never held across an ``await`` or a
     request.
+
+    The window is also where the hard row ceiling is enforced: a chart's Max
+    range has no page cursor, so ``cold_db._cold_rows`` counts the whole window
+    before decoding and raises ``ColdWindowTooLarge``; the builder maps that to
+    a 400. A window inside the ceiling costs one indexed ``COUNT`` extra.
     """
     with _ReadConn() as conn:
         if conn.in_transaction:
@@ -1453,7 +1467,8 @@ def chart_read(model_key: str, since: float | None, until: float | None = None):
             conn.rollback()
         with cold_db._cold_rows(
                 conn, model_key=model_key, since=since, until=until,
-                finals_only=True, owns_transaction=True) as source:
+                finals_only=True, owns_transaction=True,
+                row_budget=st.MAX_WINDOW_ROWS) as source:
             yield ChartRead(conn, source, model_key, since, until)
 
 
@@ -1486,14 +1501,16 @@ def raw_read(model_key: str, since: float | None, until: float | None = None):
 
 @contextlib.contextmanager
 def _chart_source(read, *, model_key, test_type=None, since=None, until=None,
-                  finals_only=True, page=None, oldest_first=False):
+                  finals_only=True, page=None, oldest_first=False,
+                  row_budget=None):
     """Yield ``(conn, source)`` for one reader, reusing a chart read if given.
 
     A chart response passes its single :class:`ChartRead`, so every reader runs
     against the one materialized set and the one snapshot. A standalone caller
     keeps its own pooled connection and cold bridge exactly as before, which
     also keeps the cheap raw-only and metadata-edge paths for callers that are
-    not a chart build.
+    not a chart build. ``row_budget`` reaches ``_cold_rows`` only on the
+    standalone path: a reused chart read already enforced it for its window.
     """
     if read is not None:
         yield read.conn, read.source
@@ -1501,7 +1518,7 @@ def _chart_source(read, *, model_key, test_type=None, since=None, until=None,
     with _ReadConn() as conn, cold_db._cold_rows(
             conn, model_key=model_key, test_type=test_type, since=since,
             until=until, finals_only=finals_only, page=page,
-            oldest_first=oldest_first) as source:
+            oldest_first=oldest_first, row_budget=row_budget) as source:
         yield conn, source
 
 
@@ -2239,7 +2256,7 @@ async def retry_deferred_archives() -> dict[str, str]:
             return {}
         # ``archive_models`` publishes the returned keys; the explicit update keeps
         # the retry owner's contract independent of that internal detail.
-        st._archived_model_keys.update(archived)
+        st.publish_archived_models(archived)
         st.invalidate_metrics_cache()
         st.invalidate_providers_cache()
         st.log.info(
@@ -2341,7 +2358,7 @@ async def archive_models(model_keys, source: str) -> set[str]:
         # Publish before the reservation is released: the scheduler must never
         # see a key that is neither reserved nor archived. Running before the
         # cancellation is re-raised keeps DB and memory in agreement.
-        st._archived_model_keys.update(dict.fromkeys(sorted(archived), source))
+        st.publish_archived_models(dict.fromkeys(sorted(archived), source))
         if cancelled:
             raise asyncio.CancelledError from None
         return archived
@@ -2799,13 +2816,17 @@ def get_model_history(model_key: str, limit: int = 500,
     keep_row_id = bool(columns) and "id" in columns
     # The page predicate is built once: the bridge spends its decode budget on
     # exactly these rows and the final SELECT slices them, so the two cannot
-    # disagree about which rows a page contains.
+    # disagree about which rows a page contains. A non-time sort has no cursor,
+    # so it also has no direction-aware page budget: the bridge's whole-window
+    # ceiling stands in for it (`sort=-tps` over Max used to decode every chunk
+    # for a 50-row page).
     page = (where, tuple(params), limit) if order in _CURSOR_ORDERS else None
+    row_budget = st.MAX_WINDOW_ROWS if page is None else None
     params.append(limit)
     with _chart_source(
             read, model_key=model_key, test_type=test_type, since=lower,
             until=upper, finals_only=False, page=page,
-            oldest_first=ascending) as (conn, source):
+            oldest_first=ascending, row_budget=row_budget) as (conn, source):
         rows = conn.execute(
             f"SELECT {select} FROM {source} WHERE {where} ORDER BY {order} LIMIT ?",
             params,

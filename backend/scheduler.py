@@ -1081,7 +1081,7 @@ async def _revive_archived_model(model_key: str) -> bool:
                 model_key,
             )
             return False
-        st._archived_model_keys.pop(model_key, None)
+        st.unpublish_archived_model(model_key)
 
     entry = st.model_cache.get(model_key)
     if entry is not None:
@@ -1195,7 +1195,7 @@ async def apply_auto_archive():
     if not archived:
         return
 
-    st._archived_model_keys.update(dict.fromkeys(sorted(archived), "auto"))
+    st.publish_archived_models(dict.fromkeys(sorted(archived), "auto"))
     for provider, keys, targets, provider_wide in decisions:
         kept = [k for k in targets if k in archived]
         if not kept:

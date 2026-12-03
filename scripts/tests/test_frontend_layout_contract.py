@@ -659,9 +659,12 @@ def test_header_meta_is_one_labelled_line():
 def test_fleet_summary_states_what_it_counts():
     """P2-8: a bare green '●4' over 60 archived cards said nothing."""
     dom = _strip_js_comments(_read("dom.js"))
-    assert "} archived</span>" in dom, "the fleet count still omits the archived total"
-    assert "statusViewLabel(k).toLowerCase()" in dom, "the count still prints a bare number"
     summary = _js_function(dom, "updateFleetSummary")
+    assert "statusSentence('archived')" in summary, (
+        "the fleet count must label its archived total through the one vocabulary"
+    )
+    assert "${archived} ${archivedWord}" in summary, "the fleet count still omits the archived total"
+    assert "statusViewLabel(k).toLowerCase()" in dom, "the count still prints a bare number"
     assert "setHTML(el," in summary, "the polite live region is rewritten unconditionally"
     assert "el.innerHTML =" not in summary
     assert "_initialCollapsedProviders(grouped)" in dom, (

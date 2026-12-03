@@ -1,8 +1,9 @@
 // Frontend status presentation. The server owns the words: every raw status
 // key it derives is shipped through /api/config -> status_labels (beside
-// event_labels/metric_labels), and the card, legend and filter render that map.
-// This module owns only the per-surface membership and CSS presentation, so a
-// second word map cannot drift from the notification prose.
+// event_labels/metric_labels), and every surface that prints a status word
+// renders that map: the card badge, legend, filter chips, modal error box, and
+// chart marker. This module owns only the per-surface membership and CSS
+// presentation, so a second word map cannot drift from the notification prose.
 //
 // STATUS_TEXT/STATUS_DOT stay in format.js: they are CSS-class maps and several
 // modules import them from there. STATUS_VIEW references the same dot classes
@@ -94,10 +95,12 @@ export function statusMatchesFilter(value, entry, metrics) {
 // The two chips that are membership pseudo-keys rather than server statuses.
 // Declared as a class-position table so the built-CSS gate can see the one
 // literal the Archived dot owns (statusChips() assembles the live rows around
-// them, because the other labels arrive with /api/config).
+// them, because the other labels arrive with /api/config). The archived row
+// carries no label: its word is owned by ARCHIVED_LABELS and resolved at render
+// time, so a sentinel vocabulary renames the chip with every other surface.
 const STATUS_CHIP_EDGES = [
   { key: 'all', label: 'All', dot: 'bg-text-faint' },
-  { key: 'archived', label: 'Archived', dot: 'bg-surface-400' },
+  { key: 'archived', dot: 'bg-surface-400' },
 ];
 
 // A function, not a const: the labels arrive with /api/config after module load.
@@ -108,7 +111,7 @@ export function statusChips() {
     if (!view.chip) continue;
     chips.push({ key: view.chip, label: statusLabel(key), dot: view.dot });
   }
-  chips.push(STATUS_CHIP_EDGES[1]);
+  chips.push({ ...STATUS_CHIP_EDGES[1], label: statusLabel('archived') });
   return chips;
 }
 

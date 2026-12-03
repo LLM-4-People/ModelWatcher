@@ -2,7 +2,8 @@
 // Card charts normalize 0-1; modal charts use raw values with dual Y-axes.
 // Axis/scale and bucket math live in chart-scale.js.
 import { esc, plainText, isTouchDevice, isMobileViewport } from './utils.js';
-import { fmtTps, fmtTTFT, fmtMsCompact, fmtMsCompactPlain, fmtBatching, fmtScore, fmtDateTime, metricLabel, metricTitle, metricUnit, displayValue, emptyChartText } from './format.js';
+import { fmtTps, fmtTTFT, fmtMsCompact, fmtMsCompactPlain, fmtLatency, fmtBatching, fmtScore, fmtDateTime, metricLabel, metricTitle, metricUnit, displayValue, emptyChartText } from './format.js';
+import { statusLabel, statusSentence } from './status.js';
 import { showTip, hideTip } from './tooltips.js';
 import { chartColors as _chartColors } from './theme.js';
 import {
@@ -94,7 +95,12 @@ function _lineDS(key, buckets, opts) {
 
 function _markerDS(buckets, type, yID, full) {
   const countKey = type === 'failure' ? 'failure_count' : 'degraded_count';
-  const label = type === 'failure' ? 'Failure' : 'Degraded';
+  // The degraded marker names the same state the card badge and the legend do:
+  // its legend entry is the server vocabulary's word for that status, resolved
+  // here the way every other surface resolves it. `_markerKind` stays the
+  // stable id the config and tooltip lookups use, so a configured vocabulary
+  // cannot break them.
+  const label = type === 'failure' ? 'Failure' : statusLabel('degraded');
   const maxMarkers = full ? 20 : 8;
   const markerIdx = [];
   for (let i = 0; i < buckets.length; i++) {
@@ -189,8 +195,12 @@ export function _buildDatasets(buckets, full, view) {
 }
 
 const _MARKER_CFG = {
-  'Failure': { key: 'failure_count', icon: '\u2717', colorVar: '--color-notif-offline', noun: 'failure', nounPlural: 'failures' },
-  'Degraded': { key: 'degraded_count', icon: '\u26a0', colorVar: '--color-notif-degraded', noun: 'degraded', nounPlural: 'degraded' },
+  failure: { key: 'failure_count', icon: '\u2717', colorVar: '--color-notif-offline', noun: 'failure', nounPlural: 'failures' },
+  // The degraded marker's noun is the server vocabulary's word, resolved at
+  // render time by `statusSentence` (the same owner the card badge and legend
+  // print). `_markerKind` stays the stable id the config and tooltip lookups
+  // use, so a renamed vocabulary cannot break them.
+  degraded: { key: 'degraded_count', icon: '\u26a0', colorVar: '--color-notif-degraded', statusKey: 'degraded' },
 };
 
 // One line of tooltip text for a bucket metric. Both the per-series path and
@@ -219,10 +229,15 @@ function _tooltipText(mk, label, val, lo, hi, est, bucketed) {
     return `${esc(label)}: ${shown}${suffix}`;
   }
   const showRange = mk === 'ttft' ? hasRange : (bucketed && hasRange);
+  // A tooltip is a measurement surface: it prints the latency family's value
+  // at the 0.1ms resolution the tile, aria label and tier colour read
+  // (`fmtLatency`), not the two-decimal axis cap (`fmtMsCompactPlain`). 4996
+  // is "4.996s" here, so a point coloured by 4996 cannot show the 5000ms
+  // string while its colour says OK.
   if (showRange) {
-    return `${esc(label)}: ${ePfx}${fmtMsCompactPlain(val, 2)} (Min\u2013max: ${ePfx}${fmtMsCompactPlain(lo, 1)}\u2013${ePfx}${fmtMsCompactPlain(hi, 1)})`;
+    return `${esc(label)}: ${ePfx}${fmtLatency(val)} (Min\u2013max: ${ePfx}${fmtLatency(lo)}\u2013${ePfx}${fmtLatency(hi)})`;
   }
-  return `${esc(label)}: ${ePfx}${fmtMsCompactPlain(val, 2)}`;
+  return `${esc(label)}: ${ePfx}${fmtLatency(val)}`;
 }
 
 export function formatTooltipItem(ctx) {
@@ -233,13 +248,17 @@ export function formatTooltipItem(ctx) {
   const bucketed = chart._bucketed;
   const b = buckets?.[idx];
 
-  const mc = _MARKER_CFG[dsLabel];
+  // The dataset carries its stable marker kind (`_markerKind`, set by
+  // `_markerDS`) rather than being looked up by its display label, because the
+  // degraded label is a server word that /api/config can change.
+  const mc = _MARKER_CFG[ctx.dataset._markerKind];
   if (mc) {
     if (!b) return `<b style="color:var(${mc.colorVar})">${mc.icon}</b> ${dsLabel}`;
     const cnt = b[mc.key] ?? 0;
     const prefix = `<b style="color:var(${mc.colorVar})">${mc.icon}</b>`;
     if (cnt <= 0) return `${prefix} ${dsLabel}`;
-    return `${prefix} ${cnt} ${cnt === 1 ? mc.noun : mc.nounPlural}`;
+    const noun = mc.statusKey ? statusSentence(mc.statusKey) : (cnt === 1 ? mc.noun : mc.nounPlural);
+    return `${prefix} ${cnt} ${noun}`;
   }
 
   if (dsLabel.startsWith('_')) return null;

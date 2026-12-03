@@ -11,10 +11,31 @@ import time
 from pathlib import Path
 
 import pytest
-from _frontend_harness import _read, brace_body, strip_comments
+from _frontend_harness import (
+    _read,
+    _write_history_harness,
+    _write_ranges_harness,
+    assert_harness_module_surface,
+    brace_body,
+    strip_comments,
+    unresolved_relative_imports,
+    write_real_module,
+)
 from _frontend_harness import run_node as _run_node
 from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
-from test_frontend_ui_contract import _DOM_PRELUDE, _run_plain_node, _write_archived_harness
+from test_frontend_ui_contract import (
+    _DOM_PRELUDE,
+    _run_plain_node,
+    _write_archived_harness,
+    _write_card_metric_harness,
+    _write_dom_harness,
+    _write_filter_harness,
+    _write_help_harness,
+    _write_modal_audit_harness,
+    _write_modal_harness,
+    _write_modal_runtime_harness,
+    _write_notif_harness,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 JS = ROOT / "frontend" / "js"
@@ -407,7 +428,15 @@ console.log('archive card chart release ok');
 # ── D4: one malformed bucket row must not abort the transform ────────────────
 _HELPER_STUBS = {
     "state.mjs": """
-export const state = { colorThresholds: null, metrics: {}, _modelMap: {} };
+export const state = {
+  colorThresholds: {}, metrics: {}, _modelMap: {},
+  statusLabels: { degraded: 'Degraded' },
+  metricLabels: {
+    tps: 'TPS', ttft: 'TTFT', raw_p99_itl_ms: 'P99 ITL (raw)',
+    chunk_token_ratio: 'Batching', consistency_score: 'Consistency',
+    speed_score: 'Speed', reliability: 'Reliability',
+  },
+};
 export const LS = { BUCKET_CACHE: 'mw_buckets2_modal' };
 export const CC = {
   tps: '#0ff', ttft: '#a0f', uptime: '#fa0', tails: '#f0a',
@@ -417,59 +446,11 @@ export const CC = {
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
 export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+export const fmtSeconds = (s) => String(s);
 export const BP_SM = 640;
 export const isMobileViewport = () => false;
 export const isTouchDevice = () => false;
 export const logWarn = () => {};
-""",
-    "format.mjs": """
-// Mirrors frontend/js/format.js: chart-helpers imports the display-precision
-// helper and the one metric label/unit owner, so the stub must expose the real
-// behaviour rather than only the names this harness happens to assert on.
-const METRIC_LABELS = {
-  tps: 'TPS', ttft: 'TTFT', raw_p99_itl_ms: 'P99 ITL (raw)',
-  chunk_token_ratio: 'Batching', consistency_score: 'Consistency',
-  speed_score: 'Speed', reliability: 'Reliability',
-};
-const METRIC_UNITS = { tps: 't/s' };
-const DISPLAY_SPEC = {
-  tps: { dec: 1 }, uptime: { dec: 1 },
-  raw_p99_itl_ms: { dec: 1, subMs: true, unitAt: 1000 },
-  ttft: { dec: 1, subMs: true, unitAt: 1000 },
-  chunk_token_ratio: { dec: 1 },
-  effective_itl_tail_ratio: { dec: 1 },
-  stall_count: { dec: 0 },
-};
-export function metricLabel(metric) { return METRIC_LABELS[metric] || metric; }
-export function metricUnit(metric) { return METRIC_UNITS[metric] || ''; }
-export function metricTitle(metric) {
-  const unit = metricUnit(metric);
-  return unit ? metricLabel(metric) + ' (' + unit + ')' : metricLabel(metric);
-}
-export function displayValue(metric, raw, dec = null) {
-  if (raw == null) return raw;
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return raw;
-  const spec = DISPLAY_SPEC[metric] || {};
-  const d = dec ?? spec.dec;
-  if (d == null) return n;
-  if (d === 0) return Math.round(n);
-  if (spec.subMs && n !== 0 && Math.abs(n) < 1) return n;
-  const scale = 10 ** d;
-  let rounded = Math.round(n * scale) / scale;
-  if (spec.unitAt && rounded >= spec.unitAt && n < spec.unitAt) rounded = spec.unitAt - 1 / scale;
-  return rounded;
-}
-export const fmtMsCompactPlain = (v) => String(v);
-export const fmtTps = (v) => v + ' t/s';
-export const fmtTTFT = (v) => v + 's';
-export const fmtMsCompact = (v) => v + 'ms';
-export const fmtBatching = (v) => v + '\u00d7';
-export const fmtDateTime = (ts) => new Date(ts).toISOString().slice(0, 16);
-export const fmtScore = (score) => (score == null
-  ? '--'
-  : Math.round(score) + '<span class="text-xs">pts</span>');
-export const emptyChartText = () => 'No data yet';
 """,
     "tooltips.mjs": """
 export function showTip(html) { globalThis.__tip = html; }
@@ -502,15 +483,92 @@ def _write_helper_harness(tmp_path: Path) -> None:
     stubs.mkdir()
     for name, body in _HELPER_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
+    write_real_module("format", stubs / "format.mjs", redirects={
+        "./state.js": "./state.mjs", "./utils.js": "./utils.mjs",
+    })
+    write_real_module("status", tmp_path / "status.mjs", redirects={
+        "./state.js": "./stubs/state.mjs", "./format.js": "./stubs/format.mjs",
+    })
     src = _read("chart-helpers.js")
     for target in ("state", "utils", "format", "tooltips", "theme", "chart-plugins", "chart-palette"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./status.js'", "'./status.mjs'")
     src = src.replace("'./chart-scale.js'", "'./chart-scale.mjs'")
     (tmp_path / "chart-helpers.mjs").write_text(src, encoding="utf-8")
     scale = _read("chart-scale.js")
     for target in ("state", "utils", "format"):
         scale = scale.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "chart-scale.mjs").write_text(scale, encoding="utf-8")
+
+
+def test_helper_harnesses_carry_every_import(tmp_path):
+    """chart-helpers and modal must execute the real format/status modules.
+
+    A hand-kept export list (and a missing status.mjs) made the chart-helper and
+    raw-row contracts fail with Node link errors instead of naming the missing
+    symbol.
+    """
+    _write_helper_harness(tmp_path)
+    for module in ("format", "status"):
+        harness = (tmp_path / "stubs" / f"{module}.mjs" if module == "format"
+                   else tmp_path / f"{module}.mjs")
+        assert_harness_module_surface(module, "chart-helpers.js", harness,
+                                       "chart-helpers")
+    measure = tmp_path / "measure"
+    measure.mkdir()
+    _write_measure_harness(measure, "modal.js", "_rawRow")
+    assert_harness_module_surface("status", "modal.js",
+                                   measure / "stubs" / "status.mjs", "measure-modal")
+
+
+def test_every_generated_harness_tree_resolves_its_imports(tmp_path):
+    """One resolution scan for every harness writer the two suites use.
+
+    A stub a writer forgot used to surface as an unrelated suite's Node
+    ``ERR_MODULE_NOT_FOUND``/link error. Building each tree through its real
+    writer and scanning every generated ``.js``/``.mjs`` reports the source file
+    and relative specifier that do not resolve, once.
+    """
+    writers = (
+        ("shared-history", _write_history_harness, ()),
+        ("shared-ranges", _write_ranges_harness, ()),
+        ("ui-dom", _write_dom_harness, ()),
+        ("ui-card-metric", _write_card_metric_harness, ()),
+        ("ui-modal", _write_modal_harness, ()),
+        ("ui-modal-audit", _write_modal_audit_harness, ()),
+        ("ui-notif", _write_notif_harness, ()),
+        ("ui-modal-runtime", _write_modal_runtime_harness, ()),
+        ("ui-archived", _write_archived_harness, ()),
+        ("ui-filter", _write_filter_harness, ()),
+        ("ui-help", _write_help_harness, ()),
+        ("rt-helper", _write_helper_harness, ()),
+        ("rt-range", _write_range_harness, ()),
+        ("rt-adapter", _write_adapter_harness, ()),
+        ("rt-api", _write_api_harness, ()),
+        ("rt-app", _write_app_harness, ()),
+        ("rt-archive-ws", _write_archive_ws_harness, ()),
+        ("rt-cache", _write_cache_harness, ()),
+        ("rt-chart", _write_chart_harness, ()),
+        ("rt-format", _write_format_harness, ()),
+        ("rt-storm", _write_storm_harness, ()),
+        ("rt-ws-last-success", _write_ws_last_success_harness, ()),
+        # The one writer with extra arguments: the module to copy and the export
+        # names its harness asserts, passed exactly as its own tests pass them.
+        ("rt-measure-modal", _write_measure_harness, ("modal.js", "_rawRow")),
+        ("rt-measure-notifications", _write_measure_harness,
+         ("notifications.js", "_tierLabel, _renderTierPicker")),
+    )
+    missing: list[str] = []
+    for label, writer, args in writers:
+        root = tmp_path / label
+        root.mkdir()
+        writer(root, *args)
+        for source, specifier in unresolved_relative_imports(root):
+            missing.append(f"{label}: {source.relative_to(root)} -> {specifier}")
+    assert not missing, (
+        "generated harness trees contain unresolved relative imports:\n"
+        + "\n".join(missing)
+    )
 
 
 def test_malformed_bucket_rows_are_dropped_not_thrown(tmp_path):
@@ -753,6 +811,7 @@ export const LS = {
 """,
     "api.mjs": """
 export const fetchChartData = async () => null;
+export const requestRefusal = () => null;
 """,
     "chart.mjs": """
 export const _transformModalBuckets = () => [];
@@ -772,10 +831,9 @@ def _write_range_harness(tmp_path: Path) -> None:
     # Production placement/formatter code: the picker's vertical math is now
     # `utils.popoverPlacement`, so the harness must run the shipped rule.
     (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
-    fmt = _read("format.js")
-    fmt = fmt.replace("'./state.js'", "'./state.mjs'")
-    fmt = fmt.replace("'./utils.js'", "'./utils.mjs'")
-    (stubs / "format.mjs").write_text(fmt, encoding="utf-8")
+    write_real_module("format", stubs / "format.mjs", redirects={
+        "./state.js": "./state.mjs", "./utils.js": "./utils.mjs",
+    })
     src = _read("modal-ranges.js")
     for target in ("state", "utils", "api", "chart", "format"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
@@ -4275,6 +4333,44 @@ console.log('DISPLAY_EXTREMES ' + JSON.stringify(rows));
     assert by_input[("tps", "NaN")] == "NaN"
 
 
+# ── M2: the latency formatter is total, like its sibling printers ───────────
+# Regression: `_fmtMs` tested `v < 1000` after `displayValue`, so a NaN fell
+# into the seconds branch ("NaNs") and a negative value reached `_fmtMsNumber`
+# ("--") with the unit still appended ("--ms"). The axis
+# (`fmtMsCompactPlain`), the tooltip and `_fmtMsNumber` print a bare `--`.
+# Server validation keeps these out of the JSON, so this is the formatter's own
+# contract rather than a reachable payload.
+
+
+def test_ms_formatter_is_total_for_unusable_input(tmp_path):
+    _write_format_harness(tmp_path)
+    out = _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const F = await import('./format.mjs');
+
+for (const [fn, value] of [['fmtLatency', NaN], ['fmtLatency', -5], ['fmtLatency', 'oops'],
+  ['fmtTTFT', NaN], ['fmtTTFT', -1]]) {
+  const got = F[fn](value);
+  assert.equal(got, '--', fn + '(' + String(value) + ') printed ' + JSON.stringify(got));
+}
+
+// The finite boundaries keep the established unit decision: displayValue's
+// 0.1 ms clamp stays below 1000 ("999.9ms"), and 4996 keeps four decimals so
+// the token cannot disagree with the tier colour read from 4996.
+assert.equal(F.fmtLatency(999.96), '999.9ms');
+assert.equal(F.fmtLatency(4996), '4.996s');
+assert.equal(F.fmtLatency(0), '0ms');
+assert.equal(F.fmtLatency(1000), '1.00s');
+
+// The axis/tooltip printers follow the same rule for the same unusable input.
+assert.equal(F.fmtMsCompactPlain(NaN), '--');
+assert.equal(F.fmtMsCompact(NaN), '--');
+assert.equal(F.fmtMsCompactPlain(-5), '--');
+console.log('MS_TOTAL_OK');
+""")
+    assert "MS_TOTAL_OK" in out
+
+
 # ── A7-05/08/09: exact populations on the chart payloads ────────────────────
 
 def test_exact_marker_counts_beat_rounded_rates(tmp_path):
@@ -4525,6 +4621,48 @@ console.log('picker callbacks ok');
 """)
 
 
+def test_detached_anchor_open_installs_no_orphan_listeners(tmp_path):
+    """F1: an open whose trigger left the DOM closes before wiring its watchers.
+
+    `_applyDatePopoverMode()` is the one owner of "a popover anchored to a
+    control that left the DOM has nowhere to point" and closes it. The open
+    path used to continue and arm the resize + matchMedia watchers for the
+    closed panel, leaving one of each behind until the next open/close.
+    """
+    _write_range_harness(tmp_path)
+    _run_node(tmp_path, _PICKER_PRELUDE + r"""
+let resizeAdds = 0, resizeRemoves = 0, mqlAdds = 0, mqlRemoves = 0;
+const mql = {
+  matches: false,
+  addEventListener() { mqlAdds += 1; },
+  removeEventListener() { mqlRemoves += 1; },
+};
+window.addEventListener = (type) => { if (type === 'resize') resizeAdds += 1; };
+window.removeEventListener = (type) => { if (type === 'resize') resizeRemoves += 1; };
+window.matchMedia = () => mql;
+
+const detached = { ...trigger, isConnected: false, offsetParent: null };
+D.openDatePicker({ anchor: detached, initial: {}, onApply() {} });
+assert.equal(D.isDatePickerOpen(), false, 'a detached anchor left an open popover');
+assert.equal(resizeRemoves, resizeAdds,
+  `detached open leaked a resize listener (${resizeAdds} added, ${resizeRemoves} removed)`);
+assert.equal(mqlRemoves, mqlAdds,
+  `detached open leaked a matchMedia listener (${mqlAdds} added, ${mqlRemoves} removed)`);
+assert.equal(resizeAdds, 0, 'the detached open armed a resize watcher at all');
+assert.equal(mqlAdds, 0, 'the detached open armed a matchMedia watcher at all');
+
+// The normal path still arms one of each and releases them on close.
+D.openDatePicker({ anchor: trigger, initial: {}, onApply() {} });
+assert.equal(D.isDatePickerOpen(), true);
+assert.equal(resizeAdds, 1, 'a normal open did not arm the resize watcher');
+assert.equal(mqlAdds, 1, 'a normal open did not arm the breakpoint watcher');
+D.closeDatePicker({ restoreFocus: false });
+assert.equal(resizeRemoves, resizeAdds, 'close did not balance the resize listener');
+assert.equal(mqlRemoves, mqlAdds, 'close did not balance the matchMedia listener');
+console.log('picker listeners ok');
+""")
+
+
 @pytest.mark.parametrize(
     "tz, start, end, expected_hours",
     [
@@ -4646,7 +4784,8 @@ console.log(JSON.stringify({ until: applied.u, nextMidnight }));
 def test_date_popover_placement_is_one_rule_for_both_viewports(tmp_path):
     """Placement was inline math computed once at open. The pure rule is now
     re-applied on every breakpoint crossing; this locks its matrix (clamp,
-    flip, narrow shrink, sheet)."""
+    flip, narrow shrink, sheet) and the height cap each mode reports, because
+    a top without a cap still let a taller panel lose an edge."""
     _write_range_harness(tmp_path)
     _run_node(tmp_path, r"""
 import assert from 'node:assert/strict';
@@ -4658,28 +4797,457 @@ const atLeft = D._datePopoverPlacement(anchor(40, 0), desktop, false, 300);
 assert.equal(atLeft.mode, 'popover');
 assert.equal(atLeft.left, 8, 'a left-edge trigger pushed the panel off-screen');
 assert.equal(atLeft.width, 268);
+assert.equal(atLeft.maxHeight, 800 - 66 - 8, 'the desktop panel lost its room-below cap');
 
 const atRight = D._datePopoverPlacement(anchor(40, 1260), desktop, false, 300);
 assert.equal(atRight.left, 1280 - 268 - 8, 'a right-edge trigger pushed the panel off-screen');
 
 const flipped = D._datePopoverPlacement(anchor(600, 600), { width: 1280, height: 700 }, false, 300);
 assert.equal(flipped.top, 600 - 300 - 6, 'the panel did not flip above the trigger');
+assert.equal(flipped.maxHeight, 700 - flipped.top - 8, 'a flipped panel cannot use the room above');
 
 const clamped = D._datePopoverPlacement(anchor(10, 600), { width: 1280, height: 120 }, false, 400);
 assert.equal(clamped.top, 8, 'a flipped panel above the viewport was not clamped');
+assert.equal(clamped.maxHeight, 104, 'a clamped panel did not report the room that remains');
 
 const narrow = D._datePopoverPlacement(anchor(10, 0), { width: 260, height: 700 }, false, 200);
 assert.equal(narrow.width, 244, 'the panel did not shrink to a narrow viewport');
 assert.equal(narrow.left, 8);
 
+// 900x280: the measured panel is raised to the top margin and capped to the
+// room below it, so the action row cannot end past the viewport.
+const shortDesktop = D._datePopoverPlacement(anchor(10, 600), { width: 900, height: 280 }, false, 400);
+assert.equal(shortDesktop.top, 8);
+assert.equal(shortDesktop.maxHeight, 280 - 8 - 8, 'the short desktop panel kept its full height');
+
 const sheet = D._datePopoverPlacement(anchor(10, 200), { width: 375, height: 700 }, true, 300);
-assert.deepEqual(sheet, { mode: 'sheet', cssText: 'position:fixed;bottom:0;left:0;right:0;' },
-  'the compact mode is not the CSS sheet');
+assert.deepEqual(sheet, {
+  mode: 'sheet', cssText: 'position:fixed;bottom:0;left:0;right:0;', maxHeight: 692,
+}, 'the compact mode is not the CSS sheet with a top-margin cap');
+
+const landscape = D._datePopoverPlacement(anchor(10, 200), { width: 568, height: 320 }, true, 300);
+assert.equal(landscape.maxHeight, 312, 'the landscape sheet may not exceed the viewport minus its top margin');
 
 const source = (await import('node:fs')).readFileSync('./datepicker.mjs', 'utf8');
-assert.ok(source.includes('watchBreakpoint(() => _applyDatePopoverMode())'),
+assert.ok(source.includes('_watchUnwatch = watchBreakpoint(() => _scheduleDatePopoverApply())'),
   'the popover mode is not re-applied on a breakpoint crossing');
 assert.ok(source.includes('if (_watchUnwatch) { _watchUnwatch(); _watchUnwatch = null; }'),
   'closing the popover leaves its breakpoint watcher registered');
+assert.ok(source.includes("window.addEventListener('resize', _resizeHandler, { passive: true })"),
+  'the open popover does not track viewport resizes');
+assert.ok(source.includes("window.removeEventListener('resize', _resizeHandler)"),
+  'closing the popover leaves its resize listener registered');
+assert.ok(source.includes('_unwatchViewport();'),
+  'the close path does not release the viewport listener');
+assert.ok(source.includes("content.className = 'drp-content'"),
+  'the popover content box has no column class');
+assert.ok(source.includes('if (pop.offsetHeight > provisional.maxHeight) pop.style.maxHeight ='),
+  'the sheet branch never caps its measured height');
+assert.ok(source.includes('if (pop.offsetHeight > placed.maxHeight) pop.style.maxHeight ='),
+  'the desktop branch never caps its measured height');
 console.log('popover placement ok');
+""")
+
+
+def test_date_popover_caps_height_and_keeps_header_and_actions_visible(tmp_path):
+    """A top without a height cap loses an edge: at 568x320 the sheet measured
+    347.5 px tall and its month header sat at y=-10.5, and at 900x280 the
+    Clear/Apply row ended at 286.5 with no way to scroll.
+
+    The Node harness has no layout engine, so this models the box the shipped
+    CSS produces (the applier measures the natural height, caps it to the room
+    the pure rule reports, and the sheet is pinned to the bottom edge) and
+    asserts the viewport intersections the user actually sees. It also drives a
+    same-mode resize and the listener's registration/cancellation."""
+    _write_range_harness(tmp_path)
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+
+const NAV_H = 28;
+const ACTIONS_H = 30;
+let naturalHeight = 0;
+const style = {};
+Object.defineProperty(style, 'cssText', {
+  get() { return ''; },
+  // A browser clears the inline declarations on a cssText assignment; the
+  // stale cap from the previous mode must not survive the re-measure.
+  set(_v) { for (const k of Object.keys(style)) delete style[k]; },
+});
+const pop = {
+  className: '', innerHTML: '', style, isConnected: true,
+  setAttribute() {}, remove() { this.isConnected = false; },
+  contains() { return false; }, appendChild() {},
+  addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+  getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0, bottom: 0 }; },
+  get offsetHeight() {
+    const cap = parseFloat(this.style.maxHeight);
+    return Number.isFinite(cap) ? Math.min(naturalHeight, cap) : naturalHeight;
+  },
+};
+const trigger = {
+  attributes: {}, isConnected: true, offsetParent: {},
+  setAttribute(k, v) { this.attributes[k] = String(v); },
+  focus() {}, contains() { return false; },
+  getBoundingClientRect() { return { top: 0, left: 0, width: 20, height: 20, bottom: 20 }; },
+};
+globalThis.document = {
+  createElement: () => pop, body: { appendChild() {} },
+  addEventListener() {}, removeEventListener() {},
+  getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+  activeElement: null,
+};
+// The resize listener is registered only while the popover is open and removed
+// on close; the frame queue is stubbed so coalescing and cancellation are
+// observable without a layout engine (rAF in a real browser is the same shape).
+let resizeHandler = null;
+let resizeAdds = 0;
+let resizeRemoves = 0;
+let queuedFrame = null;
+let frameId = 0;
+globalThis.window = {
+  innerWidth: 900, innerHeight: 280,
+  addEventListener(type, fn) {
+    if (type === 'resize') { resizeHandler = fn; resizeAdds += 1; }
+  },
+  removeEventListener(type, fn) {
+    if (type === 'resize' && resizeHandler === fn) { resizeHandler = null; resizeRemoves += 1; }
+  },
+};
+globalThis.requestAnimationFrame = (cb) => { queuedFrame = cb; return ++frameId; };
+globalThis.cancelAnimationFrame = (id) => { if (id === frameId) queuedFrame = null; };
+const flushFrame = () => { const cb = queuedFrame; queuedFrame = null; if (cb) cb(); };
+const D = await import('./datepicker.mjs');
+
+function openAt(w, h, natural) {
+  globalThis.window.innerWidth = w;
+  globalThis.window.innerHeight = h;
+  naturalHeight = natural;
+  D.openDatePicker({ anchor: trigger, initial: {}, onApply() {}, onClear() {} });
+}
+
+// The painted box: desktop has an inline top, the sheet is pinned to the
+// bottom edge (height already capped), and padding is the mode's own.
+function box(vh, pad) {
+  const height = pop.offsetHeight;
+  const top = pop.style.top ? parseFloat(pop.style.top) : vh - height;
+  return { top, height, bottom: top + height, vh, pad };
+}
+
+function assertFullyVisible(label, b) {
+  assert.ok(b.top >= 0, `${label}: popover top ${b.top} is above the viewport`);
+  assert.ok(b.bottom <= b.vh + 1e-9, `${label}: popover bottom ${b.bottom} is past ${b.vh}`);
+  const headerTop = b.top + b.pad;
+  const headerBottom = headerTop + NAV_H;
+  assert.ok(headerTop >= 0 && headerBottom <= b.vh, `${label}: the month header is not fully visible`);
+  const actionsBottom = b.bottom - b.pad;
+  const actionsTop = actionsBottom - ACTIONS_H;
+  assert.ok(actionsTop >= b.top && actionsBottom <= b.vh, `${label}: the action row is not fully visible`);
+  const navVisible = Math.min(headerBottom, b.vh) - Math.max(headerTop, 0);
+  assert.ok(navVisible >= 24, `${label}: the month-nav buttons keep only ${navVisible}px`);
+}
+
+// Landscape phone: the observed natural sheet was 347.5 px in a 320 px viewport.
+openAt(568, 320, 347.5);
+assert.equal(pop.style.maxHeight, '312px', 'the sheet was not capped to viewport - 8');
+assertFullyVisible('568x320', box(320, 16));
+
+// A sheet that fits keeps no inline cap: the applier caps only what overflows.
+openAt(375, 700, 347.5);
+assert.equal(pop.style.maxHeight, undefined, 'a fitting sheet was capped anyway');
+assertFullyVisible('375x700', box(700, 16));
+
+// Same-mode resize (portrait 375x700 -> landscape 568x320): the sheet fitted
+// with no cap, and the open popover must re-read the new viewport. One frame
+// per burst: the handler only arms the frame, and a second resize event while
+// it is pending must not schedule another.
+assert.equal(typeof resizeHandler, 'function', 'the open popover did not register a resize listener');
+assert.equal(resizeAdds, 2, 'the listener was not re-armed on the second open');
+globalThis.window.innerWidth = 568;
+globalThis.window.innerHeight = 320;
+const framesBefore = frameId;
+resizeHandler();
+assert.equal(pop.style.maxHeight, undefined, 'the resize applied synchronously instead of on the frame');
+resizeHandler();
+assert.equal(frameId, framesBefore + 1, 'a resize burst queued more than one frame');
+flushFrame();
+assert.equal(pop.style.maxHeight, '312px', 'the resized sheet did not receive the 312px cap');
+assertFullyVisible('resize 375x700 -> 568x320', box(320, 16));
+
+// The close path releases the listener and cancels a pending frame.
+resizeHandler();
+assert.equal(typeof queuedFrame, 'function', 'the resize handler did not arm a frame');
+D.closeDatePicker({ restoreFocus: false });
+assert.equal(resizeHandler, null, 'closing the popover left its resize listener registered');
+assert.equal(queuedFrame, null, 'closing the popover left a frame queued');
+assert.equal(resizeRemoves, resizeAdds, 'the resize listener registration is unbalanced');
+
+// Short desktop: the observed panel was 291.5 px in a 280 px viewport.
+openAt(900, 280, 291.5);
+assert.equal(pop.style.top, '8px', 'the short desktop panel was not raised to the top margin');
+assert.equal(pop.style.maxHeight, '264px', 'the short desktop panel was not capped to the room below');
+assert.equal(pop.style.bottom, undefined, 'the sheet inline bottom survived the desktop mode');
+assertFullyVisible('900x280', box(280, 12));
+
+// A tall desktop panel that fits keeps its measured placement and no cap.
+openAt(1280, 800, 291.5);
+assert.equal(pop.style.maxHeight, undefined, 'a fitting desktop panel was capped anyway');
+assertFullyVisible('1280x800', box(800, 12));
+
+D.closeDatePicker({ restoreFocus: false });
+assert.equal(resizeHandler, null, 'a closed popover holds a resize listener');
+assert.equal(resizeRemoves, resizeAdds, 'every open must be matched by one close removal');
+console.log('popover height cap ok');
+""")
+
+
+# ── Measurement surfaces print the latency rule, not a local ms→s copy ──────
+# M3 (tier picker) and M4 (modal raw rows) both reimplemented ms→s locally, so
+# a configurable 1500 ms threshold rendered "<2s" and a 4996 ms raw row printed
+# "5.00s" beside a 4.996s tile. Both now go through format.js's one latency
+# rule; these harnesses run the shipped modules (with only their browser
+# neighbours stubbed) and assert the printed strings.
+
+_MEASURE_STUBS = {
+    "state.mjs": """
+export const state = {
+  colorThresholds: {
+    tiers: [
+      { label: 'Excellent', color: 'accent-400' },
+      { label: 'Good', color: 'success-400' },
+      { label: 'OK', color: 'warn-400' },
+      { label: 'Bad', color: 'danger-400' },
+      { label: 'Critical', color: 'danger-700' },
+    ],
+    tps: { higher_is_better: true, thresholds: [100, 50, 30, 15, 0] },
+    ttft: { higher_is_better: false, thresholds: [1500, 3000, 5000, 10000, 0] },
+  },
+  _notifSettings: {},
+  _modelMap: {},
+  metrics: {},
+  statusLabels: { online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet' },
+};
+export const _NOTIF_OPTS = [];
+export const LS = { ACC_COLLAPSED: 'mw_acc_collapsed' };
+""",
+    "api.mjs": """
+export const api = async () => null;
+export const fetchModelInfoDetail = async () => null;
+export const HISTORY_PAGE_SIZE = 20;
+export const pushValidateAction = () => 'keep';
+export const validatePushSubscription = async () => null;
+""",
+    "cache.mjs": """
+export const cacheGet = async () => null;
+export const cacheSet = async () => {};
+""",
+    "modal-loader.mjs": "export const openModal = () => {};\n",
+    # Overwritten with the real modules by _write_measure_harness; present so
+    # the import-rewrite loop covers `./utils.js` and `./format.js`.
+    "utils.mjs": "",
+    "format.mjs": "",
+    "status.mjs": "",
+    "prefs.mjs": """
+export const buildNotifPrefs = () => ({});
+export const syncWSPrefs = () => {};
+""",
+    "chart.mjs": """
+export const _loadChartJS = async () => {};
+export const initChart = () => false;
+export const updateChartView = () => false;
+export const CHART_VIEWS = {};
+export const clearModelChartCache = () => {};
+export const chartPhHTML = () => '';
+export const reportChartLoadFailure = () => {};
+export const cancelPendingChart = () => {};
+""",
+    "dom.mjs": """
+export const cardBadges = () => '';
+export const reliableIndicator = () => '';
+export const modalCheckLineHTML = () => '';
+export const providerName = () => '';
+export const _statusMessage = () => '';
+export const _eventTimestamp = () => null;
+export const _healthErrorIfNewer = () => null;
+export const statusDecorState = () => ({});
+export const applyStatusDecor = () => {};
+""",
+    "tooltips.mjs": """
+export const registerTextTip = () => {};
+export const clearTips = () => {};
+""",
+    "modal-ranges.mjs": """
+export const _sinceForRange = () => null;
+export const _rangeLabel = () => '';
+export const _updateRangeUI = () => {};
+export const _rangePillsHTML = () => '';
+export const _applyChartRange = () => {};
+export const _applyHistRange = () => {};
+export const _applyCustomRange = () => {};
+export const _fetchForRange = () => {};
+export const _fetchHealthForRange = () => {};
+export const _updateChartViewUI = () => {};
+export const _isRangeEligible = () => false;
+export const _isHistoryRangeEligible = () => false;
+export const setHistFetchFn = () => {};
+export const setModalBucketsFn = () => {};
+export const setModalInfoHTMLFn = () => {};
+export const setOpenModelKey = () => {};
+export const setHealthBuckets = () => {};
+export const getHealthBuckets = () => [];
+export const getHistSince = () => null;
+export const getHistUntil = () => null;
+export const getChartSince = () => null;
+export const getChartUntil = () => null;
+export const getTimeRange = () => null;
+export const resetRangeState = () => {};
+export const initRangeStateForOpen = () => {};
+export const defaultRangeKeys = () => ({});
+export const resolveRangeKey = () => null;
+export const _updateHistRangeLabel = () => {};
+""",
+    "datepicker.mjs": """
+export const toggleDatePicker = () => {};
+export const isDatePickerOpen = () => false;
+export const getDatePickerElement = () => null;
+""",
+    "modal-history.mjs": """
+export const _historyRowsHTML = () => '';
+export const _renderSortedData = () => {};
+export const _bindSortHeaders = () => {};
+export const _updateSortHeaders = () => {};
+export const _fetchInitialHistory = () => {};
+export const _bindAccordionToggles = () => {};
+export const _bindDaySepClicks = () => {};
+export const _measureTheadHeight = () => {};
+export const _showTier2 = () => false;
+export const _headerHTML = () => '';
+export const _accordionItems = () => '';
+export const _activeHistory = () => [];
+export const BENCH_COLS = [];
+export const setOpenModelKey = () => {};
+export const prependHistoryRecord = () => {};
+export const resetHistoryState = () => {};
+export const resetHistoryForOpen = () => {};
+export const _syncHistoryOrder = () => {};
+export const getHistoryTab = () => 'benchmark';
+export const _setHistoryTab = () => {};
+export const getBenchmarkHistory = () => [];
+export const getHealthTableRows = () => [];
+""",
+}
+
+
+def _write_measure_harness(tmp_path: Path, module: str, exports: str) -> None:
+    """The shipped module with its browser neighbours stubbed, format.js real.
+
+    `format.js` and `utils.js` are the production files (the rule under test is
+    `_fmtMs`/`fmtLatency`), so a stub cannot keep a rounded copy looking right.
+    """
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _MEASURE_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    utils = _read("utils.js")
+    (stubs / "utils.mjs").write_text(utils, encoding="utf-8")
+    write_real_module("format", stubs / "format.mjs", redirects={
+        "./state.js": "./state.mjs", "./utils.js": "./utils.mjs",
+    })
+    write_real_module("status", stubs / "status.mjs", redirects={
+        "./state.js": "./state.mjs", "./format.js": "./format.mjs",
+    })
+    src = _read(module)
+    for target in _MEASURE_STUBS:
+        src = src.replace(f"'./{target[:-4]}.js'", f"'./stubs/{target}'")
+    src += f"\nexport {{ {exports} }};\n"
+    (tmp_path / f"{module[:-3]}.mjs").write_text(src, encoding="utf-8")
+
+
+def test_notification_tier_picker_prints_config_thresholds_as_latency(tmp_path):
+    """M3: `_tierLabel` rebuilt ms→s with `toFixed(0)`, so the legal 1500 ms
+    TTFT threshold rendered "<2s" while `fmtLatency(1500)` is "1.50s" and the
+    help legend prints "<1.00s". A configurable threshold is a measurement."""
+    _write_measure_harness(tmp_path, "notifications.js", "_tierLabel, _renderTierPicker")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const container = {
+  innerHTML: '', offsetLeft: 0, clientWidth: 300, scrollLeft: 0,
+  querySelector: (sel) => (sel === '[aria-checked="true"]'
+    ? { offsetLeft: 10, offsetWidth: 40, focus() {} } : null),
+  querySelectorAll: () => [],
+};
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {},
+  getElementById: (id) => ((id === 'tier-ttft' || id === 'tier-tps') ? container : null),
+  querySelector: () => null, querySelectorAll: () => [],
+  documentElement: { classList: { toggle() {} }, style: { setProperty() {} } },
+  body: { appendChild() {} }, head: { appendChild() {} },
+};
+globalThis.window = { innerWidth: 1280, addEventListener() {}, removeEventListener() {} };
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+const N = await import('./notifications.mjs');
+
+const chips = (html) => [...html.matchAll(/data-idx="\d+"[^>]*>(.*?)<\/button>/gs)].map((m) => m[1]);
+
+N._renderTierPicker('tier-ttft', 2, 'degraded_ttft_tier', 'ttft');
+assert.deepEqual(chips(container.innerHTML), [
+  'Excellent (<1.50s)',
+  'Good (<3.00s)',
+  'OK (<5.00s)',
+  'Bad (<10.00s)',
+  'Critical (\u226510.00s)',
+], container.innerHTML);
+
+// The TPS branch is a plain count, not a duration: it stays numeric.
+N._renderTierPicker('tier-tps', 0, 'degraded_tps_tier', 'tps');
+assert.deepEqual(chips(container.innerHTML), [
+  'Excellent (\u2265100)',
+  'Good (\u226550)',
+  'OK (\u226530)',
+  'Bad (\u226515)',
+  'Critical (<15)',
+], container.innerHTML);
+console.log('tier picker thresholds ok');
+""")
+
+
+def test_modal_raw_rows_print_milliseconds_through_the_latency_rule(tmp_path):
+    """M4: `_rawRow` rebuilt ms→s with `toFixed(2)` and printed sub-1000 ms
+    with `fmtNum`, so 4996 read "5.00s" (while the tile reads 4.996s) and
+    `thinking_duration_ms: 1234.5` lost 4.5 ms. The whole ms case now uses
+    `_fmtMs`; unspecced non-ms values still use `fmtNum`."""
+    _write_measure_harness(tmp_path, "modal.js", "_rawRow, _rawSectionHTML")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.document = {
+  addEventListener() {}, removeEventListener() {},
+  getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+  documentElement: { classList: { toggle() {} }, style: { setProperty() {} } },
+  body: { appendChild() {} }, head: { appendChild() {} },
+};
+globalThis.window = { innerWidth: 1280, addEventListener() {}, removeEventListener() {} };
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+const M = await import('./modal.mjs');
+
+const html = M._rawSectionHTML({
+  success: true,
+  tpot_ms: 999.96,
+  total_latency_ms: 4996,
+  thinking_duration_ms: 1234.5,
+  chunk_token_max: 42,
+  hiccup_count: 3,
+});
+assert.ok(html.includes('999.9<span class="kv-unit">ms</span>'), html);
+assert.ok(html.includes('4.996<span class="kv-unit">s</span>'), html);
+assert.ok(html.includes('1.2345<span class="kv-unit">s</span>'), html);
+assert.ok(!html.includes('5.00<span class="kv-unit">s'), '4996 printed the axis-rounded string');
+assert.ok(!html.includes('1.23<span class="kv-unit">s'), '1234.5 lost its 4.5 ms');
+
+// Non-ms values keep the shared number rule and their own unit.
+assert.ok(html.includes('42<span class="kv-unit">tok</span>'), html);
+assert.ok(html.includes('kv-label">hiccup_count:'), html);
+
+// The row builder itself is the same rule, with the caller's label.
+assert.equal(M._rawRow('total_latency_ms', 4996, 'ms'),
+  '<span class="kv-label">total_latency_ms:</span><span class="kv-value kv-mono">4.996<span class="kv-unit">s</span></span>');
+console.log('modal raw ms rows ok');
 """)

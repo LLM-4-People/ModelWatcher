@@ -2152,14 +2152,17 @@ def test_chart_seed_is_the_dark_token_palette() -> None:
 
 # Tailwind v4's documented default type utilities used by the shipped markup.
 # These are framework values, not app tokens; the app reuses the utilities and
-# the table below pins which surface reads which one.
+# the table below pins which surface reads which one. `text-xs` leads at 16 px
+# (`--text-xs--line-height: calc(1 / .75)` = 1.333 x 12 px in the compiled
+# bundle), not the 18 px a hand-written 1.5 would give; `test_css_release.py`
+# reads the artifact and fails when this projection drifts.
 _TW_TEXT = {
     "text-sm": (14, 20),
-    "text-xs": (12, 18),
+    "text-xs": (12, 16),
     "text-base": (16, 24),
     "text-lg": (18, 28),
 }
-_TW_WEIGHT = {"font-semibold": 600, "font-medium": 500, "font-bold": 700}
+_TW_WEIGHT = {"font-normal": 400, "font-semibold": 600, "font-medium": 500, "font-bold": 700}
 
 
 def _type_triplet(body: str, default_size: int | None = None) -> tuple[float, int, float]:
@@ -2232,9 +2235,28 @@ def test_type_scale_role_surfaces() -> None:
         next(token for token in modal_tokens if token in _TW_WEIGHT)
     ]
 
-    model_id = re.search(r'class="(text-xs font-mono[^"]*)"', dom)
-    assert model_id, "the model id line no longer uses the mono utility"
+    # The id line is painted by both the card and the modal; each must name its
+    # 400 weight (`font-normal`) rather than inherit one, so one surface cannot
+    # silently render 600 while the doc and this gate claim 400.
+    id_lines = []
+    for name in ("dom.js", "modal.js"):
+        source = (JS_DIR / name).read_text(encoding="utf-8")
+        found = [
+            classes for classes in re.findall(r'class="([^"]*)"', source)
+            if "text-xs" in classes.split() and "font-mono" in classes.split()
+        ]
+        assert len(found) == 1, (
+            f"{name}: expected exactly one model-id line, found {len(found)}")
+        assert "font-normal" in found[0].split(), (
+            f"{name}: the model-id line must name its weight (`font-normal`)")
+        id_lines.append(found[0])
     id_size, id_leading = _TW_TEXT["text-xs"]
+    id_weights = {
+        _TW_WEIGHT[token]
+        for classes in id_lines for token in classes.split() if token in _TW_WEIGHT
+    }
+    assert id_weights == {400}, f"the model-id lines disagree on weight: {id_weights}"
+    id_weight = 400
 
     cases = [
         ("provider name", (provider_size, provider_weight, provider_leading)),
@@ -2253,7 +2275,7 @@ def test_type_scale_role_surfaces() -> None:
         ("chart pill compact", _surface_triplet(".chart-view-pill", "max-width: 639px")),
         ("history cell", _surface_triplet(".hist-table td")),
         ("model-info row", _surface_triplet(".kv-grid")),
-        ("model id", (id_size, 400, id_leading)),
+        ("model id", (id_size, id_weight, id_leading)),
         ("audit output", _surface_triplet(".audit-pre")),
     ]
     expected = {
@@ -2273,7 +2295,7 @@ def test_type_scale_role_surfaces() -> None:
         "chart pill compact": (11, 400, 11),
         "history cell": (12, 400, 18),
         "model-info row": (12, 400, 18),
-        "model id": (12, 400, 18),
+        "model id": (12, 400, 16),
         "audit output": (11, 400, 16.5),
     }
     print("\nShipped type roles (size / weight / leading)")
@@ -2295,5 +2317,6 @@ def test_type_scale_role_surfaces() -> None:
         "| Settings description | Micro | 11 / 400 / 15.4 |",
         "| Chart view and range pills | Chart pill | 10 / 400 / 10 (11 / 400 / 11 compact) |",
         "| History cell | Table | 12 / 400 / 18 |",
+        "| Model id line | Mono | 12 / 400 / 16 | `text-xs font-mono font-normal` on the id line |",
     ):
         assert row in design, f"DESIGN.md lost the shipped role row: {row}"

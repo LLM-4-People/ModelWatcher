@@ -3,7 +3,7 @@
 // partial defense-in-depth (master toggle + popups + recovery grounding).
 import { state, _NOTIF_OPTS, LS } from './state.js';
 import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, topModalDialog, isMobileViewport, popoverPlacement, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus } from './utils.js';
-import { TIER_TEXT, TIER_BG, timeAgo } from './format.js';
+import { TIER_TEXT, TIER_BG, timeAgo, fmtLatency } from './format.js';
 import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
 import { openModal } from './modal-loader.js';
@@ -724,8 +724,12 @@ function _tierLabel(metric, mTh, mHib, i) {
     if (i === mTh.length - 1) return `<${prev}`;
     return mHib ? `≥${th}` : `<${th}`;
   }
-  if (i === mTh.length - 1) return `≥${prev >= 1000 ? `${(prev/1000).toFixed(0)}s` : `${prev}ms`}`;
-  const v = th >= 1000 ? `${(th/1000).toFixed(0)}s` : `${th}ms`;
+  // Thresholds are configurable, so the chip is a latency measurement, not a
+  // rounded preset: a legal 1500 ms threshold is "1.50s" here, the same text
+  // `fmtLatency(1500)` prints on the tile and `<1.00s` prints in the legend.
+  // The old ms→s `toFixed(0)` said "<2s" for that threshold.
+  if (i === mTh.length - 1) return `≥${fmtLatency(prev)}`;
+  const v = fmtLatency(th);
   return mHib ? `≥${v}` : `<${v}`;
 }
 

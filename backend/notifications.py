@@ -9,7 +9,9 @@ history, and WebSocket broadcast.
 import asyncio
 import collections
 import hmac
+import itertools
 import math
+import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -338,21 +340,21 @@ def check_ttft_degradation(model_key: str, current_ttft_ms: float) -> dict | Non
 # ── Notification dispatch ────────────────────────────────────────────────────
 
 _notif_history: collections.deque[dict] = collections.deque()
+_notif_history_lock = threading.Lock()  # sole cross-thread owner of the deque
 # Notification ids are read-state keys that outlive this process: the client
 # keeps the ids it has seen in localStorage. A counter that restarted at 1 on
 # every boot let a new "n1" be suppressed as already read by a previous process
 # (and a push delivered while a tab was closed could be missing from the
 # history merge). The boot token makes the id namespace disjoint across boots;
-# the counter keeps it unique within one. The format stays opaque to the client.
+# `itertools.count` keeps it unique within one and increments atomically in
+# CPython, so a cross-thread writer cannot mint a duplicate. Format stays opaque.
 _NOTIF_BOOT_ID: str = uuid.uuid4().hex
-_notif_id_counter: int = 0
+_notif_id_counter = itertools.count(1)
 
 
 def _next_notification_id() -> str:
     """The single owner of notification ids (WS broadcast and history share it)."""
-    global _notif_id_counter
-    _notif_id_counter += 1
-    return f"n{_NOTIF_BOOT_ID}-{_notif_id_counter}"
+    return f"n{_NOTIF_BOOT_ID}-{next(_notif_id_counter)}"
 
 _EVENT_LABELS = EVENT_LABELS
 _METRIC_LABELS = METRIC_LABELS
@@ -630,20 +632,22 @@ def _dispatch_push(title: str, body: str, tag: str, event_type: str,
     )
 
 
-def _record_in_app_history(notif_id: str, event_type: str, model_key: str, title: str, body: str, degradation: dict | None) -> dict:
-    entry = {
-        "id": notif_id,
-        "timestamp": utc_now_iso(),
-        "model_key": model_key,
-        "event_type": event_type,
-        "message": title,
-        "body": body,
-    }
+def _record_in_app_history(notif_id: str, event_type: str, model_key: str, title: str, body: str, degradation: dict | None, display_type: str | None = None) -> dict:
+    entry = {"id": notif_id, "timestamp": utc_now_iso(), "model_key": model_key,
+             "event_type": event_type, "message": title, "body": body}
     _attach_degradation(entry, degradation)
-    _notif_history.append(entry)
-    while len(_notif_history) > c.notif_in_app_history_size:
-        _notif_history.popleft()
+    if display_type and display_type != event_type:  # complete before publish
+        entry["display_type"] = display_type
+    with _notif_history_lock:  # append + cap-pop are one publication
+        _notif_history.append(entry)
+        while len(_notif_history) > c.notif_in_app_history_size:
+            _notif_history.popleft()
     return entry
+
+
+def history_snapshot() -> list[dict]:
+    with _notif_history_lock:
+        return list(_notif_history)
 
 
 async def _broadcast_ws_notification(event_type: str, model_key: str, degradation: dict | None, entry: dict):
@@ -666,7 +670,6 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
     metric degradation/recovery events carry their own cooldown). Enriches
     degradation with degraded_since for recovery grounding.
     """
-    global _notif_id_counter
     try:
         if not c.notif_enabled:
             log.info("Notification for %s (%s) skipped: notifications disabled", model_key, event_type)
@@ -721,9 +724,7 @@ async def notify_status_change(model_key: str, event_type: str, uptime_pct: floa
         _dispatch_push(title, body, tag=f"mw-{model_key}", event_type=split_event,
                        model_key=model_key, degradation=degradation)
         _dispatch_webhooks(split_event, model_key, provider_name, model_name, uptime_pct, degradation)
-        entry = _record_in_app_history(notif_id, split_event, model_key, title, body, degradation)
-        if display_event != split_event:
-            entry["display_type"] = display_event
+        entry = _record_in_app_history(notif_id, split_event, model_key, title, body, degradation, display_event)
         await _broadcast_ws_notification(split_event, model_key, degradation, entry)
     except Exception as e:
         log_error(f"Notification dispatch failed for {model_key}", e)
@@ -871,7 +872,7 @@ def build_notifications_payload(since: str | None = None, client_id: str | None 
         except (ValueError, TypeError, OSError, OverflowError):
             log.debug("Notification history: invalid subscription created_at")
     history = []
-    for n in _notif_history:
+    for n in history_snapshot():  # cross-thread copy; never iterate the deque
         try:
             if parse_instant(n.get("timestamp", "")) > min_ts:
                 history.append(n)

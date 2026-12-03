@@ -3,7 +3,8 @@
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state, LS } from './state.js';
 import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, kvRow, kvSep, kvGrids, setHTML, setBodyLock, trapTabIn, topModalDialog, withPreservedFocus, HELP } from './utils.js';
-import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, fmtMetricPercent, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
+import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, _fmtMs, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, fmtMetricPercent, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
+import { statusLabel } from './status.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure, cancelPendingChart } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
 import { api, fetchModelInfoDetail, HISTORY_PAGE_SIZE } from './api.js';
@@ -79,7 +80,7 @@ export function _modalTitleHTML(entry) {
   } else {
     provider = providerName(entry.provider, url, pCls, logo, title);
   }
-  return `<span class="flex items-center whitespace-nowrap">${provider} <span class="text-text-faint mx-1">&middot;</span> <span class="modal-title-name text-text-secondary">${esc(entry.name)}</span></span><span class="block text-xs font-mono text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap"><span class="visually-hidden">model id: </span>${esc(entry.model_id)}</span>`;
+  return `<span class="flex items-center whitespace-nowrap">${provider} <span class="text-text-faint mx-1">&middot;</span> <span class="modal-title-name text-text-secondary">${esc(entry.name)}</span></span><span class="block text-xs font-mono font-normal text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap"><span class="visually-hidden">model id: </span>${esc(entry.model_id)}</span>`;
 }
 
 let _dataAgeSec = 0;
@@ -150,9 +151,14 @@ function _fetchModelInfoDetail(modelId) {
 
 function _rawRow(label, value, unit) {
   if (value == null) return '';
-  if (unit === 'ms' && value >= 1000) {
-    const s = (value / 1000).toFixed(2);
-    return kvRow(label + ':', `${s}<span class="kv-unit">s</span>`, { mono: true });
+  // Every raw millisecond value takes the family's one latency rule
+  // (`_fmtMs`: 0.1 ms, the unit boundary pinned, seconds only at 1000 ms).
+  // These fields have no display spec, so a local `toFixed(2)` ms→s reimplement
+  // printed 4996 as "5.00s" and dropped 4.5 ms from `thinking_duration_ms`.
+  if (unit === 'ms') {
+    const { n, unit: shownUnit } = _fmtMs(value);
+    const msUnit = shownUnit ? `<span class="kv-unit">${shownUnit}</span>` : '';
+    return kvRow(label + ':', `${n}${msUnit}`, { mono: true });
   }
   const formatted = Number.isInteger(value) ? String(value) : fmtNum(value, value >= 100 ? 0 : value >= 10 ? 1 : 2);
   const unitHTML = unit ? `<span class="kv-unit">${unit}</span>` : '';
@@ -387,7 +393,6 @@ function _modelInfoSectionHTML(entry) {
 export function _modalInfoHTML(entry, data) {
   const lt = data.last_test || {};
   const { isD } = statusDecorState(data);
-  const isE = data.status === 'error';
 
   return `
     ${(() => {
@@ -411,9 +416,13 @@ export function _modalInfoHTML(entry, data) {
       const eventTs = _eventTimestamp(data, lt);
       const healthNewer = !!_healthErrorIfNewer(data, lt);
       const rid = healthNewer ? (data.health_request_id || lt.request_id) : lt.request_id;
+      // This heading is a status word, not a structural "Error" title: the box
+      // reports the state that produced the message, so it resolves through the
+      // same server vocabulary as the card badge and the legend.
+      const head = isDeg ? `\u26a0 ${statusLabel('degraded')}` : statusLabel('error');
       return `
     <div class="${isDeg ? 'bg-warn-500/10 border-warn-500/20' : 'bg-danger-500/10 border-danger-500/20'} border rounded-lg p-3 mb-4">
-      <div class="text-xs font-medium ${isDeg ? 'text-tier-warn' : 'text-tier-danger'} mb-1">${isDeg ? '\u26a0 Degraded' : 'Error'}</div>
+      <div class="text-xs font-medium ${isDeg ? 'text-tier-warn' : 'text-tier-danger'} mb-1">${head}</div>
       <div class="border-t border-surface-700/30 mb-2"></div><div class="text-[10px] ${isDeg ? STATUS_TEXT.degraded : STATUS_TEXT.error} font-mono">${eventTs ? `<span class="text-text-muted">${esc(fmtEventTime(eventTs))}</span><span class="text-text-muted/40 mx-0.5" aria-hidden="true">\u00b7</span>` : ''}${isDeg && lt.degraded ? degradedDescHTML(lt) : esc(msg || recordErrorText(lt))}</div>
       ${rid ? `<div class="text-[10px] text-text-muted font-mono mt-1.5" title="Provider request ID">req: ${esc(rid)}</div>` : ''}
     </div>`;

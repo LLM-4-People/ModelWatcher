@@ -3,7 +3,7 @@
 // functions (_fetchForRange, _fetchHealthForRange) with a race-guard counter.
 import { state, LS } from './state.js';
 import { logError, logTag, esc, isMobileViewport, _localDateISO } from './utils.js';
-import { fetchChartData } from './api.js';
+import { fetchChartData, requestRefusal } from './api.js';
 import { emptyChartText, emptyChartState, NO_RECORDS_TEXT } from './format.js';
 import { _transformModalBuckets, _calculateBuckets, initChart, updateChartView, setChartPlaceholder } from './chart.js';
 import { closeDatePicker } from './datepicker.js';
@@ -193,7 +193,15 @@ function _renderHistWindowNotice() {
 // "every row was pruned" - both leave `data_start_epoch` null - so that
 // sentence is true for both. A failure offers the same fetch owner again.
 function _histEmptyNote(count) {
-  if (_histStatus === 'failed') return { text: 'Could not load history.', retry: true };
+  if (_histStatus === 'failed') {
+    // A server refusal is a reason, not a failed connection: print its sentence
+    // without a Retry control, because the same window would be refused again.
+    // The slot is per model and cleared by the next request, so it cannot be a
+    // previous window's message.
+    const refusal = requestRefusal('history', _openModelKey);
+    if (refusal) return { text: refusal, retry: false };
+    return { text: 'Could not load history.', retry: true };
+  }
   if (_histStatus !== 'done' || count > 0) return null;
   const dataStart = state.metrics?.[_openModelKey]?.data_start_epoch;
   if (_histWindowNotice(dataStart, _histSince)) return null;
@@ -222,7 +230,7 @@ function _renderHistEmptyNote(count) {
 // already holds: `data_start_epoch` (retained rows exist), the registry archive
 // flag, and whether the request was bounded or failed. A failed fetch offers the
 // caller's own fetch owner again; it is never reported as "no data".
-function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew, view }) {
+function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew, view, refusal }) {
   if (_openModelKey !== modelId) return;
   const entry = state._modelMap?.[modelId];
   const data = state.metrics?.[modelId] || {};
@@ -241,8 +249,16 @@ function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew, view 
     // which fetch failed must pass it through.
     view,
   };
-  const text = emptyChartText(facts);
+  const text = refusal || emptyChartText(facts);
   const phState = emptyChartState(facts);
+  if (refusal) {
+    // A refusal is a statement about the request, not a transient failure: the
+    // same window would be refused again, so no Retry control is offered and no
+    // lower preset is chosen for the reader. The server's sentence is the one
+    // message; `esc` treats it as text, never as markup.
+    setChartPlaceholder('modal-chart', esc(text), { phState });
+    return;
+  }
   if (!failed) { setChartPlaceholder('modal-chart', esc(text), { phState }); return; }
   const ph = setChartPlaceholder(
     'modal-chart',
@@ -502,7 +518,10 @@ export function _fetchForRange(modelId, rangeKey, view) {
   fetchChartData(modelId, since, _calculateBuckets(), 'modal', 'benchmark', requestedView, until).then(data => {
     if (_openModelKey !== modelId || !isFetchCurrent(seq, requestedView)) return;
     if (!data) {
-      _renderChartEmpty(modelId, { failed: true, since, until, retry, view: requestedView });
+      _renderChartEmpty(modelId, {
+        failed: true, since, until, retry, view: requestedView,
+        refusal: requestRefusal('chart', modelId),
+      });
       return;
     }
     const buckets = _transformModalBuckets(data.buckets);
@@ -537,7 +556,12 @@ export function _fetchHealthForRange(modelId, since, switchChart = true) {
   fetchChartData(modelId, since, _calculateBuckets(), 'modal', 'health', 'health', until).then(data => {
     if (_openModelKey !== modelId || !isFetchCurrent(seq, 'health')) return;
     if (!data) {
-      if (switchChart) _renderChartEmpty(modelId, { failed: true, since, until, retry, view: 'health' });
+      if (switchChart) {
+        _renderChartEmpty(modelId, {
+          failed: true, since, until, retry, view: 'health',
+          refusal: requestRefusal('chart', modelId),
+        });
+      }
       return;
     }
     _healthBuckets = _transformModalBuckets(data.buckets);

@@ -497,7 +497,7 @@ def test_reconcile_streams_rows_without_fetchall(fresh_db, monkeypatch):
     stream_conn = _StreamOnlyConnection(sqlite3.connect(str(fresh_db._db_path)))
     stream_conn._conn.row_factory = sqlite3.Row
     monkeypatch.setattr(db, "_read_conn", lambda *a, **k: stream_conn)
-    monkeypatch.setattr(db, "_return_read_conn", lambda conn, discard=False: conn.close())
+    monkeypatch.setattr(db, "_return_read_conn", lambda conn, discard=False, **kwargs: conn.close())
     db.reconcile_model_state()
 
     assert (expected_status, expected_source) == ("online", None)
@@ -2714,7 +2714,7 @@ def test_latest_audit_selection_reads_suites_once_per_model(fresh_db, monkeypatc
     stats: list[tuple[str, int]] = []
     real_conn = db._read_conn()
     monkeypatch.setattr(db, "_read_conn", lambda *a, **k: _CountingConnection(real_conn, stats))
-    monkeypatch.setattr(db, "_return_read_conn", lambda conn=None, discard=False: None)
+    monkeypatch.setattr(db, "_return_read_conn", lambda conn=None, discard=False, **kwargs: None)
     try:
         latest = db_probe.get_latest_audit_results()
     finally:

@@ -305,6 +305,8 @@ server {
 
 Set `FORWARDED_ALLOW_IPS` to your nginx server's IP (e.g. `127.0.0.1` if nginx is on the same host) so uvicorn trusts the `X-Forwarded-*` headers.
 
+The proxy is stricter than the app's conditional-GET contract in two ways. nginx answers a request carrying two separate `If-None-Match` field lines with `400` before it reaches the app, and its response adds a second `Vary` token beside the app's `Vary: Accept-Encoding`. A client with several tags to offer should therefore send one comma-separated `If-None-Match` field line, which both the app and nginx accept, and a cache should read `Vary` as a comma-separated set rather than a single token.
+
 ## Health check
 
 The Dockerfile includes a `HEALTHCHECK` that polls the `/livez` endpoint:
@@ -316,7 +318,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 
 `/livez` is a liveness probe: it returns `{"status": "alive"}` (200) while the process is serving requests and `{"status": "shutting_down"}` (503) once shutdown begins. It deliberately ignores provider state, so a provider outage never marks the container itself unhealthy.
 
-`/health` is the readiness probe: it returns `{"status": "healthy"}` (200) when the scheduler is alive, models exist, and at least one is online or degraded; otherwise 503. Use it for load-balancer or uptime checks, not as a container restart trigger.
+`/health` is the readiness probe: it returns `{"status": "healthy"}` (200) when the scheduler is alive, the registry has at least one model, and at least one **live (non-archived)** model is online or degraded; otherwise 503. An archived model keeps its cached status (a restore returns to it) but is excluded from this count even while that status is online, so archiving the last reachable model turns readiness into 503. Use it for load-balancer or uptime checks, not as a container restart trigger.
 
 The `HEALTHCHECK` only records `docker inspect --format='{{.State.Health.Status}}'` for monitoring and alerting: Docker's `restart:` policy (the `${restart}` value in both compose files) acts on the container's process exit status, not on health. So a failing `/livez` restarts nothing, and a hung-but-running container stays up indefinitely while showing `unhealthy`. If a restart is actually wanted, give the job to a mechanism that consumes health - a Kubernetes liveness probe, a health-watching sidecar such as `autoheal`, or a systemd unit's `WatchdogSec` heartbeat - never to compose's `restart:` and never to `/health` (readiness).
 
@@ -635,13 +637,27 @@ docker compose ... -f <one-run override> run --rm --no-deps -T \
   running container is untouched, the marker is unchanged, and it exits
   nonzero. Fix the config document (usually: add the new key named in the
   reason) and the next tick retries and deploys; `MW_FORCE=1` is not needed.
+- **A refused image-mode pull restores the tag when it can.** The pull moves
+  the compose service's tag reference before the preflight runs, so a refusal
+  would otherwise leave that tag pointing at the refused candidate and a later
+  manual `docker compose up` would start it. When a previous image was captured
+  and the retag succeeds, the updater tags it back to the service's tag
+  reference and logs one line naming the restored tag and image. Two cases
+  cannot restore it, and the log says which: a digest-pinned reference
+  (`repo@sha256:...`) has no tag to restore, and a first run has no captured
+  previous image. A failed retag also leaves the tag on the candidate and exits
+  nonzero. No path stops, recreates, or rewrites the marker.
 
 There is deliberately no bypass flag and no recorded failed target: the check is
 read-only, so a retry costs one short one-off container and must not inherit a
 backoff window. If the candidate image itself cannot run the checker, that is a
 reason to refuse that image; fix and republish it. A manual
-`docker compose ... up` remains the escape hatch, and it takes exactly the risk
-the preflight exists to remove.
+`docker compose ... up` still starts whatever the compose reference points at:
+in build mode, or with a digest-pinned image reference, that is the refused
+candidate, so it takes exactly the risk the preflight exists to remove; in
+image mode with a tag reference the refusal has restored the previous image
+under that tag when it could (see above), and forcing the refused candidate
+needs another pull first.
 
 #### Image mode (published image, no git)
 
@@ -682,6 +698,16 @@ marker untouched.
 On a failed start or health check the updater restores the image id it
 captured before the pull:
 
+- the restore target is first run through the same
+  [config preflight](#config-preflight-both-modes), pinned to the captured
+  image id, before it is retagged or recreated. An image the deployment's
+  current documents cannot load is refused there — naming that image and the
+  config cause — instead of replacing a failed start with a second failed
+  start. The refusal performs no retag and no recreate, and the marker stays
+  unchanged. This is a config refusal, not a second rollback attempt, and it
+  does not change what a rollback across a schema migration means: the restore
+  is still image-only, so an older build still needs the documented
+  pre-upgrade database pair;
 - for a tag reference (`repo:tag`), `docker image tag <previous-id> <repo:tag>`
   moves the compose tag back to the previous image;
 - for a digest reference (`repo@sha256:...`), a digest cannot be retagged, so

@@ -65,7 +65,7 @@ def test_reads_recover_when_wal_is_replaced_under_the_process(fresh_db, tmp_path
     # Warm the pool, then hand one pre-incident connection back: it is the
     # connection that keeps the orphaned WAL open (the live "one winner").
     survivor = db._read_conn()
-    db._return_read_conn(survivor)
+    db._return_read_conn(survivor, gen=db._pool_generation)
 
     # What the out-of-process client did: move the open -wal/-shm aside.
     os.rename(db_path + "-wal", db_path + "-wal.hidden")
@@ -226,3 +226,73 @@ def test_a_checkout_cannot_slip_past_a_concurrent_drain(fresh_db, monkeypatch):
         "the drain returned while a connection was checked out but unregistered"
     assert results == [True]
     assert db._read_active == 0
+
+
+def test_a_late_return_cannot_pool_a_replaced_generation(fresh_db, tmp_path, monkeypatch):
+    """A return that lands after a completed recovery must close its connection.
+
+    ``_ReadConn.__exit__`` used to compare the generation before
+    ``_return_read_conn`` re-acquired the pool lock. A recovery completing in
+    that window bumped ``_pool_generation`` after the comparison, so the stale
+    connection was pooled with its old tag: the next checkout's ``SELECT 1``
+    passed without touching the pager and the first real query raised
+    ``disk I/O error``. The comparison now runs once, inside the pool lock.
+    """
+    db_path = str(tmp_path / "test.db")
+    now = time.time()
+    db.insert_result(MODEL, _record(now, "before"))
+    db.commit()
+    assert os.path.exists(db_path + "-wal")
+    generation = db._pool_generation
+
+    real_return = db._return_read_conn
+    paused = threading.Event()
+    release = threading.Event()
+    errors = []
+
+    def gated(conn, *, discard=False, gen):
+        # The exit's bookkeeping (``_read_active`` decrement) is already done;
+        # this is exactly the window where a recovery can complete before the
+        # pool's generation check.
+        paused.set()
+        assert release.wait(10), "test release timed out"
+        return real_return(conn, discard=discard, gen=gen)
+
+    monkeypatch.setattr(db, "_return_read_conn", gated)
+
+    def reader():
+        try:
+            with db._ReadConn() as conn:
+                # A SELECT 1-only reader does not bind the pager and would not
+                # expose the poisoned pool this test is about.
+                count = conn.execute("SELECT COUNT(*) FROM test_results").fetchone()[0]
+                assert count == 1
+        except BaseException as exc:  # surfaced on the main thread below
+            errors.append(exc)
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert paused.wait(10), f"the reader never reached its return: {errors!r}"
+    assert db._read_active == 0, \
+        "the return window must be past the exit's active-reader accounting"
+
+    os.rename(db_path + "-wal", db_path + "-wal.hidden")
+    os.rename(db_path + "-shm", db_path + "-shm.hidden")
+    assert db._recover_if_wal_replaced() is True
+    assert db._pool_generation == generation + 1, "the recovery did not advance the generation"
+
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive(), "the reader did not finish"
+    assert not errors, f"the paused reader failed: {errors!r}"
+
+    with db._read_pool_lock:
+        pooled = list(db._read_pool)
+    assert pooled == [], \
+        "a connection from the replaced generation must be closed, not pooled"
+
+    db.insert_result(MODEL, _record(now + 1, "after"))
+    db.commit()
+    rows = db.get_model_history(MODEL, 10)
+    assert {row["request_id"] for row in rows} == {"before", "after"}
+    _empty_pool()

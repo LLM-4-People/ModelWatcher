@@ -20,11 +20,14 @@ import base64
 import re
 from pathlib import Path
 
+import _cold_helpers as h
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import routes
+from backend import db, routes
+from backend import state as st
 from backend.main import app
+from backend.metrics import make_cache_entry
 
 ROOT = Path(__file__).resolve().parents[2]
 API_DOC = ROOT / "docs" / "API.md"
@@ -58,7 +61,33 @@ def _error(client, method: str, path: str, **kwargs) -> str:
 # ── /api/metrics: every 400 branch is driven and documented ─────────────────
 
 
-def _drive_metrics_causes() -> set[str]:
+def _drive_window_refusal(monkeypatch) -> str:
+    """Drive the one data-shaped 400: a window over the hard row ceiling.
+
+    The ceiling is not a query-grammar rule, so it cannot be reached with a
+    parameter value. One real model with two rows and a one-row budget reaches
+    the same builder branch (and the same message owner) without seeding the
+    production bound's 250k rows.
+    """
+    key = st.model_registry[0]["id"]
+    previous = st.model_cache.get(key)
+    st.model_cache[key] = make_cache_entry(first_ts_epoch=1_000.0)
+    try:
+        db.insert_result(key, h.record(1_000.0))
+        db.insert_result(key, h.record(1_060.0))
+        db.commit()
+        monkeypatch.setattr(st, "MAX_WINDOW_ROWS", 1)
+        return _error(_client(), "GET", "/api/metrics",
+                      params={"model": key, "type": "modal",
+                              "test_type": "benchmark"})
+    finally:
+        if previous is None:
+            st.model_cache.pop(key, None)
+        else:
+            st.model_cache[key] = previous
+
+
+def _drive_metrics_causes(monkeypatch) -> set[str]:
     client = _client()
     emitted = set()
     for params in (
@@ -81,6 +110,7 @@ def _drive_metrics_causes() -> set[str]:
         ("view", "speed"), ("test_type", "health"),
     ):
         emitted.add(_error(client, "GET", "/api/metrics", params={name: value}))
+    emitted.add(_drive_window_refusal(monkeypatch))
     return emitted
 
 
@@ -92,8 +122,8 @@ def _metrics_documented(message: str) -> bool:
     return f"`{message}`" in section
 
 
-def test_metrics_400_causes_are_published_and_documented():
-    emitted = _drive_metrics_causes()
+def test_metrics_400_causes_are_published_and_documented(fresh_db, monkeypatch):
+    emitted = _drive_metrics_causes(monkeypatch)
     assert emitted, "the cause driver found no branch"
 
     assert emitted <= routes.METRICS_PARAM_ERRORS, (

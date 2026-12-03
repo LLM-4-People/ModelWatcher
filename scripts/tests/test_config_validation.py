@@ -1729,6 +1729,34 @@ def test_thresholds_must_be_strictly_monotonic_in_the_severity_direction():
         config_validation.validate_app_config(doc)
 
 
+@pytest.mark.parametrize(
+    ("metric", "thresholds", "index"),
+    [
+        # lower-is-better: the graded boundaries can still ascend, so only the
+        # ordering-exempt sentinel can carry the latent negative
+        ("ttft", [1000, 3000, 5000, 10000, -5], 4),
+        # higher-is-better: a descending run of negatives passes the old order
+        ("tps", [100, 50, -30, -60, -100], 2),
+    ],
+    ids=["lower-is-better-sentinel", "higher-is-better"],
+)
+def test_thresholds_must_be_non_negative(metric, thresholds, index):
+    """Every metric in this map is a magnitude; a negative boundary is a glyph bug.
+
+    `format.js` prints a negative latency as `--`, so the ordering-exempt
+    sentinel `-5` became the tier chip `<-5ms` -> `<--ms`, and a descending run
+    of negative TPS boundaries is a claim no observation can fall below. Zero
+    remains legal as the shipped catch-all sentinel.
+    """
+    doc = _app_doc()
+    doc["color_thresholds"][metric]["thresholds"] = thresholds
+    with pytest.raises(
+        ValueError,
+        match=rf"color_thresholds\.{metric}\.thresholds\[{index}\] must be non-negative",
+    ):
+        config_validation.validate_app_config(doc)
+
+
 def test_the_final_threshold_is_a_catch_all_sentinel_exempt_from_ordering():
     doc = _app_doc()
     # The last entry is only the fall-through boundary; ``tier_idx`` returns the
