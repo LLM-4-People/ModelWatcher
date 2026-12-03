@@ -137,8 +137,15 @@ _DEFAULT_EXECUTOR_ALLOWLIST = {
     "webpush": "blocking HTTPS delivery of one push message (network)",
     "_read_adoption_snapshot": "one indexed state read + its recent-history window, adopted before a write",
     "get_providers_grouped": "reads + serialisation of the provider registry",
-    "build_chart_response": "reads + bucketed chart aggregation",
-    "build_history_response": "reads + history page projection",
+    "builder": (
+        "the chart/history builder get_metrics selected for this request "
+        "(reads + aggregation; the page-less whole-window form is admitted by "
+        "routes._run_window_read, the page-budgeted form runs directly)"
+    ),
+    "select_cold_fold_groups": (
+        "read: the fold's due-group scan, deliberately outside the single-thread "
+        "write executor so result writes stay admitted while it runs"
+    ),
     "_build_metrics_body": "reads + serialisation of the metrics body",
     "db.get_all_model_states": "read: model_state rows at startup",
     "db.get_providers_batch": "read: provider rows",

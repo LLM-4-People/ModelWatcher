@@ -57,7 +57,6 @@ function _readAllStyles() {
     tooltipTitle: v('--color-chart-tooltip-title'),
     tooltipItem: v('--color-chart-tooltip-item'),
     tooltipInfo: v('--color-chart-tooltip-info'),
-    zoneLabel: v('--color-chart-zone-label'),
     // Opaque threshold marker (dashed tier line + label). The translucent zone
     // alphas are fills only, so they cannot be reused for 10px text.
     threshold: v('--color-chart-threshold'),

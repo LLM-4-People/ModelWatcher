@@ -75,26 +75,82 @@ def pipe_offenders(text: str) -> list[str]:
 
 # --- action pins ------------------------------------------------------------
 
-USES_LINE = re.compile(r"^\s*(?:-\s*)?uses:\s*(\S+)(?:\s+#\s*(\S.*))?\s*$")
 PINNED = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 LOCAL_ACTION = ("./",)
 REUSABLE_PINNED = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+_VERSION_COMMENT = re.compile(r"#\s*(v\d+\.\d+\.\d+)")
+
+
+def _uses_pairs(node: yaml.Node) -> list[tuple[yaml.Node, yaml.Node]]:
+    """Every mapping pair named ``uses`` in a composed YAML tree.
+
+    A line regex only matches ``uses:`` at the start of a scalar line, so a
+    flow-style step (``- {uses: actions/checkout@v7}``) parsed as a real step
+    but was invisible to the pin gate. Walking the composed nodes finds the key
+    wherever YAML puts it, in workflow ``jobs.*.steps`` and in a composite
+    action's ``runs.steps`` alike. The walk is iterative and remembers visited
+    nodes, so a recursive YAML alias cannot loop it.
+    """
+    pairs: list[tuple[yaml.Node, yaml.Node]] = []
+    stack = [node]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, yaml.MappingNode):
+            children = []
+            for key, value in current.value:
+                if isinstance(key, yaml.ScalarNode) and key.value == "uses":
+                    pairs.append((key, value))
+                children.append(value)
+            stack.extend(reversed(children))
+        elif isinstance(current, yaml.SequenceNode):
+            stack.extend(reversed(current.value))
+    return pairs
+
+
+def _version_comment(text: str, line_index: int) -> str | None:
+    """The ``# vX.Y.Z`` comment on the raw line a value starts on.
+
+    The comment is not part of the parsed node, so it is read from the source
+    line. A layout that puts the value's line out of range yields ``None`` and
+    is reported as a missing comment instead of raising.
+    """
+    lines = text.split("\n")
+    if line_index < 0 or line_index >= len(lines):
+        return None
+    match = _VERSION_COMMENT.search(lines[line_index])
+    return match.group(1) if match else None
 
 
 def uses_errors(text: str) -> list[str]:
     """Unpinned actions, including steps inside local composite actions."""
-    errors = []
-    for lineno, line in enumerate(text.splitlines(), 1):
-        match = USES_LINE.match(line)
-        if not match:
+    try:
+        root = yaml.compose(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+        prefix = f"line {mark.line + 1}: " if mark is not None else ""
+        return [f"{prefix}invalid YAML: {problem}"]
+    errors: list[str] = []
+    for _key, value_node in _uses_pairs(root):
+        lineno = value_node.start_mark.line + 1
+        if not isinstance(value_node, yaml.ScalarNode):
+            errors.append(f"line {lineno}: uses must be a scalar string")
             continue
-        value, comment = match.groups()
+        value = value_node.value
         if value.startswith(LOCAL_ACTION):
             continue
         if not PINNED.fullmatch(value):
             errors.append(f"line {lineno}: {value} is not a 40-hex commit SHA")
-        elif not comment or not re.match(r"v\d+\.\d+\.\d+", comment):
-            errors.append(f"line {lineno}: {value} has no '# vX.Y.Z' comment")
+            continue
+        comment = _version_comment(text, value_node.start_mark.line)
+        if comment is None:
+            errors.append(
+                f"line {lineno}: {value} has no '# vX.Y.Z' comment on its line"
+            )
     return errors
 
 
@@ -318,4 +374,62 @@ def undocumented_gate_commands(workflows: dict[str, str], docs: str) -> list[str
         for command in GATE_COMMANDS:
             if command in normalize_docs(text) and command not in haystack:
                 missing.append(f"{name}: {command}")
+    return missing
+
+
+# --- required CI steps -------------------------------------------------------
+
+# The `python` job owns these gates. Each is otherwise deletable with the whole
+# suite green: pytest never executes the workflow file. The import graph and
+# compileall are covered elsewhere (test_contract_gates runs the importer, and
+# an import-time syntax error fails every backend-importing test), but ruff is
+# the unique unpinned gate, so the lint and byte-compile commands are required
+# here explicitly.
+REQUIRED_CI_JOB = "python"
+REQUIRED_CI_COMMANDS: tuple[str, ...] = (
+    "python -m ruff check backend scripts",
+    "python -m compileall -q backend",
+)
+
+
+def _job_steps(document: dict, job_name: str) -> list[dict]:
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    job = jobs.get(job_name) if isinstance(jobs, dict) else None
+    steps = job.get("steps") if isinstance(job, dict) else None
+    return [step for step in steps if isinstance(step, dict)] if isinstance(steps, list) else []
+
+
+def _normalized_run(step: dict) -> str:
+    """One run body as one space-separated line, with comments dropped.
+
+    A backslash continuation or a wrapped shell block still spells the same
+    command; normalizing whitespace keeps the required-command match about the
+    command, not about how the YAML laid it out. A commented-out command is not
+    an invoked gate, so comment-only lines are removed first.
+    """
+    run = step.get("run")
+    if not isinstance(run, str):
+        return ""
+    body = "\n".join(
+        line for line in _one_line(run).split("\n") if not line.lstrip().startswith("#")
+    )
+    return " ".join(body.split())
+
+
+def missing_required_ci_steps(
+    document: dict,
+    required: tuple[str, ...] = REQUIRED_CI_COMMANDS,
+    job: str = REQUIRED_CI_JOB,
+) -> list[str]:
+    """Required gate commands absent from the CI job's steps.
+
+    Deleting a required step leaves every test green today, because the workflow
+    is not run by the suite. This turns each required command into a contract.
+    """
+    runs = [run for run in map(_normalized_run, _job_steps(document, job)) if run]
+    missing = []
+    for command in required:
+        needle = " ".join(command.split())
+        if not any(needle in run for run in runs):
+            missing.append(f"ci.yml:{job}: missing required gate step `{command}`")
     return missing

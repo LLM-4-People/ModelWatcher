@@ -534,6 +534,14 @@ MAX_DECODE_ROWS = 1_000_000
 # call), so it uses the same floor instead of inventing a second default; the
 # validator rejects a smaller value in app.yaml.
 COLD_FOLD_MAX_ROWS_FLOOR = 100
+# Bound on the config watcher's wait for `db.cold_cap_lock`, the barrier a fold
+# and a hot reload share so a chunk cannot commit between the stored-shape read
+# and the candidate apply. A fold group can take seconds on a large period; a
+# wedged one must not stop config reloads, so past this bound the guard is
+# skipped for that save with one warning (the same bounded residual as a failed
+# store read). A code constant, not an app.yaml key: a third mandatory key
+# would repeat the v1.2.x rollback hazard and the value is not operator-tuned.
+COLD_CAP_LOCK_TIMEOUT_SECONDS = 60.0
 
 
 class BodyTooLargeError(ValueError):
@@ -716,6 +724,18 @@ MAX_HISTORY_LIMIT = 5000
 # than an app.yaml key: a third mandatory key would repeat the v1.2.x rollback
 # hazard, and the value is not operator-calibratable.
 MAX_WINDOW_ROWS = 250_000
+# Whole-window reads are page-less: one modal chart (or a history sort outside
+# the timeline cursor order) may aggregate the full MAX_WINDOW_ROWS budget, so
+# the row ceiling alone does not bound memory. At the measured cost of one Max
+# chart (~71 MB, mostly the decoded-chunk cache plus the per-request temp-table
+# build), two concurrent reads stay inside the 512 MB container; ten reached
+# ~505 MB RSS. These are fixed safety constants, not app.yaml keys: a rollback
+# to an image without a new mandatory key must still boot. The row ceiling is
+# MAX_WINDOW_ROWS above; the gate admits at most WINDOW_READ_CONCURRENCY wide
+# reads and a waiter answers WINDOW_READ_BUSY_ERROR after WINDOW_READ_WAIT_SECONDS.
+WINDOW_READ_CONCURRENCY = 2
+WINDOW_READ_WAIT_SECONDS = 10.0
+WINDOW_READ_BUSY_ERROR = "Too many whole-window reads in progress; retry shortly"
 # One wording owner for the refusal. ``routes.METRICS_PARAM_ERRORS`` publishes
 # this exact sentence (the OpenAPI 400 list and docs/API.md quote it) and
 # stats.py returns it, so the enforced bound and the documented cause cannot

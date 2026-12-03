@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -1244,6 +1245,99 @@ async def apply_db_changes(result: dict) -> bool:
 _MAX_WATCHER_RESTARTS = 5
 
 
+async def _acquire_cold_cap(timeout: float) -> bool:
+    """Take the fold/reload cap lock on its own bounded worker thread.
+
+    A blocking lock wait is neither a read, CPU work, nor network, so it must
+    not occupy the loop's shared default executor (the gate in
+    ``test_durable_write_executor`` owns that split) and must not block the
+    loop either. The wait therefore runs on one short-lived daemon thread and
+    settles a loop-owned future. The lock is a plain ``threading.Lock``, so the
+    loop thread may release what this worker acquired. If the waiting task is
+    cancelled first, the future is already done when the worker finishes and
+    the worker releases the lock itself.
+    """
+    from backend import db as _db
+
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future = loop.create_future()
+
+    def settle(held: bool) -> None:
+        if result.done():
+            # Cancelled while waiting: nobody else will release this hold.
+            if held:
+                _db.cold_cap_lock.release()
+            return
+        result.set_result(held)
+
+    def worker() -> None:
+        held = _db.cold_cap_lock.acquire(timeout=timeout)
+        try:
+            loop.call_soon_threadsafe(settle, held)
+        except RuntimeError:  # pragma: no cover - loop closed while waiting
+            if held:
+                _db.cold_cap_lock.release()
+
+    threading.Thread(
+        target=worker, name="mw-cold-cap", daemon=True).start()
+    try:
+        return await result
+    except asyncio.CancelledError:
+        # If the worker acquired the lock before the cancellation landed, the
+        # future already holds a result and settle() saw it as pending, so no
+        # one else will release it. (A future cancelled while still pending is
+        # released by settle() when the worker finishes.)
+        if result.done() and not result.cancelled() and result.result():
+            _db.cold_cap_lock.release()
+        raise
+
+
+async def _reload_with_cold_cap_guard() -> dict:
+    """Run one hot reload with the cold-cap guard behind the fold barrier.
+
+    ``db.cold_cap_lock`` is shared with the fold, which takes it before its
+    writer lock for each group. Holding it across the store read **and** the
+    whole ``reload_config()`` call means no chunk can commit between them, so a
+    candidate cap below a stored chunk cannot be accepted. A failed read, or a
+    fold that keeps the lock past the bounded wait, must not turn a valid reload
+    into a crash or a stall: one warning and the guard is skipped for this save.
+    The residual is bounded and named: that one reload is unguarded, so a
+    candidate below a chunk committing at that moment is accepted; the next
+    save re-runs the guard. The period needs no read: it is fixed for the
+    process lifetime and the startup check owns the comparison with the store.
+    """
+    from backend import db as _db
+
+    cap_held = await _acquire_cold_cap(st.COLD_CAP_LOCK_TIMEOUT_SECONDS)
+    try:
+        if not cap_held:
+            log.warning(
+                "Config reload: a fold held the cold-cap lock for %.0fs - "
+                "skipping the cold-cap guard for this reload; the applied cap "
+                "may be below a chunk committing now",
+                st.COLD_CAP_LOCK_TIMEOUT_SECONDS,
+            )
+            cold_store_max_rows = None
+        else:
+            try:
+                cold_store_max_rows = await asyncio.to_thread(
+                    _db.max_cold_chunk_row_count)
+            except Exception as e:
+                log.warning(
+                    "Config reload: could not read the largest stored cold "
+                    "chunk - skipping the cold-cap guard for this reload: %s",
+                    single_line(str(e), 300),
+                )
+                cold_store_max_rows = None
+        return reload_config(
+            log_changes=True,
+            cold_store_max_rows=cold_store_max_rows,
+        )
+    finally:
+        if cap_held:
+            _db.cold_cap_lock.release()
+
+
 async def config_watcher():
     """Watch config/ for YAML changes, hot-reload, and broadcast WS updates.
 
@@ -1258,29 +1352,8 @@ async def config_watcher():
             async for changes in awatch(str(CONFIG_DIR), watch_filter=_yaml_filter):
                 changed_files = [os.path.basename(p) for _, p in changes]
                 log.info("Config files changed: %s", changed_files)
-                # The cold-cap guard needs the durable store's current shape
-                # before the candidate is applied. A failed read must not turn
-                # a valid reload into a crash: one bounded warning and skip
-                # that guard for this tick. The period needs no read: it is
-                # fixed for the process lifetime and the startup check owns the
-                # comparison with the store.
-                from backend import db as _db
                 try:
-                    cold_store_max_rows = await asyncio.to_thread(
-                        _db.max_cold_chunk_row_count)
-                except Exception as e:
-                    log.warning(
-                        "Config reload: could not read the largest stored "
-                        "cold chunk - skipping the cold-cap guard for this "
-                        "reload: %s",
-                        single_line(str(e), 300),
-                    )
-                    cold_store_max_rows = None
-                try:
-                    result = reload_config(
-                        log_changes=True,
-                        cold_store_max_rows=cold_store_max_rows,
-                    )
+                    result = await _reload_with_cold_cap_guard()
                 except (ValueError, OSError, SystemExit, ArithmeticError) as e:
                     # Validation is pre-mutation, so the live config is still
                     # the last valid one. One line, not a traceback, per save:

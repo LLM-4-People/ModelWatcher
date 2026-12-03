@@ -44,10 +44,10 @@ class ColdWindowTooLarge(Exception):
     """A read window holds more rows than the caller's latency budget allows.
 
     Raised by :func:`_cold_rows` before any chunk is decoded, so refusing a
-    huge window costs one indexed ``COUNT`` instead of the aggregation it
-    avoids. ``rows`` is the conservative estimate (every whole overlapping
-    chunk plus the exact raw rows in the window) and ``limit`` the budget it
-    exceeded.
+    huge window costs one chunk-metadata scan plus one indexed ``COUNT``
+    instead of the aggregation it avoids - no chunk payload is read.
+    ``rows`` is the conservative estimate (every whole overlapping chunk plus
+    the exact raw rows in the window) and ``limit`` the budget it exceeded.
     """
 
     def __init__(self, rows: int, limit: int):
@@ -227,19 +227,34 @@ def _quarantine_chunk(chunk, exc: Exception, sanitize=None) -> None:
         )
 
 
-def _decode_or_quarantine(chunk, columns, sanitize=None):
+def _decode_chunk(conn, chunk, columns):
+    """Decode one selected chunk, reading its payload only on a cache miss.
+
+    ``coldstore.overlapping_chunks`` returns metadata only, so every decode
+    site hydrates its chunk here immediately before decoding it. The
+    decoded-chunk cache is consulted first: a warm chunk is served without a
+    payload read at all, and the cache key includes the payload digest, so a
+    payload that changed behind unchanged metadata cannot reuse a warm decode.
+    """
+    store = coldstore.cache()
+    if store.get(store.key(chunk)) is None:
+        chunk = coldstore.hydrate_chunk(conn, chunk)
+    return coldstore.decode_cached(chunk, columns)
+
+
+def _decode_or_quarantine(conn, chunk, columns, sanitize=None):
     """Decode for a tolerant reader; return None when the chunk is quarantined.
 
     The one owner of the startup/aggregate/retention policy: a corrupt payload
     is recorded and skipped, never raised. Exactness readers keep calling
-    ``coldstore.decode_cached`` directly so a damaged page cannot be served.
+    ``_decode_chunk`` directly so a damaged page cannot be served.
     ``ColdStoreError`` is the intended refusal vocabulary, but a payload only
     has to be *digest-valid* to reach here, so any conversion failure is a
     corrupt chunk too - catching ``Exception`` (never ``BaseException``) keeps
     a shape bug from refusing the boot without swallowing a cancellation.
     """
     try:
-        return coldstore.decode_cached(chunk, columns)
+        return _decode_chunk(conn, chunk, columns)
     except Exception as exc:
         _quarantine_chunk(chunk, exc, sanitize)
         return None
@@ -372,11 +387,11 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
     # model's entire history instead of with one chunk.
     for index, chunk in enumerate(chunks):
         if tolerant:
-            decoded = _decode_or_quarantine(chunk, cold_columns(conn))
+            decoded = _decode_or_quarantine(conn, chunk, cold_columns(conn))
             if decoded is None:
                 continue
         else:
-            decoded = coldstore.decode_cached(chunk, cold_columns(conn))
+            decoded = _decode_chunk(conn, chunk, cold_columns(conn))
         conn.executemany(
             insert,
             ([row.get(col) for col in columns] for row in decoded),
@@ -558,7 +573,7 @@ def _data_start_epoch_state(conn, model_key: str) -> tuple:
         for index, chunk in enumerate(chunks):
             if best is not None and remaining_start[index] >= best:
                 break
-            decoded = _decode_or_quarantine(chunk, cold_columns(conn))
+            decoded = _decode_or_quarantine(conn, chunk, cold_columns(conn))
             if decoded is None:
                 complete = False
                 continue
@@ -613,7 +628,7 @@ def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
             # This chunk cannot beat the raw candidate. An older-start chunk
             # with a longer span still can, so keep scanning.
             continue
-        decoded = _decode_or_quarantine(chunk, cold_columns(conn))
+        decoded = _decode_or_quarantine(conn, chunk, cold_columns(conn))
         if decoded is None:
             continue
         for row in decoded:
@@ -661,7 +676,7 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
                 continue
             if since is not None and low < since:
                 stamps = [
-                    r["ts_epoch"] for r in coldstore.decode_cached(chunk, cold_columns(conn))
+                    r["ts_epoch"] for r in _decode_chunk(conn, chunk, cold_columns(conn))
                     if r.get("retry_attempt") is None and r.get("ts_epoch") is not None
                     and r["ts_epoch"] >= since
                     and (until is None or r["ts_epoch"] <= until)
@@ -679,7 +694,7 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
                 continue
             if until is not None and high > until:
                 stamps = [
-                    r["ts_epoch"] for r in coldstore.decode_cached(chunk, cold_columns(conn))
+                    r["ts_epoch"] for r in _decode_chunk(conn, chunk, cold_columns(conn))
                     if r.get("retry_attempt") is None and r.get("ts_epoch") is not None
                     and r["ts_epoch"] <= until
                     and (since is None or r["ts_epoch"] >= since)
@@ -863,7 +878,7 @@ def _cold_prune_after(conn, model_key: str, cutoff: float, project) -> int:
             removed += coldstore.delete_chunk(conn, chunk)
             continue
         try:
-            decoded = coldstore.decode_cached(chunk, cold_columns(conn))
+            decoded = _decode_chunk(conn, chunk, cold_columns(conn))
         except coldstore.ColdStoreError as exc:
             # The caller gives this model its own savepoint: record the
             # damaged chunk once and re-raise so only this model's prune is
@@ -934,7 +949,7 @@ def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
         )
         if full is None:
             continue
-        decoded = _decode_or_quarantine(full, cold_columns(conn))
+        decoded = _decode_or_quarantine(conn, full, cold_columns(conn))
         if decoded is None:
             # Retention must not be blocked by one unreadable chunk: its rows
             # stay until an operator repairs it, every other chunk and every

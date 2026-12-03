@@ -148,7 +148,7 @@ def _paste_mark(canvas: Image.Image, mark: Image.Image, width: int) -> None:
 
 
 def _small_mark(size: int) -> Image.Image:
-    """The 32/48 simplified drawing: eye, iris ring, pupil. No radar."""
+    """The 32/48/96 simplified drawing: eye, iris ring, pupil. No radar."""
     scale = 8
     big = size * scale
     mask = Image.new("L", (big, big), 0)
@@ -207,7 +207,7 @@ def build_icons(master: Image.Image, frontend: Path = FRONTEND) -> None:
     _paste_mark(master512, master, round(512 * MARK_WIDTH_RATIO))
     master512.save(frontend / "icon-512.png", optimize=True)
     master512.resize((192, 192), Image.LANCZOS).save(frontend / "icon-192.png", optimize=True)
-    for size in (32, 48):
+    for size in (32, 48, 96):
         _small_mark(size).save(frontend / f"icon-{size}.png", optimize=True)
 
     maskable = _tile(512, opaque=True)

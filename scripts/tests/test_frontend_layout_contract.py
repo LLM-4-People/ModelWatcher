@@ -632,16 +632,53 @@ def test_history_range_rows_wrap_instead_of_clipping():
 
 
 def test_header_logo_ships_a_2x_source_and_no_extra_frame():
-    """P2-3: 48px upscaled 1.33x on retina, and a second radius on the asset."""
+    """P2-3: 48px upscaled 1.33x on retina, and a second radius on the asset.
+
+    The 2x candidate is the 96 px simplified drawing, not the 192 px full dial:
+    BRAND.md uses the simplified drawing at 96 px and below and the full dial
+    only at 192/512 px, and the header renders at 32 CSS px (64 device px at
+    DPR2). Never drop the 2x descriptor; use the simplified retina source.
+    """
     html = _index()
     tag = re.search(r'<img[^>]*class="app-logo[^"]*"[^>]*>', html).group(0)
-    assert "srcset=" in tag and "icon-48.png 1x" in tag and "icon-192.png 2x" in tag
+    assert "srcset=" in tag and "icon-48.png 1x" in tag and "icon-96.png 2x" in tag
+    assert "icon-192.png" not in tag, "the retina header still ships the full dial"
     assert "shrink-0" in tag, "the mark can still be squeezed by the header row"
     assert "rounded-lg" not in tag, "the asset owns its tile radius; the markup adds a second"
 
     routes = (ROOT / "backend" / "routes.py").read_text(encoding="utf-8")
     assert "_srcset_replacer" in routes and 'r\'(srcset=")([^"]+)"\'' in routes, (
         "srcset URLs would ship without the per-file ?v= hash and stay 30-day-cached"
+    )
+
+
+def test_header_meta_separator_is_sized_like_the_text_it_separates():
+    """P3-2: the 16px/24px separator set the flex line above the 12px text."""
+    css = _rule(_index(), ".header-meta-sep {")
+    assert re.search(r"font-size:\s*12px", css), "the separator kept its inherited 16px size: " + css
+    assert re.search(r"line-height:\s*1rem", css), "the separator kept its 24px line box: " + css
+
+
+def test_mobile_toast_clears_the_footer_and_the_home_indicator():
+    """P2-7: a 16px bottom toast covered the MIT-license link on safe-area devices.
+
+    At 320/390 with a 34px inset it overlapped the footer by 43px; even with no
+    inset it covered the link's top 4px. The mobile rule must place the layer
+    above the 25px footer and add the inset.
+    """
+    html = _index()
+    mobile = [
+        body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html)
+        if "bottom:" in body
+    ]
+    assert mobile, "the mobile toast placement rule is gone"
+    assert any(
+        re.search(r"bottom:\s*calc\(2rem \+ env\(safe-area-inset-bottom,\s*0px\)\)", body)
+        for body in mobile
+    ), "the mobile toast does not clear the footer/safe area: " + str(mobile)
+    desktop = [body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html) if "top: 70px" in body]
+    assert desktop and all("bottom:" not in body for body in desktop), (
+        "the desktop toast rule was moved off its top anchor: " + str(desktop)
     )
 
 

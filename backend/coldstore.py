@@ -77,6 +77,31 @@ CREATE INDEX IF NOT EXISTS idx_cold_overlap
 )
 COLD_CHUNKS_SCHEMA = "".join(statement + ";" for statement in COLD_CHUNKS_DDL)
 
+# Every stored column except the payload, in table order. ``overlapping_chunks``
+# selects exactly this tuple, so a window decision (the whole-window row budget,
+# the page budget) never materialises a payload it may not decode. The list is
+# verified against ``PRAGMA table_info(cold_chunks)`` by
+# ``scripts/tests/test_round26_cold_io.py``, because a column added to the DDL
+# but not here would be silently absent from every selected chunk.
+METADATA_COLUMNS = (
+    "kind",
+    "model_key",
+    "test_type",
+    "period_start",
+    "period_seconds",
+    "codec",
+    "encoding_version",
+    "row_count",
+    "decode_row_cap",
+    "min_ts",
+    "max_ts",
+    "min_id",
+    "max_id",
+    "max_success_ts",
+    "payload_len",
+    "payload_sha256",
+)
+
 _CODECS = {
     "zlib": lambda data, level: zlib.compress(data, level),
     "lzma": lambda data, level: lzma.compress(data, preset=level),
@@ -664,9 +689,13 @@ def overlapping_chunks(conn, kind: str, *, model_key: str | None = None,
     ``finals_only`` selects on the final-row extents (``min_ts``/``max_ts``),
     which is what every bucketed reader filters. The retry-inclusive readers
     page whole periods instead, because a retry row can sit outside the final
-    extents. Selection is metadata only; how many chunks a page decodes is
-    decided by the bridge, which counts the rows the page's own predicate
-    accepts (a chunk's ``row_count`` says nothing about that).
+    extents. Selection is metadata only (:data:`METADATA_COLUMNS`, every column
+    except ``payload``): a caller that will decode a chunk fetches its payload
+    through :func:`hydrate_chunk` immediately before the decode, so deciding
+    that a window is too large - or that a page is already full - costs no
+    payload bytes. How many chunks a page decodes is decided by the bridge,
+    which counts the rows the page's own predicate accepts (a chunk's
+    ``row_count`` says nothing about that).
     """
     where = ["kind = ?"]
     params: list = [kind]
@@ -696,7 +725,8 @@ def overlapping_chunks(conn, kind: str, *, model_key: str | None = None,
     # that refuses to materialise a query, and the chunk metadata list is small
     # enough that the only cost of streaming is the list we build anyway.
     return list(conn.execute(
-        f"SELECT * FROM cold_chunks WHERE {' AND '.join(where)} ORDER BY {order}",
+        f"SELECT {', '.join(METADATA_COLUMNS)} FROM cold_chunks "
+        f"WHERE {' AND '.join(where)} ORDER BY {order}",
         params,
     ))
 
@@ -712,6 +742,53 @@ def get_chunk(conn, kind: str, model_key: str, test_type: str, start):
 def _identity(chunk) -> tuple:
     return (chunk["kind"], chunk["model_key"], chunk["test_type"],
             chunk["period_start"])
+
+
+def _has_column(row, name: str) -> bool:
+    """Whether a chunk row carries ``name`` (a mapping or an ``sqlite3.Row``)."""
+    keys = getattr(row, "keys", None)
+    if callable(keys):
+        return name in keys()
+    return _get(row, name) is not None
+
+
+def chunk_payload(conn, chunk):
+    """The stored payload of one chunk, selected by its identity.
+
+    ``chunk`` may be a metadata-only row from :func:`overlapping_chunks` or a
+    full row; only the identity columns are read. Returns ``None`` when the
+    period no longer exists, which a caller on an exactness path treats as a
+    corrupt/unusable chunk and a tolerant path quarantines.
+    """
+    row = conn.execute(
+        "SELECT payload FROM cold_chunks WHERE kind = ? AND model_key = ? "
+        "AND test_type = ? AND period_start = ?", _identity(chunk),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def hydrate_chunk(conn, chunk):
+    """Return ``chunk`` with ``payload`` present, fetching it only if absent.
+
+    A row that already carries a payload (``get_chunk``, an encoder result, a
+    fixture built from either) is returned unchanged, so the fold, merge, and
+    rewrite paths keep their full rows. A metadata-only selection gains the
+    payload as a plain dict; the decode and cache helpers read it through
+    ``_get`` and treat both shapes the same.
+    """
+    if _has_column(chunk, "payload"):
+        return chunk
+    payload = chunk_payload(conn, chunk)
+    if payload is None:
+        raise ColdChunkCorrupt(
+            "chunk disappeared before its payload was read: "
+            f"{_get(chunk, 'model_key')!r} {_get(chunk, 'test_type')!r} "
+            f"period={_get(chunk, 'period_start')!r}")
+    if isinstance(chunk, dict):
+        return {**chunk, "payload": payload}
+    hydrated = dict(chunk)
+    hydrated["payload"] = payload
+    return hydrated
 
 
 _INSERT_SQL = (

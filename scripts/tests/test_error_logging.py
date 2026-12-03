@@ -316,10 +316,11 @@ def test_audit_get_synbad_version_logs_errors():
     """audit.py _get_synbad_version should log errors, not silently pass."""
     src = (BACKEND / "audit.py").read_text()
     # The old code was `except Exception: pass` - now it should log_error
-    import re
     match = re.search(r"def _get_synbad_version", src)
-    if not match:
-        return  # function may have been renamed
+    assert match, (
+        "_get_synbad_version is missing from backend/audit.py; if it was "
+        "renamed, update this regression deliberately instead of skipping it"
+    )
     func_body = src[match.start():src.find("def ", match.start() + 1)]
     assert "log_error" in func_body, \
         "_get_synbad_version should call log_error in its except block"

@@ -14,7 +14,10 @@ directly, so ``build_chart_response`` applies the same bound there before any
 bucketing. These tests pin the contract:
 
 * an oversized window is a 400 in the builders' existing single-model error
-  shape, and the decode spy stays empty (the refusal is pre-materialization);
+  shape, and the decode spy stays empty; the bridge decides on chunk metadata
+  alone (``coldstore.METADATA_COLUMNS``), so the refusal reads no chunk payload
+  either - ``test_round26_cold_io.py`` pins that with a payload-fetch count and
+  a trace assertion;
 * a RAM-covered window over the bound is refused before the bucketing helper
   runs, because a valid document can size ``recent_history`` above the ceiling;
 * a cap just above the seeded total still serves the recorded matrix bytes, so

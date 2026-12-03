@@ -9,7 +9,7 @@ import { updateFleetSummary, updateProviderCounts, updateCardDOM, updateTimeAgoL
 import { updateStatusLegend } from './help.js';
 import { updateChartForModel } from './chart.js';
 import { updateModalIfNeeded } from './modal-loader.js';
-import { applyFilter, filterActive } from './filter.js';
+import { applyFilter, filterActive, refreshFilterOptions } from './filter.js';
 
 const _d = {
   models: new Set(),
@@ -57,8 +57,12 @@ function _flush() {
     if (document.getElementById(`card-${slug(id)}`)) updateCardDOM(id);
   }
   // Re-apply the active filter so WS-driven status changes keep visibility and
-  // the "X of Y" count live. Skipped when no filter is active (all cards visible).
+  // the "X of Y" count live. With no filter active the cards are all visible,
+  // but the option enablement still depends on live data: a result that moved a
+  // model to Offline must enable the Offline chip, or it stays inert behind the
+  // click guard. That is the enablement pass only - no full hide/show scan.
   if (filterActive()) applyFilter();
+  else refreshFilterOptions();
   if (checkLines) updateTimeAgoLabels();
   for (const id of models) {
     const canvasId = `chart-${slug(id)}`;

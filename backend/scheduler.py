@@ -1034,10 +1034,24 @@ async def _announce_archived(models: dict[str, str | bool]) -> None:
     resurrection path), so a connected page learns about every transition the
     same way. Manual archives applied by a config reload reach clients through
     ``config_updated`` instead.
+
+    The live archive map is authoritative at announce time: an entry a
+    concurrent reload has already unarchived (or archived) is dropped, so a
+    stale ``archive`` message cannot re-apply a projection after the reload's
+    ``config_updated`` refetch. The remaining window - a reload landing between
+    this check and the broadcast - is bounded by one message, not the whole
+    archive sequence.
     """
     if not models:
         return
-    await ws_mgr.broadcast({"type": "archive", "models": dict(models), "_ts_epoch": time.time()})
+    current = {
+        key: source for key, source in models.items()
+        if ((key in st._archived_model_keys) if source is not False
+            else (key not in st._archived_model_keys))
+    }
+    if not current:
+        return
+    await ws_mgr.broadcast({"type": "archive", "models": current, "_ts_epoch": time.time()})
 
 
 def _recheck_confirms_reachable(record: dict) -> bool:
@@ -1145,69 +1159,69 @@ async def apply_auto_archive():
       the durable archive succeeded, so memory cannot claim an archive the DB
       rejected.
 
-    The sequence itself lives in ``db.archive_models`` so manual archives
-    (``apply_db_changes``) and this cycle share exactly one ordering.
+    The sequence lives in ``db.archive_models`` so manual archives and this
+    cycle share one ordering; the whole cycle holds ``archive_intent_lock``,
+    so a reload's ``archived: false`` cannot be overwritten by a stale cycle.
     """
     if not st.c.auto_archive_enabled:
         return
     threshold = st.c.auto_archive_offline_duration
     now = time.time()
 
-    # Collect the provider groups without touching _archived_model_keys: the
-    # decision is only real once it is persisted. The "all models offline"
-    # premise is evaluated over every eligible model, not just the idle ones,
-    # so a busy model never makes a partially-online provider look archived.
-    provider_models: dict[str, list[str]] = {}
-    for entry in st.model_registry:
-        key = entry["id"]
-        if key in st._archived_model_keys:
-            continue
-        if entry.get("auto_archive") is False:
-            continue
-        if entry.get("archived") is False:
-            continue
-        provider_models.setdefault(entry["provider"], []).append(key)
+    async with db.archive_intent_lock():
+        # Collect the provider groups without touching _archived_model_keys: the
+        # decision is only real once it is persisted. The "all models offline"
+        # premise is evaluated over every eligible model, not just the idle ones,
+        # so a busy model never makes a partially-online provider look archived.
+        provider_models: dict[str, list[str]] = {}
+        for entry in st.model_registry:
+            key = entry["id"]
+            if key in st._archived_model_keys:
+                continue
+            if entry.get("auto_archive") is False:
+                continue
+            if entry.get("archived") is False:
+                continue
+            provider_models.setdefault(entry["provider"], []).append(key)
 
-    # A model with a test in flight is not a candidate this cycle: its result
-    # would land after the prune and never be re-pruned. Nothing is persisted,
-    # so the next cycle retries it.
-    busy = _running_model_keys()
-    decisions: list[tuple[str, list[str], list[str], bool]] = []
-    for provider, keys in provider_models.items():
-        # If ALL models in a provider are offline for >= threshold, archive them all
-        if keys and all(_model_offline_for(k, threshold, now) for k in keys):
-            targets = [k for k in keys if k not in busy]
+        # A model with a test in flight is not a candidate this cycle: its result
+        # would land after the prune and never be re-pruned. Nothing is persisted,
+        # so the next cycle retries it.
+        busy = _running_model_keys()
+        decisions: list[tuple[str, list[str], list[str], bool]] = []
+        for provider, keys in provider_models.items():
+            # If ALL models in a provider are offline for >= threshold, archive them all
+            if keys and all(_model_offline_for(k, threshold, now) for k in keys):
+                targets = [k for k in keys if k not in busy]
+                if targets:
+                    decisions.append((provider, keys, targets, True))
+                continue
+            targets = [k for k in keys if k not in busy and _model_offline_for(k, threshold, now)]
             if targets:
-                decisions.append((provider, keys, targets, True))
-            continue
-        targets = [k for k in keys if k not in busy and _model_offline_for(k, threshold, now)]
-        if targets:
-            decisions.append((provider, keys, targets, False))
+                decisions.append((provider, keys, targets, False))
 
-    candidates = [k for _provider, _keys, targets, _wide in decisions for k in targets]
-    if not candidates:
-        return
+        candidates = [k for _provider, _keys, targets, _wide in decisions for k in targets]
+        if not candidates:
+            return
 
-    # Shared archive sequence: barrier flush, busy re-check, prune, then the
-    # archived flag. A deferred or failed step archives nothing and persists
-    # nothing, so the next cycle retries.
-    archived = await db.archive_models(set(candidates), "auto")
-    if not archived:
-        return
+        # Shared sequence: barrier flush, busy re-check, prune, then the flag.
+        archived = await db.archive_models(set(candidates), "auto")
+        if not archived:
+            return
 
-    st.publish_archived_models(dict.fromkeys(sorted(archived), "auto"))
-    for provider, keys, targets, provider_wide in decisions:
-        kept = [k for k in targets if k in archived]
-        if not kept:
-            continue
-        if provider_wide and len(kept) == len(keys):
-            st.log.info(
-                "Auto-archived provider %s: all %d model(s) offline for >= %ds",
-                provider, len(keys), threshold,
-            )
-        else:
-            for key in kept:
-                st.log.info("Auto-archived model %s: offline for >= %ds", key, threshold)
+        st.publish_archived_models(dict.fromkeys(sorted(archived), "auto"))
+        for provider, keys, targets, provider_wide in decisions:
+            kept = [k for k in targets if k in archived]
+            if not kept:
+                continue
+            if provider_wide and len(kept) == len(keys):
+                st.log.info(
+                    "Auto-archived provider %s: all %d model(s) offline for >= %ds",
+                    provider, len(keys), threshold,
+                )
+            else:
+                for key in kept:
+                    st.log.info("Auto-archived model %s: offline for >= %ds", key, threshold)
 
     st.invalidate_metrics_cache()
     st.invalidate_providers_cache()

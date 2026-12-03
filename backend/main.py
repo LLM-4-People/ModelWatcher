@@ -918,6 +918,7 @@ async def _client_error(request: Request, body: ClientErrorBody):
          responses={
              400: {"description": _METRICS_400_DESCRIPTION},
              404: {"description": "Model not found"},
+             503: {"description": "Too many whole-window reads in progress"},
          })
 async def _get_metrics(request: Request,
                       model: str = Query(default=None, max_length=MAX_MODEL_KEY_LEN, description="Model key (`Provider::model_id`). Triggers single-model mode."),

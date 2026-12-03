@@ -562,6 +562,7 @@ export function updateModalIfNeeded(id, opts = {}) {
     "filter.mjs": """
 export const applyFilter = () => {};
 export const filterActive = () => false;
+export const refreshFilterOptions = () => {};
 """,
 }
 
@@ -1316,15 +1317,16 @@ for (const label of ['TTFT', 'TPS', 'P99 ITL (raw)', 'Uptime']) {
 
 // The update path must agree with the first render: no wrapper is hidden.
 const ids = ['ttft-P__m', 'tps-P__m', 'p99-P__m', 'up-P__m'];
-const labels = { 'ttft-P__m': 'TTFT', 'tps-P__m': 'TPS', 'p99-P__m': 'P99 ITL (raw)', 'up-P__m': 'Uptime' };
-const wrappers = {}; const values = {};
+const labels = { 'ttft-P__m': 'ttft', 'tps-P__m': 'tps', 'p99-P__m': 'raw_p99_itl_ms', 'up-P__m': 'uptime' };
+const wrappers = {}; const values = {}; const labelEls = {};
 for (const id of ids) {
   const wrapper = globalThis.__makeEl();
+  labelEls[id] = { textContent: labels[id] };
   const cell = globalThis.__makeEl({
-    querySelector: (sel) => (sel === '.tip-label' ? { textContent: labels[id] } : null),
+    querySelector: (sel) => (sel === '.tip-label' ? labelEls[id] : null),
   });
   const value = globalThis.__makeEl({
-    parentElement: wrapper,
+    parentElement: cell,
     closest: (sel) => (sel === '[data-tip]' ? cell : null),
     insertAdjacentHTML() {},
   });
@@ -1353,6 +1355,23 @@ D.updateCardDOM('P::m');
 for (const fact of ['TTFT 234', 'TPS 45.2', 'P99 ITL (raw) 33.3', 'Uptime 99.5']) {
   assert.ok(descEl.textContent.includes(fact), 'description lost ' + fact + ': ' + descEl.textContent);
 }
+
+// A config answer that arrives after first paint must relabel the baked tiles:
+// the cold-start retry repaints through updateCardDOM, and the P99 tile used to
+// keep its raw key (the others only looked right because CSS uppercases them).
+const baseLabels = S.state.metricLabels;
+S.state.metricLabels = {
+  ttft: 'Time to first token', tps: 'Tokens/s',
+  raw_p99_itl_ms: 'P99 ITL (raw)', uptime: 'Uptime',
+};
+D.updateCardDOM('P::m');
+assert.equal(labelEls['p99-P__m'].textContent, 'P99 ITL (raw)',
+  'the P99 tile kept its raw key after config arrived');
+assert.equal(labelEls['ttft-P__m'].textContent, 'Time to first token',
+  'the TTFT tile kept its pre-config label');
+assert.ok(descEl.textContent.includes('P99 ITL (raw) 33.3'),
+  'the description and the tile label disagree');
+S.state.metricLabels = baseLabels;
 
 // R2-4-05: the TTFT tile is the NEWER of the last benchmark and the last health
 // check (`_latestTTFT`), so the help copy must not say every card reading is
@@ -1441,8 +1460,10 @@ export const state = {
 export const LS = { FILTERS: 'mw_filters' };
 """,
     "utils.mjs": """
+// The real escaper, not an identity stub: the chip test must fail when a label
+// is interpolated into an attribute unescaped.
+export { esc } from '../utils-real.mjs';
 export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
-export const esc = (v) => String(v ?? '');
 export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
 export const fmtSeconds = (s) => String(s);
 export const logError = () => {}; export const logInfo = () => {};
@@ -1457,11 +1478,23 @@ export const restoreFocusIfInside = () => {};
 }
 
 
-def _write_filter_harness(tmp_path) -> None:
-    """Real filter.js + real registry wording, with the DOM and leaves stubbed."""
+_FILTER_SET_HTML = 'export const setHTML = (el, html) => { if (el && el.innerHTML !== html) el.innerHTML = html; };'
+
+
+def _write_filter_harness(tmp_path, *, set_html: str | None = None) -> None:
+    """Real filter.js + real registry wording, with the DOM and leaves stubbed.
+
+    `set_html` replaces the leaf setter so a test can model the browser's
+    entity serialization or count node-replacing writes; production filter.js
+    must work against the shared `utils.setHTML` either way.
+    """
     stubs = tmp_path / "stubs"
     stubs.mkdir()
+    (tmp_path / "utils-real.mjs").write_text(_read("utils.js"), encoding="utf-8")
     for name, body in _FILTER_STUBS.items():
+        if name == "utils.mjs" and set_html is not None:
+            assert _FILTER_SET_HTML in body
+            body = body.replace(_FILTER_SET_HTML, set_html)
         (stubs / name).write_text(body, encoding="utf-8")
     fmt = _read("format.js").replace("'./state.js'", "'./state.mjs'").replace("'./utils.js'", "'./utils.mjs'")
     (stubs / "format.mjs").write_text(fmt, encoding="utf-8")
@@ -3112,7 +3145,12 @@ console.log('history presets ok');
 
 _NOTIF_STUBS = {
     "api.mjs": """
-export const api = async () => null;
+export const api = async (path, opts = {}) => {
+  (globalThis.__apiCalls ??= []).push({
+    path, method: opts.method || 'GET', body: opts.body,
+  });
+  return null;
+};
 export const pushValidateAction = () => 'keep';
 export const validatePushSubscription = async () => 'unknown';
 """,
@@ -5322,8 +5360,19 @@ def test_ws_status_live_region_carries_the_status_word(tmp_path):
     assert "export const WS_STATUS_TEXT = {" in utils
     assert "export function setWSStatusText(el, key)" in utils
     assert "setWSStatusText(el, s);" in _read("ws.js"), "the socket owner does not write the status word"
-    assert "setWSStatusText(dot, 'down');" in _read("api.js"), (
-        "the backend-down projection left the dot's state in an attribute"
+    api = _read("api.js")
+    assert "export function setBackendUIHook(fn)" in api, (
+        "api.js has no way to report the backend transition to the socket owner"
+    )
+    assert "setWSStatusText" not in api, (
+        "api.js still paints the socket dot; ws.js owns that vocabulary"
+    )
+    ws = _read("ws.js")
+    assert "setBackendUIHook(({ down }) => {" in ws, (
+        "ws.js does not register the backend-down renderer"
+    )
+    assert "updateWSStatus(down ? 'down' : (state._wsConnected ? 'connected' : 'connecting'))" in ws, (
+        "the backend transition renderer does not restore a live socket"
     )
 
     (tmp_path / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
@@ -6039,3 +6088,239 @@ await new Promise((resolve) => setImmediate(resolve));
 assert.equal(badge.textContent, '1', 'a non-array read-id list aborted the refresh');
 console.log('corrupt read ids tolerated');
 """)
+
+
+# ── Filter chips: an unchanged row is not rebuilt; the × is not in the name ──
+# Regression (A4 C4 / A5 C1): `_updateChips` compared the authored HTML with
+# `innerHTML`. The browser serializes `&times;`, `&quot;`, `&lt;`, `&gt;` to
+# literal characters, so the comparison never matched and every `applyFilter()`
+# replaced the row, dropping keyboard focus to <body> (the 30 s check-line
+# flush did it while a filter was active). The × also contributed to the
+# accessible name and painted `text-faint` (3.98:1 on the dark chip).
+
+_BROWSER_LIKE_SET_HTML = (
+    'const _decodeEntities = (html) => String(html ?? "")'
+    '.replace(/&times;/g, "\\u00d7").replace(/&quot;/g, "\\"")'
+    '.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");\n'
+    'export const setHTML = (el, html) => {\n'
+    '  if (!el) return;\n'
+    '  globalThis.__lastAuthoredHTML = html;\n'
+    '  if (el._writes === undefined) el._writes = 0;\n'
+    '  const rendered = _decodeEntities(html);\n'
+    '  if (el.innerHTML !== rendered) { el.innerHTML = rendered; el._writes += 1; }\n'
+    '};'
+)
+
+
+def test_filter_chip_row_is_idempotent_and_the_x_is_decorative(tmp_path):
+    _write_filter_harness(tmp_path, set_html=_BROWSER_LIKE_SET_HTML)
+    _run_plain_node(tmp_path, _FILTER_PRELUDE + r"""
+const F = await import('./filter.mjs');
+const S = await import('./stubs/state.mjs');
+
+// A search with a quote and an angle bracket, plus a status filter: the row
+// carries `&quot;`/`&lt;`/`&times;`, the three entity spellings that made the
+// authored HTML differ from the serialized DOM every time.
+S.state.models = [
+  { id: 'P::a', provider: 'P', model_id: 'a', name: 'Alpha' },
+  { id: 'P::b', provider: 'P', model_id: 'b', name: 'Beta' },
+];
+S.state.metrics = { 'P::a': { status: 'online' }, 'P::b': { status: 'online' } };
+F.initFilter();
+F.filter.search = 'a"<';
+F.filter.status = 'online';
+F.applyFilter();
+const chips = globalThis.__byId.get('filter-chips');
+assert.equal(chips.hidden, false, 'the chip row is hidden with two active filters');
+assert.ok(chips._writes >= 1, 'the chip row was never rendered');
+const writes = chips._writes;
+const html = chips.innerHTML;
+assert.ok(html.includes('aria-hidden="true"'), 'the × is still exposed: ' + html);
+// The exact attribute (captured before the browser-like setter decodes the
+// entities) proves the label went through the real escaper: a raw quote would
+// close the attribute early, and the prefix check alone cannot see that.
+const authored = globalThis.__lastAuthoredHTML || '';
+const attr = authored.match(/aria-label="Remove ([^"]*) filter"/);
+assert.ok(attr, 'the removal attribute is missing or broken: ' + authored);
+assert.ok(attr[1].includes('&quot;') && attr[1].includes('&lt;'),
+  'the label was interpolated without escaping: ' + authored);
+assert.ok(html.includes('&times;') || html.includes('\u00d7'));
+
+// In the browser `innerHTML` serializes the entity to the glyph; the model is
+// merely "focus was inside this row". Any rewrite detaches that node.
+const focused = { isConnected: true };
+chips.contains = (node) => node === focused;
+
+F.applyFilter();
+assert.equal(chips._writes, writes,
+  'an unchanged chip model rewrote the row, which drops keyboard focus: '
+  + JSON.stringify({ before: writes, after: chips._writes }));
+assert.equal(focused.isConnected, true, 'the focused chip was replaced by a no-op render');
+
+// Clearing the filters writes the empty state once and stays idempotent.
+F.filter.search = '';
+F.filter.status = 'all';
+F.applyFilter();
+assert.equal(chips.hidden, true, 'the empty chip row is not hidden');
+assert.equal(chips.dataset.chipsSig, '[]',
+  'the chip signature is not the chip model on the container');
+const cleared = chips._writes;
+F.applyFilter();
+assert.equal(chips._writes, cleared, 'the empty chip row is rewritten on every flush');
+console.log('filter chip idempotence ok');
+""")
+    print("chip idempotence ok")
+
+
+# ── Option enablement follows live data with no filter active ────────────────
+# Regression (A4 C3): `frame.js::_flush` called `applyFilter()` only when a
+# filter was active, and `_updateDisabledOptions()` had no other live caller.
+# Under the default All view a result that turned a model offline left the
+# Offline chip disabled, and the click guard made it inert until All was clicked.
+
+_FRAME_FILTER_STUBS = {
+    "dom.mjs": """
+export function updateFleetSummary() {}
+export function updateProviderCounts() {}
+export function updateCardDOM() {}
+export function updateTimeAgoLabels() {}
+""",
+    "help.mjs": "export const updateStatusLegend = () => {};\n",
+    "chart.mjs": """
+export const refreshVisibleCharts = () => {};
+export const updateChartForModel = () => {};
+""",
+    "modal-loader.mjs": "export const updateModalIfNeeded = () => {};\n",
+}
+
+
+def _write_frame_filter_harness(tmp_path):
+    _write_filter_harness(tmp_path)
+    (tmp_path / "stubs" / "chart.mjs").write_text(_FRAME_FILTER_STUBS["chart.mjs"], encoding="utf-8")
+    for name in ("dom.mjs", "help.mjs", "modal-loader.mjs"):
+        (tmp_path / "stubs" / name).write_text(_FRAME_FILTER_STUBS[name], encoding="utf-8")
+    src = _read("frame.js")
+    for target in ("state", "utils", "dom", "help", "chart", "modal-loader"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    src = src.replace("'./filter.js'", "'./filter.mjs'")
+    (tmp_path / "frame.mjs").write_text(src, encoding="utf-8")
+
+
+_FRAME_FILTER_PRELUDE = _FILTER_PRELUDE + r"""
+globalThis.requestAnimationFrame = (cb) => { globalThis.__raf = cb; return 1; };
+globalThis.cancelAnimationFrame = () => {};
+const statusButtons = new Map();
+for (const key of ['online', 'degraded', 'offline', 'unknown', 'archived']) {
+  const btn = makeEl({ dataset: { status: key } });
+  btn.closest = (sel) => {
+    if (sel === '[aria-disabled="true"]') return btn.attrs['aria-disabled'] === 'true' ? btn : null;
+    if (sel === '[data-status]') return btn;
+    return null;
+  };
+  statusButtons.set(key, btn);
+}
+document.querySelector = (sel) => {
+  const m = /^#filter-status \[data-status="([^"]+)"\]$/.exec(sel);
+  return m ? (statusButtons.get(m[1]) ?? null) : null;
+};
+globalThis.__statusButton = (key) => statusButtons.get(key);
+const filterBar = globalThis.__bar;
+globalThis.__clickStatus = (btn) => {
+  const handler = (filterBar.listeners.click || [])[0];
+  handler({ target: btn, stopPropagation() {}, preventDefault() {} });
+};
+"""
+
+
+def test_frame_refreshes_option_enablement_with_no_filter_active(tmp_path):
+    _write_frame_filter_harness(tmp_path)
+    _run_plain_node(tmp_path, _FRAME_FILTER_PRELUDE + r"""
+const Frame = await import('./frame.mjs');
+const F = await import('./filter.mjs');
+const S = await import('./stubs/state.mjs');
+
+const entry = { id: 'P::a', provider: 'P', model_id: 'a', name: 'Alpha' };
+S.state.charts = {};
+S.state.models = [entry];
+S.state.metrics = { 'P::a': { status: 'online' } };
+F.initFilter();
+assert.equal(F.filterActive(), false, 'the fixture starts with an active filter');
+
+Frame.scheduleUI({ models: ['P::a'], summary: true });
+globalThis.__raf();
+
+// One online model: Offline has no candidate, Online does.
+assert.equal(__statusButton('offline').attrs['aria-disabled'], 'true',
+  'a zero-match Offline chip was not disabled');
+assert.equal(__statusButton('online').attrs['aria-disabled'], 'false');
+
+// Live result moves the only model offline. No filter is active, so the full
+// hide/show pass is skipped, but enablement must follow the data.
+S.state.metrics['P::a'] = { status: 'error' };
+Frame.scheduleUI({ models: ['P::a'], summary: true });
+globalThis.__raf();
+assert.equal(__statusButton('offline').attrs['aria-disabled'], 'false',
+  'Offline stayed disabled after a model went offline: the chip is inert');
+assert.equal(__statusButton('online').attrs['aria-disabled'], 'true',
+  'Online stayed enabled with no online model');
+assert.equal(__statusButton('offline').classList.contains('filter-disabled'), false);
+
+// The now-relevant chip is clickable through the delegated guard.
+__clickStatus(__statusButton('offline'));
+assert.equal(F.filter.status, 'offline', 'clicking the enabled Offline chip did nothing');
+
+// An archive broadcast (entry.archived + unknown status) enables Archived.
+F.filter.status = 'all';
+F.applyFilter();
+assert.equal(__statusButton('archived').attrs['aria-disabled'], 'true',
+  'Archived was enabled with no archived model');
+entry.archived = true;
+entry.archived_by = 'auto';
+S.state.metrics['P::a'] = { status: 'unknown' };
+Frame.scheduleUI({ models: ['P::a'], summary: true });
+globalThis.__raf();
+assert.equal(__statusButton('archived').attrs['aria-disabled'], 'false',
+  'Archived stayed disabled after an archive broadcast');
+__clickStatus(__statusButton('archived'));
+assert.equal(F.filter.status, 'archived', 'the enabled Archived chip could not be clicked');
+console.log('filter option refresh ok');
+""")
+    print("filter option refresh ok")
+
+
+# ── A later /api/config must relabel the status chips ───────────────────────
+# Regression (A4 C5): `_renderStatusOptions` ran only from `initFilter`, so a
+# config applied after the filter bar existed (cold start recovered on the
+# tick, or a live `config_updated`) updated tier colours but left the chips
+# reading raw keys ("online", "error", …). Both config paths call
+# `refreshScoreRanges()`; that hook owns the re-render.
+
+def test_config_refresh_relabels_status_chips_and_keeps_the_selection(tmp_path):
+    _write_filter_harness(tmp_path)
+    _run_plain_node(tmp_path, _FILTER_PRELUDE + r"""
+const F = await import('./filter.mjs');
+const S = await import('./stubs/state.mjs');
+
+S.state.models = [{ id: 'P::a', provider: 'P', model_id: 'a', name: 'Alpha' }];
+S.state.metrics = { 'P::a': { status: 'error' } };
+F.initFilter();
+const status = globalThis.__byId.get('filter-status');
+assert.ok(status.innerHTML.includes('>error<'),
+  'the pre-config fallback must be the raw key, not invented words: ' + status.innerHTML);
+
+S.state.statusLabels = {
+  online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet',
+};
+F.filter.status = 'offline';
+F.refreshScoreRanges();
+
+const html = status.innerHTML;
+assert.ok(html.includes('>Offline<'), 'the error chip kept the raw key: ' + html);
+assert.ok(html.includes('>Online<'), 'the online chip kept the raw key: ' + html);
+assert.ok(!html.includes('>error<'), 'a raw status key survived the config refresh');
+assert.ok(html.includes('data-status="offline" class="active" aria-pressed="true"'),
+  'the active status filter was not preserved through the relabel: ' + html);
+assert.equal(F.filter.status, 'offline', 'the relabel changed the active filter');
+console.log('status chip relabel ok');
+""")
+    print("status chip relabel ok")

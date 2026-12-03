@@ -267,16 +267,25 @@ def read_commits(repo: Path | str, since: str | None, until: str) -> list[Commit
     v1.0.x tags point at local-main commits the mirror never contained, so
     ``tag..until`` would list every mirror commit ever made. In that case the
     released commit alone describes the change.
+
+    Records are NUL-separated (``git log -z``) and each record is
+    ``subject<NUL>body``. U+001E is legal inside a commit message, so the
+    previous record separator let a body containing ``\\x1e`` masquerade as a
+    second commit (a ``fix:`` body carrying ``\\x1efeat:`` promoted a patch to
+    a minor release). Git forbids NUL in a commit message, so splitting on it
+    and pairing the fields keeps every subject and body exact.
     """
     if since is None or not is_ancestor(repo, since, until):
         return [read_commit(repo, until)]
-    raw = git(repo, "log", "--format=%x1e%s%x00%b", f"{since}..{until}")
+    raw = git(repo, "log", "-z", "--format=%s%x00%b", f"{since}..{until}")
+    fields = raw.split("\x00")
+    if fields and fields[-1] == "":
+        # `-z` terminates every record, so the stream always ends with NUL.
+        fields.pop()
+    if len(fields) % 2:
+        raise VersionError("git log returned an incomplete subject/body record")
     commits = []
-    for record in raw.split("\x1e"):
-        record = record.strip("\n")
-        if not record:
-            continue
-        subject, _, body = record.partition("\0")
+    for subject, body in zip(fields[0::2], fields[1::2], strict=True):
         commits.append(Commit(subject.strip(), body.strip()))
     return commits
 

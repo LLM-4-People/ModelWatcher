@@ -4,6 +4,8 @@ Catches bug family #2: push_routes had subscribe=20, validate=30
 hardcoded; routes had client-error=10 hardcoded - bypassing config.
 """
 import pathlib
+import threading
+import time
 
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 
@@ -291,3 +293,235 @@ def test_push_dispatch_does_not_occupy_the_default_executor(monkeypatch):
         f"only {delivered} of {total_pushes} pushes were delivered")
     assert elapsed < 0.15, (
         f"a default-executor job waited {elapsed * 1000:.0f} ms while pushes ran")
+
+
+# ── Race safety: one lock owns every bucket read-modify-write ───────────────
+#
+# The bucket dicts are shared by the event loop (async routes) and worker
+# threads (sync routes such as /api/notifications). The old pop-then-insert
+# pair left the key observably absent, so a racing caller took the "new key"
+# branch and reset an exhausted window; _make_room's scan/evict could also
+# raise "dictionary keys changed during iteration" at the 1000-key bound while
+# another thread inserted. These cases pin the one lock that closes both.
+
+
+class _ParkingStoreDict(dict):
+    """dict that parks one store made while the tracked key is absent.
+
+    Reproduces the old ``buckets.pop(key); buckets[key] = recent`` absence
+    window deterministically: the parked caller holds the bucket mid-update
+    until the test releases it, so a second caller runs exactly in the window
+    the pop left open.
+    """
+
+    def __init__(self, *, reached, release):
+        super().__init__()
+        self._tracked_key = None
+        self._reached = reached
+        self._release = release
+        self._parked = False
+
+    def arm(self, key):
+        """Start parking a store made while ``key`` is absent."""
+        self._tracked_key = key
+
+    def __setitem__(self, key, value):
+        if key == self._tracked_key and key not in self and not self._parked:
+            self._parked = True
+            self._reached.set()
+            assert self._release.wait(5), "the test never released the parked store"
+        super().__setitem__(key, value)
+
+
+def test_racing_caller_cannot_reset_an_exhausted_window():
+    """A caller admitted during the old absence window reset the whole ceiling."""
+    from backend import http_utils
+
+    key = "192.0.2.26"
+    reached, release = threading.Event(), threading.Event()
+    buckets = _ParkingStoreDict(reached=reached, release=release)
+    for _ in range(3):
+        assert http_utils.check_rate_limit(buckets, key, 60, 3) is None
+    ceiling = list(buckets[key])
+    buckets.arm(key)
+
+    outcomes = {}
+
+    def over_limit_caller():
+        outcomes["a"] = http_utils.check_rate_limit(buckets, key, 60, 3)
+
+    first = threading.Thread(target=over_limit_caller)
+    first.start()
+    assert reached.wait(5), "caller A never reached its store"
+
+    # A is inside its store with the key absent. B must answer from the
+    # committed ceiling: pre-fix it ran in that window and was admitted.
+    timer = threading.Timer(0.25, release.set)
+    timer.start()
+    try:
+        outcomes["b"] = http_utils.check_rate_limit(buckets, key, 60, 3)
+    finally:
+        release.set()
+        timer.cancel()
+        first.join(5)
+
+    assert not first.is_alive()
+    assert outcomes["a"] is not None and outcomes["a"].status_code == 429
+    assert outcomes["b"] is not None, (
+        "the racing caller was admitted and reset the exhausted window")
+    assert outcomes["b"].status_code == 429
+    assert buckets[key] == ceiling, (
+        "the exhausted window was replaced instead of kept")
+
+
+class _ConcurrentItemsDict(dict):
+    """dict whose items() scan reports and parks concurrent entrants."""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self._mutex = threading.Lock()
+        self._entrants = 0
+        self.max_entrants = 0
+        self.first_inside = threading.Event()
+        self.second_inside = threading.Event()
+        self.release = threading.Event()
+
+    def items(self):
+        with self._mutex:
+            self._entrants += 1
+            self.max_entrants = max(self.max_entrants, self._entrants)
+            if self._entrants == 1:
+                self.first_inside.set()
+            else:
+                self.second_inside.set()
+        try:
+            snapshot = list(super().items())
+            self.release.wait(5)
+            yield from snapshot
+        finally:
+            with self._mutex:
+                self._entrants -= 1
+
+
+def test_bucket_bound_eviction_scan_is_serialized(monkeypatch):
+    """Two new keys at the 1000-key bound must not scan/evict concurrently."""
+    from backend import http_utils
+
+    monkeypatch.setattr(http_utils, "RATE_LIMIT_MAX_KEYS", 1_000)
+    now = time.monotonic()
+    buckets = _ConcurrentItemsDict(
+        {f"preloaded-{i}": [now] for i in range(1_000)})
+    outcomes, errors = {}, []
+
+    def hit(key):
+        try:
+            outcomes[key] = http_utils.check_rate_limit(buckets, key, 60, 5)
+        except BaseException as exc:  # the regression is an escaped error
+            errors.append(exc)
+
+    first = threading.Thread(target=hit, args=("new-1",))
+    first.start()
+    assert buckets.first_inside.wait(5), "the eviction scan never started"
+
+    second = threading.Thread(target=hit, args=("new-2",))
+    second.start()
+    try:
+        overlapped = buckets.second_inside.wait(0.5)
+    finally:
+        buckets.release.set()
+    first.join(5)
+    second.join(5)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors, f"eviction scan raised: {errors!r}"
+    assert buckets.max_entrants == 1, (
+        f"{buckets.max_entrants} threads scanned the bucket dict concurrently "
+        f"(second entrant during the first scan: {overlapped})")
+
+
+class _ParkingGlobalBuckets(dict):
+    """dict that parks one bucket-wide store while the test holds the caller."""
+
+    def __init__(self):
+        super().__init__()
+        self.park_key = None
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        self._parked = False
+
+    def __setitem__(self, key, value):
+        if key == self.park_key and not self._parked:
+            self._parked = True
+            self.reached.set()
+            assert self.release.wait(5), "the test never released the parked store"
+        super().__setitem__(key, value)
+
+
+def test_bucket_wide_update_is_atomic(monkeypatch):
+    """Two concurrent bucket-wide hits read the same window; one must be 429."""
+    from backend import http_utils
+
+    buckets: dict[str, list[float]] = {}
+    tracker = _ParkingGlobalBuckets()
+    monkeypatch.setattr(http_utils, "_global_buckets", tracker)
+    key = http_utils.GLOBAL_RATE_LIMIT_KEY
+    for _ in range(4):
+        assert http_utils.check_rate_limit(buckets, key, 60, 5) is None
+    tracker.park_key = id(buckets)
+    outcomes = {}
+
+    def first_caller():
+        outcomes["a"] = http_utils.check_rate_limit(buckets, key, 60, 5)
+
+    first = threading.Thread(target=first_caller)
+    first.start()
+    assert tracker.reached.wait(5), "caller A never reached its store"
+
+    timer = threading.Timer(0.25, tracker.release.set)
+    timer.start()
+    try:
+        outcomes["b"] = http_utils.check_rate_limit(buckets, key, 60, 5)
+    finally:
+        tracker.release.set()
+        timer.cancel()
+        first.join(5)
+
+    assert not first.is_alive()
+    assert outcomes["a"] is None
+    assert outcomes["b"] is not None, "a concurrent bucket-wide hit was lost"
+    assert outcomes["b"].status_code == 429
+    assert len(tracker[id(buckets)][1]) == 5
+
+
+# ── Sequential contract unchanged ──────────────────────────────────────────
+
+
+def test_sequential_contract_is_unchanged():
+    """Five hits pass, the sixth is 429, and the stored window is the ceiling."""
+    from backend import http_utils
+
+    buckets: dict[str, list[float]] = {}
+    for _ in range(5):
+        assert http_utils.check_rate_limit(buckets, "198.51.100.26", 60, 5) is None
+    limited = http_utils.check_rate_limit(buckets, "198.51.100.26", 60, 5)
+    assert limited is not None and limited.status_code == 429
+    assert limited.body == b'{"error":"Rate limited"}'
+    assert len(buckets["198.51.100.26"]) == 5
+
+
+def test_eviction_victim_is_still_the_least_recently_used(monkeypatch):
+    """The locked pop/re-insert keeps the LRU order _make_room relies on."""
+    from backend import http_utils
+
+    monkeypatch.setattr(http_utils, "RATE_LIMIT_MAX_KEYS", 3)
+    buckets: dict[str, list[float]] = {}
+    for key in ("a", "b", "c"):
+        http_utils.check_rate_limit(buckets, key, 60, 1)
+    assert list(buckets) == ["a", "b", "c"]
+
+    # An over-limit hit still re-inserts the key, so it is no longer the victim.
+    assert http_utils.check_rate_limit(buckets, "a", 60, 1) is not None
+    assert list(buckets) == ["b", "c", "a"]
+
+    http_utils.check_rate_limit(buckets, "d", 60, 1)
+    assert list(buckets) == ["c", "a", "d"]

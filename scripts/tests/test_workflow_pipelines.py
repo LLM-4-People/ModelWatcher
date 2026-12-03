@@ -16,8 +16,10 @@ from pathlib import Path
 
 import yaml
 from _workflow_contracts import (
+    REQUIRED_CI_COMMANDS,
     action_paths,
     creates_release,
+    missing_required_ci_steps,
     pipe_offenders,
     tag_push_errors,
     unbounded_jobs,
@@ -93,6 +95,57 @@ def test_floating_action_tag_is_rejected_by_the_contract():
         "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
     )
     assert not uses_errors("    uses: ./.github/workflows/ci.yml\n")
+
+
+def test_flow_style_step_cannot_hide_an_unpinned_action():
+    """A flow mapping is a real step; the old line regex never matched it."""
+    sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    flow = (
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - {uses: actions/checkout@v7}\n"
+    )
+    assert uses_errors(flow) == [
+        "line 4: actions/checkout@v7 is not a 40-hex commit SHA"
+    ]
+
+    pinned_without_comment = (
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        f"      - {{uses: actions/checkout@{sha}}}\n"
+    )
+    assert uses_errors(pinned_without_comment) == [
+        f"line 4: actions/checkout@{sha} has no '# vX.Y.Z' comment on its line"
+    ]
+
+    pinned_with_comment = (
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        f"      - {{uses: actions/checkout@{sha}}} # v7.0.1\n"
+    )
+    assert uses_errors(pinned_with_comment) == []
+
+
+def test_invalid_yaml_is_one_error_instead_of_an_exception():
+    errors = uses_errors("jobs: [unclosed\n")
+    assert len(errors) == 1
+    assert "invalid YAML" in errors[0]
+
+
+def test_composite_action_flow_style_step_is_scanned(tmp_path):
+    action = tmp_path / ".github" / "actions" / "escape" / "action.yml"
+    action.parent.mkdir(parents=True)
+    action.write_text(
+        "name: escape\nruns:\n  using: composite\n  steps:\n"
+        "    - {uses: actions/checkout@v7}\n",
+        encoding="utf-8",
+    )
+    assert action_paths(tmp_path) == [action]
+    errors = uses_errors(action.read_text(encoding="utf-8"))
+    assert errors == ["line 5: actions/checkout@v7 is not a 40-hex commit SHA"]
 
 
 def test_every_job_has_a_bounded_run_time():
@@ -382,6 +435,68 @@ def test_undocumented_gate_command_is_rejected_by_the_contract():
     docs = "run npm run build:css"
     fabricated = {"ci.yml": "run: python scripts/util/unknown_gate.py"}
     assert undocumented_gate_commands(fabricated, docs) == ["ci.yml: scripts/util/unknown_gate.py"]
+
+
+# --- required CI gate steps -------------------------------------------------
+
+_CI_PYTHON_FIXTURE = """
+jobs:
+  python:
+    steps:
+      - name: Lint (ruff)
+        run: python -m ruff check backend scripts
+      - name: Byte-compile backend
+        run: python -m compileall -q backend
+"""
+
+
+def test_ci_python_job_keeps_every_required_gate_step():
+    """A deleted required step leaves the suite green unless it is asserted."""
+    document = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    missing = missing_required_ci_steps(document, REQUIRED_CI_COMMANDS)
+    assert not missing, "\n".join(missing)
+
+
+def test_deleting_a_required_ci_step_is_rejected_by_the_contract():
+    document = yaml.safe_load(_CI_PYTHON_FIXTURE)
+    assert missing_required_ci_steps(document, REQUIRED_CI_COMMANDS) == []
+
+    document["jobs"]["python"]["steps"] = [
+        step
+        for step in document["jobs"]["python"]["steps"]
+        if "ruff" not in str(step.get("run", ""))
+    ]
+    assert missing_required_ci_steps(document, REQUIRED_CI_COMMANDS) == [
+        "ci.yml:python: missing required gate step `python -m ruff check backend scripts`"
+    ]
+
+
+def test_a_wrapped_required_step_is_still_recognized():
+    """A shell continuation spells the same command; layout is not the contract."""
+    document = yaml.safe_load(
+        "jobs:\n"
+        "  python:\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          python -m ruff check backend \\\n"
+        "            scripts\n"
+        "      - run: python -m compileall -q backend\n"
+    )
+    assert missing_required_ci_steps(document, REQUIRED_CI_COMMANDS) == []
+
+
+def test_a_commented_out_required_step_is_not_an_invoked_gate():
+    document = yaml.safe_load(
+        "jobs:\n"
+        "  python:\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          # python -m ruff check backend scripts\n"
+        "      - run: python -m compileall -q backend\n"
+    )
+    assert missing_required_ci_steps(document, REQUIRED_CI_COMMANDS) == [
+        "ci.yml:python: missing required gate step `python -m ruff check backend scripts`"
+    ]
 
 
 def _build_push_steps(path: Path) -> list[dict]:

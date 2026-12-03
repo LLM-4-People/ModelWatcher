@@ -1200,7 +1200,10 @@ def _compute_itl_statistics(
     _SHRINKAGE_MIN = 0.01
     _shrinkage_ok = (itl_reliability_shrinkage is None
                      or itl_reliability_shrinkage > _SHRINKAGE_MIN)
-    itl_reliable = bool(raw_median_itl_ms is not None and raw_median_itl_ms >= 1.0
+    # The gate reads the published value (the one the tile prints): 0.9996 ms
+    # rounds to 1.0, so gating on the unrounded median left a published 1.0
+    # without its ✓. The rounded value is the single authority for both.
+    itl_reliable = bool(raw_median_itl_ms is not None and _round_itl_ms(raw_median_itl_ms) >= 1.0
                         and len(raw_stat_itls) >= 10
                         and burst_arrival_pct < 30 and _shrinkage_ok)
 
@@ -1264,10 +1267,28 @@ def _infer_reasoning_tokens(
     return reasoning_tokens
 
 
+def _reasoning_count_text(
+    reasoning_tokens: int | None,
+    reasoning_token_count_observed: int,
+) -> str:
+    """The one rendering of how much reasoning arrived before no answer.
+
+    ``reasoning_token_count_observed`` counts reasoning *deltas*, not tokens, so
+    it may only be printed with the word "chunk(s)". The computed token count is
+    the only number that may be called "token(s)".
+    """
+    if reasoning_tokens is not None:
+        noun = "token" if reasoning_tokens == 1 else "tokens"
+        return f"{reasoning_tokens} reasoning {noun}"
+    noun = "chunk" if reasoning_token_count_observed == 1 else "chunks"
+    return f"{reasoning_token_count_observed} reasoning {noun}"
+
+
 def _check_no_answer(
     model_label: str,
     answer_token_count: int,
     reasoning_token_count_observed: int,
+    reasoning_tokens: int | None,
     finish_reason: str | None,
     error: str | None,
     test_type: str,
@@ -1277,26 +1298,28 @@ def _check_no_answer(
     thinking_duration_ms: float | None,
 ) -> dict | None:
     if answer_token_count == 0 and reasoning_token_count_observed > 0:
+        progress = _reasoning_count_text(reasoning_tokens, reasoning_token_count_observed)
         if finish_reason in ("length", "max_tokens"):
             log.info(
-                "%s: hit token ceiling while thinking (%d reasoning tokens, 0 answer) - recording as success",
-                model_label, reasoning_token_count_observed,
+                "%s: hit token ceiling while thinking (%s, 0 answer) - recording as success",
+                model_label, progress,
             )
         elif test_type == TEST_HEALTH:
             log.info(
-                "%s: health check - reasoning-only response (%d reasoning tokens, 0 answer, finish_reason=%s) - model is alive",
-                model_label, reasoning_token_count_observed,
+                "%s: health check - reasoning-only response (%s, 0 answer, finish_reason=%s) - model is alive",
+                model_label, progress,
                 single_line(finish_reason, _MAX_FINISH_REASON_LEN) if isinstance(finish_reason, str) else finish_reason,
             )
         else:
             cause = "stream error during thinking" if error else "stopped without answering"
             log.warning(
-                "%s: 0 answer tokens after %d reasoning tokens - %s",
-                model_label, reasoning_token_count_observed, cause,
+                "%s: 0 answer tokens after %s - %s",
+                model_label, progress, cause,
             )
             return make_result(
                 available=True,
-                error=f"No answer produced ({cause}; {reasoning_token_count_observed} reasoning tokens, 0 answer)",
+                error=f"No answer produced ({cause}; {progress}, 0 answer)",
+                reasoning_tokens=reasoning_tokens,
                 network_rtt_ms=network_rtt_ms,
                 network_jitter_ms=network_jitter_ms,
                 finish_reason=finish_reason,
@@ -1442,7 +1465,7 @@ def compute_stream_metrics(
 
     no_answer = _check_no_answer(
         model_label, answer_token_count, reasoning_token_count_observed,
-        finish_reason, error, test_type, ttft_ms,
+        reasoning_tokens, finish_reason, error, test_type, ttft_ms,
         network_rtt_ms, network_jitter_ms, thinking_duration_ms,
     )
     if no_answer is not None:

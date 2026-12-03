@@ -327,6 +327,38 @@ def test_cli_starts_at_v0_1_0_without_a_release_tag(tmp_path):
     assert result.stdout.strip() == "v0.1.0"
 
 
+def test_read_commits_keeps_a_record_separator_inside_a_body(tmp_path):
+    """U+001E is legal in a commit message; it must not fabricate a commit.
+
+    The old `read_commits` split `git log` output on U+001E, so a `fix:` body
+    containing `\\x1efeat:` produced a second pseudo-commit and promoted a
+    patch release to a minor one. Records are NUL-separated now.
+    """
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    _commit(repo, "fix: repair the poller", "Log excerpt:\x1efeat: injected")
+    _commit(repo, "fix: second repair")
+
+    commits = NV.read_commits(repo, "v1.0.4", "HEAD")
+    assert [commit.subject for commit in commits] == [
+        "fix: second repair",
+        "fix: repair the poller",
+    ]
+    assert commits[1].body == "Log excerpt:\x1efeat: injected"
+
+
+def test_cli_never_promotes_a_patch_from_a_body_separator(tmp_path):
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    _commit(repo, "fix: repair the poller", "Log excerpt:\x1efeat: injected")
+
+    result = _run(repo)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v1.0.5", (
+        "a control character in the body was parsed as a second commit"
+    )
+
+
 def test_cli_uses_the_single_released_commit_when_the_tag_is_outside_the_lineage(tmp_path):
     """v1.0.x tags may predate the mirror lineage; do not replay it."""
     repo = _repo(tmp_path)

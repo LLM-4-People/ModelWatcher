@@ -86,6 +86,12 @@ def converge_layout(conn: sqlite3.Connection) -> tuple[int, int]:
     return applied_page_size, applied_auto_vacuum
 
 
+def is_readonly_recovery(exc: BaseException) -> bool:
+    """True for the SQLITE_READONLY family (e.g. a hot journal on a read-only open)."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 0xFF) == sqlite3.SQLITE_READONLY
+
+
 def database_boot_error(
     path: Path,
     exc: sqlite3.DatabaseError,
@@ -100,7 +106,9 @@ def database_boot_error(
     depending on where it surfaced. A missing required column raises its own
     repair error (it is not a ``sqlite3.DatabaseError``) and keeps that
     message. A transient lock or I/O error is *not* a damaged file: telling
-    the operator to remove it would destroy a healthy database. Only a
+    the operator to remove it would destroy a healthy database, and a
+    read-only database (including a hot journal the read-only probe cannot
+    roll back) names the mount/permissions instead. Only a
     malformed/not-a-database error (or an unknown code) gets the restore/remove
     message.
     """
@@ -110,6 +118,11 @@ def database_boot_error(
         return RuntimeError(
             f"database {path} is in use: {exc}. Another process holds a lock "
             "on it; stop the other process and retry. Nothing was changed."
+        )
+    if is_readonly_recovery(exc):
+        return RuntimeError(
+            f"database {path} cannot be written: {exc}. Check the mount and "
+            "filesystem permissions; the file itself was not changed."
         )
     if primary in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
         return RuntimeError(

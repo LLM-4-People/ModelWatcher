@@ -178,7 +178,10 @@
     .header-main > div:last-child { grid-area: actions; align-self: center; }
     .header-meta { grid-area: meta; }
   }
-   .header-meta-sep { display: none; }
+   /* The separator is a 12 px mark beside 12 px text, not 16/24: its inherited
+      16 px font and 24 px line box set the flex line and made the meta row
+      taller than the two 16 px text spans it separates. */
+   .header-meta-sep { display: none; font-size: 12px; line-height: 1rem; }
    #schedule-info:not(:empty) + .header-meta-sep { display: inline; }
    .header-clock { flex: 0 0 auto; }
    .footer-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
@@ -1043,7 +1046,10 @@
     .notif-chip { padding: 6px 12px; font-size: 13px; }
     .tier-seg-opt { padding: 9px 12px; font-size: 12px; }
     .notif-empty-cta { padding: 8px 18px; font-size: 13px; }
-    #toast-container { top: auto; bottom: 16px; right: 16px; left: 16px; max-width: none; }
+    /* Clear the footer bar (25 px) and the home indicator: 32 px + insets.
+       The old fixed 16 px covered the MIT-license link by 43 px on a 34 px
+       inset device, and still overlapped its top 4 px with no inset. */
+    #toast-container { top: auto; bottom: calc(2rem + env(safe-area-inset-bottom, 0px)); right: 16px; left: 16px; max-width: none; }
     .toast { max-width: none; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -1216,7 +1222,10 @@
     cursor: pointer; transition: background .15s, border-color .15s;
   }
   .filter-chip:hover { background: var(--color-hover-bg); border-color: var(--color-chip-border-hover); }
-  .filter-chip-x { font-size: 14px; line-height: 1; color: var(--color-text-faint); }
+  /* The removal glyph is text, so it must clear AA on the chip surface. The
+     faint token was 3.98:1 on the dark chip (AA needs 4.5); chip-text is the
+     contrast-checked pair (4.71 dark / 5.18 light) and is aria-hidden. */
+  .filter-chip-x { font-size: 14px; line-height: 1; color: var(--color-chip-text); }
   .filter-chip:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 1px; }
   @media (max-width: 639px) {
     .filter-bar { padding: 8px; }
@@ -1257,7 +1266,7 @@
   <div class="float-bar-inner header-bar">
     <div class="header-main">
       <div class="flex items-center gap-3">
-        <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" id="repo-link" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" srcset="__STATIC_PREFIX__/icon-48.png 1x, __STATIC_PREFIX__/icon-192.png 2x" alt="" class="app-logo w-8 h-8 shrink-0" width="32" height="32"></a>
+        <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" id="repo-link" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" srcset="__STATIC_PREFIX__/icon-48.png 1x, __STATIC_PREFIX__/icon-96.png 2x" alt="" class="app-logo w-8 h-8 shrink-0" width="32" height="32"></a>
         <a href="/" class="no-underline header-home-link"><h1 class="text-lg font-semibold tracking-tight">__APP_NAME__</h1></a>
         <span id="ws-status" class="ml-2 inline-block w-2.5 h-2.5 rounded-full bg-warn-400" role="status" data-tip="ws_connecting" tabindex="0" aria-label="Connecting"><span id="ws-status-text" class="visually-hidden">Connecting</span></span>
       </div>

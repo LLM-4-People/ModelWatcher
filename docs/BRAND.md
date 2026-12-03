@@ -21,8 +21,10 @@ A neon **eye** whose iris is a **radar dial**, drawn in cyan and aqua on deep na
 The mark contains **no text and no letterform**. Its geometry is an eye 1.82 times
 as wide as it is tall, a circular dial about 60% of the eye's height, four filled
 nodes at the ring's cardinal points, a three-line tick wedge, and a dark pupil.
-The 32 px and 48 px variants are a simplified drawing (outer eye, iris ring,
-pupil) without the dial, because the ticks turn to noise below 96 px.
+The 32 px, 48 px, and 96 px variants are a simplified drawing (outer eye, iris
+ring, pupil) without the dial, because the ticks turn to noise at header and
+favicon sizes. The 96 px source is the retina (2x) header image for the 48 px
+1x asset; it never serves the full dial.
 
 ## Files
 
@@ -30,6 +32,7 @@ pupil) without the dial, because the ticks turn to noise below 96 px.
 |---|---|---|---|
 | `frontend/icon-32.png` | 32×32 | Favicon | Simplified drawing |
 | `frontend/icon-48.png` | 48×48 | Header logo (rendered at 32) | Simplified drawing |
+| `frontend/icon-96.png` | 96×96 | Header logo 2x source (rendered at 32 CSS px on retina) | Simplified drawing |
 | `frontend/icon-192.png` | 192×192 | PWA icon, push notification icon | Master, tiled |
 | `frontend/apple-touch-icon-180.png` | 180×180 | iOS home-screen icon (opaque; iOS paints transparency black) | Maskable tile, downscaled |
 | `frontend/icon-512.png` | 512×512 | PWA install icon | Master, tiled |
@@ -142,5 +145,5 @@ files silently outside the composer, and no hand-edited PNG ships.
 - Do not add a drop shadow, bevel, outline, or text lockup. The header already
   pairs the mark with the app name in Inter.
 - Do not recolor it. Cyan/aqua is the measurement voice of the product.
-- Minimum size is 16 px; below 96 px use the simplified 32/48 drawing, never the
-  full dial.
+- Minimum size is 16 px; at 96 px and below use the simplified 32/48/96 drawing,
+  never the full dial. The full dial is the 192/512 px app and install mark.

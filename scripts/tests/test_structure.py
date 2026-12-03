@@ -39,22 +39,22 @@ FUNCTION_CAP = 80
 # Current file violations: relative_path -> measured lines. Generated from the
 # tree; each entry must stay above its cap or be removed.
 FILE_ALLOWLIST: dict[str, int] = {
-    "backend/cold_db.py": 953,
-    "backend/coldstore.py": 1009,
-    "backend/config.py": 1345,
+    "backend/cold_db.py": 968,
+    "backend/coldstore.py": 1086,
+    "backend/config.py": 1418,
     "backend/config_validation.py": 2117,
-    "backend/db.py": 5125,
-    "backend/main.py": 1112,
-    "backend/migrations.py": 997,
+    "backend/db.py": 5243,
+    "backend/main.py": 1113,
+    "backend/migrations.py": 999,
     "backend/model_info.py": 2328,
-    "backend/routes.py": 1124,
-    "backend/scheduler.py": 1902,
-    "backend/state.py": 1191,
+    "backend/routes.py": 1168,
+    "backend/scheduler.py": 1916,
+    "backend/state.py": 1211,
     "backend/stats.py": 2787,
-    "backend/streaming.py": 2058,
-    "frontend/js/dom.js": 1264,
-    "frontend/js/filter.js": 1036,
-    "frontend/js/notifications.js": 1390,
+    "backend/streaming.py": 2081,
+    "frontend/js/dom.js": 1285,
+    "frontend/js/filter.js": 1063,
+    "frontend/js/notifications.js": 1467,
     "scripts/tests/test_api_errors.py": 747,
     "scripts/tests/test_chart_pipeline.py": 1618,
     "scripts/tests/test_coldstore_fold.py": 863,
@@ -62,17 +62,17 @@ FILE_ALLOWLIST: dict[str, int] = {
     "scripts/tests/test_coldstore_readers.py": 702,
     "scripts/tests/test_config_reload_safety.py": 1750,
     "scripts/tests/test_config_validation.py": 1984,
-    "scripts/tests/test_contract_gates.py": 1558,
+    "scripts/tests/test_contract_gates.py": 1561,
     "scripts/tests/test_db_integrity.py": 3301,
     "scripts/tests/test_deploy_install.py": 1490,
     "scripts/tests/test_deploy_update.py": 1993,
-    "scripts/tests/test_design_tokens.py": 2322,
+    "scripts/tests/test_design_tokens.py": 2344,
     "scripts/tests/test_docs_config_contract.py": 866,
     "scripts/tests/test_docs_contract.py": 805,
     "scripts/tests/test_frontend_api_contract.py": 1131,
-    "scripts/tests/test_frontend_layout_contract.py": 928,
-    "scripts/tests/test_frontend_runtime.py": 5253,
-    "scripts/tests/test_frontend_ui_contract.py": 6041,
+    "scripts/tests/test_frontend_layout_contract.py": 965,
+    "scripts/tests/test_frontend_runtime.py": 5519,
+    "scripts/tests/test_frontend_ui_contract.py": 6326,
     "scripts/tests/test_http_contract.py": 832,
     "scripts/tests/test_lifecycle.py": 1283,
     "scripts/tests/test_measurement_parity.py": 1191,
@@ -91,7 +91,6 @@ FUNCTION_ALLOWLIST: dict[tuple[str, str], int] = {
     ("backend/audit.py", "_parse_synbad_output"): 118,
     ("backend/audit.py", "_run_synbad_suite"): 87,
     ("backend/config.py", "_reset_epoch_directive_spans"): 136,
-    ("backend/config.py", "config_watcher"): 99,
     ("backend/config.py", "reload_config"): 405,
     ("backend/config_validation.py", "_validate_cold_storage_section"): 83,
     ("backend/db.py", "query_bucketed_history"): 115,
@@ -104,7 +103,7 @@ FUNCTION_ALLOWLIST: dict[tuple[str, str], int] = {
     ("backend/notifications.py", "_check_metric_degradation"): 87,
     ("backend/probe.py", "run_probe_test"): 137,
     ("backend/push_service.py", "_send_push_sync"): 83,
-    ("backend/routes.py", "get_metrics"): 117,
+    ("backend/routes.py", "get_metrics"): 130,
     ("backend/routes.py", "index"): 100,
     ("backend/scheduler.py", "_broadcast_result"): 87,
     ("backend/scheduler.py", "_dispatch_due"): 101,
@@ -117,7 +116,7 @@ FUNCTION_ALLOWLIST: dict[tuple[str, str], int] = {
     ("backend/stats.py", "compute_provider_summaries"): 89,
     ("backend/stats.py", "compute_trends"): 126,
     ("backend/streaming.py", "_build_stream_request"): 85,
-    ("backend/streaming.py", "_compute_itl_statistics"): 210,
+    ("backend/streaming.py", "_compute_itl_statistics"): 213,
     ("backend/streaming.py", "aiter_sse_events"): 172,
     ("backend/streaming.py", "compute_stream_metrics"): 186,
     ("backend/streaming.py", "stream_test"): 264,
@@ -133,6 +132,57 @@ def _production_paths(root: Path = ROOT) -> list[Path]:
         if "tests" not in p.relative_to(root).parts
     ]
     return sorted(set(paths))
+
+
+def _backend_subpackages(root: Path = ROOT) -> list[Path]:
+    """Directories under ``backend/`` that hold Python modules.
+
+    The package is deliberately flat. Three gates glob ``backend/*.py`` and
+    would silently stop covering a subpackage: this module's size ratchet
+    (``_production_paths``), the import graph gate
+    (``scripts/util/_check_imports.py``), and the documented module count
+    (``test_docs_contract.py``). A subdirectory with no Python is fine.
+    """
+    base = root / "backend"
+    if not base.is_dir():
+        return []
+    return [
+        child
+        for child in sorted(base.iterdir())
+        if child.is_dir()
+        and child.name != "__pycache__"
+        and any(child.rglob("*.py"))
+    ]
+
+
+def test_backend_stays_a_flat_package():
+    """A backend subpackage escapes the ratchet, the import gate, and the count."""
+    offenders = [path.relative_to(ROOT).as_posix() for path in _backend_subpackages()]
+    assert not offenders, (
+        "backend/ must stay a flat package: the size ratchet "
+        "(test_structure._production_paths), the import graph gate "
+        "(scripts/util/_check_imports.py), and the documented module count "
+        "(test_docs_contract.py) all glob backend/*.py, so a subpackage "
+        f"holding Python modules escapes all three. Move them to backend/*.py: {offenders}"
+    )
+
+
+def test_flat_backend_gate_catches_a_fabricated_subpackage(tmp_path):
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "flat.py").write_text("X = 1\n", encoding="utf-8")
+    assets = backend / "assets"
+    assets.mkdir()
+    (assets / "notes.txt").write_text("not python\n", encoding="utf-8")
+    assert _backend_subpackages(tmp_path) == []
+
+    subpackage = backend / "subpkg"
+    subpackage.mkdir()
+    (subpackage / "__init__.py").write_text("", encoding="utf-8")
+    (subpackage / "escaped.py").write_text("X = 1\n", encoding="utf-8")
+    assert [
+        path.relative_to(tmp_path).as_posix() for path in _backend_subpackages(tmp_path)
+    ] == ["backend/subpkg"]
 
 
 def _test_paths(root: Path = ROOT) -> list[Path]:

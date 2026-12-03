@@ -604,7 +604,7 @@ function _switchPanelView(view) {
       logDebug(logTag('Push', '→', 'PanelCheck', `pushInitPromise=${typeof window._pushInitPromise}`));
       (async () => {
         try {
-          await window._pushInitPromise;
+          await ensurePushInit();
           logDebug(logTag('Push', '←', 'PanelCheck', `initDone pushSub=${!!window._pushSub} isPushActive=${typeof window._isPushActive}`));
           if (window._isPushActive) await window._isPushActive();
           syncNotifSettingsUI();
@@ -944,7 +944,15 @@ async function _handleToggleClick(opt, el) {
   _setToggle(el.id, newVal);
 
   try {
-    if (isSlow) { await window._pushInitPromise; await window._disablePush?.(); }
+    if (isSlow) {
+      await ensurePushInit();
+      // A failed init resolves (so the switch stays usable) but may never have
+      // installed `_disablePush`. A subscription created by an earlier page
+      // load would otherwise keep delivering while the UI says off: tear it
+      // down directly, by endpoint, without depending on init.
+      if (window._disablePush) await window._disablePush();
+      else await _teardownPushWithoutInit();
+    }
     if (isMaster && newVal && opt.onFirstEnable && !localStorage.getItem(LS.NOTIF_ENABLED_ONCE)) {
       for (const k of opt.onFirstEnable) state._notifSettings[k] = true;
       localStorage.setItem(LS.NOTIF_ENABLED_ONCE, '1');
@@ -957,7 +965,7 @@ async function _handleToggleClick(opt, el) {
       refreshNotifHistory();
       if (_notifPermission() !== 'denied' && !window._pushSub && !localStorage.getItem(LS.PUSH_OPT_OUT)) {
         logInfo(logTag('Push', '→', 'AutoEnable', 'master toggle on - requesting push permission'));
-        window._pushInitPromise.then(() => window._requestPushPermission?.()).then(() => syncNotifSettingsUI()).catch(e => logError(logTag('Push', '←', 'Error', 'PermissionRequest'), e));
+        ensurePushInit().then(() => window._requestPushPermission?.()).then(() => syncNotifSettingsUI()).catch(e => logError(logTag('Push', '←', 'Error', 'PermissionRequest'), e));
       } else {
         logDebug(logTag('Push', '→', 'AutoEnable', `skipped - perm=${_notifPermission()} hasSub=${!!window._pushSub} optOut=${localStorage.getItem(LS.PUSH_OPT_OUT) === '1'}`));
       }
@@ -973,6 +981,12 @@ async function _handleToggleClick(opt, el) {
     }
     _setToggle(el.id, !newVal);
     logError(logTag('Notif', '←', 'Error', 'Toggle'), e);
+    // The switch and the in-memory state are rolled back above, but the
+    // attempted value was already written by `_saveNotifSettings()` (and sent to
+    // the server). Persist the rollback through the same owner, or storage keeps
+    // claiming `enabled:true` while the switch reads off. A second failure is a
+    // real storage error and must reach the console instead of being swallowed.
+    try { _saveNotifSettings(); } catch (saveErr) { logError(logTag('Notif', '←', 'Error', 'ToggleSave'), saveErr); }
   } finally {
     el.classList.remove('loading');
     el.removeAttribute('aria-busy');
@@ -1108,7 +1122,7 @@ export function initNotifSystem() {
       pushToggle.setAttribute('aria-busy', 'true');
       _setToggle('toggle-push', wantActive);
       try {
-        await window._pushInitPromise;
+        await ensurePushInit();
         if (wasActive) {
           await window._disablePush?.();
         } else if (_notifPermission() === 'denied') {
@@ -1167,6 +1181,69 @@ export function initNotifSystem() {
 }
 
 // --- Push init ---
+
+// One owner for the push-init promise. `init()` used to assign
+// `window._pushInitPromise` inside `requestIdleCallback`, so during the whole
+// startup fetch window (and under rIC starvation) the raw global was undefined:
+// the master toggle threw at `.then` AFTER saving prefs, and the panel's status
+// check awaited `undefined`. Every caller starts or adopts the same promise here.
+export function ensurePushInit() {
+  if (!window._pushInitPromise) {
+    logDebug(logTag('Push', '→', 'Init', 'start'));
+    // A failed registration must not brick the master switch: every caller
+    // awaits this promise, and a permanently rejected one would roll back each
+    // attempt to turn notifications OFF. The failure is logged once here; the
+    // browser simply keeps working without push.
+    window._pushInitPromise = initPush().catch(e => {
+      logError(logTag('Push', '←', 'Error', 'Init'), e);
+    });
+  }
+  return window._pushInitPromise;
+}
+
+async function _teardownPushWithoutInit() {
+  // Init ended without installing `_disablePush` (a failed registration or a
+  // corrupt cached VAPID key). Look the subscription up through the existing
+  // service-worker registration, unsubscribe it, and delete the server row by
+  // endpoint - the endpoint is the bearer secret for this delete. Opting out
+  // also keeps the next auto-enable from recreating it.
+  logInfo(logTag('Push', '\u2192', 'Disable', 'init-unavailable fallback'));
+  localStorage.setItem(LS.PUSH_OPT_OUT, '1');
+  let sub = null;
+  try {
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      for (const reg of regs) {
+        const found = await reg.pushManager.getSubscription();
+        if (found) { sub = found; break; }
+      }
+    }
+  } catch (e) {
+    logError(logTag('Push', '\u2190', 'Error', 'TeardownLookup'), e);
+  }
+  const endpoint = sub?.endpoint || window._pushSub?.endpoint || null;
+  if (sub) {
+    try { await sub.unsubscribe(); } catch (e) {
+      logError(logTag('Push', '\u2190', 'Error', 'TeardownUnsubscribe'), e);
+    }
+  }
+  if (endpoint) {
+    try {
+      const res = await api('/api/push/subscribe', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint }),
+      });
+      if (res?.ok) logInfo(logTag('Push', '\u2190', 'Unsubscribe', 'endpoint'));
+      else logWarn(logTag('Push', '\u2190', 'Warn', 'UnsubscribeFailed'));
+    } catch (e) {
+      logError(logTag('Push', '\u2190', 'Error', 'TeardownDelete'), e);
+    }
+  }
+  window._pushSub = null;
+  state._notifyLocal = false;
+  syncNotifSettingsUI();
+}
 
 export async function initPush() {
   const btn = document.getElementById('notify-btn');

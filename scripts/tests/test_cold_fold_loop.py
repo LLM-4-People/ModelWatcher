@@ -1,9 +1,10 @@
 """The cold fold loop's four untested rules, driven directly.
 
-``cold_fold_loop`` owns: one pass on the db write executor, exit before/after a
-pass once shutdown starts, ``cleanup_interval`` for a refused or ordinary pass,
-and the 0.5 s backlog delay for a full batch. Nothing asserted any of them; the
-startup smoke test only executed task creation.
+``cold_fold_loop`` owns: one selection pass on the default executor followed by
+one fold pass on the db write executor, exit before/after a pass once shutdown
+starts, ``cleanup_interval`` for a refused or ordinary pass, and the 0.5 s
+backlog delay for a full batch. Nothing asserted any of them; the startup smoke
+test only executed task creation.
 
 There is no ``_fold_refused`` accessor in this tree, so the refused-pass case
 drives the loop's documented refusal shape (a non-dict result) instead of
@@ -62,20 +63,25 @@ def test_one_pass_folds_a_due_period_then_exits_on_shutdown(foldable, monkeypatc
     assert delays == [st.c.cleanup_interval]
 
 
+def _selects_once(calls):
+    def selection(now=None):
+        calls.append(now)
+        return {"enabled": True, "groups": [], "now": 0.0}
+    return selection
+
+
 def test_a_refused_pass_waits_for_the_cleanup_interval(foldable, monkeypatch):
-    """A non-dict result is a refusal; retrying at cleanup cadence is not a spin."""
+    """A non-dict fold result is a refusal; cleanup cadence is not a spin."""
     delays = []
     calls = []
 
-    def refused(now=None):
-        calls.append(now)
-        return None
+    monkeypatch.setattr(db, "select_cold_fold_groups", _selects_once(calls))
+    monkeypatch.setattr(db, "fold_cold_groups", lambda _selection: None)
 
     async def stop():
         st._shutting_down = True
 
     sleep = _recording_sleep(delays, stop=stop)
-    monkeypatch.setattr(db, "fold_cold_once", refused)
     monkeypatch.setattr(db.asyncio, "sleep", sleep)
     try:
         asyncio.run(db.cold_fold_loop())
@@ -90,15 +96,17 @@ def test_a_refused_pass_waits_for_the_cleanup_interval(foldable, monkeypatch):
 def test_a_full_batch_uses_the_short_backlog_delay(foldable, monkeypatch):
     delays = []
 
-    def full(now=None):
-        return {"enabled": True, "chunks": st.c.cold_fold_batch_chunks,
-                "rows": 1, "merged": 0}
+    monkeypatch.setattr(db, "select_cold_fold_groups", _selects_once([]))
+    monkeypatch.setattr(
+        db, "fold_cold_groups",
+        lambda _selection: {"enabled": True,
+                            "chunks": st.c.cold_fold_batch_chunks,
+                            "rows": 1, "merged": 0})
 
     async def stop():
         st._shutting_down = True
 
     sleep = _recording_sleep(delays, stop=stop)
-    monkeypatch.setattr(db, "fold_cold_once", full)
     monkeypatch.setattr(db.asyncio, "sleep", sleep)
     try:
         asyncio.run(db.cold_fold_loop())
@@ -131,11 +139,10 @@ def test_a_cancelled_pass_exits_without_an_unhandled_exception(foldable, monkeyp
 def test_shutdown_before_the_first_pass_never_runs_one(foldable, monkeypatch):
     calls = []
 
-    def counted(now=None):
-        calls.append(now)
-        return {"enabled": True, "chunks": 0, "rows": 0, "merged": 0}
-
-    monkeypatch.setattr(db, "fold_cold_once", counted)
+    monkeypatch.setattr(db, "select_cold_fold_groups", _selects_once(calls))
+    monkeypatch.setattr(
+        db, "fold_cold_groups",
+        lambda _selection: calls.append("fold") or {"enabled": True})
     st._shutting_down = True
     try:
         asyncio.run(db.cold_fold_loop())

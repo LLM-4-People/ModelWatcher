@@ -129,7 +129,6 @@
   --color-chart-tooltip-title: #0f172a;
   --color-chart-tooltip-item: #55606f;
   --color-chart-tooltip-info: #5b6676;
-  --color-chart-zone-label: rgba(100, 116, 139, .5);
   /* Opaque marker for the dashed tier-threshold line and its 10px label. The
      translucent `--chart-zone-base-*` alphas stay for zone fills only: a text
      label must clear 4.5:1 and a 1px line 3:1 against the raised chart band. */
@@ -292,7 +291,6 @@
   --color-chart-tooltip-title: #e2e8f0;
   --color-chart-tooltip-item: #94a3b8;
   --color-chart-tooltip-info: #94a3b8;
-  --color-chart-zone-label: rgba(148, 163, 184, .5);
   --color-chart-threshold: #b6c2d1;
 
   /* Chart CC line colours */

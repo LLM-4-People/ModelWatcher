@@ -313,6 +313,7 @@ export const probeBackend = async () => globalThis.__live === true;
 export const probeLiveness = async () => globalThis.__live === true;
 export const trackFail = () => {};
 export const requestedMetricsScope = () => 'full';
+export function setBackendUIHook() {}
 """,
     "dom.mjs": """
 export const refreshModelList = async () => null;
@@ -394,4 +395,158 @@ await ticks(); await ticks();
 assert.deepEqual(ws.closed, { code: 4000, reason: 'stale' },
   'an unreachable process did not trigger the stale reconnect');
 console.log('foreground liveness ok');
+""")
+
+
+# ── The dot follows the backend fact back to a live socket ──────────────────
+# Regression: `api.js::_updateBackendUI` painted the red dot only while the
+# backend was down, and `recoverBackend()` cleared the flag before calling it.
+# There was no restoring branch, so after an API-only outage recovered the dot
+# stayed `Offline`/red (`data-tip=ws_down`) beside a socket that was delivering.
+# The socket vocabulary belongs to ws.js, so api.js reports the transition and
+# ws.js paints it; api.js must never import ws.js.
+
+_API_WS_STUBS = {
+    "state.mjs": """
+export const state = {
+  ws: null, _wsConnected: false, _wsRestarting: false, _lastWsMsg: 0,
+  _backendDown: false, _apiFailStreak: 0, _deployVersion: null,
+  charts: {}, metrics: {},
+  models: [], _modelMap: {}, providerOrder: [], providerSummaries: {},
+  fetchedProviders: new Set(), _providerDataAt: {},
+};
+export const _etags = {};
+export const setMetrics = () => {};
+export const adjustCount = () => {};
+export const applyConfig = () => {};
+export const carryFullAuditResult = (prev, next) => next ?? prev;
+export const applyArchivedProjection = () => [];
+export const reconcileArchivedSummaries = () => [];
+export const noteServerEvent = () => true;
+""",
+    "dom.mjs": """
+export const refreshModelList = async () => null;
+export const renderSchedule = () => {};
+export const buildProviderSections = () => {};
+export const modelKeys = () => new Set();
+export const mergeModelInfo = () => {};
+""",
+    "help.mjs": "export const renderHelpLegends = () => {};\n",
+    "notifications.mjs": """
+export const handleNotification = () => {};
+export const refreshNotifHistory = () => {};
+export const syncNotifSettingsUI = () => {};
+""",
+    "prefs.mjs": "export const syncWSPrefs = () => {};\n",
+    "frame.mjs": "export const scheduleUI = () => {};\n",
+    "chart.mjs": "export const clearModelChartCache = () => {};\nexport const getCardView = () => 'speed';\n",
+    "filter.mjs": "export const refreshScoreRanges = () => {};\nexport const invalidateFilterCache = () => {};\n",
+    "cache.mjs": "export const cacheSet = () => {};\n",
+}
+
+
+def _write_api_ws_harness(tmp_path):
+    """The real api.js and ws.js sharing one state/utils pair."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _API_WS_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    (stubs / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    api = _read("api.js")
+    api = api.replace("'./state.js'", "'./stubs/state.mjs'")
+    api = api.replace("'./utils.js'", "'./stubs/utils.mjs'")
+    (tmp_path / "api.mjs").write_text(api, encoding="utf-8")
+    ws = _read("ws.js")
+    ws = ws.replace("'./api.js'", "'./api.mjs'")
+    for target in ("state", "utils", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+        ws = ws.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "ws.mjs").write_text(ws, encoding="utf-8")
+
+
+def test_api_recovery_restores_a_live_socket_dot(tmp_path):
+    """API-only outage with a live socket: the dot must go back to Connected."""
+    _write_api_ws_harness(tmp_path)
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+
+const makeEl = () => {
+  const attrs = {};
+  let text = '';
+  return {
+    className: '', attrs,
+    get textContent() { return text; },
+    set textContent(v) { text = String(v); },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+  };
+};
+const dot = makeEl();
+const dotText = makeEl();
+globalThis.__dot = dot;
+globalThis.__dotText = dotText;
+const listeners = {};
+globalThis.document = {
+  documentElement: { classList: { add() {}, remove() {} }, style: { setProperty() {} } },
+  addEventListener: (type, handler) => { (listeners[type] ||= []).push(handler); },
+  removeEventListener() {},
+  getElementById: (id) => (id === 'ws-status' ? dot
+    : id === 'ws-status-text' ? dotText : null),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+globalThis.window = {
+  __STATIC_PREFIX__: '', __APP_NAME__: 'test', __LOG_LEVEL__: 3,
+  innerWidth: 1280, addEventListener() {}, removeEventListener() {},
+};
+globalThis.location = { protocol: 'https:', host: 'stats.example' };
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+globalThis.setInterval = () => 0;
+globalThis.clearInterval = () => {};
+const sockets = [];
+globalThis.WebSocket = class {
+  constructor(url) { this.url = url; this.closed = null; sockets.push(this); }
+  close(code, reason) { this.closed = { code, reason }; }
+};
+const ticks = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
+
+const A = await import('./api.mjs');
+assert.equal(typeof A.setBackendUIHook, 'function',
+  'api.js has no way to hand the backend fact to the socket-status owner');
+const S = await import('./stubs/state.mjs');
+const W = await import('./ws.mjs');
+
+W.connectWS();
+sockets[0].onopen({});
+assert.equal(dot.getAttribute('data-tip'), 'ws_connected', 'the live dot did not start connected');
+assert.equal(dotText.textContent, 'Connected');
+assert.match(dot.className, /bg-success-400/);
+
+// An API-only outage: the socket is alive, the data path failed three times.
+A.trackFail(); A.trackFail(); A.trackFail();
+assert.equal(S.state._backendDown, true);
+assert.equal(dot.getAttribute('data-tip'), 'ws_down', 'the outage did not paint the down dot');
+assert.equal(dotText.textContent, 'Offline');
+assert.match(dot.className, /bg-danger-400/);
+
+// Recovery: ws.js re-renders the live socket from the socket fact, not the API
+// flag. Pre-fix no restoring branch existed and the dot stayed Offline.
+A.recoverBackend();
+assert.equal(S.state._backendDown, false);
+assert.equal(dot.getAttribute('data-tip'), 'ws_connected',
+  'the recovered dot still says the server is down: ' + dot.getAttribute('data-tip'));
+assert.equal(dotText.textContent, 'Connected', 'the live region kept the outage word');
+assert.match(dot.className, /bg-success-400/, 'the recovered dot kept the danger colour');
+
+// No socket: the same API recovery renders the reconnect state, never a lie.
+sockets[0].onclose({ code: 1006 });
+assert.equal(dot.getAttribute('data-tip'), 'ws_disconnected');
+S.state._backendDown = true;
+S.state._apiFailStreak = 3;
+A.setBackendUIHook && A.recoverBackend();
+assert.equal(dot.getAttribute('data-tip'), 'ws_connecting',
+  'with no socket the recovery painted a connected dot');
+console.log('backend recovery dot ok');
 """)

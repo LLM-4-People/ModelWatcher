@@ -17,6 +17,7 @@ from backend import http_cache
 from backend.db import (
     CURSOR_BEFORE_ID_ERROR,
     CURSOR_TIME_SORT_ERROR,
+    history_sort_is_wide,
     sort_keys,
 )
 from backend.http_utils import (
@@ -49,6 +50,13 @@ _client_error_times: dict[str, list[float]] = {}
 # both spend the one per-IP lookup budget owned by http_utils.
 _metrics_rebuild_lock = asyncio.Lock()
 _model_info_rebuild_lock = asyncio.Lock()
+# The process-wide admission gate for page-less whole-window reads. One modal
+# chart or non-timeline history page can hold the full state.MAX_WINDOW_ROWS
+# budget (~71 MB measured), so the row ceiling alone does not bound memory.
+# Card charts and timeline history pages carry a page budget and never take a
+# slot. A fixed process constant, not a config key (state.WINDOW_READ_* owns
+# the values and the busy wording).
+_window_reads = asyncio.Semaphore(st.WINDOW_READ_CONCURRENCY)
 _config_cache: dict = {"body": None, "expires": 0.0}  # body = (raw, etag), one pair
 _CONFIG_TTL_SECONDS = 10.0
 
@@ -549,6 +557,29 @@ def _model_result_response(result):
     return JSONResponse(status_code=status, content=body)
 
 
+async def _run_window_read(builder, *args):
+    """Run one page-less whole-window builder under the shared admission gate.
+
+    The slot is held across the ``asyncio.to_thread`` build **and** the
+    ``_model_result_response`` serialization, so one admitted response's memory
+    is still live while the next request is admitted. A waiter that cannot get
+    a slot within ``state.WINDOW_READ_WAIT_SECONDS`` answers the shared 503;
+    ``asyncio.Semaphore.acquire`` compensates its own grant/cancel race, so a
+    cancelled waiter takes no permit, and the ``finally`` releases the slot on
+    every other exit (including a builder exception or a cancellation while the
+    build is in flight).
+    """
+    try:
+        await asyncio.wait_for(_window_reads.acquire(), st.WINDOW_READ_WAIT_SECONDS)
+    except TimeoutError:
+        return error_response(st.WINDOW_READ_BUSY_ERROR, 503)
+    try:
+        result = await asyncio.to_thread(builder, *args)
+        return _model_result_response(result)
+    finally:
+        _window_reads.release()
+
+
 def _validate_model_key(model_key: str | None) -> JSONResponse | None:
     """Reject an explicitly empty model key; returns an error response or None.
 
@@ -783,9 +814,22 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
         if err:
             return err
         if type_ == "history":
-            result = await asyncio.to_thread(build_history_response, model, before, limit, test_type, since, until, sort, before_id)
-            return _model_result_response(result)
-        result = await asyncio.to_thread(build_chart_response, model, since, buckets, type_, test_type, view, until)
+            builder = build_history_response
+            builder_args = (model, before, limit, test_type, since, until, sort,
+                            before_id)
+            # A non-timeline sort has no cursor and therefore no direction-aware
+            # page budget: it reads (and may hold) the whole window. Timeline
+            # pages keep that budget and take no slot.
+            wide = history_sort_is_wide(sort)
+        else:
+            builder = build_chart_response
+            builder_args = (model, since, buckets, type_, test_type, view, until)
+            # Every modal build is page-less and carries the whole-window row
+            # budget; a card chart is a small bucketed aggregate.
+            wide = type_ == "modal"
+        if wide:
+            return await _run_window_read(builder, *builder_args)
+        result = await asyncio.to_thread(builder, *builder_args)
         return _model_result_response(result)
     # Collection mode: the same validator owns the collection-only rules.
     err = _validate_metrics_query(type_, test_type, view, since, until, sort,

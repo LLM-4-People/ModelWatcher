@@ -2,7 +2,7 @@
 // through here: 304 responses return null (callers must handle), consecutive
 // failures trip `_backendDown` to short-circuit further calls.
 import { state, _etags } from './state.js';
-import { logError, logDebug, logWarn, logInfo, logTag, setWSStatusText } from './utils.js';
+import { logError, logDebug, logWarn, logInfo, logTag } from './utils.js';
 
 const _FAIL_THRESHOLD = 3;
 
@@ -10,6 +10,18 @@ const _FAIL_THRESHOLD = 3;
 // changes on the transition: a status region that is display:none at load and
 // becomes visible with the message is not reliably announced.
 const _DOWN_BANNER_TEXT = 'Server unreachable - retrying automatically';
+
+// The backend-down fact lives here, but the socket-status vocabulary belongs to
+// ws.js. A registration hook keeps the dependency pointing ws -> api (never
+// api -> ws): api.js reports `{down}` on every transition and ws.js paints the
+// dot. Without it `recoverBackend()` cleared the flag before `_updateBackendUI`
+// ran and no restoring branch existed, so an API-only outage left a live socket
+// labelled Offline for the rest of the session.
+let _backendUIHook = null;
+
+export function setBackendUIHook(fn) {
+  _backendUIHook = fn;
+}
 
 function _updateBackendUI() {
   const banner = document.getElementById('backend-down-banner');
@@ -20,14 +32,7 @@ function _updateBackendUI() {
     if (banner.textContent !== text) banner.textContent = text;
   }
   if (live && live.textContent !== text) live.textContent = text;
-  if (state._backendDown) {
-    const dot = document.getElementById('ws-status');
-    if (dot) {
-      dot.className = 'ml-2 inline-block w-2.5 h-2.5 rounded-full bg-danger-400';
-      dot.setAttribute('data-tip', 'ws_down');
-      setWSStatusText(dot, 'down');
-    }
-  }
+  if (_backendUIHook) _backendUIHook({ down: state._backendDown });
 }
 
 export function recoverBackend() {

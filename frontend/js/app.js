@@ -9,7 +9,7 @@ import { initTooltips } from './tooltips.js';
 import { _resizeCharts, invalidateBucketCache, _fetchMetaClear } from './chart.js';
 import { renderSchedule, toggleProvider, toggleAllProviders, applyProvidersData, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo, setRegistryLoad } from './dom.js';
 import { openModal, closeModal } from './modal-loader.js';
-import { closeNotifPanel, initNotifSystem, initPush, setCloseHelpPanel, syncNotifSettingsUI } from './notifications.js';
+import { closeNotifPanel, initNotifSystem, ensurePushInit, setCloseHelpPanel, syncNotifSettingsUI } from './notifications.js';
 import { buildNotifPrefs } from './prefs.js';
 import { closeHelpPanel, initHelpPanel, isHelpPanelOpen, setCloseNotifPanel, renderHelpLegends } from './help.js';
 import { connectWS, updateWSStatus, refreshCardBuckets, syncRegistry } from './ws.js';
@@ -183,6 +183,13 @@ async function init() {
   initTheme();
   updateWSStatus('connecting');
   initNotifSystem();
+  // Help and the two close-panel cross-wirings are part of the interactive
+  // shell, not idle work: deferring them behind requestIdleCallback left
+  // #help-btn dead for the whole startup fetch window (and forever under rIC
+  // starvation). Only the network-heavy push registration is deferred.
+  initHelpPanel();
+  setCloseHelpPanel(closeHelpPanel);
+  setCloseNotifPanel(closeNotifPanel);
   connectWS();
 
   // Phase 1: render from cache (instant on revisit). `cacheGet` resolves a miss
@@ -310,15 +317,14 @@ async function init() {
       .catch(e => logError(logTag('App', '←', 'Error', 'VersionPoll'), e));
   }, 60000);
 
-  // Defer non-critical UI initialization until browser is idle
-  // initNotifSystem MUST run before connectWS (loads prefs before WS sync)
+  // Defer only the push registration (SW + VAPID + subscription): it needs the
+  // network and nothing on the page depends on it being wired first. The
+  // timeout argument bounds rIC starvation so the bell cannot stay in its
+  // "Checking…" state for the session.
   const _ric = window.requestIdleCallback || (cb => setTimeout(cb, 1));
   _ric(() => {
-    initHelpPanel();
-    setCloseHelpPanel(closeHelpPanel);
-    setCloseNotifPanel(closeNotifPanel);
-    window._pushInitPromise = initPush().catch(e => logError(logTag('Push', '←', 'Error', 'Init'), e));
-  });
+    ensurePushInit().catch(e => logError(logTag('Push', '←', 'Error', 'Init'), e));
+  }, { timeout: 2000 });
 
   setInterval(() => {
     // One retry tick, two independent preconditions with two owners.
@@ -340,7 +346,19 @@ async function init() {
       });
       return;
     }
-    // (b) `/api/providers` has not answered. Route-specific, so it has its own
+    // (b) `/api/config` never answered on the cold start (no IndexedDB cache).
+    // `applyConfig` is the only writer of `benchmarkInterval`, so a null value
+    // is the "config never landed" fact; without this the schedule stayed an
+    // em dash and the filter chips kept raw status keys for the whole session.
+    // On a real answer the whole card fleet is repainted so the new tier
+    // thresholds and labels land instead of waiting for the next result.
+    if (state.benchmarkInterval === null) {
+      api('/api/config').then(c => {
+        _applyCfg(c);
+        if (c) scheduleUI({ models: Object.keys(state.metrics), summary: true, providers: true });
+      }).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
+    }
+    // (c) `/api/providers` has not answered. Route-specific, so it has its own
     // load fact (`state.registryLoad`) and no liveness probe: /livez, the socket
     // and /api/metrics can all be healthy while this one route fails, and this
     // must never touch the banner, the socket or the backend-wide streak. A

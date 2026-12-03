@@ -215,6 +215,19 @@ CURSOR_BEFORE_ID_ERROR = "Pagination requires before with before_id"
 CURSOR_TIME_SORT_ERROR = "Pagination requires a time sort"
 
 
+def history_sort_is_wide(sort: str | None) -> bool:
+    """Whether a history sort is outside the timeline cursor order.
+
+    The two cursor orders (``_CURSOR_ORDERS``) page on ``(ts_epoch, id)`` and
+    carry a direction-aware decode budget. Any other sort has no cursor, so a
+    reader must apply the whole-window ceiling instead. This is the one
+    predicate for that split: route admission and the history builder both use
+    it rather than comparing ``parse_sort()`` against the order set themselves.
+    """
+    order = parse_sort(sort) if sort else _DEFAULT_SORT
+    return order not in _CURSOR_ORDERS
+
+
 def cursor_sort_error(sort: str | None, before: float | None,
                       before_id: int | None) -> str | None:
     """Return why a history cursor cannot be applied, or None when it can.
@@ -228,8 +241,7 @@ def cursor_sort_error(sort: str | None, before: float | None,
         return None
     if before_id is not None and before is None:
         return CURSOR_BEFORE_ID_ERROR
-    order = parse_sort(sort) if sort else _DEFAULT_SORT
-    if order not in _CURSOR_ORDERS:
+    if history_sort_is_wide(sort):
         return CURSOR_TIME_SORT_ERROR
     return None
 
@@ -605,6 +617,13 @@ def ensure_type_index(conn: sqlite3.Connection) -> bool:
 
 _write_conn: sqlite3.Connection | None = None
 _write_lock = threading.RLock()
+# One lock owner for "the stored cold chunks and the live folding cap agree".
+# The fold takes it *before* ``_write_lock`` for each group, and a hot reload
+# takes it around its store read + apply, so a chunk cannot commit between the
+# two. The fixed order is cap -> write: nothing may take ``_write_lock`` and
+# then wait for this lock, or the two would deadlock. A plain Lock (not RLock)
+# because neither holder re-enters it.
+cold_cap_lock = threading.Lock()
 # Durable writes run on this db-owned single thread, never the loop's default
 # executor. Chart/history builders and metadata fetches share the default
 # executor; a read burst there queued a 100-row commit behind 15-20 s of work.
@@ -1081,11 +1100,27 @@ def _refuse_future_schema(path: Path) -> None:
         uri = f"{path.resolve().as_uri()}?mode=ro"
     except ValueError:  # pragma: no cover - non-absolute or malformed path
         uri = f"file:{path}?mode=ro"
-    probe = _connect(uri, uri=True)
+    probe = None
     try:
+        probe = _connect(uri, uri=True)
         migrations.refuse_future_schema(probe)
+    except sqlite3.DatabaseError as e:
+        if storage.is_readonly_recovery(e):
+            # This probe is read-only by construction, so the whole
+            # SQLITE_READONLY family lands here: a hot rollback journal needs a
+            # write-capable open to recover, and a read-only file or mount
+            # cannot be probed either. The write-capable open in init() asks
+            # the ledger rule again before converge_layout can rewrite the
+            # file; this probe cannot, and its own failure is classified by
+            # storage.database_boot_error().
+            log.info(
+                "Future-schema probe skipped for %s: a read-only open cannot "
+                "recover a pending journal or write a read-only database (%s)",
+                path, e)
+            return
+        raise
     finally:
-        probe.close()
+        _close_quietly(probe)
 
 
 def _shutdown_write_executor():
@@ -1118,6 +1153,27 @@ def _begin_generation(path: Path):
     # writer. A dedicated thread keeps a chart/history burst on the loop's
     # default executor from queueing ahead of a commit (measured 15-20 s).
     _write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mw-db-write")
+
+
+def _connect_for_layout(path: Path):
+    """Open the boot connection after refusing a future schema.
+
+    The read-only probe cannot recover a pending rollback journal (and cannot
+    read a read-only file or mount), so the ledger rule is asked again on the
+    write-capable connection: that open recovers the journal before
+    ``converge_layout``'s VACUUM can rewrite a database this build must refuse.
+    A failed refusal closes the setup connection instead of leaking it.
+    """
+    from backend import migrations
+
+    _refuse_future_schema(path)
+    conn = _connect(str(path))
+    try:
+        migrations.refuse_future_schema(conn)
+    except BaseException:
+        _close_quietly(conn)
+        raise
+    return conn
 
 
 def init(db_path: Path | None = None):
@@ -1167,8 +1223,7 @@ def init(db_path: Path | None = None):
                 # The ledger's future-schema rule runs before any layout
                 # convergence: refusing after the VACUUM would leave the newer
                 # file physically rewritten by the older build.
-                _refuse_future_schema(path)
-                tmp = _connect(str(path))
+                tmp = _connect_for_layout(path)
                 current_ps, auto_vacuum = storage.converge_layout(tmp)
                 _apply_pragmas(tmp)
                 _bootstrap_schema(tmp, migrations)
@@ -1299,6 +1354,12 @@ def _read_conn(*, register: bool = False) -> sqlite3.Connection:
     with _read_pool_lock:
         while _recycling:
             _read_idle.wait()
+        # The entry check can pass just before close() sets the flag and then
+        # wait here for the pool lock. Re-check after the wait: close() drains
+        # the pool, and a later _connect would recreate a 0-byte database at a
+        # path that was moved or removed during shutdown.
+        if _closed:
+            raise sqlite3.ProgrammingError("database is closed")
         while _read_pool:
             conn = _read_pool.pop()
             try:
@@ -1315,6 +1376,8 @@ def _read_conn(*, register: bool = False) -> sqlite3.Connection:
         for attempt in range(2):
             reduced = attempt > 0
             conn = None
+            if _closed:
+                raise sqlite3.ProgrammingError("database is closed")
             try:
                 conn = _connect(str(_db_path), check_same_thread=False)
                 _apply_pragmas(conn, read_only=True, reduced=reduced)
@@ -1755,33 +1818,66 @@ def _bump_entry_versions(entry: dict):
 _COLD_FOLD_BACKLOG_DELAY = 0.5
 
 
-def fold_cold_once(now: float | None = None) -> dict:
-    """One bounded fold pass, one transaction per folded group.
+def _cold_fold_disabled() -> dict:
+    return {"enabled": False, "chunks": 0, "rows": 0, "merged": 0}
 
-    A refused group rolls back alone; earlier commits survive, and a direct
-    ``_write_lock`` waiter is released between groups.
-    Returns ``{"enabled", "chunks", "rows", "merged"}``.
+
+def select_cold_fold_groups(now: float | None = None) -> dict:
+    """Select the due fold groups on one read snapshot, outside the writer.
+
+    On a large raw backlog the ``GROUP BY``/``ORDER BY`` scan takes seconds.
+    ``cold_fold_loop`` runs this function on the loop's default executor, not
+    on the single-thread write executor, so result writes stay admitted while
+    the scan runs; the fold transactions themselves are a separate write pass.
+    Each selected group is re-read inside its own transaction, so a group that
+    vanished or stopped being foldable between selection and the transaction
+    contributes nothing (``cold_db._fold_one_group`` returns 0).
+
+    Returns ``{"enabled", "groups", "now"}``. A disabled tier or a closed store
+    returns ``enabled: False`` and no groups.
     """
     now_ts = time.time() if now is None else now
     if _write_conn is None:
-        return {"enabled": False, "chunks": 0, "rows": 0, "merged": 0}
+        return {"enabled": False, "groups": [], "now": now_ts}
     window = c.raw_detail_window_seconds
     if window is None:
-        return {"enabled": False, "chunks": 0, "rows": 0, "merged": 0}
+        return {"enabled": False, "groups": [], "now": now_ts}
     period = int(c.cold_chunk_period_seconds)
     window_start = now_ts - window
-    codec, level = cold_db.cold_codec()
     batch = int(c.cold_fold_batch_chunks)
     # A backed-off group would otherwise occupy a batch slot on every pass and
     # keep ``chunks`` below the batch, which makes cold_fold_loop fall back to
     # the cleanup cadence and throttles a backlog. Over-select by the number of
     # remembered refusals so a full batch of foldable groups is still found.
     limit = batch + min(cold_db.refusal_count(), batch)
+    with _ReadConn() as conn:
+        groups = cold_db._fold_due_groups(conn, window_start, period, limit)
+    return {"enabled": True, "groups": groups, "now": now_ts}
+
+
+def fold_cold_groups(selection: dict) -> dict:
+    """Fold the groups one selection pass found, one transaction per group.
+
+    Runs on the db-owned write executor. A group takes ``cold_cap_lock`` before
+    ``_write_lock`` (the one lock order, cap -> write): a hot reload reads the
+    stored chunk shape and applies a candidate cap while holding the same lock,
+    so a chunk committed here cannot slip between that read and its apply. A
+    refused group rolls back alone; earlier commits survive, and a direct
+    ``_write_lock`` waiter is released between groups. Returns
+    ``{"enabled", "chunks", "rows", "merged"}``.
+    """
+    if not selection.get("enabled"):
+        return _cold_fold_disabled()
+    if _write_conn is None or c.raw_detail_window_seconds is None:
+        return _cold_fold_disabled()
+    groups = selection.get("groups") or []
+    selected_now = selection.get("now")
+    now_ts = time.time() if selected_now is None else float(selected_now)
+    period = int(c.cold_chunk_period_seconds)
+    codec, level = cold_db.cold_codec()
     chunks = rows_deleted = merged = 0
-    with _write_lock:
-        groups = cold_db._fold_due_groups(_write_conn, window_start, period, limit)
     for group in groups:
-        with _write_lock, _write_transaction():
+        with cold_cap_lock, _write_lock, _write_transaction():
             outcome = cold_db._fold_one_group(
                 _write_conn, group, period, codec, level, now_ts,
                 project=_row_to_dict, sanitize=single_line,
@@ -1802,6 +1898,15 @@ def fold_cold_once(now: float | None = None) -> dict:
         )
     return {"enabled": True, "chunks": chunks, "rows": rows_deleted,
             "merged": merged}
+
+
+def fold_cold_once(now: float | None = None) -> dict:
+    """One synchronous fold pass: select, then fold. Used by tests/tools.
+
+    The background loop splits the two phases so the selection scan does not
+    occupy the write executor; a direct caller uses this composition.
+    """
+    return fold_cold_groups(select_cold_fold_groups(now))
 
 
 def max_cold_chunk_row_count() -> int:
@@ -1844,14 +1949,27 @@ def _max_cold_chunk_column(column: str) -> int:
 async def cold_fold_loop():
     """Drain due periods between cleanups, then follow the raw window.
 
-    Runs on the db-owned write executor, never on the event loop and never in
-    the scheduler's cleanup block: a pass holds the writer for a bounded batch
-    of periods, and the scheduler must stay responsive while it does.
+    Two phases per pass: the due-group scan runs on the default executor (a
+    read snapshot), then the fold transactions run on the db-owned write
+    executor. Splitting them is what keeps result writes admitted during a
+    seconds-long backlog scan; the scan itself never touches the writer. The
+    scheduler stays responsive because neither phase runs on the event loop.
     """
     while not st._shutting_down:
-        result, cancelled = await run_write(fold_cold_once)
-        if cancelled or st._shutting_down:
+        try:
+            selection = await asyncio.to_thread(select_cold_fold_groups)
+        except Exception as e:  # a scan failure must not kill the tracked task
+            log_error("Cold fold selection failed", e)
+            selection = None
+        if st._shutting_down:
             break
+        if isinstance(selection, dict):
+            result, cancelled = await run_write(fold_cold_groups, selection)
+            if cancelled or st._shutting_down:
+                break
+        else:
+            cancelled = False
+            result = None
         if not isinstance(result, dict):
             delay = c.cleanup_interval  # a refused pass: retry at cleanup cadence
         elif result.get("chunks") and result["chunks"] >= c.cold_fold_batch_chunks:

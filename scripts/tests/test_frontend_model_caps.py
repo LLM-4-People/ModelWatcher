@@ -49,6 +49,7 @@ export function recoverBackend() {}
 export function probeBackend() { return Promise.resolve(false); }
 export function probeLiveness() { return Promise.resolve(false); }
 export function trackFail() {}
+export function setBackendUIHook() {}
 export const requestedMetricsScope = () => 'full';
 """,
     "dom.mjs": """

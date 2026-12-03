@@ -11,6 +11,7 @@ in ``security``.
 import hashlib
 import os
 import re
+import threading
 import time
 
 import orjson
@@ -269,9 +270,25 @@ class ConditionalStaticFiles(StaticFiles):
 # the lifetime of the entry: these entries are per call site, never per client.
 _global_buckets: dict[int, tuple[dict, list[float]]] = {}
 
+# One lock owns every bucket read-modify-write. The five per-IP dicts and
+# _global_buckets are shared by the event loop (async routes) and worker threads
+# (sync routes such as /api/notifications), so an unlocked check-then-store let
+# two callers read the same window, both admit, and overwrite each other's hit.
+# The old pop-then-insert pair was worse: it left the key observably absent
+# between the two statements, so a racing caller took the "new key" branch and
+# replaced an exhausted window with a single fresh hit. _make_room's scan/evict
+# and the bucket-wide branch run under this same lock; there is no second lock.
+_RATE_LIMIT_LOCK = threading.Lock()
+
 
 def _make_room(buckets: dict, now: float, window_s: float) -> None:
-    """Bound the per-key dict: drop aged buckets, then the least-recently-used."""
+    """Bound the per-key dict: drop aged buckets, then the least-recently-used.
+
+    The caller must hold ``_RATE_LIMIT_LOCK``: the scan and the eviction are one
+    atomic step. Without it another thread can insert while ``items()`` is being
+    consumed (``RuntimeError: dictionary keys changed during iteration``) or pop
+    the victim this scan selected (``KeyError``) at the 1000-key bound.
+    """
     if len(buckets) < RATE_LIMIT_MAX_KEYS:
         return
     stale = [k for k, v in buckets.items() if not v or now - v[-1] >= window_s]
@@ -285,35 +302,46 @@ def _make_room(buckets: dict, now: float, window_s: float) -> None:
 
 def check_rate_limit(buckets: dict, key: str, window_s: float, max_count: int,
                      label: str = "Rate limited") -> JSONResponse | None:
-    """Sliding-window rate limiter. Per-key (e.g. per-IP) or global (key='_g')."""
-    now = time.monotonic()
-    if key == GLOBAL_RATE_LIMIT_KEY:
-        # Bucket-wide limits have their own storage: no per-key flood can evict
-        # them, and they are never subject to LRU eviction.
-        entry = _global_buckets.get(id(buckets))
-        if entry is None:
-            entry = (buckets, [])
-            _global_buckets[id(buckets)] = entry
-        recent = [t for t in entry[1] if now - t < window_s]
+    """Sliding-window rate limiter. Per-key (e.g. per-IP) or global (key='_g').
+
+    The entire read - filter - decide - append - store sequence (for both the
+    per-key and bucket-wide branches) runs under one module lock, so two callers
+    cannot admit each other's hit or observe a key mid-update.
+    """
+    with _RATE_LIMIT_LOCK:
+        # Stamp the hit when it is actually recorded, after any wait for the
+        # lock, so time spent queued is not counted against its own window.
+        now = time.monotonic()
+        if key == GLOBAL_RATE_LIMIT_KEY:
+            # Bucket-wide limits have their own storage: no per-key flood can
+            # evict them, and they are never subject to LRU eviction.
+            entry = _global_buckets.get(id(buckets))
+            if entry is None:
+                entry = (buckets, [])
+                _global_buckets[id(buckets)] = entry
+            recent = [t for t in entry[1] if now - t < window_s]
+            limited = len(recent) >= max_count
+            if not limited:
+                recent.append(now)
+            _global_buckets[id(buckets)] = (entry[0], recent)
+            return error_response(label, 429) if limited else None
+
+        times = buckets.get(key)
+        if times is None:
+            _make_room(buckets, now, window_s)
+            times = []
+        recent = [t for t in times if now - t < window_s]
         limited = len(recent) >= max_count
         if not limited:
             recent.append(now)
-        _global_buckets[id(buckets)] = (entry[0], recent)
+        # Re-insert on every hit (limited or not) so the eviction order reflects
+        # last use, not first insertion. Assignment keeps an existing key at its
+        # old position, so the key is popped and re-added; both statements run
+        # under the lock, which is what makes the brief absence invisible to
+        # every other caller (the old bug was the absence, not the pop).
+        buckets.pop(key, None)
+        buckets[key] = recent
         return error_response(label, 429) if limited else None
-
-    times = buckets.get(key)
-    if times is None:
-        _make_room(buckets, now, window_s)
-        times = []
-    recent = [t for t in times if now - t < window_s]
-    limited = len(recent) >= max_count
-    if not limited:
-        recent.append(now)
-    # Re-insert on every hit (limited or not) so the eviction order reflects
-    # last use, not first insertion.
-    buckets.pop(key, None)
-    buckets[key] = recent
-    return error_response(label, 429) if limited else None
 
 
 def client_ip(request: Request) -> str:

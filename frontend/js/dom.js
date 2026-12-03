@@ -578,6 +578,26 @@ function buildCardDOM(entry, data) {
   </div>`;
 }
 
+// The four card tiles, in markup order. The label text is baked into the first
+// render; a config answer that arrives later (the cold-start retry) refreshes
+// the values through `updateCardDOM` but not the labels, so the P99 tile kept
+// printing its raw key while the others only looked right because CSS
+// uppercases them.
+const _CARD_TILES = [
+  ['ttft', 'ttft'],
+  ['tps', 'tps'],
+  ['p99', 'raw_p99_itl_ms'],
+  ['up', 'uptime'],
+];
+
+function _refreshCardTileLabels(safeId) {
+  for (const [id, metric] of _CARD_TILES) {
+    const labelEl = document.getElementById(`${id}-${safeId}`)
+      ?.parentElement?.querySelector('.tip-label');
+    if (labelEl) setText(labelEl, metricLabel(metric));
+  }
+}
+
 // The card and its WS/poll update must agree: every state keeps four cells. An
 // archived cell shows an explicit em dash, and a live cell that was never
 // measured keeps the same shape with the same em dash — DESIGN.md's "tiles
@@ -618,6 +638,7 @@ export function updateCardDOM(modelId) {
   if (testingLabel) { testingLabel.classList.toggle('hidden', !isBenchmarkTesting); testingLabel.classList.toggle('inline', isBenchmarkTesting); }
 
   setText(document.getElementById(`card-desc-${safeId}`), _cardDescription(entry, data, lt));
+  _refreshCardTileLabels(safeId);
 
   setHTML(document.getElementById(`badges-${safeId}`), topBadges(lt, data.status, data, entry));
 

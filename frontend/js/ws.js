@@ -4,7 +4,7 @@
 // messages to the appropriate state mutations and UI scheduling.
 import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries, noteServerEvent } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral, setWSStatusText } from './utils.js';
-import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail, requestedMetricsScope } from './api.js';
+import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail, requestedMetricsScope, setBackendUIHook } from './api.js';
 import { refreshModelList, renderSchedule, buildProviderSections, modelKeys, mergeModelInfo } from './dom.js';
 import { renderHelpLegends } from './help.js';
 import { handleNotification, refreshNotifHistory, syncNotifSettingsUI } from './notifications.js';
@@ -158,6 +158,14 @@ export function updateWSStatus(s) {
   // accessible name) instead of leaving the state in a class/attribute.
   setWSStatusText(el, s);
 }
+
+// The backend-down fact is owned by api.js, which has no business knowing the
+// socket vocabulary. It reports the transition here; this module decides what a
+// live socket shows when the API gate clears (connected) versus no socket
+// (connecting). One renderer, one vocabulary.
+setBackendUIHook(({ down }) => {
+  updateWSStatus(down ? 'down' : (state._wsConnected ? 'connected' : 'connecting'));
+});
 
 function _wsLogTag(msg) {
   const type = cap(msg.type);

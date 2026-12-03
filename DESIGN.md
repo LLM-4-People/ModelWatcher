@@ -85,7 +85,7 @@ spacing:
   compact: "8px"
   card-gap: "10px"
   card-padding: "12px"
-  section: "24px"
+  section: "8px"
 components:
   card-model:
     backgroundColor: "{colors.raised-paper}"
@@ -350,8 +350,8 @@ of a table.
 
 The detail dialog is capped at 896 px and 300 px chart height, with an eight-column
 metric grid on desktop, four at `sm`, two on phones. Layout spacing is a compact 2 px
-base: 4/6/8 px intra-group steps, 10 px between cards, 8 px between tiles, and 24 px between sections,
-with a single 56 px block for the filter empty state and the modal header's
+base: 4/6/8 px intra-group steps, 10 px between cards, 8 px between tiles, 8 px between provider
+sections, and 16–20 px between modal blocks, with a single 56 px block for the filter empty state and the modal header's
 close-button clearance. Values outside that set are control geometry (1/3/5/7/9 px
 hairlines and icon insets), not layout rhythm. More space above a heading than below
 it, always.

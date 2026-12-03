@@ -931,11 +931,13 @@ _LATEST_VERSION = _MIGRATIONS[-1][0]
 def refuse_future_schema(conn: sqlite3.Connection) -> None:
     """Refuse a ledger newer than this build supports, before any DML.
 
-    One rule with two call sites: ``db.init()`` asks on a read-only connection
-    *before* the layout conversion can rewrite the file, and
-    ``run_migrations()`` asks on the setup connection before it applies a
-    pending migration. A database with no ledger table yet (fresh file, or a
-    schema older than the ledger) has nothing to refuse.
+    One rule with three call sites: ``db.init()`` asks on a read-only probe
+    before the layout conversion (a hot journal defers that probe to the
+    write-capable open), ``db._connect_for_layout()`` asks again on the
+    write-capable setup connection before ``converge_layout`` can rewrite the
+    recovered file, and ``run_migrations()`` asks before it applies a pending
+    migration. A database with no ledger table yet (fresh file, or a schema
+    older than the ledger) has nothing to refuse.
     """
     try:
         row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()

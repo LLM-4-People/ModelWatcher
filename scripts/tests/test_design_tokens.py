@@ -1121,6 +1121,28 @@ def test_design_md_scales_match_their_owner_rule() -> None:
     assert not failures, "DESIGN.md scale drifted from its CSS owner:\n" + "\n".join(failures)
 
 
+def test_filter_chip_removal_glyph_uses_the_contrast_checked_pair() -> None:
+    """The × is text, not decoration: faint was 3.98:1 on the dark chip."""
+    rule = None
+    for _context, selector, body in _style_rules(INDEX_PATH.read_text()):
+        if selector == ".filter-chip-x":
+            rule = body
+    assert rule, ".filter-chip-x rule not found in index.html"
+    assert re.search(r"color\s*:\s*var\(--color-chip-text\)", rule), (
+        "the chip × must paint the contrast-checked chip-text pair: " + rule
+    )
+
+
+def test_chart_zone_label_token_is_gone() -> None:
+    """No reader: theme.chartColors had one field and CSS two declarations."""
+    assert "--color-chart-zone-label" not in TOKENS_PATH.read_text(), (
+        "the unread chart zone-label token came back"
+    )
+    assert "zoneLabel" not in (FRONTEND / "js" / "theme.js").read_text(), (
+        "theme.chartColors still publishes the unread zoneLabel field"
+    )
+
+
 def test_disabled_filter_option_stays_readable() -> None:
     """The disabled filter chip is information: colour-dimmed, inert, announced."""
     rule = None

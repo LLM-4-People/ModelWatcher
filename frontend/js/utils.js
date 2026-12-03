@@ -227,7 +227,8 @@ export function setClass(el, cls) {
 // The WebSocket dot is a live region, so its state has to be a word, not only a
 // class name and an aria-label: a live region announces changes to its subtree
 // text. One owner for the vocabulary and the write; ws.js owns the socket
-// states and api.js projects the backend-down state onto the same dot.
+// states, and api.js reports the backend-down fact to ws.js through its one
+// registration hook instead of knowing the socket vocabulary.
 export const WS_STATUS_TEXT = {
   connected: 'Connected',
   connecting: 'Connecting',

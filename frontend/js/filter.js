@@ -602,6 +602,17 @@ function _updateChips() {
     chips.push({ label: d?.label || cap, clear: `cap:${cap}` });
   }
 
+  // The chip row is rebuilt only when its model changes. The old comparison
+  // (`innerHTML !== html`) could never be equal: the browser serializes
+  // `&times;`, `&quot;`, `&lt;`, `&gt;` to literal characters, so every
+  // `applyFilter()` (including the 30 s check-line flush) replaced the row and
+  // dropped keyboard focus to <body>. The signature is the model itself.
+  const sig = JSON.stringify(chips);
+  if (container.dataset.chipsSig === sig) {
+    container.hidden = !chips.length;
+    return;
+  }
+  container.dataset.chipsSig = sig;
   if (!chips.length) {
     container.hidden = true;
     setHTML(container, '');
@@ -609,7 +620,7 @@ function _updateChips() {
   }
   container.hidden = false;
   setHTML(container, chips.map(c =>
-    `<button type="button" class="filter-chip" data-clear="${c.clear}">${esc(c.label)}<span class="filter-chip-x">&times;</span></button>`
+    `<button type="button" class="filter-chip" data-clear="${c.clear}" aria-label="Remove ${esc(c.label)} filter">${esc(c.label)}<span class="filter-chip-x" aria-hidden="true">&times;</span></button>`
   ).join(''));
 }
 
@@ -1020,9 +1031,25 @@ export function initFilter() {
 export function refreshScoreRanges() {
   invalidateScoreDefs();
   _pruneScoreRanges();
+  // Status chip words arrive with the same /api/config answer as the tier
+  // schema (`status_labels`), and both config paths call this hook. Without the
+  // re-render a later config applied over a page that started cold kept the raw
+  // keys ("online", "error", …) as chip text for the session. `_renderStatusOptions`
+  // reads `filter.status`, so the active selection survives the rebuild.
+  _renderStatusOptions();
   _renderScoreSegments();
   _syncUI();
   applyFilter();
+}
+
+// Keep the option enablement in step with live data even while no filter is
+// active. `frame.js` only runs the full hide/show pass when a filter exists;
+// without this the Offline/Archived chips stayed disabled after a result moved
+// a model into a state that made them relevant, and the click guard made them
+// inert until the user clicked All. Counts are the same memoized path
+// `applyFilter()` uses; this is not a second scan.
+export function refreshFilterOptions() {
+  _updateDisabledOptions();
 }
 
 // Invalidate derived caches when the model list changes (called from dom.js).

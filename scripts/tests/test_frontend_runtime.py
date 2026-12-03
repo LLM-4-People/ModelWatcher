@@ -25,6 +25,7 @@ from _frontend_harness import run_node as _run_node
 from _node_fixtures import node_fixture_module_type  # noqa: F401 - autouse fixture
 from test_frontend_ui_contract import (
     _DOM_PRELUDE,
+    _NOTIF_PRELUDE,
     _run_plain_node,
     _write_archived_harness,
     _write_card_metric_harness,
@@ -2246,6 +2247,7 @@ export const probeBackend = async () => false;
 export const probeLiveness = async () => false;
 export function trackFail() { events.push('trackFail'); }
 export const requestedMetricsScope = () => 'full';
+export function setBackendUIHook() {}
 """,
     "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\nexport const buildProviderSections = () => {};\nexport const modelKeys = () => new Set();\nexport const mergeModelInfo = () => {};\nexport const setRegistryLoad = () => {};\n",
     "help.mjs": "export const renderHelpLegends = () => {};\n",
@@ -2665,15 +2667,20 @@ export function closeModal() {}
 export function closeNotifPanel() {}
 export function initNotifSystem() {}
 export function initPush() { return Promise.resolve(); }
-export function setCloseHelpPanel() {}
+export function ensurePushInit() {
+  (globalThis.__ensurePushInit ??= []).push(1);
+  if (!globalThis.__pushInitPromise) globalThis.__pushInitPromise = Promise.resolve();
+  return globalThis.__pushInitPromise;
+}
+export function setCloseHelpPanel(fn) { globalThis.__closeHelpWired = fn; }
 export function syncNotifSettingsUI() {}
 """,
     "prefs.mjs": "export function buildNotifPrefs() { return {}; }\n",
     "help.mjs": """
-export function closeHelpPanel() {}
-export function initHelpPanel() {}
+export function closeHelpPanel() { (globalThis.__closeHelpCalls ??= []).push(1); }
+export function initHelpPanel() { (globalThis.__helpInit ??= []).push(1); }
 export function isHelpPanelOpen() { return false; }
-export function setCloseNotifPanel() {}
+export function setCloseNotifPanel(fn) { globalThis.__closeNotifWired = fn; }
 export function renderHelpLegends() {}
 """,
     "ws.mjs": """
@@ -3602,6 +3609,7 @@ export function trackFail() { globalThis.__tracked = true; }
 // so the request-shape owner answers 'full'; the real rule is exercised by
 // test_a_partial_metrics_poll_never_recomputes_an_unasked_provider.
 export const requestedMetricsScope = () => 'full';
+export function setBackendUIHook() {}
 """,
     "dom.mjs": """
 import { state } from '../state.mjs';
@@ -5250,4 +5258,262 @@ assert.ok(html.includes('kv-label">hiccup_count:'), html);
 assert.equal(M._rawRow('total_latency_ms', 4996, 'ms'),
   '<span class="kv-label">total_latency_ms:</span><span class="kv-value kv-mono">4.996<span class="kv-unit">s</span></span>');
 console.log('modal raw ms rows ok');
+""")
+
+
+# ── Interactive wiring must not wait for an idle callback ────────────────────
+# Regression: `init()` put `initHelpPanel()`, both close-panel cross-wirings and
+# the push-init promise inside `requestIdleCallback`. During the whole startup
+# fetch window (and forever under rIC starvation) Help had no listener and the
+# raw `window._pushInitPromise` was undefined; the master toggle read it at
+# `.then` AFTER saving prefs, so the catch rolled the switch back but left
+# storage and the WS sync claiming enabled:true.
+
+def test_help_and_close_wiring_is_synchronous_and_only_push_init_is_deferred(tmp_path):
+    app = _read("app.js")
+    init_body = app[app.index("async function init()"):app.index("logInfo(logTag('App', '→', 'Init', 'Complete'")]
+    deferred = init_body.index("_ric(")
+    for wired in ("initHelpPanel();", "setCloseHelpPanel(closeHelpPanel);", "setCloseNotifPanel(closeNotifPanel);"):
+        assert wired in init_body, f"init() no longer wires {wired}"
+        assert init_body.index(wired) < deferred, (
+            f"{wired} moved back inside the idle callback, so Help is dead until it fires"
+        )
+    assert "ensurePushInit()" in init_body[deferred:], "the deferred block no longer starts push once"
+    assert "_ric(() => {" in init_body and "}, { timeout: 2000 });" in init_body, (
+        "the idle callback has no timeout, so rIC starvation can postpone push forever"
+    )
+    assert "window._pushInitPromise =" not in init_body, (
+        "app.js assigns the raw push promise again instead of using the ensurePushInit owner"
+    )
+
+    _write_app_harness(tmp_path)
+    _run_node(tmp_path, _APP_PRELUDE + r"""
+await import('./app/app.mjs');
+const tick = () => new Promise(r => setImmediate(r));
+for (let i = 0; i < 30; i++) await tick();
+
+// The prelude's requestIdleCallback never invokes its callback. Help and both
+// cross-wirings must already be live; only push init may still be pending.
+assert.equal((globalThis.__helpInit || []).length, 1,
+  'Help is still waiting for the idle callback');
+assert.equal(typeof globalThis.__closeHelpWired, 'function',
+  'the notification panel cannot close Help before the idle callback');
+assert.equal(typeof globalThis.__closeNotifWired, 'function',
+  'the help panel cannot close notifications before the idle callback');
+assert.equal(globalThis.__ensurePushInit, undefined,
+  'push init ran synchronously; the finding keeps it deferred');
+console.log('shell wiring synchronous ok');
+""")
+    print("shell wiring ok")
+
+
+def test_master_toggle_survives_a_missing_push_init_and_rolls_storage_back(tmp_path):
+    """Executable: the ON path no longer throws on an undefined promise, and a
+    rollback rewrites the prefs it had already persisted."""
+    _write_notif_harness(tmp_path)
+    _run_node(tmp_path, _NOTIF_PRELUDE + r"""
+// `_HAS_NOTIFICATION` is decided at module load. Without a Notification global
+// `_notifPermission()` is 'denied', the auto-enable branch is skipped, and the
+// pre-fix throw would be unreachable: the harness must model a browser that can
+// ask for permission.
+globalThis.Notification = class {
+  static permission = 'default';
+  static async requestPermission() { return 'default'; }
+  constructor() {}
+};
+
+const N = await import('./notifications.mjs');
+const S = await import('./state.js');
+assert.equal(typeof N.ensurePushInit, 'function',
+  'notifications.js has no owner for the push-init promise');
+document.documentElement = { classList: makeClassList(), style: { setProperty() {} } };
+N.initNotifSystem();
+const master = document.getElementById('toggle-enabled');
+const tick = () => new Promise(r => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
+const stored = () => JSON.parse(localStorage.getItem('mw_notif_settings') || '{}');
+
+assert.equal(stored().enabled, undefined);
+master.handlers.click[0]({ preventDefault() {}, stopPropagation() {} });
+await settle();
+
+assert.equal(S.state._notifSettings.enabled, true,
+  'the master toggle rolled back on a missing push-init promise');
+assert.equal(stored().enabled, true, 'the enabled state was never persisted');
+assert.ok(window._pushInitPromise, 'the toggle did not own/start the push init promise');
+
+// A forced push-init failure on the OFF path: the catch must restore the switch
+// AND persist the rollback. Pre-fix storage kept `enabled:false` from the
+// attempted write while the switch and state read enabled:true.
+window._pushInitPromise = Promise.reject(new Error('forced push init failure'));
+master.handlers.click[0]({ preventDefault() {}, stopPropagation() {} });
+await settle();
+
+assert.equal(S.state._notifSettings.enabled, true,
+  'a failed push teardown did not roll the master setting back');
+assert.equal(master.getAttribute('aria-checked'), 'true',
+  'the switch did not roll back to on');
+assert.equal(stored().enabled, true,
+  'localStorage kept the failed off value after the visible rollback');
+
+// The production failure shape: init resolved, but the teardown call throws.
+window._pushInitPromise = Promise.resolve();
+window._disablePush = async () => { throw new Error('forced push teardown failure'); };
+master.handlers.click[0]({ preventDefault() {}, stopPropagation() {} });
+await settle();
+assert.equal(S.state._notifSettings.enabled, true,
+  'a failed push teardown did not roll the master setting back');
+assert.equal(stored().enabled, true,
+  'localStorage kept the failed off value after a real teardown failure');
+console.log('toggle push-init rollback ok');
+""")
+    print("toggle rollback ok")
+
+
+def test_master_off_tears_down_a_subscription_when_push_init_never_installed(
+        tmp_path):
+    """A failed init must not leave a live subscription delivering.
+
+    ``ensurePushInit()`` resolves after logging a failure, which keeps the
+    master switch usable - but a failure before ``initPush`` installs
+    ``window._disablePush`` used to mean turning notifications off skipped the
+    DELETE and the browser subscription stayed live while localStorage and the
+    switch said off. The fallback looks the subscription up through the
+    existing service-worker registration and deletes it by endpoint.
+    """
+    _write_notif_harness(tmp_path)
+    _run_node(tmp_path, _NOTIF_PRELUDE + r"""
+globalThis.Notification = class {
+  static permission = 'default';
+  static async requestPermission() { return 'default'; }
+  constructor() {}
+};
+const sub = {
+  endpoint: 'https://push.example/device-1',
+  unsubscribe: async () => { globalThis.__unsubscribed = true; },
+};
+const reg = { pushManager: { getSubscription: async () => sub } };
+Object.defineProperty(globalThis, 'navigator', {
+  value: { maxTouchPoints: 0, serviceWorker: {
+    getRegistrations: async () => [reg],
+  } },
+  configurable: true,
+});
+globalThis.window.PushManager = function () {};
+
+const N = await import('./notifications.mjs');
+const S = await import('./state.js');
+document.documentElement = { classList: makeClassList(), style: { setProperty() {} } };
+N.initNotifSystem();
+const master = document.getElementById('toggle-enabled');
+const tick = () => new Promise(r => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
+
+// The resolved-but-failed init shape: the promise exists, the teardown the
+// successful path installs does not.
+window._pushInitPromise = Promise.resolve();
+window._disablePush = undefined;
+
+master.handlers.click[0]({ preventDefault() {}, stopPropagation() {} });
+await settle();
+master.handlers.click[0]({ preventDefault() {}, stopPropagation() {} });
+await settle();
+
+const calls = globalThis.__apiCalls || [];
+const del = calls.find((c) => c.path === '/api/push/subscribe'
+  && c.method === 'DELETE');
+assert.ok(del, 'turning off did not delete the subscription after a failed init');
+assert.deepEqual(JSON.parse(del.body), { endpoint: sub.endpoint },
+  'the teardown did not use the endpoint the browser subscription carries');
+assert.equal(globalThis.__unsubscribed, true,
+  'the browser subscription stayed live while the UI said off');
+assert.equal(window._pushSub, null, 'the cached subscription survived the teardown');
+assert.equal(localStorage.getItem('mw_push_opt_out'), '1',
+  'the opt-out was not recorded, so auto-enable could recreate the subscription');
+assert.equal(S.state._notifSettings.enabled, false,
+  'the master toggle did not remain off');
+console.log('failed-init teardown ok');
+""")
+    print("failed-init teardown ok")
+
+
+# ── A config 500 at cold start is retried, not permanent ─────────────────────
+# Regression: one `/api/config` failure (with no IndexedDB config cache) only
+# rendered the em-dash schedule. The 15 s tick acted on `_backendDown` or a
+# failed registry, so config was never fetched again for the session and the
+# chips kept raw status keys. `benchmarkInterval` is already the null-until-
+# config fact; no new storage flag is needed.
+
+def test_a_failed_config_is_retried_on_the_recovery_tick_and_repaints(tmp_path):
+    _write_app_harness(tmp_path)
+    (tmp_path / "app" / "stubs" / "state.mjs").write_text("""
+export const state = {
+  providerOrder: ['P'], metrics: { 'P::a': { status: 'online' } },
+  fetchedProviders: new Set(), ws: null, _deployVersion: null,
+  _backendDown: false, clientRTT: null, registryLoad: 'ready',
+  healthInterval: null, benchmarkInterval: null, auditInterval: null, probeInterval: null,
+};
+export const _etags = {};
+export function setMetrics() {}
+export function applyConfig(cfg) {
+  (globalThis.__applied ??= []).push(cfg);
+  if (cfg.benchmark_interval_seconds != null) state.benchmarkInterval = cfg.benchmark_interval_seconds;
+}
+export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
+""", encoding="utf-8")
+    (tmp_path / "app" / "stubs" / "dom.mjs").write_text("""
+export function renderSchedule() { (globalThis.__scheduleRender ??= []).push(1); }
+export function toggleProvider() {}
+export function toggleAllProviders() {}
+export function applyProvidersData() {}
+export function modelKeys() { return new Set(['P::a']); }
+export function buildProviderSections() {}
+export function setScheduleUI() {}
+export function mergeModelInfo() {}
+export function setRegistryLoad() {}
+""", encoding="utf-8")
+    (tmp_path / "app" / "stubs" / "frame.mjs").write_text("""
+export function scheduleUI(payload) { (globalThis.__scheduleUI ??= []).push(payload); }
+""", encoding="utf-8")
+    _run_node(tmp_path, _APP_PRELUDE + r"""
+const cfg = {
+  benchmark_interval_seconds: 3600,
+  color_thresholds: { metrics: { tps: { thresholds: [1] } } },
+  status_labels: { online: 'Online', error: 'Offline' },
+};
+let configCalls = 0;
+globalThis.__api = async (url) => {
+  if (url === '/api/config') {
+    configCalls += 1;
+    return configCalls === 1 ? null : cfg;
+  }
+  return null;
+};
+await import('./app/app.mjs');
+const S = await import('./app/stubs/state.mjs');
+const tick = () => new Promise(r => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 30; i++) await tick(); };
+await settle();
+
+assert.equal(S.state.benchmarkInterval, null, 'the failed config invented a cadence');
+assert.equal(globalThis.__applied, undefined, 'applyConfig ran without a config body');
+const retry = globalThis.__intervals.filter(i => i.ms === 15000);
+assert.equal(retry.length, 1, 'the page owns more than one recovery tick');
+
+// One tick must retry the config route and repaint the fleet once it lands.
+retry[0].cb();
+await settle();
+assert.equal(configCalls, 2, 'the recovery tick did not ask for /api/config again');
+assert.equal(S.state.benchmarkInterval, 3600, 'the retried config did not apply');
+assert.deepEqual(globalThis.__applied, [cfg], 'applyConfig did not receive the retried body');
+assert.ok(globalThis.__scheduleUI.some(p => p && p.summary && p.providers
+  && Array.isArray(p.models) && p.models.includes('P::a')),
+  'the repaint after config arrival did not name the visible models: '
+  + JSON.stringify(globalThis.__scheduleUI || []));
+
+// Once applied, the tick stops polling: benchmarkInterval is the fact.
+retry[0].cb();
+await settle();
+assert.equal(configCalls, 2, 'the tick kept fetching config after it was applied');
+console.log('config retry ok');
 """)

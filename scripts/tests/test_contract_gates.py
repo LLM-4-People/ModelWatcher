@@ -1364,8 +1364,11 @@ def test_srcset_candidates_are_versioned_with_the_per_file_hash():
     and the versioning pass rewrote ``href``/``src`` only. A ``srcset`` was
     therefore served from the previous deploy until the cache expired, which
     is exactly when the retina source matters most. Every candidate must carry
-    its own file's hash: ``icon-48.png`` and ``icon-192.png`` are different
-    files with different versions.
+    its own file's hash: ``icon-48.png`` and ``icon-96.png`` are different
+    files with different versions. The 2x candidate is the 96 px simplified
+    drawing, never the 192 px full dial (BRAND.md uses the simplified drawing
+    at 96 px and below and the full dial only at 192/512 px; the header
+    renders at 32 CSS px).
     """
     import re
 
@@ -1392,8 +1395,8 @@ def test_srcset_candidates_are_versioned_with_the_per_file_hash():
             f"{match.group(1)} carries another file's version"
         )
 
-    assert seen == {"1x": "icon-48.png", "2x": "icon-192.png"}
-    assert "icon-48.png?v=" in html and "icon-192.png?v=" in html
+    assert seen == {"1x": "icon-48.png", "2x": "icon-96.png"}
+    assert "icon-48.png?v=" in html and "icon-96.png?v=" in html
 
 
 # ── One owner for the chart-view vocabulary ─────────────────────────────────

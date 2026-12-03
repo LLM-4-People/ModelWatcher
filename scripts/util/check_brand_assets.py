@@ -101,6 +101,7 @@ def _generated_assets() -> dict[str, Image.Image]:
         names = {
             "icon-32.png": frontend,
             "icon-48.png": frontend,
+            "icon-96.png": frontend,
             "icon-192.png": frontend,
             "icon-512.png": frontend,
             "icon-maskable-512.png": frontend,
@@ -143,7 +144,7 @@ def _regeneration_errors(frontend: Path) -> list[str]:
     errors: list[str] = []
     for name, image in expected.items():
         candidate = (frontend if name in (
-            "icon-32.png", "icon-48.png", "icon-192.png", "icon-512.png",
+            "icon-32.png", "icon-48.png", "icon-96.png", "icon-192.png", "icon-512.png",
             "icon-maskable-512.png", "apple-touch-icon-180.png",
             "badge-96.png", "og-image.jpg",
         ) else DOCS) / name
