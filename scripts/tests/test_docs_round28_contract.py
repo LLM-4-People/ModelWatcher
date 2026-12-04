@@ -53,26 +53,73 @@ def test_no_example_claims_the_window_readers_are_raw_only():
     assert "union cold_chunks" in text or "cold bridge" in text
 
 
+_CACHE_FORMULA = re.compile(
+    r"`?rows x \((\d+) B \+ (\d+) B x width\) \+ (\d+) B x strings "
+    r"\+ string bytes \+ 2 x payload_len`?"
+)
+
+
+def _documented_cache_formula(document: str) -> tuple[int, int, int]:
+    match = _CACHE_FORMULA.search(document)
+    assert match, "the documented cache charge lost the rows x (...) shape"
+    return tuple(int(group) for group in match.groups())
+
+
+def _documented_cache_charge(
+    formula: tuple[int, int, int], *, rows: int, width: int,
+    strings: int, string_bytes: int, payload_len: int,
+) -> int:
+    row_base, per_column, per_string = formula
+    return (rows * (row_base + per_column * width) + per_string * strings
+            + string_bytes + 2 * payload_len)
+
+
 def test_the_example_cost_estimates_match_the_coldstore_owners():
-    """The cache charge is the decoder's width/string formula, not a flat base."""
+    """The cache charge is the decoder's per-row width/string formula.
+
+    The documented expression is evaluated, not merely searched for parts:
+    the same literals and row multiplier must produce the owner's answer for a
+    one-row and a two-row chunk. A per-chunk base (the old wrong formula) is
+    short by the row count, so either row case fails it.
+    """
     import yaml
 
     from backend import coldstore
 
-    text = _example(APP_EXAMPLE)
-    assert f"{coldstore._ROW_BYTES_ESTIMATE} B" in text
-    assert f"{coldstore._ROW_BYTES_PER_COLUMN} B x width" in text
-    assert f"{coldstore._STRING_BYTES_OVERHEAD} B x strings" in text
-    assert "payload_len" in text
     # The measured S8-2 shape: 20,000 rows x 53 columns, 10 text columns of 19
-    # characters, and a 0.54 MiB compressed payload. Scale one row through the
-    # owner and add the payload term; the example must round to the same MiB.
+    # characters, and a 0.54 MiB compressed payload.
     row = {f"f{index}": 1 for index in range(53)}
     for index in range(0, 50, 5):
         row[f"f{index}"] = "text-value-19chars!"
+    width = len(row)
+    strings = sum(1 for value in row.values() if isinstance(value, str))
+    string_bytes = sum(len(value) for value in row.values() if isinstance(value, str))
+    payload_len = int(0.54 * 2**20)
+    owner_literals = (
+        coldstore._ROW_BYTES_ESTIMATE,
+        coldstore._ROW_BYTES_PER_COLUMN,
+        coldstore._STRING_BYTES_OVERHEAD,
+    )
+    documents = {
+        "example": _example(APP_EXAMPLE),
+        "configuration": _plain(CONFIGURATION),
+        "quality": _plain(QUALITY_DOC),
+    }
+    for name, document in documents.items():
+        formula = _documented_cache_formula(document)
+        assert formula == owner_literals, f"{name} cache literals {formula}"
+        for rows in (1, 2):
+            documented = _documented_cache_charge(
+                formula, rows=rows, width=width, strings=strings * rows,
+                string_bytes=string_bytes * rows, payload_len=payload_len,
+            )
+            owner = coldstore._decoded_cache_bytes([row] * rows, payload_len)
+            assert documented == owner, f"{name}: {rows} rows {documented} != {owner}"
+
     per_row = coldstore._decoded_cache_bytes([row], 0)
-    charge = per_row * 20_000 + 2 * int(0.54 * 2**20)
+    charge = per_row * 20_000 + 2 * payload_len
     assert round(charge / 2**20) == 81
+    text = documents["example"]
     assert "~81 MiB" in text
     assert "64 MB default evicts it" in text
     widths = {int(value) for value in re.findall(r"x\s*(\d+)\s*KiB decoded bytes", text)}

@@ -542,8 +542,8 @@ def _validate_app():
     return app
 
 
-def test_push_validate_answers_by_client_id_and_ignores_endpoint(push_db, monkeypatch):
-    """The push endpoint is a bearer capability: it must never be required."""
+def test_push_validate_answers_by_proven_client_and_ignores_endpoint(push_db, monkeypatch):
+    """The endpoint is a bearer capability and never required; the auth is."""
     monkeypatch.setattr(push_routes, "push_available", True)
     monkeypatch.setattr(http_utils, "_CLIENT_ID_LOOKUP_TIMES", {})
 
@@ -554,13 +554,13 @@ def test_push_validate_answers_by_client_id_and_ignores_endpoint(push_db, monkey
         with_endpoint = client.get("/api/push/validate", params={
             "client_id": "c_victim", "endpoint": ENDPOINT})
         without_endpoint = client.get("/api/push/validate",
-                                      params={"client_id": "c_victim"})
+                                      params={"client_id": "c_victim"},
+                                      headers={"X-Push-Auth": AUTH})
         unknown = client.get("/api/push/validate", params={"client_id": "c_nobody"})
         missing = client.get("/api/push/validate")
-
-    assert with_endpoint.status_code == 200
-    assert with_endpoint.json() == without_endpoint.json() == {"valid": True}
-    assert unknown.json() == missing.json() == {"valid": False}
+    assert (with_endpoint.status_code, with_endpoint.json()) == (200, {"valid": False})
+    assert without_endpoint.json() == {"valid": True}
+    assert (unknown.json(), missing.json()) == ({"valid": False}, {"valid": False})
 
 
 def test_frontend_validate_urls_never_contain_a_push_endpoint():

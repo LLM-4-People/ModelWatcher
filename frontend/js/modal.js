@@ -2,12 +2,12 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state, LS } from './state.js';
-import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, kvRow, kvSep, kvGrids, setHTML, setBodyLock, trapTabIn, topModalDialog, withPreservedFocus, HELP } from './utils.js';
+import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, kvRow, kvSep, kvGrids, setHTML, setBodyLock, trapTabIn, topModalDialog, withPreservedFocus, setDialogProjection, clearDialogProjection, HELP } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, _fmtMs, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, fmtMetricPercent, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
 import { statusLabel } from './status.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure, cancelPendingChart } from './chart.js';
 import { cardBadges, reliableIndicator, modalCheckLineHTML, providerName, _statusMessage, _eventTimestamp, _healthErrorIfNewer, statusDecorState, applyStatusDecor } from './dom.js';
-import { api, fetchModelInfoDetail, HISTORY_PAGE_SIZE } from './api.js';
+import { api, fetchModelInfoDetail } from './api.js';
 import { registerTextTip, clearTips } from './tooltips.js';
 import {
   _sinceForRange, _rangeLabel, _updateRangeUI,
@@ -18,15 +18,12 @@ import {
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
   getHealthBuckets, getHistSince, getHistUntil, getChartSince, getChartUntil, getTimeRange,
   resetRangeState, initRangeStateForOpen, defaultRangeKeys, resolveRangeKey,
-  _updateHistRangeLabel,
 } from './modal-ranges.js';
 import { toggleDatePicker, isDatePickerOpen, getDatePickerElement } from './datepicker.js';
 import {
-  _historyRowsHTML, _renderSortedData, _bindSortHeaders, _updateSortHeaders,
-  _fetchInitialHistory, _bindAccordionToggles,
-  _bindDaySepClicks, _measureTheadHeight,
-  _showTier2, _headerHTML, _accordionItems, _activeHistory,
-  BENCH_COLS,
+  _renderSortedData,
+  _fetchInitialHistory,
+  _showTier2, BENCH_COLS,
   setOpenModelKey as setHistOpenModelKey, prependHistoryRecord,
   resetHistoryState, resetHistoryForOpen, _syncHistoryOrder,
   getHistoryTab, _setHistoryTab, getBenchmarkHistory, getHealthTableRows,
@@ -75,12 +72,16 @@ export function _modalTitleHTML(entry) {
     let tipAttr = '';
     if (title) { const id = `prov-${slug(entry.provider)}`; registerTextTip(id, title); tipAttr = ` data-tip-id="${id}"`; }
     provider = url
-      ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="${linkCls}"${tipAttr}>${imgTag}</a>`
+      ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="${linkCls}" data-focus-key="prov:${esc(entry.provider)}"${tipAttr}>${imgTag}</a>`
       : `<span class="${pCls}"${tipAttr}>${imgTag}</span>`;
   } else {
     provider = providerName(entry.provider, url, pCls, logo, title);
   }
-  return `<span class="flex items-center whitespace-nowrap">${provider} <span class="text-text-faint mx-1">&middot;</span> <span class="modal-title-name text-text-secondary">${esc(entry.name)}</span></span><span class="block text-xs font-mono font-normal text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap"><span class="visually-hidden">model id: </span>${esc(entry.model_id)}</span>`;
+  // The provider and its separator are one nowrap group. The compact rules can
+  // then put the name on its own full-width row without leaving the `·` alone
+  // on a line between them.
+  const providerGroup = `<span class="modal-provider-group">${provider}<span class="modal-title-sep text-text-faint mx-1">&middot;</span></span>`;
+  return `<span class="flex items-center whitespace-nowrap">${providerGroup}<span class="modal-title-name text-text-secondary">${esc(entry.name)}</span></span><span class="block text-xs font-mono font-normal text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap"><span class="visually-hidden">model id: </span>${esc(entry.model_id)}</span>`;
 }
 
 let _dataAgeSec = 0;
@@ -358,7 +359,12 @@ function _auditSuiteSection(s, idx) {
   const incomplete = total === 0;
 
   const rows = [];
-  rows.push(kvRow('Tool:', url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="text-tier-accent hover:underline">${esc(suiteLabel)}</a>` : esc(suiteLabel)));
+  // The suite and eval controls are rebuilt by the same modal-info repaint as a
+  // keyed accordion header. Their identity is the suite (index disambiguates
+  // duplicate names) and the expander's own element id, so focus can be put back
+  // without a positional fallback.
+  const toolKey = `audit-tool:${idx}:${slug(suite)}`;
+  rows.push(kvRow('Tool:', url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="text-tier-accent hover:underline" data-focus-key="${esc(toolKey)}">${esc(suiteLabel)}</a>` : esc(suiteLabel)));
 
   const params = s.params || {};
   const paramParts = Object.entries(params).map(([k, v]) => {
@@ -386,7 +392,7 @@ function _auditSuiteSection(s, idx) {
       const nm = esc(e.name);
       if (!ok && (e.error || e.response)) {
         const errId = `audit-err-${idx}-${slug(e.name)}`;
-        rows.push(`<span class="kv-label">${nm}</span><span class="${nameCls}"><span class="inline-block w-1.5 h-1.5 rounded-full ${dotCls} align-middle"></span> <a href="javascript:void(0)" class="text-tier-danger hover:underline" data-expand-err="${errId}">{...}</a></span>`);
+        rows.push(`<span class="kv-label">${nm}</span><span class="${nameCls}"><span class="inline-block w-1.5 h-1.5 rounded-full ${dotCls} align-middle"></span> <a href="javascript:void(0)" class="text-tier-danger hover:underline" data-expand-err="${errId}" data-focus-key="audit-eval:${esc(errId)}">{...}</a></span>`);
         const detailParts = [];
         if (e.response) {
           const respStr = typeof e.response === 'string' ? e.response : JSON.stringify(e.response, null, 2);
@@ -668,7 +674,9 @@ export function openModal(key) {
   applyStatusDecor(decor, data);
   if (decor) decor.classList.add('fade-in');
   if (modalEl) { modalEl.classList.remove('hidden'); modalEl.classList.add('flex'); }
-  // aria-modal promises protected focus; move it into the dialog.
+  // `aria-modal` is a promise the page chrome must keep too, not only focus.
+  setDialogProjection(modalEl);
+  // Move focus into the dialog after the projection has made the page inert.
   requestAnimationFrame(() => { document.getElementById('modal-close')?.focus(); });
 
   _modalBuckets = [];
@@ -697,11 +705,11 @@ export function openModal(key) {
     if (_openModelKey !== openId) return;
     const slot = document.getElementById('modal-deferred');
     if (!slot) return;
-    // Read the live history state now that the slot exists. A response that won
-    // the race against this frame already wrote the cached rows (its render was
-    // a no-op for the missing #history-grid), so the captured list this frame
-    // used to render was empty and the table stayed blank until a sort click.
-    const history = _activeHistory();
+    // The deferred slot supplies containers only. The history renderer owns the
+    // rows, accordion, pagination, sort headers, collapsed days and every binding
+    // on all paths, including the one where a fast answer settled before this
+    // frame. Hand-writing a second copy here painted 50 rows without the Load
+    // more control (and without its handler) whenever the response won the race.
     slot.outerHTML = `
     <div class="flex items-center gap-2 mb-2 shrink-0 modal-pill-row" role="group" aria-label="History test type">
       <span class="text-xs font-medium text-text-primary">History</span>
@@ -717,17 +725,12 @@ export function openModal(key) {
       </div>
         <div class="hidden sm:block w-full">
          <div class="hist-wrap">
-         <table class="hist-table" id="history-grid">
-         ${_headerHTML()}
-         <tbody>${_historyRowsHTML(history)}</tbody>
-        </table>
+         <table class="hist-table" id="history-grid"></table>
          </div>
         </div>
-      <div class="sm:hidden" id="history-accordion">
-        ${_accordionItems(history)}
-      </div>`;
+      <div class="sm:hidden" id="history-accordion"></div>`;
 
-    _measureTheadHeight();
+    _renderSortedData(false);
 
     const toggleBtn = document.getElementById('toggle-cols');
     const histTabBenchmark = document.getElementById('hist-tab-benchmark');
@@ -794,14 +797,6 @@ export function openModal(key) {
       });
     });
 
-    _bindAccordionToggles();
-    _bindDaySepClicks();
-    _updateSortHeaders();
-    _bindSortHeaders();
-    // The shared label/notice/empty-note render runs after the slot is in the
-    // document: when the response won the race, this is the only call that can
-    // show "Earlier records exist…" (its own render had no nodes to write).
-    _updateHistRangeLabel(history);
     const ms = document.getElementById('modal-scroll');
     if (ms && !ms._modelInfoBound) { ms.addEventListener('click', e => { const btn = e.target.closest('[data-section="model-info"] > .acc-btn, [data-section="raw-measurements"] > .acc-btn, [data-section="audit-results"] > .acc-btn'); if (btn) _toggleCollapsible(btn); const errLink = e.target.closest('[data-expand-err]'); if (errLink) { const el = document.getElementById(errLink.dataset.expandErr); if (el) el.classList.toggle('hidden'); e.preventDefault(); } }); ms._modelInfoBound = true; }
     // The deferred history slot replaced content after the first reset; the
@@ -886,6 +881,7 @@ export function closeModal() {
   const decor = document.getElementById('modal-decor');
   if (decor) decor.classList.remove('fade-in');
   if (modalEl) { modalEl.classList.add('hidden'); modalEl.classList.remove('flex'); }
+  clearDialogProjection(modalEl);
   applyStatusDecor(decor, {});
   if (state.charts['modal-chart']) { state.charts['modal-chart'].destroy(); delete state.charts['modal-chart']; }
   // Return focus to the control that opened the dialog for as long as it is
@@ -934,10 +930,9 @@ export function updateModalIfNeeded(modelId, { record, testType } = {}) {
   if (!record) return;
 
   const isHealth = testType === 'health';
-  const cap = HISTORY_PAGE_SIZE * 3;
   if (getHistSince() != null && record.ts_epoch != null && record.ts_epoch < getHistSince()) return;
   if (getHistUntil() != null && record.ts_epoch != null && record.ts_epoch > getHistUntil()) return;
-  prependHistoryRecord(record, isHealth, cap);
+  prependHistoryRecord(record, isHealth);
 
   clearModelChartCache(modelId);
 }

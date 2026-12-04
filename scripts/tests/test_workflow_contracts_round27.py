@@ -823,7 +823,7 @@ def test_require_node_strict_fails_and_local_skips(tmp_path, monkeypatch):
 
 
 def test_docker_smoke_uses_the_built_css_owner_not_class_literals():
-    """The served-CSS smoke must derive utilities, not grep a stale class name."""
+    """The served-CSS smoke derives utilities and greps only a fetched bundle."""
     document = _pristine()
     smoke = next(
         step
@@ -841,3 +841,23 @@ def test_docker_smoke_uses_the_built_css_owner_not_class_literals():
     assert "text-tier-accent" not in script, script
     assert "FAIL: HTML-only class" not in script, script
     assert "FAIL: JS-only class" not in script, script
+    # The token block greps a downloaded copy of the served bundle. Removing
+    # that download while keeping the greps failed the step with
+    # "grep: .../mw-ci.css: No such file or directory", so every read of the
+    # copy must come after a curl write of the served URL in this same step.
+    served_copy = '"$RUNNER_TEMP/mw-ci.css"'
+    served_url = "http://127.0.0.1:8080${css_prefix}/tailwind.min.css"
+    fetched = False
+    for line in script.splitlines():
+        occurrences = line.count(served_copy)
+        if not occurrences:
+            continue
+        is_fetch = (
+            "curl" in line.split()
+            and served_url in line
+            and f"-o {served_copy}" in line
+        )
+        if occurrences > int(is_fetch):
+            assert fetched, f"served bundle read precedes its fetch: {line!r}"
+        fetched = fetched or is_fetch
+    assert fetched, "the smoke never fetches the served bundle"

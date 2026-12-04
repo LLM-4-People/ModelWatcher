@@ -811,7 +811,11 @@ async def _refill_cached_history() -> tuple[dict[str, str], dict[str, float]] | 
     for _attempt in range(2):
         epoch = db.history_purge_generation()
         try:
-            snapshot = await asyncio.to_thread(db.load_all_recent_history)
+            # The refill only merges into the entries already in the cache, so
+            # load exactly that served key set: retained history for models
+            # removed from models.yaml must not be re-read into a live process.
+            snapshot = await asyncio.to_thread(
+                db.load_all_recent_history, model_keys=set(model_cache))
         except (sqlite3.Error, OSError) as e:
             log_error(
                 f"Recent-history refill after config reload failed for {affected} "

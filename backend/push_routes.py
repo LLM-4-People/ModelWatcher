@@ -155,6 +155,11 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
     that cannot prove ownership of the old one, so stale rows are removed by
     delivery failure (410/404/403/401) or the retention purge instead of by an
     unauthenticated caller.
+
+    A written row is not a read authority: ``/api/notifications`` and
+    ``/api/push/validate`` require this subscription's ``auth`` in
+    ``X-Push-Auth``, so a row inserted under a guessed ``client_id`` cannot
+    elect prefs or mute another subscriber's history.
     """
     if not push_available:
         return error_response(ERR_PUSH_UNAVAILABLE, 503)
@@ -362,10 +367,13 @@ async def handle_push_validate(request: Request, client_id: str = ""):
     A push endpoint URL is a bearer capability: anyone holding it can have
     messages delivered to that browser. It must never travel in a query string
     (proxies, CDNs, access logs, and browser history record those), so this
-    route answers from ``client_id`` alone. Every non-match returns the same
-    ``{"valid": false}`` so the route cannot enumerate registrations; a
-    malformed ``client_id`` is rejected with the shared 400 cause instead of
-    reaching SQLite (a lone surrogate used to answer 500).
+    route answers from ``client_id`` plus the optional ``X-Push-Auth`` header,
+    which must carry the subscription's auth secret. Only a row matching both
+    values answers true; without the proof a guessed client_id alone answers
+    false. Every non-match returns the same ``{"valid": false}`` so the route
+    cannot enumerate registrations; a malformed ``client_id`` is rejected with
+    the shared 400 cause instead of reaching SQLite (a lone surrogate used to
+    answer 500).
     """
     if not push_available:
         return {"valid": False}
@@ -379,8 +387,11 @@ async def handle_push_validate(request: Request, client_id: str = ""):
     err = _validate_client_id_str(client_id)
     if err:
         return err
-    # Read-only lookup; the route writes nothing.
-    sub = await asyncio.to_thread(db_push.get_push_sub_by_client, client_id)
+    # Read-only lookup; the route writes nothing. The header is untrusted: an
+    # invalid or absent proof simply matches no row and answers false.
+    auth = request.headers.get("x-push-auth", "")
+    sub, _scope = await asyncio.to_thread(
+        db_push.get_push_authority, client_id, auth)
     return {"valid": True} if sub else {"valid": False}
 
 

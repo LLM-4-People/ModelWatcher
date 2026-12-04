@@ -436,7 +436,7 @@ def test_cron_runs_the_same_docker_and_git_preflight(world):
 def test_cron_requires_its_tools_on_the_deterministic_path(world):
     result = install_cron(world, "--no-first-run", MW_CRON_PATH="/nonexistent")
     assert result.returncode == 2
-    assert "is not on the cron PATH" in result.stderr
+    assert "bash" in result.stderr
     assert crontab_lines(world) == []
 
 
@@ -538,7 +538,7 @@ def test_systemd_unit_content_matches_the_head_golden(world):
         'Environment="MW_BRANCH=main"\n'
         'Environment="MW_HEALTH_URL="\n'
         'Environment="MW_REQUIRE_CI=0"\n'
-        'Environment="MW_GITHUB_REPO="\n'
+        f'Environment="MW_GITHUB_REPO="\nEnvironment="PATH={world["env"]["MW_CRON_PATH"]}"\n'
         f'ExecStart="{repo}/scripts/deploy/update.sh"\n'
         "TimeoutStartSec=20min\n"
         "Nice=10\n"

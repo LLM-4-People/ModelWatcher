@@ -1,11 +1,11 @@
 """Shared HTTP response, ETag, and rate-limit helpers.
 
 This is the lowest common point for every API route module, and it is a leaf
-module: it depends only on the standard library and the web framework, never on
-another backend module. It is a transport module: route modules import it
-instead of each other, and domain modules must not import it (the import gate
-enforces this). Domain constants live in ``state`` and text sanitisation lives
-in ``security``.
+module: it depends only on the standard library, the web framework, and the
+stdlib-only shared leaves, never on a domain or transport module. It is itself
+a transport module: route modules import it instead of each other, and domain
+modules must not import it (the import gate enforces this). Domain constants
+live in ``state`` and text sanitisation lives in ``security``.
 """
 
 import hashlib
@@ -23,6 +23,8 @@ from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse, Response
 from starlette.staticfiles import NotModifiedResponse, StaticFiles
+
+from backend.ipbucket import ip_bucket
 
 # Client-controlled rate-limit keys (IPs) must not accumulate forever. Ten
 # floats per entry costs ~0.5 MB per dict at this bound, so the five per-IP
@@ -299,29 +301,6 @@ def _make_room(buckets: dict, now: float, window_s: float) -> None:
         # Dicts preserve insertion order and every hit re-inserts its key, so
         # the first key is the least recently used - never an arbitrary victim.
         buckets.pop(next(iter(buckets)))
-
-
-def ip_bucket(host: str) -> str:
-    """Return the one per-source key used by address-keyed limits and caps.
-
-    IPv4 is one bucket per address. IPv6 is one bucket per /64: a single
-    residential allocation is normally a /64 (often larger), so rotating the
-    interface identifier must not grant a fresh budget. IPv4-mapped IPv6
-    addresses collapse to their IPv4 bucket instead of sharing one
-    ``::ffff:0:0/64`` bucket. An unparseable or absent peer address keeps its
-    raw spelling as its own bucket, so ``_unknown`` callers still share one.
-    """
-    text = (host or "").strip()
-    try:
-        address = ipaddress.ip_address(text)
-    except ValueError:
-        return f"raw:{text}"
-    if address.version == 4:
-        return f"v4:{address}"
-    mapped = address.ipv4_mapped
-    if mapped is not None:
-        return f"v4:{mapped}"
-    return f"v6:{ipaddress.ip_network((address, 64), strict=False)}"
 
 
 def _rate_limit_key(key: str) -> str:

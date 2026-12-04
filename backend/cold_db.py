@@ -798,6 +798,11 @@ def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
             # No remaining chunk can hold a row after the newest readable one.
             break
         bound = chunk["max_success_ts"] if success_final else chunk["max_ts"]
+        if bound is not None and not coldstore.usable_ts(bound):
+            # Poisoned timestamp metadata is advisory; the period bound below
+            # still decides whether this chunk can win, and the rows are
+            # decoded (and verified) rather than trusted from the bound.
+            bound = None
         if bound is None:
             if success_final:
                 continue
@@ -840,7 +845,8 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
     ordered = chunks if edge == "min" else list(reversed(chunks))
     bounds = _remaining_edges(ordered, oldest_first=(edge == "min"))
     for index, chunk in enumerate(ordered):
-        low, high = chunk["min_ts"], chunk["max_ts"]
+        low = chunk["min_ts"] if coldstore.usable_ts(chunk["min_ts"]) else None
+        high = chunk["max_ts"] if coldstore.usable_ts(chunk["max_ts"]) else None
         if low is None or high is None:
             continue
         if edge == "min":

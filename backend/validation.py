@@ -6,6 +6,7 @@ points that are well-formed but NOT on the P-256 curve.
 """
 
 import base64
+import hmac
 import re
 
 MAX_PUSH_KEY_LEN = 256  # longest accepted base64url push key text
@@ -87,8 +88,13 @@ def canonical_key_matches(stored: str, canonical: str, expected_bytes: int, labe
     value is validated and re-encoded before comparison. ``canonical`` is the
     caller's already-canonical incoming value (``canonical_b64url`` output).
     Used where key possession is the proof of ownership of an existing row.
+
+    The comparison is constant-time: ``auth`` is a per-subscription secret, so
+    an ownership proof must not leak a matching prefix through comparison time.
+    Both values are canonical base64url (ASCII), which is what
+    ``hmac.compare_digest`` requires.
     """
     if not stored:
         return False
     stored_canonical, err = canonical_b64url(stored, expected_bytes, label)
-    return err is None and stored_canonical == canonical
+    return err is None and hmac.compare_digest(stored_canonical, canonical)

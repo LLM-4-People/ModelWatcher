@@ -47,13 +47,19 @@
 # before).
 #
 # After every successful deploy the updater saves the mounted config documents
-# as the last-good snapshot. An automatic rollback is preflighted against and
-# recreated with that snapshot, so an older image is not refused by a document
-# the operator edited for the new release; the live document is never modified.
-# On a first update with no snapshot the rollback target is preflighted against
-# the live document before the stop, and a refusal leaves the service running
-# with the save/restore instruction. MW_ALLOW_UNRECOVERABLE_ROLLBACK=1 is the
-# explicit opt-in for an update whose rollback target cannot load the document.
+# as the last-good snapshot, bound to the running image's local id in an
+# `identity` file inside the snapshot directory. An automatic rollback is
+# preflighted against and recreated with that snapshot only when it belongs to
+# the rollback target, so an older image is not refused by a document the
+# operator edited for the new release; the live document is never modified. A
+# snapshot that is unbound or bound to another image is not usable: the rollback
+# target is preflighted against the live document before the stop instead. A
+# failed capture invalidates the previous snapshot, so it is never advertised as
+# last-good for an image it did not produce. On a first update with no usable
+# snapshot the rollback target is preflighted against the live document before
+# the stop, and a refusal leaves the service running with the save/restore
+# instruction. MW_ALLOW_UNRECOVERABLE_ROLLBACK=1 is the explicit opt-in for an
+# update whose rollback target cannot load the document.
 #
 # Driven by scripts/deploy/install.sh. Every value below has one owner: the
 # caller's environment (or the default in this file). No host-specific paths.
@@ -96,7 +102,65 @@ trap cleanup_temp_files EXIT
 trap 'signal_exit 130' INT
 trap 'signal_exit 143' TERM
 
-MW_DEPLOY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# --- required tools ---------------------------------------------------------
+# The one declared list of external commands this script runs. install.sh runs
+# `--check-tools` with the exact PATH the schedule will use, so a green install
+# cannot produce a job that dies before the lock. Only shell builtins are used
+# here: the check must work when everything else is missing. The conditional
+# rows mirror the code paths below.
+updater_required_tools() {
+  local mode=${MW_MODE:-build} branch=${MW_BRANCH:-main}
+  local health=${MW_HEALTH_URL:-} require_ci=${MW_REQUIRE_CI:-0} ci_repo=${MW_GITHUB_REPO:-}
+  printf '%s\n' \
+    dirname readlink mktemp date stat cp chmod chown mv rm cat head \
+    grep sed awk tr cut flock timeout docker
+  if [ "$mode" = "build" ]; then
+    printf '%s\n' git
+  fi
+  if [ "$require_ci" = "1" ] && [ -n "$ci_repo" ] && [ "$branch" != "-" ]; then
+    printf '%s\n' python3
+  fi
+  if [ -n "$health" ] || { [ "$require_ci" = "1" ] && [ -n "$ci_repo" ] && [ "$branch" != "-" ]; }; then
+    printf '%s\n' curl
+  fi
+}
+
+check_required_tools() {
+  local tool missing=0
+  while IFS= read -r tool; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      printf 'modelwatcher-update: ERROR: missing required tool: %s (not on PATH: %s)\n' \
+        "$tool" "${PATH:-<unset>}" >&2
+      missing=1
+    fi
+  done < <(updater_required_tools)
+  [ "$missing" -eq 0 ] || exit 2
+}
+
+if [ "${1:-}" = "--check-tools" ]; then
+  check_required_tools
+  exit 0
+fi
+
+# Resolve the script directory with shell builtins only, then fail closed when
+# url_scrub.sh is not beside this script. `dirname` used to be the first external
+# dependency: when it was missing, the command substitution yielded the caller's
+# CWD (bash treats `cd ""` as staying put) and the script sourced a same-named
+# file from there - under cron, the job owner's HOME. The self-check below keeps
+# that path from being reached, and this guard closes it even if it is.
+script_source=${BASH_SOURCE[0]}
+script_dir=${script_source%/*}
+if [ "$script_dir" = "$script_source" ]; then
+  script_dir=.
+fi
+MW_DEPLOY_DIR="$(cd -- "$script_dir" && pwd)" || {
+  printf 'modelwatcher-update: ERROR: cannot resolve the deploy script directory from %s\n' "$script_source" >&2
+  exit 2
+}
+if [ ! -f "$MW_DEPLOY_DIR/url_scrub.sh" ]; then
+  printf 'modelwatcher-update: ERROR: url_scrub.sh is missing beside %s; run the script from its own directory\n' "$MW_DEPLOY_DIR" >&2
+  exit 2
+fi
 # shellcheck source=url_scrub.sh
 . "$MW_DEPLOY_DIR/url_scrub.sh"
 
@@ -151,8 +215,7 @@ case "$MW_RETRY_MAX_SECONDS" in ''|*[!0-9]*) die "MW_RETRY_MAX_SECONDS must be a
 case "$MW_ALLOW_UNRECOVERABLE_ROLLBACK" in 0|1) ;; *) die "MW_ALLOW_UNRECOVERABLE_ROLLBACK must be 0 or 1" ;; esac
 [ -d "$MW_REPO/.git" ] || die "MW_REPO is not a git checkout: $MW_REPO"
 [ -f "$MW_COMPOSE_FILE" ] || die "compose file not found: $MW_COMPOSE_FILE"
-command -v flock >/dev/null || die "flock is required"
-command -v timeout >/dev/null || die "timeout is required for the config preflight deadline"
+check_required_tools
 
 # Normalize before deriving paths: the marker/lock live under the checkout and
 # the script changes directory below, so a relative MW_REPO would resolve twice.
@@ -192,13 +255,6 @@ MW_CONFIG_CHECK_REASON_MAX=200
 # label, so a diagnostic revision never costs a second daemon call. A missing
 # RepoDigests entry or label yields an empty field instead of failing the read.
 IMAGE_IDENTITY_FORMAT='{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}|{{if .Config.Labels}}{{index .Config.Labels "org.opencontainers.image.revision"}}{{end}}'
-
-if [ "$MW_REQUIRE_CI" = "1" ] && [ -n "$MW_GITHUB_REPO" ] && [ "$MW_BRANCH" != "-" ]; then
-  command -v python3 >/dev/null || die "python3 is required for the CI gate"
-fi
-if [ -n "$MW_HEALTH_URL" ] || { [ "$MW_REQUIRE_CI" = "1" ] && [ -n "$MW_GITHUB_REPO" ] && [ "$MW_BRANCH" != "-" ]; }; then
-  command -v curl >/dev/null || die "curl is required for the CI gate and health check"
-fi
 
 # One updater at a time. The default lives in .git (not a world-writable /tmp):
 # a pre-created symlink there would be truncated by `>` when run as root. Refuse
@@ -373,13 +429,25 @@ if [ "$image_mode" = "0" ]; then
   fi
 fi
 
-# Snapshot the service's own running image for a rollback. `config --images`
-# without a service lists every service in project order, so the container's
-# Config.Image is the authority for which reference `up` will use.
+# Snapshot the service's own running image for a rollback. The container's
+# `.Image` is the authoritative local id, and it is the same value
+# snapshot_config records, so the identity comparison is exact. The Config.Image
+# reference names the compose reference `up` will use. `compose images -q` is a
+# fallback for a caller whose inspect output has no image id.
 snapshot_rollback() {
   local image_id container_id
-  image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
   container_id="$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  image_id=""
+  if [ -n "$container_id" ]; then
+    image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
+  fi
+  if [ -z "$image_id" ]; then
+    image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  fi
+  if [ -n "$image_id" ] && ! is_image_id "$image_id"; then
+    log "WARNING: ignoring unusable rollback image id '$image_id' for $MW_SERVICE" >&2
+    image_id=""
+  fi
   image_name=""
   if [ -n "$container_id" ]; then
     image_name="$(docker inspect --format '{{.Config.Image}}' "$container_id" 2>/dev/null || true)"
@@ -408,14 +476,106 @@ snapshot_rollback() {
 # currently running image last accepted. Copy the mounted documents from the
 # running container's own Mounts entry (the app's fixed /app/config path) after
 # a successful deploy, atomically replace the previous snapshot, and never
-# modify the live files. An automatic rollback then preflights and recreates
-# the old image with this snapshot.
+# modify the live files. The snapshot names the running image's local id in an
+# `identity` file inside the directory; it is usable only for a rollback to that
+# same image. An old snapshot is never "last-good" for a different image: when
+# the identities do not match, the rollback target is preflighted against the
+# live document before the stop instead.
 rollback_snapshot=""
-if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ] \
+# The running image id read by the last capture attempt, including a failed one.
+# It lets invalidation record "this image has no document" instead of leaving a
+# document that belongs to an older image.
+snapshot_image_id=""
+MW_CONFIG_SNAPSHOT_IDENTITY=identity
+
+# A local image id as Docker prints it: `sha256:` plus hexadecimal. A shortened
+# id is accepted (Docker resolves it) because the harness and a hand-written
+# record may carry one, but nothing outside that alphabet can reach `docker tag`.
+is_image_id() {
+  local value=$1 hex
+  case "$value" in
+    sha256:*) hex=${value#sha256:} ;;
+    *) return 1 ;;
+  esac
+  case "$hex" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#hex}" -ge 7 ] && [ "${#hex}" -le 64 ]
+}
+
+snapshot_documents_present() {
+  [ -d "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ] \
     && [ -f "$MW_CONFIG_SNAPSHOT_DIR/app.yaml" ] \
-    && [ -f "$MW_CONFIG_SNAPSHOT_DIR/models.yaml" ]; then
-  rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
-fi
+    && [ -f "$MW_CONFIG_SNAPSHOT_DIR/models.yaml" ]
+}
+
+# The image id the snapshot was captured for, or empty for an unbound snapshot
+# written by a pre-identity updater (or for a missing/unreadable identity file).
+snapshot_identity() {
+  local file line key value
+  file="$MW_CONFIG_SNAPSHOT_DIR/$MW_CONFIG_SNAPSHOT_IDENTITY"
+  if [ ! -f "$file" ] || [ -L "$file" ]; then
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    key=${line%%=*}
+    value=${line#*=}
+    if [ "$key" = "image_id" ]; then
+      printf '%s' "$value"
+      return 0
+    fi
+  done < "$file"
+  return 0
+}
+
+# The one predicate every rollback consumer uses: this snapshot is usable for
+# this exact rollback image id. The decision is made once, before the stop, and
+# the guard, the preflight, and the recreate all read the same `rollback_snapshot`
+# value. A legacy snapshot without an identity file is a migration case: adopt
+# it only if the rollback target can load it, so the first tick after an updater
+# upgrade is not needlessly refused; otherwise the live document is preflighted.
+select_rollback_snapshot() {
+  local image_id=$1 bound
+  rollback_snapshot=""
+  [ -n "$image_id" ] || return 0
+  snapshot_documents_present || return 0
+  bound="$(snapshot_identity)"
+  if [ -z "$bound" ]; then
+    if config_preflight "$image_id" rollback "$MW_CONFIG_SNAPSHOT_DIR"; then
+      rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
+      log "using the unbound last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR (preflighted against the rollback target $image_id)"
+    else
+      log "ignoring the unbound last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR: the rollback target $image_id cannot load it" >&2
+    fi
+    return 0
+  fi
+  if [ "$bound" = "$image_id" ]; then
+    rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
+  else
+    log "ignoring the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR: it was captured for $bound, not the rollback target $image_id" >&2
+  fi
+}
+
+# Install a complete temporary snapshot directory atomically. The previous
+# snapshot is moved aside first; a failed rename restores it, so a crash never
+# leaves a half snapshot advertised as last-good.
+replace_config_snapshot() {
+  local tmp=$1 old=""
+  if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
+    old="${MW_CONFIG_SNAPSHOT_DIR}.old.$$"
+    if ! mv -- "$MW_CONFIG_SNAPSHOT_DIR" "$old"; then
+      log "ERROR: cannot replace the previous config snapshot $MW_CONFIG_SNAPSHOT_DIR" >&2
+      return 1
+    fi
+  fi
+  if ! mv -- "$tmp" "$MW_CONFIG_SNAPSHOT_DIR"; then
+    if [ -n "$old" ]; then mv -- "$old" "$MW_CONFIG_SNAPSHOT_DIR" || true; fi
+    log "ERROR: cannot install the new config snapshot at $MW_CONFIG_SNAPSHOT_DIR" >&2
+    return 1
+  fi
+  if [ -n "$old" ]; then rm -rf -- "$old" || true; fi
+  return 0
+}
 
 # A single-quoted YAML scalar: literal bytes (a path is not a format string)
 # with an embedded quote doubled. One owner for every override value.
@@ -442,18 +602,29 @@ write_service_override() {
   } >"$path"
 }
 
-snapshot_config() {
-  local container_id source tmp old mode name owner_ref
+# Copy the running container's mounted documents into a fresh private snapshot
+# directory and bind it to the container's `.Image`. The binding is written into
+# the same temporary directory before the atomic rename, so a visible snapshot
+# always carries the identity of the image whose documents it holds.
+capture_config_snapshot() {
+  local container_id source tmp mode name owner_ref image_id
+  snapshot_image_id=""
   [ "$MW_DRY_RUN" = "1" ] && return 0
   container_id="$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
   if [ -z "$container_id" ]; then
     log "WARNING: cannot save the last-good config snapshot: $MW_SERVICE is not running" >&2
-    return 0
+    return 1
   fi
+  image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
+  if ! is_image_id "$image_id"; then
+    log "WARNING: cannot save the last-good config snapshot: cannot read the running image id of $MW_SERVICE" >&2
+    return 1
+  fi
+  snapshot_image_id="$image_id"
   source="$(docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$MW_CONTAINER_CONFIG_DIR\"}}{{.Source}}{{end}}{{end}}" "$container_id" 2>/dev/null || true)"
   if [ -z "$source" ] || [ ! -d "$source" ] || [ ! -f "$source/app.yaml" ] || [ ! -f "$source/models.yaml" ]; then
-    log "WARNING: cannot save the last-good config snapshot: no readable $MW_CONTAINER_CONFIG_DIR bind mount on $MW_SERVICE; a first update will preflight its rollback target before stopping" >&2
-    return 0
+    log "WARNING: cannot save the last-good config snapshot: no readable $MW_CONTAINER_CONFIG_DIR bind mount on $MW_SERVICE; a later update will preflight its rollback target before stopping" >&2
+    return 1
   fi
   if [ -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
     log "ERROR: refusing symlinked config snapshot directory: $MW_CONFIG_SNAPSHOT_DIR" >&2
@@ -523,23 +694,73 @@ snapshot_config() {
       return 1
     }
   fi
-  old=""
-  if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ]; then
-    old="${MW_CONFIG_SNAPSHOT_DIR}.old.$$"
-    mv -- "$MW_CONFIG_SNAPSHOT_DIR" "$old" || {
-      log "ERROR: cannot replace the previous config snapshot $MW_CONFIG_SNAPSHOT_DIR" >&2
+  if ! {
+    printf 'image_id=%s\ndeployed=%s\ncaptured_at=%s\n' \
+      "$image_id" "${identity:-unknown}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      >"$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY" \
+      && chmod 0600 "$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY"
+  }; then
+    log "ERROR: cannot record the image identity in the config snapshot $tmp" >&2
+    return 1
+  fi
+  # A later, possibly non-root updater must read the identity. The snapshot
+  # directory already carries the live config owner, so align the identity file
+  # with it exactly like the documents above.
+  if [ "$(stat -c '%u:%g' "$tmp")" != "$(stat -c '%u:%g' "$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY")" ]; then
+    chown --reference="$tmp" "$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY" || {
+      log "ERROR: cannot preserve the owner of the config snapshot identity file" >&2
       return 1
     }
   fi
-  if ! mv -- "$tmp" "$MW_CONFIG_SNAPSHOT_DIR"; then
-    if [ -n "$old" ]; then mv -- "$old" "$MW_CONFIG_SNAPSHOT_DIR" || true; fi
-    log "ERROR: cannot install the new config snapshot at $MW_CONFIG_SNAPSHOT_DIR" >&2
+  replace_config_snapshot "$tmp" || return 1
+  rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
+  log "saved the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR (image $image_id)"
+  return 0
+}
+
+# A failed capture must not leave the previous snapshot advertised as last-good
+# for the image that is now running. Replace it with an identity-only directory
+# (selection requires app.yaml and models.yaml, so it can never be used), or
+# remove it when even that cannot be written. The deploy itself succeeded, so
+# this is a warning, not a failed deployment; the next rollback preflights the
+# live document before the stop, which is safe.
+invalidate_config_snapshot() {
+  local image_id=$1 tmp
+  [ "$MW_DRY_RUN" = "1" ] && return 0
+  if [ ! -e "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
+    return 0
+  fi
+  if [ -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
+    log "WARNING: refusing to invalidate a symlinked config snapshot: $MW_CONFIG_SNAPSHOT_DIR" >&2
     return 1
   fi
-  if [ -n "$old" ]; then rm -rf -- "$old" || true; fi
-  rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
-  log "saved the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR"
-  return 0
+  if tmp="$(mktemp -d "${MW_CONFIG_SNAPSHOT_DIR}.tmp.XXXXXX")"; then
+    register_temp_file "$tmp"
+    if {
+      printf 'image_id=%s\nunavailable=the mounted config documents could not be captured\n' \
+        "${image_id:-unavailable}" \
+        >"$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY" \
+        && chmod 0700 "$tmp" \
+        && chmod 0600 "$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY"
+    } && replace_config_snapshot "$tmp"; then
+      log "invalidated the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR (image ${image_id:-unknown}, no document captured)" >&2
+      return 0
+    fi
+  fi
+  if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ] && rm -rf -- "$MW_CONFIG_SNAPSHOT_DIR"; then
+    log "removed the stale last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR (image ${image_id:-unknown}, no document captured)" >&2
+    return 0
+  fi
+  log "WARNING: could not invalidate the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR; it stays bound to its own image and is not used for a different rollback target" >&2
+  return 1
+}
+
+snapshot_config() {
+  if capture_config_snapshot; then
+    return 0
+  fi
+  invalidate_config_snapshot "$snapshot_image_id" || true
+  return 1
 }
 
 rollback() {
@@ -770,21 +991,6 @@ rollback_reference=""
 rollback_revision=""
 rollback_marker=""
 
-# A local image id as Docker prints it: `sha256:` plus hexadecimal. A shortened
-# id is accepted (Docker resolves it) because the harness and a hand-written
-# record may carry one, but nothing outside that alphabet can reach `docker tag`.
-is_image_id() {
-  local value=$1 hex
-  case "$value" in
-    sha256:*) hex=${value#sha256:} ;;
-    *) return 1 ;;
-  esac
-  case "$hex" in
-    ''|*[!0-9a-f]*) return 1 ;;
-  esac
-  [ "${#hex}" -ge 7 ] && [ "${#hex}" -le 64 ]
-}
-
 # A registry digest reference: safe reference characters, `@sha256:`, and
 # exactly 64 lowercase hex. It is used only in log text, but the shape check
 # also keeps a record from injecting terminal control or a forged log line.
@@ -845,9 +1051,17 @@ capture_image_rollback() {
     capture_from_rollback_record
     return 0
   fi
-  rollback_image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  # The container's own `.Image` is the local id that a rollback start will
+  # actually use, and it is the identity snapshot_config records. Prefer it over
+  # the compose image listing, which may be a shorter id; fall back only when the
+  # inspect output has no usable id.
+  rollback_image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
   if [ -z "$rollback_image_id" ]; then
-    rollback_image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
+    rollback_image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  fi
+  if [ -n "$rollback_image_id" ] && ! is_image_id "$rollback_image_id"; then
+    log "WARNING: ignoring unusable rollback image id '$rollback_image_id' for $MW_SERVICE" >&2
+    rollback_image_id=""
   fi
   rollback_reference="$(docker inspect --format '{{.Config.Image}}' "$container_id" 2>/dev/null || true)"
   [ -n "$rollback_image_id" ] || return 0
@@ -1244,6 +1458,11 @@ if [ "$image_mode" = "1" ]; then
       restore_compose_tag "after the refused preflight"
       exit 1
     fi
+    # Decide once, before the stop, which document the rollback will use: the
+    # last-good snapshot only when it belongs to the rollback target, otherwise
+    # the live document. The guard, the rollback preflight, and the recreate all
+    # read this one value.
+    select_rollback_snapshot "$rollback_image_id"
     # The rollback target will run with the last-good snapshot when one exists;
     # otherwise refuse this first update now, while the service is still up, if
     # the old image cannot load the live document.
@@ -1289,6 +1508,7 @@ else
   # loader before the stop, so a release the new image would refuse at startup
   # cannot take the running service down.
   config_preflight "$pull_name" || exit 1
+  select_rollback_snapshot "$rollback_image_id"
   rollback_preflight_guard "$rollback_image_id" || exit 1
 fi
 
@@ -1309,9 +1529,10 @@ if [ "$image_mode" = "1" ]; then
 fi
 rm -f "$MW_FAILED_FILE" || log "WARNING: could not remove the failure record $MW_FAILED_FILE" >&2
 # The running image has just passed its start and health verification; this is
-# the last-good document an automatic rollback must restore. Best effort: a
-# capture failure only makes the next first-update path refuse before stopping.
-snapshot_config || log "WARNING: the last-good config snapshot was not updated" >&2
+# the last-good document an automatic rollback must restore. The snapshot is
+# bound to the running image id; a failed capture invalidates the previous one,
+# so a later tick never trusts a document that belongs to an older image.
+snapshot_config || log "WARNING: the last-good config snapshot was not updated; the previous snapshot is not usable for this image" >&2
 if [ "$image_mode" = "1" ]; then
   log "deployed $identity ($MW_MODE, revision ${image_revision:-unknown})"
 else

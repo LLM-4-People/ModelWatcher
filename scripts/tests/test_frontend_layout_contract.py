@@ -576,12 +576,13 @@ def test_compact_header_keeps_the_wordmark_root_relative_and_wraps_icons():
     assert "flex-wrap: wrap" in _rule(block, ".header-main {"), (
         "the icon cluster cannot move below the wordmark")
     title_group = _rule(css, ".header-main > div:first-child {")
-    assert "flex: 1 1 9rem" in title_group, (
-        "the title group has no root-relative line to trigger the icon wrap: " + title_group)
-    assert 'class="header-schedule-group"' in html, "the meta separator is still a lone flex item"
-    assert "#schedule-info:not(:empty) + .header-meta-sep" in html, (
-        "the empty-schedule rule lost its sibling")
-    group = _rule(css, ".header-schedule-group {")
+    assert "flex: 1 1 10.5rem" in title_group, (
+        "the title group's compact basis no longer matches the wordmark budget: "
+        + title_group)
+    assert 'class="header-schedule-group"' in html, "the schedule lost its nowrap group"
+    assert ".header-meta.has-fleet #fleet-summary.has-schedule::before" in html, (
+        "the separator is no longer owned by the fleet summary")
+    group = _exact_rule(css, ".header-schedule-group")
     assert "display: inline-flex" in group and "align-items: center" in group
 
 
@@ -895,9 +896,9 @@ def test_header_logo_ships_a_2x_source_and_no_extra_frame():
 
 
 def test_header_meta_separator_is_sized_like_the_text_it_separates():
-    """P3-2: the 16px/24px separator set the flex line above the 12px text."""
-    css = _rule(_index(), ".header-meta-sep {")
-    assert re.search(r"font-size:\s*12px", css), "the separator kept its inherited 16px size: " + css
+    """P3-2 / S5-6: the fleet-owned pseudo-item must match the 12px meta text."""
+    css = _exact_rule(_index(), ".header-meta.has-fleet #fleet-summary.has-schedule::before")
+    assert re.search(r"font-size:\s*12px", css), "the separator kept its 16px size: " + css
     assert re.search(r"line-height:\s*1rem", css), "the separator kept its 24px line box: " + css
 
 
@@ -919,9 +920,13 @@ def test_mobile_toast_clears_the_footer_and_the_home_indicator():
     ]
     assert mobile, "the mobile toast placement rule is gone"
     assert any(
-        re.search(r"bottom:\s*calc\(2rem \+ var\(--safe-bottom\)\)", body)
+        re.search(
+            r"bottom:\s*calc\(max\(2rem,\s*var\(--footer-h,\s*4rem\)\)"
+            r" \+ 8px \+ var\(--safe-bottom\)\)",
+            body,
+        )
         for body in mobile
-    ), "the mobile toast does not clear the footer/safe area: " + str(mobile)
+    ), "the mobile toast does not clear the measured footer/safe area: " + str(mobile)
     assert any(
         re.search(r"left:\s*max\(16px,\s*var\(--safe-left\)\)", body)
         and re.search(r"right:\s*max\(16px,\s*var\(--safe-right\)\)", body)
@@ -991,9 +996,13 @@ def test_toast_tray_is_viewport_bounded_and_scrollable():
         for body in mobile
     ), "the compact tray is not bounded to half the viewport: " + str(mobile)
     assert any(
-        re.search(r"bottom:\s*calc\(2rem \+ var\(--safe-bottom\)\)", body)
+        re.search(
+            r"bottom:\s*calc\(max\(2rem,\s*var\(--footer-h,\s*4rem\)\)"
+            r" \+ 8px \+ var\(--safe-bottom\)\)",
+            body,
+        )
         for body in mobile
-    ), "the compact tray no longer clears the footer/safe area: " + str(mobile)
+    ), "the compact tray no longer clears the measured footer/safe area: " + str(mobile)
 
     # The container is click-through; only a toast takes pointer events, so the
     # band between toasts cannot capture a click aimed at the page.
@@ -1011,7 +1020,8 @@ def test_header_meta_is_one_labelled_line():
     html = _index()
     css = _rule(html, ".header-meta {")
     assert "gap:" in css and "margin-top" in css
-    assert "#schedule-info:not(:empty) + .header-meta-sep" in html
+    assert ".header-meta.has-fleet #fleet-summary.has-schedule::before" in html, (
+        "the separator lost its fleet-owned pseudo-item")
     dom = _strip_js_comments(_read("dom.js"))
     assert "\\u23f1" not in dom, "the platform color emoji is back in the schedule"
     assert "_CLOCK_SVG" in dom and "<svg" in dom
@@ -1049,9 +1059,16 @@ def test_mobile_filter_status_chips_use_a_compact_grid():
 
 
 def test_skip_link_target_clears_the_sticky_header():
-    """P3-5: activating Skip to models put the first heading under the header."""
-    css = _rule(_index(), "#provider-sections {")
-    assert "scroll-margin-top: 6.5rem" in css, "the skip-link target still lands under the header: " + css
+    """P3-5 / S5-4: the target offset follows the measured sticky header."""
+    html = _index()
+    css = _rule(html, "html {")
+    assert "scroll-padding-top: calc(var(--header-h, 6.5rem) + .5rem)" in css, (
+        "the skip-link offset no longer follows the measured header: " + css)
+    utils = _read("utils.js")
+    assert "ResizeObserver" in utils and "--header-h" in utils, (
+        "the header height has no measured owner")
+    assert html.count("scroll-padding-top") == 1, (
+        "a second static scroll offset drifted back in")
 
 
 def test_zero_model_empty_state_offers_a_configuration_step():
@@ -1218,16 +1235,25 @@ def test_mobile_modal_title_reserves_the_close_button():
     fixed 56 px reserve equalled the default-root close box (44 px) plus its
     4 px inset and 8 px gap, but the box and glyph are rem, so at a 24/32 px
     root the close grew to 66/88 px while the reserve did not. The reserve is
-    now the root-relative `calc(2.75rem + 0.75rem)` and has one owner
-    (`--modal-close-reserve`): desktop applies it as row padding (the right
-    cluster may wrap below the close), compact applies it as title padding.
+    now `calc(min(2.75rem, 44px) + 0.75rem)` with one owner
+    (`--modal-close-reserve`). Compact applies it to the nowrap provider group
+    only: the name owns the full row below the close instead of a 5-character
+    ellipsis, and the close is capped at the 44 px touch target.
     """
     css = _strip_css_comments(_index())
     mobile = _rule_in_media(css, ".modal-header-title", "max-width: 639px")
-    assert "padding-right: var(--modal-close-reserve)" in mobile, (
-        "the mobile title row must reserve the close button's footprint"
+    assert "padding-right: 0" in mobile, (
+        "the compact title pads the whole box instead of only the close's row"
     )
     assert "overflow: hidden" in mobile, "a long title must clip inside its reservation"
+    provider = _rule_in_media(css, "#modal-title .modal-provider-group", "max-width: 639px")
+    assert "padding-right: var(--modal-close-reserve)" in provider, (
+        "the compact provider row must reserve the close button's footprint"
+    )
+    name = _rule_in_media(css, "#modal-title .modal-title-name", "max-width: 639px")
+    assert "white-space: normal" in name and "-webkit-line-clamp: 2" in name, (
+        "the compact name is still a one-line ellipsis: " + name
+    )
 
     base = _exact_rule(css, ".modal-header-title")
     assert "padding-right" not in base, (
@@ -1239,6 +1265,10 @@ def test_mobile_modal_title_reserves_the_close_button():
     assert "--modal-close-reserve: calc(2.75rem + 0.75rem)" in panel, (
         "the close reserve is not a single root-relative expression: " + panel
     )
+    compact_panel = _rule_in_media(css, "#modal-panel", "max-width: 639px")
+    assert "calc(min(2.75rem, 44px) + 0.75rem)" in compact_panel, (
+        "the compact close reserve is not capped at the 44 px touch target"
+    )
     row = re.search(
         r"@media \(min-width: 640px\) \{ \.modal-header-row \{([^}]*)\}", css
     )
@@ -1248,13 +1278,13 @@ def test_mobile_modal_title_reserves_the_close_button():
 
     close = _exact_rule(css, "#modal-close")
     assert "right: 4px" in close
+    assert "min-width: min(2.75rem, 44px)" in close
+    assert "min-height: min(2.75rem, 44px)" in close
     markup = _index()
     button = re.search(r'<button id="modal-close"[^>]*>', markup)
     assert button and "min-w-11 min-h-11" in button.group(0), (
         "the close button no longer owns its 44 px hit box"
     )
-    # 2.75rem = the 44 px box at root16; + 0.75rem = 56 px reservation.
-    assert 2.75 + 0.75 == 3.5
 
 
 def test_check_line_wraps_by_slot_without_changing_its_text(tmp_path):

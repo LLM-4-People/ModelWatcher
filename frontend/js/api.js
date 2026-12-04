@@ -175,16 +175,24 @@ export function pushValidateAction(outcome) {
   return 'keep';
 }
 
+// The push read routes prove ownership with the active subscription's auth
+// secret. The header name and the omit-when-absent rule live here; callers
+// supply the secret they already hold, so it is never copied into a query
+// string or a log line.
+export function pushAuthHeaders(auth) {
+  return auth ? { 'X-Push-Auth': auth } : {};
+}
+
 // `cache: 'no-store'` keeps a cached 200 from turning into a conditional 304
 // that would be indistinguishable from a transport failure here.
-export async function validatePushSubscription(clientId) {
+export async function validatePushSubscription(clientId, auth) {
   if (state._backendDown) {
     logDebug(logTag('Push', '\u2190', 'Validate', 'unknown (backend down)'));
     return PUSH_VALIDATE.UNKNOWN;
   }
   const url = `/api/push/validate?client_id=${encodeURIComponent(clientId)}`;
   try {
-    const res = await fetch(url, { cache: 'no-store' });
+    const res = await fetch(url, { cache: 'no-store', headers: pushAuthHeaders(auth) });
     const body = res.status === 200 ? await res.json() : null;
     const outcome = pushValidateOutcome(res.status, body);
     if (outcome === PUSH_VALIDATE.UNKNOWN) {
@@ -306,10 +314,12 @@ async function _refusalMessage(path, res) {
 export async function api(path, opts = {}) {
   if (state._backendDown) return null;
   logDebug(logTag('API', '→', 'Fetch', path));
-  const headers = opts.headers || {};
+  const { pushAuth, ...requestOpts } = opts;
+  const headers = requestOpts.headers || {};
   if (_etags[path]) headers['If-None-Match'] = _etags[path];
+  Object.assign(headers, pushAuthHeaders(pushAuth));
   try {
-    const res = await fetch(path, { ...opts, headers });
+    const res = await fetch(path, { ...requestOpts, headers });
     if (res.status === 304) { _onApiResult(true); return null; }
     if (!res.ok) return _httpAnswer(path, res);
     // Success accounting follows the accepted body: a 200 whose body never

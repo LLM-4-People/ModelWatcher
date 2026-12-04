@@ -209,6 +209,99 @@ export function trapTabIn(container, e, extraScopes = []) {
   return false;
 }
 
+// ── Dialog projection ────────────────────────────────────────────────────────
+// `aria-modal` is declarative; the page behind an open dialog stays in the
+// accessibility tree unless it is actually inert. One stack-aware owner here
+// covers every dialog: the chrome (header, main, footer, skip link, toast tray)
+// is projected only while at least one dialog is open, and the previous values
+// are restored when the last one closes. Body-attached dialogs (the date
+// popover) are outside the projected set, so they remain usable while the
+// dialog underneath them is inert.
+const _DIALOG_STACK = [];
+const _CHROME_SELECTORS = [
+  'body > header.float-bar',
+  'body > main',
+  'body > footer.float-bar',
+  'body > .skip-link',
+  'body > #toast-container',
+];
+let _projectionSaved = null;
+
+function _projectionTargets() {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return [];
+  return _CHROME_SELECTORS.map(sel => document.querySelector(sel)).filter(Boolean);
+}
+
+function _applyDialogProjection(active) {
+  if (active && !_projectionSaved) {
+    _projectionSaved = new Map();
+    for (const el of _projectionTargets()) {
+      _projectionSaved.set(el, {
+        inert: el.hasAttribute('inert'),
+        ariaHidden: el.getAttribute('aria-hidden'),
+      });
+      el.setAttribute('inert', '');
+      el.setAttribute('aria-hidden', 'true');
+    }
+  } else if (!active && _projectionSaved) {
+    for (const [el, prev] of _projectionSaved) {
+      if (!prev.inert) el.removeAttribute('inert');
+      if (prev.ariaHidden === null) el.removeAttribute('aria-hidden');
+      else el.setAttribute('aria-hidden', prev.ariaHidden);
+    }
+    _projectionSaved = null;
+  }
+}
+
+export function setDialogProjection(dialog) {
+  if (!dialog) return;
+  if (!_DIALOG_STACK.includes(dialog)) _DIALOG_STACK.push(dialog);
+  _applyDialogProjection(true);
+}
+
+export function clearDialogProjection(dialog) {
+  const i = _DIALOG_STACK.indexOf(dialog);
+  if (i !== -1) _DIALOG_STACK.splice(i, 1);
+  _applyDialogProjection(_DIALOG_STACK.length > 0);
+}
+
+// ── Chrome measurements ─────────────────────────────────────────────────────
+// One ResizeObserver owns both sticky heights. The skip link and the toast tray
+// consume the measured values, so a safe-area inset, a root-font change, or a
+// wrapped meta line cannot leave either anchor calibrated to a stale size.
+const _CHROME_TIGHT_ROOT = 24;
+let _chromeObserver = null;
+let _chromeTight = false;
+
+function _publishChromeMetrics(header, footer) {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  if (header) root.style.setProperty('--header-h', `${Math.ceil(header.getBoundingClientRect().height)}px`);
+  if (footer) root.style.setProperty('--footer-h', `${Math.ceil(footer.getBoundingClientRect().height)}px`);
+  if (typeof window === 'undefined' || typeof getComputedStyle !== 'function') return;
+  const compact = window.innerWidth < 640;
+  const rootPx = parseFloat(getComputedStyle(root).fontSize) || 16;
+  const tight = compact && rootPx >= _CHROME_TIGHT_ROOT;
+  if (tight !== _chromeTight) {
+    _chromeTight = tight;
+    root.classList.toggle('header-tight', tight);
+  }
+}
+
+export function initChromeMetrics() {
+  if (typeof ResizeObserver === 'undefined' || typeof document === 'undefined') return;
+  const header = document.querySelector('header.float-bar');
+  const footer = document.querySelector('footer.float-bar');
+  if (!header && !footer) return;
+  if (_chromeObserver) _chromeObserver.disconnect();
+  _chromeObserver = new ResizeObserver(() => _publishChromeMetrics(header, footer));
+  // Border-box: a safe-area inset changes the sticky bar's padding/height
+  // without changing its content box, and the content-box default misses it.
+  if (header) _chromeObserver.observe(header, { box: 'border-box' });
+  if (footer) _chromeObserver.observe(footer, { box: 'border-box' });
+  _publishChromeMetrics(header, footer);
+}
+
 export function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : ''; }
 
 // Shared colored dot HTML - used by help legends, filter status options, etc.

@@ -996,8 +996,8 @@ assert.equal(A.pushValidateAction(await A.validatePushSubscription('c_00000000')
 console.log('push validate ok');
 """)
     notes = _read("notifications.js")
-    assert notes.count("pushValidateAction(await validatePushSubscription(_getClientId()))") == 2, \
-        "both push call sites must share the validate decision"
+    assert notes.count("pushValidateAction(await validatePushSubscription(_getClientId(), _pushAuthKey(sub)))") == 2, \
+        "both push call sites must share the validate decision and its read proof"
     assert "if (!v || !v.valid)" not in notes, "the 'falsy means dead' branch came back"
     assert "/api/push/validate" not in notes, "the validate URL belongs to api.js"
 
@@ -1216,6 +1216,7 @@ export function buildProviderSections() {}
 export function setScheduleUI() {}
 export function mergeModelInfo() {}
 export function setRegistryLoad(s) { state.registryLoad = s; }
+export function updateFleetSummary() {}
 """, encoding="utf-8")
     _run_node(tmp_path, _APP_PRELUDE + r"""
 globalThis.__api = async () => null;
@@ -1286,6 +1287,7 @@ export function buildProviderSections() {}
 export function setScheduleUI() {}
 export function mergeModelInfo() {}
 export function setRegistryLoad(s) { registry.load.push(s); state.registryLoad = s; }
+export function updateFleetSummary() {}
 """, encoding="utf-8")
     (stubs / "ws.mjs").write_text("""
 import { fetchProviders } from './api.mjs';
@@ -2475,6 +2477,7 @@ export const cap = (s) => String(s ?? '');
 export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const stripEphemeral = (m) => m;
 export const setWSStatusText = () => '';
+export const initChromeMetrics = () => {};
 """,
     "api.mjs": """
 export const events = [];
@@ -2867,6 +2870,7 @@ export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const reportClientError = () => {};
 export const stripEphemeral = (x) => x;
 export const setWSStatusText = () => '';
+export const initChromeMetrics = () => {};
 """,
     "api.mjs": """
 export { deployVersionAction } from '../../api/api.mjs';
@@ -2897,6 +2901,7 @@ export function mergeModelInfo() {}
 // The load fact is written by the owner (dom.setRegistryLoad) into the shared
 // state module, exactly like production; a no-op stub hid the retry decision.
 export function setRegistryLoad(s) { state.registryLoad = s; }
+export function updateFleetSummary() {}
 """,
     "modal-loader.mjs": """
 export function openModal() {}
@@ -3859,6 +3864,7 @@ export const buildProviderSections = () => { globalThis.__buildCalls = (globalTh
 export const modelKeys = () => new Set(state.models.map(m => m.id));
 export const mergeModelInfo = () => {};
 export const setRegistryLoad = () => {};
+export const updateFleetSummary = () => {};
 """,
     "help.mjs": "export const renderHelpLegends = () => {};\n",
     "notifications.mjs": """
@@ -4609,6 +4615,19 @@ assert.equal(F.fmtLatency(999.96), '999.9ms');
 assert.equal(F.fmtLatency(4996), '4.996s');
 assert.equal(F.fmtLatency(0), '0ms');
 assert.equal(F.fmtLatency(1000), '1.00s');
+
+// S5-2: the compact accordion value must stay within five characters while
+// the exact one-decimal value remains in the visually hidden label/detail.
+for (const [value, expected] of [
+  [null, '--'], [NaN, '--'], [-5, '--'], [0, '0ms'],
+  [592.3, '592ms'], [999.4, '999ms'], [999.5, '1.00s'], [1000, '1.00s'],
+  [4996, '5.00s'], [9994, '9.99s'], [9995, '10s'],
+]) {
+  assert.equal(F.fmtLatencyCompact(value), expected,
+    'fmtLatencyCompact(' + String(value) + ')');
+  assert.ok(F.fmtLatencyCompact(value).length <= 5,
+    'compact latency exceeded five characters: ' + F.fmtLatencyCompact(value));
+}
 
 // The axis/tooltip printers follow the same rule for the same unusable input.
 assert.equal(F.fmtMsCompactPlain(NaN), '--');
@@ -5713,6 +5732,7 @@ export function buildProviderSections() {}
 export function setScheduleUI() {}
 export function mergeModelInfo() {}
 export function setRegistryLoad() {}
+export function updateFleetSummary() {}
 """, encoding="utf-8")
     (tmp_path / "app" / "stubs" / "frame.mjs").write_text("""
 export function scheduleUI(payload) { (globalThis.__scheduleUI ??= []).push(payload); }
@@ -5803,6 +5823,7 @@ export function buildProviderSections() {}
 export function setScheduleUI() {}
 export function mergeModelInfo() {}
 export function setRegistryLoad() {}
+export function updateFleetSummary() {}
 """, encoding="utf-8")
     (stubs / "frame.mjs").write_text("""
 export function scheduleUI(payload) { (globalThis.__scheduleUI ??= []).push(payload); }

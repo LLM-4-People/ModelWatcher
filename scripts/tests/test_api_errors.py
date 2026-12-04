@@ -15,6 +15,7 @@ import unicodedata
 import warnings
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.main import app
@@ -321,6 +322,94 @@ def test_real_422_body_validates_against_the_declared_model(client):
     assert set(body) == {"error"}
     ErrorResponse.model_validate(body)
     assert "buckets" in body["error"]
+
+
+def _openapi_error_responses(schema):
+    """Yield ``(method, path, code, response)`` for every declared 4xx/5xx."""
+    for path, item in schema["paths"].items():
+        for method, operation in item.items():
+            if not isinstance(operation, dict):
+                continue
+            for code, response in operation.get("responses", {}).items():
+                if not isinstance(code, str) or not isinstance(response, dict):
+                    continue
+                if code in ("4XX", "5XX") or (
+                        len(code) == 3 and code[0] in ("4", "5")
+                        and code.isdigit()):
+                    yield method.upper(), path, code, response
+
+
+def test_openapi_declares_a_json_schema_for_every_error_response(client):
+    """No declared 4xx/5xx may be content-less; the two status 503s differ."""
+    schema = client.get("/api/openapi.json").json()
+    from backend.main import ErrorResponse, StatusResponse
+
+    components = schema["components"]["schemas"]
+    assert components["ErrorResponse"] == ErrorResponse.model_json_schema()
+    assert components["StatusResponse"] == StatusResponse.model_json_schema()
+
+    error_ref = {"$ref": "#/components/schemas/ErrorResponse"}
+    status_ref = {"$ref": "#/components/schemas/StatusResponse"}
+    counts = {"ErrorResponse": 0, "StatusResponse": 0}
+    for method, path, code, response in _openapi_error_responses(schema):
+        content = response.get("content")
+        assert content, f"{method} {path} {code} declares no response body"
+        declared = content.get("application/json", {}).get("schema")
+        assert isinstance(declared, dict), (
+            f"{method} {path} {code} has no JSON schema: {content}")
+        expected = (status_ref
+                    if code == "503" and path.rstrip("/") in ("/health", "/livez")
+                    else error_ref)
+        assert declared == expected, (
+            f"{method} {path} {code} declares {declared}, expected {expected}")
+        counts[expected["$ref"].rsplit("/", 1)[-1]] += 1
+
+    assert counts.get("StatusResponse") == 2, counts
+    assert counts.get("ErrorResponse", 0) >= 39, counts
+
+
+def test_the_error_schema_walk_preserves_existing_content():
+    """A route's own schema is never overwritten; only content-less responses fill."""
+    from backend.main import _install_error_response_schema
+
+    synthetic = FastAPI()
+    custom = {"type": "object", "properties": {"custom": {"type": "string"}}}
+
+    @synthetic.get(
+        "/custom",
+        responses={400: {
+            "description": "custom",
+            "content": {"application/json": {"schema": custom}},
+        }},
+    )
+    def _custom():
+        return {"ok": True}
+
+    @synthetic.get("/plain", responses={400: {"description": "plain"}})
+    def _plain():
+        return {"ok": True}
+
+    @synthetic.get("/health", responses={503: {"description": "degraded"}})
+    def _health():
+        return {"status": "ok"}
+
+    @synthetic.get("/other", responses={503: {"description": "unavailable"}})
+    def _other():
+        return {"status": "ok"}
+
+    _install_error_response_schema(synthetic)
+    paths = synthetic.openapi()["paths"]
+    error_ref = {"$ref": "#/components/schemas/ErrorResponse"}
+    status_ref = {"$ref": "#/components/schemas/StatusResponse"}
+
+    assert paths["/custom"]["get"]["responses"]["400"]["content"][
+        "application/json"]["schema"] == custom
+    assert paths["/plain"]["get"]["responses"]["400"]["content"][
+        "application/json"]["schema"] == error_ref
+    assert paths["/health"]["get"]["responses"]["503"]["content"][
+        "application/json"]["schema"] == status_ref
+    assert paths["/other"]["get"]["responses"]["503"]["content"][
+        "application/json"]["schema"] == error_ref
 
 
 # ── A 422 names a field, never Pydantic's body offset ──────────────────────

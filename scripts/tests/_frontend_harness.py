@@ -428,6 +428,7 @@ export const p99ItlColor = () => '';
 export const tailColor = () => '';
 export const batchingColor = () => '';
 export const fmtLatency = (v) => String(v ?? '--');
+export const fmtLatencyCompact = (v) => String(v ?? '--');
 export const fmtTps = (v) => String(v ?? '--');
 export const fmtTail = (v) => String(v ?? '--');
 export const fmtBatching = (v) => String(v ?? '--');

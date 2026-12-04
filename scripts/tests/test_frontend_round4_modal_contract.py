@@ -338,8 +338,27 @@ def test_modal_metric_grid_and_header_survive_enlarged_text() -> None:
     compact_title = re.search(
         r"\.modal-header-title \{ flex: 1 1 100%;[^}]*\}", html
     ).group(0)
-    assert "padding-right: var(--modal-close-reserve)" in compact_title, (
-        "the compact title does not reserve the close box: " + compact_title
+    assert "padding-right: 0" in compact_title, (
+        "the compact title pads the whole box instead of only the close's row: "
+        + compact_title
+    )
+    # Only the provider shares the close's top row; the name owns the row
+    # below, so the reserve belongs to the nowrap provider group. This keeps
+    # the compact name at the panel's full content width instead of a
+    # 5-character ellipsis.
+    compact_group = re.search(
+        r"#modal-title \.modal-provider-group \{[^}]*\}", html
+    ).group(0)
+    assert "padding-right: var(--modal-close-reserve)" in compact_group, (
+        "the compact provider group does not reserve the close box: "
+        + compact_group
+    )
+    compact_panel = re.search(
+        r"@media \(max-width: 639px\) \{\s*#modal-panel \{([^}]*)\}", html
+    ).group(1)
+    assert "calc(min(2.75rem, 44px) + 0.75rem)" in compact_panel, (
+        "the compact close reserve is not capped at the 44 px touch target: "
+        + compact_panel
     )
     right = re.search(r"\.modal-header-right\s*\{([^}]*)\}", html).group(1)
     assert "flex-shrink: 1" in right and "min-width: 0" in right, (

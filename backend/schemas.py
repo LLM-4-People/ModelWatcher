@@ -10,6 +10,11 @@ from pydantic import BaseModel, Field, field_validator
 # middleware cap alone let one report make the server scan ~1 MB of text.
 MAX_CLIENT_ERROR_TEXT_LEN = 4096
 
+# Client coordinates are non-negative and fit a signed 32-bit integer. The
+# bound keeps `source:line:col` (and therefore the one composed WARNING record)
+# small: an unbounded integer echoed ~8.6 KB into a single log line.
+MAX_CLIENT_ERROR_COORD = 2**31 - 1
+
 # One subscription's stored prefs are re-parsed and scanned on every
 # notification; 32 KB is far beyond any real preference set.
 MAX_PREFS_JSON_BYTES = 32 * 1024
@@ -68,9 +73,15 @@ class PushTestBody(BaseModel):
 class ClientErrorBody(BaseModel):
     message: str = Field(max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Error message")
     source: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Source script URL")
-    line: int | None = Field(default=None, description="Line number")
-    col: int | None = Field(default=None, description="Column number")
+    line: int | None = Field(default=None, ge=0, le=MAX_CLIENT_ERROR_COORD, description="Line number")
+    col: int | None = Field(default=None, ge=0, le=MAX_CLIENT_ERROR_COORD, description="Column number")
     stack: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Stack trace")
     type: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Error type: 'error' or 'rejection'")
     url: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="Page URL")
     ua: str = Field(default="", max_length=MAX_CLIENT_ERROR_TEXT_LEN, description="User agent string")
+
+
+class StatusResponse(BaseModel):
+    """Body of the ``/health`` and ``/livez`` 503 responses."""
+
+    status: str = Field(description="Current service state.")

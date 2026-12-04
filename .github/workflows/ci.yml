@@ -28,7 +28,12 @@ jobs:
     # keeps the deploy gate (workflow_run success / update.sh) closed.
     timeout-minutes: 25
     steps:
+      # The upgrade-notes required-key gate reads config/app.yaml.example at
+      # the previous release tag, so this job needs the tags and the history
+      # that contains them. actions/checkout defaults to depth 1 and no tags.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -52,6 +57,11 @@ jobs:
 
       - name: Verify runtime parity with the shipped lock
         run: python scripts/util/check_runtime_lock.py
+
+      # The rendered S4/S5 contracts drive real DOM geometry and focus; a
+      # missing browser must fail release mode, not silently skip them.
+      - name: Install the rendered-test browser
+        run: python -m playwright install --with-deps chromium
 
       - name: Download the built CSS for the release-mode test
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -282,6 +292,10 @@ jobs:
             --url "http://127.0.0.1:8080${css_prefix}/tailwind.min.css"
 
           echo "== tokens.css is compiled into the served bundle =="
+          # Fetch the served bytes once: the token assertions below grep this
+          # copy, while the utility check above fetches its own URL through the
+          # checker owner. Without this write the greps read a missing file.
+          curl -fsS --max-time 10 "http://127.0.0.1:8080${css_prefix}/tailwind.min.css" -o "$RUNNER_TEMP/mw-ci.css"
           # Derive the expected value from the tree the image actually runs, not
           # a literal here: a bundle built from an older tokens.css (or without
           # the @import) must fail.

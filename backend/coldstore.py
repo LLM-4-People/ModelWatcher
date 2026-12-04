@@ -14,9 +14,10 @@ accepted timestamp spelling and any stored provider round-trip. Version 1
 microsecond delta from ``round(ts_epoch * 1_000_000)``.
 
 This module owns the encoding, the decoded-chunk cache, and the DDL. It imports
-only ``backend.state``, stdlib, and ``orjson`` - the writer connection and lock
-are passed in by ``backend.db`` - so it adds no import edge and stays outside
-the database layer's dependency cycle.
+``backend.state``, ``backend.coltypes`` (the shared stored-value contract),
+stdlib, and ``orjson`` - the writer connection and lock are passed in by
+``backend.db`` - so it adds no import edge and stays outside the database
+layer's dependency cycle.
 
 ``encoding_version`` 2 payload (the only shape new chunks are written in)::
 
@@ -52,6 +53,7 @@ from datetime import UTC, datetime, timedelta
 import orjson
 
 import backend.state as st
+from backend.coltypes import usable_ts
 from backend.state import c, parse_model_key, utc_now_iso
 
 KIND_TEST_RESULT = "test_result"
@@ -174,6 +176,10 @@ _BACKSLASH = 0x5C
 _METADATA_FIELDS = (
     "row_count", "min_ts", "max_ts", "min_id", "max_id", "max_success_ts",
 )
+# The stored timestamp bounds. A numeric value outside the served-time
+# contract is advisory (the payload's rows are the truth), while a non-numeric
+# column is structural corruption. Readers use ``usable_ts`` before arithmetic.
+_TS_METADATA_FIELDS = ("min_ts", "max_ts", "max_success_ts")
 
 
 def decoded_limits() -> tuple[int, int]:
@@ -303,6 +309,10 @@ def _check_finite(rows, columns) -> None:
                 raise ColdEncodingError(
                     f"non-finite float in column {col} for id {_get(row, 'id')}"
                 )
+            if col == "ts_epoch" and value is not None and not usable_ts(value):
+                raise ColdEncodingError(
+                    f"timestamp outside the served range for id {_get(row, 'id')}"
+                )
 
 
 class _RowSummary:
@@ -334,7 +344,7 @@ class _RowSummary:
             self.max_id = row_id if self.max_id is None else max(
                 self.max_id, row_id)
         ts = _get(row, "ts_epoch")
-        if ts is None:
+        if ts is None or not usable_ts(ts):
             return
         if _get(row, "available") and _get(row, "success"):
             self.max_success_ts = ts if self.max_success_ts is None else max(
@@ -750,11 +760,22 @@ def validate_chunk_geometry(meta) -> None:
     if row_count is not None and (not _is_int(row_count) or row_count < 0):
         raise ColdChunkCorrupt(
             f"chunk row_count {row_count!r} is not a non-negative integer")
-    for field in ("min_ts", "max_ts", "max_success_ts"):
+    for field in _TS_METADATA_FIELDS:
         value = _get(meta, field)
-        if value is not None and not _is_number(value):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ColdChunkCorrupt(
-                f"chunk {field} {value!r} is not a finite number or null")
+                f"chunk {field} {value!r} is not a number or null")
+        if isinstance(value, float) and not math.isfinite(value):
+            # A non-finite numeric value is unusable metadata, not a structural
+            # refusal: the payload rows are still decoded and verified, and
+            # readers treat this bound as unknown. A TEXT/BLOB cell is a wrong
+            # column type and stays corrupt.
+            continue
+        if not usable_ts(value):
+            raise ColdChunkCorrupt(
+                f"chunk {field} {value!r} is outside the served timestamp range")
     for field in ("min_id", "max_id"):
         value = _get(meta, field)
         if value is not None and not _is_int(value):
@@ -897,8 +918,8 @@ def _decode_row(values, cols, columns, model_key, test_type, provider,
                 raise ColdChunkCorrupt("row id is not an integer")
             stored["id"] = value
         elif col == "ts_epoch":
-            if not _is_number(value):
-                raise ColdChunkCorrupt("row ts_epoch is not a finite number")
+            if not usable_ts(value):
+                raise ColdChunkCorrupt("row ts_epoch is not a served timestamp")
             stored["ts_epoch"] = value
         else:
             stored[col] = value
@@ -926,7 +947,14 @@ def _verify_summary(meta, summary) -> None:
     exactness path can raise.
     """
     for field in _METADATA_FIELDS:
-        if not _same_metadata(_get(meta, field), summary[field]):
+        stored = _get(meta, field)
+        if (field in _TS_METADATA_FIELDS
+                and isinstance(stored, float)
+                and not math.isfinite(stored)):
+            # A non-finite timestamp bound is advisory: the payload's rows are
+            # verified below and are what every reader serves.
+            continue
+        if not _same_metadata(stored, summary[field]):
             raise ColdChunkCorrupt(
                 f"chunk metadata {field}={_get(meta, field)!r} disagrees "
                 f"with the decoded rows ({summary[field]!r})")
@@ -935,9 +963,9 @@ def _verify_summary(meta, summary) -> None:
     if _is_number(period_start) and _is_number(period_seconds):
         low = float(period_start)
         high = low + float(period_seconds)
-        for field in ("min_ts", "max_ts", "max_success_ts"):
+        for field in _TS_METADATA_FIELDS:
             value = _get(meta, field)
-            if value is not None and not (low <= value < high):
+            if value is not None and usable_ts(value) and not (low <= value < high):
                 raise ColdChunkCorrupt(
                     f"chunk metadata {field}={value!r} lies outside its period")
         min_ts, max_ts = summary["min_ts"], summary["max_ts"]

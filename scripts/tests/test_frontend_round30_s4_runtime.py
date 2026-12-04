@@ -207,10 +207,10 @@ def test_the_retry_owner_is_one_record_with_both_keys():
 
 # ── S4-1: the publish gate and the one cursor predicate ─────────────────────
 
-_HISTORY_SORT_PRELUDE = r"""
+_HISTORY_SURFACES_PRELUDE = r"""
 globalThis.__fetches = globalThis.__fetches || [];
 // The window harness records resolves only; a failed refetch needs the reject
-// path so the S4-1 failure state is exercised, not just the pending state.
+// path so the failure state is exercised, not just the pending state.
 globalThis.fetch = (url) => new Promise((resolve, reject) => {
   globalThis.__fetches.push({ url, resolve, reject });
 });
@@ -230,9 +230,9 @@ const headers = new Map();
 for (const sort of ['time', 'ttft', 'tps', 'stalls', 'p99', 'batch', 'tail']) {
   const ind = { textContent: '' };
   const el = {
-    dataset: { sort }, handlers: {},
+    dataset: { sort }, handlers: {}, attrs: {},
     addEventListener(type, fn) { el.handlers[type] = fn; },
-    setAttribute() {}, removeAttribute() {},
+    setAttribute(k, v) { el.attrs[k] = v; }, removeAttribute(k) { delete el.attrs[k]; },
     querySelector: (sel) => (sel === '.sort-ind' ? ind : null),
     querySelectorAll: () => [],
   };
@@ -243,7 +243,9 @@ document.querySelectorAll = (sel) =>
 const grid = () => byId.get('history-grid').innerHTML;
 const note = () => byId.get('hist-empty-note');
 const sortRow = (ts, id, tps) => ({ ts_epoch: ts, row_id: id, success: true, tps });
+"""
 
+_HISTORY_SORT_PRELUDE = _HISTORY_SURFACES_PRELUDE + r"""
 H.setOpenModelKey('P::m');
 R._applyHistRange('7d');
 reply(last(), { has_more: true, history: [sortRow(1005, 15, 40), sortRow(1004, 14, 41)] });

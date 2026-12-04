@@ -1328,7 +1328,7 @@ def test_a_failed_refill_read_is_a_contained_cache_failure(
         assert result["history_refill"] is True
         sync_trends = result["trends"][key]
 
-        def _fail():
+        def _fail(**_kwargs):
             raise sqlite3.OperationalError("disk I/O error")
 
         monkeypatch.setattr(db, "load_all_recent_history", _fail)
@@ -1388,9 +1388,9 @@ def test_a_failed_flush_skips_the_refill_and_the_persist(
         refills: list[int] = []
         real_load = db.load_all_recent_history
 
-        def _spy():
+        def _spy(**kwargs):
             refills.append(1)
-            return real_load()
+            return real_load(**kwargs)
 
         monkeypatch.setattr(db, "load_all_recent_history", _spy)
         caplog.clear()
@@ -2118,11 +2118,11 @@ def test_a_refill_read_cannot_resurrect_a_retention_purge(
         real_load = db.load_all_recent_history
         purges: list[int] = []
 
-        def racing_load():
+        def racing_load(**kwargs):
             if when == "before_read":
                 purges.append(db.delete_old_results(
                     now - 3600, db.cache_stamp(), archived_cutoff_epoch=-1))
-            snapshot = real_load()
+            snapshot = real_load(**kwargs)
             if when == "after_read":
                 purges.append(db.delete_old_results(
                     now - 3600, db.cache_stamp(), archived_cutoff_epoch=-1))
@@ -2184,8 +2184,8 @@ def test_a_refill_read_cannot_resurrect_an_archive_prune(
         real_load = db.load_all_recent_history
         prunes: list[dict] = []
 
-        def racing_load():
-            snapshot = real_load()
+        def racing_load(**kwargs):
+            snapshot = real_load(**kwargs)
             prunes.append(dict(db.prune_trailing_failures_and_set_archived(
                 [key], "auto")))
             return snapshot
@@ -2249,9 +2249,9 @@ def test_a_purge_and_refill_under_contention_finish_and_keep_a_newer_write(
         release = threading.Event()
         calls = {"count": 0}
 
-        def gated_load():
+        def gated_load(**kwargs):
             calls["count"] += 1
-            snapshot = real_load()  # may predate the purge
+            snapshot = real_load(**kwargs)  # may predate the purge
             if calls["count"] == 1:
                 entered.set()
                 assert release.wait(10), "the refill read was never released"

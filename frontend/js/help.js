@@ -1,6 +1,6 @@
 // Help/reference panel with Legend + Glossary tabs. Uses callback pattern
 // (setCloseNotifPanel) instead of importing notifications.js to avoid a cycle.
-import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, topModalDialog, toggleCollapsible, watchBreakpoint, setBodyLock, restoreFocusIfInside } from './utils.js';
+import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, topModalDialog, toggleCollapsible, watchBreakpoint, setBodyLock, restoreFocusIfInside, setDialogProjection, clearDialogProjection } from './utils.js';
 import { tierScaleHTML, FRESHNESS_TIERS, TIER_DOT_BG } from './format.js';
 import { STATUS_LEGEND, STATUS_VIEW, statusViewLabel } from './status.js';
 import { state, _NOTIF_OPTS } from './state.js';
@@ -205,6 +205,7 @@ function openHelpPanel() {
   panel.removeAttribute('inert');
   panel.removeAttribute('aria-hidden');
   panel.setAttribute('aria-modal', 'true');
+  setDialogProjection(panel);
   if (_closeNotifPanelFn) _closeNotifPanelFn();
   _renderTab();
   // Flush the closed layout so the browser has a "from" style to animate; a
@@ -240,6 +241,7 @@ export function closeHelpPanel() {
   restoreFocusIfInside(panel, btn);
   if (panel) panel.classList.remove('open');
   if (backdrop) backdrop.classList.remove('open');
+  clearDialogProjection(panel);
   setBodyLock(_HELP_LOCK_OWNER, false);
   if (panel) {
     panel.removeAttribute('aria-modal');

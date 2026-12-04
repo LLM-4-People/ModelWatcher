@@ -2,12 +2,13 @@
 // roving tab stop, month navigation, and viewport-aware placement. Range state,
 // presets, eligibility and fetching stay in modal-ranges.js; this module only
 // reports the chosen window through callbacks.
-import { esc, isMobileViewport, watchBreakpoint, popoverPlacement, _localDateISO } from './utils.js';
+import { esc, isMobileViewport, watchBreakpoint, popoverPlacement, _localDateISO, setDialogProjection, clearDialogProjection } from './utils.js';
 
 let _popover = null;
 let _trigger = null;
 let _watchUnwatch = null;
 let _resizeHandler = null;
+let _projectionEl = null;
 let _applyFrame = null;
 let _outsideClickHandler = null;
 // The modal panel this popover was opened from, plus the attributes it already
@@ -41,6 +42,10 @@ function _enterModalScope(anchor) {
 }
 
 function _leaveModalScope() {
+  if (_projectionEl) {
+    clearDialogProjection(_projectionEl);
+    _projectionEl = null;
+  }
   const panel = _modalPanel;
   _modalPanel = null;
   if (panel) {
@@ -532,6 +537,8 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
   _enterModalScope(anchor);
 
   _popover = pop;
+  _projectionEl = pop;
+  setDialogProjection(pop);
   _trigger = anchor;
   anchor.setAttribute('aria-haspopup', 'dialog');
   _setExpanded(anchor, true);

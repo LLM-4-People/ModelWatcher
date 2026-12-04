@@ -59,7 +59,15 @@ GROUPS = (BREAKING_GROUP, FEATURE_GROUP, FIX_GROUP, OTHER_GROUP)
 # One level-2 heading per released version in docs/UPGRADING.md. Only the exact
 # release spelling is a section; a changelog heading such as ``## Unreleased``
 # is not a release and never satisfies the release job's check.
-UPGRADE_HEADING_RE = re.compile(r"^## (v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))[ \t]*$", re.MULTILINE)
+UPGRADE_HEADING_RE = re.compile(r"^## (v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))[ \t]*$")
+# A fenced code block may be indented up to three spaces. The info string after
+# an opening fence is not part of the fence; a closing fence carries only
+# whitespace. Both backtick and tilde fences are recognized so an example cannot
+# masquerade as a release section.
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# A comment-only body renders empty on GitHub, so the emptiness test removes
+# complete comments and an unterminated comment that would swallow the rest.
+HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 
 
 class VersionError(Exception):
@@ -187,18 +195,102 @@ def group_of(commit: Commit) -> str:
     return OTHER_GROUP
 
 
+def _visible_heading_lines(document: str) -> list[tuple[str, int, int, int]]:
+    """Return ``(version, start, end, line_number)`` for visible release headings.
+
+    A ``## vX.Y.Z`` line inside a fenced code block or an HTML comment is not a
+    heading: it is an example or a commented-out section, and treating it as the
+    release section either accepts an invisible warning or lets a stale example
+    win. Fence and comment state is tracked across lines. An unclosed fence is a
+    malformed document and fails closed; the release job must not guess where
+    the note ended.
+    """
+    headings: list[tuple[str, int, int, int]] = []
+    fence: tuple[str, int] | None = None
+    in_comment = False
+    offset = 0
+    lines = document.split("\n")
+    for line_number, raw in enumerate(lines, start=1):
+        line = raw + ("\n" if line_number <= len(lines) - 1 else "")
+        text = raw[:-1] if raw.endswith("\r") else raw
+        line_start = offset
+        offset += len(line)
+
+        if fence is not None:
+            match = FENCE_RE.match(text)
+            if (
+                match
+                and match.group(1)[0] == fence[0]
+                and len(match.group(1)) >= fence[1]
+                and not match.group(2).strip()
+            ):
+                fence = None
+            continue
+
+        visible: list[str] = []
+        index = 0
+        while index < len(text):
+            if in_comment:
+                end = text.find("-->", index)
+                if end < 0:
+                    visible.append(" " * (len(text) - index))
+                    index = len(text)
+                else:
+                    visible.append(" " * (end + 3 - index))
+                    index = end + 3
+                    in_comment = False
+            else:
+                start = text.find("<!--", index)
+                if start < 0:
+                    visible.append(text[index:])
+                    index = len(text)
+                else:
+                    visible.append(text[index:start])
+                    visible.append(" " * 4)
+                    index = start + 4
+                    in_comment = True
+        if in_comment:
+            continue
+        readable = "".join(visible)
+        fence_match = FENCE_RE.match(readable)
+        if fence_match:
+            fence = (fence_match.group(1)[0], len(fence_match.group(1)))
+            continue
+        match = UPGRADE_HEADING_RE.match(readable)
+        if match:
+            headings.append((match.group(1), line_start, offset, line_number))
+
+    if fence is not None:
+        raise VersionError(
+            "upgrade notes contain an unclosed fenced code block; close the "
+            "fence before releasing (a heading inside it is not a section)"
+        )
+    return headings
+
+
 def parse_upgrade_notes(document: str) -> dict[str, str]:
     """Return ``{version: section body}`` in document order.
 
-    Only ``## vX.Y.Z`` headings are sections. The body is everything up to the
-    next level-2 heading, so the file can carry introductory prose above the
-    first section and no trailing marker is required.
+    Only visible ``## vX.Y.Z`` headings are sections; fenced code blocks and
+    HTML comment blocks are skipped. The body is everything up to the next
+    visible release heading, so the file can carry introductory prose above the
+    first section and no trailing marker is required. A duplicate version
+    heading is an error: last-wins used to let a commented-out or copy-pasted
+    section silently replace the real warning.
     """
-    headings = list(UPGRADE_HEADING_RE.finditer(document))
+    headings = _visible_heading_lines(document)
     sections: dict[str, str] = {}
-    for index, match in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(document)
-        sections[match.group(1)] = document[match.end():end].strip()
+    seen: dict[str, int] = {}
+    for index, (version, _start, end, line_number) in enumerate(headings):
+        if version in sections:
+            raise VersionError(
+                f"upgrade notes contain duplicate '## {version}' sections "
+                f"(lines {seen[version]} and {line_number}); keep exactly one "
+                f"release section per version"
+            )
+        seen[version] = line_number
+        body_end = headings[index + 1][1] if index + 1 < len(headings) else len(document)
+        sections[version] = document[end:body_end].strip()
     return sections
 
 
@@ -208,7 +300,10 @@ def upgrade_section(tag: str, document: str, source: str = "docs/UPGRADING.md") 
     The release job calls this for every computed tag, so a release that adds a
     required key or tightens an admission bound cannot publish without the
     operator-facing warning. A release with no upgrade impact must still carry
-    an explicit section (for example "No upgrade action required.").
+    an explicit section (for example "No upgrade action required."). A body that
+    is only an HTML comment renders empty on GitHub and counts as empty; the
+    original body is returned unchanged, so a normal section renders exactly as
+    written.
     """
     sections = parse_upgrade_notes(document)
     if tag not in sections:
@@ -217,10 +312,11 @@ def upgrade_section(tag: str, document: str, source: str = "docs/UPGRADING.md") 
             f"releasing (a release with no upgrade impact says so explicitly)"
         )
     body = sections[tag]
-    if not body:
+    if not HTML_COMMENT_RE.sub("", body).strip():
         raise VersionError(
-            f"{source} section '## {tag}' is empty; state the required keys, "
-            f"admission changes, or 'No upgrade action required.'"
+            f"{source} section '## {tag}' is empty after removing HTML comments; "
+            f"state the required keys, admission changes, or "
+            f"'No upgrade action required.'"
         )
     return body
 

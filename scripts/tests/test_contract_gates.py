@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_import_graph_invariants_hold():
-    """No top-level cycles, no leaf imports, no peer route imports."""
+    """No top-level cycles, leaves import only leaves, no peer route imports."""
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "util" / "_check_imports.py")],
         capture_output=True, text=True, timeout=120, check=False,

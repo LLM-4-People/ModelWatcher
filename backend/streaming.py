@@ -588,7 +588,7 @@ _RESULT_COUNT_FIELDS = frozenset({
     "stall_count", "hiccup_count", "burst_arrivals", "stall_clusters",
 })
 _RESULT_FLOAT_FIELDS = frozenset({
-    "ttft_ms", "tps", "tpot_ms", "total_latency_ms", "chunk_token_ratio",
+    "ts_epoch", "ttft_ms", "tps", "tpot_ms", "total_latency_ms", "chunk_token_ratio",
     "chunk_token_cv", "raw_max_itl_ms", "raw_median_itl_ms", "raw_avg_itl_ms",
     "raw_p99_itl_ms", "effective_median_itl_ms", "effective_avg_itl_ms",
     "effective_p99_itl_ms", "effective_itl_tail_ratio", "network_rtt_ms",

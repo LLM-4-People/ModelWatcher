@@ -177,7 +177,6 @@ def _history_settings(app_cfg: dict, total_models: int, window: str) -> dict:
     from backend.config_validation import (
         _BYTES_PER_MB,
         _history_budget_bytes,
-        _history_worst_model_limit,
         parse_duration,
     )
     from backend.state import history_cap
@@ -199,16 +198,6 @@ def _history_settings(app_cfg: dict, total_models: int, window: str) -> dict:
     metrics["recent_history_memory_budget_mb"] = max(
         int(metrics["recent_history_memory_budget_mb"]), needed_mb
     )
-    worst_limit = _history_worst_model_limit(
-        cap, metrics["cold_cache_mb"], container_mib=SCALE_TEST_CONTAINER_MIB
-    )
-    if total_models > worst_limit:
-        raise SystemExit(
-            f"error: {total_models} models x {cap} records cannot fit the "
-            f"{SCALE_TEST_CONTAINER_MIB} MiB container at the worst legal record "
-            f"shape (the owner admits at most {worst_limit}); generate fewer "
-            f"models or pass a shorter --history-window"
-        )
     return metrics
 
 
@@ -377,19 +366,104 @@ def _load_app_template(config_dir: Path, total_models: int, window: str) -> dict
     return app_cfg
 
 
+def _positive_int(value: str) -> int:
+    """An argparse integer that must be greater than zero."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a positive integer (got {number})"
+        )
+    return number
+
+
+def _non_negative_months(value: str) -> float:
+    """An argparse float for a history length that cannot be negative."""
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number") from None
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a finite, non-negative number of months (got {value})"
+        )
+    return number
+
+
+def _history_window(value: str) -> str:
+    """Validate ``--history-window`` through the loader's duration owner."""
+    root = project_root()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from backend.config_validation import parse_duration
+
+    try:
+        parse_duration(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return value
+
+
+def _generated_models(providers: int, models_per: int) -> dict:
+    """Build the models document for the generated fleet before any row exists."""
+    provider_rows = []
+    for pi in range(providers):
+        pname = PROVIDER_NAMES[pi] if pi < len(PROVIDER_NAMES) else f"Provider{pi}"
+        models = []
+        for mj in range(models_per):
+            mid = MODEL_IDS[mj % len(MODEL_IDS)]
+            if mj >= len(MODEL_IDS):
+                mid = f"{mid}-v{(mj // len(MODEL_IDS)) + 1}"
+            models.append({"id": mid, "name": mid})
+        provider_rows.append(
+            {
+                "name": pname,
+                "api_url": f"https://api.provider{pi}.example.com/v1",
+                "api_key": "${MW_SCALE_TEST_KEY}",
+                "models": models,
+            }
+        )
+    return {"providers": provider_rows}
+
+
+def _validate_generated_pair(app_cfg: dict, models_cfg: dict) -> None:
+    """Run the deployment preflight's own document sequence before writing."""
+    root = project_root()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from backend.config_validation import validate_documents
+
+    try:
+        validate_documents(
+            app_cfg, models_cfg, {}, container_mib=SCALE_TEST_CONTAINER_MIB
+        )
+    except ValueError as exc:
+        raise SystemExit(
+            f"error: the generated config pair does not pass the deployment "
+            f"preflight: {exc}"
+        ) from None
+
+
 def main(argv=None) -> int:
     root = project_root()
     ap = argparse.ArgumentParser(description="Generate scale-test DB for ModelWatcher")
-    ap.add_argument("--providers", type=int, default=100)
-    ap.add_argument("--models-per", type=int, default=50, help="Models per provider")
-    ap.add_argument("--months", type=float, default=6, help="Months of history")
+    ap.add_argument("--providers", type=_positive_int, default=100)
+    ap.add_argument(
+        "--models-per", type=_positive_int, default=50, help="Models per provider"
+    )
+    ap.add_argument(
+        "--months", type=_non_negative_months, default=6, help="Months of history"
+    )
     ap.add_argument(
         "--history-window",
+        type=_history_window,
         default=DEFAULT_HISTORY_WINDOW,
         help="in-memory metrics.recent_history for the generated app (default: %(default)s)",
     )
-    ap.add_argument("--bench-interval", type=int, default=BENCH_INTERVAL)
-    ap.add_argument("--health-interval", type=int, default=HEALTH_INTERVAL)
+    ap.add_argument("--bench-interval", type=_positive_int, default=BENCH_INTERVAL)
+    ap.add_argument("--health-interval", type=_positive_int, default=HEALTH_INTERVAL)
     ap.add_argument("--error-rate", type=float, default=0.05)
     ap.add_argument("--health-error-rate", type=float, default=0.02)
     ap.add_argument("--seed", type=int, default=42)
@@ -418,14 +492,17 @@ def main(argv=None) -> int:
 
     data_dir = args.data_dir.expanduser().resolve()
     config_dir = args.config_dir.expanduser().resolve()
-    data_dir.mkdir(parents=True, exist_ok=True)
 
-    # Resolve the app template and size the generated history before generating
-    # any rows, so a missing config or an unadmittable fleet fails immediately
-    # instead of after minutes of inserts.
+    # Build and validate both documents before the first row and before any
+    # output file (the database is the expensive part). The validator is the
+    # authority the deployment preflight calls, so a generated pair the
+    # deployment would refuse is never emitted.
     total_models = args.providers * args.models_per
     app_cfg = _load_app_template(config_dir, total_models, args.history_window)
+    models_cfg = _generated_models(args.providers, args.models_per)
+    _validate_generated_pair(app_cfg, models_cfg)
 
+    data_dir.mkdir(parents=True, exist_ok=True)
     db_file = db_path(data_dir)
 
     if db_file.exists():
@@ -569,19 +646,9 @@ def main(argv=None) -> int:
     yaml_path = config_dir / MODELS_YAML_NAME
     with open(yaml_path, "w", encoding="utf-8") as f:
         f.write("# Auto-generated scale test config\n")
-        f.write("providers:\n")
-        for pi in range(args.providers):
-            pname = PROVIDER_NAMES[pi] if pi < len(PROVIDER_NAMES) else f"Provider{pi}"
-            f.write(f"  - name: \"{pname}\"\n")
-            f.write(f"    api_url: \"https://api.provider{pi}.example.com/v1\"\n")
-            f.write("    api_key: \"${MW_SCALE_TEST_KEY}\"\n")
-            f.write("    models:\n")
-            for mj in range(args.models_per):
-                mid = MODEL_IDS[mj % len(MODEL_IDS)]
-                if mj >= len(MODEL_IDS):
-                    mid = f"{mid}-v{(mj // len(MODEL_IDS)) + 1}"
-                f.write(f"      - id: \"{mid}\"\n")
-                f.write(f"        name: \"{mid}\"\n")
+        # Dump the exact mapping that passed validate_documents, so the file a
+        # deployment reads is the validated document, not a second rendering.
+        yaml.safe_dump(models_cfg, f, sort_keys=False)
 
     yaml_size_kb = yaml_path.stat().st_size / 1024
 

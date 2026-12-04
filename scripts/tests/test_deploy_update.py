@@ -1123,7 +1123,7 @@ def test_install_generates_units_with_exact_environment(world):
         'Environment="MW_BRANCH=main"',
         'Environment="MW_HEALTH_URL="',
         'Environment="MW_REQUIRE_CI=0"',
-        'Environment="MW_GITHUB_REPO="',
+        *('Environment="MW_GITHUB_REPO="', f'Environment="PATH={world["env"]["MW_CRON_PATH"]}"'),
     ]
     assert "MW_LOCK_FILE" not in service
     assert f"WorkingDirectory={repo}" in service

@@ -352,7 +352,7 @@ def test_date_popover_is_a_modal_dialog_and_restores_the_modal_panel(tmp_path):
     (tmp_path / "utils.mjs").write_text(r"""
 export const esc = (v) => String(v ?? '');
 export const isMobileViewport = () => false;
-export const watchBreakpoint = () => () => {};
+export const watchBreakpoint = () => () => {}; export const setDialogProjection = () => {}, clearDialogProjection = () => {};
 export const popoverPlacement = (rect, viewport, popHeight, opts) => ({ top: 120 });
 export const _localDateISO = (val) => {
   const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
@@ -1008,7 +1008,7 @@ export const scoreColor = () => ''; export const trendArrow = () => '';
 export const trendColor = () => ''; export const trendDelta = () => '';
 export const fmtTps = s; export const fmtScore = s; export const fmtScoreValue = s; export const fmtTTFT = s;
 export const fmtUptime = s; export const fmtSeconds = s; export const fmtMsCompact = s;
-export const fmtLatency = s; export const fmtNum = s;
+export const fmtLatency = s; export const fmtLatencyCompact = s; export const fmtNum = s;
 export const timeAgo = () => ''; export const fmtContext = s; export const fmtCritical = (m, v, t) => t;
 export const STATUS_TEXT = { online: '', degraded: '', error: '', testing: '', unknown: '' };
 export const degradedDescHTML = () => ''; export const recordErrorText = () => '';
@@ -1109,7 +1109,7 @@ const makeEl = (extra = {}) => ({
   className: '', innerHTML: '', isConnected: true, dataset: {}, style: {},
   classList: makeClassList(),
   setAttribute() {}, removeAttribute() {}, addEventListener() {}, remove() { this.isConnected = false; },
-  querySelector: () => null, querySelectorAll: () => [], contains: () => false,
+  querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null,
   getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0 }),
   ...extra,
 });
@@ -1520,7 +1520,7 @@ D.updateFleetSummary();
 assert.equal(visible(), '2 archived');
 assert.equal(el.attrs['aria-label'], visible());
 
-S.state.models = [];
+S.state.registryLoad = 'ready'; S.state.models = [];
 D.updateFleetSummary();
 assert.equal(visible(), 'No models configured');
 assert.equal(el.attrs['aria-label'], visible(), 'the empty registry still announces a different sentence');
@@ -2650,7 +2650,7 @@ export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
 export const setBodyLock = () => {};
 export const trapTabIn = () => false;
 export const topModalDialog = () => null;
-export const withPreservedFocus = (root, render) => render();
+export const setDialogProjection = () => {}, clearDialogProjection = () => {}; export const withPreservedFocus = (root, render) => render();
 """,
     "chart.mjs": """
 export const _loadChartJS = () => Promise.resolve(); export const initChart = () => {}; export const updateChartView = () => {};
@@ -4628,7 +4628,7 @@ export const _tierColor = () => ''; export const tpsColor = () => ''; export con
 export const uptimeColor = () => ''; export const p99ItlColor = () => ''; export const tailColor = () => '';
 export const batchingColor = () => ''; export const stallColor = () => '';
 export const fmtNum = s; export const fmtTps = s; export const fmtTTFT = s; export const fmtUptime = s;
-export const fmtTail = s; export const fmtBatching = s; export const fmtLatency = s;
+export const fmtTail = s; export const fmtBatching = s; export const fmtLatency = s; export const fmtLatencyCompact = s;
 export const fmtCritical = (m, v, t) => t;
 export const fmtMsCompact = s; export const fmtClock = s; export const fmtContext = s; export const fmtPrice = s; export const fmtPricePair = () => '';
 export const fmtEventTime = s; export const fmtMetricPercent = s; export const timeAgo = s;
@@ -4871,13 +4871,12 @@ assert.equal(globalThis.__calls[0].testType, 'benchmark');
 
 globalThis.__flushFrames();
 const grid = globalThis.__byId.get('history-grid');
-assert.ok(grid, 'the deferred slot never created #history-grid');
-// The slot markup is the first frame's table; a real browser parses it into
-// #history-grid's children, which this DOM stub does not model.
+// The deferred slot supplies the container; the one history renderer owns its contents (S4-F1).
 const slotHtml = globalThis.__byId.get('modal-deferred')._html;
-assert.ok(slotHtml.includes('4242') && slotHtml.includes('4243'),
-  'the rows that arrived first were not rendered: ' + slotHtml.slice(0, 400));
-assert.ok(slotHtml.includes('<tbody>'), 'the table body was not rebuilt');
+assert.ok(grid && slotHtml.includes('id="history-grid"') && !slotHtml.includes('4242'),
+  'the deferred slot still hand-writes history rows: ' + slotHtml.slice(0, 400));
+assert.ok(grid._html.includes('4242') && grid._html.includes('4243') && grid._html.includes('<tbody>'),
+  'the rows that arrived first were not rendered by the history renderer: ' + grid._html.slice(0, 400));
 const notice = globalThis.__byId.get('hist-window-notice');
 assert.ok(notice, 'the notice slot is missing');
 assert.equal(notice.hidden, false, 'the "earlier records" notice stayed hidden');
@@ -4902,9 +4901,10 @@ assert.equal(globalThis.__byId.has('history-grid'), false);
 assert.equal(globalThis.__calls.length, 2, 'one GET per tab activation');
 
 globalThis.__flushFrames();
+const grid = globalThis.__byId.get('history-grid');
 const slotHtml = globalThis.__byId.get('modal-deferred')._html;
-assert.ok(slotHtml.includes('7003'), 'the health rows did not render: ' + slotHtml.slice(0, 400));
-assert.ok(!slotHtml.includes('4242'), 'the benchmark list was rendered under the health tab');
+assert.ok(grid && !slotHtml.includes('7003') && grid._html.includes('7003') && !grid._html.includes('4242'),
+  'the health list did not render through the history renderer: ' + (grid ? grid._html : '').slice(0, 400));
 const notice = globalThis.__byId.get('hist-window-notice');
 assert.equal(notice.hidden, false, 'the health window notice stayed hidden');
 assert.ok(globalThis.__calls[1].testType === 'health');

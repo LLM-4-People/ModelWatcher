@@ -74,6 +74,27 @@ case " $* " in
       fi
       previous=$argument
     done
+    # A document-aware refusal: when the test names a key the running image
+    # requires, a preflight that mounts the config snapshot fails if that
+    # snapshot's app.yaml lacks it. This models the stale-snapshot case without
+    # teaching the updater's code about config keys.
+    if [ -n "${FAKE_CONFIG_CHECK_SNAPSHOT_MISSING:-}" ]; then
+      snapshot_dir=""
+      previous=""
+      for argument in "$@"; do
+        if [ "$previous" = "-v" ]; then
+          case "$argument" in
+            *:/opt/modelwatcher-config-snapshot:ro) snapshot_dir=${argument%%:*} ;;
+          esac
+        fi
+        previous=$argument
+      done
+      if [ -n "$snapshot_dir" ] \
+          && ! grep -q -- "$FAKE_CONFIG_CHECK_SNAPSHOT_MISSING" "$snapshot_dir/app.yaml" 2>/dev/null; then
+        printf 'config preflight failed: ValueError: app.yaml: %s is required\n' "$FAKE_CONFIG_CHECK_SNAPSHOT_MISSING" >&2
+        exit 1
+      fi
+    fi
     # Deterministic signal window: a test waits for this marker before sending
     # SIGTERM while the preflight is parked, so it never races the run.
     [ -n "${FAKE_CONFIG_CHECK_STARTED:-}" ] && : > "$FAKE_CONFIG_CHECK_STARTED"
@@ -111,8 +132,23 @@ case " $* " in
     exit 0 ;;
   *" inspect "*".Mounts"*)
     # The config-snapshot capture reads the running container's config bind
-    # mount. An unset variable models a deployment with no bind mount.
+    # mount. An unset variable models a deployment with no bind mount. The
+    # capture parks here when a test asks, so a signal lands after the marker
+    # write and before the snapshot is installed.
+    [ -n "${FAKE_SNAPSHOT_STARTED:-}" ] && : > "$FAKE_SNAPSHOT_STARTED"
+    [ -n "${FAKE_SNAPSHOT_SLEEP:-}" ] && sleep "$FAKE_SNAPSHOT_SLEEP"
     [ -n "${FAKE_CONFIG_DIR:-}" ] && printf '%s\n' "$FAKE_CONFIG_DIR"
+    exit 0 ;;
+  *" inspect "*"{{.Image}}"*)
+    # The running container's local image id. This is the identity the updater
+    # binds the last-good snapshot to and the rollback target it compares
+    # against, so both sides read the same value. A successful `up` can move it
+    # to FAKE_UP_IMAGE_ID, modelling the container the updater just recreated.
+    if [ -n "${FAKE_RUNNING_IMAGE_STATE:-}" ] && [ -f "$FAKE_RUNNING_IMAGE_STATE" ]; then
+      cat "$FAKE_RUNNING_IMAGE_STATE"
+    else
+      printf '%s\n' "${FAKE_CONTAINER_IMAGE_ID:-${FAKE_IMAGE_ID:-sha256:0123456789abcdef}}"
+    fi
     exit 0 ;;
   *" inspect "*)
     [ "${FAKE_INSPECT_FAIL:-0}" = 1 ] && exit 1
@@ -178,6 +214,16 @@ case " $* " in
     n="$(cat "${FAKE_UP_COUNT:-/dev/null}" 2>/dev/null || echo 0)"; n=$((n + 1))
     printf '%s\n' "$n" > "${FAKE_UP_COUNT:-/dev/null}"
     [ "$n" -le "${FAKE_UP_FAIL_TIMES:-0}" ] && exit 1
+    # A successful recreate moves the running container to the deployed image.
+    # A rollback override restores the previous image, so it does not.
+    case " $* " in
+      *.rollback.compose.*) ;;
+      *)
+        if [ -n "${FAKE_UP_IMAGE_ID:-}" ] && [ -n "${FAKE_RUNNING_IMAGE_STATE:-}" ]; then
+          printf '%s\n' "$FAKE_UP_IMAGE_ID" > "$FAKE_RUNNING_IMAGE_STATE"
+        fi
+        ;;
+    esac
     exit 0 ;;
 esac
 exit 0
@@ -309,6 +355,11 @@ esac
 # Stand-in for the real update cycle when a test only needs to observe the
 # environment a scheduler passes. It never calls docker, git, or systemctl.
 FAKE_UPDATE = r"""#!/usr/bin/env bash
+# The installer runs the updater's own self-check before writing a schedule.
+# A recorder that models update.sh must answer it without running docker.
+if [ "${1:-}" = "--check-tools" ]; then
+  exit 0
+fi
 {
   printf 'MW_REPO=%s\n' "${MW_REPO-}"
   printf 'MW_COMPOSE_FILE=%s\n' "${MW_COMPOSE_FILE-}"
@@ -454,6 +505,7 @@ def make_world(tmp_path: Path) -> dict:
             "FAKE_REVISION": "1111111111111111111111111111111111111111",
             "FAKE_UP_COUNT": str(tmp_path / "up.count"),
             "FAKE_TAG_STATE": str(tmp_path / "tag.state"),
+            "FAKE_RUNNING_IMAGE_STATE": str(tmp_path / "running-image.state"),
             "FAKE_UP_IMAGE_LOG": str(tmp_path / "up-image.log"),
             "FAKE_ROLLBACK_OVERRIDE_LOG": str(tmp_path / "rollback-override.log"),
             "CONFIG_CHECK_IMAGE_LOG": str(tmp_path / "config-check-image.log"),

@@ -179,6 +179,14 @@ class _ScriptedWS:
         self.closed.append((code, reason))
 
 
+@pytest.fixture
+def fast_drain(monkeypatch):
+    """Use a short transport close-drain window so assertions stay fast."""
+    import backend.websocket as ws_mod
+
+    monkeypatch.setattr(ws_mod, "WS_TRANSPORT_CLOSE_TIMEOUT", 0.5)
+
+
 def _admitted(mgr: WSManager) -> int:
     """The population admission charges: live + closing + handshaking."""
     return len(mgr.connections) + len(mgr._closing) + mgr._reservations
@@ -270,8 +278,10 @@ def test_close_all_with_a_stuck_close_returns(monkeypatch, caplog):
     assert "TimeoutError" in summaries[0].getMessage(), "the failure class must be reported"
 
 
-def test_timed_out_send_stays_charged_until_the_endpoint_exits(monkeypatch):
-    """A dropped-but-open socket still costs a slot; only endpoint exit frees it.
+def test_timed_out_send_stays_charged_through_the_transport_drain(
+    monkeypatch, fast_drain,
+):
+    """A dropped-but-open socket still costs a slot through its transport drain.
 
     Pre-fix ``broadcast`` called ``disconnect`` at the send timeout, so the
     manager counted 0 while the socket, its queued frame, and its endpoint task
@@ -296,14 +306,17 @@ def test_timed_out_send_stays_charged_until_the_endpoint_exits(monkeypatch):
         assert _admitted(mgr) == 1, "a timed-out close task released the charge"
 
         mgr.disconnect(paused)  # the ASGI endpoint task's finally
-        assert _admitted(mgr) == 0
+        assert paused in mgr._drains, "the endpoint exit stole the drain release"
+        assert _admitted(mgr) == 1, "the endpoint exit released a draining socket"
+        await asyncio.sleep(0.6)
+        assert _admitted(mgr) == 0, "the drain timer never released the socket"
         fresh = _FastWS("198.51.100.5")
         assert await mgr.connect(fresh, "198.51.100.5") is fresh
 
     asyncio.run(scenario())
 
 
-def test_per_ip_cap_counts_live_and_closing_sockets(monkeypatch):
+def test_per_ip_cap_counts_live_and_closing_sockets(monkeypatch, fast_drain):
     """One peer cannot fill the WS population, and a closing socket still counts."""
     monkeypatch.setattr(st.c, "ws_send_timeout", 0.05, raising=False)
     monkeypatch.setattr(st.c, "ws_max_connections", 10, raising=False)
@@ -330,9 +343,13 @@ def test_per_ip_cap_counts_live_and_closing_sockets(monkeypatch):
         assert await mgr.connect(b2, "B") is b2, "another IP was blocked by A's closing socket"
 
         mgr.disconnect(a1)
+        assert await mgr.connect(
+            _FastWS("A"), "A",
+        ) is AdmissionReject.MAX_CONNECTIONS_PER_IP, \
+            "endpoint exit released a draining socket"
+        await asyncio.sleep(0.6)
         a3 = _FastWS("A")
-        assert await mgr.connect(a3, "A") is a3, "the IP was not released on endpoint exit"
-        await asyncio.sleep(0.12)
+        assert await mgr.connect(a3, "A") is a3, "the drain did not release the IP"
 
     asyncio.run(scenario())
 
@@ -495,8 +512,10 @@ class _AcceptFailsAfter101(_RejectedWS):
 
 
 @pytest.mark.parametrize("kind", ["origin", "admission", "accept-failure"])
-def test_a_rejected_handshake_is_charged_until_its_close_finishes(monkeypatch, kind):
-    """An accepted-then-refused socket costs a slot while its close is parked.
+def test_a_rejected_handshake_is_charged_through_its_transport_drain(
+    monkeypatch, kind, fast_drain,
+):
+    """An accepted-then-refused socket costs a slot through its close drain.
 
     The endpoint accepts before it can send a 4403 close frame, and
     ``close_bounded`` waits for the peer. Those sockets used to exist outside
@@ -532,13 +551,16 @@ def test_a_rejected_handshake_is_charged_until_its_close_finishes(monkeypatch, k
                 await asyncio.wait_for(task, 1)
         else:
             await asyncio.wait_for(task, 1)
-        assert mgr._charged() == 0, "the rejection charge survived endpoint exit"
+        assert mgr._charged() == 1, "a draining rejection was released on endpoint exit"
+        assert mgr._charged_for("203.0.113.7") == 1
+        await asyncio.sleep(0.6)
+        assert mgr._charged() == 0, "the drain timer never released the rejection"
         assert mgr._charged_for("203.0.113.7") == 0
 
     asyncio.run(scenario())
 
 
-def test_refusal_flood_cannot_accept_past_either_cap(monkeypatch):
+def test_refusal_flood_cannot_accept_past_either_cap(monkeypatch, fast_drain):
     """16 forbidden-origin refusals from one IP occupy at most one cap's worth.
 
     Pre-fix every refusal called ``accept()`` and was charged afterwards with no
@@ -584,22 +606,25 @@ def test_refusal_flood_cannot_accept_past_either_cap(monkeypatch):
                 assert ws not in mgr._closing and ws not in mgr.connections, \
                     "an over-cap refusal was charged"
 
-            # A legitimate handshake takes the slot as soon as one is released.
+            # Completing the close does not release the transport's slot; the
+            # drain timer owns it, so the global cap stays full until it fires.
             first = accepted[0]
             first.release.set()
             await asyncio.wait_for(tasks[first], 2)
-            assert mgr._charged() == 3
+            assert mgr._charged() == 4, "a finished refusal released its transport charge"
+            await asyncio.sleep(0.6)
+            assert mgr._charged() == 0, "the drain timers never released the refusals"
             legit = _FastWS("198.51.100.9")
             assert await mgr.connect(legit, "198.51.100.9") is legit, \
-                "a legitimate handshake was refused after a slot freed"
-            assert mgr._charged() == 4
+                "a legitimate handshake was refused after the drains released"
+            assert mgr._charged() == 1
             mgr.disconnect(legit)
         finally:
             for ws in peers:
                 ws.release.set()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
-        assert mgr._charged() == 0, "the refusal charge outlived endpoint exit"
+        assert mgr._charged() == 0, "the refusal charge outlived the transport drain"
         assert mgr.connections == [] and mgr._closing == {}
         assert mgr._live_by_ip == {} and mgr._reserved_by_ip == {}
         assert mgr._reservations == 0
@@ -610,7 +635,7 @@ def test_refusal_flood_cannot_accept_past_either_cap(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_per_ip_refusal_budget_is_isolated(monkeypatch):
+def test_per_ip_refusal_budget_is_isolated(monkeypatch, fast_drain):
     """One peer's refusals cannot spend another peer's per-IP refusal budget."""
     import backend.websocket as ws_mod
 
@@ -653,10 +678,12 @@ def test_per_ip_refusal_budget_is_isolated(monkeypatch):
             for ws in [*a, *b]:
                 ws.release.set()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
+            await asyncio.sleep(0.6)
 
         assert mgr._charged() == 0
         assert mgr._live_by_ip == {} and mgr._reserved_by_ip == {}
         assert mgr._closing == {} and mgr._reservations == 0
+        assert mgr._drains == {}
 
     asyncio.run(scenario())
 

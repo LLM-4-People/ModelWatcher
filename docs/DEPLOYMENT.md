@@ -123,7 +123,7 @@ All runtime values (`PORT`, `restart`, `TZ`, `FORWARDED_ALLOW_IPS`, the optional
 | Mount | Mode | Purpose |
 |-------|------|---------|
 | `./config:/app/config:rw` | read-write | Config files. `config.py` flips a `reset_epoch` value set to any YAML true spelling (`true`/`yes`/`on`, any case, anchored/aliased/flow included) to `false` in `models.yaml` in-place after processing, preserving the document's structure. Hot-reloaded by `watchfiles` without container restart. A read-only mount is tolerated: the in-memory reset still applies and the rewrite is skipped with a warning. |
-| `./data:/app/data:rw` | read-write | SQLite database (`metrics.db` + WAL files), VAPID keys, cached favicons. Must be writable by uid 1000 - see below. |
+| `./data:/app/data:rw` | read-write | SQLite database (`metrics.db` + WAL files), VAPID keys, cached favicons. Must be writable by uid 1000 - see below. The filesystem must support SQLite mmap: the normal writer connection reads back `PRAGMA mmap_size` and refuses to start when it is 0, because the history admission bound prices the 128 MiB page cache as file-backed. |
 
 ### The `data/` directory must be owned by uid 1000
 
@@ -576,9 +576,11 @@ What one tick does in build mode (the default), in order:
 8. Config preflight (see [Config preflight](#config-preflight-both-modes)). The
    built image loads the deployment's mounted config with its own loader; a
    document the image rejects refuses the release here, before any stop. When
-   no last-good snapshot exists yet, the previous image is preflighted against
-   the live document here too, so a first update whose rollback target cannot
-   load the document is refused while the service is still running.
+   no snapshot is usable for the rollback target (a first update, a stale
+   identity, or an unbound snapshot the target rejects), the previous image is
+   preflighted against the live document here too, so an update whose rollback
+   target cannot load the document is refused while the service is still
+   running.
 9. Stop with `-t 60` so the lifespan drains the write batcher and closes SQLite
    (checkpointing the WAL), then `up -d --no-deps --wait`. A stop failure is a
    warning, not a failed update.
@@ -591,10 +593,12 @@ What one tick does in build mode (the default), in order:
     `<project>-<service>:rollback`; the newly fast-forwarded compose file's
     `image:` reference is not trusted, because a release may rename or remove
     it. The rollback preflight and recreate use the [last-good config
-    snapshot](#last-good-config-snapshot-and-the-unknown-key-trap) when one
-    exists, so a document edited for the new release does not block the old
-    image. The log names the pinned id, previous reference, and whether the
-    snapshot was used, and the old
+    snapshot](#last-good-config-snapshot-and-the-unknown-key-trap) only when it
+    is bound to the rollback target (or is an unbound snapshot that target can
+    load), so a document edited for the new release does not block the old
+    image without trusting a document from another image. The log names the
+    pinned id, previous reference, and whether the snapshot was used, and the
+    old
     `Config.Image` reference is retagged for a later manual `up` when it can be.
     A failed rollback target that cannot load its document reports the config
     cause and leaves the container as-is. With no prior image, or a
@@ -739,15 +743,24 @@ After every successful start and health check the updater copies the mounted
 as empty) from the running container's `/app/config` bind mount into a last-good
 snapshot beside the marker, `.git/modelwatcher-update.deployed.config`. It reads
 the files; it never edits or removes the live documents. The snapshot directory
-is mode `0700` and each copied document keeps the live file's permission bits
-(special bits dropped, never broader than the source); when the updater runs as
-root it also keeps the live owner, so the container's app user can still
-traverse the mount and read the documents. A later automatic
-rollback preflights the previous image against that snapshot and recreates it
-with the snapshot mounted read-only at `/opt/modelwatcher-config-snapshot` and
-`MW_APP_YAML` / `MW_MODELS_YAML` / `MW_AUDITS_YAML` absolute overrides in a
-one-run compose override. The operator's current document stays in `config/`
-exactly as edited and is the candidate for the next attempt.
+is mode `0700`, each copied document keeps the live file's permission bits
+(special bits dropped, never broader than the source), and an `identity` file
+(mode `0600`, same owner as the directory) records the local image id the
+documents belong to. When the updater runs as root it also keeps the live owner,
+so the container's app user can still traverse the mount and read the documents.
+The snapshot is usable only for a rollback to that exact image. A later
+automatic rollback selects it once, before the stop: a matching identity is
+preflighted and recreated with the snapshot mounted read-only at
+`/opt/modelwatcher-config-snapshot` and `MW_APP_YAML` / `MW_MODELS_YAML` /
+`MW_AUDITS_YAML` absolute overrides in a one-run compose override; a stale
+identity is ignored and the rollback target is preflighted against the live
+document instead. An **unbound** snapshot written by a pre-v1.2.7 updater has no
+identity file: it is adopted only when the rollback target can load it,
+otherwise the live document is used. A failed capture never leaves the old
+snapshot advertised for the new image - the updater replaces it with an
+identity-only directory that selection cannot use, so the next rollback
+preflights the live document before stopping. The operator's current document
+stays in `config/` exactly as edited and is the candidate for the next attempt.
 
 On a **first** update there is no snapshot. The updater then preflights the
 rollback target against the live document **before stopping**, and refuses the
@@ -842,10 +855,10 @@ captured before the pull:
 
 - the restore target is first run through the same
   [config preflight](#config-preflight-both-modes), pinned to the captured
-  image id, before it is retagged or recreated. With a last-good snapshot (the
-  normal case) both the preflight and the recreate use that saved document; on
-  a first update without a snapshot they use the live document, which the
-  pre-stop guard has already checked while the service was running. An image
+  image id, before it is retagged or recreated. With a last-good snapshot bound
+  to that image (or an unbound snapshot it can load) both the preflight and the
+  recreate use the saved document; otherwise they use the live document, which
+  the pre-stop guard has already checked while the service was running. An image
   neither document can load is refused there — naming that image and the config
   cause — instead of replacing a failed start with a second failed start. The
   refusal performs no retag and no recreate, and the marker stays unchanged.
@@ -1199,13 +1212,15 @@ commit and what is missing - when there is none or when the API cannot be read.
 `workflow_run.conclusion` describes only the run that triggered the publish and
 a manual dispatch has none, so `release: true` cannot mint a version for an
 unverified commit; the job goes red instead. The check queries the commit, not
-the run that started this workflow, so a deliberate release of an older,
-already-verified commit still works **only within the default-branch lineage**:
-the release job refuses a target outside the repository's default branch, and
-`next_version.py` refuses a target older than the latest release tag (a
-deliberate older-lineage release must name an ancestor baseline with `--since`,
-and the minted tag must not already exist). A stable release is never minted for
-unmerged branch code.
+the run that started this workflow, so a deliberate release of an already
+verified commit still works within the supported lineage: the target must be
+reachable from the default branch, and `next_version.py` refuses a target older
+than the latest release tag. The release workflow releases only the current
+default-branch lineage: an older-than-latest target is refused by
+`next_version.py`, and `--since <ancestor>` is a manual CLI recovery, not a
+workflow input. The supported forward path is to merge the commit onto the
+default branch. A stable release is never minted for unmerged or older-lineage
+code.
 
 The Latest badge is decided separately and fails safe. Only HTTP 404 from the
 releases API means there is no previous release. Any other unreadable answer
@@ -1236,11 +1251,12 @@ an ancestor. A completely unrelated tag does not outrank a reachable ancestor.
 When **no** release tag is reachable at all, the target is on no release lineage
 and the CLI refuses instead of minting a version from the unrelated highest tag
 (the pre-mirror `v1.0.x` tags point at local-`main` commits the public lineage
-never contained, and one of them is not a baseline). Such a target must be
-released from the default branch, or given an ancestor `--since <ancestor>`; the
-release job separately requires the target to be reachable from the default
-branch. A computed tag that already exists fails the job with an actionable
-message, because a published version is never reused.
+never contained, and one of them is not a baseline). On the CLI, such a target
+must be released from the default branch, or given an ancestor `--since
+<ancestor>`; the release workflow separately requires the target to be reachable
+from the default branch and refuses an older-than-latest target. A computed tag
+that already exists fails the job with an actionable message, because a
+published version is never reused.
 
 The release body groups the commits since the previous tag (breaking changes,
 features, fixes, other), appends the `docs/UPGRADING.md` **Upgrade notes**
@@ -1257,25 +1273,29 @@ The CI/release contract - one owner, the commit-scoped gate, the fail-closed
 the host updater that consumes `latest` or a pinned digest is
 [Updating](#updating).
 
-To rebuild and optionally release an older commit deliberately, run the
-workflow by hand with the same version rule:
+To rebuild an older commit deliberately, dispatch the build-only path:
 
 ```bash
-gh workflow run docker-publish.yml -f sha=<commit> -f release=true
+gh workflow run docker-publish.yml -f sha=<commit>
 ```
 
-Without `release: true` the dispatch creates no GitHub release. It publishes the
-`sha-<commit>` image, and it also moves `latest` when the dispatched commit is
-the current default-branch head and its CI run is verified; otherwise only
-`sha-<commit>` is published. With `release: true` the commit still needs a
-completed, successful CI run for that exact commit (a push or manual CI run; a
-pull-request run does not count), so a dispatch cannot be used to release a
-commit that never passed the gate. Use a commit on the default branch. A commit
-from another branch - even a same-repo branch with its own successful CI run,
-which the checkout fetches and can resolve - is refused for `release: true`; it
-publishes `sha-<commit>` only and must be merged before a stable release. An
-unmerged pull-request head or a deleted branch is not a stable release target
-either.
+The `release` input defaults to false, so this creates no GitHub release. It
+publishes only the `sha-<commit>` image; `latest` still moves only when the
+dispatched commit is the current default-branch head and its CI run is verified.
+The workflow cannot mint a version for an older-than-latest commit:
+`next_version.py` refuses it and the dispatch exposes no `--since` input;
+`--since <ancestor>` is a manual CLI recovery, not a workflow input. The
+supported forward path is to merge the commit onto the default branch.
+
+A `release: true` dispatch is still available for a commit on the current
+lineage after that merge. It needs a completed, successful CI run for that exact
+commit (a push or manual CI run; a pull-request run does not count), so a
+dispatch cannot be used to release a commit that never passed the gate. Use a
+commit on the default branch. A commit from another branch - even a same-repo
+branch with its own successful CI run, which the checkout fetches and can
+resolve - is refused for `release: true`; it publishes `sha-<commit>` only and
+must be merged before a stable release. An unmerged pull-request head or a
+deleted branch is not a stable release target either.
 
 The image builds from pinned inputs: both base images are pinned to multi-arch
 manifest-list digests, Python dependencies install only from `requirements.lock`

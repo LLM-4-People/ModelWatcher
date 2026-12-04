@@ -139,10 +139,27 @@ def test_quality_toc_lists_every_round_and_the_intro_names_the_latest():
 
     latest = max(int(value) for heading in headings
                  for value in re.findall(r"\d+", heading))
+    last = headings[-1]
+    last_number = max(int(value) for value in re.findall(r"\d+", last))
+    assert last_number == latest, (
+        f"QUALITY's last round heading is {last!r}, not the newest round-{latest}")
     match = re.search(r"round-6 through round-(\d+) follow-up", _flat(QUALITY))
     assert match, "QUALITY intro no longer states its round range"
     assert int(match.group(1)) == latest, (
         f"QUALITY intro ends at round-{match.group(1)}; last heading is round-{latest}")
+
+
+def test_release_summaries_state_the_default_branch_ancestry_rule():
+    """README/DEVELOPMENT summary wording matches the workflow's Latest rule."""
+    phrase = ("previous release's commit is an ancestor of the released commit "
+              "on the default branch")
+    readme = _flat(README)
+    development = _flat(ROOT / "docs" / "DEVELOPMENT.md")
+    for label, text in (("README", readme), ("DEVELOPMENT", development)):
+        assert phrase in text, f"{label} lost the Latest ancestry rule"
+        assert "by commit order" not in text, f"{label} still says by commit order"
+    assert "`make_latest` follows commit order" not in development
+    assert "commit-order `make_latest`" not in development
 
 
 def _design_mono_errors(text: str) -> list[str]:
@@ -250,7 +267,7 @@ def test_security_pii_wording_matches_the_scrubber():
 def test_push_per_source_cap_is_documented_from_its_owners():
     """The config example, validator key set, API error, and prose agree."""
     from backend import config_validation as cv
-    from backend import http_utils, push_routes
+    from backend import ipbucket, push_routes
 
     example = yaml.safe_load(APP_EXAMPLE.read_text(encoding="utf-8"))
     push = example["notifications"]["push"]
@@ -276,8 +293,8 @@ def test_push_per_source_cap_is_documented_from_its_owners():
     # Every address-keyed bucket is one client source: the IPv4/`/64` spelling
     # comes from ip_bucket, not a second literal. The per-source 429 is the
     # documented subscribe refusal, not only a rate-limit line.
-    assert http_utils.ip_bucket("203.0.113.7").startswith("v4:")
-    prefix = http_utils.ip_bucket("2001:db8::1").rsplit("/", 1)[1]
+    assert ipbucket.ip_bucket("203.0.113.7").startswith("v4:")
+    prefix = ipbucket.ip_bucket("2001:db8::1").rsplit("/", 1)[1]
     source = f"one IPv4 address or one IPv6 /{prefix}"
     assert source in configuration
     assert source in api
@@ -476,6 +493,11 @@ def _history_doc_errors(facts: dict, documents: dict[str, str]) -> list[str]:
         errors.append(f"example history figure {sorted(by_history)} != {history}")
     if "121 models by history" in example:
         errors.append("example advertises the budget-only 121 as the history bound")
+    # The remedy is the interval alone: disabling stagger lowers the per-model
+    # slice but cannot raise the container-derived history bound, so a "93 needs
+    # stagger: false" claim sends the operator into a refused boot.
+    if re.search(r"93\s+needs\s+stagger:\s*false", example):
+        errors.append("example claims 93 models need stagger: false")
     return errors
 
 
@@ -520,11 +542,12 @@ def test_history_budget_docs_use_the_measured_rss_owner():
     cv.validate_documents(
         stagger_off, _admission_models(facts["history_limit"]), {},
         container_mib=facts["container_mib"])
-    with pytest.raises(
-            ValueError, match=rf"{facts['container_mib']} MB container"):
-        cv.validate_documents(
-            stagger_off, _admission_models(facts["history_limit"] + 1), {},
-            container_mib=facts["container_mib"])
+    for count in (facts["history_limit"] + 1, 93):
+        with pytest.raises(
+                ValueError, match=rf"{facts['container_mib']} MB container"):
+            cv.validate_documents(
+                stagger_off, _admission_models(count), {},
+                container_mib=facts["container_mib"])
 
     # The stagger-true pair is loadable at the derived interval and rejects one
     # more at the same container.
@@ -578,6 +601,10 @@ def test_history_budget_doc_mutants_are_rejected():
                      "2,864"),
         "example-count": ("example", f"{facts['history_limit']} models by history",
                           f"{facts['budget_limit']} models by history"),
+        "example-remedy": ("example",
+                           f"93 needs benchmark.interval >= {facts['stagger_93']}",
+                           "93 needs stagger: false or benchmark.interval >= "
+                           f"{facts['stagger_93']}"),
         "stagger-interval": ("configuration", str(facts['stagger_93']),
                              "13950"),
         "history-count": ("deployment", f"{facts['history_limit']} models",

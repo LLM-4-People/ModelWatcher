@@ -11,7 +11,7 @@ import orjson
 
 import backend.db as db
 from backend.state import log, log_error
-from backend.validation import canonical_key_matches
+from backend.validation import canonical_b64url, canonical_key_matches
 
 # Result codes for upsert_push_sub_bounded. Callers map these to HTTP statuses.
 # The subscribe ownership decision is inside that function's transaction, so
@@ -281,13 +281,14 @@ def get_push_sub_on_write(endpoint: str) -> dict | None:
 
 
 def get_push_sub_by_client(client_id: str) -> dict | None:
-    """Get the client's current subscription row.
+    """Get the client's newest subscription row, without an ownership proof.
 
-    A client may hold several rows (one per tab/endpoint, and a resubscribe
-    creates a new one), so "the client's subscription" must be deterministic:
-    the most recently active row, with insertion order as the tiebreak. A
-    stale row used to win arbitrarily and then supplied prefs and validate
-    answers the subscriber had already replaced.
+    Inspection only. A client may hold several rows (one per tab/endpoint, and
+    a resubscribe creates a new one), so this answers the most recently active
+    row with insertion order as the tiebreak. It must never supply push
+    authority - an unauthenticated subscribe can insert a newer row under a
+    guessed ``client_id``. Reads that filter history or answer validate use
+    ``get_push_authority``, which requires the subscription's auth secret.
     """
     with db._ReadConn() as conn:
         row = conn.execute(
@@ -298,21 +299,42 @@ def get_push_sub_by_client(client_id: str) -> dict | None:
         return _row_to_push_sub(row) if row else None
 
 
-def get_push_history_created_at(client_id: str) -> float | None:
-    """Earliest subscription creation for a client, for history scoping.
+def get_push_authority(client_id: str, auth: str) -> tuple[dict | None, float | None]:
+    """Return the push authority a caller can prove, or ``(None, None)``.
 
-    History must not be hidden by a later resubscribe: the client's first
-    subscription is when it started listening, so the scope is ``MIN`` across
-    every row the client owns. ``get_push_sub_by_client`` deliberately answers
-    the newest row instead - prefs come from what the subscriber currently
-    chose, while history scope comes from when they first subscribed.
+    ``auth`` is the subscription's secret, the same proof the PUT and DELETE
+    routes require. A guessed ``client_id`` alone governs nothing: only rows
+    whose stored auth matches the presented value may supply preferences,
+    history scope, or a true ``/api/push/validate`` answer.
+
+    Rows are selected by ``client_id`` and compared in Python with the shared
+    constant-time key comparison; SQL equality is not a secret comparison. The
+    newest proven row supplies prefs, while the earliest ``created_at`` among
+    the proven rows supplies the history scope, so a resubscribe with the same
+    auth cannot hide history the subscriber already received. A second device
+    with its own auth proves and reads its own row instead of electing over the
+    first. No auth or no matching row returns no authority.
     """
+    if not client_id or not auth:
+        return None, None
+    canonical, err = canonical_b64url(auth, 16, "auth")
+    if err:
+        return None, None
     with db._ReadConn() as conn:
-        row = conn.execute(
-            "SELECT MIN(created_at) FROM push_subscriptions WHERE client_id = ?",
+        rows = conn.execute(
+            "SELECT * FROM push_subscriptions WHERE client_id = ? "
+            "ORDER BY last_active DESC, rowid DESC",
             (client_id,),
-        ).fetchone()
-    return row[0] if row and row[0] else None
+        ).fetchall()
+    proven = [
+        row for row in rows
+        if canonical_key_matches(row["auth"] or "", canonical, 16, "auth")
+    ]
+    if not proven:
+        return None, None
+    scope = min((row["created_at"] for row in proven if row["created_at"]),
+                default=None)
+    return _row_to_push_sub(proven[0]), scope
 
 
 def upsert_push_sub(endpoint: str, p256dh: str, auth: str, client_id: str,
@@ -408,8 +430,9 @@ def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: st
     when the stored keys canonically match (``RECLAIMED``); otherwise nothing
     is written (``CONFLICT``).
 
-    Per-source cap: the route passes ``ip_bucket`` and
-    ``notifications.push.max_per_source``. A NEW endpoint from a source at its
+    Per-source cap: the route passes the canonical address bucket
+    (``backend.ipbucket.ip_bucket``) and ``notifications.push.max_per_source``.
+    A NEW endpoint from a source at its
     cap is refused (``SOURCE_FULL``) before the INSERT, so it consumes no global
     slot; an existing endpoint is always updated in place. Attribution is
     in-process (the table has no source column): a restart starts at zero.

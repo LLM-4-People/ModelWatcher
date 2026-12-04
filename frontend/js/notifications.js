@@ -2,7 +2,7 @@
 // are the single enforcement point; client-side handleNotification applies
 // partial defense-in-depth (master toggle + popups + recovery grounding).
 import { state, _NOTIF_OPTS, LS } from './state.js';
-import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, topModalDialog, isMobileViewport, popoverPlacement, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus } from './utils.js';
+import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, topModalDialog, isMobileViewport, popoverPlacement, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus, setDialogProjection, clearDialogProjection } from './utils.js';
 import { TIER_TEXT, TIER_BG, timeAgo, fmtLatency } from './format.js';
 import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -336,11 +336,12 @@ function showToast(notif) {
     if (!notif.model_key.endsWith('::')) openModal(notif.model_key);
   });
   container.appendChild(el);
-  const maxToasts = _MAX_TOASTS;
+  // Eviction is the same removal path as an explicit Dismiss: it moves focus off
+  // a toast it is about to remove (next toast's Dismiss, else the bell) and
+  // clears the timer. It removes immediately because the container is over its
+  // bound now, not after an exit animation.
   while (container.children.length > _MAX_TOASTS) {
-    const oldest = container.children[0];
-    if (oldest._dismissTimer) { clearTimeout(oldest._dismissTimer); oldest._dismissTimer = null; }
-    oldest.remove();
+    dismissToast(container.children[0], { immediate: true });
   }
   const duration = state._notifServerConfig?.in_app?.toast_duration_ms || _DEFAULT_TOAST_MS;
   const timer = setTimeout(() => dismissToast(el), duration);
@@ -353,13 +354,29 @@ function showToast(notif) {
   el.addEventListener('focusout', resume);
 }
 
-function dismissToast(el) {
+// One removal owner for every toast: timer expiry, explicit Dismiss and
+// max-toast eviction. A toast contains the focused control (its Dismiss button)
+// while it is being read; removing it first would drop focus to <body> while the
+// container still has controls. Move focus to the next toast's Dismiss, or the
+// bell when this was the last toast, before the node leaves the document.
+function _focusAfterToastRemoval(el) {
+  const active = document.activeElement;
+  if (!active || active === document.body || !el.contains(active)) return;
+  const next = el.nextElementSibling?.querySelector('.toast-dismiss');
+  const target = next || document.getElementById('notify-btn');
+  if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+}
+
+function dismissToast(el, { immediate = false } = {}) {
   if (el._dismissTimer) { clearTimeout(el._dismissTimer); el._dismissTimer = null; }
-  if (el._dismissed) return;
-  el._dismissed = true;
-  el.classList.add('toast-out');
-  el.addEventListener('animationend', () => el.remove(), { once: true });
-  setTimeout(() => { if (el.parentNode) el.remove(); }, _TOAST_REMOVE_FALLBACK_MS);
+  if (!el._dismissed) {
+    el._dismissed = true;
+    _focusAfterToastRemoval(el);
+    el.classList.add('toast-out');
+    el.addEventListener('animationend', () => el.remove(), { once: true });
+    setTimeout(() => { if (el.parentNode) el.remove(); }, _TOAST_REMOVE_FALLBACK_MS);
+  }
+  if (immediate && el.parentNode) el.remove();
 }
 
 // --- Badge ---
@@ -392,7 +409,7 @@ function _emptyStateHTML() {
     ? "We'll let you know when models go offline, degrade, or recover."
     : 'Enable notifications to receive alerts when models change.';
   const cta = enabled ? 'Notification settings' : 'Open settings';
-  return `<li class="notif-empty"><div class="notif-empty-icon">${_BELL_SVG}</div><div class="notif-empty-title">${esc(title)}</div><div class="notif-empty-body">${esc(body)}</div><button type="button" class="notif-empty-cta" data-action="switch-settings">${esc(cta)}</button></li>`;
+  return `<li class="notif-empty"><div class="notif-empty-icon">${_BELL_SVG}</div><div class="notif-empty-title">${esc(title)}</div><div class="notif-empty-body">${esc(body)}</div><button type="button" class="notif-empty-cta" data-action="switch-settings" data-focus-key="notif:empty-cta">${esc(cta)}</button></li>`;
 }
 
 // --- Dropdown list ---
@@ -483,8 +500,13 @@ let _panelOpenTrigger = 'notify-btn';
 function _setPanelModal(open) {
   const panel = document.getElementById('notif-panel');
   if (!panel) return;
-  if (open) panel.setAttribute('aria-modal', 'true');
-  else panel.removeAttribute('aria-modal');
+  if (open) {
+    panel.setAttribute('aria-modal', 'true');
+    setDialogProjection(panel);
+  } else {
+    panel.removeAttribute('aria-modal');
+    clearDialogProjection(panel);
+  }
 }
 
 // One owner for the panel's presentation mode. `sheet` is a full-width modal
@@ -1041,7 +1063,10 @@ export function refreshNotifHistory() {
   params.set('client_id', cid);
   if (state._notifEnabledAt) params.set('since', state._notifEnabledAt);
   const notifUrl = '/api/notifications' + (params.toString() ? '?' + params.toString() : '');
-  api(notifUrl).then(cfg => {
+  // The subscription auth is the read proof: without it the server must not
+  // apply this client's stored prefs or scope. It stays in a header, never the
+  // query string, and is omitted when no subscription exists.
+  api(notifUrl, { pushAuth: _pushAuthKey() }).then(cfg => {
     if (!cfg) return;
     state._notifServerConfig = cfg;
     const serverHistory = cfg.history || [];
@@ -1294,7 +1319,7 @@ export async function initPush() {
           // Only an explicit 200 {valid:false} is a definitive answer; a 304,
           // 429, 5xx or transport failure leaves the subscription untouched and
           // a later page load retries the validate.
-          const action = pushValidateAction(await validatePushSubscription(_getClientId()));
+          const action = pushValidateAction(await validatePushSubscription(_getClientId(), _pushAuthKey(sub)));
           if (action === 'resync') {
             logDebug(logTag('Push', '←', 'Validate', 'valid - resyncing'));
             shouldPost = true;
@@ -1450,7 +1475,7 @@ export async function initPush() {
       // An unknown outcome (304/429/5xx/network/backend-down) is not evidence
       // that the subscription is dead: report what is known locally and leave it
       // for the next load to re-check.
-      const action = pushValidateAction(await validatePushSubscription(_getClientId()));
+      const action = pushValidateAction(await validatePushSubscription(_getClientId(), _pushAuthKey(sub)));
       if (action === 'keep') {
         logInfo(logTag('Push', '←', 'ActiveCheck', 'validate unknown - keeping subscription'));
         return true;

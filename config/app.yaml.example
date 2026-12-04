@@ -164,8 +164,8 @@ metrics:
   cold_codec_level: 9
   # Decoded-chunk cache budget in MB (0 disables it). Chunks are decoded when
   # a chart, history page, or replay reads a range; the cache keeps recent
-  # decodes for repeat views. The charge is 2048 B + (28 B x width) +
-  # (49 B x strings) + string bytes + (2 x payload_len); a 20,000-row x
+  # decodes for repeat views. The charge is rows x (2048 B + 28 B x width) +
+  # 49 B x strings + string bytes + 2 x payload_len; a 20,000-row x
   # 53-column full-field entry charges ~81 MiB, so the 64 MB default evicts it.
   # The cold_cache_mb row in CONFIGURATION.md is the canonical cost reference.
   cold_cache_mb: 64
@@ -194,7 +194,8 @@ metrics:
   # alone cannot. Never a silent runtime clamp. Must be an integer >= 16.
   # The shipped 2d fleet's 720-record cap and 64 MB cache admit 91 models by history
   # (121 by budget alone); the shipped document's stagger: true at 7200 s admits
-  # 48 models, and 93 needs stagger: false or benchmark.interval >= 15027.
+  # 48 models. 93 needs benchmark.interval >= 15027; stagger: false alone admits
+  # only 91, not 93.
   recent_history_memory_budget_mb: 128
   # Minimum data points needed to compute composite scores
   min_data_points_score: 3

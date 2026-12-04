@@ -835,18 +835,18 @@ async def notify_registry_changes(
                 log_error(f"Registry notification failed for {mk}", e)
 
 
-def build_notifications_payload(since: str | None = None, client_id: str | None = None) -> dict:
+def build_notifications_payload(since: str | None = None, client_id: str | None = None,
+                                auth: str | None = None) -> dict:
     """Build the /api/notifications payload (config + scoped history).
 
     Pure domain payload: the HTTP adapter owns status codes and serialisation,
     so this module never imports a transport helper.
 
-    History is scoped by the client's **first** subscription (transparent - a
-    resubscribe must not hide notifications the subscriber already received)
-    and by the optional ``since`` instant. The prefs used to filter it come
-    from the client's **newest** row, so current choices govern while scope
-    stays at the earliest ``created_at``. Server-side config is stripped to
-    app_name, enabled, and in_app settings to prevent information leakage.
+    History is scoped by the **proven** subscription's earliest ``created_at``
+    and the optional ``since`` instant. ``auth`` is the subscription secret the
+    caller proved: only a row matching ``(client_id, auth)`` supplies prefs and
+    scope, so a guessed client_id or an unproven row cannot mute history;
+    without a proof it is unfiltered. Config is stripped to app_name/in_app.
 
     Raises ``ValueError`` describing the invalid input for ``client_id`` or
     ``since``; the route maps that to a 400. The client-identifier rule is
@@ -864,8 +864,8 @@ def build_notifications_payload(since: str | None = None, client_id: str | None 
             min_ts = max(parse_instant(since), cutoff)
         except (ValueError, TypeError):
             raise ValueError(ERR_SINCE) from None
-    client_sub = db_push.get_push_sub_by_client(client_id) if client_id else None
-    created_scope = db_push.get_push_history_created_at(client_id) if client_sub else None
+    client_sub, created_scope = db_push.get_push_authority(
+        client_id, auth or "") if client_id else (None, None)
     if created_scope:
         try:
             min_ts = max(min_ts, datetime.fromtimestamp(created_scope, tz=UTC))

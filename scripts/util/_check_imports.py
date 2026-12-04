@@ -5,8 +5,9 @@ Checks, in order:
 1. No cycle exists among **top-level** backend imports. A cycle only becomes a
    runtime risk when it is formed at module load time; imports inside functions
    exist precisely to break those cycles, so they are reported but not fatal.
-2. The shared leaf modules never import another backend module at load time, so
-   every module can depend on them without creating a cycle.
+2. The shared leaf modules depend only on other shared leaf modules at load
+   time. The top-level cycle check covers the leaf-to-leaf subgraph, so every
+   module can depend on a leaf without creating a cycle.
 3. Nothing imports the composition root (``main``).
 4. Domain modules never import a transport module at load time (an HTTP adapter
    ``*_routes``/``routes``, the shared ``http_utils`` helper, the shared
@@ -52,7 +53,7 @@ MODULES = sorted(
     if f.endswith(".py") and f != "__init__.py"
 )
 
-LEAF_MODULES = frozenset({"state", "batch", "http_utils"})
+LEAF_MODULES = frozenset({"state", "batch", "ipbucket", "http_utils"})
 ROOT_MODULE = "main"
 # An HTTP adapter is `<transport>_routes` or the base `routes` module; deriving
 # the set keeps a new adapter covered without editing this gate.
@@ -213,15 +214,15 @@ def main():
     else:
         print("  ok    none")
 
-    print("\nLEAF MODULES HAVE NO BACKEND IMPORTS")
+    print("\nLEAF MODULES DEPEND ONLY ON OTHER LEAVES")
     print("-" * 78)
     for mod in sorted(LEAF_MODULES):
         if mod not in top_by_module:
             continue
-        if top_by_module[mod]:
-            print(f"  FAIL  {mod} imports "
-                  f"{', '.join(sorted({t for _, t in top_by_module[mod]}))}")
-            failures.append(f"{mod} must not import backend modules")
+        foreign = sorted({t for _, t in top_by_module[mod] if t not in LEAF_MODULES})
+        if foreign:
+            print(f"  FAIL  {mod} imports {', '.join(foreign)}")
+            failures.append(f"{mod} must import only shared leaf modules")
         else:
             print(f"  ok    {mod}")
 

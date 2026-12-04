@@ -41,6 +41,7 @@ VmRSS/VmHWM. The round-30 numbers are recorded in the S8 writer report.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -51,8 +52,9 @@ from pathlib import Path
 
 import pytest
 
-from backend import config, config_validation, hostlimits
+from backend import config, config_validation, db, hostlimits
 from backend import state as st
+from backend.metrics import make_cache_entry
 from backend.security import MAX_REQUEST_ID_LEN, MAX_SINGLE_LINE_LEN
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -309,12 +311,12 @@ def test_the_container_bound_matches_the_compose_memory_limit():
         )
 
 
-def test_the_cgroup_probe_is_the_history_bound_on_this_host():
-    """The default path reads the process's real limit, not the fallback."""
-    expected = hostlimits.container_memory_mib()
+def test_the_cgroup_probe_is_the_history_bound_on_this_host(monkeypatch):
+    """The no-argument bound reads the process probe, not a fallback constant."""
+    monkeypatch.setattr(hostlimits, "container_memory_mib", lambda: 768)
     cap = 720
     assert (config_validation._history_worst_model_limit(cap, 64)
-            == config_validation._history_worst_model_limit(cap, 64, expected))
+            == config_validation._history_worst_model_limit(cap, 64, 768))
 
 
 def test_the_container_bound_is_the_real_cgroup_limit():
@@ -480,8 +482,8 @@ def test_the_worst_legal_text_shape_is_byte_bounded(measured_worst_shape):
     bounds the real container check instead of the per-record charge.
     """
     result = measured_worst_shape
-    assert result["stored_error_bytes"] <= MAX_SINGLE_LINE_LEN
-    assert result["stored_request_id_bytes"] <= MAX_REQUEST_ID_LEN
+    assert result["stored_error_bytes"] == MAX_SINGLE_LINE_LEN
+    assert result["stored_request_id_bytes"] == MAX_REQUEST_ID_LEN
     assert result["loaded"] >= int(WORST_MODELS * (WORST_ROWS - 1) * 0.99)
     assert result["max_peak_mib"] <= CONTAINER_MIB, (
         f"{result['loaded']} records at the worst legal text shape peaked at "
@@ -589,13 +591,16 @@ def test_a_small_benchmark_shape_loads_within_the_rss_estimate(tmp_path):
 # ── fresh-child harness ─────────────────────────────────────────────────────
 
 
-def _run_child(mode: str, path: Path, model: str | None = None) -> dict:
+def _run_child(mode: str, path: Path, model: str | None = None,
+               registry: Path | None = None) -> dict:
     env = dict(os.environ)
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing}" if existing else str(ROOT)
     args = [sys.executable, str(CHILD), mode, str(path)]
     if model is not None:
         args.append(model)
+    if registry is not None:
+        args.append(str(registry))
     result = subprocess.run(
         args, capture_output=True, text=True, env=env, timeout=300,
     )
@@ -713,3 +718,184 @@ def _seed_daily_chunks(path: Path, model: str, rows: int) -> None:
             db._write_conn.commit()
     finally:
         db.close()
+
+
+# ── Round-31 S1-1: the boot loaders are scoped to the served registry ──────
+#
+# `metrics.purge_removed_models` defaults to false, so rows for models removed
+# from models.yaml stay durable. The history admission prices the registry, not
+# every retained key; loading those rows anyway bypassed the container bound
+# (measured 341 keys / 245,179 records / 432 MiB anonymous against a 91-model
+# admission) and could OOM-kill startup or a hot refill. The loader takes the
+# served set at its boundary; the unfiltered discovery stays for reconcile.
+
+SCOPE_LIVE = 91
+SCOPE_GONE = 250
+SCOPE_ROWS = 720
+
+
+def _scope_key(prefix: str, number: int) -> str:
+    return f"{prefix}{number // 20:03d}::model-{number:04d}"
+
+
+def _scope_records(keys: list[str], rows: int, now: float) -> None:
+    for number, key in enumerate(keys):
+        for index in range(rows):
+            db.insert_result(
+                key,
+                db._normalized_record(
+                    _record(index + 1, number, rows, now,
+                            all_benchmark=True)),
+            )
+    db.commit()
+
+
+def test_the_history_loader_reads_only_served_models(fresh_db, monkeypatch):
+    """A retained removed-model key is never queried, not filtered after."""
+    config.reload_config()
+    now = time.time()
+    live = "P::live"
+    gone = [f"P::gone-{index}" for index in range(3)]
+    _scope_records([live, *gone], 10, now)
+
+    read: list[str] = []
+    real = db.load_recent_history_for_model
+
+    def _spy(model_key, **kwargs):
+        read.append(model_key)
+        return real(model_key, **kwargs)
+
+    monkeypatch.setattr(db, "load_recent_history_for_model", _spy)
+    result = db.load_all_recent_history(model_keys={live})
+    assert set(result) == {live}, sorted(result)
+    assert read == [live], read
+    assert len(result[live]) == 10
+
+
+def test_a_removed_models_rows_are_readable_when_readded(fresh_db):
+    """Retained storage is re-addable: the key's rows load with the key."""
+    config.reload_config()
+    now = time.time()
+    gone = "P::removed"
+    _scope_records([gone], 10, now)
+
+    assert db.load_all_recent_history(model_keys={"P::live"}) == {}
+    restored = db.load_all_recent_history(model_keys={gone})
+    assert set(restored) == {gone}
+    assert len(restored[gone]) == 10
+
+
+def test_the_refill_reads_only_the_cached_keys(fresh_db, monkeypatch):
+    """The hot refill passes the served set; it never reads retained keys."""
+    config.reload_config()
+    st.model_cache.clear()
+    st.model_cache["P::one"] = make_cache_entry(status="online")
+    st.model_cache["P::two"] = make_cache_entry(status="online")
+    captured: list[object] = []
+
+    def _load(**kwargs):
+        captured.append(kwargs.get("model_keys"))
+        return {}
+
+    monkeypatch.setattr(db, "load_all_recent_history", _load)
+    assert asyncio.run(config._refill_cached_history()) is not None
+    assert captured == [set(st.model_cache)], captured
+
+
+def _seed_scope(path: Path) -> list[str]:
+    """91 served + 250 removed models at the calibrated worst legal shape."""
+    config.reload_config()
+    db.close()
+    db.init(path)
+    now = time.time()
+    live = [_scope_key("Live", number) for number in range(SCOPE_LIVE)]
+    gone = [_scope_key("Gone", number) for number in range(SCOPE_GONE)]
+    try:
+        with db._write_lock, db._write_transaction():
+            for number, key in enumerate([*live, *gone]):
+                for index in range(SCOPE_ROWS):
+                    db.insert_result(
+                        key,
+                        db._normalized_record(_record(
+                            index + 1, number, SCOPE_ROWS, now,
+                            all_benchmark=True, worst=True)),
+                    )
+        db.commit()
+    finally:
+        db.close()
+    return live
+
+
+@pytest.fixture(scope="module")
+def measured_scope(tmp_path_factory):
+    path = tmp_path_factory.mktemp("scope") / "scope.db"
+    live = _seed_scope(path)
+    registry = Path(str(path) + ".keys.json")
+    registry.write_text(json.dumps(live), encoding="utf-8")
+    return path, registry
+
+
+@memory_test
+def test_the_startup_history_loader_is_bounded_by_the_served_registry(
+        measured_scope):
+    """341 durable keys, 91 admitted: the scoped child must load only 91."""
+    path, registry = measured_scope
+    result = _run_child("scope", path, registry=registry)
+    document = _app_doc()
+    cap = _cap(document["metrics"], document["testing"])
+    owner_mib = (
+        SCOPE_LIVE * cap * config_validation._HISTORY_WORST_RECORD_BYTES / 2**20)
+
+    assert result["keys"] == SCOPE_LIVE, result
+    assert result["served_keys"] == SCOPE_LIVE, result
+    assert result["loaded"] > SCOPE_LIVE * (SCOPE_ROWS - 16), result
+    assert result["loaded"] <= SCOPE_LIVE * SCOPE_ROWS, result
+    assert result["anon_peak_delta_mib"] <= owner_mib, (
+        f"{result['keys']} key(s) / {result['loaded']} records retained "
+        f"{result['anon_peak_delta_mib']:.1f} MiB anonymous, over the "
+        f"{owner_mib:.1f} MiB worst-shape admission for {SCOPE_LIVE} models"
+    )
+
+
+# ── Round-31 S1-2: mmap is part of the history admission contract ───────────
+#
+# `_apply_pragmas` requested 4 GiB of mmap and never read the effective value.
+# A build/filesystem that reports 0 moves the 128 MiB heap page cache into
+# anonymous memory (3,787 B/record observed at 93 x 720 vs the 2,928 owner),
+# so the 512 MiB / 91-model bound is no longer valid. The boot refuses instead
+# of serving against a bound it cannot meet.
+
+
+class _FakeCursor:
+    def __init__(self, value):
+        self._value = value
+
+    def fetchone(self):
+        return (self._value,)
+
+
+class _NoMmapConnection:
+    """A connection whose effective mmap pragma reads back 0."""
+
+    def execute(self, sql):
+        if sql.strip().startswith("PRAGMA mmap_size"):
+            return _FakeCursor(0)
+        return _FakeCursor(None)
+
+
+def test_apply_pragmas_refuses_when_mmap_reads_back_zero():
+    with pytest.raises(RuntimeError, match="memory-mapped I/O"):
+        db._apply_pragmas(_NoMmapConnection())
+
+
+def test_the_normal_pragma_path_keeps_mmap(fresh_db):
+    with db._ReadConn() as conn:
+        assert db._mmap_size(conn) > 0
+
+
+def test_boot_refuses_a_store_without_mmap(monkeypatch, tmp_path):
+    config.reload_config()
+    db.close()
+    monkeypatch.setattr(db, "_mmap_size", lambda conn: 0)
+    with pytest.raises(RuntimeError, match="memory-mapped I/O"):
+        db.init(tmp_path / "no-mmap.db")

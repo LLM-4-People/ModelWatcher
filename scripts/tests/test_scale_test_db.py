@@ -16,6 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -101,6 +102,109 @@ def test_generator_fails_fast_without_an_app_template(tmp_path):
     )
     assert result.returncode != 0
     assert "no app template" in (result.stdout + result.stderr)
+
+
+def _config_with_example(tmp_path: Path) -> Path:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    shutil.copy(ROOT / "config" / "app.yaml.example", config_dir / "app.yaml")
+    return config_dir
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--providers", "0"),
+        ("--providers", "-1"),
+        ("--models-per", "0"),
+        ("--models-per", "-1"),
+        ("--bench-interval", "0"),
+        ("--bench-interval", "-1"),
+        ("--health-interval", "0"),
+        ("--health-interval", "-1"),
+        ("--months", "-1"),
+        ("--months", "nope"),
+        ("--history-window", "nope"),
+        ("--history-window", "0"),
+    ],
+)
+def test_impossible_inputs_exit_2_without_writing_files(tmp_path, args):
+    """The argparse boundary refuses a value the long insert loop cannot honour."""
+    config_dir = _config_with_example(tmp_path)
+    data_dir = tmp_path / "data"
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT), *args,
+            "--data-dir", str(data_dir), "--config-dir", str(config_dir),
+        ],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert lines and "error:" in lines[-1], lines
+    assert not data_dir.exists() or list(data_dir.iterdir()) == []
+    assert sorted(path.name for path in config_dir.iterdir()) == ["app.yaml"]
+
+
+@pytest.mark.parametrize("months", ["0", "0.001"])
+def test_zero_months_is_a_valid_non_negative_input(tmp_path, months):
+    """The boundary is non-negative, not positive: zero history is explicit."""
+    config_dir = _config_with_example(tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--providers", "1", "--models-per", "1", "--months", months,
+            "--data-dir", str(tmp_path / "data"), "--config-dir", str(config_dir),
+        ],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (config_dir / "models-scale-test.yaml").is_file()
+    assert (config_dir / "app-scale-test.yaml").is_file()
+
+
+def test_validation_runs_before_the_database_or_yaml_are_written(tmp_path):
+    """A pair the deployment refuses is never emitted, even after a valid parse."""
+    config_dir = _config_with_example(tmp_path)
+    app = yaml.safe_load((config_dir / "app.yaml").read_text(encoding="utf-8"))
+    app["app"]["site_url"] = "javascript:alert(1)"
+    (config_dir / "app.yaml").write_text(
+        yaml.safe_dump(app, sort_keys=False), encoding="utf-8"
+    )
+    data_dir = tmp_path / "data"
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--providers", "1", "--models-per", "1", "--months", "0.001",
+            "--data-dir", str(data_dir), "--config-dir", str(config_dir),
+        ],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode != 0
+    assert "does not pass the deployment preflight" in result.stderr
+    assert "site_url" in result.stderr
+    assert not (data_dir / "metrics-scale-test.db").exists()
+    assert sorted(path.name for path in config_dir.iterdir()) == ["app.yaml"]
+
+
+def test_an_unadmittable_history_is_refused_before_the_first_row(tmp_path):
+    """The validator, not a copied arithmetic check, refuses the fleet."""
+    config_dir = _config_with_example(tmp_path)
+    data_dir = tmp_path / "data"
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--providers", "100", "--models-per", "50", "--months", "0.001",
+            "--history-window", "2d",
+            "--data-dir", str(data_dir), "--config-dir", str(config_dir),
+        ],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode != 0
+    assert "does not pass the deployment preflight" in result.stderr
+    assert not (data_dir / "metrics-scale-test.db").exists()
+    assert sorted(path.name for path in config_dir.iterdir()) == ["app.yaml"]
 
 
 def test_default_100x50_scale_config_passes_its_own_preflight(tmp_path):

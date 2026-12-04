@@ -194,7 +194,7 @@ def test_the_release_body_names_the_immutable_image_and_the_commit():
     assert '--latest="${LATEST}"' in command
 
 
-def test_make_latest_is_decided_by_commit_order_and_fails_closed(tmp_path):
+def test_make_latest_is_decided_by_default_branch_ancestry_and_fails_closed(tmp_path):
     """Only HTTP 404 means "first release"; only a forward main-line move wins.
 
     Latest moves only when the target is reachable from the default branch *and*

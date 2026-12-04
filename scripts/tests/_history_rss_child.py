@@ -34,7 +34,7 @@ def _deep_bytes(history: dict) -> int:
     return total
 
 
-def _load_with_anon_peak() -> tuple[dict, float]:
+def _load_with_anon_peak(model_keys=None) -> tuple[dict, float]:
     """Load the history while sampling anonymous RSS (excludes file pages)."""
     from backend import db
 
@@ -50,7 +50,7 @@ def _load_with_anon_peak() -> tuple[dict, float]:
     sampler = threading.Thread(target=sample, daemon=True)
     sampler.start()
     try:
-        history = db.load_all_recent_history()
+        history = db.load_all_recent_history(model_keys=model_keys)
     finally:
         stop.set()
         sampler.join(5)
@@ -72,6 +72,18 @@ def child_main(argv: list[str]) -> int:
             history, anon_delta = _load_with_anon_peak()
             loaded = sum(len(value) for value in history.values())
             extra = {
+                "keys": len(history),
+                "deep_bytes_per_record": _deep_bytes(history) / max(loaded, 1),
+                "anon_peak_delta_mib": anon_delta,
+                "anon_peak_bytes_per_record": anon_delta * 2**20 / max(loaded, 1),
+            }
+        elif mode == "scope":
+            keys = set(json.loads(Path(argv[3]).read_text()))
+            history, anon_delta = _load_with_anon_peak(model_keys=keys)
+            loaded = sum(len(value) for value in history.values())
+            extra = {
+                "keys": len(history),
+                "served_keys": len(keys),
                 "deep_bytes_per_record": _deep_bytes(history) / max(loaded, 1),
                 "anon_peak_delta_mib": anon_delta,
                 "anon_peak_bytes_per_record": anon_delta * 2**20 / max(loaded, 1),

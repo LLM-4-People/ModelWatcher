@@ -21,6 +21,7 @@ absolute outcomes that prevent a vacuously-equal matrix.
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import time
 from datetime import UTC, datetime, timedelta, timezone
@@ -37,6 +38,9 @@ from backend.websocket import ws_mgr
 
 NOW = time.time()
 MODEL_KEY = "Parity::m"
+# The auth proof is a 16-byte subscription secret; this placeholder still has
+# to be a valid canonical spelling for the authority read to prove the row.
+PARITY_AUTH = base64.urlsafe_b64encode(b"parity-secret-01").decode().rstrip("=")
 
 EVENTS = (
     "offline",
@@ -214,7 +218,7 @@ def _ws_decision(prefs, event_type, degradation) -> bool:
 
 def _history_decision(prefs, created_at, event_type, degradation, client_id) -> bool:
     db_push.upsert_push_sub(
-        f"https://push.example/{client_id}", "p", "a", client_id, prefs,
+        f"https://push.example/{client_id}", "p", PARITY_AUTH, client_id, prefs,
         created_at, created_at)
     notifications._notif_history.clear()
     entry = {
@@ -229,7 +233,7 @@ def _history_decision(prefs, created_at, event_type, degradation, client_id) -> 
         if key != "event_type" and value is not None:
             entry[key] = value
     notifications._notif_history.append(entry)
-    payload = notifications.build_notifications_payload(client_id=client_id)
+    payload = notifications.build_notifications_payload(client_id=client_id, auth=PARITY_AUTH)
     return bool(payload["history"])
 
 
@@ -531,16 +535,17 @@ def test_history_scope_is_the_first_subscription_and_prefs_are_the_newest(
     if not old_first:
         rows.reverse()
     for endpoint, prefs, created_at, last_active in rows:
-        db_push.upsert_push_sub(endpoint, "p", "a", client_id, prefs,
+        db_push.upsert_push_sub(endpoint, "p", PARITY_AUTH, client_id, prefs,
                                 created_at, last_active)
 
     newest = db_push.get_push_sub_by_client(client_id)
     assert newest["endpoint"] == "https://push.example/new", (
         "prefs must come from the most recently active row")
-    assert db_push.get_push_history_created_at(client_id) == old_created, (
-        "history scope must be the client's first subscription")
-    assert notifications.build_notifications_payload(client_id=client_id)["history"] == [], (
-        "the newest row's disabled prefs must filter history")
+    assert db_push.get_push_authority(client_id, PARITY_AUTH)[1] == old_created, (
+        "history scope must be the proven key material's first subscription")
+    assert notifications.build_notifications_payload(
+        client_id=client_id, auth=PARITY_AUTH)["history"] == [], (
+        "the newest proven row's disabled prefs must filter history")
 
 
 def test_a_resubscribe_does_not_hide_earlier_history(world):
@@ -552,13 +557,13 @@ def test_a_resubscribe_does_not_hide_earlier_history(world):
         "id": "n_mid", "timestamp": _iso(now - 3600), "model_key": MODEL_KEY,
         "event_type": "offline", "message": "m", "body": "b",
     })
-    db_push.upsert_push_sub("https://push.example/old", "p", "a", client_id,
+    db_push.upsert_push_sub("https://push.example/old", "p", PARITY_AUTH, client_id,
                             {"enabled": True}, old_created, old_created)
-    db_push.upsert_push_sub("https://push.example/new", "p", "b", client_id,
+    db_push.upsert_push_sub("https://push.example/new", "p", PARITY_AUTH, client_id,
                             {"enabled": True}, now, now)
-    payload = notifications.build_notifications_payload(client_id=client_id)
+    payload = notifications.build_notifications_payload(client_id=client_id, auth=PARITY_AUTH)
     assert [entry["id"] for entry in payload["history"]] == ["n_mid"], (
-        "a newer subscription's created_at hid history from before it")
+        "a newer row with the same proven auth hid history from before it")
 
 
 # ── Bounded storage: a new endpoint vs an existing endpoint at the cap ─────

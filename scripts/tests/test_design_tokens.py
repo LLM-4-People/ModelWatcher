@@ -1803,6 +1803,53 @@ def test_reduced_motion_overrides_every_animated_selector() -> None:
     )
 
 
+def test_reduced_motion_overrides_history_chevron_transitions() -> None:
+    """S5-7: a reduce block before the base transition loses at equal specificity.
+
+    The history day controls declare ``transition: transform`` after the first
+    reduce block, so their computed duration stayed 0.15 s under
+    ``prefers-reduced-motion: reduce``. Every transition-bearing history
+    selector must have a later reduce rule naming it, and the row chevron's
+    Tailwind ``transition-transform`` utility needs the same override even
+    though its base declaration is in the markup.
+    """
+    html = INDEX_PATH.read_text()
+    rules = list(_style_rules(html))
+
+    def tokens(selector: str) -> list[str]:
+        return [t.strip() for t in selector.split(",") if t.strip()]
+
+    reduce_rules = [
+        i for i, (context, _selector, _body) in enumerate(rules)
+        if any("prefers-reduced-motion" in c for c in context)
+    ]
+    history_tokens = (".hist-day .day-chevron", ".day-sep-acc .day-chevron")
+    missing: list[str] = []
+    for i, (context, selector, body) in enumerate(rules):
+        if "transition:" not in body or any("prefers-reduced-motion" in c for c in context):
+            continue
+        for token in tokens(selector):
+            if token not in history_tokens:
+                continue
+            covered = any(
+                j > i
+                and "transition: none" in rules[j][2]
+                and token in tokens(rules[j][1])
+                for j in reduce_rules
+            )
+            if not covered:
+                missing.append(token)
+    assert not missing, (
+        "a history chevron transition follows its reduce block: "
+        + ", ".join(sorted(set(missing)))
+    )
+    assert any(
+        "#history-accordion [data-acc-toggle] svg" in tokens(rules[j][1])
+        and "transition: none" in rules[j][2]
+        for j in reduce_rules
+    ), "the row chevron's utility transition has no later reduce override"
+
+
 # ── Round 10 R4-3: one direct focus-visible rule per control family ─────────
 
 _REQUIRED_FOCUS_SELECTORS = (

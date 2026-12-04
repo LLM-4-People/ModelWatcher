@@ -534,6 +534,24 @@ export function fmtLatency(ms) {
   return `${n}${unit}`;
 }
 
+// The compact accordion summary has a five-character budget: at 200 % text the
+// narrow TTFT track is 75-80 px and the one-decimal "592.3ms" is 101 px. The
+// summary prints the rounded millisecond value and switches to seconds at the
+// 999.5 ms boundary, so every form is at most five characters ("1.00s"). The
+// exact one-decimal value stays in the row's accessible label and detail panel.
+export function fmtLatencyCompact(ms) {
+  if (ms == null) return '--';
+  const v = displayValue('ttft', ms);
+  if (!Number.isFinite(v) || v < 0) return '--';
+  const rounded = Math.round(v);
+  if (rounded < 1000) return `${rounded}ms`;
+  const seconds = rounded / 1000;
+  // Stop at the last value whose two-decimal form is five characters: 9.999 s
+  // would otherwise print "10.00s" and overflow the compact track again.
+  if (seconds < 9.995) return `${seconds.toFixed(2)}s`;
+  return `${Math.round(seconds)}s`;
+}
+
 export function fmtMsCompact(v, dec = 1) {
   if (v == null) return '--';
   const shown = displayValue('raw_p99_itl_ms', v, dec);

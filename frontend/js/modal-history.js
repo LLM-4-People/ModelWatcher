@@ -3,7 +3,7 @@
 // use different column sets (BENCH_COLS vs HEALTH_COLS).
 import { esc, plainText, setHTML, logError, logTag, withPreservedFocus, _localDateISO } from './utils.js';
 import { LS } from './state.js';
-import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtTps, fmtTail, fmtBatching, fmtMsCompact, fmtClock, STATUS_TEXT, recordErrorText, degradedDescHTML, metricLabel } from './format.js';
+import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtLatencyCompact, fmtTps, fmtTail, fmtBatching, fmtMsCompact, fmtClock, STATUS_TEXT, recordErrorText, degradedDescHTML, metricLabel } from './format.js';
 import { registerTip } from './tooltips.js';
 import { fetchHistory, HISTORY_PAGE_SIZE } from './api.js';
 import { _updateHistRangeLabel, getHistSince, getHistUntil, histWindowTag, setHistFetchStatus, setHistWindowResetFn, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
@@ -29,6 +29,22 @@ let _loadingMore = false;
 // state that paints the load-more error/Retry. It is cleared by the next
 // successful page, a new first page, a tab/range change, or a new open.
 let _loadMoreFailed = false;
+// The rows each tab got from server pages. The live-row cap is derived from this
+// baseline, so a live prepend can never evict a page the reader deliberately
+// loaded. One page of live rows sits above the baseline before the oldest live
+// row is trimmed.
+let _loadedBaseline = { benchmark: 0, health: 0 };
+// The cursor row of a next page that is in flight. Trimming must keep it until
+// the page lands: the server cursor is strictly older than that row, so a
+// discarded cursor can never be returned and the loaded sequence would gap.
+let _pinnedCursor = { benchmark: null, health: null };
+// The first page currently allowed to publish and the live rows that arrived
+// while it was in flight. The buffer is keyed by the request's model, window and
+// sort; only a record that belongs to that exact request may join it. The page
+// owns the order, not the truth: the buffer is merged after the assignment.
+let _firstPage = null;
+let _liveBuffer = [];
+const _LIVE_ROW_BUFFER = HISTORY_PAGE_SIZE;
 let _loadMoreObserver = null;
 let _historyTab = 'benchmark';
 let _theadRO = null;
@@ -132,6 +148,8 @@ export const BENCH_COLS = [
     id: 'ttft', metric: 'ttft', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
     tdCls: h => ttftColor(h.ttft_ms),
     cell(h) { return fmtLatency(h.ttft_ms); },
+    summaryCell(h) { return fmtLatencyCompact(h.ttft_ms); },
+    summaryLabel(h) { return fmtLatency(h.ttft_ms); },
   },
   {
     id: 'tps', metric: 'tps', sort: 'tps', field: 'tps', tip: 'tps',
@@ -182,6 +200,8 @@ export const HEALTH_COLS = [
     id: 'ttft', metric: 'ttft', sort: 'ttft', field: 'ttft_ms', tip: 'ttft',
     tdCls: h => ttftColor(h.ttft_ms),
     cell(h) { return fmtLatency(h.ttft_ms); },
+    summaryCell(h) { return fmtLatencyCompact(h.ttft_ms); },
+    summaryLabel(h) { return fmtLatency(h.ttft_ms); },
   },
   {
     id: 'ok', label: 'OK', tip: 'ok',
@@ -312,7 +332,10 @@ export function _historyRowsHTML(history) {
     if (h.retry_attempt) { rowCls = 'row-retry'; }
     else if (h.degraded) { rowCls = 'row-degraded'; }
     else if (!h.success) { rowCls = 'row-error'; }
-    parts.push(`<tr${rowCls ? ` class="${rowCls}"` : ''}>${cols.map(c => _cellHTML(c, h)).join('')}</tr>`);
+    // The row identity is also the scroll anchor: a live prepend inserts above
+    // the reader, so the renderer re-anchors to the first visible row instead of
+    // restoring a numeric offset that now names a different row.
+    parts.push(`<tr${rowCls ? ` class="${rowCls}"` : ''} data-history-key="${esc(_rowKey(h))}">${cols.map(c => _cellHTML(c, h)).join('')}</tr>`);
   }
   return parts.join('');
 }
@@ -356,10 +379,13 @@ export function _accordionItems(history) {
       const dyn = c.tdCls ? c.tdCls(h) : '';
       const cls = ['font-mono', dyn].filter(Boolean).join(' ');
       const label = _colLabel(c).replace(/\u00a0/g, ' ');
-      const value = _stripHtml(c.cell(h));
+      const summaryValue = c.summaryCell ? c.summaryCell(h) : c.cell(h);
+      const exactValue = c.summaryLabel ? c.summaryLabel(h) : summaryValue;
+      const value = _stripHtml(summaryValue);
+      const spoken = _stripHtml(exactValue);
       const content = c.id === 'ok'
         ? `<span class="visually-hidden">${esc(label)}: ${_okAccState(h)}</span><span aria-hidden="true">${value}</span>`
-        : `<span class="visually-hidden">${esc(label)}: </span>${value}`;
+        : `<span class="visually-hidden">${esc(label)}: ${esc(spoken)}</span><span aria-hidden="true">${value}</span>`;
       return `<span class="${cls}">${content}</span>`;
     }).join('');
     const hasDetail = msgHTML.length > 0 || detailHTML.length > 0;
@@ -553,6 +579,11 @@ export function _setHistoryTab(tab) {
   _histSeq++;
   _loadingMore = false;
   _loadMoreFailed = false;
+  // The previous tab's first page (and any live rows buffered for it) is
+  // superseded by the seq bump; the caller either reuses this tab's cache or
+  // starts its own first page.
+  _firstPage = null;
+  _liveBuffer = [];
   // The empty note describes the active tab's request. A cached tab renders its
   // rows without a new request, so it must not inherit the other tab's failure.
   setHistFetchStatus('idle');
@@ -567,22 +598,88 @@ export function getHealthTableRows() { return _healthTableRows; }
 
 // The final Load more page removes the focused control itself, so the key lookup
 // finds nothing and focus would fall to <body> while the dialog is still open.
-// The survivor is surface-local: the table's Time header, or the accordion's
-// last row (the page that was just appended, which is where the user was).
-// A row/day control can also disappear when a pending refetch publishes an empty
-// body (the cached order no longer matches the reset header); that is the same
-// detached-control case and the Time header is the stable survivor.
-function _focusSurvivor(root, key) {
-  const timeHeader = () => root.querySelector('#history-grid th[data-sort="time"] button[data-focus-key]');
-  if (key === 'load:table') return timeHeader();
-  if (key === 'load:acc') {
-    const rows = root.querySelectorAll('#history-accordion [data-focus-key^="row:acc:"]');
-    return rows.length ? rows[rows.length - 1] : timeHeader();
-  }
-  if (key.startsWith('row:acc:') || key.startsWith('day:table:') || key.startsWith('day:acc:')) {
-    return timeHeader();
+// The survivor is surface-local: an accordion control stays in the accordion (the
+// last remaining row or the active history tab), a table control goes to the
+// table's Time header only while the table is rendered. At <640 px the table is
+// `display:none`, so focusing its header is a no-op; that surface's survivor is
+// the active tab instead. Every candidate is checked for a box before it is
+// returned: a connected-but-hidden control cannot accept focus.
+function _renderedFocusTarget(el) {
+  if (!el || !el.isConnected) return null;
+  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return null;
+  return el;
+}
+
+function _historyTabControl(root) {
+  return _renderedFocusTarget(root.querySelector(`#hist-tab-${_historyTab}`))
+    || _renderedFocusTarget(root.querySelector('#hist-tab-benchmark, #hist-tab-health'));
+}
+
+function _lastAccordionRow(root) {
+  const rows = root.querySelectorAll('#history-accordion [data-focus-key^="row:acc:"]');
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = _renderedFocusTarget(rows[i]);
+    if (row) return row;
   }
   return null;
+}
+
+function _tableTimeHeader(root) {
+  return _renderedFocusTarget(root.querySelector('#history-grid th[data-sort="time"] button[data-focus-key]'));
+}
+
+function _focusSurvivor(root, key) {
+  if (key === 'load:acc' || key.startsWith('row:acc:') || key.startsWith('day:acc:')) {
+    return _lastAccordionRow(root) || _historyTabControl(root);
+  }
+  if (key === 'load:table' || key.startsWith('day:table:') || key.startsWith('sort:')) {
+    return _tableTimeHeader(root) || _historyTabControl(root);
+  }
+  return null;
+}
+
+// Scroll identity is a row, not a number. A live prepend inserts above the
+// reader, so restoring the old scrollTop names a different row and shifts the
+// reading position by the inserted height. Capture the first row that crosses
+// the scroll container's top edge and its offset, then put the same row back at
+// that offset. Only do this once the table's top is above the container: when
+// the reader is at the top of the table, the new row is supposed to appear.
+function _captureScrollAnchor(ms) {
+  if (!ms || typeof ms.getBoundingClientRect !== 'function') return null;
+  const grid = ms.querySelector('#history-grid');
+  if (!grid || typeof grid.getBoundingClientRect !== 'function') return null;
+  const viewTop = ms.getBoundingClientRect().top;
+  if (grid.getBoundingClientRect().top >= viewTop) return null;
+  const rows = grid.querySelectorAll('tbody tr:not(.load-more-row)');
+  for (const row of rows) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom <= viewTop) continue;
+    const key = row.dataset.historyKey
+      || (row.classList && row.classList.contains('hist-day') ? `day:${row.dataset.date}` : null);
+    if (!key) continue;
+    return { key, offset: rect.top - viewTop, scrollTop: ms.scrollTop };
+  }
+  return null;
+}
+
+function _scrollAnchorTarget(ms, key) {
+  if (key.startsWith('day:')) {
+    const date = key.slice(4);
+    return [...ms.querySelectorAll('#history-grid tbody tr.hist-day')]
+      .find(row => row.dataset.date === date) || null;
+  }
+  return [...ms.querySelectorAll('#history-grid tbody tr[data-history-key]')]
+    .find(row => row.dataset.historyKey === key) || null;
+}
+
+function _restoreScrollAnchor(ms, anchor) {
+  const target = _scrollAnchorTarget(ms, anchor.key);
+  if (!target || typeof target.getBoundingClientRect !== 'function') {
+    ms.scrollTop = anchor.scrollTop;
+    return;
+  }
+  const delta = (target.getBoundingClientRect().top - ms.getBoundingClientRect().top) - anchor.offset;
+  if (delta) ms.scrollTop += delta;
 }
 
 export function _renderSortedData(preserveScroll = false) {
@@ -606,6 +703,7 @@ export function _renderSortedData(preserveScroll = false) {
   withPreservedFocus(modal, () => {
     const ms = document.getElementById('modal-scroll');
     const savedScroll = preserveScroll && ms ? ms.scrollTop : 0;
+    const scrollAnchor = preserveScroll ? _captureScrollAnchor(ms) : null;
     const history = publishable ? _activeHistory() : [];
     setHTML(document.getElementById('history-grid'), _headerHTML() + `<tbody>${_historyRowsHTML(history)}${_loadMoreHTML('tr')}</tbody>`);
     setHTML(document.getElementById('history-accordion'), _accordionItems(history) + _loadMoreHTML('div'));
@@ -616,7 +714,8 @@ export function _renderSortedData(preserveScroll = false) {
     _bindSortHeaders();
     _bindLoadMore();
     _measureTheadHeight();
-    if (preserveScroll && ms && savedScroll > 0) ms.scrollTop = savedScroll;
+    if (scrollAnchor) _restoreScrollAnchor(ms, scrollAnchor);
+    else if (preserveScroll && ms && savedScroll > 0) ms.scrollTop = savedScroll;
     _updateHistRangeLabel(history);
   }, _focusSurvivor);
 }
@@ -746,27 +845,36 @@ export function _fetchInitialHistory(modelId) {
   // then it says nothing. A failed/empty-ambiguous answer is reported as a
   // failure with a retry, never as an empty model.
   setHistFetchStatus('pending');
-  // The previous outcome (often a failure) must not stay on screen while the
-  // retry is in flight; the slot may not exist yet, which is a no-op.
-  _updateHistRangeLabel(_activeHistory());
+  // The cache no longer owns a usable cursor for the requested sort, so the
+  // painted body must say that now: the previous page's Load more was an enabled
+  // control whose click this state would reject. Repaint the pending body before
+  // the request (the publish gate hides the old sort and `_loadMoreHTML` is
+  // absent), and remember the exact request whose live rows may be buffered.
+  _firstPage = { tab, modelId, gen, seq, windowTag, sort };
+  _liveBuffer = [];
+  _pinnedCursor[tab] = null;
+  _renderSortedData(false);
   fetchHistory(modelId, null, limit, testType, since, until, sort).then(data => {
     if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
     if (!data) {
-      setHistFetchStatus('failed');
-      _updateHistRangeLabel(_activeHistory());
+      _histFetchFailed(modelId, gen, seq);
       return;
     }
+    const rows = data.history || [];
     if (isHealth) {
-      _healthTableRows = data.history || [];
+      _healthTableRows = rows;
       _hasMoreHealth = data.has_more || false;
     } else {
-      _benchmarkHistory = data.history || [];
+      _benchmarkHistory = rows;
       _hasMoreBenchmark = data.has_more || false;
     }
     _rowsSort[tab] = sort;
     // Publish the window only with the rows it produced: the cursor these rows
     // expose is a cursor for this exact request.
     _rowsWindow[tab] = windowTag;
+    _loadedBaseline[tab] = rows.length;
+    const buffered = _takeLiveBuffer(tab, modelId, gen, seq, windowTag, sort);
+    if (buffered.length) _mergeLiveRows(rows, buffered, sort);
     setHistFetchStatus('done');
     _renderSortedData(false);
   }).catch(e => {
@@ -775,12 +883,33 @@ export function _fetchInitialHistory(modelId) {
   });
 }
 
+// The live rows that arrived while this exact first page was in flight. A
+// buffer for another model, window, sort, or request is not ours and is
+// discarded: only the page that owns the table may merge its window's truth.
+function _takeLiveBuffer(tab, modelId, gen, seq, windowTag, sort) {
+  const fp = _firstPage;
+  const rows = _liveBuffer;
+  _liveBuffer = [];
+  _firstPage = null;
+  if (!fp || fp.tab !== tab || fp.modelId !== modelId || fp.gen !== gen
+      || fp.seq !== seq || fp.windowTag !== windowTag || fp.sort !== sort) return [];
+  return rows;
+}
+
 // A rejected history request is a failure, not an empty model: the note owner
-// reports it with a retry (the error itself is logged by the caller).
+// reports it with a retry (the error itself is logged by the caller). This is
+// the one failure handler for both the `!data` answer (a 503 is `null`, not a
+// throw) and a transport rejection. The body is republished under the requested
+// sort, so the painted pagination cannot outlive the cursor that could serve it.
 function _histFetchFailed(modelId, gen, seq) {
   if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
+  const fp = _firstPage;
+  if (fp && fp.modelId === modelId && fp.gen === gen && fp.seq === seq) {
+    _firstPage = null;
+    _liveBuffer = [];
+  }
   setHistFetchStatus('failed');
-  _updateHistRangeLabel(_activeHistory());
+  _renderSortedData(true);
 }
 
 // A rejected next page is not a new empty model: keep the rows and cursor and
@@ -819,6 +948,10 @@ export function _loadMoreHistory() {
   // Composite cursor: (ts_epoch, id). Legacy/cached rows have no row_id, so the
   // id half is omitted and the server falls back to the timestamp-only path.
   const beforeId = last.row_id != null ? last.row_id : null;
+  // The cursor row is the oldest loaded row. A live prepend at the cap must not
+  // trim it before this page lands: the server walks strictly older than it, so
+  // the row cannot be returned and the next cursor would start below a gap.
+  _pinnedCursor[tab] = last;
   // Same sequence as _fetchInitialHistory: a refetch (new range, sort, or tab)
   // supersedes this page. A stale page must not append rows or touch _hasMore.
   const seq = _histSeq;
@@ -836,10 +969,13 @@ export function _loadMoreHistory() {
     if (isHealth) {
       _hasMoreHealth = data.has_more || false;
       _healthTableRows = _appendHistoryRows(_healthTableRows || [], newRows);
+      _loadedBaseline.health = Math.max(_loadedBaseline.health, _healthTableRows.length);
     } else {
       _hasMoreBenchmark = data.has_more || false;
       _benchmarkHistory = _appendHistoryRows(_benchmarkHistory, newRows);
+      _loadedBaseline.benchmark = Math.max(_loadedBaseline.benchmark, _benchmarkHistory.length);
     }
+    _pinnedCursor[tab] = null;
     _loadingMore = false;
     _loadMoreFailed = false;
     _renderSortedData(true);
@@ -870,55 +1006,97 @@ function _appendHistoryRows(rows, incoming) {
   return rows;
 }
 
-// Keep the newest `cap` rows regardless of the active sort.
-function _capRows(rows, cap) {
+// The live cap belongs to the cache, not to the caller: three pages is the floor,
+// the rows the reader actually loaded are never evicted, and one page of live
+// rows is allowed above that baseline before the oldest live row is trimmed.
+function _historyCap(tab) {
+  return Math.max(HISTORY_PAGE_SIZE * 3, _loadedBaseline[tab]) + _LIVE_ROW_BUFFER;
+}
+
+// Keep the newest `cap` rows regardless of the active sort, except the row an
+// in-flight page is cursored on. If the pin is the oldest row, trim the next
+// oldest instead; the pin is released when its page lands or the table resets.
+function _capRows(rows, cap, keep = null) {
   while (rows.length > cap) {
-    let oldest = 0;
-    for (let i = 1; i < rows.length; i++) {
-      if ((rows[i].ts_epoch ?? 0) < (rows[oldest].ts_epoch ?? 0)) oldest = i;
+    let oldest = -1;
+    for (let i = 0; i < rows.length; i++) {
+      if (keep && _sameHistoryRow(rows[i], keep)) continue;
+      if (oldest < 0 || (rows[i].ts_epoch ?? 0) < (rows[oldest].ts_epoch ?? 0)) oldest = i;
     }
+    if (oldest < 0) return;
     rows.splice(oldest, 1);
   }
 }
 
-export function prependHistoryRecord(record, isHealth, cap) {
+// Insert one record at the position the given sort assigns it. Returns false
+// when the sort has no place for the record (its sorted field is absent), so the
+// caller can refetch instead of guessing.
+function _insertHistoryRow(rows, record, sort) {
+  const desc = sort.startsWith('-');
+  const field = _SORT_FIELDS.get(desc ? sort.slice(1) : sort);
+  if (!field) return false;
+  if (record[field] == null) {
+    // Time order is the one order a record without the field can still join:
+    // newest first for descending, oldest first for ascending.
+    if (sort === '-time') { rows.unshift(record); return true; }
+    if (sort === 'time') { rows.push(record); return true; }
+    return false;
+  }
+  const cmp = _compareRows(field, desc ? -1 : 1);
+  let idx = rows.findIndex(r => cmp(r, record) > 0);
+  if (idx < 0) idx = rows.length;
+  rows.splice(idx, 0, record);
+  return true;
+}
+
+// Merge the rows buffered during a first page through the same sort-aware
+// insertion and identity dedupe as a live prepend. The page supplies the order;
+// these rows are only the truth it could not have contained.
+function _mergeLiveRows(rows, incoming, sort) {
+  for (const record of incoming) {
+    if (rows.some(r => _sameHistoryRow(r, record))) continue;
+    _insertHistoryRow(rows, record, sort);
+  }
+}
+
+export function prependHistoryRecord(record, isHealth) {
   const tab = isHealth ? 'health' : 'benchmark';
   const rows = isHealth ? _healthTableRows : _benchmarkHistory;
   if (!rows) return;
+  const firstPage = _firstPage;
+  // A first page in flight owns the table until it lands. A live record that
+  // belongs to that exact request (model, window, sort) is buffered instead of
+  // being dropped or published under the previous sort; the page merges it after
+  // the assignment. A record for another request is not this page's truth.
+  if (firstPage && firstPage.tab === tab && firstPage.modelId === _openModelKey
+      && firstPage.gen === _openGen && firstPage.seq === _histSeq
+      && firstPage.windowTag === histWindowTag() && firstPage.sort === _sortParam()) {
+    if (!_liveBuffer.some(r => _sameHistoryRow(r, record))) _liveBuffer.push(record);
+    return;
+  }
   // A live record belongs to the window that ends now, which is not necessarily
-  // the window this cache was fetched under (the range owner clears the rows on
-  // a change, so this only fires while the new window's first page is in
-  // flight). Dropping the prepend keeps two windows' rows from mixing; the
-  // in-flight page owns the table.
+  // the window this cache was fetched under. Dropping the prepend keeps two
+  // windows' rows from mixing; an in-flight page would have buffered it above.
   if (_rowsWindow[tab] !== histWindowTag()) return;
   if (rows.some(r => _sameHistoryRow(r, record))) return;
   // The cached array is ordered by the sort that produced it (`_rowsSort`), which
-  // can trail the header while a new sort's first page is in flight.
+  // can trail the header while a new sort's first page is in flight. There is no
+  // page to buffer into in that state, so the by-sort insertion below is only a
+  // provisional place; the refetch path owns the final order.
   const active = _historyTab === tab;
   const sort = _rowsSort[tab] || (active ? _sortParam() : '-time');
-  const desc = sort.startsWith('-');
-  const field = _SORT_FIELDS.get(desc ? sort.slice(1) : sort);
-  const value = field ? record[field] : null;
-  const timeOrdered = sort === '-time' || sort === 'time';
-  if (field == null || value == null) {
-    if (!timeOrdered) {
-      // A row without the sorted column cannot be placed without guessing.
-      if (active) {
-        if (_openModelKey) _fetchInitialHistory(_openModelKey);
-        return;
-      }
-      // Hidden tab: its cached order is no longer trustworthy; force a refetch
-      // the next time the tab is opened.
-      _rowsSort[tab] = null;
+  if (!_insertHistoryRow(rows, record, sort)) {
+    // A row without the sorted column cannot be placed without guessing.
+    if (active) {
+      if (_openModelKey) _fetchInitialHistory(_openModelKey);
+      return;
     }
+    // Hidden tab: its cached order is no longer trustworthy; force a refetch
+    // the next time the tab is opened.
+    _rowsSort[tab] = null;
     rows.unshift(record);
-  } else {
-    const cmp = _compareRows(field, desc ? -1 : 1);
-    let idx = rows.findIndex(r => cmp(r, record) > 0);
-    if (idx < 0) idx = rows.length;
-    rows.splice(idx, 0, record);
   }
-  _capRows(rows, cap);
+  _capRows(rows, _historyCap(tab), _pinnedCursor[tab]);
   if (active) _renderSortedData(true);
 }
 
@@ -937,6 +1115,10 @@ function _resetHistoryWindow() {
   _loadMoreFailed = false;
   _rowsSort = { benchmark: null, health: null };
   _rowsWindow = { benchmark: null, health: null };
+  _loadedBaseline = { benchmark: 0, health: 0 };
+  _pinnedCursor = { benchmark: null, health: null };
+  _firstPage = null;
+  _liveBuffer = [];
   // The table must not keep painting the previous window while the new page
   // loads (or after it fails). The fetch that follows sets 'pending' before the
   // browser can paint, so this does not flash an empty-window note.
@@ -963,6 +1145,10 @@ export function resetHistoryState() {
   _sortDir = 'desc';
   _rowsSort = { benchmark: null, health: null };
   _rowsWindow = { benchmark: null, health: null };
+  _loadedBaseline = { benchmark: 0, health: 0 };
+  _pinnedCursor = { benchmark: null, health: null };
+  _firstPage = null;
+  _liveBuffer = [];
   // _histSeq is deliberately NOT reset: it is monotonic so a response from a
   // previous open can never look current after close → reopen.
 }
@@ -979,5 +1165,9 @@ export function resetHistoryForOpen() {
   _tier2Visible = null;
   _rowsSort = { benchmark: null, health: null };
   _rowsWindow = { benchmark: null, health: null };
+  _loadedBaseline = { benchmark: 0, health: 0 };
+  _pinnedCursor = { benchmark: null, health: null };
+  _firstPage = null;
+  _liveBuffer = [];
   _expandedRows.clear();
 }

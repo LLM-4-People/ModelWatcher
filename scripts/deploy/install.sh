@@ -110,6 +110,10 @@ render_unit_env() {
   while IFS= read -r row; do
     printf 'Environment="%s"\n' "$row"
   done < <(updater_env_assignments)
+  # The updater owns its required-tool list. Make the unit's PATH explicit and
+  # identical to the cron line and to the installer's `--check-tools` run, so
+  # the systemd check is exact instead of inheriting systemd's default PATH.
+  printf 'Environment="PATH=%s"\n' "$MW_CRON_PATH"
 }
 
 # update.sh owns the lock and deploy marker; its defaults are the checkout's
@@ -650,7 +654,7 @@ interval_seconds="$(interval_to_seconds "$MW_INTERVAL")"
 # quote would end the unit's quoted value; cron single-quotes it safely.
 for value in "$MW_REPO" "$MW_COMPOSE_FILE" "$MW_PROJECT" "$MW_SERVICE" "$MW_BRANCH" \
              "$MW_HEALTH_URL" "$MW_RUN_USER" "$MW_INTERVAL" "$MW_LOG" \
-             "$MW_MODE" "$MW_REQUIRE_CI" "$MW_GITHUB_REPO"; do
+             "$MW_MODE" "$MW_REQUIRE_CI" "$MW_GITHUB_REPO" "$MW_CRON_PATH"; do
   case "$value" in
     *$'\n'*) die "paths and names must not contain a newline" ;;
   esac
@@ -660,7 +664,8 @@ if [ "$MW_SCHEDULE" = "systemd" ]; then
              "MW_PROJECT=$MW_PROJECT" "MW_SERVICE=$MW_SERVICE" \
              "MW_BRANCH=$MW_BRANCH" "MW_HEALTH_URL=$MW_HEALTH_URL" \
              "MW_RUN_USER=$MW_RUN_USER" "MW_UNIT=$MW_UNIT" \
-             "MW_GITHUB_REPO=$MW_GITHUB_REPO" "MW_INTERVAL=$MW_INTERVAL"; do
+             "MW_GITHUB_REPO=$MW_GITHUB_REPO" "MW_INTERVAL=$MW_INTERVAL" \
+             "MW_CRON_PATH=$MW_CRON_PATH"; do
     name=${row%%=*}
     value=${row#*=}
     case "$value" in
@@ -720,29 +725,23 @@ if [ -n "$MW_GITHUB_REPO" ] && ! github_slug_valid "$MW_GITHUB_REPO"; then
 fi
 # The gate calls the GitHub Actions API; anything else (including a Gitea
 # origin) must not silently wait forever, so disable it with a clear warning.
-if [ "$MW_REQUIRE_CI" = "1" ]; then
-  if [ -z "$MW_GITHUB_REPO" ]; then
-    say "warning: no GitHub owner/repo is available; CI gate disabled"
-    MW_REQUIRE_CI=0
-  fi
-fi
-if [ "$MW_REQUIRE_CI" = "1" ]; then
-  as_user sh -c 'command -v python3 >/dev/null' || die "python3 is required for the CI gate"
-  as_user sh -c 'command -v curl >/dev/null' || die "curl is required for the CI gate"
-elif [ -n "$MW_HEALTH_URL" ]; then
-  as_user sh -c 'command -v curl >/dev/null' || die "curl is required for the health check"
+if [ "$MW_REQUIRE_CI" = "1" ] && [ -z "$MW_GITHUB_REPO" ]; then
+  say "warning: no GitHub owner/repo is available; CI gate disabled"
+  MW_REQUIRE_CI=0
 fi
 
-# The scheduled command gets MW_CRON_PATH, not the invoking shell's PATH. Fail
-# here, with the path, instead of installing a job that cannot find its tools.
-if [ "$MW_SCHEDULE" = "cron" ]; then
-  cron_tools=(docker flock)
-  [ "$MW_MODE" = "image" ] || cron_tools+=(git)
-  for tool in "${cron_tools[@]}"; do
-    if ! ( PATH="$MW_CRON_PATH"; command -v "$tool" >/dev/null 2>&1 ); then
-      die "$tool is not on the cron PATH ($MW_CRON_PATH); set MW_CRON_PATH to include it"
-    fi
-  done
+# The updater owns the one list of tools its tick requires (update.sh
+# --check-tools), including `dirname`, `timeout`, and the coreutils the installer
+# never used to check. Run that list as the deploying user under the exact PATH
+# the schedule will use, before a crontab or unit is written: a green install
+# must not produce a job that dies before the lock. Cron gets MW_CRON_PATH and
+# systemd gets the same value in Environment="PATH=...", so one check is exact
+# for both schedulers.
+mapfile -t scheduled_env < <(updater_env_assignments)
+check_env="$(command -v env)" || die "env is required to run the scheduled-path tool check"
+if ! as_user "$check_env" PATH="$MW_CRON_PATH" "${scheduled_env[@]}" \
+    "$MW_UPDATE_SCRIPT" --check-tools; then
+  die "update.sh cannot run with the scheduled PATH ($MW_CRON_PATH); fix MW_CRON_PATH or install the missing tool"
 fi
 
 # Compose reads the project-level .env for ${Docker_path}/${restart}. It is

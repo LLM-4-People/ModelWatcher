@@ -667,6 +667,8 @@ export const esc = (v) => String(v ?? '');
 export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
 export const fmtSeconds = (s) => String(s);
 export const topModalDialog = () => null;
+export const setDialogProjection = () => {};
+export const clearDialogProjection = () => {};
 export const logs = [];
 export const logError = (tag, err) => logs.push(['error', String(tag), String(err && err.message || err)]);
 export const logWarn = (tag, err) => logs.push(['warn', String(tag), String(err && err.message || err)]);

@@ -99,6 +99,34 @@ def test_the_writer_stores_and_serves_the_byte_budget(fresh_db):
         served["error"].encode("utf-8")
 
 
+def test_a_legal_maximum_row_is_served_unchanged(fresh_db):
+    """The exact 512/256-byte legal row survives both loaders byte for byte."""
+    error = "E" * security.MAX_SINGLE_LINE_LEN
+    request_id = "R" * security.MAX_REQUEST_ID_LEN
+    trace = "T" * security.MAX_ERROR_TRACE_LEN
+    record = db._normalized_record({
+        "ts_epoch": time.time(), "timestamp": "", "test_type": "benchmark",
+        "available": True, "success": False, "degraded": False,
+        "error": error, "request_id": request_id, "error_trace": trace,
+        "ttft_ms": 99.9,
+    })
+    db.insert_result(KEY + "::max", record)
+    db.commit()
+
+    assert coltypes._RESULT_TEXT_LIMITS["error"] == security.MAX_SINGLE_LINE_LEN
+    assert coltypes._RESULT_TEXT_LIMITS["request_id"] == security.MAX_REQUEST_ID_LEN
+    assert _read_stored(KEY + "::max") == (
+        security.MAX_SINGLE_LINE_LEN,
+        security.MAX_REQUEST_ID_LEN,
+        security.MAX_ERROR_TRACE_LEN,
+    )
+    for rows in (db.get_model_history(KEY + "::max", 10),
+                 db.load_recent_history_for_model(KEY + "::max")):
+        served = rows[-1]
+        assert served["error"] == error
+        assert served["request_id"] == request_id
+
+
 def test_a_legacy_overlong_row_is_bounded_by_the_sql_projection(fresh_db):
     """A pre-fix 2,048-byte row never becomes a long Python string on read.
 

@@ -147,11 +147,11 @@ def test_the_coroutine_start_generation_reaches_the_batcher_tag(
     second = tmp_path / "second.db"
 
     async def swap_then_persist(model_key, record, state_kwargs, generation=None,
-                                staged_record=None):
+                                staged_record=None, compensation=None):
         db.init(second)
         return await real_persist(
             model_key, record, state_kwargs, generation,
-            staged_record=staged_record)
+            staged_record=staged_record, compensation=compensation)
 
     monkeypatch.setattr(db, "_persist_record", swap_then_persist)
     outcome = asyncio.run(db.record_result_async(
@@ -184,11 +184,11 @@ def test_a_reentrant_init_before_the_sync_sink_refuses_the_write(
     real_persist = db._persist_record
 
     async def swap_then_persist(model_key, record, state_kwargs, generation=None,
-                                staged_record=None):
+                                staged_record=None, compensation=None):
         db.init(second)
         return await real_persist(
             model_key, record, state_kwargs, generation,
-            staged_record=staged_record)
+            staged_record=staged_record, compensation=compensation)
 
     monkeypatch.setattr(db, "_persist_record", swap_then_persist)
     outcome = asyncio.run(db.record_result_async(

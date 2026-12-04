@@ -156,6 +156,21 @@ def test_container_memory_mib_floors_whole_mebibytes(tmp_path):
 # ── the real process and the import contract ───────────────────────────────
 
 
+def test_the_default_call_resolves_the_real_cgroup_paths(monkeypatch):
+    """The no-argument production call returns the probe's 768 MiB, not 512."""
+    seen: list[tuple[object, object]] = []
+
+    def probe(proc_cgroup, cgroup_root):
+        seen.append((proc_cgroup, cgroup_root))
+        return 768 * MIB
+
+    monkeypatch.setattr(hostlimits, "cgroup_memory_limit_bytes", probe)
+    assert hostlimits.container_memory_mib() == 768
+    assert seen == [
+        (hostlimits._PROC_SELF_CGROUP, hostlimits._CGROUP_ROOT)
+    ], seen
+
+
 def test_the_real_probe_reads_this_process_without_raising():
     limit = hostlimits.cgroup_memory_limit_bytes()
     assert limit is None or limit > 0

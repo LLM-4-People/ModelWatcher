@@ -178,6 +178,19 @@
     background: none; border: 0; padding: 0; margin: 0;
     font-family: inherit; font-size: inherit; line-height: inherit;
     color: inherit; cursor: pointer; text-align: left; max-width: 100%;
+    min-width: 0; overflow-wrap: anywhere;
+  }
+  @media (min-width: 640px) {
+    .card-open { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  }
+  @media (max-width: 639px) {
+    /* At 200 % text a one-line truncate loses the model identity. Three lines
+       fit DeepSeek/Qwen/Legacy at 320/root32 with and without insets; the full
+       name stays in the card description and the button's own text. */
+    .card-open {
+      white-space: normal; display: -webkit-box; -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical; overflow: hidden; text-overflow: clip;
+    }
   }
   .badge-chip { display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--color-border-default); font-size: 11px; font-weight: 500; white-space: nowrap; }
   .badge-archived { border-color: var(--color-surface-400); }
@@ -212,12 +225,12 @@
      the action cluster past a 320 px viewport (343 px measured with
      "Tst - ModelWatcher"). The desktop grid's `minmax(0, 1fr)` column already
      supplies the floor, so this base rule is its one owner. */
-  /* 9rem is the title group's compact line: the mark, the wordmark and the
-     socket dot. With `flex-wrap` on the row, a smaller line cannot hold the
-     icon cluster, so the icons wrap below rather than shrinking the wordmark;
-     at a 16 px root the full title already fits beside the icons, so that
-     layout is unchanged. The desktop grid ignores `flex` on this child. */
-  .header-main > div:first-child { min-width: 0; flex: 1 1 9rem; }
+  /* 10.5rem is the title group's compact line: the mark (32), gap (8), the
+     108 px wordmark and the socket dot (10) need ~166 px. The old 9rem basis
+     was smaller than that cluster, so at 320/root16 the actions stayed on the
+     row and the wordmark was squeezed to 90/108. The larger basis makes the
+     action cluster wrap first; the desktop grid ignores `flex` on this child. */
+  .header-main > div:first-child { min-width: 0; flex: 1 1 10.5rem; }
   .header-meta { gap: 2px 8px; margin-top: 2px; }
   /* Reserve the meta line's maximum height before its text arrives. The
      schedule and the fleet counts are filled asynchronously (config +
@@ -236,6 +249,14 @@
      "online" or leave a separator alone; `#fleet-summary` is the wrap owner. */
   #fleet-summary { flex-wrap: wrap; row-gap: 2px; }
   .fleet-count { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  /* At 200 % text the compact header has no viewport budget of its own. The
+     measured chrome owner adds `header-tight` above root24; the fleet is the
+     primary status, so the cadence line yields to it and the separator (which
+     would have nothing to separate) disappears with that line. */
+  @media (max-width: 639px) {
+    .header-tight .header-meta.has-fleet .header-schedule-group { display: none; }
+    .header-tight .header-meta.has-fleet #fleet-summary.has-schedule::before { content: none; }
+  }
   @media (min-width: 640px) {
     .float-bar-inner.header-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto;
       grid-template-areas: "title actions" "meta actions"; align-items: start; }
@@ -244,17 +265,15 @@
     .header-main > div:last-child { grid-area: actions; align-self: center; }
     .header-meta { grid-area: meta; }
   }
-   /* The separator is part of the schedule group, not a sibling flex item:
+   /* The separator is a leading item on the fleet, not a schedule sibling:
       on its own it could wrap as a lone `·` line at 320/root32 while the
-      schedule text occupied two lines and the fleet count sat below. The
-      group wraps as a unit and the separator stays vertically centred beside
-      the schedule, or hides with it when the schedule is empty. */
+      schedule text occupied two lines and the fleet count sat below. As a
+      pseudo-item of the fleet it always moves with the fleet's first line. */
    .header-schedule-group { display: inline-flex; align-items: center; gap: 8px; }
-   /* The separator is a 12 px mark beside 12 px text, not 16/24: its inherited
-      16 px font and 24 px line box set the flex line and made the meta row
-      taller than the two 16 px text spans it separates. */
-   .header-meta-sep { display: none; font-size: 12px; line-height: 1rem; }
-   #schedule-info:not(:empty) + .header-meta-sep { display: inline; }
+   .header-meta.has-fleet #fleet-summary.has-schedule::before {
+     content: "\00b7"; color: var(--color-text-faint);
+     font-size: 12px; line-height: 1rem; margin-right: 2px;
+   }
    .header-clock { flex: 0 0 auto; }
    .footer-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
    /* Every pill row wraps instead of clipping: the modal cannot scroll
@@ -270,8 +289,11 @@
    .tier-meter { display: inline-flex; align-items: center; gap: 1px; margin-left: 4px; vertical-align: middle; }
    .tier-meter i { display: block; width: 2px; height: 7px; background: var(--color-meter-track); }
    .tier-meter i.on { background: currentColor; }
-   /* The sticky header must not cover the section the skip link targets. */
-   #provider-sections { scroll-margin-top: 6.5rem; }
+   /* The sticky header must not cover the section the skip link targets. The
+      measured `--header-h` includes the safe-top inset and the wrapped meta
+      line; `.5rem` is the visual breathing room. The fallback is only for the
+      no-script/no-observer path. */
+   html { scroll-padding-top: calc(var(--header-h, 6.5rem) + .5rem); }
    /* The brand row can absorb the narrowest viewport's overflow. The <a> is the
      flex item, not the <img>: preflight's img{max-width:100%} clamped the
      bitmap to a shrunken link and h-8 kept its height, so the mark rendered
@@ -592,8 +614,6 @@
   @media (prefers-reduced-motion: reduce) {
     .provider-content { transition: none; }
     .provider-chevron { transition: none; }
-    .hist-day .day-chevron,
-    .day-sep-acc .day-chevron,
     .filter-specs-chevron { transition: none; }
     .testing-pulse::after { animation: none; background: var(--color-status-testing); }
     /* The card variant above is more specific (0,2,1), so the generic rule
@@ -667,6 +687,15 @@
   .day-sep-acc:hover { color: var(--color-text-primary); }
   .day-sep-acc .day-chevron { font-size: 10px; color: var(--color-text-muted); transition: transform .15s; }
   .day-sep-acc.day-collapsed .day-chevron { transform: rotate(90deg); }
+  /* The reduce block must follow the base transitions it overrides; the earlier
+     block at the top of the file loses at equal specificity. The row chevron
+     carries Tailwind's transition-transform utility in markup, so name the svg
+     directly as well as the two day controls. */
+  @media (prefers-reduced-motion: reduce) {
+    .hist-day .day-chevron,
+    .day-sep-acc .day-chevron,
+    #history-accordion [data-acc-toggle] svg { transition: none; }
+  }
   .day-sep-acc:first-child { margin-top: 0; }
   .day-row-hidden { display: none !important; }
   .acc-item { border-bottom: 1px solid var(--color-border-default); }
@@ -734,8 +763,12 @@
    flex:1 1 0 with min-width:0 and #modal-panel clips overflow, so an over-long
    name used to be cut mid-glyph under the badges, with no ellipsis. */
 .modal-title-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-provider-group { display: inline-flex; align-items: center; min-width: 0; white-space: nowrap; }
 .modal-header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; flex-shrink: 1; min-width: 0; margin-left: auto; }
-#modal-close { position: absolute; top: 4px; right: 4px; z-index: 10; }
+/* The close button is an icon target, not text: at a 32 px root the rem box
+   would be 88 px and eat most of the compact title row. 44 CSS px is the
+   touch minimum and the cap the compact reserve below consumes. */
+#modal-close { position: absolute; top: 4px; right: 4px; z-index: 10; min-width: min(2.75rem, 44px); min-height: min(2.75rem, 44px); }
   .modal-header-chk { display: flex; flex-wrap: wrap; gap: 0.5rem; min-width: 0; }
   /* The check chip is the one .badge-chip that may wrap: each slot is atomic
      (symbol + label + age), so at 320/root32 the line grows a row inside the
@@ -747,22 +780,27 @@
   .modal-header-badges { display: flex; flex-direction: column; align-items: flex-end; gap: 0.25rem; flex-shrink: 0; }
   .modal-header-badges .badge-chip { white-space: nowrap; }
   @media (max-width: 639px) {
+    #modal-panel { --modal-close-reserve: calc(min(2.75rem, 44px) + 0.75rem); }
     .modal-header-row { flex-wrap: wrap; padding-bottom: 0.5rem; gap: 0.5rem; }
-    /* The title owns the full first row and the close button is absolutely
-       positioned in the top-right corner. Reserve the close box plus its gap at
-       the current root, so a long name/status line cannot run under it at
-       16/24/32 px roots. The right cluster moves to its own full-width row,
-       where no close clearance is needed. */
-    .modal-header-title { flex: 1 1 100%; min-width: 0; padding-right: var(--modal-close-reserve); box-sizing: border-box; overflow: hidden; }
-    /* The identity row stacks the model name on its own line instead of
-       squeezing it beside the provider text. The provider keeps its natural
-       width but may shrink (with an ellipsis) when a long name would otherwise
-       run under the close button; the name gets the full title content box
-       (minus the close reserve). */
+    /* Only the provider row shares the close button's top row; the name owns
+       the full content width on the row below, so the close reserve is applied
+       to the provider group, not to the whole title box. */
+    .modal-header-title { flex: 1 1 100%; min-width: 0; padding-right: 0; box-sizing: border-box; overflow: hidden; }
     #modal-title > span:first-child { flex-wrap: wrap; row-gap: 0; }
     #modal-title .provider-link,
     #modal-title .provider-name-text { flex: 0 1 auto; }
-    #modal-title .modal-title-name { flex: 1 1 100%; }
+    #modal-title .modal-provider-group {
+      flex: 0 1 100%; max-width: 100%;
+      padding-right: var(--modal-close-reserve); box-sizing: border-box;
+    }
+    /* The name is the identity line, not a one-line ellipsis. Two lines at the
+       full content width fit every supported compact case; the full string also
+       remains in the heading's accessible name. */
+    #modal-title .modal-title-name {
+      flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere;
+      text-overflow: clip; display: -webkit-box; -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical; overflow: hidden;
+    }
     .modal-header-right { flex: 1 1 100%; flex-wrap: wrap; margin-left: 0; flex-shrink: 1; align-items: flex-start; gap: 0.5rem; margin-top: 0; }
     .modal-header-badges { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
     .modal-header-badges .badge-chip { margin-top: 0; }
@@ -1272,7 +1310,7 @@
        390x844 and 568x320 (its Help button ends at 40 px), so a fixed reserve
        would have to track it. Half a viewport can never reach a sticky header
        that occupies the top, and `dvh` follows a dynamic toolbar. */
-    #toast-container { top: auto; bottom: calc(2rem + var(--safe-bottom)); right: max(16px, var(--safe-right)); left: max(16px, var(--safe-left)); width: auto; max-width: none; max-height: 50dvh; }
+    #toast-container { top: auto; bottom: calc(max(2rem, var(--footer-h, 4rem)) + 8px + var(--safe-bottom)); right: max(16px, var(--safe-right)); left: max(16px, var(--safe-left)); width: auto; max-width: none; max-height: 50dvh; }
     .toast { max-width: none; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -1516,7 +1554,6 @@
     <div class="flex items-center flex-wrap header-meta">
       <span class="header-schedule-group">
         <span id="schedule-info" class="inline-flex items-center gap-1 text-xs text-text-muted"></span>
-        <span class="header-meta-sep text-text-faint" aria-hidden="true">&middot;</span>
       </span>
       <span id="fleet-summary" class="inline-flex items-center gap-1.5 text-xs text-text-muted" role="status" aria-live="polite"></span>
     </div>

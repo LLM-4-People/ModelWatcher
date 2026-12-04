@@ -95,6 +95,8 @@ DEADLINE_ALLOWLIST: dict[str, str] = {
         "the reaper must observe exit instead of blocking on the child",
     "test_audit_process.py::test_reap_deadline_warns_once_and_leaves_no_task":
         "the reap deadline floor and ceiling are the behaviour under test",
+    "test_ws_close_drain.py::test_live_client_close_releases_the_slot_immediately":
+        "the bounded wait only guards against a deadlock; the contract is the immediate release",
     "test_audit_process.py::test_reap_already_exited_child_returns_immediately":
         "an already-exited child must not incur the wait",
     "test_audit_process.py::test_child_output_over_the_cap_fails_and_reports_no_passed_eval":
@@ -268,6 +270,9 @@ _SYNC_WAIT_TESTS: dict[str, set[str]] = {
     "test_write_batcher.py": {
         # The two S8-1 gates are absent on purpose: they must stay event-ordered.
         "test_overlapping_flushes_cannot_commit_out_of_order",
+    },
+    "test_deploy_snapshot_identity.py": {
+        "_wait_for_file",
     },
     "test_ws_broadcast_bounds.py": {
         "_settle",

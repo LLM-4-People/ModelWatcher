@@ -3,11 +3,11 @@
 // initNotifSystem MUST run before connectWS so prefs load before the WS
 // onopen sync - otherwise the server filters out all notifications.
 import { state, setMetrics, applyConfig, LS } from './state.js';
-import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral } from './utils.js';
+import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral, initChromeMetrics } from './utils.js';
 import { api, deployVersionAction, probeBackend, probeLiveness, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
 import { initTooltips } from './tooltips.js';
 import { _resizeCharts, invalidateBucketCache, _fetchMetaClear } from './chart.js';
-import { renderSchedule, toggleProvider, toggleAllProviders, applyProvidersData, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo, setRegistryLoad } from './dom.js';
+import { renderSchedule, toggleProvider, toggleAllProviders, applyProvidersData, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo, setRegistryLoad, updateFleetSummary } from './dom.js';
 import { openModal, closeModal } from './modal-loader.js';
 import { closeNotifPanel, initNotifSystem, ensurePushInit, setCloseHelpPanel, syncNotifSettingsUI } from './notifications.js';
 import { buildNotifPrefs } from './prefs.js';
@@ -292,6 +292,9 @@ async function init() {
   } else {
     buildProviderSections();
   }
+  // Registry settle is its own owner: an empty or failed registry has no
+  // metrics body to schedule this summary, so the live region would stay empty.
+  updateFleetSummary();
   initFilter();
 
   if (metricsData) {
@@ -381,4 +384,5 @@ async function init() {
   logInfo(logTag('App', '→', 'Init', 'Complete', `${Object.keys(state.metrics).length} models`));
 }
 
+initChromeMetrics();
 init().catch(e => logError(logTag('App', '←', 'Error', 'Init'), e));

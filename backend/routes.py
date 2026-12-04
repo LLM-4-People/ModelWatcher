@@ -1172,17 +1172,17 @@ async def handle_client_error(request: Request, body: ClientErrorBody):
 def get_notifications(request: Request, since: str | None = None, client_id: str | None = None):
     """GET /api/notifications - history + config, rate-limited per IP.
 
-    Resolving ``client_id`` spends the shared client-id lookup budget owned by
-    ``http_utils.check_client_id_lookup`` (the same ceiling as
-    ``/api/push/validate``). ``notifications.build_notifications_payload`` owns
-    the domain answer; this adapter owns only the HTTP mapping.
+    Resolving ``client_id`` spends the shared lookup budget (same ceiling as
+    ``/api/push/validate``). ``X-Push-Auth`` is the subscription auth proof:
+    only its matching row supplies prefs and scope, so a guessed client_id
+    cannot mute history. ``build_notifications_payload`` owns the domain answer.
     """
     rl = check_client_id_lookup(request, st.c.notif_rate_limit_validate)
     if rl:
         return rl
     from backend.notifications import build_notifications_payload
     try:
-        payload = build_notifications_payload(since, client_id)
+        payload = build_notifications_payload(since, client_id, request.headers.get("x-push-auth"))
     except ValueError as e:
         return _query_error(str(e))
     return orjson_response(payload)

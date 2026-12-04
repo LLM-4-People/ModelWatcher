@@ -58,6 +58,7 @@ from backend.schemas import (
     PushTestBody,
     PushUnsubscribeBody,
     PushUpdatePrefsBody,
+    StatusResponse,
 )
 from backend.state import (
     CARD_BUCKETS,
@@ -329,17 +330,23 @@ async def _startup():
     # Save reset_epoch keys - applied after model_cache is populated
     pending_reset_keys = result.get("reset_keys", set())
 
+    # Only registered models are served or cached. Retained rows for models
+    # removed from models.yaml stay durable (purge_removed_models defaults to
+    # false) but must not be loaded: the history admission prices the registry,
+    # not every retained key in the window.
+    served_keys = {entry["id"] for entry in st.model_registry}
+
     (last_results, last_benchmark_results, last_successful_benchmarks,
      last_health_results, last_successful_health, latest_audit_results,
      latest_probe_results, recent_history, model_states) = await asyncio.gather(
-        asyncio.to_thread(db.load_all_last_results),
-        asyncio.to_thread(db.load_all_last_benchmark_results),
-        asyncio.to_thread(db.load_all_last_successful_benchmarks),
-        asyncio.to_thread(db.load_all_last_health_results),
-        asyncio.to_thread(db.load_all_last_successful_health_results),
+        asyncio.to_thread(db.load_all_last_results, model_keys=served_keys),
+        asyncio.to_thread(db.load_all_last_benchmark_results, model_keys=served_keys),
+        asyncio.to_thread(db.load_all_last_successful_benchmarks, model_keys=served_keys),
+        asyncio.to_thread(db.load_all_last_health_results, model_keys=served_keys),
+        asyncio.to_thread(db.load_all_last_successful_health_results, model_keys=served_keys),
         asyncio.to_thread(db_probe.get_latest_audit_results),
         asyncio.to_thread(db_probe.get_latest_probe_results),
-        asyncio.to_thread(db.load_all_recent_history),
+        asyncio.to_thread(db.load_all_recent_history, model_keys=served_keys),
         asyncio.to_thread(db.get_all_model_states),
     )
 
@@ -660,14 +667,30 @@ class DeployVersion(BaseModel):
 # generated clients parse the real body instead of FastAPI's stock detail[].
 
 
+def _is_declared_error_response(code) -> bool:
+    """Whether an OpenAPI response key declares a 4xx/5xx response."""
+    if not isinstance(code, str):
+        return False
+    if code in ("4XX", "5XX"):
+        return True
+    return len(code) == 3 and code[0] in ("4", "5") and code.isdigit()
+
+
 def _install_error_response_schema(target: FastAPI) -> None:
-    """Rewrite the generated document so every 422 declares ``ErrorResponse``.
+    """Rewrite the generated document so every error response declares a body.
 
     FastAPI generates its stock ``HTTPValidationError`` for any operation that
     declares parameters or a body, but ``_validation_exception_handler`` rewrites
-    every 422 into ``{"error": ...}``. Post-processing the finished document once
-    here keeps one owner for the shape: no route can publish a different 422 and
-    the generator, the handler, and ``docs/API.md`` read the same declaration.
+    every 422 into ``{"error": ...}``. Every other 4xx/5xx declaration defaults
+    to a description with no ``content`` even though the handlers return the
+    shared error object, so a generated client cannot parse 400/404/429/500/503.
+
+    Post-processing the finished document once here keeps one owner for the
+    shape: no route can publish a different body, and the generator, the
+    handlers, and ``docs/API.md`` read the same declaration. A response that
+    already declares content (or a component ``$ref``) is preserved untouched.
+    ``/health`` and ``/livez`` answer a 503 with ``{"status": ...}``, so their
+    503 gets the minimal status schema instead of the error object.
     """
     original_openapi = target.openapi
 
@@ -675,16 +698,39 @@ def _install_error_response_schema(target: FastAPI) -> None:
         schema = original_openapi()
         components = schema.setdefault("components", {}).setdefault("schemas", {})
         components[ErrorResponse.__name__] = ErrorResponse.model_json_schema()
+        components[StatusResponse.__name__] = StatusResponse.model_json_schema()
         error_ref = {"$ref": f"#/components/schemas/{ErrorResponse.__name__}"}
-        for path_item in schema.get("paths", {}).values():
+        status_ref = {"$ref": f"#/components/schemas/{StatusResponse.__name__}"}
+        for path, path_item in schema.get("paths", {}).items():
+            if not isinstance(path_item, dict):
+                continue
+            is_status_path = path.rstrip("/") in ("/health", "/livez")
             for operation in path_item.values():
                 if not isinstance(operation, dict):
                     continue
                 responses = operation.get("responses")
-                if isinstance(responses, dict) and "422" in responses:
+                if not isinstance(responses, dict):
+                    continue
+                if "422" in responses:
                     responses["422"] = {
                         "description": "Validation error",
                         "content": {"application/json": {"schema": error_ref}},
+                    }
+                for code, response in responses.items():
+                    if not _is_declared_error_response(code):
+                        continue
+                    if not isinstance(response, dict):
+                        continue
+                    if response.get("content") or "$ref" in response:
+                        continue
+                    response["content"] = {
+                        "application/json": {
+                            "schema": (
+                                status_ref
+                                if code == "503" and is_status_path
+                                else error_ref
+                            ),
+                        },
                     }
         # Unreferenced now; leaving them would advertise a shape nothing returns.
         components.pop("HTTPValidationError", None)

@@ -73,7 +73,7 @@ export function providerName(name, url, extraClasses = '', logoSrc = '', title =
   // span is the one truncation owner for every caller (card and modal title).
   const nameHTML = `<span class="provider-name-text">${text}</span>`;
   const inner = url
-    ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="${cls}"${tipAttr}>${img}${nameHTML}</a>`
+    ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="${cls}" data-focus-key="prov:${esc(name)}"${tipAttr}>${img}${nameHTML}</a>`
     : `${img}<span class="${extraClasses}"${tipAttr}>${nameHTML}</span>`;
   return inner;
 }
@@ -564,7 +564,7 @@ function buildCardDOM(entry, data) {
   const { isD, isE, isUnknown, isArchived, isBenchmarkTesting } = statusDecorState(data);
   const glowCls = (isBenchmarkTesting ? ' testing-pulse' : '') + (isArchived ? ' archived-glow' : isD ? ' degraded-glow' : isE ? ' error-glow' : isUnknown ? '' : ' online-glow');
   const descId = `card-desc-${safeId}`;
-  const nameTag = `<button type="button" class="card-open font-semibold transition-colors truncate" aria-describedby="${descId}">${esc(entry.name)}</button>`;
+  const nameTag = `<button type="button" class="card-open font-semibold transition-colors" aria-describedby="${descId}">${esc(entry.name)}</button>`;
   // An archived model is not being tested: its retained benchmark/health
   // measurements are history, not current status. Keep the four-cell grid so
   // the card height does not collapse, but every cell reads "—". The modal is
@@ -732,6 +732,10 @@ export function renderSchedule() {
   parts.push(`Bench: ${_scheduleIntervalText(state.benchmarkInterval)}`);
   if (state.auditEnabled) parts.push(`Audit: ${_scheduleIntervalText(state.auditInterval)}`);
   setHTML(el, parts.join(' \u00b7 '));
+  // The separator is a leading pseudo-item on the fleet, not a schedule
+  // sibling: it can never be the last item on the schedule's line.
+  document.getElementById('fleet-summary')
+    ?.classList.toggle('has-schedule', parts.length > 0);
 }
 
 function _collapsedProviders() {
@@ -1106,6 +1110,18 @@ export function updateFleetSummary() {
   const counts = state._counts || {};
   const models = state.models || [];
   const archived = models.filter(m => m.archived).length;
+  const load = state.registryLoad || 'loading';
+  const meta = el.closest('.header-meta');
+  const writeSummary = (summary) => {
+    setHTML(el, `<span class="text-text-faint">${esc(summary)}</span>`);
+    el.setAttribute('aria-label', summary);
+    meta?.classList.toggle('has-fleet', !!summary);
+  };
+  // A failed fetch is a reachability answer, not an empty configuration. The
+  // old fall-through printed "No models configured" for both; the filter's
+  // empty state already owns the two distinct sentences.
+  if (load === 'failed') { writeSummary(REGISTRY_COPY.failedTitle); return; }
+  if (load === 'ready' && models.length === 0) { writeSummary(REGISTRY_COPY.none); return; }
   // A first-time visitor saw a bare "●4" over 60 dim archived cards. Label the
   // number: the dot is decoration, the word is the meaning. The noun is the
   // archived vocabulary's word, lowercased by `statusSentence`.
@@ -1129,7 +1145,8 @@ export function updateFleetSummary() {
   const noResults = !base && live > 0;
   const summary = noResults
     ? [REGISTRY_COPY.noResults(live), suffix].filter(Boolean).join(', ')
-    : [base, suffix].filter(Boolean).join(', ') || REGISTRY_COPY.none;
+    : [base, suffix].filter(Boolean).join(', ')
+      || (load === 'ready' ? REGISTRY_COPY.none : '');
   // Every count is one nowrap group with its own separator, so the narrow
   // header can wrap at group boundaries instead of overflowing the viewport by
   // the width of the last segment (337.6 px of text in a 320 px page). The
@@ -1143,6 +1160,7 @@ export function updateFleetSummary() {
       ? '<span class="text-text-faint" aria-hidden="true">\u00b7</span>' : ''}</span>`).join('')
     : `<span class="text-text-faint">${esc(summary)}</span>`);
   el.setAttribute('aria-label', summary);
+  meta?.classList.toggle('has-fleet', !!summary);
 }
 
 const _phealthCache = {};

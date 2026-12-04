@@ -16,10 +16,11 @@ that can be skipped all leave the job green while the gate never runs.
 reproducibility gates). ``release_gate_errors()`` is the same policy for the
 publish workflow's release job, whose dispositions and environment differ
 enough to need an explicit allowance list instead of the CI job defaults.
-Both small jobs also pin their full shipped step list
-(``REQUIRED_LOCK_STEP_PINS`` and ``REQUIRED_RELEASE_STEP_PINS``): a required
-command is not enough when an inserted step can rewrite the verifier or hide
-the lock diff. Consumers are ``test_workflow_pipelines``,
+All three required jobs also pin their full shipped step list
+(``REQUIRED_PYTHON_STEP_PINS``, ``REQUIRED_LOCK_STEP_PINS``, and
+``REQUIRED_RELEASE_STEP_PINS``): a required command is not enough when an
+inserted step can rewrite the verifier, delete a guard, or hide the lock diff.
+Consumers are ``test_workflow_pipelines``,
 ``test_workflow_contracts_round27``, ``test_workflow_security``, and
 ``test_pytest_config``.
 
@@ -177,6 +178,94 @@ SETUP_PYTHON_ACTION = (
 )
 SETUP_UV_ACTION = (
     "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
+)
+DOWNLOAD_ARTIFACT_ACTION = (
+    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+)
+
+# Environment a required step must carry, keyed by its command. CI sets
+# `MW_REQUIRE_NODE` so the executable frontend contracts fail on a Node-less
+# runner instead of skipping green, and `MW_RELEASE` so the built-bundle
+# contract fails a missing/stale artifact instead of skipping it. A developer
+# run without either still skips; `TIKTOKEN_CACHE_DIR` is allowlisted but not
+# mandatory because its absence is caught by an explicit test, not a skip.
+REQUIRED_CI_STEP_ENV: dict[str, dict[str, str]] = {
+    REQUIRED_CI_PYTEST_COMMAND: {"MW_REQUIRE_NODE": "1", "MW_RELEASE": "1"},
+}
+
+# The python job is the largest gate: its whole ordered step list is pinned for
+# the same reason as the lock/release jobs. An inserted step can delete the
+# suite's own config guard before pytest starts; a rewritten install can move
+# the runtime; a removed browser step turns rendered release contracts into
+# skips. The cache path is one value so setup-python and its pin cannot drift.
+_PYTHON_CACHE_PATHS = "requirements.lock\nrequirements-dev.txt\n"
+_TIKTOKEN_CACHE_ENV = {"TIKTOKEN_CACHE_DIR": "${{ runner.temp }}/tiktoken"}
+
+REQUIRED_PYTHON_STEP_PINS: tuple[dict[str, object], ...] = (
+    {
+        "uses": CHECKOUT_ACTION,
+        "with": {"fetch-depth": 0},
+    },
+    {
+        "uses": SETUP_PYTHON_ACTION,
+        "with": {
+            "python-version": "3.13",
+            "cache": "pip",
+            "cache-dependency-path": _PYTHON_CACHE_PATHS,
+        },
+    },
+    {
+        "name": "Install the locked runtime",
+        "run": "python -m pip install --upgrade pip\n"
+               "python -m pip install --require-hashes -r requirements.lock",
+    },
+    {
+        "name": "Install dev tools",
+        "run": "python -m pip install -r requirements-dev.txt",
+    },
+    {
+        "name": "Verify runtime parity with the shipped lock",
+        "run": "python scripts/util/check_runtime_lock.py",
+    },
+    {
+        "name": "Install the rendered-test browser",
+        "run": "python -m playwright install --with-deps chromium",
+    },
+    {
+        "name": "Download the built CSS for the release-mode test",
+        "uses": DOWNLOAD_ARTIFACT_ACTION,
+        "with": {"name": "built-css", "path": "frontend"},
+    },
+    {
+        "name": "Bootstrap config from tracked examples",
+        "run": "cp config/app.yaml.example config/app.yaml\n"
+               "cp config/models.yaml.example config/models.yaml",
+    },
+    {
+        "name": "Warm the tiktoken encoding",
+        "env": _TIKTOKEN_CACHE_ENV,
+        "run": "python -c \"import tiktoken; tiktoken.get_encoding('o200k_base')\"",
+    },
+    {
+        "name": "Lint (ruff)",
+        "run": "python -m ruff check --config pyproject.toml backend scripts",
+    },
+    {
+        "name": "Byte-compile backend",
+        "run": "python -m compileall -q backend",
+    },
+    {
+        "name": "Backend import graph",
+        "run": "python scripts/util/_check_imports.py",
+    },
+    {
+        "name": "Unit, contract, and invariant tests",
+        "env": {
+            **REQUIRED_CI_STEP_ENV[REQUIRED_CI_PYTEST_COMMAND],
+            **_TIKTOKEN_CACHE_ENV,
+        },
+        "run": REQUIRED_CI_PYTEST_COMMAND,
+    },
 )
 
 _RELEASE_RESOLVE_RUN = r"""
@@ -469,17 +558,6 @@ FORBIDDEN_ENV_PREFIXES = ("PYTEST_",)
 # directory for every later step without touching the suite step's own `env`;
 # no step in the python job has a legitimate use for either file.
 FORBIDDEN_RUN_REFERENCES = ("GITHUB_ENV", "GITHUB_PATH")
-
-# Environment a required step must carry, keyed by its command. CI sets
-# `MW_REQUIRE_NODE` so the executable frontend contracts fail on a Node-less
-# runner instead of skipping green, and `MW_RELEASE` so the built-bundle
-# contract fails a missing/stale artifact instead of skipping it. A developer
-# run without either still skips; `TIKTOKEN_CACHE_DIR` is allowlisted but not
-# mandatory because its absence is caught by an explicit test, not a skip.
-REQUIRED_CI_STEP_ENV: dict[str, dict[str, str]] = {
-    REQUIRED_CI_PYTEST_COMMAND: {"MW_REQUIRE_NODE": "1", "MW_RELEASE": "1"},
-}
-
 
 def _job_steps(document: dict, job_name: str) -> list[dict]:
     jobs = document.get("jobs") if isinstance(document, dict) else None
@@ -1075,6 +1153,14 @@ def required_ci_jobs_errors(document: dict) -> list[str]:
             errors.extend(required_lock_job_errors(document))
         else:
             errors.extend(required_ci_step_errors(document, commands, job=job))
+    errors.extend(
+        _step_list_errors(
+            f"ci.yml:{REQUIRED_CI_JOB}",
+            document,
+            REQUIRED_CI_JOB,
+            REQUIRED_PYTHON_STEP_PINS,
+        )
+    )
     return errors
 
 

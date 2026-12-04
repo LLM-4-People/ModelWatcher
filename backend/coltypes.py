@@ -72,6 +72,30 @@ _RESULT_BOOL_COLUMNS = frozenset((
 # column lists (a metric added here without its SQL guard would serve text as
 # number again). ``_RESULT_FLOAT_COLUMNS`` includes ``ts_epoch``.
 _NUMERIC_SQL_TYPES = "('integer', 'real')"
+# One upper bound for a served timestamp: SQLite stores an overflow literal
+# (``9e999``) as a REAL ``Inf`` and a restore/import can carry it, so the type
+# partition alone admits a value no reader can use. A real epoch is far below
+# this bound (year ~31,700,000); the legacy ``0`` sentinel is handled
+# separately by the retention predicate.
+TS_EPOCH_MAX = 1_000_000_000_000_000.0
+
+
+def usable_ts(value) -> bool:
+    """True for a Python timestamp every reader may serve.
+
+    The Python twin of ``_ts_epoch_sql_guard``: numeric (not bool), finite,
+    non-negative, and below :data:`TS_EPOCH_MAX`. ``0`` is the legacy unknown
+    sentinel and stays admissible; a non-finite REAL and an out-of-range value
+    are not timestamps. Cold chunk metadata uses this same contract at its
+    decode/summary boundary so a poisoned bound cannot reach the chart math.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        # Avoid float conversion for an arbitrary-precision integer an import
+        # or bit rot can carry; the range test is exact.
+        return 0 <= value < TS_EPOCH_MAX
+    return math.isfinite(value) and 0 <= value < TS_EPOCH_MAX
 
 
 def numeric_result_columns() -> frozenset[str]:
@@ -84,14 +108,45 @@ def numeric_result_columns() -> frozenset[str]:
     return _RESULT_INT_COLUMNS | _RESULT_FLOAT_COLUMNS
 
 
+def _ts_epoch_sql_guard(column: str) -> str:
+    """The one usable-timestamp predicate (type, finiteness, range).
+
+    ``0`` stays admissible: it is the legacy unknown-start sentinel, and rows
+    an old writer stamped at 0 are still chartable at the zero bound. What the
+    predicate rejects is a value no timestamp can be: a non-numeric cell, a
+    negative epoch, or an overflow to REAL ``Inf``.
+    """
+    return (
+        f"typeof({column}) IN {_NUMERIC_SQL_TYPES} "
+        f"AND {column} >= 0 AND {column} < {TS_EPOCH_MAX:.0f}"
+    )
+
+
+def unservable_ts_sql() -> str:
+    """Rows no reader can ever serve: wrong type, negative, or out of range.
+
+    Retention uses this to reclaim imported/bit-rotted timestamps. The legacy
+    ``ts_epoch = 0`` sentinel is deliberately *outside* the predicate: it is
+    unknown, not poison, and an old row may legitimately carry it.
+    """
+    return (
+        f"typeof(ts_epoch) NOT IN {_NUMERIC_SQL_TYPES} "
+        f"OR ts_epoch < 0 OR ts_epoch >= {TS_EPOCH_MAX:.0f}"
+    )
+
+
 def numeric_sql_guard(column: str) -> str:
     """The SQL predicate for one numeric result column (owner-checked).
 
     Used in a chart reader's ``WHERE`` (for ``ts_epoch``) and inside the
-    aggregate guard built by ``numeric_sql_value``.
+    aggregate guard built by ``numeric_sql_value``. A timestamp additionally
+    has to be finite and in range: SQLite stores an overflow literal as a REAL
+    ``Inf``, which the type partition alone admits but no reader can use.
     """
     if column not in numeric_result_columns():
         raise ValueError(f"{column!r} is not a numeric result column")
+    if column == "ts_epoch":
+        return _ts_epoch_sql_guard(column)
     return f"typeof({column}) IN {_NUMERIC_SQL_TYPES}"
 
 

@@ -25,6 +25,7 @@ import backend.push_routes as push_routes
 from backend import config_validation
 from backend.config import reload_config
 from backend.db_push import all_push_subs
+from backend.ipbucket import ip_bucket
 from backend.schemas import PushKeys, PushSubscribeBody, PushUnsubscribeBody
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -115,7 +116,7 @@ def _stored_endpoints() -> set[str]:
     ("", "raw:"),
 ])
 def test_ip_bucket_is_per_address_for_v4_and_per_64_for_v6(host, expected):
-    assert http_utils.ip_bucket(host) == expected
+    assert ip_bucket(host) == expected
 
 
 def test_rate_limiter_shares_one_bucket_across_an_ipv6_64():

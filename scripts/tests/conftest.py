@@ -55,6 +55,51 @@ def pytest_sessionfinish(session, exitstatus):
     shutil.rmtree(_TMP_ROOT, ignore_errors=True)
 
 
+# Rendered suites whose measured contracts are release-blocking. They skip only
+# when Playwright/Chromium is genuinely absent in a developer run; in release
+# mode a skip would let CI go green with the browser half unrun, so it becomes a
+# failure instead. Modules that skip at collection time (`pytest.importorskip`)
+# are caught by the collectreport hook; test-level skips by the makereport
+# wrapper.
+RELEASE_REQUIRED_RENDERED_MODULES = frozenset({
+    "test_frontend_round29_s5_rendered",
+    "test_frontend_round30_s4_rendered",
+    "test_frontend_round31_s4_rendered",
+})
+_RENDERED_SKIP_HINT = (
+    "rendered contract was skipped in release mode; install the dev "
+    "requirements and run `python -m playwright install --with-deps chromium`"
+)
+
+
+def _release_rendered_skip(nodeid: str) -> bool:
+    if os.environ.get("MW_RELEASE") != "1":
+        return False
+    return Path(nodeid.split("::", 1)[0]).stem in RELEASE_REQUIRED_RENDERED_MODULES
+
+
+def pytest_collectreport(report):
+    if report.skipped and _release_rendered_skip(report.nodeid):
+        pytest.exit(f"{report.nodeid}: {_RENDERED_SKIP_HINT}", returncode=1)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    module = getattr(item, "module", None)
+    if (os.environ.get("MW_RELEASE") == "1" and report.skipped
+            and module is not None
+            and module.__name__.rsplit(".", 1)[-1]
+            in RELEASE_REQUIRED_RENDERED_MODULES):
+        reason = report.longrepr[2] if isinstance(report.longrepr, tuple) else report.longrepr
+        report.outcome = "failed"
+        report.longrepr = (
+            f"{item.nodeid}: release mode requires this rendered module to run: "
+            f"{reason}; {_RENDERED_SKIP_HINT}"
+        )
+    return report
+
+
 # Process globals a startup/shutdown test mutates. `main._shutdown()` sets
 # `_shutting_down` and the scheduler creates its task/event handles, so a test
 # that ran either path left the next test reading a shutting-down process: the
@@ -290,6 +335,32 @@ def isolate_process_globals():
     yield
     for name, value in saved.items():
         setattr(st, name, value)
+
+
+@pytest.fixture(autouse=True)
+def reset_ws_manager():
+    """Drop admission state and drain timers a test left on the process manager.
+
+    A server-closed socket is released by a loop timer, so a test that drives
+    the global manager through ``asyncio.run`` closes its loop while handles are
+    still pending. Those handles and the charges they own would otherwise
+    survive into the next test, whose loop never runs them, and hold a socket
+    capability the next test never opened.
+    """
+    yield
+    from backend import websocket as ws_mod
+
+    mgr = ws_mod.ws_mgr
+    for handle in mgr._drains.values():
+        handle.cancel()
+    mgr._drains.clear()
+    mgr._closing.clear()
+    mgr.connections.clear()
+    mgr._prefs.clear()
+    mgr._ips.clear()
+    mgr._live_by_ip.clear()
+    mgr._reserved_by_ip.clear()
+    mgr._reservations = 0
 
 
 @pytest.fixture

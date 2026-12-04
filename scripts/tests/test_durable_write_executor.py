@@ -165,7 +165,7 @@ _DEFAULT_EXECUTOR_ALLOWLIST = {
     "db_probe.get_latest_audit_results": "read: newest audit per model",
     "db_probe.get_latest_probe_results": "read: newest probe per model",
     "db_probe.get_probe_history": "read: probe history",
-    "db_push.get_push_sub_by_client": "read: newest subscription for a client",
+    "db_push.get_push_authority": "read: the auth-proven subscription for a client",
     "db_push.get_push_sub_on_write": "read on the write connection (visibility, not effect)",
     "_db.max_cold_chunk_row_count": "read: largest stored cold chunk row count for the reload guard",
     "backend.db_push.all_push_subs": "read: every subscription for startup maintenance",
