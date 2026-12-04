@@ -11,6 +11,8 @@ on:
   # A deliberate manual rebuild. `sha` builds an older commit on purpose;
   # `release: false` (the default) publishes the image without creating a
   # version, so an operator can validate a build before minting a release.
+  # `release: true` is refused for a commit outside the default branch: a
+  # stable version is never minted for unmerged code.
   # `latest` moves separately: only when the built commit is the verified
   # current main head (see the tag step below).
   # Nothing in this repository publishes an image from a tag push: tags are
@@ -22,7 +24,7 @@ on:
         required: false
         type: string
       release:
-        description: "Create a GitHub release (latest still requires a verified current main head)"
+        description: "Create a GitHub release (default-branch commits only; latest still requires the verified current main-head)"
         required: false
         default: false
         type: boolean
@@ -292,8 +294,28 @@ jobs:
           set -euo pipefail
           python3 scripts/util/verify_ci.py --mode release --sha "${RESOLVED_SHA}"
 
-      - name: Fetch release tags
-        run: git fetch --tags --force --quiet origin
+      - name: Fetch release tags and the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --quiet origin
+          git fetch --quiet origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+
+      # A stable release tag is never minted for a commit outside the default
+      # branch. verify_ci.py accepts a same-repo branch's own successful CI run,
+      # and the checkout fetches every branch, so without this gate an unmerged
+      # feature commit could produce a stable version (and take the Latest
+      # badge). Keep `release: true` for default-branch commits only.
+      - name: Require the released commit on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "${RESOLVED_SHA}" "refs/remotes/origin/${DEFAULT_BRANCH}"; then
+            echo "::error::${RESOLVED_SHA} is not reachable from origin/${DEFAULT_BRANCH}; a stable release must be on the default branch. Publish the commit with release: false or merge it first."
+            exit 1
+          fi
 
       - name: Compute the next version and release notes
         id: version
@@ -326,6 +348,16 @@ jobs:
         run: |
           set -euo pipefail
           latest=false
+          # The badge belongs to the default branch alone. A same-repo feature
+          # branch can have its own successful CI run and is fetched by the
+          # checkout above, so the ancestry of the target is checked before any
+          # release metadata is trusted.
+          if ! git merge-base --is-ancestor "${RESOLVED_SHA}" "refs/remotes/origin/${DEFAULT_BRANCH}"; then
+            echo "::notice::${RESOLVED_SHA} is not reachable from origin/${DEFAULT_BRANCH}; Latest stays where it is."
+            echo "Latest not moved: \`${RESOLVED_SHA}\` is not on \`${DEFAULT_BRANCH}\`." >> "${GITHUB_STEP_SUMMARY}"
+            echo "latest=${latest}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # `gh release view || true` collapsed "no previous release" with
           # 401/403/429/5xx/transport failures, so a transient blip let an older
           # commit take the Latest badge. Read the HTTP status line instead: only
@@ -352,13 +384,14 @@ jobs:
                 fi
               elif [ "${RESOLVED_SHA}" = "${previous_sha}" ]; then
                 latest=false
-              elif git merge-base --is-ancestor "${RESOLVED_SHA}" "${previous_sha}"; then
-                # This commit is older than the current Latest release (a stale
-                # CI re-run or a deliberate older-SHA dispatch): create the
-                # release without moving the "Latest" pointer backwards.
-                latest=false
-              else
+              elif git merge-base --is-ancestor "${previous_sha}" "${RESOLVED_SHA}"; then
+                # The target strictly descends from the current Latest release:
+                # the only relation that may move the badge forward.
                 latest=true
+              else
+                # Equal, older, or unrelated (a side branch, a stale CI re-run,
+                # or a deliberate older-SHA dispatch): never move Latest.
+                latest=false
               fi
             fi
           else

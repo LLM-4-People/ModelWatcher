@@ -250,7 +250,7 @@ def test_security_pii_wording_matches_the_scrubber():
 def test_push_per_source_cap_is_documented_from_its_owners():
     """The config example, validator key set, API error, and prose agree."""
     from backend import config_validation as cv
-    from backend import push_routes
+    from backend import http_utils, push_routes
 
     example = yaml.safe_load(APP_EXAMPLE.read_text(encoding="utf-8"))
     push = example["notifications"]["push"]
@@ -273,10 +273,47 @@ def test_push_per_source_cap_is_documented_from_its_owners():
     if AGENTS.exists():
         assert "notifications.push.max_per_source" in _flat(AGENTS)
 
+    # Every address-keyed bucket is one client source: the IPv4/`/64` spelling
+    # comes from ip_bucket, not a second literal. The per-source 429 is the
+    # documented subscribe refusal, not only a rate-limit line.
+    assert http_utils.ip_bucket("203.0.113.7").startswith("v4:")
+    prefix = http_utils.ip_bucket("2001:db8::1").rsplit("/", 1)[1]
+    source = f"one IPv4 address or one IPv6 /{prefix}"
+    assert source in configuration
+    assert source in api
+    for key in ("prefs_per_minute", "subscribe_per_minute", "validate_per_minute",
+                "client_error_per_minute"):
+        row = re.search(rf"\| `{key}` \| int \| ([^|]+)\|",
+                        (ROOT / "docs" / "CONFIGURATION.md").read_text(encoding="utf-8"))
+        assert row, f"CONFIGURATION lost the {key} row"
+        assert "client source" in row.group(1), (key, row.group(1))
+    assert "not per client source" in configuration
+    raw_example = APP_EXAMPLE.read_text(encoding="utf-8")
+    assert "per IP" not in raw_example
+    assert "per client source" in raw_example
+    if AGENTS.exists():
+        agents = _flat(AGENTS)
+        assert "per client source" in agents
+        assert f"IPv6 /{prefix}" in agents
+        assert "429" in agents
+        assert push_routes.ERR_SOURCE_SUB_LIMIT in agents
+        assert "ERR_SOURCE_SUB_LIMIT" in agents
 
-def test_history_budget_docs_use_the_measured_rss_owner():
-    """The documented arithmetic, both bounds, and example fit derive from owners."""
+
+def _admission_models(count: int) -> dict:
+    return {
+        "providers": [{
+            "name": "P",
+            "api_url": "https://p.invalid/v1",
+            "models": [{"id": f"m{index}"} for index in range(count)],
+        }],
+    }
+
+
+def _history_budget_facts() -> dict:
+    """Every history-admission figure the docs may state, derived from owners."""
     from backend import config_validation as cv
+    from backend import hostlimits
     from backend.state import history_cap
 
     app = yaml.safe_load(APP_EXAMPLE.read_text(encoding="utf-8"))
@@ -288,36 +325,273 @@ def test_history_budget_docs_use_the_measured_rss_owner():
         testing["benchmark"]["interval"],
         health["enabled"],
     )
+    container_mib = hostlimits.CONTAINER_MEMORY_FALLBACK_MIB
     budget_limit = (
         metrics["recent_history_memory_budget_mb"] * cv._BYTES_PER_MB
         // cv._history_budget_bytes(1, cap)
     )
-    worst_limit = cv._history_worst_model_limit(cap, metrics["cold_cache_mb"])
-    accepted = min(budget_limit, worst_limit)
-    per_model = (
-        cv._history_budget_bytes(1, metrics["recent_history_max_records"])
-        / cv._BYTES_PER_MB
+    cache_mib = metrics["cold_cache_mb"]
+    worst_limit = cv._history_worst_model_limit(cap, cache_mib, container_mib)
+    history_limit = min(budget_limit, worst_limit)
+    bench = testing["benchmark"]
+    shipped_limit = bench["interval"] // cv.STAGGER_SECONDS_PER_MODEL
+    # The stagger-true pair: the first whole second at which 93 models are
+    # admitted again (the cap falls, so the container bound rises).
+    available = ((container_mib - cv._HISTORY_BASELINE_MIB
+                  - cv._HISTORY_MAX_CHART_MIB - cache_mib) * cv._BYTES_PER_MB)
+
+    def cap_at(interval: int) -> int:
+        return history_cap(
+            cv.parse_duration(metrics["recent_history"]),
+            health["interval"], interval, health["enabled"])
+
+    def min_interval(models: int) -> int:
+        return next(
+            interval for interval in range(
+                models * cv.STAGGER_SECONDS_PER_MODEL, 60_000)
+            if models * cap_at(interval) * cv._HISTORY_WORST_RECORD_BYTES
+            <= available
+        )
+
+    stagger_93 = min_interval(93)
+    stagger_94 = min_interval(94)
+    return {
+        "cv": cv,
+        "cap": cap,
+        "container_mib": container_mib,
+        "budget_limit": budget_limit,
+        "worst_limit": worst_limit,
+        "history_limit": history_limit,
+        "shipped_limit": shipped_limit,
+        "cache_mib": cache_mib,
+        "stagger_93": stagger_93,
+        "stagger_93_cap": cap_at(stagger_93),
+        "stagger_94": stagger_94,
+        "stagger_94_cap": cap_at(stagger_94),
+        "limit_1024": cv._history_worst_model_limit(cap, cache_mib, 1024),
+        "per_model": (
+            cv._history_budget_bytes(1, metrics["recent_history_max_records"])
+            / cv._BYTES_PER_MB
+        ),
+    }
+
+
+def _history_doc_errors(facts: dict, documents: dict[str, str]) -> list[str]:
+    """Every history figure the prose must carry, plus contradictory variants.
+
+    ``documents`` maps ``configuration``/``architecture``/``deployment``/
+    ``example`` to flattened text. All occurrences of a repeated claim are
+    compared as sets, so one stale duplicate fails even when a correct sibling
+    remains.
+    """
+    cv = facts["cv"]
+    errors: list[str] = []
+    container = facts["container_mib"]
+    history = facts["history_limit"]
+    budget = facts["budget_limit"]
+    shipped = facts["shipped_limit"]
+    baseline = cv._HISTORY_BASELINE_MIB
+    chart = cv._HISTORY_MAX_CHART_MIB
+    record = cv._HISTORY_RECORD_BYTES
+    worst = cv._HISTORY_WORST_RECORD_BYTES
+
+    expected_record_units = {
+        "configuration": f"{record:,} bytes/record",
+        "architecture": f"{record:,} B/record",
+        "deployment": f"{record:,} B/record",
+    }
+    expected_worst_units = {
+        "configuration": f"{worst:,} bytes/record",
+        "architecture": f"{worst:,} B/record",
+        "deployment": f"{worst:,} B/record",
+    }
+    for name in ("configuration", "architecture", "deployment"):
+        text = documents[name]
+        for claim in (
+            expected_record_units[name],
+            expected_worst_units[name],
+            f"{container} MiB container bound",
+            f"{history} models",
+            f"{shipped} models",
+            "stagger: false",
+            "real cgroup memory limit",
+            f"{baseline} MiB",
+            f"{chart} MiB",
+            "486-model registry is rejected",
+        ):
+            if claim not in text:
+                errors.append(f"{name} lost {claim!r}")
+        if (f"{facts['stagger_93']:,}" not in text
+                and str(facts["stagger_93"]) not in text):
+            errors.append(f"{name} lost the {facts['stagger_93']}-second stagger pair")
+        # A repeated number must be the one owner value everywhere it appears.
+        if set(re.findall(r"([\d,]+) (?:B|bytes)/record", text)) != {
+                f"{record:,}", f"{worst:,}"}:
+            errors.append(
+                f"{name} B/record values {sorted(set(re.findall(r'([\d,]+) (?:B|bytes)/record', text))) }"
+                f" != {{{record:,}, {worst:,}}}")
+        if set(re.findall(r"(\d+) MiB baseline", text)) != {str(baseline)}:
+            errors.append(f"{name} baseline figure is not {baseline} MiB")
+        if set(re.findall(r"one (\d+) MiB chart", text)) != {str(chart)}:
+            errors.append(f"{name} chart figure is not {chart} MiB")
+        if "2,864" in text or "13,950" in text:
+            errors.append(f"{name} still carries a pre-round-30 history number")
+    for name in ("configuration", "deployment"):
+        if f"budget {budget}" not in documents[name]:
+            errors.append(f"{name} lost the budget-only {budget}-model figure")
+        boundary = set(re.findall(r"(\d+)/(\d+) history boundary",
+                                  documents[name]))
+        if boundary != {(str(history), str(history + 1))}:
+            errors.append(f"{name} history boundary is not {history}/{history + 1}")
+        if str(facts["stagger_94"]) not in documents[name]:
+            errors.append(f"{name} lost the {facts['stagger_94']}-second 94 pair")
+        if f"{facts['limit_1024']} models" not in documents[name]:
+            errors.append(f"{name} lost the 1024 MiB {facts['limit_1024']}-model bound")
+    upgrading = documents["upgrading"]
+    for claim in (f"{worst:,} B/record", f"{history} models", str(budget),
+                  str(facts["limit_1024"]), f"{facts['stagger_93']:,}",
+                  f"{facts['stagger_94']:,}"):
+        if claim not in upgrading:
+            errors.append(f"UPGRADING v1.2.7 lost {claim!r}")
+    bound = set(re.findall(r"history bound is \*{0,2}(\d+) models",
+                           documents["configuration"]))
+    if bound != {str(history)}:
+        errors.append(f"CONFIGURATION history-bound figure is not {history}")
+
+    example = documents["example"]
+    example_claims = (
+        f"{history} models by history",
+        f"({budget} by budget alone)",
+        f"{shipped} models",
+        "stagger: false",
+        f"benchmark.interval >= {facts['stagger_93']}",
+        f"{worst:,} bytes/record",
+        f"{container}M",
     )
-    assert cap == 720
-    assert budget_limit == 121
-    assert worst_limit == 93
-    assert accepted == 93
-    config = _flat(ROOT / "docs" / "CONFIGURATION.md")
-    architecture = _flat(ROOT / "docs" / "ARCHITECTURE.md")
-    deployment = _flat(DEPLOYMENT)
-    assert f"{cv._HISTORY_RECORD_BYTES:,} bytes/record" in config
-    assert f"{cv._HISTORY_RECORD_BYTES:,} B/record" in architecture
-    assert f"{cv._HISTORY_WORST_RECORD_BYTES:,} bytes/record" in config
-    assert f"{cv._HISTORY_WORST_RECORD_BYTES:,} B/record" in architecture
-    assert f"{cv._HISTORY_CONTAINER_MIB} MiB container bound" in config
-    assert f"{cv._HISTORY_CONTAINER_MIB} MiB container bound" in architecture
-    assert f"{cv._HISTORY_CONTAINER_MIB} MiB container bound" in deployment
-    assert f"~{per_model:.2f} MB/model" in config
-    assert f"{accepted} models" in config
-    assert f"{accepted} models" in architecture
-    assert f"{accepted} models" in deployment
-    assert "383 bytes/record" not in config
-    assert "383 B/record" not in deployment
+    for claim in example_claims:
+        if claim not in example:
+            errors.append(f"config/app.yaml.example lost {claim!r}")
+    by_history = set(re.findall(r"(\d+) models by history", example))
+    if by_history != {str(history)}:
+        errors.append(f"example history figure {sorted(by_history)} != {history}")
+    if "121 models by history" in example:
+        errors.append("example advertises the budget-only 121 as the history bound")
+    return errors
+
+
+def _read_history_documents() -> dict[str, str]:
+    return {
+        "configuration": _flat(ROOT / "docs" / "CONFIGURATION.md"),
+        "architecture": _flat(ROOT / "docs" / "ARCHITECTURE.md"),
+        "deployment": _flat(DEPLOYMENT),
+        "upgrading": _flat(ROOT / "docs" / "UPGRADING.md"),
+        "example": _flat(APP_EXAMPLE),
+    }
+
+
+def test_history_budget_docs_use_the_measured_rss_owner():
+    """Every documented admission figure derives from the measured owners."""
+    facts = _history_budget_facts()
+    cv = facts["cv"]
+
+    # The full-document boundaries reproduce through the one loader entry point,
+    # with an injected container so the host cannot decide them.
+    app = yaml.safe_load(APP_EXAMPLE.read_text(encoding="utf-8"))
+    assert facts["cap"] == 720
+    assert facts["budget_limit"] == 121
+    assert facts["history_limit"] == 91
+    assert facts["shipped_limit"] == 48
+    assert facts["stagger_93"] == 15_027
+    assert facts["stagger_93_cap"] == 704
+    assert facts["stagger_94"] == 30_495
+    assert facts["stagger_94_cap"] == 697
+    assert facts["limit_1024"] == 345
+
+    cv.validate_documents(app, _admission_models(facts["shipped_limit"]), {},
+                          container_mib=facts["container_mib"])
+    with pytest.raises(ValueError, match=r"stagger") as excinfo:
+        cv.validate_documents(
+            app, _admission_models(facts["shipped_limit"] + 1), {},
+            container_mib=facts["container_mib"])
+    assert f"need >= {(facts['shipped_limit'] + 1) * cv.STAGGER_SECONDS_PER_MODEL}s" in str(
+        excinfo.value)
+    stagger_off = copy.deepcopy(app)
+    stagger_off["testing"]["benchmark"]["stagger"] = False
+    cv.validate_documents(
+        stagger_off, _admission_models(facts["history_limit"]), {},
+        container_mib=facts["container_mib"])
+    with pytest.raises(
+            ValueError, match=rf"{facts['container_mib']} MB container"):
+        cv.validate_documents(
+            stagger_off, _admission_models(facts["history_limit"] + 1), {},
+            container_mib=facts["container_mib"])
+
+    # The stagger-true pair is loadable at the derived interval and rejects one
+    # more at the same container.
+    longer = copy.deepcopy(app)
+    longer["testing"]["benchmark"]["interval"] = facts["stagger_93"]
+    cv.validate_documents(longer, _admission_models(93), {},
+                          container_mib=facts["container_mib"])
+    with pytest.raises(
+            ValueError, match=rf"{facts['container_mib']} MB container"):
+        cv.validate_documents(longer, _admission_models(94), {},
+                              container_mib=facts["container_mib"])
+
+    documents = _read_history_documents()
+    assert _history_doc_errors(facts, documents) == [], _history_doc_errors(
+        facts, documents)
+    config_text = documents["configuration"]
+    assert f"~{facts['per_model']:.2f} MB/model" in config_text
+    # The remedy ownership is stated, not just the numbers: this key moves the
+    # budget bound only, while the compose/cgroup limit owns the container.
+    assert "The container bound does not move with this key" in config_text
+    assert "not a code constant" in config_text
+    assert "not a code constant" in documents["architecture"]
+    assert "The 128 MB budget does not move that bound" in documents["deployment"]
+    assert "383 bytes/record" not in config_text
+    assert "383 B/record" not in documents["deployment"]
+
+    if AGENTS.exists():
+        agents = _flat(AGENTS)
+        assert f"{cv._HISTORY_WORST_RECORD_BYTES:,} B/record" in agents
+        assert "cgroup" in agents
+        assert f"{facts['container_mib']}M" in agents
+        assert f"{facts['shipped_limit']} models" in agents
+        assert "stagger: false" in agents
+        assert "raising the compose limit" in agents
+        assert "never a runtime clamp" in agents
+
+
+def test_history_budget_doc_mutants_are_rejected():
+    """Every owner-derived history figure has a failing mutant."""
+    facts = _history_budget_facts()
+    documents = _read_history_documents()
+    assert _history_doc_errors(facts, documents) == []
+
+    mutants = {
+        "baseline": ("configuration", f"{facts['cv']._HISTORY_BASELINE_MIB} MiB",
+                     "100 MiB"),
+        "chart": ("configuration", f"{facts['cv']._HISTORY_MAX_CHART_MIB} MiB",
+                  "50 MiB"),
+        "constant": ("architecture",
+                     f"{facts['cv']._HISTORY_WORST_RECORD_BYTES:,}",
+                     "2,864"),
+        "example-count": ("example", f"{facts['history_limit']} models by history",
+                          f"{facts['budget_limit']} models by history"),
+        "stagger-interval": ("configuration", str(facts['stagger_93']),
+                             "13950"),
+        "history-count": ("deployment", f"{facts['history_limit']} models",
+                          f"{facts['history_limit'] - 1} models"),
+        "upgrading-history": ("upgrading", f"{facts['history_limit']} models",
+                              "93 models"),
+    }
+    for name, (document, old, new) in mutants.items():
+        text = documents[document]
+        assert old in text, f"the {name} mutant target moved"
+        mutated = dict(documents)
+        mutated[document] = text.replace(old, new)
+        assert _history_doc_errors(facts, mutated), (
+            f"the {name} mutant stayed green")
 
 
 def test_generated_scale_config_passes_the_current_preflight(tmp_path):

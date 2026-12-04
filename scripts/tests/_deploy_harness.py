@@ -109,6 +109,11 @@ case " $* " in
       *) printf '%s\n' "${FAKE_DIGEST-sha256:digest-a}" ;;
     esac
     exit 0 ;;
+  *" inspect "*".Mounts"*)
+    # The config-snapshot capture reads the running container's config bind
+    # mount. An unset variable models a deployment with no bind mount.
+    [ -n "${FAKE_CONFIG_DIR:-}" ] && printf '%s\n' "$FAKE_CONFIG_DIR"
+    exit 0 ;;
   *" inspect "*)
     [ "${FAKE_INSPECT_FAIL:-0}" = 1 ] && exit 1
     [ -n "${FAKE_CONTAINER_IMAGE:-}" ] && printf '%s\n' "$FAKE_CONTAINER_IMAGE"; exit 0 ;;
@@ -150,7 +155,9 @@ case " $* " in
         case "$argument" in
           *.rollback.compose.*)
             line="$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "$argument" | tail -n1)"
-            [ -n "$line" ] && effective="$line" ;;
+            [ -n "$line" ] && effective="$line"
+            [ -n "${FAKE_ROLLBACK_OVERRIDE_LOG:-}" ] && cat "$argument" >> "$FAKE_ROLLBACK_OVERRIDE_LOG"
+            ;;
         esac
       fi
       previous=$argument
@@ -448,6 +455,7 @@ def make_world(tmp_path: Path) -> dict:
             "FAKE_UP_COUNT": str(tmp_path / "up.count"),
             "FAKE_TAG_STATE": str(tmp_path / "tag.state"),
             "FAKE_UP_IMAGE_LOG": str(tmp_path / "up-image.log"),
+            "FAKE_ROLLBACK_OVERRIDE_LOG": str(tmp_path / "rollback-override.log"),
             "CONFIG_CHECK_IMAGE_LOG": str(tmp_path / "config-check-image.log"),
         }
     )

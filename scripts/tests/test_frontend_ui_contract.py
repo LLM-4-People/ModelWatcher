@@ -1471,7 +1471,8 @@ def test_fleet_summary_tells_the_truth_about_an_empty_registry_and_no_results(tm
     summary = re.search(r"export function updateFleetSummary\(\) \{(.*?)\n\}", dom, re.S).group(1)
     assert "setHTML(el," in summary, "the live region is still rewritten with raw innerHTML"
     assert "el.innerHTML =" not in summary
-    assert "REGISTRY_COPY.noResults(models.length)" in summary
+    assert "const live = models.length - archived" in summary
+    assert "REGISTRY_COPY.noResults(live)" in summary
 
     _write_dom_harness(tmp_path)
     _run_plain_node(tmp_path, _DOM_PRELUDE + r"""
@@ -1497,6 +1498,27 @@ assert.equal(visible(), '2 models \u00b7 no results yet');
 assert.equal(el.attrs['aria-label'], visible(), 'visible text and accessible name disagree');
 D.updateFleetSummary();
 assert.equal(writes, 1, 'an unchanged sentence rewrote the live region');
+
+// S5-4 (round 30): a mixed registry keeps the no-results sentence and names
+// the archived set. The old `[base, suffix]` build returned only "1 archived";
+// the 2 live, never-tested models disappeared from both visible and AX text.
+S.state.models = [
+  { id: 'P::a', provider: 'P' }, { id: 'P::b', provider: 'P' },
+  { id: 'P::z', provider: 'P', archived: true },
+];
+S.state._counts = { online: 0, degraded: 0, error: 0, testing: 0 };
+D.updateFleetSummary();
+assert.equal(visible(), '2 models \u00b7 no results yet, 1 archived');
+assert.equal(el.attrs['aria-label'], visible(), 'the mixed registry announces a different sentence');
+
+// An all-archived registry has no live models to call "no results yet".
+S.state.models = [
+  { id: 'P::z', provider: 'P', archived: true },
+  { id: 'P::y', provider: 'P', archived: true },
+];
+D.updateFleetSummary();
+assert.equal(visible(), '2 archived');
+assert.equal(el.attrs['aria-label'], visible());
 
 S.state.models = [];
 D.updateFleetSummary();
@@ -2653,7 +2675,7 @@ export const _applyCustomRange = () => {};
 export const _fetchForRange = () => {}; export const _fetchHealthForRange = () => {}; export const _updateChartViewUI = () => {};
 export const _isRangeEligible = () => true;
 export const _isHistoryRangeEligible = () => true;
-export const setHistFetchFn = () => {}; export const setModalBucketsFn = () => {}; export const setModalInfoHTMLFn = () => {};
+export const setHistFetchFn = () => {}; export const setModalBucketsFn = () => {}; export const setModalInfoRepaintFn = () => {};
 export const setOpenModelKey = () => {}; export const setHealthBuckets = () => {};
 export const getHealthBuckets = () => null; export const getHistSince = () => null; export const getHistUntil = () => null;
 export const getChartSince = () => null; export const getChartUntil = () => null; export const getTimeRange = () => '1h';

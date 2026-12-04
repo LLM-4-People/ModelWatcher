@@ -35,14 +35,25 @@
 # compose file's `image:` reference: a release may rename that reference, and
 # the retag alone would then start the candidate while the log claimed success.
 #
-# Image mode also records a failed target beside the marker
+# Both modes record a failed target beside the marker
 # (`.git/modelwatcher-update.deployed.failed`, the marker path plus `.failed`)
 # with the attempt count and the epoch before which it must not be retried.
-# While the remote digest is unchanged, the backoff has not expired, and the
-# service is actually up (and healthy when a health URL is configured), a tick
-# logs the backoff and exits 0 without stopping or starting the service; a
-# digest change, a stopped/unhealthy service, or MW_FORCE=1 retries immediately.
-# The record is removed after a successful deploy.
+# While the target is unchanged, the backoff has not expired, and the service is
+# actually up (and healthy when a health URL is configured), a tick logs the
+# backoff and exits 0 without stopping or starting the service; a changed
+# target, a stopped/unhealthy service, or MW_FORCE=1 retries immediately. The
+# record is removed after a successful deploy. In build mode the target is the
+# commit, and a failed build before any stop records nothing (so it retries as
+# before).
+#
+# After every successful deploy the updater saves the mounted config documents
+# as the last-good snapshot. An automatic rollback is preflighted against and
+# recreated with that snapshot, so an older image is not refused by a document
+# the operator edited for the new release; the live document is never modified.
+# On a first update with no snapshot the rollback target is preflighted against
+# the live document before the stop, and a refusal leaves the service running
+# with the save/restore instruction. MW_ALLOW_UNRECOVERABLE_ROLLBACK=1 is the
+# explicit opt-in for an update whose rollback target cannot load the document.
 #
 # Driven by scripts/deploy/install.sh. Every value below has one owner: the
 # caller's environment (or the default in this file). No host-specific paths.
@@ -68,7 +79,9 @@ cleanup_temp_files() {
   local path
   if [ "${#temp_files[@]}" -gt 0 ]; then
     for path in "${temp_files[@]}"; do
-      rm -f -- "$path" 2>/dev/null || true
+      # The registry also carries the temporary config-snapshot directory;
+      # `rm -rf` removes a directory and leaves a file's behavior unchanged.
+      rm -rf -- "$path" 2>/dev/null || true
     done
   fi
   temp_files=()
@@ -108,11 +121,15 @@ die() { log "ERROR: $*" >&2; exit 2; }
 # in this file is bounded, so this one is too. A positive whole number of
 # seconds; `timeout --kill-after=10` makes a TERM-ignoring checker die.
 : "${MW_CONFIG_CHECK_TIMEOUT:=60}"
-# Failed-target backoff for image mode. base/cap are this file's defaults; the
+# Failed-target backoff for both modes. base/cap are this file's defaults; the
 # installer and docs point here instead of restating the numbers. A base of 0
 # disables the backoff (a failed target is then retried every tick).
 : "${MW_RETRY_BASE_SECONDS:=900}"
 : "${MW_RETRY_MAX_SECONDS:=21600}"
+# A first update has no last-good snapshot, so the rollback target is
+# preflighted against the live document before the stop. Setting this to 1
+# explicitly accepts that a failed start may not be automatically restorable.
+: "${MW_ALLOW_UNRECOVERABLE_ROLLBACK:=0}"
 
 # The functional URL drives curl; every log line, error, and durable failure
 # record names only its origin, so a credential in userinfo, path, or query
@@ -131,6 +148,7 @@ case "$MW_CONFIG_CHECK_TIMEOUT" in ''|*[!0-9]*) die "MW_CONFIG_CHECK_TIMEOUT mus
 [ "$MW_CONFIG_CHECK_TIMEOUT" -gt 0 ] || die "MW_CONFIG_CHECK_TIMEOUT must be a positive whole number of seconds"
 case "$MW_RETRY_BASE_SECONDS" in ''|*[!0-9]*) die "MW_RETRY_BASE_SECONDS must be a whole number of seconds" ;; esac
 case "$MW_RETRY_MAX_SECONDS" in ''|*[!0-9]*) die "MW_RETRY_MAX_SECONDS must be a whole number of seconds" ;; esac
+case "$MW_ALLOW_UNRECOVERABLE_ROLLBACK" in 0|1) ;; *) die "MW_ALLOW_UNRECOVERABLE_ROLLBACK must be 0 or 1" ;; esac
 [ -d "$MW_REPO/.git" ] || die "MW_REPO is not a git checkout: $MW_REPO"
 [ -f "$MW_COMPOSE_FILE" ] || die "compose file not found: $MW_COMPOSE_FILE"
 command -v flock >/dev/null || die "flock is required"
@@ -145,11 +163,24 @@ MW_COMPOSE_FILE="$(readlink -f "$MW_COMPOSE_FILE")"
 # Image mode records the captured rollback target beside the marker. It is
 # written for the current tick only; a later tick never trusts a stale file.
 : "${MW_ROLLBACK_FILE:=${MW_STATE_FILE}.rollback}"
+# The last successful deploy's mounted config documents, copied after the
+# running image passed its start and health verification. An automatic rollback
+# preflights and recreates from this snapshot, never from the operator's live
+# document (which may already contain the new release's required keys).
+: "${MW_CONFIG_SNAPSHOT_DIR:=${MW_STATE_FILE}.config}"
 # The failed-target record is the durable "attempted and failed" state the
 # success-only marker cannot express. It is derived from the marker path so the
-# installer, cron, and a default run all agree on one location.
+# installer, cron, and a default run all agree on one location. Both modes use
+# it (the target is the image digest or the commit).
 : "${MW_FAILED_FILE:=${MW_STATE_FILE}.failed}"
 MW_FAILURE_ERROR_MAX=200
+# The app's fixed config mount inside the image (backend.state.CONFIG_DIR); the
+# running container's Mounts entry for this destination is the host directory
+# the snapshot copies from. The snapshot itself is mounted read-only at
+# MW_SNAPSHOT_MOUNT and selected by absolute MW_*_YAML overrides, so the
+# rollback recreate is independent of the compose file's own config mount.
+MW_CONTAINER_CONFIG_DIR=/app/config
+MW_SNAPSHOT_MOUNT=/opt/modelwatcher-config-snapshot
 # The config preflight runs inside the candidate image with a throwaway data
 # directory in its own container, so importing the app's state cannot reach the
 # deployment's data directory, database, or VAPID keys. Its refusal reason is
@@ -218,11 +249,11 @@ check_failure_record_path() {
 
 cd "$MW_REPO" || die "cannot enter $MW_REPO"
 check_marker_path
-# The failure record is image mode's durable state; build mode never reads or
-# writes it, so only image mode refuses an unusable path.
-if [ "$MW_MODE" = "image" ]; then
-  check_failure_record_path
-fi
+# The failed-target record is durable state in both modes now: build mode
+# records a commit whose start/health failed with a successful rollback, image
+# mode records the digest. Refuse an unusable path before the first docker
+# command in either mode.
+check_failure_record_path
 
 compose=(docker compose --project-directory "$(dirname "$MW_COMPOSE_FILE")" \
   -p "$MW_PROJECT" -f "$MW_COMPOSE_FILE")
@@ -371,6 +402,146 @@ snapshot_rollback() {
   fi
 }
 
+
+# --- last-good config snapshot ----------------------------------------------
+# The live document is the operator's current intent, not the document the
+# currently running image last accepted. Copy the mounted documents from the
+# running container's own Mounts entry (the app's fixed /app/config path) after
+# a successful deploy, atomically replace the previous snapshot, and never
+# modify the live files. An automatic rollback then preflights and recreates
+# the old image with this snapshot.
+rollback_snapshot=""
+if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ] \
+    && [ -f "$MW_CONFIG_SNAPSHOT_DIR/app.yaml" ] \
+    && [ -f "$MW_CONFIG_SNAPSHOT_DIR/models.yaml" ]; then
+  rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
+fi
+
+# A single-quoted YAML scalar: literal bytes (a path is not a format string)
+# with an embedded quote doubled. One owner for every override value.
+yaml_squote() {
+  printf "'%s'" "${1//\'/\'\'}"
+}
+
+# A one-run compose override that pins the service image and, when
+# ``snapshot`` is non-empty, mounts that snapshot read-only and selects its
+# documents with the loader's absolute overrides. The same writer is used by
+# build-mode rollback, image-mode rollback, and the config preflight, so the
+# recreated container and its check always read the same document.
+write_service_override() {
+  local path=$1 image=$2 snapshot=$3
+  {
+    printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$image"
+    if [ -n "$snapshot" ]; then
+      printf '    environment:\n'
+      printf '      MW_APP_YAML: %s\n' "$(yaml_squote "$MW_SNAPSHOT_MOUNT/app.yaml")"
+      printf '      MW_MODELS_YAML: %s\n' "$(yaml_squote "$MW_SNAPSHOT_MOUNT/models.yaml")"
+      printf '      MW_AUDITS_YAML: %s\n' "$(yaml_squote "$MW_SNAPSHOT_MOUNT/audits.yaml")"
+      printf '    volumes:\n      - %s\n' "$(yaml_squote "$snapshot:$MW_SNAPSHOT_MOUNT:ro")"
+    fi
+  } >"$path"
+}
+
+snapshot_config() {
+  local container_id source tmp old mode name owner_ref
+  [ "$MW_DRY_RUN" = "1" ] && return 0
+  container_id="$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  if [ -z "$container_id" ]; then
+    log "WARNING: cannot save the last-good config snapshot: $MW_SERVICE is not running" >&2
+    return 0
+  fi
+  source="$(docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$MW_CONTAINER_CONFIG_DIR\"}}{{.Source}}{{end}}{{end}}" "$container_id" 2>/dev/null || true)"
+  if [ -z "$source" ] || [ ! -d "$source" ] || [ ! -f "$source/app.yaml" ] || [ ! -f "$source/models.yaml" ]; then
+    log "WARNING: cannot save the last-good config snapshot: no readable $MW_CONTAINER_CONFIG_DIR bind mount on $MW_SERVICE; a first update will preflight its rollback target before stopping" >&2
+    return 0
+  fi
+  if [ -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
+    log "ERROR: refusing symlinked config snapshot directory: $MW_CONFIG_SNAPSHOT_DIR" >&2
+    return 1
+  fi
+  if [ -e "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -d "$MW_CONFIG_SNAPSHOT_DIR" ]; then
+    log "ERROR: config snapshot path is not a directory: $MW_CONFIG_SNAPSHOT_DIR" >&2
+    return 1
+  fi
+  tmp="$(mktemp -d "${MW_CONFIG_SNAPSHOT_DIR}.tmp.XXXXXX")" || {
+    log "ERROR: cannot create a temporary config snapshot beside $MW_CONFIG_SNAPSHOT_DIR" >&2
+    return 1
+  }
+  register_temp_file "$tmp"
+  # The documents can carry provider keys and notification secrets. Keep the
+  # snapshot private like data/ instead of the old 0755/0644 pair; the
+  # container's app user still needs to traverse it, so ownership is preserved
+  # below (mktemp already creates 0700).
+  chmod 0700 "$tmp" || {
+    log "ERROR: cannot set private permissions on the config snapshot $tmp" >&2
+    return 1
+  }
+  for name in app.yaml models.yaml audits.yaml; do
+    if [ -f "$source/$name" ]; then
+      cp -- "$source/$name" "$tmp/$name" || {
+        log "ERROR: cannot copy $source/$name into the config snapshot" >&2
+        return 1
+      }
+      # Keep the live file's permission bits, dropping setuid/setgid/sticky,
+      # but never grant anything the source did not have.
+      mode="$(stat -c '%a' "$source/$name")" || {
+        log "ERROR: cannot read the mode of $source/$name" >&2
+        return 1
+      }
+      mode=$((0$mode & 0777))
+      chmod "$(printf '%04o' "$mode")" "$tmp/$name" || {
+        log "ERROR: cannot preserve the mode of $source/$name in the config snapshot" >&2
+        return 1
+      }
+      owner_ref="$source/$name"
+    elif [ "$name" = "audits.yaml" ]; then
+      # Absent audits.yaml means "auditing disabled"; the old image accepts an
+      # empty document as the same state. It has no source file, so use the
+      # live config directory's owner and the most private file mode.
+      : >"$tmp/audits.yaml" || {
+        log "ERROR: cannot create an empty audits.yaml in the config snapshot" >&2
+        return 1
+      }
+      chmod 0600 "$tmp/audits.yaml" || return 1
+      owner_ref="$source"
+    else
+      log "ERROR: $source is missing $name; cannot save a usable config snapshot" >&2
+      return 1
+    fi
+    # When the updater runs as root, the copy is root-owned. Give it the live
+    # owner so the container's app user can read the read-only snapshot mount.
+    if [ "$(stat -c '%u:%g' "$owner_ref")" != "$(stat -c '%u:%g' "$tmp/$name")" ]; then
+      chown --reference="$owner_ref" "$tmp/$name" || {
+        log "ERROR: cannot preserve the owner of $owner_ref in the config snapshot; the container may not be able to read it" >&2
+        return 1
+      }
+    fi
+  done
+  if [ "$(stat -c '%u:%g' "$source")" != "$(stat -c '%u:%g' "$tmp")" ]; then
+    chown --reference="$source" "$tmp" || {
+      log "ERROR: cannot preserve the owner of $source on the config snapshot; the container may not be able to traverse it" >&2
+      return 1
+    }
+  fi
+  old=""
+  if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ]; then
+    old="${MW_CONFIG_SNAPSHOT_DIR}.old.$$"
+    mv -- "$MW_CONFIG_SNAPSHOT_DIR" "$old" || {
+      log "ERROR: cannot replace the previous config snapshot $MW_CONFIG_SNAPSHOT_DIR" >&2
+      return 1
+    }
+  fi
+  if ! mv -- "$tmp" "$MW_CONFIG_SNAPSHOT_DIR"; then
+    if [ -n "$old" ]; then mv -- "$old" "$MW_CONFIG_SNAPSHOT_DIR" || true; fi
+    log "ERROR: cannot install the new config snapshot at $MW_CONFIG_SNAPSHOT_DIR" >&2
+    return 1
+  fi
+  if [ -n "$old" ]; then rm -rf -- "$old" || true; fi
+  rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
+  log "saved the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR"
+  return 0
+}
+
 rollback() {
   local override="" restored=0 snapshot_id services
   if [ "$have_rollback" != "1" ]; then
@@ -393,16 +564,27 @@ rollback() {
     log "ERROR: refusing to roll back $MW_SERVICE: $rollback_tag no longer names the snapshot image $rollback_image_id (found ${snapshot_id:-nothing}); the previous image was not restored" >&2
     return 1
   fi
+  # The old image must load the same documents it will run with. The last-good
+  # snapshot is used when it exists; otherwise a first update already preflighted
+  # the live document before stopping (rollback_preflight_guard), and this
+  # repeat run names the same config cause instead of attempting a doomed start.
+  if ! config_preflight "$rollback_image_id" rollback "$rollback_snapshot"; then
+    return 1
+  fi
   override="$(mktemp "${MW_STATE_FILE}.rollback.compose.XXXXXX")" || {
     log "ERROR: cannot create a compose override for the rollback" >&2
     return 1
   }
   register_temp_file "$override"
-  if ! printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$rollback_tag" >"$override"; then
+  if ! write_service_override "$override" "$rollback_tag" "$rollback_snapshot"; then
     log "ERROR: cannot write the rollback compose override" >&2
     return 1
   fi
-  log "rolling back $MW_SERVICE to $rollback_tag (image $rollback_image_id, previous reference ${image_name:-unknown})" >&2
+  if [ -n "$rollback_snapshot" ]; then
+    log "rolling back $MW_SERVICE to $rollback_tag (image $rollback_image_id, previous reference ${image_name:-unknown}, using the last-good config snapshot)" >&2
+  else
+    log "rolling back $MW_SERVICE to $rollback_tag (image $rollback_image_id, previous reference ${image_name:-unknown})" >&2
+  fi
   # Keep the old compose reference usable for a later manual `up` of the old
   # checkout; the recreate itself is pinned by the override above.
   if ! run docker tag "$rollback_tag" "$image_name"; then
@@ -460,11 +642,15 @@ service_image() {
 # selects the two messages that describe what the refusal protected; the check
 # itself is identical.
 config_preflight() {
-  local image=$1 stage=${2:-deploy} checker override="" output reason note rc=0
+  local image=$1 stage=${2:-deploy} snapshot=${3:-} checker override="" output reason note rc=0
   local -a check
   checker="$MW_REPO/scripts/deploy/check_config.py"
   if [ ! -f "$checker" ]; then
     log "ERROR: config preflight is missing $checker; refusing to deploy $image" >&2
+    return 1
+  fi
+  if [ -n "$snapshot" ] && { [ ! -d "$snapshot" ] || [ ! -f "$snapshot/app.yaml" ] || [ ! -f "$snapshot/models.yaml" ]; }; then
+    log "ERROR: config snapshot $snapshot is incomplete; refusing to deploy $image" >&2
     return 1
   fi
   if [ "$MW_DRY_RUN" != "1" ]; then
@@ -481,6 +667,18 @@ config_preflight() {
   check=("${compose[@]}")
   if [ -n "$override" ]; then
     check+=(-f "$override")
+  fi
+  # A rollback preflight (and the matching recreate) runs with the last-good
+  # config snapshot: the live document may already carry the new release's
+  # required keys, which the older image refuses. The snapshot is mounted
+  # read-only and selected by the loader's own absolute path overrides.
+  if [ -n "$snapshot" ]; then
+    check+=(
+      -e "MW_APP_YAML=$MW_SNAPSHOT_MOUNT/app.yaml"
+      -e "MW_MODELS_YAML=$MW_SNAPSHOT_MOUNT/models.yaml"
+      -e "MW_AUDITS_YAML=$MW_SNAPSHOT_MOUNT/audits.yaml"
+      -v "$snapshot:$MW_SNAPSHOT_MOUNT:ro"
+    )
   fi
   check+=(run --rm --no-deps -T --entrypoint python3
     -e "MW_DATA_DIR=$MW_CONFIG_CHECK_DATA_DIR"
@@ -518,15 +716,44 @@ config_preflight() {
   return 0
 }
 
+# A first update has no last-good snapshot, and an automatic rollback would
+# otherwise be refused by an older image that cannot load the live document. In
+# that case preflight the rollback target before anything is stopped: a refusal
+# leaves the service running, names the config cause, and prints the save/restore
+# procedure. MW_ALLOW_UNRECOVERABLE_ROLLBACK=1 is the explicit opt-in.
+rollback_preflight_guard() {
+  local image=$1
+  [ -n "$image" ] || return 0
+  [ -n "$rollback_snapshot" ] && return 0
+  if [ "$MW_ALLOW_UNRECOVERABLE_ROLLBACK" = "1" ]; then
+    log "WARNING: no last-good config snapshot exists and MW_ALLOW_UNRECOVERABLE_ROLLBACK=1; a failed start may not be automatically restorable" >&2
+    return 0
+  fi
+  if config_preflight "$image" rollback; then
+    return 0
+  fi
+  log "ERROR: refusing to update $MW_SERVICE: no last-good config snapshot exists and the rollback target $image cannot load the current document; $MW_SERVICE keeps running" >&2
+  log "  save the pre-update config before editing it: copy the deployment's mounted config directory (for example config/ beside the compose file) and restore that copy if the update fails" >&2
+  log "  set MW_ALLOW_UNRECOVERABLE_ROLLBACK=1 to update anyway (a failed start will not be automatically restorable)" >&2
+  return 1
+}
+
 deploy_and_verify() {
   if ! stop_and_start; then
     log "ERROR: start failed" >&2
-    rollback || true
+    # Only a successful rollback leaves a healthy service to protect; record
+    # the commit so the next tick backs off instead of stopping it again. A
+    # failed rollback leaves the service down and the gate retries immediately.
+    if rollback; then
+      record_failed_target "start failed"
+    fi
     return 1
   fi
   if ! check_health; then
     log "ERROR: health check failed at $health_origin" >&2
-    rollback || true
+    if rollback; then
+      record_failed_target "health check failed at $health_origin"
+    fi
     return 1
   fi
   return 0
@@ -673,52 +900,63 @@ write_rollback_record() {
 }
 
 restore_image_rollback() {
-  local rollback_tag override="" restored=0
+  local rollback_tag override="" restored=0 digest_reference=0
   if [ -z "$rollback_image_id" ]; then
     log "no previous running image for $MW_SERVICE; cannot restore it" >&2
     return 1
   fi
-  # The restore target runs the same compose service and the same mounted
-  # config as the candidate, so it must pass the same check. Refuse it here,
-  # before the retag or recreate: an image the current documents cannot load
-  # would otherwise replace a failed start with a second failed start.
-  if ! config_preflight "$rollback_image_id" rollback; then
+  # The restore target runs the same compose service and the same documents as
+  # the candidate, so it must pass the same check. With a last-good snapshot it
+  # is checked (and recreated) against that document; without one it uses the
+  # live document, which rollback_preflight_guard already refused before the
+  # stop if the old image could not load it. Refuse again here before any retag
+  # or recreate: an image the documents cannot load would otherwise replace a
+  # failed start with a second failed start.
+  if ! config_preflight "$rollback_image_id" rollback "$rollback_snapshot"; then
     return 1
   fi
   rollback_tag="${MW_PROJECT}-${MW_SERVICE}:rollback"
-  case "$pull_name" in
-    *@*)
-      # A digest reference cannot be retagged, and compose would keep resolving
-      # it. Point a one-run override at a local tag for the previous image.
-      if ! run docker image tag "$rollback_image_id" "$rollback_tag"; then
-        log "ERROR: could not tag previous image $rollback_image_id as $rollback_tag" >&2
-        return 1
-      fi
-      override="$(mktemp "${MW_ROLLBACK_FILE}.compose.XXXXXX")" || {
-        log "ERROR: cannot create a compose override for the rollback" >&2
-        return 1
-      }
-      register_temp_file "$override"
-      if ! printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$rollback_tag" >"$override"; then
-        log "ERROR: cannot write the rollback compose override" >&2
-        return 1
-      fi
+  case "$pull_name" in *@*) digest_reference=1 ;; esac
+  if [ "$digest_reference" = "1" ] || [ -n "$rollback_snapshot" ]; then
+    # A digest reference cannot be retagged, and compose would keep resolving
+    # it. The snapshot needs a one-run override too (its environment and mount
+    # are not in the compose file). Point the override at a local tag for the
+    # previous image.
+    if ! run docker image tag "$rollback_image_id" "$rollback_tag"; then
+      log "ERROR: could not tag previous image $rollback_image_id as $rollback_tag" >&2
+      return 1
+    fi
+    override="$(mktemp "${MW_ROLLBACK_FILE}.compose.XXXXXX")" || {
+      log "ERROR: cannot create a compose override for the rollback" >&2
+      return 1
+    }
+    register_temp_file "$override"
+    if ! write_service_override "$override" "$rollback_tag" "$rollback_snapshot"; then
+      log "ERROR: cannot write the rollback compose override" >&2
+      return 1
+    fi
+    if [ "$digest_reference" = "0" ]; then
+      run docker image tag "$rollback_image_id" "$pull_name" \
+        || log "WARNING: could not retag $pull_name for a manual rollback; the override still pins $rollback_tag" >&2
+    fi
+    if [ -n "$rollback_snapshot" ]; then
+      log "restoring previous image $rollback_image_id as $rollback_tag (revision ${rollback_revision:-unknown}; using the last-good config snapshot)" >&2
+    else
       log "restoring previous image $rollback_image_id as $rollback_tag (revision ${rollback_revision:-unknown}; the compose reference is digest-pinned)" >&2
-      if run "${compose[@]}" -f "$override" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
-        restored=1
-      fi
-      ;;
-    *)
-      if ! run docker image tag "$rollback_image_id" "$pull_name"; then
-        log "ERROR: could not tag previous image $rollback_image_id as $pull_name" >&2
-        return 1
-      fi
-      log "restoring previous image $rollback_image_id as $pull_name (revision ${rollback_revision:-unknown})" >&2
-      if run "${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
-        restored=1
-      fi
-      ;;
-  esac
+    fi
+    if run "${compose[@]}" -f "$override" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
+      restored=1
+    fi
+  else
+    if ! run docker image tag "$rollback_image_id" "$pull_name"; then
+      log "ERROR: could not tag previous image $rollback_image_id as $pull_name" >&2
+      return 1
+    fi
+    log "restoring previous image $rollback_image_id as $pull_name (revision ${rollback_revision:-unknown})" >&2
+    if run "${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
+      restored=1
+    fi
+  fi
   if [ "$restored" != "1" ]; then
     log "ERROR: could not recreate $MW_SERVICE with the previous image" >&2
     return 1
@@ -776,13 +1014,13 @@ deploy_image_and_verify() {
   if ! stop_and_start; then
     log "ERROR: start failed for $identity" >&2
     finish_image_rollback
-    record_image_failure "start failed"
+    record_failed_target "start failed"
     return 1
   fi
   if ! check_health; then
     log "ERROR: health check failed at $health_origin for $identity" >&2
     finish_image_rollback
-    record_image_failure "health check failed at $health_origin"
+    record_failed_target "health check failed at $health_origin"
     return 1
   fi
   return 0
@@ -801,10 +1039,10 @@ write_marker() {
   fi
 }
 
-# ---- image mode: failed-target backoff -------------------------------------
+# ---- failed-target backoff (both modes) ------------------------------------
 # One record, one key=value per line, atomically replaced:
-#   target_digest=<registry digest that failed>
-#   attempts=<consecutive failures for that digest>
+#   target_digest=<failed registry digest (image mode) or commit (build mode)>
+#   attempts=<consecutive failures for that target>
 #   next_eligible_epoch=<unix time before which it must not be retried>
 #   last_error=<single-line, bounded reason>
 failed_target=""
@@ -880,7 +1118,7 @@ backoff_delay() {
   printf '%s' "$delay"
 }
 
-record_image_failure() {
+record_failed_target() {
   local reason=$1 attempts delay next error
   read_failure_record
   if [ "$failed_target" = "$identity" ]; then
@@ -897,12 +1135,12 @@ record_image_failure() {
     || log "WARNING: the failed target was not recorded; the next tick retries immediately" >&2
 }
 
-# Returns 1 (and logs one line) while the pulled target is the recorded failed
-# target, its backoff has not expired, and the service it is protecting is
-# actually up and healthy. Callers exit 0 without stop/up only in that case: a
-# failed first start leaves no container, and a running container that fails the
-# health check would otherwise stay down or unhealthy for the whole window.
-image_backoff_gate() {
+# Returns 1 (and logs one line) while the target is the recorded failed target,
+# its backoff has not expired, and the service it is protecting is actually up
+# and healthy. Callers exit 0 without stop/up only in that case: a failed first
+# start leaves no container, and a running container that fails the health check
+# would otherwise stay down or unhealthy for the whole window.
+failed_target_backoff_gate() {
   local now remaining until
   [ "$MW_DRY_RUN" = "1" ] && return 0
   [ "$MW_FORCE" = "1" ] && return 0
@@ -988,7 +1226,7 @@ if [ "$image_mode" = "1" ]; then
     # recorded failed target and its backoff has not expired, do not touch the
     # service: a persistently bad release must not bounce the healthy container
     # on every timer tick. Exit 0 is the existing "nothing to do" path.
-    if ! image_backoff_gate; then
+    if ! failed_target_backoff_gate; then
       # The pull above moved a tag reference to the failed candidate. Restore
       # it before the "nothing to do" exit: the whole backoff window must not
       # leave a manual `docker compose up` pointed at the image that just
@@ -1006,6 +1244,13 @@ if [ "$image_mode" = "1" ]; then
       restore_compose_tag "after the refused preflight"
       exit 1
     fi
+    # The rollback target will run with the last-good snapshot when one exists;
+    # otherwise refuse this first update now, while the service is still up, if
+    # the old image cannot load the live document.
+    if ! rollback_preflight_guard "$rollback_image_id"; then
+      restore_compose_tag "after the refused rollback preflight"
+      exit 1
+    fi
   fi
   if [ -n "$rollback_image_id" ]; then
     log "rollback target: ${rollback_digest:-$rollback_image_id} (image $rollback_image_id, revision ${rollback_revision:-unknown})"
@@ -1016,6 +1261,19 @@ if [ "$image_mode" = "1" ]; then
     write_rollback_record || exit 2
   fi
 else
+  identity="$new_rev"
+  # A new commit is a new target: clear the previous failed-target record and
+  # start its retry budget over. While HEAD is still the failed commit and the
+  # rolled-back service is healthy, the same gate image mode uses leaves it
+  # alone instead of stopping it on every timer tick.
+  read_failure_record
+  if [ -n "$failed_target" ] && [ "$failed_target" != "$identity" ]; then
+    rm -f "$MW_FAILED_FILE" || log "WARNING: could not clear the stale failure record $MW_FAILED_FILE" >&2
+    log "cleared the failed-target record for $failed_target (deploying $identity)" >&2
+  fi
+  if ! failed_target_backoff_gate; then
+    exit 0
+  fi
   snapshot_rollback
   # Resolve the reference the build will tag, so the config preflight pins the
   # image Compose is about to run (a build-only service resolves to
@@ -1027,11 +1285,11 @@ else
     log "ERROR: build failed; $MW_SERVICE keeps running the previous image" >&2
     exit 1
   fi
-  identity="$new_rev"
   # The candidate is built; validate the deployment's mounted config with its
   # loader before the stop, so a release the new image would refuse at startup
   # cannot take the running service down.
   config_preflight "$pull_name" || exit 1
+  rollback_preflight_guard "$rollback_image_id" || exit 1
 fi
 
 if [ "$image_mode" = "1" ]; then
@@ -1048,7 +1306,13 @@ fi
 write_marker "$identity"
 if [ "$image_mode" = "1" ]; then
   rm -f "$MW_ROLLBACK_FILE" || log "WARNING: could not remove the rollback record $MW_ROLLBACK_FILE" >&2
-  rm -f "$MW_FAILED_FILE" || log "WARNING: could not remove the failure record $MW_FAILED_FILE" >&2
+fi
+rm -f "$MW_FAILED_FILE" || log "WARNING: could not remove the failure record $MW_FAILED_FILE" >&2
+# The running image has just passed its start and health verification; this is
+# the last-good document an automatic rollback must restore. Best effort: a
+# capture failure only makes the next first-update path refuse before stopping.
+snapshot_config || log "WARNING: the last-good config snapshot was not updated" >&2
+if [ "$image_mode" = "1" ]; then
   log "deployed $identity ($MW_MODE, revision ${image_revision:-unknown})"
 else
   log "deployed $(git_logged rev-parse --short HEAD) ($MW_MODE)"

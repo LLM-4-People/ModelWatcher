@@ -1135,7 +1135,15 @@ def built_css(request: Request):
 
 
 async def handle_client_error(request: Request, body: ClientErrorBody):
-    """POST /api/client-error - Receive client-side error reports (rate-limited per IP)."""
+    """POST /api/client-error - Receive client-side error reports (rate-limited per IP).
+
+    Logged at WARNING, not ERROR, because this text is entirely client-supplied:
+    the template-keyed flood guard deliberately never suppresses ERROR, so an
+    ERROR sink would let one source (or an IPv6 allocation larger than the /64
+    rate-limit bucket) multiply full client texts past this route's per-source
+    budget. WARNING keeps the guard's usual 3-per-window template budget while
+    the per-source limiter below stays the first bound.
+    """
     rl = check_rate_limit(_client_error_times, client_ip(request), 60, st.c.notif_rate_limit_client_error)
     if rl:
         return rl
@@ -1152,12 +1160,12 @@ async def handle_client_error(request: Request, body: ClientErrorBody):
     ip = client_ip(request)
     loc_parts = [source, line, col]
     loc = ":".join(str(p) for p in loc_parts if p is not None) if any(p is not None for p in loc_parts) else ""
-    st.log.error("[CLIENT] %s %s%s ip=%s%s url=%s ua=%s",
-                err_type or "error", msg,
-                f" at {loc}" if loc else "",
-                ip,
-                f" stack={stack}" if stack else "",
-                url, ua)
+    st.log.warning("[CLIENT] %s %s%s ip=%s%s url=%s ua=%s",
+                   err_type or "error", msg,
+                   f" at {loc}" if loc else "",
+                   ip,
+                   f" stack={stack}" if stack else "",
+                   url, ua)
     return orjson_response({"ok": True})
 
 

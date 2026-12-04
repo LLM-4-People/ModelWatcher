@@ -137,4 +137,17 @@ LABEL org.opencontainers.image.title="${OCI_TITLE}" \
 # `exec` makes uvicorn PID 1; without it `sh` stays PID 1, does not forward
 # SIGTERM, and Docker SIGKILLs the container after the 60 s stop grace, so the
 # lifespan cannot drain the write batcher or checkpoint the WAL.
+#
+# Shipped HTTP parser: no --http flag, so uvicorn's `auto` selects httptools
+# (installed by uvicorn[standard]). That parser buffers request headers,
+# including an incomplete header, before the ASGI app runs, so
+# ConnectionLimiterMiddleware cannot count or bound that socket. This is a hard
+# deployment requirement, not tuning: NEVER publish this port directly. Keep
+# the compose `127.0.0.1:${PORT}:${PORT}` mapping and put a front proxy in front
+# that bounds request headers (`large_client_header_buffers 4 8k` and
+# `client_header_timeout 60s`; see docs/DEPLOYMENT.md) and buffers bodies
+# (`proxy_request_buffering on`). h11 would cap one incomplete event at 16 KiB,
+# but it leaves the same per-socket aggregate and is not a complete fix; the
+# proxy is the aggregate bound. Unsupported: publishing the container port
+# directly, or proxying with unbounded request headers.
 CMD ["sh", "-c", "exec uvicorn backend.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8080} --loop uvloop --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\" --log-level warning"]

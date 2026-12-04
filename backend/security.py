@@ -23,6 +23,13 @@ _TRACE_KEYS = ("stack_trace", "trace", "stack")
 # "no external text escapes unchanged" policy (PII scrubbing, error templates),
 # and it is a domain module, so transport modules import the rule from here
 # instead of the other way round.
+#
+# Every text budget below is in **UTF-8 bytes**, not characters. The deployment
+# bound these fields feed is process RSS: a 512-character budget admitted 2,048
+# bytes of four-byte characters in ``error``, which the history admission owner
+# had priced at 512 B and which reached 544.7 MiB of RSS at the accepted 93 x
+# 720 shape (over the 512 MiB container before any cache or chart). A byte
+# budget is the only spelling that survives an arbitrary provider string.
 MAX_SINGLE_LINE_LEN = 512
 
 # An error trace is multi-line by nature and is stored as diagnostic text, so it
@@ -31,6 +38,11 @@ MAX_SINGLE_LINE_LEN = 512
 # ``bound_diagnostic_text`` (the one consumer that keeps its line breaks).
 MAX_ERROR_TRACE_LEN = 2000
 
+# A provider request id is retained in every ``recent_history`` record, so it
+# crosses the same byte budget as ``error``: the extraction regex can only
+# bound characters, and the final clip is in bytes.
+MAX_REQUEST_ID_LEN = 256
+
 # Characters in these Unicode categories can split a log line (Zl/Zp), hide or
 # reorder text (Cf), drive a terminal (Cc: ESC, NUL, C1), or make the value
 # unstorable/unserialisable (Cs: a lone surrogate, which ``json.loads`` accepts
@@ -38,23 +50,45 @@ MAX_ERROR_TRACE_LEN = 2000
 UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
-def single_line(text: str, limit: int = MAX_SINGLE_LINE_LEN) -> str:
+def clip_utf8_bytes(text: str, limit_bytes: int) -> str:
+    """The longest prefix of ``text`` that fits in ``limit_bytes`` UTF-8 bytes.
+
+    The one owner of every byte-budget clip. UTF-8 is self-synchronising, so
+    cutting the encoded form at ``limit_bytes`` can only split the final code
+    point; ``errors="ignore"`` drops that incomplete tail and never yields an
+    invalid string. The encode is also tolerant on purpose: a lone surrogate
+    (``json.loads`` accepts one from provider JSON, and ``str(exc)`` can carry
+    it) is unstorable in SQLite and orjson, so it is dropped here instead of
+    raising ``UnicodeEncodeError`` on an error path. Splitting a code point with
+    ``text[:limit]`` is what stored 2,048 bytes for a 512-character budget and
+    priced the history bound in the wrong unit.
+    """
+    if limit_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8", "ignore")
+    if len(encoded) > limit_bytes:
+        encoded = encoded[:limit_bytes]
+    return encoded.decode("utf-8", "ignore")
+
+
+def single_line(text: str, limit_bytes: int = MAX_SINGLE_LINE_LEN) -> str:
     """Collapse externally supplied text into exactly one bounded log line.
 
     Replaces whitespace controls with spaces and drops every character in
     ``UNSAFE_TEXT_CATEGORIES`` (Cc/Cf/Cs/Zl/Zp) so U+2028, U+2029, NUL, ESC, a
     lone surrogate, and C1 controls cannot forge extra lines, drive a terminal,
-    or reach a storage layer that rejects them. ``limit`` bounds the scan (and
-    therefore the result) for callers whose field has its own smaller or larger
-    budget; the default is ``MAX_SINGLE_LINE_LEN``.
+    or reach a storage layer that rejects them. ``limit_bytes`` bounds the
+    rendered line's UTF-8 length, and therefore the work: the scan visits at
+    most ``limit_bytes`` characters because every character is at least one
+    byte. The category rule is unchanged; only the unit of the budget is.
     """
     out = []
-    for ch in text[:limit]:
+    for ch in text[:limit_bytes]:
         if ch in "\r\n\t":
             out.append(" ")
         elif unicodedata.category(ch) not in UNSAFE_TEXT_CATEGORIES:
             out.append(ch)
-    return "".join(out)
+    return clip_utf8_bytes("".join(out), limit_bytes)
 
 
 def has_unsafe_text(text: str) -> bool:
@@ -67,27 +101,28 @@ def has_unsafe_text(text: str) -> bool:
     return any(unicodedata.category(ch) in UNSAFE_TEXT_CATEGORIES for ch in text)
 
 
-def bound_provider_text(value: object, limit: int) -> object:
+def bound_provider_text(value: object, limit_bytes: int) -> object:
     """One bounded, single-line rendering of provider-controlled text.
 
     Every provider-supplied string that is stored, served, or logged passes
-    through here, so ``single_line``'s category rule and the caller's length
+    through here, so ``single_line``'s category rule and the caller's byte
     budget cannot drift apart at one sink. Non-strings are returned unchanged:
     their own validator owns the type, and this rule is about text.
     """
     if not isinstance(value, str):
         return value
-    return single_line(value, limit)
+    return single_line(value, limit_bytes)
 
 
-def bound_diagnostic_text(value: object, limit: int) -> object:
+def bound_diagnostic_text(value: object, limit_bytes: int) -> object:
     """One bounded, multi-line rendering of *stored* diagnostic text.
 
     ``single_line``'s category rule with exactly one exception: a line feed is
     kept, because an error trace is multi-line by nature and its only consumer
     is an operator reading SQLite. Every other Cc/Cf/Cs/Zl/Zp character is
     still dropped, so CRLF becomes LF, and NUL, ESC, U+2028/9, a tab, or a lone
-    surrogate cannot be stored; ``limit`` bounds the scan like ``single_line``.
+    surrogate cannot be stored; ``limit_bytes`` bounds the stored UTF-8 text
+    like ``single_line``.
 
     For stored diagnostic text only - never a log line, an error body, or an
     HTML surface, all of which must use ``single_line``/``bound_provider_text``.
@@ -95,10 +130,10 @@ def bound_diagnostic_text(value: object, limit: int) -> object:
     if not isinstance(value, str):
         return value
     out = []
-    for ch in value[:limit]:
+    for ch in value[:limit_bytes]:
         if ch == "\n" or unicodedata.category(ch) not in UNSAFE_TEXT_CATEGORIES:
             out.append(ch)
-    return "".join(out)
+    return clip_utf8_bytes("".join(out), limit_bytes)
 
 
 # A stored or published JSON payload can carry provider-controlled strings and
@@ -111,28 +146,29 @@ _JSON_KEY_LEN = 64
 _JSON_INT_MAX = 2**63 - 1
 
 
-def sanitize_json_text(value, limit: int):
+def sanitize_json_text(value, limit_bytes: int):
     """Make one JSON-shaped provider payload storable and safe to serve.
 
     The one rule for a provider payload that reaches SQLite or a WebSocket
     broadcast: only JSON scalars and containers survive, strings lose
-    line-splitting/format characters and are bounded, non-finite floats become
-    ``None`` (orjson writes them as null, but a NaN is not a measurement), an
-    integer outside the signed 64-bit range becomes ``None``, and anything that
-    is not a JSON value is dropped. ``limit`` is the caller's string budget
-    (the limits live in ``state.py``); recursion stops at a fixed depth so a
-    hostile nesting cannot turn one payload into unbounded work.
+    line-splitting/format characters and are bounded by ``limit_bytes`` UTF-8
+    bytes, non-finite floats become ``None`` (orjson writes them as null, but a
+    NaN is not a measurement), an integer outside the signed 64-bit range
+    becomes ``None``, and anything that is not a JSON value is dropped.
+    ``limit_bytes`` is the caller's string budget (the limits live in
+    ``state.py``); recursion stops at a fixed depth so a hostile nesting cannot
+    turn one payload into unbounded work.
 
     Both persistence (``db_probe``) and ingestion (``probe``) call this, so the
     stored row and the live broadcast cannot be two different spellings.
     """
-    return _sanitize_json_value(value, limit, 0)
+    return _sanitize_json_value(value, limit_bytes, 0)
 
 
-def _sanitize_json_value(value, limit: int, depth: int):
+def _sanitize_json_value(value, limit_bytes: int, depth: int):
     """``sanitize_json_text`` for one node at ``depth``."""
     if isinstance(value, str):
-        return single_line(value, limit)
+        return single_line(value, limit_bytes)
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, float) and not math.isfinite(value):
@@ -145,11 +181,11 @@ def _sanitize_json_value(value, limit: int, depth: int):
         return None
     if isinstance(value, dict):
         return {
-            single_line(str(k), _JSON_KEY_LEN): _sanitize_json_value(v, limit, depth + 1)
+            single_line(str(k), _JSON_KEY_LEN): _sanitize_json_value(v, limit_bytes, depth + 1)
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_sanitize_json_value(v, limit, depth + 1) for v in value]
+        return [_sanitize_json_value(v, limit_bytes, depth + 1) for v in value]
     return None
 
 # A log line never needs the full request URL: scheme + host + path is enough
@@ -240,7 +276,7 @@ _URL_IN_TEXT_RE = re.compile(r"https?://[^ \r\n\"'<>`]+", re.IGNORECASE)
 _URL_TRAILING_PUNCT = ".,;:!?)]}"
 
 
-def scrub_urls(text: object, limit: int = MAX_SINGLE_LINE_LEN) -> str:
+def scrub_urls(text: object, limit_bytes: int = MAX_SINGLE_LINE_LEN) -> str:
     """Replace every http(s) URL in ``text`` with its origin; never raises.
 
     The one URL scrubber for free text that reaches a log line: a webhook
@@ -250,7 +286,8 @@ def scrub_urls(text: object, limit: int = MAX_SINGLE_LINE_LEN) -> str:
     parser appears. Text outside a run is untouched; trailing punctuation is
     preserved; a non-string has no text to scrub and returns ``""``. The
     result passes through ``single_line`` (Cc/Cf/Cs/Zl/Zp removed) and is
-    bounded by ``limit``, matching every other log-rendering rule here.
+    bounded by ``limit_bytes`` UTF-8 bytes, matching every other log-rendering
+    rule here.
     """
     if not isinstance(text, str):
         return ""
@@ -263,7 +300,7 @@ def scrub_urls(text: object, limit: int = MAX_SINGLE_LINE_LEN) -> str:
             raw = raw[:-1]
         return url_origin(raw) + trailing
 
-    return single_line(_URL_IN_TEXT_RE.sub(_origin_for, text), limit)
+    return single_line(_URL_IN_TEXT_RE.sub(_origin_for, text), limit_bytes)
 
 
 # Defense-in-depth PII scrubbing for stack traces and httpx/Python exception
@@ -387,7 +424,7 @@ _STATUS_MESSAGES = {
 def _extract_and_scrub_trace(err_obj) -> str | None:
     """Extract a trace/stack from an error object, scrub PII, and bound it."""
     raw = next((err_obj.get(k) for k in _TRACE_KEYS if err_obj.get(k)), None)
-    return scrub_pii(str(raw))[:MAX_ERROR_TRACE_LEN] if raw else None
+    return clip_utf8_bytes(scrub_pii(str(raw)), MAX_ERROR_TRACE_LEN) if raw else None
 
 
 def _safe_error_msg(status_code: int | None, err: dict) -> str:

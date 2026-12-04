@@ -76,6 +76,11 @@ class _FloodGuard(logging.Filter):
     ``clock`` is injectable so tests can drive window rolls without sleeping.
     One lock protects the table because logging can run from worker threads.
     ``reset()`` clears it for test isolation.
+
+    ERROR/CRITICAL always pass because they report process failures that must
+    not be hidden. A log sink whose template and text are controlled by an
+    unauthenticated client therefore logs at WARNING, so this budget applies
+    (``routes.handle_client_error`` is the shipped example).
     """
 
     def __init__(self, clock=time.monotonic):
@@ -133,8 +138,28 @@ class _FloodGuard(logging.Filter):
             record.msg = "<log message omitted: flood summary failed>"
 
 
+def _scrub_log_value(value, scrub):
+    """Apply ``scrub`` to every string inside one log argument, preserving shape.
+
+    ``logging`` accepts a mapping for ``%``-style formatting and callers pass
+    lists/tuples/dicts as single args, so the rule has to reach nested strings.
+    Non-strings are returned unchanged; containers keep their type. A scrubber
+    failure propagates to ``_ScrubExceptionUrls.filter``, which fails closed.
+    """
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, tuple):
+        return tuple(_scrub_log_value(item, scrub) for item in value)
+    if isinstance(value, list):
+        return [_scrub_log_value(item, scrub) for item in value]
+    if isinstance(value, dict):
+        return {_scrub_log_value(key, scrub): _scrub_log_value(item, scrub)
+                for key, item in value.items()}
+    return value
+
+
 class _ScrubExceptionUrls(logging.Filter):
-    """Render every exception's traceback through the shared log scrubbers.
+    """Render every log record's external text through the shared scrubbers.
 
     ``log_error(msg, exc)`` keeps ``exc_info`` for structured diagnostics, but
     a formatter renders ``str(exc)`` from it - and a transport or subprocess
@@ -144,16 +169,23 @@ class _ScrubExceptionUrls(logging.Filter):
     scrubbed traceback while the original exception object stays available to
     callers. ``scrub_pii`` runs first (it redacts key/token shapes), then
     ``scrub_urls`` replaces each URL with its origin and bounds the line. One
-    line is scrubbed at a time so the traceback keeps its shape. This filter is
-    the logging-layer choke point; individual log sites still apply the rules
-    when they put external text in the message itself.
+    line is scrubbed at a time so the traceback keeps its shape.
+
+    The same PII rule covers the record's own text: every string ``msg`` and
+    every string in ``args`` (recursively, without changing non-strings) is
+    scrubbed. That closes the sinks which pass external response bodies or
+    origins as formatting arguments and only reduced URLs, not key/token
+    shapes. ``scrub_urls`` stays at those sinks because a URL's origin is still
+    their diagnostic label; this filter adds the PII rule they did not own.
+    This filter is the logging-layer choke point.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        # security imports state, so this dependency stays lazy.
+        from backend.security import MAX_ERROR_TRACE_LEN, scrub_pii, scrub_urls
+
         if record.exc_info and not record.exc_text:
             try:
-                # security imports state, so this dependency stays lazy.
-                from backend.security import MAX_ERROR_TRACE_LEN, scrub_pii, scrub_urls
                 raw = "".join(traceback.format_exception(*record.exc_info))
                 # Split on the record boundary only. str.splitlines() also
                 # breaks on U+2028/U+2029, vertical tab, form feed, NEL, and
@@ -175,6 +207,17 @@ class _ScrubExceptionUrls(logging.Filter):
                 # unscrubbed traceback would defeat the rule: replace the
                 # rendering with a fixed line instead of leaking it.
                 record.exc_text = "Traceback omitted: log scrubbing failed"
+        try:
+            # Scrub the template even when it has args: an f-string can embed
+            # a token in the template while formatting a safe value later.
+            if isinstance(record.msg, str):
+                record.msg = scrub_pii(record.msg)
+            if record.args:
+                record.args = _scrub_log_value(record.args, scrub_pii)
+        except Exception:
+            # Fail closed: a scrubber failure must never publish raw text.
+            record.msg = "<log message omitted: log scrubbing failed>"
+            record.args = ()
         return True
 
 

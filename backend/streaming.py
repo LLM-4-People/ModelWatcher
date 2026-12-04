@@ -21,9 +21,11 @@ import tiktoken
 import backend.state as st
 from backend.security import (
     MAX_ERROR_TRACE_LEN,
+    MAX_REQUEST_ID_LEN,
     MAX_SINGLE_LINE_LEN,
     bound_diagnostic_text,
     bound_provider_text,
+    clip_utf8_bytes,
     extract_stream_error,
     format_api_error,
     is_internal_error,
@@ -594,16 +596,18 @@ _RESULT_FLOAT_FIELDS = frozenset({
     "thinking_duration_ms", "consistency_score", "speed_score",
     "stall_first_pct", "stall_last_pct", "stall_ratio",
 })
-# Per-field budget for the text result fields. ``finish_reason`` is one token;
-# ``request_id`` is provider-supplied and already validated at extraction, and
-# is re-applied here so no other producer can publish a surrogate or newline.
-# ``error_trace`` is stored diagnostic text, not a log line, so it is the one
-# field normalized by ``bound_diagnostic_text`` (below) instead.
+# Per-field budget for the text result fields, in UTF-8 **bytes** (the same
+# unit as the history admission owner: a 512-character budget stored 2,048
+# bytes of four-byte text). ``finish_reason`` is one token; ``request_id`` is
+# provider-supplied and already validated at extraction, and is re-applied here
+# so no other producer can publish a surrogate or newline. ``error_trace`` is
+# stored diagnostic text, not a log line, so it is the one field normalized by
+# ``bound_diagnostic_text`` (below) instead.
 _RESULT_TEXT_LIMITS = {
     "error": MAX_SINGLE_LINE_LEN,
     "finish_reason": _MAX_FINISH_REASON_LEN,
     "degraded_reason": 32,
-    "request_id": 256,
+    "request_id": MAX_REQUEST_ID_LEN,
     "test_type": 16,
 }
 _RESULT_BOOL_FIELDS = frozenset({
@@ -1559,9 +1563,12 @@ def compute_stream_metrics(
 # Fallback for raw (possibly truncated) HTTP error bodies that are not valid
 # JSON. The structured walk below is preferred because it returns the real
 # string instead of JSON-escaped text.
-_REQUEST_ID_MAX_LEN = 256
+# A request id is retained in every recent-history record, so its budget is
+# UTF-8 bytes. The regex can only bound characters; the accepted value is
+# clipped to the byte budget by the shared helper.
+_REQUEST_ID_MAX_BYTES = MAX_REQUEST_ID_LEN
 _REQUEST_ID_RE = re.compile(
-    rf'"(?:id|request_id|req_id|request-id)"\s*:\s*"([^"]{{1,{_REQUEST_ID_MAX_LEN}}})"',
+    rf'"(?:id|request_id|req_id|request-id)"\s*:\s*"([^"]{{1,{_REQUEST_ID_MAX_BYTES}}})"',
     re.IGNORECASE,
 )
 
@@ -1578,8 +1585,8 @@ def _clean_request_id(candidate) -> str | None:
 
     A candidate must be a string, non-empty after surrounding whitespace is
     stripped (interior newlines are kept), and UTF-8 encodable. Accepted values
-    are truncated to the raw-body regex bound. Non-strings and unusable values
-    return ``None``.
+    are clipped to ``_REQUEST_ID_MAX_BYTES`` UTF-8 bytes without splitting a
+    code point. Non-strings and unusable values return ``None``.
     """
     if not isinstance(candidate, str):
         return None
@@ -1590,7 +1597,7 @@ def _clean_request_id(candidate) -> str | None:
         candidate.encode("utf-8")
     except UnicodeEncodeError:
         return None
-    return candidate[:_REQUEST_ID_MAX_LEN]
+    return clip_utf8_bytes(candidate, _REQUEST_ID_MAX_BYTES)
 
 
 # A request id is best-effort metadata, so its walk stops at a small depth even

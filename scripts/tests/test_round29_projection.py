@@ -559,6 +559,36 @@ def test_malformed_stored_trend_shapes_are_tolerated(fresh_db, stored):
         isinstance(entry["trends"], dict))
 
 
+_MALFORMED_TREND_VALUES = [
+    {"direction": "improving", "change": "5", "data_points": 4},
+    {"direction": "improving", "change": True, "data_points": 4},
+    {"direction": "improving", "change": 1.0, "data_points": 1.9},
+    {"direction": "improving", "change": 1.0, "data_points": True},
+    {"direction": "improving", "change": None, "data_points": 4},
+    {"direction": "improving", "change": 1.0, "data_points": "4"},
+    {"direction": "improving", "change": 1.0, "data_points": 4.0},
+]
+
+
+@pytest.mark.parametrize("bad", _MALFORMED_TREND_VALUES)
+def test_a_malformed_trend_value_is_skipped_from_the_provider_aggregate(bad):
+    """A bad stored entry must not contribute a count or a direction.
+
+    ``_trend_sample`` used to coerce ``"5"``/``True``/``None`` into a change and
+    ``1.9``/``True``/``"4"``/``4.0`` into an integer, so a corrupt entry moved
+    the provider's median and sample count instead of being skipped. The
+    aggregate must be exactly the valid entry's.
+    """
+    from backend import stats as stats_mod
+
+    valid = {"direction": "improving", "change": 5.0, "data_points": 4}
+    assert stats_mod._trend_sample(bad, "") is None
+    expected = {"direction": "improving", "change": 5.0, "unit": "",
+                "data_points": 4}
+    assert stats_mod._median_trend([valid], signed=True) == expected
+    assert stats_mod._median_trend([valid, bad], signed=True) == expected
+
+
 def test_startup_analysis_normalizes_an_invalid_trend_row(fresh_db):
     """The startup owner clears a bad durable shape once and logs once."""
     reload_config()

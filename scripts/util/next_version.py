@@ -15,8 +15,19 @@ is the release input:
 
 Only tags spelled ``v<major>.<minor>.<patch>`` are releases; every other tag is
 ignored rather than guessed at. With no release tag the first version is
-``v0.1.0``. A computed tag that already exists is refused: two commits must
-never answer to one version, and a release tag is immutable once published.
+``v0.1.0``. The bump baseline is never a tag that is newer than the released
+commit: with no explicit ``--since`` the highest tag reachable from the target
+is used, and a target older than the global highest tag is refused. A target
+that shares no lineage with any release tag is refused too: it must be released
+from the default branch, or given an ancestor baseline with ``--since``, rather
+than minting a version from an unrelated lineage. A computed
+tag that already exists is refused too: two commits must never answer to one
+version, and a release tag is immutable once published.
+
+Every release renders its section from ``docs/UPGRADING.md`` (the one owner of
+the operator-facing upgrade notes); a missing or empty section fails the run, so
+a release that changes a required key or an admission bound cannot publish an
+empty warning.
 
 The command prints the tag on stdout and, when asked, writes the notes body and
 the ``tag``/``previous``/``bump``/``skip`` step outputs for the workflow.
@@ -44,6 +55,11 @@ FEATURE_GROUP = "Features"
 FIX_GROUP = "Fixes"
 OTHER_GROUP = "Other changes"
 GROUPS = (BREAKING_GROUP, FEATURE_GROUP, FIX_GROUP, OTHER_GROUP)
+
+# One level-2 heading per released version in docs/UPGRADING.md. Only the exact
+# release spelling is a section; a changelog heading such as ``## Unreleased``
+# is not a release and never satisfies the release job's check.
+UPGRADE_HEADING_RE = re.compile(r"^## (v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))[ \t]*$", re.MULTILINE)
 
 
 class VersionError(Exception):
@@ -171,6 +187,44 @@ def group_of(commit: Commit) -> str:
     return OTHER_GROUP
 
 
+def parse_upgrade_notes(document: str) -> dict[str, str]:
+    """Return ``{version: section body}`` in document order.
+
+    Only ``## vX.Y.Z`` headings are sections. The body is everything up to the
+    next level-2 heading, so the file can carry introductory prose above the
+    first section and no trailing marker is required.
+    """
+    headings = list(UPGRADE_HEADING_RE.finditer(document))
+    sections: dict[str, str] = {}
+    for index, match in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(document)
+        sections[match.group(1)] = document[match.end():end].strip()
+    return sections
+
+
+def upgrade_section(tag: str, document: str, source: str = "docs/UPGRADING.md") -> str:
+    """Return the upgrade-notes section for ``tag``; missing or empty is fatal.
+
+    The release job calls this for every computed tag, so a release that adds a
+    required key or tightens an admission bound cannot publish without the
+    operator-facing warning. A release with no upgrade impact must still carry
+    an explicit section (for example "No upgrade action required.").
+    """
+    sections = parse_upgrade_notes(document)
+    if tag not in sections:
+        raise VersionError(
+            f"{source} has no '## {tag}' upgrade-notes section; add one before "
+            f"releasing (a release with no upgrade impact says so explicitly)"
+        )
+    body = sections[tag]
+    if not body:
+        raise VersionError(
+            f"{source} section '## {tag}' is empty; state the required keys, "
+            f"admission changes, or 'No upgrade action required.'"
+        )
+    return body
+
+
 def render_notes(
     tag: str,
     previous: str | None,
@@ -179,6 +233,7 @@ def render_notes(
     image: str | None = None,
     commit: str | None = None,
     run_url: str | None = None,
+    upgrade_notes: str | None = None,
 ) -> str:
     """Render grouped release notes plus the stable artifact block."""
     lines = [f"## {tag}", ""]
@@ -199,6 +254,9 @@ def render_notes(
             lines.extend([f"### {name}", "", *buckets[name], ""])
     if not seen:
         lines.extend(["No commits to summarise.", ""])
+
+    if upgrade_notes:
+        lines.extend(["### Upgrade notes", "", upgrade_notes.strip(), ""])
 
     if image or commit or run_url:
         lines.extend(["---", ""])
@@ -294,6 +352,55 @@ def tags_pointing_at(repo: Path | str, ref: str) -> list[str]:
     return _ref_lines(git(repo, "tag", "--list", "--points-at", ref))
 
 
+def release_baseline(repo: Path | str, target: str, tags: list[str]) -> str | None:
+    """Return the bump baseline for ``target``, refusing an older release.
+
+    The global highest tag is the release baseline only when its commit is an
+    ancestor of the target (the normal forward release). A tag that is a
+    *descendant* of the target is different: bumping from it would mint a higher
+    stable version at older code, so it is refused. When the global highest is
+    unrelated but a lower tag *is* reachable, the reachable tag is the baseline;
+    an unrelated tag from another lineage must not win over the target's own
+    ancestor. When no release tag is reachable at all, the target is on no
+    release lineage: refusing is the only safe answer, because bumping from the
+    unrelated highest tag would mint a stable version for code the default
+    branch never contained. A release of an older or otherwise divergent commit
+    must name an ancestor baseline with ``--since`` (and the target must be
+    reachable from the default branch); the minted tag must not already exist
+    (``next_version`` refuses that).
+    """
+    highest = highest_tag(tags)
+    if highest is None:
+        return None
+    if is_ancestor(repo, highest, target):
+        return highest
+    if is_ancestor(repo, target, highest):
+        raise VersionError(
+            f"commit {target} is older than the latest release {highest}; refusing "
+            f"to mint a higher version at older code. Release the current lineage, "
+            f"or name an ancestor baseline explicitly with --since (and the minted "
+            f"tag must not already exist)"
+        )
+    reachable = highest_tag(
+        _ref_lines(git(repo, "tag", "--list", "--merged", target, "v*"))
+    )
+    if reachable is None:
+        raise VersionError(
+            f"commit {target} is not on the lineage of any release tag; the "
+            f"highest release {highest} is unrelated, so it cannot provide a "
+            f"bump baseline without minting a version from an unrelated lineage. "
+            f"Release a commit reachable from the default branch, or name an "
+            f"ancestor baseline explicitly with --since <ancestor> (the minted "
+            f"tag must not already exist)"
+        )
+    return reachable
+
+
+def _default_upgrading_file() -> Path:
+    """The upgrade-notes owner in this tooling checkout, not the released tree."""
+    return Path(__file__).resolve().parents[2] / "docs" / "UPGRADING.md"
+
+
 def remote_tag_exists(repo: Path | str, remote: str, tag: str) -> bool:
     """Ask the remote whether the tag exists; an unreachable remote is an error."""
     result = subprocess.run(
@@ -320,6 +427,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--image", help="immutable image reference for the notes block")
     parser.add_argument("--commit", help="released commit SHA for the notes block")
     parser.add_argument("--run-url", help="workflow run URL for the notes block")
+    parser.add_argument(
+        "--upgrading-file",
+        help="upgrade-notes owner (default: docs/UPGRADING.md beside this script)",
+    )
     parser.add_argument("--notes-file", help="write the release body here")
     parser.add_argument("--github-output", help="append tag/previous/bump/skip to this step output")
     return parser
@@ -332,13 +443,9 @@ def _run(args: argparse.Namespace) -> int:
 
     target = git(repo, "rev-parse", "--verify", f"{args.until}^{{commit}}").strip()
     tags = read_tags(repo)
-    if args.since is not None:
-        # A mistyped baseline would silently bump from a version that never
-        # existed; require the named tag to be real.
-        git(repo, "rev-parse", "--verify", f"refs/tags/{args.since}^{{commit}}")
-    previous = args.since or highest_tag(tags)
     released = [tag for tag in tags_pointing_at(repo, target) if parse_tag(tag)]
     if released:
+        previous = args.since or highest_tag(tags)
         print(
             f"next_version: commit {target} is already released as "
             f"{', '.join(sorted(released))}; nothing to release",
@@ -351,6 +458,20 @@ def _run(args: argparse.Namespace) -> int:
             )
         return 0
 
+    if args.since is not None:
+        # A mistyped baseline would silently bump from a version that never
+        # existed; require the named tag to be real, and never bump from a tag
+        # outside the released lineage.
+        git(repo, "rev-parse", "--verify", f"refs/tags/{args.since}^{{commit}}")
+        if not is_ancestor(repo, args.since, target):
+            raise VersionError(
+                f"previous tag {args.since} is not an ancestor of the released commit "
+                f"{target}; --since must name a release on this commit's lineage"
+            )
+        previous = args.since
+    else:
+        previous = release_baseline(repo, target, tags)
+
     commits = read_commits(repo, previous, target)
     tag, previous, kind = next_version(tags, commits, previous=previous)
     if args.remote and remote_tag_exists(repo, args.remote, tag):
@@ -359,6 +480,14 @@ def _run(args: argparse.Namespace) -> int:
             f"remote tags and let this run use the next version"
         )
 
+    upgrading_file = Path(args.upgrading_file) if args.upgrading_file else _default_upgrading_file()
+    try:
+        document = upgrading_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise VersionError(
+            f"cannot read upgrade notes {upgrading_file}: {exc.strerror or exc}; "
+            f"every release renders the section for its computed tag"
+        ) from None
     notes = render_notes(
         tag,
         previous,
@@ -366,6 +495,7 @@ def _run(args: argparse.Namespace) -> int:
         image=args.image,
         commit=args.commit or target,
         run_url=args.run_url,
+        upgrade_notes=upgrade_section(tag, document, str(upgrading_file)),
     )
     if args.notes_file:
         Path(args.notes_file).write_text(notes, encoding="utf-8")

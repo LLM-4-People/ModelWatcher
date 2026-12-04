@@ -162,7 +162,7 @@ def test_mobile_history_summary_names_every_value_and_ok_state(tmp_path) -> None
 const H = await import('./modal-history.mjs');
 
 function summary(html) {
-  const m = html.match(/<div class="grid items-center text-xs"[^>]*>([\s\S]*?)<\/div>/);
+  const m = html.match(/<div class="[^"]*\bgrid items-center text-xs[^"]*"[^>]*>([\s\S]*?)<\/div>/);
   assert.ok(m, 'no summary grid rendered: ' + html);
   return m[1];
 }

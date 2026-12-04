@@ -413,33 +413,42 @@ function _activateNotifItem(item) {
 function renderNotifDropdownList() {
   const list = document.getElementById('notif-dropdown-list');
   if (!list) return;
-  if (state._notifHistory.length === 0) {
-    setHTML(list, _emptyStateHTML());
-    const cta = list.querySelector('[data-action="switch-settings"]');
-    if (cta) cta.addEventListener('click', () => _switchPanelView('settings'));
-    return;
-  }
-  setHTML(list, state._notifHistory.slice().sort((a, b) => Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0)).slice(0, _MAX_DROPDOWN_ITEMS).map(n => {
-    const { icon, className, severity } = _notifIconInfo(n.event_type, n.action, n.display_type);
-    const { provider } = parseModelKey(n.model_key);
-    const model = _displayName(n.model_key);
-    // A real <button> inside a list item: the list owns the semantics, the
-    // button owns activation (Enter/Space come for free) and the focus ring.
-    return `<li><button type="button" class="notif-dropdown-item unread ni-${severity}" data-model="${esc(n.model_key)}" data-notif-id="${esc(n.id || '')}"><span class="visually-hidden">Unread: </span><div class="notif-list-icon ${className} sev-${severity}" aria-hidden="true">${icon}</div><div class="notif-item-content"><div class="notif-item-row"><span class="notif-item-type t-${severity}">${esc(_notifTypeLabel(n.event_type, n.action, n.display_type))}</span><span class="notif-item-time" data-ts="${n.timestamp || ''}">${timeAgo(n.timestamp)}</span></div>${provider ? `<div class="notif-item-provider">${esc(provider)}</div>` : ''}<div class="notif-item-model">${esc(model)}</div>${n.body ? `<div class="notif-item-body">${esc(n.body)}</div>` : ''}</div></button></li>`;
-  }).join(''));
-  list.querySelectorAll('.notif-dropdown-item').forEach(item => {
-    item.addEventListener('click', () => _activateNotifItem(item));
-    item.addEventListener('keydown', (e) => {
-      // Enter/Space are the button's native activation; only roving focus is ours.
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        const items = [...list.querySelectorAll('.notif-dropdown-item')];
-        const idx = items.indexOf(item);
-        const next = e.key === 'ArrowDown' ? (idx + 1) % items.length : (idx - 1 + items.length) % items.length;
-        items[next]?.focus();
-      }
+  // A live notification rebuilds the open list. The focused item is a button in
+  // this subtree, so the render must restore it by stable key; when the
+  // max-items slice evicted that notification, the first item is the nearest
+  // logical position (and the empty-state CTA survives an emptied list).
+  withPreservedFocus(list, () => {
+    if (state._notifHistory.length === 0) {
+      setHTML(list, _emptyStateHTML());
+      const cta = list.querySelector('[data-action="switch-settings"]');
+      if (cta) cta.addEventListener('click', () => _switchPanelView('settings'));
+      return;
+    }
+    setHTML(list, state._notifHistory.slice().sort((a, b) => Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0)).slice(0, _MAX_DROPDOWN_ITEMS).map(n => {
+      const { icon, className, severity } = _notifIconInfo(n.event_type, n.action, n.display_type);
+      const { provider } = parseModelKey(n.model_key);
+      const model = _displayName(n.model_key);
+      // A real <button> inside a list item: the list owns the semantics, the
+      // button owns activation (Enter/Space come for free) and the focus ring.
+      // The key is the notification identity, so a rebuild puts focus back on
+      // the same item instead of dropping it to <body>.
+      return `<li><button type="button" class="notif-dropdown-item unread ni-${severity}" data-focus-key="notif:${esc(n.id || '')}" data-model="${esc(n.model_key)}" data-notif-id="${esc(n.id || '')}"><span class="visually-hidden">Unread: </span><div class="notif-list-icon ${className} sev-${severity}" aria-hidden="true">${icon}</div><div class="notif-item-content"><div class="notif-item-row"><span class="notif-item-type t-${severity}">${esc(_notifTypeLabel(n.event_type, n.action, n.display_type))}</span><span class="notif-item-time" data-ts="${n.timestamp || ''}">${timeAgo(n.timestamp)}</span></div>${provider ? `<div class="notif-item-provider">${esc(provider)}</div>` : ''}<div class="notif-item-model">${esc(model)}</div>${n.body ? `<div class="notif-item-body">${esc(n.body)}</div>` : ''}</div></button></li>`;
+    }).join(''));
+    list.querySelectorAll('.notif-dropdown-item').forEach(item => {
+      item.addEventListener('click', () => _activateNotifItem(item));
+      item.addEventListener('keydown', (e) => {
+        // Enter/Space are the button's native activation; only roving focus is ours.
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          const items = [...list.querySelectorAll('.notif-dropdown-item')];
+          const idx = items.indexOf(item);
+          const next = e.key === 'ArrowDown' ? (idx + 1) % items.length : (idx - 1 + items.length) % items.length;
+          items[next]?.focus();
+        }
+      });
     });
-  });
+  }, (root) => root.querySelector('.notif-dropdown-item')
+    || root.querySelector('[data-action="switch-settings"]'));
 }
 
 // --- Panel open/close ---

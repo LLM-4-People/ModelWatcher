@@ -3,10 +3,10 @@
 ``app.yaml``, ``models.yaml`` and ``audits.yaml`` are validated here, before
 ``backend.config`` mutates any runtime state. This module mutates nothing, so a
 broken document fails with the same ``ValueError`` whether it arrives at
-startup or at hot-reload. No backend module is imported at load time: the
-result-key vocabulary is looked up lazily from ``stats``, and the accepted
-log-level names are injected by the loader from their owner in ``state``, so a
-validator and its consumer cannot drift.
+startup or at hot-reload. The only load-time backend import is the stdlib-only
+``hostlimits`` probe; the result-key vocabulary is looked up lazily from
+``stats``, and the accepted log-level names are injected by the loader from
+their owner in ``state``, so a validator and its consumer cannot drift.
 
 Order is part of the contract: each document is checked top to bottom and the
 first problem raises, so a bad document always reports the same first error.
@@ -35,6 +35,8 @@ import re
 import unicodedata
 from typing import NamedTuple
 from urllib.parse import urlsplit
+
+from backend import hostlimits
 
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "mo": 2592000}
 _DURATION_RE = re.compile(r"^(\d+)\s*(s|m|h|d|w|mo)$", re.IGNORECASE)
@@ -903,18 +905,27 @@ _BYTES_PER_MB = 1024 * 1024
 # The container bound is not the operator budget: the process also holds the
 # interpreter/import baseline, the cold cache, and one admitted chart. The
 # budget check above sizes the typical record mix; this second bound proves the
-# accepted registry still fits the 512M container when every retained record is
-# the heaviest legal shape (all-benchmark metrics plus the bounded 512 B error
-# and 255 B request_id, measured at 2,864 B/record in a fresh child). The
-# container limit is the deployed compose memory limit (contract-tested
-# against both compose files). The baseline is the import + config + DB-init
-# RSS measured at 158.2 MiB locally and 161.8 MiB in CI, rounded up to 176 to
-# absorb interpreter/allocator variation; the chart term is the fresh-child
-# VmHWM delta measured for one admitted 250,000-row window.
-_HISTORY_CONTAINER_MIB = 512
+# accepted registry still fits the process's container when every retained
+# record is the heaviest legal shape (all-benchmark metrics plus the bounded
+# 512-byte error and 256-byte request_id text). The text budgets are UTF-8
+# **bytes** (``security.MAX_SINGLE_LINE_LEN``/``MAX_REQUEST_ID_LEN``), and the
+# worst shape measures 2,922.6 B/record in a fresh child (93 models x 720 rows,
+# 66,867 records, VmHWM delta 186.2 MiB over 153.3 MiB); 2,928 is that
+# measurement rounded up to a 16-byte multiple. The non-ASCII compact-string
+# header makes this shape slightly heavier than the 512-ASCII control, so the
+# old 2,864 constant (character-priced) had no headroom. The container size is
+# the real cgroup memory limit (``hostlimits.container_memory_mib()``), not a
+# code constant, so raising the compose ``deploy.resources.limits.memory``
+# genuinely admits more models; the shipped 512 MiB compose value is only the
+# fallback when no finite limit is visible. The baseline is the import + config
+# + DB-init RSS measured at 158.2 MiB locally and 161.8 MiB in CI, rounded up
+# to 176 to absorb interpreter/allocator variation; the chart term is the
+# fresh-child VmHWM delta measured for one admitted 250,000-row window. It stays
+# at the round-29 two-cursor bound (89 MiB); the round-30 daily-chunk re-measure
+# is 23.5 MiB, so the reservation remains conservative rather than tight.
 _HISTORY_BASELINE_MIB = 176
 _HISTORY_MAX_CHART_MIB = 89
-_HISTORY_WORST_RECORD_BYTES = 2864
+_HISTORY_WORST_RECORD_BYTES = 2928
 
 
 def _history_budget_bytes(model_count: int, cap: int) -> int:
@@ -928,17 +939,23 @@ def _history_budget_bytes(model_count: int, cap: int) -> int:
     return model_count * cap * _HISTORY_RECORD_BYTES
 
 
-def _history_worst_model_limit(cap: int, cold_cache_mb: int) -> int:
+def _history_worst_model_limit(cap: int, cold_cache_mb: int,
+                               container_mib: int | None = None) -> int:
     """Largest registry that fits the container at the worst legal record shape.
 
-    The operator budget can admit more models than the 512M container can hold
-    when every record carries the bounded error and request_id text; this is
-    the second, container-derived admission bound. ``cap`` and the cache come
-    from the same document, so the limit moves with the configured window.
+    The operator budget can admit more models than the container can hold when
+    every record carries the bounded error and request_id text; this is the
+    second, container-derived admission bound. ``cap`` and the cache come from
+    the same document, so the limit moves with the configured window.
+    ``container_mib`` is the real cgroup bound; ``None`` probes it here (never at
+    import time or in a default argument), so tests and the preflight can inject
+    a deterministic value.
     """
+    if container_mib is None:
+        container_mib = hostlimits.container_memory_mib()
     reserved = (_HISTORY_BASELINE_MIB + _HISTORY_MAX_CHART_MIB
                 + max(0, int(cold_cache_mb)))
-    available = max(0, _HISTORY_CONTAINER_MIB - reserved) * _BYTES_PER_MB
+    available = max(0, container_mib - reserved) * _BYTES_PER_MB
     return available // (cap * _HISTORY_WORST_RECORD_BYTES)
 
 
@@ -1990,7 +2007,8 @@ def validate_model_identifiers(models_doc: dict) -> None:
                 )
 
 
-def validate_history_budget(app_cfg: dict, models_cfg: dict) -> None:
+def validate_history_budget(app_cfg: dict, models_cfg: dict, *,
+                            container_mib: int | None = None) -> None:
     """Reject a document whose registry cannot fit the in-memory history budget.
 
     ``_validate_recent_history_cap`` is per model. The process holds one
@@ -2003,6 +2021,10 @@ def validate_history_budget(app_cfg: dict, models_cfg: dict) -> None:
     MiB against this 128 MB budget. The budget is a load-time rejection, never
     a runtime clamp: a shortened list would make uptime and range eligibility
     describe a different window than ``metrics.recent_history`` names.
+
+    ``container_mib`` injects the container bound for tests and the preflight;
+    ``None`` reads the process's real cgroup limit through ``hostlimits``, so
+    the check follows the deployed container rather than a code constant.
     """
     from backend.state import history_cap
 
@@ -2025,11 +2047,14 @@ def validate_history_budget(app_cfg: dict, models_cfg: dict) -> None:
             f"B/record = {estimated_bytes / _BYTES_PER_MB:.1f} MB. Raise the budget, "
             f"shorten metrics.recent_history, lengthen the test intervals, or remove models."
         )
-    worst_limit = _history_worst_model_limit(cap, metrics.get("cold_cache_mb", 0))
+    if container_mib is None:
+        container_mib = hostlimits.container_memory_mib()
+    worst_limit = _history_worst_model_limit(
+        cap, metrics.get("cold_cache_mb", 0), container_mib)
     if model_count > worst_limit:
         raise ValueError(
             f"app.yaml: {model_count} models x {cap} records fits the "
-            f"{budget_mb} MB history budget but not the {_HISTORY_CONTAINER_MIB} MB "
+            f"{budget_mb} MB history budget but not the {container_mib} MB "
             f"container at the worst legal record shape "
             f"({_HISTORY_WORST_RECORD_BYTES} B/record, including the bounded error "
             f"and request_id text); the container-derived limit is {worst_limit} "
@@ -2175,6 +2200,7 @@ def validate_documents(
     audits_doc: dict | None,
     *,
     console_log_levels: dict[str, int] | None = None,
+    container_mib: int | None = None,
 ) -> dict | None:
     """Run every document and cross-document validator in the loader's order.
 
@@ -2196,6 +2222,10 @@ def validate_documents(
     ``console_log_levels`` defaults to ``state.CONSOLE_LOG_LEVELS`` through a
     function-local import, so this module keeps no backend-state import edge at
     load time.
+
+    ``container_mib`` is the history container bound; ``None`` probes the real
+    cgroup limit (see ``validate_history_budget``), and tests inject the value
+    so the full-document boundary is deterministic on any host.
     """
     if console_log_levels is None:
         from backend.state import CONSOLE_LOG_LEVELS
@@ -2206,5 +2236,5 @@ def validate_documents(
     validate_models_config(models_cfg)
     audits_cfg = validate_audits_config(audits_doc)
     validate_benchmark_stagger(app_cfg, models_cfg)
-    validate_history_budget(app_cfg, models_cfg)
+    validate_history_budget(app_cfg, models_cfg, container_mib=container_mib)
     return audits_cfg or None

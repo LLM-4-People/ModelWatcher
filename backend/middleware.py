@@ -276,26 +276,30 @@ async def _buffer_unknown_length(scope, receive, send) -> bytes | None:
     Returns ``None`` when the client disconnected or the 413 (with its bounded
     drain) was answered. A body that ends in the message crossing the cap needs
     no drain; one that continues is drained only up to the fixed bound.
+
+    The body grows one ``bytearray`` instead of a list of per-message ``bytes``
+    objects: a slow chunked client can force one ASGI message per event-loop
+    wake. A list of 2-byte messages cost ~22 MiB for the 1 MiB cap (63 MiB with
+    ``bytes.join``'s temporary workspace at the cap), so the byte cap was not
+    the memory bound; the one buffer makes it one.
     """
-    chunks = []
-    total = 0
+    buffer = bytearray()
     while True:
         message = await receive()
         if message["type"] == "http.disconnect":
             return None
         body = message.get("body", b"")
-        total += len(body)
         more_body = message.get("more_body", False)
-        if total > MAX_REQUEST_BODY_BYTES:
+        if len(buffer) + len(body) > MAX_REQUEST_BODY_BYTES:
             # The rejected body may continue past this point; drain only when
             # the body has not already ended in the message that crossed the cap.
             if more_body:
                 await _drain_rejected_body(scope, receive, None)
             await _BODY_TOO_LARGE(scope, receive, send)
             return None
-        chunks.append(body)
+        buffer.extend(body)
         if not more_body:
-            return b"".join(chunks)
+            return bytes(buffer)
 
 
 class RequestSizeLimitMiddleware:

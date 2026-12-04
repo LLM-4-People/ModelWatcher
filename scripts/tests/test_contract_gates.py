@@ -302,12 +302,26 @@ def test_request_id_fallback_survives_unusable_non_string_values():
 
 
 def test_request_id_is_capped_before_storage():
-    """A 100 000-char id was accepted and stored verbatim."""
-    from backend.streaming import _REQUEST_ID_MAX_LEN, _extract_request_id, _extract_request_id_from_chunk
+    """A 100 000-char id was accepted and stored verbatim; the cap is bytes."""
+    from backend.security import MAX_REQUEST_ID_LEN
+    from backend.streaming import (
+        _REQUEST_ID_MAX_BYTES,
+        _extract_request_id,
+        _extract_request_id_from_chunk,
+    )
 
+    assert MAX_REQUEST_ID_LEN == _REQUEST_ID_MAX_BYTES == 256
     value = _extract_request_id_from_chunk({"request_id": "x" * 100_000})
     assert value is not None
-    assert len(value) == _REQUEST_ID_MAX_LEN
+    assert len(value) == 256
+    assert len(value.encode("utf-8")) == MAX_REQUEST_ID_LEN
+    # A multibyte id is clipped to the same byte budget without splitting a
+    # code point; the value stays encodable for SQLite and orjson.
+    multibyte = _extract_request_id_from_chunk({"request_id": "\U0001f600" * 1000})
+    assert multibyte is not None
+    assert multibyte == "\U0001f600" * 64
+    assert len(multibyte.encode("utf-8")) <= MAX_REQUEST_ID_LEN
+    multibyte.encode("utf-8")
     # The raw-body fallback uses the same bound: a truncated body whose id is
     # over 256 chars cannot match, so nothing slips through.
     assert _extract_request_id('{"error": {"request_id": "' + "y" * 300) is None

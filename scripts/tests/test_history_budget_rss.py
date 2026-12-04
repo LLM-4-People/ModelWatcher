@@ -1,27 +1,43 @@
-"""Round-29 S8-1: the history budget is an RSS budget, not a traced heap.
+"""Round-29 S8-1 / round-30 S8-1..S8-2: the history budget is an RSS budget.
 
 The shipped check priced one ``recent_history`` record at 383 traced bytes, so
 the 128 MB budget admitted 486 models (291,114 records at the 2-day window)
-whose fresh-child load cost **210.7 MiB RSS (1.65x)**; with the cold cache and
-one admitted 250k chart the startup reached ~515 MiB against the 512 MiB
-container. ``_HISTORY_RECORD_BYTES`` is now calibrated on measured fresh-child
-RSS: 759 B/record for the default 1-in-25 benchmark mix (291k records) and
-1,328 B/record for the heavier all-benchmark mix (115k records), rounded up to
-1,536 B.
+whose fresh-child load cost **210.7 MiB RSS (1.65x)**. ``_HISTORY_RECORD_BYTES``
+is calibrated on measured fresh-child RSS: 759 B/record for the default 1-in-25
+benchmark mix (291k records) and 1,328 B/record for the heavier all-benchmark
+mix (115k records), rounded up to 1,536 B.
+
+Round 30 adds the byte contract. The stored ``error``/``request_id`` budgets
+are UTF-8 **bytes** (512/256), not characters: a 512-character budget stored
+2,048 bytes of four-byte text, which the container bound had priced at 512 B
+and which reached 544.7 MiB at the accepted 93 x 720 shape. The worst legal
+shape is now measured at 2,922.6 B/record (93 models x 720 rows, 66,867
+records) and the owner rounds it to 2,928.
 
 The cases below lock:
 
 * the admission boundary is the owner function's product (just-below accepted,
-  just-above rejected) for the shipped and extreme test mixes;
+  just-above rejected) for the shipped and extreme test mixes, with the
+  container MiB injected so the host cgroup cannot decide the result; every
+  case builds a *loadable* document (stagger disabled and the record ceiling
+  raised to the computed cap) and runs the full ``validate_documents`` sequence;
+* the container bound follows the real cgroup limit (512 MiB admits 91 and
+  rejects 92; at 1024 MiB the container bound is 345, where the shipped 128 MB
+  budget binds at 121) and the 512 MiB compose default is only the fallback
+  when no finite limit is visible;
+* the shipped document's stagger owner admits 48 models at the 7200 s interval,
+  `stagger: false` makes the 91/92 history boundary effective, and 93 needs
+  15,027 s (cap 704); 94 needs 30,495 s (cap 697);
 * the 486-model / 291k-record shape the old constant admitted is rejected;
-* a small seeded shape's measured loader RSS stays under a fixed ceiling and
-  under the owner estimate, in a fresh child, with a memory-availability skip
-  so CI cannot OOM;
-* the accepted maximum plus the import baseline, cold cache, and one 250k chart
-  still fits the documented 512 MiB container.
+* the worst legal retained text shape is byte-bounded end to end, its measured
+  per-record cost is <= the owner, and the 93 x 720 load stays under the
+  container in a fresh child;
+* one 250,000-row chart's measured VmHWM delta is <= the chart owner, and the
+  accepted maximum plus the measured terms fits the 512 MiB container.
 
-Measured values are from round-29 scope 8 probes (``history_shape_probe.py`` /
-``history_budget_probe2.py`` in the round-29 audit's private scratch child).
+Measured values are fresh-child probes: separate seed and load children, the
+production ``db._normalized_record`` write path, and ``/proc/self/status``
+VmRSS/VmHWM. The round-30 numbers are recorded in the S8 writer report.
 """
 from __future__ import annotations
 
@@ -35,25 +51,36 @@ from pathlib import Path
 
 import pytest
 
-from backend import config, config_validation
+from backend import config, config_validation, hostlimits
 from backend import state as st
+from backend.security import MAX_REQUEST_ID_LEN, MAX_SINGLE_LINE_LEN
 
 ROOT = Path(__file__).resolve().parents[2]
+CHILD = Path(__file__).with_name("_history_rss_child.py")
 # The container admission facts have one owner: config_validation applies them
-# at load, and these tests assert the resulting boundary.
-CONTAINER_MIB = config_validation._HISTORY_CONTAINER_MIB
-# Round-29 S8 fresh-child max-chart probe: VmHWM 152 -> 241 MiB for one admitted
-# 250,000-row window (docs/QUALITY.md records the 2-slot ~384 MB bound).
-MAX_CHART_MIB = config_validation._HISTORY_MAX_CHART_MIB
+# at load, and these tests assert the resulting boundary at the shipped compose
+# default. The real bound is the process's cgroup limit; every admission case
+# injects the value so the host cannot decide it.
+CONTAINER_MIB = hostlimits.CONTAINER_MEMORY_FALLBACK_MIB
 MEMORY_MODELS = 48
 MEMORY_ROWS = 600
 # 48 x 600 all-benchmark records measured +34.9 MiB; the fixed ceiling leaves
 # ~1.4x for interpreter/allocator variation while still failing a 1.65x-class
 # loader regression.
 MEMORY_CEILING_MIB = 48
-# All-benchmark records carrying the bounded 512 B ``error`` text and a 255 B
-# ``request_id`` measured +157.0 MiB over 57,504 records (2,864 B/record). It is
-# the heaviest legal retained shape measured; the owner constant is used here.
+# S8-1 worst-shape fixture: the accepted 93 x 720 registry carrying the exact
+# bounded text (512-byte error, 256-byte request_id) through the production
+# writer, loaded in a fresh child.
+WORST_MODELS = 93
+WORST_ROWS = 720
+# S8-2 chart fixture: the live fold shape - 250,000 health rows at the shipped
+# 300 s cadence, one daily chunk per 288 rows.
+CHART_MODEL = "Probe::daily-chart"
+CHART_ROWS = 250_000
+CHART_STEP = 300
+CHART_DAY = 86_400.0
+
+DAY = 86_400.0
 
 
 def _mem_available_kib() -> int:
@@ -103,31 +130,29 @@ def _cap(metrics: dict, testing: dict) -> int:
     )
 
 
-def _accepted_models(budget_mb: int, cap: int, cache_mb: int) -> int:
+def _accepted_models(budget_mb: int, cap: int, cache_mb: int,
+                     container_mib: int) -> int:
     """Largest registry both the budget and the container bound admit."""
     by_budget = (budget_mb * config_validation._BYTES_PER_MB
                  // config_validation._history_budget_bytes(1, cap))
-    by_container = config_validation._history_worst_model_limit(cap, cache_mb)
+    by_container = config_validation._history_worst_model_limit(
+        cap, cache_mb, container_mib)
     return min(by_budget, by_container)
 
 
-# (recent_history, health interval, benchmark interval, health enabled, budget)
-_ADMISSION_CASES = [
-    ("2d", 300, 7200, True, 128),      # shipped example
-    ("2d", 300, 7200, True, 16),       # minimum budget
-    ("2d", 60, 60, False, 128),        # all-benchmark, fastest interval
-    ("1h", 300, 7200, True, 16),       # short window
-    ("7d", 14400, 7200, True, 128),    # long window, slow health
-]
+def _loadable_case(recent: str, health_interval: int, bench_interval: int,
+                   health_enabled: bool, budget_mb: int,
+                   container_mib: int) -> tuple[dict, int, int]:
+    """Build the same arithmetic case as a document the loader can accept.
 
-
-@pytest.mark.parametrize(
-    ("recent", "health_interval", "bench_interval", "health_enabled", "budget_mb"),
-    _ADMISSION_CASES,
-)
-def test_the_admission_boundary_is_the_lower_of_budget_and_container(
-        recent, health_interval, bench_interval, health_enabled, budget_mb):
-    """One model below the effective limit loads; one above is rejected."""
+    The history owner is only one of the full document's owners: a computed cap
+    above ``recent_history_max_records`` is refused before the history check,
+    and a registry above the stagger limit is refused by the benchmark cadence.
+    This raises the record ceiling to the computed cap and disables stagger, so
+    ``validate_documents`` exercises the budget and container owners at the
+    boundary instead of stopping at a third owner. The stagger-true path is
+    covered by ``test_the_shipped_document_...`` below.
+    """
     doc = _app_doc()
     doc["metrics"].update({
         "recent_history": recent,
@@ -136,16 +161,56 @@ def test_the_admission_boundary_is_the_lower_of_budget_and_container(
     doc["testing"]["health_check"].update(
         {"interval": health_interval, "enabled": health_enabled})
     doc["testing"]["benchmark"]["interval"] = bench_interval
+    doc["testing"]["benchmark"]["stagger"] = False
+    doc["metrics"]["recent_history_max_records"] = max(
+        2500, _cap(doc["metrics"], doc["testing"]))
     metrics, testing = doc["metrics"], doc["testing"]
     cap = _cap(metrics, testing)
-    cache_mb = doc["metrics"]["cold_cache_mb"]
+    fits = _accepted_models(
+        budget_mb, cap, metrics["cold_cache_mb"], container_mib)
+    return doc, cap, fits
+
+
+# (recent_history, health interval, benchmark interval, health enabled, budget,
+#  container MiB). Every case injects the container so the host cgroup cannot
+# change the boundary; the shipped compose default is 512 MiB.
+_ADMISSION_CASES = [
+    ("2d", 300, 7200, True, 128, CONTAINER_MIB),   # shipped example
+    ("2d", 300, 7200, True, 16, CONTAINER_MIB),    # minimum budget
+    ("2d", 60, 60, False, 128, CONTAINER_MIB),     # all-benchmark, fastest interval
+    ("1h", 300, 7200, True, 16, CONTAINER_MIB),    # short window
+    ("7d", 14400, 7200, True, 128, CONTAINER_MIB), # long window, slow health
+    ("2d", 300, 7200, True, 128, 1024),            # roomier container
+]
+
+
+@pytest.mark.parametrize(
+    ("recent", "health_interval", "bench_interval", "health_enabled", "budget_mb",
+     "container_mib"),
+    _ADMISSION_CASES,
+)
+def test_the_admission_boundary_is_the_lower_of_budget_and_container(
+        recent, health_interval, bench_interval, health_enabled, budget_mb,
+        container_mib):
+    """One model below the effective limit loads; one above is rejected.
+
+    Every accepted case runs the full ``validate_documents`` sequence
+    (log level, app config, models, audits, stagger, history budget), so a case
+    that the loader would refuse for a different owner cannot masquerade as a
+    history-boundary proof.
+    """
+    doc, cap, fits = _loadable_case(
+        recent, health_interval, bench_interval, health_enabled, budget_mb,
+        container_mib)
+    metrics = doc["metrics"]
     by_budget = (budget_mb * 2**20
                  // config_validation._history_budget_bytes(1, cap))
-    by_container = config_validation._history_worst_model_limit(cap, cache_mb)
-    fits = _accepted_models(budget_mb, cap, cache_mb)
+    by_container = config_validation._history_worst_model_limit(
+        cap, metrics["cold_cache_mb"], container_mib)
 
     assert fits >= 1
-    config_validation.validate_history_budget(doc, _models_doc(fits))
+    config_validation.validate_documents(
+        doc, _models_doc(fits), {}, container_mib=container_mib)
     # The boundary is exact: this model fits, one more does not. The binding
     # owner is either the operator budget or the container worst-shape bound.
     if by_budget <= by_container:
@@ -153,16 +218,20 @@ def test_the_admission_boundary_is_the_lower_of_budget_and_container(
         assert config_validation._history_budget_bytes(fits + 1, cap) > budget_mb * 2**20
         with pytest.raises(
                 ValueError, match=r"recent_history_memory_budget_mb") as excinfo:
-            config_validation.validate_history_budget(doc, _models_doc(fits + 1))
+            config_validation.validate_documents(
+                doc, _models_doc(fits + 1), {}, container_mib=container_mib)
     else:
         assert fits == by_container
         with pytest.raises(ValueError, match=r"container") as excinfo:
-            config_validation.validate_history_budget(doc, _models_doc(fits + 1))
+            config_validation.validate_documents(
+                doc, _models_doc(fits + 1), {}, container_mib=container_mib)
     message = str(excinfo.value)
     assert f"{fits + 1} models" in message
     assert f"{cap} records" in message
     if by_budget <= by_container:
         assert f"{config_validation._HISTORY_RECORD_BYTES} B/record" in message
+    else:
+        assert f"{container_mib} MB container" in message
     assert "MB" in message
 
 
@@ -177,11 +246,12 @@ def test_the_old_486_model_two_day_registry_is_rejected():
     doc["metrics"]["recent_history_memory_budget_mb"] = 128
     cap = _cap(doc["metrics"], doc["testing"])
     assert cap == 720
-    fits = _accepted_models(128, cap, doc["metrics"]["cold_cache_mb"])
+    fits = _accepted_models(128, cap, doc["metrics"]["cold_cache_mb"], CONTAINER_MIB)
     assert fits < 486, f"the fix still admits {fits} models"
 
     with pytest.raises(ValueError, match=r"recent_history_memory_budget_mb") as excinfo:
-        config_validation.validate_history_budget(doc, _models_doc(486))
+        config_validation.validate_history_budget(
+            doc, _models_doc(486), container_mib=CONTAINER_MIB)
     message = str(excinfo.value)
     # 486 models x 600 in-window records = 291,600 loaded (291,114 projected).
     assert "486 models" in message
@@ -204,69 +274,148 @@ def test_the_per_model_ceiling_uses_the_same_rss_owner():
     assert "383" not in message
 
 
-# ── the accepted maximum leaves the container's chart/cache margin ─────────
-
-
-@memory_test
-def test_the_accepted_maximum_leaves_the_documented_chart_margin(tmp_path):
-    """History estimate + baseline + cache + one max chart <= 512 MiB."""
-    doc = _app_doc()
-    budget_mb = doc["metrics"]["recent_history_memory_budget_mb"]
-    cap = _cap(doc["metrics"], doc["testing"])
-    cache_mib = doc["metrics"]["cold_cache_mb"]
-    fits = _accepted_models(budget_mb, cap, cache_mib)
-    estimate_mib = config_validation._history_budget_bytes(fits, cap) / 2**20
-    baseline_mib = _measure_import_baseline(tmp_path)
-
-    total = baseline_mib + estimate_mib + cache_mib + MAX_CHART_MIB
-    assert total <= CONTAINER_MIB, (
-        f"accepted {fits} models: baseline {baseline_mib:.1f} + history "
-        f"{estimate_mib:.1f} + cache {cache_mib} + chart {MAX_CHART_MIB} = "
-        f"{total:.1f} MiB over the {CONTAINER_MIB} MiB container"
-    )
-    # The estimate charges cap records; the runtime holds the in-window count
-    # (the finding measured 599/model at the 2-day window). Check the heaviest
-    # measured legal record shape too, so an under-conservative constant cannot
-    # pass by hiding behind the 1.2x cap buffer.
-    worst_mib = (
-        baseline_mib
-        + fits * cap * config_validation._HISTORY_WORST_RECORD_BYTES / 2**20
-        + cache_mib + MAX_CHART_MIB
-    )
-    assert worst_mib <= CONTAINER_MIB, (
-        f"accepted {fits} models at {config_validation._HISTORY_WORST_RECORD_BYTES} B/record: "
-        f"{worst_mib:.1f} MiB over the {CONTAINER_MIB} MiB container"
-    )
-
-
 def test_the_container_bound_reserves_the_configured_cold_cache():
     """A larger cache lowers the worst-shape limit and admission applies it."""
     doc = _app_doc()
     metrics, testing = doc["metrics"], doc["testing"]
     cap = _cap(metrics, testing)
     base_limit = config_validation._history_worst_model_limit(
-        cap, metrics["cold_cache_mb"])
+        cap, metrics["cold_cache_mb"], CONTAINER_MIB)
     bigger_cache = metrics["cold_cache_mb"] + 100
-    assert config_validation._history_worst_model_limit(cap, bigger_cache) < base_limit
+    assert config_validation._history_worst_model_limit(
+        cap, bigger_cache, CONTAINER_MIB) < base_limit
 
     doc["metrics"]["cold_cache_mb"] = bigger_cache
     with pytest.raises(ValueError, match=r"lower cold_cache_mb"):
-        config_validation.validate_history_budget(doc, _models_doc(base_limit))
+        config_validation.validate_history_budget(
+            doc, _models_doc(base_limit), container_mib=CONTAINER_MIB)
 
 
 def test_the_container_bound_matches_the_compose_memory_limit():
-    """The validator's bound is the deployed compose limit, not a drifting copy."""
+    """The cgroup fallback is the deployed compose limit, not a drifting copy."""
     import yaml
+    from _workflow_contracts import compose_paths
 
-    expected = f"{config_validation._HISTORY_CONTAINER_MIB}M"
-    for name in ("compose.modelwatcher.yaml", "compose.modelwatcher.build.yaml"):
-        document = yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))
+    fallback = hostlimits.CONTAINER_MEMORY_FALLBACK_MIB
+    compose_files = compose_paths(ROOT)
+    assert len(compose_files) >= 2, compose_files
+    for path in compose_files:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
         memory = (document["services"]["modelwatcher"]["deploy"]["resources"]
                   ["limits"]["memory"])
-        assert memory == expected, (
-            f"{name} limits memory to {memory}, but the history validator "
-            f"reserves {expected}"
+        assert memory == f"{fallback}M", (
+            f"{path.name} limits memory to {memory}, but the history validator "
+            f"falls back to {fallback} MiB"
         )
+
+
+def test_the_cgroup_probe_is_the_history_bound_on_this_host():
+    """The default path reads the process's real limit, not the fallback."""
+    expected = hostlimits.container_memory_mib()
+    cap = 720
+    assert (config_validation._history_worst_model_limit(cap, 64)
+            == config_validation._history_worst_model_limit(cap, 64, expected))
+
+
+def test_the_container_bound_is_the_real_cgroup_limit():
+    """512 MiB admits 91/rejects 92; at 1024 MiB the container bound is 345.
+
+    The container owner and the operator budget are separate: at 1024 MiB the
+    container would admit 345 models, but the shipped 128 MB budget rejects 122
+    first. The test pins both facts so neither bound is mistaken for the other.
+    """
+    doc = _app_doc()
+    doc["testing"]["benchmark"]["stagger"] = False
+    metrics, testing = doc["metrics"], doc["testing"]
+    cap = _cap(metrics, testing)
+    cache_mb = metrics["cold_cache_mb"]
+    assert cap == 720
+
+    assert config_validation._history_worst_model_limit(cap, cache_mb, 512) == 91
+    config_validation.validate_history_budget(
+        doc, _models_doc(91), container_mib=512)
+    with pytest.raises(ValueError, match=r"512 MB container") as excinfo:
+        config_validation.validate_history_budget(
+            doc, _models_doc(92), container_mib=512)
+    message = str(excinfo.value)
+    assert "container-derived limit is 91 models" in message
+    assert f"{config_validation._HISTORY_WORST_RECORD_BYTES} B/record" in message
+
+    assert config_validation._history_worst_model_limit(cap, cache_mb, 1024) == 345
+    # The budget binds first at 1024 MiB: 121 is the budget limit and 122 is
+    # its refusal, even though the container alone would hold 345.
+    config_validation.validate_history_budget(
+        doc, _models_doc(121), container_mib=1024)
+    with pytest.raises(ValueError, match=r"recent_history_memory_budget_mb"):
+        config_validation.validate_history_budget(
+            doc, _models_doc(122), container_mib=1024)
+    # Lift the budget and the container owner is exercised at its own limit.
+    roomy = copy.deepcopy(doc)
+    roomy["metrics"]["recent_history_memory_budget_mb"] = 400
+    config_validation.validate_history_budget(
+        roomy, _models_doc(345), container_mib=1024)
+    with pytest.raises(ValueError, match=r"1024 MB container"):
+        config_validation.validate_history_budget(
+            roomy, _models_doc(346), container_mib=1024)
+
+
+def test_the_shipped_document_admits_48_and_stagger_off_reaches_91():
+    """S1-1: stagger is the effective owner at the shipped interval."""
+    doc = _app_doc()
+    bench = doc["testing"]["benchmark"]
+    assert bench["stagger"] is True
+    assert bench["interval"] == 7200
+    shipped_limit = bench["interval"] // config_validation.STAGGER_SECONDS_PER_MODEL
+    assert shipped_limit == 48
+
+    config_validation.validate_documents(
+        doc, _models_doc(shipped_limit), {}, container_mib=CONTAINER_MIB)
+    with pytest.raises(ValueError, match=r"stagger") as excinfo:
+        config_validation.validate_documents(
+            doc, _models_doc(shipped_limit + 1), {}, container_mib=CONTAINER_MIB)
+    assert f"need >= {(shipped_limit + 1) * config_validation.STAGGER_SECONDS_PER_MODEL}s" in str(
+        excinfo.value)
+
+    stagger_off = copy.deepcopy(doc)
+    stagger_off["testing"]["benchmark"]["stagger"] = False
+    config_validation.validate_documents(
+        stagger_off, _models_doc(91), {}, container_mib=512)
+    with pytest.raises(ValueError, match=r"512 MB container"):
+        config_validation.validate_documents(
+            stagger_off, _models_doc(92), {}, container_mib=512)
+    config_validation.validate_documents(
+        stagger_off, _models_doc(92), {}, container_mib=1024)
+
+    # With stagger enabled, 93 needs a longer benchmark interval; the cap then
+    # falls, so the container admits it again. The exact minimum is derived
+    # from the owner functions, not copied: 15,027 s -> cap 704 -> 93 models.
+    cache_mb = doc["metrics"]["cold_cache_mb"]
+    avail = ((CONTAINER_MIB - config_validation._HISTORY_BASELINE_MIB
+              - config_validation._HISTORY_MAX_CHART_MIB - cache_mb)
+             * config_validation._BYTES_PER_MB)
+
+    def _admits_93(interval: int) -> bool:
+        testing = copy.deepcopy(doc["testing"])
+        testing["benchmark"]["interval"] = interval
+        cap_at = _cap(doc["metrics"], testing)
+        return (93 * cap_at * config_validation._HISTORY_WORST_RECORD_BYTES
+                <= avail)
+
+    interval = next(
+        value for value in range(
+            93 * config_validation.STAGGER_SECONDS_PER_MODEL, 40_000)
+        if _admits_93(value)
+    )
+    assert interval == 15_027
+    assert not _admits_93(interval - 1)
+    longer = copy.deepcopy(doc)
+    longer["testing"]["benchmark"]["interval"] = interval
+    assert _cap(longer["metrics"], longer["testing"]) == 704
+    config_validation.validate_documents(
+        longer, _models_doc(93), {}, container_mib=512)
+    with pytest.raises(ValueError, match=r"512 MB container"):
+        config_validation.validate_documents(
+            longer, _models_doc(94), {}, container_mib=512)
 
 
 def _measure_import_baseline(tmp_path: Path) -> float:
@@ -275,6 +424,138 @@ def _measure_import_baseline(tmp_path: Path) -> float:
 
 
 # ── fresh-child measured RSS regression ────────────────────────────────────
+
+
+def _worst_record(index: int, model: int, rows: int, now: float) -> dict:
+    """The heaviest legal record: all-benchmark metrics and the byte-bounded text.
+
+    ``"😀"`` is four UTF-8 bytes, so 512 characters would be 2,048 bytes on the
+    pre-fix character budget; the production normalizer must clip it to the
+    512-byte/256-byte contract before storage.
+    """
+    record = _record(index, model, rows, now, all_benchmark=True)
+    record["error"] = "\U0001f600" * 512
+    record["request_id"] = "\U0001f600" * 255
+    return record
+
+
+@pytest.fixture(scope="module")
+def measured_worst_shape(tmp_path_factory):
+    """93 x 720 worst-shape load in three fresh children; return the median.
+
+    Three identical children give the deterministic deep-size and anonymous
+    peak, plus the largest VmHWM for the container assertion. Deep size is
+    identical across runs; the anonymous high-water mark moves by ~0.2%, so the
+    median is representative and the largest VmHWM is the conservative bound.
+    """
+    path = tmp_path_factory.mktemp("worst-history") / "worst.db"
+    stored = _seed(path, WORST_MODELS, WORST_ROWS, all_benchmark=True, worst=True)
+    runs = [_run_child("load", path) for _ in range(3)]
+    runs.sort(key=lambda item: item["peak_mib"] - item["before_mib"])
+    result = dict(runs[len(runs) // 2])
+    result["max_peak_mib"] = max(item["peak_mib"] for item in runs)
+    result["run_deltas_mib"] = [
+        round(item["peak_mib"] - item["before_mib"], 2) for item in runs]
+    result["stored_error_bytes"] = stored["error_bytes"]
+    result["stored_request_id_bytes"] = stored["request_id_bytes"]
+    return result
+
+
+@pytest.fixture(scope="module")
+def measured_chart(tmp_path_factory):
+    """One 250,000-row live-shape chart in a fresh child."""
+    path = tmp_path_factory.mktemp("chart") / "chart.db"
+    _seed_daily_chunks(path, CHART_MODEL, CHART_ROWS)
+    return _run_child("chart", path, CHART_MODEL)
+
+
+@memory_test
+def test_the_worst_legal_text_shape_is_byte_bounded(measured_worst_shape):
+    """Stored and loaded text obey the byte budget; the load fits the container.
+
+    The per-record owner is checked on two deterministic measurements: the
+    CPython deep size of the loaded map and the anonymous-RSS high-water mark
+    sampled during the load. VmHWM also counts reclaimable file-backed pages
+    and moved by up to ~1 MiB between identical children, so its largest run
+    bounds the real container check instead of the per-record charge.
+    """
+    result = measured_worst_shape
+    assert result["stored_error_bytes"] <= MAX_SINGLE_LINE_LEN
+    assert result["stored_request_id_bytes"] <= MAX_REQUEST_ID_LEN
+    assert result["loaded"] >= int(WORST_MODELS * (WORST_ROWS - 1) * 0.99)
+    assert result["max_peak_mib"] <= CONTAINER_MIB, (
+        f"{result['loaded']} records at the worst legal text shape peaked at "
+        f"{result['max_peak_mib']:.1f} MiB, over the {CONTAINER_MIB} MiB container"
+    )
+    # Two deterministic shape guards: the CPython deep size of the retained map
+    # catches a heavier retained field, and the anonymous-RSS high-water mark
+    # catches allocator growth, without the file-backed VmHWM noise that moved
+    # by ~1 MiB between identical children. The peer median is reported for the
+    # record; the full VmHWM belongs the container assertion above.
+    assert result["deep_bytes_per_record"] <= config_validation._HISTORY_WORST_RECORD_BYTES, (
+        f"{result['deep_bytes_per_record']:.0f} B/record deep exceeds the owner "
+        f"{config_validation._HISTORY_WORST_RECORD_BYTES}"
+    )
+    assert (result["anon_peak_bytes_per_record"]
+            <= config_validation._HISTORY_WORST_RECORD_BYTES), (
+        f"{result['anon_peak_bytes_per_record']:.0f} B/record anonymous peak "
+        f"(VmHWM deltas {result['run_deltas_mib']} MiB) exceeds the owner "
+        f"{config_validation._HISTORY_WORST_RECORD_BYTES}"
+    )
+
+
+@memory_test
+def test_the_250k_chart_is_within_its_measured_owner(measured_chart):
+    """One admitted 250,000-row window's VmHWM delta <= the chart owner."""
+    result = measured_chart
+    assert result["chart_buckets"] > 0
+    assert result["chart_delta_mib"] <= config_validation._HISTORY_MAX_CHART_MIB, (
+        f"the 250k-row chart added {result['chart_delta_mib']:.1f} MiB, over the "
+        f"{config_validation._HISTORY_MAX_CHART_MIB} MiB owner"
+    )
+
+
+@memory_test
+def test_the_accepted_maximum_leaves_the_documented_chart_margin(
+        tmp_path, measured_worst_shape, measured_chart):
+    """History estimate + baseline + cache + one max chart <= 512 MiB.
+
+    The measured record and chart terms from the fresh-child fixtures replace
+    the owner constants on both sides: the arithmetic consumes evidence, while
+    the constants stay guarded by the two measurement tests above.
+    """
+    doc = _app_doc()
+    budget_mb = doc["metrics"]["recent_history_memory_budget_mb"]
+    cap = _cap(doc["metrics"], doc["testing"])
+    cache_mib = doc["metrics"]["cold_cache_mb"]
+    fits = _accepted_models(budget_mb, cap, cache_mib, CONTAINER_MIB)
+    baseline_mib = _measure_import_baseline(tmp_path)
+    measured_record = ((measured_worst_shape["peak_mib"]
+                        - measured_worst_shape["before_mib"]) * 2**20
+                       / measured_worst_shape["loaded"])
+    measured_chart_mib = measured_chart["chart_delta_mib"]
+
+    estimate_mib = measured_record * fits * cap / 2**20
+    total = baseline_mib + estimate_mib + cache_mib + measured_chart_mib
+    assert total <= CONTAINER_MIB, (
+        f"accepted {fits} models at the measured {measured_record:.0f} B/record "
+        f"and {measured_chart_mib:.1f} MiB chart: baseline {baseline_mib:.1f} + "
+        f"history {estimate_mib:.1f} + cache {cache_mib} + chart "
+        f"{measured_chart_mib:.1f} = {total:.1f} MiB over the {CONTAINER_MIB} MiB "
+        "container"
+    )
+    # The owner's own worst-case arithmetic must also fit. Its record and chart
+    # terms are each >= the measurement above, so a constant mutated below the
+    # measured shape fails here too.
+    worst_mib = (
+        baseline_mib
+        + fits * cap * config_validation._HISTORY_WORST_RECORD_BYTES / 2**20
+        + cache_mib + config_validation._HISTORY_MAX_CHART_MIB
+    )
+    assert worst_mib <= CONTAINER_MIB, (
+        f"accepted {fits} models at {config_validation._HISTORY_WORST_RECORD_BYTES} B/record: "
+        f"{worst_mib:.1f} MiB over the {CONTAINER_MIB} MiB container"
+    )
 
 
 @memory_test
@@ -308,29 +589,15 @@ def test_a_small_benchmark_shape_loads_within_the_rss_estimate(tmp_path):
 # ── fresh-child harness ─────────────────────────────────────────────────────
 
 
-def _rss_mib() -> float:
-    with open("/proc/self/status", encoding="ascii") as status:
-        for line in status:
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1]) / 1024
-    raise RuntimeError("VmRSS is unavailable")
-
-
-def _peak_mib() -> float:
-    with open("/proc/self/status", encoding="ascii") as status:
-        for line in status:
-            if line.startswith("VmHWM:"):
-                return int(line.split()[1]) / 1024
-    raise RuntimeError("VmHWM is unavailable")
-
-
-def _run_child(mode: str, path: Path) -> dict:
+def _run_child(mode: str, path: Path, model: str | None = None) -> dict:
     env = dict(os.environ)
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing}" if existing else str(ROOT)
+    args = [sys.executable, str(CHILD), mode, str(path)]
+    if model is not None:
+        args.append(model)
     result = subprocess.run(
-        [sys.executable, str(Path(__file__)), mode, str(path)],
-        capture_output=True, text=True, env=env, timeout=300,
+        args, capture_output=True, text=True, env=env, timeout=300,
     )
     assert result.returncode == 0, (
         f"history child {mode} failed:\n{result.stdout}\n{result.stderr}")
@@ -341,7 +608,7 @@ def _run_child(mode: str, path: Path) -> dict:
 
 
 def _record(index: int, model: int, rows: int, now: float,
-            all_benchmark: bool) -> dict:
+            all_benchmark: bool, worst: bool = False) -> dict:
     step = int(2 * 86_400 / rows)
     ts = now - (rows - index) * step
     health = not all_benchmark and index % 25 != 0
@@ -362,10 +629,14 @@ def _record(index: int, model: int, rows: int, now: float,
             "stall_count": 0, "consistency_score": 81.2,
             "speed_score": 77.3, "effective_itl_tail_ratio": 1.02,
         })
+    if worst:
+        record["error"] = "\U0001f600" * 512
+        record["request_id"] = "\U0001f600" * 255
     return record
 
 
-def _seed(path: Path, models: int, rows: int, *, all_benchmark: bool) -> None:
+def _seed(path: Path, models: int, rows: int, *, all_benchmark: bool,
+          worst: bool = False) -> dict:
     from backend import db
 
     config.reload_config()
@@ -377,37 +648,68 @@ def _seed(path: Path, models: int, rows: int, *, all_benchmark: bool) -> None:
             for model in range(models):
                 key = f"Prov{model // 20:03d}::model-{model:04d}"
                 for index in range(rows):
-                    db.insert_result(
-                        key, _record(index, model, rows, now, all_benchmark))
+                    record = _record(index, model, rows, now, all_benchmark,
+                                     worst=worst)
+                    # The production write path, not a bare insert: the text
+                    # budget under test is applied by normalize_result.
+                    db.insert_result(key, db._normalized_record(record))
         db.commit()
+        with db._ReadConn() as conn:
+            stored = conn.execute(
+                "SELECT MAX(length(CAST(error AS BLOB))), "
+                "MAX(length(CAST(request_id AS BLOB))) FROM test_results"
+            ).fetchone()
+        return {"error_bytes": stored[0] or 0,
+                "request_id_bytes": stored[1] or 0}
     finally:
         db.close()
 
 
-def _child_main(argv: list[str]) -> int:
-    from backend import db
+def _seed_daily_chunks(path: Path, model: str, rows: int) -> None:
+    """Seed the live fold shape: one daily chunk per 288 health rows."""
+    from backend import cold_db, coldstore, db
 
-    mode, path = argv[1], Path(argv[2])
     config.reload_config()
+    db.close()
     db.init(path)
+    now = float(int(time.time() // CHART_STEP) * CHART_STEP)
+    start = float(int((now - rows * CHART_STEP) // CHART_DAY) * CHART_DAY)
+    chunk_rows = int(CHART_DAY // CHART_STEP)
     try:
-        before = _rss_mib()
-        loaded = 0
-        if mode == "load":
-            loaded = sum(len(value) for value in db.load_all_recent_history().values())
-        elif mode != "baseline":
-            raise SystemExit(f"unknown mode {mode!r}")
-        measurement = {
-            "before_mib": before,
-            "after_mib": _rss_mib(),
-            "peak_mib": _peak_mib(),
-            "loaded": loaded,
-        }
-        print(f"HISTORY_RSS {json.dumps(measurement)}", flush=True)
+        with db._ReadConn() as conn:
+            columns = cold_db.cold_columns(conn)
+        for first in range(0, rows, chunk_rows):
+            count = min(chunk_rows, rows - first)
+            period_start = float(int((start + first * CHART_STEP)
+                                     // CHART_DAY) * CHART_DAY)
+            batch = []
+            for offset in range(count):
+                ts = start + (first + offset) * CHART_STEP
+                batch.append({
+                    "id": first + offset + 1,
+                    "ts_epoch": float(ts),
+                    "timestamp": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+                    "model_key": model, "provider": "P",
+                    "test_type": "health",
+                    "available": 1, "success": 1, "degraded": 0,
+                    "ttft_ms": 100.0 + (ts % 37),
+                    "tps": 40.0 + (ts % 11),
+                    "request_id": f"r{ts:.0f}",
+                })
+            chunk = coldstore.encode_rows(
+                batch, model, "health", columns=columns, codec="zlib", level=1)
+            chunk["period_start"] = period_start
+            chunk["period_seconds"] = int(CHART_DAY)
+            with db._write_lock:
+                db._write_conn.execute(
+                    coldstore._INSERT_SQL, coldstore._insert_params(chunk))
+                db._write_conn.commit()
+        with db._write_lock:
+            db.upsert_model_state(model, {
+                "status": "online", "first_ts_epoch": start,
+                "total_tests": rows, "total_success": rows, "write_seq": rows,
+            })
+            db._write_conn.commit()
     finally:
         db.close()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(_child_main(sys.argv))

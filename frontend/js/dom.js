@@ -1116,19 +1116,29 @@ export function updateFleetSummary() {
   if (archived > 0) parts.push(`<span class="text-text-faint">${archived} ${archivedWord}</span>`);
   const base = _countAriaLabel(counts);
   const suffix = archived > 0 ? `${archived} ${archivedWord}` : '';
-  // With a registry but no results, the truth is "N models · no results yet".
-  // "No models configured" belongs only to the genuinely empty registry, and
-  // the filter's empty state prints the same sentence from the same owner. The
-  // visible sentence and the accessible name are then the same claim.
-  const summary = [base, suffix].filter(Boolean).join(', ')
-    || (models.length ? REGISTRY_COPY.noResults(models.length) : REGISTRY_COPY.none);
+  // With a live registry but no results, the truth is "N models · no results
+  // yet" plus the archived total. Building only `[base, suffix]` dropped the
+  // registry sentence whenever an archived suffix existed (the shipped state
+  // read just "59 archived" for 10 live, never-tested models). "No models
+  // configured" belongs only to the genuinely empty registry, and the filter's
+  // empty state prints the same sentence from the same owner. The live count
+  // excludes archived entries: they are a separate retained set, not untested
+  // live models, and an all-archived registry still says only its archive
+  // total.
+  const live = models.length - archived;
+  const noResults = !base && live > 0;
+  const summary = noResults
+    ? [REGISTRY_COPY.noResults(live), suffix].filter(Boolean).join(', ')
+    : [base, suffix].filter(Boolean).join(', ') || REGISTRY_COPY.none;
   // Every count is one nowrap group with its own separator, so the narrow
   // header can wrap at group boundaries instead of overflowing the viewport by
   // the width of the last segment (337.6 px of text in a 320 px page). The
   // separator belongs to the group before it, which keeps it from becoming an
   // orphan flex item on a line of its own. The aria-label below still names
-  // every count, including a segment that wrapped.
-  setHTML(el, parts.length
+  // every count, including a segment that wrapped. The no-results sentence is
+  // one claim, so it renders as one string: visible text and accessible name
+  // are then identical.
+  setHTML(el, parts.length && !noResults
     ? parts.map((part, i) => `<span class="fleet-count">${part}${i < parts.length - 1
       ? '<span class="text-text-faint" aria-hidden="true">\u00b7</span>' : ''}</span>`).join('')
     : `<span class="text-text-faint">${esc(summary)}</span>`);

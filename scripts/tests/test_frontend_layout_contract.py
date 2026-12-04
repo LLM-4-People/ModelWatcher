@@ -480,6 +480,111 @@ def test_history_focus_rings_use_the_micro_radius():
     assert _design_rounded()["micro"] == 4.0
 
 
+def test_history_accordion_summary_tracks_can_shrink_and_reflow():
+    """S5-1: `1.2fr …` tracks keep an auto minimum and grew the 200 % modal.
+
+    The body must never scroll horizontally because five summary values cannot
+    fit; each track starts at zero, each value clips in its own track, and the
+    compact container steps reflow the values over three lines instead of
+    shrinking them or falling to a five-line column.
+    """
+    history = _read("modal-history.js")
+    assert "minmax(0, ${w}fr)" in history, "a summary track can keep an auto minimum"
+    assert "--acc-cols:" in history, "the summary grid weights left the generated template"
+    assert "acc-summary-bench" in history
+
+    css = _strip_css_comments(_index())
+    summary = _rule(css, ".acc-summary {")
+    for declaration in (
+        "grid-template-columns: var(--acc-cols)",
+        "column-gap",
+        "row-gap",
+        "min-width: 0",
+    ):
+        assert declaration in summary, f".acc-summary is missing `{declaration}`: {summary}"
+    value = _rule(css, ".acc-summary > span {")
+    for declaration in (
+        "min-width: 0",
+        "overflow: hidden",
+        "text-overflow: ellipsis",
+        "white-space: nowrap",
+    ):
+        assert declaration in value, f"a summary value can spill: {declaration}"
+
+    two_up = brace_body(css, css.index("{", css.index("@container (max-width: 14rem)")))
+    assert "repeat(2, minmax(0, 1fr))" in two_up
+    assert ".acc-summary-bench > span:nth-child(3)" in two_up, (
+        "the TPS value cannot take a full compact row")
+    assert "@container (max-width: 8rem)" not in css, (
+        "the five-line one-column step is back")
+    narrow = brace_body(css, css.index("{", css.index("@container (max-width: 6.5rem)")))
+    assert "column-gap: 0" in narrow
+    assert "padding-inline: .25rem" in narrow, (
+        "the narrow row keeps 1rem padding instead of giving the tracks their width")
+    assert ".acc-item > :first-child > svg" in narrow
+    assert "width: .5rem" in narrow and "height: .5rem" in narrow, (
+        "the chevron still reserves .75rem at the narrowest content width")
+
+
+def test_history_state_glyphs_use_text_tokens_and_the_active_descendant():
+    """S5-3: opacity dimmed the active arrow to look inactive (1.75:1).
+
+    The active selector must be a descendant of the `<th aria-sort>` (the span
+    lives inside the sort button), and every state glyph uses a text token at
+    full opacity in both themes.
+    """
+    css = _strip_css_comments(_index())
+    assert '[aria-sort="ascending"] .sort-ind' in css
+    assert '[aria-sort="descending"] .sort-ind' in css
+    assert "[aria-sort] > .sort-ind" not in css, (
+        "the direct-child rule cannot match a span inside the sort button")
+    for selector, token in (
+        (".sort-ind {", "color: var(--color-text-muted)"),
+        ('[aria-sort="descending"] .sort-ind {', "color: var(--color-text-secondary)"),
+        (".hist-day .day-chevron {", "color: var(--color-text-muted)"),
+        (".day-sep-acc .day-chevron {", "color: var(--color-text-muted)"),
+    ):
+        rule = _rule(css, selector)
+        assert token in rule, f"{selector} does not use {token}: {rule}"
+        assert "opacity" not in rule, f"{selector} still fades its text with opacity: {rule}"
+
+
+def test_short_page_footer_frames_the_viewport():
+    """S5-2: sticky only moves a footer; a short page left up to 395.8 px below it."""
+    html = _index()
+    css = _strip_css_comments(html)
+    body = _rule(css, "body {")
+    assert "display: flex" in body
+    assert "flex-direction: column" in body
+    assert "min-height: 100dvh" in body
+    assert "min-height: 100vh" in body, "the dvh frame needs its viewport fallback"
+    assert 'class="text-text-primary min-h-screen"' not in html, (
+        "the 100vh utility still owns the body minimum")
+    main = _rule(css, "main.content-shell {")
+    assert "flex: 1 0 auto" in main, "main does not absorb the free space"
+    assert "margin-top: auto" in _rule(css, "footer.float-bar {")
+
+
+def test_compact_header_keeps_the_wordmark_root_relative_and_wraps_icons():
+    """S5-5: a fixed 16 px h1 sat under 24 px metadata at a 32 px root."""
+    html = _index()
+    css = _strip_css_comments(html)
+    block = _compact_block(css, ".float-bar h1 {")
+    h1 = _rule(block, ".float-bar h1 {")
+    assert "font-size: 1rem" in h1, "the compact wordmark is not root-relative: " + h1
+    assert "16px" not in h1, "the compact wordmark is still pinned to 16 px: " + h1
+    assert "flex-wrap: wrap" in _rule(block, ".header-main {"), (
+        "the icon cluster cannot move below the wordmark")
+    title_group = _rule(css, ".header-main > div:first-child {")
+    assert "flex: 1 1 9rem" in title_group, (
+        "the title group has no root-relative line to trigger the icon wrap: " + title_group)
+    assert 'class="header-schedule-group"' in html, "the meta separator is still a lone flex item"
+    assert "#schedule-info:not(:empty) + .header-meta-sep" in html, (
+        "the empty-schedule rule lost its sibling")
+    group = _rule(css, ".header-schedule-group {")
+    assert "display: inline-flex" in group and "align-items: center" in group
+
+
 # ── One status vocabulary ───────────────────────────────────────────────────
 
 

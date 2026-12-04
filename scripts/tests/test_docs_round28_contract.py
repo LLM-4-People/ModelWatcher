@@ -496,13 +496,21 @@ def test_hot_reload_to_an_empty_ws_allowlist_logs_the_shared_warning(
 
 
 def test_release_and_lock_step_lists_are_pinned_and_documented():
-    """Seven ordered steps each; extra/reorder/substitution/folding are rejected."""
+    """Each pinned step list has its documented count; extra/reorder/substitution/folding are rejected."""
     import _workflow_invocations as wi
     import yaml
 
-    assert len(wi.REQUIRED_LOCK_STEP_PINS) == len(wi.REQUIRED_RELEASE_STEP_PINS) == 7
+    words = {
+        1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
+        7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
+    }
+    lock_steps = len(wi.REQUIRED_LOCK_STEP_PINS)
+    release_steps = len(wi.REQUIRED_RELEASE_STEP_PINS)
     docs = _plain(DEVELOPMENT) + " " + _plain(QUALITY_DOC)
-    assert "seven steps each" in docs
+    assert (
+        f"{words[lock_steps]} lock steps and {words[release_steps]} release steps"
+        in docs
+    ), "the documented step counts no longer match the pinned lists"
     for phrase in (
         "inserted", "rewritten", "reordered", "missing step",
         "SHA substitution", "comment-line-backslash", "folded one-line guard",
@@ -561,6 +569,33 @@ def _collected_tests(paths: list[str]) -> int:
     return int(match.group(1))
 
 
+def _count_claim_errors(text: str, workflow: int, updater_preflight: int,
+                        installer: int) -> list[str]:
+    """Every occurrence of a repeated suite-count claim must equal its owner.
+
+    Presence-only checks let one stale duplicate survive while the correct
+    sibling satisfies the substring. Extracting every match and comparing the
+    set makes a duplicate (or a mixed old/new pair) fail.
+    """
+    errors = []
+    for label, pattern, expected in (
+        ("workflow/release", r"(\d+) workflow/release|workflow/release set is (\d+)",
+         workflow),
+        ("updater/preflight deploy",
+         r"(\d+) updater/preflight deploy tests", updater_preflight),
+        ("installer", r"(\d+) installer tests", installer),
+    ):
+        found = {
+            int(value)
+            for match in re.finditer(pattern, text)
+            for value in match.groups()
+            if value
+        }
+        if found != {expected}:
+            errors.append(f"{label} counts {sorted(found)} != {expected}")
+    return errors
+
+
 def test_documented_workflow_and_deploy_counts_are_the_collected_counts():
     """The prose counts are collected from the suites, not hand-copied."""
     workflow = _collected_tests([
@@ -578,11 +613,34 @@ def test_documented_workflow_and_deploy_counts_are_the_collected_counts():
     quality = _plain(QUALITY_DOC)
     development = _plain(DEVELOPMENT)
     for text in (quality, development):
-        assert f"{workflow} workflow/release" in text or \
-            f"workflow/release set is {workflow}" in text
+        assert _count_claim_errors(
+            text, workflow, updater_preflight, installer) == [], (
+            _count_claim_errors(text, workflow, updater_preflight, installer))
         # Name both deploy populations: the gate's old "deploy tests" label
         # reproduced only the updater/preflight subset, so a stale 144 looked
         # complete while the installer's suite was counted separately.
-        assert f"{updater_preflight} updater/preflight deploy tests" in text
-        assert f"{installer} installer tests" in text
-        assert f"{updater_preflight} deploy tests" not in text
+        assert "deploy tests" not in text.replace(
+            "updater/preflight deploy tests", "")
+    # A single stale duplicate fails even though a correct occurrence remains.
+    mutants = {
+        "workflow": (
+            quality,
+            quality.replace(
+                f"workflow/release set is {workflow}",
+                f"workflow/release set is {workflow - 1}", 1)),
+        "updater": (
+            quality,
+            quality.replace(
+                f"{updater_preflight} updater/preflight deploy tests",
+                f"{updater_preflight - 1} updater/preflight deploy tests", 1)),
+        "installer": (
+            development,
+            development.replace(
+                f"{installer} installer tests",
+                f"{installer - 1} installer tests", 1)),
+    }
+    for name, (source, mutant) in mutants.items():
+        assert mutant != source, f"the {name} mutant changed nothing"
+        assert _count_claim_errors(
+            mutant, workflow, updater_preflight, installer), (
+            f"the {name} stale duplicate stayed green")

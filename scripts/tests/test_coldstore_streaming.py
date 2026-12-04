@@ -133,6 +133,16 @@ def test_whole_window_fill_streams_one_chunk_and_bypasses_the_cache(
             "a whole-window read pulled a full decoded list from the cache")
 
     monkeypatch.setattr(coldstore, "decode_cached", forbidden)
+    # The list-materialising decoder must never be used, and neither may the
+    # iterator be drained by list(): only the row-by-row streaming path passes.
+    monkeypatch.setattr(coldstore, "decode_chunk", forbidden)
+    real_chunk_iter = cold_db._iter_decoded_chunk
+
+    def tracked_chunk(conn, chunk, columns):
+        return h.StreamOnlyIterator(
+            real_chunk_iter(conn, chunk, columns))
+
+    monkeypatch.setattr(cold_db, "_iter_decoded_chunk", tracked_chunk)
 
     with db._ReadConn() as conn, cold_db._cold_rows(
             conn, model_key=KEY, since=start, until=start + 2 * DAY,

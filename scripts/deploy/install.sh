@@ -914,11 +914,11 @@ if [ "$MW_FIRST_RUN" = "1" ]; then
     mapfile -t env_rows < <(updater_env_assignments; updater_marker_assignments)
     if ! env PATH="$MW_CRON_PATH" "${env_rows[@]}" \
         "$MW_UPDATE_SCRIPT" 2>&1 | tee -a "$MW_LOG"; then
-      die "first update failed; the cron entry stays installed and will retry (an image target that failed is backed off before the service is touched again; set MW_FORCE=1 to retry now; log: $MW_LOG)"
+      die "first update failed; the cron entry stays installed and will retry (a failed target is backed off before the service is touched again; set MW_FORCE=1 to retry now; log: $MW_LOG)"
     fi
   elif ! systemctl start "$MW_UNIT.service"; then
     journalctl -u "$MW_UNIT.service" -n 60 --no-pager || true
-    die "first update failed; the timer stays enabled and will retry (an image target that failed is backed off before the service is touched again; set MW_FORCE=1 to retry now)"
+    die "first update failed; the timer stays enabled and will retry (a failed target is backed off before the service is touched again; set MW_FORCE=1 to retry now)"
   else
     systemctl --no-pager --lines=20 status "$MW_UNIT.service" || true
   fi

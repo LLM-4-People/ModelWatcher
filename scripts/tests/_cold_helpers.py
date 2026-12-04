@@ -22,6 +22,30 @@ from backend.state import c, model_cache
 DAY = 86_400.0
 
 
+class StreamOnlyIterator:
+    """Iterator wrapper that refuses a ``list()`` materialisation.
+
+    A streaming loop only calls ``__next__``; ``list(obj)`` first asks for
+    ``__length_hint__``. Wrapping a decoder in this class makes a regression
+    that drains a chunk into a list fail loudly, instead of passing a
+    structural spy that still observes one chunk at a time because ``list``
+    consumes the generator before the next chunk starts.
+    """
+
+    def __init__(self, iterator):
+        self._iterator = iter(iterator)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._iterator)
+
+    def __length_hint__(self):
+        raise AssertionError(
+            "a streaming cold read materialised its chunk with list()")
+
+
 def stamp(ts: float) -> str:
     """ISO text for an instant (the writer's formatter)."""
     return st.utc_now_iso(datetime.fromtimestamp(ts, UTC))

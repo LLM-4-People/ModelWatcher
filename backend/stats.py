@@ -838,6 +838,10 @@ def refresh_entry_analysis(entry: dict) -> None:
     trends = entry_trends(entry)
     if trends is not None:
         entry["trends"] = trends
+    # Publish the two assignments together: a commit point on the write
+    # executor must never pair the old score with the new trend map.
+    from backend.db import _publish_state_projection
+    _publish_state_projection(entry)
 
 
 # ── Bucketed history aggregation ───────────────────────────────────────────
@@ -1814,8 +1818,10 @@ def _trend_sample(t: object, unit: str) -> tuple[str, float, int] | None:
 
     A durable trend map can predate a shape change or be hand-edited. A bad
     entry must be skipped, never raise from the provider aggregate: direction
-    must be known, ``change`` finite numeric, ``data_points`` an integer, and a
-    non-empty unit must agree with the map's unit.
+    must be known, ``change`` a finite real number (not a bool or a string),
+    ``data_points`` a real integer (not a bool or a float spelling), and a
+    non-empty unit must agree with the map's unit. The producer stores an int,
+    so ``4.0`` is a foreign shape, not a measurement.
     """
     if not isinstance(t, dict):
         return None
@@ -1826,17 +1832,14 @@ def _trend_sample(t: object, unit: str) -> tuple[str, float, int] | None:
     trend_unit = t.get("unit")
     if trend_unit and (not isinstance(trend_unit, str) or trend_unit != unit):
         return None
-    try:
-        change = float(t.get("change") or 0)
-    except (TypeError, ValueError):
+    change = t.get("change")
+    if (isinstance(change, bool) or not isinstance(change, (int, float))
+            or not math.isfinite(change)):
         return None
-    if not math.isfinite(change):
+    points = t.get("data_points")
+    if isinstance(points, bool) or not isinstance(points, int):
         return None
-    try:
-        points = int(t.get("data_points") or 0)
-    except (TypeError, ValueError):
-        points = 0
-    return direction, change, max(0, points)
+    return direction, float(change), max(0, points)
 
 
 def _median_trend(trends: list[dict], *, signed: bool,

@@ -189,7 +189,17 @@ echo "RESOLVED_SHA=${resolved}" >> "${GITHUB_ENV}"
 """
 
 _RELEASE_FETCH_TAGS_RUN = r"""
+set -euo pipefail
 git fetch --tags --force --quiet origin
+git fetch --quiet origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+"""
+
+_RELEASE_ON_DEFAULT_BRANCH_RUN = r"""
+set -euo pipefail
+if ! git merge-base --is-ancestor "${RESOLVED_SHA}" "refs/remotes/origin/${DEFAULT_BRANCH}"; then
+  echo "::error::${RESOLVED_SHA} is not reachable from origin/${DEFAULT_BRANCH}; a stable release must be on the default branch. Publish the commit with release: false or merge it first."
+  exit 1
+fi
 """
 
 _RELEASE_COMPUTE_VERSION_RUN = r"""
@@ -214,6 +224,16 @@ python3 scripts/util/next_version.py \
 _RELEASE_DETERMINE_LATEST_RUN = r"""
 set -euo pipefail
 latest=false
+# The badge belongs to the default branch alone. A same-repo feature
+# branch can have its own successful CI run and is fetched by the
+# checkout above, so the ancestry of the target is checked before any
+# release metadata is trusted.
+if ! git merge-base --is-ancestor "${RESOLVED_SHA}" "refs/remotes/origin/${DEFAULT_BRANCH}"; then
+  echo "::notice::${RESOLVED_SHA} is not reachable from origin/${DEFAULT_BRANCH}; Latest stays where it is."
+  echo "Latest not moved: \`${RESOLVED_SHA}\` is not on \`${DEFAULT_BRANCH}\`." >> "${GITHUB_STEP_SUMMARY}"
+  echo "latest=${latest}" >> "$GITHUB_OUTPUT"
+  exit 0
+fi
 # `gh release view || true` collapsed "no previous release" with
 # 401/403/429/5xx/transport failures, so a transient blip let an older
 # commit take the Latest badge. Read the HTTP status line instead: only
@@ -240,13 +260,14 @@ elif [ "${status}" = "200" ]; then
       fi
     elif [ "${RESOLVED_SHA}" = "${previous_sha}" ]; then
       latest=false
-    elif git merge-base --is-ancestor "${RESOLVED_SHA}" "${previous_sha}"; then
-      # This commit is older than the current Latest release (a stale
-      # CI re-run or a deliberate older-SHA dispatch): create the
-      # release without moving the "Latest" pointer backwards.
-      latest=false
-    else
+    elif git merge-base --is-ancestor "${previous_sha}" "${RESOLVED_SHA}"; then
+      # The target strictly descends from the current Latest release:
+      # the only relation that may move the badge forward.
       latest=true
+    else
+      # Equal, older, or unrelated (a side branch, a stale CI re-run,
+      # or a deliberate older-SHA dispatch): never move Latest.
+      latest=false
     fi
   fi
 else
@@ -290,8 +311,14 @@ REQUIRED_RELEASE_STEP_PINS: tuple[dict[str, object], ...] = (
         "run": REQUIRED_RELEASE_COMMAND,
     },
     {
-        "name": "Fetch release tags",
+        "name": "Fetch release tags and the default branch",
+        "env": {"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}"},
         "run": _RELEASE_FETCH_TAGS_RUN,
+    },
+    {
+        "name": "Require the released commit on the default branch",
+        "env": {"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}"},
+        "run": _RELEASE_ON_DEFAULT_BRANCH_RUN,
     },
     {
         "name": "Compute the next version and release notes",

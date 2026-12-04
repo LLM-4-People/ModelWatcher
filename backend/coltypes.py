@@ -23,6 +23,7 @@ import math
 import threading
 
 from backend.security import (
+    MAX_REQUEST_ID_LEN,
     MAX_SINGLE_LINE_LEN,
     bound_provider_text,
     single_line,
@@ -36,7 +37,8 @@ DB_INTERNAL_KEYS = frozenset(("error_trace", "id", "rn", "trends_json"))
 # ── Type partitions ────────────────────────────────────────────────────────
 #
 # The read boundary's type contract for ``test_results``: a value that does not
-# match its column's partition is dropped, never coerced.
+# match its column's partition is dropped, never coerced. The text budgets are
+# UTF-8 bytes, the same unit as the writer and the history admission owner.
 _RESULT_TEXT_LIMITS = {
     "model_key": MAX_MODEL_KEY_LEN,
     "provider": MAX_PROVIDER_TEXT_LEN,
@@ -45,7 +47,7 @@ _RESULT_TEXT_LIMITS = {
     "degraded_reason": 64,
     "error": MAX_SINGLE_LINE_LEN,
     "test_type": 32,
-    "request_id": 256,
+    "request_id": MAX_REQUEST_ID_LEN,
 }
 _RESULT_INT_COLUMNS = frozenset((
     "token_count", "completion_tokens", "reasoning_tokens", "chunk_token_max",
@@ -101,6 +103,50 @@ def numeric_sql_value(column: str) -> str:
     whole bucket.
     """
     return f"CASE WHEN {numeric_sql_guard(column)} THEN {column} END"
+
+
+# Text retained in a cached/served row (``db._history_record`` keeps these two):
+# a restored or legacy row can hold the pre-fix 2,048-byte error and 1,020-byte
+# request_id, and SQLite materialises the full string before Python's read
+# projection can clip it. One builder turns the same byte limits into a SELECT
+# expression, so the loader never creates the long Python string at all.
+_SQL_BOUNDED_TEXT_COLUMNS = frozenset(("error", "request_id"))
+
+
+def bounded_text_sql(column: str) -> str:
+    """SELECT expression for one retained text column, bounded in UTF-8 bytes.
+
+    An overlong stored value is cut to ``limit // 4`` characters: UTF-8 uses at
+    most four bytes per code point, so that prefix is at most ``limit`` bytes
+    and never splits a code point. A value already inside the budget takes the
+    ``ELSE`` branch untouched, so a legal new row is byte-identical to the
+    column. The exact byte budget is still applied by ``_project_text`` on the
+    result; this expression only stops SQLite from handing Python a legacy
+    string the loader would immediately discard, which measured 484.1 MiB at
+    the 93 x 720 shape even after the read clip became byte-based.
+    """
+    if column not in _SQL_BOUNDED_TEXT_COLUMNS:
+        raise ValueError(f"{column!r} is not a retained result text column")
+    limit = _RESULT_TEXT_LIMITS[column]
+    return (
+        f"CASE WHEN length(CAST({column} AS BLOB)) > {limit} "
+        f"THEN substr({column}, 1, {limit // 4}) ELSE {column} END AS {column}"
+    )
+
+
+def sql_projection(columns) -> str:
+    """A SELECT list that applies ``bounded_text_sql`` to every retained text column.
+
+    The one joiner for both history read paths (the startup/RAM loader and the
+    exactness history page), so a new read cannot select ``error`` or
+    ``request_id`` unbounded by forgetting the expression.
+    """
+    return ", ".join(
+        bounded_text_sql(column) if column in _SQL_BOUNDED_TEXT_COLUMNS else column
+        for column in columns
+    )
+
+
 # One bounded registry of drop causes: a page of 2000 poisoned rows must not
 # produce 2000 log lines, but the first sighting of each cause is reported.
 _MAX_PROJECTION_DROPS = 512

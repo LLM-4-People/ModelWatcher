@@ -80,11 +80,13 @@ def _assert_marker_refused_before_docker(world, result, needle: str) -> None:
     assert not any(" stop " in f" {c} " for c in calls(world))
 
 
-def _first_image_deploy(world, digest: str = DIGEST_A) -> str:
-    result = run_update(world, **_image(
-        FAKE_DIGEST=digest, FAKE_IMAGES=digest,
-        FAKE_CONTAINER_IMAGE=digest, FAKE_IMAGE_ID="", FAKE_CONTAINER_ID="",
-    ))
+def _first_image_deploy(world, digest: str = DIGEST_A, **overrides) -> str:
+    args = {
+        "FAKE_DIGEST": digest, "FAKE_IMAGES": digest,
+        "FAKE_CONTAINER_IMAGE": digest, "FAKE_IMAGE_ID": "", "FAKE_CONTAINER_ID": "",
+    }
+    args.update(overrides)
+    result = run_update(world, **_image(**args))
     assert result.returncode == 0, result.stderr
     return marker(world).read_text().strip()
 
@@ -1673,15 +1675,17 @@ def test_failure_record_preflight_refuses_a_symlink_before_docker(world):
     assert not marker(world).exists()
 
 
-def test_build_mode_ignores_a_stray_failure_record_symlink(world):
+def test_build_mode_refuses_a_stray_failure_record_symlink(world):
+    """Build mode now owns the record too, so the path guard runs before Docker."""
     victim = world["tmp"] / "build-victim.txt"
     victim.write_text("KEEP\n")
     os.symlink(victim, failure_record(world))
 
     result = run_update(world)
 
-    assert result.returncode == 0, result.stderr
-    assert marker(world).read_text().strip() == head(world)
+    assert result.returncode == 2, result.stderr
+    assert "refusing symlinked failure record" in result.stderr
+    assert calls(world) == []
     assert victim.read_text() == "KEEP\n"
 
 
@@ -1713,6 +1717,298 @@ def test_failure_record_error_is_single_line_and_bounded(world):
     assert fields["last_error"] == "health check failed at http://health.test"
     assert "INJECTED" not in fields["last_error"]
     assert len(fields["last_error"]) <= 200
+
+
+# ---------------------------------------------------------------------------
+# Build mode: a failed start with a successful rollback backs off too
+# ---------------------------------------------------------------------------
+
+
+def test_build_failed_target_backs_off_without_touching_the_service(world):
+    """A rolled-back build failure must not bounce the healthy old container."""
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    second = push(world, "two\n", "two")
+    args = {"MW_RETRY_BASE_SECONDS": "600", "MW_RETRY_MAX_SECONDS": "3600"}
+
+    first = run_update(world, FAKE_UP_FAIL_TIMES="1", **args)
+    assert first.returncode == 1
+    assert "start failed" in first.stderr
+    assert "rollback succeeded" in first.stderr
+    record = failure_record(world)
+    fields = failure_fields(record)
+    assert list(fields) == [
+        "target_digest", "attempts", "next_eligible_epoch", "last_error",
+    ]
+    assert fields["target_digest"] == second
+    assert fields["attempts"] == "1"
+    assert fields["last_error"] == "start failed"
+    assert _next_attempt(record) > int(time.time()) + 500
+    assert marker(world).read_text().strip() == deployed
+
+    # Tick 2 is the same commit inside the backoff: exit 0, log it, and do not
+    # build, stop, start, or retag anything.
+    before = len(calls(world))
+    again = run_update(world, **args)
+    assert again.returncode == 0, again.stderr
+    assert "backing off" in again.stdout
+    assert second in again.stdout and "MW_FORCE=1" in again.stdout
+    calls_ = calls(world)[before:]
+    assert not any(re.search(r" (build|stop|up|tag)( |$)", f" {c} ") for c in calls_), calls_
+    assert failure_fields(record)["attempts"] == "1"
+    assert marker(world).read_text().strip() == deployed
+
+    # MW_FORCE=1 is the one-run override; the retry fails again and the attempt
+    # count doubles the delay.
+    forced = run_update(world, MW_FORCE="1", FAKE_UP_FAIL_TIMES="1", **args)
+    assert forced.returncode == 1
+    assert sum(1 for c in calls(world)[before:] if " stop " in f" {c} ") == 1
+    assert failure_fields(record)["attempts"] == "2"
+
+    # A new commit clears the record and deploys normally.
+    third = push(world, "three\n", "three")
+    recovered = run_update(world, **args)
+    assert recovered.returncode == 0, recovered.stderr
+    assert marker(world).read_text().strip() == third
+    assert not record.exists()
+    assert third in recovered.stdout or "cleared the failed-target record" in recovered.stderr
+
+
+def test_build_failed_build_before_the_stop_is_not_recorded(world):
+    """A build failure never stopped the service; it keeps retrying as before."""
+    result = run_update(world, FAKE_DOCKER_FAIL_BUILD="1")
+    assert result.returncode == 1 and "build failed" in result.stderr
+    assert not failure_record(world).exists()
+    retry = run_update(world)
+    assert retry.returncode == 0, retry.stderr
+    assert marker(world).exists()
+
+
+# ---------------------------------------------------------------------------
+# Last-good config snapshot: the rollback runs with the document the running
+# image last accepted, not the operator's already-edited document.
+# ---------------------------------------------------------------------------
+
+
+OLD_APP = "notifications:\n  push:\n    max_per_client: 3\n"
+NEW_APP = OLD_APP + "    max_per_source: 3\n"
+
+
+def _live_config(world, app: str = OLD_APP) -> Path:
+    path = world["tmp"] / "config-live"
+    path.mkdir(exist_ok=True)
+    (path / "app.yaml").write_text(app)
+    (path / "models.yaml").write_text("providers: []\n")
+    return path
+
+
+def _snapshot_dir(world) -> Path:
+    return Path(world["env"]["MW_STATE_FILE"] + ".config")
+
+
+def _docker_refusing_image_without_snapshot(world, image: str) -> str:
+    """Fail ``image``'s preflight only when it runs without the config snapshot."""
+    bindir = world["tmp"] / "snapshot-refusal-bin"
+    bindir.mkdir()
+    stub = bindir / "docker"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'previous=""\n'
+        'image=""\n'
+        'snapshot=0\n'
+        'for argument in "$@"; do\n'
+        '  if [ "$previous" = "-f" ] && [ -f "$argument" ]; then\n'
+        "    image=\"$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' \"$argument\" | tail -n1)\"\n"
+        '  fi\n'
+        '  case "$argument" in\n'
+        '    MW_APP_YAML=/opt/modelwatcher-config-snapshot/app.yaml) snapshot=1 ;;\n'
+        '  esac\n'
+        '  previous=$argument\n'
+        'done\n'
+        f'[ "$image" = {shlex.quote(image)} ] && [ "$snapshot" = 0 ] && export FAKE_CONFIG_CHECK=invalid\n'
+        f'exec {shlex.quote(str(world["tmp"] / "bin" / "docker"))} "$@"\n'
+    )
+    stub.chmod(0o755)
+    return f"{bindir}:{world['env']['PATH']}"
+
+
+def test_image_rollback_uses_the_last_good_config_snapshot(world):
+    """The v1.2.6 -> v1.2.5 unknown-key rollback recreates with the old document.
+
+    The operator edits app.yaml for the new release before the tick (a pre-stop
+    capture would copy that same file and still be refused). The last-good
+    snapshot was saved by the previous successful deploy, so the rollback
+    preflight and recreate use it while the live candidate document stays
+    untouched and recoverable.
+    """
+    config_dir = _live_config(world)
+    deployed = _first_image_deploy(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_ID="container123", FAKE_CONTAINER_IMAGE="",
+    )
+    snapshot = _snapshot_dir(world)
+    assert (snapshot / "app.yaml").read_text() == OLD_APP
+    (config_dir / "app.yaml").write_text(NEW_APP)
+
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        FAKE_CONFIG_DIR=str(config_dir),
+        PATH=_docker_refusing_image_without_snapshot(world, "sha256:0123456789abcdef"),
+        MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
+    ))
+    assert result.returncode == 1
+    assert "start failed" in result.stderr
+    assert "using the last-good config snapshot" in result.stderr
+    assert "rolled back to" in result.stderr
+    assert marker(world).read_text().strip() == deployed
+    assert failure_fields(failure_record(world))["target_digest"] == DIGEST_B
+
+    calls_ = calls(world)[before:]
+    rollback_preflights = [
+        c for c in calls_
+        if " run --rm --no-deps -T " in f" {c} "
+        and "MW_APP_YAML=/opt/modelwatcher-config-snapshot/app.yaml" in c
+    ]
+    assert rollback_preflights, calls_
+    assert any(f"-v {snapshot}:/opt/modelwatcher-config-snapshot:ro" in c for c in rollback_preflights)
+    override = ilog(world, "rollback-override.log")
+    text = "\n".join(override)
+    assert "MW_APP_YAML: '/opt/modelwatcher-config-snapshot/app.yaml'" in text, text
+    assert "MW_MODELS_YAML: '/opt/modelwatcher-config-snapshot/models.yaml'" in text, text
+    assert f"- '{snapshot}:/opt/modelwatcher-config-snapshot:ro'" in text, text
+    assert ilog(world, "up-image.log")[-1] == "sha256:0123456789abcdef"
+    # The operator's candidate document is still there, byte for byte.
+    assert (config_dir / "app.yaml").read_text() == NEW_APP
+    assert (snapshot / "app.yaml").read_text() == OLD_APP
+
+
+def test_last_good_snapshot_is_private_and_keeps_source_modes(world):
+    """Secret-bearing config is copied 0700/private, never wider than the live file."""
+    config_dir = _live_config(world)
+    (config_dir / "app.yaml").chmod(0o600)
+    (config_dir / "models.yaml").chmod(0o640)
+    _first_image_deploy(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_ID="container123", FAKE_CONTAINER_IMAGE="",
+    )
+
+    snapshot = _snapshot_dir(world)
+    assert stat.S_IMODE(snapshot.stat().st_mode) == 0o700
+    app_mode = stat.S_IMODE((snapshot / "app.yaml").stat().st_mode)
+    assert app_mode == 0o600
+    assert app_mode & 0o077 == 0
+    # A group-readable source keeps its mode, but is never made more permissive.
+    assert stat.S_IMODE((snapshot / "models.yaml").stat().st_mode) == 0o640
+    # An absent audits.yaml is created private rather than with a copied 0644.
+    assert stat.S_IMODE((snapshot / "audits.yaml").stat().st_mode) == 0o600
+
+
+def test_first_update_without_a_snapshot_refuses_before_stopping(world):
+    """No last-good snapshot: the rollback target is preflighted while up."""
+    deployed = _first_image_deploy(world)
+    assert not _snapshot_dir(world).exists()
+    live = _live_config(world)
+
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=IMAGE,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        FAKE_CONFIG_DIR=str(live),
+        PATH=_docker_refusing_one_image(world, "sha256:0123456789abcdef"),
+    ))
+    assert result.returncode == 1
+    assert "no last-good config snapshot exists" in result.stderr
+    assert "save the pre-update config before editing it" in result.stderr
+    assert "MW_ALLOW_UNRECOVERABLE_ROLLBACK=1" in result.stderr
+    calls_ = calls(world)[before:]
+    assert not any(re.search(r" (stop|up)( |$)", f" {c} ") for c in calls_), calls_
+    assert marker(world).read_text().strip() == deployed
+    assert live.joinpath("app.yaml").read_text() == OLD_APP
+
+
+def test_unrecoverable_rollback_opt_in_proceeds_after_the_refusal(world):
+    """MW_ALLOW_UNRECOVERABLE_ROLLBACK=1 is explicit; the refusal is not bypassed silently."""
+    deployed = _first_image_deploy(world)
+    live = _live_config(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=IMAGE,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        FAKE_CONFIG_DIR=str(live),
+        PATH=_docker_refusing_one_image(world, "sha256:0123456789abcdef"),
+        MW_ALLOW_UNRECOVERABLE_ROLLBACK="1",
+    ))
+    assert result.returncode == 1
+    assert "MW_ALLOW_UNRECOVERABLE_ROLLBACK=1" in result.stderr
+    assert any(" stop " in f" {c} " for c in calls(world)[before:])
+    assert marker(world).read_text().strip() == deployed
+
+
+def test_build_rollback_preflights_the_snapshot_document(world):
+    """A build-mode rollback must name the config cause, not attempt a doomed start."""
+    config_dir = _live_config(world)
+    assert run_update(world, FAKE_CONFIG_DIR=str(config_dir)).returncode == 0
+    deployed = marker(world).read_text().strip()
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    result = run_update(
+        world,
+        FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_UP_FAIL_TIMES="1",
+        PATH=_docker_refusing_one_image(world, "sha256:0123456789abcdef"),
+    )
+    assert result.returncode == 1
+    assert "start failed" in result.stderr
+    assert "config preflight failed for sha256:0123456789abcdef" in result.stderr
+    assert "testing.max_stream_bytes is required" in result.stderr
+    assert "the rollback was not attempted and the marker is unchanged" in result.stderr
+    calls_ = calls(world)[before:]
+    old_preflights = [
+        c for c in calls_
+        if " run --rm --no-deps -T " in f" {c} "
+        and "MW_APP_YAML=/opt/modelwatcher-config-snapshot/app.yaml" in c
+    ]
+    assert old_preflights, calls_
+    ups = [c for c in calls_ if " up " in f" {c} "]
+    assert len(ups) == 1, calls_
+    assert "--force-recreate" not in ups[0], calls_
+    tags = [c for c in calls_ if " tag " in f" {c} "]
+    assert tags == ["tag sha256:0123456789abcdef testproj-modelwatcher:rollback"], tags
+    assert marker(world).read_text().strip() == deployed
+    assert not failure_record(world).exists()
+
+
+def test_build_rollback_recreates_with_the_last_good_snapshot(world):
+    """Build-mode rollback uses the same saved-document recovery as image mode."""
+    config_dir = _live_config(world)
+    assert run_update(world, FAKE_CONFIG_DIR=str(config_dir)).returncode == 0
+    deployed = marker(world).read_text().strip()
+    snapshot = _snapshot_dir(world)
+    assert (snapshot / "app.yaml").read_text() == OLD_APP
+    (config_dir / "app.yaml").write_text(NEW_APP)
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    result = run_update(
+        world,
+        FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_UP_FAIL_TIMES="1",
+        PATH=_docker_refusing_image_without_snapshot(world, "sha256:0123456789abcdef"),
+    )
+    assert result.returncode == 1
+    assert "start failed" in result.stderr
+    assert "using the last-good config snapshot" in result.stderr
+    assert "rollback succeeded" in result.stderr
+    calls_ = calls(world)[before:]
+    ups = [c for c in calls_ if " up " in f" {c} "]
+    assert len(ups) == 2, calls_
+    assert "--force-recreate" in ups[1] and ".rollback.compose." in ups[1]
+    assert ilog(world, "up-image.log")[-1] == "sha256:0123456789abcdef"
+    override = "\n".join(ilog(world, "rollback-override.log"))
+    assert "MW_APP_YAML: '/opt/modelwatcher-config-snapshot/app.yaml'" in override
+    assert (config_dir / "app.yaml").read_text() == NEW_APP
+    assert marker(world).read_text().strip() == deployed
 
 
 def test_compose_files_allow_a_graceful_shutdown():
@@ -1800,14 +2096,21 @@ def test_build_mode_validates_the_mounted_config_before_the_first_stop(world):
     result = run_update(world)
     assert result.returncode == 0, result.stderr
 
-    check = _preflight_call(world)
+    checks = _preflight_calls(world)
+    # The candidate is checked first; the harness world already has a running
+    # container, so the no-snapshot rollback guard checks that target too. Both
+    # run before the stop.
+    assert len(checks) == 2, checks
+    check = checks[0]
     assert "--entrypoint python3" in check
     assert "MW_DATA_DIR=/tmp/modelwatcher-config-check" in check
     assert "MW_DISABLE_TESTS=1" in check
     assert "check_config.py:/opt/modelwatcher-config-check.py:ro" in check
     assert "/opt/modelwatcher-config-check.py" in check
-    # The one-run override pins exactly the built reference.
-    assert ilog(world, "config-check-image.log")[-1] == "testproj-modelwatcher"
+    # The one-run override pins exactly the built reference for the candidate.
+    check_images = ilog(world, "config-check-image.log")
+    assert check_images[0] == "testproj-modelwatcher"
+    assert "sha256:0123456789abcdef" in check_images, check_images
     assert calls(world).index(check) < _stop_index(world)
     assert "validating the deployed config with testproj-modelwatcher" in result.stdout
     assert marker(world).read_text().strip() == head(world)
@@ -1894,11 +2197,17 @@ def test_refused_preflight_still_exits_nonzero_when_the_tag_restore_fails(world)
 
 
 def test_rollback_preflights_the_restored_image(world):
-    """An unbootable rollback target is refused before any retag or recreate."""
+    """A first update with no snapshot refuses before stopping, service still up.
+
+    The rollback target would run with the live document (there is no last-good
+    snapshot yet), and the old image rejects it. The guard runs that check before
+    the stop, so the healthy service is never taken down for an update that
+    could not be rolled back.
+    """
     deployed = _first_image_deploy(world)
     before = len(calls(world))
     result = run_update(world, **_image(
-        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=IMAGE,
         FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
         PATH=_docker_refusing_one_image(world, "sha256:0123456789abcdef"),
     ))
@@ -1906,13 +2215,18 @@ def test_rollback_preflights_the_restored_image(world):
     assert "config preflight failed for sha256:0123456789abcdef" in result.stderr
     assert "testing.max_stream_bytes is required" in result.stderr
     assert "the rollback was not attempted and the marker is unchanged" in result.stderr
+    assert "no last-good config snapshot exists" in result.stderr
+    assert "save the pre-update config before editing it" in result.stderr
+    assert "MW_ALLOW_UNRECOVERABLE_ROLLBACK=1" in result.stderr
     calls_ = calls(world)[before:]
-    assert not any(" tag " in f" {c} " for c in calls_), calls_
-    # Only the refused candidate's start; the rollback recreate never ran (it is
-    # the only path that adds --force-recreate).
-    ups = [c for c in calls_ if " up " in f" {c} "]
-    assert len(ups) == 1, calls_
-    assert "--force-recreate" not in ups[0], calls_
+    assert not any(" stop " in f" {c} " for c in calls_), calls_
+    # The pull moved the compose tag before the candidate preflight; the refusal
+    # puts it back on the running image. It never touches the rollback tag or
+    # recreates anything.
+    assert [c for c in calls_ if " tag " in f" {c} "] == [
+        f"image tag sha256:0123456789abcdef {IMAGE}"
+    ], calls_
+    assert "refusing to update modelwatcher" in result.stderr
     assert marker(world).read_text().strip() == deployed
     _assert_no_preflight_residue(world)
 

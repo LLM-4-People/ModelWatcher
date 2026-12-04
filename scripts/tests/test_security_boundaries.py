@@ -691,7 +691,7 @@ def test_client_error_at_limit_is_logged_as_exactly_one_line(fresh_db, monkeypat
     monkeypatch.setattr(routes, "_client_error_times", {})
     suffix = "\u2028FAKE\u2029LOG\x1b[31m\x00"
     payload = "a" * (MAX_CLIENT_ERROR_TEXT_LEN - len(suffix)) + suffix
-    with (caplog.at_level(logging.ERROR, logger="modelwatcher"),
+    with (caplog.at_level(logging.WARNING, logger="modelwatcher"),
           TestClient(_client_error_app()) as client):
         resp = client.post("/api/client-error",
                            json={"message": payload, "stack": "one\ntwo"})

@@ -113,6 +113,8 @@ DEADLINE_ALLOWLIST: dict[str, str] = {
         "the bounded drain deadline is the refusal behaviour under test",
     "test_notification_dispatch.py::test_concurrency_rebuild_does_not_cancel_a_live_fanout":
         "one slow send must not exhaust the dispatch budget",
+    "test_preheader_bound_contract.py::test_shipped_parser_holds_a_preheader_socket_beside_the_connection_cap":
+        "the parsed-request slot must engage promptly; the deadline only stops a hung poll",
     "test_probe_metadata.py::test_hf_candidate_loop_has_a_total_budget":
         "the candidate loop must respect its total enrichment budget",
     "test_rate_limits.py::test_push_dispatch_does_not_occupy_the_default_executor":

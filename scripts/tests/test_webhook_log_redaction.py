@@ -373,6 +373,90 @@ def test_push_error_non_url_body_is_untouched(caplog):
     assert f"body={body}" in blob, blob
 
 
+# ── PII in formatting args: the filter, not each sink, owns the rule ────────
+#
+# These sinks pass an upstream body or origin as a ``%s`` argument and only
+# applied ``scrub_urls``. A provider that echoes an Authorization header (or a
+# client that puts a key shape in Origin) therefore left the token in the
+# record. The one log filter now scrubs every string message/arg.
+
+BEARER_JWT = "eyJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln"
+BEARER = f"Bearer {BEARER_JWT}"
+ANTHROPIC_KEY = "sk-ant-SECRETVALUE1234567890"
+
+
+def test_push_error_body_token_is_pii_scrubbed(caplog):
+    """A push response body can echo the Authorization header it rejected."""
+    records = _push_error_records(
+        caplog, f"bad request: Authorization: {BEARER}")
+    blob = "\n".join(_record_text(r) for r in records)
+    assert "Push failed" in blob and "status=400" in blob
+    assert BEARER_JWT not in blob, blob
+    assert "Bearer ****" in blob, blob
+    assert "bad request" in blob, "non-token body text stays readable"
+
+
+def test_webhook_error_body_token_is_pii_scrubbed(caplog, monkeypatch):
+    """A webhook 4xx body is external text with the same token risk."""
+    client = _FakeClient(
+        status_code=400,
+        body=f'{{"error":"bad Authorization: {BEARER}"}}'.encode())
+    monkeypatch.setattr(st, "get_http_client", lambda: client)
+    messages = _webhook_messages(caplog, client)
+    blob = "\n".join(messages)
+    assert "returned 400" in blob
+    assert BEARER_JWT not in blob, blob
+    assert "Bearer ****" in blob, blob
+
+
+def test_ws_forbidden_origin_token_is_pii_scrubbed(caplog, monkeypatch):
+    """A non-URL Origin is not a capability but can still be a leaked key."""
+    class _TokenOriginWS:
+        def __init__(self):
+            self.headers = {"origin": ANTHROPIC_KEY}
+            self.client = types.SimpleNamespace(host="203.0.113.9")
+            self.closed = []
+
+        async def accept(self):
+            pass
+
+        async def close(self, code=None, reason=None):
+            self.closed.append((code, reason))
+
+    monkeypatch.setattr(websocket, "is_allowed_origin", lambda origin: False)
+    ws = _TokenOriginWS()
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        asyncio.run(websocket.websocket_endpoint(ws))
+
+    assert ws.closed == [(4403, "forbidden origin")]
+    blob = "\n".join(_record_text(r) for r in caplog.records)
+    assert "forbidden origin" in blob
+    assert ANTHROPIC_KEY not in blob, blob
+    assert "sk-ant-****" in blob, blob
+
+
+def test_client_error_report_tokens_are_pii_scrubbed(caplog, monkeypatch):
+    """This also closes the accepted /api/client-error residual from round 29."""
+    monkeypatch.setattr(routes, "_client_error_times", {})
+    body = ClientErrorBody(
+        message=f"boom {ANTHROPIC_KEY} and {BEARER}",
+        stack=f"at handler ({BEARER})",
+        type="error",
+        url="/app.js",
+        ua=f"UA {ANTHROPIC_KEY}",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        response = asyncio.run(routes.handle_client_error(_ClientRequest(), body))
+
+    assert response.status_code == 200
+    blob = "\n".join(_record_text(r) for r in caplog.records)
+    assert "[CLIENT]" in blob
+    assert ANTHROPIC_KEY not in blob, blob
+    assert BEARER_JWT not in blob, blob
+    assert "sk-ant-****" in blob and "Bearer ****" in blob, blob
+
+
 # ── the remaining external sinks: one URL rule at every owner ──────────────
 #
 # The webhook and push-delivery sinks were fixed first. This block covers the
@@ -480,7 +564,7 @@ def test_client_error_report_urls_are_scrubbed(caplog, monkeypatch):
         ua=f"UA {CAPABILITY_URL}",
     )
 
-    with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
         response = asyncio.run(routes.handle_client_error(_ClientRequest(), body))
 
     assert response.status_code == 200

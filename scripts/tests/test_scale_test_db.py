@@ -9,11 +9,14 @@ the default output locations, and a real end-to-end run into a throwaway tree.
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "util" / "scale_test_db.py"
@@ -98,3 +101,54 @@ def test_generator_fails_fast_without_an_app_template(tmp_path):
     )
     assert result.returncode != 0
     assert "no app template" in (result.stdout + result.stderr)
+
+
+def test_default_100x50_scale_config_passes_its_own_preflight(tmp_path):
+    """The documented default must emit a document the deployment accepts.
+
+    The tracked example's 2-day window keeps 720 records per model, which no
+    5,000-model registry can hold; the generator derives a 30-minute window and
+    the matching budget from the admission owners. Validate through
+    ``validate_documents`` (the same sequence the deploy preflight calls), not a
+    copied literal.
+    """
+    from backend.config_validation import validate_documents
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    shutil.copy(ROOT / "config" / "app.yaml.example", config_dir / "app.yaml")
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--providers", "100", "--models-per", "50", "--months", "0.001",
+            "--data-dir", str(tmp_path / "data"), "--config-dir", str(config_dir),
+        ],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    app = yaml.safe_load((config_dir / "app-scale-test.yaml").read_text(encoding="utf-8"))
+    models = yaml.safe_load((config_dir / "models-scale-test.yaml").read_text(encoding="utf-8"))
+    assert app["metrics"]["recent_history"] == "30m"
+    assert app["testing"]["benchmark"]["stagger"] is False
+    validate_documents(app, models, {})
+
+    # The deploy preflight is the real consumer, not the validator call above:
+    # run the shipped checker against the emitted pair with the same absolute
+    # MW_*_YAML overrides a deployment uses.
+    audits = tmp_path / "audits.yaml"
+    audits.write_bytes((ROOT / "config" / "audits.yaml.example").read_bytes())
+    data = tmp_path / "check-data"
+    env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "MW_DATA_DIR": str(data),
+        "MW_APP_YAML": str(config_dir / "app-scale-test.yaml"),
+        "MW_MODELS_YAML": str(config_dir / "models-scale-test.yaml"),
+        "MW_AUDITS_YAML": str(audits),
+    }
+    check = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "deploy" / "check_config.py")],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=False, timeout=120,
+    )
+    assert check.returncode == 0, check.stdout + check.stderr

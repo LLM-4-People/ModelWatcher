@@ -5338,7 +5338,7 @@ export const _isRangeEligible = () => false;
 export const _isHistoryRangeEligible = () => false;
 export const setHistFetchFn = () => {};
 export const setModalBucketsFn = () => {};
-export const setModalInfoHTMLFn = () => {};
+export const setModalInfoRepaintFn = () => {};
 export const setOpenModelKey = () => {};
 export const setHealthBuckets = () => {};
 export const getHealthBuckets = () => [];

@@ -33,6 +33,7 @@ from _workflow_invocations import (
     REQUIRED_CI_COMMANDS,
     REQUIRED_CI_PYTEST_COMMAND,
     REQUIRED_RELEASE_COMMAND,
+    REQUIRED_RELEASE_STEP_PINS,
     normalized_step_run,
     release_gate_errors,
     required_ci_jobs_errors,
@@ -453,13 +454,13 @@ RELEASE_MUTANTS: tuple[tuple[str, Callable[[dict], None], str], ...] = (
     ("resolve-run-altered", _release_resolve_run_altered,
      "`run` does not match the shipped step"),
     ("extra-script-rewrite-step", _release_extra_script_rewrite_step,
-     "the job must have exactly 7 steps in the shipped order"),
+     f"the job must have exactly {len(REQUIRED_RELEASE_STEP_PINS)} steps in the shipped order"),
     ("extra-github-env-step", _release_extra_github_env_step,
-     "the job must have exactly 7 steps in the shipped order"),
+     f"the job must have exactly {len(REQUIRED_RELEASE_STEP_PINS)} steps in the shipped order"),
     ("reordered-steps", _release_reordered_steps,
      "`name` does not match the shipped step"),
     ("missing-step", _release_missing_step,
-     "the job must have exactly 7 steps in the shipped order"),
+     f"the job must have exactly {len(REQUIRED_RELEASE_STEP_PINS)} steps in the shipped order"),
     ("gate-comment-continuation", _release_gate_comment_continuation,
      "`run` does not match the shipped step"),
     ("resolve-comment-continuation", _release_resolve_comment_continuation,
@@ -699,7 +700,8 @@ def test_manual_dispatch_does_not_release_by_default():
     release_input = _triggers(document)["workflow_dispatch"]["inputs"]["release"]
     assert release_input == {
         "description": (
-            "Create a GitHub release (latest still requires a verified current main head)"
+            "Create a GitHub release (default-branch commits only; latest still "
+            "requires the verified current main-head)"
         ),
         "required": False,
         "default": False,

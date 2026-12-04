@@ -268,6 +268,81 @@ def test_a_failed_log_scrubber_never_emits_the_raw_message(monkeypatch, caplog):
     assert secret not in record.exc_text
 
 
+def test_the_one_log_filter_scrubs_msg_and_nested_args():
+    """Every string the record can render goes through ``scrub_pii``.
+
+    ``record.msg`` is scrubbed even when args exist (an f-string can embed the
+    token), and list/tuple/dict arguments are walked recursively while
+    non-strings keep their identity. The shipped sinks pass upstream bodies and
+    origins as formatting args, which is why the rule lives here and not at
+    each call site.
+    """
+    from backend.state import _ScrubExceptionUrls
+
+    bearer = "Bearer eyJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln"
+    anthropic = "sk-ant-SECRETVALUE1234567890"
+    filter_ = _ScrubExceptionUrls()
+
+    record = _record("msg token=%s nested=%s", (bearer, {
+        "list": [bearer, anthropic, 7, None, b"raw"],
+        "tuple": (anthropic, False),
+        anthropic: "key is scrubbed too",
+    }))
+    assert filter_.filter(record) is True
+    assert record.msg == "msg token=%s nested=%s", "the template shape stays"
+    assert record.args[0] == "Bearer ****"
+    nested = record.args[1]
+    assert nested["list"] == ["Bearer ****", "sk-ant-****", 7, None, b"raw"]
+    assert nested["tuple"] == ("sk-ant-****", False)
+    assert nested["sk-ant-****"] == "key is scrubbed too"
+    assert "eyJhbGci" not in record.getMessage()
+    assert anthropic not in record.getMessage()
+
+    # A no-arg message and an embedded f-string template are scrubbed too.
+    plain = _record(f"failed for {bearer}")
+    assert filter_.filter(plain) is True
+    assert plain.getMessage() == "failed for Bearer ****"
+    fstring = _record(f"failed for {bearer}: %s", ("safe",))
+    assert filter_.filter(fstring) is True
+    assert fstring.getMessage() == "failed for Bearer ****: safe"
+
+    # Idempotent: an already-redacted record is unchanged.
+    already = _record("failed for Bearer ****")
+    assert filter_.filter(already) is True
+    assert already.getMessage() == "failed for Bearer ****"
+
+
+def test_client_error_flood_is_bounded_by_the_warning_template_guard(
+        caplog, monkeypatch):
+    """Ten reports from one source stay within the guard and the 429 budget.
+
+    The route used ERROR, which the guard deliberately never suppresses; a
+    client-controlled template at WARNING is the fix. The per-source limiter
+    still owns the hard ceiling: the 11th report is 429.
+    """
+    import backend.routes as routes
+    from backend.routes import handle_client_error
+    from backend.schemas import ClientErrorBody
+
+    monkeypatch.setattr(routes, "_client_error_times", {})
+    request = SimpleNamespace(client=SimpleNamespace(host="203.0.113.9"))
+    body = ClientErrorBody(message="client flood " + "M" * 1000)
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        responses = [
+            asyncio.run(handle_client_error(request, body)) for _ in range(10)
+        ]
+    assert [response.status_code for response in responses] == [200] * 10
+    records = [record for record in caplog.records
+               if "[CLIENT]" in record.getMessage()]
+    assert 0 < len(records) <= st.LOG_FLOOD_BURST + 1, (
+        f"{len(records)} client-error records escaped the template guard")
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        limited = asyncio.run(handle_client_error(request, body))
+    assert limited.status_code == 429, "the per-source limit is still enforced"
+
+
 class _ScriptedWS:
     """A registered connection that replays a fixed frame script."""
 

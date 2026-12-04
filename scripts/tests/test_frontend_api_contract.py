@@ -632,7 +632,12 @@ def test_history_tab_switch_reorders_or_refetches_and_sends_the_composite_cursor
     assert "_rowsSort[tab] = sort;" in history
     assert "_rowsWindow[tab] = windowTag;" in history
     assert "if (_rowsWindow[tab] !== histWindowTag()) return true;" in history
-    assert "if (_rowsSort[tab] !== _sortParam()) return;" in history
+    # Painting Load more and accepting its click are one predicate; a sort or
+    # window mismatch invalidates the cursor for both.
+    assert "export function _historyCursorUsable(tab = _historyTab)" in history
+    assert "return _rowsSort[tab] === _sortParam();" in history
+    assert "if (!_historyCursorUsable(tab)) return;" in history
+    assert "if (!_historyCursorUsable(tab)) return '';" in history
     assert "field: 'ts_epoch'" in history
     assert "if (_syncHistoryOrder()) _fetchInitialHistory(openId);" in modal
     assert "_syncHistoryOrder('benchmark')" in modal

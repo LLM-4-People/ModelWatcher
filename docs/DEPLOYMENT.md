@@ -260,7 +260,18 @@ Set one per provider referenced in `config/models.yaml` via `${VAR_NAME}` syntax
 
 ## Nginx reverse proxy
 
-Example nginx configuration for HTTPS termination and WebSocket proxying:
+**The reverse proxy is a hard requirement, not an optimisation.** The shipped
+container runs uvicorn's httptools parser, which buffers request headers -
+including a header that never completes - before any application middleware
+runs. `server.max_connections` therefore cannot see or bound a pre-header
+socket, and the container's own port must never be published directly (the
+compose examples map `127.0.0.1:${PORT}:${PORT}` for this reason). Publish the
+port directly, or proxy with unbounded request headers, only if that exposure is
+accepted: a handful of incomplete headers otherwise cost more memory than the
+container limit. See `docs/API.md` for the app-level transport limits.
+
+Example nginx configuration for HTTPS termination, a bounded request-header
+budget, and WebSocket proxying:
 
 ```nginx
 server {
@@ -277,6 +288,13 @@ server {
     # Match the app's 1 MiB request cap and buffer before proxying.
     client_max_body_size 1m;
     proxy_request_buffering on;
+
+    # Hard requirement: bound request headers before the backend's httptools
+    # parser buffers them outside every application limit. 4 x 8k is nginx's
+    # default buffer size made explicit, and the timeout closes a peer that
+    # never finishes its headers. Do not remove either directive.
+    large_client_header_buffers 4 8k;
+    client_header_timeout 60s;
 
     # ModelWatcher backend
     location / {
@@ -557,7 +575,10 @@ What one tick does in build mode (the default), in order:
 7. `docker compose build`. A failure leaves the running container untouched.
 8. Config preflight (see [Config preflight](#config-preflight-both-modes)). The
    built image loads the deployment's mounted config with its own loader; a
-   document the image rejects refuses the release here, before any stop.
+   document the image rejects refuses the release here, before any stop. When
+   no last-good snapshot exists yet, the previous image is preflighted against
+   the live document here too, so a first update whose rollback target cannot
+   load the document is refused while the service is still running.
 9. Stop with `-t 60` so the lifespan drains the write batcher and closes SQLite
    (checkpointing the WAL), then `up -d --no-deps --wait`. A stop failure is a
    warning, not a failed update.
@@ -569,10 +590,16 @@ What one tick does in build mode (the default), in order:
     override that pins `services.<service>.image` to
     `<project>-<service>:rollback`; the newly fast-forwarded compose file's
     `image:` reference is not trusted, because a release may rename or remove
-    it. The log names the pinned id and previous reference, and the old
+    it. The rollback preflight and recreate use the [last-good config
+    snapshot](#last-good-config-snapshot-and-the-unknown-key-trap) when one
+    exists, so a document edited for the new release does not block the old
+    image. The log names the pinned id, previous reference, and whether the
+    snapshot was used, and the old
     `Config.Image` reference is retagged for a later manual `up` when it can be.
-    With no prior image, or a digest-pinned `Config.Image` that cannot be
-    retagged, the rollback is a logged no-op. The marker is written only after a
+    A failed rollback target that cannot load its document reports the config
+    cause and leaves the container as-is. With no prior image, or a
+    digest-pinned `Config.Image` that cannot be retagged, the rollback is a
+    logged no-op. The marker is written only after a
     successful start and health check; a rollback keeps the previous marker, so
     the next tick retries the release. (Build mode does not move `HEAD` back:
     the checkout stays at the fetched commit and the next tick retries that
@@ -622,7 +649,10 @@ docker compose ... -f <one-run override> run --rm --no-deps -T \
 - **One helper, both modes.** The one-off container is created by Compose from
   the service definition, so it inherits that service's mounts, `env_file`,
   user, and working directory; the updater keeps no second mount or environment
-  list that could drift from the compose file.
+  list that could drift from the compose file. It also inherits
+  `deploy.resources.limits.memory`, so the history container bound the checker
+  applies is the one the service runs under: with `512M` the checker sees
+  `memory.max` = 536,870,912 in its own cgroup.
 - **The candidate identity.** A one-run compose override pins the image this
   tick is about to deploy: the pulled registry digest in image mode, and the
   reference the build just tagged (`docker compose config --images <service>`,
@@ -677,16 +707,99 @@ docker compose ... -f <one-run override> run --rm --no-deps -T \
   previous image. A failed retag also leaves the tag on the candidate and exits
   nonzero. No path stops, recreates, or rewrites the marker.
 
-There is deliberately no bypass flag and no recorded failed target: the check is
-read-only, so a retry costs one short one-off container and must not inherit a
-backoff window. If the candidate image itself cannot run the checker, that is a
-reason to refuse that image; fix and republish it. A manual
-`docker compose ... up` still starts whatever the compose reference points at:
-in build mode, or with a digest-pinned image reference, that is the refused
-candidate, so it takes exactly the risk the preflight exists to remove; in
-image mode with a tag reference the refusal has restored the previous image
+The **candidate** check itself has deliberately no bypass flag and records no
+failed target: the check is read-only, so a retry costs one short one-off
+container and must not inherit a backoff window. If the candidate image itself
+cannot run the checker, that is a reason to refuse that image; fix and
+republish it. A failed build (before any stop) therefore keeps retrying on the
+next tick. A failed start or health check whose rollback succeeds is different:
+it records the target and backs off (see [failed-target
+backoff](#failed-target-backoff-both-modes)). The rollback target's own
+first-update guard has one explicit opt-in, described under [last-good config
+snapshot](#last-good-config-snapshot-and-the-unknown-key-trap).
+
+A manual `docker compose ... up` still starts whatever the compose reference
+points at: in build mode, or with a digest-pinned image reference, that is the
+refused candidate, so it takes exactly the risk the preflight exists to remove;
+in image mode with a tag reference the refusal has restored the previous image
 under that tag when it could (see above), and forcing the refused candidate
 needs another pull first.
+
+#### Last-good config snapshot and the unknown-key trap
+
+A config document is not part of the image. An upgrade can therefore leave the
+deployment with a document the **new** image accepts but the **previous** image
+rejects: v1.2.6 added `notifications.push.max_per_source`, and v1.2.5/v1.2.2
+refuse that unknown key. Without a saved document, a failed v1.2.6 start cannot
+be rolled back automatically, because the rollback preflight runs the old image
+against the operator's already-edited file.
+
+After every successful start and health check the updater copies the mounted
+`app.yaml`, `models.yaml`, and `audits.yaml` (an absent audit document is saved
+as empty) from the running container's `/app/config` bind mount into a last-good
+snapshot beside the marker, `.git/modelwatcher-update.deployed.config`. It reads
+the files; it never edits or removes the live documents. The snapshot directory
+is mode `0700` and each copied document keeps the live file's permission bits
+(special bits dropped, never broader than the source); when the updater runs as
+root it also keeps the live owner, so the container's app user can still
+traverse the mount and read the documents. A later automatic
+rollback preflights the previous image against that snapshot and recreates it
+with the snapshot mounted read-only at `/opt/modelwatcher-config-snapshot` and
+`MW_APP_YAML` / `MW_MODELS_YAML` / `MW_AUDITS_YAML` absolute overrides in a
+one-run compose override. The operator's current document stays in `config/`
+exactly as edited and is the candidate for the next attempt.
+
+On a **first** update there is no snapshot. The updater then preflights the
+rollback target against the live document **before stopping**, and refuses the
+update while the service keeps running if the old image cannot load it, naming
+the config cause and printing:
+
+```text
+save the pre-update config before editing it: copy the deployment's mounted
+config directory (for example config/ beside the compose file) and restore that
+copy if an update fails
+set MW_ALLOW_UNRECOVERABLE_ROLLBACK=1 to update anyway
+```
+
+`MW_ALLOW_UNRECOVERABLE_ROLLBACK=1` is the explicit opt-in for a deployment that
+accepts an update whose failed start may not be automatically restorable; it
+does not bypass the candidate preflight and does not hide the refusal in the
+log. A successful first update saves the snapshot for later rollbacks.
+
+Save/restore procedure for any deployment that edits `config/` itself:
+
+```bash
+# before an upgrade (repeat for the mounted config directory in use)
+cp -a config config.pre-update
+
+# an upgrade failed; the previous image is needed. Find the extra keys the old
+# image rejects, then restore the saved document (or remove them from a copy):
+python3 - <<'PY'
+import yaml
+def keys(d, pre=""):
+    out = set()
+    for k, v in d.items():
+        out.add(pre + k)
+        if isinstance(v, dict):
+            out |= keys(v, pre + k + ".")
+    return out
+example = yaml.safe_load(open("config/app.yaml.example"))
+live = yaml.safe_load(open("config/app.yaml"))
+print("add these keys before deploying:", sorted(keys(example) - keys(live)))
+print("extra keys the old image rejects:", sorted(keys(live) - keys(example)))
+PY
+
+# restore the pre-update document (keep the new one as the candidate copy)
+cp -a config/app.yaml config/app.yaml.candidate
+cp -a config.pre-update/app.yaml config/app.yaml
+```
+
+For a rollback, the second helper line is the one that matters: it lists the
+keys the **old** image rejects (the first line lists keys the new image needs).
+Restore the pre-update file rather than deleting the operator's new copy; the
+new document is what the next upgrade attempt needs once the image is repaired.
+`notifications.push.max_per_source` is the concrete v1.2.6 example: v1.2.5 and
+v1.2.2 reject it, and the saved pre-update file is what their rollback needs.
 
 #### Image mode (published image, no git)
 
@@ -729,14 +842,17 @@ captured before the pull:
 
 - the restore target is first run through the same
   [config preflight](#config-preflight-both-modes), pinned to the captured
-  image id, before it is retagged or recreated. An image the deployment's
-  current documents cannot load is refused there — naming that image and the
-  config cause — instead of replacing a failed start with a second failed
-  start. The refusal performs no retag and no recreate, and the marker stays
-  unchanged. This is a config refusal, not a second rollback attempt, and it
-  does not change what a rollback across a schema migration means: the restore
-  is still image-only, so an older build still needs the documented
-  pre-upgrade database pair;
+  image id, before it is retagged or recreated. With a last-good snapshot (the
+  normal case) both the preflight and the recreate use that saved document; on
+  a first update without a snapshot they use the live document, which the
+  pre-stop guard has already checked while the service was running. An image
+  neither document can load is refused there — naming that image and the config
+  cause — instead of replacing a failed start with a second failed start. The
+  refusal performs no retag and no recreate, and the marker stays unchanged.
+  This is a config refusal, not a second rollback attempt, and it does not
+  change what a rollback across a schema migration means: the restore is still
+  image-only, so an older build still needs the documented pre-upgrade database
+  pair;
 - for a tag reference (`repo:tag`), `docker image tag <previous-id> <repo:tag>`
   moves the compose tag back to the previous image;
 - for a digest reference (`repo@sha256:...`), a digest cannot be retagged, so
@@ -760,52 +876,61 @@ reported with both digests. Published images carry
 image mode the updater prints the revision of the image it deploys or restores
 (or `revision unknown` when the label is absent).
 
+#### Failed-target backoff (both modes)
+
 A failed target is not retried on every timer tick. After a start or health
-failure the updater writes a record beside the marker (default
-`.git/modelwatcher-update.deployed.failed`, the marker path plus `.failed`), one
-`key=value` per line:
+failure **whose rollback succeeded** the updater writes a record beside the
+marker (default `.git/modelwatcher-update.deployed.failed`, the marker path plus
+`.failed`), one `key=value` per line:
 
 ```text
-target_digest=<failed registry digest>
-attempts=<consecutive failures for that digest>
+target_digest=<failed registry digest (image mode) or commit (build mode)>
+attempts=<consecutive failures for that target>
 next_eligible_epoch=<unix time before which it must not be retried>
 last_error=<single-line, bounded reason>
 ```
 
-While the pulled digest equals `target_digest`, the deadline has not passed,
-**and the service the record protects is actually up**, the next tick logs
-`backing off <n>s until <time>` and exits 0 **without stopping or starting the
-service**; that running container is left alone. Before backing off, the gate
-checks that a container exists (`compose ps -q`) and, when `MW_HEALTH_URL` is
-set, that the health check passes. These conditions run only after the
-equal-digest fast path above, and that path requires the same non-empty
-`compose ps -q` result, so an unchanged digest with a removed container cannot
-exit early: it reaches the normal deploy path and is recreated. A failed first
+While the target is unchanged (the pulled digest in image mode, `HEAD` in build
+mode), the deadline has not passed, **and the service the record protects is
+actually up**, the next tick logs `backing off <n>s until <time>` and exits 0
+**without building, stopping, or starting the service**; that running container
+is left alone. Before backing off, the gate checks that a container exists
+(`compose ps -q`) and, when `MW_HEALTH_URL` is set, that the health check
+passes. In image mode these conditions run only after the equal-digest fast
+path above; that path requires the same non-empty `compose ps -q` result, so an
+unchanged digest with a removed container cannot exit early. A failed first
 start leaves no container, and Docker never restarts an unhealthy container by
-itself, so in either case the gate logs `<service> is not running; retrying now`
+itself, so in either mode the gate logs `<service> is not running; retrying now`
 (or `... running but not healthy ...; retrying now`) and runs the normal deploy
 path instead of exiting 0 - otherwise a failed first install, a removed
 container, or a running but unhealthy release would stay down for the whole
-window. The delay doubles per
-consecutive failure: `min(base * 2**(attempts-1), cap)`, with
-`MW_RETRY_BASE_SECONDS` (default `900`, 15 minutes) and
-`MW_RETRY_MAX_SECONDS` (default `21600`, 6 hours) read from the updater's
-environment; `0` disables the backoff. A changed digest starts a new attempt
-count, a successful deploy removes the record, and `MW_FORCE=1` bypasses the
-gate for one run. The installer's first update runs the same updater, so a
-failed first install also leaves the record instead of arming a tight retry
-loop; deleting the record file has the same effect as `MW_FORCE=1` and is the
-simplest manual override on a host. The record path is refused when it is a
-symlink, like the marker and the lock.
+window. The delay doubles per consecutive failure:
+`min(base * 2**(attempts-1), cap)`, with `MW_RETRY_BASE_SECONDS` (default `900`,
+15 minutes) and `MW_RETRY_MAX_SECONDS` (default `21600`, 6 hours) read from the
+updater's environment; `0` disables the backoff. A changed target starts a new
+attempt count, a new commit clears a build-mode record, a successful deploy
+removes the record, and `MW_FORCE=1` bypasses the gate for one run. The
+installer's first update runs the same updater, so a failed first install also
+leaves the record instead of arming a tight retry loop; deleting the record file
+has the same effect as `MW_FORCE=1` and is the simplest manual override on a
+host. The record path is refused when it is a symlink, like the marker and the
+lock.
+
+A **build** failure (before any stop) records nothing: the service was never
+touched, so the next tick retries the build as before. Only a failed start or
+health check with a successful rollback creates the backoff, because that is the
+case where the old container is healthy and every tick would otherwise stop and
+recreate it.
 
 A failed restore is reported explicitly and exits nonzero. When a tag-mode start or health failure already moved the compose reference to the candidate, the backoff tick first restores the tag to the previous image (a real `docker image tag`; a digest-pinned reference needs no retag) before exiting 0, so a manual `docker compose up` starts the previous identity rather than the failed candidate.
 
 The trade-off is deliberate: a release that leaves a container **running but
-unhealthy** is retried on every tick (pull, preflight, stop, start, rollback)
-instead of being backed off, because the alternative is an unhealthy service
-that only a human can recover. A release that fails to create a container at
-all is retried for the same reason. Only a failed target behind a running,
-healthy container (the case the backoff was designed for) waits out its delay.
+unhealthy** is retried on every tick (build or pull, preflight, stop, start,
+rollback) instead of being backed off, because the alternative is an unhealthy
+service that only a human can recover. A release that fails to create a
+container at all is retried for the same reason. Only a failed target behind a
+running, healthy container (the case the backoff was designed for) waits out its
+delay.
 
 Image mode requires a **registry-backed** identity: the service's `image:` must
 resolve after the pull to an image with a `RepoDigests` entry. A build-only
@@ -913,8 +1038,18 @@ def keys(d, pre=""):
 example = yaml.safe_load(open("config/app.yaml.example"))
 live = yaml.safe_load(open("config/app.yaml"))
 print("add these keys before deploying:", sorted(keys(example) - keys(live)))
+print("extra keys the old image rejects:", sorted(keys(live) - keys(example)))
 PY
 ```
+
+The first line is the upgrade direction (new required keys). The second is the
+**rollback** direction: keys the old image rejects as unknown. Before editing
+`config/` for an upgrade, save a copy of the mounted documents
+(`cp -a config config.pre-update`); if a failed release needs the previous
+image, restore that copy rather than deleting the operator's new document. The
+full procedure, the last-good snapshot the updater keeps automatically, and the
+`MW_ALLOW_UNRECOVERABLE_ROLLBACK=1` opt-in are in [Last-good config snapshot and
+the unknown-key trap](#last-good-config-snapshot-and-the-unknown-key-trap).
 
 The updater's [config preflight](#config-preflight-both-modes) enforces the same
 rule automatically: it runs the candidate image's loader against the mounted
@@ -934,7 +1069,7 @@ Add all three to a deployment's `config/app.yaml` before pulling a release that 
 
 Round 11 adds three more required keys, also shipped in `config/app.yaml.example`:
 
-- `metrics.recent_history_memory_budget_mb` - process-wide budget for every model's in-memory `recent_history` (example `128`; must be an integer `>= 16`). The load-time check applies the lower of this budget at `1,536 B/record` (measured RSS, not traced heap) and a 512 MiB container bound at `2,864 B/record` for the worst legal record shape (176 MiB baseline allowance, measured 151-162 MiB + one 89 MiB chart + `metrics.cold_cache_mb`); it never clamps the per-model cap at runtime. At the shipped 2-day window (720-record cap, 64 MB cache) the example admits at most 93 models; a 486-model registry is rejected, and the `2500` record ceiling costs ~3.66 MB/model.
+- `metrics.recent_history_memory_budget_mb` - process-wide budget for every model's in-memory `recent_history` (example `128`; must be an integer `>= 16`). The load-time check applies the lower of this budget at `1,536 B/record` (measured RSS, not traced heap) and a **512 MiB container bound** at `2,928 B/record` for the worst legal record shape (176 MiB baseline allowance, measured 151-162 MiB + one 89 MiB chart + `metrics.cold_cache_mb`; the text budgets are UTF-8 bytes); it never clamps the per-model cap at runtime. The container bound is the process's real cgroup memory limit, not a code constant: the shipped compose `deploy.resources.limits.memory: 512M` is only the fallback when no finite cgroup limit is visible, so raising the compose limit raises the admitted count and raising this budget cannot move that bound. At the shipped 2-day window (720-record cap, 64 MB cache) and the 512 MiB compose limit the history bound is 91 models (budget 121), but the full shipped document admits **48 models**: `testing.benchmark.stagger: true` gives each model 150 s, so 49 need 7,350 s; `stagger: false` makes the 91/92 history boundary the effective limit, and with stagger enabled 93 requires `benchmark.interval >= 15027` (the cap then falls to 704) and 94 requires `>= 30495` (cap 697). A 486-model registry is rejected, and the `2500` record ceiling costs ~3.66 MB/model.
 - `websocket.max_connections` - connected-WebSocket cap, separate from `server.max_connections` (in-flight HTTP). An idle WS connection measures ~31 KB of RSS, so the example's `2000` is ~62 MB.
 - `websocket.max_connections_per_ip` - per-client-IP WS cap (example `32`); must be `>= 1` and `<= websocket.max_connections`.
 
@@ -1065,13 +1200,23 @@ commit and what is missing - when there is none or when the API cannot be read.
 a manual dispatch has none, so `release: true` cannot mint a version for an
 unverified commit; the job goes red instead. The check queries the commit, not
 the run that started this workflow, so a deliberate release of an older,
-already-verified commit still works.
+already-verified commit still works **only within the default-branch lineage**:
+the release job refuses a target outside the repository's default branch, and
+`next_version.py` refuses a target older than the latest release tag (a
+deliberate older-lineage release must name an ancestor baseline with `--since`,
+and the minted tag must not already exist). A stable release is never minted for
+unmerged branch code.
 
 The Latest badge is decided separately and fails safe. Only HTTP 404 from the
 releases API means there is no previous release. Any other unreadable answer
 (auth failure, rate limit, 5xx, transport error, or a 200 without a tag name)
 creates the release **without** moving Latest, and records a `::warning::` plus
 a line in the job summary; a transient blip can never promote an older commit.
+The target must also be reachable from the default branch, and Latest moves only
+when the previous release's commit is an ancestor of the released commit. Equal,
+older, unrelated, and same-repo feature-branch targets all keep the badge where
+it is; a commit outside the default branch is refused for `release: true`, not
+published as a stable version.
 
 The commit message chooses the bump (`scripts/util/next_version.py` owns the
 rules, and `test_next_version.py` pins this table):
@@ -1083,17 +1228,28 @@ rules, and `test_next_version.py` pins this table):
 | everything else - `fix:`, `chore:`, a hand-written summary | patch | `v1.0.5` |
 
 With no release tag the first version is `v0.1.0`. Malformed and non-release
-tags are ignored; several tags on one commit use the highest version. A
-previous release tag whose commit is not an ancestor of the released commit is
-not a usable range (the pre-mirror `v1.0.x` tags point at local-`main` commits
-the public lineage never contained), so the notes then describe the single
-released commit instead of every mirror commit ever made. A computed tag that
-already exists fails the job with an actionable message, because a published
-version is never reused. The release body groups the commits since the previous
-tag (breaking changes, features, fixes, other) and ends with the digest, the
-commit, and the workflow run that produced them. The tag belongs to the
-mirrored commit on `github/main`; never tag local `main`, which is outside the
-public branch.
+tags are ignored; several tags on one commit use the highest version. With no
+explicit `--since`, the bump baseline is the highest release tag reachable from
+the released commit; a tag that is **newer** than the target is refused (it
+would mint a higher version at older code), and an explicit `--since` must name
+an ancestor. A completely unrelated tag does not outrank a reachable ancestor.
+When **no** release tag is reachable at all, the target is on no release lineage
+and the CLI refuses instead of minting a version from the unrelated highest tag
+(the pre-mirror `v1.0.x` tags point at local-`main` commits the public lineage
+never contained, and one of them is not a baseline). Such a target must be
+released from the default branch, or given an ancestor `--since <ancestor>`; the
+release job separately requires the target to be reachable from the default
+branch. A computed tag that already exists fails the job with an actionable
+message, because a published version is never reused.
+
+The release body groups the commits since the previous tag (breaking changes,
+features, fixes, other), appends the `docs/UPGRADING.md` **Upgrade notes**
+section for the computed tag, and ends with the digest, the commit, and the
+workflow run that produced them. A missing or empty section fails the release
+job, so a release that adds a required key or tightens an admission bound
+cannot publish without the operator-facing warning; a release with no upgrade
+impact must still say so explicitly. The tag belongs to the mirrored commit on
+`github/main`; never tag local `main`, which is outside the public branch.
 
 The CI/release contract - one owner, the commit-scoped gate, the fail-closed
 `latest` - is described in
@@ -1110,14 +1266,16 @@ gh workflow run docker-publish.yml -f sha=<commit> -f release=true
 
 Without `release: true` the dispatch creates no GitHub release. It publishes the
 `sha-<commit>` image, and it also moves `latest` when the dispatched commit is
-the current `main` head and its CI run is verified; otherwise only
+the current default-branch head and its CI run is verified; otherwise only
 `sha-<commit>` is published. With `release: true` the commit still needs a
 completed, successful CI run for that exact commit (a push or manual CI run; a
 pull-request run does not count), so a dispatch cannot be used to release a
-commit that never passed the gate. Use an older commit on `main` (or another
-branch that has its own successful CI run): the release checkout fetches every
-branch and tag, and a commit reachable from none - an unmerged pull-request
-head, or a deleted branch - cannot be resolved.
+commit that never passed the gate. Use a commit on the default branch. A commit
+from another branch - even a same-repo branch with its own successful CI run,
+which the checkout fetches and can resolve - is refused for `release: true`; it
+publishes `sha-<commit>` only and must be merged before a stable release. An
+unmerged pull-request head or a deleted branch is not a stable release target
+either.
 
 The image builds from pinned inputs: both base images are pinned to multi-arch
 manifest-list digests, Python dependencies install only from `requirements.lock`
@@ -1174,9 +1332,19 @@ ModelWatcher is designed as a **single-process** application:
 - **`max_concurrent_tests`** (example: 50) - Limits total concurrent test tasks. This prevents overwhelming the httpx connection pool and remote provider APIs. The pool size is `server.http_pool_max` (example: 20).
 - **Per-provider concurrency** - `concurrent_models` (example: 1) limits concurrent tests per provider. Most providers should be tested sequentially to avoid rate-limiting.
 - **Connection limits** - `server.max_connections` (example: 10000) caps in-flight HTTP connections as a safety net; nginx should be the primary limiter. Connected WebSockets are a separate population (an idle socket measures ~31 KB of RSS), so `websocket.max_connections` (example: 2000) and `websocket.max_connections_per_ip` (example: 32) are their own required caps enforced by the WS manager, including sockets dropped by a timed-out send that are still waiting for their endpoint task to exit. Size the WS cap as `max_connections x 31 KB` against the container limit plus history, response cache, and stream state.
-- **Memory** - The `model_cache` holds all models in memory, including `recent_history` (capped to cover both test intervals and proved at load against `metrics.recent_history_memory_budget_mb`). For large fleets, the 512M memory limit in the compose example may need adjustment.
+- **Memory** - The `model_cache` holds all models in memory, including `recent_history` (capped to cover both test intervals and proved at load against `metrics.recent_history_memory_budget_mb` at 1,536 B/record and against the process's real cgroup memory limit at 2,928 B/record). The validator reads that cgroup limit, so `deploy.resources.limits.memory` (512M in the shipped compose examples, and the fallback when no finite cgroup limit is visible) is a real history-admission lever: raising it raises the container bound and therefore the admitted model count. The 128 MB budget does not move that bound; at the 720-record cap it binds at 121 models once the container is large enough. The full document's stagger rule is a third limit: `testing.benchmark.stagger: true` at the shipped 7200 s interval admits 48 models.
 
-For monitoring large numbers of models (>100), consider:
+For a fleet larger than the shipped example admits, consider:
 - Increasing `server.http_pool_max` and `testing.max_concurrent_tests` if your providers can handle the load.
-- Increasing the container memory limit.
+- Raising `deploy.resources.limits.memory` **and** `metrics.recent_history_memory_budget_mb`: the container bound follows the real cgroup limit (1024M raises the 720-record-cap bound to 345 models), and the shipped 128 MB budget then binds at 121 models.
 - Tuning `metrics.recent_history` (shorter = less memory per model).
+- Raising `testing.benchmark.interval` to at least 150 s x the model count (or setting `testing.benchmark.stagger: false`) when the full document, not just history, is the limit.
+
+The scale-test utility (`scripts/util/scale_test_db.py`) follows the same
+admission owners. It shortens the generated `metrics.recent_history` to `30m`
+(`--history-window`) for the database-scale test and derives the matching
+`recent_history_max_records` and `recent_history_memory_budget_mb` from the
+generated model count at the shipped 512 MiB container bound, so the documented
+100 x 50 default emits a pair the deployment preflight accepts. A fleet above
+the bound is refused with the owner's limit instead of writing an unloadable
+document.

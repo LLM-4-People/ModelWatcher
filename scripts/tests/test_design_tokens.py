@@ -77,20 +77,12 @@ TEXT_TOKEN_SURFACES: dict[str, tuple[str, ...]] = {
 # `disabled-control` entry must actually select a disabled/aria-disabled
 # control, because WCAG 1.4.3 exempts inactive components rather than live text.
 OPACITY_ALLOWLIST: dict[str, tuple[str, str]] = {
-    # Sort arrow glyph. DESIGN.md classifies it as an icon-sized mark, not body
-    # text; `aria-sort` on the <th> carries the state, and it is aria-hidden.
-    ".sort-ind": ("glyph-only sort arrow; state carried by aria-sort", "decoration"),
-    "[aria-sort] > .sort-ind": ("glyph-only sort arrow; state carried by aria-sort", "decoration"),
     # Hidden-until-visible tooltip. opacity 0 is the *hidden* state, not dimmed
     # readable text; `.visible` restores opacity 1 before it is shown.
     "#help-tip": ("hidden state of a tooltip that is invisible until .visible", "hidden-state"),
     # Transient loading state on a chart-view pill: WCAG 1.4.3 exempts inactive
     # components, and pointer-events: none makes it non-interactive meanwhile.
     ".chart-view-pill.loading": ("transient inactive control (1.4.3 exemption)", "transient-control"),
-    # Collapse chevrons: decorative glyphs; the day label and row visibility
-    # already communicate collapsed state.
-    ".hist-day .day-chevron": ("decorative chevron glyph", "decoration"),
-    ".day-sep-acc .day-chevron": ("decorative chevron glyph", "decoration"),
     # Out-of-range calendar days are <button disabled> controls that still render
     # their day number; 1.4.3 exempts inactive components. The selector carries
     # the state so this entry cannot drift onto live text.
@@ -1112,6 +1104,14 @@ def test_design_md_scales_match_their_owner_rule() -> None:
             rf"{re.escape(documented_value)}(?![0-9.])"
         )
         found = len(re.findall(pattern, css))
+        # A role may consume the scale root-relatively (`1rem` = the 16 px
+        # title/data size at the default root) so text zoom can grow it; that
+        # is the same design value, not a drift away from the scale.
+        if props == "font-size" and documented_value.endswith("px"):
+            rem = float(documented_value[:-2]) / 16
+            if rem == int(rem):
+                found += len(re.findall(
+                    rf"(?:^|[;{{])\s*font-size\s*:\s*{rem:g}rem(?![0-9.])", css))
         if found < minimum:
             failures.append(
                 f'{key} = "{documented_value}": only {found} `{props}: {documented_value}` '

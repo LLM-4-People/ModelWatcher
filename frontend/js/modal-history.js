@@ -340,21 +340,28 @@ export function _accordionItems(history) {
       return `<div>${label} <span class="font-mono${cls}">${val}</span></div>`;
     }).join('');
     const msgHTML = _accMessageHTML(h);
-      const _ACC_COL_WEIGHTS = { time: 1.2, ttft: 1.4, tps: 1.6, stalls: 0.9, p99: 1.3, batch: 1.1, tail: 1.1, jitter: 1.1, ok: 0.7 };
-      const _stripHtml = s => typeof s === 'string' ? s.replace(/<[^>]+>/g, '') : String(s ?? '');
-      const summaryColDefs = cols.filter(c => accSummary.has(c.id));
-      const weights = summaryColDefs.map(c => _ACC_COL_WEIGHTS[c.id] || 1);
-      const gridCols = `grid-template-columns:${weights.join('fr ')}fr`;
-      const summaryCols = summaryColDefs.map(c => {
-        const dyn = c.tdCls ? c.tdCls(h) : '';
-        const cls = ['font-mono', dyn].filter(Boolean).join(' ');
-        const label = _colLabel(c).replace(/\u00a0/g, ' ');
-        const value = _stripHtml(c.cell(h));
-        const content = c.id === 'ok'
-          ? `<span class="visually-hidden">${esc(label)}: ${_okAccState(h)}</span><span aria-hidden="true">${value}</span>`
-          : `<span class="visually-hidden">${esc(label)}: </span>${value}`;
-        return `<span class="${cls}">${content}</span>`;
-      }).join('');
+    const _ACC_COL_WEIGHTS = { time: 1.2, ttft: 1.4, tps: 1.6, stalls: 0.9, p99: 1.3, batch: 1.1, tail: 1.1, jitter: 1.1, ok: 0.7 };
+    const _stripHtml = s => typeof s === 'string' ? s.replace(/<[^>]+>/g, '') : String(s ?? '');
+    const summaryColDefs = cols.filter(c => accSummary.has(c.id));
+    const weights = summaryColDefs.map(c => _ACC_COL_WEIGHTS[c.id] || 1);
+    // The weights are the wide-row proportions, but every `fr` track has an
+    // `auto` minimum unless it says otherwise. At 200 % text the five tracks'
+    // min-content width exceeded the accordion and the whole modal body grew
+    // horizontally (TPS/Stalls/OK were clipped with no detail panel to recover
+    // them). `minmax(0, …fr)` is the grid equivalent of `min-width: 0`; the
+    // compact container queries below then reflow the same values over two or
+    // three lines when the text is too large for five tracks.
+    const gridCols = `--acc-cols:${weights.map(w => `minmax(0, ${w}fr)`).join(' ')}`;
+    const summaryCols = summaryColDefs.map(c => {
+      const dyn = c.tdCls ? c.tdCls(h) : '';
+      const cls = ['font-mono', dyn].filter(Boolean).join(' ');
+      const label = _colLabel(c).replace(/\u00a0/g, ' ');
+      const value = _stripHtml(c.cell(h));
+      const content = c.id === 'ok'
+        ? `<span class="visually-hidden">${esc(label)}: ${_okAccState(h)}</span><span aria-hidden="true">${value}</span>`
+        : `<span class="visually-hidden">${esc(label)}: </span>${value}`;
+      return `<span class="${cls}">${content}</span>`;
+    }).join('');
     const hasDetail = msgHTML.length > 0 || detailHTML.length > 0;
     const rowKey = _rowKey(h);
     const expanded = hasDetail && _expandedRows.has(rowKey);
@@ -373,7 +380,7 @@ export function _accordionItems(history) {
     return html + `
     <div class="acc-item ${borderCls}" data-acc-row>
       <${summaryTag}${summaryAttrs} class="w-full flex items-center justify-between px-2 py-2 text-left">
-        <div class="grid items-center text-xs" style="${gridCols};flex:1;min-width:0">
+        <div class="acc-summary ${isHealth ? 'acc-summary-health' : 'acc-summary-bench'} grid items-center text-xs" style="${gridCols};flex:1;min-width:0">
           ${summaryCols}
         </div>
         ${chevron}
@@ -519,6 +526,19 @@ export function _activeHistory() {
   return _historyTab === 'health' ? (_healthTableRows || []) : _benchmarkHistory;
 }
 
+// One answer for "can the cached cursor request the next page?". The table's
+// painted pagination (`_loadMoreHTML`) and the click (`_loadMoreHistory`) used
+// to derive this independently, so a failure/sort mismatch could paint a Load
+// more button whose handler then rejected the same cursor. A cursor is usable
+// only for a time/desc walk over a page fetched for the current window and
+// ordered by the active sort; any other state has no cursor to send.
+export function _historyCursorUsable(tab = _historyTab) {
+  if (_sortParam() !== '-time') return false;
+  if (!(tab === 'health' ? _hasMoreHealth : _hasMoreBenchmark)) return false;
+  if (_rowsWindow[tab] !== histWindowTag()) return false;
+  return _rowsSort[tab] === _sortParam();
+}
+
 export function getHistoryTab() { return _historyTab; }
 
 // Tab-switch owner for the sort rule: a tab switch always restarts at
@@ -549,19 +569,36 @@ export function getHealthTableRows() { return _healthTableRows; }
 // finds nothing and focus would fall to <body> while the dialog is still open.
 // The survivor is surface-local: the table's Time header, or the accordion's
 // last row (the page that was just appended, which is where the user was).
+// A row/day control can also disappear when a pending refetch publishes an empty
+// body (the cached order no longer matches the reset header); that is the same
+// detached-control case and the Time header is the stable survivor.
 function _focusSurvivor(root, key) {
-  if (key === 'load:table') {
-    return root.querySelector('#history-grid th[data-sort="time"] button[data-focus-key]');
-  }
+  const timeHeader = () => root.querySelector('#history-grid th[data-sort="time"] button[data-focus-key]');
+  if (key === 'load:table') return timeHeader();
   if (key === 'load:acc') {
     const rows = root.querySelectorAll('#history-accordion [data-focus-key^="row:acc:"]');
-    return rows.length ? rows[rows.length - 1] : null;
+    return rows.length ? rows[rows.length - 1] : timeHeader();
+  }
+  if (key.startsWith('row:acc:') || key.startsWith('day:table:') || key.startsWith('day:acc:')) {
+    return timeHeader();
   }
   return null;
 }
 
 export function _renderSortedData(preserveScroll = false) {
   const modal = document.getElementById('modal');
+  const tab = _historyTab === 'health' ? 'health' : 'benchmark';
+  // A tab switch/column hide resets the requested sort without refetching, and
+  // a live result can repaint while that refetch is pending. The cached rows
+  // still carry the sort that produced them (`_rowsSort`), so publishing them
+  // under the reset header paints a false table: the Time header over TPS rows,
+  // with a cursor that no longer describes the last row. The publish gate is
+  // here, at the one renderer every path goes through (tab switch, live
+  // prepend, load-more failure, window reset), and it keeps the honest caption
+  // and columns while the body waits for the refetch. A failed refetch then
+  // shows its error/Retry without stale rows and without a Load more the cursor
+  // cannot use.
+  const publishable = _rowsSort[tab] === _sortParam() && _rowsWindow[tab] === histWindowTag();
   // Every rebuild replaces both surfaces, so the focused sort header, day
   // separator, accordion row or Load more button would otherwise drop focus to
   // <body>. `withPreservedFocus` restores it by stable key after the render;
@@ -569,7 +606,7 @@ export function _renderSortedData(preserveScroll = false) {
   withPreservedFocus(modal, () => {
     const ms = document.getElementById('modal-scroll');
     const savedScroll = preserveScroll && ms ? ms.scrollTop : 0;
-    const history = _activeHistory();
+    const history = publishable ? _activeHistory() : [];
     setHTML(document.getElementById('history-grid'), _headerHTML() + `<tbody>${_historyRowsHTML(history)}${_loadMoreHTML('tr')}</tbody>`);
     setHTML(document.getElementById('history-accordion'), _accordionItems(history) + _loadMoreHTML('div'));
     _restoreCollapsedDays();
@@ -585,7 +622,8 @@ export function _renderSortedData(preserveScroll = false) {
 }
 
 export function _loadMoreHTML(tag) {
-  const hasMore = _historyTab === 'health' ? _hasMoreHealth : _hasMoreBenchmark;
+  const tab = _historyTab === 'health' ? 'health' : 'benchmark';
+  const hasMore = tab === 'health' ? _hasMoreHealth : _hasMoreBenchmark;
   // The backend rejects a (before, before_id) cursor under a non-time sort: a
   // sorted view is the latest page, not a paginated walk. Say so instead of
   // offering a control that cannot work.
@@ -595,7 +633,10 @@ export function _loadMoreHTML(tag) {
     if (tag === 'tr') return `<tr class="text-center py-3"><td colspan="${_colSpan()}" class="py-3">${note}</td></tr>`;
     return `<div class="text-center py-3">${note}</div>`;
   }
-  if (!hasMore) return '';
+  // Paint pagination from the same predicate the click uses: a pending/failed
+  // refetch has no cursor for the reset sort, so the control must be absent
+  // rather than visible and inert.
+  if (!_historyCursorUsable(tab)) return '';
   const focusKey = tag === 'tr' ? 'load:table' : 'load:acc';
   // A rejected page gets a visible reason and the same control becomes Retry;
   // the cached rows and cursor are untouched, so the click re-requests the same
@@ -767,14 +808,10 @@ export function _loadMoreHistory() {
   const tab = isHealth ? 'health' : 'benchmark';
   const since = getHistSince();
   const until = getHistUntil();
-  // The cursor below is a row of the cached page, so it is only a cursor for the
-  // window that page was fetched under. A range change resets the tag; matching
-  // it here is what stops an old window's cursor being sent with new bounds.
-  if (_rowsWindow[tab] !== histWindowTag(since, until)) return;
-  // The cursor is also only valid when the cached rows are ordered by the active
-  // sort; otherwise its "last row" is an arbitrary row of the old order.
-  if (_rowsSort[tab] !== _sortParam()) return;
-  if (!(isHealth ? _hasMoreHealth : _hasMoreBenchmark)) return;
+  // The same predicate that decides whether the control is painted decides
+  // whether its click may request a page: window, active sort and has_more are
+  // one fact, so the button and the click cannot disagree.
+  if (!_historyCursorUsable(tab)) return;
   const history = _activeHistory();
   const last = history.length ? history[history.length - 1] : null;
   const before = last ? last.ts_epoch : null;

@@ -195,26 +195,42 @@ def test_the_release_body_names_the_immutable_image_and_the_commit():
 
 
 def test_make_latest_is_decided_by_commit_order_and_fails_closed(tmp_path):
-    """Only HTTP 404 means "first release"; any unreadable answer keeps Latest."""
+    """Only HTTP 404 means "first release"; only a forward main-line move wins.
+
+    Latest moves only when the target is reachable from the default branch *and*
+    the previous release's commit is an ancestor of the target. Equal, older,
+    unrelated, and same-repo feature-branch targets all keep the badge where it
+    is; any unreadable previous release also keeps it.
+    """
     publish = _workflow(DOCKER_PUBLISH)
     step = next(
         step for step in publish["jobs"]["release"]["steps"]
         if step.get("id") == "newest"
     )
     cases = (
-        # mode, previous_tag, source_sha, tag_sha, ancestor_rc, expected, warned
-        ("404", "", "a" * 40, "", 1, "true", False),  # first release
-        ("200", "v1.0.4", "a" * 40, "b" * 40, 1, "true", False),  # newer
-        ("200", "v1.0.4", "a" * 40, "b" * 40, 0, "false", False),  # older
-        ("200", "v1.0.4", "a" * 40, "a" * 40, 1, "false", False),  # already released
-        ("502", "", "a" * 40, "", 1, "false", True),  # transient API failure
-        ("401", "", "a" * 40, "", 1, "false", True),  # auth failure
-        ("502", "v1.0.4", "a" * 40, "b" * 40, 0, "false", True),  # older + blip
-        ("network", "", "a" * 40, "", 1, "false", True),  # transport failure
-        ("empty", "", "a" * 40, "", 1, "false", True),  # 200 without a tag
+        # mode, previous_tag, source_sha, tag_sha,
+        # previous_ancestor_rc, target_on_main_rc, expected, warned
+        ("404", "", "a" * 40, "", 1, 0, "true", False),  # first release on main
+        ("404", "", "a" * 40, "", 1, 1, "false", False),  # first release on a branch
+        ("200", "v1.2.6", "a" * 40, "b" * 40, 0, 0, "true", False),  # descendant on main
+        ("200", "v1.2.6", "a" * 40, "b" * 40, 1, 0, "false", False),  # older on main
+        ("200", "v1.2.6", "a" * 40, "a" * 40, 1, 0, "false", False),  # already released
+        ("200", "v1.2.6", "a" * 40, "b" * 40, 0, 1, "false", False),  # descendant branch
+        ("200", "v1.2.6", "a" * 40, "b" * 40, 1, 1, "false", False),  # unrelated branch
+        ("200", "v1.2.6", "a" * 40, "b" * 40, 1, 0, "false", False),  # unrelated on main
+        ("200", "v1.2.6", "a" * 40, "", 1, 0, "true", False),  # tag absent, at main head
+        ("200", "v1.2.6", "a" * 40, "", 1, 1, "false", False),  # tag absent, branch
+        ("502", "", "a" * 40, "", 1, 0, "false", True),  # transient API failure
+        ("401", "", "a" * 40, "", 1, 0, "false", True),  # auth failure
+        ("502", "v1.2.6", "a" * 40, "b" * 40, 0, 0, "false", True),  # blip
+        ("network", "", "a" * 40, "", 1, 0, "false", True),  # transport failure
+        ("empty", "", "a" * 40, "", 1, 0, "false", True),  # 200 without a tag
     )
-    for index, (mode, previous_tag, source_sha, tag_sha, ancestor_rc, expected, warned) in enumerate(cases):
-        run_dir = tmp_path / f"case-{index}-{mode}-{expected}"
+    for index, (
+        mode, previous_tag, source_sha, tag_sha,
+        previous_ancestor_rc, on_main_rc, expected, warned,
+    ) in enumerate(cases):
+        run_dir = tmp_path / f"case-{index}-{mode}-{expected}-{on_main_rc}"
         run_dir.mkdir()
         bin_dir = run_dir / "bin"
         bin_dir.mkdir()
@@ -245,7 +261,12 @@ def test_make_latest_is_decided_by_commit_order_and_fails_closed(tmp_path):
             "        print(os.environ['FAKE_HEAD_SHA']); raise SystemExit(0)\n"
             "    raise SystemExit(1)\n"
             "if args[:1] == ['merge-base']:\n"
-            "    raise SystemExit(int(os.environ.get('FAKE_ANCESTOR_RC', '1')))\n"
+            "    # Two independent ancestry questions: the target on the default\n"
+            "    # branch (last argument is the remote ref) and the previous\n"
+            "    # release before the target (last argument is the resolved SHA).\n"
+            "    if args[-1].startswith('refs/remotes/origin/'):\n"
+            "        raise SystemExit(int(os.environ.get('FAKE_ON_MAIN_RC', '0')))\n"
+            "    raise SystemExit(int(os.environ.get('FAKE_PREV_ANCESTOR_RC', '1')))\n"
             "raise SystemExit(0)\n",
             encoding="utf-8",
         )
@@ -267,7 +288,8 @@ def test_make_latest_is_decided_by_commit_order_and_fails_closed(tmp_path):
             "FAKE_PREVIOUS_TAG": previous_tag,
             "FAKE_TAG_SHA": tag_sha,
             "FAKE_HEAD_SHA": source_sha,
-            "FAKE_ANCESTOR_RC": str(ancestor_rc),
+            "FAKE_PREV_ANCESTOR_RC": str(previous_ancestor_rc),
+            "FAKE_ON_MAIN_RC": str(on_main_rc),
         }
         result = subprocess.run(
             ["bash", "-c", step["run"]],
@@ -275,13 +297,48 @@ def test_make_latest_is_decided_by_commit_order_and_fails_closed(tmp_path):
         )
         assert result.returncode == 0, (mode, result.stderr)
         assert output.read_text(encoding="utf-8").strip() == f"latest={expected}", (
-            mode, previous_tag, source_sha, tag_sha, ancestor_rc
+            mode, previous_tag, source_sha, tag_sha, previous_ancestor_rc, on_main_rc
         )
         assert ("::warning::" in result.stdout + result.stderr) is warned, (mode, result.stdout, result.stderr)
+        summary_text = summary.read_text(encoding="utf-8") if summary.exists() else ""
         if warned:
-            assert "Latest not moved" in summary.read_text(encoding="utf-8")
+            assert "Latest not moved" in summary_text
+        elif on_main_rc != 0:
+            assert "is not on `main`" in summary_text
+            assert "Latest not moved" in summary_text
         else:
-            assert not summary.exists() or "Latest not moved" not in summary.read_text(encoding="utf-8")
+            assert "Latest not moved" not in summary_text
+
+
+def test_the_release_job_refuses_a_commit_outside_the_default_branch(tmp_path):
+    """A same-repo feature branch can have green CI; it still cannot release."""
+    publish = _workflow(DOCKER_PUBLISH)
+    step = next(
+        step for step in publish["jobs"]["release"]["steps"]
+        if step.get("name") == "Require the released commit on the default branch"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"$1\" = merge-base ]; then exit \"${FAKE_ON_MAIN_RC:-1}\"; fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "git").chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "DEFAULT_BRANCH": "main",
+            "RESOLVED_SHA": "a" * 40,
+        },
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert result.returncode == 1
+    assert "is not reachable from origin/main" in result.stdout + result.stderr
+    assert "stable release must be on the default branch" in result.stdout + result.stderr
 
 
 def test_image_command_execs_uvicorn_as_pid_one():
@@ -664,6 +721,15 @@ def test_release_runbook_documents_the_automatic_pipeline():
     assert "check runs" in flat
     assert "unverified commit" in flat
     assert "release: true" in flat
+    # The release body has one upgrade-notes owner and fails closed without it.
+    assert "docs/UPGRADING.md" in flat
+    assert "Upgrade notes" in flat
+    # A stable release target must be on the default branch; a branch commit is
+    # published as sha- only, not released.
+    assert "a target older than the latest release tag" in flat
+    assert "the target is on no release lineage" in flat
+    assert "refused for `release: true`" in flat
+    assert "same-repo branch" in flat
 
 
 def test_deployment_states_the_real_publish_and_deploy_limits():
@@ -692,7 +758,31 @@ def test_deployment_states_the_real_publish_and_deploy_limits():
     assert "live Debian mirrors" in flat
     # L7: cancel-in-progress protects only the in-progress run.
     assert "cancels a *pending* run" in flat
-    # L8: an older release needs a commit that exists on a branch or tag.
-    assert "Use an older commit on `main`" in flat
+    # L8: an older release needs a commit on the default branch.
+    assert "Use a commit on the default branch" in flat
     # L9: no deployment-specific status sentence in a tracked guide.
     assert "4.2.4" not in document
+
+
+def test_deployment_documents_the_snapshot_and_extra_key_rollback():
+    """The tracked guide owns the save/restore and extra-key rollback procedure."""
+    flat = " ".join((ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8").split())
+    for phrase in (
+        "Last-good config snapshot",
+        ".git/modelwatcher-update.deployed.config",
+        "config.pre-update",
+        "extra keys the old image rejects",
+        "MW_ALLOW_UNRECOVERABLE_ROLLBACK=1",
+        "Failed-target backoff (both modes)",
+        "**build** failure (before any stop) records nothing",
+        "`notifications.push.max_per_source` is the concrete v1.2.6 example",
+    ):
+        assert phrase in flat, phrase
+    # The helper must print both directions: the upgrade direction and the
+    # rollback direction the old image rejects.
+    assert 'print("add these keys before deploying:"' in flat
+    assert 'print("extra keys the old image rejects:"' in flat
+    # The snapshot is secret-bearing local state, not a world-readable copy.
+    assert "mode `0700`" in flat
+    assert "special bits dropped" in flat
+    assert "keeps the live owner" in flat

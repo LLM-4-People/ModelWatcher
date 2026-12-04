@@ -14,7 +14,7 @@ import {
   _rangePillsHTML, _applyChartRange, _applyHistRange, _applyCustomRange,
   _fetchForRange, _fetchHealthForRange, _updateChartViewUI,
   _isRangeEligible, _isHistoryRangeEligible,
-  setHistFetchFn, setModalBucketsFn, setModalInfoHTMLFn,
+  setHistFetchFn, setModalBucketsFn, setModalInfoRepaintFn,
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
   getHealthBuckets, getHistSince, getHistUntil, getChartSince, getChartUntil, getTimeRange,
   resetRangeState, initRangeStateForOpen, defaultRangeKeys, resolveRangeKey,
@@ -34,7 +34,7 @@ import {
 
 setHistFetchFn(_fetchInitialHistory);
 setModalBucketsFn(b => { _modalBuckets = b; });
-setModalInfoHTMLFn((entry, data) => _modalInfoHTML(entry, data));
+setModalInfoRepaintFn((modelId) => _repaintModalInfo(modelId));
 
 // The picker owns its calendar; the modal supplies the current window and maps
 // Apply/Clear back onto the range owner (chart or history). `clearKey` is this
@@ -102,25 +102,40 @@ let _auditFetchedEpoch = { key: null, epoch: null };
 let _auditFetchInFlight = { key: null, epoch: null, seq: 0 };
 // /api/audit can still serve the previous run while the new one is written.
 // Retry the same epoch with capped backoff until it catches up, so LAST AUDITS
-// cannot stay empty for the session after a normal audit.
+// cannot stay empty for the session after a normal audit. One owner record:
+// the model and epoch it answers travel with the timer, so a retry armed for
+// one model cannot gate another model at the same epoch. A failed attempt also
+// re-arms this owner (bounded count) instead of ending the chain.
 const _AUDIT_RETRY_BASE_MS = 2000;
 const _AUDIT_RETRY_MAX_MS = 60000;
-let _auditRetryTimer = null;
-let _auditRetryEpoch = null;
+// Five retries after the first answer: 2 + 4 + 8 + 16 + 32 s. A permanently
+// failing endpoint must not be polled for the lifetime of the modal.
+const _AUDIT_RETRY_MAX_ATTEMPTS = 5;
+let _auditRetry = null; // { modelId, epoch, timer, attempt } or null
 
 // One repaint owner for the two surfaces that display the audit fact. A full
 // /api/audit response and the authoritative "no latest" clear must move both
 // together, or the check line and LAST AUDITS describe different runs.
 function _repaintAudit(modelId, md) {
-  const infoEl = document.getElementById('modal-info');
-  if (infoEl && _openModelKey === modelId) {
-    const entry = state._modelMap[modelId] || state.models.find(m => m.id === modelId);
-    if (entry) infoEl.innerHTML = _modalInfoHTML(entry, md);
-  }
+  _repaintModalInfo(modelId, md);
   const chkEl = document.getElementById('modal-chk');
   if (chkEl && _openModelKey === modelId) {
     chkEl.innerHTML = modalCheckLineHTML(md);
   }
+}
+
+// One repaint owner for #modal-info. A detail/chart/audit answer may land while
+// focus is inside the accordion; every writer rebuilds the same subtree, so all
+// of them restore focus by the same stable keys. Before this owner, three of
+// the four writers used plain innerHTML and dropped focus to <body>.
+function _repaintModalInfo(modelId, md = state.metrics[modelId] || {}) {
+  const infoEl = document.getElementById('modal-info');
+  if (!infoEl || _openModelKey !== modelId) return;
+  const entry = state._modelMap[modelId] || state.models.find(m => m.id === modelId);
+  if (!entry) return;
+  withPreservedFocus(document.getElementById('modal'), () => {
+    infoEl.innerHTML = _modalInfoHTML(entry, md);
+  });
 }
 
 // lightweight_audit() deletes `suites`; its array is the one strip discriminator.
@@ -128,15 +143,58 @@ function _auditRecordIsFull(result) {
   return Array.isArray(result?.suites) && result.suites.length > 0;
 }
 
+// Owner-aware cancel: a success/close may retire only the retry that belongs to
+// the same model (and epoch, when the caller names one). A timer for another
+// model is not this caller's to disarm.
+function _clearAuditRetry(modelId = null, epoch = undefined) {
+  if (!_auditRetry) return;
+  if (modelId != null && _auditRetry.modelId !== modelId) return;
+  if (epoch !== undefined && _auditRetry.epoch !== epoch) return;
+  if (_auditRetry.timer) clearTimeout(_auditRetry.timer);
+  _auditRetry = null;
+}
+
 function _cancelAuditRetry() {
-  if (_auditRetryTimer) clearTimeout(_auditRetryTimer);
-  _auditRetryTimer = null;
-  _auditRetryEpoch = null;
+  _clearAuditRetry();
 }
 
 function _markAuditSatisfied(modelId, epoch) {
   _auditFetchedEpoch = { key: modelId, epoch };
-  _cancelAuditRetry();
+  // The answer is authoritative for this model+epoch; a retry for another
+  // model, or for a different run of this model, is not this caller's to
+  // disarm. An authoritative "no latest" (epoch null) retires any owner for
+  // the model.
+  if (!_auditRetry || _auditRetry.modelId !== modelId) return;
+  if (epoch == null || _auditRetry.epoch == null || _auditRetry.epoch === epoch) {
+    _clearAuditRetry(modelId);
+  }
+}
+
+// Arm/replace the single audit retry owner. `attempt` counts the retries that
+// already happened; the cap bounds a permanently failing endpoint. The timer
+// callback checks both halves of the ownership record, not only the epoch.
+function _armAuditRetry(modelId, epoch, attempt) {
+  // Nothing to arm (no epoch, or the bounded chain is exhausted): leave any
+  // other owner's timer alone.
+  if (epoch == null || attempt >= _AUDIT_RETRY_MAX_ATTEMPTS) return;
+  _clearAuditRetry();
+  const delay = Math.min(_AUDIT_RETRY_BASE_MS * (2 ** Math.min(attempt, 5)), _AUDIT_RETRY_MAX_MS);
+  const owner = { modelId, epoch, attempt, timer: null };
+  owner.timer = setTimeout(() => {
+    if (_auditRetry !== owner) return;
+    _auditRetry = null;
+    if (_openModelKey === modelId
+        && state.metrics[modelId]?.last_audit_epoch === epoch) {
+      _fetchAuditEvals(modelId, { epoch, attempt: attempt + 1 });
+    }
+  }, delay);
+  _auditRetry = owner;
+}
+
+function _auditFetchFailed(modelId, epoch, attempt, seq) {
+  // A superseded request has no authority over the current owner.
+  if (_auditFetchSeq !== seq || _openModelKey !== modelId) return;
+  _armAuditRetry(modelId, epoch, attempt);
 }
 
 function _fetchAuditEvals(modelId, opts = {}) {
@@ -152,8 +210,9 @@ function _fetchAuditEvals(modelId, opts = {}) {
   _auditFetchInFlight = { key: modelId, epoch: targetEpoch, seq };
   api(`/api/audit?model=${encodeURIComponent(modelId)}`).then(data => {
     if (_auditFetchSeq !== seq || _openModelKey !== modelId) return;
-    // Failure: the next live update retries (the epoch stays unsatisfied).
-    if (!data) return;
+    // Failure: the epoch stays unsatisfied. Retry this same owner with capped
+    // backoff; a later live update may also fetch once the bounded chain ends.
+    if (!data) { _armAuditRetry(modelId, targetEpoch, attempt); return; }
     if (!data.latest) {
       // Clear only the record this answer was based on; a newer live audit wins.
       if (md.last_audit_epoch !== basedOnEpoch || md.last_audit_result !== basedOnResult) return;
@@ -169,16 +228,7 @@ function _fetchAuditEvals(modelId, opts = {}) {
     // An older record is a previous run: never resurrect it as the current one.
     if (md.last_audit_epoch != null && latest.ts_epoch != null
         && latest.ts_epoch < md.last_audit_epoch) {
-      if (_auditRetryTimer) clearTimeout(_auditRetryTimer);
-      _auditRetryEpoch = md.last_audit_epoch;
-      const delay = Math.min(_AUDIT_RETRY_BASE_MS * (2 ** Math.min(attempt, 5)), _AUDIT_RETRY_MAX_MS);
-      _auditRetryTimer = setTimeout(() => {
-        _auditRetryTimer = null;
-        if (_openModelKey === modelId
-            && state.metrics[modelId]?.last_audit_epoch === _auditRetryEpoch) {
-          _fetchAuditEvals(modelId, { attempt: attempt + 1 });
-        }
-      }, delay);
+      _armAuditRetry(modelId, md.last_audit_epoch, attempt);
       return;
     }
     if (_auditRecordIsFull(latest)) {
@@ -193,6 +243,7 @@ function _fetchAuditEvals(modelId, opts = {}) {
     _markAuditSatisfied(modelId, latest.ts_epoch ?? md.last_audit_epoch);
   }).catch(e => {
     logWarn(logTag('Modal', '\u2190', 'Warn', 'AuditFetch'), e);
+    _auditFetchFailed(modelId, targetEpoch, attempt, seq);
   }).finally(() => {
     if (_auditFetchInFlight.seq === seq) _auditFetchInFlight = { key: null, epoch: null, seq: 0 };
   });
@@ -211,8 +262,8 @@ function _maybeFetchAuditEvals(modelId, data) {
   }
   if (_auditFetchedEpoch.key === modelId && _auditFetchedEpoch.epoch === epoch) return;
   if (_auditFetchInFlight.key === modelId && _auditFetchInFlight.epoch === epoch) return;
-  // The retry timer owns this epoch until it fires.
-  if (_auditRetryTimer && _auditRetryEpoch === epoch) return;
+  // The retry timer owns this (model, epoch) until it fires.
+  if (_auditRetry && _auditRetry.modelId === modelId && _auditRetry.epoch === epoch) return;
   _fetchAuditEvals(modelId, { epoch });
 }
 
@@ -221,12 +272,7 @@ function _fetchModelInfoDetail(modelId) {
   fetchModelInfoDetail(modelId).then(data => {
     if (_modelInfoFetchSeq !== seq || _openModelKey !== modelId || !data || !data.latest) return;
     Object.assign(state._modelMap[modelId] || {}, data.latest);
-    const infoEl = document.getElementById('modal-info');
-    if (infoEl && _openModelKey === modelId) {
-      const entry = state._modelMap[modelId];
-      const md = state.metrics[modelId];
-      if (entry && md) infoEl.innerHTML = _modalInfoHTML(entry, md);
-    }
+    _repaintModalInfo(modelId);
   }).catch(e => logWarn(logTag('Modal', '\u2190', 'Warn', 'ModelInfoFetch'), e));
 }
 

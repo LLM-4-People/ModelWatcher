@@ -42,7 +42,17 @@
      named exceptions the same test pins. A JS module reads the property instead
      of restating the number. */
   :root { --bp-sm: 640px; --date-popover-w: 268px; --card-head-h: 3.75rem; --card-scores-h: 2.5625rem; --card-stats-value-h: 2.0625rem; }
-  body { background: var(--color-page); font-variant-numeric: tabular-nums; }
+  /* The page frame is the viewport even when the content is shorter: a sticky
+     footer only shifts an element up, so on an empty/failed/short page it sat
+     at its normal position and left the page field below it (395.8 px at
+     1280x800). `main` absorbs the free space and `margin-top:auto` on the
+     footer pins it to the frame; both stay no-ops on a long page, where the
+     sticky bottom behaviour is unchanged. */
+  body {
+    background: var(--color-page); font-variant-numeric: tabular-nums;
+    display: flex; flex-direction: column;
+    min-height: 100vh; min-height: 100dvh;
+  }
   /* The manifest asks for a black-translucent status bar, so an installed iOS
      window lays the page out under the status bar and the home indicator. With
      viewport-fit=cover these four values are the real insets; wherever the
@@ -62,7 +72,7 @@
     padding-left: var(--safe-left);
     padding-right: var(--safe-right);
   }
-  footer.float-bar { padding-bottom: var(--safe-bottom); }
+  footer.float-bar { padding-bottom: var(--safe-bottom); margin-top: auto; }
   #modal {
     /* One owner for the dialog's safe-area floor. The panel's height cap reads
        the same two values, so a top/bottom cutout can never be measured as
@@ -90,6 +100,7 @@
   main.content-shell {
     padding-left: max(0px, var(--safe-left));
     padding-right: max(0.375rem, var(--safe-right));
+    flex: 1 0 auto;
   }
   @media (min-width: 640px) {
     main.content-shell {
@@ -201,7 +212,12 @@
      the action cluster past a 320 px viewport (343 px measured with
      "Tst - ModelWatcher"). The desktop grid's `minmax(0, 1fr)` column already
      supplies the floor, so this base rule is its one owner. */
-  .header-main > div:first-child { min-width: 0; }
+  /* 9rem is the title group's compact line: the mark, the wordmark and the
+     socket dot. With `flex-wrap` on the row, a smaller line cannot hold the
+     icon cluster, so the icons wrap below rather than shrinking the wordmark;
+     at a 16 px root the full title already fits beside the icons, so that
+     layout is unchanged. The desktop grid ignores `flex` on this child. */
+  .header-main > div:first-child { min-width: 0; flex: 1 1 9rem; }
   .header-meta { gap: 2px 8px; margin-top: 2px; }
   /* Reserve the meta line's maximum height before its text arrives. The
      schedule and the fleet counts are filled asynchronously (config +
@@ -228,6 +244,12 @@
     .header-main > div:last-child { grid-area: actions; align-self: center; }
     .header-meta { grid-area: meta; }
   }
+   /* The separator is part of the schedule group, not a sibling flex item:
+      on its own it could wrap as a lone `·` line at 320/root32 while the
+      schedule text occupied two lines and the fleet count sat below. The
+      group wraps as a unit and the separator stays vertically centred beside
+      the schedule, or hides with it when the schedule is empty. */
+   .header-schedule-group { display: inline-flex; align-items: center; gap: 8px; }
    /* The separator is a 12 px mark beside 12 px text, not 16/24: its inherited
       16 px font and 24 px line box set the flex line and made the meta row
       taller than the two 16 px text spans it separates. */
@@ -338,7 +360,12 @@
   @media (max-width: 639px) {
     .header-icon-btn { min-width:36px; min-height:36px; padding:4px; }
     .header-icon-btn svg { width:16px; height:16px; }
-    .float-bar h1 { font-size:16px; line-height:1.5; }
+    /* The wordmark is the headline, so it follows the root: the old fixed
+       16 px stayed smaller than its own 24 px metadata at a 32 px root. Let
+       the icon cluster wrap to its own row when the title group's 9rem line
+       leaves no room, instead of squeezing the wordmark to 64 px. */
+    .header-main { flex-wrap: wrap; }
+    .float-bar h1 { font-size: 1rem; line-height: 1.5; }
     .float-bar .flex.items-center.gap-3 { gap:8px; }
   }
   button, a, [role="button"], .chart-view-pill, .notif-toggle, .notif-chip, .tier-seg-opt, .toast, .notif-close-btn, .notif-icon-btn, .notif-dropdown-item, .notif-link-btn, .notif-empty-cta, .help-close-btn, .help-tab, #modal-close, [data-sort], [data-acc-toggle] { touch-action: manipulation; }
@@ -416,8 +443,14 @@
   #provider-sections:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; }
   [data-sort]:focus:not(:focus-visible) { outline: none; }
   [data-sort]:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; border-radius: 4px; }
-  .sort-ind { font-size: 0.65em; opacity: 0.4; margin-left: 2px; letter-spacing: -0.05em; }
-  [aria-sort] > .sort-ind { opacity: 0.8; }
+  /* State glyphs use a text token, never opacity: the old 0.4/0.5 opacity
+     dimmed the arrow and day chevron to 1.75-2.49:1 (No-Faded-Text Rule) and
+     made the active sort visually identical to the inactive ones. The active
+     selector is a descendant because the span lives inside the header button;
+     the old direct-child `>` rule never matched. */
+  .sort-ind { font-size: 0.65em; color: var(--color-text-muted); margin-left: 2px; letter-spacing: -0.05em; }
+  [aria-sort="ascending"] .sort-ind,
+  [aria-sort="descending"] .sort-ind { color: var(--color-text-secondary); }
   #ws-status:focus { border-radius: 50%; }
   .tip-label { border-bottom: 1px dotted var(--color-border-default); }
   #backend-down-banner { color: var(--color-text-primary); }
@@ -628,16 +661,37 @@
      falling back to the engine's own. */
   .hist-sort-btn:focus-visible, .hist-day-inner:focus-visible, .day-sep-acc:focus-visible, [data-acc-toggle]:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; border-radius: 4px; }
   .hist-day .day-label { flex: 1; }
-  .hist-day .day-chevron { font-size: 11px; opacity: .5; transition: transform .15s; }
+  .hist-day .day-chevron { font-size: 11px; color: var(--color-text-muted); transition: transform .15s; }
   .hist-day.day-collapsed .day-chevron { transform: rotate(90deg); }
   .day-sep-acc { padding: 10px 8px 8px; font-size: 10px; font-weight: 700; color: var(--color-text-faint); text-transform: uppercase; letter-spacing: .06em; box-shadow: 0 1px 0 var(--color-border-default); margin-top: 4px; position: sticky; top: 0; z-index: 2; background: var(--color-overlay); cursor: pointer; user-select: none; display: flex; align-items: center; gap: 4px; width: 100%; border: 0; font-family: inherit; text-align: left; }
   .day-sep-acc:hover { color: var(--color-text-primary); }
-  .day-sep-acc .day-chevron { font-size: 10px; opacity: .5; transition: transform .15s; }
+  .day-sep-acc .day-chevron { font-size: 10px; color: var(--color-text-muted); transition: transform .15s; }
   .day-sep-acc.day-collapsed .day-chevron { transform: rotate(90deg); }
   .day-sep-acc:first-child { margin-top: 0; }
   .day-row-hidden { display: none !important; }
   .acc-item { border-bottom: 1px solid var(--color-border-default); }
   .acc-item[data-acc-toggle][aria-expanded="true"] .transition-transform { transform: rotate(180deg); }
+  /* Accordion summary tracks. The JS emits the wide-row weights as
+     `minmax(0, …fr)` in `--acc-cols`, so no track can keep a min-content floor
+     (the 200 %-text body used to grow 359 px inside a 232 px modal). The
+     compact step reflows the same values over three lines: Time + TTFT,
+     TPS on its own row, then Stalls + OK. The two time values are 2.25rem
+     each and need 4.75rem of grid with the .25rem gap. Row padding (1rem)
+     and the in-flow chevron (.75rem) leave that grid from 6.5rem upward;
+     below it the row tightens to .5rem padding and a .5rem chevron (1rem
+     total), so the two tracks still get their 4.75rem and the five values
+     stay on three lines instead of adding two more. */
+  .acc-summary { grid-template-columns: var(--acc-cols); column-gap: .25rem; row-gap: .125rem; min-width: 0; }
+  .acc-summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @container (max-width: 14rem) {
+    .acc-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .acc-summary-bench > span:nth-child(3) { grid-column: 1 / -1; }
+  }
+  @container (max-width: 6.5rem) {
+    .acc-summary { column-gap: 0; }
+    .acc-item > :first-child { padding-inline: .25rem; }
+    .acc-item > :first-child > svg { width: .5rem; height: .5rem; }
+  }
   .day-sep-arrived { background: var(--color-accent-500) !important; transition: background 1.5s ease-out; }
   .day-sep-arrived.fade { background: var(--color-overlay) !important; }
 #modal-body { flex: 1 1 auto; min-height: 0; container-type: inline-size; }
@@ -1427,7 +1481,7 @@
   }
 </style>
 </head>
-<body class="text-text-primary min-h-screen">
+<body class="text-text-primary">
 
 <a href="#provider-sections" class="skip-link">Skip to models</a>
 
@@ -1460,8 +1514,10 @@
       </div>
     </div>
     <div class="flex items-center flex-wrap header-meta">
-      <span id="schedule-info" class="inline-flex items-center gap-1 text-xs text-text-muted"></span>
-      <span class="header-meta-sep text-text-faint" aria-hidden="true">&middot;</span>
+      <span class="header-schedule-group">
+        <span id="schedule-info" class="inline-flex items-center gap-1 text-xs text-text-muted"></span>
+        <span class="header-meta-sep text-text-faint" aria-hidden="true">&middot;</span>
+      </span>
       <span id="fleet-summary" class="inline-flex items-center gap-1.5 text-xs text-text-muted" role="status" aria-live="polite"></span>
     </div>
   </div>

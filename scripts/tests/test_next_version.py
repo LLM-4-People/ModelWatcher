@@ -258,7 +258,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "Test")
     _git(repo, "config", "user.email", "test@example.com")
@@ -277,7 +277,22 @@ def _commit(repo: Path, message: str, body: str = "") -> None:
     _git(repo, *args)
 
 
+# CLI cases are about the version graph, not the upgrade-notes owner. Every
+# computed tag in this module has an explicit no-impact section; the missing
+# section path has its own test in test_release_upgrade_notes.py.
+_UPGRADE_TAGS = ("v0.1.0", "v1.0.5", "v1.1.0", "v1.2.7")
+
+
 def _run(repo: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    if "--upgrading-file" not in args:
+        upgrading = repo.parent / "UPGRADING.md"
+        upgrading.write_text(
+            "".join(
+                f"## {tag}\n\nNo upgrade action required.\n\n" for tag in _UPGRADE_TAGS
+            ),
+            encoding="utf-8",
+        )
+        args = (*args, "--upgrading-file", str(upgrading))
     return subprocess.run(
         [sys.executable, str(SCRIPT), "--repo", str(repo), *args],
         capture_output=True,
@@ -359,8 +374,8 @@ def test_cli_never_promotes_a_patch_from_a_body_separator(tmp_path):
     )
 
 
-def test_cli_uses_the_single_released_commit_when_the_tag_is_outside_the_lineage(tmp_path):
-    """v1.0.x tags may predate the mirror lineage; do not replay it."""
+def test_cli_refuses_when_the_only_release_tag_is_outside_the_lineage(tmp_path):
+    """A v1.0.x tag on an unrelated branch must not provide a baseline."""
     repo = _repo(tmp_path)
     _git(repo, "checkout", "-q", "-b", "old-release")
     (repo / "old.txt").write_text("old\n", encoding="utf-8")
@@ -372,10 +387,33 @@ def test_cli_uses_the_single_released_commit_when_the_tag_is_outside_the_lineage
     _commit(repo, "fix: the commit being released")
 
     result = _run(repo)
-    assert result.returncode == 0, result.stderr
-    # The old tag is not an ancestor, so only the released commit is classified:
-    # its `fix:` is a patch bump even though main has a `feat:` in between.
-    assert result.stdout.strip() == "v1.0.5"
+    assert result.returncode == 1, result.stdout
+    assert result.stdout == ""
+    assert "not on the lineage of any release tag" in result.stderr
+    assert "highest release v1.0.4 is unrelated" in result.stderr
+    assert "--since <ancestor>" in result.stderr
+    assert "default branch" in result.stderr
+
+
+def test_cli_refuses_an_unrelated_feature_target(tmp_path):
+    """The bare CLI must not mint v1.3.0 for unmerged feature-lineage code."""
+    repo = _repo(tmp_path)
+    _commit(repo, "fix: the released commit")
+    _git(repo, "tag", "v1.2.6")
+    _git(repo, "checkout", "-q", "-b", "feature", "HEAD~1")
+    _commit(repo, "feat: unmerged work")
+
+    result = _run(repo)
+    assert result.returncode == 1, result.stdout
+    assert result.stdout == ""
+    assert "v1.3.0" not in result.stdout
+    assert "not on the lineage of any release tag" in result.stderr
+    assert "default branch" in result.stderr
+
+    # The explicit escape hatch still needs a real ancestor; this tag is not one.
+    explicit = _run(repo, "--since", "v1.2.6")
+    assert explicit.returncode == 1, explicit.stdout
+    assert "is not an ancestor of the released commit" in explicit.stderr
 
 
 def test_cli_skips_a_commit_that_is_already_released(tmp_path):
@@ -439,3 +477,131 @@ def test_cli_refuses_a_version_that_exists_only_on_the_remote(tmp_path):
     assert result.returncode == 1
     assert "release tag v1.0.5 already exists on origin" in result.stderr
     assert "fetch the remote tags" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# The bump baseline follows the released commit's lineage, not the global tag
+# ---------------------------------------------------------------------------
+
+
+def test_cli_uses_the_highest_tag_reachable_from_the_target(tmp_path):
+    """Descendant target: the global highest tag is an ancestor, so it is used."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.2.6")
+    _commit(repo, "fix: repair the poller")
+    result = _run(repo)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v1.2.7"
+
+
+def test_cli_refuses_an_older_target_than_the_latest_release(tmp_path):
+    """v1.2.6 at a newer commit and --until its parent must not mint v1.2.7."""
+    repo = _repo(tmp_path)
+    _commit(repo, "fix: the real v1.2.6 commit")
+    parent = _git(repo, "rev-parse", "HEAD~1").strip()
+    _git(repo, "tag", "v1.2.6")
+    result = _run(repo, "--until", parent)
+    assert result.returncode == 1, result.stdout
+    assert "older than the latest release v1.2.6" in result.stderr
+    assert "name an ancestor baseline explicitly with --since" in result.stderr
+    assert "v1.2.7" not in result.stdout
+
+
+def test_cli_skips_an_already_released_target_even_when_it_is_older(tmp_path):
+    """Equal commits skip before the older-target refusal; a release is a no-op."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.2.6")
+    output = tmp_path / "github-output"
+    result = _run(repo, "--github-output", str(output))
+    assert result.returncode == 0, result.stderr
+    assert "already released as v1.2.6" in result.stderr
+    fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert fields["skip"] == "true"
+
+
+def test_cli_allows_an_explicit_ancestor_baseline(tmp_path):
+    """An older release needs a named ancestor baseline, not the global highest."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    _commit(repo, "fix: the next release")
+    result = _run(repo, "--since", "v1.0.4")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v1.0.5"
+
+
+def test_cli_refuses_a_non_ancestor_explicit_baseline(tmp_path):
+    repo = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "old-release")
+    (repo / "old.txt").write_text("old\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "feat: something released long ago")
+    _git(repo, "tag", "v1.0.4")
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, "fix: the commit being released")
+    result = _run(repo, "--since", "v1.0.4")
+    assert result.returncode == 1, result.stdout
+    assert "is not an ancestor of the released commit" in result.stderr
+    assert "--since must name a release on this commit's lineage" in result.stderr
+
+
+def test_cli_refuses_an_explicit_baseline_whose_next_tag_exists(tmp_path):
+    """An older-commit release must not overwrite the tag that already exists."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    _commit(repo, "fix: released as v1.0.5")
+    _git(repo, "tag", "v1.0.5")
+    _commit(repo, "fix: the older commit being re-released")
+    result = _run(repo, "--since", "v1.0.4")
+    assert result.returncode == 1, result.stdout
+    assert "release tag v1.0.5 already exists" in result.stderr
+
+
+def test_cli_prefers_a_reachable_tag_over_an_unrelated_higher_one(tmp_path):
+    """An unrelated v2.0.0 must not outrank the target's own v1.0.4 ancestor."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "v1.0.4")
+    _git(repo, "checkout", "-q", "-b", "other-lineage")
+    (repo / "other.txt").write_text("other\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "feat!: other lineage")
+    _git(repo, "tag", "v2.0.0")
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, "fix: the commit being released")
+    result = _run(repo)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v1.0.5"
+
+
+def test_release_baseline_relation_table(tmp_path):
+    """Descendant / equal / ancestor / unrelated are four distinct decisions."""
+    # Descendant: v1.2.6 -> v1.2.7.
+    repo = _repo(tmp_path / "descendant")
+    _git(repo, "tag", "v1.2.6")
+    _commit(repo, "fix: child")
+    result = _run(repo)
+    assert result.returncode == 0 and result.stdout.strip() == "v1.2.7"
+
+    # Equal: already released, skip.
+    _git(repo, "tag", "v1.2.7")
+    result = _run(repo)
+    assert result.returncode == 0 and "already released" in result.stderr
+
+    # Ancestor: the target is the parent of the tag's commit, refuse.
+    repo = _repo(tmp_path / "ancestor")
+    _commit(repo, "fix: tagged")
+    _git(repo, "tag", "v1.2.6")
+    parent = _git(repo, "rev-parse", "HEAD~1").strip()
+    result = _run(repo, "--until", parent)
+    assert result.returncode == 1 and "older than the latest release" in result.stderr
+
+    # Unrelated tag on a side branch: no release is reachable, so refuse.
+    repo = _repo(tmp_path / "unrelated")
+    _git(repo, "checkout", "-q", "-b", "old-release")
+    (repo / "old.txt").write_text("old\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "feat: released long ago")
+    _git(repo, "tag", "v1.0.4")
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, "fix: the commit being released")
+    result = _run(repo)
+    assert result.returncode == 1 and "not on the lineage" in result.stderr

@@ -185,11 +185,16 @@ metrics:
   recent_history_max_records: 2500
   # Process-wide budget for those per-model lists, in MB (1024 x 1024 bytes).
   # The load-time check applies the lower of this budget at 1,536 measured
-  # bytes/record (typical/heavy mix) and a 512 MiB container bound at 2,864
-  # bytes/record (worst legal shape: 176 MiB baseline allowance + one 89 MiB chart +
-  # metrics.cold_cache_mb); it is never a silent runtime clamp. Must be an
-  # integer >= 16. The shipped 2d fleet's 720-record cap and 64 MB cache
-  # admit at most 93 models; a 486-model registry is rejected.
+  # bytes/record (typical/heavy mix) and the process's real cgroup memory
+  # limit at 2,928 bytes/record (worst legal shape: the bounded 512-byte error
+  # and 256-byte request_id text, a 176 MiB baseline allowance, one 89 MiB
+  # chart, and metrics.cold_cache_mb). The shipped compose 512M limit is the
+  # fallback when no finite cgroup limit is visible, not a code constant:
+  # raising the compose limit raises the admitted count, raising this budget
+  # alone cannot. Never a silent runtime clamp. Must be an integer >= 16.
+  # The shipped 2d fleet's 720-record cap and 64 MB cache admit 91 models by history
+  # (121 by budget alone); the shipped document's stagger: true at 7200 s admits
+  # 48 models, and 93 needs stagger: false or benchmark.interval >= 15027.
   recent_history_memory_budget_mb: 128
   # Minimum data points needed to compute composite scores
   min_data_points_score: 3
@@ -320,13 +325,14 @@ notifications:
     retention_days: 30       # Rows inactive longer than this are purged
     dispatch_concurrency: 8  # Parallel outbound push calls per notification
     dispatch_timeout: 20     # Overall time budget for one notification's push fan-out (seconds)
-  # Rate limits for API endpoints (requests per minute)
+  # Rate limits for API endpoints (requests per minute). Address-keyed buckets
+  # are one client source: an IPv4 address or an IPv6 /64.
   rate_limits:
-    prefs_per_minute: 12        # Max PUT /api/push/preferences requests per minute per client IP
+    prefs_per_minute: 12        # Max PUT /api/push/preferences requests per minute per client source (IPv4 address or IPv6 /64)
     push_test_per_minute: 6     # Max POST /api/push/test requests per minute (single global bucket)
-    subscribe_per_minute: 20   # Max POST /api/push/subscribe requests per minute per IP
-    validate_per_minute: 30    # Max GET /api/push/validate requests per minute per IP
-    client_error_per_minute: 10 # Max POST /api/client-error requests per minute per IP
+    subscribe_per_minute: 20   # Max POST /api/push/subscribe requests per minute per client source (IPv4 address or IPv6 /64)
+    validate_per_minute: 30    # Max GET /api/push/validate requests per minute per client source (IPv4 address or IPv6 /64)
+    client_error_per_minute: 10 # Max POST /api/client-error requests per minute per client source (IPv4 address or IPv6 /64)
   # Webhook channels - each receives HTTP POST with JSON payload on events
   # Set to [] when not using webhooks. See commented examples below for configuration.
   # Payload: {"event": "offline"|"recovered"|"degraded"|"degraded_tps"|"recovered_tps"|"degraded_ttft"|"recovered_ttft",

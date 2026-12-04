@@ -11,6 +11,12 @@ Defaults: 100 providers × 50 models = 5000 models
           Benchmarks every 5h, health checks every 15m
           6 months of history (~876 benchmarks + ~17520 health per model)
 
+The generated ``app-scale-test.yaml`` shortens ``metrics.recent_history``
+(default ``30m``, ``--history-window``) and derives the matching record ceiling
+and memory budget from the generated model count and the admission owners, at
+the shipped 512 MiB container bound. The scale test is about database/row scale,
+not history depth, and the emitted pair must pass the deployment preflight.
+
 Usage (paths resolve from the repository root, whatever the working directory):
     python3 scripts/util/scale_test_db.py                     # 100×50 = 5000 models, 6mo
     python3 scripts/util/scale_test_db.py --providers 10 --models-per 5  # 50 models (fast)
@@ -29,6 +35,7 @@ Then (`MW_DB_NAME` is a filename inside `MW_DATA_DIR`):
 
 import argparse
 import json
+import math
 import random
 import sqlite3
 import sys
@@ -36,9 +43,18 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+import yaml
+
 DB_NAME = "metrics-scale-test.db"
 MODELS_YAML_NAME = "models-scale-test.yaml"
 APP_YAML_NAME = "app-scale-test.yaml"
+
+# The DB-scale test targets the shipped 512 MiB compose deployment. Pass this
+# bound explicitly to the admission owner: the process's real cgroup limit (or
+# the host's memory) must not change a generated document the deployment would
+# reject. A generated fleet above this bound is refused instead of written.
+SCALE_TEST_CONTAINER_MIB = 512
+DEFAULT_HISTORY_WINDOW = "30m"
 
 
 def project_root() -> Path:
@@ -142,6 +158,58 @@ def _shared_schema():
     from backend.db import SCHEMA_SQL, drop_unused_indexes
 
     return SCHEMA_SQL, drop_unused_indexes
+
+
+def _history_settings(app_cfg: dict, total_models: int, window: str) -> dict:
+    """Size the in-memory history for ``total_models`` at the 512 MiB bound.
+
+    The scale test is about database/row scale, not history depth. The tracked
+    example's 2-day window keeps 720 records per model, which no 100x50 scale
+    registry can hold; shorten the window and derive the matching record ceiling
+    and budget from the admission owners (``history_cap`` and the budget /
+    container arithmetic in ``config_validation``) instead of copying literals.
+    The container bound is passed explicitly so a host with a larger cgroup
+    limit cannot emit a document the shipped 512 MiB deployment refuses.
+    """
+    root = project_root()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from backend.config_validation import (
+        _BYTES_PER_MB,
+        _history_budget_bytes,
+        _history_worst_model_limit,
+        parse_duration,
+    )
+    from backend.state import history_cap
+
+    testing = app_cfg["testing"]
+    health = testing["health_check"]
+    metrics = app_cfg["metrics"]
+    cap = history_cap(
+        parse_duration(window),
+        health["interval"],
+        testing["benchmark"]["interval"],
+        health["enabled"],
+    )
+    metrics["recent_history"] = window
+    metrics["recent_history_max_records"] = max(
+        int(metrics["recent_history_max_records"]), cap
+    )
+    needed_mb = math.ceil(_history_budget_bytes(total_models, cap) / _BYTES_PER_MB)
+    metrics["recent_history_memory_budget_mb"] = max(
+        int(metrics["recent_history_memory_budget_mb"]), needed_mb
+    )
+    worst_limit = _history_worst_model_limit(
+        cap, metrics["cold_cache_mb"], container_mib=SCALE_TEST_CONTAINER_MIB
+    )
+    if total_models > worst_limit:
+        raise SystemExit(
+            f"error: {total_models} models x {cap} records cannot fit the "
+            f"{SCALE_TEST_CONTAINER_MIB} MiB container at the worst legal record "
+            f"shape (the owner admits at most {worst_limit}); generate fewer "
+            f"models or pass a shorter --history-window"
+        )
+    return metrics
 
 
 def _tuple(d):
@@ -281,12 +349,45 @@ def _trends():
     return json.dumps(trends)
 
 
+def _load_app_template(config_dir: Path, total_models: int, window: str) -> dict:
+    """Read the app template and apply the generated fleet's settings.
+
+    Fail before the first row when the template is missing or unreadable, and
+    size the in-memory history for the generated registry (the long insert loop
+    must not run for a document the deployment would refuse).
+    """
+    app_src = config_dir / "app.yaml"
+    if not app_src.exists():
+        app_src = config_dir / "app.yaml.example"
+    if not app_src.exists():
+        raise SystemExit(
+            f"error: no app template in {config_dir} "
+            "(copy config/app.yaml.example to config/app.yaml first)"
+        )
+    with open(app_src, encoding="utf-8") as src:
+        app_cfg = yaml.safe_load(src)
+    if not isinstance(app_cfg, dict):
+        raise SystemExit(f"error: app template {app_src} is not a mapping")
+
+    # The generated registry disables stagger and spreads the benchmark cadence
+    # across the whole fleet; derive the matching in-memory history settings.
+    app_cfg["testing"]["benchmark"]["interval"] = total_models * 150 + 100
+    app_cfg["testing"]["benchmark"]["stagger"] = False
+    _history_settings(app_cfg, total_models, window)
+    return app_cfg
+
+
 def main(argv=None) -> int:
     root = project_root()
     ap = argparse.ArgumentParser(description="Generate scale-test DB for ModelWatcher")
     ap.add_argument("--providers", type=int, default=100)
     ap.add_argument("--models-per", type=int, default=50, help="Models per provider")
     ap.add_argument("--months", type=float, default=6, help="Months of history")
+    ap.add_argument(
+        "--history-window",
+        default=DEFAULT_HISTORY_WINDOW,
+        help="in-memory metrics.recent_history for the generated app (default: %(default)s)",
+    )
     ap.add_argument("--bench-interval", type=int, default=BENCH_INTERVAL)
     ap.add_argument("--health-interval", type=int, default=HEALTH_INTERVAL)
     ap.add_argument("--error-rate", type=float, default=0.05)
@@ -319,16 +420,11 @@ def main(argv=None) -> int:
     config_dir = args.config_dir.expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    # Resolve the app template before generating any rows, so a missing config
-    # fails immediately instead of after minutes of inserts.
-    app_src = config_dir / "app.yaml"
-    if not app_src.exists():
-        app_src = config_dir / "app.yaml.example"
-    if not app_src.exists():
-        raise SystemExit(
-            f"error: no app template in {config_dir} "
-            "(copy config/app.yaml.example to config/app.yaml first)"
-        )
+    # Resolve the app template and size the generated history before generating
+    # any rows, so a missing config or an unadmittable fleet fails immediately
+    # instead of after minutes of inserts.
+    total_models = args.providers * args.models_per
+    app_cfg = _load_app_template(config_dir, total_models, args.history_window)
 
     db_file = db_path(data_dir)
 
@@ -356,7 +452,6 @@ def main(argv=None) -> int:
     ]:
         conn.execute(p)
 
-    total_models = args.providers * args.models_per
     history_s = args.months * 30 * 86400
     now = time.time()
 
@@ -491,15 +586,9 @@ def main(argv=None) -> int:
     yaml_size_kb = yaml_path.stat().st_size / 1024
 
     app_dst = config_dir / APP_YAML_NAME
-    stagger_interval = total_models * 150 + 100
-    import re
-    with open(app_src, encoding="utf-8") as src:
-        app_text = src.read()
-    app_text = re.sub(r'(\s+interval:\s+)\d+', rf'\g<1>{stagger_interval}', app_text, count=1)
-    app_text = re.sub(r'(\s+stagger:\s+)\w+', r'\g<1>false', app_text)
     with open(app_dst, "w", encoding="utf-8") as dst:
         dst.write(f"# Auto-generated - {total_models} models, stagger disabled\n")
-        dst.write(app_text)
+        yaml.safe_dump(app_cfg, dst, sort_keys=False)
     app_size_kb = app_dst.stat().st_size / 1024
 
     favicon_dir = data_dir / "favicons"

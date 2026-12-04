@@ -12,7 +12,7 @@ from pathlib import Path
 
 import _cold_helpers as h
 
-from backend import cold_db, db
+from backend import cold_db, coldstore, db
 from backend import state as st
 from backend.config import reload_config
 
@@ -130,6 +130,18 @@ def test_audit_streams_the_chunk_cursor(fresh_db, monkeypatch, capsys):
     start = _old_periods(40, count=1)[0]
     h.seed({KEY: [h.record(start + 60 * index) for index in range(4)]})
     assert h.fold()["rows"] == 4
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("--audit materialised a decoded chunk list")
+
+    # Neither the list decoder nor a list() over the iterator may pass: only
+    # the row-by-row streaming loop keeps the audit's memory bounded.
+    monkeypatch.setattr(coldstore, "decode_chunk", forbidden)
+    real_chunk_iter = coldstore.decode_chunk_iter
+    monkeypatch.setattr(
+        coldstore, "decode_chunk_iter",
+        lambda meta, columns: h.StreamOnlyIterator(
+            real_chunk_iter(meta, columns)))
 
     module = _verify_module()
     conn = module._open_read_only(Path(db._db_path))

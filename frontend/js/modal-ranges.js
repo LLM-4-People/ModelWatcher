@@ -27,7 +27,7 @@ let _histStatus = 'idle';
 let _histFetchFn = null;
 let _histWindowResetFn = null;
 let _modalBucketsFn = null;
-let _modalInfoHTMLFn = null;
+let _modalInfoRepaintFn = null;
 
 export function setHistFetchFn(fn) { _histFetchFn = fn; }
 // The history owner registers the one "a new window starts" reset here. The
@@ -35,7 +35,7 @@ export function setHistFetchFn(fn) { _histFetchFn = fn; }
 // under the previous one stops being usable.
 export function setHistWindowResetFn(fn) { _histWindowResetFn = fn; }
 export function setModalBucketsFn(fn) { _modalBucketsFn = fn; }
-export function setModalInfoHTMLFn(fn) { _modalInfoHTMLFn = fn; }
+export function setModalInfoRepaintFn(fn) { _modalInfoRepaintFn = fn; }
 export function setOpenModelKey(key) { _openModelKey = key; }
 export function setHealthBuckets(b) { _healthBuckets = b; }
 export function getHealthBuckets() { return _healthBuckets; }
@@ -536,11 +536,9 @@ export function _fetchForRange(modelId, rangeKey, view) {
     }
     if (_modalBucketsFn) _modalBucketsFn(buckets);
     if (!updateChartView('modal-chart', buckets, true, requestedView, modelId)) initChart('modal-chart', buckets, true, requestedView, modelId, false);
-    const infoEl = document.getElementById('modal-info');
-    if (infoEl && _modalInfoHTMLFn) {
-      const entry = state._modelMap[modelId];
-      if (entry) infoEl.innerHTML = _modalInfoHTMLFn(entry, state.metrics[modelId] || {});
-    }
+    // The modal owns the #modal-info repaint (and its focus preservation); the
+    // chart answer only supplies the reason to repaint.
+    if (_modalInfoRepaintFn) _modalInfoRepaintFn(modelId);
   }).catch(e => { logError(logTag('Modal', '\u2190', 'Error', 'RangeFetch'), e); failed(); })
   .finally(endFetch);
 }
