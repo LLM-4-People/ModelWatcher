@@ -820,3 +820,24 @@ def test_require_node_strict_fails_and_local_skips(tmp_path, monkeypatch):
     assert isinstance(outcome, pytest.skip.Exception), (
         f"a local run without node reported {type(outcome).__name__}, not a skip"
     )
+
+
+def test_docker_smoke_uses_the_built_css_owner_not_class_literals():
+    """The served-CSS smoke must derive utilities, not grep a stale class name."""
+    document = _pristine()
+    smoke = next(
+        step
+        for step in document["jobs"]["docker"]["steps"]
+        if step.get("name") == "Smoke-run the image"
+    )
+    script = normalized_step_run(smoke)
+    assert (
+        'docker exec mw-ci python3 scripts/util/check_built_css.py --url '
+        '"http://127.0.0.1:8080${css_prefix}/tailwind.min.css"'
+    ) in script, script
+    # These were the two hand-copied probes: one JS-only utility and one
+    # HTML-only class S5 removed. The one checker derives both @source globs.
+    assert "min-h-screen" not in script, script
+    assert "text-tier-accent" not in script, script
+    assert "FAIL: HTML-only class" not in script, script
+    assert "FAIL: JS-only class" not in script, script

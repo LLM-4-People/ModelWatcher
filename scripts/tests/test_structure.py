@@ -89,7 +89,7 @@ FILE_ALLOWLIST: dict[str, int] = {
     "scripts/tests/test_scheduler_lifecycle.py": 1547,
     "scripts/tests/test_security_boundaries.py": 2147,
     "scripts/tests/test_webhook_log_redaction.py": 848,
-    "scripts/tests/test_workflow_contracts_round27.py": 822,
+    "scripts/tests/test_workflow_contracts_round27.py": 843,
     "scripts/tests/test_workflow_pipelines.py": 905,
     "scripts/tests/test_ws_broadcast_bounds.py": 978,
 }

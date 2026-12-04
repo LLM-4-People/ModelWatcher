@@ -274,19 +274,12 @@ jobs:
 
           echo "== built CSS is served =="
           css_prefix="$(python3 -c "import yaml;print(yaml.safe_load(open('config/app.yaml.example'))['app']['static_url_prefix'])")"
-          curl -fsS "http://127.0.0.1:8080${css_prefix}/tailwind.min.css" -o "$RUNNER_TEMP/mw-ci.css"
-          test "$(wc -c < "$RUNNER_TEMP/mw-ci.css")" -gt 5000 || {
-            echo "FAIL: served CSS is implausibly small"; exit 1;
-          }
-          # One class that exists only in JS and one that exists only in HTML:
-          # together they prove BOTH @source globs were scanned. `@layer` alone
-          # is framework boilerplate and survives deleting either source line.
-          grep -qF '.text-tier-accent{' "$RUNNER_TEMP/mw-ci.css" || {
-            echo "FAIL: JS-only class text-tier-accent was not compiled"; exit 1;
-          }
-          grep -qF '.min-h-screen{' "$RUNNER_TEMP/mw-ci.css" || {
-            echo "FAIL: HTML-only class min-h-screen was not compiled"; exit 1;
-          }
+          # One owner derives every utility used by both @source globs and
+          # fetches the CSS the container actually serves, so a hand-copied
+          # class literal (for example an HTML-only class the page no longer
+          # uses) cannot make this smoke stale.
+          docker exec mw-ci python3 scripts/util/check_built_css.py \
+            --url "http://127.0.0.1:8080${css_prefix}/tailwind.min.css"
 
           echo "== tokens.css is compiled into the served bundle =="
           # Derive the expected value from the tree the image actually runs, not
