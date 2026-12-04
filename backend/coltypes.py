@@ -66,6 +66,41 @@ _RESULT_BOOL_COLUMNS = frozenset((
     "available", "success", "degraded", "itl_reliable",
     "effective_itl_tail_ratio_estimated",
 ))
+# The one public numeric owner: the chart SQL readers must not repeat these
+# column lists (a metric added here without its SQL guard would serve text as
+# number again). ``_RESULT_FLOAT_COLUMNS`` includes ``ts_epoch``.
+_NUMERIC_SQL_TYPES = "('integer', 'real')"
+
+
+def numeric_result_columns() -> frozenset[str]:
+    """Every result column whose stored value must be numeric to aggregate.
+
+    The read projection drops a wrong-typed value; the SQL chart readers need
+    the same partition as a ``typeof`` guard, because SQLite coerces TEXT into
+    ``AVG``/``MIN``/``MAX`` (and ``round()`` then raises). One owner for both.
+    """
+    return _RESULT_INT_COLUMNS | _RESULT_FLOAT_COLUMNS
+
+
+def numeric_sql_guard(column: str) -> str:
+    """The SQL predicate for one numeric result column (owner-checked).
+
+    Used in a chart reader's ``WHERE`` (for ``ts_epoch``) and inside the
+    aggregate guard built by ``numeric_sql_value``.
+    """
+    if column not in numeric_result_columns():
+        raise ValueError(f"{column!r} is not a numeric result column")
+    return f"typeof({column}) IN {_NUMERIC_SQL_TYPES}"
+
+
+def numeric_sql_value(column: str) -> str:
+    """SQL value of *column* when stored numeric, else NULL.
+
+    Wrap it in whatever aggregate the reader needs - ``AVG(...)``, ``MIN``,
+    ``MAX`` - so one bad cell is ignored instead of crashing or coercing the
+    whole bucket.
+    """
+    return f"CASE WHEN {numeric_sql_guard(column)} THEN {column} END"
 # One bounded registry of drop causes: a page of 2000 poisoned rows must not
 # produce 2000 log lines, but the first sighting of each cause is reported.
 _MAX_PROJECTION_DROPS = 512

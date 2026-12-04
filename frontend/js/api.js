@@ -6,6 +6,45 @@ import { logError, logDebug, logWarn, logInfo, logTag } from './utils.js';
 
 const _FAIL_THRESHOLD = 3;
 
+// One status classifier for every non-OK answer `api()` and the dedicated
+// fetchers receive. Two facts must never be conflated:
+//
+//   reachability  the server did not answer. Only a 5xx (the server/gateway
+//                 could not serve) or a transport rejection advances the
+//                 circuit breaker. A 4xx is the server's own answer: the same
+//                 request will be refused again, but the server is reachable,
+//                 so three of them must not paint "Server unreachable" and
+//                 suppress every later API call.
+//   retry         the user may usefully try again. 408/425/429 are 4xx but
+//                 transient backpressure/timeouts; all 5xx are handled as
+//                 transient under the existing breaker contract. A permanent
+//                 4xx (400/404/409/422) is not retried: the same window or
+//                 model would be refused again.
+//
+// 304 is a conditional-GET success, and any other 3xx is a protocol anomaly
+// (fetch already followed redirects, so one surfacing here is not an outage).
+export const HTTP_ANSWER = Object.freeze({
+  SUCCESS: 'success',
+  REFUSED: 'refused',
+  TRANSIENT: 'transient',
+  SERVER_ERROR: 'server_error',
+  PROTOCOL: 'protocol',
+});
+
+export function classifyHttpStatus(status) {
+  if (status === 304) return { kind: HTTP_ANSWER.SUCCESS, retry: false, reachability: false };
+  if (status >= 500 && status <= 599) {
+    return { kind: HTTP_ANSWER.SERVER_ERROR, retry: true, reachability: true };
+  }
+  if (status === 408 || status === 425 || status === 429) {
+    return { kind: HTTP_ANSWER.TRANSIENT, retry: true, reachability: false };
+  }
+  if (status >= 400 && status <= 499) {
+    return { kind: HTTP_ANSWER.REFUSED, retry: false, reachability: false };
+  }
+  return { kind: HTTP_ANSWER.PROTOCOL, retry: false, reachability: false };
+}
+
 // The live region is always rendered (visually hidden), and only its text
 // changes on the transition: a status region that is display:none at load and
 // becomes visible with the message is not reliably announced.
@@ -166,11 +205,17 @@ export function deployVersionAction(prev, next) {
 // the socket and /api/metrics can all be healthy), so the registry passes false
 // and reports through its own load fact instead.
 function _httpAnswer(path, res, account = true) {
-  if (res.status === 304) { if (account) _onApiResult(true); return null; }
+  const verdict = classifyHttpStatus(res.status);
+  if (verdict.kind === HTTP_ANSWER.SUCCESS) { if (account) _onApiResult(true); return null; }
   if (!state._backendDown) {
     logError(logTag('API', '←', 'Error', String(res.status), path), new Error(`HTTP ${res.status}`));
   }
-  if (account) _onApiResult(false);
+  // A 4xx keeps the status line (the request was refused) but never feeds the
+  // reachability streak. It is still a completed HTTP answer, so it resets the
+  // streak (in the same direction as any success): otherwise two real 5xx
+  // separated by a 400 would trip the breaker on a stale count. A 5xx is the
+  // only status that says the server could not answer at all.
+  if (account) _onApiResult(!verdict.reachability);
   return null;
 }
 
@@ -190,13 +235,20 @@ async function _acceptJson(res, etagKey) {
   return body;
 }
 
-// A refusal is the server's own answer (a 4xx carrying the shared
+// A refusal is the server's own answer (a non-OK response carrying the shared
 // `{"error": ...}` body), not a transport failure: the modal can print WHY the
 // chart or history request was not served instead of the generic retry copy.
-// One slot per request family and model, cleared when the next request starts,
-// so a late refusal for one model can never paint another model's note and a
-// success (or a failure with no message) leaves nothing stale behind.
+// The slot carries the classifier's `retry` flag, so a transient 4xx
+// (408/425/429) or a 5xx keeps its Retry control while a permanent 400/404
+// prints the reason without offering a request that would be refused again.
+//
+// One slot per request family and model, tagged with that request's sequence.
+// Clearing at request start is not enough on its own: an older response can
+// land after a newer request has started, and an untagged slot would let the
+// newer message-less failure read the older refusal. `_setRefusal` drops a
+// response whose sequence is no longer current.
 const _refusals = new Map();
+const _refusalSeq = new Map();
 
 function _refusalKey(kind, modelKey) { return `${kind}\u0000${modelKey}`; }
 
@@ -204,15 +256,24 @@ export function requestRefusal(kind, modelKey) {
   return _refusals.get(_refusalKey(kind, modelKey)) || null;
 }
 
-function _setRefusal(kind, modelKey, message) {
+function _nextRefusalSeq(kind, modelKey) {
   const key = _refusalKey(kind, modelKey);
-  if (message) _refusals.set(key, message);
+  const seq = (_refusalSeq.get(key) || 0) + 1;
+  _refusalSeq.set(key, seq);
+  return seq;
+}
+
+function _setRefusal(kind, modelKey, refusal, seq) {
+  const key = _refusalKey(kind, modelKey);
+  if (seq !== _refusalSeq.get(key)) return;
+  if (refusal) _refusals.set(key, refusal);
   else _refusals.delete(key);
 }
 
 async function _refusalMessage(path, res) {
+  const verdict = classifyHttpStatus(res.status);
   // A 304 is a conditional-GET success with an empty body, never a refusal.
-  if (res.status === 304) return null;
+  if (verdict.kind === HTTP_ANSWER.SUCCESS) return null;
   // The status line is logged by `_httpAnswer`; a 4xx body that is not the
   // shared `{"error": ...}` shape (for example a proxy's HTML page) is a real
   // protocol anomaly, so its parse failure is logged too rather than dropped.
@@ -220,7 +281,8 @@ async function _refusalMessage(path, res) {
     logError(logTag('API', '←', 'Error', 'RefusalBody', path), err);
     return null;
   });
-  return typeof body?.error === 'string' && body.error ? body.error : null;
+  const text = typeof body?.error === 'string' && body.error ? body.error : null;
+  return text ? { text, retry: verdict.retry } : null;
 }
 
 export async function api(path, opts = {}) {
@@ -396,8 +458,10 @@ export async function fetchModelInfoDetail(modelKey, includeHistory = false) {
 
 export async function fetchChartData(modelKey, since, buckets, type = 'card', testType = 'benchmark', view = 'speed', until = null) {
   // Clear this model's last chart refusal first: only the request in flight may
-  // leave a reason to show.
-  _setRefusal('chart', modelKey, null);
+  // leave a reason to show. The sequence rejects a response that lost the race
+  // to a newer request.
+  const refusalSeq = _nextRefusalSeq('chart', modelKey);
+  _setRefusal('chart', modelKey, null, refusalSeq);
   if (state._backendDown) return null;
   const params = new URLSearchParams({model: modelKey, type, buckets: String(buckets), test_type: testType, view});
   if (since != null) params.set('since', String(since));
@@ -407,7 +471,7 @@ export async function fetchChartData(modelKey, since, buckets, type = 'card', te
   try {
     const res = await fetch(url);
     if (!res.ok) {
-      _setRefusal('chart', modelKey, await _refusalMessage(url, res));
+      _setRefusal('chart', modelKey, await _refusalMessage(url, res), refusalSeq);
       return _httpAnswer(url, res);
     }
     // Same body-first accounting as `api()`; this route files no validator.
@@ -425,8 +489,10 @@ export const HISTORY_PAGE_SIZE = 50;
 
 export async function fetchHistory(modelKey, before = null, limit = HISTORY_PAGE_SIZE, testType = 'benchmark', since = null, until = null, sort = null, beforeId = null) {
   // Same rule as the chart fetch: only the request in flight may leave a
-  // refusal message for this model's history notice.
-  _setRefusal('history', modelKey, null);
+  // refusal message for this model's history notice, and its sequence rejects a
+  // response that lost the race.
+  const refusalSeq = _nextRefusalSeq('history', modelKey);
+  _setRefusal('history', modelKey, null, refusalSeq);
   if (state._backendDown) return null;
   const params = new URLSearchParams({model: modelKey, type: 'history', limit: String(limit), test_type: testType});
   if (before != null) params.set('before', String(before));
@@ -441,7 +507,7 @@ export async function fetchHistory(modelKey, before = null, limit = HISTORY_PAGE
   try {
     const res = await fetch(url);
     if (!res.ok) {
-      _setRefusal('history', modelKey, await _refusalMessage(url, res));
+      _setRefusal('history', modelKey, await _refusalMessage(url, res), refusalSeq);
       return _httpAnswer(url, res);
     }
     // Same body-first accounting as the other helpers; history files no ETag.

@@ -108,6 +108,10 @@ def _dry_run(conn, window: int, period: int, codec: str, level: int) -> int:
             ).fetchall()
             if not rows:
                 continue
+            # Same admission rule as the fold, before encoding: a group the
+            # live row cap refuses forever is a FAIL here, not verified=ok.
+            cold_db.assert_group_fits(
+                rows, group["model_key"], group["test_type"], start)
             chunk = coldstore.encode_verified(
                 rows, group["model_key"], group["test_type"],
                 columns=_columns(conn), codec=codec, level=level,
@@ -152,9 +156,13 @@ def _expected(chunk, rows) -> dict:
 
 def _audit(conn) -> int:
     try:
+        # Iterate the cursor: each payload row is released after its decode,
+        # so the audit's RSS stays bounded by one chunk instead of the whole
+        # store. ``decode_chunk`` runs no statement on this connection, so the
+        # cursor stays valid across the loop.
         chunks = conn.execute(
             "SELECT * FROM cold_chunks ORDER BY model_key, test_type, period_start"
-        ).fetchall()
+        )
     except sqlite3.OperationalError as e:
         if "no such table: cold_chunks" not in str(e):
             raise
@@ -168,11 +176,12 @@ def _audit(conn) -> int:
     columns = _columns(conn)
     failures = 0
     for chunk in chunks:
+        period = coldstore.period_label(chunk["period_start"])
         try:
             rows = coldstore.decode_chunk(chunk, columns)
         except coldstore.ColdStoreError as e:
             print(f"  FAIL {chunk['model_key']} {chunk['test_type']} "
-                  f"period={chunk['period_start']:.0f}: {e}")
+                  f"period={period}: {e}")
             failures += 1
             continue
         stored = {key: chunk[key] for key in (
@@ -181,11 +190,11 @@ def _audit(conn) -> int:
         expected = _expected(chunk, rows)
         if stored != expected:
             print(f"  FAIL {chunk['model_key']} {chunk['test_type']} "
-                  f"period={chunk['period_start']:.0f}: metadata {stored} != {expected}")
+                  f"period={period}: metadata {stored} != {expected}")
             failures += 1
         if chunk["payload_len"] != len(chunk["payload"]):
             print(f"  FAIL {chunk['model_key']} {chunk['test_type']} period="
-                  f"{chunk['period_start']:.0f}: payload_len disagrees with payload")
+                  f"{period}: payload_len disagrees with payload")
             failures += 1
         entry = census[chunk["model_key"]]
         entry["chunks"] += 1

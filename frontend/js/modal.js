@@ -87,10 +87,31 @@ let _dataAgeSec = 0;
 
 let _modalBuckets = [];
 let _openModelKey = null;
+// A new open supersedes every continuation queued on the shared chart-loader
+// promise. The model key cannot distinguish two opens of the same model, so the
+// deferred range-pill binding checks this generation as well; otherwise a
+// close+reopen while Chart.js is loading binds two click handlers to the live
+// pills and one Custom click opens then immediately closes the calendar.
+let _modalOpenGen = 0;
 let _auditFetchSeq = 0;
 let _modelInfoFetchSeq = 0;
 let _modelInfoOpen = null;
 let _auditFetchWanted = { key: null, epoch: null };
+
+// One repaint owner for the two surfaces that display the audit fact. A full
+// /api/audit response and the authoritative "no latest" clear must move both
+// together, or the check line and LAST AUDITS describe different runs.
+function _repaintAudit(modelId, md) {
+  const infoEl = document.getElementById('modal-info');
+  if (infoEl && _openModelKey === modelId) {
+    const entry = state._modelMap[modelId] || state.models.find(m => m.id === modelId);
+    if (entry) infoEl.innerHTML = _modalInfoHTML(entry, md);
+  }
+  const chkEl = document.getElementById('modal-chk');
+  if (chkEl && _openModelKey === modelId) {
+    chkEl.innerHTML = modalCheckLineHTML(md);
+  }
+}
 
 function _fetchAuditEvals(modelId) {
   const md = state.metrics[modelId];
@@ -98,8 +119,25 @@ function _fetchAuditEvals(modelId) {
   // Always fetch full audit data on modal open - last_audit_result from /api/metrics
   // has suites stripped by stats.lightweight_audit, so we need /api/audit for the full data
   const seq = ++_auditFetchSeq;
+  // The displayed audit when this request started. A no-latest answer is only
+  // authoritative for that state; a live audit_result or metrics poll that
+  // advances the result/epoch while the request is in flight is newer and wins.
+  const basedOnEpoch = md.last_audit_epoch;
+  const basedOnResult = md.last_audit_result;
   api(`/api/audit?model=${encodeURIComponent(modelId)}`).then(data => {
-    if (_auditFetchSeq !== seq || _openModelKey !== modelId || !data || !data.latest) return;
+    if (_auditFetchSeq !== seq || _openModelKey !== modelId || !data) return;
+    if (!data.latest) {
+      // An answer with no `latest` clears the record it was based on, but only
+      // if that record is still displayed. The sequence guard alone cannot see a
+      // newer live audit that landed during this fetch.
+      if (md.last_audit_epoch !== basedOnEpoch || md.last_audit_result !== basedOnResult) return;
+      if (md.last_audit_result != null || md.last_audit_epoch != null) {
+        md.last_audit_result = null;
+        md.last_audit_epoch = null;
+        _repaintAudit(modelId, md);
+      }
+      return;
+    }
     const latest = data.latest;
     // A summary epoch newer than this record means the record is a previous
     // run; never resurrect it as the current one.
@@ -107,15 +145,13 @@ function _fetchAuditEvals(modelId) {
         && latest.ts_epoch < md.last_audit_epoch) return;
     if (latest.suites && latest.suites.length && latest.suites[0].evals) {
       md.last_audit_result = latest;
-      const infoEl = document.getElementById('modal-info');
-      if (infoEl && _openModelKey === modelId) {
-        const entry = state._modelMap[modelId] || state.models.find(m => m.id === modelId);
-        if (entry) infoEl.innerHTML = _modalInfoHTML(entry, md);
-      }
-      const chkEl = document.getElementById('modal-chk');
-      if (chkEl && _openModelKey === modelId) {
-        chkEl.innerHTML = modalCheckLineHTML(md);
-      }
+      // The full record carries its own run identity. Without this assignment a
+      // re-request after an explicit null clear restores the result but leaves
+      // the epoch null, so the check line paints an Audit slot with no age until
+      // the next metrics poll. The newer-epoch guard above has already rejected
+      // an older record, so this can only move the displayed epoch forward.
+      if (typeof latest.ts_epoch === 'number') md.last_audit_epoch = latest.ts_epoch;
+      _repaintAudit(modelId, md);
     }
   }).catch(e => logWarn(logTag('Modal', '\u2190', 'Warn', 'AuditFetch'), e));
 }
@@ -479,6 +515,10 @@ export function openModal(key) {
   }
   const entry = state._modelMap[key] || state.models.find(m => m.id === key);
   if (!entry) return;
+  // Every accepted open (including a same-model reopen) supersedes a pending
+  // chart-loader continuation. Capture the generation before the body is
+  // rebuilt; the continuation below compares it against the live value.
+  const openGen = ++_modalOpenGen;
   // First open locks; a switch to another model re-adds the same owner (a
   // no-op), so the background never becomes scrollable under the dialog.
   setBodyLock(_MODAL_LOCK_OWNER, true);
@@ -677,7 +717,7 @@ export function openModal(key) {
   });
 
   _loadChartJS().then(() => {
-    if (!_openModelKey || _openModelKey !== openId) return;
+    if (!_openModelKey || _openModelKey !== openId || openGen !== _modalOpenGen) return;
     _updateChartViewUI(view);
     _updateRangeUI(rangeKey);
 

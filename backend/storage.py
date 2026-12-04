@@ -108,7 +108,9 @@ def database_boot_error(
     message. A transient lock or I/O error is *not* a damaged file: telling
     the operator to remove it would destroy a healthy database, and a
     read-only database (including a hot journal the read-only probe cannot
-    roll back) names the mount/permissions instead. Only a
+    roll back) names the mount/permissions instead. A resource-exhaustion
+    error (full disk or process memory) likewise says the file was not
+    changed, because it is not evidence the file is unusable. Only a
     malformed/not-a-database error (or an unknown code) gets the restore/remove
     message.
     """
@@ -129,6 +131,12 @@ def database_boot_error(
             f"database {path} cannot be read or written: {exc}. This is an "
             "I/O or filesystem error, not a damaged database; check the mount "
             "and disk and retry. Nothing was changed."
+        )
+    if primary in (sqlite3.SQLITE_FULL, sqlite3.SQLITE_NOMEM):
+        return RuntimeError(
+            f"database {path} cannot be opened: {exc}. The disk or process "
+            "memory is exhausted, so this is not a damaged database: free disk "
+            "space or memory and retry. The file was not changed."
         )
     return database_open_error(path, exc, had_wal_pair=had_wal_pair)
 

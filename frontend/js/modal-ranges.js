@@ -194,12 +194,13 @@ function _renderHistWindowNotice() {
 // sentence is true for both. A failure offers the same fetch owner again.
 function _histEmptyNote(count) {
   if (_histStatus === 'failed') {
-    // A server refusal is a reason, not a failed connection: print its sentence
-    // without a Retry control, because the same window would be refused again.
-    // The slot is per model and cleared by the next request, so it cannot be a
+    // A refusal is the server's own answer, not a failed connection. A
+    // permanent 4xx prints its sentence with no Retry (the same window would be
+    // refused again); a transient 4xx or a 5xx keeps the Retry control. The slot
+    // is per model and tagged with the request sequence, so it cannot be a
     // previous window's message.
     const refusal = requestRefusal('history', _openModelKey);
-    if (refusal) return { text: refusal, retry: false };
+    if (refusal) return { text: refusal.text ?? refusal, retry: refusal.retry === true };
     return { text: 'Could not load history.', retry: true };
   }
   if (_histStatus !== 'done' || count > 0) return null;
@@ -249,17 +250,17 @@ function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew, view,
     // which fetch failed must pass it through.
     view,
   };
-  const text = refusal || emptyChartText(facts);
+  const text = refusal ? (refusal.text ?? refusal) : emptyChartText(facts);
   const phState = emptyChartState(facts);
-  if (refusal) {
-    // A refusal is a statement about the request, not a transient failure: the
-    // same window would be refused again, so no Retry control is offered and no
-    // lower preset is chosen for the reader. The server's sentence is the one
-    // message; `esc` treats it as text, never as markup.
+  if (refusal && refusal.retry !== true) {
+    // A permanent refusal is a statement about the request, not a transient
+    // failure: the same window would be refused again, so no Retry control is
+    // offered and no lower preset is chosen for the reader. The server's
+    // sentence is the one message; `esc` treats it as text, never as markup.
     setChartPlaceholder('modal-chart', esc(text), { phState });
     return;
   }
-  if (!failed) { setChartPlaceholder('modal-chart', esc(text), { phState }); return; }
+  if (!failed && !refusal) { setChartPlaceholder('modal-chart', esc(text), { phState }); return; }
   const ph = setChartPlaceholder(
     'modal-chart',
     `<span>${esc(text)}</span><button type="button" class="chart-view-pill chart-retry">Retry</button>`,

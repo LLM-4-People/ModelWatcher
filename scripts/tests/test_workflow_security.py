@@ -33,8 +33,10 @@ from _workflow_contracts import (
     verifies_ci,
     workflow_paths,
 )
+from _workflow_invocations import release_gate_errors
 
 ROOT = Path(__file__).resolve().parents[2]
+DOCKER_PUBLISH = ROOT / ".github" / "workflows" / "docker-publish.yml"
 
 # The scopes each declaration actually needs. Workflow-level entries cover jobs
 # that inherit the workflow's permissions; a job entry is only listed where the
@@ -226,6 +228,26 @@ def test_real_workflows_declare_only_the_scopes_they_need():
     for path in workflow_paths(ROOT):
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
         assert remote_reusable_job_errors(document, REMOTE_REUSABLE_WORKFLOW_ALLOWLIST) == []
+
+
+def test_a_release_gate_behind_a_shell_wrapper_is_not_a_verification(tmp_path):
+    """The release owner uses the strict invocation validator, not a substring."""
+    document = yaml.safe_load(DOCKER_PUBLISH.read_text(encoding="utf-8"))
+    assert release_gate_errors(document) == []
+    gate = next(
+        step
+        for step in document["jobs"]["release"]["steps"]
+        if step.get("name") == "Verify CI passed for this commit"
+    )
+    gate["shell"] = 'bash -c "true {0}"'
+    assert not verifies_ci(gate)
+    assert any("carries `shell`" in error for error in release_gate_errors(document))
+    path = _write_workflow(
+        tmp_path, yaml.safe_dump(document), name="docker-publish.yml"
+    )
+    assert _release_owner_errors([path]), (
+        "a shell-wrapped gate still counted as a CI verification"
+    )
 
 
 def test_a_workflow_with_no_permissions_anywhere_fails_closed(tmp_path):

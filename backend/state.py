@@ -523,12 +523,29 @@ MAX_PROVIDER_TEXT_LEN = 4096
 # dict/list and never needs more than this. Unbounded, a 14 MB provider listing
 # cost ~130 MB of peak RSS. One capped reader serves every metadata call site.
 MAX_METADATA_BODY_BYTES = 2_000_000
-# Absolute ceiling for the row count a stored cold chunk may declare (and for
-# the live fold cap `cold_fold_max_rows x (1 + max_retries)`). At the schema's
-# 8 KiB bounded row width this bounds one decode to 8 GiB of declared width;
-# the payload byte cap still refuses a hostile expansion before inflation.
-# `coldstore` and `config_validation` both read this one value.
-MAX_DECODE_ROWS = 1_000_000
+# Absolute ceilings for the parsed representation of one cold chunk. The
+# deployed container limit is 512 MB (compose.modelwatcher.yaml) with a
+# measured ~154 MiB idle baseline; a scalar-dense JSON document amplifies
+# ~14x during parse, and each decoded stored-row dict costs ~2 KiB. The row
+# ceiling bounds those output dicts and the pre-parse container count; the
+# byte ceiling is the container-safe decoded-byte bound derived from the
+# nominal 5,000-row fold at 8 KiB/row (5,000 x 8 KiB = 40,960,000). It is
+# intentionally independent of `max_retries`: retry rows are bounded by the
+# row ceiling, and a period whose encoded document exceeds the byte ceiling
+# is refused at fold time by the encode/read-consistency check, leaving its
+# rows raw as an observed refusal rather than storing an unreadable chunk.
+# `coldstore`, `config_validation`, and migration v42 read these one owners.
+MAX_DECODE_ROWS = 64_000
+MAX_DECODE_BYTES = 40_960_000
+# Absolute cap on the JSON string values one cold chunk may carry. A decoded
+# row dict costs ~300 MB at 64k rows even when every value is numeric; each
+# distinct Python ``str`` adds ~50-100 B, so a 64k x 52-text chunk is
+# ~500-730 MB and OOMs the 512 MB container. The shipped default period is at
+# most 20k rows and the schema has ~10 text columns (200k strings); even an
+# all-52-text 20k chunk is ~1.06M strings, so this admits every realistic
+# default period while refusing the 64k-wide text shape before it is parsed.
+# `coldstore` reads this one owner.
+MAX_DECODE_STRINGS = 1_500_000
 # Document floor for `metrics.cold_fold_max_rows`. `coldstore.decoded_limits()`
 # decodes before a document may be loaded (a unit test or a direct module
 # call), so it uses the same floor instead of inventing a second default; the

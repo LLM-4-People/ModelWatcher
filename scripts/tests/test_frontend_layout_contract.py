@@ -620,7 +620,16 @@ def test_header_logo_keeps_its_square_box_at_the_narrowest_width():
     assert width and height and width.group(1) == height.group(1), (
         "the logo's intrinsic box is not square: " + tag
     )
-    assert "w-8" in tag and "h-8" in tag, "the rendered box is no longer 32x32: " + tag
+    # The rendered box is owned in px, not by the rem `w-8`/`h-8` utilities:
+    # at a 32 px root those grew the box to 64 CSS px while the largest
+    # simplified source (icon-96 at 2x) supplies only 48 CSS px.
+    logo = _rule(html, ".app-logo {")
+    assert re.search(r"width:\s*32px", logo) and re.search(r"height:\s*32px", logo), (
+        "the header mark is not pinned to a 32 px box: " + logo
+    )
+    assert "w-8" not in tag and "h-8" not in tag, (
+        "a rem width utility still owns the mark's box: " + tag
+    )
 
     home = re.search(r'<a href="/"[^>]*>', html)
     assert home and "header-home-link" in home.group(0), (
@@ -692,6 +701,27 @@ def test_header_logo_ships_a_2x_source_and_no_extra_frame():
         "srcset URLs would ship without the per-file ?v= hash and stay 30-day-cached"
     )
 
+    # Size/DPR contract: the box is 32 CSS px at any root, so the physical
+    # requirement is 32*DPR. The 1x file must cover DPR1 (48 >= 32) and the 2x
+    # simplified file must cover DPR3 (96 >= 96); the browser picks it at
+    # DPR>=2. Do not "fix" this by reverting the 2x descriptor to icon-192:
+    # that file is the full dial, and BRAND.md reserves it for 192/512.
+    from PIL import Image
+
+    frontend = ROOT / "frontend"
+    for name, expected, descriptor in (
+        ("icon-48.png", 48, 1),
+        ("icon-96.png", 96, 2),
+    ):
+        with Image.open(frontend / name) as source:
+            assert source.size == (expected, expected), (
+                f"{name} is not the declared {expected}px square: {source.size}"
+            )
+        physical = expected
+        assert physical >= 32 * 3 if descriptor == 2 else physical >= 32, (
+            f"{name} cannot serve a 32 CSS px box at its target DPR"
+        )
+
 
 def test_header_meta_separator_is_sized_like_the_text_it_separates():
     """P3-2: the 16px/24px separator set the flex line above the 12px text."""
@@ -706,7 +736,7 @@ def test_mobile_toast_clears_the_footer_and_the_home_indicator():
     At 320/390 with a 34px inset it overlapped the footer by 43px; even with no
     inset it covered the link's top 4px. The mobile rule must place the layer
     above the 25px footer and add the inset. A landscape notch also sits over
-    the fixed tray's side edge, so both edges use `max(16px, env(...))` and the
+    the fixed tray's side edge, so both edges use `max(16px, var(--safe-*))` and the
     compact rule must release the inherited `calc(100vw - 32px)` width (with
     both insets moving the box inwards, a fixed width overflowed the right
     edge by 62px in the measured 568x320 case).
@@ -718,24 +748,24 @@ def test_mobile_toast_clears_the_footer_and_the_home_indicator():
     ]
     assert mobile, "the mobile toast placement rule is gone"
     assert any(
-        re.search(r"bottom:\s*calc\(2rem \+ env\(safe-area-inset-bottom,\s*0px\)\)", body)
+        re.search(r"bottom:\s*calc\(2rem \+ var\(--safe-bottom\)\)", body)
         for body in mobile
     ), "the mobile toast does not clear the footer/safe area: " + str(mobile)
     assert any(
-        re.search(r"left:\s*max\(16px,\s*env\(safe-area-inset-left,\s*0px\)\)", body)
-        and re.search(r"right:\s*max\(16px,\s*env\(safe-area-inset-right,\s*0px\)\)", body)
+        re.search(r"left:\s*max\(16px,\s*var\(--safe-left\)\)", body)
+        and re.search(r"right:\s*max\(16px,\s*var\(--safe-right\)\)", body)
         and re.search(r"\bwidth:\s*auto\b", body)
         for body in mobile
     ), "the compact toast still sits in a landscape side inset: " + str(mobile)
     desktop = [
         body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html)
-        if re.search(r"top:\s*calc\(70px \+ env\(safe-area-inset-top,\s*0px\)\)", body)
+        if re.search(r"top:\s*calc\(70px \+ var\(--safe-top\)\)", body)
     ]
     assert desktop and all("bottom:" not in body for body in desktop), (
         "the desktop toast rule was moved off its top anchor: " + str(desktop)
     )
     assert any(
-        re.search(r"right:\s*max\(16px,\s*env\(safe-area-inset-right,\s*0px\)\)", body)
+        re.search(r"right:\s*max\(16px,\s*var\(--safe-right\)\)", body)
         for body in desktop
     ), "the desktop toast tray ignores the landscape right inset: " + str(desktop)
 
@@ -762,13 +792,13 @@ def test_toast_tray_is_viewport_bounded_and_scrollable():
     html = _index()
     desktop = [
         body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html)
-        if re.search(r"top:\s*calc\(70px \+ env\(safe-area-inset-top,\s*0px\)\)", body)
+        if re.search(r"top:\s*calc\(70px \+ var\(--safe-top\)\)", body)
     ]
     assert desktop, "the desktop toast rule lost its inset-aware top anchor"
     assert any(
         re.search(
-            r"max-height:\s*calc\(100dvh - 70px - env\(safe-area-inset-top,\s*0px\)"
-            r" - max\(16px,\s*env\(safe-area-inset-bottom,\s*0px\)\)\)",
+            r"max-height:\s*calc\(100dvh - 70px - var\(--safe-top\)"
+            r" - max\(16px,\s*var\(--safe-bottom\)\)\)",
             body,
         )
         and re.search(r"overflow-y:\s*auto", body)
@@ -790,7 +820,7 @@ def test_toast_tray_is_viewport_bounded_and_scrollable():
         for body in mobile
     ), "the compact tray is not bounded to half the viewport: " + str(mobile)
     assert any(
-        re.search(r"bottom:\s*calc\(2rem \+ env\(safe-area-inset-bottom,\s*0px\)\)", body)
+        re.search(r"bottom:\s*calc\(2rem \+ var\(--safe-bottom\)\)", body)
         for body in mobile
     ), "the compact tray no longer clears the footer/safe area: " + str(mobile)
 
@@ -1014,21 +1044,35 @@ def test_mobile_modal_title_reserves_the_close_button():
     """At 320 px a long title ran under the absolutely-positioned close button.
 
     Measured pre-fix: title content right 326.3 px, close left 268 px. The
-    desktop header reserves 56 px on ``.modal-header-right``; the mobile
-    full-width title row reserved none. The phone rule now pads the title by
-    the close button's 44 px hit box + 4 px inset + 8 px gap.
+    fixed 56 px reserve equalled the default-root close box (44 px) plus its
+    4 px inset and 8 px gap, but the box and glyph are rem, so at a 24/32 px
+    root the close grew to 66/88 px while the reserve did not. The reserve is
+    now the root-relative `calc(2.75rem + 0.75rem)` and has one owner
+    (`--modal-close-reserve`): desktop applies it as row padding (the right
+    cluster may wrap below the close), compact applies it as title padding.
     """
     css = _strip_css_comments(_index())
     mobile = _rule_in_media(css, ".modal-header-title", "max-width: 639px")
-    assert "padding-right: 56px" in mobile, (
+    assert "padding-right: var(--modal-close-reserve)" in mobile, (
         "the mobile title row must reserve the close button's footprint"
     )
     assert "overflow: hidden" in mobile, "a long title must clip inside its reservation"
 
     base = _exact_rule(css, ".modal-header-title")
     assert "padding-right" not in base, (
-        "desktop already reserves 56 px on .modal-header-right; a second "
-        "reservation would shrink the desktop title twice"
+        "desktop reserves the close on the row; a second title reservation "
+        "would shrink the desktop title twice"
+    )
+
+    panel = _exact_rule(css, "#modal-panel")
+    assert "--modal-close-reserve: calc(2.75rem + 0.75rem)" in panel, (
+        "the close reserve is not a single root-relative expression: " + panel
+    )
+    row = re.search(
+        r"@media \(min-width: 640px\) \{ \.modal-header-row \{([^}]*)\}", css
+    )
+    assert row and "padding: 0.75rem var(--modal-close-reserve) 0.75rem 1.5rem" in row.group(1), (
+        "the desktop row does not consume the close reserve"
     )
 
     close = _exact_rule(css, "#modal-close")
@@ -1038,8 +1082,105 @@ def test_mobile_modal_title_reserves_the_close_button():
     assert button and "min-w-11 min-h-11" in button.group(0), (
         "the close button no longer owns its 44 px hit box"
     )
-    # 44 px box + 4 px inset + 8 px separation = the 56 px reservation.
-    assert 56 == 44 + 4 + 8
+    # 2.75rem = the 44 px box at root16; + 0.75rem = 56 px reservation.
+    assert 2.75 + 0.75 == 3.5
+
+
+def test_check_line_wraps_by_slot_without_changing_its_text(tmp_path):
+    """S5-5 completion: the check chip itself must wrap at enlarged text.
+
+    Rendered evidence (``chk-fix.json``, 22 cases with the Audit slot present):
+    the pre-fix chip crossed the panel content edge by 6.7 px at 320/root20 and
+    171.4 px at 320/root32. After wrapping each check in a slot, the worst
+    ``chipOverRight`` is 0.0 px and ``slotsOutside`` is 0. This contract needs
+    no browser: it parses the CSS owners and executes the real
+    ``modalCheckLineHTML`` under Node with only its leaf helpers stubbed.
+    """
+    css = _strip_css_comments(_index())
+    base = _exact_rule(css, ".badge-chip")
+    assert "white-space: nowrap" in base, (
+        "the chip base rule changed; the ID override no longer proves anything"
+    )
+    chip = _exact_rule(css, "#modal-chk .test-line")
+    for declaration in (
+        "flex-wrap: wrap",
+        "max-width: 100%",
+        "min-width: 0",
+        "white-space: normal",
+    ):
+        assert declaration in chip, (
+            f"the check chip is missing `{declaration}`: {chip}"
+        )
+    slot = _exact_rule(css, "#modal-chk .test-line .chk-slot")
+    assert "display: inline-flex" in slot, (
+        "a slot must be one flex item or its symbol/label/age can split: " + slot
+    )
+    assert "white-space: nowrap" in slot, (
+        "a slot's own contents must stay on one line: " + slot
+    )
+
+    dom = _read("dom.js")
+    start = dom.index("const _CHK_SYM")
+    end = dom.index("export function updateTimeAgoLabels")
+    module = (
+        "export const state = { healthEnabled: true, auditEnabled: true,"
+        " healthInterval: 300, benchmarkInterval: 3600, auditInterval: 43200 };\n"
+        "const fmtSeconds = (s) => `${Math.round(s)}s`;\n"
+        "const freshnessTextCls = () => 'text-tier-success';\n\n"
+        + dom[start:end]
+    )
+    (tmp_path / "checkline.mjs").write_text(module, encoding="utf-8")
+    out = run_node(
+        tmp_path,
+        r"""
+import assert from 'node:assert/strict';
+const D = await import('./checkline.mjs');
+const S = D.state;
+const now = Date.now() / 1000;
+const data = {
+  health_success: true, health_ts_epoch: now - 300, health_success_epoch: now - 600,
+  last_benchmark_epoch: now - 60, last_test: { success: true }, last_success_epoch: now - 60,
+  last_audit_epoch: now - 3600, last_audit_result: { total: 10, pass_rate: 0.9 },
+};
+const count = (html, needle) => html.split(needle).length - 1;
+
+let html = D.modalCheckLineHTML(data);
+assert.equal(count(html, 'class="chk-slot"'), 3,
+  'one wrapper per enabled check is missing: ' + html);
+assert.equal(count(html, 'class="score-sep"'), 2,
+  'the separators disappeared: ' + html);
+assert.equal(
+  count(html, '<span class="score-sep"></span></span><span class="chk-slot">'), 2,
+  'a separator is bare between slots: ' + html);
+const text = html.replace(/<[^>]+>/g, '');
+const order = ['HealthHC', 'BenchBM', 'AuditAU'].map((s) => text.indexOf(s));
+assert.ok(order.every((i) => i >= 0), 'a label disappeared: ' + text);
+assert.deepEqual([...order].sort((a, b) => a - b), order,
+  'the check order changed: ' + text);
+for (const part of html.split('class="chk-slot"').slice(1)) {
+  assert.match(part, /chk-label-full/, 'the full label disappeared: ' + part);
+  assert.match(part, /chk-label-short/, 'the compact label disappeared: ' + part);
+  const time = /font-medium">([^<]*)</.exec(part);
+  assert.ok(time && time[1] && time[1] !== '-',
+    'a slot lost its value: ' + part);
+}
+
+// One wrapper per enabled check: health+bench, then bench only.
+S.auditEnabled = false;
+html = D.modalCheckLineHTML(data);
+assert.equal(count(html, 'class="chk-slot"'), 2);
+assert.equal(count(html, 'class="score-sep"'), 1);
+assert.equal(
+  count(html, '<span class="score-sep"></span></span><span class="chk-slot">'), 1);
+S.healthEnabled = false;
+html = D.modalCheckLineHTML(data);
+assert.equal(count(html, 'class="chk-slot"'), 1);
+assert.equal(count(html, 'class="score-sep"'), 0);
+console.log('check line slot contract ok');
+""",
+        filename="checkline_contract.mjs",
+    )
+    assert "check line slot contract ok" in out
 
 
 def test_tier_picker_has_a_visible_scroll_affordance():

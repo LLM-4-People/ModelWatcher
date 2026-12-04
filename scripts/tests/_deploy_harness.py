@@ -29,6 +29,20 @@ DEFAULT_CRON_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "${DOCKER_LOG:-/dev/null}"
+# Model the compose tag as a tiny last-write-wins store so a test can prove what
+# a later manual `docker compose up` would start. `pull` repoints the service's
+# image reference at the pulled digest; `image tag <source> <target>` repoints
+# the target. An unset FAKE_TAG_STATE keeps every existing test unchanged.
+tag_get() {
+  [ -n "${FAKE_TAG_STATE:-}" ] || return 0
+  awk -v key="$1" \
+    'index($0, key "=") == 1 { value = substr($0, length(key) + 2) } END { print value }' \
+    "$FAKE_TAG_STATE" 2>/dev/null
+}
+tag_set() {
+  [ -n "${FAKE_TAG_STATE:-}" ] || return 0
+  printf '%s=%s\n' "$1" "$2" >> "$FAKE_TAG_STATE"
+}
 case " $* " in
   *" config --quiet "*)
     [ "${FAKE_COMPOSE_BAD:-0}" = 1 ] && { echo 'compose error: env file not found' >&2; exit 1; }
@@ -86,11 +100,22 @@ case " $* " in
     exit 0 ;;
   *" pull "*)
     [ "${FAKE_DOCKER_FAIL_PULL:-0}" = 1 ] && exit 1
+    if [ -n "${FAKE_IMAGES:-}" ]; then
+      tag_set "$(printf '%s\n' "$FAKE_IMAGES" | tail -n1)" "${FAKE_DIGEST-sha256:digest-a}"
+    fi
     [ -n "${FAKE_PULL_OUTPUT:-}" ] && printf '%s\n' "$FAKE_PULL_OUTPUT"
     exit 0 ;;
-  *" tag "*) [ "${FAKE_DOCKER_FAIL_TAG:-0}" = 1 ] && exit 1; exit 0 ;;
+  *" tag "*) [ "${FAKE_DOCKER_FAIL_TAG:-0}" = 1 ] && exit 1
+    tag_set "${4:-}" "${3:-}"
+    exit 0 ;;
   *" stop "*) [ "${FAKE_DOCKER_FAIL_STOP:-0}" = 1 ] && exit 1; exit 0 ;;
   *" up "*)
+    # Record the identity a manual `docker compose up` would start from the
+    # current tag state, before the updater's own successful tick can change it.
+    if [ -n "${FAKE_TAG_STATE:-}" ]; then
+      started="$(tag_get "$(printf '%s\n' "${FAKE_IMAGES:-}" | tail -n1)")"
+      [ -n "$started" ] && printf '%s\n' "$started" >> "${FAKE_UP_IMAGE_LOG:-/dev/null}"
+    fi
     # The digest-pinned rollback passes its one-run override as `-f`; park there
     # when a test asks, so a signal lands while that mode-600 file exists.
     case " $* " in
@@ -376,6 +401,8 @@ def make_world(tmp_path: Path) -> dict:
             "FAKE_COMPOSE_ENV_FILES": env_listing,
             "FAKE_REVISION": "1111111111111111111111111111111111111111",
             "FAKE_UP_COUNT": str(tmp_path / "up.count"),
+            "FAKE_TAG_STATE": str(tmp_path / "tag.state"),
+            "FAKE_UP_IMAGE_LOG": str(tmp_path / "up-image.log"),
             "CONFIG_CHECK_IMAGE_LOG": str(tmp_path / "config-check-image.log"),
         }
     )
@@ -498,6 +525,21 @@ def record_update(world) -> Path:
     path.write_text(FAKE_UPDATE)
     path.chmod(0o755)
     return path
+
+
+def tag_state(world, image: str) -> str:
+    """The identity the fake compose image reference currently resolves to.
+
+    ``pull`` repoints it at the pulled digest and ``image tag <source> <target>``
+    repoints it at ``source``; the last write wins, as a Docker tag does.
+    """
+    path = Path(world["env"]["FAKE_TAG_STATE"])
+    value = ""
+    for line in path.read_text().splitlines() if path.exists() else []:
+        key, _, source = line.partition("=")
+        if key == image:
+            value = source
+    return value
 
 
 def crontab_lines(world) -> list[str]:

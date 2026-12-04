@@ -1781,6 +1781,27 @@ def test_reduced_motion_overrides_every_animated_selector() -> None:
         "the compact date-popover animation is not followed by the reduce override"
     )
 
+    # The testing ring's card variant is (0,2,1) and re-declares the gradient
+    # after the generic (0,1,1) rule, so the reduce block must restate the
+    # card selector too. `animation: none` alone leaves a frozen conic wedge;
+    # the design promises a solid aqua outline.
+    card_base = [
+        i for i, (context, selector, _body) in enumerate(rules)
+        if '[id^="card-"].testing-pulse::after' in tokens(selector)
+        and not any("prefers-reduced-motion" in c for c in context)
+    ]
+    card_reduce = [
+        i for i, (context, selector, body) in enumerate(rules)
+        if '[id^="card-"].testing-pulse::after' in tokens(selector)
+        and any("prefers-reduced-motion" in c for c in context)
+        and "background: var(--color-status-testing)" in body
+    ]
+    assert card_base, "the card testing-ring variant disappeared"
+    assert card_reduce and min(card_reduce) > max(card_base), (
+        "the reduced-motion block does not restate the more specific card ring "
+        "selector with the solid status token"
+    )
+
 
 # ── Round 10 R4-3: one direct focus-visible rule per control family ─────────
 

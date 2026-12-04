@@ -73,6 +73,13 @@ TIME_RANGE_DEFAULT_FLAGS = {
 # the frontend sends no `since` for it.
 TIME_RANGE_MAX_KEY = "max"
 
+# Benchmark stagger gives every configured model a slice of the shared
+# interval; archived models still count because the registry still holds them.
+# One owner for the validator, its message, and the documented floor.
+STAGGER_SECONDS_PER_MODEL = 150
+# A tier scale needs a best and a worst; a single tier cannot express a range.
+MIN_TIER_COUNT = 2
+
 _REQUIRED_SECTIONS = {
     "app", "testing", "metrics", "stalls", "server", "websocket",
     "notifications", "color_thresholds", "scores", "time_ranges",
@@ -761,10 +768,10 @@ def _validate_live_cap_ceiling(max_rows: int, retries: int) -> None:
     """The live fold cap must not exceed the decode tier's absolute ceiling.
 
     ``coldstore.decoded_limits()`` multiplies ``metrics.cold_fold_max_rows`` by
-    ``1 + max_retries`` for retry rows, and a stored ``decode_row_cap`` above
-    ``state.MAX_DECODE_ROWS`` is treated as corruption. A document whose live
-    cap is above that ceiling could encode a chunk no reader may decode, and a
-    pre-v42 chunk above it could never be backfilled, so it is refused here.
+    ``1 + max_retries`` for retry rows and clamps the result to
+    ``state.MAX_DECODE_ROWS``; a document whose live cap is above that ceiling
+    could encode a chunk no reader may decode within the container budget, and
+    a pre-v42 chunk above it could never be backfilled, so it is refused here.
     The import is lazy: ``config_validation`` must not import ``state`` at load
     time (``state.history_cap`` is read the same way).
     """
@@ -778,8 +785,8 @@ def _validate_live_cap_ceiling(max_rows: int, retries: int) -> None:
         "app.yaml: metrics.cold_fold_max_rows "
         f"({max_rows}) x (1 + testing.max_retries ({retries})) = {live_cap} "
         "live fold row(s) exceeds the absolute decode ceiling "
-        f"state.MAX_DECODE_ROWS ({MAX_DECODE_ROWS}); a chunk that large could "
-        "never declare a readable decode_row_cap. Lower "
+        f"state.MAX_DECODE_ROWS ({MAX_DECODE_ROWS}); a chunk that large cannot "
+        "be decoded within the container memory budget. Lower "
         "metrics.cold_fold_max_rows or testing.max_retries so the product is "
         f"at most {MAX_DECODE_ROWS}, or keep the current value"
     )
@@ -1394,8 +1401,10 @@ def _validate_webhook_events(idx: int, events) -> None:
 def _validate_color_thresholds_section(color_thresholds: dict, notif: dict) -> None:
     _check_keys("app.yaml:", "color_thresholds", color_thresholds, APP_KEYS["color_thresholds"])
     tiers = color_thresholds["tiers"]
-    if not isinstance(tiers, list) or len(tiers) < 2:
-        raise ValueError("app.yaml: color_thresholds.tiers must contain at least 2 tiers")
+    if not isinstance(tiers, list) or len(tiers) < MIN_TIER_COUNT:
+        raise ValueError(
+            f"app.yaml: color_thresholds.tiers must contain at least "
+            f"{MIN_TIER_COUNT} tiers")
     for idx, tier in enumerate(tiers):
         path = f"color_thresholds.tiers[{idx}]"
         _validate_mapping(path, tier)
@@ -1976,12 +1985,12 @@ def validate_benchmark_stagger(app_cfg: dict, models_cfg: dict) -> None:
     n_models = sum(len(provider.get("models", [])) for provider in models_cfg.get("providers", []))
     if not n_models:
         return
-    min_interval = n_models * 150
+    min_interval = n_models * STAGGER_SECONDS_PER_MODEL
     if bench["interval"] < min_interval:
         raise ValueError(
             f"app.yaml: testing.benchmark.interval ({bench['interval']}s) too short for stagger "
             f"with {n_models} models - need >= {min_interval}s "
-            f"({n_models} models × 2.5 min each). "
+            f"({n_models} models × {STAGGER_SECONDS_PER_MODEL / 60:g} min each). "
             f"Increase testing.benchmark.interval or disable stagger."
         )
 

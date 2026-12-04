@@ -12,7 +12,7 @@ from pathlib import Path
 
 import _cold_helpers as h
 
-from backend import db
+from backend import cold_db, db
 from backend import state as st
 from backend.config import reload_config
 
@@ -88,6 +88,88 @@ def test_dry_run_reports_a_refused_group_and_checks_the_rest(
     assert "non-finite" in out
     assert "Dry::good" in out and "verified=ok" in out, (
         "one refused group stopped the other groups from being checked")
+    assert "1 failure(s)" in out
+    assert "Traceback" not in out
+
+
+class _NoFetchAllCursor:
+    """A cursor that refuses materialisation of the whole chunk query."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+    def fetchall(self):
+        raise AssertionError(
+            "the audit must iterate the chunk cursor, not fetchall() it")
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _NoFetchAllConn:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params=()):
+        cursor = self._conn.execute(sql, params)
+        if "FROM cold_chunks" in sql and "SELECT *" in sql:
+            return _NoFetchAllCursor(cursor)
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_audit_streams_the_chunk_cursor(fresh_db, monkeypatch, capsys):
+    """``--audit`` must release each payload before reading the next."""
+    reload_config()
+    h.configure(monkeypatch, window=30 * h.DAY)
+    start = _old_periods(40, count=1)[0]
+    h.seed({KEY: [h.record(start + 60 * index) for index in range(4)]})
+    assert h.fold()["rows"] == 4
+
+    module = _verify_module()
+    conn = module._open_read_only(Path(db._db_path))
+    try:
+        code = module._audit(_NoFetchAllConn(conn))
+    finally:
+        conn.close()
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "1 chunk(s), 4 row(s)" in out
+    assert "0 failure(s)" in out
+
+
+def test_dry_run_reports_a_group_above_the_live_row_cap(
+        fresh_db, monkeypatch, capsys):
+    """The preflight must apply the fold's admission rule, not only encode.
+
+    ``encode_rows`` records the chunk's own promise as ``max(rows, live_cap)``,
+    so a 150-row period under a 100-row cap encodes and verifies even though
+    the fold refuses it forever. The shared admission helper makes the
+    preflight report the same named refusal and exit 1.
+    """
+    reload_config()
+    h.configure(monkeypatch, window=30 * h.DAY)
+    monkeypatch.setattr(st.c, "cold_fold_max_rows", 100)
+    monkeypatch.setattr(st.c, "max_retries", 0)
+    start = _old_periods(40, count=1)[0]
+    h.seed({KEY: [h.record(start + 60 * index) for index in range(101)]})
+
+    fold = h.fold()
+    assert fold["chunks"] == 0
+    assert "live 100-row fold cap" in cold_db.cold_fold_refusals()[0]["last_error"]
+
+    code = _dry_run()
+
+    out = capsys.readouterr().out
+    assert code == 1, out
+    assert "FAIL" in out and "exceed the live 100-row fold cap" in out
+    assert "verified=ok" not in out
     assert "1 failure(s)" in out
     assert "Traceback" not in out
 

@@ -279,15 +279,22 @@ def _ordered_state(key):
 
 
 @pytest.mark.parametrize("gate", [True, False])
-def test_fourteen_records_keep_the_newest_state(fresh_db, monkeypatch, gate):
+def test_fourteen_records_keep_the_newest_state(fresh_db, monkeypatch, caplog, gate):
     """13 accepted rows (many taken batches) + 1 rejected sync write.
 
-    The rejected producer writes synchronously while an older batch may still
-    be in flight. Whichever transaction reaches SQLite last, the winning
-    snapshot must be the newest record's: ``write_seq`` 14, totals 14, error.
-    The ``gate`` variant holds flush #1 before its transaction (the pre-fix
-    regression: the older batch committed last and left 13/online); the
-    ungated variant proves normal flushing is unaffected.
+    The rejected producer writes synchronously while an older batch is still
+    in flight. Whichever transaction reaches SQLite last, the winning snapshot
+    must be the newest record's: ``write_seq`` 14, totals 14, error.
+
+    The gated variant parks the first flush *before* it submits to the single
+    write executor, so the synchronous 14th write commits first and the older
+    batch commits after it. An ``asyncio.Event`` orders the two writes; no
+    wall-clock wait is used, and no assertion runs on the executor thread (a
+    worker-thread assertion would be swallowed by ``run_write``). The ungated
+    variant proves normal flushing is unaffected. The current single-executor
+    FIFO order does not produce this interleaving in production; the seam pins
+    the SQL ``write_seq`` guard deterministically for a future fallback that
+    can race.
     """
     from backend.config import reload_config
     from backend.metrics import make_cache_entry
@@ -298,38 +305,47 @@ def test_fourteen_records_keep_the_newest_state(fresh_db, monkeypatch, gate):
     model_cache[key] = make_cache_entry()
     batcher = db.WriteBatcher(flush_interval=3600, max_buffer=5, max_pending=13)
     monkeypatch.setattr(db, "write_batcher", batcher)
-    real_flush = db.WriteBatcher._flush_batch.__get__(batcher, db.WriteBatcher)
-    entered, release = threading.Event(), threading.Event()
-    calls = {"n": 0}
+    real_run_write = db.run_write
+    parked, release = asyncio.Event(), asyncio.Event()
+    flushes = {"n": 0}
 
-    def gated_flush(batch):
-        calls["n"] += 1
-        if calls["n"] == 1 and gate:
-            entered.set()
-            assert release.wait(15), "test release timed out"
-        return real_flush(batch)
+    async def gated_run_write(fn, *args, **kwargs):
+        if (gate and flushes["n"] == 0
+                and getattr(fn, "__func__", None) is db.WriteBatcher._flush_batch):
+            flushes["n"] = 1
+            parked.set()
+            await release.wait()  # parks before the executor submission
+        return await real_run_write(fn, *args, **kwargs)
 
-    batcher._flush_batch = gated_flush
+    monkeypatch.setattr(db, "run_write", gated_run_write)
 
     async def scenario():
-        for i in range(13):
-            await db.record_result_async(key, _record(1000.0 + i), True, model_cache)
-        if gate:
-            assert await asyncio.to_thread(entered.wait, 10), "flush #1 never entered"
-            assert batcher.pending_count() == 13
-        out = await db.record_result_async(
-            key, _record(2000.0, available=False, success=False), False, model_cache)
-        assert out[1] == "offline"
-        release.set()
-        for _ in range(300):
-            await asyncio.sleep(0.01)
-            if batcher.pending_count() == 0:
-                break
-        await batcher.flush()
-        return batcher.pending_count()
+        with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+            for i in range(13):
+                await db.record_result_async(key, _record(1000.0 + i), True, model_cache)
+            if gate:
+                await asyncio.wait_for(parked.wait(), 5)
+                assert batcher.pending_count() == 13
+            out = await db.record_result_async(
+                key, _record(2000.0, available=False, success=False), False, model_cache)
+            assert out[1] == "offline"
+            if gate:
+                # The synchronous 14th write is durable while the older batch is
+                # still parked before submission: the guard, not commit order,
+                # must own the visible snapshot.
+                assert _count_rows() == 1
+                assert _ordered_state(key) == {
+                    "status": "error",
+                    "total_tests": 14,
+                    "total_success": 13,
+                    "write_seq": 14,
+                }
+            release.set()
+            await asyncio.wait_for(batcher.flush(), 10)
+            assert batcher.pending_count() == 0
 
     try:
-        assert asyncio.run(scenario()) == 0
+        asyncio.run(scenario())
     finally:
         release.set()
         model_cache.pop(key, None)
@@ -338,18 +354,22 @@ def test_fourteen_records_keep_the_newest_state(fresh_db, monkeypatch, gate):
     stored = _ordered_state(key)
     assert (stored["total_tests"], stored["total_success"], stored["status"]) == (14, 13, "error")
     assert stored["write_seq"] == 14, "the newest accepted record must own the sequence"
+    assert "Write failed" not in caplog.text
+    assert "flush failed" not in caplog.text
     # Startup reconcile preserves the lifetime counters it finds.
     fresh_db.reconcile_model_state()
     reconc = _ordered_state(key)
     assert (reconc["total_tests"], reconc["status"]) == (14, "error")
 
 
-def test_shutdown_reference_flip_cannot_invert_the_final_flush(fresh_db, monkeypatch):
+def test_shutdown_reference_flip_cannot_invert_the_final_flush(fresh_db, monkeypatch, caplog):
     """A finishing test after ``db.write_batcher`` is cleared (main shutdown).
 
     ``_stop_write_batcher`` clears the module reference before ``stop()`` so a
     late result takes the synchronous path while the final flush is in flight.
-    That path must not be overtaken by the older batch's snapshot.
+    That path must not be overtaken by the older batch's snapshot. The flush is
+    parked before submission and released by the test thread; no wall-clock
+    wait orders the writes and no assertion runs on the executor.
     """
     from backend.config import reload_config
     from backend.metrics import make_cache_entry
@@ -360,31 +380,39 @@ def test_shutdown_reference_flip_cannot_invert_the_final_flush(fresh_db, monkeyp
     model_cache[key] = make_cache_entry()
     batcher = db.WriteBatcher(flush_interval=3600, max_buffer=5)
     monkeypatch.setattr(db, "write_batcher", batcher)
-    real_flush = db.WriteBatcher._flush_batch.__get__(batcher, db.WriteBatcher)
-    entered, release = threading.Event(), threading.Event()
+    real_run_write = db.run_write
+    parked, release = asyncio.Event(), asyncio.Event()
+    flushes = {"n": 0}
 
-    def gated_flush(batch):
-        entered.set()
-        assert release.wait(15), "test release timed out"
-        return real_flush(batch)
+    async def gated_run_write(fn, *args, **kwargs):
+        if (flushes["n"] == 0
+                and getattr(fn, "__func__", None) is db.WriteBatcher._flush_batch):
+            flushes["n"] = 1
+            parked.set()
+            await release.wait()  # parks before the executor submission
+        return await real_run_write(fn, *args, **kwargs)
 
-    batcher._flush_batch = gated_flush
+    monkeypatch.setattr(db, "run_write", gated_run_write)
 
     async def scenario():
-        for i in range(5):
-            await db.record_result_async(key, _record(1000.0 + i), True, model_cache)
-        assert await asyncio.to_thread(entered.wait, 10), "the final flush never entered"
-        # main._stop_write_batcher: drop the reference, then the final flush
-        # completes while a finishing test records through the immediate path.
-        monkeypatch.setattr(db, "write_batcher", None)
-        await db.record_result_async(
-            key, _record(2000.0, available=False, success=False), False, model_cache)
-        release.set()
-        await batcher.flush()
-        return batcher.pending_count()
+        with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+            for i in range(5):
+                await db.record_result_async(key, _record(1000.0 + i), True, model_cache)
+            await asyncio.wait_for(parked.wait(), 5)
+            # main._stop_write_batcher: drop the reference, then the final flush
+            # completes while a finishing test records through the immediate path.
+            monkeypatch.setattr(db, "write_batcher", None)
+            out = await db.record_result_async(
+                key, _record(2000.0, available=False, success=False), False, model_cache)
+            assert out[1] == "offline"
+            assert _count_rows() == 1
+            assert _ordered_state(key)["write_seq"] == 6
+            release.set()
+            await asyncio.wait_for(batcher.flush(), 10)
+            assert batcher.pending_count() == 0
 
     try:
-        assert asyncio.run(scenario()) == 0
+        asyncio.run(scenario())
     finally:
         release.set()
         model_cache.pop(key, None)
@@ -393,6 +421,9 @@ def test_shutdown_reference_flip_cannot_invert_the_final_flush(fresh_db, monkeyp
     stored = _ordered_state(key)
     assert (stored["total_tests"], stored["status"]) == (6, "error"), \
         "the in-flight flush overwrote the later synchronous write"
+    assert stored["write_seq"] == 6
+    assert "Write failed" not in caplog.text
+    assert "flush failed" not in caplog.text
 
 
 def test_writer_sequence_is_seeded_from_the_persisted_row(fresh_db):

@@ -1906,6 +1906,212 @@ console.log('older audit rejected ok');
 """)
 
 
+def test_an_explicit_null_audit_clears_the_cached_full_result(tmp_path):
+    """S4-2: retention can clear both audit slots; the poll then ships an
+    explicit `last_audit_result: null`, which is authoritative, not a stripped
+    same-run summary. The carry rule now treats null/undefined differently and
+    compares the authoritative `last_audit_epoch` while carrying a stripped run.
+    """
+    _write_archive_ws_harness(tmp_path)
+    _run_node(tmp_path, _A5_2_PRELUDE + r"""
+const S = await import('./state.mjs');
+const a = { id: 'P::a', provider: 'P', model_id: 'a', name: 'A' };
+S.state.models = [a];
+S.state._modelMap = { 'P::a': a };
+S.state.providerOrder = ['P'];
+S.state.metrics = {};
+S.state.providerSummaries = {};
+S.state._serverStamp = {};
+S.state._serverStampAll = null;
+
+const full = { ts_epoch: 500, passed: 3, total: 3,
+  suites: [{ name: 'synbad', evals: [{ name: 'tone', passed: true }] }] };
+const summary = { ts_epoch: 500, passed: 3, total: 3, pass_rate: 1 };
+
+// A full record then the server's explicit null: both fields clear.
+S.setMetrics({ 'P::a': { last_audit_epoch: 500, last_audit_result: full } });
+assert.equal(S.state.metrics['P::a'].last_audit_result.suites.length, 1);
+S.setMetrics({ 'P::a': { last_audit_epoch: null, last_audit_result: null } });
+let m = S.state.metrics['P::a'];
+assert.equal(m.last_audit_result, null, 'an explicit null kept the purged full audit');
+assert.equal(m.last_audit_epoch, null, 'an explicit null kept the purged audit epoch');
+
+// The same run's stripped summary still carries the cached evals.
+S.setMetrics({ 'P::a': { last_audit_epoch: 500, last_audit_result: full } });
+S.setMetrics({ 'P::a': { last_audit_epoch: 500, last_audit_result: summary } });
+m = S.state.metrics['P::a'];
+assert.equal(m.last_audit_result.suites?.length, 1,
+  'a same-run stripped summary lost the modal full audit');
+assert.equal(m.last_audit_result.ts_epoch, 500);
+
+// A newer run's stripped summary must not inherit the old suites, including
+// when its `ts_epoch` still names the old run: the authoritative epoch wins.
+S.setMetrics({ 'P::a': { last_audit_epoch: 600, last_audit_result: summary } });
+m = S.state.metrics['P::a'];
+assert.equal(m.last_audit_result.suites, undefined,
+  'a newer stripped run inherited the previous evals');
+assert.equal(m.last_audit_result.ts_epoch, 500,
+  'the fixture no longer carries the stale summary timestamp');
+
+// An empty/no-suites result with a newer epoch does not inherit either.
+S.setMetrics({ 'P::a': { last_audit_epoch: 500, last_audit_result: full } });
+S.setMetrics({ 'P::a': { last_audit_epoch: 700, last_audit_result: {} } });
+m = S.state.metrics['P::a'];
+assert.equal(m.last_audit_result.suites, undefined,
+  'an empty newer result inherited the previous evals');
+assert.deepEqual(m.last_audit_result, {});
+
+// The authoritative epoch wins over a stale summary ts_epoch: same epoch from
+// the server keeps the full record even when the summary omits ts_epoch.
+S.setMetrics({ 'P::a': { last_audit_epoch: 500, last_audit_result: full } });
+S.setMetrics({ 'P::a': { last_audit_epoch: 500, last_audit_result: { passed: 3, total: 3 } } });
+m = S.state.metrics['P::a'];
+assert.equal(m.last_audit_result.suites?.length, 1,
+  'the authoritative epoch did not identify the same run');
+console.log('explicit null audit ok');
+""")
+
+
+def test_a_stale_no_latest_audit_answer_cannot_clear_a_newer_live_audit(tmp_path):
+    """ND-2: the no-latest clear must be ordered against the displayed audit.
+
+    `_fetchAuditEvals` could only check its request sequence and the open model.
+    If a live `audit_result`/metrics poll advanced the audit while `/api/audit`
+    was in flight, the late `{latest:null}` wiped the newer result. The request
+    now captures the result and epoch it was based on and clears only while both
+    are still displayed.
+    """
+    _write_modal_audit_harness(tmp_path)
+    (tmp_path / "stubs" / "api.mjs").write_text(
+        "export const calls = [];\n"
+        "export const api = (url) => { calls.push(url);\n"
+        "  if (globalThis.__auditResponse) return Promise.resolve(globalThis.__auditResponse);\n"
+        "  return new Promise((resolve) => { globalThis.__resolveAudit = resolve; }); };\n"
+        "export const fetchModelInfoDetail = () => Promise.resolve(null);\n"
+        "export const HISTORY_PAGE_SIZE = 50;\n"
+        "export const fetchModelInfoCapabilities = () => Promise.resolve(null);\n"
+        "export const fetchProviderMetrics = () => Promise.resolve(null);\n"
+        "export const fetchProviders = () => Promise.resolve(null);\n"
+        "export const requestedMetricsScope = () => 'full';\n",
+        encoding="utf-8",
+    )
+    # The real check-line owner needs the DOM's remaining leaf neighbours. The
+    # audit harness itself uses a dom stub because modal.js only checks the
+    # line's text; this module is imported by the test to assert the real age.
+    chart = (tmp_path / "stubs" / "chart.mjs").read_text(encoding="utf-8")
+    chart += """
+export const CARD_VIEWS = [];
+export const getCardView = () => 'speed';
+export const switchCardView = () => {};
+export const _fetchMetaClear = () => {};
+export const releaseCardChart = () => {};
+export const observeChart = () => {};
+export const unobserveChartsInContainer = () => {};
+export const initPendingChartsInContainer = () => {};
+export const disconnectLazyChartObserver = () => {};
+"""
+    (tmp_path / "stubs" / "chart.mjs").write_text(chart, encoding="utf-8")
+    tooltips = (tmp_path / "stubs" / "tooltips.mjs").read_text(encoding="utf-8")
+    (tmp_path / "stubs" / "tooltips.mjs").write_text(
+        tooltips + "\nexport const registerTip = () => {};\n", encoding="utf-8")
+    (tmp_path / "help.mjs").write_text(
+        "export const updateStatusLegend = () => {};\n", encoding="utf-8")
+    (tmp_path / "filter.mjs").write_text(
+        "export const applyFilter = (x) => x; export const invalidateFilterCache = () => {};\n",
+        encoding="utf-8")
+    dom = _read("dom.js")
+    for target in ("format", "chart", "api", "tooltips"):
+        dom = dom.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    dom = (dom.replace("'./state.js'", "'./state.mjs'")
+              .replace("'./status.js'", "'./status.mjs'")
+              .replace("'./help.js'", "'./help.mjs'")
+              .replace("'./filter.js'", "'./filter.mjs'"))
+    (tmp_path / "dom.mjs").write_text(dom, encoding="utf-8")
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.window = { innerWidth: 1280, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+Object.defineProperty(globalThis, 'navigator', { value: { maxTouchPoints: 0 }, configurable: true });
+globalThis.document = {
+  activeElement: null, addEventListener() {}, removeEventListener() {},
+  getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+  createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, setAttribute() {} }),
+  body: { appendChild() {} },
+};
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.HTMLElement = class HTMLElement {};
+globalThis.IntersectionObserver = class { observe() {} disconnect() {} unobserve() {} };
+globalThis.requestAnimationFrame = (cb) => { cb(0); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+const tick = () => new Promise((r) => setImmediate(r));
+
+const S = await import('./state.mjs');
+const M = await import('./modal.mjs');
+const D = await import('./dom.mjs');
+S.state.auditEnabled = true;
+S.state.healthEnabled = false;
+S.state.benchmarkInterval = 3600;
+S.state.healthInterval = 300;
+S.state.auditInterval = 3600;
+const entry = { id: 'P::m', provider: 'P', name: 'M', model_id: 'm' };
+S.state._modelMap['P::m'] = entry;
+S.state.models = [entry];
+
+// The modal starts with the full run at epoch 800.
+S.setMetrics({ 'P::m': {
+  last_audit_epoch: 800,
+  last_audit_result: { ts_epoch: 800, suites: [{ suite: 'old', evals: [] }] },
+} });
+M.openModal('P::m');
+await tick();
+assert.ok(globalThis.__resolveAudit, 'the modal did not start the audit request');
+
+// A live audit completes while /api/audit is still in flight.
+S.setMetrics({ 'P::m': {
+  last_audit_epoch: 900,
+  last_audit_result: { ts_epoch: 900, suites: [{ suite: 'new', evals: [{ name: 'live/eval', passed: true }] }] },
+} });
+globalThis.__resolveAudit({ latest: null });
+for (let i = 0; i < 8; i++) await tick();
+let m = S.state.metrics['P::m'];
+assert.equal(m.last_audit_epoch, 900, 'a stale no-latest answer replaced the newer audit epoch');
+assert.equal(m.last_audit_result?.ts_epoch, 900, 'a stale no-latest answer cleared the newer audit result');
+assert.equal(m.last_audit_result?.suites?.[0]?.suite, 'new');
+
+// Control: with no newer answer, the same no-latest response still clears the
+// record it was based on.
+S.setMetrics({ 'P::m': {
+  last_audit_epoch: 1000,
+  last_audit_result: { ts_epoch: 1000, suites: [{ suite: 'current', evals: [] }] },
+} });
+M.openModal('P::m');
+await tick();
+assert.ok(globalThis.__resolveAudit);
+globalThis.__resolveAudit({ latest: null });
+for (let i = 0; i < 8; i++) await tick();
+m = S.state.metrics['P::m'];
+assert.equal(m.last_audit_epoch, null, 'a no-latest answer did not clear the displayed epoch');
+assert.equal(m.last_audit_result, null, 'a no-latest answer did not clear the displayed result');
+
+// Re-request after the clear: the full latest restores both the result and the
+// epoch, so the real check line carries the audit age instead of `-`.
+globalThis.__auditResponse = { latest: { ts_epoch: 1100,
+  suites: [{ suite: 'fresh', evals: [{ name: 'fresh/eval', passed: true }] }] } };
+M.openModal('P::m');
+for (let i = 0; i < 10; i++) await tick();
+m = S.state.metrics['P::m'];
+assert.equal(m.last_audit_result?.ts_epoch, 1100,
+  'the re-request after a clear did not install the latest audit result');
+assert.equal(m.last_audit_result?.suites?.[0]?.suite, 'fresh');
+assert.equal(m.last_audit_epoch, 1100,
+  'the re-request restored the result but not the audit epoch');
+const check = D.modalCheckLineHTML(m);
+const auditAge = /Audit<\/span>[\s\S]*?font-medium">([^<]*)</.exec(check);
+assert.ok(auditAge, 'the check line has no Audit age: ' + check);
+assert.notEqual(auditAge[1], '-', 'the restored audit still shows a missing age: ' + check);
+console.log('stale no-latest audit ordering ok');
+""")
+
+
 def test_an_all_null_stamp_poll_cannot_wipe_a_displayed_result(tmp_path):
     """F8: an entry with no benchmark/health/success epoch bypassed the guard.
 

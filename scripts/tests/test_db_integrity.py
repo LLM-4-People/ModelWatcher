@@ -16,7 +16,7 @@ import time
 import pytest
 from _config_helpers import loaded_config as _loaded_config  # noqa: F401 - pytest fixture
 
-from backend import db, migrations
+from backend import db, migrations, storage
 from backend import state as st
 from backend.config import reload_config
 from backend.metrics import ensure_model, make_cache_entry
@@ -2469,6 +2469,73 @@ def test_malformed_database_without_a_wal_pair_names_only_the_file(tmp_path):
     assert str(path) in message
     assert "not a usable SQLite database" in message
     assert "-wal" not in message and "-shm" not in message, message
+
+
+_BOOT_CLASSIFIER_CASES = [
+    pytest.param(sqlite3.SQLITE_BUSY, "is in use", False, id="busy"),
+    pytest.param(sqlite3.SQLITE_LOCKED, "is in use", False, id="locked"),
+    pytest.param(sqlite3.SQLITE_READONLY, "cannot be written", False, id="readonly"),
+    pytest.param(sqlite3.SQLITE_IOERR, "I/O or filesystem error", False, id="ioerr"),
+    pytest.param(sqlite3.SQLITE_CANTOPEN, "I/O or filesystem error", False, id="cantopen"),
+    pytest.param(sqlite3.SQLITE_FULL, "disk or process memory is exhausted", False, id="full"),
+    pytest.param(sqlite3.SQLITE_NOMEM, "disk or process memory is exhausted", False, id="nomem"),
+    pytest.param(sqlite3.SQLITE_CORRUPT, "not a usable SQLite database", True, id="corrupt"),
+    pytest.param(sqlite3.SQLITE_NOTADB, "not a usable SQLite database", True, id="notadb"),
+    pytest.param(0x7F, "not a usable SQLite database", True, id="unknown"),
+    pytest.param(None, "not a usable SQLite database", True, id="no-code"),
+]
+
+
+@pytest.mark.parametrize("code,expected,destructive", _BOOT_CLASSIFIER_CASES)
+def test_boot_classifier_keeps_destructive_advice_off_a_healthy_file(
+    tmp_path, code, expected, destructive
+):
+    """A resource error is not evidence that the database file is damaged.
+
+    The classifier's docstring promises the restore/remove advice only for a
+    malformed/not-a-database error (or an unknown code); ``SQLITE_FULL`` and
+    ``SQLITE_NOMEM`` used to fall through to it, so a full disk during
+    first-boot schema creation told the operator to delete the file.
+    """
+    exc = sqlite3.OperationalError("synthetic sqlite failure")
+    if code is not None:
+        exc.sqlite_errorcode = code
+    message = str(storage.database_boot_error(tmp_path / "boot.db", exc))
+
+    assert expected in message, message
+    phrase = "restore it from a backup or remove it"
+    if destructive:
+        assert phrase in message, message
+    else:
+        assert phrase not in message, message
+        assert "remove" not in message and "restore" not in message, message
+        assert "not a usable SQLite database" not in message, message
+
+
+def test_a_real_sqlite_full_keeps_the_destructive_advice_off(tmp_path):
+    """The synthetic code matches the message SQLite actually raises.
+
+    ``PRAGMA max_page_count`` forces a real ``SQLITE_FULL`` (primary code 13)
+    while the file is still a valid database, which is exactly the boot-time
+    disk-full case the classifier must not call damaged.
+    """
+    path = tmp_path / "full.db"
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("PRAGMA page_size = 4096")
+        conn.execute("PRAGMA max_page_count = 5")
+        conn.execute("CREATE TABLE payload (blob BLOB)")
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            for _ in range(50):
+                conn.execute("INSERT INTO payload VALUES (randomblob(4000))")
+    finally:
+        conn.close()
+
+    assert getattr(caught.value, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+    message = str(storage.database_boot_error(path, caught.value))
+    assert "disk or process memory is exhausted" in message, message
+    assert "The file was not changed" in message, message
+    assert "restore" not in message and "remove" not in message, message
 
 
 def test_read_conn_reports_a_connect_failure_not_an_unbound_local(

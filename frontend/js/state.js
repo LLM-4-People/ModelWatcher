@@ -179,12 +179,19 @@ export const _etags = {};
 // stripped poll must not erase it - but only while both records describe the
 // same run. A newer summary (an audit that ran while the WS was down) must not
 // inherit the older full record, or the check line's age and LAST AUDITS'
-// evals describe different runs.
-export function carryFullAuditResult(prevAudit, nextAudit) {
-  if (!nextAudit) return prevAudit;
+// evals describe different runs. An explicit `null` is the third, authoritative
+// answer: the server's retention projection cleared the slot, so there is no
+// audit to carry. `undefined` means this body omitted the field and says
+// nothing. The authoritative `last_audit_epoch` is the run identity when it is
+// present; the summary's own `ts_epoch` is only a fallback.
+export function carryFullAuditResult(prevAudit, nextAudit, nextEpoch) {
+  if (nextAudit === null) return null;
+  if (nextAudit === undefined) return prevAudit;
   if (nextAudit.suites?.length) return nextAudit;
   if (!prevAudit?.suites?.length) return nextAudit;
-  const sameRun = nextAudit.ts_epoch == null || prevAudit.ts_epoch === nextAudit.ts_epoch;
+  const sameRun = nextEpoch != null
+    ? prevAudit.ts_epoch == null || prevAudit.ts_epoch === nextEpoch
+    : nextAudit.ts_epoch == null || prevAudit.ts_epoch === nextAudit.ts_epoch;
   return sameRun ? prevAudit : nextAudit;
 }
 
@@ -501,7 +508,8 @@ export function setMetrics(metrics, scope = 'full') {
             : null;
         }
         if (incoming.last_audit_result !== undefined) {
-          incoming.last_audit_result = carryFullAuditResult(prev.last_audit_result, incoming.last_audit_result);
+          incoming.last_audit_result = carryFullAuditResult(
+            prev.last_audit_result, incoming.last_audit_result, incoming.last_audit_epoch);
         }
         // A live entry that raced a rebuild may arrive without its sparkline
         // payload; an archived entry's canonical projection omits it on

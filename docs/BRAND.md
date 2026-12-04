@@ -24,15 +24,16 @@ nodes at the ring's cardinal points, a three-line tick wedge, and a dark pupil.
 The 32 px, 48 px, and 96 px variants are a simplified drawing (outer eye, iris
 ring, pupil) without the dial, because the ticks turn to noise at header and
 favicon sizes. The 96 px source is the retina (2x) header image for the 48 px
-1x asset; it never serves the full dial.
+1x asset; the header box is pinned at 32 CSS px, so the 96 px file also covers a
+3x device exactly (96 physical px), and it never serves the full dial.
 
 ## Files
 
 | File | Size | Role | Source |
 |---|---|---|---|
 | `frontend/icon-32.png` | 32×32 | Favicon | Simplified drawing |
-| `frontend/icon-48.png` | 48×48 | Header logo (rendered at 32) | Simplified drawing |
-| `frontend/icon-96.png` | 96×96 | Header logo 2x source (rendered at 32 CSS px on retina) | Simplified drawing |
+| `frontend/icon-48.png` | 48×48 | Header logo (rendered at 32 CSS px) | Simplified drawing |
+| `frontend/icon-96.png` | 96×96 | Header logo 2x source (32 CSS px box, covers 2x/3x) | Simplified drawing |
 | `frontend/icon-192.png` | 192×192 | PWA icon, push notification icon | Master, tiled |
 | `frontend/apple-touch-icon-180.png` | 180×180 | iOS home-screen icon (opaque; iOS paints transparency black) | Maskable tile, downscaled |
 | `frontend/icon-512.png` | 512×512 | PWA install icon | Master, tiled |

@@ -250,6 +250,12 @@ function _trendSinceLine(data) {
 }
 
 function scoreBadges(data, entry) {
+  // An archived model's retained composite score is history, exactly like its
+  // four benchmark tiles. Rendering it paints a danger-coloured "R 0pts" that
+  // reads as a current reliability, which DESIGN.md forbids. Gate here rather
+  // than at either render call: buildCardDOM and updateCardDOM share this one
+  // owner, so a live archive transition cannot re-introduce the score line.
+  if (entry.archived) return '';
   const scores = data.scores;
   if (!scores) return '';
   const trends = data.trends || {};
@@ -446,7 +452,7 @@ function _benchSym(lt) {
   return _CHK_SYM.ok;
 }
 
-function _checkSlot(sym, label, age, interval, lastOkEpoch) {
+function _checkSlot(sym, label, age, interval, lastOkEpoch, trailingSep = false) {
   const hasData = age != null && interval > 0;
   const timeText = hasData ? fmtSeconds(age) : '-';
   const timeCls = hasData ? freshnessTextCls(age, interval) : 'text-text-faint';
@@ -461,7 +467,11 @@ function _checkSlot(sym, label, age, interval, lastOkEpoch) {
     html += `<span class="text-text-muted text-xs">OK</span>`;
     html += `<span class="${okCls} text-xs font-medium">${fmtSeconds(okAge)}</span></span>`;
   }
-  return html;
+  // The separator belongs to the slot before it, so a wrapped line never
+  // starts with a stray rule: the whole slot, rule included, moves as one
+  // flex item.
+  if (trailingSep) html += '<span class="score-sep"></span>';
+  return `<span class="chk-slot">${html}</span>`;
 }
 
 export function modalCheckLineHTML(data) {
@@ -475,21 +485,21 @@ export function modalCheckLineHTML(data) {
 
   const bAge = data.last_benchmark_epoch != null ? (now - data.last_benchmark_epoch) : null;
   const bSym = _benchSym(lt);
+  const auditShown = state.auditEnabled
+    && (data.last_audit_result != null || data.last_audit_epoch != null);
 
   let slots = '';
   if (state.healthEnabled) {
-    slots += _checkSlot(hSym, '<span class="chk-label-full">Health</span><span class="chk-label-short">HC</span>', hAge, hInterval, data.health_success_epoch);
-    slots += '<span class="score-sep"></span>';
+    slots += _checkSlot(hSym, '<span class="chk-label-full">Health</span><span class="chk-label-short">HC</span>', hAge, hInterval, data.health_success_epoch, true);
   }
-  slots += _checkSlot(bSym, '<span class="chk-label-full">Bench</span><span class="chk-label-short">BM</span>', bAge, bInterval, data.last_success_epoch);
-  if (state.auditEnabled && (data.last_audit_result != null || data.last_audit_epoch != null)) {
+  slots += _checkSlot(bSym, '<span class="chk-label-full">Bench</span><span class="chk-label-short">BM</span>', bAge, bInterval, data.last_success_epoch, auditShown);
+  if (auditShown) {
     const aInterval = state.auditInterval;
     const aAge = data.last_audit_epoch != null ? (now - data.last_audit_epoch) : null;
     const ar = data.last_audit_result;
     const aTotal = ar?.total;
     const aPassRate = ar?.pass_rate;
     const aSym = !ar ? _CHK_SYM.unknown : aPassRate == null ? _CHK_SYM.unknown : aTotal === 0 ? _CHK_SYM.degraded : aPassRate >= 1 ? _CHK_SYM.ok : aPassRate > 0 ? _CHK_SYM.degraded : _CHK_SYM.failed;
-    slots += '<span class="score-sep"></span>';
     slots += _checkSlot(aSym, '<span class="chk-label-full">Audit</span><span class="chk-label-short">AU</span>', aAge, aInterval, null);
   }
 

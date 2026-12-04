@@ -269,6 +269,84 @@ console.log('body lock owners ok');
 """)
 
 
+def test_modal_metric_grid_and_header_survive_enlarged_text() -> None:
+    """S5-4/S5-5: fixed viewport columns and a px close reserve only work at 16.
+
+    At 200 % text the modal metric row kept 8/4/2 columns while the rem value
+    grew past its tile (measured 30/34 px into the next tile at 1024/root32)
+    and the header collapsed its title to 0 while the chip ran 34.1 px under
+    the close. The fixes are root-relative container steps on #modal-body and
+    a rem close reserve. auto-fit is not equivalent: at root16 it changes the
+    documented 844/390/768 defaults from 4/2/4 to 7/3/6.
+    """
+    import re
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    body = re.search(r"#modal-body\s*\{([^}]*)\}", html).group(1)
+    assert "container-type: inline-size" in body, (
+        "the modal body is not a container-query owner: " + body
+    )
+
+    base = re.search(r"#modal-info > \.grid\s*\{([^}]*)\}", html).group(1)
+    assert "minmax(0, 1fr)" in base, "the metric row has no one-column floor"
+    assert "auto-fit" not in base, (
+        "blanket auto-fit would change the documented 8/4/2 default"
+    )
+    steps = {
+        "14rem": 2,
+        "27rem": 4,
+        "52rem": 8,
+    }
+    for width, count in steps.items():
+        match = re.search(
+            rf"@container\s*\(min-width:\s*{re.escape(width)}\)\s*\{{\s*"
+            r"#modal-info > \.grid\s*\{([^}]*)\}",
+            html,
+        )
+        assert match, f"the {width} modal metric step is missing"
+        assert f"repeat({count}, minmax(0, 1fr))" in match.group(1), (
+            f"the {width} step is not {count} equal tracks: {match.group(1)}"
+        )
+        assert "auto-fit" not in match.group(1), (
+            f"the {width} step uses blanket auto-fit: {match.group(1)}"
+        )
+
+    # The value keeps the card's ellipsis guard for pathological digits.
+    guard = re.search(r"#modal-info > \.grid > div > div:last-child\s*\{([^}]*)\}", html)
+    assert guard and all(
+        declaration in guard.group(1)
+        for declaration in ("max-width: 100%", "white-space: nowrap", "text-overflow: ellipsis")
+    ), "the modal value lost its overflow guard"
+
+    row = re.search(r"\.modal-header-row\s*\{([^}]*)\}", html).group(1)
+    assert "flex-wrap: wrap" in row, "the modal header still cannot wrap"
+    title = re.search(r"\.modal-header-title\s*\{([^}]*)\}", html).group(1)
+    assert "min-width: 10rem" in title, "the title can still collapse to 0"
+    panel = re.search(r"#modal-panel\s*\{([^}]*)\}", html).group(1)
+    assert "--modal-close-reserve: calc(2.75rem + 0.75rem)" in panel, (
+        "the close reserve is not root-relative: " + panel
+    )
+    desktop_row = re.search(
+        r"@media \(min-width: 640px\) \{ \.modal-header-row \{([^}]*)\}", html
+    ).group(1)
+    assert "var(--modal-close-reserve)" in desktop_row, (
+        "the desktop row does not reserve the close box: " + desktop_row
+    )
+    compact_title = re.search(
+        r"\.modal-header-title \{ flex: 1 1 100%;[^}]*\}", html
+    ).group(0)
+    assert "padding-right: var(--modal-close-reserve)" in compact_title, (
+        "the compact title does not reserve the close box: " + compact_title
+    )
+    right = re.search(r"\.modal-header-right\s*\{([^}]*)\}", html).group(1)
+    assert "flex-shrink: 1" in right and "min-width: 0" in right, (
+        "the right cluster still forces the title to 0 instead of wrapping: " + right
+    )
+
+
 # ── Shared contract: the token is declared once, in both themes ─────────────
 
 

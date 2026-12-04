@@ -844,19 +844,19 @@ def _migration_cold_decode_row_cap(conn: sqlite3.Connection):
     """
     _migrate_columns(conn, "cold_chunks",
                      [("decode_row_cap", "INTEGER NOT NULL DEFAULT 0")])
-    # A pre-v42 chunk with more rows than the absolute ceiling would be
-    # backfilled to a ``decode_row_cap`` every reader refuses as corruption.
-    # Refuse the migration before writing anything: the version row stays
-    # uncommitted, so the operator can export/rebuild or restore the
-    # pre-upgrade database and retry.
+    # A pre-v42 chunk with more rows than the absolute ceiling cannot be
+    # decoded within the container budget, and backfilling its promise would
+    # only hide that. Refuse the migration before writing anything: the
+    # version row stays uncommitted, so the operator can export/rebuild or
+    # restore the pre-upgrade database and retry.
     largest = conn.execute(
         "SELECT MAX(row_count) FROM cold_chunks").fetchone()[0]
     if largest is not None and int(largest) > MAX_DECODE_ROWS:
         message = (
             f"cold_chunks contains a chunk with row_count {int(largest)}, "
             f"above the {MAX_DECODE_ROWS}-row absolute decode ceiling; "
-            "migration v42 cannot backfill a decode_row_cap no reader may "
-            "accept. Export and rebuild the cold tier, or restore the "
+            "migration v42 cannot record a row promise the container can "
+            "decode. Export and rebuild the cold tier, or restore the "
             "pre-upgrade database"
         )
         log_error(message)

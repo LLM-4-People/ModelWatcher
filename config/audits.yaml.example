@@ -14,8 +14,9 @@
 # Required:
 #   enabled   true/false - master toggle for audit tests
 #   interval  How often to run audit tests, in integer seconds (minimum 60).
-#             Duration strings such as "6h" are rejected: the app fails to
-#             start (or exits on hot reload), as described in CONFIGURATION.md.
+#             Duration strings such as "6h" are rejected: startup fails fast,
+#             and a hot reload rejects only that save and keeps the last valid
+#             config (see CONFIGURATION.md).
 #   suites    Dict of suite configurations (keyed by suite name). Required when
 #             enabled is true, with at least one suite whose enabled is true.
 #             An empty dict or an all-disabled set is rejected; enabled: false

@@ -25,6 +25,10 @@ let _healthTableRows = null;
 let _hasMoreBenchmark = false;
 let _hasMoreHealth = false;
 let _loadingMore = false;
+// A failed next page keeps the loaded rows and the cursor, and is the only
+// state that paints the load-more error/Retry. It is cleared by the next
+// successful page, a new first page, a tab/range change, or a new open.
+let _loadMoreFailed = false;
 let _loadMoreObserver = null;
 let _historyTab = 'benchmark';
 let _theadRO = null;
@@ -528,6 +532,7 @@ export function _setHistoryTab(tab) {
   _sortDir = 'desc';
   _histSeq++;
   _loadingMore = false;
+  _loadMoreFailed = false;
   // The empty note describes the active tab's request. A cached tab renders its
   // rows without a new request, so it must not inherit the other tab's failure.
   setHistFetchStatus('idle');
@@ -587,18 +592,30 @@ export function _loadMoreHTML(tag) {
   }
   if (!hasMore) return '';
   const focusKey = tag === 'tr' ? 'load:table' : 'load:acc';
-  const btn = `<button class="chart-view-pill load-more-btn" data-focus-key="${focusKey}"${_loadingMore ? ' disabled' : ''}>Load more</button>`;
-  if (tag === 'tr') return `<tr class="load-more-row"><td colspan="${_colSpan()}" class="text-center py-3">${btn}</td></tr>`;
-  return `<div class="load-more-row text-center py-3">${btn}</div>`;
+  // A rejected page gets a visible reason and the same control becomes Retry;
+  // the cached rows and cursor are untouched, so the click re-requests the same
+  // page from the history owner rather than replacing the loaded pages.
+  const note = _loadMoreFailed
+    ? '<span class="load-more-error text-[10px] text-tier-danger mr-2">Could not load more.</span>'
+    : '';
+  const label = _loadMoreFailed ? 'Retry' : 'Load more';
+  const btn = `<button class="chart-view-pill load-more-btn" data-focus-key="${focusKey}"${_loadingMore ? ' disabled' : ''}>${label}</button>`;
+  if (tag === 'tr') return `<tr class="load-more-row"><td colspan="${_colSpan()}" class="text-center py-3">${note}${btn}</td></tr>`;
+  return `<div class="load-more-row text-center py-3">${note}${btn}</div>`;
 }
 
 export function _bindLoadMore() {
   if (_loadMoreObserver) { _loadMoreObserver.disconnect(); _loadMoreObserver = null; }
   const ms = document.getElementById('modal-scroll');
   const desktopSentinel = document.querySelector('#history-grid .load-more-row');
-  if (desktopSentinel && ms) {
+  // A failed page must not re-arm automatic pagination: re-rendering the note
+  // creates a fresh observer whose initial intersecting entry would immediately
+  // re-request the same cursor, producing a request/render loop. The Retry
+  // button below is the only way to try that page again; a successful page
+  // re-renders with `_loadMoreFailed` false and restores the observer.
+  if (desktopSentinel && ms && !_loadMoreFailed) {
     _loadMoreObserver = new IntersectionObserver(entries => {
-      if (entries.some(e => e.isIntersecting) && !_loadingMore) _loadMoreHistory();
+      if (entries.some(e => e.isIntersecting) && !_loadingMore && !_loadMoreFailed) _loadMoreHistory();
     }, { root: ms, rootMargin: '200px' });
     _loadMoreObserver.observe(desktopSentinel);
   }
@@ -660,6 +677,7 @@ let _openGen = 0;
 export function _fetchInitialHistory(modelId) {
   const seq = ++_histSeq;
   const gen = _openGen;
+  _loadMoreFailed = false;
   const isHealth = _historyTab === 'health';
   const tab = isHealth ? 'health' : 'benchmark';
   if (isHealth) _hasMoreHealth = false;
@@ -715,6 +733,17 @@ function _histFetchFailed(modelId, gen, seq) {
   _updateHistRangeLabel(_activeHistory());
 }
 
+// A rejected next page is not a new empty model: keep the rows and cursor and
+// paint the load-more-specific failure. The Retry control re-enters
+// `_loadMoreHistory` with the same cached cursor; it never replaces the pages
+// the reader already has with a fresh first page.
+function _loadMoreDidFail(modelId, gen, seq) {
+  _loadingMore = false;
+  if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
+  _loadMoreFailed = true;
+  _renderSortedData(true);
+}
+
 export function _loadMoreHistory() {
   if (_loadingMore) return;
   const modelId = _openModelKey;
@@ -749,7 +778,8 @@ export function _loadMoreHistory() {
   // The page must stay inside the selected range: without since/until the
   // server answers from all history and has_more describes that wider set.
   fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, since, until, null, beforeId).then(data => {
-    if (!data || _openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) { _loadingMore = false; return; }
+    if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) { _loadingMore = false; return; }
+    if (!data) { _loadMoreDidFail(modelId, gen, seq); return; }
     const newRows = data.history || [];
     if (isHealth) {
       _hasMoreHealth = data.has_more || false;
@@ -759,8 +789,12 @@ export function _loadMoreHistory() {
       _benchmarkHistory = _benchmarkHistory.concat(newRows);
     }
     _loadingMore = false;
+    _loadMoreFailed = false;
     _renderSortedData(true);
-  }).catch(e => { _loadingMore = false; logError(logTag('Modal', '\u2190', 'Error', 'LoadMore'), e); });
+  }).catch(e => {
+    logError(logTag('Modal', '\u2190', 'Error', 'LoadMore'), e);
+    _loadMoreDidFail(modelId, gen, seq);
+  });
 }
 
 // (ts_epoch, row_id) is the identity the backend cursor uses. Cached and live
@@ -836,6 +870,7 @@ function _resetHistoryWindow() {
   _hasMoreBenchmark = false;
   _hasMoreHealth = false;
   _loadingMore = false;
+  _loadMoreFailed = false;
   _rowsSort = { benchmark: null, health: null };
   _rowsWindow = { benchmark: null, health: null };
   // The table must not keep painting the previous window while the new page
@@ -855,6 +890,7 @@ export function resetHistoryState() {
   _hasMoreBenchmark = false;
   _hasMoreHealth = false;
   _loadingMore = false;
+  _loadMoreFailed = false;
   _historyTab = 'benchmark';
   _tier2Visible = null;
   _collapsedDays.clear();
@@ -874,6 +910,7 @@ export function resetHistoryForOpen() {
   _hasMoreBenchmark = false;
   _hasMoreHealth = false;
   _loadingMore = false;
+  _loadMoreFailed = false;
   _historyTab = 'benchmark';
   _tier2Visible = null;
   _rowsSort = { benchmark: null, health: null };

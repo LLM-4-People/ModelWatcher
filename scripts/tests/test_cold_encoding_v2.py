@@ -112,7 +112,7 @@ def _v1_document(rows, columns) -> bytes:
 
 def _chunk(document: bytes, rows, key: str, test_type: str, *,
            version: int, period_start: float = 0.0,
-           period_seconds: float = DAY, codec: str = "zlib") -> dict:
+           period_seconds: int = int(DAY), codec: str = "zlib") -> dict:
     payload = zlib.compress(document, 9) if codec == "zlib" else document
     return {
         "kind": coldstore.KIND_TEST_RESULT,
@@ -134,7 +134,7 @@ def _v1_chunk() -> dict:
     """The fully-populated legacy fixture chunk (metadata matches its rows)."""
     raw = orjson.dumps(V1_DOCUMENT)
     chunk = _chunk(raw, [], "F::m", "benchmark", version=1,
-                   period_seconds=DAY)
+                   period_seconds=int(DAY))
     chunk.update({
         "row_count": 2,
         "min_ts": 1000.0,
@@ -316,9 +316,13 @@ def test_a_payload_version_must_be_a_real_integer(fresh_db, bad_version):
     document = orjson.loads(orjson.dumps(V1_DOCUMENT))
     if bad_version is None:
         document.pop("v")
+        # A missing ``v`` also loses a top-level colon; the structural
+        # pre-scan refuses the shape before the version check can speak.
+        match = "not an integer|exactly one"
     else:
         document["v"] = bad_version
-    with pytest.raises(coldstore.ColdChunkCorrupt, match="not an integer"):
+        match = "not an integer"
+    with pytest.raises(coldstore.ColdChunkCorrupt, match=match):
         coldstore.decode_chunk(_with_payload(_v1_chunk(), document), columns)
 
 

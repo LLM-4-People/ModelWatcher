@@ -716,7 +716,10 @@ def test_audits_example_describes_the_validator_failure_mode():
 
     text = _example(AUDITS_EXAMPLE)
     assert "disables audits entirely" not in text
-    assert "fails to start" in text
+    assert "fails fast" in text
+    assert "exits on hot reload" not in text
+    assert "rejects only that save" in text
+    assert "keeps the last valid config" in text
     with pytest.raises(ValueError, match=r"audits\.audit\.interval"):
         _validate_audits_cfg({"audit": {"enabled": True, "interval": "6h", "suites": {"synbad": VALID_SUITE}}})
 

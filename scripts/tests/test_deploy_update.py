@@ -36,6 +36,7 @@ from _deploy_harness import (
     popen_update,
     push,
     run_update,
+    tag_state,
 )
 
 IMAGE = "ghcr.io/llm-4-people/modelwatcher:latest"
@@ -1449,6 +1450,77 @@ def test_image_failed_target_backs_off_without_touching_the_service(world):
     assert _no_stop_up_tag(calls(world)[before:])
     assert failure_fields(record)["attempts"] == "1"
     assert marker(world).read_text().strip() == deployed
+
+
+def test_image_backoff_restores_the_compose_tag_to_the_previous_image(world):
+    """The backoff tick pulls before deciding, so it must put the tag back.
+
+    A manual `docker compose up` during the 15 min-6 h window resolves the
+    compose tag; leaving it on the candidate starts the image whose
+    start/health just failed. The failed tick's rollback already restores it;
+    the next (backoff) tick must too, without stopping or recreating anything.
+    """
+    deployed = _first_image_deploy(world)
+    args = _image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=IMAGE,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
+    )
+    failed = run_update(world, **args)
+    assert failed.returncode == 1
+    assert "start failed" in failed.stderr
+    assert tag_state(world, IMAGE) == "sha256:0123456789abcdef"
+    record = failure_record(world)
+    assert failure_fields(record)["target_digest"] == DIGEST_B
+    attempts = failure_fields(record)["attempts"]
+
+    before = len(calls(world))
+    second = run_update(world, **args)
+    assert second.returncode == 0, second.stderr
+    assert "backing off" in second.stdout
+    calls_ = calls(world)[before:]
+    # The tick pulled B (moving the tag), then put the tag back on A's image
+    # before the exit-0 path.
+    assert tag_state(world, IMAGE) == "sha256:0123456789abcdef"
+    assert f"image tag sha256:0123456789abcdef {IMAGE}" in calls_
+    assert not any(
+        re.search(r" (stop|up)( |$)", f" {c} ") for c in calls_
+    ), calls_
+    assert marker(world).read_text().strip() == deployed
+    assert failure_fields(record)["attempts"] == attempts
+
+    # A manual compose up resolves the tag, not the container's stored image.
+    Path(world["env"]["FAKE_UP_COUNT"]).unlink(missing_ok=True)
+    manual = subprocess.run(
+        [
+            "docker", "compose", "-f", str(world["compose"]),
+            "up", "-d", "--no-deps", "modelwatcher",
+        ],
+        env=env(world, FAKE_IMAGES=IMAGE), text=True, capture_output=True,
+        check=False,
+    )
+    assert manual.returncode == 0, manual.stderr
+    assert ilog(world, "up-image.log")[-1] == "sha256:0123456789abcdef"
+
+
+def test_image_backoff_still_exits_nonzero_when_the_tag_restore_fails(world):
+    """A failed restore leaves a bad tag; the tick must not report success."""
+    deployed = _first_image_deploy(world)
+    args = _image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=IMAGE,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
+        MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
+    )
+    assert run_update(world, **args).returncode == 1
+    record = failure_record(world)
+    attempts = failure_fields(record)["attempts"]
+
+    result = run_update(world, **args, FAKE_DOCKER_FAIL_TAG="1")
+    assert result.returncode == 1
+    assert "backing off" in result.stdout
+    assert "could not restore the compose tag" in result.stderr
+    assert marker(world).read_text().strip() == deployed
+    assert failure_fields(record)["attempts"] == attempts
 
 
 def test_image_backoff_retries_when_nothing_is_running(world):

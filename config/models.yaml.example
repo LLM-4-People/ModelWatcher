@@ -12,10 +12,11 @@
 #              credentials or fragment; a query is allowed and preserved (endpoint paths
 #              /chat/completions or /messages are appended to the path before it).
 #              "anthropic" in the URL triggers the Anthropic streaming path.
-#   api_key    API key via ${VAR_NAME} env var (unresolved vars stay as literal ${...} strings)
 #   models     Non-empty list of model objects (see model fields below)
 #
 # Optional:
+#   api_key    API key via ${VAR_NAME} env var (unresolved vars stay as literal ${...} strings).
+#              Optional; required only when the provider enforces authentication.
 #   concurrent_models  Models tested concurrently within this provider (integer >= 1, default: 1 = sequential)
 #   provider_url       Override the provider homepage URL for favicon/title fetching and frontend link.
 #                      Auto-derived from api_url root domain when omitted. Use when the API domain
@@ -52,7 +53,9 @@
 #
 # ── request_options ──────────────────────────────────────────────────────────
 #
-# All optional. Apply to OpenAI-compatible endpoints only (not Anthropic).
+# All optional. token_param, stream_options, and logprobs apply to
+# OpenAI-compatible endpoints only; max_tokens applies to both API formats
+# (benchmark, health, and probe requests).
 # Can be set at provider level and/or per-model (model overrides merge on top).
 #
 #   token_param     "both"        (default) sends max_completion_tokens + max_tokens

@@ -18,9 +18,13 @@ import gzip
 import json
 import logging
 import os
+import shutil
+import socket
+import sys
 from pathlib import Path
 
 import pytest
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from backend.main import app
@@ -780,6 +784,483 @@ def test_request_body_cap_is_inclusive():
     assert rejected.status_code == 413
     assert rejected.json() == {"error": "Request body too large"}
     assert rejected.headers.get("x-content-type-options") == "nosniff"
+    assert rejected.headers.get("connection") == "close", (
+        "a rejected body may be unread; the connection must not be reused")
+
+
+def _asgi_exchange(headers, body, *, chunk=65536):
+    """Run one request through the real body limiter and a fake inner app.
+
+    Returns ``(status, headers, payload, inner_calls, inner_bytes,
+    receive_calls)``. The receive stream is chunked so the limiter sees the
+    same ``more_body`` sequence a server produces, and the inner app is never
+    reached on a rejection. ``headers`` is the response header map with
+    lowercase byte names; ``receive_calls`` counts the middleware's reads.
+    """
+    from backend.middleware import RequestSizeLimitMiddleware
+
+    seen = {"calls": 0, "bytes": 0, "receives": 0}
+
+    async def inner(scope, receive, send):
+        seen["calls"] += 1
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                break
+            seen["bytes"] += len(message.get("body", b""))
+            if not message.get("more_body", False):
+                break
+        await JSONResponse({"ok": True})(scope, receive, send)
+
+    pieces = [body[i:i + chunk] for i in range(0, len(body), chunk)]
+    if not pieces:
+        pieces = [b""]
+
+    async def receive():
+        seen["receives"] += 1
+        piece = pieces.pop(0)
+        return {"type": "http.request", "body": piece,
+                "more_body": bool(pieces)}
+
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/client-error",
+        "raw_path": b"/api/client-error",
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(RequestSizeLimitMiddleware(inner)(scope, receive, send))
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    response_headers = {
+        name.lower(): value for name, value in start.get("headers", [])
+    }
+    payload = b"".join(
+        m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return (start["status"], response_headers, payload, seen["calls"],
+            seen["bytes"], seen["receives"])
+
+
+def test_te_cl_pair_is_rejected_before_the_handler():
+    """Both framing headers are ambiguous; never trust the smaller one.
+
+    h11 frames the body chunked but leaves the false ``Content-Length`` in the
+    ASGI scope, and the old loop ``break``ed on the first CL. That forwarded a
+    2 MiB body whose declared length was 2 (the wire-level test below proves
+    the 200). RFC 9112 §6.3 requires the pair to be rejected, and rejecting it
+    with 400 also removes the CL.TE request-smuggling primitive that merely
+    capping the stream would leave in place.
+    """
+    from backend import middleware
+    from backend.state import MAX_REQUEST_BODY_BYTES
+
+    body = b'{"message":"x","pad":"' + b"p" * (2 * 1024 * 1024) + b'"}'
+    over_cap = len(body)
+    assert over_cap > MAX_REQUEST_BODY_BYTES
+
+    status, response_headers, payload, calls, read, receives = _asgi_exchange(
+        [(b"content-length", b"2"), (b"transfer-encoding", b"chunked")],
+        body)
+    assert status == 400, (
+        f"ambiguous framing was forwarded to the inner app ({status})")
+    assert response_headers.get(b"connection") == b"close"
+    assert json.loads(payload) == {
+        "error": middleware.AMBIGUOUS_FRAMING_400_MESSAGE}
+    assert calls == 0, "the inner app must not see an ambiguous request"
+    assert read == 0 and receives == 0, (
+        "the pair must be rejected before reading the body")
+
+    # Negative controls: these must keep their existing answers.
+    status, response_headers, payload, calls, _, receives = _asgi_exchange(
+        [(b"transfer-encoding", b"chunked")], body)
+    assert status == 413
+    assert response_headers.get(b"connection") == b"close"
+    assert json.loads(payload) == {"error": "Request body too large"}
+    assert calls == 0 and receives > 0, "the stream is counted to cap+1"
+
+    status, response_headers, payload, calls, _, receives = _asgi_exchange(
+        [(b"content-length", str(over_cap).encode())], body)
+    assert status == 413
+    assert response_headers.get(b"connection") == b"close"
+    assert json.loads(payload) == {"error": "Request body too large"}
+    assert calls == 0 and receives == 0, "a declared over-cap body is not read"
+
+    at_cap = b"x" * MAX_REQUEST_BODY_BYTES
+    status, response_headers, payload, calls, read, receives = _asgi_exchange(
+        [(b"content-length", str(len(at_cap)).encode())], at_cap)
+    assert status == 200, "a truthful at-cap body is forwarded"
+    assert response_headers.get(b"connection") != b"close", (
+        "a forwarded response must keep keep-alive")
+    assert json.loads(payload) == {"ok": True}
+    assert calls == 1 and read == len(at_cap) and receives > 0
+
+
+@pytest.mark.parametrize("case,headers,body,expected_status,expected_bytes", [
+    pytest.param(
+        "identical-duplicate-cl",
+        [(b"content-length", b"5"), (b"content-length", b"5")],
+        b"12345", 200, 5, id="identical-duplicate-cl"),
+    pytest.param(
+        "identical-cl-list",
+        [(b"content-length", b"5, 5")],
+        b"12345", 200, 5, id="identical-cl-list"),
+    pytest.param(
+        "conflicting-duplicate-cl",
+        [(b"content-length", b"2"),
+         (b"content-length", b"2097152")],
+        b"x" * 2_097_152, 400, 0, id="conflicting-duplicate-cl"),
+    pytest.param(
+        "conflicting-cl-list",
+        [(b"content-length", b"5, 6")],
+        b"123456", 400, 0, id="conflicting-cl-list"),
+    pytest.param(
+        "malformed-cl-list",
+        [(b"content-length", b"5, nope")],
+        b"12345", 400, 0, id="malformed-cl-list"),
+    pytest.param(
+        "malformed-single-cl",
+        [(b"content-length", b"nope")],
+        b"12345", 200, 5, id="malformed-single-cl"),
+    pytest.param(
+        "te-identity", [(b"transfer-encoding", b"identity")],
+        b"abcd", 400, 0, id="te-identity"),
+    pytest.param(
+        "te-gzip", [(b"transfer-encoding", b"gzip")],
+        b"abcd", 400, 0, id="te-gzip"),
+    pytest.param(
+        "te-chunked-gzip", [(b"transfer-encoding", b"chunked, gzip")],
+        b"abcd", 400, 0, id="te-chunked-gzip"),
+    pytest.param(
+        "te-gzip-chunked", [(b"transfer-encoding", b"gzip, chunked")],
+        b"abcd", 400, 0, id="te-gzip-chunked"),
+    pytest.param(
+        "te-double-chunked", [(b"transfer-encoding", b"chunked, chunked")],
+        b"abcd", 400, 0, id="te-double-chunked"),
+    pytest.param(
+        "te-chunked-under-cap", [(b"transfer-encoding", b"chunked")],
+        b"abcd", 200, 4, id="te-chunked-under-cap"),
+])
+def test_framing_edges_are_parsed_at_the_lowest_choke_point(
+    case, headers, body, expected_status, expected_bytes
+):
+    """One framing decision covers duplicate CL and unsupported TE.
+
+    Identical duplicate/lists are one length; disagreeing values and any
+    transfer coding other than a single ``chunked`` are refused before the
+    body is read and answer ``Connection: close``. The legacy single
+    malformed CL still takes the bounded byte-count path.
+    """
+    from backend import middleware
+
+    status, response_headers, payload, calls, read, receives = _asgi_exchange(
+        headers, body)
+    assert status == expected_status, (case, status, payload[:80])
+    if expected_status == 200:
+        assert response_headers.get(b"connection") != b"close", case
+        assert json.loads(payload) == {"ok": True}
+        assert calls == 1 and read == expected_bytes, case
+        assert receives > 0, case
+        return
+    assert response_headers.get(b"connection") == b"close", case
+    assert calls == 0 and read == 0 and receives == 0, case
+    if case in ("conflicting-duplicate-cl", "conflicting-cl-list",
+                "malformed-cl-list"):
+        assert json.loads(payload) == {
+            "error": middleware.AMBIGUOUS_FRAMING_400_MESSAGE}
+    else:
+        assert json.loads(payload) == {
+            "error": middleware.UNSUPPORTED_TRANSFER_ENCODING_400_MESSAGE}
+
+
+def test_multi_value_content_length_over_the_int_digit_limit_is_rejected():
+    """A decimal token past the int-conversion limit is malformed framing.
+
+    The token passes ``isdigit()`` but ``int()`` refuses it once it exceeds
+    ``sys.get_int_max_str_digits()``. The old multi-value path swallowed that
+    ValueError and rebuilt an empty list, hiding the failure; the request must
+    still be refused before the body is read.
+    """
+    from backend import middleware
+
+    limit = sys.get_int_max_str_digits()
+    assert limit > 0, "the interpreter must enforce the decimal digit limit"
+    overlong = b"9" * (limit + 1)
+
+    status, response_headers, payload, calls, read, receives = _asgi_exchange(
+        [(b"content-length", overlong + b", 5")], b"12345")
+    assert status == 400
+    assert response_headers.get(b"connection") == b"close"
+    assert json.loads(payload) == {
+        "error": middleware.AMBIGUOUS_FRAMING_400_MESSAGE}
+    assert calls == 0 and read == 0 and receives == 0, (
+        "an unconvertible multi-value length is refused before reading")
+
+    # The 400 is identical either way, so pin the visibility directly: the
+    # conversion failure must be re-raised with its cause, not replaced by an
+    # empty list that only happens to hit the length-mismatch check.
+    with pytest.raises(
+            ValueError, match="conflicting or malformed") as raised:
+        middleware._parse_content_length([overlong, b"5"])
+    assert isinstance(raised.value.__cause__, ValueError), (
+        "the int-conversion failure must stay visible in the cause chain")
+
+
+_GET_LIVEZ = b"GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+
+
+def _raw_request(port, method, path, headers=(), body=b""):
+    """One raw HTTP/1.1 request with no Connection header (keep-alive default)."""
+    return b"\r\n".join([
+        f"{method} {path} HTTP/1.1".encode(),
+        f"Host: 127.0.0.1:{port}".encode(),
+        *headers,
+    ]) + b"\r\n\r\n" + body
+
+
+def _chunked(payload):
+    """Frame ``payload`` as one or more chunked-transfer data chunks."""
+    framed = bytearray()
+    for i in range(0, len(payload), 65536):
+        piece = payload[i:i + 65536]
+        framed += f"{len(piece):x}".encode() + b"\r\n" + piece + b"\r\n"
+    framed += b"0\r\n\r\n"
+    return bytes(framed)
+
+
+def _parse_response(data):
+    """Parse one HTTP/1.1 response; return ``(status, headers, body, rest)``."""
+    head, _, remainder = data.partition(b"\r\n\r\n")
+    assert head, f"no response headers in {data[:80]!r}"
+    lines = head.split(b"\r\n")
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(b":")
+        headers[name.strip().lower().decode("latin-1")] = (
+            value.strip().decode("latin-1"))
+    length = int(headers.get("content-length", "0"))
+    assert len(remainder) >= length, (
+        f"short response body: {len(remainder)} < {length}")
+    return (lines[0].decode("latin-1"), headers, remainder[:length],
+            remainder[length:])
+
+
+def _read_until_close(port, request):
+    """Send a request and read until the server closes; return ``(data, closed)``.
+
+    No ``shutdown(SHUT_WR)`` is issued: the client must not supply the EOF that
+    makes the server close. ``closed`` is false only when the socket stayed
+    open until the read timeout, which is the regression this guards.
+    """
+    import contextlib
+    import threading
+
+    received = bytearray()
+    state = {"closed": False}
+
+    def reader(sock):
+        try:
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    state["closed"] = True
+                    return
+                received.extend(data)
+        except TimeoutError:
+            return
+        except (ConnectionResetError, BrokenPipeError):
+            state["closed"] = True
+
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.settimeout(3.0)
+        thread = threading.Thread(target=reader, args=(sock,), daemon=True)
+        thread.start()
+        with contextlib.suppress(OSError):
+            sock.sendall(request)
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "server never finished the rejection"
+    return bytes(received), state["closed"]
+
+
+def test_te_cl_pair_is_rejected_on_the_wire_under_h11(tmp_path):
+    """Pinned uvicorn h11 must answer 400 and close the connection.
+
+    The direct ASGI table proves the middleware decision with a 2 MiB stream;
+    this runs the real ``backend.main:app`` over a real listener because h11
+    is the one shipped parser that leaves both framing headers in the scope.
+    The request carries no ``Connection`` header, so the close must come from
+    the app (RFC 9112 §6.1). A pipelined GET after the body must never be
+    served; the same test covers the 413 rejections and proves a normal
+    under-cap request still keeps keep-alive for a second request.
+    """
+    import subprocess
+    import sys
+    import time
+    import urllib.request
+
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("h11")
+
+    root = Path(__file__).resolve().parents[2]
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "audits.yaml").write_text("{}\n", encoding="utf-8")
+    for stem in ("app", "models"):
+        shutil.copyfile(root / "config" / f"{stem}.yaml.example",
+                        config_dir / f"{stem}.yaml")
+
+    env = dict(os.environ)
+    env.update({
+        "MW_DATA_DIR": str(tmp_path / "data"),
+        "MW_DISABLE_TESTS": "1",
+        "MW_APP_YAML": str(config_dir / "app.yaml"),
+        "MW_MODELS_YAML": str(config_dir / "models.yaml"),
+        "MW_AUDITS_YAML": str(config_dir / "audits.yaml"),
+        "PYTHONPATH": str(root) + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
+    })
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    log_path = tmp_path / "uvicorn.log"
+    with open(log_path, "w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "backend.main:app",
+             "--host", "127.0.0.1", "--port", str(port), "--http", "h11",
+             "--log-level", "warning"],
+            cwd=str(root), env=env, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 40
+            while True:
+                try:
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/livez", timeout=1) as ready:
+                        if ready.status == 200:
+                            break
+                except OSError:
+                    pass
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    raise AssertionError(
+                        "uvicorn did not start:\n"
+                        + log_path.read_text(encoding="utf-8"))
+                time.sleep(0.1)
+
+            from backend import middleware
+            from backend.state import MAX_REQUEST_BODY_BYTES
+
+            def rejected(request, expected_status, label):
+                raw, closed = _read_until_close(port, request)
+                status, headers, body, rest = _parse_response(raw)
+                assert status == expected_status, (label, status, raw[:200])
+                assert closed, f"{label}: connection was left open"
+                assert not rest, (
+                    f"{label}: a pipelined request was served: {rest[:80]!r}")
+                assert headers.get("connection") == "close", label
+                return headers, body
+
+            # 1. Pair + a pipelined GET after the chunked terminator. The
+            # request has no Connection header, so the app's 400 must close.
+            pair = _raw_request(
+                port, "POST", "/api/client-error",
+                [b"Content-Length: 2", b"Transfer-Encoding: chunked",
+                 b"Content-Type: application/json"],
+                _chunked(b'{"message":"x"}') + _GET_LIVEZ)
+            _, body = rejected(pair, "HTTP/1.1 400 Bad Request", "pair")
+            assert json.loads(body) == {
+                "error": middleware.AMBIGUOUS_FRAMING_400_MESSAGE}
+
+            # 2. Chunked body over the cap, with a pipelined GET after its
+            # terminator. 413 must close and leave the GET unserved.
+            over_cap = b"x" * (MAX_REQUEST_BODY_BYTES + 1)
+            chunked_over = _raw_request(
+                port, "POST", "/api/client-error",
+                [b"Transfer-Encoding: chunked",
+                 b"Content-Type: application/json"],
+                _chunked(over_cap) + _GET_LIVEZ)
+            _, body = rejected(
+                chunked_over, "HTTP/1.1 413 Content Too Large", "chunked-over")
+            assert json.loads(body) == {"error": "Request body too large"}
+
+            # 3. A truthful over-cap Content-Length is refused before reading;
+            # the response still closes so any following body bytes cannot be
+            # parsed as a new request.
+            declared_over = _raw_request(
+                port, "POST", "/api/client-error",
+                [f"Content-Length: {MAX_REQUEST_BODY_BYTES + 1}".encode(),
+                 b"Content-Type: application/json"])
+            _, body = rejected(
+                declared_over, "HTTP/1.1 413 Content Too Large", "declared-over")
+            assert json.loads(body) == {"error": "Request body too large"}
+
+            # 4. A truthful under-cap body is forwarded and keeps keep-alive:
+            # a second request on the same socket must still be served.
+            buffered = bytearray()
+
+            def read_one(sock):
+                while b"\r\n\r\n" not in buffered:
+                    data = sock.recv(65536)
+                    assert data, "connection closed during a healthy request"
+                    buffered.extend(data)
+                head, _, remainder = bytes(buffered).partition(b"\r\n\r\n")
+                buffered.clear()
+                buffered.extend(remainder)
+                length = 0
+                for line in head.split(b"\r\n")[1:]:
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1])
+                while len(buffered) < length:
+                    data = sock.recv(65536)
+                    assert data, "connection closed before a healthy body"
+                    buffered.extend(data)
+                body = bytes(buffered[:length])
+                del buffered[:length]
+                status = head.split(b"\r\n", 1)[0].decode("latin-1")
+                return status, body
+
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+                sock.settimeout(10)
+                sock.sendall(_raw_request(
+                    port, "POST", "/api/client-error",
+                    [b"Content-Length: 15",
+                     b"Content-Type: application/json"],
+                    b'{"message":"x"}'))
+                status, body = read_one(sock)
+                assert status == "HTTP/1.1 200 OK", status
+                assert json.loads(body) == {"ok": True}
+                # A normal chunked under-cap request is still forwarded and
+                # keeps the connection usable.
+                sock.sendall(_raw_request(
+                    port, "POST", "/api/client-error",
+                    [b"Transfer-Encoding: chunked",
+                     b"Content-Type: application/json"],
+                    _chunked(b'{"message":"x"}')))
+                status, body = read_one(sock)
+                assert status == "HTTP/1.1 200 OK", status
+                assert json.loads(body) == {"ok": True}
+                sock.sendall(_raw_request(port, "GET", "/livez"))
+                status, body = read_one(sock)
+                assert status == "HTTP/1.1 200 OK", status
+                assert json.loads(body) == {"status": "alive"}
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
 
 def test_bucketed_charts_do_not_serve_bucket_ts(fresh_db):

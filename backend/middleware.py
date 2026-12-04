@@ -19,7 +19,43 @@ from backend.http_utils import accepts_gzip
 from backend.security import url_origin
 from backend.state import MAX_REQUEST_BODY_BYTES, c
 
-_BODY_TOO_LARGE = JSONResponse(status_code=413, content={"error": "Request body too large"})
+# RFC 9112 §6.3: a request carrying both framing headers is ambiguous, and it
+# is the classic CL.TE request-smuggling primitive. h11 frames such a body
+# chunked while leaving the (untrustworthy) Content-Length in the ASGI scope,
+# so the length cannot be used to admit it. The same 400 covers duplicate or
+# comma-listed Content-Length values that do not agree: RFC 9112 §6.3 requires
+# rejecting differing values rather than trusting one.
+AMBIGUOUS_FRAMING_400_MESSAGE = (
+    "The request has ambiguous or conflicting framing headers"
+)
+# This middleware can only count a body whose sole transfer coding is chunked.
+# identity, gzip, chunked+gzip, repeated chunked, and unknown codings cannot be
+# decoded here, so they are refused instead of being buffered as if chunked.
+UNSUPPORTED_TRANSFER_ENCODING_400_MESSAGE = (
+    "Only a single chunked transfer coding is supported"
+)
+# RFC 9112 §6.1 requires the connection to be closed after answering an
+# ambiguous pair, and every 4xx/413 rejection here also leaves the body unread
+# (a declared over-cap length or a bad framing is refused before reading; a
+# streamed body is refused at cap+1). A keep-alive connection would leave those
+# unread bytes to be parsed as a pipelined request, so both rejection responses
+# close it. A normal forwarded response never carries this header.
+_REJECT_HEADERS = {"Connection": "close"}
+_AMBIGUOUS_FRAMING = JSONResponse(
+    status_code=400,
+    content={"error": AMBIGUOUS_FRAMING_400_MESSAGE},
+    headers=_REJECT_HEADERS,
+)
+_UNSUPPORTED_TRANSFER_ENCODING = JSONResponse(
+    status_code=400,
+    content={"error": UNSUPPORTED_TRANSFER_ENCODING_400_MESSAGE},
+    headers=_REJECT_HEADERS,
+)
+_BODY_TOO_LARGE = JSONResponse(
+    status_code=413,
+    content={"error": "Request body too large"},
+    headers=_REJECT_HEADERS,
+)
 
 # The liveness probe must stay answerable while the app is saturated: it is the
 # orchestrator's only signal that the process is alive, and a 503 from the
@@ -77,6 +113,48 @@ class QValueGZipMiddleware(GZipMiddleware):
         await super().__call__(scope, receive, send)
 
 
+# The one diagnostic message for the multi-value ValueError contract. The
+# caller owns the HTTP answer, so this text is never sent to the client.
+_CONTENT_LENGTH_MISMATCH = "conflicting or malformed Content-Length values"
+
+
+def _parse_content_length(values: list[bytes]) -> int | None:
+    """The one Content-Length every field line/list value agrees on.
+
+    Returns ``None`` for a single malformed field line so the caller can keep
+    its legacy byte-cap path; that value cannot be trusted to frame a body but
+    it is not a duplicate/conflict. Raises ``ValueError`` when several values
+    are present and do not all resolve to the same decimal length (including a
+    decimal token beyond the interpreter's int-conversion limit), which RFC
+    9112 §6.3 requires the server to reject.
+    """
+    tokens = [token.strip() for value in values for token in value.split(b",")]
+    if len(tokens) == 1:
+        token = tokens[0]
+        if not token.isdigit():
+            st.log.debug("Ignoring malformed Content-Length header")
+            return None
+        try:
+            return int(token)
+        except ValueError:
+            # A single all-digit value can still exceed Python's integer
+            # conversion limit; treat it like any other malformed value.
+            st.log.debug("Ignoring malformed Content-Length header")
+            return None
+    try:
+        lengths = [int(token) for token in tokens if token.isdigit()]
+    except (TypeError, ValueError) as exc:
+        # An all-digit token can still exceed the interpreter's int-conversion
+        # limit. Surface it through the same ValueError contract instead of
+        # rebuilding an empty list, so the failure stays visible and the caller
+        # still answers 400.
+        raise ValueError(_CONTENT_LENGTH_MISMATCH) from exc
+    if len(lengths) != len(tokens) or any(
+            length != lengths[0] for length in lengths[1:]):
+        raise ValueError(_CONTENT_LENGTH_MISMATCH)
+    return lengths[0]
+
+
 class RequestSizeLimitMiddleware:
     """Pure ASGI middleware that rejects oversized request bodies (1MB cap).
 
@@ -84,7 +162,13 @@ class RequestSizeLimitMiddleware:
     read. Requests without a trustworthy length (chunked encoding, malformed
     header) are buffered up to the cap and replayed to the application, so an
     oversized chunked body gets the same 413 from this middleware instead of
-    being handed to the body parser (which answered 400 for it).
+    being handed to the body parser (which answered 400 for it). Framing is
+    checked once, at this boundary: a request carrying both ``Content-Length``
+    and ``Transfer-Encoding``, duplicate/comma-listed lengths that disagree, or
+    any transfer coding other than a single ``chunked`` is rejected with 400
+    before reading because it is a request-smuggling primitive, not merely an
+    unbounded stream. Every rejection answers ``Connection: close`` because the
+    body may still be unread; a forwarded request keeps keep-alive.
     """
 
     def __init__(self, app):
@@ -95,16 +179,36 @@ class RequestSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        declared = None
+        content_lengths = []
+        transfer_encodings = []
         for name, value in scope.get("headers", []):
+            name = name.lower()
             if name == b"content-length":
-                try:
-                    declared = int(value)
-                except (ValueError, TypeError):
-                    # Malformed header: treat it like chunked and cap by bytes.
-                    # Never echo the raw value.
-                    st.log.debug("Ignoring malformed Content-Length header")
-                break
+                content_lengths.append(value)
+            elif name == b"transfer-encoding":
+                transfer_encodings.append(value)
+
+        if transfer_encodings and content_lengths:
+            await _AMBIGUOUS_FRAMING(scope, receive, send)
+            return
+
+        if transfer_encodings:
+            codings = [
+                token.strip().lower()
+                for value in transfer_encodings
+                for token in value.split(b",")
+            ]
+            if codings != [b"chunked"]:
+                await _UNSUPPORTED_TRANSFER_ENCODING(scope, receive, send)
+                return
+
+        declared = None
+        if content_lengths:
+            try:
+                declared = _parse_content_length(content_lengths)
+            except ValueError:
+                await _AMBIGUOUS_FRAMING(scope, receive, send)
+                return
 
         if declared is not None:
             if declared > MAX_REQUEST_BODY_BYTES:

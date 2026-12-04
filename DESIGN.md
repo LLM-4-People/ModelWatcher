@@ -344,27 +344,38 @@ the room that remains. A landscape phone (wide but short) therefore shrinks the 
 instead of losing its bottom edge off-screen.
 
 On an installed phone the shell respects the displayed cutouts (`env(safe-area-inset-*)`):
-the sticky header adds the top inset, the footer bar and the mobile notification sheet
-add the bottom inset, and the modal's padding uses `max(<design value>, inset)` so a
-notch, a rounded corner, or the home indicator never covers a control or the last line
-of a table. The Help side sheet is a fixed child of `<body>`, so it carries its own
+the four inset values are declared once as `--safe-top/right/bottom/left` on `:root`, and
+each surface applies `max(<design value>, var(--safe-*))` at its own containing block.
+The sticky header adds the top inset, the footer bar adds the bottom inset, and the
+modal's padding uses the inset as a floor so a notch, a rounded corner, or the home
+indicator never covers a control or the last line of a table. The scrolling main field
+is the third inset surface: its mobile gutters are 0 left / 0.375rem right and its
+`sm` gutter is 1.5rem, each used as a `max()` minimum so a landscape cutout cannot
+cover the filter, the provider controls, a card title, or the second card column. The
+compact notification and date-range sheets are body-level fixed children, so each
+pads its own content box by the side insets while its background keeps painting under
+the cutout. The Help side sheet is a fixed child of `<body>`, so it carries its own
 top/right/bottom insets; its compact bottom-sheet form keeps the side and bottom insets
 and sets `padding-top: 0`, because the top inset cannot matter there. The toast tray's
-side edges are `max(16px, inset)`, so a landscape cutout cannot cover a toast. Its
-desktop anchor is `calc(70px + env(safe-area-inset-top, 0px))` and its cap is
-`calc(100dvh - 70px - env(safe-area-inset-top, 0px) - max(16px, env(safe-area-inset-bottom, 0px)))`,
+side edges are `max(16px, var(--safe-left/right))`, so a landscape cutout cannot cover
+a toast. Its desktop anchor is `calc(70px + var(--safe-top))` and its cap is
+`calc(100dvh - 70px - var(--safe-top) - max(16px, var(--safe-bottom)))`,
 so the vertical insets are reserved too; the compact sheet caps at `50dvh`. The stack
 scrolls with `overscroll-behavior: contain`, so the oldest toast stays reachable instead
 of growing over the header, while only toasts take pointer events and the gaps stay
 click-through.
 
 The detail dialog is capped at 896 px and 300 px chart height, with an eight-column
-metric grid on desktop, four at `sm`, two on phones. Layout spacing is a compact 2 px
+metric grid on desktop, four at `sm`, two on phones while the modal body's content box
+fits the root-relative `52rem/27rem/14rem` track thresholds. At 200 % text the row
+steps down with the tracks instead of spilling values across tile borders, preserving
+the same 8/4/2 split at the default root. Layout spacing is a compact 2 px
 base: 4/6/8 px intra-group steps, 10 px between cards, 8 px between tiles, 8 px between provider
-sections, and 16–20 px between modal blocks, with a single 56 px block for the filter empty state and the modal header's
-close-button clearance. Values outside that set are control geometry (1/3/5/7/9 px
-hairlines and icon insets), not layout rhythm. More space above a heading than below
-it, always.
+sections, and 16–20 px between modal blocks, with a single 56 px block for the filter empty state and a
+root-relative close-button clearance (`calc(2.75rem + 0.75rem)`: 56 px at the default
+root, 84 px at a 24 px root, 112 px at a 32 px root). Values outside that set are
+control geometry (1/3/5/7/9 px hairlines and icon insets), not layout rhythm. More
+space above a heading than below it, always.
 
 ## Elevation & Depth
 
@@ -433,10 +444,12 @@ paths, no skewed panels, no nested card stacks.
   are not, because the model-name button is the card's single keyboard stop and carries
   the same four readings (label, value, unit, tier) in its description. The card tile
   row is therefore `aria-hidden`: a readout is announced once, from the description.
-  An archived card is the exception: its four tiles show em dashes and its description
-  names the archive state (manual or automatic) and whether rows exist, never a retired
-  metric. Retained measurements are inspected in the modal and history table, not on
-  the card, so a retired reading cannot be mistaken for a current one.
+  An archived card is the exception: its four tiles show em dashes, its composite
+  C/S/R score line is retired (the reserved score slot stays empty), and its
+  description names the archive state (manual or automatic) and whether rows
+  exist, never a retired metric. Retained measurements are inspected in the
+  modal and history table, not on the card, so a retired reading cannot be
+  mistaken for a current one.
 
 ### Loading, empty, and failed states
 The registry region has one load state, owned where the fetch result is known, and the

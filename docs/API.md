@@ -13,7 +13,7 @@ ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation 
 - **Base URL**: The host and port the server is bound to (e.g. `http://localhost:8080`).
 - **Content type**: All request and response bodies are `application/json`.
 - **Error format**: All errors return `{"error": "<message>"}` - including 422 validation errors, 404s, and the static/rewritten-JS file misses (which answer `{"error": "Not Found"}`). No `{"detail": [...]}` format is used anywhere. A 422 message names the failing field path (`Invalid keys.p256dh: <message>`, built by `main._validation_detail()`), while a body-level failure reads `Invalid request body: <message>`; a malformed-JSON byte offset is never presented as a field name, so no 422 message begins `Invalid <digit>`. The served OpenAPI document declares that same object (the `ErrorResponse` component, `{"error": string}`) for every operation's 422, so generated clients parse the real shape. A body that FastAPI's own parser cannot decode at all (for example a 5000-digit integer, which CPython's int-digit limit rejects inside `json.loads`) is FastAPI's generic **400** `{"error": "There was an error parsing the body"}` in the same shared shape, not a 422 and not a 500; a syntactically malformed JSON document (`{`, `[]`, a scalar root) stays a **422** because the parser produced no instance for the schema to reject. Schema violations are always 422.
-- **Rate limiting**: Several endpoints are rate-limited (configured in `app.yaml` under `notifications.rate_limits`). Rate-limited responses return HTTP 429 with the same `{"error": "<message>"}` body.
+- **Rate limiting**: Several endpoints are rate-limited (configured in `app.yaml` under `notifications.rate_limits`; the values are required config, not loader defaults, and the shipped example is the only place they are stated). Each endpoint description names its bucket key; a limited response returns HTTP 429 with the same `{"error": "<message>"}` body.
 - **Conditional GETs**: Every ETag-bearing response (the ETag-cached `/api/*` reads, the built `/frontend/tailwind.min.css` bundle, the rewritten `/frontend/js/*.js` modules, and the files served by the static mount) accepts `If-None-Match`. Comparison is the RFC 9110 weak comparison: `W/"..."` matches `"..."`, a comma-separated list is accepted (a comma inside a quoted tag is not a separator), `*` matches the current representation, and repeated `If-None-Match` field lines are combined. A match returns `304` with the same `ETag`, `Vary: Accept-Encoding`, and `Cache-Control` as the `200` it replaces, and an empty body. The 304 carries **no** `Content-Type`, `Content-Length`, or `Content-Encoding` from any path - the API, the rewritten-JS route, or the static mount - while a `200` keeps its media type; RFC 9110 §15.4.5 says a 304 should not generate representation metadata, so all three paths answer one 304 shape.
 - **Conditional GETs behind a proxy**: the comparison above is the app's contract, but the nginx deployment documented in [DEPLOYMENT.md](DEPLOYMENT.md#nginx-reverse-proxy) is stricter than the app. nginx answers a request carrying two `If-None-Match` field lines with `400` before it is proxied, and its response adds a second `Vary` token beside the app's `Vary: Accept-Encoding`. A client that has several tags to offer should therefore send one comma-separated `If-None-Match` field line, which both the app and nginx accept, and a cache should read `Vary` as a comma-separated set rather than a single token.
 - **HEAD**: Every `GET` resource also answers `HEAD` by running the same handler: the status and every response header (`ETag`, `Vary`, `Cache-Control`, `Content-Type`, `Content-Length`) match the `GET`, and the body is empty. A conditional `HEAD` with `If-None-Match` returns the same `304` as `GET`. A `405` lists **every** method the path serves in `Allow`, sorted, not only the first route that matched — for example `DELETE, POST` for `/api/push/subscribe`, `PUT` for `/api/push/preferences`, and `GET, HEAD` for `/api/config` or a static file.
@@ -23,14 +23,15 @@ ModelWatcher exposes 16 REST endpoints across 7 tags. Interactive documentation 
 
 These limits are enforced by middleware for every route before the handler runs, so they are not repeated in each operation's response list.
 
-- **Request body cap**: `1,048,576` bytes (1 MiB), inclusive. A body of exactly `1,048,576` bytes reaches the handler and is validated normally; `1,048,577` bytes or more returns `413` with `{"error": "Request body too large"}`. The cap checks `Content-Length` and also counts a streamed body with no `Content-Length`. The 413 carries the same security headers as every other response.
+- **Request body cap**: `1,048,576` bytes (1 MiB), inclusive. A body of exactly `1,048,576` bytes reaches the handler and is validated normally; `1,048,577` bytes or more returns `413` with `{"error": "Request body too large"}`. A truthful `Content-Length` over the cap is refused before reading; a streamed chunked body is counted and refused at cap+1. Both 413 paths carry `Connection: close`, because the unread remainder would otherwise be parsed as a pipelined request.
+- **Ambiguous framing is a 400 before reading**: a request carrying both `Content-Length` and `Transfer-Encoding`, duplicate/comma-listed `Content-Length` values that disagree, or any transfer coding other than a single `chunked` returns `400` (`{"error": "The request has ambiguous or conflicting framing headers"}` or `{"error": "Only a single chunked transfer coding is supported"}`) with `Connection: close`. The pair is the classic CL.TE request-smuggling primitive, so it is refused without reading the body. Identical duplicate/comma-listed lengths are accepted, and a normal under-cap `Content-Length` or single-`chunked` request keeps keep-alive; a forwarded response never carries `Connection: close`. The shipped Docker deployment uses uvicorn's httptools parser, which rejects the pair itself with its own `400` and closes; nginx in front likewise answers `400` and closes (a non-chunked transfer coding is `501` at nginx). The app's JSON 400 is what a direct ASGI/h11 or `TestClient` caller sees, and that path also closes.
 - **Connection cap**: while `server.max_connections` HTTP connections are in flight, every route except `/livez` returns `503` with `{"error": "Server overloaded - too many concurrent connections"}`.
 - **Liveness exemption**: `/livez` is the only path exempt from the connection cap, so a saturated process can still prove it is alive. Readiness (`/health`) stays gated.
 
 ## Table of contents
 
 - [Conventions](#conventions) - Error format, rate limiting, content type, transport limits
-  - [Transport limits](#transport-limits) - Request body cap, connection cap, and the `/livez` exemption
+  - [Transport limits](#transport-limits) - Request body cap, ambiguous-framing 400s, connection cap, and the `/livez` exemption
 - [Metrics](#metrics) - Model status, scores, chart data, history
   - [GET /api/metrics](#get-apimetrics) - Model metrics, chart data, and history
 - [Providers](#providers) - Provider and model registry
@@ -319,7 +320,7 @@ curl http://localhost:8080/api/deploy-version
 
 ### POST /api/client-error
 
-Report a client-side error (from `window.onerror` / `unhandledrejection`). Rate-limited (default 10/min per IP).
+Report a client-side error (from `window.onerror` / `unhandledrejection`). Rate-limited per IP by `notifications.rate_limits.client_error_per_minute`.
 
 **Request body** - `ClientErrorBody`:
 
@@ -494,7 +495,7 @@ curl http://localhost:8080/api/vapid-key
 
 ### POST /api/push/subscribe
 
-Subscribe to web push notifications. Rate-limited (default 20/min per IP). Returns 409 if the endpoint is already registered to a different `client_id` (unless the stored key material still matches, which reclaims it).
+Subscribe to web push notifications. Rate-limited per IP by `notifications.rate_limits.subscribe_per_minute`. Returns 409 if the endpoint is already registered to a different `client_id` (unless the stored key material still matches, which reclaims it).
 
 This route upserts exactly one endpoint. It never deletes a row it cannot prove ownership of: a refreshed subscription (`pushsubscriptionchange`) carries new keys that cannot prove ownership of the old one, so the stale row is removed later by delivery failure (410/404/403/401) or by the retention purge. The bounded per-key trim in the same transaction removes only this key pair's own excess rows. `keys.auth` and `keys.p256dh` are validated and stored in canonical base64url form (padding is normalized away), so both spellings of the same key identify the same subscription.
 
@@ -533,7 +534,7 @@ curl -X POST http://localhost:8080/api/push/subscribe \
 
 ### DELETE /api/push/subscribe
 
-Unsubscribe from web push. Without `client_id` the endpoint URL itself is the bearer secret. With `client_id` the request must also carry the `auth` secret of a subscription the caller owns, so a guessed 32-bit `client_id` cannot silently mute a subscriber. Rate-limited with the subscribe bucket. Returns a constant `{"ok": true}` for every well-formed success, wrong-auth, and unknown-subscription case, so it cannot be used as an existence oracle.
+Unsubscribe from web push. Without `client_id` the endpoint URL itself is the bearer secret. With `client_id` the request must also carry the `auth` secret of a subscription the caller owns, so a guessed 32-bit `client_id` cannot silently mute a subscriber. Rate-limited with the `notifications.rate_limits.subscribe_per_minute` bucket. Returns a constant `{"ok": true}` for every well-formed success, wrong-auth, and unknown-subscription case, so it cannot be used as an existence oracle.
 
 **Request body** - `PushUnsubscribeBody`:
 
@@ -559,7 +560,7 @@ curl -X DELETE http://localhost:8080/api/push/subscribe \
 
 ### PUT /api/push/preferences
 
-Update notification preferences. Rate-limited (12/min per IP).
+Update notification preferences. Rate-limited per IP by `notifications.rate_limits.prefs_per_minute`.
 
 With `client_id`, the request must also carry the subscription's `auth` secret:
 a guessed client_id alone cannot update (or mute) another client's
@@ -592,7 +593,7 @@ curl -X PUT http://localhost:8080/api/push/preferences \
 
 ### POST /api/push/test
 
-Send a test push notification. Rate-limited (6/min global).
+Send a test push notification. Rate-limited globally by `notifications.rate_limits.push_test_per_minute`.
 
 **Request body** - `PushTestBody`:
 

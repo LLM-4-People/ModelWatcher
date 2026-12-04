@@ -56,8 +56,6 @@ APPROVED_ADDOPTS = ("-q",)
 # load. Each entry names the suite and test and why its bound is behavioural;
 # a new timing assertion must be added here deliberately.
 DEADLINE_ALLOWLIST: dict[str, str] = {
-    "test_api_transport_round9.py::test_metrics_envelope_carries_one_server_snapshot_stamp":
-        "the envelope stamp must be the server's wall-clock time, not a request epoch",
     "test_audit_process.py::test_cancelled_audit_reaps_child_process":
         "cancellation must reap the child promptly, not wait out its lifetime",
     "test_audit_process.py::test_audit_timeout_reaps_quickly_without_false_warning":
@@ -76,20 +74,6 @@ DEADLINE_ALLOWLIST: dict[str, str] = {
         "the bound is derived from the configured close-lock timeout",
     "test_deploy_update.py::test_install_preflight_times_out_instead_of_prompting":
         "the installer preflight must time out rather than prompt",
-    "test_deploy_update.py::test_image_failed_target_backs_off_without_touching_the_service":
-        "the next attempt must be scheduled in the future, not at the failed tick",
-    "test_round11_durability.py::test_p33_delete_old_results_never_iterates_the_live_cache":
-        "the purge window is anchored at the current epoch; the assertion counts rows",
-    "test_lifecycle.py::test_cancelled_audit_reaps_child_process":
-        "the lifecycle copy of the cancellation-reap contract",
-    "test_lifecycle.py::test_audit_timeout_reaps_quickly_without_false_warning":
-        "the lifecycle copy of the subprocess-deadline contract",
-    "test_lifecycle.py::test_reap_observes_returncode_not_a_stuck_wait":
-        "the lifecycle copy of the reap contract",
-    "test_lifecycle.py::test_reap_deadline_warns_once_and_leaves_no_task":
-        "the lifecycle copy of the reap-deadline contract",
-    "test_lifecycle.py::test_reap_already_exited_child_returns_immediately":
-        "the lifecycle copy of the already-exited contract",
     "test_notification_dispatch.py::test_concurrency_rebuild_does_not_cancel_a_live_fanout":
         "one slow send must not exhaust the dispatch budget",
     "test_probe_metadata.py::test_hf_candidate_loop_has_a_total_budget":
@@ -106,8 +90,10 @@ DEADLINE_ALLOWLIST: dict[str, str] = {
         "a durable write must not wait behind read work",
     "test_round11_write_executor.py::test_write_after_close_is_refused_without_hanging":
         "a write after close must be refused rather than block",
-    "test_scheduler_lifecycle.py::test_dispatch_backoff_doubles_from_the_loop_floor_and_caps_at_the_interval":
-        "the backoff must actually wait before retrying",
+    "test_routes_cache_publication.py::test_concurrent_invalidations_stay_visible":
+        "the bounded request loop is the contention harness; the deadline stops a hung loop",
+    "test_routes_compression.py::test_concurrent_invalidations_are_never_overwritten_by_a_publish":
+        "the bounded publish loop is the contention harness; the deadline stops a hung loop",
     "test_security_boundaries.py::test_webhook_32mb_non_2xx_body_is_capped":
         "a non-2xx body must be capped instead of fully buffered",
     "test_security_boundaries.py::test_webhook_absolute_deadline_stops_a_slow_drip":
@@ -126,50 +112,412 @@ DEADLINE_ALLOWLIST: dict[str, str] = {
         "the aggregate close deadline is the behaviour under test",
 }
 
-WALL_CLOCK = re.compile(
-    r"\b(?:elapsed\w*|duration\w*|took|latency\w*|waited|per_write\w*)\b"
-    r"|monotonic\(\)|perf_counter\(\)|time\.time\(\)"
+# Bounded waits that synchronize a test (a worker event, a subprocess exit, or
+# a polling deadline). The timeout only prevents a hung suite; the duration is
+# not the asserted property. Each test is still named so a new one is
+# reviewed, and test_write_batcher.py is deliberately absent: its flush gate is
+# ordered by an event, never by a deadline. Entries are per test, so a new wait
+# inside an already-listed test is not separately reviewed.
+_SYNC_WAIT_REASON = (
+    "bounded synchronization wait: the timeout only prevents a hung suite and "
+    "the duration is not the asserted property"
 )
+_SYNC_WAIT_TESTS: dict[str, set[str]] = {
+    "test_audit_process.py": {
+        "_assert_pid_gone",
+        "_wait_pid_file",
+    },
+    "test_chart_pipeline.py": {
+        "test_memo_store_cannot_absorb_a_concurrent_version_bump",
+    },
+    "test_chart_read_plan.py": {
+        "test_a_card_old_since_is_admitted_like_a_modal",
+        "test_four_concurrent_card_old_since_reads_do_not_oversubscribe",
+        "test_ram_covered_charts_take_no_slot_while_wide_reads_run",
+    },
+    "test_cold_read_snapshot.py": {
+        "test_a_fold_committing_mid_read_cannot_shorten_the_page",
+    },
+    "test_config_reload_safety.py": {
+        "test_a_purge_and_refill_under_contention_finish_and_keep_a_newer_write",
+    },
+    "test_db_durability_round9.py": {
+        "test_partial_checkpoint_never_discards_committed_frames",
+    },
+    "test_db_integrity.py": {
+        "test_archive_reservation_blocks_dispatch_until_the_prune_finishes",
+        "test_cancelled_archive_drains_the_worker_and_publishes_before_raising",
+        "test_cancelled_archive_that_cannot_persist_keeps_the_raced_record",
+        "test_close_refuses_reentrancy_and_bounds_a_wedged_writer",
+        "test_close_waits_for_inflight_write",
+        "test_running_test_defers_the_archive_and_survives_the_barrier",
+    },
+    "test_db_wal_replacement.py": {
+        "test_a_checkout_cannot_slip_past_a_concurrent_drain",
+        "test_a_late_return_cannot_pool_a_replaced_generation",
+    },
+    "test_deploy_update.py": {
+        "_wait_for_file",
+        "test_lock_refuses_a_symlink_then_serializes_two_ticks",
+    },
+    "test_http_contract.py": {
+        "test_config_cache_publishes_one_body_etag_pair",
+        "test_config_invalidation_shares_the_publication_lock",
+        "test_te_cl_pair_is_rejected_on_the_wire_under_h11",
+    },
+    "test_notification_dispatch.py": {
+        "test_concurrency_rebuild_does_not_cancel_a_live_fanout",
+        "test_dispatch_pool_rebuild_runs_queued_notifications",
+    },
+    "test_notification_history_thread.py": {
+        "test_history_entry_has_display_type_before_it_is_visible",
+        "test_notification_ids_are_unique_across_threads",
+        "test_payload_snapshot_survives_concurrent_append_and_cap_pop",
+    },
+    "test_rate_limits.py": {
+        "test_bucket_bound_eviction_scan_is_serialized",
+        "test_bucket_wide_update_is_atomic",
+        "test_push_dispatch_does_not_occupy_the_default_executor",
+        "test_racing_caller_cannot_reset_an_exhausted_window",
+    },
+    "test_round10_durability.py": {
+        "test_f5_retention_sync_must_not_clear_a_newer_first_ts",
+    },
+    "test_round11_durability.py": {
+        "test_a1_archive_during_the_retention_window_clears_the_slot",
+        "test_p23_generation_change_drops_instead_of_re_deferring",
+        "test_p23_reload_unarchive_cannot_lose_to_an_in_flight_retry",
+        "test_p34_a_completion_after_the_snapshot_survives",
+    },
+    "test_round11_write_executor.py": {
+        "test_cancelled_caller_drains_the_write_to_commit",
+        "test_write_is_not_queued_behind_the_default_executor",
+    },
+    "test_round26_cold_io.py": {
+        "test_a_fold_that_keeps_the_cap_skips_the_guard_with_one_warning",
+        "test_a_parked_group_holds_the_cap_lock_before_the_writer_lock",
+        "test_cancelling_the_cap_wait_never_leaks_the_barrier",
+        "test_the_due_group_scan_runs_outside_the_writer_lock",
+        "test_the_fold_scan_leaves_the_write_executor_free",
+        "test_the_watcher_cap_read_waits_for_an_in_flight_fold",
+    },
+    "test_round26_window_admission.py": {
+        "test_admission_follows_the_read_shape_not_the_request_label",
+        "test_cancelled_waiter_and_cancelled_holder_never_leak_a_permit",
+        "test_third_wide_read_answers_the_shared_503_then_capacity_returns",
+    },
+    "test_round27_durability.py": {
+        "test_a_parked_worker_cannot_commit_into_the_next_generation",
+        "test_a_real_audit_insert_parked_before_its_lock_is_refused",
+        "test_the_reconcile_read_window_cannot_write_into_the_next_generation",
+    },
+    "test_routes_cache_publication.py": {
+        "test_a_build_from_the_invalidation_sentinel_is_revalidated",
+        "test_a_superseded_config_build_cannot_replace_a_newer_publication",
+        "test_an_invalidation_during_a_config_build_is_not_swallowed",
+    },
+    "test_routes_compression.py": {
+        "test_all_response_caches_invalidate_under_the_state_lock",
+        "test_invalidation_cannot_land_between_the_version_read_and_the_dirty_store",
+    },
+    "test_write_batcher.py": {
+        # The two S8-1 gates are absent on purpose: they must stay event-ordered.
+        "test_overlapping_flushes_cannot_commit_out_of_order",
+    },
+    "test_ws_broadcast_bounds.py": {
+        "_settle",
+        "test_uvicorn_denies_over_cap_refusals_before_accept",
+    },
+}
+SYNC_WAIT_ALLOWLIST: dict[str, str] = {
+    f"{module}::{test}": _SYNC_WAIT_REASON
+    for module, tests in _SYNC_WAIT_TESTS.items()
+    for test in tests
+}
+
+# A time value is a duration when it comes from a monotonic clock or is a
+# difference of two time values. An absolute ``time.time()`` epoch is a
+# timestamp, not a duration, so the scanner does not flag it.
+_CLOCK_CALLS = frozenset({
+    "time.monotonic", "time.monotonic_ns",
+    "time.perf_counter", "time.perf_counter_ns",
+    "time.process_time", "time.process_time_ns",
+    "time.thread_time", "time.thread_time_ns",
+    "loop.time",
+})
+_EPOCH_CALLS = frozenset({"time.time", "time.time_ns"})
+# Names that conventionally denote a duration are also treated as durations.
+# This is a deliberate conservative fallback for a duration returned by a helper
+# the scanner cannot follow across functions (e.g.
+# ``elapsed = asyncio.run(scenario())``). It can flag a non-time value named
+# ``duration``; such an assertion must be renamed or explicitly allowlisted.
+_DURATION_NAME = re.compile(
+    r"^(?:elapsed\w*|duration\w*|took|latency\w*|waited|per_write\w*)$"
+)
+_ORDERING_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 
 
-def _timing_assertions(path: Path) -> list[tuple[str, int, str]]:
-    """(test id, line, expression) for every wall-clock inequality in a module."""
+def _dotted(node: ast.AST) -> str:
+    """Dotted source name for a Name/Attribute chain (``time.monotonic``)."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _time_kind(node: ast.AST, tainted: dict[str, str]) -> str | None:
+    """``clock`` for a duration, ``epoch`` for an absolute time, else ``None``.
+
+    A subtraction is a duration when either side is a monotonic clock or both
+    sides are time values (``epoch - epoch``); an epoch minus an offset stays
+    an absolute time. A duration-looking attribute or mapping key follows the
+    documented name fallback.
+    """
+    if isinstance(node, ast.Call):
+        name = _dotted(node.func)
+        if name in _CLOCK_CALLS:
+            return "clock"
+        if name in _EPOCH_CALLS:
+            return "epoch"
+        if name == "abs" and node.args:
+            return _time_kind(node.args[0], tainted)
+        if any(_time_kind(arg, tainted) == "clock" for arg in node.args):
+            return "clock"
+        return None
+    if isinstance(node, ast.Name):
+        return tainted.get(node.id) or (
+            "clock" if _DURATION_NAME.match(node.id) else None
+        )
+    if isinstance(node, ast.Attribute):
+        if _DURATION_NAME.match(node.attr):
+            return "clock"
+        return _time_kind(node.value, tainted)
+    if isinstance(node, ast.Subscript):
+        key = node.slice
+        if (isinstance(key, ast.Constant) and isinstance(key.value, str)
+                and _DURATION_NAME.match(key.value)):
+            return "clock"
+        return _time_kind(node.value, tainted)
+    if isinstance(node, ast.BinOp):
+        left = _time_kind(node.left, tainted)
+        right = _time_kind(node.right, tainted)
+        if isinstance(node.op, ast.Sub):
+            if left == "clock" or right == "clock":
+                return "clock"
+            if left == "epoch" and right == "epoch":
+                return "clock"
+            # Epoch arithmetic stays an absolute time: ``time.time() - 3600``
+            # is a cutoff, not a duration. A difference of two known time
+            # values (above) is the duration form.
+            return None
+        if "clock" in (left, right):
+            return "clock"
+        return None
+    if isinstance(node, ast.UnaryOp):
+        return _time_kind(node.operand, tainted)
+    return None
+
+
+def _assigned_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+
+    def walk(node: ast.AST) -> None:
+        if isinstance(node, ast.Name):
+            names.append(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for element in node.elts:
+                walk(element)
+
+    walk(target)
+    return names
+
+
+def _timing_assertions(path: Path) -> list[tuple[str, int, str, str]]:
+    """(test id, line, expression, kind) for wall-clock assertions in a module.
+
+    ``kind`` is ``deadline`` for a duration bound and ``wait`` for a blocking
+    timed wait or a bounded polling loop. Duration taint is propagated through
+    local assignments, so ``t1 - t0 < 0.5`` and ``elapsed < BUDGET`` are caught
+    as well as a literal compared directly against a clock call. Absolute
+    ``time.time()`` comparisons are epochs and are not flagged; an epoch
+    difference is a duration. Timed waits are scanned inside test functions,
+    including their nested helpers. Non-goals: ``for``-loop sleeps without a
+    clock comparison, bare ``time.sleep(n)``, and ``asyncio.wait_for(...)`` are
+    not scanned.
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    hits: list[tuple[str, int, str]] = []
-    stack: list[str] = []
+    hits: list[tuple[str, int, str, str]] = []
+    scopes: list[dict[str, str]] = [{}]
+    stacks: list[tuple[str, ...]] = [()]
 
     class Visitor(ast.NodeVisitor):
+        def _owner(self) -> str:
+            return f"{path.name}::" + (
+                ".".join(stacks[-1]) if stacks[-1] else "<module>"
+            )
+
+        def _test_owner(self) -> str | None:
+            name = next(
+                (name for name in stacks[-1] if name.startswith("test_")), None
+            )
+            return f"{path.name}::{name}" if name is not None else None
+
         def visit_FunctionDef(self, node):
-            stack.append(node.name)
+            scopes.append(dict(scopes[-1]))
+            stacks.append(stacks[-1] + (node.name,))
             self.generic_visit(node)
-            stack.pop()
+            stacks.pop()
+            scopes.pop()
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
-        def visit_Compare(self, node):
-            expression = ast.unparse(node)
-            has_number = any(
-                isinstance(child, ast.Constant)
-                and isinstance(child.value, (int, float))
-                and not isinstance(child.value, bool)
-                for child in ast.walk(node)
+        def _assign(self, target: ast.AST, value: ast.AST) -> None:
+            kind = _time_kind(value, scopes[-1])
+            if kind is not None:
+                for name in _assigned_names(target):
+                    scopes[-1][name] = kind
+
+        def visit_Assign(self, node):
+            self.generic_visit(node)
+            for target in node.targets:
+                self._assign(target, node.value)
+
+        def visit_AnnAssign(self, node):
+            if node.value is not None:
+                self.visit(node.value)
+                self._assign(node.target, node.value)
+
+        def visit_AugAssign(self, node):
+            self.visit(node.value)
+            if (_time_kind(node.target, scopes[-1])
+                    or _time_kind(node.value, scopes[-1])):
+                self._assign(node.target, node.value)
+
+        def visit_Assert(self, node):
+            for compare in ast.walk(node.test):
+                if not isinstance(compare, ast.Compare):
+                    continue
+                if not any(isinstance(op, _ORDERING_OPS) for op in compare.ops):
+                    continue
+                operands = [compare.left, *compare.comparators]
+                if any(_time_kind(operand, scopes[-1]) == "clock"
+                       for operand in operands):
+                    hits.append((
+                        self._test_owner() or self._owner(),
+                        node.lineno,
+                        ast.unparse(node.test),
+                        "deadline",
+                    ))
+                    break
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            owner = self._test_owner()
+            if (owner is not None and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "wait"
+                    and (node.args or node.keywords)):
+                hits.append((owner, node.lineno, ast.unparse(node), "wait"))
+            self.generic_visit(node)
+
+        def visit_While(self, node):
+            bounded = any(
+                isinstance(compare, ast.Compare)
+                and any(isinstance(op, _ORDERING_OPS) for op in compare.ops)
+                and any(_time_kind(operand, scopes[-1]) == "clock"
+                        for operand in [compare.left, *compare.comparators])
+                for compare in ast.walk(node.test)
             )
-            if has_number and WALL_CLOCK.search(expression):
-                owner = ".".join(stack) if stack else "<module>"
-                hits.append((f"{path.name}::{owner}", node.lineno, expression))
+            sleeps = any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "sleep"
+                for call in ast.walk(node)
+            )
+            if bounded and sleeps:
+                hits.append((
+                    self._test_owner() or self._owner(),
+                    node.lineno,
+                    ast.unparse(node.test),
+                    "wait",
+                ))
             self.generic_visit(node)
 
     Visitor().visit(tree)
-    return hits
+    seen: set[tuple[str, int, str, str]] = set()
+    unique: list[tuple[str, int, str, str]] = []
+    for hit in hits:
+        if hit in seen:
+            continue
+        seen.add(hit)
+        unique.append(hit)
+    return unique
 
 
 def _unlisted_timing_assertions(paths: list[Path]) -> list[str]:
-    return [
-        f"{test_id}:{lineno}: {expression}"
-        for path in paths
-        for test_id, lineno, expression in _timing_assertions(path)
-        if test_id not in DEADLINE_ALLOWLIST
-    ]
+    offenders = []
+    for path in paths:
+        for test_id, lineno, expression, kind in _timing_assertions(path):
+            allowed = (
+                DEADLINE_ALLOWLIST if kind == "deadline" else SYNC_WAIT_ALLOWLIST
+            )
+            if test_id not in allowed:
+                offenders.append(f"{test_id}:{lineno}: {expression}")
+    return offenders
+
+
+# A test name shared by two modules is almost always a copy: pytest collects
+# both, so one copy can keep passing with the old contract while the other is
+# fixed. Each entry names the exact pair of modules that legitimately share the
+# name; a third copy fails. The two pairs are deliberate, separately-scoped
+# contracts.
+DUPLICATE_TEST_NAME_ALLOWLIST: dict[str, tuple[tuple[str, str], str]] = {
+    "test_reset_epoch_flow_style_is_rewritten_in_place": (
+        ("test_config_reload_safety.py", "test_docs_config_contract.py"),
+        "runtime reload versus the documented rewrite",
+    ),
+    "test_yml_compose_suffix_is_collected_and_rejected": (
+        ("test_docs_contract.py", "test_release_tooling.py"),
+        "documented rule versus the release collector",
+    ),
+}
+
+
+def _test_name_modules(paths: list[Path]) -> dict[str, list[str]]:
+    """Every collected ``test_*`` name mapped to its modules.
+
+    Covers module-level functions and ``Test*`` class methods; pytest does not
+    collect arbitrary helper classes or nested functions, so they are ignored.
+    """
+    names: dict[str, list[str]] = {}
+
+    def collect(body) -> None:
+        for node in body:
+            if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name.startswith("test_")):
+                names.setdefault(node.name, []).append(path.name)
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                collect(node.body)
+
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        collect(tree.body)
+    return names
+
+
+def _duplicate_test_names(paths: list[Path]) -> dict[str, list[str]]:
+    """Names defined more than once outside an exactly documented allowed pair."""
+    duplicates = {}
+    for name, modules in _test_name_modules(paths).items():
+        unique = tuple(sorted(set(modules)))
+        if len(unique) < 2:
+            continue
+        allowed = DUPLICATE_TEST_NAME_ALLOWLIST.get(name)
+        if allowed is None or unique != allowed[0]:
+            duplicates[name] = list(unique)
+    return duplicates
 
 
 _TRIVIAL_TEST = "def test_ok():\n    assert True\n"
@@ -301,25 +649,31 @@ def test_no_wall_clock_throughput_ceiling_is_added_silently():
     `assert per_write_ms < 25` and `assert elapsed < 5.0` were throughput
     ceilings: they false-failed under CPU contention without protecting a
     contract. The semantic assertions beside them stay. A new wall-clock
-    inequality fails here until it is named in DEADLINE_ALLOWLIST with a
-    reason, so a machine-speed assertion cannot slip into the suite.
+    inequality or blocking timed wait fails here until it is named in the
+    matching allowlist with a reason, so a machine-speed assertion or a
+    deadlock-prone ordering wait cannot slip into the suite.
     """
     paths = sorted(TESTS_DIR.glob("test_*.py"))
     offenders = _unlisted_timing_assertions(paths)
     assert not offenders, (
-        "wall-clock inequality not in DEADLINE_ALLOWLIST (add it only if the "
-        "time bound is the behaviour, with a reason):\n" + "\n".join(offenders)
+        "wall-clock assertion not in DEADLINE_ALLOWLIST/SYNC_WAIT_ALLOWLIST "
+        "(add it only if the time bound is the behaviour, with a reason):\n"
+        + "\n".join(offenders)
     )
 
-    found = {
-        test_id
-        for path in paths
-        for test_id, _, _ in _timing_assertions(path)
-    }
-    stale = sorted(set(DEADLINE_ALLOWLIST) - found)
+    found: dict[str, set[str]] = {"deadline": set(), "wait": set()}
+    for path in paths:
+        for test_id, _, _, kind in _timing_assertions(path):
+            found[kind].add(test_id)
+    stale = sorted(set(DEADLINE_ALLOWLIST) - found["deadline"])
     assert not stale, (
         "DEADLINE_ALLOWLIST names tests with no wall-clock assertion any more; "
         f"remove the stale entries: {stale}"
+    )
+    stale_waits = sorted(set(SYNC_WAIT_ALLOWLIST) - found["wait"])
+    assert not stale_waits, (
+        "SYNC_WAIT_ALLOWLIST names tests with no timed wait any more; "
+        f"remove the stale entries: {stale_waits}"
     )
 
 
@@ -350,7 +704,183 @@ def test_new_wall_clock_ceiling_is_rejected_by_the_scanner(tmp_path):
         encoding="utf-8",
     )
     hits = _timing_assertions(module)
-    assert [(test_id, expression) for test_id, _, expression in hits] == [
-        ("test_throughput.py::test_fast", "time.perf_counter() - started < 2.0")
+    assert [(test_id, expression, kind) for test_id, _, expression, kind in hits] == [
+        ("test_throughput.py::test_fast",
+         "time.perf_counter() - started < 2.0", "deadline")
     ]
     assert _unlisted_timing_assertions([module])
+
+
+def test_scanner_catches_named_bounds_and_local_time_spans(tmp_path):
+    """The old scanner required a literal inside the comparison; both escaped."""
+    named = tmp_path / "test_named.py"
+    named.write_text(
+        "import time\n"
+        "BUDGET = 2.0\n"
+        "def test_fast():\n"
+        "    started = time.monotonic()\n"
+        "    assert time.monotonic() - started < BUDGET\n",
+        encoding="utf-8",
+    )
+    span = tmp_path / "test_span.py"
+    span.write_text(
+        "import time\n"
+        "def test_fast():\n"
+        "    t0 = time.monotonic()\n"
+        "    t1 = time.monotonic()\n"
+        "    assert t1 - t0 < 0.5\n",
+        encoding="utf-8",
+    )
+    delta = tmp_path / "test_epoch_delta.py"
+    delta.write_text(
+        "import time\n"
+        "STARTED = time.time()\n"
+        "def test_delta():\n"
+        "    assert time.time() - STARTED < 5\n",
+        encoding="utf-8",
+    )
+    assert [(expression, kind) for _, _, expression, kind
+            in _timing_assertions(named)] == [
+        ("time.monotonic() - started < BUDGET", "deadline")
+    ]
+    assert [(expression, kind) for _, _, expression, kind
+            in _timing_assertions(span)] == [("t1 - t0 < 0.5", "deadline")]
+    assert [(expression, kind) for _, _, expression, kind
+            in _timing_assertions(delta)] == [
+        ("time.time() - STARTED < 5", "deadline")
+    ]
+    assert _unlisted_timing_assertions([named, span, delta])
+
+
+def test_scanner_catches_a_timed_wait_and_a_polling_loop(tmp_path):
+    """A blocking wait is an ordering assertion even with no numeric compare."""
+    wait = tmp_path / "test_wait.py"
+    wait.write_text(
+        "import threading\n"
+        "def test_gate():\n"
+        "    assert threading.Event().wait(15)\n",
+        encoding="utf-8",
+    )
+    poll = tmp_path / "test_poll.py"
+    poll.write_text(
+        "import time\n"
+        "def test_poll():\n"
+        "    deadline = time.monotonic() + 1\n"
+        "    while time.monotonic() < deadline:\n"
+        "        time.sleep(0.01)\n",
+        encoding="utf-8",
+    )
+    assert [(expression, kind) for _, _, expression, kind
+            in _timing_assertions(wait)] == [
+        ("threading.Event().wait(15)", "wait")
+    ]
+    assert [(expression, kind) for _, _, expression, kind
+            in _timing_assertions(poll)] == [
+        ("time.monotonic() < deadline", "wait")
+    ]
+    assert _unlisted_timing_assertions([wait, poll])
+
+
+def test_scanner_accepts_a_non_timing_assertion(tmp_path):
+    """An absolute epoch is a timestamp, not a duration; it is not flagged.
+
+    The legacy substring rule flagged a direct ``time.time() > <epoch>`` (and
+    every epoch-arithmetic comparison); the time-kind rule must allow both the
+    assigned and direct forms while still treating an epoch *difference* as a
+    duration.
+    """
+    module = tmp_path / "test_plain.py"
+    module.write_text(
+        "import time\n"
+        "def test_plain():\n"
+        "    now = time.time()\n"
+        "    assert now > 0\n"
+        "    assert time.time() > 1700000000\n"
+        "    cutoff = time.time() - 3600\n"
+        "    assert now >= cutoff - 1\n",
+        encoding="utf-8",
+    )
+    assert _timing_assertions(module) == []
+
+
+def test_no_duplicate_test_name_across_the_suite():
+    """A copied test keeps passing with the old contract after its twin is fixed.
+
+    The audit lifecycle suite duplicated 14 tests in this way (10 exact, 4
+    already drifted), so a duplicate-name gate catches both shapes.
+    """
+    paths = sorted(TESTS_DIR.glob("test_*.py"))
+    duplicates = _duplicate_test_names(paths)
+    assert not duplicates, (
+        "the same test name is defined in more than one module; keep one "
+        f"focused copy or justify it in DUPLICATE_TEST_NAME_ALLOWLIST: {duplicates}"
+    )
+    shared = {
+        name: tuple(sorted(set(modules)))
+        for name, modules in _test_name_modules(paths).items()
+        if len(set(modules)) > 1
+    }
+    stale = sorted(
+        name
+        for name, (modules, _reason) in DUPLICATE_TEST_NAME_ALLOWLIST.items()
+        if shared.get(name) != modules
+    )
+    assert not stale, (
+        "DUPLICATE_TEST_NAME_ALLOWLIST no longer names exactly its documented "
+        f"pair; remove or correct the stale entries: {stale}"
+    )
+    assert all(reason.strip() for _modules, reason
+               in DUPLICATE_TEST_NAME_ALLOWLIST.values()), (
+        "every shared test name needs a reason"
+    )
+
+
+def test_duplicate_test_name_gate_rejects_a_reintroduced_copy(
+    tmp_path, monkeypatch,
+):
+    """The gate must fail a copy, a third copy of an allowed pair, and collect
+    ``Test*`` methods while ignoring methods on arbitrary helper classes."""
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    for name in ("test_left.py", "test_right.py"):
+        (copy / name).write_text(
+            "def test_same_contract():\n    assert True\n", encoding="utf-8")
+    assert _duplicate_test_names(sorted(copy.glob("test_*.py"))) == {
+        "test_same_contract": ["test_left.py", "test_right.py"]
+    }
+
+    monkeypatch.setitem(
+        DUPLICATE_TEST_NAME_ALLOWLIST,
+        "test_shared_contract",
+        (("test_a.py", "test_b.py"), "documented pair"),
+    )
+    third = tmp_path / "third"
+    third.mkdir()
+    for name in ("test_a.py", "test_b.py", "test_c.py"):
+        (third / name).write_text(
+            "def test_shared_contract():\n    assert True\n", encoding="utf-8")
+    assert _duplicate_test_names(sorted(third.glob("test_*.py"))) == {
+        "test_shared_contract": ["test_a.py", "test_b.py", "test_c.py"]
+    }
+    (third / "test_c.py").unlink()
+    assert _duplicate_test_names(sorted(third.glob("test_*.py"))) == {}
+
+    helper = tmp_path / "helper"
+    helper.mkdir()
+    (helper / "test_a.py").write_text(
+        "class Helper:\n    def test_same_contract(self):\n        assert True\n",
+        encoding="utf-8")
+    (helper / "test_b.py").write_text(
+        "def test_same_contract():\n    assert True\n", encoding="utf-8")
+    assert _duplicate_test_names(sorted(helper.glob("test_*.py"))) == {}
+
+    collected = tmp_path / "collected"
+    collected.mkdir()
+    (collected / "test_a.py").write_text(
+        "class TestThing:\n    def test_same_contract(self):\n        assert True\n",
+        encoding="utf-8")
+    (collected / "test_b.py").write_text(
+        "def test_same_contract():\n    assert True\n", encoding="utf-8")
+    assert _duplicate_test_names(sorted(collected.glob("test_*.py"))) == {
+        "test_same_contract": ["test_a.py", "test_b.py"]
+    }

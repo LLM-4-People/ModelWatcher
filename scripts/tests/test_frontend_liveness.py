@@ -351,6 +351,102 @@ export const syncNotifSettingsUI = () => {};
 }
 
 
+def test_a_quiet_healthy_socket_is_not_force_closed_and_self_close_is_not_an_outage(tmp_path):
+    """S4-4: 'no application message for five minutes' is not 'the process is
+    gone'. The protocol keepalive never reaches `onmessage`, and a quiet
+    scheduler (health disabled / no due test) is healthy. `_checkStale` now asks
+    the liveness owner and only closes an unreachable process; the client's own
+    code-4000 close no longer feeds the reachability breaker."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    bodies = dict(_WS_STUBS)
+    bodies["api.mjs"] = bodies["api.mjs"].replace(
+        "export const probeLiveness = async () => globalThis.__live === true;",
+        "export const probeLiveness = async () => { globalThis.__probes = (globalThis.__probes || 0) + 1; return globalThis.__live === true; };",
+    ).replace(
+        "export const trackFail = () => {};",
+        "export function trackFail() { globalThis.__trackFail = (globalThis.__trackFail || 0) + 1; }",
+    )
+    for name, body in bodies.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    src = _read("ws.js")
+    for target in ("state", "utils", "format", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
+
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+
+const intervals = [];
+globalThis.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
+globalThis.clearInterval = () => {};
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+globalThis.document = {
+  visibilityState: 'visible',
+  addEventListener() {},
+  getElementById: () => null,
+};
+globalThis.location = { protocol: 'https:', host: 'stats.example' };
+const sockets = [];
+globalThis.WebSocket = class {
+  constructor(url) { this.url = url; this.closed = null; sockets.push(this); }
+  close(code, reason) { this.closed = { code, reason }; }
+};
+const ticks = () => new Promise((resolve) => setImmediate(resolve));
+const check = async () => { intervals[intervals.length - 1].fn(); await ticks(); await ticks(); };
+
+const W = await import('./ws.mjs');
+const S = await import('./stubs/state.mjs');
+S.state._lastWsMsg = 0;
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+assert.equal(S.state._wsConnected, true);
+assert.equal(intervals[intervals.length - 1].ms, 60000, 'the stale check interval moved');
+
+// Five quiet minutes on a reachable server: no close, and the watermark moves
+// so the next probe waits a full stale window.
+S.state._lastWsMsg = Date.now() - 301000;
+globalThis.__live = true;
+await check();
+assert.equal(ws.closed, null, 'a quiet but reachable socket was force-closed');
+assert.equal(globalThis.__probes, 1, 'the quiet check did not ask the liveness owner');
+assert.ok(Date.now() - S.state._lastWsMsg < 5000, 'the healthy probe did not advance the watermark');
+
+// A heartbeat frame resets the watermark like any application message, so a
+// quiet transport with a server heartbeat never reaches the liveness probe.
+S.state._lastWsMsg = Date.now() - 301000;
+const probes = globalThis.__probes;
+ws.onmessage({ data: JSON.stringify({ type: 'heartbeat' }) });
+await check();
+assert.equal(globalThis.__probes, probes, 'a fresh heartbeat frame still probed');
+assert.equal(ws.closed, null);
+
+// The server is actually gone: the same quiet window closes once, with the
+// client's stale code, and that self-close is not a reachability failure.
+S.state._lastWsMsg = Date.now() - 301000;
+globalThis.__live = false;
+await check();
+assert.deepEqual(ws.closed, { code: 4000, reason: 'stale' },
+  'an unreachable process did not trigger the stale reconnect');
+assert.equal(globalThis.__trackFail || 0, 0,
+  'the client self-close fed the backend reachability breaker');
+ws.onclose({ code: 4000 });
+assert.equal(globalThis.__trackFail || 0, 0,
+  'a code-4000 close was classified as a transport outage');
+assert.equal(S.state._backendDown, false);
+
+// A real transport close still feeds the breaker.
+W.connectWS();
+const ws2 = sockets[sockets.length - 1];
+ws2.onopen({});
+ws2.onclose({ code: 1006 });
+assert.equal(globalThis.__trackFail, 1, 'a real transport close stopped feeding the breaker');
+console.log('quiet socket liveness ok');
+""")
+
+
 def test_foreground_reachability_check_keeps_the_socket_on_a_ready_but_unready_server(tmp_path):
     """Executed: a 200 liveness answer never closes the socket, even when
     readiness (`/health`) would be 503; an unreachable process still does."""

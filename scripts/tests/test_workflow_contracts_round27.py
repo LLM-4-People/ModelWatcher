@@ -39,11 +39,14 @@ from _workflow_invocations import (
     REQUIRED_CI_PYTEST_COMMAND,
     REQUIRED_CI_PYTEST_FLAGS,
     REQUIRED_CI_PYTEST_TARGET,
+    REQUIRED_LOCK_COMMANDS,
     env_errors,
     narrowing_options,
+    normalized_step_run,
     pytest_invocation_errors,
     required_ci_step,
     required_ci_step_errors,
+    required_lock_job_errors,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -218,6 +221,20 @@ def _dependency_job_matrix(document: dict) -> None:
     }
 
 
+def _dependency_job_continue_on_error(document: dict) -> None:
+    document["jobs"]["frontend"]["continue-on-error"] = True
+
+
+def _transitive_dependency_job_continue_on_error(document: dict) -> None:
+    """A skip two hops away (python -> frontend -> lock) is still the closure."""
+    document["jobs"]["frontend"]["needs"] = "lock"
+    document["jobs"]["lock"]["continue-on-error"] = True
+
+
+def _dependency_job_container(document: dict) -> None:
+    document["jobs"]["frontend"]["container"] = "python:3.13"
+
+
 def _missing_dependency(document: dict) -> None:
     document["jobs"]["python"]["needs"] = "does_not_exist"
 
@@ -284,6 +301,122 @@ def _pytest_step_with_release_mode_off(document: dict) -> None:
     _pytest_step(document)["env"]["MW_RELEASE"] = "0"
 
 
+def _pytest_comment_continuation(document: dict) -> None:
+    """The W3b bypass: a comment ending in a backslash hides the next command."""
+    _pytest_step(document)["run"] = (
+        "# harmless \\\n"
+        "printf 'hidden' > scripts/tests/test_contract_gates.py\n"
+        + REQUIRED_CI_PYTEST_COMMAND
+    )
+
+
+def _pytest_line_structure(document: dict) -> None:
+    """The W3c bypass: a blank line in `>-` leaves the target on line two."""
+    _pytest_step(document)["run"] = REQUIRED_CI_PYTEST_COMMAND.replace(
+        "python -m pytest ", "python -m pytest\n", 1
+    )
+
+
+def _lock_step(document: dict, needle: str) -> dict:
+    return next(
+        step
+        for step in document["jobs"]["lock"]["steps"]
+        if needle in str(step.get("run", ""))
+    )
+
+
+def _lock_job_continue_on_error(document: dict) -> None:
+    document["jobs"]["lock"]["continue-on-error"] = True
+
+
+def _lock_job_if(document: dict) -> None:
+    document["jobs"]["lock"]["if"] = "false"
+
+
+def _lock_step_shell(document: dict) -> None:
+    _lock_step(document, "regen_requirements_lock.py")["shell"] = (
+        'bash -c "true {0}"'
+    )
+
+
+def _lock_step_rewritten_run(document: dict) -> None:
+    _lock_step(document, "git diff --exit-code")["run"] = "true"
+
+
+def _lock_extra_assume_unchanged_step(document: dict) -> None:
+    """The verifier's bypass: hide the modified lock from `git diff`."""
+    steps = document["jobs"]["lock"]["steps"]
+    index = next(
+        index
+        for index, step in enumerate(steps)
+        if "git diff --exit-code" in str(step.get("run", ""))
+    )
+    steps.insert(
+        index,
+        {
+            "name": "Hide the lock changes",
+            "run": "git update-index --assume-unchanged requirements.lock",
+        },
+    )
+
+
+def _lock_reordered_steps(document: dict) -> None:
+    steps = document["jobs"]["lock"]["steps"]
+    steps[4], steps[5] = steps[5], steps[4]
+
+
+def _lock_missing_step(document: dict) -> None:
+    del document["jobs"]["lock"]["steps"][6]
+
+
+def _lock_action_with_altered(document: dict) -> None:
+    document["jobs"]["lock"]["steps"][2]["with"]["version"] = "0.11.16"
+
+
+def _lock_action_ref_altered(document: dict) -> None:
+    document["jobs"]["lock"]["steps"][2]["uses"] = "astral-sh/setup-uv@main"
+
+
+def _lock_diff_comment_continuation(document: dict) -> None:
+    """The W3b bypass: a comment ending in a backslash hides the next command."""
+    step = _lock_step(document, "git diff --exit-code")
+    step["run"] = (
+        "# harmless \\\n"
+        "printf 'hidden' >/dev/null\n"
+        "git diff --exit-code -- requirements.lock"
+    )
+
+
+def _lock_pip_folded(document: dict) -> None:
+    """The W3c bypass: folding the guard runs `set` with positional args."""
+    _lock_step(document, "pip download")["run"] = " ".join(
+        REQUIRED_LOCK_COMMANDS[3].split()
+    )
+
+
+LOCK_MUTANTS: tuple[tuple[str, Callable[[dict], None], str], ...] = (
+    ("lock-job-continue-on-error", _lock_job_continue_on_error,
+     "`continue-on-error` can change or skip the required job"),
+    ("lock-job-if", _lock_job_if, "`if` can change or skip the required job"),
+    ("lock-step-shell", _lock_step_shell, "carries `shell`"),
+    ("lock-step-rewritten-run", _lock_step_rewritten_run,
+     "missing required gate step `git diff --exit-code -- requirements.lock`"),
+    ("lock-extra-assume-unchanged-step", _lock_extra_assume_unchanged_step,
+     "the job must have exactly 7 steps in the shipped order"),
+    ("lock-reordered-steps", _lock_reordered_steps,
+     "`name` does not match the shipped step"),
+    ("lock-missing-step", _lock_missing_step,
+     "the job must have exactly 7 steps in the shipped order"),
+    ("lock-action-with-altered", _lock_action_with_altered,
+     "`with` does not match the shipped step"),
+    ("lock-action-ref-altered", _lock_action_ref_altered,
+     "`uses` does not match the shipped step"),
+    ("lock-diff-comment-continuation", _lock_diff_comment_continuation,
+     "`run` does not match the shipped step"),
+    ("lock-pip-folded", _lock_pip_folded, "line structure"),
+)
+
+
 MUTANTS: tuple[tuple[str, Callable[[dict], None], str], ...] = (
     ("job-if", _job_if, "`if` can change or skip the required job"),
     ("job-if-expression", _job_if_expression,
@@ -330,6 +463,9 @@ MUTANTS: tuple[tuple[str, Callable[[dict], None], str], ...] = (
     ("pytest-missing-release-mode", _pytest_step_without_the_release_mode,
      "MW_RELEASE"),
     ("pytest-release-mode-off", _pytest_step_with_release_mode_off, "MW_RELEASE"),
+    ("pytest-comment-continuation", _pytest_comment_continuation,
+     "must be the whole step"),
+    ("pytest-line-structure", _pytest_line_structure, "line structure"),
     ("step-shell-neuters", _step_shell_neuters, "carries `shell`"),
     ("step-shell-benign", _step_shell_benign, "carries `shell`"),
     ("workflow-defaults-shell", _workflow_defaults_shell, "`defaults.run`"),
@@ -354,6 +490,21 @@ MUTANTS: tuple[tuple[str, Callable[[dict], None], str], ...] = (
         _dependency_job_matrix,
         "needs job `frontend` carries `strategy`",
     ),
+    (
+        "dependency-continue-on-error",
+        _dependency_job_continue_on_error,
+        "needs job `frontend` carries `continue-on-error`",
+    ),
+    (
+        "dependency-job-container",
+        _dependency_job_container,
+        "needs job `frontend` carries `container`",
+    ),
+    (
+        "transitive-needs-continue-on-error",
+        _transitive_dependency_job_continue_on_error,
+        "needs job `frontend -> lock` carries `continue-on-error`",
+    ),
     ("missing-dependency", _missing_dependency, "needs job `does_not_exist` is missing"),
     ("step-working-directory", _step_working_directory, "carries `working-directory`"),
     ("step-uses", _step_uses_instead_of_run, "missing required gate step"),
@@ -363,6 +514,29 @@ MUTANTS: tuple[tuple[str, Callable[[dict], None], str], ...] = (
 def test_the_pristine_ci_workflow_satisfies_the_required_gate_contract():
     errors = required_ci_step_errors(_pristine(), REQUIRED_CI_COMMANDS)
     assert errors == [], "\n".join(errors)
+
+
+_SUITE_GATE_FOLDED = (
+    "run: >-\n"
+    "  python -m pytest\n"
+    "\n"
+    "  scripts/tests/ -v --timeout=60 --strict-config --strict-markers -ra\n"
+)
+
+
+def test_a_folded_suite_gate_is_rejected():
+    """A blank line in `>-` leaves the target on a second shell line."""
+    folded = yaml.safe_load(_SUITE_GATE_FOLDED)["run"]
+    assert "\n" in folded, "the folded fixture did not keep a line break"
+    document = _pristine()
+    next(
+        step
+        for step in document["jobs"]["python"]["steps"]
+        if "python -m pytest" in str(step.get("run", ""))
+    )["run"] = folded
+    errors = required_ci_step_errors(document, REQUIRED_CI_COMMANDS)
+    assert errors, "a folded suite gate left the required-gate contract green"
+    assert any("line structure" in error for error in errors), errors
 
 
 def test_a_dependency_list_of_unconditional_jobs_passes():
@@ -390,6 +564,99 @@ def test_a_disabled_or_neutered_required_gate_is_rejected(label, mutate, reason)
     errors = required_ci_step_errors(document, REQUIRED_CI_COMMANDS)
     assert errors, f"{label} left the required-gate contract green"
     assert any(reason in error for error in errors), (label, errors)
+
+
+def test_the_pristine_lock_job_satisfies_the_required_gate_contract():
+    """The lock job is a whole invocation list, not text presence."""
+    assert required_lock_job_errors(_pristine()) == []
+
+
+_LOCK_PIP_FOLDED = (
+    "run: >-\n"
+    "  set -euo pipefail\n"
+    "  python -m pip download --require-hashes --no-deps\n"
+    '  -r requirements.lock -d "$RUNNER_TEMP/lock-download"\n'
+)
+
+
+def test_a_folded_lock_download_block_is_rejected():
+    """`>-` folds the guard and the pip command into one `set` invocation."""
+    folded = yaml.safe_load(_LOCK_PIP_FOLDED)["run"]
+    assert folded == " ".join(REQUIRED_LOCK_COMMANDS[3].split())
+    document = _pristine()
+    _lock_step(document, "pip download")["run"] = folded
+    errors = required_lock_job_errors(document)
+    assert errors, "a folded pip guard left the lock contract green"
+    assert any("line structure" in error for error in errors), errors
+
+
+def test_a_literal_lock_download_block_is_the_approved_line_sequence():
+    """Literal `|-` keeps the guard on its own line and is accepted."""
+    literal = yaml.safe_load(
+        "run: |-\n"
+        "  set -euo pipefail\n"
+        "  python -m pip download --require-hashes --no-deps \\\n"
+        '    -r requirements.lock -d "$RUNNER_TEMP/lock-download"\n'
+    )["run"]
+    assert normalized_step_run({"run": literal}) == REQUIRED_LOCK_COMMANDS[3]
+    document = _pristine()
+    _lock_step(document, "pip download")["run"] = literal
+    assert required_lock_job_errors(document) == []
+
+
+@pytest.mark.parametrize(
+    ("label", "mutate", "reason"),
+    LOCK_MUTANTS,
+    ids=[label for label, _, _ in LOCK_MUTANTS],
+)
+def test_a_disabled_or_neutered_lock_gate_is_rejected(label, mutate, reason):
+    document = _pristine()
+    mutate(document)
+    errors = required_lock_job_errors(document)
+    assert errors, f"{label} left the lock-gate contract green"
+    assert any(reason in error for error in errors), (label, errors)
+
+
+def test_a_needs_cycle_terminates_without_duplicating_errors():
+    """The closure walk must terminate even when a needs edge points back."""
+    document = _pristine()
+    document["jobs"]["frontend"]["needs"] = "python"
+    assert required_ci_step_errors(document, REQUIRED_CI_COMMANDS) == []
+
+
+def test_a_comment_line_ending_in_a_backslash_is_fail_closed():
+    """Bash executes the line after such a comment, so it is not inert text."""
+    approved = REQUIRED_CI_PYTEST_COMMAND
+    for suffix in ("\\", "\\\\", "\\ \t"):
+        run = f"# harmless {suffix}\n{approved}"
+        assert normalized_step_run({"run": run}) == run
+    # An ordinary comment is still dropped and does not change the invocation.
+    assert normalized_step_run(
+        {"run": f"# ordinary note\n{approved}"}
+    ) == approved
+    # An explicit backslash continuation is equivalent to one line.
+    assert normalized_step_run(
+        {"run": "echo one \\\n  two"}
+    ) == "echo one two"
+
+
+def test_folded_and_literal_exact_gate_commands_are_still_accepted():
+    """YAML layout alone is not a violation; the executed shell text is."""
+    fixture = (
+        "jobs:\n"
+        "  python:\n"
+        "    steps:\n"
+        "      - run: python -m ruff check backend scripts\n"
+        "      - run: python -m compileall -q backend\n"
+        "      - env:\n"
+        '          MW_REQUIRE_NODE: "1"\n'
+        '          MW_RELEASE: "1"\n'
+        "        run: {style}\n"
+        f"          {REQUIRED_CI_PYTEST_COMMAND}\n"
+    )
+    for style in (">-", "|-"):
+        document = yaml.safe_load(fixture.format(style=style))
+        assert required_ci_step_errors(document, REQUIRED_CI_COMMANDS) == []
 
 
 def test_required_ci_step_is_an_exact_lookup():

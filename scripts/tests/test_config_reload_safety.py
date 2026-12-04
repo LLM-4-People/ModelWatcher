@@ -20,6 +20,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import threading
 import time
 
 import _cold_helpers as h
@@ -2006,3 +2007,296 @@ def test_watcher_skips_the_guard_when_the_stored_count_read_fails(
     assert "disk I/O error" in warnings[0], warnings[0]
     assert broadcasts == [{"type": "config_updated"}], broadcasts
     assert st.c.cold_fold_max_rows == 100, "the valid reload did not apply"
+
+
+# ── S3-2: empty WebSocket allowlist on hot reload ──────────────────────────
+
+
+def test_a_hot_reload_to_an_empty_ws_allowlist_warns_once(app_yaml, caplog):
+    """The startup diagnostic must survive the watcher path, once per apply."""
+    config.reload_config()
+    assert st.c.allowed_ws_origins, "the template ships one origin"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        config.reload_config()  # startup-shaped: main._startup owns that warning
+    assert not [
+        record for record in caplog.records
+        if config.WS_ORIGINS_EMPTY_WARNING in record.getMessage()
+    ], "the apply path duplicated the startup warning"
+
+    _rewrite(
+        app_yaml,
+        "  allowed_origins:\n    - *site_url",
+        "  allowed_origins: []",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="modelwatcher"):
+        config.reload_config(log_changes=True)
+
+    warnings = [
+        record for record in caplog.records
+        if record.levelno == logging.WARNING
+        and config.WS_ORIGINS_EMPTY_WARNING in record.getMessage()
+    ]
+    assert len(warnings) == 1, [record.getMessage() for record in caplog.records]
+    assert st.c.allowed_ws_origins == set()
+    assert "allowed_ws_origins: 1 → 0 origins (all origins accepted)" in caplog.text
+    assert "Config reloaded: no runtime changes" not in caplog.text
+
+    # A watch of an already-empty document that still applies logs it again:
+    # the dangerous state is re-announced on every watcher apply, never hidden.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="modelwatcher"):
+        config.reload_config(log_changes=True)
+    assert len([
+        record for record in caplog.records
+        if record.levelno == logging.WARNING
+        and config.WS_ORIGINS_EMPTY_WARNING in record.getMessage()
+    ]) == 1
+
+
+# ── S1-2: the refill must not resurrect a concurrent purge ─────────────────
+
+
+def _refill_entry(key, rows, *, status="online"):
+    entry = make_cache_entry(
+        status=status,
+        first_ts_epoch=rows[0]["ts_epoch"],
+        total_tests=len(rows),
+        total_success=sum(1 for row in rows if row.get("success")),
+        _write_seq=len(rows),
+        uptime_pct=round(
+            sum(1 for row in rows if row.get("success")) * 100.0 / len(rows), 1),
+    )
+    entry["recent_history"] = [db._history_record(dict(row)) for row in rows]
+    entry["last_test"] = db._history_record(dict(rows[-1]))
+    entry["last_benchmark_epoch"] = rows[-1]["ts_epoch"]
+    entry["last_success_test"] = db._history_record(dict(rows[-1]))
+    entry["last_success_epoch"] = rows[-1]["ts_epoch"]
+    st.model_cache[key] = entry
+    return entry
+
+
+def _durable_uptime(key):
+    cached = st.model_cache.pop(key)
+    try:
+        with db._ReadConn() as conn:
+            return db.calc_uptime_pct(key, conn=conn)
+    finally:
+        st.model_cache[key] = cached
+
+
+@pytest.mark.parametrize("when", ["before_read", "after_read"])
+def test_a_refill_read_cannot_resurrect_a_retention_purge(
+        app_yaml, fresh_db, monkeypatch, when):
+    """The purge lands before the read and between the read and the merge."""
+    config.reload_config()
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
+    monkeypatch.setattr(st.c, "archived_retention_days", None)
+    key = "R28::refill-retention"
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    try:
+        now = time.time()
+        old = h.record(now - 7200, request_id="old", available=False)
+        rows = [h.record(now - 300 + index * 30, request_id=f"new{index}",
+                         tps=40.0 + index) for index in range(6)]
+        h.seed({key: [old, *rows]})
+        db.upsert_model_state(key, {
+            "status": "online",
+            "first_ts_epoch": old["ts_epoch"],
+            "total_tests": 7,
+            "total_success": 6,
+            "write_seq": 7,
+            "uptime_pct": 50.0,
+        })
+        db.commit()
+        entry = _refill_entry(key, rows)
+        entry["recent_history"].insert(0, db._history_record(dict(old)))
+        entry["first_ts_epoch"] = old["ts_epoch"]
+
+        real_load = db.load_all_recent_history
+        purges: list[int] = []
+
+        def racing_load():
+            if when == "before_read":
+                purges.append(db.delete_old_results(
+                    now - 3600, db.cache_stamp(), archived_cutoff_epoch=-1))
+            snapshot = real_load()
+            if when == "after_read":
+                purges.append(db.delete_old_results(
+                    now - 3600, db.cache_stamp(), archived_cutoff_epoch=-1))
+            return snapshot
+
+        monkeypatch.setattr(db, "load_all_recent_history", racing_load)
+        maps = asyncio.run(config._refill_cached_history())
+        assert maps is not None, "the retry did not produce a merge"
+
+        assert purges[0] == 1, purges
+        assert all(deleted == 0 for deleted in purges[1:]), purges
+        assert "old" not in [
+            record["request_id"] for record in entry["recent_history"]
+        ], "the refill resurrected the purged row"
+        assert entry["first_ts_epoch"] == pytest.approx(rows[0]["ts_epoch"])
+        assert db.calc_uptime_pct(key) == 100.0
+        assert _durable_uptime(key) == 100.0, (
+            "the cache uptime disagrees with the durable window")
+
+        trends, reliability = maps
+        db.persist_trends(trends, reliability)
+        stored = db.get_all_model_states()[key]["trends_json"]
+        assert stored == db._serialize_trends(entry.get("trends"))
+        assert entry["trends"]["since_ts"] == pytest.approx(rows[0]["ts_epoch"])
+        assert entry["trends"]["since_ts"] != old["ts_epoch"], (
+            "the persisted trends still name the purged start")
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)
+
+
+def test_a_refill_read_cannot_resurrect_an_archive_prune(
+        app_yaml, fresh_db, monkeypatch):
+    """``prune_failures: true`` deletes the trailing failure before the merge."""
+    config.reload_config()
+    monkeypatch.setattr(st.c, "auto_archive_prune_failures", True)
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
+    key = "R28::refill-archive"
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    try:
+        now = time.time()
+        good = [h.record(now - 900 + index * 60, request_id=f"good{index}",
+                         tps=40.0 + index) for index in range(5)]
+        bad = h.record(now - 120, request_id="bad", available=False)
+        h.seed({key: [*good, bad]})
+        db.upsert_model_state(key, {
+            "status": "error",
+            "first_ts_epoch": good[0]["ts_epoch"],
+            "total_tests": 6,
+            "total_success": 5,
+            "write_seq": 6,
+            "uptime_pct": 83.3,
+        })
+        db.commit()
+        entry = _refill_entry(key, good, status="error")
+        entry["recent_history"].append(db._history_record(dict(bad)))
+
+        real_load = db.load_all_recent_history
+        prunes: list[dict] = []
+
+        def racing_load():
+            snapshot = real_load()
+            prunes.append(dict(db.prune_trailing_failures_and_set_archived(
+                [key], "auto")))
+            return snapshot
+
+        monkeypatch.setattr(db, "load_all_recent_history", racing_load)
+        maps = asyncio.run(config._refill_cached_history())
+        assert maps is not None
+        assert prunes and prunes[0].get(key) == 1, prunes
+
+        assert "bad" not in [
+            record["request_id"] for record in entry["recent_history"]
+        ], "the refill resurrected the pruned trailing failure"
+        assert entry["first_ts_epoch"] == pytest.approx(good[0]["ts_epoch"])
+        assert db.calc_uptime_pct(key) == 100.0
+        assert _durable_uptime(key) == 100.0
+
+        trends, reliability = maps
+        db.persist_trends(trends, reliability)
+        stored = db.get_all_model_states()[key]["trends_json"]
+        assert stored == db._serialize_trends(entry.get("trends"))
+        assert entry["trends"]["since_ts"] == pytest.approx(good[0]["ts_epoch"])
+        assert entry["trends"]["since_ts"] != bad["ts_epoch"]
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)
+
+
+def test_a_purge_and_refill_under_contention_finish_and_keep_a_newer_write(
+        app_yaml, fresh_db, monkeypatch):
+    """The purge must not stall behind the refill read, and the union keeps a
+    concurrent result write while dropping the pre-delete row."""
+    config.reload_config()
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
+    monkeypatch.setattr(st.c, "archived_retention_days", None)
+    monkeypatch.setattr(st.c, "uptime_window", 30 * h.DAY)
+    key = "R28::contention"
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    try:
+        now = time.time()
+        old = h.record(now - 7200, request_id="old", available=False)
+        mid = h.record(now - 600, request_id="mid")
+        new = h.record(now - 30, request_id="new")
+        h.seed({key: [old, mid]})
+        db.upsert_model_state(key, {
+            "status": "online",
+            "first_ts_epoch": old["ts_epoch"],
+            "total_tests": 2,
+            "total_success": 1,
+            "write_seq": 2,
+            "uptime_pct": 50.0,
+        })
+        db.commit()
+        entry = _refill_entry(key, [mid])
+        entry["recent_history"].insert(0, db._history_record(dict(old)))
+        entry["first_ts_epoch"] = old["ts_epoch"]
+        stamp = db.cache_stamp()
+
+        real_load = db.load_all_recent_history
+        entered = threading.Event()
+        release = threading.Event()
+        calls = {"count": 0}
+
+        def gated_load():
+            calls["count"] += 1
+            snapshot = real_load()  # may predate the purge
+            if calls["count"] == 1:
+                entered.set()
+                assert release.wait(10), "the refill read was never released"
+            return snapshot
+
+        monkeypatch.setattr(db, "load_all_recent_history", gated_load)
+        outcome = {}
+
+        def refill():
+            outcome["maps"] = asyncio.run(config._refill_cached_history())
+
+        refill_thread = threading.Thread(target=refill, name="r28-refill")
+        refill_thread.start()
+        batcher = db.WriteBatcher(flush_interval=3600, max_buffer=200)
+        monkeypatch.setattr(db, "write_batcher", batcher)
+        deleted = []
+
+        def purge():
+            deleted.append(db.delete_old_results(
+                now - 3600, stamp, archived_cutoff_epoch=-1))
+
+        try:
+            assert entered.wait(5), "the refill never reached its read"
+            purge_thread = threading.Thread(target=purge, name="r28-purge")
+            purge_thread.start()
+            purge_thread.join(5)
+            assert not purge_thread.is_alive(), (
+                "the purge stalled behind the refill's read")
+            assert deleted == [1], deleted
+
+            asyncio.run(db.record_result_async(
+                key, new, True, st.model_cache))
+            assert batcher.pending_count() == 1
+        finally:
+            release.set()
+            refill_thread.join(10)
+
+        assert not refill_thread.is_alive(), "the refill did not finish"
+        assert outcome.get("maps") is not None
+        assert [record["request_id"] for record in entry["recent_history"]] == [
+            "mid", "new"], "the refill dropped the newer write or kept the purge"
+        assert db.calc_uptime_pct(key) == 100.0
+        assert asyncio.run(batcher.flush()) is True
+        assert [record["request_id"] for record in entry["recent_history"]] == [
+            "mid", "new"]
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)

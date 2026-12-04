@@ -9,7 +9,9 @@ The Python gate flags a handler whose body discards the exception entirely
 (`pass` / `...`) with no logging call and no re-raise, regardless of the
 exception tuple (`except ValueError:`, `except (TypeError, KeyError):`, bare
 `except:`). A handler that returns or assigns a deliberate fallback is
-explicit handling, not a swallow.
+explicit handling, not a swallow - unless its only log call is `debug`, which
+the shipped INFO level suppresses; those sites are either promoted or named in
+`DEBUG_ONLY_ALLOWLIST` with a reason.
 
 The JS gate covers the same failure family in `frontend/sw.js` and
 `frontend/js/*.js`: a `catch (e) {}` block or a `.catch(() => {})` handler
@@ -27,11 +29,16 @@ from _frontend_harness import run_node_script, write_real_module
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 FRONTEND = pathlib.Path(__file__).resolve().parents[2] / "frontend"
 
-# Logging calls that satisfy the gate. Matched on a log-ish receiver so
-# `log.error(...)`, `st.log_error(...)`, and `logger.warning(...)` all count.
-_LOG_METHODS = frozenset({
-    "debug", "info", "warning", "warn", "error", "exception", "critical", "log",
+# Logging calls that count as handling. A handler that only logs at debug is
+# invisible at the shipped INFO level (``state.py`` calls
+# ``logging.basicConfig(level=logging.INFO)``), so it is treated as a discard
+# unless the site is deliberately allowlisted below. The JS gate has the same
+# rule (``_JS_ANY_LOG`` without ``_JS_LOG_CALL``).
+_VISIBLE_LOG_METHODS = frozenset({
+    "info", "warning", "warn", "error", "exception", "critical", "log",
 })
+_DEBUG_LOG_METHODS = frozenset({"debug"})
+_LOG_METHODS = _VISIBLE_LOG_METHODS | _DEBUG_LOG_METHODS
 
 # Known-acceptable silent-discard handlers (matched by file name + nearby
 # context). Only documented process-teardown sites belong here: after the child
@@ -42,24 +49,121 @@ KNOWN_OK_CONTEXTS = [
     ("migrations.py", "ALTER TABLE"),  # idempotent migration pattern
 ]
 
+# Debug-only handlers are deliberate per-item fallbacks: the handler returns or
+# assigns a safe value and the debug line is diagnostic detail, but at INFO the
+# failure reaches no operator. Each site is named explicitly (file + a stable
+# substring of the handler source) so a new silent failure cannot hide at debug.
+DEBUG_ONLY_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("db_probe.py", "Corrupt response_meta JSON"):
+        "a corrupt cached metadata JSON is treated as absent",
+    ("db_push.py", "Push prefs: unusable created_at"):
+        "an unusable created_at leaves the preference's enabled_at unset",
+    ("favicons.py", "malformed icon sizes attribute"):
+        "a malformed sizes attribute only skips one candidate href",
+    ("favicons.py", "connection to {address} failed"):
+        "a per-address connection failure falls through to the next candidate",
+    ("middleware.py", "Ignoring malformed Content-Length header"):
+        "a malformed Content-Length is ignored, then the request is framed normally",
+    ("model_info.py", "parameter_size %r is not numeric"):
+        "a non-numeric parameter_size is kept verbatim as provider metadata",
+    ("model_info.py", "parameter_size %r overflows a float"):
+        "an unrepresentable parameter_size is dropped from the parsed field",
+    ("model_info.py", "HF candidate budget"):
+        "the Hugging Face candidate budget is a soft per-request stop",
+    ("model_info.py", "createdAt %r is not ISO 8601"):
+        "an unparsable createdAt leaves the created timestamp unset",
+    ("notifications.py", "invalid subscription created_at"):
+        "an invalid push-subscription created_at is treated as absent",
+    ("notifications.py", "unparsable timestamp"):
+        "an unparsable history timestamp is skipped",
+    ("push_service.py", "Push endpoint URL parse failed"):
+        "an unparsable endpoint returns the ERR_ENDPOINT_URL fallback",
+    ("push_service.py", "Push endpoint port invalid"):
+        "an invalid endpoint port returns the ERR_ENDPOINT_PORT fallback",
+    ("push_service.py", "Invalid pref_tier"):
+        "an invalid tier preference falls back to notifying",
+    ("push_service.py", "Recovery grounding: invalid enabled_at"):
+        "an invalid recovery grounding timestamp disables the grounding check",
+    ("routes.py", "CSS artifact stat skipped"):
+        "a CSS artifact that vanishes during the scan is skipped",
+    ("routes.py", "Asset fingerprint skipped"):
+        "an asset that vanishes during fingerprinting is skipped",
+    ("routes.py", "CSS source stat skipped"):
+        "a CSS source that vanishes during the scan is skipped",
+    ("scheduler.py", "Scheduler wait timed out"):
+        "the scheduler sleep is bounded by the configured interval",
+    ("security.py", "Unparseable API error body"):
+        "an unparsable upstream error body is not used for classification",
+    ("validation.py", "P-256 curve validation rejected"):
+        "an invalid client key returns False instead of raising",
+    ("validation.py", "Invalid base64 in"):
+        "invalid base64 returns the labelled validation error",
+}
+
 _DISCARD_STATEMENTS = (ast.Pass,)
 
 
-def _has_log_call(handler: ast.ExceptHandler) -> bool:
-    """Whether the handler body calls a logging method."""
-    for node in ast.walk(handler):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if isinstance(func, ast.Name) and "log" in func.id:
-            return True
-        if isinstance(func, ast.Attribute) and func.attr in _LOG_METHODS:
-            receiver = func.value
-            while isinstance(receiver, ast.Attribute):
-                receiver = receiver.value
-            if isinstance(receiver, ast.Name) and "log" in receiver.id:
-                return True
-    return False
+_LOG_RECEIVER_NAMES = frozenset({"log", "logger"})
+
+
+def _is_log_receiver(value: ast.AST) -> bool:
+    """Whether the receiver's final component is a logger name.
+
+    ``log``, ``logger``, ``self.log``, ``self.logger``, ``st.log``, and
+    ``audit_log`` count; ``catalog`` and ``login`` do not. Matching the final
+    dotted component avoids the old substring rule that accepted any receiver
+    containing "log".
+    """
+    final = ast.unparse(value).rsplit(".", 1)[-1]
+    return final in _LOG_RECEIVER_NAMES or final.endswith("_log")
+
+
+def _log_level(call: ast.Call) -> str | None:
+    """``debug``/``visible`` for a logging call, else ``None``.
+
+    Recognizes ``log.error``, ``st.log.warning``, ``self.log.debug``,
+    ``log_error``, and ``st.log_error``. A standard level method requires a
+    logger receiver; a ``log_*`` helper name is itself enough because it is an
+    explicit logging API (``st.log_error``, ``push_service.log_push_error``).
+    """
+    func = call.func
+    if isinstance(func, ast.Name):
+        if (func.id == "log" or func.id.startswith("log_")
+                or func.id.endswith(("_log", "_log_error"))):
+            return "debug" if "debug" in func.id else "visible"
+        return None
+    if not isinstance(func, ast.Attribute):
+        return None
+    method = func.attr
+    if method.startswith("log_") or method.endswith(("_log", "_log_error")):
+        return "debug" if "debug" in method else "visible"
+    if method not in _LOG_METHODS:
+        return None
+    if not _is_log_receiver(func.value):
+        return None
+    return "debug" if method == "debug" else "visible"
+
+
+def _log_levels(handler: ast.ExceptHandler) -> list[str]:
+    return [
+        level
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Call)
+        if (level := _log_level(node)) is not None
+    ]
+
+
+def _handler_source(handler: ast.ExceptHandler, src: str) -> str:
+    lines = src.splitlines()
+    return "\n".join(lines[handler.lineno - 1:handler.end_lineno])
+
+
+def _debug_only_allowed(file_name: str, handler: ast.ExceptHandler, src: str) -> bool:
+    segment = _handler_source(handler, src)
+    return any(
+        allow_file == file_name and marker in segment
+        for allow_file, marker in DEBUG_ONLY_ALLOWLIST
+    )
 
 
 def _discards_exception(handler: ast.ExceptHandler) -> bool:
@@ -79,7 +183,7 @@ def _discards_exception(handler: ast.ExceptHandler) -> bool:
 
 
 def _find_silent_handlers(root: pathlib.Path = BACKEND) -> list[tuple[str, int, str]]:
-    """Find handlers that discard the exception with no log and no re-raise."""
+    """Find handlers that discard the exception with no visible log or re-raise."""
     violations = []
     for f in sorted(pathlib.Path(root).glob("*.py")):
         src = f.read_text()
@@ -93,7 +197,16 @@ def _find_silent_handlers(root: pathlib.Path = BACKEND) -> list[tuple[str, int, 
                 continue
             if any(isinstance(x, ast.Raise) for x in ast.walk(node)):
                 continue
-            if _has_log_call(node):
+            levels = _log_levels(node)
+            if "visible" in levels:
+                continue
+            if levels:
+                if _debug_only_allowed(f.name, node, src):
+                    continue
+                violations.append((
+                    f.name, node.lineno,
+                    ast.unparse(node.type) if node.type is not None else "bare except",
+                ))
                 continue
             if not _discards_exception(node):
                 continue
@@ -258,11 +371,14 @@ def _find_silent_js_handlers(root: pathlib.Path = FRONTEND) -> list[tuple[str, i
 
 
 def test_no_silent_exception_handlers():
-    """No handler may discard an exception without logging or re-raising."""
+    """No handler may discard an exception without visible logging or re-raising."""
     violations = _find_silent_handlers()
     if violations:
         msgs = [f"{f}:{line} ({exc_type})" for f, line, exc_type in violations]
-        pytest.fail(f"Exception silently swallowed (no logging/re-raise): {msgs}")
+        pytest.fail(
+            "Exception silently swallowed or hidden at debug (no visible "
+            f"logging/re-raise): {msgs}"
+        )
 
 
 def test_gate_catches_a_narrow_silent_handler(tmp_path):
@@ -310,6 +426,89 @@ def test_gate_accepts_a_logged_or_re_raised_handler(tmp_path):
     )
 
     assert _find_silent_handlers(tmp_path) == []
+
+
+def test_gate_catches_debug_only_handlers_even_with_a_fallback(tmp_path):
+    """Debug lines are invisible at INFO; a bare call or a fallback both count.
+
+    The old gate accepted every call as handling, so removing ``debug`` from
+    the method set alone still returned no violation. This case covers the
+    recognized ``log.*`` receiver, the previously invisible ``st.log.*`` and
+    ``self.log.*`` receivers, a debug-only body that also returns, and an
+    unrelated ``catalog.error`` receiver that must not mask the debug call.
+    """
+    (tmp_path / "fabricated.py").write_text(
+        "def f(v):\n"
+        "    try:\n"
+        "        return int(v)\n"
+        "    except ValueError:\n"
+        "        log.debug('conversion failed')\n"
+        "    try:\n"
+        "        return v.x\n"
+        "    except OSError:\n"
+        "        st.log.debug('read failed')\n"
+        "        return None\n"
+        "    try:\n"
+        "        return v.y\n"
+        "    except TypeError:\n"
+        "        self.log.debug('shape failed')\n"
+        "        return None\n"
+        "    try:\n"
+        "        return v.z\n"
+        "    except LookupError:\n"
+        "        catalog.error('not a logger')\n"
+        "        st.log.debug('still invisible')\n"
+        "        return None\n"
+    )
+
+    found = [(line, exc_type) for _, line, exc_type
+             in _find_silent_handlers(tmp_path)]
+    assert found == [
+        (4, "ValueError"), (8, "OSError"), (13, "TypeError"), (18, "LookupError"),
+    ]
+
+    # Receiver matching is by final dotted component, not a substring.
+    def level(source):
+        return _log_level(ast.parse(source, mode="eval").body)
+
+    assert level("catalog.error('not a logger')") is None
+    assert level("login.error('not a logger')") is None
+    assert level("st.log.error('real')") == "visible"
+    assert level("self.logger.warning('real')") == "visible"
+    assert level("audit_log.error('real')") == "visible"
+    assert level("st.log_error('real')") == "visible"
+    assert level("log_push_error('real')") == "visible"
+
+
+def _backend_debug_only_handlers() -> list[tuple[str, str]]:
+    """(file, source) for every backend handler whose only logs are debug."""
+    handlers = []
+    for f in sorted(BACKEND.glob("*.py")):
+        src = f.read_text()
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            if any(isinstance(x, ast.Raise) for x in ast.walk(node)):
+                continue
+            levels = _log_levels(node)
+            if levels and "visible" not in levels:
+                handlers.append((f.name, _handler_source(node, src)))
+    return handlers
+
+
+def test_debug_only_allowlist_entries_are_live():
+    """Every justified debug-only handler still exists; no stale exemption."""
+    used = set()
+    for file_name, segment in _backend_debug_only_handlers():
+        for allow_file, marker in DEBUG_ONLY_ALLOWLIST:
+            if allow_file == file_name and marker in segment:
+                used.add((allow_file, marker))
+    stale = sorted(set(DEBUG_ONLY_ALLOWLIST) - used)
+    assert not stale, f"remove the stale debug-only allowlist entries: {stale}"
 
 
 def test_audit_get_synbad_version_logs_errors():

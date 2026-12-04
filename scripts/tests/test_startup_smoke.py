@@ -13,6 +13,32 @@ reads the clean-process surfaces the leak used to break.
 """
 import asyncio
 import json
+import logging
+
+
+def test_startup_logs_the_one_ws_origins_warning_once(monkeypatch, caplog):
+    """Startup uses the shared config owner, not a second literal."""
+    import backend.config as config
+    from backend import main
+    from backend import state as st
+
+    real_reload = main.reload_config
+
+    def reload_with_an_empty_allowlist():
+        result = real_reload()
+        monkeypatch.setattr(st.c, "allowed_ws_origins", [])
+        return result
+
+    monkeypatch.setattr(main, "reload_config", reload_with_an_empty_allowlist)
+
+    async def _run():
+        await main._startup()
+        await main._shutdown()
+
+    with caplog.at_level(logging.WARNING, logger="modelwatcher"):
+        asyncio.run(_run())
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages.count(config.WS_ORIGINS_EMPTY_WARNING) == 1
 
 
 def test_startup_and_shutdown_complete():

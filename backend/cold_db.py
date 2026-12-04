@@ -167,8 +167,58 @@ def cold_corrupt_chunks() -> list[dict]:
     an operator must repair or remove.
     """
     with _registry_lock:
-        entries = sorted(_corrupt.items())
+        # A corrupt period may be text where a number is expected; sort the
+        # rendered key so mixed types can never raise out of the operator view.
+        entries = sorted(
+            _corrupt.items(),
+            key=lambda item: tuple(str(part) for part in item[0]),
+        )
     return [dict(entry) for _key, entry in entries]
+
+
+_STORED_GEOMETRY_COLUMNS = (
+    "kind", "model_key", "test_type", "period_start", "period_seconds",
+    "row_count", "decode_row_cap", "min_ts", "max_ts", "min_id", "max_id",
+    "max_success_ts",
+)
+
+
+def validate_stored_cold_geometry(conn) -> None:
+    """Refuse boot when stored chunk geometry cannot be decoded safely.
+
+    The boot contract promises a ``RuntimeError`` naming the damaged chunk and
+    the repair, never a raw ``ValueError``/``TypeError`` from ``int()`` or
+    period arithmetic. ``db._stored_cold_periods`` calls this before it
+    compares the configured period with the store; the validator raises
+    ``ColdChunkCorrupt`` at the data boundary and this wrapper turns it into
+    the documented boot refusal.
+
+    The boot check runs before ``migrations.run_migrations()``, so a pre-v42
+    store has no ``decode_row_cap`` column yet. Select only the geometry
+    columns this database actually owns: ``validate_chunk_geometry`` already
+    treats absent optional columns as allowed and ``stored_decode_row_cap``
+    returns 0 when the cap is absent. A current table still selects and
+    validates every field.
+    """
+    present = {
+        row[1] for row in conn.execute("PRAGMA table_info(cold_chunks)")
+    }
+    columns = [name for name in _STORED_GEOMETRY_COLUMNS if name in present]
+    if not columns:
+        return
+    rows = conn.execute(f"SELECT {', '.join(columns)} FROM cold_chunks")
+    for row in rows:
+        try:
+            coldstore.validate_chunk_geometry(row)
+            coldstore.stored_decode_row_cap(row)
+        except coldstore.ColdChunkCorrupt as exc:
+            raise RuntimeError(
+                "cold_chunks chunk "
+                f"{row['model_key']!r} {row['test_type']!r} "
+                f"period={coldstore.period_label(row['period_start'])} is "
+                f"unreadable: {exc}. Restore the pre-upgrade database pair or "
+                "rebuild the cold tier from an export"
+            ) from exc
 
 
 def _bounded_cause(exc: Exception, sanitize) -> str:
@@ -209,7 +259,9 @@ def _quarantine_chunk(chunk, exc: Exception, sanitize=None) -> None:
     counter still moves, so ``cold_corrupt_chunks()`` shows it is being hit.
     ``model_key``/``test_type`` are data read from disk: they are single-lined
     here so a key carrying a newline, ESC, NUL, or U+2028 cannot forge extra
-    log lines.
+    log lines. The period spelling is type-tolerant too: a TEXT period is
+    exactly one of the corrupt values this records, and formatting it must not
+    raise while trying to quarantine it.
     """
     key = (chunk["kind"], chunk["model_key"], chunk["test_type"],
            chunk["period_start"])
@@ -226,7 +278,7 @@ def _quarantine_chunk(chunk, exc: Exception, sanitize=None) -> None:
             entry = {
                 "model_key": key[1],
                 "test_type": key[2],
-                "period_start": float(key[3]),
+                "period_start": key[3],
                 "cause": _bounded_cause(exc, sanitize),
                 "skipped": 0,
             }
@@ -238,7 +290,7 @@ def _quarantine_chunk(chunk, exc: Exception, sanitize=None) -> None:
             "Cold chunk quarantined %s %s period=%s: %s",
             _log_key(entry["model_key"], sanitize),
             _log_key(entry["test_type"], sanitize),
-            int(entry["period_start"]), entry["cause"],
+            coldstore.period_label(entry["period_start"]), entry["cause"],
         )
 
 
@@ -567,7 +619,8 @@ def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
         chunks = coldstore.overlapping_chunks(
             conn, COLD_KIND, model_key=model_key, test_type=test_type,
             since=since, until=until, finals_only=finals_only,
-            oldest_first=oldest_first,
+            oldest_first=oldest_first, tolerant=tolerant,
+            on_corrupt=lambda row, exc: _quarantine_chunk(row, exc),
         )
         if row_budget is not None and page is None:
             _enforce_window_budget(
@@ -620,11 +673,17 @@ def _data_start_epoch_state(conn, model_key: str) -> tuple:
             (model_key,),
         ).fetchone()
         best = row["ts"] if row else None
-        complete = True
+        damaged = []
+
+        def _note(row, exc):
+            _quarantine_chunk(row, exc)
+            damaged.append(row)
+
         chunks = coldstore.overlapping_chunks(
             conn, COLD_KIND, model_key=model_key, finals_only=False,
-            oldest_first=True,
+            oldest_first=True, tolerant=True, on_corrupt=_note,
         )
+        complete = not damaged
         if chunks:
             remaining_start = _remaining_edges(chunks, oldest_first=True)
             for index, chunk in enumerate(chunks):
@@ -666,7 +725,8 @@ def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
     """
     chunks = coldstore.overlapping_chunks(
         conn, COLD_KIND, model_key=model_key, test_type=test_type,
-        finals_only=False,
+        finals_only=False, tolerant=True,
+        on_corrupt=lambda row, exc: _quarantine_chunk(row, exc),
     )
     if not chunks:
         return None
@@ -826,6 +886,22 @@ def next_fold_groups(conn, window_start: float, period: int, limit: int) -> list
     return groups
 
 
+def assert_group_fits(rows, model_key: str, test_type: str, start) -> None:
+    """Refuse a fold group the live configuration cannot admit.
+
+    One owner of the fold's admission rule: ``_fold_group`` and the operator
+    preflight (``verify_cold_store --dry-run``) both call this before encoding,
+    so a period the fold permanently refuses can never be reported
+    ``verified=ok``. The document promises one period fits this many rows
+    (retry headroom included); the raw rows stay and the fold backs off.
+    """
+    row_cap, _ = coldstore.decoded_limits()
+    if len(rows) > row_cap:
+        raise coldstore.ColdEncodingError(
+            f"{model_key} {test_type} period={int(start)}: {len(rows)} row(s) "
+            f"exceed the live {row_cap}-row fold cap")
+
+
 def _fold_group(conn, group, period: int, codec: str, level: int,
                 project) -> tuple[int, int, bool]:
     """Move one (model, type, period) from raw rows into a verified chunk."""
@@ -839,15 +915,7 @@ def _fold_group(conn, group, period: int, codec: str, level: int,
     ).fetchall()
     if not rows:
         return 0, 0, False
-    row_cap, _ = coldstore.decoded_limits()
-    if len(rows) > row_cap:
-        # The document promises one period fits this many rows (retry
-        # headroom included). Refuse the group before encoding it rather than
-        # writing a chunk the live configuration's readers would consider
-        # oversized; the raw rows stay and the refusal backs off.
-        raise coldstore.ColdEncodingError(
-            f"{model_key} {test_type} period={int(start)}: {len(rows)} row(s) "
-            f"exceed the live {row_cap}-row fold cap")
+    assert_group_fits(rows, model_key, test_type, start)
     chunk = coldstore.encode_verified(
         rows, model_key, test_type, columns=cold_columns(conn),
         codec=codec, level=level, project=project,
@@ -983,6 +1051,14 @@ def _cold_prune_after(conn, model_key: str, cutoff: float, project) -> int:
     removed = 0
     expired = []
     for chunk in chunks:
+        try:
+            coldstore.validate_chunk_geometry(chunk)
+        except coldstore.ColdStoreError as exc:
+            # The caller's per-model savepoint defers this prune; record the
+            # metadata-only quarantine once, then refuse that model cleanly
+            # instead of crashing on period arithmetic.
+            _quarantine_chunk(chunk, exc)
+            raise
         if chunk["period_start"] > cutoff:
             expired.append(chunk)
             continue
@@ -1051,6 +1127,13 @@ def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
     removed = 0
     expired = []
     for chunk in chunks:
+        try:
+            coldstore.validate_chunk_geometry(chunk)
+        except coldstore.ColdStoreError as exc:
+            # One unreadable chunk must not abort retention for every other
+            # model/chunk: record it and let the remaining deletes commit.
+            _quarantine_chunk(chunk, exc)
+            continue
         cutoff = archived_cutoff if chunk["model_key"] in archived else live_cutoff
         if cutoff is None:
             continue

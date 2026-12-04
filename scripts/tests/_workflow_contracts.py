@@ -382,8 +382,13 @@ _RELEASE_API_WRITE = re.compile(
 
 
 def join_continuations(text: str) -> str:
-    """Join backslash continuations so one command is one searchable line."""
-    return re.sub(r"\\\s*\n\s*", " ", text)
+    """Join backslash continuations so one command is one searchable line.
+
+    The separator whitespace around the backslash-newline is consumed, so a
+    continued token pair reads with exactly one space instead of keeping the
+    indentation or the space before the backslash.
+    """
+    return re.sub(r"[ \t]*\\\n[ \t]*", " ", text)
 
 
 def creates_release(step: dict) -> bool:
@@ -410,9 +415,16 @@ def creates_release(step: dict) -> bool:
 
 
 def verifies_ci(step: dict) -> bool:
-    """The commit-scoped CI re-verification the release gate must carry."""
-    run = str(step.get("run", ""))
-    return "scripts/util/verify_ci.py" in run and "--mode release" in run
+    """The commit-scoped CI re-verification the release gate must carry.
+
+    A substring is not an invocation: ``shell:`` leaves the ``run`` text intact
+    while executing something else, and a comment-only or quoted body satisfies
+    a presence test. The step must be the whole approved command with no
+    disposition key; ``release_gate_step_errors()`` is the owner.
+    """
+    from _workflow_invocations import release_gate_step_errors
+
+    return release_gate_step_errors(step) == []
 
 
 TAG_REF_CONDITION = re.compile(

@@ -27,7 +27,12 @@ import backend.db_push
 import backend.push_service as push_service
 import backend.state as st
 from backend import favicons, notifications, push_routes, routes
-from backend.config import apply_db_changes, config_watcher, reload_config
+from backend.config import (
+    apply_db_changes,
+    config_watcher,
+    reload_config,
+    warn_if_ws_origins_empty,
+)
 from backend.http_utils import GZIP_COMPRESS_LEVEL, ConditionalStaticFiles
 from backend.metrics import make_cache_entry
 from backend.middleware import (
@@ -420,12 +425,13 @@ async def _startup():
         for ps in push_subs:
             st.log.debug("Push sub: hash=%s prefs=%s created=%s", push_service.sub_hash(ps.get("endpoint", "")), ps.get("prefs", {}), ps.get("created_at"))
 
-    if not st.c.allowed_ws_origins:
-        st.log.warning("allowed_ws_origins is empty - all WebSocket origins accepted")
+    warn_if_ws_origins_empty(st.c.allowed_ws_origins)
 
     _disable_tests = bool(os.environ.get("MW_DISABLE_TESTS"))
     if _disable_tests:
-        st.log.info("MW_DISABLE_TESTS set - scheduler, favicons, ping disabled")
+        st.log.info(
+            "MW_DISABLE_TESTS set - scheduler, BroadcastBatcher, "
+            "config_watcher, favicons, model_info, and cold_fold disabled")
     else:
         st._scheduler_task = st.create_task(scheduler(), name="scheduler")
         import backend.scheduler as _sched

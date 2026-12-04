@@ -145,13 +145,30 @@ _SQLITE_INT_MAX = 2 ** 63 - 1
 # loaded (a unit test calling this module directly) uses that floor instead of
 # inventing a second default.
 _ROW_CAP_FLOOR = st.COLD_FOLD_MAX_ROWS_FLOOR
-# Absolute ceiling for the row property a stored chunk may declare. Even a
+# Absolute ceilings for the row property a stored chunk may declare. Even a
 # hostile or corrupted ``decode_row_cap`` cannot raise the decode budget past
-# this: at 8 KiB per row it bounds one decode to 8 GiB of declared width, and
-# the byte cap check still refuses the payload before inflation allocates it.
-# ``state.MAX_DECODE_ROWS`` is the one owner; this alias exists only for the
-# module-local readers and the tests that import the private name.
+# these: at 8 KiB per row the byte ceiling bounds one decode to ~40 MB of
+# declared width, and the row ceiling bounds the parsed/output dict count.
+# ``state.MAX_DECODE_ROWS``/``MAX_DECODE_BYTES`` are the one owners; these
+# aliases exist only for the module-local readers and the tests that import
+# the private names.
 _MAX_DECODE_ROWS = st.MAX_DECODE_ROWS
+_MAX_DECODE_BYTES = st.MAX_DECODE_BYTES
+_MAX_DECODE_STRINGS = st.MAX_DECODE_STRINGS
+# The stored table's column count (``id`` plus ``_RESULT_COLUMNS``). A direct
+# ``decode_chunk(meta, ())`` caller (the audit-style probes and unit tests)
+# passes no table snapshot; the structural budget must not collapse to zero
+# just because the caller could not name the width. Production always passes
+# ``cold_columns()`` (53 today), and a future wider schema only enlarges the
+# real width. Kept as a floor, not the measured width.
+_DEFAULT_DOCUMENT_WIDTH = 53
+# A linear find-based scanner yields JSON string spans without the regex
+# engine's per-repetition backtracking state: a 7 MB legal trace of escaped
+# quotes made the regex path allocate ~445 MB, while this scanner is O(1) in
+# string length. Brackets/commas inside a text value cannot consume the
+# structural budget; an unbalanced quote (invalid JSON) leaves the remainder
+# counted as structure, which refuses rather than admits.
+_BACKSLASH = 0x5C
 # Every metadata column a chunk advertises, verified against the decoded rows.
 _METADATA_FIELDS = (
     "row_count", "min_ts", "max_ts", "min_id", "max_id", "max_success_ts",
@@ -165,10 +182,10 @@ def decoded_limits() -> tuple[int, int]:
     retry attempts are stored rows too, and a health check on an outage path
     can contribute one row per attempt, so a legitimate period can exceed the
     validator's nominal ``period / health_interval`` estimate. The byte cap is
-    the nominal ceiling times the schema's bounded row width, so a hostile
-    expansion is bounded by the same document value the validator proved the
-    nominal period fits, while the extra retry rows stay well inside it at the
-    real ~383-byte row size.
+    the nominal ceiling times the schema's bounded row width. Both are clamped
+    to the absolute container-safe ceilings: a document that skips the
+    validator's live-cap check (folding disabled) must not hand a stored chunk
+    an 8 GiB byte budget.
 
     Reads use :func:`chunk_limits` instead: the live value alone would make a
     legal reduction unread a chunk that was written under a larger ceiling.
@@ -183,12 +200,9 @@ def decoded_limits() -> tuple[int, int]:
         retries = int(c.max_retries)
     except (AttributeError, TypeError, ValueError):
         retries = 0
-    # The absolute ceiling is absolute: a document that skips the validator's
-    # live-cap check (folding disabled) must not hand a stored chunk a decode
-    # budget above it. The byte cap keeps its nominal-ceiling derivation.
     return (
         min(nominal * (1 + max(0, retries)), _MAX_DECODE_ROWS),
-        min(nominal * _DECODED_ROW_BYTES, _MAX_DECODE_ROWS * _DECODED_ROW_BYTES),
+        min(nominal * _DECODED_ROW_BYTES, _MAX_DECODE_BYTES),
     )
 
 
@@ -198,7 +212,10 @@ def stored_decode_row_cap(meta) -> int:
     This is a stored property, not live configuration: a payload is always
     accompanied by the ceiling its writer promised, so lowering
     ``cold_fold_max_rows``/``max_retries`` never invalidates intact data. A
-    value above the absolute ceiling is corruption, not a budget.
+    value above the absolute ceiling is clamped, not corruption: an intact
+    small chunk written under a since-lowered config (or a legacy 25k x 4
+    deployment) must stay readable, and its own ``row_count`` is validated
+    separately against the effective cap.
     """
     value = _get(meta, "decode_row_cap")
     if value is None:
@@ -206,25 +223,24 @@ def stored_decode_row_cap(meta) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ColdChunkCorrupt(
             f"chunk decode_row_cap {value!r} is not a non-negative integer")
-    if value > _MAX_DECODE_ROWS:
-        raise ColdChunkCorrupt(
-            f"chunk decode_row_cap {value} exceeds the {_MAX_DECODE_ROWS} "
-            "absolute ceiling")
-    return value
+    return min(value, _MAX_DECODE_ROWS)
 
 
 def chunk_limits(meta) -> tuple[int, int]:
     """``(row cap, decoded byte cap)`` for one stored chunk.
 
     The effective row ceiling is the larger of the live cap and the chunk's
-    own recorded ceiling; the byte cap is that same row count times the
-    bounded row width. A legal config reduction therefore still reads every
-    chunk written before it, while a fresh chunk records the live ceiling so
-    new writes are bounded by the current document.
+    own recorded ceiling, clamped to the absolute ceiling; the byte cap is
+    that same row count times the bounded row width, clamped to the absolute
+    byte ceiling. A legal config reduction therefore still reads every chunk
+    written before it, while a forged stored promise cannot raise the parse
+    budget past the container-safe bound.
     """
     live_rows, _ = decoded_limits()
-    effective_rows = max(live_rows, stored_decode_row_cap(meta))
-    return effective_rows, effective_rows * _DECODED_ROW_BYTES
+    effective_rows = min(
+        max(live_rows, stored_decode_row_cap(meta)), _MAX_DECODE_ROWS)
+    return effective_rows, min(
+        effective_rows * _DECODED_ROW_BYTES, _MAX_DECODE_BYTES)
 
 
 class ColdStoreError(Exception):
@@ -391,25 +407,53 @@ def encode_rows(rows, model_key: str, test_type: str, *, columns,
     _check_literal_columns(rows, cols, model_key, test_type)
     try:
         body = [[_get(row, col) for col in cols] for row in rows]
+        # Same string count the reader's prescan will see: the three top-level
+        # keys, every column name, and every stored string value. A chunk over
+        # this cap would be refused on every decode, so never write it.
+        string_values = 3 + len(cols) + sum(
+            1 for values in body for value in values if isinstance(value, str))
+        if string_values > _MAX_DECODE_STRINGS:
+            raise ColdEncodingError(
+                f"{model_key} {test_type}: {string_values} stored string "
+                f"value(s) exceed the {_MAX_DECODE_STRINGS}-string cold-chunk "
+                "cap; lower metrics.cold_fold_max_rows/testing.max_retries, "
+                "shorten stored text, or reduce the period"
+            )
         raw = orjson.dumps({"v": ENCODING_VERSION, "cols": cols, "rows": body})
     except (TypeError, ValueError, OverflowError, UnicodeError) as exc:
         raise ColdEncodingError(
             f"{model_key} {test_type}: a stored value cannot be encoded "
             f"({type(exc).__name__})") from exc
-    payload = encoder(raw, level)
     live_cap, _ = decoded_limits()
     # The promise this payload is readable under. A live configuration above
     # the absolute ceiling is still honoured at read time (the live cap
     # participates in the max), but the stored property itself never exceeds
     # the ceiling a corrupted value could abuse.
     promised = max(len(rows), live_cap, int(row_cap or 0))
+    stored_cap = min(_MAX_DECODE_ROWS, promised)
+    # Write/read budget parity: the reader will refuse this exact payload
+    # through chunk_limits(), so refuse to store it. Otherwise a live config
+    # that admits N rows (e.g. 20,000 x three attempts = 60,000) could encode
+    # a raw document over the 40,960,000-byte ceiling; the fold would report
+    # success, but every read after a cache clear would refuse the chunk and
+    # the raw rows are gone. One predicate, the same one the reader uses.
+    effective_rows, byte_cap = chunk_limits({"decode_row_cap": stored_cap})
+    if len(raw) > byte_cap:
+        raise ColdEncodingError(
+            f"{model_key} {test_type}: encoded payload is {len(raw)} byte(s), "
+            f"over the {byte_cap}-byte cold-chunk cap for {effective_rows} "
+            f"row(s) ({len(rows)} row(s) in this batch). Lower "
+            "metrics.cold_fold_max_rows/testing.max_retries, shorten the "
+            "chunk period, or reduce stored text"
+        )
+    payload = encoder(raw, level)
     return {
         "kind": KIND_TEST_RESULT,
         "model_key": model_key,
         "test_type": test_type,
         "codec": codec,
         "encoding_version": ENCODING_VERSION,
-        "decode_row_cap": min(_MAX_DECODE_ROWS, promised),
+        "decode_row_cap": stored_cap,
         "payload_len": len(payload),
         "payload_sha256": hashlib.sha256(raw).digest(),
         "payload": payload,
@@ -478,6 +522,154 @@ def _decompress(meta) -> bytes:
     return raw
 
 
+def _iter_json_string_spans(raw: bytes):
+    """Yield ``(start, end)`` for every JSON string, in linear time/space.
+
+    A quote closes a string only when it is preceded by an even number of
+    backslashes; the inner ``find`` loop consumes escaped quotes without
+    materialising a match object or a regex backtracking stack. An
+    unterminated string ends the scan, leaving the tail as structure (which a
+    valid payload never has and the caller's counts will refuse).
+    """
+    position = 0
+    size = len(raw)
+    while position < size:
+        start = raw.find(b'"', position)
+        if start < 0:
+            return
+        search = start + 1
+        while True:
+            end = raw.find(b'"', search)
+            if end < 0:
+                return
+            back = end - 1
+            while back >= search and raw[back] == _BACKSLASH:
+                back -= 1
+            if (end - 1 - back) % 2 == 0:
+                yield start, end + 1
+                position = end + 1
+                break
+            search = end + 1
+
+
+def _structural_separator_budget(max_rows: int, width: int) -> int:
+    """Maximum structural commas + openers a conforming document may hold.
+
+    The encoded shape is fixed: an outer object with exactly three keys, a
+    ``cols`` array, and a ``rows`` array of row arrays of scalars. For ``R``
+    rows and ``W`` columns the exact maxima are ``R*W + W`` commas (two
+    top-level, ``W-1`` between columns, ``R-1`` between rows, and ``R*(W-1)``
+    inside rows) and ``R+2`` openers. Bounding their sum by ``R <= max_rows``
+    gives this expression, which is at least the exact maximum for every
+    ``W >= 1``; the ``4*W + 8`` term leaves room for the fixed overhead.
+    """
+    return max_rows * (width + 1) + 4 * width + 8
+
+
+def _enforce_separator_budget(opens: int, commas: int, open_cap: int,
+                              budget: int) -> None:
+    if opens > open_cap:
+        raise ColdChunkCorrupt(
+            f"payload opens {opens} arrays, over the {open_cap}-container "
+            "budget for its row cap")
+    if opens + commas > budget:
+        raise ColdChunkCorrupt(
+            f"payload declares {opens + commas} commas/openers, over the "
+            f"{budget}-separator budget for its row cap and column width")
+
+
+def _structural_scan(raw: bytes, open_cap: int, budget: int) -> bytearray:
+    """Copy the gaps between strings into a budget-bounded skeleton.
+
+    The output is bounded by the separator budget, and the budget is enforced
+    per gap so a hostile empty-string document stops after ~budget bytes
+    instead of copying the whole payload or building per-string pieces.
+    """
+    stripped = bytearray()
+    position = opens = commas = 0
+    for strings, (start, end) in enumerate(
+            _iter_json_string_spans(raw), 1):
+        if strings > _MAX_DECODE_STRINGS:
+            raise ColdChunkCorrupt(
+                f"payload carries over {_MAX_DECODE_STRINGS} JSON string "
+                "values, over the container-safe cold-chunk string budget; "
+                "lower metrics.cold_fold_max_rows/testing.max_retries, "
+                "shorten stored text, or reduce the period"
+            )
+        gap = raw[position:start]
+        if len(gap) == 1:
+            # The overwhelming majority of gaps are the single separator
+            # between two values; avoid two C-call dispatch costs per gap.
+            if gap == b",":
+                commas += 1
+            elif gap == b"[":
+                opens += 1
+        elif gap:
+            opens += gap.count(b"[")
+            commas += gap.count(b",")
+        if opens > open_cap or opens + commas > budget:
+            _enforce_separator_budget(opens, commas, open_cap, budget)
+        stripped += gap
+        position = end
+    tail = raw[position:]
+    if tail:
+        opens += tail.count(b"[")
+        commas += tail.count(b",")
+    _enforce_separator_budget(opens, commas, open_cap, budget)
+    stripped += tail
+    return stripped
+
+
+def _prescan_document(raw: bytes, meta, columns) -> None:
+    """Refuse an oversized JSON shape before ``orjson`` builds its node graph.
+
+    The byte cap bounds inflated bytes, not the parsed representation: a
+    38 MiB array of zeros parses to a ~533 MiB Python list, one row can carry
+    millions of empty strings, and a small object can declare a million row
+    dicts. The document shape is fixed (``{"v", "cols", "rows"}``), so a
+    byte-level scan can prove a document cannot fit the row/width budget
+    without copying the payload: strings are skipped with a linear find-based
+    scanner and the structural bytes in each gap are counted by ranged
+    ``bytes.count`` calls.
+
+    Outside strings the grammar is exact: one outer ``{`` and ``}``, and
+    exactly three ``:`` for the three top-level keys. Any extra key or nested
+    object changes those counts (a brace or colon inside a string can only
+    raise the raw counts), so the raw fast path may accept without scanning
+    only when every count is already exact. Commas/openers inside strings can
+    only lower the structural counts, so a raw count within the separator
+    budget is a sound fast accept too.
+    """
+    head = raw.lstrip()[:1]
+    if head != b"{":
+        raise ColdChunkCorrupt(
+            f"payload document starts with {head!r}, not a JSON object")
+    row_cap, _ = chunk_limits(meta)
+    width = max(len(columns), _DEFAULT_DOCUMENT_WIDTH)
+    open_cap = row_cap + 2
+    budget = _structural_separator_budget(row_cap, width)
+
+    # A brace or colon inside a string would push the raw count above the
+    # structural minimum, so exact raw counts prove there are none; commas and
+    # openers inside strings can only lower the structural count.
+    if (raw.count(b"{") == 1 and raw.count(b"}") == 1
+            and raw.count(b":") == 3
+            and raw.count(b"[") <= open_cap
+            and raw.count(b",") + raw.count(b"[") <= budget
+            # Every JSON string has two quotes, so this cheap screen cannot
+            # undercount; a long trace with many escaped quotes falls through
+            # to the streaming string-span scan, which counts actual strings.
+            and raw.count(b'"') <= 2 * _MAX_DECODE_STRINGS):
+        return
+    stripped = _structural_scan(raw, open_cap, budget)
+    braces = (stripped.count(b"{"), stripped.count(b"}"),
+              stripped.count(b":"))
+    if braces != (1, 1, 3):
+        raise ColdChunkCorrupt(
+            "payload is not exactly one {v, cols, rows} object: "
+            f"{braces[0]}/{braces[1]}/{braces[2]} braces/colons")
+
+
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -486,6 +678,57 @@ def _is_number(value) -> bool:
     return (not isinstance(value, bool)
             and isinstance(value, (int, float))
             and math.isfinite(value))
+
+
+def period_label(value) -> str:
+    """One bounded, single-line spelling of a period for logs and reports.
+
+    Metadata is read from disk and may be text where a number is expected.
+    A formatter must never raise on the corrupt value it is reporting: a
+    numeric period keeps the operator's familiar integer spelling, and any
+    other value is rendered through a bounded ``repr``.
+    """
+    if _is_number(value):
+        return f"{value:.0f}"
+    text = "".join(repr(value).split())
+    return text[:64]
+
+
+def validate_chunk_geometry(meta) -> None:
+    """Validate the stored chunk geometry before any caller does arithmetic.
+
+    Every window/retention/newest decision trusts these columns; a TEXT
+    period or row count used to skip ``_verify_metadata``'s numeric guard and
+    then crash history, charts, boot, quarantine, or the retention purge with
+    a raw ``TypeError``/``ValueError`` instead of the designed
+    ``ColdChunkCorrupt``. Optional columns are allowed to be absent (a
+    metadata-only selection may not fetch them) but must be the right type
+    when present.
+    """
+    period_start = _get(meta, "period_start")
+    if period_start is not None and not _is_number(period_start):
+        raise ColdChunkCorrupt(
+            f"chunk period_start {period_start!r} is not a finite number")
+    period_seconds = _get(meta, "period_seconds")
+    if period_seconds is not None and (
+            not _is_int(period_seconds) or period_seconds <= 0):
+        raise ColdChunkCorrupt(
+            f"chunk period_seconds {period_seconds!r} is not a positive "
+            "integer")
+    row_count = _get(meta, "row_count")
+    if row_count is not None and (not _is_int(row_count) or row_count < 0):
+        raise ColdChunkCorrupt(
+            f"chunk row_count {row_count!r} is not a non-negative integer")
+    for field in ("min_ts", "max_ts", "max_success_ts"):
+        value = _get(meta, field)
+        if value is not None and not _is_number(value):
+            raise ColdChunkCorrupt(
+                f"chunk {field} {value!r} is not a finite number or null")
+    for field in ("min_id", "max_id"):
+        value = _get(meta, field)
+        if value is not None and not _is_int(value):
+            raise ColdChunkCorrupt(
+                f"chunk {field} {value!r} is not an integer or null")
 
 
 def _same_metadata(left, right) -> bool:
@@ -711,12 +954,19 @@ def decode_chunk(meta, columns) -> list[dict]:
     equal the chunk metadata's. A build that only knows v1 refuses a v2 chunk
     here; the v43 ledger marker makes that refusal a boot failure instead of a
     per-chunk one.
+
+    The geometry is validated and the raw document structurally pre-scanned
+    before ``orjson`` materialises a node graph, so ``--audit`` and direct
+    decodes refuse a hostile payload for the same reason as a reader.
     """
+    validate_chunk_geometry(meta)
     version = _get(meta, "encoding_version")
     if isinstance(version, bool) or version not in SUPPORTED_ENCODING_VERSIONS:
         raise ColdChunkCorrupt(f"unsupported encoding_version {version!r}")
     try:
-        document = orjson.loads(_decompress(meta))
+        raw = _decompress(meta)
+        _prescan_document(raw, meta, columns)
+        document = orjson.loads(raw)
     except ColdChunkCorrupt:
         raise
     except Exception as e:
@@ -774,7 +1024,9 @@ def overlapping_chunks(conn, kind: str, *, model_key: str | None = None,
                        since: float | None = None,
                        until: float | None = None,
                        finals_only: bool = True,
-                       oldest_first: bool = False) -> list:
+                       oldest_first: bool = False,
+                       tolerant: bool = False,
+                       on_corrupt=None) -> list:
     """Chunks that may hold a row inside ``[since, until]``.
 
     ``finals_only`` selects on the final-row extents (``min_ts``/``max_ts``),
@@ -787,6 +1039,12 @@ def overlapping_chunks(conn, kind: str, *, model_key: str | None = None,
     payload bytes. How many chunks a page decodes is decided by the bridge,
     which counts the rows the page's own predicate accepts (a chunk's
     ``row_count`` says nothing about that).
+
+    Every selected row's geometry is validated here, before any caller can do
+    period arithmetic or sum ``row_count``. An exactness caller gets
+    ``ColdChunkCorrupt``; a tolerant caller (``tolerant=True``) receives the
+    readable rows and may pass ``on_corrupt(row, exc)`` to record a
+    metadata-only quarantine.
     """
     where = ["kind = ?"]
     params: list = [kind]
@@ -815,11 +1073,23 @@ def overlapping_chunks(conn, kind: str, *, model_key: str | None = None,
     # Iterate instead of fetchall(): the reconcile path runs on a connection
     # that refuses to materialise a query, and the chunk metadata list is small
     # enough that the only cost of streaming is the list we build anyway.
-    return list(conn.execute(
+    rows = conn.execute(
         f"SELECT {', '.join(METADATA_COLUMNS)} FROM cold_chunks "
         f"WHERE {' AND '.join(where)} ORDER BY {order}",
         params,
-    ))
+    )
+    selected = []
+    for row in rows:
+        try:
+            validate_chunk_geometry(row)
+        except ColdChunkCorrupt as exc:
+            if not tolerant:
+                raise
+            if on_corrupt is not None:
+                on_corrupt(row, exc)
+            continue
+        selected.append(row)
+    return selected
 
 
 def get_chunk(conn, kind: str, model_key: str, test_type: str, start):
@@ -972,11 +1242,12 @@ def insert_or_merge_chunk(conn, chunk: dict, rows, *, columns, codec: str,
     )
     # The merge inherits both promises: the chunk that is already stored was
     # legally readable under its own ceiling, and the new batch under the live
-    # one. Lowering either config afterwards must not invalidate the result.
-    rebuilt["decode_row_cap"] = max(
+    # one. Lowering either config afterwards must not invalidate the result;
+    # the absolute ceiling still bounds what a rewrite may promise.
+    rebuilt["decode_row_cap"] = min(_MAX_DECODE_ROWS, max(
         int(rebuilt["decode_row_cap"]),
         int(existing["decode_row_cap"] or 0),
-    )
+    ))
     rebuilt["period_start"] = chunk["period_start"]
     rebuilt["period_seconds"] = chunk["period_seconds"]
     conn.execute(_UPDATE_SQL, _update_params(rebuilt))
@@ -1002,11 +1273,12 @@ def replace_chunk_rows(conn, chunk, rows, *, columns, codec: str,
     )
     # A trim only removes rows; it never lowers the ceiling the surviving
     # payload was promised under (the chunk may still exceed a reduced live
-    # config, and its replacement must remain readable).
-    rebuilt["decode_row_cap"] = max(
+    # config, and its replacement must remain readable). The absolute ceiling
+    # still bounds what the rewrite may promise.
+    rebuilt["decode_row_cap"] = min(_MAX_DECODE_ROWS, max(
         int(rebuilt["decode_row_cap"]),
         int(chunk["decode_row_cap"] or 0),
-    )
+    ))
     rebuilt["period_start"] = chunk["period_start"]
     rebuilt["period_seconds"] = chunk["period_seconds"]
     conn.execute(_UPDATE_SQL, _update_params(rebuilt))

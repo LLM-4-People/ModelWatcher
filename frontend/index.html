@@ -45,33 +45,63 @@
   body { background: var(--color-page); font-variant-numeric: tabular-nums; }
   /* The manifest asks for a black-translucent status bar, so an installed iOS
      window lays the page out under the status bar and the home indicator. With
-     viewport-fit=cover the env() values are the real insets; wherever the
+     viewport-fit=cover these four values are the real insets; wherever the
      browser already reserves the space they are 0, so an ordinary tab keeps its
-     geometry. max() preserves the utility padding the bars already carry. */
-  header.float-bar {
-    padding-top: env(safe-area-inset-top, 0px);
-    padding-left: env(safe-area-inset-left, 0px);
-    padding-right: env(safe-area-inset-right, 0px);
+     geometry. This is the single owner of the inset value: every surface below
+     consumes var(--safe-*), and each applies max(<design minimum>, var()) at
+     its own containing block (the fixed sheets cannot inherit a body padding).
+     A custom property declared on :root resolves env() once for the viewport. */
+  :root {
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
   }
-  footer.float-bar { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  header.float-bar {
+    padding-top: var(--safe-top);
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
+  }
+  footer.float-bar { padding-bottom: var(--safe-bottom); }
   #modal {
-    padding-top: max(0.25rem, env(safe-area-inset-top, 0px));
-    padding-right: max(0.25rem, env(safe-area-inset-right, 0px));
-    padding-bottom: max(0.25rem, env(safe-area-inset-bottom, 0px));
-    padding-left: max(0.25rem, env(safe-area-inset-left, 0px));
+    padding-top: max(0.25rem, var(--safe-top));
+    padding-right: max(0.25rem, var(--safe-right));
+    padding-bottom: max(0.25rem, var(--safe-bottom));
+    padding-left: max(0.25rem, var(--safe-left));
   }
   @media (min-width: 640px) {
     #modal {
-      padding-top: max(1rem, env(safe-area-inset-top, 0px));
-      padding-right: max(1rem, env(safe-area-inset-right, 0px));
-      padding-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
-      padding-left: max(1rem, env(safe-area-inset-left, 0px));
+      padding-top: max(1rem, var(--safe-top));
+      padding-right: max(1rem, var(--safe-right));
+      padding-bottom: max(1rem, var(--safe-bottom));
+      padding-left: max(1rem, var(--safe-left));
+    }
+  }
+  /* The scrolling field is the third inset surface: the header moves inboard,
+     so the content below it must too. The design gutters are max() minima, not
+     replacements: 0 / 0.375rem at <640, 1.5rem at >=640, all in rem so the
+     root32 gutter stays 12/48 px. The horizontal utility padding moved here
+     (one owner); the utilities would otherwise fight this rule. */
+  main.content-shell {
+    padding-left: max(0px, var(--safe-left));
+    padding-right: max(0.375rem, var(--safe-right));
+  }
+  @media (min-width: 640px) {
+    main.content-shell {
+      padding-left: max(1.5rem, var(--safe-left));
+      padding-right: max(1.5rem, var(--safe-right));
     }
   }
   @media (max-width: 639px) {
     /* The compact notification panel is a bottom sheet: the home indicator must
-       not sit on its last control. */
-    #notif-panel { padding-bottom: env(safe-area-inset-bottom, 0px); }
+       not sit on its last control, and a landscape cutout must not cover the
+       title, labels or switch. Only the content box is padded; the panel
+       background still paints under the cutout. */
+    #notif-panel {
+      padding-bottom: var(--safe-bottom);
+      padding-left: var(--safe-left);
+      padding-right: var(--safe-right);
+    }
   }
   /* Text that assistive tech must read but the layout must not show (labels
      that disambiguate a heading's parts, e.g. "model id"). */
@@ -142,8 +172,12 @@
   @media (hover: hover) { .card-hover:hover { transform: translateY(-2px); box-shadow: var(--shadow-card-hover); position: relative; z-index: 10; } .card-hover:active { transform: translateY(-1px) scale(.985); } }
   @media (hover: none) { .card-hover:active { transform: scale(.98); box-shadow: var(--shadow-card-hover); } }
 
-   /* The generated mark ships its own rounded navy tile; no extra frame. */
-   .app-logo { display: block; }
+   /* The generated mark ships its own rounded navy tile; no extra frame. The
+      box is pinned in px, not rem: at a 32 px root a w-8/h-8 box grew to 64 CSS
+      px but the largest simplified source (icon-96, declared 2x) could supply
+      only 48 CSS px, so DPR2/3 upscaled it. 32 px keeps the 48/96 px sources
+      sharp at DPR1/2/3, matching BRAND.md's "rendered at 32". */
+   .app-logo { display: block; width: 32px; height: 32px; }
    /* One wrapping meta line: the schedule and the fleet count share a row and
       a visible separator, instead of the fleet count orphaning onto a third
       line at 320. The separator exists only when the schedule has text. */
@@ -509,6 +543,11 @@
     .day-sep-acc .day-chevron,
     .filter-specs-chevron { transition: none; }
     .testing-pulse::after { animation: none; background: var(--color-status-testing); }
+    /* The card variant above is more specific (0,2,1), so the generic rule
+       here loses the background even though it sets the solidify. Restate the
+       same selector later in the reduce block: equal specificity, later order
+       wins, and the frozen wedge becomes the documented solid aqua outline. */
+    [id^="card-"].testing-pulse::after { background: var(--color-status-testing); }
     .card-hover, .card-hover:hover { transition: none; transform: none; }
     .ws-dot-pulse, .ws-dot-connecting { animation: none; }
     .fade-in { animation: none; }
@@ -581,35 +620,63 @@
   .acc-item[data-acc-toggle][aria-expanded="true"] .transition-transform { transform: rotate(180deg); }
   .day-sep-arrived { background: var(--color-accent-500) !important; transition: background 1.5s ease-out; }
   .day-sep-arrived.fade { background: var(--color-overlay) !important; }
-#modal-body { flex: 1 1 auto; min-height: 0; }
+#modal-body { flex: 1 1 auto; min-height: 0; container-type: inline-size; }
   #modal-scroll { flex: 1 1 auto; min-height: 0; overflow-x: clip; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--color-scrollbar-thumb) transparent; overscroll-behavior-y: contain; }
   #modal-scroll::-webkit-scrollbar { width: 10px; }
   #modal-scroll::-webkit-scrollbar-track { background: transparent; }
   #modal-scroll::-webkit-scrollbar-thumb { background: var(--color-scrollbar-thumb); border-radius: 4px; }
   #modal-scroll::-webkit-scrollbar-thumb:hover { background: var(--color-surface-400); }
-.modal-header-row { flex-shrink: 0; margin-bottom: 0; display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem 0 0.5rem 1rem; box-shadow: inset 0 -1px 0 var(--color-surface-500); }
-@media (min-width: 640px) { .modal-header-row { padding: 0.75rem 0 0.75rem 1.5rem; gap: 0.75rem; } #modal-decor.degraded-glow::before, #modal-decor.error-glow::before, #modal-decor.online-glow::before { border-radius: 12px; } #modal-decor.testing-pulse::after { border-radius: 16px; } }
-.modal-header-title { min-width: 0; flex: 1 1 0%; }
+/* The metric row's 8/4/2 split is a function of the track width, not the
+   viewport: text-only enlargement grows every rem track and value while the
+   viewport breakpoints never fire. These root-relative container steps are the
+   modal analogue of the card's 21.5rem/9rem tile queries and preserve the
+   documented default exactly (8 at >=52rem, 4 at >=27rem, 2 at >=14rem, 1
+   below). auto-fit is not equivalent: at root16 it measures 7/3/6 at
+   844/390/768 instead of the documented 4/2/4. The value keeps the card's
+   ellipsis guard as a defensive second line for pathological digits. */
+#modal-info > .grid { grid-template-columns: minmax(0, 1fr); }
+#modal-info > .grid > div > div:last-child { min-width: 0; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@container (min-width: 14rem) { #modal-info > .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container (min-width: 27rem) { #modal-info > .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@container (min-width: 52rem) { #modal-info > .grid { grid-template-columns: repeat(8, minmax(0, 1fr)); } }
+/* One clearance value for the absolutely positioned close button: its
+   min-w-11/min-h-11 box plus 0.75rem of air. It is a rem expression, so the
+   reserve grows with the glyph (56 px at root16, 84 at 24, 112 at 32). Desktop
+   owns it as row padding because the right cluster may wrap onto a second line;
+   the compact block owns it as title padding because only the title shares the
+   close's first row. */
+#modal-panel { position: relative; /* CSS owner for rounded.dialog; markup uses rounded-2xl. */ border-radius: 16px; --modal-close-reserve: calc(2.75rem + 0.75rem); }
+.modal-header-row { flex-shrink: 0; margin-bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.5rem 0 0.5rem 1rem; box-shadow: inset 0 -1px 0 var(--color-surface-500); }
+@media (min-width: 640px) { .modal-header-row { padding: 0.75rem var(--modal-close-reserve) 0.75rem 1.5rem; gap: 0.75rem; } #modal-decor.degraded-glow::before, #modal-decor.error-glow::before, #modal-decor.online-glow::before { border-radius: 12px; } #modal-decor.testing-pulse::after { border-radius: 16px; } }
+/* The title keeps a readable floor instead of collapsing to 0 under the
+   right-hand cluster; below that floor the row wraps and the right cluster
+   moves to its own line. */
+.modal-header-title { min-width: 10rem; max-width: 100%; box-sizing: border-box; flex: 1 1 0; overflow: hidden; }
 /* The display name truncates like the model id line beneath it. The heading is
-   flex:1 1 0% with min-width:0 and #modal-panel clips overflow, so an over-long
+   flex:1 1 0 with min-width:0 and #modal-panel clips overflow, so an over-long
    name used to be cut mid-glyph under the badges, with no ellipsis. */
 .modal-title-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.modal-header-right { display: flex; align-items: center; gap: 0.75rem; flex-shrink: 0; margin-left: auto; padding-right: 56px; }
-#modal-panel { position: relative; /* CSS owner for rounded.dialog; markup uses rounded-2xl. */ border-radius: 16px; }
+.modal-header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; flex-shrink: 1; min-width: 0; margin-left: auto; }
 #modal-close { position: absolute; top: 4px; right: 4px; z-index: 10; }
-  .modal-header-chk { display: flex; gap: 0.5rem; }
-  .modal-header-badges { display: flex; flex-direction: column; align-items: flex-end; gap: 0.25rem; }
+  .modal-header-chk { display: flex; flex-wrap: wrap; gap: 0.5rem; min-width: 0; }
+  /* The check chip is the one .badge-chip that may wrap: each slot is atomic
+     (symbol + label + age), so at 320/root32 the line grows a row inside the
+     panel instead of running past the clip edge. The ID selector deliberately
+     overrides .badge-chip's nowrap; the separator is owned by the slot before
+     it so a wrapped row never starts with a stray rule. */
+  #modal-chk .test-line { flex-wrap: wrap; max-width: 100%; min-width: 0; white-space: normal; row-gap: 2px; }
+  #modal-chk .test-line .chk-slot { display: inline-flex; align-items: center; gap: inherit; min-width: 0; white-space: nowrap; }
+  .modal-header-badges { display: flex; flex-direction: column; align-items: flex-end; gap: 0.25rem; flex-shrink: 0; }
   .modal-header-badges .badge-chip { white-space: nowrap; }
   @media (max-width: 639px) {
     .modal-header-row { flex-wrap: wrap; padding-bottom: 0.5rem; gap: 0.5rem; }
     /* The title owns the full first row and the close button is absolutely
-       positioned in the top-right corner (44 px hit box, 4 px inset). Reserve
-       its 48 px plus an 8 px gap so a long name/status line can never run under
-       it; the fixed 320 px measurement in the round-14 report proves the
-       clearance. Desktop is unchanged: .modal-header-right already carries the
-       reservation there. */
-    .modal-header-title { flex: 1 1 100%; padding-right: 56px; overflow: hidden; }
-    .modal-header-right { flex-wrap: wrap; margin-left: 0; flex-shrink: 1; align-items: flex-start; gap: 0.5rem; margin-top: 0; }
+       positioned in the top-right corner. Reserve the close box plus its gap at
+       the current root, so a long name/status line cannot run under it at
+       16/24/32 px roots. The right cluster moves to its own full-width row,
+       where no close clearance is needed. */
+    .modal-header-title { flex: 1 1 100%; min-width: 0; padding-right: var(--modal-close-reserve); box-sizing: border-box; overflow: hidden; }
+    .modal-header-right { flex: 1 1 100%; flex-wrap: wrap; margin-left: 0; flex-shrink: 1; align-items: flex-start; gap: 0.5rem; margin-top: 0; }
     .modal-header-badges { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
     .modal-header-badges .badge-chip { margin-top: 0; }
   }
@@ -650,7 +717,10 @@
   .drp-status-complete { color: var(--color-text-primary); }
   .drp-actions { display: flex; gap: 6px; justify-content: flex-end; flex: 0 0 auto; }
   @media (max-width: 639px) {
-    .date-range-popover { width: 100%; border-radius: 16px 16px 0 0; padding: 16px; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); animation: cal-in-mobile .2s ease-out; }
+    /* Full-width bottom sheet: the 16 px design inset is the minimum, the
+       landscape cutout is the floor. The background keeps painting under the
+       cutout because only the content box is padded. */
+    .date-range-popover { width: 100%; border-radius: 16px 16px 0 0; padding: 16px; padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right)); padding-bottom: calc(16px + var(--safe-bottom)); animation: cal-in-mobile .2s ease-out; }
   }
   /* Declared after both base animation rules so equal specificity resolves in
      favour of the reduce override. The early reduced-motion block cannot win
@@ -669,8 +739,8 @@
     /* The 70 px is the design anchor, not the whole header height: a top
        safe-area inset shifts the sticky header and its action cluster down, so
        the tray anchor follows it. At inset 0 the computed top stays 70 px. */
-    top: calc(70px + env(safe-area-inset-top, 0px));
-    right: max(16px, env(safe-area-inset-right, 0px));
+    top: calc(70px + var(--safe-top));
+    right: max(16px, var(--safe-right));
     z-index: 55;
     display: flex; flex-direction: column; gap: 8px;
     pointer-events: none; max-width: 360px; width: calc(100vw - 32px);
@@ -681,7 +751,7 @@
        indicator; at both insets 0 it reduces to viewport - 70 - 16. Only toasts
        take pointer events, so the gaps stay click-through while a wheel/touch
        over a toast scrolls the tray. */
-    max-height: calc(100dvh - 70px - env(safe-area-inset-top, 0px) - max(16px, env(safe-area-inset-bottom, 0px)));
+    max-height: calc(100dvh - 70px - var(--safe-top) - max(16px, var(--safe-bottom)));
     overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
   }
   /* While the detail modal is open its panel and close button are the top
@@ -739,9 +809,9 @@
        content box is what has to clear the cutouts. The background still paints
        under the insets (padding box), only the header/footer controls move in:
        the same promise the header, footer, modal and compact sheet keep. */
-    padding-top: env(safe-area-inset-top, 0px);
-    padding-right: env(safe-area-inset-right, 0px);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-top: var(--safe-top);
+    padding-right: var(--safe-right);
+    padding-bottom: var(--safe-bottom);
     background: var(--color-panel-bg); border-left: 1px solid var(--color-border-default);
     box-shadow: -8px 0 32px var(--color-panel-shadow); z-index: 60;
     display: flex; flex-direction: column;
@@ -849,7 +919,7 @@
       /* Bottom-anchored sheet: the top inset can never matter, but a landscape
          phone needs the side insets its full-width sheet spans. */
       padding-top: 0;
-      padding-left: env(safe-area-inset-left, 0px);
+      padding-left: var(--safe-left);
       border-radius: 16px 16px 0 0; border-left: none;
       transform: translateY(100%);
       box-shadow: 0 -8px 32px var(--color-panel-shadow);
@@ -1113,7 +1183,7 @@
        390x844 and 568x320 (its Help button ends at 40 px), so a fixed reserve
        would have to track it. Half a viewport can never reach a sticky header
        that occupies the top, and `dvh` follows a dynamic toolbar. */
-    #toast-container { top: auto; bottom: calc(2rem + env(safe-area-inset-bottom, 0px)); right: max(16px, env(safe-area-inset-right, 0px)); left: max(16px, env(safe-area-inset-left, 0px)); width: auto; max-width: none; max-height: 50dvh; }
+    #toast-container { top: auto; bottom: calc(2rem + var(--safe-bottom)); right: max(16px, var(--safe-right)); left: max(16px, var(--safe-left)); width: auto; max-width: none; max-height: 50dvh; }
     .toast { max-width: none; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -1330,7 +1400,7 @@
   <div class="float-bar-inner header-bar">
     <div class="header-main">
       <div class="flex items-center gap-3">
-        <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" id="repo-link" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" srcset="__STATIC_PREFIX__/icon-48.png 1x, __STATIC_PREFIX__/icon-96.png 2x" alt="" class="app-logo w-8 h-8 shrink-0" width="32" height="32"></a>
+        <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" id="repo-link" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" srcset="__STATIC_PREFIX__/icon-48.png 1x, __STATIC_PREFIX__/icon-96.png 2x" alt="" class="app-logo shrink-0" width="32" height="32"></a>
         <a href="/" class="no-underline header-home-link"><h1 class="text-lg font-semibold tracking-tight">__APP_NAME__</h1></a>
         <span id="ws-status" class="ml-2 inline-block w-2.5 h-2.5 rounded-full ws-dot-connecting" role="status" data-tip="ws_connecting" tabindex="0" aria-label="Connecting"><span id="ws-status-text" class="visually-hidden">Connecting</span></span>
       </div>
@@ -1369,7 +1439,7 @@
 <div id="filter-status-live" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="backend-down-banner" class="hidden bg-danger-700/20 border-b border-danger-700 text-center text-xs py-2" aria-hidden="true"></div>
 
-<main class="w-full px-0 sm:px-6 pr-1.5 pb-2 pt-2">
+<main class="w-full content-shell pb-2 pt-2">
 
   <div class="flex items-center justify-between mb-1">
     <!-- The card view pills are desktop-only: the compact sparkline already

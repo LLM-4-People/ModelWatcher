@@ -2945,6 +2945,16 @@ assert.ok(after.includes('LAST AUDITS'), 'a stripped metrics poll erased LAST AU
 assert.ok(after.includes('reasoning/tone'), 'a stripped metrics poll erased the audit evals');
 assert.equal(S.state.metrics['P::m'].last_audit_result.suites.length, 1,
   'setMetrics replaced the full result with the summary');
+
+// The server's retention projection can clear the slot: an explicit null is
+// authoritative and must remove the cached full record and LAST AUDITS.
+S.setMetrics({ 'P::m': { last_audit_epoch: null, last_audit_result: null } });
+assert.equal(S.state.metrics['P::m'].last_audit_result, null,
+  'an explicit null did not clear the cached full audit');
+assert.equal(S.state.metrics['P::m'].last_audit_epoch, null);
+const cleared = M._modalInfoHTML(entry, S.state.metrics['P::m']);
+assert.ok(!cleared.includes('LAST AUDITS'), 'a purged audit still rendered LAST AUDITS: ' + cleared);
+assert.ok(!cleared.includes('reasoning/tone'), 'a purged audit still rendered its evals');
 console.log('audit merge ok');
 """)
 
@@ -3776,11 +3786,15 @@ S.state.metrics = {
   },
   'Arch::b': {
     status: 'unknown', archived: true, archived_by: 'manual', data_start_epoch: 1700000000,
-    uptime_pct: 98.7, scores: { reliability_score: 91, speed_score: 88, consistency_score: 90 },
+    // Production /api/metrics shape: scoreBadges reads consistency/speed/
+    // reliability and the trend keys live under `trends`. The old fixture used
+    // the trend-key shape, so it passed without ever exercising the score line.
+    uptime_pct: 98.7, scores: { consistency: null, speed: null, reliability: 0 },
     last_test: { tps: 444.4, ttft_ms: 444.4, raw_p99_itl_ms: 44.4 },
   },
   'Live::l': {
     status: 'online', uptime_pct: 88.8,
+    scores: { consistency: 80.1, speed: 70.2, reliability: 90.3 },
     last_test: { tps: 666.6, ttft_ms: 555.5, raw_p99_itl_ms: 77.7 },
   },
 };
@@ -3817,6 +3831,30 @@ assert.equal(archTiles.length, 4, 'the archived card lost its four-cell layout: 
 for (const [, label, value] of archTiles) {
   assert.equal(value, '&mdash;', label + ' still presents a current value: ' + value);
 }
+// The composite score line is retained history too. The production fixture has
+// scores {consistency:null, speed:null, reliability:0}, which renders a visible
+// "R 0pts" unless the shared scoreBadges gate drops it.
+const manualHTML = cardHTML('Arch::b');
+assert.ok(manualHTML, 'the manual-archive card did not render');
+for (const html of [archHTML, manualHTML]) {
+  assert.doesNotMatch(html, /class="score-group"/,
+    'an archived card still paints a retained composite score: ' + html);
+  assert.doesNotMatch(html, /data-tip-id="scores-/,
+    'an archived card still registers a scores tooltip payload: ' + html);
+  assert.doesNotMatch(html, /0pts|Reliability 0|Scores: Reliability/,
+    'a retained score value reached the archived card: ' + html);
+}
+const manualTiles = [...manualHTML.matchAll(/data-metric-label="([^"]+)">([^<]*)</g)];
+assert.equal(manualTiles.length, 4, 'the manual-archive card lost its four-cell layout');
+for (const [, label, value] of manualTiles) {
+  assert.equal(value, '&mdash;', label + ' still presents a retained value: ' + value);
+}
+// The gate is archive-specific: a live card with the production score shape
+// must still render its C/S/R group.
+assert.match(liveHTML, /class="score-group"/,
+  'the archive gate swallowed a live card\'s composite score');
+assert.match(liveHTML, /data-tip-id="scores-Live__l"/,
+  'the live card lost its scores tooltip payload');
 for (const stale of ['111.1', '222.2', '33.3', '44.4']) {
   assert.ok(!archHTML.includes(stale), 'stale measurement ' + stale + ' reached the archived card');
 }
@@ -4012,8 +4050,9 @@ console.log('score tooltip ids ok');
 
 def test_newer_stripped_audit_epoch_does_not_keep_the_old_full_result(tmp_path):
     state_src = _read("state.js")
-    assert "export function carryFullAuditResult(prevAudit, nextAudit)" in state_src
-    assert "const sameRun = nextAudit.ts_epoch == null || prevAudit.ts_epoch === nextAudit.ts_epoch;" in state_src
+    assert "export function carryFullAuditResult(prevAudit, nextAudit, nextEpoch)" in state_src
+    assert "const sameRun = nextEpoch != null" in state_src
+    assert "? prevAudit.ts_epoch == null || prevAudit.ts_epoch === nextEpoch" in state_src
     ws = _read("ws.js")
     assert "carryFullAuditResult(state.metrics[msg.model].last_audit_result, ar)" in ws, (
         "ws.js still keeps the old full audit result unconditionally"
@@ -4830,7 +4869,103 @@ console.log('accordion load more focus ok');
 """)
 
 
-# ── A5-6: accordion expansion is a render input, not DOM state ──────────────
+def test_modal_reopen_during_chart_load_binds_one_range_listener(tmp_path):
+    """S4-3: close + same-model reopen while `_loadChartJS()` is pending queued
+    two continuations. Both bound the live range pills, so one Custom click ran
+    two handlers: the first opened the calendar, the second closed it. The open
+    generation token rejects the superseded continuation."""
+    _write_modal_runtime_harness(tmp_path)
+    (tmp_path / "stubs" / "chart.mjs").write_text("""
+let resolveLoad;
+const pending = new Promise((resolve) => { resolveLoad = resolve; });
+export const resolveChartLoad = () => { globalThis.__loaded = true; resolveLoad(); };
+export const _loadChartJS = () => (globalThis.__loaded ? Promise.resolve() : pending);
+export const initChart = () => {};
+export const updateChartView = () => false;
+export const CHART_VIEWS = [];
+export const clearModelChartCache = () => {};
+export const chartPhHTML = () => '';
+export const reportChartLoadFailure = () => {};
+export const cancelPendingChart = () => {};
+export const _transformModalBuckets = (b) => b;
+export const _calculateBuckets = () => 10;
+export const setChartPlaceholder = () => null;
+""", encoding="utf-8")
+
+    _run_plain_node(tmp_path, _MODAL_DOM_PRELUDE + r"""
+const CH = await import('./stubs/chart.mjs');
+const D = await import('./datepicker.mjs');
+
+// Model the live pill nodes a browser parses from #modal-body. A body rewrite
+// creates new nodes; a listener stays on the node the user actually sees.
+let lastHtml = null;
+let pills = [];
+function syncPills() {
+  const html = globalThis.__byId.get('modal-body')._html;
+  if (html === lastHtml) return;
+  lastHtml = html;
+  pills = [...html.matchAll(/data-range="([^"]+)"/g)].map(([, key]) => ({
+    dataset: { range: key }, disabled: false, handlers: [],
+    addEventListener(type, fn) { if (type === 'click') this.handlers.push(fn); },
+    setAttribute() {}, removeAttribute() {},
+    hasAttribute(name) { return name === 'aria-haspopup' && key === 'custom'; },
+    getAttribute(name) { return name === 'data-range' ? key : null; },
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    getBoundingClientRect: () => ({ top: 0, left: 0, width: 40, height: 20, bottom: 20 }),
+    getAnimations: () => [], querySelector: () => null, contains: () => false,
+    focus() {}, remove() { this.isConnected = false; }, isConnected: true,
+  }));
+}
+const realQueryAll = document.querySelectorAll;
+document.querySelectorAll = (sel) => {
+  if (sel === '[data-range]') { syncPills(); return pills; }
+  return realQueryAll ? realQueryAll(sel) : [];
+};
+const custom = () => {
+  syncPills();
+  return pills.find((p) => p.dataset.range === 'custom');
+};
+// A body rewrite is a new node identity even when the markup is identical.
+const open = (key) => { M.openModal(key); lastHtml = null; };
+
+open('P::m');
+await tick();
+assert.equal(custom().handlers.length, 0, 'the deferred loader already bound the pills');
+
+M.closeModal();
+open('P::m');                    // same model, loader still pending
+await tick();
+assert.equal(custom().handlers.length, 0, 'a superseded continuation bound before resolution');
+
+CH.resolveChartLoad();
+for (let i = 0; i < 8; i++) await tick();
+assert.equal(custom().handlers.length, 1,
+  'close + same-model reopen bound more than one live range listener');
+
+// One click must open the calendar and leave it open.
+const realCreateElement = document.createElement;
+document.createElement = (tag) => {
+  const el = realCreateElement(tag);
+  el.remove = function () { this.isConnected = false; };
+  return el;
+};
+custom().handlers[0]();
+assert.equal(D.isDatePickerOpen(), true, 'Custom opened then closed the calendar');
+D.closeDatePicker({ restoreFocus: false });
+
+// Control: a resolved-loader open also binds exactly one listener.
+M.closeModal();
+open('P::m');
+for (let i = 0; i < 4; i++) await tick();
+assert.equal(custom().handlers.length, 1, 'a later open did not bind exactly one listener');
+custom().handlers[0]();
+assert.equal(D.isDatePickerOpen(), true, 'a later open could not open the calendar');
+D.closeDatePicker({ restoreFocus: false });
+console.log('modal reopen listener ok');
+""")
+
+
+
 # Regression: `_accordionItems` always wrote aria-expanded="false" and a hidden
 # detail; the click handler only mutated the DOM. A live result re-rendered the
 # accordion and collapsed every open row.
@@ -6146,32 +6281,69 @@ def test_installed_window_respects_safe_area_insets():
     """The manifest ships a black-translucent standalone status bar.
 
     Without `viewport-fit=cover` every `env(safe-area-inset-*)` is zero, and
-    with it the sticky bars, the modal, the compact notification sheet and the
-    Help sheet would otherwise sit under the status bar, the notch and the home
-    indicator. env() is 0 wherever the browser already reserves the space, so
-    an ordinary tab keeps today's geometry. The Help panel is a fixed child of
-    <body> (outside the padded shell), so it carries the insets itself: the
-    side sheet needs top/right/bottom, and the compact bottom sheet needs the
-    side edges its full-width box spans (top is reset to 0).
+    with it the sticky bars, the modal, the scrolling content, the compact
+    notification/date sheets and the Help sheet would otherwise sit under the
+    status bar, the notch and the home indicator. env() is 0 wherever the
+    browser already reserves the space, so an ordinary tab keeps today's
+    geometry. The four inset values live once in `:root` and every surface
+    consumes `var(--safe-*)`; the fixed sheets cannot inherit a body padding,
+    so each applies max(<design minimum>, var()) at its own containing block.
     """
     html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     meta = re.search(r'<meta name="viewport"[^>]*>', html).group(0)
     assert "viewport-fit=cover" in meta, "the viewport never exposes the safe-area insets"
+
+    # One owner for the inset value: the four env() reads exist only in :root.
+    assert html.count("env(safe-area-inset-") == 4, (
+        "a consumer still reads env() directly instead of the --safe-* owner"
+    )
+    for side in ("top", "right", "bottom", "left"):
+        assert re.search(
+            rf"--safe-{side}:\s*env\(safe-area-inset-{side},\s*0px\)", html
+        ), f"the --safe-{side} owner is missing"
+
+    def get(pattern: str) -> bool:
+        return bool(re.search(pattern, html, re.S))
+
     checks = {
-        r"header\.float-bar\s*\{[^}]*padding-top:\s*env\(safe-area-inset-top": "header top inset",
-        r"footer\.float-bar\s*\{[^}]*padding-bottom:\s*env\(safe-area-inset-bottom": "footer bottom inset",
-        r"#modal\s*\{[^}]*padding-top:\s*max\(0\.25rem,\s*env\(safe-area-inset-top": "modal top inset",
-        r"#modal\s*\{[^}]*padding-bottom:\s*max\(0\.25rem,\s*env\(safe-area-inset-bottom": "modal bottom inset",
-        r"#notif-panel\s*\{[^}]*padding-bottom:\s*env\(safe-area-inset-bottom": "compact sheet bottom inset",
-        r"#help-panel\s*\{[^}]*padding-top:\s*env\(safe-area-inset-top": "help side-sheet top inset",
-        r"#help-panel\s*\{[^}]*padding-right:\s*env\(safe-area-inset-right": "help side-sheet right inset",
-        r"#help-panel\s*\{[^}]*padding-bottom:\s*env\(safe-area-inset-bottom": "help bottom inset",
-        r"#help-panel\s*\{[^}]*padding-left:\s*env\(safe-area-inset-left": "help compact sheet left inset",
+        r"header\.float-bar\s*\{[^}]*padding-top:\s*var\(--safe-top\)": "header top inset",
+        r"footer\.float-bar\s*\{[^}]*padding-bottom:\s*var\(--safe-bottom\)": "footer bottom inset",
+        r"#modal\s*\{[^}]*padding-top:\s*max\(0\.25rem,\s*var\(--safe-top\)\)": "modal top inset",
+        r"#modal\s*\{[^}]*padding-bottom:\s*max\(0\.25rem,\s*var\(--safe-bottom\)\)": "modal bottom inset",
+        r"#notif-panel\s*\{[^}]*padding-bottom:\s*var\(--safe-bottom\)": "compact sheet bottom inset",
+        r"#notif-panel\s*\{[^}]*padding-left:\s*var\(--safe-left\)": "compact sheet left inset",
+        r"#notif-panel\s*\{[^}]*padding-right:\s*var\(--safe-right\)": "compact sheet right inset",
+        r"#help-panel\s*\{[^}]*padding-top:\s*var\(--safe-top\)": "help side-sheet top inset",
+        r"#help-panel\s*\{[^}]*padding-right:\s*var\(--safe-right\)": "help side-sheet right inset",
+        r"#help-panel\s*\{[^}]*padding-bottom:\s*var\(--safe-bottom\)": "help bottom inset",
+        r"#help-panel\s*\{[^}]*padding-left:\s*var\(--safe-left\)": "help compact sheet left inset",
     }
-    missing = [label for pattern, label in checks.items() if not re.search(pattern, html)]
+    missing = [label for pattern, label in checks.items() if not get(pattern)]
     assert not missing, "safe-area padding missing: " + ", ".join(missing)
+
     # The desktop modal keeps its p-4 geometry rather than collapsing to p-1.
-    assert re.search(r"#modal\s*\{[^}]*padding-top:\s*max\(1rem,\s*env\(safe-area-inset-top", html)
+    assert get(r"#modal\s*\{[^}]*padding-top:\s*max\(1rem,\s*var\(--safe-top\)\)")
+
+    # The scrolling field was the one surface that never consumed the insets.
+    # Its mobile gutters are design minima (0 left / 0.375rem right), not a
+    # replacement; the >=640 rule keeps the 1.5rem desktop gutter.
+    assert get(
+        r"main\.content-shell\s*\{[^}]*padding-left:\s*max\(0px,\s*var\(--safe-left\)\)"
+        r"[^}]*padding-right:\s*max\(0\.375rem,\s*var\(--safe-right\)\)"
+    ), "the main content shell does not own the horizontal safe-area inset"
+    assert get(
+        r"@media\s*\(min-width:\s*640px\)\s*\{\s*main\.content-shell\s*\{"
+        r"[^}]*padding-left:\s*max\(1\.5rem,\s*var\(--safe-left\)\)"
+        r"[^}]*padding-right:\s*max\(1\.5rem,\s*var\(--safe-right\)\)"
+    ), "the desktop content gutter was replaced instead of max()-ed"
+
+    # The compact date-range sheet is a body-level fixed child too: both sides
+    # keep their 16 px design minimum at zero inset.
+    assert get(
+        r"\.date-range-popover\s*\{[^}]*padding-left:\s*max\(16px,\s*var\(--safe-left\)\)"
+        r"[^}]*padding-right:\s*max\(16px,\s*var\(--safe-right\)\)"
+    ), "the compact date sheet does not own the horizontal safe-area inset"
+
     # The compact Help sheet is bottom-anchored, so it must not add the top
     # inset: a padded top would lift the sheet off the bottom edge for no gain.
     help_bodies = re.findall(r"#help-panel\s*\{([^}]*)\}", html)

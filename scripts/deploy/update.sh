@@ -666,27 +666,29 @@ restore_image_rollback() {
   return 0
 }
 
-# The pull moves a tag reference to the candidate before the preflight runs, so
-# a refused candidate would otherwise stay reachable through that tag: a later
-# manual `docker compose up` would start the release this tick refused. Put the
-# tag back on the image that was running when the tick started. A digest-pinned
-# reference cannot be retagged, and the original reference still names the image
-# the operator chose, so there is nothing to restore there.
-restore_refused_compose_tag() {
+# The pull moves a tag reference to the candidate before the deploy decision
+# runs, so a candidate this tick will not deploy would otherwise stay reachable
+# through that tag: a later manual `docker compose up` would start it. Put the
+# tag back on the image that was running when the tick started, naming the
+# reason in the log. A digest-pinned reference cannot be retagged, and the
+# original reference still names the image the operator chose, so there is
+# nothing to restore there.
+restore_compose_tag() {
+  local reason=$1
   case "$pull_name" in
     *@*)
-      log "the compose reference $pull_name is digest-pinned; no tag to restore after the refused preflight"
+      log "the compose reference $pull_name is digest-pinned; no tag to restore $reason"
       return 0 ;;
   esac
   if [ -z "$rollback_image_id" ] || ! is_image_id "$rollback_image_id"; then
-    log "no captured previous image is available to restore $pull_name after the refused preflight"
+    log "no captured previous image is available to restore $pull_name $reason"
     return 0
   fi
   if ! run docker image tag "$rollback_image_id" "$pull_name"; then
-    log "ERROR: could not restore the compose tag $pull_name to $rollback_image_id after the refused preflight" >&2
+    log "ERROR: could not restore the compose tag $pull_name to $rollback_image_id $reason" >&2
     return 1
   fi
-  log "restored the compose tag $pull_name to $rollback_image_id after the refused preflight"
+  log "restored the compose tag $pull_name to $rollback_image_id $reason"
   return 0
 }
 
@@ -923,6 +925,11 @@ if [ "$image_mode" = "1" ]; then
     # service: a persistently bad release must not bounce the healthy container
     # on every timer tick. Exit 0 is the existing "nothing to do" path.
     if ! image_backoff_gate; then
+      # The pull above moved a tag reference to the failed candidate. Restore
+      # it before the "nothing to do" exit: the whole backoff window must not
+      # leave a manual `docker compose up` pointed at the image that just
+      # failed. A failed restore must not turn this into a quiet success.
+      restore_compose_tag "after the failed-target backoff"
       exit 0
     fi
     # The candidate is pulled; validate the deployment's mounted config with its
@@ -932,7 +939,7 @@ if [ "$image_mode" = "1" ]; then
       # The pull already moved a tag reference to the refused candidate; put it
       # back before exiting so a later manual `docker compose up` cannot start
       # it. This never stops, recreates, or rewrites the marker.
-      restore_refused_compose_tag || true
+      restore_compose_tag "after the refused preflight"
       exit 1
     fi
   fi

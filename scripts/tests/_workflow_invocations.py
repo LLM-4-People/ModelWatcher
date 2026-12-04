@@ -10,8 +10,16 @@ option, ``-o``/``--override-ini`` (which can inject ``addopts``) or
 environment variable that redirects the interpreter, a matrix that can exclude
 its only leg, a job ``container`` that replaces the runtime, or a ``needs`` job
 that can be skipped all leave the job green while the gate never runs.
-``required_ci_step_errors()`` is the single validator; its consumers are
-``test_workflow_pipelines``, ``test_workflow_contracts_round27``, and
+``required_ci_step_errors()`` is the single validator for every required job;
+``REQUIRED_CI_JOBS`` is the per-job table (the python suite gates and the lock
+reproducibility gates). ``release_gate_errors()`` is the same policy for the
+publish workflow's release job, whose dispositions and environment differ
+enough to need an explicit allowance list instead of the CI job defaults.
+Both small jobs also pin their full shipped step list
+(``REQUIRED_LOCK_STEP_PINS`` and ``REQUIRED_RELEASE_STEP_PINS``): a required
+command is not enough when an inserted step can rewrite the verifier or hide
+the lock diff. Consumers are ``test_workflow_pipelines``,
+``test_workflow_contracts_round27``, ``test_workflow_security``, and
 ``test_pytest_config``.
 
 The approved pytest invocation is composed from independent owners
@@ -56,6 +64,264 @@ REQUIRED_CI_COMMANDS: tuple[str, ...] = (
     "python -m ruff check backend scripts",
     "python -m compileall -q backend",
     REQUIRED_CI_PYTEST_COMMAND,
+)
+
+# The lock job is the only check that requirements.lock was regenerated from
+# requirements.txt. It has the same "presence is not an invocation" exposure as
+# the suite job, so it gets the same whole-step/disposition policy. The pip
+# step is one run because the guard and the download must not be separable.
+REQUIRED_LOCK_JOB = "lock"
+REQUIRED_LOCK_COMMANDS: tuple[str, ...] = (
+    "python scripts/util/regen_requirements_lock.py",
+    "git ls-files --error-unmatch requirements.lock",
+    "git diff --exit-code -- requirements.lock",
+    "set -euo pipefail\n"
+    "python -m pip download --require-hashes --no-deps "
+    '-r requirements.lock -d "$RUNNER_TEMP/lock-download"',
+)
+
+# One table owns the per-job policy: adding a required CI job means adding its
+# commands here, not a second validator with weaker rules. The lock job's
+# validator also pins its full step list (`REQUIRED_LOCK_STEP_PINS`) so no
+# inserted step can hide the diff.
+REQUIRED_CI_JOBS: dict[str, tuple[str, ...]] = {
+    REQUIRED_CI_JOB: REQUIRED_CI_COMMANDS,
+    REQUIRED_LOCK_JOB: REQUIRED_LOCK_COMMANDS,
+}
+
+# --- required release gate ---------------------------------------------------
+
+# The release job's commit-scoped CI check is the last gate before a version is
+# minted. Its command is matched whole (the `set -euo pipefail` guard is part of
+# the approved invocation), and the job allows only the dispositions the
+# documented automatic/manual paths need.
+REQUIRED_RELEASE_JOB = "release"
+REQUIRED_RELEASE_BUILD_JOB = "build-and-push"
+REQUIRED_RELEASE_NEEDS = REQUIRED_RELEASE_BUILD_JOB
+REQUIRED_RELEASE_COMMAND = (
+    "set -euo pipefail\n"
+    "python3 scripts/util/verify_ci.py --mode release "
+    '--sha "${RESOLVED_SHA}"'
+)
+REQUIRED_RELEASE_JOB_IF = (
+    "(github.event_name == 'workflow_run' "
+    "&& github.event.workflow_run.conclusion == 'success') "
+    "|| (github.event_name == 'workflow_dispatch' "
+    "&& github.event.inputs.release == 'true')"
+)
+REQUIRED_RELEASE_BUILD_JOB_IF = (
+    "github.event_name == 'workflow_dispatch' "
+    "|| (github.event_name == 'workflow_run' "
+    "&& github.event.workflow_run.conclusion == 'success' "
+    "&& github.event.workflow_run.event == 'push')"
+)
+
+# The publish workflow's three top-level values are inputs to the build/release
+# steps, not switches for the gate. The release job adds no inherited env; the
+# gate step needs only its token.
+ALLOWED_RELEASE_WORKFLOW_ENV: frozenset[str] = frozenset(
+    {"REGISTRY", "IMAGE_NAME", "SOURCE_SHA"}
+)
+ALLOWED_RELEASE_JOB_ENV: frozenset[str] = frozenset()
+ALLOWED_RELEASE_STEP_ENV: dict[str, frozenset[str]] = {
+    REQUIRED_RELEASE_COMMAND: frozenset({"GH_TOKEN"}),
+}
+REQUIRED_RELEASE_STEP_ENV: dict[str, dict[str, str]] = {
+    REQUIRED_RELEASE_COMMAND: {"GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}"},
+}
+
+# The Resolve step is the one legitimate GITHUB_ENV writer before the gate: the
+# resolved commit id is the object every later step names. Any other write (or
+# any change to this line) could redefine what the gate verifies.
+ALLOWED_RELEASE_GITHUB_ENV_WRITES: tuple[str, ...] = (
+    'echo "RESOLVED_SHA=${resolved}" >> "${GITHUB_ENV}"',
+)
+
+# The release job may carry a job-level `if` only in its documented form; these
+# are the other job keys that can green/skip/replace it.
+_RELEASE_JOB_DISPOSITION_KEYS = ("continue-on-error", "strategy", "container")
+
+# --- pinned step lists -------------------------------------------------------
+# The gate checks above prove the required command runs. They do not prove the
+# surrounding step list is unchanged: an added step can rewrite the verifier
+# before the gate runs, and an added `git update-index --assume-unchanged
+# requirements.lock` makes the lock job's `git diff --exit-code` exit 0 on a
+# changed lock. These pins are the shipped step identity, in order: every
+# allowed action ref and `with` value, the exact normalized `run`, `env`, `id`,
+# and the one documented step `if`. Any inserted, removed, reordered, or
+# rewritten step is rejected.
+CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+SETUP_PYTHON_ACTION = (
+    "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+)
+SETUP_UV_ACTION = (
+    "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
+)
+
+_RELEASE_RESOLVE_RUN = r"""
+set -euo pipefail
+if ! resolved="$(git rev-parse --verify --quiet "${SOURCE_SHA}^{commit}")"; then
+  echo "::error::${SOURCE_SHA} is not a commit in this repository"
+  exit 1
+fi
+echo "RESOLVED_SHA=${resolved}" >> "${GITHUB_ENV}"
+"""
+
+_RELEASE_FETCH_TAGS_RUN = r"""
+git fetch --tags --force --quiet origin
+"""
+
+_RELEASE_COMPUTE_VERSION_RUN = r"""
+set -euo pipefail
+# A missing digest would put an unusable image reference in the
+# release body; fail before minting a version.
+if [ -z "${DIGEST}" ]; then
+  echo "::error::the build job reported no image digest"
+  exit 1
+fi
+image="${REGISTRY}/$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')@${DIGEST}"
+python3 scripts/util/next_version.py \
+  --until "${RESOLVED_SHA}" \
+  --remote origin \
+  --image "${image}" \
+  --commit "${RESOLVED_SHA}" \
+  --run-url "${RUN_URL}" \
+  --github-output "${GITHUB_OUTPUT}" \
+  --notes-file release-notes.md
+"""
+
+_RELEASE_DETERMINE_LATEST_RUN = r"""
+set -euo pipefail
+latest=false
+# `gh release view || true` collapsed "no previous release" with
+# 401/403/429/5xx/transport failures, so a transient blip let an older
+# commit take the Latest badge. Read the HTTP status line instead: only
+# 404 means there is no previous release. Any other unreadable answer
+# keeps the badge where it is (the release is still created).
+rc=0
+response="$(gh api --include "repos/${GITHUB_REPOSITORY}/releases/latest" 2>&1)" || rc=$?
+status="$(printf '%s\n' "${response}" | awk 'tolower($1) ~ /^http\// {print $2; exit}')"
+if [ "${status}" = "404" ]; then
+  latest=true
+elif [ "${status}" = "200" ]; then
+  previous_tag="$(printf '%s\n' "${response}" | sed -n '/^{/,$p' | jq -r '.tag_name // empty')"
+  if [ -z "${previous_tag}" ]; then
+    echo "::warning::GitHub returned no tag name for the latest release; creating the release without moving Latest."
+    echo "Latest not moved: the previous release metadata was unreadable." >> "${GITHUB_STEP_SUMMARY}"
+  else
+    # Resolve the previous release's own tag, not targetCommitish: an
+    # older release may record a branch name there.
+    previous_sha="$(git rev-parse --verify --quiet "refs/tags/${previous_tag}^{commit}" || true)"
+    if [ -z "${previous_sha}" ]; then
+      head_sha="$(git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" || true)"
+      if [ -n "${head_sha}" ] && [ "${RESOLVED_SHA}" = "${head_sha}" ]; then
+        latest=true
+      fi
+    elif [ "${RESOLVED_SHA}" = "${previous_sha}" ]; then
+      latest=false
+    elif git merge-base --is-ancestor "${RESOLVED_SHA}" "${previous_sha}"; then
+      # This commit is older than the current Latest release (a stale
+      # CI re-run or a deliberate older-SHA dispatch): create the
+      # release without moving the "Latest" pointer backwards.
+      latest=false
+    else
+      latest=true
+    fi
+  fi
+else
+  echo "::warning::Could not read the current Latest release (HTTP ${status:-unknown}, gh exit ${rc}); creating the release without moving Latest."
+  echo "Latest not moved: the previous release could not be read (HTTP ${status:-unknown}, gh exit ${rc})." >> "${GITHUB_STEP_SUMMARY}"
+fi
+echo "latest=${latest}" >> "$GITHUB_OUTPUT"
+"""
+
+_RELEASE_CREATE_RELEASE_RUN = r"""
+set -euo pipefail
+# The tag is created at the exact commit this image was built from,
+# never at the current default-branch head.
+gh release create "${TAG}" \
+  --target "${RESOLVED_SHA}" \
+  --title "${TAG}" \
+  --notes-file release-notes.md \
+  --draft=false \
+  --prerelease=false \
+  --latest="${LATEST}"
+echo "Released \`${TAG}\` at \`${RESOLVED_SHA}\` (latest=${LATEST})." >> "$GITHUB_STEP_SUMMARY"
+"""
+
+REQUIRED_RELEASE_STEP_PINS: tuple[dict[str, object], ...] = (
+    {
+        "name": "Checkout",
+        "uses": CHECKOUT_ACTION,
+        "with": {
+            "ref": "${{ github.event.repository.default_branch }}",
+            "fetch-depth": 0,
+            "fetch-tags": True,
+        },
+    },
+    {
+        "name": "Resolve the released commit",
+        "run": _RELEASE_RESOLVE_RUN,
+    },
+    {
+        "name": "Verify CI passed for this commit",
+        "env": REQUIRED_RELEASE_STEP_ENV[REQUIRED_RELEASE_COMMAND],
+        "run": REQUIRED_RELEASE_COMMAND,
+    },
+    {
+        "name": "Fetch release tags",
+        "run": _RELEASE_FETCH_TAGS_RUN,
+    },
+    {
+        "name": "Compute the next version and release notes",
+        "id": "version",
+        "env": {
+            "DIGEST": "${{ needs.build-and-push.outputs.digest }}",
+            "RUN_URL": (
+                "${{ github.server_url }}/${{ github.repository }}/actions/runs/"
+                "${{ github.run_id }}"
+            ),
+        },
+        "run": _RELEASE_COMPUTE_VERSION_RUN,
+    },
+    {
+        "name": "Determine whether this is the newest release",
+        "id": "newest",
+        "env": {
+            "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+            "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+        },
+        "run": _RELEASE_DETERMINE_LATEST_RUN,
+    },
+    {
+        "name": "Create the GitHub release",
+        "if": "steps.version.outputs.skip != 'true'",
+        "env": {
+            "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+            "TAG": "${{ steps.version.outputs.tag }}",
+            "LATEST": "${{ steps.newest.outputs.latest }}",
+        },
+        "run": _RELEASE_CREATE_RELEASE_RUN,
+    },
+)
+
+REQUIRED_LOCK_STEP_PINS: tuple[dict[str, object], ...] = (
+    {"uses": CHECKOUT_ACTION},
+    {"uses": SETUP_PYTHON_ACTION, "with": {"python-version": "3.13"}},
+    {
+        "uses": SETUP_UV_ACTION,
+        "with": {"version": "0.11.17", "enable-cache": False},
+    },
+    {"name": "Regenerate the lock", "run": REQUIRED_LOCK_COMMANDS[0]},
+    {"name": "The lock is tracked", "run": REQUIRED_LOCK_COMMANDS[1]},
+    {
+        "name": "The committed lock matches requirements.txt",
+        "run": REQUIRED_LOCK_COMMANDS[2],
+    },
+    {
+        "name": "The lock downloads with hashes on Linux",
+        "run": REQUIRED_LOCK_COMMANDS[3],
+    },
 )
 
 # Options that narrow a pytest run, or exit successfully without running it.
@@ -171,21 +437,163 @@ def _job_steps(document: dict, job_name: str) -> list[dict]:
     return [step for step in steps if isinstance(step, dict)] if isinstance(steps, list) else []
 
 
-def normalized_step_run(step: dict) -> str:
-    """One run body as one space-separated line, with comments dropped.
+def _comment_line_continues(run: str) -> bool:
+    """A comment-only line ending in a backslash executes the next line.
 
-    A backslash continuation or a wrapped shell block still spells the same
-    command; normalizing whitespace keeps the required-command match about the
-    command, not about how the YAML laid it out. A commented-out command is not
-    an invoked gate, so comment-only lines are removed first.
+    Bash ends the comment at the escaped newline and runs the following line.
+    Joining that line into the comment before dropping comment lines would hide
+    an arbitrary command, so any trailing backslash (odd or even, with optional
+    trailing whitespace) makes the whole body fail closed.
+    """
+    return any(
+        line.lstrip().startswith("#") and line.rstrip().endswith("\\")
+        for line in run.split("\n")
+    )
+
+
+def normalized_step_run(step: dict) -> str:
+    """A run body as its exact line sequence, with inert text removed.
+
+    Shell line breaks are semantic: ``set -euo pipefail`` alone is a guard, but
+    ``set -euo pipefail command`` passes ``command`` to ``set`` and never runs
+    it. An explicit backslash continuation is equivalent to one line, so it is
+    joined; everything else keeps its line structure. A commented-out command is
+    not an invoked gate, so comment-only lines are removed. A comment-only line
+    ending in a backslash is different: bash executes the line after it, so the
+    raw body is returned instead, which cannot equal any approved command.
+
+    Only trailing whitespace on each line and blank lines at the outer edges are
+    ignored; leading indentation and interior blank lines are part of the pinned
+    body.
     """
     run = step.get("run")
     if not isinstance(run, str):
         return ""
-    body = "\n".join(
-        line for line in join_continuations(run).split("\n") if not line.lstrip().startswith("#")
+    if _comment_line_continues(run):
+        return run
+    lines = [
+        line.rstrip()
+        for line in join_continuations(run).split("\n")
+        if not line.lstrip().startswith("#")
+    ]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _normalized_expression(value: object) -> str:
+    """A job ``if`` as one line, so layout does not change the contract."""
+    return " ".join(str(value or "").split())
+
+
+def _collapsed(text: str) -> str:
+    """One line with every whitespace run collapsed (diagnostics only).
+
+    Equality after collapsing means the same tokens survived but their line
+    structure changed, which is exactly the folded/split-guard bypass.
+    """
+    return " ".join(text.split())
+
+
+# The keys a pinned step may carry. Anything else (`shell`, `working-directory`,
+# `continue-on-error`, `timeout-minutes`, a second `uses`, ...) is not in the
+# shipped step and is reported.
+_PINNED_STEP_KEYS = ("name", "id", "uses", "with", "run", "env", "if")
+
+
+def _pinned_step_errors(
+    owner: str, index: int, step: object, pin: dict[str, object]
+) -> list[str]:
+    """One worked step must be exactly its shipped pin, field for field."""
+    label = pin.get("name") or pin.get("uses") or f"step {index}"
+    prefix = f"{owner}: step {index} ({label})"
+    if not isinstance(step, dict):
+        return [f"{prefix} must be a mapping"]
+    errors: list[str] = []
+    extra = sorted(str(key) for key in step if key not in _PINNED_STEP_KEYS)
+    if extra:
+        errors.append(f"{prefix} carries unapproved keys {extra}")
+    for key in _PINNED_STEP_KEYS:
+        expected = pin.get(key)
+        if key == "run":
+            actual = normalized_step_run(step) if "run" in step else None
+            wanted = (
+                normalized_step_run({"run": expected})
+                if isinstance(expected, str)
+                else None
+            )
+        elif key == "if":
+            actual = _normalized_expression(step["if"]) if "if" in step else None
+            wanted = (
+                _normalized_expression(expected)
+                if isinstance(expected, str)
+                else None
+            )
+        else:
+            actual = step.get(key)
+            wanted = expected
+        if actual != wanted:
+            errors.append(f"{prefix}: `{key}` does not match the shipped step")
+    return errors
+
+
+def _step_list_errors(
+    owner: str,
+    document: dict,
+    job: str,
+    pins: tuple[dict[str, object], ...],
+) -> list[str]:
+    """The job's whole step list, in order, is exactly the shipped list.
+
+    The step count catches an inserted or removed step. When the count matches,
+    the positional comparison catches a replacement or reordering. ``run``
+    bodies are compared after the same normalization as the gate command, so
+    layout alone is not a violation. The raw list is used, not the dict-filtered
+    locator, so a malformed extra step cannot hide from the count.
+    """
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    job_document = jobs.get(job) if isinstance(jobs, dict) else None
+    steps = job_document.get("steps") if isinstance(job_document, dict) else None
+    steps = steps if isinstance(steps, list) else []
+    errors: list[str] = []
+    if len(steps) != len(pins):
+        errors.append(
+            f"{owner}: the job must have exactly {len(pins)} steps in the "
+            f"shipped order; found {len(steps)}"
+        )
+        return errors
+    for index, pin in enumerate(pins, 1):
+        errors.extend(_pinned_step_errors(owner, index, steps[index - 1], pin))
+    return errors
+
+
+def release_gate_step_errors(
+    step: dict, owner: str = "docker-publish.yml:release"
+) -> list[str]:
+    """The release gate is exactly the approved whole command, unmodified.
+
+    A substring test accepts ``shell:`` (the run text is unchanged) and a
+    comment-only or quoted body. The step must be the whole normalized
+    invocation, carry no disposition key, and declare only its token env.
+    """
+    errors: list[str] = []
+    if normalized_step_run(step) != REQUIRED_RELEASE_COMMAND:
+        errors.append(
+            f"{owner}: the release gate must be the whole approved command "
+            f"`{REQUIRED_RELEASE_COMMAND}`"
+        )
+    errors.extend(
+        _step_errors(
+            owner,
+            step,
+            REQUIRED_RELEASE_COMMAND,
+            REQUIRED_RELEASE_STEP_ENV,
+            ALLOWED_RELEASE_STEP_ENV,
+        )
     )
-    return " ".join(body.split())
+    return errors
 
 
 def required_ci_step(
@@ -198,7 +606,7 @@ def required_ci_step(
     in two tests. `required_ci_step_errors()` is the validator; this is its
     locator.
     """
-    needle = " ".join(command.split())
+    needle = normalized_step_run({"run": command})
     for step in _job_steps(document, job):
         if normalized_step_run(step) == needle:
             return step
@@ -340,73 +748,119 @@ def defaults_errors(owner: str, defaults: object) -> list[str]:
     return []
 
 
-def dependency_errors(document: dict, job_document: dict, owner: str) -> list[str]:
-    """Every job the required job needs must exist and run unconditionally.
-
-    A dependency skipped by ``if:`` (or reduced to zero legs by a matrix) skips
-    the dependent job too, while the workflow run can still conclude success:
-    PR CI would be green with the suite never run. ``needs`` accepts a job name
-    or a list of names.
-    """
-    needs = job_document.get("needs")
-    if needs is None:
-        return []
-    if isinstance(needs, str):
-        names: list[str] = [needs]
+def _needs_names(value: object, owner: str) -> tuple[list[str], list[str]]:
+    """Parse one ``needs`` value into job names plus shape errors."""
+    if value is None:
+        return [], []
+    if isinstance(value, str):
+        if value:
+            return [value], []
+        return [], [f"{owner}: `needs` entries must be non-empty job names"]
+    if isinstance(value, list):
+        names: list[str] = []
         errors: list[str] = []
-    elif isinstance(needs, list):
-        names = []
-        errors = []
-        for entry in needs:
+        for entry in value:
             if isinstance(entry, str) and entry:
                 names.append(entry)
             else:
                 errors.append(f"{owner}: `needs` entries must be job names")
-    else:
-        return [f"{owner}: `needs` must be a job name or a list of job names"]
+        return names, errors
+    return [], [f"{owner}: `needs` must be a job name or a list of job names"]
+
+
+def dependency_errors(document: dict, job_document: dict, owner: str) -> list[str]:
+    """Every job in the required job's ``needs`` closure must run cleanly.
+
+    A dependency skipped by ``if:``, reduced to zero legs by a matrix, made
+    optional by ``continue-on-error`` (a failed job then does not fail the run),
+    or replaced by a ``container`` skips or greens the dependent job while the
+    workflow run can still conclude success: PR CI would be green with the suite
+    never run. The whole closure is walked, so a skip two hops away is caught
+    too; a visited set terminates a cycle. Messages name the chain.
+    """
+    direct, errors = _needs_names(job_document.get("needs"), owner)
     jobs = document.get("jobs") if isinstance(document, dict) else None
-    for name in names:
+    seen: set[str] = set()
+    pending: list[tuple[str, tuple[str, ...]]] = [
+        (name, (name,)) for name in direct
+    ]
+    while pending:
+        name, chain = pending.pop(0)
+        if name in seen:
+            continue
+        seen.add(name)
+        path = " -> ".join(chain)
         target = jobs.get(name) if isinstance(jobs, dict) else None
         if not isinstance(target, dict):
-            errors.append(f"{owner}: needs job `{name}` is missing")
+            errors.append(f"{owner}: needs job `{path}` is missing")
             continue
-        for key in ("if", "strategy"):
+        for key in _REQUIRED_JOB_DISPOSITION_KEYS:
             if key in target:
                 errors.append(
-                    f"{owner}: needs job `{name}` carries `{key}` and can skip "
+                    f"{owner}: needs job `{path}` carries `{key}` and can skip "
                     "the required job"
                 )
+        children, child_errors = _needs_names(target.get("needs"), owner)
+        errors.extend(child_errors)
+        for child in children:
+            if child not in seen:
+                pending.append((child, (*chain, child)))
     return errors
 
 
-def github_env_errors(steps: list[dict], owner: str = "ci.yml:python") -> list[str]:
-    """A prior run must not write an environment file for the later gate step."""
+def github_env_errors(
+    steps: list[dict],
+    owner: str = "ci.yml:python",
+    allowed_writes: tuple[str, ...] = (),
+) -> list[str]:
+    """A prior run must not write an environment file for the later gate step.
+
+    ``allowed_writes`` names exact, normalized lines that a job legitimately
+    needs (the release job's resolved commit id). A line is allowed only when
+    every GITHUB_ENV/GITHUB_PATH line in that step is one of them; an extra
+    append on the same step is still a rewrite of the later environment.
+    """
+    allowed = {" ".join(line.split()) for line in allowed_writes}
     errors: list[str] = []
     for index, step in enumerate(steps, 1):
         run = step.get("run")
         if not isinstance(run, str):
             continue
         for token in FORBIDDEN_RUN_REFERENCES:
-            if token in run:
-                errors.append(
-                    f"{owner}: step {index} references {token}; a later step's "
-                    "environment would change"
-                )
+            if token not in run:
+                continue
+            lines = {
+                " ".join(line.split())
+                for line in join_continuations(run).split("\n")
+                if token in line
+            }
+            if allowed and lines and lines <= allowed:
+                continue
+            errors.append(
+                f"{owner}: step {index} references {token}; a later step's "
+                "environment would change"
+            )
     return errors
 
 
 def _step_errors(
-    owner: str, step: dict, command: str, required_env: dict[str, dict[str, str]]
+    owner: str,
+    step: dict,
+    command: str,
+    required_env: dict[str, dict[str, str]],
+    allowed_env: dict[str, frozenset[str]] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     for key in _REQUIRED_STEP_DISPOSITION_KEYS:
         if key in step:
             errors.append(f"{owner}: required step `{command}` carries `{key}`")
+    if allowed_env is None:
+        allowed_env = ALLOWED_STEP_ENV
     errors.extend(
         env_errors(
             f"{owner}:{command}",
             step.get("env"),
-            ALLOWED_STEP_ENV.get(command, frozenset()),
+            allowed_env.get(command, frozenset()),
         )
     )
     step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
@@ -461,7 +915,7 @@ def required_ci_step_errors(
     errors.extend(github_env_errors(steps, owner))
     runs = [normalized_step_run(step) for step in steps]
     for command in required:
-        needle = " ".join(command.split())
+        needle = normalized_step_run({"run": command})
         matched = [index for index, run in enumerate(runs) if run == needle]
         if not matched:
             if any(needle in run for run in runs):
@@ -479,6 +933,12 @@ def required_ci_step_errors(
                     "setup, teardown, or conditional wrapper into its own step so "
                     "the command cannot be skipped or swallowed"
                 )
+            elif any(_collapsed(run) == _collapsed(needle) for run in runs):
+                errors.append(
+                    f"{owner}: `{command}` must keep the approved line structure; "
+                    "folding, splitting, or re-spacing the body changes what bash "
+                    "executes"
+                )
             else:
                 errors.append(f"{owner}: missing required gate step `{command}`")
             continue
@@ -488,4 +948,121 @@ def required_ci_step_errors(
             errors.extend(pytest_invocation_errors(command, owner))
         for index in matched:
             errors.extend(_step_errors(owner, steps[index], command, required_env))
+    return errors
+
+
+def required_lock_job_errors(document: dict) -> list[str]:
+    """The lock job's required commands and its full shipped step list."""
+    errors = required_ci_step_errors(
+        document, REQUIRED_LOCK_COMMANDS, job=REQUIRED_LOCK_JOB
+    )
+    errors.extend(
+        _step_list_errors(
+            f"ci.yml:{REQUIRED_LOCK_JOB}",
+            document,
+            REQUIRED_LOCK_JOB,
+            REQUIRED_LOCK_STEP_PINS,
+        )
+    )
+    return errors
+
+
+def required_ci_jobs_errors(document: dict) -> list[str]:
+    """Every required CI job in ``REQUIRED_CI_JOBS``, under the same policy."""
+    errors: list[str] = []
+    for job, commands in REQUIRED_CI_JOBS.items():
+        if job == REQUIRED_LOCK_JOB:
+            errors.extend(required_lock_job_errors(document))
+        else:
+            errors.extend(required_ci_step_errors(document, commands, job=job))
+    return errors
+
+
+def release_gate_errors(
+    document: dict, owner: str = "docker-publish.yml"
+) -> list[str]:
+    """The release job's CI gate is a whole invocation in its documented job.
+
+    The release job legitimately carries a job-level ``if``, needs a job with
+    its own ``if``, inherits three workflow env values, and resolves the commit
+    through one ``GITHUB_ENV`` write. Those are the only allowances: any other
+    job disposition, a changed condition, another inherited env key, or a gate
+    step that is not exactly the approved command (with only ``GH_TOKEN``) is
+    reported. The job's whole step list is pinned too, so an inserted step
+    cannot rewrite the verifier the gate calls or the commit it verifies.
+    ``release_gate_step_errors()`` owns the step half so ``verifies_ci()`` and
+    this document validator cannot disagree.
+    """
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    release = jobs.get(REQUIRED_RELEASE_JOB) if isinstance(jobs, dict) else None
+    if not isinstance(release, dict):
+        return [f"{owner}:{REQUIRED_RELEASE_JOB}: required release job is missing"]
+    prefix = f"{owner}:{REQUIRED_RELEASE_JOB}"
+    errors: list[str] = []
+    build = jobs.get(REQUIRED_RELEASE_BUILD_JOB) if isinstance(jobs, dict) else None
+    if not isinstance(build, dict):
+        errors.append(
+            f"{owner}:{REQUIRED_RELEASE_BUILD_JOB}: required build job is missing"
+        )
+    elif _normalized_expression(build.get("if")) != REQUIRED_RELEASE_BUILD_JOB_IF:
+        errors.append(
+            f"{owner}:{REQUIRED_RELEASE_BUILD_JOB}: `if` must remain the documented "
+            "successful-push-or-dispatch condition"
+        )
+    if _normalized_expression(release.get("if")) != REQUIRED_RELEASE_JOB_IF:
+        errors.append(
+            f"{prefix}: `if` must remain the documented automatic-or-manual "
+            "release condition"
+        )
+    needs = release.get("needs")
+    needs_names = [needs] if isinstance(needs, str) else needs
+    if needs_names != [REQUIRED_RELEASE_NEEDS]:
+        errors.append(f"{prefix}: `needs` must be `{REQUIRED_RELEASE_NEEDS}`")
+    errors.extend(defaults_errors(owner, document.get("defaults")))
+    errors.extend(defaults_errors(prefix, release.get("defaults")))
+    for key in _RELEASE_JOB_DISPOSITION_KEYS:
+        if key in release:
+            errors.append(f"{prefix}: `{key}` can change or skip the required job")
+    errors.extend(env_errors(owner, document.get("env"), ALLOWED_RELEASE_WORKFLOW_ENV))
+    errors.extend(env_errors(prefix, release.get("env"), ALLOWED_RELEASE_JOB_ENV))
+
+    steps = _job_steps(document, REQUIRED_RELEASE_JOB)
+    errors.extend(
+        github_env_errors(steps, prefix, ALLOWED_RELEASE_GITHUB_ENV_WRITES)
+    )
+    errors.extend(
+        _step_list_errors(
+            prefix, document, REQUIRED_RELEASE_JOB, REQUIRED_RELEASE_STEP_PINS
+        )
+    )
+    runs = [normalized_step_run(step) for step in steps]
+    matched = [
+        index for index, run in enumerate(runs) if run == REQUIRED_RELEASE_COMMAND
+    ]
+    if not matched:
+        if any(REQUIRED_RELEASE_COMMAND in run for run in runs):
+            errors.append(
+                f"{prefix}: the release gate must be the whole step "
+                f"`{REQUIRED_RELEASE_COMMAND}`; split any wrapper or quoted copy "
+                "into its own step so the command cannot be skipped or swallowed"
+            )
+        elif any(
+            _collapsed(run) == _collapsed(REQUIRED_RELEASE_COMMAND) for run in runs
+        ):
+            errors.append(
+                f"{prefix}: the release gate must keep the approved line structure "
+                f"`{REQUIRED_RELEASE_COMMAND}`; folding, splitting, or re-spacing the "
+                "body changes what bash executes (a one-line guard passes the "
+                "verifier to `set` instead of running it)"
+            )
+        else:
+            errors.append(
+                f"{prefix}: missing required release gate step "
+                f"`{REQUIRED_RELEASE_COMMAND}`"
+            )
+        return errors
+    if len(matched) > 1:
+        errors.append(f"{prefix}: the release gate is declared more than once")
+    for index in matched:
+        errors.extend(release_gate_step_errors(steps[index], prefix))
     return errors

@@ -56,11 +56,14 @@ testing:
   max_concurrent_tests: 50
 
   benchmark:
-    interval: 7200        # Run benchmarks every 2 hours
+    # Run benchmarks every 2 hours. With stagger: true the interval must be
+    # >= 150 s x the number of configured models (archived models included);
+    # a shorter value is rejected at load with the computed minimum.
+    interval: 7200
     # Run only one provider's benchmarks at a time - providers cycle in
     # sorted order.  The next provider starts only after the current one
     # finishes all its due benchmarks.  Set to false to run all providers
-    # concurrently (up to max_concurrent_tests).
+    # concurrently (up to max_concurrent_tests) and to lift the interval floor.
     stagger: true
     # Total output token ceiling for ALL models (reasoning + answer combined).
     # Models that naturally exceed this stop at the ceiling (finish_reason="length"),
@@ -129,13 +132,15 @@ metrics:
   # deleted); measured compression on the live dataset is ~50 B/row for health
   # checks (~400 B/row as table + indexes) and ~200 B/row for benchmarks.
   # null = cold storage disabled: every row stays raw (today's behaviour).
-  # Must be >= metrics.uptime_window and >= metrics.recent_history, because
-  # those read raw rows only, and <= retention_days when that is numeric, so
-  # retention can never delete a row the fold never chunked.
+  # Must be >= metrics.uptime_window and >= metrics.recent_history as load-time
+  # fast-path bounds (the raw window is the fold frontier: the startup readers
+  # and the SQL uptime aggregate union cold_chunks through the bridge, so a
+  # window raised above the frontier still sees chunk-only rows), and
+  # <= retention_days when that is numeric, so retention can never delete a row
+  # the fold never chunked. See CONFIGURATION.md.
   raw_detail_window_seconds: 2592000  # 30 days
-  # Chunk period in seconds (>= 3600). One chunk per period per model/type;
-  # at the 300 s health interval a day is ~290 rows (~0.3 MB decoded) and a
-  # year is ~365 chunks/model.
+  # Chunk period in seconds (>= 3600). One chunk per period per model/type, so
+  # the shipped daily period is one chunk a day and 365 a year.
   cold_chunk_period_seconds: 86400
   # Must divide raw_detail_window_seconds exactly (2592000 / 86400 = 30): a
   # partial trailing period could never complete, so that slice of raw rows
@@ -144,9 +149,11 @@ metrics:
   # test type, so the validator proves the LARGER per-type contribution fits:
   # 86400 / 300 = 288 health rows vs 86400 / 7200 = 12 benchmark rows -> 288
   # (health is omitted when health checks are disabled; benchmark rows still
-  # fold). The hard decode cap is this value x (1 + max_retries) rows and
-  # x 8 KiB decoded bytes; retry rows are stored too, so a chunk can exceed the
-  # nominal estimate while staying inside that decode cap.
+  # fold). The live decode budget is this value x (1 + max_retries) rows and
+  # x 8 KiB decoded bytes, clamped to the absolute state.MAX_DECODE_ROWS /
+  # MAX_DECODE_BYTES ceilings; the decoder also bounds the stored string count.
+  # The cold_fold_max_rows row in CONFIGURATION.md owns the full contract,
+  # including the legacy-chunk remedy.
   cold_fold_max_rows: 5000
   # Periods folded per pass (one transaction, one writer lock hold). A full
   # pass is followed immediately by another until the backlog drains.
@@ -157,7 +164,8 @@ metrics:
   cold_codec_level: 9
   # Decoded-chunk cache budget in MB (0 disables it). Chunks are decoded when
   # a chart, history page, or replay reads a range; the cache keeps recent
-  # decodes for repeat views. A chunk costs ~1 KiB per row decoded.
+  # decodes for repeat views. A decoded chunk costs roughly 2 KiB per row; the
+  # cold_cache_mb row in CONFIGURATION.md is the canonical cost reference.
   cold_cache_mb: 64
   # Uptime calculation window in seconds
   uptime_window: 86400  # 24 hours

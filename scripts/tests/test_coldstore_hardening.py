@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import logging
 import lzma
@@ -26,6 +27,7 @@ import time
 import tracemalloc
 import unicodedata
 import zlib
+from datetime import UTC, datetime
 from pathlib import Path
 
 import _cold_helpers as h
@@ -136,7 +138,7 @@ def _bomb_meta(codec: str, size: int = 1 << 30) -> dict:
         "model_key": KEY,
         "test_type": "benchmark",
         "period_start": 0.0,
-        "period_seconds": DAY,
+        "period_seconds": int(DAY),
         "encoding_version": coldstore.ENCODING_VERSION,
         "codec": codec,
         "payload": payload,
@@ -194,9 +196,9 @@ def test_the_read_budget_is_capped_at_the_absolute_ceiling(fresh_db, monkeypatch
     """A document that skips the validator cannot raise a read above the ceiling.
 
     The live-cap check is skipped when folding is disabled (no new chunk can
-    be produced), but stored chunks are still read. Without the cap, a valid
+    be produced), but stored chunks are still read. Without the clamps, a valid
     ``cold_fold_max_rows: 2000000`` handed every read a 2,000,000-row /
-    16 GB budget instead of the absolute 1,000,000-row ceiling.
+    16 GB budget instead of the container-safe row and byte ceilings.
     """
     # ``c`` is populated by ``reload_config()``; without it the attribute does
     # not exist and the test only passes when an earlier test happened to load
@@ -205,10 +207,304 @@ def test_the_read_budget_is_capped_at_the_absolute_ceiling(fresh_db, monkeypatch
     monkeypatch.setattr(st.c, "cold_fold_max_rows", 2_000_000)
     monkeypatch.setattr(st.c, "max_retries", 0)
     assert coldstore.decoded_limits() == (
-        st.MAX_DECODE_ROWS, st.MAX_DECODE_ROWS * 8192)
+        st.MAX_DECODE_ROWS, st.MAX_DECODE_BYTES)
     meta = {"decode_row_cap": 1_000_000}
     assert coldstore.chunk_limits(meta) == (
-        st.MAX_DECODE_ROWS, st.MAX_DECODE_ROWS * 8192)
+        st.MAX_DECODE_ROWS, st.MAX_DECODE_BYTES)
+
+
+def _stored_payload(raw: bytes, *, row_count: int, stored_cap: int = 0,
+                    period_start: float = 0.0) -> dict:
+    """A digest-valid metadata row around already-encoded ``raw`` bytes."""
+    payload = zlib.compress(raw, 9)
+    return {
+        "kind": coldstore.KIND_TEST_RESULT,
+        "model_key": KEY,
+        "test_type": "benchmark",
+        "period_start": period_start,
+        "period_seconds": int(DAY),
+        "encoding_version": coldstore.ENCODING_VERSION,
+        "codec": "zlib",
+        "payload": payload,
+        "payload_len": len(payload),
+        "payload_sha256": hashlib.sha256(raw).digest(),
+        "row_count": row_count,
+        "decode_row_cap": stored_cap,
+        "min_ts": None,
+        "max_ts": None,
+        "max_success_ts": None,
+        "min_id": 0,
+        "max_id": 0,
+    }
+
+
+def test_a_sub_cap_array_bomb_is_refused_before_it_parses(
+        fresh_db, monkeypatch):
+    """A digest-valid top-level array under the byte cap must not be parsed.
+
+    ``orjson`` used to build the whole 19-million-element list (~533 MiB RSS)
+    before the shape check refused it. The structural pre-scan refuses on the
+    first non-whitespace byte, so only the inflated bytes are allocated.
+    """
+    reload_config()
+    monkeypatch.setattr(st.c, "cold_fold_max_rows", 5000)
+    monkeypatch.setattr(st.c, "max_retries", 3)
+    raw = b"[" + b"0," * (4 * 1024 * 1024) + b"0]"
+    assert len(raw) < coldstore.decoded_limits()[1]
+    meta = _stored_payload(raw, row_count=1)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(coldstore.ColdChunkCorrupt,
+                           match="not a JSON object"):
+            coldstore.decode_chunk(meta, ())
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 32 * 1024 * 1024, (
+        f"the {len(raw)}-byte array was materialised ({peak / 2**20:.1f} MiB)")
+
+
+def test_a_many_row_object_bomb_is_refused_before_it_parses(
+        fresh_db, monkeypatch):
+    """A forged 1M-row promise is clamped to the absolute row ceiling.
+
+    The object is small enough to inflate under the byte cap, but a conforming
+    row per declared row used to build a million output dicts. The pre-scan
+    sees more row containers than the clamped cap allows and refuses first.
+    """
+    reload_config()
+    monkeypatch.setattr(st.c, "cold_fold_max_rows", 5000)
+    monkeypatch.setattr(st.c, "max_retries", 3)
+    rows = 100_000
+    raw = orjson.dumps({
+        "v": coldstore.ENCODING_VERSION,
+        "cols": ["id", "ts_epoch", "timestamp", "provider"],
+        "rows": [[1, 0.0, "1970-01-01T00:00:00+00:00", None]] * rows,
+    })
+    meta = _stored_payload(raw, row_count=rows, stored_cap=1_000_000)
+    assert coldstore.chunk_limits(meta) == (
+        st.MAX_DECODE_ROWS, st.MAX_DECODE_BYTES)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(coldstore.ColdChunkCorrupt,
+                           match=r"container budget|structural tokens"):
+            coldstore.decode_chunk(meta, ())
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 32 * 1024 * 1024, (
+        f"the {rows}-row object was materialised ({peak / 2**20:.1f} MiB)")
+
+
+def _assert_refused_before_parse(monkeypatch, meta, match):
+    """``decode_chunk`` must raise before ``orjson.loads`` is ever called."""
+    parsed = []
+
+    def sentinel(raw):
+        parsed.append(len(raw))
+        raise AssertionError("orjson.loads was reached")
+
+    monkeypatch.setattr(coldstore.orjson, "loads", sentinel)
+    with pytest.raises(coldstore.ColdChunkCorrupt, match=match):
+        coldstore.decode_chunk(meta, ())
+    assert parsed == [], "the payload was handed to orjson before the refusal"
+
+
+def test_extra_top_level_keys_are_refused_before_the_parse(fresh_db, monkeypatch):
+    """Millions of extra top-level keys fit the old row*width token budget.
+
+    The conforming shape has exactly one outer object with three keys and no
+    nested object. Counting the braces/colons after string removal makes that
+    invariant exact; the old comma/open budget let a ~30 MB one-row document
+    build a multi-million-entry dict and OOM the container.
+    """
+    reload_config()
+    monkeypatch.setattr(st.c, "cold_fold_max_rows", 5000)
+    monkeypatch.setattr(st.c, "max_retries", 3)
+    raw = (
+        b'{"v":2,"cols":["id","ts_epoch","timestamp","provider"],'
+        b'"rows":[[1,0.0,"1970-01-01T00:00:00+00:00",null]]'
+        + b',"a":0' * 1_000_000 + b"}"
+    )
+    assert len(raw) < st.MAX_DECODE_BYTES
+    meta = _stored_payload(raw, row_count=1, stored_cap=1_000_000)
+
+    _assert_refused_before_parse(monkeypatch, meta, "not exactly one")
+
+
+def test_a_single_row_of_empty_strings_is_refused_before_the_parse(
+        fresh_db, monkeypatch):
+    """One row with millions of empty strings is bounded before it is parsed.
+
+    ``row_cap * (2*width + 2)`` admitted ~6.7M separators, i.e. ~330 MB of
+    Python string objects plus the list. This document carries 13.6M string
+    values, so the shared ``MAX_DECODE_STRINGS`` budget is the *first* bound it
+    crosses; the derived separator budget remains the second structural bound
+    for a document with fewer, longer values. Either refusal must happen in
+    the pre-scan, before ``orjson.loads`` materialises anything.
+    """
+    reload_config()
+    monkeypatch.setattr(st.c, "cold_fold_max_rows", 5000)
+    monkeypatch.setattr(st.c, "max_retries", 3)
+    raw = (
+        b'{"v":2,"cols":["id","ts_epoch","timestamp","provider"],'
+        b'"rows":[[' + b",".join([b'""'] * 13_600_000) + b"]]}"
+    )
+    assert 40_000_000 < len(raw) < st.MAX_DECODE_BYTES
+    meta = _stored_payload(raw, row_count=1, stored_cap=1_000_000)
+
+    _assert_refused_before_parse(
+        monkeypatch, meta, r"string budget|separator budget|arrays")
+
+
+def test_a_legal_twenty_thousand_row_trace_chunk_still_decodes(fresh_db):
+    """The pre-scan must accept the shipped default's 40 MB trace chunk.
+
+    ``cold_fold_max_rows: 5000`` x four retry attempts is the live 20,000-row
+    cap, and a legitimate row can carry a 2,000-byte trace; rejecting this
+    chunk would reject data the documented 40 MB cap admits.
+    """
+    reload_config()
+    start = 1_700_000_000.0
+    rows = [dict(h.record(start + index, error_trace="x" * 1900),
+                 id=index + 1) for index in range(20_000)]
+    chunk = coldstore.encode_rows(
+        rows, "Legal::trace", "benchmark", columns=cold_db.cold_columns(),
+        codec="zlib", level=9,
+    )
+    chunk["period_start"] = start
+    chunk["period_seconds"] = int(DAY)
+    assert len(zlib.decompress(chunk["payload"])) < st.MAX_DECODE_BYTES
+
+    raw = zlib.decompress(chunk["payload"])
+    effective_rows, byte_cap = coldstore.chunk_limits(chunk)
+    assert effective_rows == 20_000
+    assert len(raw) <= byte_cap
+
+    decoded = coldstore.decode_chunk(chunk, cold_db.cold_columns())
+
+    assert len(decoded) == 20_000
+    assert decoded[0]["error_trace"] == "x" * 1900
+    assert decoded[-1]["id"] == rows[-1]["id"]
+
+
+def test_an_over_byte_cap_payload_is_refused_at_encode(fresh_db):
+    """A write must not store a chunk its own reader will refuse.
+
+    The live cap admits 20,000 rows; the byte ceiling is the separate 40.96 MB
+    bound. Twenty thousand rows carrying a 2,000-byte trace exceed it, and
+    storing that chunk would strand its rows once the cache is cleared.
+    """
+    reload_config()
+    start = 1_700_000_000.0
+    rows = [dict(h.record(start + index, error_trace="x" * 2000),
+                 id=index + 1) for index in range(20_000)]
+    with pytest.raises(coldstore.ColdEncodingError,
+                       match="40960000-byte cold-chunk cap") as excinfo:
+        coldstore.encode_rows(
+            rows, "Legal::over", "benchmark", columns=cold_db.cold_columns(),
+            codec="zlib", level=9,
+        )
+    assert "20000 row(s) in this batch" in str(excinfo.value)
+    assert "metrics.cold_fold_max_rows" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("trace_len, fits", [(64_000, True), (65_500, False)])
+def test_encode_admits_exactly_what_the_reader_can_decode(
+        fresh_db, monkeypatch, trace_len, fits):
+    """Write/read byte-budget parity, including an inherited row promise.
+
+    ``row_cap=100000`` makes the stored promise above the absolute ceiling, so
+    the effective budget is the clamped absolute one; with a small test-only
+    byte ceiling the same predicate decides encode and decode.
+    """
+    reload_config()
+    monkeypatch.setattr(st.c, "cold_fold_max_rows", 100)
+    monkeypatch.setattr(st.c, "max_retries", 0)
+    monkeypatch.setattr(coldstore, "_MAX_DECODE_BYTES", 64 * 1024)
+    start = 1_700_000_000.0
+    rows = [dict(h.record(start, error_trace="x" * trace_len), id=1)]
+    columns = cold_db.cold_columns()
+    effective_rows, byte_cap = coldstore.chunk_limits(
+        {"decode_row_cap": 100_000})
+    assert effective_rows == st.MAX_DECODE_ROWS
+    assert byte_cap == 64 * 1024
+
+    try:
+        chunk = coldstore.encode_rows(
+            rows, "Parity::m", "benchmark", columns=columns, codec="zlib",
+            level=9, row_cap=100_000,
+        )
+    except coldstore.ColdEncodingError as exc:
+        assert not fits, exc
+        assert f"{byte_cap}-byte cold-chunk cap" in str(exc)
+        # The same document built by hand is refused by the reader too.
+        raw = coldstore.orjson.dumps({
+            "v": coldstore.ENCODING_VERSION,
+            "cols": ["id", "ts_epoch", "timestamp", "provider", "error_trace"],
+            "rows": [[1, start, st.utc_now_iso(
+                datetime.fromtimestamp(start, UTC)), None, "x" * trace_len]],
+        })
+        meta = _stored_payload(raw, row_count=1, stored_cap=100_000)
+        with pytest.raises(coldstore.ColdChunkCorrupt, match="cap"):
+            coldstore.decode_chunk(meta, columns)
+        return
+    assert fits
+    assert len(coldstore.decode_chunk(chunk, columns)) == 1
+
+
+@pytest.mark.parametrize("row_count", [5_000, 20_000, 50_000])
+def test_legal_row_counts_still_decode(fresh_db, row_count):
+    """The new separator/brace checks must not reject conforming chunks."""
+    reload_config()
+    start = 1_700_000_000.0
+    rows = [dict(h.record(start + index), id=index + 1)
+            for index in range(row_count)]
+    chunk = coldstore.encode_rows(
+        rows, "Legal::rows", "benchmark", columns=cold_db.cold_columns(),
+        codec="zlib", level=9,
+    )
+    chunk["period_start"] = start
+    chunk["period_seconds"] = int(DAY)
+
+    decoded = coldstore.decode_chunk(chunk, cold_db.cold_columns())
+
+    assert len(decoded) == row_count
+    assert decoded[0]["id"] == 1
+    assert decoded[-1]["id"] == row_count
+
+
+def test_a_legal_sixty_four_thousand_by_fifty_one_chunk_decodes(fresh_db):
+    """The absolute row ceiling with a full numeric row still passes."""
+    reload_config()
+    columns = ("id", "ts_epoch", "timestamp", "provider", *(
+        f"m{index}" for index in range(47)))
+    numeric = b",".join([b"0"] * 47)
+
+    def row(index: int) -> bytes:
+        return (b"[" + str(index + 1).encode() + b",0.0,\"t\",null,"
+                + numeric + b"]")
+
+    raw = (
+        b'{"v":2,"cols":[' + b",".join(
+            b'"' + name.encode() + b'"' for name in columns) + b'],"rows":['
+        + b",".join(row(index) for index in range(64_000)) + b"]}"
+    )
+    meta = _stored_payload(raw, row_count=64_000, stored_cap=64_000)
+    meta["min_ts"] = 0.0
+    meta["max_ts"] = 0.0
+    meta["min_id"] = 1
+    meta["max_id"] = 64_000
+
+    decoded = coldstore.decode_chunk(meta, columns)
+
+    assert len(decoded) == 64_000
+    assert decoded[-1]["id"] == 64_000
+    assert decoded[-1]["m46"] == 0
 
 
 def test_truncated_compressed_payload_is_refused(folded):
@@ -476,13 +772,24 @@ def test_a_legal_reduction_still_decodes_stored_chunks(fresh_db, monkeypatch):
     assert tuple(trimmed) == (499, 5000 * (1 + 3))
 
 
-def test_a_stored_decode_row_cap_above_the_absolute_ceiling_is_corrupt(folded):
+def test_a_stored_decode_row_cap_above_the_absolute_ceiling_is_clamped(folded):
+    """An above-ceiling promise is clamped, not treated as corruption.
+
+    ``encode_rows`` promised ``max(len(rows), live_cap, inherited)``: an intact
+    3-row chunk written under a 25k x 4 config carries 100,000, which the new
+    absolute ceiling must still read. Only the effective budget is clamped;
+    the payload's own row count is validated separately.
+    """
     _tamper_metadata("decode_row_cap = ?",
-                     (coldstore._MAX_DECODE_ROWS + 1,))
-    with pytest.raises(coldstore.ColdChunkCorrupt, match="absolute ceiling"):
-        db.get_model_history(KEY, 10)
-    with pytest.raises(coldstore.ColdChunkCorrupt, match="absolute ceiling"):
-        coldstore.decode_chunk(_chunk(), cold_db.cold_columns())
+                     (coldstore._MAX_DECODE_ROWS + 100_000,))
+    chunk = _chunk()
+    assert coldstore.stored_decode_row_cap(chunk) == st.MAX_DECODE_ROWS
+    assert coldstore.chunk_limits(chunk) == (
+        st.MAX_DECODE_ROWS, st.MAX_DECODE_BYTES)
+    rows = coldstore.decode_chunk(chunk, cold_db.cold_columns())
+    assert len(rows) == 6
+    assert len(db.get_model_history(KEY, 10)) == 6
+    assert cold_db.cold_corrupt_chunks() == []
 
 
 def test_the_absolute_decode_ceiling_has_one_owner():
@@ -493,17 +800,20 @@ def test_the_absolute_decode_ceiling_has_one_owner():
     The migration backfill and the config validator import the same constant.
     """
     assert coldstore._MAX_DECODE_ROWS == st.MAX_DECODE_ROWS
+    assert coldstore._MAX_DECODE_BYTES == st.MAX_DECODE_BYTES
     backend = Path(coldstore.__file__).resolve().parent
     numeric_assignments = [
-        (path.name, lineno)
+        (path.name, line.strip())
         for path in sorted(backend.glob("*.py"))
-        for lineno, line in enumerate(
-            path.read_text(encoding="utf-8").splitlines(), 1
-        )
-        if re.match(r"\s*_?MAX_DECODE_ROWS\s*=\s*[0-9_]+\s*(?:#.*)?$", line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if re.match(r"\s*_?MAX_DECODE_(?:ROWS|BYTES)\s*=\s*[0-9_]+\s*(?:#.*)?$",
+                    line)
     ]
-    assert [name for name, _lineno in numeric_assignments] == ["state.py"], (
-        "the decode ceiling literal must be assigned only in state.py: "
+    assert numeric_assignments == [
+        ("state.py", "MAX_DECODE_ROWS = 64_000"),
+        ("state.py", "MAX_DECODE_BYTES = 40_960_000"),
+    ], (
+        "the decode ceiling literals must be assigned only in state.py: "
         f"{numeric_assignments}"
     )
 
@@ -547,6 +857,92 @@ def test_tampered_metadata_is_refused_not_served(folded, statement, params):
         db.get_model_history(KEY, 10)
 
 
+def _audit_read_only() -> int:
+    """Call the shipped ``--audit`` implementation against the fixture DB."""
+    script = (Path(__file__).resolve().parents[2]
+              / "scripts" / "util" / "verify_cold_store.py")
+    spec = importlib.util.spec_from_file_location(
+        "verify_cold_store_geometry_under_test", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    conn = module._open_read_only(Path(db._db_path))
+    try:
+        return module._audit(conn)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("statement,params", [
+    ("period_start = ?", ("x",)),
+    ("period_seconds = ?", ("x",)),
+    ("row_count = ?", ("many",)),
+    ("row_count = ?", (-1,)),
+    ("min_ts = ?", ("x",)),
+    ("max_ts = ?", ("x",)),
+])
+def test_non_numeric_geometry_is_refused_at_every_boundary(
+        folded, statement, params, capsys):
+    """TEXT geometry must reach the designed refusal, never a raw crash.
+
+    The selected metadata is used for period arithmetic and row sum before a
+    payload is decoded; ``_verify_metadata`` only checked the bounds when both
+    period values were already numeric, so a TEXT value skipped the only
+    inspection and crashed history/chart/retention instead of raising
+    ``ColdStoreError``.
+    """
+    _tamper_metadata(statement, params)
+    chunk = _chunk()
+
+    with pytest.raises(coldstore.ColdStoreError):
+        coldstore.validate_chunk_geometry(chunk)
+    with pytest.raises(coldstore.ColdStoreError):
+        coldstore.decode_chunk(chunk, cold_db.cold_columns())
+    # Exactness readers propagate the designed class, not TypeError/ValueError.
+    with pytest.raises(coldstore.ColdStoreError):
+        db.get_model_history(KEY, 10)
+    with pytest.raises(coldstore.ColdStoreError):
+        db.query_bucketed_history(
+            KEY, 0.0, 60.0, test_type="benchmark")
+
+    # A tolerant startup scan quarantines the chunk and reports an incomplete
+    # data start instead of crashing on the metadata.
+    with db._ReadConn() as conn:
+        _best, complete = cold_db._data_start_epoch_state(conn, KEY)
+    assert complete is False
+    quarantined = cold_db.cold_corrupt_chunks()
+    assert any(entry["period_start"] == chunk["period_start"]
+               for entry in quarantined), quarantined
+
+    # The real audit prints one bounded FAIL and exits 1.
+    assert _audit_read_only() == 1
+    out = capsys.readouterr().out
+    assert "FAIL" in out and "period=" in out
+    assert "Traceback" not in out
+    assert "0 failure(s)" not in out
+
+
+def test_retention_skips_a_text_period_instead_of_crashing(folded):
+    """A TEXT ``period_seconds`` aborted ``delete_old_results`` with TypeError."""
+    chunk = _chunk()
+    _tamper_metadata("period_seconds = ?", ("x",))
+    removed = db.delete_old_results(
+        float(chunk["period_start"]) + 1, db.cache_stamp(),
+        archived_cutoff_epoch=None)
+    assert removed >= 0
+    assert any(entry["period_start"] == chunk["period_start"]
+               for entry in cold_db.cold_corrupt_chunks())
+
+
+def test_boot_wraps_bad_geometry_in_the_documented_runtime_error(folded):
+    """Boot promises a RuntimeError naming the chunk and the repair."""
+    _tamper_metadata("period_seconds = ?", ("x",))
+    with db._ReadConn() as conn:
+        with pytest.raises(RuntimeError, match="unreadable"):
+            cold_db.validate_stored_cold_geometry(conn)
+        with pytest.raises(RuntimeError, match="Restore the pre-upgrade"):
+            cold_db.validate_stored_cold_geometry(conn)
+
+
 def test_a_retagged_payload_cannot_serve_another_model(folded):
     def retag(doc):
         index = doc["cols"].index("model_key")
@@ -583,21 +979,127 @@ def test_cache_identity_includes_metadata_so_a_tampered_row_re_decodes(folded):
 
 
 def test_a_stored_string_metric_is_dropped_not_served(folded):
+    """A TEXT metric must not reach history or crash the SQL chart aggregate.
+
+    The SQL readers aggregate the numeric partition only (``coltypes`` owns the
+    guard), so a poisoned bucket is empty rather than a ``ValueError`` from
+    ``AVG``/``MAX``. The old version never reached the aggregate: without a
+    ``model_cache`` entry both builders returned ``({"error": ...}, 404)`` and
+    its ``"error" not in (dict, 404)`` assertion was true for every status.
+    """
     coltypes._projection_drops.clear()
+    chunk = _chunk()
+    poisoned_ts = chunk["period_start"] + 300.0
 
     def stringify(doc):
-        _set_row(doc, "tps", "not-a-float")
+        tps = doc["cols"].index("tps")
+        ts = doc["cols"].index("ts_epoch")
+        for row in doc["rows"]:
+            if row[ts] == poisoned_ts:
+                row[tps] = "not-a-float"
 
     _mutate_document(stringify)
+
     rows = db.get_model_history(KEY, 10)
-    bad = [row for row in rows if row["ts_epoch"] == _chunk()["min_ts"]]
+    bad = [row for row in rows if row["ts_epoch"] == poisoned_ts]
     assert bad, "the row itself is still served"
     assert "tps" not in bad[0], "a non-numeric metric must not reach the client"
 
-    # The modal's two server paths must both survive the same stored row.
-    chart = stats.build_chart_response(KEY, None, 12, "modal", "benchmark", "speed")
-    history = stats.build_history_response(KEY, test_type="benchmark")
-    assert "error" not in chart and "error" not in history
+    key = KEY
+    st.model_cache[key] = make_cache_entry(
+        status="online",
+        first_ts_epoch=chunk["min_ts"],
+        recent_history=[],
+        total_tests=6,
+        total_success=6,
+        _write_seq=6,
+    )
+    try:
+        since = chunk["period_start"] - DAY
+        # ``since`` is outside recent_history, so both builders take the SQL
+        # aggregate path the poisoned chunk is decoded into.
+        card = stats.build_chart_response(
+            key, since, 12, "card", "benchmark", "speed")
+        modal = stats.build_chart_response(
+            key, since, 12, "modal", "benchmark", "speed")
+        history = stats.build_history_response(key, test_type="benchmark")
+        for name, response in (("card", card), ("modal", modal),
+                               ("history", history)):
+            assert isinstance(response, dict), f"{name} returned an error tuple"
+            assert "error" not in response, f"{name}: {response.get('error')}"
+
+        assert len(card["buckets"]) == 6
+        assert sorted(
+            bucket["tps"] for bucket in card["buckets"]
+            if bucket["tps"] is not None
+        ) == [30.0, 31.0, 32.0, 33.0, 34.0]
+        assert any(bucket["tps"] is None for bucket in card["buckets"]), (
+            "the poisoned bucket must publish no tps value")
+        assert len(modal["buckets"]) == 6
+        assert sorted(
+            bucket["tps"]["avg"] for bucket in modal["buckets"]
+            if bucket["tps"] is not None
+        ) == [30.0, 31.0, 32.0, 33.0, 34.0]
+        assert any(bucket["tps"] is None for bucket in modal["buckets"])
+    finally:
+        st.model_cache.pop(key, None)
+
+
+def test_raw_text_metric_and_timestamp_are_ignored_by_the_sql_chart(fresh_db):
+    """The SQL guard is in the stored-row path too, not only the cold carrier.
+
+    A raw row with a TEXT ``tps`` used to crash ``MAX``/``round``; a TEXT
+    ``ts_epoch`` used to be admitted into the cell formula and plotted at epoch
+    0. Both are excluded by the same ``coltypes`` numeric guards.
+    """
+    reload_config()
+    coltypes._projection_drops.clear()
+    key = "Harden::raw-string"
+    now = time.time()
+    rows = [h.record(now - 300 + 60 * index, tps=40.0 + index)
+            for index in range(3)]
+    h.seed({key: rows})
+    db.insert_result(key, h.record(now - 120, tps="not-a-float"))
+    bad_ts = h.record(now - 60, tps=99.0)
+    row_id = db.insert_result(key, bad_ts)
+    with db._write_lock, db._write_transaction():
+        db._write_conn.execute(
+            "UPDATE test_results SET ts_epoch = 'not-a-time' WHERE id = ?",
+            (row_id,))
+    db.upsert_model_state(key, {
+        "status": "online",
+        "first_ts_epoch": rows[0]["ts_epoch"],
+        "total_tests": 5,
+        "total_success": 5,
+    })
+    db.commit()
+    st.model_cache[key] = make_cache_entry(
+        status="online",
+        first_ts_epoch=rows[0]["ts_epoch"],
+        recent_history=[],
+        total_tests=5,
+        total_success=5,
+        _write_seq=5,
+    )
+    try:
+        since = rows[0]["ts_epoch"] - 1
+        card = stats.build_chart_response(
+            key, since, 12, "card", "benchmark", "speed")
+        modal = stats.build_chart_response(
+            key, since, 12, "modal", "benchmark", "speed")
+        assert isinstance(card, dict) and "error" not in card, card
+        assert isinstance(modal, dict) and "error" not in modal, modal
+        # Three good rows plus the poisoned-metric row (which publishes no
+        # tps); the text timestamp is excluded before the bucket formula sees
+        # it, so it contributes no fourth bucket.
+        assert len(card["buckets"]) == 4
+        assert sorted(
+            bucket["tps"] for bucket in card["buckets"]
+            if bucket["tps"] is not None
+        ) == [40.0, 41.0, 42.0]
+        assert any(bucket["tps"] is None for bucket in card["buckets"])
+    finally:
+        st.model_cache.pop(key, None)
 
 
 def test_recent_history_loader_applies_the_stored_row_projection(fresh_db):

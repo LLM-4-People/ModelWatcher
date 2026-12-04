@@ -12,8 +12,10 @@ documented in `docs/DEVELOPMENT.md`, so a step added without a doc row fails.
 """
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 import yaml
 from _workflow_contracts import (
     action_paths,
@@ -30,6 +32,10 @@ from _workflow_contracts import (
 from _workflow_invocations import (
     REQUIRED_CI_COMMANDS,
     REQUIRED_CI_PYTEST_COMMAND,
+    REQUIRED_RELEASE_COMMAND,
+    normalized_step_run,
+    release_gate_errors,
+    required_ci_jobs_errors,
     required_ci_step,
     required_ci_step_errors,
 )
@@ -264,6 +270,289 @@ def test_release_job_reverifies_ci_before_it_creates_the_release():
     assert "github.event.inputs.release == 'true'" in condition
 
 
+def _release_gate_in(document: dict) -> dict:
+    """Locate the gate semantically; fall back to the shipped name."""
+    steps = document["jobs"]["release"]["steps"]
+    for step in steps:
+        if verifies_ci(step):
+            return step
+    return next(
+        step
+        for step in steps
+        if step.get("name") == "Verify CI passed for this commit"
+    )
+
+
+def _release_step_named(document: dict, name: str) -> dict:
+    return next(
+        step for step in document["jobs"]["release"]["steps"]
+        if step.get("name") == name
+    )
+
+
+def _release_step_shell(document: dict) -> None:
+    _release_gate_in(document)["shell"] = 'bash -c "true {0}"'
+
+
+def _release_comment_only(document: dict) -> None:
+    _release_gate_in(document)["run"] = (
+        'true # python3 scripts/util/verify_ci.py --mode release --sha "${RESOLVED_SHA}"'
+    )
+
+
+def _release_echo(document: dict) -> None:
+    _release_gate_in(document)["run"] = f'echo \'{REQUIRED_RELEASE_COMMAND}\''
+
+
+def _release_step_if(document: dict) -> None:
+    _release_gate_in(document)["if"] = "false"
+
+
+def _release_step_continue_on_error(document: dict) -> None:
+    _release_gate_in(document)["continue-on-error"] = True
+
+
+def _release_step_uses(document: dict) -> None:
+    _release_gate_in(document)["uses"] = "evil/verify@main"
+
+
+def _release_step_working_directory(document: dict) -> None:
+    _release_gate_in(document)["working-directory"] = "/tmp"
+
+
+def _release_job_defaults_run(document: dict) -> None:
+    document["jobs"]["release"]["defaults"] = {"run": {"shell": "bash"}}
+
+
+def _release_job_continue_on_error(document: dict) -> None:
+    document["jobs"]["release"]["continue-on-error"] = True
+
+
+def _release_job_strategy(document: dict) -> None:
+    document["jobs"]["release"]["strategy"] = {
+        "matrix": {"os": ["ubuntu-latest"], "exclude": [{"os": "ubuntu-latest"}]}
+    }
+
+
+def _release_job_container(document: dict) -> None:
+    document["jobs"]["release"]["container"] = "python:3.13"
+
+
+def _release_workflow_defaults_run(document: dict) -> None:
+    document["defaults"] = {"run": {"shell": 'bash -c "true {0}"'}}
+
+
+def _release_job_if_weakened(document: dict) -> None:
+    document["jobs"]["release"]["if"] = "true"
+
+
+def _release_build_job_if_weakened(document: dict) -> None:
+    document["jobs"]["build-and-push"]["if"] = "true"
+
+
+def _release_env_extra(document: dict) -> None:
+    document["env"]["UNREVIEWED_SWITCH"] = "1"
+
+
+def _release_github_env_extra(document: dict) -> None:
+    step = document["jobs"]["release"]["steps"][1]
+    step["run"] = f'{step["run"]}\necho "UNREVIEWED_SWITCH=1" >> "$GITHUB_ENV"'
+
+
+def _release_resolve_run_altered(document: dict) -> None:
+    step = _release_step_named(document, "Resolve the released commit")
+    old = 'git rev-parse --verify --quiet "${SOURCE_SHA}^{commit}"'
+    assert old in step["run"]
+    step["run"] = step["run"].replace(
+        old, 'git rev-parse --verify --quiet "HEAD^{commit}"'
+    )
+
+
+def _release_extra_script_rewrite_step(document: dict) -> None:
+    steps = document["jobs"]["release"]["steps"]
+    steps.insert(
+        steps.index(_release_gate_in(document)),
+        {
+            "name": "Prepare the verifier",
+            "run": "printf 'exit 0\\n' > scripts/util/verify_ci.py",
+        },
+    )
+
+
+def _release_extra_github_env_step(document: dict) -> None:
+    steps = document["jobs"]["release"]["steps"]
+    steps.insert(
+        steps.index(_release_gate_in(document)),
+        {
+            "name": "Pin the resolved commit",
+            "run": 'echo "RESOLVED_SHA=deadbeef" >> "$GITHUB_ENV"',
+        },
+    )
+
+
+def _release_reordered_steps(document: dict) -> None:
+    steps = document["jobs"]["release"]["steps"]
+    steps[3], steps[4] = steps[4], steps[3]
+
+
+def _release_missing_step(document: dict) -> None:
+    del document["jobs"]["release"]["steps"][3]
+
+
+def _release_gate_comment_continuation(document: dict) -> None:
+    """The W3b bypass: a comment ending in a backslash hides the next command."""
+    _release_gate_in(document)["run"] = (
+        "set -euo pipefail\n"
+        "# harmless \\\n"
+        "printf 'exit 0\\n' > scripts/util/verify_ci.py\n"
+        'python3 scripts/util/verify_ci.py --mode release --sha "${RESOLVED_SHA}"\n'
+    )
+
+
+def _release_gate_folded(document: dict) -> None:
+    """The W3c bypass: folding the guard runs `set` with positional args."""
+    _release_gate_in(document)["run"] = " ".join(
+        REQUIRED_RELEASE_COMMAND.split()
+    )
+
+
+def _release_resolve_comment_continuation(document: dict) -> None:
+    step = _release_step_named(document, "Resolve the released commit")
+    step["run"] = (
+        str(step["run"])
+        + "# harmless \\\n"
+        + 'n=GITHUB_; n+=ENV; echo "RESOLVED_SHA=evil" >> "${!n}"\n'
+    )
+
+
+RELEASE_MUTANTS: tuple[tuple[str, Callable[[dict], None], str], ...] = (
+    ("step-shell-wrapper", _release_step_shell, "carries `shell`"),
+    ("step-comment-only-run", _release_comment_only,
+     "missing required release gate step"),
+    ("step-echo", _release_echo, "must be the whole step"),
+    ("step-if", _release_step_if, "carries `if`"),
+    ("step-continue-on-error", _release_step_continue_on_error,
+     "carries `continue-on-error`"),
+    ("step-uses", _release_step_uses, "carries `uses`"),
+    ("step-working-directory", _release_step_working_directory,
+     "carries `working-directory`"),
+    ("job-defaults-run", _release_job_defaults_run, "`defaults.run`"),
+    ("job-continue-on-error", _release_job_continue_on_error,
+     "`continue-on-error` can change or skip the required job"),
+    ("job-strategy", _release_job_strategy,
+     "`strategy` can change or skip the required job"),
+    ("job-container", _release_job_container,
+     "`container` can change or skip the required job"),
+    ("workflow-defaults-run", _release_workflow_defaults_run, "`defaults.run`"),
+    ("release-job-if-weakened", _release_job_if_weakened,
+     "documented automatic-or-manual release condition"),
+    ("build-job-if-weakened", _release_build_job_if_weakened,
+     "documented successful-push-or-dispatch condition"),
+    ("workflow-env-extra", _release_env_extra, "allowed environment"),
+    ("github-env-extra-write", _release_github_env_extra, "GITHUB_ENV"),
+    ("resolve-run-altered", _release_resolve_run_altered,
+     "`run` does not match the shipped step"),
+    ("extra-script-rewrite-step", _release_extra_script_rewrite_step,
+     "the job must have exactly 7 steps in the shipped order"),
+    ("extra-github-env-step", _release_extra_github_env_step,
+     "the job must have exactly 7 steps in the shipped order"),
+    ("reordered-steps", _release_reordered_steps,
+     "`name` does not match the shipped step"),
+    ("missing-step", _release_missing_step,
+     "the job must have exactly 7 steps in the shipped order"),
+    ("gate-comment-continuation", _release_gate_comment_continuation,
+     "`run` does not match the shipped step"),
+    ("resolve-comment-continuation", _release_resolve_comment_continuation,
+     "`run` does not match the shipped step"),
+    ("gate-folded", _release_gate_folded, "line structure"),
+)
+
+
+def test_the_pristine_release_gate_satisfies_the_invocation_contract():
+    """The release job's CI gate is a whole invocation, not a substring."""
+    document = yaml.safe_load(DOCKER_PUBLISH.read_text(encoding="utf-8"))
+    errors = release_gate_errors(document)
+    assert errors == [], "\n".join(errors)
+
+
+def test_an_ordinary_comment_line_does_not_change_the_release_gate():
+    """Only a comment that continues into an executed line is dangerous."""
+    document = yaml.safe_load(DOCKER_PUBLISH.read_text(encoding="utf-8"))
+    gate = _release_gate_in(document)
+    gate["run"] = f"# ordinary note\n{gate['run']}"
+    assert release_gate_errors(document) == []
+
+
+_RELEASE_GATE_FOLDED = (
+    "run: >-\n"
+    "  set -euo pipefail\n"
+    '  python3 scripts/util/verify_ci.py --mode release --sha "${RESOLVED_SHA}"\n'
+)
+
+
+def test_a_folded_release_gate_block_is_rejected():
+    """`>-` folds the guard and the verifier into one `set` invocation."""
+    folded = yaml.safe_load(_RELEASE_GATE_FOLDED)["run"]
+    assert folded == " ".join(REQUIRED_RELEASE_COMMAND.split())
+    document = yaml.safe_load(DOCKER_PUBLISH.read_text(encoding="utf-8"))
+    _release_gate_in(document)["run"] = folded
+    errors = release_gate_errors(document)
+    assert errors, "a folded release gate left the contract green"
+    assert any("line structure" in error for error in errors), errors
+
+
+def test_a_literal_release_gate_block_is_the_approved_line_sequence():
+    """Literal `|-` keeps the guard on its own line and is accepted."""
+    literal = yaml.safe_load(
+        "run: |-\n"
+        "  set -euo pipefail\n"
+        '  python3 scripts/util/verify_ci.py --mode release --sha "${RESOLVED_SHA}"\n'
+    )["run"]
+    assert "\n" in literal
+    assert normalized_step_run({"run": literal}) == REQUIRED_RELEASE_COMMAND
+    document = yaml.safe_load(DOCKER_PUBLISH.read_text(encoding="utf-8"))
+    _release_gate_in(document)["run"] = literal
+    assert release_gate_errors(document) == []
+    assert (
+        normalized_step_run(_release_gate_in(document))
+        == REQUIRED_RELEASE_COMMAND
+    )
+
+
+def test_a_re_spaced_release_gate_block_is_rejected_fail_closed():
+    """An interior blank line executes but is not the approved sequence.
+
+    The pins compare shell line structure, so a body that adds a blank line is
+    rejected rather than silently accepted as a layout variant. Rejection is
+    fail-closed: the contract never has to decide whether the extra line is
+    inert.
+    """
+    literal = yaml.safe_load(
+        "run: |-\n"
+        "  set -euo pipefail\n"
+        "\n"
+        '  python3 scripts/util/verify_ci.py --mode release --sha "${RESOLVED_SHA}"\n'
+    )["run"]
+    document = yaml.safe_load(DOCKER_PUBLISH.read_text(encoding="utf-8"))
+    _release_gate_in(document)["run"] = literal
+    errors = release_gate_errors(document)
+    assert errors, "a re-spaced release gate left the contract green"
+    assert any("line structure" in error for error in errors), errors
+
+
+@pytest.mark.parametrize(
+    ("label", "mutate", "reason"),
+    RELEASE_MUTANTS,
+    ids=[label for label, _, _ in RELEASE_MUTANTS],
+)
+def test_a_disabled_or_rewritten_release_gate_is_rejected(label, mutate, reason):
+    document = yaml.safe_load(DOCKER_PUBLISH.read_text(encoding="utf-8"))
+    mutate(document)
+    errors = release_gate_errors(document)
+    assert errors, f"{label} left the release-gate contract green"
+    assert any(reason in error for error in errors), (label, errors)
+
+
 def test_release_gate_is_the_shared_verifier_in_release_mode():
     """One owner: the workflow calls scripts/util/verify_ci.py, not a copy.
 
@@ -496,6 +785,18 @@ def test_ci_python_job_keeps_every_required_gate_step():
     errors = required_ci_step_errors(document, REQUIRED_CI_COMMANDS)
     assert not errors, "\n".join(errors)
     assert required_ci_step(document, REQUIRED_CI_PYTEST_COMMAND) is not None
+
+
+def test_every_required_ci_job_keeps_every_required_gate_step():
+    """The per-job table is the owner for both the suite and lock jobs.
+
+    The lock reproducibility job is the only check that requirements.lock was
+    regenerated; it must be a guaranteed invocation under the same policy as
+    the python suite, not a content-only test.
+    """
+    document = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    errors = required_ci_jobs_errors(document)
+    assert not errors, "\n".join(errors)
 
 
 def test_deleting_a_required_ci_step_is_rejected_by_the_contract():

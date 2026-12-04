@@ -591,3 +591,23 @@ def test_the_builder_uses_the_plan_records_when_recent_history_changes(
         MODEL, plan.since, 12, "card", "benchmark", "speed")
     assert "error" not in recomputed, recomputed
     assert probe.chart, "a fresh plan after the trim must not reuse the snapshot"
+
+
+def test_the_chart_sql_numeric_guards_derive_from_the_coltypes_owner():
+    """S2-3: one column/type owner feeds every chart aggregate guard."""
+    from backend import coltypes
+
+    owner = coltypes.numeric_result_columns()
+    for field in db._MODAL_METRIC_FIELDS:
+        assert field in owner, (
+            f"{field} is aggregated without a numeric type owner")
+        assert db.numeric_sql_value(field) == (
+            f"CASE WHEN typeof({field}) IN ('integer', 'real') THEN {field} END")
+    for view in ("speed", "consistency", "scores"):
+        for field in db._card_view_fields(view):
+            assert field in owner
+    assert "ts_epoch" in owner
+    assert coltypes.numeric_sql_guard("ts_epoch") == db._TS_EPOCH_GUARD
+    assert coltypes.numeric_sql_value("ts_epoch") in db._BUCKET_RATE_COLS
+    with pytest.raises(ValueError):
+        coltypes.numeric_sql_guard("timestamp")

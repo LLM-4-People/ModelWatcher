@@ -373,6 +373,19 @@ def _seed_audited_model(monkeypatch, key=MODEL):
     return key, entry
 
 
+async def _wait_event(event, what, *, polls=500, delay=0.01):
+    """Wait for an event, but fail the test if it never arrives.
+
+    The deleted lifecycle copy used this bounded guard; the inline audit copy
+    without it passed even when the audit never started.
+    """
+    for _ in range(polls):
+        if event.is_set():
+            return
+        await asyncio.sleep(delay)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
 def test_cancelled_audit_preserves_last_completed_result(monkeypatch):
     key, entry = _seed_audited_model(monkeypatch)
     started = asyncio.Event()
@@ -384,11 +397,12 @@ def test_cancelled_audit_preserves_last_completed_result(monkeypatch):
     monkeypatch.setattr(audit, "run_audit_test", hanging)
 
     async def scenario():
+        # Mutant: a never-starting audit must fail the bounded wait instead of
+        # reaching cancel-before-start and passing vacuously.
+        with pytest.raises(AssertionError, match="the audit to start"):
+            await _wait_event(asyncio.Event(), "the audit to start", polls=1, delay=0)
         task = asyncio.create_task(sch._run_audit_managed(key))
-        for _ in range(500):
-            if started.is_set():
-                break
-            await asyncio.sleep(0.01)
+        await _wait_event(started, "the audit to start")
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

@@ -1,7 +1,8 @@
 // WebSocket connection + message routing. Auto-reconnect with exponential
-// backoff (3s→60s); backend-down backoff clamped to min 15s. Staleness detection
-// force-reconnects if no message in 5 min. Routes result/audit/probe/notification
-// messages to the appropriate state mutations and UI scheduling.
+// backoff (3s→60s); backend-down backoff clamped to min 15s. A five-minute
+// application-message silence is checked against liveness (not treated as a
+// dead socket by itself). Routes result/audit/probe/notification messages to
+// the appropriate state mutations and UI scheduling.
 import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries, noteServerEvent } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral, setWSStatusText } from './utils.js';
 import { STATUS_DOT } from './format.js';
@@ -17,6 +18,10 @@ import { cacheSet } from './cache.js';
 
 const _STALE_MS = 5 * 60 * 1000;
 const _STALE_CHECK_MS = 60 * 1000;
+// The client's own stale close. It is not a transport failure: the client
+// decided to replace a socket whose application message stream went quiet, so
+// it must not feed the backend-reachability breaker.
+const _STALE_CLOSE_CODE = 4000;
 const _CARD_BUCKET_DEBOUNCE_MS = 5000;
 const _CARD_BUCKET_MIN_MS = 30000;
 let _cardBucketDebounce = null;
@@ -485,14 +490,35 @@ function handleWS(msg) {
 }
 
 let _staleCheckId = null;
+let _staleProbePending = false;
 
+// A quiet application message stream is not proof that the process is gone.
+// The server's protocol keepalive (uvicorn ping/pong) never reaches
+// `onmessage`, and a scheduler with health disabled or no due test can be
+// legitimately silent for the whole benchmark interval. Closing on quiet alone
+// therefore force-reconnected healthy idle sockets every five minutes. Ask the
+// liveness owner instead; only an unreachable process (or liveness 503, i.e.
+// shutdown) is a dead transport. On a healthy answer the watermark is moved
+// forward, so a quiet page probes once per stale window rather than on every
+// 60 s tick.
 function _checkStale() {
-  if (!state._wsConnected) return;
+  if (!state._wsConnected || _staleProbePending) return;
   const stale = Date.now() - state._lastWsMsg;
-  if (stale > _STALE_MS) {
+  if (stale <= _STALE_MS) return;
+  _staleProbePending = true;
+  probeLiveness().then(up => {
+    if (!state._wsConnected) return;
+    if (up) {
+      state._lastWsMsg = Date.now();
+      return;
+    }
     logWarn(logTag('WS', '←', 'Stale', `${Math.round(stale / 1000)}s`));
-    if (state.ws) state.ws.close(4000, 'stale');
-  }
+    if (state.ws) state.ws.close(_STALE_CLOSE_CODE, 'stale');
+  }).catch(() => {
+    if (!state._wsConnected) return;
+    logWarn(logTag('WS', '←', 'Stale', `${Math.round(stale / 1000)}s`));
+    if (state.ws) state.ws.close(_STALE_CLOSE_CODE, 'stale');
+  }).finally(() => { _staleProbePending = false; });
 }
 
 // Foreground reachability is a liveness question: `/health` is 503 during a
@@ -500,7 +526,7 @@ function _checkStale() {
 // a socket that is still delivering. Only an unreachable process (or a liveness
 // 503, i.e. shutdown) is a dead transport.
 function _dropStaleSocket() {
-  if (state.ws) state.ws.close(4000, 'stale');
+  if (state.ws) state.ws.close(_STALE_CLOSE_CODE, 'stale');
 }
 
 document.addEventListener('visibilitychange', () => {
@@ -562,8 +588,11 @@ export function connectWS() {
     state.ws = null;
     state._wsConnected = false;
     const isRestart = state._wsRestarting || event.code === 1012;
+    // The client's own stale close is not a transport failure. Counting it made
+    // three quiet cycles paint "Server unreachable" while the server was up.
+    const isSelfClose = event.code === _STALE_CLOSE_CODE;
     state._wsRestarting = false;
-    if (!isRestart) trackFail();
+    if (!isRestart && !isSelfClose) trackFail();
     const isDown = state._backendDown;
     if (isDown) { _wsBackoff = Math.max(_wsBackoff, 15000); }
     const status = isDown ? 'down' : (isRestart ? 'restarting' : 'disconnected');

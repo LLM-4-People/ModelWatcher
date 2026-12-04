@@ -41,6 +41,21 @@ from backend.websocket import ws_mgr
 
 _ENV_VAR_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}')
 
+# The one sentence and the one writer for the dangerous empty WebSocket
+# allowlist. ``main._startup`` and every hot-reload apply call
+# ``warn_if_ws_origins_empty`` so the diagnostic cannot drift between paths.
+WS_ORIGINS_EMPTY_WARNING = (
+    "allowed_ws_origins is empty - all WebSocket origins accepted"
+)
+
+
+def warn_if_ws_origins_empty(allowed) -> bool:
+    """Log the shared warning when *allowed* accepts every WebSocket origin."""
+    if allowed:
+        return False
+    log.warning(WS_ORIGINS_EMPTY_WARNING)
+    return True
+
 
 def _resolve_env_vars(obj, *, file: str = "config", path: str = ""):
     """Recursively resolve ``${VAR}`` references from the environment.
@@ -597,6 +612,18 @@ def reload_config(log_changes: bool = False, *,
             parts.append(f"+models: {added}")
         if stale:
             parts.append(f"-models: {stale}")
+        # Report the WebSocket allowlist as a cardinality transition, never a
+        # value dump (the set can be long). It stays in _SKIP_DIFF for the
+        # generic loop, but this dedicated line is the change log: a reload to
+        # [] must not read as "no runtime changes".
+        old_origins = old_c.get("allowed_ws_origins")
+        new_origins = c.allowed_ws_origins
+        if old_origins != new_origins:
+            parts.append(
+                f"allowed_ws_origins: {len(old_origins or ())} → "
+                f"{len(new_origins or ())} origins"
+                + (" (all origins accepted)" if not new_origins else "")
+            )
         # Diff all c attributes for changed values
         _SKIP_DIFF = {"notif_events", "notif_webhooks", "allowed_ws_origins", "color_thresholds",
                       "benchmark_prompt_suffix", "health_prompts"}
@@ -614,6 +641,11 @@ def reload_config(log_changes: bool = False, *,
             log.info("Config reloaded: %s", ", ".join(parts))
         else:
             log.info("Config reloaded: no runtime changes")
+        # Every watcher apply that leaves the allowlist empty carries the one
+        # diagnostic for that dangerous state, including an edit from a
+        # non-empty set to []. Gated to the hot-reload path: startup already
+        # owns its warning in ``main._startup`` and must not log it twice.
+        warn_if_ws_origins_empty(c.allowed_ws_origins)
 
     current_provider_names = {e.get("name") for e in models_cfg.get("providers", [])}
     return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys, "trends": trends_map, "reliability": reliability_map, "history_refill": history_refill}
@@ -742,27 +774,57 @@ async def _refill_cached_history() -> tuple[dict[str, str], dict[str, float]] | 
     ``db.merge_recent_history`` (dedupe, sort, cap, trim), and recompute the
     answers that read the cached window.
 
-    Returns the recomputed durable maps, or ``None`` when the read failed. The
-    caller keeps and persists the synchronous maps then: this is a contained
-    cache failure (the next reload/startup repairs the list), not a failed
-    reload. A programming error in the merge/analysis loop propagates.
+    The merge is a union, so a snapshot taken before a retention/archive/
+    removed-model delete would resurrect a purged row. The deletion epoch is
+    captured before the read and checked under ``db.cache_history_lock()`` -
+    the same lock every deleter holds while it filters the cache and bumps the
+    epoch. If it moved, retry once from a fresh read; a second change skips the
+    merge entirely (a contained cache miss) and the caller persists the
+    synchronous maps. The lock is held only for the epoch check and the list
+    mutation, never across SQL or the analysis recompute.
+
+    Returns the recomputed durable maps, or ``None`` when the read failed or a
+    delete kept moving. The caller keeps and persists the synchronous maps then:
+    this is a contained cache failure (the next reload/startup repairs the
+    list), not a failed reload. A programming error in the merge/analysis loop
+    propagates.
     """
     import backend.db as db
     from backend.stats import refresh_entry_analysis
 
     affected = len(model_cache)
-    try:
-        snapshot = await asyncio.to_thread(db.load_all_recent_history)
-    except (sqlite3.Error, OSError) as e:
-        log_error(
-            f"Recent-history refill after config reload failed for {affected} "
-            f"model(s) - the in-memory window stays trimmed and the next "
-            f"reload or startup repairs it: {single_line(str(e))}",
-            False,
+    merged = False
+    for _attempt in range(2):
+        epoch = db.history_purge_generation()
+        try:
+            snapshot = await asyncio.to_thread(db.load_all_recent_history)
+        except (sqlite3.Error, OSError) as e:
+            log_error(
+                f"Recent-history refill after config reload failed for {affected} "
+                f"model(s) - the in-memory window stays trimmed and the next "
+                f"reload or startup repairs it: {single_line(str(e))}",
+                False,
+            )
+            return None
+        with db.cache_history_lock():
+            if db.history_purge_generation() != epoch:
+                # A delete committed after this snapshot was taken. Merging it
+                # would union rows the purge just removed, and no later filter
+                # can take them out again (merge_recent_history is a union).
+                continue
+            for model_key, entry in list(model_cache.items()):
+                db.merge_recent_history(entry, snapshot.get(model_key, []))
+            merged = True
+            break
+    if not merged:
+        log.warning(
+            "Recent-history refill skipped for %d model(s): a concurrent "
+            "retention/archive purge kept changing the deletion epoch; the "
+            "trimmed in-memory window and the persisted analysis stay truthful",
+            affected,
         )
         return None
     for model_key, entry in list(model_cache.items()):
-        db.merge_recent_history(entry, snapshot.get(model_key, []))
         entry["uptime_pct"] = db.calc_uptime_pct(model_key)
         refresh_entry_analysis(entry)
     st.invalidate_metrics_cache()
@@ -799,6 +861,10 @@ async def _persist_reload_analysis(
     import backend.db as db
 
     affected = len(set(trends_map) | set(reliability_map))
+    # This sequence began when reload_config() applied the document. A
+    # re-entrant init/close during the flush or refill must refuse the analysis
+    # write rather than publish it into the replacement database.
+    generation = db.database_generation()
     batcher = db.write_batcher
     if batcher is not None and not await batcher.flush():
         log_error(
@@ -818,7 +884,8 @@ async def _persist_reload_analysis(
         if not (trends_map or reliability_map):
             return
     error, cancelled = await db.run_write(
-        _persist_trends_captured, trends_map, reliability_map
+        _persist_trends_captured, trends_map, reliability_map,
+        _expected_generation=generation,
     )
     if isinstance(error, (sqlite3.Error, OSError)):
         log_error(
@@ -832,11 +899,13 @@ async def _persist_reload_analysis(
         raise error
     elif error is not None:
         # run_write refused before invoking the target (the executor is
-        # closed) and reports that as ``False`` rather than an exception.
+        # closed or the generation this reload began under was retired) and
+        # reports that as ``False`` rather than an exception.
         log_error(
             f"Trend cache persistence (persist_trends) skipped for {affected} "
-            f"model(s) - the db write executor is closed; the in-memory trends "
-            f"stay live and are retried at startup",
+            f"model(s) - the db write executor is closed or the database "
+            f"generation changed; the in-memory trends stay live and are "
+            f"retried at startup",
             False,
         )
     if cancelled:

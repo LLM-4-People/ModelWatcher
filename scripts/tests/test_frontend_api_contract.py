@@ -459,6 +459,172 @@ def test_history_pagination_stays_inside_the_selected_range(fresh_db):
         model_cache.pop(key, None)
 
 
+def test_a_failed_load_more_page_is_visible_and_retries_the_same_cursor(tmp_path):
+    """Regression: `_loadMoreHistory`'s catch only logged, so a rejected next
+    page left the rows and cursor in place but showed no error and no way to
+    retry. The Retry must re-request the same (before, before_id), never replace
+    the loaded pages with a fresh first page."""
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+globalThis.__fetches = [];
+globalThis.fetch = (url) => new Promise((resolve, reject) => {
+  globalThis.__fetches.push({ url, resolve, reject });
+});
+const tick = () => new Promise((r) => setImmediate(r));
+const last = () => globalThis.__fetches[globalThis.__fetches.length - 1];
+const params = (f) => new URL(f.url, 'https://example.test').searchParams;
+const reply = (f, body) => f.resolve({ ok: true, json: async () => body });
+let retryHandler = null;
+document.querySelectorAll = (sel) => {
+  if (sel === '.load-more-btn') {
+    return [{ addEventListener: (type, handler) => { if (type === 'click') retryHandler = handler; } }];
+  }
+  return [];
+};
+document.querySelector = () => null;
+
+const H = await import('./modal-history.mjs');
+const R = await import('./stubs/modal-ranges.mjs');
+const rows = [
+  { ts_epoch: 1005, row_id: 15, success: true },
+  { ts_epoch: 1004, row_id: 14, success: true },
+];
+H.setOpenModelKey('P::m');
+R.__setRange(1000, null);
+H._fetchInitialHistory('P::m');
+let f = last();
+assert.equal(params(f).get('before'), null);
+reply(f, { has_more: true, history: rows });
+await tick();
+assert.deepEqual(H.getBenchmarkHistory().map((r) => r.ts_epoch), [1005, 1004]);
+
+// Page 2 rejects: the rows and cursor survive, and the failure is visible.
+H._loadMoreHistory();
+f = last();
+assert.equal(params(f).get('before'), '1004');
+assert.equal(params(f).get('before_id'), '14');
+f.reject(new Error('network down'));
+await tick();
+assert.deepEqual(H.getBenchmarkHistory().map((r) => r.ts_epoch), [1005, 1004],
+  'a failed page dropped the loaded rows');
+const failedHtml = H._loadMoreHTML('tr');
+assert.ok(failedHtml.includes('Could not load more.'), 'the failure is silent: ' + failedHtml);
+assert.ok(failedHtml.includes('Retry'), 'the failure has no Retry control: ' + failedHtml);
+
+// The Retry is the same load-more owner: one request, same cursor, no first page.
+const sent = globalThis.__fetches.length;
+assert.ok(retryHandler, 'the Retry control has no click handler');
+retryHandler();
+assert.equal(globalThis.__fetches.length, sent + 1, 'Retry did not send exactly one request');
+f = last();
+assert.equal(params(f).get('before'), '1004', 'Retry changed the cursor');
+assert.equal(params(f).get('before_id'), '14', 'Retry dropped the row-id cursor');
+assert.equal(params(f).get('limit'), '50');
+reply(f, { has_more: false, history: [{ ts_epoch: 1003, row_id: 13, success: true }] });
+await tick();
+assert.deepEqual(H.getBenchmarkHistory().map((r) => r.ts_epoch), [1005, 1004, 1003],
+  'a successful retry did not append the page');
+assert.ok(!H._loadMoreHTML('tr').includes('Could not load more.'),
+  'a successful retry left the failure note visible');
+console.log('load more failure ok');
+""")
+
+
+def test_a_failed_load_more_page_does_not_rearm_the_intersection_observer(tmp_path):
+    """ND-1: the failure render must not restart automatic pagination.
+
+    A browser delivers an initial `isIntersecting:true` entry to a newly
+    observed sentinel. `_loadMoreDidFail` re-renders the note, and the old
+    `_bindLoadMore` created a fresh observer each time; its callback re-requested
+    the same cursor without user action. The Retry control is the only way back.
+    """
+    _write_history_harness(tmp_path)
+    _run_plain_node(tmp_path, _BROWSER_STUB + r"""
+globalThis.__fetches = [];
+globalThis.fetch = (url) => new Promise((resolve, reject) => {
+  globalThis.__fetches.push({ url, resolve, reject });
+});
+const tick = () => new Promise((r) => setImmediate(r));
+const last = () => globalThis.__fetches[globalThis.__fetches.length - 1];
+const params = (f) => new URL(f.url, 'https://example.test').searchParams;
+const reply = (f, body) => f.resolve({ ok: true, json: async () => body });
+
+// A real observer-shaped target: reading the grid finds the sentinel inside a
+// modelled scroll container, and a fresh observe delivers one intersecting entry.
+const modalScroll = { scrollTop: 0 };
+const sentinel = {};
+let retryHandler = null;
+const retryButton = {
+  addEventListener: (type, handler) => { if (type === 'click') retryHandler = handler; },
+};
+const baseQueryAll = document.querySelectorAll;
+document.getElementById = (id) => (id === 'modal-scroll' ? modalScroll : null);
+document.querySelector = (sel) => (sel === '#history-grid .load-more-row' ? sentinel : null);
+document.querySelectorAll = (sel) => {
+  if (sel === '.load-more-btn') return [retryButton];
+  return baseQueryAll ? baseQueryAll(sel) : [];
+};
+let observations = 0;
+let deliveries = 0;
+globalThis.IntersectionObserver = class {
+  constructor(callback, options) { this.callback = callback; this.options = options; this.disconnected = false; }
+  observe(target) {
+    observations += 1;
+    if (deliveries >= 12) return;
+    deliveries += 1;
+    queueMicrotask(() => { if (!this.disconnected) this.callback([{ isIntersecting: true, target }]); });
+  }
+  disconnect() { this.disconnected = true; }
+};
+
+const H = await import('./modal-history.mjs');
+const R = await import('./stubs/modal-ranges.mjs');
+H.setOpenModelKey('P::m');
+R.__setRange(1000, null);
+H._fetchInitialHistory('P::m');
+let f = last();
+reply(f, { has_more: true, history: [
+  { ts_epoch: 1005, row_id: 15, success: true },
+  { ts_epoch: 1004, row_id: 14, success: true },
+] });
+for (let i = 0; i < 8; i++) await tick();
+
+// The initial intersecting sentinel auto-pages once, as before this fix.
+assert.equal(globalThis.__fetches.length, 2, 'the sentinel did not auto-page the first page');
+f = last();
+assert.equal(params(f).get('before'), '1004');
+assert.equal(params(f).get('before_id'), '14');
+
+// Page 2 fails. The note renders, but no fresh observer may auto-request it.
+f.reject(new Error('network down'));
+for (let i = 0; i < 10; i++) await tick();
+assert.equal(globalThis.__fetches.length, 2,
+  'a failed page re-armed the observer and auto-retried the same cursor');
+assert.deepEqual(H.getBenchmarkHistory().map((r) => r.ts_epoch), [1005, 1004],
+  'a failed page dropped the loaded rows');
+const failedHtml = H._loadMoreHTML('tr');
+assert.ok(failedHtml.includes('Could not load more.'), 'the failure is not visible: ' + failedHtml);
+assert.ok(failedHtml.includes('Retry'), 'the failure has no Retry control: ' + failedHtml);
+
+// Retry is the explicit path back; it sends the same cursor exactly once.
+const sent = globalThis.__fetches.length;
+assert.ok(retryHandler, 'the Retry control has no click handler');
+retryHandler();
+assert.equal(globalThis.__fetches.length, sent + 1, 'Retry did not send exactly one request');
+f = last();
+assert.equal(params(f).get('before'), '1004', 'Retry changed the cursor');
+assert.equal(params(f).get('before_id'), '14', 'Retry dropped the row-id cursor');
+reply(f, { has_more: false, history: [{ ts_epoch: 1003, row_id: 13, success: true }] });
+for (let i = 0; i < 6; i++) await tick();
+assert.deepEqual(H.getBenchmarkHistory().map((r) => r.ts_epoch), [1005, 1004, 1003],
+  'a successful Retry did not append the page');
+assert.ok(!H._loadMoreHTML('tr').includes('Could not load more.'),
+  'a successful Retry left the failure note visible');
+console.log('load more observer rearm ok');
+""")
+
+
+
 def test_history_tab_switch_reorders_or_refetches_and_sends_the_composite_cursor(tmp_path):
     modal = _read("modal.js")
     history = _read("modal-history.js")
@@ -718,6 +884,161 @@ globalThis.fetch = async () => { throw new Error('must not be called'); };
 assert.equal((await A.fetchProviders(null)).ok, false);
 assert.equal(logs.length, 0, 'a short-circuited call logged again');
 console.log('fetch helper logging ok');
+""")
+
+
+# ── One status classifier: a refusal is not an outage ──────────────────────
+# Regression: `_httpAnswer` fed every non-304 status to `_onApiResult(false)`.
+# Three real 4xx answers (a too-large window, a removed model) painted "Server
+# unreachable" and suppressed every `api()` call for the recovery tick; a 503
+# overload body was filed as a permanent refusal, so the modal suppressed Retry.
+
+def test_status_classifier_separates_refusals_from_outages(tmp_path):
+    api = _read("api.js")
+    assert "export function classifyHttpStatus(status)" in api
+    # Both the reachability owner and the refusal owner classify through it.
+    http_answer = api[api.index("function _httpAnswer(path, res, account = true)"):]
+    http_answer = http_answer[:http_answer.index("\n}\n") + 3]
+    assert "classifyHttpStatus(res.status)" in http_answer
+    assert "verdict.reachability" in http_answer
+    assert "_onApiResult(!verdict.reachability)" in http_answer
+    refusal = api[api.index("async function _refusalMessage(path, res)"):]
+    refusal = refusal[:refusal.index("\n}\n") + 3]
+    assert "classifyHttpStatus(res.status)" in refusal
+    assert "retry: verdict.retry" in refusal
+
+    (tmp_path / "api.mjs").write_text(
+        api.replace("'./state.js'", "'./stubs/state.mjs'")
+           .replace("'./utils.js'", "'./stubs/utils.mjs'"),
+        encoding="utf-8",
+    )
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "state.mjs").write_text(
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        encoding="utf-8",
+    )
+    (stubs / "utils.mjs").write_text(
+        "export const logError = () => {}; export const logDebug = () => {};\n"
+        "export const logWarn = () => {}; export const logInfo = () => {};\n"
+        "export const logTag = (...a) => a.filter(Boolean).join(' ');\n",
+        encoding="utf-8",
+    )
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const A = await import('./api.mjs');
+const S = await import('./stubs/state.mjs');
+globalThis.document = { getElementById: () => null };
+let calls = 0;
+let respond = null;
+globalThis.fetch = async () => { calls += 1; return respond(); };
+const res = (status, body) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: () => null }, json: async () => body,
+});
+const reset = () => { S.state._apiFailStreak = 0; S.state._backendDown = false; };
+const refused = (status) => () => res(status, { error: 'refused' });
+
+// 400 x3 is the server's own answer: no reachability failure, and the next
+// api() call still performs its fetch.
+reset();
+respond = refused(400);
+for (let i = 0; i < 3; i++) assert.equal(await A.fetchChartData('P::m', 1, 10), null);
+assert.equal(S.state._apiFailStreak, 0, 'three 400 refusals advanced the reachability streak');
+assert.equal(S.state._backendDown, false, 'three 400 refusals painted a false outage');
+let before = calls;
+respond = () => res(200, { ok: true });
+assert.deepEqual(await A.api('/api/config'), { ok: true });
+assert.equal(calls, before + 1, 'a 400 refusal suppressed the next API call');
+
+// 404 x3 through api() is a reachable server answering "not found".
+reset();
+respond = refused(404);
+for (let i = 0; i < 3; i++) assert.equal(await A.api('/api/model-info?model=gone'), null);
+assert.equal(S.state._apiFailStreak, 0, 'three 404 refusals advanced the reachability streak');
+assert.equal(S.state._backendDown, false, 'three 404 refusals painted a false outage');
+before = calls;
+respond = () => res(200, { ok: true });
+await A.api('/api/config');
+assert.equal(calls, before + 1, 'a 404 refusal suppressed the next API call');
+
+// 408/425/429 are 4xx but transient: no outage, and the refusal is retryable.
+for (const status of [408, 425, 429]) {
+  reset();
+  respond = refused(status);
+  for (let i = 0; i < 3; i++) await A.fetchChartData('P::m', 1, 10);
+  assert.equal(S.state._apiFailStreak, 0, status + ' advanced the reachability streak');
+  assert.equal(S.state._backendDown, false, status + ' painted a false outage');
+  const r = A.requestRefusal('chart', 'P::m');
+  assert.equal(r.retry, true, status + ' did not keep a Retry path');
+  assert.equal(r.text, 'refused');
+}
+// A permanent 4xx keeps the reason but not a Retry.
+reset();
+respond = refused(400);
+await A.fetchChartData('P::m', 1, 10);
+assert.equal(A.requestRefusal('chart', 'P::m').retry, false,
+  'a permanent 400 offered a retry that would be refused again');
+
+// A 4xx is still a completed answer, so it resets the reachability streak. Two
+// real 5xx, a 400, then a 5xx leaves the streak at 1, not 2: otherwise a stale
+// count trips the breaker across a healthy server answer.
+reset();
+for (const status of [500, 500, 400, 500]) {
+  respond = refused(status);
+  await A.fetchChartData('P::m', 1, 10);
+}
+assert.equal(S.state._backendDown, false,
+  'two 5xx split by a 400 tripped the breaker');
+assert.equal(S.state._apiFailStreak, 1,
+  'a 4xx did not reset the reachability streak');
+// Two more 5xx are then three consecutive failures and trip it.
+for (let i = 0; i < 2; i++) {
+  respond = refused(500);
+  await A.fetchChartData('P::m', 1, 10);
+}
+assert.equal(S.state._apiFailStreak, 3);
+assert.equal(S.state._backendDown, true, 'three consecutive 5xx did not trip the breaker');
+// The recovery tick clears the gate; the next 200 answer resets the streak.
+S.state._backendDown = false;
+respond = () => res(200, { ok: true });
+assert.deepEqual(await A.api('/api/config'), { ok: true });
+assert.equal(S.state._apiFailStreak, 0, 'a 200 did not reset the reachability streak');
+assert.equal(S.state._backendDown, false);
+
+// 500/503 are reachable-server failures: keep the breaker, present as retryable.
+for (const status of [500, 503]) {
+  reset();
+  respond = refused(status);
+  for (let i = 0; i < 3; i++) await A.fetchChartData('P::m', 1, 10);
+  assert.equal(S.state._apiFailStreak, 3, status + ' did not advance the reachability streak');
+  assert.equal(S.state._backendDown, true, status + ' did not trip the outage gate');
+  assert.equal(A.requestRefusal('chart', 'P::m').retry, true, status + ' did not offer Retry');
+}
+
+// Transport rejection is the other unreachable case.
+reset();
+globalThis.fetch = async () => { throw new Error('network down'); };
+for (let i = 0; i < 3; i++) await A.fetchChartData('P::m', 1, 10);
+assert.equal(S.state._apiFailStreak, 3, 'transport failures stopped feeding the breaker');
+assert.equal(S.state._backendDown, true, 'transport failures stopped painting the outage');
+
+// A late older refusal cannot overwrite the newer request's reason: the slot is
+// tagged with the request sequence, not only (kind, model).
+reset();
+let resolveOlder, resolveNewer;
+globalThis.fetch = () => new Promise((resolve) => {
+  if (!resolveOlder) resolveOlder = resolve; else resolveNewer = resolve;
+});
+const older = A.fetchChartData('P::m', 1, 10);
+const newer = A.fetchChartData('P::m', 2, 10);
+resolveNewer(res(400, { error: 'newer request' }));
+await newer;
+resolveOlder(res(400, { error: 'older request' }));
+await older;
+assert.equal(A.requestRefusal('chart', 'P::m').text, 'newer request',
+  'a late older refusal overwrote the newer request reason');
+console.log('status classification ok');
 """)
 
 
@@ -1350,10 +1671,23 @@ assert.ok(!ph.html.includes('Could not load this chart'),
   'the generic retry copy won over the server reason: ' + ph.html);
 assert.ok(!ph.html.includes('Retry'), 'a refusal rendered a retry control: ' + ph.html);
 
+// A transient refusal (a 5xx overload or 408/425/429) keeps its sentence and a
+// Retry control: the same request may succeed when the server drains.
+globalThis.__requestRefusal = {
+  text: 'Too many whole-window reads in progress; retry shortly', retry: true,
+};
+R._fetchForRange('P::m', null, 'speed');
+pending[1].resolve(null);
+await tick();
+ph = globalThis.__chartPlaceholder;
+assert.equal(ph.interactive, true, 'a transient refusal suppressed Retry');
+assert.ok(ph.html.includes('Too many whole-window reads in progress; retry shortly'), ph.html);
+assert.ok(ph.html.includes('Retry'), 'a transient refusal rendered no Retry: ' + ph.html);
+
 // The slot is cleared by the next request: a message-less failure is generic.
 globalThis.__requestRefusal = null;
 R._fetchForRange('P::m', null, 'speed');
-pending[1].resolve(null);
+pending[2].resolve(null);
 await tick();
 ph = globalThis.__chartPlaceholder;
 assert.equal(ph.interactive, true);
@@ -1386,6 +1720,15 @@ assert.equal(note.textContent,
   'Time range too large (limit 250,000 rows); choose a narrower time range');
 assert.ok(!note.textContent.includes('Could not load history'),
   'the generic failure won over the server reason: ' + note.textContent);
+
+// A transient refusal keeps the server sentence and a Retry control.
+globalThis.__requestRefusal = {
+  text: 'Too many whole-window reads in progress; retry shortly', retry: true,
+};
+R._updateHistRangeLabel([]);
+assert.ok(note.textContent.includes('Too many whole-window reads in progress; retry shortly'),
+  note.textContent);
+assert.ok(note.textContent.includes('Retry'), 'a transient history refusal rendered no Retry: ' + note.textContent);
 
 // With no message the generic failure and its retry remain.
 globalThis.__requestRefusal = null;
