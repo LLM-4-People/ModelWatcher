@@ -1,29 +1,36 @@
-"""Round-26 A8-P1: whole-window read admission (memory is not row-bounded).
+"""Round-26 A8-P1 + round-27 A2: whole-window read admission.
 
 ``state.MAX_WINDOW_ROWS`` bounds the rows one chart/history window may
-aggregate, not the memory that window holds. One 250k-row Max modal chart
-measured ~71 MB (mostly the 64 MB decoded-chunk cache plus the per-request
-temp-table build); ten concurrent unauthenticated ``/api/metrics`` reads
-reached ~505 MB RSS against the 512 MB compose limit. The global connection
-limiter (10000) and the default executor's thread count are not memory bounds.
+aggregate, not the memory that window holds. One 250k-row Max chart measured
+~71 MB (mostly the 64 MB decoded-chunk cache plus the per-request temp-table
+build); ten concurrent unauthenticated ``/api/metrics`` reads reached ~505 MB
+RSS against the 512 MB compose limit. The global connection limiter (10000) and
+the default executor's thread count are not memory bounds.
 
 The fix is a route-level admission gate owned by ``routes._run_window_read``:
 at most ``state.WINDOW_READ_CONCURRENCY`` page-less reads run at once, a waiter
-answers the shared 503 after ``state.WINDOW_READ_WAIT_SECONDS``, and the slot
-is held across the builder call and the response serialization. A **wide**
-read is a ``type=modal`` chart (every modal build is page-less) or a
-``type=history`` page whose sort is outside the timeline cursor order
-(``db.history_sort_is_wide``); timeline history pages carry a direction-aware
-page budget and card charts are small bucketed aggregates, so neither is
-gated.
+answers the shared 503 after ``state.WINDOW_READ_WAIT_SECONDS``, and the slot is
+held across the builder call and the response serialization.
 
-These cases pin the contract without seeding 250k rows: the builders are
-replaced with parked stubs, so the test observes admission only.
+Admission follows the **read shape**, not the request label. A chart is wide
+when ``stats.plan_chart_read`` resolves a window ``recent_history`` does not
+cover (the page-less ``db.chart_read``) or when it is the SQL-only health view;
+a ``type=history`` page is wide when its sort is outside the timeline cursor
+order (``db.history_sort_is_wide``). Detail only shapes the response, so a
+``type=card`` chart with an old ``since`` is admitted exactly like a modal,
+while a modal range covered by ``recent_history`` is a RAM read and takes no
+slot.
+
+These cases pin the contract without seeding 250k rows: the chart/history
+builders are replaced with parked stubs, so the test observes admission only.
+``test_chart_read_plan.py`` owns the builder-level proof that the plan's
+``wide`` matches the scope each shape actually opens.
 """
 from __future__ import annotations
 
 import asyncio
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -35,15 +42,32 @@ from backend.metrics import make_cache_entry
 
 MODEL = "P::m"
 WIDE_PARAMS = {"model": MODEL, "type": "modal"}
+NOW = time.time()
+WINDOW = 2 * 86_400.0
+# The oldest record is inside the configured window, exactly what the live
+# trim and the startup loader can produce; the default card range is that
+# record (RAM-covered), while the modal default (first_ts_epoch, a day older)
+# is not.
+RECENT_HISTORY = [
+    {"ts_epoch": NOW - WINDOW + 60.0, "test_type": "benchmark",
+     "available": True, "success": True},
+    {"ts_epoch": NOW - 3600.0, "test_type": "benchmark",
+     "available": True, "success": True},
+    {"ts_epoch": NOW - 1800.0, "test_type": "benchmark",
+     "available": True, "success": True},
+]
+OLD_SINCE = NOW - 3 * 86_400.0      # before the oldest recent record
+COVERED_SINCE = NOW - 3500.0      # inside the recent window
 
 
 class _ParkedBuilders:
-    """Chart/history stubs that park wide chart builds on an event.
+    """Chart/history stubs that park the first two wide chart builds.
 
-    Modal chart builds increment ``wide_entered`` and block until ``release``
-    is set; a card chart (``detail != "modal"``) and every history build answer
-    immediately, so a test can prove those shapes are not queued behind the
-    gate. Two entries are observable through ``two_entered``.
+    The stub reads the route's plan argument, so parking keyed on ``plan.wide``
+    proves the route admitted by the read shape, not by ``detail``. Only the
+    first ``WINDOW_READ_CONCURRENCY`` wide calls park; a call that should have
+    been refused but leaked through answers immediately, so a broken gate fails
+    the assertion instead of hanging the test.
     """
 
     def __init__(self):
@@ -51,17 +75,22 @@ class _ParkedBuilders:
         self._lock = threading.Lock()
         self.wide_entered = 0
         self.two_entered = threading.Event()
-        self.chart_calls: list[str] = []
+        self.chart_calls: list[tuple[str, str, bool]] = []
         self.history_calls: list[str | None] = []
 
-    def chart(self, model_key, since, buckets, detail, test_type, view, until):
-        self.chart_calls.append(detail)
-        if detail != "modal":
+    def chart(self, model_key, since, buckets, detail, test_type, view, until,
+              plan=None):
+        assert plan is not None, "the route must pass its chart plan"
+        self.chart_calls.append((detail, test_type, bool(plan.wide)))
+        if not plan.wide:
             return {"model_key": model_key, "buckets": []}
         with self._lock:
             self.wide_entered += 1
+            park = self.wide_entered <= st.WINDOW_READ_CONCURRENCY
             if self.wide_entered >= 2:
                 self.two_entered.set()
+        if not park:
+            return {"model_key": model_key, "buckets": [], "leaked": True}
         if not self.release.wait(10):
             raise AssertionError("parked chart builder was never released")
         return {"model_key": model_key, "buckets": [], "wide": True}
@@ -98,7 +127,13 @@ def client():
 
 @pytest.fixture
 def seeded_model():
-    st.model_cache[MODEL] = make_cache_entry()
+    # A covered recent window plus an older first_ts_epoch: the default card
+    # range is RAM, while an explicit old `since` (and the modal default) is
+    # not covered.
+    st.model_cache[MODEL] = make_cache_entry(
+        first_ts_epoch=NOW - 3 * 86_400.0,
+        recent_history=[dict(row) for row in RECENT_HISTORY],
+    )
 
 
 @pytest.fixture
@@ -166,9 +201,19 @@ def test_third_wide_read_answers_the_shared_503_then_capacity_returns(
     assert builders.wide_entered == 3
 
 
-def test_card_and_timeline_history_take_no_slot_wide_history_does(
+def test_admission_follows_the_read_shape_not_the_request_label(
         monkeypatch, client, seeded_model, builders):
-    """Only page-less reads queue; the page-budgeted shapes run beside them."""
+    """RAM-covered charts run beside parked wide reads; old-since card does not.
+
+    The two parked modal requests are genuinely wide (their default range
+    starts at ``first_ts_epoch``). While they hold both slots:
+    * a covered modal and the default card chart are RAM reads and answer
+      immediately without entering the gate;
+    * a card chart with a ``since`` older than ``recent_history`` opens the
+      same whole-window read as a modal and is refused;
+    * the health view stays wide (SQL-only bucketing) and is refused;
+    * timeline history keeps its page budget, while a non-timeline sort is wide.
+    """
     _install(monkeypatch, builders)
     monkeypatch.setattr(st, "WINDOW_READ_WAIT_SECONDS", 0.2)
     results: dict[str, object] = {}
@@ -178,9 +223,25 @@ def test_card_and_timeline_history_take_no_slot_wide_history_does(
         assert builders.two_entered.wait(5), (
             "both wide requests did not enter the builder, so no slot was held")
 
+        covered_modal = client.get("/api/metrics", params={
+            "model": MODEL, "type": "modal", "since": COVERED_SINCE})
+        assert covered_modal.status_code == 200, covered_modal.text
+        assert ("modal", "benchmark", False) in builders.chart_calls
+
         card = client.get("/api/metrics", params={"model": MODEL, "type": "card"})
         assert card.status_code == 200, card.text
-        assert "card" in builders.chart_calls
+        assert ("card", "benchmark", False) in builders.chart_calls
+
+        old_card = client.get("/api/metrics", params={
+            "model": MODEL, "type": "card", "since": OLD_SINCE})
+        _assert_busy(old_card)
+        assert ("card", "benchmark", True) not in builders.chart_calls, (
+            "a refused old-since card chart must not reach the builder")
+
+        health = client.get("/api/metrics", params={
+            "model": MODEL, "type": "modal", "test_type": "health",
+            "view": "health", "since": COVERED_SINCE})
+        _assert_busy(health)
 
         timeline = client.get("/api/metrics", params={
             "model": MODEL, "type": "history", "sort": "time"})

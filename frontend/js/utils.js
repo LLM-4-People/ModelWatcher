@@ -192,7 +192,13 @@ export function trapTabIn(container, e, extraScopes = []) {
   const scopes = [container, ...extraScopes].filter(s => s && typeof s.querySelectorAll === 'function');
   const focusables = scopes
     .flatMap(root => [...root.querySelectorAll(_TAB_SELECTOR)])
-    .filter(el => el.offsetParent !== null);
+    // A roving tab stop (`tabindex="-1"`, e.g. the inactive Help tab) still
+    // matches the `button` branch of the selector. Only controls in the real
+    // tab order may be a wrap target, or Shift+Tab from the active tab falls
+    // through to the footer while the dialog stays open. `tabIndex` is a
+    // property of every real DOM element; the selector keeps matching nodes
+    // that are not focusable at all, so the property filter is the owner.
+    .filter(el => el.tabIndex >= 0 && el.offsetParent !== null);
   if (!focusables.length) return false;
   const first = focusables[0];
   const last = focusables[focusables.length - 1];

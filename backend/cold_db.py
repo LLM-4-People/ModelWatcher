@@ -11,13 +11,17 @@ can never form a cycle with ``db``. ``backend.security`` is imported lazily
 inside ``_sanitize_text()`` (for ``single_line``), which is why it is not in
 that load-time list.
 
-``test_results`` keeps the recent window raw: uptime, ``recent_history``, the
-interrupted-retry cursor, and the newest-slot loaders read it directly.
-Everything older is folded into one compressed chunk per
-``(model_key, test_type, period)`` and every other reader swaps
-``FROM test_results`` for the union source ``_cold_rows`` yields. The SQL text -
-and therefore the bucket, rounding, and ordering semantics - does not change;
-only the rows it sees do.
+Rows older than ``metrics.raw_detail_window_seconds`` - as it stood when the
+period became due - are folded into one compressed chunk per
+``(model_key, test_type, period)``. The window is a fold frontier, not a
+storage guarantee: a period that was already due stays folded if a hot reload
+later enlarges the window, and a period the retained history reaches can hold
+rows that a raised ``recent_history``/``uptime_window`` now includes. The
+window-aware readers therefore union the chunk with ``test_results`` through
+``_cold_rows`` (``recent_history``, the uptime aggregate, the newest-slot
+loaders, and every chart/history reader); when no chunk overlaps, the union is
+the exact raw text and plan. The SQL text - and therefore the bucket, rounding,
+and ordering semantics - does not change; only the rows it sees do.
 
 The name is deliberate. ``cold_db`` sorts before ``db`` (and before every
 importer) in path order, so a fast-forward writes this module before the module
@@ -89,6 +93,14 @@ _refusals: dict[tuple, dict] = {}
 _MAX_CORRUPT_ENTRIES = 256
 _corrupt: dict[tuple, dict] = {}
 
+# The last due group the rotating fold scan returned, as
+# ``(period_start, model_key, test_type)``. The refusal registry is capped
+# (``_MAX_REFUSALS``), so the select window (``batch + refusal_count()``) cannot
+# see past a longer poisoned prefix; the scan resumes after this cursor and
+# wraps when a window is short or empty. Per process, like the other two
+# registries: a restart re-derives the due set from the rows themselves.
+_fold_scan_after: tuple | None = None
+
 # Both registries are shared by callables that run on different executors: the
 # writer thread folds and prunes, the default executor runs the startup loaders
 # and readers, and init/close reset a generation. One lock owns every mutation,
@@ -132,14 +144,17 @@ def reset_columns() -> None:
 
 
 def reset_generation() -> None:
-    """Forget per-generation fold refusals and quarantined chunks.
+    """Forget per-generation fold state: refusals, quarantines, scan cursor.
 
-    Both name periods of one database file: retrying a refusal or keeping a
-    quarantine against the next file would describe chunks that are not there.
+    All three name periods of one database file: retrying a refusal, keeping a
+    quarantine, or resuming a rotation against the next file would describe
+    chunks that are not there.
     """
+    global _fold_scan_after
     with _registry_lock:
         _refusals.clear()
         _corrupt.clear()
+        _fold_scan_after = None
 
 
 def cold_corrupt_chunks() -> list[dict]:
@@ -355,8 +370,10 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
     nor make an ascending page substitute the raw tail.
 
     ``tolerant`` decodes what is readable and quarantines a damaged chunk
-    instead of raising; only the startup repair opts in (an exactness reader
-    must fail rather than serve a page that silently lost rows).
+    instead of raising; the boot/hot-reload projections opt in (the startup
+    repair, the startup/adoption history loaders, the SQL uptime aggregate,
+    and the reload refill), while an exactness reader must fail rather than
+    serve a page that silently lost rows.
     """
     where_sql, where_params, page_limit = page if page is not None else (None, (), 0)
     conn.execute("DROP TABLE IF EXISTS temp.cold_rows")
@@ -457,6 +474,50 @@ def _enforce_window_budget(conn, chunks, row_budget, *, model_key, test_type,
 
 
 @contextlib.contextmanager
+def _pinned_read(conn, *, owns_transaction: bool = True):
+    """Hold one read snapshot across a multi-statement tolerant scan.
+
+    A tolerant reader selects chunk metadata and later hydrates each payload,
+    and a chunk rewrite (a retention delete, an archive prune, a fold merge)
+    can commit between those statements on an autocommit connection. The two
+    reads would then describe different stores: a deleted chunk is hydrated as
+    a ``ColdChunkCorrupt`` ("disappeared before its payload was read") and
+    quarantined for a period that is merely gone, while a merged chunk pairs
+    its new payload with the pre-merge metadata and is refused on the digest.
+    ``BEGIN DEFERRED`` before the first statement pins both reads to one
+    snapshot, so a committed rewrite is simply not visible until the next scan.
+
+    Only a connection that is not already in a transaction is pinned: a
+    caller-owned transaction (the archive prune, a migration, a reconcile
+    write) already holds its snapshot and must not be committed here.
+    ``owns_transaction=False`` is that explicit form. Never nest a second
+    bridge on the pinned connection - the bridge's temp table has a fixed
+    name; it detects the open transaction and adds no boundary of its own.
+    """
+    owns = bool(owns_transaction) and not conn.in_transaction
+    if owns:
+        try:
+            conn.execute("BEGIN DEFERRED")
+        except sqlite3.OperationalError as exc:
+            if "within a transaction" not in str(exc):
+                raise
+            # ``in_transaction`` can be inaccurate behind a connection proxy
+            # (the test doubles wrap ``_ReadConn``); SQLite's own refusal means
+            # the snapshot already exists, which is exactly what this helper
+            # wants. Never claim ownership of a transaction we did not start.
+            owns = False
+    try:
+        yield conn
+    except BaseException:
+        if owns and conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        if owns and conn.in_transaction:
+            conn.commit()
+
+
+@contextlib.contextmanager
 def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
                finals_only=True, oldest_first=False, owns_transaction=True,
                page=None, tolerant=False, row_budget=None):
@@ -475,8 +536,9 @@ def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
     rows together on the page's side of every undecoded chunk, so it does not
     rely on the fold frontier (a refused group can leave raw rows older than a
     newer folded chunk); only the descending fast path checks that frontier
-    before trusting the raw rows alone. ``tolerant`` is the startup repair's
-    policy: quarantine a damaged chunk and union what is readable.
+    before trusting the raw rows alone. ``tolerant`` is the boot projection's
+    policy: the startup repair, the startup/adoption history loaders, and the
+    SQL uptime aggregate quarantine a damaged chunk and union what is readable.
 
     ``row_budget`` is the whole-window ceiling for readers with no page (a
     modal chart's Max range, a non-time history sort). After the snapshot is
@@ -493,19 +555,15 @@ def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
     commit halfway: the period being folded has its raw rows deleted and its
     chunk inserted in one transaction, so a reader that selected chunks before
     the commit and queried rows after it used to lose that period from the
-    page. When this call owns the transaction it therefore issues
-    ``BEGIN DEFERRED`` *before* the metadata lookup and holds the read snapshot
-    through the caller's query; the caller's exit commits or rolls it back on
-    every path. The one caller-owned transaction (prune/archive, migrations)
-    passes ``owns_transaction=False`` and keeps its own boundary untouched;
-    a connection that is already in a transaction is treated the same way.
+    page. When this call owns the transaction it therefore pins one snapshot
+    (``_pinned_read``) *before* the metadata lookup and holds it through the
+    caller's query; the caller's exit commits or rolls it back on every path.
+    The one caller-owned transaction (prune/archive, migrations) passes
+    ``owns_transaction=False`` and keeps its own boundary untouched; a
+    connection that is already in a transaction (another pinned scan) is
+    treated the same way.
     """
-    owns = bool(owns_transaction) and not conn.in_transaction
-    if owns:
-        # Deferred, so the first read - the chunk metadata - pins the snapshot
-        # before a fold can move a period between the two statements.
-        conn.execute("BEGIN DEFERRED")
-    try:
+    with _pinned_read(conn, owns_transaction=owns_transaction):
         chunks = coldstore.overlapping_chunks(
             conn, COLD_KIND, model_key=model_key, test_type=test_type,
             since=since, until=until, finals_only=finals_only,
@@ -525,13 +583,6 @@ def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
             yield "(SELECT * FROM test_results UNION ALL SELECT * FROM temp.cold_rows)"
         finally:
             conn.execute("DROP TABLE IF EXISTS temp.cold_rows")
-    except BaseException:
-        if owns and conn.in_transaction:
-            conn.rollback()
-        raise
-    finally:
-        if owns and conn.in_transaction:
-            conn.commit()
 
 
 def _data_start_epoch(conn, model_key: str):
@@ -557,30 +608,36 @@ def _data_start_epoch_state(conn, model_key: str) -> tuple:
     Returns ``(best, complete)``. ``complete`` is False when a chunk this scan
     needed could not be decoded (it is quarantined): ``best`` is then only a
     lower bound, so a caller that already holds an exact stored start keeps it.
+
+    The raw minimum and every chunk hydration share one pinned snapshot
+    (``_pinned_read``): a retention delete between them would quarantine a
+    chunk that is simply gone and report an incomplete start for an intact
+    model. A caller already inside a transaction keeps its own boundary.
     """
-    row = conn.execute(
-        "SELECT MIN(ts_epoch) AS ts FROM test_results WHERE model_key = ?",
-        (model_key,),
-    ).fetchone()
-    best = row["ts"] if row else None
-    complete = True
-    chunks = coldstore.overlapping_chunks(
-        conn, COLD_KIND, model_key=model_key, finals_only=False,
-        oldest_first=True,
-    )
-    if chunks:
-        remaining_start = _remaining_edges(chunks, oldest_first=True)
-        for index, chunk in enumerate(chunks):
-            if best is not None and remaining_start[index] >= best:
-                break
-            decoded = _decode_or_quarantine(conn, chunk, cold_columns(conn))
-            if decoded is None:
-                complete = False
-                continue
-            stamps = [r["ts_epoch"] for r in decoded
-                      if r.get("ts_epoch") is not None]
-            if stamps:
-                best = min(stamps) if best is None else min(best, min(stamps))
+    with _pinned_read(conn):
+        row = conn.execute(
+            "SELECT MIN(ts_epoch) AS ts FROM test_results WHERE model_key = ?",
+            (model_key,),
+        ).fetchone()
+        best = row["ts"] if row else None
+        complete = True
+        chunks = coldstore.overlapping_chunks(
+            conn, COLD_KIND, model_key=model_key, finals_only=False,
+            oldest_first=True,
+        )
+        if chunks:
+            remaining_start = _remaining_edges(chunks, oldest_first=True)
+            for index, chunk in enumerate(chunks):
+                if best is not None and remaining_start[index] >= best:
+                    break
+                decoded = _decode_or_quarantine(conn, chunk, cold_columns(conn))
+                if decoded is None:
+                    complete = False
+                    continue
+                stamps = [r["ts_epoch"] for r in decoded
+                          if r.get("ts_epoch") is not None]
+                if stamps:
+                    best = min(stamps) if best is None else min(best, min(stamps))
     return best, complete
 
 
@@ -706,25 +763,67 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
     return best
 
 
-def _fold_due_groups(conn, window_start: float, period: int, limit: int) -> list:
-    """Oldest complete periods still held as raw rows, at most ``limit``.
+def _fold_due_groups(conn, window_start: float, period: int, limit: int,
+                     after: tuple | None = None) -> list:
+    """One window of complete periods still held as raw rows, oldest first.
 
     A period is complete when its end is at or before the raw window start;
     the frontier is derived from the rows themselves, so a crash before the
     commit simply leaves the same groups due on the next pass.
+
+    ``after`` is the last group a previous pass returned, as
+    ``(period_start, model_key, test_type)``: the row-value predicate continues
+    through the exact total order the query sorts by, so the next window does
+    not repeat the previous one. ``None`` starts at the beginning. The alias is
+    usable in ``HAVING``; the grouped scan and its sort are unchanged.
     """
+    params = [period, period, window_start, period, window_start]
+    cursor_sql = ""
+    if after is not None:
+        cursor_sql = " AND (period_start, model_key, test_type) > (?, ?, ?)"
+        params.extend(after)
+    params.append(limit)
     return conn.execute(
         f"""
         SELECT model_key, test_type, {_SQL_PERIOD} AS period_start
         FROM test_results
         WHERE ts_epoch < ?
         GROUP BY model_key, test_type, period_start
-        HAVING period_start + ? <= ?
+        HAVING period_start + ? <= ?{cursor_sql}
         ORDER BY period_start ASC, model_key ASC, test_type ASC
         LIMIT ?
         """,
-        (period, period, window_start, period, window_start, limit),
+        tuple(params),
     ).fetchall()
+
+
+def next_fold_groups(conn, window_start: float, period: int, limit: int) -> list:
+    """The next rotating window of due groups; wraps at the end of the walk.
+
+    The selection limit is ``batch + refusal_count()``, bounded by the capped
+    refusal registry (``_MAX_REFUSALS``). A permanently poisoned prefix longer
+    than that cap would therefore fill every oldest window forever, and the
+    groups behind it would never be attempted (A8R-1's second form). Resuming
+    after the last group returned by the previous pass walks the whole due set:
+    every group is selected within ``ceil(N / limit) + 1`` passes. An empty or
+    short window resets the cursor to ``None`` so the next pass wraps to the
+    oldest group, and a refused group's own backoff still suppresses its
+    re-attempts until the delay expires.
+
+    The cursor is process-local and cleared by :func:`reset_generation` on
+    ``db.init``/``db.close``.
+    """
+    global _fold_scan_after
+    with _registry_lock:
+        after = _fold_scan_after
+    groups = _fold_due_groups(conn, window_start, period, limit, after=after)
+    last = groups[-1] if len(groups) == limit else None
+    with _registry_lock:
+        _fold_scan_after = (
+            (last["period_start"], last["model_key"], last["test_type"])
+            if last is not None else None
+        )
+    return groups
 
 
 def _fold_group(conn, group, period: int, codec: str, level: int,
@@ -865,34 +964,58 @@ def _cold_prune_after(conn, model_key: str, cutoff: float, project) -> int:
     trimmed, re-encoded, re-verified, and replaced. The caller owns the
     transaction, so a verification failure restores the chunk and the raw
     deletions together.
+
+    Selection reads identity and accounting metadata only, never ``payload``.
+    The pruned tail runs from the model's last success to the archive moment,
+    and a long outage - or a manual ``archived: true`` - can stretch it across
+    many periods; materialising every payload under the writer lock only to
+    delete it was the same avoidable OOM ``_purge_cold`` removed. Whole chunks
+    are deleted by identity first, and only the straddler (at most one per test
+    type) fetches its payload, one chunk at a time.
     """
-    chunks = conn.execute(
-        "SELECT * FROM cold_chunks WHERE kind = ? AND model_key = ? "
+    chunks = list(conn.execute(
+        "SELECT kind, model_key, test_type, period_start, period_seconds, "
+        "row_count FROM cold_chunks WHERE kind = ? AND model_key = ? "
         "AND period_start + period_seconds > ? ORDER BY period_start ASC",
         (COLD_KIND, model_key, cutoff),
-    ).fetchall()
+    ))
     codec, level = cold_codec()
     removed = 0
+    expired = []
     for chunk in chunks:
         if chunk["period_start"] > cutoff:
-            removed += coldstore.delete_chunk(conn, chunk)
+            expired.append(chunk)
+            continue
+        if expired:
+            # Delete what is already decided before the straddler's payload is
+            # materialised, so the decoded cache holds only the chunk in hand.
+            removed += coldstore.delete_chunks(conn, expired)
+            expired.clear()
+        full = coldstore.get_chunk(
+            conn, COLD_KIND, model_key, chunk["test_type"], chunk["period_start"],
+        )
+        if full is None:
+            # Nothing left to trim for this identity. The single-writer path
+            # cannot race us, but a repaired/restored store can.
             continue
         try:
-            decoded = _decode_chunk(conn, chunk, cold_columns(conn))
+            decoded = _decode_chunk(conn, full, cold_columns(conn))
         except coldstore.ColdStoreError as exc:
             # The caller gives this model its own savepoint: record the
             # damaged chunk once and re-raise so only this model's prune is
             # deferred, never the whole archive batch.
-            _quarantine_chunk(chunk, exc)
+            _quarantine_chunk(full, exc)
             raise
         kept = [
             row for row in decoded
             if row.get("ts_epoch") is not None and row["ts_epoch"] <= cutoff
         ]
         removed += coldstore.replace_chunk_rows(
-            conn, chunk, kept, columns=cold_columns(conn), codec=codec,
+            conn, full, kept, columns=cold_columns(conn), codec=codec,
             level=level, project=project,
         )
+    if expired:
+        removed += coldstore.delete_chunks(conn, expired)
     return removed
 
 

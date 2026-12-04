@@ -174,6 +174,22 @@ function _httpAnswer(path, res, account = true) {
   return null;
 }
 
+// One owner for "this validator describes a body this page accepted". A fetch
+// response exposes its headers before the body is read, so filing the ETag from
+// the response object itself stores a validator for a representation that was
+// never applied: one truncated 200 (or a proxy's HTML page) pins the route to
+// 304 for the rest of the session. Every helper calls this only on its
+// `res.ok` path, after `json()` resolved; `etagKey === null` means the body is
+// a different representation (a filtered registry) and must not file the cached
+// entity's validator.
+async function _acceptJson(res, etagKey) {
+  const body = await res.json();
+  if (!etagKey) return body;
+  const etag = res.headers.get('ETag');
+  if (etag) _etags[etagKey] = etag;
+  return body;
+}
+
 // A refusal is the server's own answer (a 4xx carrying the shared
 // `{"error": ...}` body), not a transport failure: the modal can print WHY the
 // chart or history request was not served instead of the generic retry copy.
@@ -214,12 +230,13 @@ export async function api(path, opts = {}) {
   if (_etags[path]) headers['If-None-Match'] = _etags[path];
   try {
     const res = await fetch(path, { ...opts, headers });
-    const etag = res.headers.get('ETag');
-    if (etag) _etags[path] = etag;
     if (res.status === 304) { _onApiResult(true); return null; }
     if (!res.ok) return _httpAnswer(path, res);
+    // Success accounting follows the accepted body: a 200 whose body never
+    // arrives is a failure, not a success that briefly resets the streak.
+    const body = await _acceptJson(res, path);
     _onApiResult(true);
-    return await res.json();
+    return body;
   } catch (err) {
     if (!state._backendDown) logError(logTag('API', '←', 'Error', 'Fetch', path), err);
     _onApiResult(false);
@@ -260,12 +277,13 @@ export function fetchProviderMetrics(providerNames, options) {
       const etagKey = `/api/metrics?${qs}`;
       if (_etags[etagKey]) headers['If-None-Match'] = _etags[etagKey];
       const res = await fetch(url, { headers });
-      const etag = res.headers.get('ETag');
-      if (etag) _etags[etagKey] = etag;
       if (res.status === 304) { _onApiResult(true); return null; }
       if (!res.ok) return _httpAnswer(url, res);
+      // Same ordering as `api()`: the streak advances only for a body this
+      // request actually delivered.
+      const body = await _acceptJson(res, etagKey);
       _onApiResult(true);
-      return await res.json();
+      return body;
     } catch (err) {
       logError(logTag('API', '\u2190', 'Error', 'ProviderMetrics', providerNames.join(',')), err);
       _onApiResult(false);
@@ -307,14 +325,26 @@ export async function fetchProviders(providerNames) {
   if (!qs && _etags[etagKey]) headers['If-None-Match'] = _etags[etagKey];
   try {
     const res = await fetch(url, { headers });
-    if (res.status === 304) return REGISTRY_UNCHANGED;
+    if (res.status === 304) {
+      // Only the unfiltered entity has a validator, so only it can answer
+      // "your copy is current". A 304 for a filtered body names a
+      // representation this page never sent a validator for: report one
+      // route-specific failure (no retry loop here; the page's own recovery
+      // tick owns cadence) instead of handing back the full registry shape.
+      if (qs) {
+        logError(logTag('API', '←', 'Error', '304', url),
+          new Error('HTTP 304 for a filtered registry representation'));
+        return REGISTRY_FAILED;
+      }
+      return REGISTRY_UNCHANGED;
+    }
     if (!res.ok) {
       _httpAnswer(url, res, false);
       return REGISTRY_FAILED;
     }
-    const etag = res.headers.get('ETag');
-    if (!qs && etag) _etags[etagKey] = etag;
-    return { ok: true, unchanged: false, providers: await res.json() };
+    // A filtered body is a different representation: never file (or send) the
+    // unfiltered entity's validator for it.
+    return { ok: true, unchanged: false, providers: await _acceptJson(res, qs ? null : etagKey) };
   } catch (err) {
     logError(logTag('API', '\u2190', 'Error', 'Providers', providerNames?.join(',')), err);
     return REGISTRY_FAILED;
@@ -329,12 +359,12 @@ export async function fetchModelInfoCapabilities() {
     const headers = {};
     if (_etags[path]) headers['If-None-Match'] = _etags[path];
     const res = await fetch(path, { headers });
-    const etag = res.headers.get('ETag');
-    if (etag) _etags[path] = etag;
     if (res.status === 304) { _onApiResult(true); return null; }
     if (!res.ok) return _httpAnswer(path, res);
+    // Same ordering as `api()`: an unread 200 is not a success.
+    const body = await _acceptJson(res, path);
     _onApiResult(true);
-    return await res.json();
+    return body;
   } catch (err) {
     logError(logTag('API', '\u2190', 'Error', 'ModelInfo', 'capabilities'), err);
     _onApiResult(false);
@@ -351,8 +381,12 @@ export async function fetchModelInfoDetail(modelKey, includeHistory = false) {
   try {
     const res = await fetch(url);
     if (!res.ok) return _httpAnswer(url, res);
+    // These routes never file a validator, so `_acceptJson(res, null)` is only
+    // the shared "parse, then count the success" step: an unread 200 is not a
+    // success.
+    const body = await _acceptJson(res, null);
     _onApiResult(true);
-    return await res.json();
+    return body;
   } catch (err) {
     logError(logTag('API', '\u2190', 'Error', 'ModelInfo', modelKey), err);
     _onApiResult(false);
@@ -376,8 +410,10 @@ export async function fetchChartData(modelKey, since, buckets, type = 'card', te
       _setRefusal('chart', modelKey, await _refusalMessage(url, res));
       return _httpAnswer(url, res);
     }
+    // Same body-first accounting as `api()`; this route files no validator.
+    const body = await _acceptJson(res, null);
     _onApiResult(true);
-    return await res.json();
+    return body;
   } catch (err) {
     logError(logTag('API', '\u2190', 'Error', 'ChartData', modelKey), err);
     _onApiResult(false);
@@ -408,8 +444,10 @@ export async function fetchHistory(modelKey, before = null, limit = HISTORY_PAGE
       _setRefusal('history', modelKey, await _refusalMessage(url, res));
       return _httpAnswer(url, res);
     }
+    // Same body-first accounting as the other helpers; history files no ETag.
+    const body = await _acceptJson(res, null);
     _onApiResult(true);
-    return await res.json();
+    return body;
   } catch (err) {
     logError(logTag('API', '\u2190', 'Error', 'History', modelKey), err);
     _onApiResult(false);

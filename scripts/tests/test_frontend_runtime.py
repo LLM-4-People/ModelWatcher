@@ -1011,11 +1011,21 @@ def test_apply_config_tolerates_a_missing_config(tmp_path):
     """Regression: `_applyCfg(await api('/api/config'))` dereferenced cfg on a
     304 (`api()` returns null by contract) and threw from the recovery timer."""
     app = _read("app.js")
-    assert "function _applyCfg(cfg) {" in app
+    assert "function _applyCfg(cfg, { confirmed = false } = {}) {" in app, (
+        "the private config applier must not assume a caller's body is a network answer"
+    )
     assert "if (!cfg) { renderSchedule(); return; }" in app, (
         "a missing config must render the schedule placeholder and stop before applyConfig"
     )
-    assert "_applyCfg(c)" in app, "the recovery path must keep calling the guarded owner"
+    assert "applyConfig(cfg, { confirmed });" in app, (
+        "the config owner no longer receives the caller's provenance fact"
+    )
+    # Every network site says so explicitly; no caller may rely on the default.
+    assert "_applyCfg(cfg, { confirmed: true })" in app, "init Phase 2 lost its confirmation"
+    assert app.count("_applyCfg(c, { confirmed: true })") == 2, (
+        "the recovery/reload sites must confirm the network body explicitly"
+    )
+    assert "_applyCfg(c)" not in app and "_applyCfg(cfg)" not in app
 
     stubs = tmp_path / "stubs"
     stubs.mkdir()
@@ -1028,6 +1038,14 @@ import assert from 'node:assert/strict';
 const S = await import('./state.mjs');
 assert.doesNotThrow(() => S.applyConfig(null), 'applyConfig(null) threw');
 assert.equal(S.state.autoArchiveRecheckSeconds, null, 'a missing config invented a recheck cadence');
+S.state.configConfirmed = false;
+S.applyConfig({ benchmark_interval_seconds: 1234 });
+assert.equal(S.state.configConfirmed, false,
+  'applyConfig confirmed a body whose provenance was not stated');
+S.applyConfig({ benchmark_interval_seconds: 1235 }, { confirmed: true });
+assert.equal(S.state.configConfirmed, true,
+  'an explicitly confirmed network body did not set the fact');
+S.applyConfig({});
 S.applyConfig({
   benchmark_interval_seconds: 1234,
   auto_archive_offline_seconds: 7200,
@@ -2210,7 +2228,22 @@ console.log('archived card_buckets projection ok');
 
 # ── A superseded socket must never write the live connection state ───────────
 
+# ws.js paints the socket dot from format.js's STATUS_DOT map, so a harness
+# that copies the real module provides this one export instead of the whole
+# formatter. The keys mirror the production map; the values are the token
+# classes the CSS and design-token suites pin.
+_STATUS_DOT_STUB = """
+export const STATUS_DOT = {
+  online: 'bg-status-online',
+  degraded: 'bg-status-degraded',
+  error: 'bg-status-error',
+  testing: 'bg-status-testing',
+  unknown: 'bg-text-faint',
+};
+"""
+
 _WS_STUBS = {
+    "format.mjs": _STATUS_DOT_STUB,
     "state.mjs": """
 export const state = {
   ws: null, _wsConnected: false, _wsRestarting: false, _lastWsMsg: 0,
@@ -2273,7 +2306,7 @@ def test_superseded_socket_cannot_clear_the_live_connection(tmp_path):
     for name, body in _WS_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
     src = _read("ws.js")
-    for target in ("state", "utils", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+    for target in ("state", "utils", "format", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
 
@@ -2522,7 +2555,7 @@ def _write_ws_last_success_harness(tmp_path: Path) -> None:
     for name, body in _WS_LAST_SUCCESS_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
     src = _read("ws.js")
-    for target in ("state", "utils", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+    for target in ("state", "utils", "format", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
 
@@ -3597,6 +3630,7 @@ console.log('cache expiry ok');
 # through `config_updated`; the runtime one needs its own event.
 
 _A5_2_STUBS = {
+    "format.mjs": _STATUS_DOT_STUB,
     "api.mjs": """
 export const api = async () => null;
 export function fetchProviderMetrics(...a) { return globalThis.__fetchProviderMetrics(...a); }
@@ -3648,7 +3682,7 @@ def _write_archive_ws_harness(tmp_path: Path) -> None:
     (tmp_path / "state.mjs").write_text(state_src, encoding="utf-8")
     src = _read("ws.js")
     src = src.replace("'./state.js'", "'./state.mjs'")
-    for target in ("utils", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+    for target in ("utils", "format", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
 
@@ -5452,11 +5486,13 @@ export const state = {
   fetchedProviders: new Set(), ws: null, _deployVersion: null,
   _backendDown: false, clientRTT: null, registryLoad: 'ready',
   healthInterval: null, benchmarkInterval: null, auditInterval: null, probeInterval: null,
+  configConfirmed: false,
 };
 export const _etags = {};
 export function setMetrics() {}
-export function applyConfig(cfg) {
+export function applyConfig(cfg, { confirmed = false } = {}) {
   (globalThis.__applied ??= []).push(cfg);
+  if (confirmed) state.configConfirmed = true;
   if (cfg.benchmark_interval_seconds != null) state.benchmarkInterval = cfg.benchmark_interval_seconds;
 }
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
@@ -5496,6 +5532,8 @@ const settle = async () => { for (let i = 0; i < 30; i++) await tick(); };
 await settle();
 
 assert.equal(S.state.benchmarkInterval, null, 'the failed config invented a cadence');
+assert.equal(S.state.configConfirmed, false,
+  'a failed network answer claimed the config was confirmed');
 assert.equal(globalThis.__applied, undefined, 'applyConfig ran without a config body');
 const retry = globalThis.__intervals.filter(i => i.ms === 15000);
 assert.equal(retry.length, 1, 'the page owns more than one recovery tick');
@@ -5505,15 +5543,243 @@ retry[0].cb();
 await settle();
 assert.equal(configCalls, 2, 'the recovery tick did not ask for /api/config again');
 assert.equal(S.state.benchmarkInterval, 3600, 'the retried config did not apply');
+assert.equal(S.state.configConfirmed, true,
+  'a network body did not confirm the config');
 assert.deepEqual(globalThis.__applied, [cfg], 'applyConfig did not receive the retried body');
 assert.ok(globalThis.__scheduleUI.some(p => p && p.summary && p.providers
   && Array.isArray(p.models) && p.models.includes('P::a')),
   'the repaint after config arrival did not name the visible models: '
   + JSON.stringify(globalThis.__scheduleUI || []));
 
-// Once applied, the tick stops polling: benchmarkInterval is the fact.
+// Once confirmed, the tick stops polling: the fact is the network answer, not
+// the interval value.
 retry[0].cb();
 await settle();
-assert.equal(configCalls, 2, 'the tick kept fetching config after it was applied');
+assert.equal(configCalls, 2, 'the tick kept fetching config after it was confirmed');
 console.log('config retry ok');
+""")
+
+
+# ── A cached config is not proof the network answered ───────────────────────
+# A4-3: the 15 s retry was gated on `benchmarkInterval === null`, but the
+# IndexedDB first paint writes that field too. A warm cache plus one failed
+# Phase-2 `/api/config` therefore closed the gate for the session and the page
+# kept hour-old status words, tier thresholds and intervals until a reload.
+# `state.configConfirmed` is the missing fact; only a network body sets it.
+
+def test_a_cached_config_does_not_close_the_recovery_gate(tmp_path):
+    _write_app_harness(tmp_path)
+    stubs = tmp_path / "app" / "stubs"
+    (stubs / "state.mjs").write_text("""
+export const state = {
+  providerOrder: ['P'], metrics: { 'P::a': { status: 'online' } },
+  fetchedProviders: new Set(), ws: null, _deployVersion: null,
+  _backendDown: false, clientRTT: null, registryLoad: 'ready',
+  healthInterval: null, benchmarkInterval: null, auditInterval: null, probeInterval: null,
+  configConfirmed: false,
+};
+export const _etags = {};
+export function setMetrics() {}
+export function applyConfig(cfg, { confirmed = false } = {}) {
+  (globalThis.__applied ??= []).push({ cfg, confirmed });
+  if (confirmed) state.configConfirmed = true;
+  if (cfg.benchmark_interval_seconds != null) state.benchmarkInterval = cfg.benchmark_interval_seconds;
+}
+export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
+""", encoding="utf-8")
+    (stubs / "dom.mjs").write_text("""
+export function renderSchedule() {}
+export function toggleProvider() {}
+export function toggleAllProviders() {}
+export function applyProvidersData() {}
+export function modelKeys() { return new Set(['P::a']); }
+export function buildProviderSections() {}
+export function setScheduleUI() {}
+export function mergeModelInfo() {}
+export function setRegistryLoad() {}
+""", encoding="utf-8")
+    (stubs / "frame.mjs").write_text("""
+export function scheduleUI(payload) { (globalThis.__scheduleUI ??= []).push(payload); }
+""", encoding="utf-8")
+    (stubs / "cache.mjs").write_text("""
+export async function cacheGet(key) {
+  if (key === 'config') return {
+    benchmark_interval_seconds: 3600,
+    status_labels: { online: 'Online (cached)', error: 'Offline (cached)' },
+  };
+  return null;
+}
+export async function cacheSet() {}
+""", encoding="utf-8")
+    _run_node(tmp_path, _APP_PRELUDE + r"""
+const cfg = {
+  benchmark_interval_seconds: 7200,
+  color_thresholds: { metrics: { tps: { thresholds: [1] } } },
+  status_labels: { online: 'Online', error: 'Offline' },
+};
+let configCalls = 0;
+let serve = false;
+globalThis.__api = async (url) => {
+  if (url === '/api/config') { configCalls += 1; return serve ? cfg : null; }
+  return null;
+};
+await import('./app/app.mjs');
+const S = await import('./app/stubs/state.mjs');
+const tick = () => new Promise(r => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 30; i++) await tick(); };
+await settle();
+
+// Phase 1 applied the cached document: the cadence/labels are visible, but the
+// network has not answered and nothing may claim it has.
+assert.equal(configCalls, 1, 'init() did not ask for /api/config exactly once');
+assert.equal(S.state.benchmarkInterval, 3600, 'the cache did not seed the first paint');
+assert.equal(S.state.configConfirmed, false,
+  'the cached first paint claimed a network confirmation');
+assert.equal(globalThis.__applied.length, 1);
+assert.equal(globalThis.__applied[0].confirmed, false,
+  'the cached apply was recorded as a network answer');
+
+const retry = globalThis.__intervals.filter(i => i.ms === 15000);
+assert.equal(retry.length, 1, 'the page owns more than one recovery tick');
+
+// A failed Phase 2 must not close the gate: two ticks must both ask again.
+retry[0].cb();
+await settle();
+assert.equal(configCalls, 2, 'the tick did not retry while the config was unconfirmed');
+assert.equal(S.state.configConfirmed, false, 'a failed answer confirmed the config');
+assert.equal(S.state.benchmarkInterval, 3600,
+  'a failed answer replaced the cached cadence');
+retry[0].cb();
+await settle();
+assert.equal(configCalls, 3, 'the second tick stopped retrying');
+assert.equal(S.state.configConfirmed, false);
+
+// A real network body confirms it, replaces the stale cache and paints the fleet.
+serve = true;
+retry[0].cb();
+await settle();
+assert.equal(configCalls, 4, 'the retry did not reach the network');
+assert.equal(S.state.configConfirmed, true, 'a network body did not confirm the config');
+assert.equal(S.state.benchmarkInterval, 7200,
+  'the network body did not replace the cached cadence');
+assert.ok(globalThis.__applied.some(a => a.confirmed && a.cfg === cfg),
+  'the network apply was not recorded as confirmed');
+assert.ok(globalThis.__scheduleUI.some(p => p && p.summary && p.providers
+  && Array.isArray(p.models) && p.models.includes('P::a')),
+  'the config arrival did not repaint the fleet: '
+  + JSON.stringify(globalThis.__scheduleUI || []));
+
+// Once confirmed, the tick stops polling.
+retry[0].cb();
+await settle();
+assert.equal(configCalls, 4, 'the tick kept polling after the config was confirmed');
+console.log('cached config retry ok');
+""")
+
+
+# ── A retry result must repaint the card it just moved ──────────────────────
+# A4-4: the retry branch wrote status/degraded_source/uptime and adjusted the
+# counts but never called `scheduleUI`, so a toast/fleet that said Degraded could
+# sit above a card still painting Online for the retry delay, and an open modal
+# missed the persisted retry row. The branch now schedules the same shape as the
+# final one (without touching `last_test`).
+
+def test_a_retry_result_schedules_the_same_repaint_as_a_final_result(tmp_path):
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name, body in _WS_STUBS.items():
+        (stubs / name).write_text(body, encoding="utf-8")
+    (stubs / "frame.mjs").write_text(
+        "export const scheduleUI = (payload) => { (globalThis.__scheduled ??= []).push(payload); };\n",
+        encoding="utf-8")
+    src = _read("ws.js")
+    for target in ("state", "utils", "format", "api", "dom", "help", "notifications", "prefs",
+                   "frame", "chart", "filter", "cache"):
+        src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
+    (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
+
+    _run_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+globalThis.setInterval = () => 0;
+globalThis.clearInterval = () => {};
+globalThis.location = { protocol: 'https:', host: 'stats.example' };
+const sockets = [];
+globalThis.WebSocket = class {
+  constructor(url) { this.url = url; sockets.push(this); }
+  close() {}
+};
+globalThis.document = { addEventListener() {}, getElementById: () => null };
+
+const W = await import('./ws.mjs');
+const S = await import('./stubs/state.mjs');
+W.connectWS();
+const ws = sockets[0];
+ws.onopen({});
+
+const key = 'P::a';
+const entry = { id: key, provider: 'P', model_id: 'a', name: 'Alpha' };
+S.state._modelMap[key] = entry;
+S.state.models.push(entry);
+const previous = {
+  tps: 42.5, available: true, success: true, degraded: false,
+  timestamp: '2026-01-01T00:00:00.000Z', test_type: 'benchmark',
+};
+S.state.metrics[key] = {
+  status: 'online', testing: true, testing_type: 'benchmark',
+  last_test: previous, last_success_test: previous,
+  last_success_epoch: 1, last_benchmark_epoch: 1,
+};
+globalThis.__scheduled = [];
+
+// The retry envelope the server sends between attempts on an Online model.
+ws.onmessage({ data: JSON.stringify({
+  type: 'result', model: key, test_type: 'benchmark', status: 'degraded',
+  record: {
+    retry_attempt: 1, retry_total: 2, available: true, success: true, degraded: true,
+    timestamp: '2026-01-02T00:00:00.000Z', test_type: 'benchmark',
+  },
+}) });
+
+const m = S.state.metrics[key];
+assert.equal(m.status, 'degraded', 'the retry status did not land');
+assert.equal(m.degraded_source ?? null, null);
+assert.equal(m.retry_attempt, 1, 'the retry counters did not land');
+assert.equal(m.last_test, previous, 'a retry replaced the last real benchmark');
+assert.equal(m.last_success_test, previous, 'a retry replaced the last success');
+assert.equal(globalThis.__scheduled.length, 1,
+  'a retry moved status/counts but scheduled no repaint: '
+  + JSON.stringify(globalThis.__scheduled || []));
+
+const retry = globalThis.__scheduled[0];
+assert.deepEqual(retry.models, [key], 'the retry repaint did not name the model');
+assert.equal(retry.summary, true, 'the retry repaint did not refresh the fleet summary');
+assert.equal(retry.providers, true, 'the retry repaint did not refresh the provider header');
+assert.ok(retry.modal, 'the retry repaint did not pass the open-modal record');
+assert.equal(retry.modal.modelId, key);
+assert.equal(retry.modal.testType, 'benchmark');
+assert.equal(retry.modal.record.retry_attempt, 1,
+  'the modal record is not the retry row that was just persisted');
+
+// A final result still replaces `last_test` and schedules the same shape.
+const finalRecord = {
+  available: true, success: true, degraded: false, tps: 55,
+  timestamp: '2026-01-03T00:00:00.000Z', test_type: 'benchmark',
+};
+ws.onmessage({ data: JSON.stringify({
+  type: 'result', model: key, test_type: 'benchmark', status: 'online',
+  record: finalRecord,
+}) });
+assert.deepEqual(S.state.metrics[key].last_test, finalRecord,
+  'a final result did not replace last_test');
+assert.equal(S.state.metrics[key].retry_attempt, null,
+  'a final result did not clear the retry marker');
+assert.equal(globalThis.__scheduled.length, 2,
+  'a final result stopped scheduling its repaint');
+assert.deepEqual(globalThis.__scheduled[1].models, [key]);
+assert.equal(globalThis.__scheduled[1].summary, true);
+assert.equal(globalThis.__scheduled[1].providers, true);
+assert.deepEqual(globalThis.__scheduled[1].modal.record, finalRecord);
+console.log('retry repaint ok');
 """)

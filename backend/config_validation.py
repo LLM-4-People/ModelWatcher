@@ -702,9 +702,19 @@ COLD_CODECS = {"zlib": (0, 9), "lzma": (0, 9)}
 
 
 def _validate_raw_window_cover(metrics: dict, window: int, period: int) -> None:
-    """Prove the raw window covers every raw-only reader and the fold.
+    """Prove the raw window bounds the fast paths and reaches the fold's edge.
 
-    A partial trailing period could never complete, and retention must never
+    The raw window is the fold frontier, not a storage guarantee: complete
+    periods older than the window in force become chunks, and the window-aware
+    readers (uptime, in-memory history) union them back in, so raising either
+    window later still reads the folded rows. The coverage checks below remain
+    because they bound the nominal fast path those readers take: a window at
+    least as large as ``uptime_window`` keeps the in-memory uptime slice (and
+    the raw aggregate the bridge falls back to) exact without a cold decode in
+    the nominal store, and a window at least as large as ``recent_history``
+    keeps the nominal per-model history window chunk-free; a window raised
+    above the stored frontier still unions the chunk, but pays a decode. A
+    partial trailing period could never complete, and retention must never
     delete a row the fold has not reached; both are sizing contracts, not
     runtime clamps, so a document that violates them is rejected.
     """
@@ -726,14 +736,16 @@ def _validate_raw_window_cover(metrics: dict, window: int, period: int) -> None:
         raise ValueError(
             "app.yaml: metrics.raw_detail_window_seconds "
             f"({window}s) must be >= metrics.uptime_window "
-            f"({metrics['uptime_window']}s); uptime reads raw rows only"
+            f"({metrics['uptime_window']}s); the raw window is the fold "
+            "frontier and uptime's in-memory/raw fast path must cover the "
+            "whole window"
         )
     recent = parse_duration(metrics["recent_history"])
     if window < recent:
         raise ValueError(
             "app.yaml: metrics.raw_detail_window_seconds "
             f"({window}s) must be >= metrics.recent_history ({recent}s); the "
-            "in-memory history is built from raw rows only"
+            "in-memory history's raw fast path must cover the whole window"
         )
     retention_days = metrics["retention_days"]
     if retention_days is not None and window > retention_days * 86_400:
@@ -777,14 +789,21 @@ def _validate_cold_storage_section(metrics: dict, testing: dict) -> None:
     """Validate the cold tier and prove it never loses an unchunked row.
 
     ``raw_detail_window_seconds`` is the only opt-out: ``null`` disables
-    folding entirely (today's behaviour). Any other value keeps that many
-    seconds of raw rows and folds complete older periods into chunks, so three
-    invariants must hold or a purge would delete a row before it was ever
-    encoded: the window must cover the uptime window and the in-memory
-    history, both of which read raw rows only; it must be a whole number of
-    chunk periods (a partial trailing period could never complete); and, when
-    live retention is bounded, the fold must reach every row retention would
-    delete. The row ceiling is per chunk and chunks are per
+    folding entirely (today's behaviour). Any other value is the fold
+    frontier: complete periods older than the window in force become chunks,
+    and the window-aware readers union them back in, so a later raise of
+    ``uptime_window`` or ``recent_history`` still reads the folded rows. The
+    coverage checks therefore bound the nominal fast path, not correctness:
+    ``window >= uptime_window`` keeps uptime's in-memory slice and raw
+    aggregate exact without a cold decode in the nominal store, and
+    ``window >= recent_history`` keeps the nominal per-model history window
+    chunk-free, so the in-memory record count stays the one the memory cap was
+    proved against; a window raised above the stored frontier still unions the
+    chunk, but pays a decode. Two sizing invariants still prevent lost rows:
+    the window must be a whole number of chunk periods (a partial trailing
+    period could never complete), and, when live retention is bounded, the
+    fold must reach every row retention would delete. The row ceiling is per
+    chunk and chunks are per
     ``(kind, model_key, test_type, period)``, so it must admit the larger of
     the benchmark and health row counts a period produces - never their sum,
     which no chunk holds (the ``1 + max_retries`` runtime factor covers retry

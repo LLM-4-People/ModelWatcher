@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1143,17 +1144,46 @@ def test_card_chart_health_combinations_are_rejected_before_data_work(monkeypatc
     assert calls == [], "rejection must happen before any chart/DB work"
 
 
-@pytest.mark.parametrize("query, expected", [
-    ("type=card&test_type=benchmark&view=speed", ("card", "benchmark", "speed")),
-    ("type=modal&test_type=health&view=health", ("modal", "health", "health")),
+def _seed_covered_chart_model():
+    """A model whose default card/modal window ``recent_history`` covers."""
+    from backend import state as st
+    from backend.metrics import make_cache_entry
+
+    now = time.time()
+    st.model_cache["P::m"] = make_cache_entry(
+        first_ts_epoch=now - 600.0,
+        recent_history=[
+            {"ts_epoch": now - 600.0, "test_type": "benchmark",
+             "available": True, "success": True},
+            {"ts_epoch": now - 300.0, "test_type": "benchmark",
+             "available": True, "success": True},
+        ],
+    )
+
+
+@pytest.mark.parametrize("query, expected, expect_wide", [
+    ("type=card&test_type=benchmark&view=speed",
+     ("card", "benchmark", "speed"), False),
+    ("type=modal&test_type=health&view=health",
+     ("modal", "health", "health"), True),
 ])
-def test_supported_chart_combinations_reach_the_builder(monkeypatch, query, expected):
+def test_supported_chart_combinations_reach_the_builder(
+        monkeypatch, query, expected, expect_wide):
     from backend import main as backend_main
     from backend import routes
 
+    _seed_covered_chart_model()
     calls = []
 
-    def fake_chart(model_key, since, buckets, detail, test_type, view, until):
+    def fake_chart(model_key, since, buckets, detail, test_type, view, until,
+                   plan):
+        # The route must hand the builder the plan it admitted on: a covered
+        # card range is RAM, while the health view is wide (SQL-only buckets).
+        assert plan is not None
+        assert plan.model_key == model_key
+        assert plan.detail == detail and plan.test_type == test_type
+        assert plan.until is None
+        assert plan.wide is expect_wide, plan
         calls.append((detail, test_type, view))
         return {"model_key": model_key, "buckets": []}
 
@@ -1426,9 +1456,16 @@ def test_every_configured_chart_view_is_accepted_for_its_shape(monkeypatch):
     from backend import routes
     from backend import state as st
 
+    _seed_covered_chart_model()
     seen = []
 
-    def fake_chart(model_key, since, buckets, detail, test_type, view, until):
+    def fake_chart(model_key, since, buckets, detail, test_type, view, until,
+                   plan):
+        # A covered benchmark modal is a RAM read; health stays wide because
+        # its bucketing is SQL-only.
+        assert plan is not None
+        assert plan.detail == detail and plan.test_type == test_type
+        assert plan.wide is (view == "health"), (view, plan.wide)
         seen.append(view)
         return {"model_key": model_key, "buckets": []}
 

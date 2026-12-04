@@ -194,9 +194,18 @@ _NODE = shutil.which("node")
 
 
 def require_node() -> None:
-    """The single skip decision for a node-backed contract."""
-    if not _NODE:
-        pytest.skip("node is required for the executable frontend contracts")
+    """The single skip decision for a node-backed contract.
+
+    Skipping is a developer convenience, not a pass. CI sets ``MW_REQUIRE_NODE``
+    so a runner that lost Node fails instead of silently converting every
+    executable frontend contract into a green skip.
+    """
+    if _NODE:
+        return
+    message = "node is required for the executable frontend contracts"
+    if os.environ.get("MW_REQUIRE_NODE") == "1":
+        pytest.fail(f"{message} (MW_REQUIRE_NODE=1 requires a node binary on PATH)")
+    pytest.skip(message)
 
 
 def run_node_script(script: Path, *, args: list[str] | None = None,

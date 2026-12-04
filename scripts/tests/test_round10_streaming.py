@@ -364,3 +364,56 @@ def test_stream_state_retains_no_raw_text():
     assert all(not isinstance(value, list) or not any(
         isinstance(item, str) for item in value) for value in vars(ss).values())
     assert all(isinstance(n, int) for n in ss.chunk_tokens)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Round 27 A3-1 - a provider reasoning_tokens=0 yields to observed deltas
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _reasoning_only_result(monkeypatch, usage):
+    """The real SSE path for a 200 that delivers reasoning and no answer."""
+    chunks = [
+        sse({"choices": [{"delta": {"reasoning_content": text}}]})
+        for text in REASONING
+    ]
+    tail = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+    if usage is not None:
+        tail["usage"] = usage
+    chunks.append(sse(tail))
+    chunks.append(b"data: [DONE]\n\n")
+    monkeypatch.setattr(streaming, "time", _FakeClock())
+    original = st.get_http_client
+    st.get_http_client = lambda: StreamClient(Resp(chunks))
+    try:
+        return asyncio.run(streaming.stream_test(dict(PROVIDER), "hi"))
+    finally:
+        st.get_http_client = original
+
+
+def test_stream_with_provider_zero_uses_the_local_reasoning_estimate(monkeypatch):
+    """The success path stores the observed estimate, not the provider's 0."""
+    result = _deterministic_stream(
+        monkeypatch,
+        usage={"prompt_tokens": 5, "completion_tokens": 16,
+               "completion_tokens_details": {"reasoning_tokens": 0}},
+    )
+
+    assert result["success"] is True
+    assert result["reasoning_tokens"] == GOLDEN["no_usage"]["reasoning_tokens"]
+
+
+def test_stream_reasoning_only_failure_with_provider_zero_keeps_the_estimate(monkeypatch):
+    """The failure row and its persisted error both follow the observation."""
+    result = _reasoning_only_result(
+        monkeypatch,
+        {"prompt_tokens": 5, "completion_tokens": 16,
+         "completion_tokens_details": {"reasoning_tokens": 0}},
+    )
+
+    assert result["success"] is False
+    assert result["available"] is True
+    assert result["reasoning_tokens"] == GOLDEN["no_usage"]["reasoning_tokens"]
+    error = result["error"] or ""
+    assert "15 reasoning tokens" in error
+    assert "0 reasoning tokens" not in error

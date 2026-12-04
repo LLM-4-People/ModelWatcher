@@ -161,6 +161,67 @@ console.log('nav ok');
 """)
 
 
+def test_trap_tab_uses_the_real_tab_order(tmp_path):
+    """P3: a roving tab (`tabindex="-1"`) was treated as the first tab stop.
+
+    The Help tabs are a roving tablist: the inactive tab keeps `tabindex="-1"`
+    but still matches the `button` branch of the trap's selector. Shift+Tab
+    from the active tab then compared against that inactive tab as `first`,
+    fell through to the browser, and landed on the footer while the dialog
+    stayed open. The collector must keep only elements in the real tab order.
+    """
+    utils = _read("utils.js")
+    assert ".filter(el => el.tabIndex >= 0 && el.offsetParent !== null);" in utils, (
+        "the focus trap still collects a roving tabindex=-1 control"
+    )
+
+    (tmp_path / "utils.mjs").write_text(utils, encoding="utf-8")
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+globalThis.document = { activeElement: null };
+const U = await import('./utils.mjs');
+
+const make = (name, tabIndex = 0) => ({
+  name, tabIndex, offsetParent: {}, isConnected: true,
+  focus(opts) { this.focused = opts || true; globalThis.document.activeElement = this; },
+  closest() { return null; },
+});
+const roving = make('roving', -1);   // inactive Help tab
+const active = make('active');       // active Help tab
+const last = make('last');           // last real control in the panel
+const outside = make('outside');     // footer link, not in the container
+const children = [roving, active, last];
+const container = {
+  offsetParent: {},
+  querySelectorAll: () => children,
+  contains: (node) => children.includes(node),
+};
+const tab = (shiftKey) => {
+  const e = { key: 'Tab', shiftKey, prevented: false, preventDefault() { this.prevented = true; } };
+  return { e, handled: U.trapTabIn(container, e) };
+};
+
+// Shift+Tab from the active (second) tab must wrap to the last real control,
+// not treat the inactive roving tab as `first` and leak to the browser.
+globalThis.document.activeElement = active;
+let { e, handled } = tab(true);
+assert.equal(handled, true, 'Shift+Tab from the active tab was not handled');
+assert.equal(e.prevented, true, 'Shift+Tab was not prevented');
+assert.equal(globalThis.document.activeElement, last,
+  'Shift+Tab did not wrap to the last real control');
+assert.equal(outside.focused, undefined, 'focus leaked outside the dialog');
+
+// Tab from the last control wraps to the first control in the real tab order
+// (the active tab), never to the tabindex=-1 roving tab.
+globalThis.document.activeElement = last;
+({ e, handled } = tab(false));
+assert.equal(handled, true, 'Tab from the last control was not handled');
+assert.equal(globalThis.document.activeElement, active,
+  'Tab wrapped to a roving tabindex=-1 control instead of the first tab stop');
+console.log('real tab order ok');
+""")
+
+
 # The popover is a second modal dialog layered above #modal. Reparenting it into
 # the panel is not an option (overflow clip + backdrop-filter containing block),
 # so the panel goes inert for as long as the calendar owns the interaction.
@@ -1795,6 +1856,31 @@ def test_focus_ring_covers_every_js_emitted_control():
     assert not missing, f"controls with no shared focus ring: {missing}"
 
 
+def test_help_accordion_ring_is_inset_and_follows_the_shared_rule():
+    """P3: the full-bleed accordion ring painted 4 px outside the Help panel.
+
+    `.acc-btn` spans the panel content box, so the shared 2 px ring + 2 px
+    offset measured x=-4..394 at 390x844 and right=1028 at 1024x768. The scoped
+    inset variant must come after the shared rule so equal specificity resolves
+    to the ring that stays inside the button's own box.
+    """
+    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    scoped = re.search(r"#help-panel \.acc-btn:focus-visible \{([^}]*)\}", html)
+    assert scoped, "the Help accordion has no scoped focus-ring variant"
+    assert "outline-offset: -2px" in scoped.group(1), (
+        "the Help accordion ring is not inset: " + scoped.group(1)
+    )
+    shared = html.index(
+        "outline: 2px solid var(--color-focus-ring);\n    outline-offset: 2px;"
+    )
+    assert html.index("#help-panel .acc-btn:focus-visible") > shared, (
+        "the scoped inset rule must follow the shared outline rule"
+    )
+    # The close button sits inside the padded header, so it is not full-bleed
+    # and keeps the shared outside ring.
+    assert "#help-panel .help-close-btn" not in html
+
+
 def test_transform_transitions_have_a_reduced_motion_guard():
     """D8: three chevrons rotated without the repository's reduced-motion guard."""
     rules = _index_style_rules()
@@ -3245,6 +3331,7 @@ const makeEl = (extra = {}) => {
   const el = {
     id: '', innerHTML: '', textContent: '', style: {}, dataset: {}, hidden: false,
     offsetParent: {}, focused: false, handlers: {}, classList: makeClassList(),
+    tabIndex: 0,
     setAttribute(k, v) { attrs[k] = String(v); },
     getAttribute(k) { return k in attrs ? attrs[k] : null; },
     removeAttribute(k) { delete attrs[k]; },
@@ -5348,6 +5435,12 @@ def test_ws_status_live_region_carries_the_status_word(tmp_path):
     live updates stopped or resumed. The status word now lives in a visually
     hidden text node (written by the one shared owner), and the accessible name
     is the same phrase instead of the raw internal key.
+
+    A5-3: the dot also painted fixed palette fills (`bg-success-400` etc.) that
+    were 1.67/2.64/1.60:1 against the light float bar, and connected vs
+    disconnected differed only by hue. It now paints the shared status tokens
+    (`STATUS_DOT`, which `test_design_tokens.py` proves at 4.5:1 on every text
+    surface) and a disconnected socket is an open ring as well as a colour.
     """
     index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     tag = re.search(r'<span id="ws-status"[^>]*>', index).group(0)
@@ -5373,6 +5466,38 @@ def test_ws_status_live_region_carries_the_status_word(tmp_path):
     )
     assert "updateWSStatus(down ? 'down' : (state._wsConnected ? 'connected' : 'connecting'))" in ws, (
         "the backend transition renderer does not restore a live socket"
+    )
+
+    # A5-3: the dot paints format.js's one status-token vocabulary, and a
+    # disconnected socket is a ring (shape), not hue alone.
+    assert "import { STATUS_DOT } from './format.js';" in ws, (
+        "ws.js does not paint the shared STATUS_DOT map")
+    assert "connected: STATUS_DOT.online" in ws, (
+        "the connected dot does not use STATUS_DOT.online")
+    assert "disconnected: `${STATUS_DOT.error} ws-dot-hollow`" in ws, (
+        "the disconnected dot does not use STATUS_DOT.error plus the ring")
+    assert "error: `${STATUS_DOT.error} ws-dot-hollow`" in ws
+    assert "restarting: `${STATUS_DOT.degraded} ws-dot-pulse`" in ws, (
+        "the restarting dot does not use STATUS_DOT.degraded plus the pulse")
+    assert "down: `${STATUS_DOT.error} ws-dot-hollow`" in ws
+    assert "connecting: 'ws-dot-connecting'" in ws, (
+        "the socket-only connecting marker became a model-status token")
+    fmt = _read("format.js")
+    dot_block = fmt[fmt.index("export const STATUS_DOT ="):]
+    dot_block = dot_block[:dot_block.index("};")]
+    status_dot = dict(re.findall(r"(\w+): '([^']+)'", dot_block))
+    for key in ("online", "degraded", "error"):
+        assert key in status_dot, f"STATUS_DOT lost its {key} token"
+    for palette in ("bg-success-400", "bg-danger-400", "bg-warn-400"):
+        assert palette not in ws, f"the socket dot kept the fixed {palette} fill"
+        assert palette not in tag, f"the initial socket dot still paints {palette}"
+    assert "ws-dot-connecting" in tag, "the initial paint is not the connecting state"
+    assert "#ws-status { flex: 0 0 auto; }" in index, (
+        "the dot can still be flex-shrunk into an 8.5x10 ellipse at 320 px"
+    )
+    hollow = re.search(r"\.ws-dot-hollow\s*\{([^}]*)\}", index)
+    assert hollow and "box-shadow: inset 0 0 0 2px var(--color-status-error)" in hollow.group(1), (
+        "the disconnected state has no non-colour ring: " + (hollow.group(1) if hollow else "")
     )
 
     (tmp_path / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
@@ -6021,10 +6146,13 @@ def test_installed_window_respects_safe_area_insets():
     """The manifest ships a black-translucent standalone status bar.
 
     Without `viewport-fit=cover` every `env(safe-area-inset-*)` is zero, and
-    with it the sticky bars, the modal and the compact notification sheet would
-    otherwise sit under the status bar, the notch and the home indicator. env()
-    is 0 wherever the browser already reserves the space, so an ordinary tab
-    keeps today's geometry.
+    with it the sticky bars, the modal, the compact notification sheet and the
+    Help sheet would otherwise sit under the status bar, the notch and the home
+    indicator. env() is 0 wherever the browser already reserves the space, so
+    an ordinary tab keeps today's geometry. The Help panel is a fixed child of
+    <body> (outside the padded shell), so it carries the insets itself: the
+    side sheet needs top/right/bottom, and the compact bottom sheet needs the
+    side edges its full-width box spans (top is reset to 0).
     """
     html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     meta = re.search(r'<meta name="viewport"[^>]*>', html).group(0)
@@ -6035,11 +6163,21 @@ def test_installed_window_respects_safe_area_insets():
         r"#modal\s*\{[^}]*padding-top:\s*max\(0\.25rem,\s*env\(safe-area-inset-top": "modal top inset",
         r"#modal\s*\{[^}]*padding-bottom:\s*max\(0\.25rem,\s*env\(safe-area-inset-bottom": "modal bottom inset",
         r"#notif-panel\s*\{[^}]*padding-bottom:\s*env\(safe-area-inset-bottom": "compact sheet bottom inset",
+        r"#help-panel\s*\{[^}]*padding-top:\s*env\(safe-area-inset-top": "help side-sheet top inset",
+        r"#help-panel\s*\{[^}]*padding-right:\s*env\(safe-area-inset-right": "help side-sheet right inset",
+        r"#help-panel\s*\{[^}]*padding-bottom:\s*env\(safe-area-inset-bottom": "help bottom inset",
+        r"#help-panel\s*\{[^}]*padding-left:\s*env\(safe-area-inset-left": "help compact sheet left inset",
     }
     missing = [label for pattern, label in checks.items() if not re.search(pattern, html)]
     assert not missing, "safe-area padding missing: " + ", ".join(missing)
     # The desktop modal keeps its p-4 geometry rather than collapsing to p-1.
     assert re.search(r"#modal\s*\{[^}]*padding-top:\s*max\(1rem,\s*env\(safe-area-inset-top", html)
+    # The compact Help sheet is bottom-anchored, so it must not add the top
+    # inset: a padded top would lift the sheet off the bottom edge for no gain.
+    help_bodies = re.findall(r"#help-panel\s*\{([^}]*)\}", html)
+    assert any(re.search(r"padding-top:\s*0\b", body) for body in help_bodies), (
+        "the compact Help sheet still reserves the top inset: " + str(help_bodies)
+    )
 
 
 def test_corrupt_read_ids_do_not_abort_notification_refresh(tmp_path):
@@ -6297,6 +6435,21 @@ console.log('filter option refresh ok');
 
 def test_config_refresh_relabels_status_chips_and_keeps_the_selection(tmp_path):
     _write_filter_harness(tmp_path)
+    filt = _read("filter.js")
+    # Both config-path rebuilds replace live controls, so both name each control
+    # by a label-independent key and own the render through the shared wrapper.
+    assert 'data-focus-key="status:${d.key}"' in filt, (
+        "the status buttons have no stable focus key"
+    )
+    assert 'data-focus-key="chip:${c.clear}"' in filt, (
+        "the active-filter chips have no stable focus key"
+    )
+    assert "withPreservedFocus(container, () => {" in filt, (
+        "the status render is not wrapped in the focus-preservation owner"
+    )
+    assert "withPreservedFocus(container, () => setHTML(container, chips.map(" in filt, (
+        "the chip-row render is not wrapped in the focus-preservation owner"
+    )
     _run_plain_node(tmp_path, _FILTER_PRELUDE + r"""
 const F = await import('./filter.mjs');
 const S = await import('./stubs/state.mjs');
@@ -6307,6 +6460,8 @@ F.initFilter();
 const status = globalThis.__byId.get('filter-status');
 assert.ok(status.innerHTML.includes('>error<'),
   'the pre-config fallback must be the raw key, not invented words: ' + status.innerHTML);
+assert.ok(status.innerHTML.includes('data-focus-key="status:offline"'),
+  'the status buttons do not carry their stable key: ' + status.innerHTML);
 
 S.state.statusLabels = {
   online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet',
@@ -6318,9 +6473,214 @@ const html = status.innerHTML;
 assert.ok(html.includes('>Offline<'), 'the error chip kept the raw key: ' + html);
 assert.ok(html.includes('>Online<'), 'the online chip kept the raw key: ' + html);
 assert.ok(!html.includes('>error<'), 'a raw status key survived the config refresh');
-assert.ok(html.includes('data-status="offline" class="active" aria-pressed="true"'),
+assert.ok(html.includes('data-status="offline" data-focus-key="status:offline" class="active" aria-pressed="true"'),
   'the active status filter was not preserved through the relabel: ' + html);
 assert.equal(F.filter.status, 'offline', 'the relabel changed the active filter');
 console.log('status chip relabel ok');
 """)
     print("status chip relabel ok")
+
+
+def test_config_rebuilds_keep_focus_on_the_same_status_and_chip_key(tmp_path):
+    """A4-2: the config hook rebuilt focusable controls without preserving focus.
+
+    `refreshScoreRanges()` (cold-start retry, recovery tick, `config_updated`)
+    rewrites `#filter-status` unconditionally and rebuilds `#filter-chips`
+    whenever a label changes, unlike `_renderScoreSegments`. A keyboard user on
+    either control was dropped to `<body>`. The status key and the chip's clear
+    target are label-independent, so the rebuilt node is found again. This runs
+    the real `filter.js` with the real `utils.withPreservedFocus` over a
+    container whose `innerHTML` setter models a browser replacing its children.
+    """
+    _write_filter_harness(tmp_path)
+    (tmp_path / "stubs" / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    _run_plain_node(tmp_path, _FILTER_PRELUDE + r"""
+const F = await import('./filter.mjs');
+const S = await import('./stubs/state.mjs');
+
+const keyNode = (key) => ({
+  key, isConnected: true, opts: null,
+  getAttribute(n) { return n === 'data-focus-key' ? key : null; },
+  closest(sel) { return sel === '[data-focus-key]' ? this : null; },
+  focus(opts) { this.opts = opts; document.activeElement = this; },
+});
+// The browser behavior under contract: assigning innerHTML detaches every old
+// child and builds a new tree from the authored `data-focus-key`s.
+const focusable = (el) => {
+  let html = '';
+  let children = [];
+  let serialized = null;
+  Object.defineProperty(el, 'innerHTML', {
+    configurable: true,
+    get: () => (serialized === null ? html : serialized),
+    set: (value) => {
+      serialized = null;
+      html = String(value);
+      for (const n of children) n.isConnected = false;
+      children = [...html.matchAll(/data-focus-key="([^"]+)"/g)].map(m => keyNode(m[1]));
+      el._children = children;
+    },
+  });
+  el.contains = (n) => children.includes(n);
+  el.querySelectorAll = (sel) => (sel === '[data-focus-key]' ? children : []);
+  // `_syncUI` activates a control with classList/setAttribute; a browser can
+  // serialize those writes in an order the originally authored string does not
+  // use, so `setHTML`'s equality guard still replaces the node. Model that
+  // drift without touching the live children.
+  el.__serializeDifferently = () => {
+    serialized = html.replace('data-status="offline"',
+      'data-status="offline" aria-pressed="true"');
+  };
+};
+const status = globalThis.__byId.get('filter-status');
+const chips = globalThis.__byId.get('filter-chips');
+focusable(status);
+focusable(chips);
+globalThis.document.activeElement = null;
+
+S.state.models = [{ id: 'P::a', provider: 'P', model_id: 'a', name: 'Alpha' }];
+S.state.metrics = { 'P::a': { status: 'error' } };
+F.initFilter();
+
+// 1. A status chip is focused and the labels do not change: the unconditional
+//    render still rebuilds it and must put focus back on the same key.
+const first = status._children.find(n => n.key === 'status:offline');
+assert.ok(first, 'the status buttons carry no stable focus key: ' + status.innerHTML);
+globalThis.document.activeElement = first;
+// The active chip was toggled by `_syncUI`, so the serialized DOM no longer
+// equals the authored string and the render really replaces the buttons.
+status.__serializeDifferently();
+F.refreshScoreRanges();
+const after = globalThis.document.activeElement;
+assert.notEqual(after, first, 'the fixture did not rebuild the buttons');
+assert.equal(after.key, 'status:offline',
+  'an unchanged relabel dropped focus out of the status panel');
+assert.equal(after.opts && after.opts.preventScroll, true,
+  'the restored status chip was focused with a scroll');
+
+// 2. The server words replace the raw keys: the label changes, the key does not.
+S.state.statusLabels = {
+  online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet',
+};
+F.refreshScoreRanges();
+assert.equal(globalThis.document.activeElement.key, 'status:offline',
+  'the relabel dropped focus to <body>');
+assert.ok(status.innerHTML.includes('>Offline<'), status.innerHTML);
+
+// 3. An active-filter chip is focused and its label is corrected by config.
+F.filter.status = 'offline';
+F.applyFilter();
+const chip = chips._children.find(n => n.key === 'chip:status');
+assert.ok(chip, 'the chip row carries no stable focus key: ' + chips.innerHTML);
+assert.ok(chips.innerHTML.includes('>Offline<span class="filter-chip-x"'), chips.innerHTML);
+globalThis.document.activeElement = chip;
+S.state.statusLabels.error = 'Offline (corrected)';
+F.refreshScoreRanges();
+const afterChip = globalThis.document.activeElement;
+assert.notEqual(afterChip, chip, 'the fixture did not rebuild the chip row');
+assert.equal(afterChip.key, 'chip:status',
+  'a chip label correction dropped focus out of the filter bar');
+assert.ok(chips.innerHTML.includes('>Offline (corrected)<span class="filter-chip-x"'),
+  'the corrected label did not render: ' + chips.innerHTML);
+console.log('filter focus keys ok');
+""")
+    print("filter focus keys ok")
+
+
+def test_score_schema_prune_moves_focus_to_a_stable_control(tmp_path):
+    """R2: a tier change that removes the focused score band dropped focus.
+
+    `refreshScoreRanges()` prunes a selection whose band the new schema no
+    longer has; `_renderScoreSegments()` then rebuilds the panel and found no
+    same-key replacement, so focus fell to `<body>`. The shared
+    `utils.withPreservedFocus()` fallback now names a survivor: the first range
+    control, else the filter search input. This executes the real `filter.js`
+    and the real `utils.withPreservedFocus` over a container whose `innerHTML`
+    setter models a browser replacing its children.
+    """
+    _write_filter_harness(tmp_path)
+    (tmp_path / "stubs" / "utils.mjs").write_text(_read("utils.js"), encoding="utf-8")
+    _run_plain_node(tmp_path, _FILTER_PRELUDE + r"""
+const F = await import('./filter.mjs');
+const S = await import('./stubs/state.mjs');
+
+const keyNode = (key) => ({
+  key, isConnected: true, opts: null,
+  getAttribute(n) { return n === 'data-focus-key' ? key : null; },
+  closest(sel) { return sel === '[data-focus-key]' ? this : null; },
+  focus(opts) { this.opts = opts; document.activeElement = this; },
+});
+const focusable = (el) => {
+  let html = '';
+  let children = [];
+  Object.defineProperty(el, 'innerHTML', {
+    configurable: true,
+    get: () => html,
+    set: (value) => {
+      html = String(value);
+      for (const n of children) n.isConnected = false;
+      children = [...html.matchAll(/data-focus-key="([^"]+)"/g)].map(m => keyNode(m[1]));
+      el._children = children;
+    },
+  });
+  el.contains = (n) => children.includes(n);
+  el.querySelectorAll = (sel) => (sel === '[data-focus-key]' ? children : []);
+  el.querySelector = (sel) => (sel === '#filter-score-range [data-score]'
+    ? children.find(n => n.key.startsWith('score-range:')) || null
+    : null);
+};
+const panel = globalThis.__byId.get('filter-score-panel');
+focusable(panel);
+const search = {
+  isConnected: true, value: '',
+  addEventListener() {},
+  focus(opts) { this.opts = opts; document.activeElement = this; },
+};
+globalThis.__byId.set('filter-search', search);
+globalThis.document.activeElement = null;
+
+const five = { tiers: [
+  { label: 'Excellent', color: 'accent-400' },
+  { label: 'Good', color: 'success-400' },
+  { label: 'OK', color: 'warn-400' },
+  { label: 'Bad', color: 'danger-400' },
+  { label: 'Critical', color: 'danger-700' },
+] };
+const three = { tiers: [
+  { label: 'Excellent', color: 'accent-400' },
+  { label: 'OK', color: 'warn-400' },
+  { label: 'Critical', color: 'danger-700' },
+] };
+S.state.colorThresholds = five;
+S.state.models = [{ id: 'P::a', provider: 'P', model_id: 'a', name: 'Alpha' }];
+S.state.metrics = { 'P::a': { status: 'online' } };
+F.initFilter();
+
+// The 5-tier schema's top band (min 80) is the selection and the focused chip.
+F.filter.consistencyRange = '80';
+F.refreshScoreRanges();
+const chip = panel._children.find(n => n.key === 'score-range:80');
+assert.ok(chip, 'the 5-tier render has no 80 band: '
+  + JSON.stringify(panel._children.map(n => n.key)));
+globalThis.document.activeElement = chip;
+
+// An unchanged schema must restore the same chip, not the fallback.
+F.refreshScoreRanges();
+assert.equal(globalThis.document.activeElement.key, 'score-range:80',
+  'an unchanged tier schema moved focus off the selected band');
+
+// The 3-tier schema has no 80 band: the selection is pruned to `all` and the
+// removed chip has no same-key replacement.
+S.state.colorThresholds = three;
+F.refreshScoreRanges();
+assert.equal(F.filter.consistencyRange, 'all',
+  'the removed score band was not pruned from the selection');
+const active = globalThis.document.activeElement;
+assert.ok(active && active.isConnected, 'focus fell to <body> after the band was removed');
+assert.equal(active.key, 'score-range:all',
+  'focus did not land on the first range control: ' + (active && active.key));
+assert.equal(active.opts && active.opts.preventScroll, true,
+  'the fallback was focused with a scroll');
+console.log('score prune focus ok');
+""")
+    print("score prune focus ok")

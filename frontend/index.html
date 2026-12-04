@@ -37,9 +37,10 @@
      Media queries cannot read `var()`, so these properties are the declaration
      of record and scripts/tests/test_frontend_layout_contract.py enforces the
      layout @media widths below against --bp-sm (or --bp-sm - 1). The card's
-     343/420 px container queries and the two component widths (420 px score
-     spacing, 480 px tooltip cap) are named exceptions the same test pins. A JS
-     module reads the property instead of restating the number. */
+     root-relative 21.5rem/9rem tile queries and the 420 px container query, and
+     the two component widths (420 px score spacing, 480 px tooltip cap), are
+     named exceptions the same test pins. A JS module reads the property instead
+     of restating the number. */
   :root { --bp-sm: 640px; --date-popover-w: 268px; --card-head-h: 3.75rem; --card-scores-h: 2.5625rem; --card-stats-value-h: 2.0625rem; }
   body { background: var(--color-page); font-variant-numeric: tabular-nums; }
   /* The manifest asks for a black-translucent status bar, so an installed iOS
@@ -86,6 +87,13 @@
   @keyframes pulse-dot { 0%,100%{opacity:1} 50%{opacity:.4} }
   .ws-dot-pulse { animation: pulse-dot 1.5s ease-in-out infinite; }
   .ws-dot-connecting { background-color: var(--color-tier-accent); animation: pulse-dot 1.5s ease-in-out infinite; }
+  /* The socket dot keeps its 10 x 10 square at 320 px: without a fixed flex
+     basis the header row shrank it to 8.5 x 10 (an ellipse). */
+  #ws-status { flex: 0 0 auto; }
+  /* Connected is a filled dot, disconnected/offline is an open ring: shape, not
+     only the status hue, distinguishes the states at rest. The ring paints the
+     same theme-aware token the fill would (6.18:1 light, 9.85:1 dark). */
+  .ws-dot-hollow { background: transparent; box-shadow: inset 0 0 0 2px var(--color-status-error); }
   @property --border-angle { syntax:'<angle>'; initial-value:0deg; inherits:false; }
   .testing-pulse { position: relative; }
   .testing-pulse::after { content:''; position:absolute; inset:-2px; padding:2px; border-radius:0.75rem; background:conic-gradient(from var(--border-angle),transparent 50%,var(--glow-testing) 75%,var(--color-status-testing) 85%,transparent 100%); -webkit-mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0); -webkit-mask-composite:xor; mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0); mask-composite:exclude; box-shadow:0 0 14px 1px var(--glow-testing-outer); --border-angle:0deg; animation:border-angle 2s linear infinite; pointer-events:none; z-index:1; }
@@ -253,9 +261,20 @@
   .card-stats .tier-meter { display: flex; margin: 2px auto 0; }
   /* Four tracks need 4 x 5rem + 3 x 0.5rem = 21.5rem; below that the longest
      label wraps and the tile row grows by a line, so the grid becomes two
-     equal rows instead. 21.5rem = 344px at the default root size. */
-  @container (max-width: 343px) {
+     equal rows instead. The threshold is root-relative, not the old 343 px:
+     the value is `text-base` (1rem) and the padding/gap are rem too, so a
+     browser default font above 16 px grows the run while a px query never
+     fires, and every KPI ellipsized at root 24/32. */
+  @container (max-width: 21.5rem) {
     .card-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  /* The narrowest phones still clip a two-up track once the value line is
+     enlarged, because the nowrap run (~9rem at root 32) is wider than half the
+     card. One full-width track keeps the value whole; the rhythm (equal rows,
+     reserved value height, dot meter) is unchanged. Later rule wins at equal
+     specificity, so this must follow the two-up step. */
+  @container (max-width: 9rem) {
+    .card-stats { grid-template-columns: minmax(0, 1fr); }
   }
   /* At 768 px a 348 px column left the title 112 px beside a 212 px
      capabilities badge and 3 of 13 titles truncated. Capabilities are already
@@ -318,8 +337,9 @@
   }
   /* One outside focus ring for every control. The ring is deliberately not
      scoped to tooltip attributes or a panel: coverage is a property of the
-     control, not of whether it happens to carry data-tip. The only exceptions
-     are the clipped <th> sort buttons below and the inset tier track. */
+     control, not of whether it happens to carry data-tip. The exceptions are
+     the full-bleed Help accordion below, the clipped <th> sort buttons below
+     and the inset tier track. */
   [data-tip]:focus-visible, [data-tip-id]:focus-visible,
   .cal-day:focus-visible, .cal-nav:focus-visible,
   .help-tab:focus-visible, .help-close-btn:focus-visible,
@@ -331,6 +351,16 @@
   #notif-panel :is(button, a, [role="button"]):not(.tier-seg-opt):focus-visible {
     outline: 2px solid var(--color-focus-ring);
     outline-offset: 2px;
+  }
+  /* The Help accordion button is full-bleed across the panel's content box, so
+     the shared outside ring paints 4 px past both panel edges (clipped at the
+     viewport on desktop and outside the sheet on a phone). The scoped variant
+     keeps the same 2 px ring inside the button's own box. Every other control
+     keeps the shared rule above, which stays the default; this override must
+     follow it so equal specificity resolves to the inset ring. */
+  #help-panel .acc-btn:focus-visible {
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: -2px;
   }
   /* The tabpanel is a scroll region: an outside ring would be clipped. */
   .help-tab-content:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: -2px; }
@@ -635,9 +665,24 @@
    @media (prefers-reduced-motion: reduce) { .skeleton-card { animation: none; background: var(--color-border-default); } }
   #toast-container {
     /* Below both panels (60) so a toast never covers open notification/help content. */
-    position: fixed; top: 70px; right: 16px; z-index: 55;
+    position: fixed;
+    /* The 70 px is the design anchor, not the whole header height: a top
+       safe-area inset shifts the sticky header and its action cluster down, so
+       the tray anchor follows it. At inset 0 the computed top stays 70 px. */
+    top: calc(70px + env(safe-area-inset-top, 0px));
+    right: max(16px, env(safe-area-inset-right, 0px));
+    z-index: 55;
     display: flex; flex-direction: column; gap: 8px;
     pointer-events: none; max-width: 360px; width: calc(100vw - 32px);
+    /* The tray is a bounded stack, not an unbounded overlay: four long toasts
+       used to grow upward off a short landscape viewport and cover the header.
+       The bound clears the top inset and the larger of the 16 px edge gap and
+       the bottom inset, so the last toast's border stays above a home
+       indicator; at both insets 0 it reduces to viewport - 70 - 16. Only toasts
+       take pointer events, so the gaps stay click-through while a wheel/touch
+       over a toast scrolls the tray. */
+    max-height: calc(100dvh - 70px - env(safe-area-inset-top, 0px) - max(16px, env(safe-area-inset-bottom, 0px)));
+    overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
   }
   /* While the detail modal is open its panel and close button are the top
      layer. A toast painted above the modal intercepted clicks aimed at the
@@ -690,6 +735,13 @@
   #help-panel {
     position: fixed; top: 0; right: 0; bottom: 0;
     width: 400px;
+    /* A fixed child of <body> is outside the padded shell, so the panel's own
+       content box is what has to clear the cutouts. The background still paints
+       under the insets (padding box), only the header/footer controls move in:
+       the same promise the header, footer, modal and compact sheet keep. */
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
     background: var(--color-panel-bg); border-left: 1px solid var(--color-border-default);
     box-shadow: -8px 0 32px var(--color-panel-shadow); z-index: 60;
     display: flex; flex-direction: column;
@@ -794,6 +846,10 @@
     #help-panel {
       top: unset; bottom: 0; left: 0; right: 0;
       width: 100%; max-height: 80vh;
+      /* Bottom-anchored sheet: the top inset can never matter, but a landscape
+         phone needs the side insets its full-width sheet spans. */
+      padding-top: 0;
+      padding-left: env(safe-area-inset-left, 0px);
       border-radius: 16px 16px 0 0; border-left: none;
       transform: translateY(100%);
       box-shadow: 0 -8px 32px var(--color-panel-shadow);
@@ -1048,8 +1104,16 @@
     .notif-empty-cta { padding: 8px 18px; font-size: 13px; }
     /* Clear the footer bar (25 px) and the home indicator: 32 px + insets.
        The old fixed 16 px covered the MIT-license link by 43 px on a 34 px
-       inset device, and still overlapped its top 4 px with no inset. */
-    #toast-container { top: auto; bottom: calc(2rem + env(safe-area-inset-bottom, 0px)); right: 16px; left: 16px; max-width: none; }
+       inset device, and still overlapped its top 4 px with no inset. The side
+       edges clear a landscape notch too; `width: auto` is required because the
+       inherited calc(100vw - 32px) would overflow the right edge once both
+       insets move the box inwards. */
+    /* Bottom-anchored: bound the tray to half the viewport, never to a guessed
+       header height. The sticky header wraps and measured 107 px at both
+       390x844 and 568x320 (its Help button ends at 40 px), so a fixed reserve
+       would have to track it. Half a viewport can never reach a sticky header
+       that occupies the top, and `dvh` follows a dynamic toolbar. */
+    #toast-container { top: auto; bottom: calc(2rem + env(safe-area-inset-bottom, 0px)); right: max(16px, env(safe-area-inset-right, 0px)); left: max(16px, env(safe-area-inset-left, 0px)); width: auto; max-width: none; max-height: 50dvh; }
     .toast { max-width: none; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -1268,7 +1332,7 @@
       <div class="flex items-center gap-3">
         <a href="https://github.com/LLM-4-People/ModelWatcher" target="_blank" rel="noopener noreferrer" class="no-underline" data-tip="githubRepo" id="repo-link" aria-label="__APP_NAME__ source on GitHub"><img src="__STATIC_PREFIX__/icon-48.png" srcset="__STATIC_PREFIX__/icon-48.png 1x, __STATIC_PREFIX__/icon-96.png 2x" alt="" class="app-logo w-8 h-8 shrink-0" width="32" height="32"></a>
         <a href="/" class="no-underline header-home-link"><h1 class="text-lg font-semibold tracking-tight">__APP_NAME__</h1></a>
-        <span id="ws-status" class="ml-2 inline-block w-2.5 h-2.5 rounded-full bg-warn-400" role="status" data-tip="ws_connecting" tabindex="0" aria-label="Connecting"><span id="ws-status-text" class="visually-hidden">Connecting</span></span>
+        <span id="ws-status" class="ml-2 inline-block w-2.5 h-2.5 rounded-full ws-dot-connecting" role="status" data-tip="ws_connecting" tabindex="0" aria-label="Connecting"><span id="ws-status-text" class="visually-hidden">Connecting</span></span>
       </div>
       <div class="flex items-center gap-3">
       <div class="flex items-center">

@@ -417,6 +417,46 @@ def test_v42_backfills_a_chunk_exactly_at_the_absolute_ceiling(tmp_path):
         conn.close()
 
 
+# ── v43: the cold payload encoding marker ─────────────────────────────────
+
+
+def test_v43_cold_encoding_marker_is_recorded_once(fresh_db):
+    """A marker-only migration: no DDL, one ledger row, idempotent on re-run."""
+    conn = sqlite3.connect(fresh_db._db_path)
+    try:
+        row = conn.execute(
+            "SELECT name FROM schema_migrations WHERE version = 43").fetchone()
+        assert row == ("cold_encoding_v2",)
+        before = conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+        migrations.run_migrations(conn)
+        after = conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+        assert before == after == len(migrations._MIGRATIONS)
+        assert after == 43
+    finally:
+        conn.close()
+
+
+def test_a_previous_build_refuses_the_v43_ledger(fresh_db, monkeypatch):
+    """An image without v2 support must fail the boot, not serve 500s.
+
+    Simulate the previous build by pinning its ceiling at v42: the same
+    ``refuse_future_schema()`` rule that every boot asks must name the v43
+    ledger and stop before any DML.
+    """
+    conn = sqlite3.connect(fresh_db._db_path)
+    try:
+        monkeypatch.setattr(migrations, "_LATEST_VERSION", 42)
+        with pytest.raises(RuntimeError) as excinfo:
+            migrations.refuse_future_schema(conn)
+        message = str(excinfo.value)
+        assert "database schema v43 is newer than this build supports (v42)" in message
+        assert "newer release" in message
+    finally:
+        conn.close()
+
+
 def test_db_init_upgrades_a_v35_database_to_write_seq(tmp_path):
     """The deployment is at v35; db.init must add the column before serving."""
     from backend import db

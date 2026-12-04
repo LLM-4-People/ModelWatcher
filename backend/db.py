@@ -617,6 +617,16 @@ def ensure_type_index(conn: sqlite3.Connection) -> bool:
 
 _write_conn: sqlite3.Connection | None = None
 _write_lock = threading.RLock()
+# A database generation is the lifetime of one writer connection: ``init`` and
+# ``close`` replace it. A write submitted under an earlier generation must not
+# touch the new connection (a worker can dequeue before a second ``init`` and
+# re-read the module-global ``_write_conn`` after the swap), so the generation a
+# worker was admitted under is recorded on its thread and every transaction
+# helper refuses a mismatch. Only ``run_write`` sets an admission: a direct
+# synchronous caller (a migration, a test, ``db.commit``) has none and is not
+# generation checked.
+_generation = 0
+_write_admission = threading.local()
 # One lock owner for "the stored cold chunks and the live folding cap agree".
 # The fold takes it *before* ``_write_lock`` for each group, and a hot reload
 # takes it around its store read + apply, so a chunk cannot commit between the
@@ -679,6 +689,36 @@ def _decode_text(raw: bytes) -> str:
     then single-lines and bounds the value like any other external text.
     """
     return raw.decode("utf-8", "replace")
+
+
+class _RetiredWriteGeneration(Exception):
+    """A write submitted under one database generation reached another one.
+
+    The worker dequeued (or was descheduled before its lock phase) while
+    ``init``/``close`` replaced the writer connection. Re-reading the
+    module-global ``_write_conn`` there would commit the row into the next
+    database, which is exactly what ``init``'s re-entrancy contract forbids.
+    The write is refused and reported as failed; every durable caller already
+    compensates (cache snapshot rollback, batcher requeue, scheduler retry).
+    """
+
+
+def _refuse_stale_generation():
+    """Refuse a worker whose admitted database generation has been retired.
+
+    Called by the transaction helpers before they touch ``_write_conn``. They
+    run under ``_write_lock``, and every generation swap takes that lock, so
+    the check and the connection identity cannot move apart. A caller with no
+    admission is not generation checked: only ``run_write`` hands work across
+    a swap.
+    """
+    admitted = getattr(_write_admission, "generation", None)
+    if admitted is None or admitted == _generation:
+        return
+    raise _RetiredWriteGeneration(
+        f"write admitted to database generation {admitted} but the live "
+        f"generation is {_generation}"
+    )
 
 
 def _connect(path, **kwargs) -> sqlite3.Connection:
@@ -1140,10 +1180,20 @@ def _shutdown_write_executor():
 
 
 def _begin_generation(path: Path):
-    """Start a fresh connection generation and its dedicated write thread."""
+    """Start a fresh connection generation and its dedicated write thread.
+
+    The generation is bumped under ``_write_lock`` *before* the path, executor,
+    and connection are swapped: a worker that dequeued under the previous
+    generation then reaches its first transaction helper with a stale admission
+    and is refused instead of committing into the new file. The lock also waits
+    out a write that is already inside its transaction, which finishes against
+    the old (already closed by ``init``) connection.
+    """
     global _db_path, _wal_identity, _last_recovery_attempt, _pool_generation
-    global _closed, _write_executor
+    global _closed, _write_executor, _generation
     _shutdown_write_executor()
+    with _write_lock:
+        _generation += 1
     _db_path = path
     _wal_identity = None
     _last_recovery_attempt = 0.0
@@ -1258,8 +1308,17 @@ def init(db_path: Path | None = None):
 
 
 def maintain_storage(deleted: dict[str, int] | None = None):
-    """Bound storage growth after cleanup (see ``backend.storage``)."""
-    return storage.maintain_storage(_write_conn, _write_lock, deleted)
+    """Bound storage growth after cleanup (see ``backend.storage``).
+
+    The writer connection is captured *before* the generation check, so the two
+    orders a swap can take are both safe: a swap that lands first makes the
+    admitted generation stale and refuses this pass, while a swap that lands
+    after the capture leaves the retired (closed) connection in hand and its
+    first statement fails. Neither order can reach the new file.
+    """
+    conn = _write_conn
+    _refuse_stale_generation()
+    return storage.maintain_storage(conn, _write_lock, deleted)
 
 
 def close():
@@ -1282,7 +1341,7 @@ def _close_locked():
     otherwise let that thread close the connection mid-transaction and lose
     the pending writes.
     """
-    global _write_conn, _wal_identity, _pool_generation, _closed
+    global _write_conn, _wal_identity, _pool_generation, _closed, _generation
     # The column snapshot and the refusals describe the database generation
     # being closed: a later init on another file must not inherit either.
     cold_db.reset_columns()
@@ -1304,8 +1363,11 @@ def _close_locked():
             _write_conn = None
         # Atomic with the writer teardown: a recovery that takes _write_lock
         # sees the closed lifecycle instead of reopening a writer whose
-        # process is shutting down.
+        # process is shutting down. The bump makes a worker that dequeued
+        # under this generation fail its first transaction helper instead of
+        # re-reading a writer that a following init() may already have opened.
         _closed = True
+        _generation += 1
     finally:
         _write_lock.release()
     with _read_pool_lock:
@@ -1540,12 +1602,17 @@ def raw_read(model_key: str, since: float | None, until: float | None = None):
     """Yield a :class:`ChartRead` that reads raw rows only.
 
     A chart whose range ``recent_history`` already covers is served from RAM,
-    but its cross-type overlay is still one SQL read. That window is inside the
-    raw tier by the validated invariant ``raw_detail_window_seconds >=
-    recent_history``, so the response must not even look at ``cold_chunks``:
-    this scope opens one read connection and one ``BEGIN DEFERRED`` snapshot and
-    yields ``test_results`` as the source. The transaction is committed or
-    rolled back on every exit path, exactly like ``chart_read``.
+    but its cross-type overlay is still one SQL read. This scope opens one read
+    connection and one ``BEGIN DEFERRED`` snapshot and yields ``test_results``
+    as the source; it never queries ``cold_chunks``.
+
+    The window is the current RAM cache's, not a storage guarantee: the fold
+    frontier follows the raw window in force when a period became due, so after
+    a reload raises ``recent_history`` above that frontier a row the cache holds
+    can be chunk-only here. This path stays raw-only by design - the round-26
+    memory bound and the one-pass contract require a RAM-covered range not to
+    decode chunks - and the primary series comes from the RAM cache, so only
+    this overlay can be short in that configuration.
     """
     with _ReadConn() as conn:
         if conn.in_transaction:
@@ -1593,14 +1660,17 @@ def _execute_write(sql: str, params=()) -> sqlite3.Cursor:
 
     A failed statement must never leave its implicit transaction open - a later
     unrelated commit() would publish a write the caller was told had failed.
-    Callers hold ``_write_lock``.
+    Callers hold ``_write_lock``, and the generation check runs before the
+    connection is even read, so a retired worker cannot touch the new file.
     """
-    if _write_conn is None:
+    _refuse_stale_generation()
+    conn = _write_conn
+    if conn is None:
         raise sqlite3.ProgrammingError("database write connection is closed")
     try:
-        return _write_conn.execute(sql, params)
+        return conn.execute(sql, params)
     except BaseException:
-        _write_conn.rollback()
+        conn.rollback()
         raise
 
 
@@ -1632,15 +1702,19 @@ def _write_transaction():
     ``commit()``. SQLite raises on ``SQLITE_FULL``/``SQLITE_IOERR``/
     ``SQLITE_BUSY`` while leaving the transaction open, so without the rollback
     the next commit would publish the failed rows and a retry would duplicate
-    them. Callers hold ``_write_lock``.
+    them. Callers hold ``_write_lock``; the generation check runs before the
+    connection is read, so a worker admitted under a retired generation is
+    refused rather than writing into the connection a second ``init`` opened.
     """
-    if _write_conn is None:
+    _refuse_stale_generation()
+    conn = _write_conn
+    if conn is None:
         raise sqlite3.ProgrammingError("database write connection is closed")
     try:
-        yield _write_conn
-        _write_conn.commit()
+        yield conn
+        conn.commit()
     except BaseException:
-        _write_conn.rollback()
+        conn.rollback()
         raise
 
 
@@ -1653,6 +1727,29 @@ def _drain_outcome(fut: asyncio.Future):
         log_error("Write failed while draining after cancellation", exc)
         return False
     return fut.result()
+
+
+def _admitted_write(call, generation: int):
+    """Wrap one submitted write with the database generation it was admitted to.
+
+    The admission is thread-local: the db-owned executor has one worker, and
+    the value is set and restored around exactly one call, so a later write on
+    the same thread cannot inherit it. ``__name__``/``__qualname__`` are copied
+    from the target because executor recorders (and profilers) identify the
+    submitted callable by them.
+    """
+    def admitted():
+        previous = getattr(_write_admission, "generation", None)
+        _write_admission.generation = generation
+        try:
+            return call()
+        finally:
+            _write_admission.generation = previous
+
+    target = getattr(call, "func", call)
+    admitted.__name__ = getattr(target, "__name__", "run_write")
+    admitted.__qualname__ = getattr(target, "__qualname__", admitted.__name__)
+    return admitted
 
 
 async def run_write(fn, *args, **kwargs):
@@ -1676,7 +1773,13 @@ async def run_write(fn, *args, **kwargs):
     network calls stay on the loop's default executor through
     ``asyncio.to_thread``; the boot sequence (``init``: migrations and layout
     VACUUM) and ``close`` own the executor's lifetime, so they cannot run on it.
+
+    The generation is captured before submission and recorded on the worker
+    thread for the call. If ``init``/``close`` replace the writer before the
+    worker reaches its transaction, the helper refuses the write (reported as
+    a failure) instead of committing into the new database.
     """
+    generation = _generation
     executor = _write_executor
     if executor is None:
         log_error("Write refused: the database write executor is closed", False)
@@ -1684,7 +1787,8 @@ async def run_write(fn, *args, **kwargs):
     loop = asyncio.get_running_loop()
     try:
         call = functools.partial(fn, *args, **kwargs) if (args or kwargs) else fn
-        fut = asyncio.ensure_future(loop.run_in_executor(executor, call))
+        fut = asyncio.ensure_future(loop.run_in_executor(
+            executor, _admitted_write(call, generation)))
     except RuntimeError as e:
         # A close can retire the executor between the read above and submit().
         log_error("Write refused: the database write executor is shut down", e)
@@ -1703,7 +1807,11 @@ async def run_write(fn, *args, **kwargs):
             # Still writing: re-shield the same future and keep waiting.
             continue
         except Exception as e:
-            if cancelled:
+            if isinstance(e, _RetiredWriteGeneration):
+                # The next generation already owns the writer; this is a
+                # refused write, not a store failure, so no traceback.
+                log.warning("Write refused: %s", e)
+            elif cancelled:
                 log_error("Write failed while draining after cancellation", e)
             else:
                 log_error("Write failed", e)
@@ -1816,6 +1924,12 @@ def _bump_entry_versions(entry: dict):
 # A full batch means more periods are due; drain the backlog without waiting
 # for the next cleanup interval, but yield the event loop between passes.
 _COLD_FOLD_BACKLOG_DELAY = 0.5
+# The rotating scan can select a full window that is entirely refused (a
+# poisoned prefix longer than the capped refusal registry). Waiting the whole
+# cleanup interval for the next window would make one rotation take hours, so a
+# full selection that folded fewer than a batch retries after the first refusal
+# backoff instead: prompt enough to walk the prefix, slow enough not to spin.
+_COLD_FOLD_ROTATE_DELAY = 60.0
 
 
 def _cold_fold_disabled() -> dict:
@@ -1833,26 +1947,42 @@ def select_cold_fold_groups(now: float | None = None) -> dict:
     vanished or stopped being foldable between selection and the transaction
     contributes nothing (``cold_db._fold_one_group`` returns 0).
 
-    Returns ``{"enabled", "groups", "now"}``. A disabled tier or a closed store
-    returns ``enabled: False`` and no groups.
+    The raw window is read here, at selection time, and is deliberately not
+    re-checked inside the fold transactions. A hot reload that enlarges the
+    window between the scan and a group's transaction therefore does not unfold
+    the selected period: it was due when it was chosen, the fold is lossless
+    (every column round-trips, and the window-aware readers union the chunk),
+    and a reader asking for the now-larger window still gets the rows. The
+    window is a fold frontier, not a storage guarantee, so nothing is rejected
+    for that race.
+
+    Returns ``{"enabled", "groups", "limit", "now"}``. A disabled tier or a
+    closed store returns ``enabled: False`` and no groups. The window rotates:
+    the selection resumes after the last group a previous pass returned, so a
+    poisoned prefix longer than the capped refusal registry cannot hide the
+    groups behind it forever (``cold_db.next_fold_groups`` owns the cursor).
     """
     now_ts = time.time() if now is None else now
     if _write_conn is None:
-        return {"enabled": False, "groups": [], "now": now_ts}
+        return {"enabled": False, "groups": [], "limit": 0, "now": now_ts}
     window = c.raw_detail_window_seconds
     if window is None:
-        return {"enabled": False, "groups": [], "now": now_ts}
+        return {"enabled": False, "groups": [], "limit": 0, "now": now_ts}
     period = int(c.cold_chunk_period_seconds)
     window_start = now_ts - window
     batch = int(c.cold_fold_batch_chunks)
     # A backed-off group would otherwise occupy a batch slot on every pass and
     # keep ``chunks`` below the batch, which makes cold_fold_loop fall back to
-    # the cleanup cadence and throttles a backlog. Over-select by the number of
-    # remembered refusals so a full batch of foldable groups is still found.
-    limit = batch + min(cold_db.refusal_count(), batch)
+    # the cleanup cadence and throttles a backlog. Over-select by the whole
+    # bounded refusal registry, not by one batch, and rotate: the registry is
+    # capped at ``cold_db._MAX_REFUSALS`` (256), so without the cursor a
+    # poisoned prefix longer than the cap filled every oldest window forever.
+    # ``next_fold_groups`` resumes after the previous window and wraps when the
+    # walk ends, so the effective reach is the whole due set.
+    limit = batch + cold_db.refusal_count()
     with _ReadConn() as conn:
-        groups = cold_db._fold_due_groups(conn, window_start, period, limit)
-    return {"enabled": True, "groups": groups, "now": now_ts}
+        groups = cold_db.next_fold_groups(conn, window_start, period, limit)
+    return {"enabled": True, "groups": groups, "limit": limit, "now": now_ts}
 
 
 def fold_cold_groups(selection: dict) -> dict:
@@ -1970,10 +2100,18 @@ async def cold_fold_loop():
         else:
             cancelled = False
             result = None
+        groups = selection.get("groups") if isinstance(selection, dict) else None
+        limit = selection.get("limit") if isinstance(selection, dict) else 0
+        full_window = (bool(limit) and isinstance(groups, list)
+                       and len(groups) >= limit)
         if not isinstance(result, dict):
             delay = c.cleanup_interval  # a refused pass: retry at cleanup cadence
-        elif result.get("chunks") and result["chunks"] >= c.cold_fold_batch_chunks:
+        elif (result.get("chunks") or 0) >= c.cold_fold_batch_chunks:
             delay = _COLD_FOLD_BACKLOG_DELAY
+        elif full_window:
+            # The window was full but folded less than a batch: rotate through
+            # the refused prefix instead of stalling for the cleanup interval.
+            delay = _COLD_FOLD_ROTATE_DELAY
         else:
             delay = c.cleanup_interval
         await asyncio.sleep(delay)
@@ -2489,8 +2627,12 @@ def _recompute_model_state(model_key: str, conn) -> tuple:
     """Recalculate model_state status, degradation start, and uptime.
 
     Lifetime counters are owned by the write path and read back, never
-    recomputed, so pruning cannot shrink them. Uses SQL for uptime because the
-    in-memory ``recent_history`` may still hold stale entries here.
+    recomputed, so pruning cannot shrink them. The status replay and the
+    uptime aggregate read the same bridge source: a period folded under a
+    smaller historical window can be inside the configured uptime window after
+    a raise, and a raw-only denominator would persist a wrong percentage. The
+    replay already materializes every chunk of the model, so the aggregate adds
+    no second decode.
     """
     # Called from migrations v30, which can run before v35 has added the
     # degraded_since column. Write it only when the column exists.
@@ -2523,15 +2665,13 @@ def _recompute_model_state(model_key: str, conn) -> tuple:
                 degraded_since, old_status, status, r["ts_epoch"]
             )
             last_result_id = r["id"]
-    w = c.uptime_window
-    cutoff = time.time() - w
-    # Raw rows only, by invariant: raw_detail_window_seconds >= uptime_window,
-    # so the uptime window is never inside the cold tier.
-    urow = conn.execute(
-        "SELECT SUM(available) AS ok, COUNT(*) AS total FROM test_results "
-        "WHERE model_key = ? AND ts_epoch > ? AND retry_attempt IS NULL",
-        (model_key, cutoff),
-    ).fetchone()
+        w = c.uptime_window
+        cutoff = time.time() - w
+        urow = conn.execute(
+            f"SELECT SUM(available) AS ok, COUNT(*) AS total FROM {source} "
+            "WHERE model_key = ? AND ts_epoch > ? AND retry_attempt IS NULL",
+            (model_key, cutoff),
+        ).fetchone()
     uptime = round(urow["ok"] * 100.0 / urow["total"], 1) if urow and urow["total"] else None
     sets = [
         "total_tests = ?", "total_success = ?", "status = ?",
@@ -2553,8 +2693,14 @@ def _recompute_model_state(model_key: str, conn) -> tuple:
 
 
 def _last_successful_check(model_key: str, test_type: str) -> dict | None:
-    """Newest successful final check of one type (the success-slot owner)."""
-    with _ReadConn() as conn:
+    """Newest successful final check of one type (the success-slot owner).
+
+    The raw winner and the cold hydration share one pinned snapshot
+    (``cold_db._pinned_read``), so a delete or merge committed between the two
+    statements cannot quarantine a live chunk or pair stale metadata with a
+    merged payload.
+    """
+    with _ReadConn() as conn, cold_db._pinned_read(conn):
         row = conn.execute(
             f"SELECT * FROM test_results WHERE model_key = ? AND {_SUCCESS_FINAL_FILTER} "
             "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
@@ -2790,8 +2936,15 @@ def _sync_cache_after_prune(model_key: str, cutoff_ts: float, recompute_info,
 
 
 def commit():
-    """Commit the current transaction. Must be called from thread executor."""
+    """Commit the current transaction. Must be called from thread executor.
+
+    A worker admitted under a retired generation is refused rather than
+    committing whatever the connection a following ``init`` opened has staged.
+    The check runs under ``_write_lock``, the same lock every generation swap
+    takes, so a swap cannot land between the check and the commit.
+    """
     with _write_lock:
+        _refuse_stale_generation()
         if _write_conn is None:
             log_error("commit: DB write connection is None")
             return
@@ -3411,15 +3564,42 @@ def query_range_reliability(model_key: str, since: float,
     }
 
 
+def _cold_uptime_row_budget(window: float) -> int:
+    """Row ceiling for one model's cold uptime aggregate.
+
+    The bridge counts every row of every overlapping chunk, and a window that
+    cuts a chunk pays for that whole chunk. The ceiling is therefore the
+    window's own nominal row count plus two boundary periods, with retry
+    headroom (retries share a period and are decoded before the SQL filters
+    them). That is far above any store the document can produce, so a refusal
+    means the configured windows and the stored periods disagree - not that a
+    normal aggregate is slow.
+    """
+    period = float(c.cold_chunk_period_seconds)
+    finals = st.history_cap(window, c.health_interval, c.benchmark_interval,
+                            c.health_enabled)
+    per_period = st.history_cap(period, c.health_interval, c.benchmark_interval,
+                                c.health_enabled)
+    periods = math.ceil(max(window, 0.0) / period) + 2
+    return max(1, int((finals + periods * per_period) * (1 + int(c.max_retries))))
+
+
 def calc_uptime_pct(model_key: str, window: float | None = None, conn=None) -> float | None:
     """Compute rolling uptime percentage.
 
     Reads from model_cache recent_history when available (fast path).
     Falls back to SQL when the model isn't cached (startup, reconcile).
 
-    The fallback is raw rows only, by invariant: validation requires
-    ``metrics.raw_detail_window_seconds >= metrics.uptime_window``, so every row
-    inside the uptime window is still in ``test_results``.
+    The SQL fallback unions the cold tier through the read bridge. A period
+    folded under a smaller historical raw window can sit inside the configured
+    uptime window once that window is raised, and a raw-only aggregate would
+    silently drop those checks. With no overlapping chunk the bridge yields the
+    exact ``test_results`` text. A window the bridge's row budget refuses is
+    logged and answered from the raw rows: this is a startup/reconcile
+    projection, so a refusal must neither abort the boot nor invent rows. A
+    damaged chunk is quarantined and skipped (a corrupt chunk degrades a
+    tolerant path; it never refuses one), so this projection undercounts by
+    that chunk's rows until an operator repairs it.
     """
     entry = model_cache.get(model_key)
     if entry:
@@ -3437,11 +3617,26 @@ def calc_uptime_pct(model_key: str, window: float | None = None, conn=None) -> f
         return None
     w = window if window is not None else c.uptime_window
     cutoff = time.time() - w
-    row = conn.execute(
-        "SELECT SUM(available) AS ok, COUNT(*) AS total FROM test_results "
-        "WHERE model_key = ? AND ts_epoch > ? AND retry_attempt IS NULL",
-        (model_key, cutoff),
-    ).fetchone()
+    where = "model_key = ? AND ts_epoch > ? AND retry_attempt IS NULL"
+    params = (model_key, cutoff)
+    try:
+        with cold_db._cold_rows(
+                conn, model_key=model_key, since=cutoff, finals_only=False,
+                row_budget=_cold_uptime_row_budget(w), tolerant=True) as source:
+            row = conn.execute(
+                f"SELECT SUM(available) AS ok, COUNT(*) AS total FROM {source} "
+                f"WHERE {where}", params,
+            ).fetchone()
+    except cold_db.ColdWindowTooLarge as e:
+        log.error(
+            "Cold uptime window refused for %s (window=%.0fs, %d row(s) > "
+            "%d-row budget) - falling back to raw rows; uptime may undercount",
+            single_line(model_key, MAX_MODEL_KEY_LEN), w, e.rows, e.limit,
+        )
+        row = conn.execute(
+            f"SELECT SUM(available) AS ok, COUNT(*) AS total FROM test_results "
+            f"WHERE {where}", params,
+        ).fetchone()
     if not row or not row["total"]:
         return None
     return round(row["ok"] * 100.0 / row["total"], 1)
@@ -3637,8 +3832,9 @@ def _result_model_keys(conn, cutoff: float | None = None):
     at startup - without it a model whose every row is in a chunk looks
     orphaned and loses its status and ``first_ts_epoch`` on each boot.
     ``cutoff`` limits discovery to models with rows at/after that epoch (the
-    recent-history window, where the cold arm can never match by the
-    raw-window invariant but costs one index probe).
+    recent-history window). The cold arm is still needed there: a period folded
+    under a smaller historical raw window can hold rows a raised
+    ``recent_history`` now includes, and ``max_ts`` names it.
     """
     if cutoff is None:
         cursor = conn.execute(
@@ -3677,10 +3873,15 @@ def _load_all_last(where_clause: str = "", params: tuple = (), *,
     metadata says it can win, so a folded model keeps its slot and a normal
     model decodes nothing. ``cold_success`` is the success-slot definition
     (reachable, successful, not a retry).
+
+    The raw winner and every cold hydration share one pinned snapshot
+    (``cold_db._pinned_read``): a retention delete between the metadata lookup
+    and the decode would otherwise quarantine a chunk that is simply gone and
+    report no newest row for an intact model.
     """
     condition = f"AND {where_clause}" if where_clause else ""
     result: dict[str, dict] = {}
-    with _ReadConn() as conn:
+    with _ReadConn() as conn, cold_db._pinned_read(conn):
         for model_key in _model_keys_with_results(conn):
             row = conn.execute(
                 f"SELECT * FROM test_results WHERE model_key = ? {condition} "
@@ -3752,26 +3953,44 @@ def load_recent_history_for_model(model_key: str, *, limit: int | None = None,
     it with, or its first uptime calculation would count only the new row and
     report 100%.
 
-    Raw rows only, by invariant: validation requires
-    ``metrics.raw_detail_window_seconds >= metrics.recent_history``, so every
-    row this window can contain is still in ``test_results``.
+    The window is read through the cold bridge: a period folded under a smaller
+    historical raw window stays folded, so after ``metrics.recent_history`` is
+    raised it can hold rows this window includes. ``page`` hands the bridge the
+    reader's own predicate so it decodes only the chunks this newest-first
+    slice needs, and no overlapping chunk yields the exact ``test_results``
+    text (and plan) unchanged.
+
+    The bridge is tolerant here because this is the cache projection, not a
+    served history page: a damaged chunk is quarantined (visible in
+    ``cold_db.cold_corrupt_chunks()``) and its period is absent from
+    ``recent_history`` until repaired. That is an accepted undercount; the
+    exactness history page (``get_model_history``) still raises instead of
+    serving a partial answer. This one loader also serves the durable-adoption
+    path, where raising would refuse a re-created entry's writes.
     """
     if limit is None:
         limit = _effective_history_cap()
     if cutoff is None:
         cutoff = time.time() - c.recent_history_seconds
     select = ", ".join(_RECENT_HISTORY_COLS)
-    sql = (
-        f"SELECT {select} FROM test_results "
-        "WHERE model_key = ? AND ts_epoch >= ? "
-        "ORDER BY ts_epoch DESC, id DESC LIMIT ?"
-    )
-    params = (model_key, cutoff, limit)
+    where = "model_key = ? AND ts_epoch >= ?"
+    params = (model_key, cutoff)
+
+    def _read(reader):
+        with cold_db._cold_rows(
+                reader, model_key=model_key, since=cutoff, finals_only=False,
+                page=(where, params, limit), tolerant=True) as source:
+            return reader.execute(
+                f"SELECT {select} FROM {source} WHERE {where} "
+                "ORDER BY ts_epoch DESC, id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+
     if conn is None:
         with _ReadConn() as reader:
-            rows = reader.execute(sql, params).fetchall()
+            rows = _read(reader)
     else:
-        rows = conn.execute(sql, params).fetchall()
+        rows = _read(conn)
     # recent_history is oldest-first; the query walks newest-first.
     return [_history_record(dict(r)) for r in reversed(rows)]
 
@@ -3785,9 +4004,9 @@ def load_all_recent_history(limit: int | None = None) -> dict[str, list[dict]]:
     only ``_RECENT_HISTORY_COLS`` are selected because in-memory consumers
     never read the other columns.
 
-    Raw rows only, by invariant: validation requires
-    ``metrics.raw_detail_window_seconds >= metrics.recent_history``, so every
-    row this window can contain is still in ``test_results``.
+    Each model's window comes from ``load_recent_history_for_model``, so a
+    period that was folded before ``metrics.recent_history`` was raised is
+    unioned back in when it overlaps the requested window.
     """
     if limit is None:
         limit = _effective_history_cap()
@@ -4248,38 +4467,45 @@ def _reconcile_read(conn, full: bool):
     ``test_results`` made a fully-cold model look orphaned on every boot: its
     status was reset to ``unknown`` and its ``first_ts_epoch`` cleared, so the
     dashboard advertised no data for a model whose history is all in chunks.
+
+    One pinned snapshot (``cold_db._pinned_read``) covers the whole scan: every
+    model's newest row, replay union, and data start must describe the same
+    store. A retention delete or fold merge committing between a metadata
+    lookup and its hydration would otherwise quarantine a live chunk or pair
+    stale metadata with a merged payload for this pass.
     """
     replay: dict[str, tuple] = {}
     starts: dict[str, float] = {}
     uptimes: dict[str, float | None] = {}
     persisted: dict[str, dict] = {}
     result_models: list[str] = []
-    for row in conn.execute(
-        "SELECT model_key, last_result_id, first_ts_epoch, uptime_pct FROM model_state"
-    ):
-        persisted[row["model_key"]] = {
-            "last_result_id": row["last_result_id"],
-            "first_ts_epoch": row["first_ts_epoch"],
-            "uptime_pct": row["uptime_pct"],
-        }
-    candidates = set(persisted)
-    candidates.update(entry["id"] for entry in model_registry if entry.get("id"))
-    repair_discovery = full or not any(
-        state["last_result_id"] is not None for state in persisted.values()
-    )
-    if repair_discovery:
-        candidates.update(_result_model_keys(conn))
-    for model_key in candidates:
-        found = _reconcile_model_read(conn, model_key, persisted.get(model_key), full)
-        if found is None:
-            continue
-        replay_row, first, uptime = found
-        result_models.append(model_key)
-        if replay_row is not None:
-            replay[model_key] = replay_row
-        if first is not None:
-            starts[model_key] = first
-        uptimes[model_key] = uptime
+    with cold_db._pinned_read(conn):
+        for row in conn.execute(
+            "SELECT model_key, last_result_id, first_ts_epoch, uptime_pct FROM model_state"
+        ):
+            persisted[row["model_key"]] = {
+                "last_result_id": row["last_result_id"],
+                "first_ts_epoch": row["first_ts_epoch"],
+                "uptime_pct": row["uptime_pct"],
+            }
+        candidates = set(persisted)
+        candidates.update(entry["id"] for entry in model_registry if entry.get("id"))
+        repair_discovery = full or not any(
+            state["last_result_id"] is not None for state in persisted.values()
+        )
+        if repair_discovery:
+            candidates.update(_result_model_keys(conn))
+        for model_key in candidates:
+            found = _reconcile_model_read(conn, model_key, persisted.get(model_key), full)
+            if found is None:
+                continue
+            replay_row, first, uptime = found
+            result_models.append(model_key)
+            if replay_row is not None:
+                replay[model_key] = replay_row
+            if first is not None:
+                starts[model_key] = first
+            uptimes[model_key] = uptime
     return persisted, result_models, replay, starts, uptimes
 
 
@@ -4572,6 +4798,47 @@ def _append_history(entry, record):
             entry["recent_history"] = [r for r in rh if _history_ts(r) >= cutoff]
     _bump_entry_versions(entry)
     return cached
+
+
+def _history_identity(record: dict) -> tuple:
+    """Duplicate key for one projected recent-history record.
+
+    ``recent_history`` carries no row id (``_RECENT_HISTORY_COLS`` is the
+    projection), so two copies of the same durable row are exactly equal on
+    every projected field. Taking the fields in column order gives a stable,
+    hashable key without inventing an identity column the cache does not have.
+    """
+    return tuple(record.get(key) for key in _RECENT_HISTORY_COLS)
+
+
+def merge_recent_history(entry, records):
+    """Union the startup loader's durable window into a live recent-history list.
+
+    The one owner of the hot-reload refill: a raised ``recent_history`` (or cap)
+    trims the live list but cannot recover a period that was folded under the
+    old raw window, so ``config._persist_reload_analysis`` re-reads the startup
+    projection and merges it here. Both sides pass through ``_history_record``,
+    so the duplicate identity is the projected record itself
+    (``_history_identity``); a row already live is not appended twice.
+
+    The union is sorted oldest-first and bounded by the same live cap and
+    cutoff as ``_append_history``, so a refilled list is shaped exactly like an
+    appended one.
+    """
+    merged = list(entry.get("recent_history") or [])
+    seen = {_history_identity(record) for record in merged}
+    for record in records:
+        identity = _history_identity(record)
+        if identity not in seen:
+            seen.add(identity)
+            merged.append(record)
+    merged.sort(key=_history_ts)
+    cap = _effective_history_cap()
+    if len(merged) > cap:
+        merged = merged[-cap:]
+    cutoff = time.time() - c.recent_history_seconds
+    entry["recent_history"] = [r for r in merged if _history_ts(r) >= cutoff]
+    _bump_entry_versions(entry)
 
 
 def _derive_status_from_result(

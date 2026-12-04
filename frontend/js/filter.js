@@ -378,10 +378,16 @@ function _load() {
 function _renderStatusOptions() {
   const container = document.getElementById('filter-status');
   if (!container) return;
-  setHTML(container, statusChips().map(d => {
-    const isActive = d.key === filter.status;
-    return `<button type="button" data-status="${d.key}"${isActive ? ' class="active"' : ''} aria-pressed="${isActive}">${dotHTML(d.dot)}${d.label}</button>`;
-  }).join(''));
+  // The render replaces every button, including the one a keyboard user is on.
+  // The status key is label-independent, so the same chip is refocused after
+  // the server's words replace the raw keys (`error` -> `Offline`) as well as
+  // when the label did not change at all.
+  withPreservedFocus(container, () => {
+    setHTML(container, statusChips().map(d => {
+      const isActive = d.key === filter.status;
+      return `<button type="button" data-status="${d.key}" data-focus-key="status:${d.key}"${isActive ? ' class="active"' : ''} aria-pressed="${isActive}">${dotHTML(d.dot)}${d.label}</button>`;
+    }).join(''));
+  });
 }
 
 // The context buttons are static markup in index.html, but CONTEXT_DEFS owns
@@ -424,7 +430,14 @@ function _renderScoreSegments() {
     setHTML(panel,
       `<div class="filter-score-tabs" role="group" aria-label="Score metric">${tabs}</div>` +
       `<div id="filter-score-range" class="filter-seg" role="group" aria-label="Filter by ${SCORE_METRICS[_activeScoreTab].label.toLowerCase()} score">${rangeBtns}</div>`);
-  });
+  }, (root) => (
+    // A tier-schema change can remove the band the focused chip named (the
+    // selection is pruned to `all`), so there is no same-key replacement. Land
+    // on the first range control, or the search input when the panel has no
+    // range buttons, instead of dropping focus to <body>.
+    root.querySelector?.('#filter-score-range [data-score]')
+    || document.getElementById('filter-search')
+  ));
 }
 
 // ── UI sync: button active states from filter state ───────────────────────
@@ -615,13 +628,16 @@ function _updateChips() {
   container.dataset.chipsSig = sig;
   if (!chips.length) {
     container.hidden = true;
-    setHTML(container, '');
+    withPreservedFocus(container, () => setHTML(container, ''));
     return;
   }
   container.hidden = false;
-  setHTML(container, chips.map(c =>
-    `<button type="button" class="filter-chip" data-clear="${c.clear}" aria-label="Remove ${esc(c.label)} filter">${esc(c.label)}<span class="filter-chip-x" aria-hidden="true">&times;</span></button>`
-  ).join(''));
+  // A label can be corrected by a later `/api/config` (the status word, a score
+  // band's name); the chip's clear target is its stable identity, so the
+  // rebuilt button regains focus instead of dropping the user to <body>.
+  withPreservedFocus(container, () => setHTML(container, chips.map(c =>
+    `<button type="button" class="filter-chip" data-clear="${c.clear}" data-focus-key="chip:${c.clear}" aria-label="Remove ${esc(c.label)} filter">${esc(c.label)}<span class="filter-chip-x" aria-hidden="true">&times;</span></button>`
+  ).join('')));
 }
 
 // ── Per-dimension option counts (memoized) ────────────────────────────────

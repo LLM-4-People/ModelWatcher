@@ -10,11 +10,16 @@ contracts, so a suffix cannot be forgotten in one module and remembered in
 another.
 
 The checks themselves are pure (text/document in, messages out) so a fixture
-can prove a new spelling is rejected without adding a file to the tree.
+can prove a new spelling is rejected without adding a file to the tree. The
+required-CI-invocation contract (the approved command, its environment, and the
+step that carries it) lives in ``_workflow_invocations.py``; this module owns
+the workflow paths, shell pipes, action pins, permissions, release ownership,
+and documented commands.
 """
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import yaml
@@ -154,6 +159,102 @@ def uses_errors(text: str) -> list[str]:
     return errors
 
 
+def local_action_targets(text: str) -> list[str]:
+    """Every local action a composed YAML document invokes, in order.
+
+    GitHub resolves a local action from any repository-relative directory, not
+    only ``.github/actions``. A job-level reusable-workflow call
+    (``./.github/workflows/x.yml``) also starts with ``./`` but is a workflow,
+    not an action, so a target ending in a workflow suffix is skipped here.
+    """
+    try:
+        root = yaml.compose(text)
+    except yaml.YAMLError:
+        return []
+    targets: list[str] = []
+    for _key, value_node in _uses_pairs(root):
+        if not isinstance(value_node, yaml.ScalarNode):
+            continue
+        value = value_node.value
+        if not value.startswith(LOCAL_ACTION):
+            continue
+        if value.lower().endswith(WORKFLOW_SUFFIXES):
+            continue
+        targets.append(value)
+    return targets
+
+
+def _resolve_local_action(root: Path, target: str) -> Path:
+    """The action definition a ``uses: ./...`` target names.
+
+    GitHub resolves local actions relative to the repository root. A target
+    that leaves the root (``..`` or a symlink pointing outside) is rejected:
+    the pin gate cannot inspect a file the repository does not ship, and a
+    reference to a directory with no action file would fail only at run time.
+    """
+    candidate = (root / target[len("./"):]).resolve()
+    if candidate != root and root not in candidate.parents:
+        raise ValueError(f"{target} escapes the repository root")
+    if candidate.is_file():
+        if candidate.name not in ACTION_NAMES:
+            raise ValueError(
+                f"{target} points at {candidate.name}, not an action definition"
+            )
+        return candidate
+    for name in ACTION_NAMES:
+        action_file = candidate / name
+        if action_file.is_file():
+            resolved = action_file.resolve()
+            if resolved != root and root not in resolved.parents:
+                raise ValueError(
+                    f"{target} resolves outside the repository root through {name}")
+            return action_file
+    raise ValueError(
+        f"{target} has no action.yml/action.yaml (dead local action reference)"
+    )
+
+
+def local_action_paths(
+    root: Path, documents: Iterable[tuple[str, str]]
+) -> tuple[list[Path], list[str]]:
+    """Action definitions reachable from local ``uses`` references, plus errors.
+
+    The pin gate used to enumerate only ``.github/actions``. A workflow that
+    invoked ``./tools/evil`` skipped both checks: the reference looked local, so
+    the SHA scan ignored it, and the action file was outside the conventional
+    directory, so the directory scan never opened it. This walks the reference
+    graph instead: resolve every local ``uses`` against the repository root,
+    read its action file, and recurse into the nested ``uses`` it declares
+    (composite ``runs.steps`` included). A visited set makes a cycle terminate.
+    """
+    root = Path(root).resolve()
+    files: list[Path] = []
+    errors: list[str] = []
+    queue: list[tuple[str, str]] = [
+        (target, owner)
+        for owner, text in documents
+        for target in local_action_targets(text)
+    ]
+    seen: set[Path] = set()
+    while queue:
+        target, owner = queue.pop()
+        try:
+            action_file = _resolve_local_action(root, target)
+        except ValueError as exc:
+            errors.append(f"{owner}: {exc}")
+            continue
+        if action_file in seen:
+            continue
+        seen.add(action_file)
+        files.append(action_file)
+        label = action_file.relative_to(root).as_posix()
+        queue.extend(
+            (nested, label)
+            for nested in local_action_targets(action_file.read_text(encoding="utf-8"))
+        )
+    return files, errors
+
+
 def remote_reusable_error(target: str, allowlist: frozenset[str]) -> str | None:
     """A remote reusable workflow must be SHA-pinned *and* explicitly allowed.
 
@@ -280,7 +381,7 @@ _RELEASE_API_WRITE = re.compile(
 )
 
 
-def _one_line(text: str) -> str:
+def join_continuations(text: str) -> str:
     """Join backslash continuations so one command is one searchable line."""
     return re.sub(r"\\\s*\n\s*", " ", text)
 
@@ -293,7 +394,7 @@ def creates_release(step: dict) -> bool:
     form that implies POST) created a version with no CI verification. Read
     endpoints (``/releases/latest``, tags, assets) are not creations.
     """
-    run = _one_line(str(step.get("run", "")))
+    run = join_continuations(str(step.get("run", "")))
     if "gh release create" in run:
         return True
     if any(marker in str(step.get("uses", "")) for marker in RELEASE_CREATE_MARKERS):
@@ -374,62 +475,4 @@ def undocumented_gate_commands(workflows: dict[str, str], docs: str) -> list[str
         for command in GATE_COMMANDS:
             if command in normalize_docs(text) and command not in haystack:
                 missing.append(f"{name}: {command}")
-    return missing
-
-
-# --- required CI steps -------------------------------------------------------
-
-# The `python` job owns these gates. Each is otherwise deletable with the whole
-# suite green: pytest never executes the workflow file. The import graph and
-# compileall are covered elsewhere (test_contract_gates runs the importer, and
-# an import-time syntax error fails every backend-importing test), but ruff is
-# the unique unpinned gate, so the lint and byte-compile commands are required
-# here explicitly.
-REQUIRED_CI_JOB = "python"
-REQUIRED_CI_COMMANDS: tuple[str, ...] = (
-    "python -m ruff check backend scripts",
-    "python -m compileall -q backend",
-)
-
-
-def _job_steps(document: dict, job_name: str) -> list[dict]:
-    jobs = document.get("jobs") if isinstance(document, dict) else None
-    job = jobs.get(job_name) if isinstance(jobs, dict) else None
-    steps = job.get("steps") if isinstance(job, dict) else None
-    return [step for step in steps if isinstance(step, dict)] if isinstance(steps, list) else []
-
-
-def _normalized_run(step: dict) -> str:
-    """One run body as one space-separated line, with comments dropped.
-
-    A backslash continuation or a wrapped shell block still spells the same
-    command; normalizing whitespace keeps the required-command match about the
-    command, not about how the YAML laid it out. A commented-out command is not
-    an invoked gate, so comment-only lines are removed first.
-    """
-    run = step.get("run")
-    if not isinstance(run, str):
-        return ""
-    body = "\n".join(
-        line for line in _one_line(run).split("\n") if not line.lstrip().startswith("#")
-    )
-    return " ".join(body.split())
-
-
-def missing_required_ci_steps(
-    document: dict,
-    required: tuple[str, ...] = REQUIRED_CI_COMMANDS,
-    job: str = REQUIRED_CI_JOB,
-) -> list[str]:
-    """Required gate commands absent from the CI job's steps.
-
-    Deleting a required step leaves every test green today, because the workflow
-    is not run by the suite. This turns each required command into a contract.
-    """
-    runs = [run for run in map(_normalized_run, _job_steps(document, job)) if run]
-    missing = []
-    for command in required:
-        needle = " ".join(command.split())
-        if not any(needle in run for run in runs):
-            missing.append(f"ci.yml:{job}: missing required gate step `{command}`")
     return missing

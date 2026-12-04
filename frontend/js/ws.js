@@ -4,6 +4,7 @@
 // messages to the appropriate state mutations and UI scheduling.
 import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries, noteServerEvent } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral, setWSStatusText } from './utils.js';
+import { STATUS_DOT } from './format.js';
 import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail, requestedMetricsScope, setBackendUIHook } from './api.js';
 import { refreshModelList, renderSchedule, buildProviderSections, modelKeys, mergeModelInfo } from './dom.js';
 import { renderHelpLegends } from './help.js';
@@ -151,7 +152,22 @@ function _scheduleRegistrySync() {
 export function updateWSStatus(s) {
   const el = document.getElementById('ws-status');
   if (!el) return;
-  const c = { connected: 'bg-success-400', disconnected: 'bg-danger-400', error: 'bg-danger-400', connecting: 'ws-dot-connecting', restarting: 'bg-warn-400 ws-dot-pulse', down: 'bg-danger-400' };
+  // Paint through format.js's STATUS_DOT map (the one owner of the status
+  // token classes) so the dot follows the theme like every model status dot;
+  // the fixed success/warn/danger palette classes were 1.67/1.60/2.64:1
+  // against the light float bar. A disconnected socket is a hollow ring as
+  // well as a colour, so the state is not hue-only at rest; the word still
+  // comes from setWSStatusText (the one owner), never from a second
+  // status-word map here. `ws-dot-connecting` is the socket-only marker: the
+  // socket's transient state has no model-status token.
+  const c = {
+    connected: STATUS_DOT.online,
+    disconnected: `${STATUS_DOT.error} ws-dot-hollow`,
+    error: `${STATUS_DOT.error} ws-dot-hollow`,
+    connecting: 'ws-dot-connecting',
+    restarting: `${STATUS_DOT.degraded} ws-dot-pulse`,
+    down: `${STATUS_DOT.error} ws-dot-hollow`,
+  };
   el.className = `ml-2 inline-block w-2.5 h-2.5 rounded-full ${c[s] || c.connecting}`;
   el.setAttribute('data-tip', 'ws_' + s);
   // The dot is a live region: the status word goes into its text node (and the
@@ -259,6 +275,13 @@ function handleWS(msg) {
       if (!projection) {
         adjustCount(msg.model, prevStatus, nextStatus, prevTesting, state.metrics[msg.model].testing_type === 'benchmark');
       }
+      // A retry moves the model's status and the fleet/provider counts, so the
+      // card must repaint with them: without this the toast and the fleet could
+      // say Degraded while the card still painted Online until the next attempt
+      // (or another model's flush). `last_test` stays the last real benchmark
+      // (the branch never writes it); the modal record only prepends the retry
+      // row to an open history.
+      scheduleUI({ models: [msg.model], summary: true, providers: true, modal });
     } else {
       if (nextStatus !== prevStatus) logInfo(logTag('Model', '←', 'Status', msg.model, `${prevStatus} → ${nextStatus}`));
       const nowOk = isOK(msg.record);
@@ -442,7 +465,7 @@ function handleWS(msg) {
     api('/api/config').then(cfg => {
       if (!cfg) return;
       cacheSet('config', cfg, 3600);
-      applyConfig(cfg);
+      applyConfig(cfg, { confirmed: true });
       if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
       renderSchedule();
     }).catch(e => logError(logTag('API', '←', 'Error', 'Config'), e));

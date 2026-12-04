@@ -587,7 +587,7 @@ def reload_config(log_changes: bool = False, *,
     # collection-cache invalidation. It is synchronous and in-memory only - the
     # durable cache write belongs to the async post-apply path, which can flush
     # the write batcher and await the db-owned executor first.
-    trends_map, reliability_map = _refresh_cached_analysis(
+    trends_map, reliability_map, history_refill = _refresh_cached_analysis(
         old_score_config, old_recent_history_seconds, old_history_cap
     )
 
@@ -616,12 +616,32 @@ def reload_config(log_changes: bool = False, *,
             log.info("Config reloaded: no runtime changes")
 
     current_provider_names = {e.get("name") for e in models_cfg.get("providers", [])}
-    return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys, "trends": trends_map, "reliability": reliability_map}
+    return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys, "trends": trends_map, "reliability": reliability_map, "history_refill": history_refill}
+
+
+def _analysis_maps() -> tuple[dict[str, str], dict[str, float]]:
+    """Serialize every cached entry's current analysis into the durable maps.
+
+    The one per-entry collection shared by the synchronous refresh and the
+    asynchronous refill, so the two reload phases cannot disagree about what a
+    trend or reliability value is.
+    """
+    from backend.db import _serialize_trends
+
+    trends_map: dict[str, str] = {}
+    reliability_map: dict[str, float] = {}
+    for model_key, entry in list(model_cache.items()):
+        serialized = _serialize_trends(entry.get("trends"))
+        if serialized is not None:
+            trends_map[model_key] = serialized
+        if entry.get("reliability_score") is not None:
+            reliability_map[model_key] = entry["reliability_score"]
+    return trends_map, reliability_map
 
 
 def _refresh_cached_analysis(
     old_score_config: tuple, old_recent_history_seconds, old_history_cap
-) -> tuple[dict[str, str], dict[str, float]]:
+) -> tuple[dict[str, str], dict[str, float], bool]:
     """Refresh cached scores after a score-config or retention-window change.
 
     ``reload_config()`` calls this once, after the new document is applied.
@@ -631,6 +651,11 @@ def _refresh_cached_analysis(
     caller can persist them asynchronously. A reload that changes neither
     input touches no memo, and an invalid document never reaches here because
     validation runs before any mutation.
+
+    The third result says whether the in-memory window must be refilled after
+    the durable flush: only a *raise* of ``recent_history`` or of the computed
+    cap can have left chunk-only rows out, while a shrink is complete after the
+    trim above. ``_persist_reload_analysis`` owns that refill.
 
     It must stay synchronous and store-free: ``config_watcher`` calls
     ``reload_config()`` on the event-loop thread, and a durable write here
@@ -656,15 +681,22 @@ def _refresh_cached_analysis(
     cap = st.history_cap(c.recent_history_seconds, c.health_interval,
                          c.benchmark_interval, c.health_enabled)
     history_cap_changed = cap != old_history_cap
-    trends_map: dict[str, str] = {}
-    reliability_map: dict[str, float] = {}
+    # A first load has no old value; only a real raise of a running window can
+    # leave the live list shorter than the durable projection.
+    history_refill = bool(
+        (history_window_changed
+         and old_recent_history_seconds is not None
+         and c.recent_history_seconds > old_recent_history_seconds)
+        or (history_cap_changed
+            and old_history_cap is not None
+            and cap > old_history_cap)
+    )
     if not (score_config_changed or history_window_changed or history_cap_changed) or not model_cache:
-        return trends_map, reliability_map
-    from backend.db import _serialize_trends
+        return {}, {}, False
     from backend.stats import refresh_entry_analysis
 
     cutoff = now - c.recent_history_seconds
-    for model_key, entry in list(model_cache.items()):
+    for entry in list(model_cache.values()):
         if history_window_changed or history_cap_changed:
             rh = entry.get("recent_history")
             if rh:
@@ -676,13 +708,9 @@ def _refresh_cached_analysis(
                           if (r.get("ts_epoch") or r.get("_ts_epoch") or 0) >= cutoff]
                 entry["recent_history"] = rh
         refresh_entry_analysis(entry)
-        serialized = _serialize_trends(entry.get("trends"))
-        if serialized is not None:
-            trends_map[model_key] = serialized
-        if entry.get("reliability_score") is not None:
-            reliability_map[model_key] = entry["reliability_score"]
     st.invalidate_metrics_cache()
-    return trends_map, reliability_map
+    trends_map, reliability_map = _analysis_maps()
+    return trends_map, reliability_map, history_refill
 
 
 def _persist_trends_captured(trends_map: dict[str, str], reliability_map: dict[str, float]) -> Exception | None:
@@ -703,7 +731,48 @@ def _persist_trends_captured(trends_map: dict[str, str], reliability_map: dict[s
     return None
 
 
-async def _persist_reload_analysis(trends_map: dict[str, str], reliability_map: dict[str, float]) -> None:
+async def _refill_cached_history() -> tuple[dict[str, str], dict[str, float]] | None:
+    """Reload every cache entry's recent-history window after a raise.
+
+    A raised ``metrics.recent_history`` (or a raised computed cap) cannot be
+    satisfied by trimming: periods folded under the old raw window sit only in
+    ``cold_chunks``. The startup loader is the one projection owner and is
+    tolerant to a damaged chunk, so re-read it on the loop's default executor
+    after the batcher flush, merge each model through
+    ``db.merge_recent_history`` (dedupe, sort, cap, trim), and recompute the
+    answers that read the cached window.
+
+    Returns the recomputed durable maps, or ``None`` when the read failed. The
+    caller keeps and persists the synchronous maps then: this is a contained
+    cache failure (the next reload/startup repairs the list), not a failed
+    reload. A programming error in the merge/analysis loop propagates.
+    """
+    import backend.db as db
+    from backend.stats import refresh_entry_analysis
+
+    affected = len(model_cache)
+    try:
+        snapshot = await asyncio.to_thread(db.load_all_recent_history)
+    except (sqlite3.Error, OSError) as e:
+        log_error(
+            f"Recent-history refill after config reload failed for {affected} "
+            f"model(s) - the in-memory window stays trimmed and the next "
+            f"reload or startup repairs it: {single_line(str(e))}",
+            False,
+        )
+        return None
+    for model_key, entry in list(model_cache.items()):
+        db.merge_recent_history(entry, snapshot.get(model_key, []))
+        entry["uptime_pct"] = db.calc_uptime_pct(model_key)
+        refresh_entry_analysis(entry)
+    st.invalidate_metrics_cache()
+    return _analysis_maps()
+
+
+async def _persist_reload_analysis(
+    trends_map: dict[str, str], reliability_map: dict[str, float], *,
+    refill: bool = False,
+) -> None:
     """Persist the analysis a reload refreshed, after draining the batcher.
 
     A buffered pre-reload result snapshot carries the *old* trend map and an
@@ -713,12 +782,19 @@ async def _persist_reload_analysis(trends_map: dict[str, str], reliability_map: 
     old snapshot commits, the reload's analysis is written last, and any later
     result write recomputes the analysis from the new config anyway.
 
+    ``refill`` adds the post-flush window reload (see
+    ``_refill_cached_history``); the recomputed maps replace the synchronous
+    ones and only those final maps are persisted. It defaults off so a direct
+    caller keeps the persist-only contract.
+
     A failed flush means that ordering cannot be established, so the durable
-    write is skipped: the in-memory trends are already live and the next
-    result write (or startup) persists them. Only the durable store's failure
-    classes are contained; a programming error propagates.
+    write is skipped and so is the refill: the in-memory trends are already
+    live and the next result write (or startup) persists them. A failed refill
+    read is contained in ``_refill_cached_history`` and the synchronous maps
+    are persisted. Only the durable store's failure classes are contained; a
+    programming error propagates.
     """
-    if not (trends_map or reliability_map):
+    if not (trends_map or reliability_map) and not refill:
         return
     import backend.db as db
 
@@ -729,10 +805,18 @@ async def _persist_reload_analysis(trends_map: dict[str, str], reliability_map: 
             f"Trend cache persistence (persist_trends) skipped for {affected} "
             f"model(s) - the write batcher could not flush its pre-reload "
             f"snapshot; the in-memory trends stay live and are retried at the "
-            f"next result write or startup",
+            f"next result write or startup"
+            + ("; the history refill is skipped too" if refill else ""),
             False,
         )
         return
+    if refill:
+        recomputed = await _refill_cached_history()
+        if recomputed is not None:
+            trends_map, reliability_map = recomputed
+            affected = len(set(trends_map) | set(reliability_map))
+        if not (trends_map or reliability_map):
+            return
     error, cancelled = await db.run_write(
         _persist_trends_captured, trends_map, reliability_map
     )
@@ -1209,7 +1293,8 @@ async def apply_db_changes(result: dict) -> bool:
     # persist them here, where a flush and the db-owned executor are available.
     # The flush is the ordering barrier against a pre-reload buffered snapshot.
     await _persist_reload_analysis(
-        result.get("trends") or {}, result.get("reliability") or {}
+        result.get("trends") or {}, result.get("reliability") or {},
+        refill=bool(result.get("history_refill")),
     )
 
     if added:

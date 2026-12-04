@@ -277,7 +277,21 @@ console.log('liveness reachability ok');
 """)
 
 
+# ws.js paints the socket dot from format.js's STATUS_DOT map; these harnesses
+# copy the real module, so they provide that one export instead of the whole
+# formatter. Keys mirror the production map; values are the pinned token classes.
+_STATUS_DOT_STUB = """
+export const STATUS_DOT = {
+  online: 'bg-status-online',
+  degraded: 'bg-status-degraded',
+  error: 'bg-status-error',
+  testing: 'bg-status-testing',
+  unknown: 'bg-text-faint',
+};
+"""
+
 _WS_STUBS = {
+    "format.mjs": _STATUS_DOT_STUB,
     "state.mjs": """
 export const state = {
   ws: null, _wsConnected: false, _wsRestarting: false, _lastWsMsg: 0,
@@ -345,7 +359,7 @@ def test_foreground_reachability_check_keeps_the_socket_on_a_ready_but_unready_s
     for name, body in _WS_STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
     src = _read("ws.js")
-    for target in ("state", "utils", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+    for target in ("state", "utils", "format", "api", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
         src = src.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "ws.mjs").write_text(src, encoding="utf-8")
 
@@ -407,6 +421,7 @@ console.log('foreground liveness ok');
 # ws.js paints it; api.js must never import ws.js.
 
 _API_WS_STUBS = {
+    "format.mjs": _STATUS_DOT_STUB,
     "state.mjs": """
 export const state = {
   ws: null, _wsConnected: false, _wsRestarting: false, _lastWsMsg: 0,
@@ -458,7 +473,7 @@ def _write_api_ws_harness(tmp_path):
     (tmp_path / "api.mjs").write_text(api, encoding="utf-8")
     ws = _read("ws.js")
     ws = ws.replace("'./api.js'", "'./api.mjs'")
-    for target in ("state", "utils", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
+    for target in ("state", "utils", "format", "dom", "help", "notifications", "prefs", "frame", "chart", "filter", "cache"):
         ws = ws.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     (tmp_path / "ws.mjs").write_text(ws, encoding="utf-8")
 
@@ -522,14 +537,15 @@ W.connectWS();
 sockets[0].onopen({});
 assert.equal(dot.getAttribute('data-tip'), 'ws_connected', 'the live dot did not start connected');
 assert.equal(dotText.textContent, 'Connected');
-assert.match(dot.className, /bg-success-400/);
+assert.match(dot.className, /bg-status-online/, 'the live dot does not paint the online token');
 
 // An API-only outage: the socket is alive, the data path failed three times.
 A.trackFail(); A.trackFail(); A.trackFail();
 assert.equal(S.state._backendDown, true);
 assert.equal(dot.getAttribute('data-tip'), 'ws_down', 'the outage did not paint the down dot');
 assert.equal(dotText.textContent, 'Offline');
-assert.match(dot.className, /bg-danger-400/);
+assert.match(dot.className, /bg-status-error/, 'the outage dot does not paint the error token');
+assert.match(dot.className, /ws-dot-hollow/, 'the outage dot lost its non-colour ring');
 
 // Recovery: ws.js re-renders the live socket from the socket fact, not the API
 // flag. Pre-fix no restoring branch existed and the dot stayed Offline.
@@ -538,7 +554,8 @@ assert.equal(S.state._backendDown, false);
 assert.equal(dot.getAttribute('data-tip'), 'ws_connected',
   'the recovered dot still says the server is down: ' + dot.getAttribute('data-tip'));
 assert.equal(dotText.textContent, 'Connected', 'the live region kept the outage word');
-assert.match(dot.className, /bg-success-400/, 'the recovered dot kept the danger colour');
+assert.match(dot.className, /bg-status-online/, 'the recovered dot kept the danger colour');
+assert.doesNotMatch(dot.className, /ws-dot-hollow/, 'the recovered dot kept the outage ring');
 
 // No socket: the same API recovery renders the reconnect state, never a lie.
 sockets[0].onclose({ code: 1006 });

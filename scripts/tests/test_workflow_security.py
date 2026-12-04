@@ -22,6 +22,7 @@ from _workflow_contracts import (
     action_paths,
     compose_paths,
     creates_release,
+    local_action_paths,
     normalize_permissions,
     pipe_offenders,
     remote_reusable_job_errors,
@@ -356,6 +357,168 @@ def test_local_composite_action_is_scanned_for_unpinned_steps(tmp_path):
     assert action_paths(tmp_path) == [action]
     errors = uses_errors(action.read_text(encoding="utf-8"))
     assert errors and "40-hex" in errors[0], errors
+
+
+def _local_action_workflow(tmp_path: Path, target: str = "./tools/evil") -> Path:
+    return _write_workflow(
+        tmp_path,
+        "name: Local\n"
+        "on: push\n"
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        f"      - uses: {target}\n",
+        name="ci.yml",
+    )
+
+
+def _local_action(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_a_local_action_outside_the_conventional_directory_is_scanned(tmp_path):
+    """GitHub resolves `./tools/...`; the gate only looked in .github/actions."""
+    workflow = _local_action_workflow(tmp_path)
+    evil = _local_action(
+        tmp_path / "tools" / "evil" / "action.yml",
+        "name: evil\n"
+        "runs:\n"
+        "  using: composite\n"
+        "  steps:\n"
+        "    - uses: actions/checkout@v7\n"
+        "    - uses: someone/remote-action@main\n"
+        "    - uses: docker://alpine:3.20\n"
+        "    - uses: ./tools/inner\n",
+    )
+    inner = _local_action(
+        tmp_path / "tools" / "inner" / "action.yaml",
+        "name: inner\nruns:\n  using: composite\n  steps:\n"
+        "    - uses: actions/setup-python@v5\n",
+    )
+
+    files, errors = local_action_paths(
+        tmp_path, [(workflow.name, workflow.read_text(encoding="utf-8"))]
+    )
+
+    assert errors == []
+    assert sorted(files) == [evil, inner]
+    offenders = [
+        error for path in files for error in uses_errors(path.read_text(encoding="utf-8"))
+    ]
+    assert len(offenders) == 4, offenders
+    assert all("40-hex" in error for error in offenders), offenders
+
+
+def test_a_fully_pinned_nested_local_action_cycle_passes(tmp_path):
+    """A pinned nested action passes, and a cycle terminates instead of looping."""
+    workflow = _local_action_workflow(tmp_path, "./tools/outer")
+    sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    outer = _local_action(
+        tmp_path / "tools" / "outer" / "action.yml",
+        "name: outer\nruns:\n  using: composite\n  steps:\n"
+        "    - uses: ./tools/inner\n",
+    )
+    inner = _local_action(
+        tmp_path / "tools" / "inner" / "action.yml",
+        "name: inner\nruns:\n  using: composite\n  steps:\n"
+        f"    - uses: actions/checkout@{sha} # v7.0.1\n"
+        "    - uses: ./tools/outer\n",
+    )
+
+    files, errors = local_action_paths(
+        tmp_path, [(workflow.name, workflow.read_text(encoding="utf-8"))]
+    )
+
+    assert errors == []
+    assert sorted(files) == [inner, outer]
+    assert all(uses_errors(path.read_text(encoding="utf-8")) == [] for path in files)
+
+
+def test_a_nested_action_pin_still_needs_the_version_comment(tmp_path):
+    """A 40-hex SHA inside a referenced local action is not enough on its own."""
+    workflow = _local_action_workflow(tmp_path, "./tools/outer")
+    sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    outer = _local_action(
+        tmp_path / "tools" / "outer" / "action.yml",
+        "name: outer\nruns:\n  using: composite\n  steps:\n"
+        "    - uses: ./tools/inner\n",
+    )
+    inner = _local_action(
+        tmp_path / "tools" / "inner" / "action.yml",
+        "name: inner\nruns:\n  using: composite\n  steps:\n"
+        f"    - uses: actions/checkout@{sha}\n",
+    )
+
+    files, errors = local_action_paths(
+        tmp_path, [(workflow.name, workflow.read_text(encoding="utf-8"))]
+    )
+
+    assert errors == []
+    assert sorted(files) == [inner, outer]
+    pin_errors = [
+        error for path in files for error in uses_errors(path.read_text(encoding="utf-8"))
+    ]
+    assert pin_errors == [
+        f"line 5: actions/checkout@{sha} has no '# vX.Y.Z' comment on its line"
+    ], pin_errors
+
+
+def test_a_dead_local_action_reference_is_reported(tmp_path):
+    """`uses: ./tools/missing` passes actionlint and fails only at GitHub run time."""
+    workflow = _local_action_workflow(tmp_path, "./tools/missing")
+
+    files, errors = local_action_paths(
+        tmp_path, [(workflow.name, workflow.read_text(encoding="utf-8"))]
+    )
+
+    assert files == []
+    assert len(errors) == 1, errors
+    assert "tools/missing" in errors[0]
+    assert "action.yml/action.yaml" in errors[0]
+
+
+def test_a_local_action_reference_cannot_escape_the_repository(tmp_path):
+    repo = tmp_path / "repo"
+    workflow = _local_action_workflow(repo, "./../outside")
+    _local_action(repo.parent / "outside" / "action.yml", "name: outside\n")
+
+    files, errors = local_action_paths(
+        repo, [(workflow.name, workflow.read_text(encoding="utf-8"))]
+    )
+
+    assert files == []
+    assert len(errors) == 1, errors
+    assert "escapes the repository root" in errors[0]
+
+
+@pytest.mark.parametrize("name", ["action.yml", "action.yaml"])
+def test_a_symlinked_local_action_file_cannot_escape_the_repository(tmp_path, name):
+    """The action file itself can be a symlink, not only its directory.
+
+    ``_resolve_local_action`` resolves the target directory, so a symlinked
+    directory is already refused; the file it reads must be checked too.
+    """
+    repo = tmp_path / "repo"
+    workflow = _local_action_workflow(repo)
+    outside = _local_action(
+        tmp_path / "outside" / "action.yml",
+        "name: outside\nruns:\n  using: composite\n  steps:\n"
+        "    - uses: someone/remote-action@main\n",
+    )
+    linked = repo / "tools" / "evil" / name
+    linked.parent.mkdir(parents=True)
+    linked.symlink_to(outside)
+
+    files, errors = local_action_paths(
+        repo, [(workflow.name, workflow.read_text(encoding="utf-8"))]
+    )
+
+    assert files == []
+    assert len(errors) == 1, errors
+    assert "outside the repository root" in errors[0], errors[0]
 
 
 def test_release_detection_recognizes_rest_spellings_and_ignores_reads():

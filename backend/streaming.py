@@ -1233,23 +1233,58 @@ def _infer_reasoning_tokens(
     usage_info: dict | None,
     answer_token_estimate: int,
     reasoning_token_estimate: int,
+    reasoning_token_count_observed: int,
 ) -> int | None:
+    """Resolve the published reasoning-token count, provider usage first.
+
+    The two provider spellings are consulted in precedence order (the usage
+    details count, then the top-level count), each normalized before use. A
+    ``0`` is treated as absent when the stream delivered reasoning deltas: some
+    OpenAI-compatible gateways materialize the details object with a ``0``
+    default, so a positive sibling spelling from the same response is a better
+    measurement than a text estimate. When every candidate is absent, unusable,
+    or discarded, the local estimate decides (``None`` when that estimate is
+    also 0, so ``_reasoning_count_text`` names the deltas as chunks instead of
+    printing "0 reasoning tokens"). A genuine ``0`` (no reasoning deltas) is a
+    real measurement and wins at its precedence position.
+    """
     reasoning_tokens: int | None = None
+    zero_discarded = False
     if isinstance(usage_info, dict) and not is_anthropic:
         details = usage_info.get("completion_tokens_details") or {}
-        reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
-        if reasoning_tokens is None:
-            reasoning_tokens = usage_info.get("reasoning_tokens")
-        # Property of the provider payload, not of this system: a bool, string,
-        # list, NaN, or a JSON integer beyond int64 is not a token count.
-        if reasoning_tokens is not None:
-            normalized = _finite_number(reasoning_tokens, integer=True)
+        candidates = (
+            details.get("reasoning_tokens") if isinstance(details, dict) else None,
+            usage_info.get("reasoning_tokens"),
+        )
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            # Property of the provider payload, not of this system: a bool,
+            # string, list, NaN, or a JSON integer beyond int64 is not a token
+            # count. An unusable spelling is skipped, never shadowing a sibling.
+            normalized = _finite_number(candidate, integer=True)
             if normalized is None:
                 log.warning(
                     "%s: ignoring unusable reasoning_tokens (%s)",
-                    model_label, type(reasoning_tokens).__name__,
+                    model_label, type(candidate).__name__,
                 )
+                continue
+            if normalized == 0 and reasoning_token_count_observed > 0:
+                # The one provider value that can contradict the stream: a zero
+                # beside reasoning deltas is a reporting gap, not a count. Treat
+                # it as absent and keep consulting the sibling spelling.
+                zero_discarded = True
+                continue
             reasoning_tokens = normalized
+            break
+
+    if zero_discarded:
+        # At most one override line per result, and the delta wording stays
+        # with _reasoning_count_text(), the one renderer of a delta count.
+        log.info(
+            "%s: ignoring provider reasoning_tokens=0 - %s arrived",
+            model_label, _reasoning_count_text(None, reasoning_token_count_observed),
+        )
 
     if is_anthropic and reasoning_tokens is None and isinstance(usage_info, dict) and answer_token_estimate > 0:
         output_tokens_total = _finite_number(usage_info.get("output_tokens"), integer=True)
@@ -1460,7 +1495,7 @@ def compute_stream_metrics(
 
     reasoning_tokens = _infer_reasoning_tokens(
         model_label, is_anthropic, usage_info,
-        tc.answer_token_estimate, tc.reasoning_token_estimate,
+        tc.answer_token_estimate, tc.reasoning_token_estimate, reasoning_token_count_observed,
     )
 
     no_answer = _check_no_answer(

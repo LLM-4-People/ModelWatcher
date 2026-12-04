@@ -12,6 +12,15 @@ to stay false while the raw observation is still recorded on the metrics entry.
 from _frontend_harness import _read, _run_plain_node
 
 _STUBS = {
+    "format.mjs": """
+export const STATUS_DOT = {
+  online: 'bg-status-online',
+  degraded: 'bg-status-degraded',
+  error: 'bg-status-error',
+  testing: 'bg-status-testing',
+  unknown: 'bg-text-faint',
+};
+""",
     "state.mjs": """
 export const state = {
   ws: null, _wsConnected: false, _lastWsMsg: 0, _backendDown: false,
@@ -95,7 +104,7 @@ def _write_ws_harness(tmp_path) -> None:
         (stubs / name).write_text(body, encoding="utf-8")
     source = _read("ws.js")
     for target in (
-        "state", "utils", "api", "dom", "help", "notifications", "prefs",
+        "state", "utils", "format", "api", "dom", "help", "notifications", "prefs",
         "frame", "chart", "filter", "cache",
     ):
         source = source.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")

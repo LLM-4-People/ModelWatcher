@@ -724,15 +724,17 @@ MAX_HISTORY_LIMIT = 5000
 # than an app.yaml key: a third mandatory key would repeat the v1.2.x rollback
 # hazard, and the value is not operator-calibratable.
 MAX_WINDOW_ROWS = 250_000
-# Whole-window reads are page-less: one modal chart (or a history sort outside
-# the timeline cursor order) may aggregate the full MAX_WINDOW_ROWS budget, so
-# the row ceiling alone does not bound memory. At the measured cost of one Max
-# chart (~71 MB, mostly the decoded-chunk cache plus the per-request temp-table
-# build), two concurrent reads stay inside the 512 MB container; ten reached
-# ~505 MB RSS. These are fixed safety constants, not app.yaml keys: a rollback
-# to an image without a new mandatory key must still boot. The row ceiling is
-# MAX_WINDOW_ROWS above; the gate admits at most WINDOW_READ_CONCURRENCY wide
-# reads and a waiter answers WINDOW_READ_BUSY_ERROR after WINDOW_READ_WAIT_SECONDS.
+# Whole-window reads are page-less: a chart of either detail whose window
+# `recent_history` does not cover, the SQL-only health view, or a history sort
+# outside the timeline cursor order may aggregate the full MAX_WINDOW_ROWS
+# budget, so the row ceiling alone does not bound memory. At the measured cost
+# of one Max chart (~71 MB, mostly the decoded-chunk cache plus the per-request
+# temp-table build), two concurrent reads stay inside the 512 MB container; ten
+# reached ~505 MB RSS. These are fixed safety constants, not app.yaml keys: a
+# rollback to an image without a new mandatory key must still boot. The row
+# ceiling is MAX_WINDOW_ROWS above; the gate admits at most
+# WINDOW_READ_CONCURRENCY wide reads and a waiter answers
+# WINDOW_READ_BUSY_ERROR after WINDOW_READ_WAIT_SECONDS.
 WINDOW_READ_CONCURRENCY = 2
 WINDOW_READ_WAIT_SECONDS = 10.0
 WINDOW_READ_BUSY_ERROR = "Too many whole-window reads in progress; retry shortly"
@@ -844,9 +846,10 @@ def utc_now_iso(now: datetime | None = None) -> str:
     """Current UTC time as an ISO format string (or ``now`` when supplied).
 
     The one owner of the persisted ``test_results.timestamp`` spelling: the
-    writer stores ``utc_now_iso()`` and the cold store reconstructs a folded
-    row's text through the same formatter, so a chunk round-trips byte for
-    byte instead of re-implementing ``isoformat`` at the second call site.
+    writer stores ``utc_now_iso()`` and the legacy version-1 cold decoder spells
+    a reconstructed row's text through the same formatter, so a v1 chunk
+    round-trips byte for byte instead of re-implementing ``isoformat`` at the
+    second call site. Version 2 stores the text literally and does not call it.
     """
     return (now or datetime.now(UTC)).isoformat()
 

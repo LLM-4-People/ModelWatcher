@@ -239,8 +239,8 @@ def _set_or_add_column(document, column, values):
         row.append(value)
 
 
-def _drop_timestamp_delta(document):
-    index = document["cols"].index("_t")
+def _drop_timestamp(document):
+    index = document["cols"].index("timestamp")
     document["cols"].pop(index)
     for row in document["rows"]:
         row.pop(index)
@@ -263,7 +263,7 @@ SHAPE_CASES = {
     "string_row_id": lambda doc: _set_row(doc, "id", "1"),
     "container_value": lambda doc: _set_row(doc, "tps", [1.0]),
     "non_finite_ts": lambda doc: _set_row(doc, "ts_epoch", float("inf")),
-    "missing_timestamp_delta": _drop_timestamp_delta,
+    "missing_timestamp": _drop_timestamp,
 }
 
 
@@ -285,6 +285,78 @@ def test_shape_invalid_payload_quarantines_on_a_tolerant_path(folded, case):
         "a digest-valid but shape-invalid chunk used to make run_write return "
         "False, which the startup turns into a FATAL boot refusal")
     assert cold_db.cold_corrupt_chunks(), "the damaged chunk must be reported"
+
+
+def _corrupt_payload(key: str = KEY) -> dict:
+    """Replace one folded chunk's bytes so every decode raises."""
+    chunk = _chunk(key)
+    with db._write_lock:
+        changed = db._write_conn.execute(
+            "UPDATE cold_chunks SET payload = X'00' WHERE kind = ? AND "
+            "model_key = ? AND test_type = ? AND period_start = ?",
+            (chunk["kind"], chunk["model_key"], chunk["test_type"],
+             chunk["period_start"]),
+        ).rowcount
+        db._write_conn.commit()
+    assert changed == 1
+    coldstore.clear_cache()
+    return chunk
+
+
+def _prepare_corrupt_boot(fresh_db, monkeypatch):
+    """The startup order: fold, durable row, empty cache, then corrupt bytes.
+
+    The raw row makes the tolerant SQL uptime answer visibly different from
+    the quarantined chunk's rows (it is an unavailable check, so the readable
+    answer is 0.0 rather than "no data"). Both windows are widened so the
+    folded 40-day-old period is inside the loader and uptime reads.
+    """
+    _seed_and_fold(KEY, monkeypatch)
+    now = time.time()
+    h.seed({KEY: [h.record(now - 60, available=False, success=False)]})
+    db.reconcile_model_state(full=True)
+    st.model_cache.clear()
+    chunk = _corrupt_payload()
+    cold_db.reset_generation()
+    coldstore.clear_cache()
+    monkeypatch.setattr(st.c, "recent_history_seconds", 60 * DAY)
+    monkeypatch.setattr(st.c, "uptime_window", 60 * DAY)
+    return now, chunk
+
+
+def test_a_corrupt_chunk_does_not_refuse_the_startup_history_loaders(
+        fresh_db, monkeypatch):
+    """The cache projection is tolerant; the served history page stays exact."""
+    now, chunk = _prepare_corrupt_boot(fresh_db, monkeypatch)
+    cutoff = now - 60 * DAY
+
+    with pytest.raises(coldstore.ColdStoreError):
+        db.get_model_history(KEY, 10)
+
+    loaded = db.load_recent_history_for_model(KEY, cutoff=cutoff)
+    assert [row["ts_epoch"] for row in loaded] == [pytest.approx(now - 60)]
+    assert loaded[0]["available"] is False
+
+    bulk = db.load_all_recent_history()
+    assert [row["ts_epoch"] for row in bulk[KEY]] == [pytest.approx(now - 60)]
+    assert any(entry["period_start"] == chunk["period_start"]
+               for entry in cold_db.cold_corrupt_chunks()), (
+        "the loader skipped the damaged period without recording it")
+
+
+def test_a_corrupt_chunk_does_not_refuse_startup_reconciliation(
+        fresh_db, monkeypatch):
+    """A boot write must answer from readable rows instead of raising."""
+    _now, chunk = _prepare_corrupt_boot(fresh_db, monkeypatch)
+
+    db.reconcile_model_state(full=True)  # must not raise (main.py turns it FATAL)
+    assert any(entry["period_start"] == chunk["period_start"]
+               for entry in cold_db.cold_corrupt_chunks())
+
+    with db._ReadConn() as conn:
+        assert db.calc_uptime_pct(KEY, conn=conn) == 0.0, (
+            "the uptime aggregate did not answer from the readable raw row")
+    assert db.get_all_model_states()[KEY]["uptime_pct"] == 0.0
 
 
 def test_declared_row_count_is_capped_and_checked(folded):

@@ -964,9 +964,10 @@ def test_score_config_refresh_recomputes_and_persists(fresh_db):
         c.scores_reliability_avail_weight = 0.5
         c.scores_reliability_quality_weight = 0.5
 
-        trends_map, reliability_map = _refresh_cached_analysis(
+        trends_map, reliability_map, refill = _refresh_cached_analysis(
             old_score_config, old_window, old_cap
         )
+        assert refill is False, "a score-only change must not refill the window"
 
         assert entry["_scores_version"] > version_before
         fresh = cached_range_scores(entry)

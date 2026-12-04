@@ -16,10 +16,9 @@ from pathlib import Path
 
 import yaml
 from _workflow_contracts import (
-    REQUIRED_CI_COMMANDS,
     action_paths,
     creates_release,
-    missing_required_ci_steps,
+    local_action_paths,
     pipe_offenders,
     tag_push_errors,
     unbounded_jobs,
@@ -27,6 +26,12 @@ from _workflow_contracts import (
     uses_errors,
     verifies_ci,
     workflow_paths,
+)
+from _workflow_invocations import (
+    REQUIRED_CI_COMMANDS,
+    REQUIRED_CI_PYTEST_COMMAND,
+    required_ci_step,
+    required_ci_step_errors,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -76,8 +81,20 @@ def test_codeql_init_uses_the_languages_input():
 
 
 def test_every_action_is_pinned_to_a_full_commit_sha():
+    workflows = workflow_paths(ROOT)
+    local_actions, reference_errors = local_action_paths(
+        ROOT, [(path.name, path.read_text(encoding="utf-8")) for path in workflows]
+    )
+    assert not reference_errors, (
+        "a local action reference the pin gate cannot resolve is a dead step; "
+        "it fails at GitHub run time, never at review time:\n"
+        + "\n".join(reference_errors)
+    )
+    # The directory union is the no-reference baseline; the resolver adds every
+    # action a workflow actually invokes, wherever the repository keeps it.
+    paths = list(dict.fromkeys([*workflows, *action_paths(ROOT), *local_actions]))
     offenders = []
-    for path in [*workflow_paths(ROOT), *action_paths(ROOT)]:
+    for path in paths:
         offenders.extend(f"{path.name}: {error}" for error in uses_errors(path.read_text(encoding="utf-8")))
     assert not offenders, (
         "a floating action tag can change what CI runs without a repository "
@@ -439,7 +456,7 @@ def test_undocumented_gate_command_is_rejected_by_the_contract():
 
 # --- required CI gate steps -------------------------------------------------
 
-_CI_PYTHON_FIXTURE = """
+_CI_PYTHON_FIXTURE = f"""
 jobs:
   python:
     steps:
@@ -447,26 +464,50 @@ jobs:
         run: python -m ruff check backend scripts
       - name: Byte-compile backend
         run: python -m compileall -q backend
+      - name: Unit, contract, and invariant tests
+        env:
+          MW_REQUIRE_NODE: "1"
+          MW_RELEASE: "1"
+        run: {REQUIRED_CI_PYTEST_COMMAND}
 """
+
+# The suite step's required env, as a YAML step body the inline fixtures append.
+_CI_PYTEST_STEP = (
+    "      - env:\n"
+    '          MW_REQUIRE_NODE: "1"\n'
+    '          MW_RELEASE: "1"\n'
+    f"        run: {REQUIRED_CI_PYTEST_COMMAND}\n"
+)
 
 
 def test_ci_python_job_keeps_every_required_gate_step():
-    """A deleted required step leaves the suite green unless it is asserted."""
+    """A deleted, disabled, or rewritten required step fails here.
+
+    `required_ci_step_errors` is the one validator: each required gate must be
+    the whole normalized `run` of a step that carries no `if`,
+    `continue-on-error`, `uses`, `working-directory`, `strategy`, or `shell`,
+    in a job with no `if`, `continue-on-error`, `strategy`, or non-empty
+    `defaults.run`, and with env at each inherited scope only from its
+    allowlist. The executable frontend and release contracts must fail, not
+    skip, when the runner lacks Node or the built bundle, so the suite step's
+    `MW_REQUIRE_NODE=1` and `MW_RELEASE=1` are part of the same contract.
+    """
     document = yaml.safe_load(CI.read_text(encoding="utf-8"))
-    missing = missing_required_ci_steps(document, REQUIRED_CI_COMMANDS)
-    assert not missing, "\n".join(missing)
+    errors = required_ci_step_errors(document, REQUIRED_CI_COMMANDS)
+    assert not errors, "\n".join(errors)
+    assert required_ci_step(document, REQUIRED_CI_PYTEST_COMMAND) is not None
 
 
 def test_deleting_a_required_ci_step_is_rejected_by_the_contract():
     document = yaml.safe_load(_CI_PYTHON_FIXTURE)
-    assert missing_required_ci_steps(document, REQUIRED_CI_COMMANDS) == []
+    assert required_ci_step_errors(document, REQUIRED_CI_COMMANDS) == []
 
     document["jobs"]["python"]["steps"] = [
         step
         for step in document["jobs"]["python"]["steps"]
         if "ruff" not in str(step.get("run", ""))
     ]
-    assert missing_required_ci_steps(document, REQUIRED_CI_COMMANDS) == [
+    assert required_ci_step_errors(document, REQUIRED_CI_COMMANDS) == [
         "ci.yml:python: missing required gate step `python -m ruff check backend scripts`"
     ]
 
@@ -481,8 +522,9 @@ def test_a_wrapped_required_step_is_still_recognized():
         "          python -m ruff check backend \\\n"
         "            scripts\n"
         "      - run: python -m compileall -q backend\n"
+        + _CI_PYTEST_STEP
     )
-    assert missing_required_ci_steps(document, REQUIRED_CI_COMMANDS) == []
+    assert required_ci_step_errors(document, REQUIRED_CI_COMMANDS) == []
 
 
 def test_a_commented_out_required_step_is_not_an_invoked_gate():
@@ -493,10 +535,28 @@ def test_a_commented_out_required_step_is_not_an_invoked_gate():
         "      - run: |\n"
         "          # python -m ruff check backend scripts\n"
         "      - run: python -m compileall -q backend\n"
+        + _CI_PYTEST_STEP
     )
-    assert missing_required_ci_steps(document, REQUIRED_CI_COMMANDS) == [
+    assert required_ci_step_errors(document, REQUIRED_CI_COMMANDS) == [
         "ci.yml:python: missing required gate step `python -m ruff check backend scripts`"
     ]
+
+
+def test_a_required_command_only_quoted_inside_a_larger_step_is_not_invoked():
+    """`echo "python -m ruff ..."` used to satisfy the substring contract."""
+    document = yaml.safe_load(
+        "jobs:\n"
+        "  python:\n"
+        "    steps:\n"
+        "      - run: |\n"
+        '          echo "python -m ruff check backend scripts"\n'
+        "      - run: python -m compileall -q backend\n"
+        + _CI_PYTEST_STEP
+    )
+    errors = required_ci_step_errors(document, REQUIRED_CI_COMMANDS)
+    assert len(errors) == 1, errors
+    assert "python -m ruff check backend scripts" in errors[0]
+    assert "whole step" in errors[0]
 
 
 def _build_push_steps(path: Path) -> list[dict]:

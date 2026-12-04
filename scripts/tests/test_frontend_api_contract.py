@@ -737,11 +737,28 @@ def test_the_registry_revalidates_its_cached_entity(tmp_path):
     assert "if (!qs && _etags[etagKey]) headers['If-None-Match'] = _etags[etagKey];" in api, (
         "the registry still never sends the conditional header it decodes"
     )
-    assert "const etag = res.headers.get('ETag');" in api
-    assert "if (!qs && etag) _etags[etagKey] = etag;" in api, (
-        "the registry answer's ETag is not stored for the next revalidation"
+    helper = api[api.index("async function _acceptJson(res, etagKey)"):]
+    helper = helper[:helper.index("\n}") + 2]
+    assert "const etag = res.headers.get('ETag');" in helper, (
+        "the one accept owner no longer reads the validator"
     )
-    assert "if (res.status === 304) return REGISTRY_UNCHANGED;" in api
+    assert "if (!etagKey) return body;" in helper, (
+        "a body-only helper must not read ETag headers it will never file"
+    )
+    assert "if (etag) _etags[etagKey] = etag;" in helper, (
+        "the accepted body's ETag is not stored for the next revalidation"
+    )
+    assert "providers: await _acceptJson(res, qs ? null : etagKey)" in api, (
+        "the registry no longer files the validator through the accept owner"
+    )
+    assert "_etags[etagKey] = etag" not in api[:api.index("async function _acceptJson")], (
+        "a helper files the validator before its body is accepted"
+    )
+    assert "if (res.status === 304) {" in api
+    assert "if (qs) {" in api and "HTTP 304 for a filtered registry representation" in api, (
+        "a 304 for the filtered registry still answers as a current unfiltered copy"
+    )
+    assert "return REGISTRY_UNCHANGED;" in api
     assert "_httpAnswer(url, res, false)" in api, "the registry 500 stopped using the one classifier"
 
     (tmp_path / "api.mjs").write_text(
@@ -811,8 +828,27 @@ assert.equal(calls[2].headers['If-None-Match'], undefined,
 assert.equal(S._etags['/api/providers'], '"f116cb8c9b5352d1"',
   'a filtered answer overwrote the entity ETag');
 
+// A filtered request never sent a validator, so a 304 for it cannot mean
+// "current": it is a failed registry fetch with one explicit log line, and it
+// stays out of the backend-wide accounting.
+globalThis.logs.length = 0;
+respond = () => notModified();
+const filtered304 = await A.fetchProviders(['P']);
+assert.equal(calls[3].url, '/api/providers?providers=P');
+assert.equal(calls[3].headers['If-None-Match'], undefined,
+  'the filtered 304 case sent a validator it never had');
+assert.equal(filtered304.ok, false, 'a filtered 304 was reported as current');
+assert.equal(filtered304.unchanged, false, 'a filtered 304 was reported unchanged');
+assert.equal(filtered304.providers, null);
+assert.equal(globalThis.logs.length, 1,
+  'a filtered 304 was not logged exactly once');
+assert.match(globalThis.logs[0][0], /\/api\/providers/,
+  'the filtered 304 log line omits the endpoint: ' + globalThis.logs[0][0]);
+assert.equal(S.state._apiFailStreak, 0, 'a filtered 304 fed the backend-wide streak');
+
 // A 500 is a registry failure, logged once, and it stays out of the
 // backend-wide accounting (that is the data path's answer to give).
+globalThis.logs.length = 0;
 respond = () => ({ ok: false, status: 500, headers: { get: () => null }, json: async () => ({}) });
 const failed = await A.fetchProviders(null);
 assert.equal(failed.ok, false);
@@ -827,6 +863,234 @@ const before = calls.length;
 assert.equal((await A.fetchProviders(null)).ok, false);
 assert.equal(calls.length, before, 'a down backend still issued a registry request');
 console.log('registry revalidation ok');
+""")
+
+
+def test_an_unread_or_failed_body_never_files_the_validator(tmp_path):
+    """A4-1: a validator may only describe a body the page already accepted.
+
+    Every ETag'd helper filed `res.headers.get('ETag')` before `res.json()`
+    resolved (and `api()` even filed it from a non-2xx response). One truncated
+    200 — a reset body, a proxy/hotspot HTML page — therefore pinned the route:
+    the next conditional GET answered 304 and the helper reported "current"
+    without ever applying the representation. `/api/providers` reported
+    `unchanged` forever (disarming the 15 s retry) and `/api/model-info` froze
+    the capability summary. The fix is one accept owner called after the body
+    parses; these cases drive the real module with a fetch stub.
+    """
+    api = _read("api.js")
+    helper_at = api.index("async function _acceptJson(res, etagKey)")
+    helper = api[helper_at:]
+    helper = helper[:helper.index("\n}") + 2]
+    assert "const body = await res.json();" in helper
+    assert helper.index("await res.json()") < helper.index("_etags[etagKey] = etag"), (
+        "the accept owner files the validator before the body resolves"
+    )
+    outside = api[:helper_at] + api[helper_at + len(helper):]
+    assert "= etag" not in outside, (
+        "a helper still writes a validator outside the accept owner"
+    )
+
+    (tmp_path / "api.mjs").write_text(
+        api.replace("'./state.js'", "'./stubs/state.mjs'")
+           .replace("'./utils.js'", "'./stubs/utils.mjs'"),
+        encoding="utf-8",
+    )
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "state.mjs").write_text(
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        encoding="utf-8",
+    )
+    (stubs / "utils.mjs").write_text(
+        "globalThis.logs = [];\n"
+        "export const logError = (tag, err) => { globalThis.logs.push([String(tag), err && err.message]); };\n"
+        "export const logDebug = () => {}; export const logWarn = () => {};\n"
+        "export const logInfo = () => {};\n"
+        "export const logTag = (...a) => a.filter(Boolean).join(' ');\n"
+        "export const setWSStatusText = () => '';\n",
+        encoding="utf-8",
+    )
+    _run_plain_node(tmp_path, r"""
+import assert from 'node:assert/strict';
+const A = await import('./api.mjs');
+const S = await import('./stubs/state.mjs');
+const calls = [];
+let respond = null;
+globalThis.fetch = async (url, opts) => {
+  calls.push({ url: String(url), headers: { ...(opts?.headers || {}) } });
+  return respond();
+};
+const ok = (body, etag) => ({
+  ok: true, status: 200,
+  headers: { get: (h) => (h === 'ETag' ? etag : null) },
+  json: async () => body,
+});
+// 200 head, body lost: the exact shape of a reset stream. The validator is
+// visible on the response object even though `json()` never returns a body.
+const truncated = (etag) => ({
+  ok: true, status: 200,
+  headers: { get: (h) => (h === 'ETag' ? etag : null) },
+  json: async () => { throw new TypeError('body stream lost'); },
+});
+const notModified = () => ({
+  ok: false, status: 304, headers: { get: () => null }, json: async () => ({}),
+});
+const httpError = (status, etag) => ({
+  ok: false, status,
+  headers: { get: (h) => (h === 'ETag' ? etag : null) },
+  json: async () => ({}),
+});
+const reset = () => {
+  calls.length = 0;
+  globalThis.logs.length = 0;
+  S.state._backendDown = false;
+  S.state._apiFailStreak = 0;
+};
+const lastSent = () => calls[calls.length - 1].headers['If-None-Match'];
+// Crossing the backend-down threshold paints the banner/live region; this
+// harness models those two lookups so the accounting transition itself is
+// executable.
+globalThis.document = { getElementById: () => null };
+
+// ── api(): a failed body leaves no validator; the retry is unconditional ──
+reset();
+respond = () => truncated('"cfg-v1"');
+assert.equal(await A.api('/api/config'), null, 'a lost body returned a body');
+assert.equal(S._etags['/api/config'], undefined,
+  'a validator was filed from a body that never parsed');
+respond = () => ok({ benchmark_interval_seconds: 60 }, '"cfg-v2"');
+assert.deepEqual(await A.api('/api/config'), { benchmark_interval_seconds: 60 },
+  'the retry after a lost body did not receive the body');
+assert.equal(calls[1].headers['If-None-Match'], undefined,
+  'the retry after a lost body still sent the unaccepted validator');
+assert.equal(S._etags['/api/config'], '"cfg-v2"', 'the accepted body did not file its validator');
+
+// A genuine 304 keeps the accepted validator and returns the "current" null.
+respond = () => notModified();
+assert.equal(await A.api('/api/config'), null);
+assert.equal(lastSent(), '"cfg-v2"', 'a genuine 304 stopped sending the accepted validator');
+assert.equal(S._etags['/api/config'], '"cfg-v2"', 'a 304 rewrote the validator');
+
+// ── a non-2xx answer carrying an ETag files nothing ────────────────────────
+reset();
+respond = () => httpError(502, '"err-v1"');
+assert.equal(await A.api('/api/config-error'), null);
+assert.equal(S._etags['/api/config-error'], undefined,
+  'a 502 filed a validator for an error page');
+assert.equal(globalThis.logs.length, 1, 'the 502 was not logged through _httpAnswer');
+respond = () => ok({ ok: true }, '"err-v2"');
+assert.deepEqual(await A.api('/api/config-error'), { ok: true });
+assert.equal(calls[1].headers['If-None-Match'], undefined,
+  'the request after a 502 sent the error page validator');
+assert.equal(S._etags['/api/config-error'], '"err-v2"');
+
+// ── fetchProviders(): a lost body is a failure, never `unchanged` ─────────
+reset();
+respond = () => truncated('"prov-v1"');
+const lost = await A.fetchProviders(null);
+assert.deepEqual({ ...lost }, { ok: false, unchanged: false, providers: null },
+  'a lost registry body was reported as a current/unchanged registry');
+assert.equal(S._etags['/api/providers'], undefined,
+  'the registry filed a validator from a body that never parsed');
+assert.equal(globalThis.logs.length, 1, 'the registry body failure was not logged');
+respond = () => ok({ P: { models: [] } }, '"prov-v2"');
+const fresh = await A.fetchProviders(null);
+assert.equal(fresh.ok, true);
+assert.equal(fresh.unchanged, false, 'the retry was reported as unchanged');
+assert.deepEqual(fresh.providers, { P: { models: [] } }, 'the retry did not deliver the body');
+assert.equal(calls[1].headers['If-None-Match'], undefined,
+  'the registry retry sent the unaccepted validator');
+assert.equal(S._etags['/api/providers'], '"prov-v2"');
+
+// A genuine 304 still proves the rendered copy current and keeps the validator.
+respond = () => notModified();
+const unchanged = await A.fetchProviders(null);
+assert.equal(unchanged.ok, true);
+assert.equal(unchanged.unchanged, true);
+assert.equal(unchanged.providers, null);
+assert.equal(S._etags['/api/providers'], '"prov-v2"', 'a 304 rewrote the registry validator');
+
+// A non-2xx registry answer is a failure and files nothing either.
+reset();
+respond = () => httpError(500, '"prov-err"');
+const failed = await A.fetchProviders(null);
+assert.deepEqual({ ...failed }, { ok: false, unchanged: false, providers: null });
+assert.equal(S._etags['/api/providers'], '"prov-v2"',
+  'a 500 overwrote the accepted registry validator');
+assert.equal(calls[0].headers['If-None-Match'], '"prov-v2"',
+  'the 500 request did not send the accepted validator');
+
+// ── fetchProviderMetrics(): the same accept rule for its query key ────────
+reset();
+const metricsKey = '/api/metrics?providers=P';
+respond = () => truncated('"metrics-v1"');
+assert.equal(await A.fetchProviderMetrics(['P'], {}), null);
+assert.equal(S._etags[metricsKey], undefined,
+  'the metrics helper filed a validator from a body that never parsed');
+respond = () => ok({ providers: {} }, '"metrics-v2"');
+assert.deepEqual(await A.fetchProviderMetrics(['P'], {}), { providers: {} },
+  'the metrics retry did not receive the body');
+assert.equal(calls[1].headers['If-None-Match'], undefined,
+  'the metrics retry sent the unaccepted validator');
+assert.equal(S._etags[metricsKey], '"metrics-v2"');
+respond = () => notModified();
+assert.equal(await A.fetchProviderMetrics(['P'], {}), null);
+assert.equal(S._etags[metricsKey], '"metrics-v2"', 'a metrics 304 rewrote the validator');
+
+// ── fetchModelInfoCapabilities(): the same rule for the summary route ─────
+reset();
+respond = () => truncated('"mi-v1"');
+assert.equal(await A.fetchModelInfoCapabilities(), null);
+assert.equal(S._etags['/api/model-info'], undefined,
+  'the capability helper filed a validator from a body that never parsed');
+respond = () => ok({ models: {} }, '"mi-v2"');
+assert.deepEqual(await A.fetchModelInfoCapabilities(), { models: {} },
+  'the capability retry did not receive the body');
+assert.equal(calls[1].headers['If-None-Match'], undefined,
+  'the capability retry sent the unaccepted validator');
+assert.equal(S._etags['/api/model-info'], '"mi-v2"');
+respond = () => notModified();
+assert.equal(await A.fetchModelInfoCapabilities(), null);
+assert.equal(S._etags['/api/model-info'], '"mi-v2"', 'a model-info 304 rewrote the validator');
+
+// ── the failure accounting follows the accepted body, not the status line ──
+// A 200 whose body never arrives is a failure. Counting it as a success first
+// reset the streak to 0 and the catch then counted the same request as the
+// first failure, delaying the backend-down banner.
+for (const [name, call, key] of [
+  ['api()', () => A.api('/api/streak'), '/api/streak'],
+  ['fetchProviderMetrics()', () => A.fetchProviderMetrics(['P'], {}), metricsKey],
+  ['fetchModelInfoCapabilities()', () => A.fetchModelInfoCapabilities(), '/api/model-info'],
+  ['fetchModelInfoDetail()', () => A.fetchModelInfoDetail('P::m'), null],
+  ['fetchChartData()', () => A.fetchChartData('P::m', 1, 10), null],
+  ['fetchHistory()', () => A.fetchHistory('P::m'), null],
+]) {
+  const noValidator = () => (key == null
+    ? Object.keys(S._etags).length === 0
+    : S._etags[key] === undefined);
+  for (const k of Object.keys(S._etags)) delete S._etags[k];
+  reset();
+  S.state._apiFailStreak = 2;
+  respond = () => truncated('"streak-v1"');
+  assert.equal(await call(), null, name + ' returned a body for a lost body');
+  assert.equal(S.state._apiFailStreak, 3,
+    name + ' reset an existing failure streak before the body was accepted');
+  assert.equal(S.state._backendDown, true,
+    name + ' did not cross the backend-down threshold on the third real failure');
+  assert.ok(noValidator(), name + ' filed a validator from the lost body');
+
+  // A genuine 304 is a current-copy success and takes the streak to 0; it still
+  // must not invent a validator.
+  S.state._backendDown = false;
+  S.state._apiFailStreak = 2;
+  respond = () => notModified();
+  assert.equal(await call(), null, name + ' returned a body for a 304');
+  assert.equal(S.state._apiFailStreak, 0,
+    name + ' did not count a 304 as a success');
+  assert.ok(noValidator(), name + ' filed a validator from a 304');
+}
+console.log('validator acceptance ok');
 """)
 
 

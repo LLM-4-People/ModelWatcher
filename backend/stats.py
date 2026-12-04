@@ -8,6 +8,7 @@ here since they aggregate the same statistical primitives.
 
 import math
 import time
+from dataclasses import dataclass
 
 import backend.cold_db as cold_db
 import backend.state as st
@@ -2300,15 +2301,141 @@ def build_summary_response(providers: list[str] | None = None, detail_providers:
     return safe
 
 
+@dataclass(frozen=True)
+class ChartReadPlan:
+    """One chart request's frozen read shape.
+
+    The cross-layer contract between ``routes.get_metrics`` (admission) and
+    ``build_chart_response`` (execution). ``wide`` is a property, not a stored
+    field: it is derived from the same two facts the builder keys its read on,
+    so no plan can claim one admission shape while the builder opens another.
+    ``detail`` only shapes the response; it never selects the read.
+
+    ``records`` is the only snapshot of ``recent_history``: a result write trims
+    the live list, so the builder filters this tuple instead of re-reading the
+    entry. It is the entire in-memory record set the RAM branch may aggregate;
+    a wide plan (uncovered, or the SQL-only health view) stores no copy because
+    it never aggregates it. The builder derives ``range_records`` and
+    ``all_records`` from this tuple with the shared in-range/``bench_only``/
+    ``final_checks`` predicates, so plan creation does no per-record filtering
+    on the event loop.
+    """
+
+    model_key: str
+    since: float
+    until: float | None
+    detail: str
+    test_type: str
+    history_covers: bool
+    is_health_view: bool
+    records: tuple[dict, ...]
+
+    @property
+    def wide(self) -> bool:
+        """The page-less whole-window read shape, derived, never stored."""
+        return self.is_health_view or not self.history_covers
+
+    def require_request(self, model_key: str, detail: str, test_type: str,
+                        until: float | None) -> None:
+        """Raise when this plan was built for a different request.
+
+        ``since`` is deliberately not compared: the plan stores the resolved
+        default (card = oldest ``recent_history``, modal = ``first_ts_epoch``),
+        which legitimately differs from the caller's raw argument.
+        """
+        if self.model_key != model_key:
+            raise ValueError("chart read plan belongs to a different model")
+        if self.detail != detail:
+            raise ValueError("chart read plan was built for a different detail")
+        if self.test_type != test_type:
+            raise ValueError("chart read plan was built for a different test type")
+        if self.until != until:
+            raise ValueError("chart read plan was built for a different until")
+
+
+def plan_chart_read(model_key: str, since: float | None, until: float | None,
+                    detail: str, test_type: str) -> ChartReadPlan | None:
+    """Resolve one chart request's effective window and read shape.
+
+    The single owner of the chart cost model. ``routes.get_metrics`` admits a
+    request on ``plan.wide`` and passes the same plan to
+    ``build_chart_response``, so the admission decision and the read the builder
+    opens cannot disagree. ``wide`` means the page-less whole-window read
+    (``db.chart_read``: cold metadata plus chunk decode under
+    ``MAX_WINDOW_ROWS``), and it is owned by the data, not the request label:
+    ``detail`` only shapes the response, so a ``type=card`` chart with a
+    ``since`` older than ``recent_history`` costs exactly what the same modal
+    costs. The health view stays wide because its bucketing is SQL-only today
+    (see ``build_chart_response``), even when its rows are in
+    ``recent_history``.
+
+    Returns ``None`` when the model is not in ``model_cache``; the builder owns
+    the 404 and the route takes no slot for it.
+    """
+    from backend.state import model_cache
+
+    entry = model_cache.get(model_key)
+    if not entry:
+        return None
+
+    now = time.time()
+    if since is None or since <= 0:
+        # Card charts default to the recent_history window (capped by
+        # recent_history_seconds); modal charts to the model's full data range
+        # (first_ts_epoch). A model with neither keeps the last-24h fallback.
+        # A hot raise is repaired by the reload refill: the new default is the
+        # refilled list's oldest record, so it follows the raised window's data
+        # and stays a RAM read. Do not floor it at "now - window" - on a normal
+        # cadence the trim usually starts a few minutes after that cutoff, and
+        # the floor would turn default cards into gated wide reads.
+        if detail == "card":
+            recent = entry.get("recent_history", [])
+            since = (recent[0].get("ts_epoch", recent[0].get("_ts_epoch", now))
+                     if recent else now - 86400)
+        else:
+            since = entry.get("first_ts_epoch") or 0
+    if since <= 0:
+        since = now - 86400
+
+    # Decide: RAM (recent_history covers the range) or SQL (range exceeds it)?
+    # An uncovered decision cannot flip to covered by a trim (records only leave
+    # the front), so only a covered RAM plan needs the frozen tuple.
+    history = entry.get("recent_history", ())
+    oldest = (history[0].get("ts_epoch", history[0].get("_ts_epoch", now))
+              if history else None)
+    history_covers = oldest is not None and oldest <= since
+    is_health_view = test_type == "health"
+    records = tuple(history) if history_covers and not is_health_view else ()
+    return ChartReadPlan(
+        model_key=model_key,
+        since=since,
+        until=until,
+        detail=detail,
+        test_type=test_type,
+        history_covers=history_covers,
+        is_health_view=is_health_view,
+        records=records,
+    )
+
+
 def build_chart_response(model_key: str, since: float | None, buckets: int,
                          detail: str = "card", test_type: str = "benchmark",
-                         view: str = "speed", until: float | None = None) -> dict:
+                         view: str = "speed", until: float | None = None,
+                         plan: ChartReadPlan | None = None) -> dict:
     """Build single-model chart data response with bucketed aggregation.
 
     Uses RAM-based bucketing for ranges within recent_history and SQL-based
-    bucketing for ranges that exceed it. view determines which metrics are
-    aggregated ("speed", "consistency", "scores", "health"). until is an
-    optional upper bound on ts_epoch for date-range filtering.
+    bucketing for ranges that exceed it (or for the SQL-only health view).
+    view determines which metrics are aggregated ("speed", "consistency",
+    "scores", "health"). until is an optional upper bound on ts_epoch for
+    date-range filtering.
+
+    ``plan`` is ``plan_chart_read``'s answer, used verbatim: the effective
+    since, the coverage decision, and the snapshotted records are not recomputed
+    when it is given. The route computes the plan once for admission and passes
+    it here, so a concurrent recent_history trim cannot change the records or
+    the read shape between the two layers. Direct callers omit it and get the
+    same plan computed inside this call.
     """
     from backend import db
     from backend.state import model_cache
@@ -2317,39 +2444,28 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
     if not entry:
         return {"error": "Model not found"}, 404
 
+    if plan is None:
+        plan = plan_chart_read(model_key, since, until, detail, test_type)
+        if plan is None:
+            return {"error": "Model not found"}, 404
+    else:
+        plan.require_request(model_key, detail, test_type, until)
+
     projection = _status_projection(model_key, entry)
     is_archived = bool(projection.get("archived"))
 
-    now = time.time()
-    data_start = entry.get("first_ts_epoch") or 0
-    if since is None or since <= 0:
-        # Card charts use recent_history window (capped by recent_history_seconds)
-        # Modal charts can use the full data range (first_ts_epoch)
-        if detail == "card":
-            rh = entry.get("recent_history", [])
-            since = rh[0].get("ts_epoch", rh[0].get("_ts_epoch", now)) if rh else now - 86400
-        else:
-            since = data_start
-    if since <= 0:
-        since = now - 86400  # fallback: last 24h
-
-    # Decide: RAM (recent_history covers the range) or SQL (range exceeds it)?
-    history = entry.get("recent_history", [])
-    history_covers = False
-    range_records = []
-    all_records = []
-
-    if history:
-        oldest = history[0].get("ts_epoch", history[0].get("_ts_epoch", now))
-        if oldest <= since:
-            history_covers = True
-            in_range = [r for r in history
-                        if (r.get("_ts_epoch") or r.get("ts_epoch") or 0) >= since
-                        and (until is None or (r.get("_ts_epoch") or r.get("ts_epoch") or 0) <= until)]
-            range_records = bench_only(in_range)
-            all_records = final_checks(in_range)
-
-    is_health_view = test_type == "health"
+    since = plan.since
+    until = plan.until
+    history_covers = plan.history_covers
+    is_health_view = plan.is_health_view
+    # The plan's tuple is the one recent_history snapshot. Apply the in-range
+    # and finals predicates here, on the worker thread, so plan creation stays a
+    # cheap event-loop operation and the records the build sees cannot move.
+    in_range = [r for r in plan.records
+                if (r.get("_ts_epoch") or r.get("ts_epoch") or 0) >= since
+                and (until is None or (r.get("_ts_epoch") or r.get("ts_epoch") or 0) <= until)]
+    range_records = bench_only(in_range)
+    all_records = final_checks(in_range)
     data_until = 0  # Max timestamp in chart data, for bounding cross-type markers
     bucket_width = 0
 
@@ -2358,7 +2474,7 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
     # the reliability counts are sub-queries of it. A RAM-backed response takes
     # ``db.raw_read`` instead: its one overlay query runs on the same snapshot
     # but over raw rows only, so a covered range never looks at cold metadata.
-    if is_health_view or not history_covers:
+    if plan.wide:
         read_scope = db.chart_read(model_key, since, until)
     else:
         # The RAM branch aggregates these in-memory records directly, so the
@@ -2372,7 +2488,11 @@ def build_chart_response(model_key: str, since: float | None, buckets: int,
     try:
         with read_scope as read:
             if is_health_view:
-                # Health data is not in recent_history - always query SQL.
+                # Health rows ARE appended to recent_history, but health
+                # bucketing is SQL-only today (the exact rates and markers come
+                # from the reader's queries), so this view is always wide. A RAM
+                # health path would be a separate feature; the plan must not
+                # pretend one exists.
                 health_range = db.query_time_range(model_key, "health", since, until, read=read)
                 _, _, bucket_width = _bucket_params(*health_range, buckets) if health_range else (0, 0, 1)
                 bucket_data = db.query_bucketed_health(model_key, since, bucket_width, flat=(detail == "card"), until=until, read=read)

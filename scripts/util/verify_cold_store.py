@@ -8,7 +8,9 @@ operator's read-only view of that tier:
 * ``--dry-run`` asks the database which periods are due for folding and, for
   each one, selects its raw rows, encodes them exactly as the fold would
   (config codec and level), decodes the payload, and compares every field of
-  every row. Nothing is written and no temp table is created.
+  every row. A period the store refuses is printed as one ``FAIL`` line naming
+  the group and cause while the other periods are still checked; any failure
+  exits 1. Nothing is written and no temp table is created.
 * ``--audit`` walks the stored chunks: verifies each payload digest, decodes
   it, and re-derives ``row_count``/``min_ts``/``max_ts``/``min_id``/``max_id``/
   ``max_success_ts`` from the decoded rows and the stored columns, printing a
@@ -44,6 +46,7 @@ import backend.coldstore as coldstore
 import backend.db as db
 import backend.state as st
 from backend.config import reload_config
+from backend.security import single_line
 
 
 def _fail(message: str) -> int:
@@ -85,22 +88,37 @@ def _due_groups(conn, window: int, period: int) -> list:
 
 
 def _dry_run(conn, window: int, period: int, codec: str, level: int) -> int:
+    """Encode every due period and verify it, reporting refusals per group.
+
+    A group the store refuses (a value orjson cannot represent, a non-finite
+    metric, an unusable literal timestamp, a round-trip mismatch) is the exact
+    case this preflight exists to surface, so it must be a named failure and
+    the remaining groups must still be checked. Each refusal is one bounded
+    line; the exit status is 1 when any group failed.
+    """
     groups = _due_groups(conn, window, period)
-    total_rows = total_bytes = 0
+    total_rows = total_bytes = failures = 0
     for group in groups:
         start = float(group["period_start"])
-        rows = conn.execute(
-            "SELECT * FROM test_results WHERE model_key = ? AND test_type = ? "
-            "AND ts_epoch >= ? AND ts_epoch < ? ORDER BY ts_epoch ASC, id ASC",
-            (group["model_key"], group["test_type"], start, start + period),
-        ).fetchall()
-        if not rows:
+        try:
+            rows = conn.execute(
+                "SELECT * FROM test_results WHERE model_key = ? AND test_type = ? "
+                "AND ts_epoch >= ? AND ts_epoch < ? ORDER BY ts_epoch ASC, id ASC",
+                (group["model_key"], group["test_type"], start, start + period),
+            ).fetchall()
+            if not rows:
+                continue
+            chunk = coldstore.encode_verified(
+                rows, group["model_key"], group["test_type"],
+                columns=_columns(conn), codec=codec, level=level,
+                project=db._row_to_dict,
+            )
+        except coldstore.ColdStoreError as exc:
+            failures += 1
+            print(single_line(
+                f"  FAIL {group['model_key']} {group['test_type']} "
+                f"period={start:.0f}: {exc}"))
             continue
-        chunk = coldstore.encode_verified(
-            rows, group["model_key"], group["test_type"],
-            columns=_columns(conn), codec=codec, level=level,
-            project=db._row_to_dict,
-        )
         total_rows += len(rows)
         total_bytes += chunk["payload_len"]
         print(
@@ -114,10 +132,10 @@ def _dry_run(conn, window: int, period: int, codec: str, level: int) -> int:
     print(
         f"dry-run: {len(groups)} period(s), {total_rows} row(s), "
         f"{total_bytes} payload byte(s), "
-        f"{total_bytes / total_rows if total_rows else 0:.1f} B/row; "
-        "nothing written"
+        f"{total_bytes / total_rows if total_rows else 0:.1f} B/row, "
+        f"{failures} failure(s); nothing written"
     )
-    return 0
+    return 1 if failures else 0
 
 
 def _expected(chunk, rows) -> dict:

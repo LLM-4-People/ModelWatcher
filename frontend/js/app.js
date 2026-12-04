@@ -18,14 +18,19 @@ import { scheduleUI } from './frame.js';
 import { cacheGet, cacheSet } from './cache.js';
 import { initFilter, refreshScoreRanges } from './filter.js';
 
-function _applyCfg(cfg) {
+function _applyCfg(cfg, { confirmed = false } = {}) {
   // `api()` returns null for 304 as well as for transport/backend-down, so every
   // caller (init, recovery poll) can pass a missing config. One guard here.
   // A missing answer still renders the schedule: the header shows the em-dash
   // placeholder instead of an empty box, and `applyConfig` never runs, so no
   // cadence is invented.
+  //
+  // `confirmed` defaults to false: only a caller that knows this body came from
+  // the network may set `state.configConfirmed`, so a future caller cannot
+  // accidentally claim a cached/default answer is current. `api()` returns null
+  // on a 304, so no 304 path can reach `applyConfig` at all.
   if (!cfg) { renderSchedule(); return; }
-  applyConfig(cfg);
+  applyConfig(cfg, { confirmed });
   if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
   renderSchedule();
 }
@@ -206,7 +211,7 @@ async function init() {
   }
   let renderedFromCache = false;
   let cachedKeys = null;
-  if (cachedConfig) { _applyCfg(cachedConfig); }
+  if (cachedConfig) { _applyCfg(cachedConfig, { confirmed: false }); }
   if (cachedProviders) {
     // A first paint, not a live answer: a stamped `/api/metrics` body applied by
     // a socket-driven refresh may already be displayed, and this cached copy is
@@ -238,7 +243,7 @@ async function init() {
     fetchModelInfoCapabilities(),
   ]);
   if (cfg) cacheSet('config', cfg, 3600);
-  _applyCfg(cfg);
+  _applyCfg(cfg, { confirmed: true });
   if (registry.providers) {
     applyProvidersData(registry.providers);
     cacheSet('providers_full', registry.providers, 3600);
@@ -341,20 +346,24 @@ async function init() {
         if (!up) return;
         logInfo(logTag('App', '←', 'Recovered', 'Backend up'));
         if (!state.ws) { updateWSStatus('connecting'); connectWS(); }
-        api('/api/config').then(c => _applyCfg(c)).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
+        api('/api/config').then(c => _applyCfg(c, { confirmed: true })).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
         _retryRegistryLoad();
       });
       return;
     }
-    // (b) `/api/config` never answered on the cold start (no IndexedDB cache).
-    // `applyConfig` is the only writer of `benchmarkInterval`, so a null value
-    // is the "config never landed" fact; without this the schedule stayed an
-    // em dash and the filter chips kept raw status keys for the whole session.
+    // (b) `/api/config` has never been confirmed by the network. The
+    // IndexedDB first paint also writes `benchmarkInterval` (and the other
+    // config fields), so a non-null interval only says "some config was
+    // applied", not "the server answered this session": a warm cache plus one
+    // failed Phase-2 fetch kept hour-old words/thresholds/intervals forever.
+    // `state.configConfirmed` is that missing fact, written only by
+    // `applyConfig(cfg, { confirmed: true })`; a 304 never confirms because it
+    // carries no body, so the retry stays armed until a real one lands.
     // On a real answer the whole card fleet is repainted so the new tier
     // thresholds and labels land instead of waiting for the next result.
-    if (state.benchmarkInterval === null) {
+    if (!state.configConfirmed) {
       api('/api/config').then(c => {
-        _applyCfg(c);
+        _applyCfg(c, { confirmed: true });
         if (c) scheduleUI({ models: Object.keys(state.metrics), summary: true, providers: true });
       }).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
     }

@@ -332,9 +332,10 @@ The compact breakpoint (`--bp-sm`) and the date popover's width (`--date-popover
 268 px) are declared once, in `index.html`'s inline `:root`. Media queries cannot read a
 custom property, so the declaration is the record and a contract test enforces that
 every layout `@media` width in `index.html` and `input.css`, and every JavaScript
-consumer, agrees with it; the card
-container queries (343/420 px) and the two component widths (420/480 px) are named,
-test-pinned exceptions, and a second owner of a layout breakpoint is a defect.
+consumer, agrees with it; the card tile steps are root-relative container queries
+(`21.5rem` two-up, `9rem` one-up), the capability-badge query stays `420px`, the two
+component widths are `420/480px`, and these are named, test-pinned exceptions; a second
+owner of a layout breakpoint is a defect.
 
 Both anchored overlays share one placement rule. The panel keeps an 8 px viewport
 margin; the date picker may flip above its trigger when the measured panel does not fit
@@ -346,7 +347,16 @@ On an installed phone the shell respects the displayed cutouts (`env(safe-area-i
 the sticky header adds the top inset, the footer bar and the mobile notification sheet
 add the bottom inset, and the modal's padding uses `max(<design value>, inset)` so a
 notch, a rounded corner, or the home indicator never covers a control or the last line
-of a table.
+of a table. The Help side sheet is a fixed child of `<body>`, so it carries its own
+top/right/bottom insets; its compact bottom-sheet form keeps the side and bottom insets
+and sets `padding-top: 0`, because the top inset cannot matter there. The toast tray's
+side edges are `max(16px, inset)`, so a landscape cutout cannot cover a toast. Its
+desktop anchor is `calc(70px + env(safe-area-inset-top, 0px))` and its cap is
+`calc(100dvh - 70px - env(safe-area-inset-top, 0px) - max(16px, env(safe-area-inset-bottom, 0px)))`,
+so the vertical insets are reserved too; the compact sheet caps at `50dvh`. The stack
+scrolls with `overscroll-behavior: contain`, so the oldest toast stays reachable instead
+of growing over the header, while only toasts take pointer events and the gaps stay
+click-through.
 
 The detail dialog is capped at 896 px and 300 px chart height, with an eight-column
 metric grid on desktop, four at `sm`, two on phones. Layout spacing is a compact 2 px
@@ -406,8 +416,8 @@ paths, no skewed panels, no nested card stacks.
 - **Structure:** a reserved heading slot (name + model id + optional metadata and up
   to two badge rows), a reserved score line (the C/S/R group and its `Since …` line),
   four metric tiles (TTFT, TPS, P99 ITL, Uptime) in one equal-height row while a track
-  fits the longest label and two equal rows below 344 px of card content width, then
-  a 144 px chart.
+  fits the longest label, switching to two equal rows below `21.5rem` of card content
+  (and to one full-width track below `9rem`), then a 144 px chart.
 - **States:** online/degraded/error/archived glows, testing ring, hover lift, keyboard
   focus ring. A failed benchmark shows em dashes, never stale values.
 - **Rule:** tiles never reflow. Missing values keep the tile height and show `—`. The
@@ -468,7 +478,11 @@ describe the same registry two ways.
   `overflow:hidden` shell, so the **card shell** owns the inset ring
   (`[data-model-key]:has(.card-open:focus-visible)`, `outline-offset: -2px`) and the
   button keeps only a no-`:has()` inset fallback; an outside ring on the button
-  painted an L/underline on the two edges that coincide with the card border.
+  painted an L/underline on the two edges that coincide with the card border. A
+  full-bleed row uses the inset ring so the ring stays inside its sheet: the Help
+  accordion button (`#help-panel .acc-btn:focus-visible`) declares the same 2 px ring
+  at `outline-offset: -2px` after the shared rule, while every other control - including
+  the Help close button in the padded header - keeps the outside ring.
 - **Mobile:** minimum 32 px height for pills, tabs, toggles, and load-more; 38 px
   calendar days; header icon buttons 36 px.
 
@@ -534,7 +548,10 @@ accessibility tree, not only in pixels.
   a partial and a zero result are spoken once, not twice and not from a region that was
   just created. The WebSocket status dot carries a text node with the state word
   (`#ws-status-text`, "Connecting", "Connected", "Offline"), so its state is not a class
-  name only.
+  name only. Its colours come from the `--color-status-*` tokens, and disconnected/offline
+  is an open ring (`box-shadow: inset 0 0 0 2px var(--color-status-error)`) against the
+  connected fill, so the states differ by shape at rest, not by hue alone; the 10×10 box
+  is fixed at 320 px.
 - **State is not colour.** Every status pairs its hue with a glyph and an accessible
   name; the tier meter, tier word, and value share one formatter, so a screen reader
   hears the number the colour was chosen for.

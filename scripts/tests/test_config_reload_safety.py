@@ -22,9 +22,10 @@ import shutil
 import sqlite3
 import time
 
+import _cold_helpers as h
 import pytest
 
-from backend import config, db
+from backend import config, db, stats
 from backend import scheduler as sch
 from backend import state as st
 from backend.metrics import make_cache_entry
@@ -1148,6 +1149,263 @@ def test_a_buffered_pre_reload_snapshot_cannot_overwrite_the_reload_analysis(
         )
     finally:
         _restore_analysis_cache(saved)
+
+
+# ── R27-I4: a raised history window refills the live cache ──────────────────
+
+
+def _raise_the_history_windows(app_yaml) -> None:
+    """A valid document that raises every window together (validation shape)."""
+    _rewrite(app_yaml, "raw_detail_window_seconds: 2592000  # 30 days",
+             "raw_detail_window_seconds: 604800  # 7 days")
+    _rewrite(app_yaml, "uptime_window: 86400  # 24 hours",
+             "uptime_window: 518400  # 6 days")
+    _rewrite(app_yaml, "recent_history: 2d", "recent_history: 6d")
+
+
+def _seed_window_raise(monkeypatch, key: str):
+    """Fold chunk-only rows under the old windows; leave one raw row.
+
+    One row is older than the raised 6-day window and supplies
+    ``first_ts_epoch``; four sit inside it; the raw row is the only record the
+    pre-reload cache holds. Returns ``(now, first_ts, raw_record)``.
+    """
+    from backend import cold_db, coldstore
+
+    config.reload_config()
+    cold_db.reset_generation()
+    coldstore.clear_cache()
+    h.configure(monkeypatch, window=3 * h.DAY, period=86_400, batch=8, cache_mb=8)
+    monkeypatch.setattr(st.c, "cold_fold_max_rows", 5000)
+    monkeypatch.setattr(st.c, "max_retries", 0)
+    monkeypatch.setattr(st.c, "recent_history_seconds", 2 * h.DAY)
+    monkeypatch.setattr(st.c, "uptime_window", h.DAY)
+    now = time.time()
+    period = 86_400
+    start_old = float(int((now - 7 * h.DAY) // period) * period)
+    start_recent = float(int((now - 5 * h.DAY) // period) * period)
+    rows = [h.record(start_old + 60)]
+    rows.extend(
+        h.record(start_recent + 60 + index * 60, tps=40.0 + index,
+                 available=index != 2, success=index != 2)
+        for index in range(4)
+    )
+    raw = h.record(now - 60)
+    rows.append(raw)
+    h.seed({key: rows})
+    db.reconcile_model_state(full=True)
+    assert h.fold(now)["rows"] == 5
+    assert h.raw_count(key) == 1
+    return now, start_old + 60, raw
+
+
+def test_a_raised_history_window_refills_the_cached_window(
+        app_yaml, fresh_db, monkeypatch):
+    """A raise must reload chunk-only rows before the next write publishes.
+
+    ``_refresh_cached_analysis`` only trims, so the old fast path answered from
+    the single raw row (100%) while the cold union said 80%, and the card
+    default stayed at that raw record. The post-flush refill merges the startup
+    loader's window through ``db.merge_recent_history`` and persists the
+    recomputed trends.
+    """
+    key = st.model_registry[0]["id"]
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    try:
+        now, first_ts, raw = _seed_window_raise(monkeypatch, key)
+        entry = make_cache_entry(
+            status="online", first_ts_epoch=first_ts,
+            recent_history=[db._history_record(dict(raw))],
+            total_tests=6, total_success=5,
+        )
+        st.model_cache[key] = entry
+
+        _raise_the_history_windows(app_yaml)
+        result = config.reload_config()
+        assert result["history_refill"] is True
+        assert len(entry["recent_history"]) == 1, (
+            "the synchronous phase must only trim")
+
+        assert asyncio.run(config.apply_db_changes(result)) is True
+        assert len(entry["recent_history"]) == 5, (
+            "the raised window did not reach the chunk-only rows")
+        assert entry["recent_history"][0]["ts_epoch"] > now - 6 * h.DAY
+        assert db.calc_uptime_pct(key) == 80.0, (
+            "the fast path still published the old short-window rate")
+
+        cold_entry = st.model_cache.pop(key)
+        try:
+            with db._ReadConn() as conn:
+                cold = db.calc_uptime_pct(key, conn=conn)
+        finally:
+            st.model_cache[key] = cold_entry
+        assert cold == 80.0
+
+        plan = stats.plan_chart_read(key, None, None, "card", "benchmark")
+        assert plan is not None
+        oldest = entry["recent_history"][0]["ts_epoch"]
+        assert plan.since == oldest, (
+            "the card default did not follow the refilled window's oldest record")
+        assert plan.history_covers is True
+        assert plan.wide is False
+        assert now - plan.since > 4 * h.DAY, (
+            "the card default still followed the short pre-raise window")
+        stored = db.get_all_model_states()[key]["trends_json"]
+        assert stored == db._serialize_trends(entry.get("trends"))
+        assert stored is not None, "the refilled window produced no trends"
+        assert stored != result["trends"].get(key), (
+            "the persisted trends are still the pre-refill map")
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)
+
+
+def test_a_first_result_inside_the_window_keeps_the_fast_path(
+        app_yaml, fresh_db, monkeypatch):
+    """The raised window is intersected with the model's data, not widened."""
+    key = st.model_registry[0]["id"]
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    try:
+        config.reload_config()
+        now = time.time()
+        first = now - h.DAY
+        rows = [
+            h.record(first),
+            h.record(first + 60, available=False, success=False),
+        ]
+        h.seed({key: rows})
+        db.reconcile_model_state(full=True)
+        entry = make_cache_entry(
+            status="online", first_ts_epoch=first,
+            recent_history=[db._history_record(dict(row)) for row in rows],
+            total_tests=2, total_success=1,
+        )
+        st.model_cache[key] = entry
+
+        _raise_the_history_windows(app_yaml)
+        result = config.reload_config()
+        assert result["history_refill"] is True
+        assert asyncio.run(config.apply_db_changes(result)) is True
+
+        assert len(entry["recent_history"]) == 2
+        assert entry["recent_history"][0]["ts_epoch"] == first
+        assert db.calc_uptime_pct(key) == 50.0
+        plan = stats.plan_chart_read(key, None, None, "card", "benchmark")
+        assert plan is not None
+        assert plan.since == first, "the card default widened past the data"
+        assert plan.history_covers is True
+        assert plan.wide is False
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)
+
+
+def test_a_failed_refill_read_is_a_contained_cache_failure(
+        app_yaml, fresh_db, monkeypatch, caplog):
+    """The synchronous maps still persist when the post-flush read fails."""
+    key = st.model_registry[0]["id"]
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    try:
+        config.reload_config()
+        now = time.time()
+        rows = [h.record(now - 3600 + index * 60, tps=40.0 + index)
+                for index in range(6)]
+        h.seed({key: rows})
+        db.reconcile_model_state(full=True)
+        entry = make_cache_entry(
+            status="online", first_ts_epoch=rows[0]["ts_epoch"],
+            recent_history=[db._history_record(dict(row)) for row in rows],
+            total_tests=6, total_success=6,
+        )
+        st.model_cache[key] = entry
+
+        _raise_the_history_windows(app_yaml)
+        result = config.reload_config()
+        assert result["history_refill"] is True
+        sync_trends = result["trends"][key]
+
+        def _fail():
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(db, "load_all_recent_history", _fail)
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+            assert asyncio.run(config.apply_db_changes(result)) is True
+
+        errors = _error_messages(caplog)
+        assert len(errors) == 1, [record.getMessage() for record in errors]
+        message = errors[0].getMessage()
+        assert "Recent-history refill" in message
+        assert "1 model(s)" in message
+        assert "disk I/O error" in message
+        assert errors[0].exc_info is None
+        # The cache stays trimmed (the next reload/startup repairs it), and the
+        # synchronous map is what reached the durable row.
+        assert len(entry["recent_history"]) == 6
+        stored = db.get_all_model_states()[key]["trends_json"]
+        assert stored == sync_trends
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)
+
+
+def test_a_failed_flush_skips_the_refill_and_the_persist(
+        app_yaml, fresh_db, monkeypatch, caplog):
+    """The flush is the ordering barrier: without it, neither half may run."""
+    key = st.model_registry[0]["id"]
+    saved = dict(st.model_cache)
+    st.model_cache.clear()
+    try:
+        config.reload_config()
+        now = time.time()
+        rows = [h.record(now - 3600 + index * 60, tps=40.0 + index)
+                for index in range(6)]
+        h.seed({key: rows})
+        db.reconcile_model_state(full=True)
+        entry = make_cache_entry(
+            status="online", first_ts_epoch=rows[0]["ts_epoch"],
+            recent_history=[db._history_record(dict(row)) for row in rows],
+            total_tests=6, total_success=6,
+        )
+        st.model_cache[key] = entry
+
+        _raise_the_history_windows(app_yaml)
+        result = config.reload_config()
+        assert result["history_refill"] is True
+
+        batcher = db.WriteBatcher(
+            flush_interval=3600, max_buffer=200, max_pending=1000)
+
+        async def _fail():
+            return False
+
+        monkeypatch.setattr(batcher, "flush", _fail)
+        monkeypatch.setattr(db, "write_batcher", batcher)
+        refills: list[int] = []
+        real_load = db.load_all_recent_history
+
+        def _spy():
+            refills.append(1)
+            return real_load()
+
+        monkeypatch.setattr(db, "load_all_recent_history", _spy)
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger="modelwatcher"):
+            assert asyncio.run(config.apply_db_changes(result)) is True
+
+        assert refills == [], "the refill ran without the flush barrier"
+        errors = _error_messages(caplog)
+        assert len(errors) == 1, [record.getMessage() for record in errors]
+        message = errors[0].getMessage()
+        assert "persist_trends" in message
+        assert "history refill is skipped too" in message
+        assert len(entry["recent_history"]) == 6
+    finally:
+        st.model_cache.clear()
+        st.model_cache.update(saved)
 
 
 # ── R4: durable trend persistence is a contained cache failure ──────────────

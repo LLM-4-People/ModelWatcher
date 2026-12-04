@@ -3,8 +3,8 @@
 Covers the fold's safety gate (byte-for-byte comparison, abort on a tampered
 payload, nothing deleted), the decoder's digest/version checks, the refusal of
 non-finite floats (``orjson`` would turn them into ``null`` without a word),
-and the microsecond timestamp delta that makes the two writer clock reads
-round-trip exactly.
+and the legacy v1 microsecond-delta decode that makes a historical chunk's two
+writer clock reads round-trip exactly.
 """
 import hashlib
 import time
@@ -171,16 +171,37 @@ def test_v1_payload_fixture_decodes(fresh_db):
     assert rows[0]["success"] == 0
 
 
+# ── v1 timestamp arithmetic (legacy decode only) ───────────────────────────
+#
+# Version 1 stored ``_t``, the microsecond delta between the stored text and
+# ``round(ts_epoch * 1e6)``, and reconstructed the text through
+# ``utc_now_iso()``. The encoder no longer writes that shape, but the decoder
+# must reproduce it byte-identically forever, so its arithmetic stays pinned
+# here with a test-local encoder for the fixture documents.
+
+def _v1_delta(ts_epoch, stamp: str) -> int:
+    """The v1 ``_t`` value for a stored text and its ``ts_epoch``."""
+    moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    elapsed = moment - EPOCH
+    micros = (
+        (elapsed.days * 86_400 + elapsed.seconds) * 1_000_000
+        + elapsed.microseconds
+    )
+    return micros - round(ts_epoch * 1_000_000)
+
+
 @pytest.mark.parametrize("delta", [0, 1, -1, 4, -4, 25, -25, 1223, -1223])
-def test_timestamp_delta_round_trips(delta):
+def test_v1_timestamp_delta_round_trips(delta):
     """Two clock reads: the delta is the only thing that keeps the text exact."""
     base = 1_790_000_000.123456
     stamp = h.stamp(base + delta / 1_000_000)
-    assert coldstore._timestamp_delta(base, stamp) == delta
+    assert _v1_delta(base, stamp) == delta
     assert coldstore._stamp_from_delta(base, delta) == stamp
 
 
-def test_timestamp_delta_property_over_100k_pairs():
+def test_v1_timestamp_delta_property_over_100k_pairs():
     """Every microsecond phase and the observed drift range round-trip."""
     drifts = (0, 1, -1, 3, 4, 5, 12, 25, -25, 1200, -1200)
     base = 1_790_000_000.0
@@ -188,23 +209,23 @@ def test_timestamp_delta_property_over_100k_pairs():
         ts = base + (index % 86_400) + (index % 1_000_000) / 1_000_000
         delta = drifts[index % len(drifts)]
         stamp = h.stamp(ts + delta / 1_000_000)
-        stored = coldstore._timestamp_delta(ts, stamp)
+        stored = _v1_delta(ts, stamp)
         assert coldstore._stamp_from_delta(ts, stored) == stamp
         assert stored == round((ts + delta / 1_000_000) * 1_000_000) - round(ts * 1_000_000)
 
 
-def test_microsecond_zero_is_stored_without_a_fraction():
+def test_v1_microsecond_zero_is_stored_without_a_fraction():
     ts = 1_790_000_000.0
     stamp = h.stamp(ts)
     assert "." not in stamp
-    assert coldstore._stamp_from_delta(ts, coldstore._timestamp_delta(ts, stamp)) == stamp
+    assert coldstore._stamp_from_delta(ts, _v1_delta(ts, stamp)) == stamp
 
 
-def test_delta_survives_a_negative_offset_spelling():
-    """A non-UTC text spelling cannot round-trip; the gate must catch it."""
+def test_the_v1_delta_cannot_spell_a_non_canonical_text():
+    """A non-UTC text spelling cannot round-trip through v1; the gate caught it."""
     ts = 1_790_000_000.25
     stamp = "2026-09-21T11:33:20.250000+02:00"
-    delta = coldstore._timestamp_delta(ts, stamp)
+    delta = _v1_delta(ts, stamp)
     assert coldstore._stamp_from_delta(ts, delta) != stamp
 
 
@@ -311,7 +332,7 @@ def test_a_refused_group_does_not_hide_a_newer_folded_chunk(paged):
     """
     key = "Exact::refused"
     p1, p2 = _period(paged, 42), _period(paged, 41)
-    h.seed({key: [h.record(p1 + 60 * i, timestamp="not-a-date")
+    h.seed({key: [h.record(p1 + 60 * i, tps=float("inf"))
                   for i in range(5)]
                  + [h.record(p2 + 60 * i) for i in range(3)]})
     folded = h.fold()
@@ -568,30 +589,27 @@ def test_a_row_of_the_wrong_width_is_a_named_corruption(paged):
         coldstore.decode_chunk(chunk, columns)
 
 
-def test_the_payload_cannot_name_the_provider(paged):
-    """The provider is reconstructed from the model key, never carried in the payload."""
+def test_v2_carries_the_stored_provider_literally(paged):
+    """Version 2 stores the provider instead of deriving it from the key.
+
+    ``parse_model_key``'s prefix is what the writer uses, but an imported row
+    can carry any provider. Storing it literally makes the fold total over that
+    row; version 1 reconstructed it and refused the group forever.
+    """
     key = "Exact::provider"
     period = _period(paged, 41)
     columns = cold_db.cold_columns(db._write_conn)
-    rows = [dict(h.record(period + 60), id=1, provider="Evil")]
+    rows = [dict(h.record(period + 60), id=1, provider="Different Display Name")]
     chunk = coldstore.encode_rows(
         rows, key, "benchmark", columns=columns, codec="zlib", level=9,
     )
     document = orjson.loads(zlib.decompress(chunk["payload"]))
-    assert "provider" not in document["cols"]
+    assert document["v"] == 2
+    assert "provider" in document["cols"]
+    assert "timestamp" in document["cols"]
     decoded = coldstore.decode_chunk(chunk, columns)
-    assert decoded[0]["provider"] == "Exact"
-    assert decoded[0]["provider"] != "Evil"
-
-    document["cols"].append("provider")
-    for values in document["rows"]:
-        values.append("Evil")
-    raw = orjson.dumps(document)
-    chunk["payload"] = zlib.compress(raw, 9)
-    chunk["payload_len"] = len(chunk["payload"])
-    chunk["payload_sha256"] = hashlib.sha256(raw).digest()
-    with pytest.raises(coldstore.ColdChunkCorrupt, match="reconstructs"):
-        coldstore.decode_chunk(chunk, columns)
+    assert decoded[0]["provider"] == "Different Display Name"
+    assert decoded[0]["provider"] != key.split("::", 1)[0]
 
 
 def test_a_raw_row_at_the_chunk_edge_takes_the_descending_fast_path(

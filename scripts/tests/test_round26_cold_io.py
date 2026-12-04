@@ -226,10 +226,10 @@ def test_the_due_group_scan_runs_outside_the_writer_lock(fresh_db, monkeypatch):
     errors: list[BaseException] = []
     real_scan = cold_db._fold_due_groups
 
-    def parked(conn, window_start, period, limit):
+    def parked(conn, window_start, period, limit, after=None):
         reached.set()
         assert release.wait(timeout=20)
-        return real_scan(conn, window_start, period, limit)
+        return real_scan(conn, window_start, period, limit, after=after)
 
     monkeypatch.setattr(cold_db, "_fold_due_groups", parked)
 
@@ -348,7 +348,7 @@ def test_a_parked_group_holds_the_cap_lock_before_the_writer_lock(
     monkeypatch.setattr(cold_db, "_fold_one_group", parked_group)
     monkeypatch.setattr(
         cold_db, "_fold_due_groups",
-        lambda conn, window_start, period, limit: [
+        lambda conn, window_start, period, limit, after=None: [
             {"model_key": "Locks::m", "test_type": "benchmark",
              "period_start": 0.0}])
 
@@ -412,7 +412,7 @@ def _park_one_fold_group(monkeypatch) -> tuple[threading.Event, threading.Event]
     monkeypatch.setattr(cold_db, "_fold_one_group", parked_group)
     monkeypatch.setattr(
         cold_db, "_fold_due_groups",
-        lambda conn, window_start, period, limit: [
+        lambda conn, window_start, period, limit, after=None: [
             {"model_key": "Watcher::m", "test_type": "benchmark",
              "period_start": 0.0}])
     return entered, release
@@ -583,3 +583,38 @@ def test_a_fold_that_keeps_the_cap_skips_the_guard_with_one_warning(
     ]
     assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
     assert "held the cold-cap lock" in warnings[0], warnings[0]
+
+
+def test_the_archive_prune_selection_is_metadata_only(fresh_db, monkeypatch):
+    """The prune's tail selection must not materialise whole-chunk payloads.
+
+    The archive prune runs under the writer lock inside the caller's
+    transaction; a long trailing-failure tail would hold every selected
+    payload while it deletes them by identity. Only the straddler's row (a
+    single ``get_chunk``) may be read, never the ``SELECT *`` tail.
+    """
+    key = "ColdIo::prune"
+    start = _seed_one_row_periods(key, 6, monkeypatch)
+    coldstore.clear_cache()
+    fetched = _count_payload_fetches(monkeypatch)
+    statements: list[str] = []
+    db._write_conn.set_trace_callback(statements.append)
+    try:
+        with db._write_lock, db._write_transaction():
+            removed = cold_db._cold_prune_after(
+                db._write_conn, key, start + 3 * PERIOD, db._row_to_dict)
+    finally:
+        db._write_conn.set_trace_callback(None)
+
+    assert removed == 3
+    selections = [
+        text for text in statements
+        if "period_start + period_seconds >" in text
+    ]
+    assert selections, "the prune selection did not run"
+    assert all("SELECT *" not in text for text in selections), selections
+    payloads = _payload_statements(statements)
+    assert len(payloads) == 1, (
+        "the prune read more than the straddler's row: " f"{payloads}")
+    assert "period_start = " in payloads[0], payloads[0]
+    assert fetched == [], "the prune hydrated a whole-chunk payload"

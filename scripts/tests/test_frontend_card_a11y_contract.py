@@ -174,9 +174,44 @@ console.log('card description relationship ok');
 """)
 
 
+def test_card_kpi_reflow_keeps_four_tiles_and_the_description_readings():
+    """A5-2: enlarged text reflows the tile row; it must not lose a reading.
+
+    The container steps change only the track count (21.5rem two-up, 9rem
+    one-up), so the four tiles keep equal heights, row alignment and their
+    stable ids at root 16/20/24/32. The visual row is ``aria-hidden``, so the
+    name button's ``#card-desc-*`` span is the carrier: it still prints all
+    four values with their tiers independently of the container query, which
+    is why the fix is a track threshold rather than hiding or shrinking the
+    value text.
+    """
+    dom = _read("dom.js")
+    assert 'class="card-stats grid grid-cols-4 gap-2 text-center" aria-hidden="true"' in dom
+    for tile in ("ttft-${safeId}", "tps-${safeId}", "p99-${safeId}", "up-${safeId}"):
+        assert f"id: `{tile}`" in dom, f"the {tile} tile id moved"
+    facts = dom[dom.index("function _cardMetricFacts"):dom.index("function offlineBadge")]
+    for metric in ("'ttft'", "'tps'", "'raw_p99_itl_ms'", "'uptime'"):
+        assert metric in facts, f"the card description lost {metric}"
+    assert "metricLabel(metric)" in facts
+    assert "tierWord(metric, value)" in facts
+    # The value stays real, root-relative text: 1.4.4 requires it to resize,
+    # and the rem tile thresholds are what make the row reflow with it.
+    fmt = _read("format.js")
+    assert "const valSizeCls = 'text-base';" in fmt
+    assert 'aria-label="${esc(label)} ${esc(plainText(valueHTML))}' in fmt, (
+        "the tile lost its full-value accessible label"
+    )
+    # ...and the tile row must therefore reflow with that root, at both the
+    # two-up and one-up steps, or the visual reading is lost (A5-2). The layout
+    # contract owns the unit/order contract; this pins the a11y consequence.
+    steps = re.findall(
+        r"@container \(max-width: ([\d.]+)(px|rem)\) \{\s*\.card-stats", _index())
+    assert steps == [("21.5", "rem"), ("9", "rem")], (
+        "the tile row no longer reflows at a root-relative threshold: " + repr(steps)
+    )
+
+
 # ── 6. The title, not the secondary badge, owns a narrow card ───────────────
-
-
 def test_narrow_cards_yield_the_capability_badge_to_the_title():
     """MEDIUM: at 768 px the badge stack took 212 of 348 px.
 

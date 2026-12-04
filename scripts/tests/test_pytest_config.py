@@ -20,7 +20,6 @@ from __future__ import annotations
 import ast
 import os
 import re
-import shlex
 import subprocess
 import sys
 import textwrap
@@ -28,6 +27,17 @@ import tomllib
 from pathlib import Path
 
 import yaml
+from _workflow_invocations import (
+    REQUIRED_CI_PYTEST_COMMAND,
+    REQUIRED_CI_PYTEST_FLAGS,
+    REQUIRED_CI_PYTEST_TARGET,
+    REQUIRED_CI_STEP_ENV,
+    narrowing_options,
+    normalized_step_run,
+    pytest_invocation_errors,
+    required_ci_step,
+    required_ci_step_errors,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
@@ -36,9 +46,9 @@ TESTS_DIR = ROOT / "scripts" / "tests"
 
 # `addopts` may only carry the quiet flag. A `-k`/`-m`/`--deselect`/`--ignore`
 # there would silently shrink the gate on every run, including CI, with no
-# visible diff to the test command anyone reviews.
+# visible diff to the test command anyone reviews. The option list lives in
+# `_workflow_invocations` so `addopts` and the CI command share one definition.
 APPROVED_ADDOPTS = ("-q",)
-DESELECTING_OPTIONS = ("-k", "-m", "--deselect", "--ignore", "--ignore-glob")
 
 # Wall-clock inequalities are only legitimate when the time bound *is* the
 # behaviour (a deadline, cancellation, or bounded wait). A throughput ceiling
@@ -162,9 +172,6 @@ def _unlisted_timing_assertions(paths: list[Path]) -> list[str]:
     ]
 
 
-def _deselecting_options(addopts: str) -> list[str]:
-    return [token for token in shlex.split(addopts) if token in DESELECTING_OPTIONS]
-
 _TRIVIAL_TEST = "def test_ok():\n    assert True\n"
 _MARKED_TEST = textwrap.dedent(
     """\
@@ -223,23 +230,18 @@ def test_unregistered_marker_fails_from_addopts_and_cli(tmp_path):
     assert from_cli.returncode == 2, from_cli.stdout + from_cli.stderr
 
 
-def _ci_test_commands() -> list[str]:
-    document = yaml.safe_load(CI.read_text(encoding="utf-8"))
-    return [
-        line
-        for job in document["jobs"].values()
-        for step in job.get("steps", [])
-        for line in str(step.get("run", "")).splitlines()
-        if line.strip().startswith(("python -m pytest", "pytest "))
-    ]
-
-
 def test_ci_runs_the_suite_with_the_strict_flags():
-    """The command that runs the suite owns the guarantee; losing it fails here."""
-    commands = _ci_test_commands()
-    suite_commands = [line for line in commands if "scripts/tests" in line]
-    assert len(suite_commands) == 1, f"expected one CI suite command, found {commands}"
-    command = suite_commands[0]
+    """The command that runs the suite owns the guarantee; losing it fails here.
+
+    The step is located through the shared required-gate validator, so it is
+    guaranteed to be the whole, unconditional invocation, not a line inside a
+    larger or disabled step.
+    """
+    document = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    assert required_ci_step_errors(document) == []
+    step = required_ci_step(document, REQUIRED_CI_PYTEST_COMMAND)
+    assert step is not None, "the required CI suite step is missing"
+    command = normalized_step_run(step)
     assert re.search(r"--timeout=\d+", command), command
     assert "--strict-config" in command, (
         "CI no longer passes --strict-config; an unknown ini option would stop "
@@ -247,6 +249,15 @@ def test_ci_runs_the_suite_with_the_strict_flags():
     assert "--strict-markers" in command, (
         "CI no longer passes --strict-markers; an unregistered marker would stop "
         f"being a gate: {command}")
+    assert narrowing_options(command) == [], command
+    assert pytest_invocation_errors(command) == [], command
+    assert REQUIRED_CI_STEP_ENV[REQUIRED_CI_PYTEST_COMMAND] == {
+        "MW_REQUIRE_NODE": "1",
+        "MW_RELEASE": "1",
+    }, (
+        "the suite step must fail a Node-less runner and a missing release CSS "
+        "artifact instead of skipping either contract green"
+    )
 
 
 def test_addopts_is_exactly_the_approved_allowlist():
@@ -262,15 +273,26 @@ def test_addopts_is_exactly_the_approved_allowlist():
         f"pyproject addopts is {addopts!r}; approved: {APPROVED_ADDOPTS}. "
         "Deselection belongs on an explicit command line, never in the default run"
     )
-    assert _deselecting_options(addopts) == [], addopts
+    assert narrowing_options(addopts) == [], addopts
 
 
-def test_a_deselecting_addopts_is_rejected_by_the_gate():
-    assert _deselecting_options('-q -k "not slow"') == ["-k"]
-    assert _deselecting_options("-q -m integration") == ["-m"]
-    assert _deselecting_options("-q --deselect test_x.py::test_y") == ["--deselect"]
-    assert _deselecting_options("-q --ignore scripts/tests/test_db.py") == ["--ignore"]
-    assert _deselecting_options("-q") == []
+def test_the_approved_target_and_flags_are_pinned():
+    """The target and flags are independent owners, not one narrowable literal."""
+    assert REQUIRED_CI_PYTEST_TARGET == "scripts/tests/", (
+        "the approved target must stay the whole suite directory"
+    )
+    assert REQUIRED_CI_PYTEST_FLAGS == (
+        "-v",
+        "--timeout=60",
+        "--strict-config",
+        "--strict-markers",
+        "-ra",
+    )
+    target = ROOT / REQUIRED_CI_PYTEST_TARGET
+    assert target.is_dir(), REQUIRED_CI_PYTEST_TARGET
+    assert list(target.glob("test_*.py")), "the approved target has no test files"
+    assert pytest_invocation_errors(REQUIRED_CI_PYTEST_COMMAND) == []
+    assert narrowing_options(REQUIRED_CI_PYTEST_COMMAND) == []
 
 
 def test_no_wall_clock_throughput_ceiling_is_added_silently():

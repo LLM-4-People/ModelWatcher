@@ -185,20 +185,26 @@ def test_compact_media_queries_follow_the_declared_breakpoint():
 
 
 def test_named_component_and_container_widths_stay_pinned():
-    """The prose calls 343/420 container and 420/480 media widths pinned.
+    """The prose calls the root-relative tile steps and 420 px container pinned.
 
     The media numbers are already pinned by the set equality above; this pins
     what each named exception does, including the 420 px container query, so
     changing it to another width cannot pass as a "named exception".
     """
     css = _index()
-    assert css.count("@container (max-width: 343px)") == 1
+    assert css.count("@container (max-width: 21.5rem)") == 1
+    assert css.count("@container (max-width: 9rem)") == 1
     assert css.count("@container (max-width: 420px)") == 1
     narrow = re.search(
-        r"@container \(max-width: 343px\) \{\s*\.card-stats \{(.*?)\}\s*\}",
+        r"@container \(max-width: 21\.5rem\) \{\s*\.card-stats \{(.*?)\}\s*\}",
         css, re.S)
     assert narrow and "repeat(2, minmax(0, 1fr))" in narrow.group(1), (
-        "the 343px container query no longer makes the tile grid 2x2")
+        "the 21.5rem container query no longer makes the tile grid 2x2")
+    one_up = re.search(
+        r"@container \(max-width: 9rem\) \{\s*\.card-stats \{(.*?)\}\s*\}",
+        css, re.S)
+    assert one_up and "minmax(0, 1fr)" in one_up.group(1), (
+        "the 9rem container query no longer makes the tile grid one column")
     caps = re.search(
         r"@container \(max-width: 420px\) \{\s*\.badge-caps \{(.*?)\}\s*\}",
         css, re.S)
@@ -303,9 +309,13 @@ def test_card_measure_block_keeps_one_rhythm_at_every_width():
     assert "display: flex" in _rule(css, ".card-stats .tier-meter"), (
         "the tier meter still rides inline with the value and can wrap"
     )
-    narrow = re.search(r"@container \(max-width: 343px\) \{(.*?)\n  \}", css, re.S)
+    narrow = re.search(r"@container \(max-width: 21\.5rem\) \{(.*?)\n  \}", css, re.S)
     assert narrow and "grid-template-columns: repeat(2, minmax(0, 1fr))" in narrow.group(1), (
         "the tile row does not become two equal columns before the label wraps"
+    )
+    one_up = re.search(r"@container \(max-width: 9rem\) \{(.*?)\n  \}", css, re.S)
+    assert one_up and "grid-template-columns: minmax(0, 1fr)" in one_up.group(1), (
+        "the narrowest card cannot fall to one full-width tile"
     )
     dom = _strip_js_comments(_read("dom.js"))
     assert 'class="card-head flex items-start justify-between shrink-0"' in dom
@@ -316,6 +326,37 @@ def test_card_measure_block_keeps_one_rhythm_at_every_width():
     )
     assert "scoresEl.className = sg ?" not in dom, (
         "the score wrapper still collapses its reserved line on an empty score"
+    )
+
+
+def test_card_tile_thresholds_scale_with_the_root_font_size():
+    """A5-2: a literal 343 px tile breakpoint never fired under enlarged text.
+
+    The value line is ``text-base`` (1rem) with rem padding and gaps, so at a
+    24/32 px browser default font its nowrap run grows while a px container
+    query does not: 8 of 40 tiles clipped at root 24 and all 32 at root 32
+    (``146.6ms`` ellipsized to ``146…``). The tile comment already derives
+    ``4 x 5rem + 3 x 0.5rem = 21.5rem``, so both tile steps must be expressed in
+    rem, with the one-up step last so it wins at equal specificity. A px
+    threshold on ``.card-stats`` is therefore drift, not a named exception.
+    """
+    raw = _index()
+    assert "4 x 5rem + 3 x 0.5rem = 21.5rem" in raw, (
+        "the tile comment lost the derivation of the root-relative threshold"
+    )
+    css = _strip_css_comments(raw)
+    steps = re.findall(
+        r"@container \(max-width: ([\d.]+)(px|rem)\) \{\s*\.card-stats \{", css)
+    assert steps == [("21.5", "rem"), ("9", "rem")], (
+        "the tile thresholds are not the two root-relative steps: " + repr(steps)
+    )
+    assert "@container (max-width: 343px)" not in css
+    assert "21.5rem = 344px" not in raw, (
+        "the px equivalence is back as a second owner")
+    assert css.index("@container (max-width: 9rem)") > css.index(
+        "@container (max-width: 21.5rem)"), (
+        "the one-up step must follow the two-up step; at equal specificity the "
+        "later rule wins, and reversing them leaves a narrow card two-up"
     )
 
 
@@ -660,11 +701,15 @@ def test_header_meta_separator_is_sized_like_the_text_it_separates():
 
 
 def test_mobile_toast_clears_the_footer_and_the_home_indicator():
-    """P2-7: a 16px bottom toast covered the MIT-license link on safe-area devices.
+    """P2-7 / A5-4: the bottom toast covered the footer and ignored side insets.
 
     At 320/390 with a 34px inset it overlapped the footer by 43px; even with no
     inset it covered the link's top 4px. The mobile rule must place the layer
-    above the 25px footer and add the inset.
+    above the 25px footer and add the inset. A landscape notch also sits over
+    the fixed tray's side edge, so both edges use `max(16px, env(...))` and the
+    compact rule must release the inherited `calc(100vw - 32px)` width (with
+    both insets moving the box inwards, a fixed width overflowed the right
+    edge by 62px in the measured 568x320 case).
     """
     html = _index()
     mobile = [
@@ -676,10 +721,88 @@ def test_mobile_toast_clears_the_footer_and_the_home_indicator():
         re.search(r"bottom:\s*calc\(2rem \+ env\(safe-area-inset-bottom,\s*0px\)\)", body)
         for body in mobile
     ), "the mobile toast does not clear the footer/safe area: " + str(mobile)
-    desktop = [body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html) if "top: 70px" in body]
+    assert any(
+        re.search(r"left:\s*max\(16px,\s*env\(safe-area-inset-left,\s*0px\)\)", body)
+        and re.search(r"right:\s*max\(16px,\s*env\(safe-area-inset-right,\s*0px\)\)", body)
+        and re.search(r"\bwidth:\s*auto\b", body)
+        for body in mobile
+    ), "the compact toast still sits in a landscape side inset: " + str(mobile)
+    desktop = [
+        body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html)
+        if re.search(r"top:\s*calc\(70px \+ env\(safe-area-inset-top,\s*0px\)\)", body)
+    ]
     assert desktop and all("bottom:" not in body for body in desktop), (
         "the desktop toast rule was moved off its top anchor: " + str(desktop)
     )
+    assert any(
+        re.search(r"right:\s*max\(16px,\s*env\(safe-area-inset-right,\s*0px\)\)", body)
+        for body in desktop
+    ), "the desktop toast tray ignores the landscape right inset: " + str(desktop)
+
+
+def test_toast_tray_is_viewport_bounded_and_scrollable():
+    """P3: 3-4 long toasts grew past the viewport and covered the header.
+
+    The tray had no height bound: at 568x320 two long toasts put its top at
+    20.44 px, three at -106.8 px and four at -234.12 px, over the header's Help
+    button. Desktop is bounded below its inset-aware 70 px anchor; the compact
+    bottom sheet is bounded to half the viewport (header-independent - the
+    sticky header measured 107 px at both 390x844 and 568x320 and wraps with the
+    viewport, so a fixed header reserve would have to track it). The stack
+    scrolls instead, while the gaps stay click-through.
+
+    The verifier then found two safe-area gaps in the desktop anchor: with a
+    24 px top inset the header shifted so Help ended at y=88 while the tray
+    still started at 70 (an 18 px overlap with an interactive control), and
+    with a 21 px bottom inset the newest toast's border ended at 374.13 while
+    the safe bottom was 369. The anchor now follows the top inset and the bound
+    clears the larger of the 16 px edge gap and the bottom inset; at both
+    insets 0 the geometry is the old 70 px / 16 px.
+    """
+    html = _index()
+    desktop = [
+        body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html)
+        if re.search(r"top:\s*calc\(70px \+ env\(safe-area-inset-top,\s*0px\)\)", body)
+    ]
+    assert desktop, "the desktop toast rule lost its inset-aware top anchor"
+    assert any(
+        re.search(
+            r"max-height:\s*calc\(100dvh - 70px - env\(safe-area-inset-top,\s*0px\)"
+            r" - max\(16px,\s*env\(safe-area-inset-bottom,\s*0px\)\)\)",
+            body,
+        )
+        and re.search(r"overflow-y:\s*auto", body)
+        and re.search(r"overflow-x:\s*hidden", body)
+        and re.search(r"overscroll-behavior:\s*contain", body)
+        and re.search(r"pointer-events:\s*none", body)
+        for body in desktop
+    ), "the desktop tray does not clear both safe-area insets: " + str(desktop)
+    assert any(re.search(r"width:\s*calc\(100vw - 32px\)", body) for body in desktop), (
+        "the desktop tray width changed"
+    )
+
+    mobile = [body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html) if "bottom:" in body]
+    assert mobile, "the mobile toast placement rule is gone"
+    assert any(
+        re.search(r"max-height:\s*50dvh", body)
+        and re.search(r"width:\s*auto", body)
+        and re.search(r"max-width:\s*none", body)
+        for body in mobile
+    ), "the compact tray is not bounded to half the viewport: " + str(mobile)
+    assert any(
+        re.search(r"bottom:\s*calc\(2rem \+ env\(safe-area-inset-bottom,\s*0px\)\)", body)
+        for body in mobile
+    ), "the compact tray no longer clears the footer/safe area: " + str(mobile)
+
+    # The container is click-through; only a toast takes pointer events, so the
+    # band between toasts cannot capture a click aimed at the page.
+    toast = _rule(html, ".toast {")
+    assert re.search(r"pointer-events:\s*auto", toast), "a toast no longer takes pointer events"
+    dismiss = re.findall(r"\.toast-dismiss\s*\{([^}]*)\}", html)
+    assert any(
+        re.search(r"min-width:\s*24px", body) and re.search(r"min-height:\s*24px", body)
+        for body in dismiss
+    ), "the toast dismiss target is no longer 24x24"
 
 
 def test_header_meta_is_one_labelled_line():

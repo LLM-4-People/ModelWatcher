@@ -877,6 +877,19 @@ def _migration_cold_decode_row_cap(conn: sqlite3.Connection):
         raise RuntimeError(message)
 
 
+def _migration_cold_encoding_v2(conn: sqlite3.Connection):
+    """Marker for the cold payload encoding change (no DDL, no data rewrite).
+
+    New cold chunks are written as encoding version 2 (literal ``timestamp``
+    and ``provider``); version-1 chunks stay readable forever. Each payload is
+    self-describing through ``cold_chunks.encoding_version``, so nothing needs
+    rewriting here. The ledger entry is the point: ``refuse_future_schema()``
+    makes a build that predates v2 decode refuse this database at boot instead
+    of answering 500s for every v2 chunk it cannot read.
+    """
+    del conn  # marker only: no schema or row change
+
+
 _MIGRATIONS: list[tuple[int, str, object]] = [
     (1,  "test_type",                   _migration_test_type),
     (2,  "first_ts_epoch",             _migration_first_ts_epoch),
@@ -923,6 +936,7 @@ _MIGRATIONS: list[tuple[int, str, object]] = [
     (40, "cold_chunks",                 _migration_cold_chunks),
     (41, "model_info_price_bounds",     _migration_model_info_price_bounds),
     (42, "cold_decode_row_cap",         _migration_cold_decode_row_cap),
+    (43, "cold_encoding_v2",            _migration_cold_encoding_v2),
 ]
 
 _LATEST_VERSION = _MIGRATIONS[-1][0]

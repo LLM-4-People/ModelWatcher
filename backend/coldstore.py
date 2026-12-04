@@ -1,27 +1,43 @@
 """Cold chunk store: every folded test result, compressed without loss.
 
-Rows older than ``metrics.raw_detail_window_seconds`` leave ``test_results``
-and become one compressed chunk per ``(model_key, test_type, period)``. The
-chunk keeps every stored column, the row id (the history cursor identity), and
-the exact ``timestamp`` text; only ``provider`` is omitted because it is
-``parse_model_key(model_key)[0]`` by the same rule ``db._record_to_row`` used to
-write it.
+Rows older than ``metrics.raw_detail_window_seconds`` are folded out of
+``test_results`` into one compressed chunk per ``(model_key, test_type,
+period)``. The window is a fold frontier, not a reader guarantee: a period that
+was due when selected stays folded if the window is raised later, and the
+window-aware readers union raw rows with the chunks. The chunk keeps every
+stored column and the row id (the history cursor identity).
+
+Encoding version 2 stores ``timestamp`` and ``provider`` literally, so any
+accepted timestamp spelling and any stored provider round-trip. Version 1
+(legacy, read-only) omitted ``provider`` - derived from the model key the way
+``db._record_to_row`` writes it - and spelled ``timestamp`` as ``_t``, a
+microsecond delta from ``round(ts_epoch * 1_000_000)``.
 
 This module owns the encoding, the decoded-chunk cache, and the DDL. It imports
 only ``backend.state``, stdlib, and ``orjson`` - the writer connection and lock
 are passed in by ``backend.db`` - so it adds no import edge and stays outside
 the database layer's dependency cycle.
 
-``encoding_version`` 1 payload::
+``encoding_version`` 2 payload (the only shape new chunks are written in)::
+
+    {"v": 2, "cols": ["id", "model_key", ..., "timestamp", "provider"], ...}
+
+``cols`` is the subset of ``("id", *_RESULT_COLUMNS)`` that has at least one
+non-null value, plus ``timestamp`` and (when the stored table has it)
+``provider`` always: both are exact stored values, not something derivable
+from ``ts_epoch`` or the model key, so storing them literally is what makes the
+fold total over an import.
+
+``encoding_version`` 1 payload (legacy; still decoded byte-identically)::
 
     {"v": 1, "cols": ["id", "model_key", ..., "_t"], "rows": [[...], ...]}
 
-``cols`` is the subset of ``("id", *_RESULT_COLUMNS)`` that has at least one
-non-null value; ``provider`` never appears and ``timestamp`` is spelled ``_t``,
-holding the microsecond delta between the stored timestamp and
-``round(ts_epoch * 1_000_000)``. The writer takes two clock reads that differ by
-a few microseconds and neither is derivable from the other, so the delta is
-what makes the text round-trip byte for byte.
+``provider`` never appears and ``timestamp`` is spelled ``_t``, holding the
+microsecond delta between the stored timestamp and
+``round(ts_epoch * 1_000_000)``. That delta could only reproduce the canonical
+``utc_now_iso()`` spelling, which is why any other accepted spelling was
+permanently refused; no chunk is written in this shape any more, and a build
+that predates v2 refuses the v43 schema marker at boot.
 """
 
 import hashlib
@@ -38,7 +54,13 @@ import backend.state as st
 from backend.state import c, parse_model_key, utc_now_iso
 
 KIND_TEST_RESULT = "test_result"
-ENCODING_VERSION = 1
+# The payload version new chunks are written in. Version 2 stores ``timestamp``
+# and ``provider`` literally; version 1 is legacy and read-only.
+ENCODING_VERSION = 2
+# Every payload version this build can decode. A chunk whose metadata names a
+# version outside this tuple is refused (including a v2 chunk read by a build
+# that predates it, which is why migration v43 records the format change).
+SUPPORTED_ENCODING_VERSIONS = (1, 2)
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # The one owner of the cold schema. ``db.SCHEMA_SQL`` embeds it for a fresh
 # database and migration v40 executes it for an existing one, so the two can
@@ -221,38 +243,19 @@ class ColdChunkCorrupt(ColdStoreError):
     """A stored chunk cannot be decoded (digest, shape, or codec)."""
 
 
-# ── Timestamp arithmetic ───────────────────────────────────────────────────
-
-
-def _datetime_to_us(value: datetime) -> int:
-    """Exact integer microseconds since the epoch (no float round trip)."""
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    value = value.astimezone(UTC)
-    return (
-        (value.toordinal() - _UNIX_EPOCH.toordinal()) * 86_400
-        + value.hour * 3_600 + value.minute * 60 + value.second
-    ) * 1_000_000 + value.microsecond
-
-
-def _parse_stamp(text) -> datetime:
-    if not isinstance(text, str) or not text:
-        raise ColdEncodingError(f"timestamp is not a string: {text!r}")
-    try:
-        return datetime.fromisoformat(text)
-    except ValueError as e:
-        raise ColdEncodingError(f"timestamp is not ISO 8601: {text!r}") from e
-
-
-def _timestamp_delta(ts_epoch, timestamp) -> int:
-    """Microseconds between the stored text and ``round(ts_epoch * 1e6)``."""
-    if not isinstance(ts_epoch, (int, float)) or not math.isfinite(ts_epoch):
-        raise ColdEncodingError(f"ts_epoch is not a finite number: {ts_epoch!r}")
-    return _datetime_to_us(_parse_stamp(timestamp)) - round(ts_epoch * 1_000_000)
+# ── Timestamp arithmetic (v1 decode only) ──────────────────────────────────
 
 
 def _stamp_from_delta(ts_epoch, delta) -> str:
-    """Reconstruct the text through the one timestamp formatter."""
+    """Reconstruct a v1 row's text through the one timestamp formatter.
+
+    Version 1 never stored the text: it stored the microsecond delta from
+    ``round(ts_epoch * 1e6)``, and decoding spells the instant through
+    ``utc_now_iso()``. That is why only the canonical ``+00:00`` spelling ever
+    survived a v1 round trip; version 2 stores the text literally and never
+    calls this. The delta stays an integer exactly so the old payloads keep
+    decoding byte for byte.
+    """
     moment = _UNIX_EPOCH + timedelta(
         microseconds=round(ts_epoch * 1_000_000) + int(delta)
     )
@@ -322,17 +325,44 @@ def summarize(rows, columns=None) -> dict:
 
 
 def _payload_columns(rows, columns) -> list[str]:
-    """Column subset with at least one non-null value; provider always omitted."""
+    """Column subset for a v2 payload; ``timestamp``/``provider`` always kept.
+
+    Every other column appears only when at least one row has a non-null value
+    for it. ``timestamp`` and ``provider`` are exact stored values, so they are
+    emitted even when every value is null: omitting them would make the decoder
+    fall back to a reconstructed value, and the fold would refuse a legal row.
+    """
     used = []
     for col in columns:
-        if col == "provider":
-            continue
-        if col == "timestamp":
-            used.append("_t")
+        if col in ("timestamp", "provider"):
+            used.append(col)
             continue
         if any(_get(row, col) is not None for row in rows):
             used.append(col)
     return used
+
+
+def _check_literal_columns(rows, cols, model_key, test_type) -> None:
+    """Refuse a row whose literal ``timestamp``/``provider`` cannot round-trip.
+
+    Both are stored verbatim in a v2 payload and validated by the decoder, so
+    checking them here names the field and the row id instead of surfacing as a
+    round-trip mismatch after the whole chunk was built. ``provider`` may be
+    NULL (a legacy/imported row); ``timestamp`` is ``NOT NULL`` in the schema
+    and is required by the format.
+    """
+    for row in rows:
+        stamp = _get(row, "timestamp")
+        if not isinstance(stamp, str) or not stamp:
+            raise ColdEncodingError(
+                f"{model_key} {test_type} id={_get(row, 'id')}: timestamp is "
+                f"not a non-empty string: {stamp!r}")
+        if "provider" in cols:
+            provider = _get(row, "provider")
+            if provider is not None and not isinstance(provider, str):
+                raise ColdEncodingError(
+                    f"{model_key} {test_type} id={_get(row, 'id')}: provider "
+                    f"is not a string: {provider!r}")
 
 
 def encode_rows(rows, model_key: str, test_type: str, *, columns,
@@ -355,14 +385,12 @@ def encode_rows(rows, model_key: str, test_type: str, *, columns,
         raise ColdEncodingError(f"unknown codec {codec!r}")
     _check_finite(rows, columns)
     cols = _payload_columns(rows, columns)
+    if "timestamp" not in cols:
+        raise ColdEncodingError(
+            f"{model_key} {test_type}: the stored columns have no timestamp")
+    _check_literal_columns(rows, cols, model_key, test_type)
     try:
-        body = []
-        for row in rows:
-            body.append([
-                _timestamp_delta(_get(row, "ts_epoch"), _get(row, "timestamp"))
-                if col == "_t" else _get(row, col)
-                for col in cols
-            ])
+        body = [[_get(row, col) for col in cols] for row in rows]
         raw = orjson.dumps({"v": ENCODING_VERSION, "cols": cols, "rows": body})
     except (TypeError, ValueError, OverflowError, UnicodeError) as exc:
         raise ColdEncodingError(
@@ -468,14 +496,27 @@ def _same_metadata(left, right) -> bool:
     return left == right
 
 
-def _document_rows(document, columns, meta) -> tuple[list, list]:
-    """Validate the payload's outer shape and return ``(cols, raw_rows)``."""
+def _document_rows(document, columns, meta, version) -> tuple[list, list]:
+    """Validate the payload's outer shape and return ``(cols, raw_rows)``.
+
+    The document's own ``v`` must agree with the chunk metadata's
+    ``encoding_version``: a payload rewritten into another version without its
+    row metadata is ambiguous, and the two must never be read as a mixture.
+    The column rules are per version: v1 spells the timestamp as ``_t`` and
+    reconstructs ``provider``; v2 stores both literally and requires
+    ``provider`` in the payload whenever the table snapshot owns the column.
+    """
     if not isinstance(document, dict):
         raise ColdChunkCorrupt(
             f"payload document is a {type(document).__name__}, not an object")
-    if document.get("v") != ENCODING_VERSION:
+    payload_version = document.get("v")
+    if not _is_int(payload_version):
         raise ColdChunkCorrupt(
-            f"payload version {document.get('v')!r} disagrees")
+            f"payload version {payload_version!r} is not an integer")
+    if payload_version != version:
+        raise ColdChunkCorrupt(
+            f"payload version {payload_version!r} disagrees with the chunk "
+            f"metadata ({version!r})")
     cols = document.get("cols")
     if not isinstance(cols, list) or not cols:
         raise ColdChunkCorrupt("payload columns are missing")
@@ -487,11 +528,28 @@ def _document_rows(document, columns, meta) -> tuple[list, list]:
         raise ColdChunkCorrupt("payload repeats a column name")
     if "id" not in cols:
         raise ColdChunkCorrupt("payload columns are missing the row id")
-    if "_t" not in cols:
-        raise ColdChunkCorrupt("payload columns are missing the timestamp delta")
-    if "provider" in cols or "timestamp" in cols:
-        raise ColdChunkCorrupt(
-            "payload carries a column the encoding reconstructs")
+    if version == 1:
+        if "_t" not in cols:
+            raise ColdChunkCorrupt(
+                "payload columns are missing the timestamp delta")
+        if "provider" in cols or "timestamp" in cols:
+            raise ColdChunkCorrupt(
+                "payload carries a column the encoding reconstructs")
+    else:
+        if "timestamp" not in cols:
+            raise ColdChunkCorrupt(
+                "payload columns are missing the stored timestamp")
+        if "_t" in cols:
+            raise ColdChunkCorrupt(
+                "payload carries a v1 timestamp delta in a v2 document")
+        if "provider" in columns and "provider" not in cols:
+            # A conforming v2 encoder always emits the column when the table
+            # owns it (even when every value is NULL), so an omission is a
+            # forged payload: decoding it would silently fall back to the
+            # provider derived from the model key. A legacy table without the
+            # column legitimately omits it and must still round-trip.
+            raise ColdChunkCorrupt(
+                "payload columns are missing the stored provider")
     raw_rows = document.get("rows")
     if not isinstance(raw_rows, list) or not raw_rows:
         raise ColdChunkCorrupt("payload rows are missing")
@@ -502,7 +560,8 @@ def _document_rows(document, columns, meta) -> tuple[list, list]:
     return cols, raw_rows
 
 
-def _decode_row(values, cols, columns, model_key, test_type, provider) -> dict:
+def _decode_row(values, cols, columns, model_key, test_type, provider,
+                version) -> dict:
     """Validate one row's width, values, and identity, and build its dict."""
     if not isinstance(values, list):
         raise ColdChunkCorrupt(
@@ -512,9 +571,16 @@ def _decode_row(values, cols, columns, model_key, test_type, provider) -> dict:
             f"row width {len(values)} disagrees with {len(cols)} columns")
     stored = dict.fromkeys(columns)
     stored["model_key"] = model_key
-    stored["provider"] = provider
+    if "provider" in columns:
+        # Only a table that owns the column gets the key. Deriving it for a
+        # table without ``provider`` used to add a field the raw row never had,
+        # so ``encode_verified(project=db._row_to_dict)`` refused the group.
+        stored["provider"] = provider
     stored["test_type"] = test_type
     delta = None
+    timestamp = None
+    literal_provider = None
+    provider_carried = "provider" in cols
     for col, value in zip(cols, values, strict=True):
         if isinstance(value, (list, dict)):
             # Every stored column is a SQLite scalar (or NULL); the cold read
@@ -535,6 +601,15 @@ def _decode_row(values, cols, columns, model_key, test_type, provider) -> dict:
             if not _is_int(value):
                 raise ColdChunkCorrupt("timestamp delta is not an integer")
             delta = value
+        elif col == "timestamp":
+            if not isinstance(value, str) or not value:
+                raise ColdChunkCorrupt(
+                    "payload timestamp is not a non-empty string")
+            timestamp = value
+        elif col == "provider":
+            if value is not None and not isinstance(value, str):
+                raise ColdChunkCorrupt("payload provider is not a string")
+            literal_provider = value
         elif col == "model_key":
             if value != model_key:
                 raise ColdChunkCorrupt(
@@ -555,7 +630,16 @@ def _decode_row(values, cols, columns, model_key, test_type, provider) -> dict:
             stored[col] = value
     if stored.get("ts_epoch") is None:
         raise ColdChunkCorrupt("row is missing its timestamp")
-    stored["timestamp"] = _stamp_from_delta(stored["ts_epoch"], delta)
+    if version == 1:
+        if delta is None:
+            raise ColdChunkCorrupt("row is missing its timestamp delta")
+        stored["timestamp"] = _stamp_from_delta(stored["ts_epoch"], delta)
+    else:
+        if timestamp is None:
+            raise ColdChunkCorrupt("row is missing its stored timestamp")
+        stored["timestamp"] = timestamp
+        if provider_carried:
+            stored["provider"] = literal_provider
     return stored
 
 
@@ -588,7 +672,7 @@ def _verify_metadata(meta, rows) -> None:
             raise ColdChunkCorrupt("chunk min_ts is after max_ts")
 
 
-def _decode_document(document, meta, columns) -> list[dict]:
+def _decode_document(document, meta, columns, version) -> list[dict]:
     """Validate the payload's shape and cross-check it against the chunk row.
 
     A digest proves the bytes were not altered, not that they describe a usable
@@ -598,7 +682,7 @@ def _decode_document(document, meta, columns) -> list[dict]:
     or as a wrong answer. Every check here raises ``ColdChunkCorrupt``, which is
     the one class both the tolerant and the exactness paths understand.
     """
-    cols, raw_rows = _document_rows(document, columns, meta)
+    cols, raw_rows = _document_rows(document, columns, meta, version)
     declared_count = _get(meta, "row_count")
     if not _is_int(declared_count) or declared_count != len(raw_rows):
         raise ColdChunkCorrupt(
@@ -612,7 +696,8 @@ def _decode_document(document, meta, columns) -> list[dict]:
         raise ColdChunkCorrupt("chunk test_type is not a non-empty string")
     provider = parse_model_key(model_key)[0]
     rows = [
-        _decode_row(values, cols, columns, model_key, test_type, provider)
+        _decode_row(values, cols, columns, model_key, test_type, provider,
+                    version)
         for values in raw_rows
     ]
     _verify_metadata(meta, rows)
@@ -620,9 +705,15 @@ def _decode_document(document, meta, columns) -> list[dict]:
 
 
 def decode_chunk(meta, columns) -> list[dict]:
-    """Decode one chunk into the full stored-row shape, in stored order."""
+    """Decode one chunk into the full stored-row shape, in stored order.
+
+    Both payload versions are accepted, and the document's own version must
+    equal the chunk metadata's. A build that only knows v1 refuses a v2 chunk
+    here; the v43 ledger marker makes that refusal a boot failure instead of a
+    per-chunk one.
+    """
     version = _get(meta, "encoding_version")
-    if version != ENCODING_VERSION:
+    if isinstance(version, bool) or version not in SUPPORTED_ENCODING_VERSIONS:
         raise ColdChunkCorrupt(f"unsupported encoding_version {version!r}")
     try:
         document = orjson.loads(_decompress(meta))
@@ -631,7 +722,7 @@ def decode_chunk(meta, columns) -> list[dict]:
     except Exception as e:
         raise ColdChunkCorrupt("payload is not valid JSON") from e
     try:
-        return _decode_document(document, meta, columns)
+        return _decode_document(document, meta, columns, version)
     except ColdChunkCorrupt:
         raise
     except Exception as e:
@@ -837,8 +928,9 @@ def insert_or_merge_chunk(conn, chunk: dict, rows, *, columns, codec: str,
     Coexistence means an earlier fold left rows behind (or a merge ran twice).
     The existing rows are decoded, the new rows are appended (a duplicate id
     keeps the raw copy, which was read last), the merged chunk is re-encoded
-    and re-verified, and the table row is replaced. Returns ``inserted`` or
-    ``merged``.
+    and re-verified, and the table row is replaced. A legacy v1 chunk is
+    decoded by its own version and the replacement is written as v2. Returns
+    ``inserted`` or ``merged``.
     """
     existing = get_chunk(conn, chunk["kind"], chunk["model_key"],
                          chunk["test_type"], chunk["period_start"])

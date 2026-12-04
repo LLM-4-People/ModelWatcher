@@ -700,3 +700,41 @@ def test_a_quarantine_storm_stays_bounded_and_safe(fresh_db, monkeypatch):
 
     assert errors == []
     assert len(cold_db.cold_corrupt_chunks()) <= 4
+
+
+# ── Round 27: the windows are a fold frontier, not a storage guarantee ─────
+
+
+def test_raising_the_windows_unions_the_folded_rows(fresh_db, monkeypatch):
+    """A period folded under a smaller window stays readable after a raise.
+
+    Folding under a 3-day raw window and then raising ``recent_history`` and
+    ``uptime_window`` to 6 days puts the chunk-only rows inside the served
+    window. The recent-history loaders and the uptime SQL fallback must union
+    the chunk; a raw-only read silently reports no history and no uptime.
+    """
+    reload_config()
+    h.configure(monkeypatch, window=3 * h.DAY)
+    monkeypatch.setattr(st.c, "recent_history_seconds", 2 * h.DAY)
+    monkeypatch.setattr(st.c, "uptime_window", h.DAY)
+    key = "Cold::raised"
+    start = float(int((time.time() - 5 * h.DAY) // 86_400) * 86_400)
+    h.seed({key: [
+        h.record(start + 60),
+        h.record(start + 120, available=False, success=False),
+    ]})
+    assert h.fold()["chunks"] == 1
+    assert h.raw_count(key) == 0
+
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", 7 * h.DAY)
+    monkeypatch.setattr(st.c, "recent_history_seconds", 6 * h.DAY)
+    monkeypatch.setattr(st.c, "uptime_window", 6 * h.DAY)
+    cutoff = time.time() - 6 * h.DAY
+
+    rows = db.load_recent_history_for_model(key, cutoff=cutoff)
+    assert [row["ts_epoch"] for row in rows] == [start + 60, start + 120]
+    assert [row["ts_epoch"] for row in db.load_all_recent_history()[key]] == [
+        start + 60, start + 120,
+    ]
+    with db._ReadConn() as conn:
+        assert db.calc_uptime_pct(key, conn=conn) == 50.0

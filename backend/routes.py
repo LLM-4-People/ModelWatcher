@@ -41,6 +41,7 @@ from backend.stats import (
     build_model_info_summary,
     build_summary_response,
     lightweight_audit,
+    plan_chart_read,
 )
 
 # ── Shared utilities (used by push_routes, notifications, etc.) ────────────
@@ -50,12 +51,16 @@ _client_error_times: dict[str, list[float]] = {}
 # both spend the one per-IP lookup budget owned by http_utils.
 _metrics_rebuild_lock = asyncio.Lock()
 _model_info_rebuild_lock = asyncio.Lock()
-# The process-wide admission gate for page-less whole-window reads. One modal
-# chart or non-timeline history page can hold the full state.MAX_WINDOW_ROWS
-# budget (~71 MB measured), so the row ceiling alone does not bound memory.
-# Card charts and timeline history pages carry a page budget and never take a
-# slot. A fixed process constant, not a config key (state.WINDOW_READ_* owns
-# the values and the busy wording).
+# The process-wide admission gate for page-less whole-window reads. One chart
+# or non-timeline history page can hold the full state.MAX_WINDOW_ROWS budget
+# (~71 MB measured), so the row ceiling alone does not bound memory. Admission
+# follows the read shape, not the request label: a chart is wide when
+# stats.plan_chart_read resolves a window recent_history does not cover (or the
+# SQL-only health view), so a card chart with an old `since` is admitted exactly
+# like a modal, while a RAM-covered chart of either detail takes no slot.
+# Timeline history pages carry a direction-aware page budget and take no slot.
+# A fixed process constant, not a config key (state.WINDOW_READ_* owns the
+# values and the busy wording).
 _window_reads = asyncio.Semaphore(st.WINDOW_READ_CONCURRENCY)
 _config_cache: dict = {"body": None, "expires": 0.0}  # body = (raw, etag), one pair
 _CONFIG_TTL_SECONDS = 10.0
@@ -823,10 +828,17 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
             wide = history_sort_is_wide(sort)
         else:
             builder = build_chart_response
-            builder_args = (model, since, buckets, type_, test_type, view, until)
-            # Every modal build is page-less and carries the whole-window row
-            # budget; a card chart is a small bucketed aggregate.
-            wide = type_ == "modal"
+            # One cost model, computed before admission and handed to the
+            # builder: a chart is wide when the plan says its range is not
+            # covered by recent_history (or it is the SQL-only health view).
+            # `detail` is response shape, not cost, so a card chart with an old
+            # `since` takes the same slot as a modal; a modal range covered by
+            # recent_history is a RAM read and takes none. A missing model plans
+            # to None and is left to the builder's 404 without a slot.
+            plan = plan_chart_read(model, since, until, type_, test_type)
+            builder_args = (model, since, buckets, type_, test_type, view, until,
+                            plan)
+            wide = bool(plan and plan.wide)
         if wide:
             return await _run_window_read(builder, *builder_args)
         result = await asyncio.to_thread(builder, *builder_args)

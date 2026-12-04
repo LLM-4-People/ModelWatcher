@@ -89,6 +89,9 @@ jobs:
           # The artifact is present (downloaded above), so a missing/stale
           # bundle fails instead of skipping.
           MW_RELEASE: "1"
+          # The frontend job's setup-node is another runner. A Node-less
+          # python runner must fail these contracts, not skip them green.
+          MW_REQUIRE_NODE: "1"
           # The warm step above populated this cache for the real-encoder path.
           TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
         # -ra keeps every skip (including the optional integration contract)

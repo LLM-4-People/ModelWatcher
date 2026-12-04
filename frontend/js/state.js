@@ -54,6 +54,13 @@ export const state = {
   probeEnabled: false,
   probeInterval: null,
   benchmarkInterval: null,
+  // Whether a `/api/config` body has ever been applied from the network. The
+  // IndexedDB first paint also writes `benchmarkInterval`, so a non-null
+  // interval is not proof the network answered: a cached config plus one failed
+  // Phase-2 fetch used to close the config-retry gate for the session. This
+  // fact is monotonic (the first accepted network body proves the page has
+  // one); a 304 is not a body, so it never sets it.
+  configConfirmed: false,
   // Auto-archive cadence from /api/config. Null recheck means automatic
   // resurrection is disabled; it is never replaced with a guessed default.
   autoArchiveOfflineSeconds: null,
@@ -638,8 +645,14 @@ export let _chartReady = null;
 
 export function setChartReady(promise) { _chartReady = promise; }
 
-export function applyConfig(cfg) {
+// `confirmed` names the provenance of the body: only a network answer may set
+// `configConfirmed` (the config-retry gate reads it). The IndexedDB first paint
+// calls this with `{ confirmed: false }`, and a 304 never reaches this function
+// at all (`api()` returns null), so neither can claim the page holds a current
+// copy. This stays the only writer of the config fields.
+export function applyConfig(cfg, { confirmed = false } = {}) {
   if (!cfg) return;
+  if (confirmed) state.configConfirmed = true;
   if (cfg.color_thresholds) state.colorThresholds = cfg.color_thresholds;
   if (cfg.event_labels) state.eventLabels = cfg.event_labels;
   if (cfg.metric_labels) state.metricLabels = cfg.metric_labels;
