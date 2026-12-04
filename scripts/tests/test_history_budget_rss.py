@@ -39,10 +39,12 @@ from backend import config, config_validation
 from backend import state as st
 
 ROOT = Path(__file__).resolve().parents[2]
-CONTAINER_MIB = 512
+# The container admission facts have one owner: config_validation applies them
+# at load, and these tests assert the resulting boundary.
+CONTAINER_MIB = config_validation._HISTORY_CONTAINER_MIB
 # Round-29 S8 fresh-child max-chart probe: VmHWM 152 -> 241 MiB for one admitted
 # 250,000-row window (docs/QUALITY.md records the 2-slot ~384 MB bound).
-MAX_CHART_MIB = 89
+MAX_CHART_MIB = config_validation._HISTORY_MAX_CHART_MIB
 MEMORY_MODELS = 48
 MEMORY_ROWS = 600
 # 48 x 600 all-benchmark records measured +34.9 MiB; the fixed ceiling leaves
@@ -51,9 +53,7 @@ MEMORY_ROWS = 600
 MEMORY_CEILING_MIB = 48
 # All-benchmark records carrying the bounded 512 B ``error`` text and a 255 B
 # ``request_id`` measured +157.0 MiB over 57,504 records (2,864 B/record). It is
-# the heaviest legal retained shape measured; the accepted maximum must still
-# fit the container even for it.
-WORST_MEASURED_RECORD_BYTES = 2864
+# the heaviest legal retained shape measured; the owner constant is used here.
 
 
 def _mem_available_kib() -> int:
@@ -103,10 +103,12 @@ def _cap(metrics: dict, testing: dict) -> int:
     )
 
 
-def _accepted_models(budget_mb: int, cap: int) -> int:
-    """Largest registry the owner estimate admits (floor is the boundary)."""
-    return (budget_mb * config_validation._BYTES_PER_MB
-            // config_validation._history_budget_bytes(1, cap))
+def _accepted_models(budget_mb: int, cap: int, cache_mb: int) -> int:
+    """Largest registry both the budget and the container bound admit."""
+    by_budget = (budget_mb * config_validation._BYTES_PER_MB
+                 // config_validation._history_budget_bytes(1, cap))
+    by_container = config_validation._history_worst_model_limit(cap, cache_mb)
+    return min(by_budget, by_container)
 
 
 # (recent_history, health interval, benchmark interval, health enabled, budget)
@@ -123,9 +125,9 @@ _ADMISSION_CASES = [
     ("recent", "health_interval", "bench_interval", "health_enabled", "budget_mb"),
     _ADMISSION_CASES,
 )
-def test_the_admission_boundary_is_models_times_cap_times_rss(
+def test_the_admission_boundary_is_the_lower_of_budget_and_container(
         recent, health_interval, bench_interval, health_enabled, budget_mb):
-    """One model below the owner limit loads; one above is rejected."""
+    """One model below the effective limit loads; one above is rejected."""
     doc = _app_doc()
     doc["metrics"].update({
         "recent_history": recent,
@@ -136,20 +138,31 @@ def test_the_admission_boundary_is_models_times_cap_times_rss(
     doc["testing"]["benchmark"]["interval"] = bench_interval
     metrics, testing = doc["metrics"], doc["testing"]
     cap = _cap(metrics, testing)
-    fits = _accepted_models(budget_mb, cap)
+    cache_mb = doc["metrics"]["cold_cache_mb"]
+    by_budget = (budget_mb * 2**20
+                 // config_validation._history_budget_bytes(1, cap))
+    by_container = config_validation._history_worst_model_limit(cap, cache_mb)
+    fits = _accepted_models(budget_mb, cap, cache_mb)
 
     assert fits >= 1
     config_validation.validate_history_budget(doc, _models_doc(fits))
-    # The boundary is exact: this model fits, one more does not.
-    assert config_validation._history_budget_bytes(fits, cap) <= budget_mb * 2**20
-    assert config_validation._history_budget_bytes(fits + 1, cap) > budget_mb * 2**20
-
-    with pytest.raises(ValueError, match=r"recent_history_memory_budget_mb") as excinfo:
-        config_validation.validate_history_budget(doc, _models_doc(fits + 1))
+    # The boundary is exact: this model fits, one more does not. The binding
+    # owner is either the operator budget or the container worst-shape bound.
+    if by_budget <= by_container:
+        assert config_validation._history_budget_bytes(fits, cap) <= budget_mb * 2**20
+        assert config_validation._history_budget_bytes(fits + 1, cap) > budget_mb * 2**20
+        with pytest.raises(
+                ValueError, match=r"recent_history_memory_budget_mb") as excinfo:
+            config_validation.validate_history_budget(doc, _models_doc(fits + 1))
+    else:
+        assert fits == by_container
+        with pytest.raises(ValueError, match=r"container") as excinfo:
+            config_validation.validate_history_budget(doc, _models_doc(fits + 1))
     message = str(excinfo.value)
     assert f"{fits + 1} models" in message
     assert f"{cap} records" in message
-    assert f"{config_validation._HISTORY_RECORD_BYTES} B/record" in message
+    if by_budget <= by_container:
+        assert f"{config_validation._HISTORY_RECORD_BYTES} B/record" in message
     assert "MB" in message
 
 
@@ -164,7 +177,7 @@ def test_the_old_486_model_two_day_registry_is_rejected():
     doc["metrics"]["recent_history_memory_budget_mb"] = 128
     cap = _cap(doc["metrics"], doc["testing"])
     assert cap == 720
-    fits = _accepted_models(128, cap)
+    fits = _accepted_models(128, cap, doc["metrics"]["cold_cache_mb"])
     assert fits < 486, f"the fix still admits {fits} models"
 
     with pytest.raises(ValueError, match=r"recent_history_memory_budget_mb") as excinfo:
@@ -200,9 +213,9 @@ def test_the_accepted_maximum_leaves_the_documented_chart_margin(tmp_path):
     doc = _app_doc()
     budget_mb = doc["metrics"]["recent_history_memory_budget_mb"]
     cap = _cap(doc["metrics"], doc["testing"])
-    fits = _accepted_models(budget_mb, cap)
-    estimate_mib = config_validation._history_budget_bytes(fits, cap) / 2**20
     cache_mib = doc["metrics"]["cold_cache_mb"]
+    fits = _accepted_models(budget_mb, cap, cache_mib)
+    estimate_mib = config_validation._history_budget_bytes(fits, cap) / 2**20
     baseline_mib = _measure_import_baseline(tmp_path)
 
     total = baseline_mib + estimate_mib + cache_mib + MAX_CHART_MIB
@@ -217,13 +230,43 @@ def test_the_accepted_maximum_leaves_the_documented_chart_margin(tmp_path):
     # pass by hiding behind the 1.2x cap buffer.
     worst_mib = (
         baseline_mib
-        + fits * MEMORY_ROWS * WORST_MEASURED_RECORD_BYTES / 2**20
+        + fits * cap * config_validation._HISTORY_WORST_RECORD_BYTES / 2**20
         + cache_mib + MAX_CHART_MIB
     )
     assert worst_mib <= CONTAINER_MIB, (
-        f"accepted {fits} models at {WORST_MEASURED_RECORD_BYTES} B/record: "
+        f"accepted {fits} models at {config_validation._HISTORY_WORST_RECORD_BYTES} B/record: "
         f"{worst_mib:.1f} MiB over the {CONTAINER_MIB} MiB container"
     )
+
+
+def test_the_container_bound_reserves_the_configured_cold_cache():
+    """A larger cache lowers the worst-shape limit and admission applies it."""
+    doc = _app_doc()
+    metrics, testing = doc["metrics"], doc["testing"]
+    cap = _cap(metrics, testing)
+    base_limit = config_validation._history_worst_model_limit(
+        cap, metrics["cold_cache_mb"])
+    bigger_cache = metrics["cold_cache_mb"] + 100
+    assert config_validation._history_worst_model_limit(cap, bigger_cache) < base_limit
+
+    doc["metrics"]["cold_cache_mb"] = bigger_cache
+    with pytest.raises(ValueError, match=r"lower cold_cache_mb"):
+        config_validation.validate_history_budget(doc, _models_doc(base_limit))
+
+
+def test_the_container_bound_matches_the_compose_memory_limit():
+    """The validator's bound is the deployed compose limit, not a drifting copy."""
+    import yaml
+
+    expected = f"{config_validation._HISTORY_CONTAINER_MIB}M"
+    for name in ("compose.modelwatcher.yaml", "compose.modelwatcher.build.yaml"):
+        document = yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))
+        memory = (document["services"]["modelwatcher"]["deploy"]["resources"]
+                  ["limits"]["memory"])
+        assert memory == expected, (
+            f"{name} limits memory to {memory}, but the history validator "
+            f"reserves {expected}"
+        )
 
 
 def _measure_import_baseline(tmp_path: Path) -> float:

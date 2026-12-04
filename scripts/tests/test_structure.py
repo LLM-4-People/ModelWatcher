@@ -42,7 +42,7 @@ FILE_ALLOWLIST: dict[str, int] = {
     "backend/cold_db.py": 1315,
     "backend/coldstore.py": 1649,
     "backend/config.py": 1586,
-    "backend/config_validation.py": 2170,
+    "backend/config_validation.py": 2210,
     "backend/db.py": 6254,
     "backend/main.py": 1275,
     "backend/migrations.py": 1013,

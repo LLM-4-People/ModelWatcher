@@ -184,11 +184,12 @@ metrics:
   # rejected at load with the computed number and its per-model cost.
   recent_history_max_records: 2500
   # Process-wide budget for those per-model lists, in MB (1024 x 1024 bytes).
-  # The load-time budget check rejects a registry whose
-  # model_count x computed cap x 1,536 measured bytes/record exceeds this
-  # value; it is never a silent runtime clamp. Must be an integer >= 16. The
-  # shipped 2d fleet's 720-record cap admits at most 121 models at 128 MB;
-  # a 486-model registry is rejected.
+  # The load-time check applies the lower of this budget at 1,536 measured
+  # bytes/record (typical/heavy mix) and a 512 MiB container bound at 2,864
+  # bytes/record (worst legal shape: 176 MiB baseline allowance + one 89 MiB chart +
+  # metrics.cold_cache_mb); it is never a silent runtime clamp. Must be an
+  # integer >= 16. The shipped 2d fleet's 720-record cap and 64 MB cache
+  # admit at most 93 models; a 486-model registry is rejected.
   recent_history_memory_budget_mb: 128
   # Minimum data points needed to compute composite scores
   min_data_points_score: 3

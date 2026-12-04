@@ -275,7 +275,7 @@ def test_push_per_source_cap_is_documented_from_its_owners():
 
 
 def test_history_budget_docs_use_the_measured_rss_owner():
-    """The documented admission arithmetic and example fit derive from the owner."""
+    """The documented arithmetic, both bounds, and example fit derive from owners."""
     from backend import config_validation as cv
     from backend.state import history_cap
 
@@ -288,23 +288,33 @@ def test_history_budget_docs_use_the_measured_rss_owner():
         testing["benchmark"]["interval"],
         health["enabled"],
     )
-    accepted = (
+    budget_limit = (
         metrics["recent_history_memory_budget_mb"] * cv._BYTES_PER_MB
         // cv._history_budget_bytes(1, cap)
     )
+    worst_limit = cv._history_worst_model_limit(cap, metrics["cold_cache_mb"])
+    accepted = min(budget_limit, worst_limit)
     per_model = (
         cv._history_budget_bytes(1, metrics["recent_history_max_records"])
         / cv._BYTES_PER_MB
     )
     assert cap == 720
-    assert accepted == 121
+    assert budget_limit == 121
+    assert worst_limit == 93
+    assert accepted == 93
     config = _flat(ROOT / "docs" / "CONFIGURATION.md")
     architecture = _flat(ROOT / "docs" / "ARCHITECTURE.md")
     deployment = _flat(DEPLOYMENT)
     assert f"{cv._HISTORY_RECORD_BYTES:,} bytes/record" in config
     assert f"{cv._HISTORY_RECORD_BYTES:,} B/record" in architecture
+    assert f"{cv._HISTORY_WORST_RECORD_BYTES:,} bytes/record" in config
+    assert f"{cv._HISTORY_WORST_RECORD_BYTES:,} B/record" in architecture
+    assert f"{cv._HISTORY_CONTAINER_MIB} MiB container bound" in config
+    assert f"{cv._HISTORY_CONTAINER_MIB} MiB container bound" in architecture
+    assert f"{cv._HISTORY_CONTAINER_MIB} MiB container bound" in deployment
     assert f"~{per_model:.2f} MB/model" in config
     assert f"{accepted} models" in config
+    assert f"{accepted} models" in architecture
     assert f"{accepted} models" in deployment
     assert "383 bytes/record" not in config
     assert "383 B/record" not in deployment

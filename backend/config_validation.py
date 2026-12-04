@@ -900,6 +900,21 @@ def _validate_cold_storage_section(metrics: dict, testing: dict) -> None:
 # message and the budget check; it is never a runtime clamp.
 _HISTORY_RECORD_BYTES = 1536
 _BYTES_PER_MB = 1024 * 1024
+# The container bound is not the operator budget: the process also holds the
+# interpreter/import baseline, the cold cache, and one admitted chart. The
+# budget check above sizes the typical record mix; this second bound proves the
+# accepted registry still fits the 512M container when every retained record is
+# the heaviest legal shape (all-benchmark metrics plus the bounded 512 B error
+# and 255 B request_id, measured at 2,864 B/record in a fresh child). The
+# container limit is the deployed compose memory limit (contract-tested
+# against both compose files). The baseline is the import + config + DB-init
+# RSS measured at 158.2 MiB locally and 161.8 MiB in CI, rounded up to 176 to
+# absorb interpreter/allocator variation; the chart term is the fresh-child
+# VmHWM delta measured for one admitted 250,000-row window.
+_HISTORY_CONTAINER_MIB = 512
+_HISTORY_BASELINE_MIB = 176
+_HISTORY_MAX_CHART_MIB = 89
+_HISTORY_WORST_RECORD_BYTES = 2864
 
 
 def _history_budget_bytes(model_count: int, cap: int) -> int:
@@ -911,6 +926,20 @@ def _history_budget_bytes(model_count: int, cap: int) -> int:
     function, so the constant cannot drift from the published limit.
     """
     return model_count * cap * _HISTORY_RECORD_BYTES
+
+
+def _history_worst_model_limit(cap: int, cold_cache_mb: int) -> int:
+    """Largest registry that fits the container at the worst legal record shape.
+
+    The operator budget can admit more models than the 512M container can hold
+    when every record carries the bounded error and request_id text; this is
+    the second, container-derived admission bound. ``cap`` and the cache come
+    from the same document, so the limit moves with the configured window.
+    """
+    reserved = (_HISTORY_BASELINE_MIB + _HISTORY_MAX_CHART_MIB
+                + max(0, int(cold_cache_mb)))
+    available = max(0, _HISTORY_CONTAINER_MIB - reserved) * _BYTES_PER_MB
+    return available // (cap * _HISTORY_WORST_RECORD_BYTES)
 
 
 def _validate_recent_history_cap(metrics: dict, testing: dict) -> None:
@@ -1995,6 +2024,17 @@ def validate_history_budget(app_cfg: dict, models_cfg: dict) -> None:
             f"small for {model_count} models x {cap} records x {_HISTORY_RECORD_BYTES} "
             f"B/record = {estimated_bytes / _BYTES_PER_MB:.1f} MB. Raise the budget, "
             f"shorten metrics.recent_history, lengthen the test intervals, or remove models."
+        )
+    worst_limit = _history_worst_model_limit(cap, metrics.get("cold_cache_mb", 0))
+    if model_count > worst_limit:
+        raise ValueError(
+            f"app.yaml: {model_count} models x {cap} records fits the "
+            f"{budget_mb} MB history budget but not the {_HISTORY_CONTAINER_MIB} MB "
+            f"container at the worst legal record shape "
+            f"({_HISTORY_WORST_RECORD_BYTES} B/record, including the bounded error "
+            f"and request_id text); the container-derived limit is {worst_limit} "
+            f"models. Shorten metrics.recent_history, lengthen the test intervals, "
+            f"lower cold_cache_mb, or remove models."
         )
 
 

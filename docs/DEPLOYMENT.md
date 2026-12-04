@@ -934,7 +934,7 @@ Add all three to a deployment's `config/app.yaml` before pulling a release that 
 
 Round 11 adds three more required keys, also shipped in `config/app.yaml.example`:
 
-- `metrics.recent_history_memory_budget_mb` - process-wide budget for every model's in-memory `recent_history` (example `128`; must be an integer `>= 16`). The load-time check rejects `model_count x computed cap x 1,536 B/record` (measured RSS, not traced heap) above this budget; it never clamps the per-model cap at runtime. At the shipped 2-day window (720-record cap) the example admits at most 121 models; a 486-model registry is rejected, and the `2500` record ceiling costs ~3.66 MB/model.
+- `metrics.recent_history_memory_budget_mb` - process-wide budget for every model's in-memory `recent_history` (example `128`; must be an integer `>= 16`). The load-time check applies the lower of this budget at `1,536 B/record` (measured RSS, not traced heap) and a 512 MiB container bound at `2,864 B/record` for the worst legal record shape (176 MiB baseline allowance, measured 151-162 MiB + one 89 MiB chart + `metrics.cold_cache_mb`); it never clamps the per-model cap at runtime. At the shipped 2-day window (720-record cap, 64 MB cache) the example admits at most 93 models; a 486-model registry is rejected, and the `2500` record ceiling costs ~3.66 MB/model.
 - `websocket.max_connections` - connected-WebSocket cap, separate from `server.max_connections` (in-flight HTTP). An idle WS connection measures ~31 KB of RSS, so the example's `2000` is ~62 MB.
 - `websocket.max_connections_per_ip` - per-client-IP WS cap (example `32`); must be `>= 1` and `<= websocket.max_connections`.
 
