@@ -54,14 +54,27 @@ def test_no_example_claims_the_window_readers_are_raw_only():
 
 
 def test_the_example_cost_estimates_match_the_coldstore_owners():
-    """A per-row/miB claim is the decoder's measured estimate, not prose."""
+    """The cache charge is the decoder's width/string formula, not a flat base."""
     import yaml
 
     from backend import coldstore
 
     text = _example(APP_EXAMPLE)
-    row_estimates = {int(value) for value in re.findall(r"(\d+)\s*KiB per row", text)}
-    assert row_estimates == {coldstore._ROW_BYTES_ESTIMATE // 1024}, row_estimates
+    assert f"{coldstore._ROW_BYTES_ESTIMATE} B" in text
+    assert f"{coldstore._ROW_BYTES_PER_COLUMN} B x width" in text
+    assert f"{coldstore._STRING_BYTES_OVERHEAD} B x strings" in text
+    assert "payload_len" in text
+    # The measured S8-2 shape: 20,000 rows x 53 columns, 10 text columns of 19
+    # characters, and a 0.54 MiB compressed payload. Scale one row through the
+    # owner and add the payload term; the example must round to the same MiB.
+    row = {f"f{index}": 1 for index in range(53)}
+    for index in range(0, 50, 5):
+        row[f"f{index}"] = "text-value-19chars!"
+    per_row = coldstore._decoded_cache_bytes([row], 0)
+    charge = per_row * 20_000 + 2 * int(0.54 * 2**20)
+    assert round(charge / 2**20) == 81
+    assert "~81 MiB" in text
+    assert "64 MB default evicts it" in text
     widths = {int(value) for value in re.findall(r"x\s*(\d+)\s*KiB decoded bytes", text)}
     assert widths == {coldstore._DECODED_ROW_BYTES // 1024}, widths
 
@@ -354,11 +367,18 @@ def test_api_documents_the_framing_400s_and_close_contract():
     api = _plain(API_DOC)
     assert middleware.AMBIGUOUS_FRAMING_400_MESSAGE in api
     assert middleware.UNSUPPORTED_TRANSFER_ENCODING_400_MESSAGE in api
-    assert "before reading" in api
+    assert "before the body is used" in api
     assert "Identical duplicate" in api
     assert "keep-alive" in api
     assert "never carries" in api and "close" in api
     assert "httptools" in api and "nginx" in api
+    # The over-cap 413 and the direct-ASGI CL+TE 400 drain a bounded prefix;
+    # the budget and deadline are the middleware's constants, not prose.
+    assert f"{middleware._DRAIN_SLACK_BYTES // 1024} KiB" in api
+    assert f"{middleware._DRAIN_DEADLINE_S * 1000:g} ms" in api
+    assert "bounded prefix" in api
+    assert "best-effort" in api and "reset" in api
+    assert "Expect: 100-continue" in api
 
 
 def test_boot_resource_exhaustion_message_is_documented():
@@ -550,13 +570,19 @@ def test_documented_workflow_and_deploy_counts_are_the_collected_counts():
         "scripts/tests/test_release_pipeline.py",
         "scripts/tests/test_release_tooling.py",
     ])
-    deploy = _collected_tests([
+    updater_preflight = _collected_tests([
         "scripts/tests/test_deploy_update.py",
         "scripts/tests/test_deploy_config_preflight.py",
     ])
+    installer = _collected_tests(["scripts/tests/test_deploy_install.py"])
     quality = _plain(QUALITY_DOC)
     development = _plain(DEVELOPMENT)
     for text in (quality, development):
         assert f"{workflow} workflow/release" in text or \
             f"workflow/release set is {workflow}" in text
-        assert f"{deploy} deploy" in text
+        # Name both deploy populations: the gate's old "deploy tests" label
+        # reproduced only the updater/preflight subset, so a stale 144 looked
+        # complete while the installer's suite was counted separately.
+        assert f"{updater_preflight} updater/preflight deploy tests" in text
+        assert f"{installer} installer tests" in text
+        assert f"{updater_preflight} deploy tests" not in text

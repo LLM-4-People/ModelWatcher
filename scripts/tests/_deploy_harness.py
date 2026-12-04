@@ -54,6 +54,13 @@ case " $* " in
     }
     [ -n "${FAKE_COMPOSE_ENV_FILES:-}" ] && printf '%s\n' "$FAKE_COMPOSE_ENV_FILES"
     exit 0 ;;
+  *" config --services "*)
+    if [ -n "${FAKE_COMPOSE_SERVICES:-}" ]; then
+      printf '%s\n' "$FAKE_COMPOSE_SERVICES"
+    else
+      printf '%s\n' modelwatcher
+    fi
+    exit 0 ;;
   *" config --images "*) [ -n "${FAKE_IMAGES:-}" ] && printf '%s\n' "$FAKE_IMAGES" | tail -n1; exit 0 ;;
   *" images -q "*) [ -n "${FAKE_IMAGE_ID:-}" ] && printf '%s\n' "$FAKE_IMAGE_ID"; exit 0 ;;
   *" ps -q "*) [ -n "${FAKE_CONTAINER_ID:-}" ] && printf '%s\n' "$FAKE_CONTAINER_ID"; exit 0 ;;
@@ -70,7 +77,13 @@ case " $* " in
     # Deterministic signal window: a test waits for this marker before sending
     # SIGTERM while the preflight is parked, so it never races the run.
     [ -n "${FAKE_CONFIG_CHECK_STARTED:-}" ] && : > "$FAKE_CONFIG_CHECK_STARTED"
-    [ -n "${FAKE_CONFIG_CHECK_SLEEP:-}" ] && sleep "$FAKE_CONFIG_CHECK_SLEEP"
+    # Park as the direct process, so a caller's signal reaches it without a
+    # grandchild keeping the captured output pipe open. An ignored TERM survives
+    # exec, which models a checker that needs timeout's --kill-after.
+    [ -n "${FAKE_CONFIG_CHECK_SLEEP:-}" ] && {
+      [ "${FAKE_CONFIG_CHECK_IGNORE_TERM:-0}" = 1 ] && trap '' TERM
+      exec sleep "$FAKE_CONFIG_CHECK_SLEEP"
+    }
     case "${FAKE_CONFIG_CHECK:-ok}" in
       ok) exit 0 ;;
       invalid)
@@ -83,6 +96,12 @@ case " $* " in
       *) printf 'docker: Error response from daemon: failed to start preflight container\n' >&2
          exit "${FAKE_CONFIG_CHECK_RC:-125}" ;;
     esac ;;
+  *" image inspect "*"{{.Id}}"*)
+    # The build-mode rollback proves its snapshot tag still names the captured
+    # image id before recreating from it.
+    reference="${!#}"
+    printf '%s\n' "$(tag_get "$reference")"
+    exit 0 ;;
   *" image inspect "*)
     case " $* " in
       *"org.opencontainers.image.revision"*)
@@ -97,6 +116,12 @@ case " $* " in
     [ -n "${FAKE_BUILD_STARTED:-}" ] && : > "$FAKE_BUILD_STARTED"
     [ -n "${FAKE_BUILD_SLEEP:-}" ] && sleep "$FAKE_BUILD_SLEEP"
     [ "${FAKE_DOCKER_FAIL_BUILD:-0}" = 1 ] && exit 1
+    # Model the build tagging the service reference, so a following `up` can be
+    # proven to start the candidate while the rollback override starts the
+    # previous image id.
+    if [ -n "${FAKE_BUILD_IMAGE_ID:-}" ] && [ -n "${FAKE_IMAGES:-}" ]; then
+      tag_set "$(printf '%s\n' "$FAKE_IMAGES" | tail -n1)" "$FAKE_BUILD_IMAGE_ID"
+    fi
     exit 0 ;;
   *" pull "*)
     [ "${FAKE_DOCKER_FAIL_PULL:-0}" = 1 ] && exit 1
@@ -106,14 +131,33 @@ case " $* " in
     [ -n "${FAKE_PULL_OUTPUT:-}" ] && printf '%s\n' "$FAKE_PULL_OUTPUT"
     exit 0 ;;
   *" tag "*) [ "${FAKE_DOCKER_FAIL_TAG:-0}" = 1 ] && exit 1
-    tag_set "${4:-}" "${3:-}"
+    if [ "${1:-}" = "image" ]; then
+      tag_set "${4:-}" "${3:-}"
+    else
+      # Build mode uses `docker tag <source> <target>` (three argv).
+      tag_set "${3:-}" "${2:-}"
+    fi
     exit 0 ;;
   *" stop "*) [ "${FAKE_DOCKER_FAIL_STOP:-0}" = 1 ] && exit 1; exit 0 ;;
   *" up "*)
-    # Record the identity a manual `docker compose up` would start from the
-    # current tag state, before the updater's own successful tick can change it.
+    # The identity the recreate actually starts: a one-run rollback/preflight
+    # override wins over the compose service reference. Record it from the tag
+    # state before the updater's own successful tick can change it.
+    effective=""
+    previous=""
+    for argument in "$@"; do
+      if [ "$previous" = "-f" ] && [ -f "$argument" ]; then
+        case "$argument" in
+          *.rollback.compose.*)
+            line="$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "$argument" | tail -n1)"
+            [ -n "$line" ] && effective="$line" ;;
+        esac
+      fi
+      previous=$argument
+    done
+    [ -n "$effective" ] || effective="$(printf '%s\n' "${FAKE_IMAGES:-}" | tail -n1)"
     if [ -n "${FAKE_TAG_STATE:-}" ]; then
-      started="$(tag_get "$(printf '%s\n' "${FAKE_IMAGES:-}" | tail -n1)")"
+      started="$(tag_get "$effective")"
       [ -n "$started" ] && printf '%s\n' "$started" >> "${FAKE_UP_IMAGE_LOG:-/dev/null}"
     fi
     # The digest-pinned rollback passes its one-run override as `-f`; park there
@@ -399,6 +443,7 @@ def make_world(tmp_path: Path) -> dict:
             "FAKE_CONTAINER_IMAGE": "testproj-modelwatcher",
             "FAKE_IMAGES": "testproj-modelwatcher",
             "FAKE_COMPOSE_ENV_FILES": env_listing,
+            "FAKE_COMPOSE_SERVICES": "modelwatcher\nsidecar",
             "FAKE_REVISION": "1111111111111111111111111111111111111111",
             "FAKE_UP_COUNT": str(tmp_path / "up.count"),
             "FAKE_TAG_STATE": str(tmp_path / "tag.state"),

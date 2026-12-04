@@ -232,6 +232,67 @@ def test_javascript_reads_the_breakpoint_from_css():
         assert not re.search(r"\b(?:639|640)\b", body), f"{name} restates the compact breakpoint"
 
 
+def test_score_items_are_atomic_flex_boxes(tmp_path):
+    """A wrapped score row must never leave a value without its label.
+
+    At 320 px with a 44 px inset the group is ~156 px wide. As five sibling
+    flex items per score, `flex-wrap` broke between the `R` label and its
+    `100pts`, so the next row started with an unlabelled value. Each score now
+    owns one wrapper (label + value + trend + trailing rule); the group may
+    wrap between scores only.
+    """
+    css = _strip_css_comments(_index())
+    item = _exact_rule(css, ".score-item")
+    for declaration in (
+        "display: inline-flex",
+        "align-items: baseline",
+        "gap: 3px",
+        "white-space: nowrap",
+    ):
+        assert declaration in item, f".score-item is missing `{declaration}`: {item}"
+
+    dom = _read("dom.js")
+    body = _js_function(dom, "_scoreGroupHTML")
+    module = (
+        "const _SEP = '<span class=\"score-sep\"></span>';\n"
+        "const registerTip = () => {};\n"
+        "const plainText = (v) => String(v).replace(/<[^>]+>/g, ' ')"
+        ".replace(/\\s+/g, ' ').trim();\n"
+        "const esc = (v) => String(v ?? '');\n"
+        "export function _scoreGroupHTML(items, tipLines, tipId, headerLine, ariaText = '') {"
+        + body
+        + "}\n"
+    )
+    (tmp_path / "scores.mjs").write_text(module, encoding="utf-8")
+    out = run_node(
+        tmp_path,
+        r"""
+import assert from 'node:assert/strict';
+const D = await import('./scores.mjs');
+const html = D._scoreGroupHTML(
+  ['<span>C</span><span>76.1pts</span>', '<span>S</span><span>100pts</span>',
+   '<span>R</span><span>100pts</span>'],
+  ['C 76.1', 'S 100', 'R 100'], 'scores-x', '', 'Scores: C 76.1; S 100; R 100');
+const count = (needle) => html.split(needle).length - 1;
+assert.equal(count('class="score-item"'), 3, 'one atomic wrapper per score is missing: ' + html);
+assert.equal(count('class="score-sep"'), 2, 'the separators disappeared: ' + html);
+assert.equal(
+  count('<span class="score-item">'), 3,
+  'a separator or value escaped its score wrapper: ' + html);
+for (const part of html.split('<span class="score-item">').slice(1)) {
+  assert.match(part, /^<span[^>]*>[^<]*<\/span><span[^>]*>[^<]*<\/span>/, part);
+  assert.match(part, /class="score-sep"|<\/span>$/, part);
+}
+assert.ok(html.includes('role="img"'), 'the score readout lost its image role');
+assert.ok(html.includes('aria-label="Scores: C 76.1; S 100; R 100"'),
+  'the compact accessible summary changed');
+console.log('score item contract ok');
+""",
+        filename="score_items_contract.mjs",
+    )
+    assert "score item contract ok" in out
+
+
 def test_date_popover_width_has_one_owner():
     css = _index()
     popover = _rule(css, ".date-range-popover {")
@@ -666,19 +727,24 @@ def test_compact_header_first_child_can_shrink_a_long_app_name():
 
 # ── Round 11: audit findings at their layout/semantics owners ───────────────
 
-def test_history_range_rows_wrap_instead_of_clipping():
-    """P1-1: a nowrap row inside #modal-scroll (overflow-x: clip) hid 4-5 pills.
+def test_modal_pill_rows_wrap_instead_of_clipping():
+    """P1-1 / S5-2: a nowrap row inside #modal-scroll (overflow-x: clip) hid pills.
 
-    Both range rows share `_rangePillsHTML`, so both must wrap: the chart row
-    clips identically once a model has enough eligible presets.
+    The wrap owner started on the two range rows; the chart-view and history
+    test-type rows still clipped a focusable pill at 320/root32/insets44. All
+    four rows now share `modal-pill-row`, and each pill is atomic so a row
+    wraps before a label is squeezed.
     """
     modal = _strip_js_comments(_read("modal.js"))
-    for label in ("Chart time range", "History time range"):
-        row = re.search(r'<div class="[^"]*modal-range-row[^"]*"[^>]*aria-label="' + label + r'"', modal)
+    for label in ("Chart time range", "Chart view", "History test type", "History time range"):
+        row = re.search(r'<div class="[^"]*modal-pill-row[^"]*"[^>]*aria-label="' + label + r'"', modal)
         assert row, f"the {label} row lost its wrapping class"
-    css = _rule(_index(), ".modal-range-row {")
-    assert "flex-wrap: wrap" in css, "range rows still clip: " + css
+    css = _rule(_index(), ".modal-pill-row {")
+    assert "flex-wrap: wrap" in css, "pill rows still clip: " + css
     assert "row-gap" in css, "wrapped pills need a row gap: " + css
+    pills = _rule(_index(), ".modal-pill-row > .chart-view-pill {")
+    assert "flex-shrink: 0" in pills, "a pill can still shrink into its neighbour: " + pills
+    assert "white-space: nowrap" in pills, "a pill label can still wrap mid-label: " + pills
 
 
 def test_header_logo_ships_a_2x_source_and_no_extra_frame():
@@ -1118,7 +1184,6 @@ def test_check_line_wraps_by_slot_without_changing_its_text(tmp_path):
     assert "white-space: nowrap" in slot, (
         "a slot's own contents must stay on one line: " + slot
     )
-
     dom = _read("dom.js")
     start = dom.index("const _CHK_SYM")
     end = dom.index("export function updateTimeAgoLabels")
@@ -1126,7 +1191,8 @@ def test_check_line_wraps_by_slot_without_changing_its_text(tmp_path):
         "export const state = { healthEnabled: true, auditEnabled: true,"
         " healthInterval: 300, benchmarkInterval: 3600, auditInterval: 43200 };\n"
         "const fmtSeconds = (s) => `${Math.round(s)}s`;\n"
-        "const freshnessTextCls = () => 'text-tier-success';\n\n"
+        "const freshnessTextCls = () => 'text-tier-success';\n"
+        "const esc = (v) => String(v ?? '');\n\n"
         + dom[start:end]
     )
     (tmp_path / "checkline.mjs").write_text(module, encoding="utf-8")
@@ -1150,20 +1216,38 @@ assert.equal(count(html, 'class="chk-slot"'), 3,
 assert.equal(count(html, 'class="score-sep"'), 2,
   'the separators disappeared: ' + html);
 assert.equal(
-  count(html, '<span class="score-sep"></span></span><span class="chk-slot">'), 2,
+  count(html, '<span class="score-sep"></span></span><span class="chk-slot" role="img"'), 2,
   'a separator is bare between slots: ' + html);
 const text = html.replace(/<[^>]+>/g, '');
 const order = ['HealthHC', 'BenchBM', 'AuditAU'].map((s) => text.indexOf(s));
 assert.ok(order.every((i) => i >= 0), 'a label disappeared: ' + text);
 assert.deepEqual([...order].sort((a, b) => a - b), order,
   'the check order changed: ' + text);
+const states = [];
 for (const part of html.split('class="chk-slot"').slice(1)) {
   assert.match(part, /chk-label-full/, 'the full label disappeared: ' + part);
   assert.match(part, /chk-label-short/, 'the compact label disappeared: ' + part);
   const time = /font-medium">([^<]*)</.exec(part);
   assert.ok(time && time[1] && time[1] !== '-',
     'a slot lost its value: ' + part);
+  const aria = /aria-label="([^"]+)"/.exec(part);
+  assert.ok(aria, 'the slot has no accessible name: ' + part);
+  assert.match(aria[1], /^(Health|Bench|Audit) \S.* ago, (OK|Degraded|Failed|Not tested)$/,
+    'the accessible name lost its full label or state word: ' + aria[1]);
+  states.push(aria[1]);
 }
+assert.match(states[0], /, OK$/, 'an OK health slot is not announced as OK: ' + states[0]);
+assert.match(states[2], /, Degraded$/, 'a 90% audit slot is not announced as Degraded: ' + states[2]);
+
+// Success and the never-tested dot share the ● glyph; the spoken state word
+// must still distinguish them.
+const unknownData = { ...data };
+delete unknownData.health_success;
+unknownData.health_ts_epoch = null;
+html = D.modalCheckLineHTML(unknownData);
+const unknownAria = /aria-label="([^"]+)"/.exec(html.split('class="chk-slot"')[1]);
+assert.ok(unknownAria && /, Not tested$/.test(unknownAria[1]),
+  'an untested health slot does not say "Not tested": ' + html);
 
 // One wrapper per enabled check: health+bench, then bench only.
 S.auditEnabled = false;
@@ -1171,7 +1255,7 @@ html = D.modalCheckLineHTML(data);
 assert.equal(count(html, 'class="chk-slot"'), 2);
 assert.equal(count(html, 'class="score-sep"'), 1);
 assert.equal(
-  count(html, '<span class="score-sep"></span></span><span class="chk-slot">'), 1);
+  count(html, '<span class="score-sep"></span></span><span class="chk-slot" role="img"'), 1);
 S.healthEnabled = false;
 html = D.modalCheckLineHTML(data);
 assert.equal(count(html, 'class="chk-slot"'), 1);

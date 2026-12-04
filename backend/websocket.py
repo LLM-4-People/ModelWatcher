@@ -373,6 +373,125 @@ _MAX_WS_MESSAGE_SIZE = 10 * 1024
 _SYNC_PREFS_WINDOW = 60
 _SYNC_PREFS_MAX = 30
 
+# Per-connection inbound frame budget. The only frame the shipped frontend
+# sends is an occasional ``sync_prefs``, so 60 frames/s sustained with a
+# 120-frame burst cannot hit a legitimate client while it bounds the parse CPU
+# one socket can charge. Exceeding the budget closes with 1013 (try again
+# later), which also tells a mismatched client why.
+_WS_FRAME_RATE = 60.0
+_WS_FRAME_BURST = 120
+
+# Invalid-JSON budget: a client may send this many unparseable frames at once
+# and then one per second. Above that rate it is abusive (the shipped client
+# only ever sends valid JSON), so the connection closes with 1008 (policy
+# violation) instead of parsing and logging forever. The burst is deliberately
+# larger than one reconnect cycle so a mismatched client gets a diagnostic
+# window, not an instant close on its first bad frame.
+_INVALID_JSON_RATE = 1.0
+_INVALID_JSON_BURST = 32
+
+
+class _TokenBucket:
+    """One monotonic token bucket owned by a single connection.
+
+    ``rate`` is the sustained tokens per second and ``burst`` the most a fresh
+    bucket may spend at once; the caller decides what spending a token means.
+    A clock that moves backwards never mints tokens.
+    """
+
+    def __init__(self, rate: float, burst: int, clock=time.monotonic):
+        if rate <= 0 or burst < 1:
+            raise ValueError("token bucket needs a positive rate and burst")
+        self.rate = float(rate)
+        self.burst = float(burst)
+        self._clock = clock
+        self._tokens = float(burst)
+        self._updated = clock()
+
+    def take(self) -> bool:
+        now = self._clock()
+        elapsed = max(0.0, now - self._updated)
+        self._updated = now
+        self._tokens = min(self.burst, self._tokens + elapsed * self.rate)
+        if self._tokens < 1.0:
+            return False
+        self._tokens -= 1.0
+        return True
+
+
+class _InboundGuard:
+    """Per-connection inbound budgets and once-per-category log state.
+
+    Reconnect is free, so these budgets bound one socket's parse and log work
+    only; the template-keyed guard in state.py is what bounds a reconnect
+    storm. Every category logs at most one WARNING per connection and then
+    debug, so a rejected frame can never amplify into one line per frame.
+    """
+
+    def __init__(self, host: str, clock=time.monotonic):
+        self.host = host
+        self._clock = clock
+        self._frames = _TokenBucket(_WS_FRAME_RATE, _WS_FRAME_BURST, clock)
+        self._invalid = _TokenBucket(_INVALID_JSON_RATE, _INVALID_JSON_BURST, clock)
+        self._invalid_logged = False
+        self._sync_logged = False
+        self._sync_times: list[float] = []
+
+    def frame_close_code(self) -> int | None:
+        """Spend one inbound-frame token, or report the 1013 close."""
+        if self._frames.take():
+            return None
+        st.log.warning("WS frame rate exceeded (%s); closing", self.host)
+        return 1013
+
+    def invalid_close_code(self, length: int) -> int | None:
+        """Spend one invalid-JSON token, or report the sustained-abuse 1008."""
+        if not self._invalid.take():
+            st.log.warning("WS closing after sustained invalid messages (%s)", self.host)
+            return 1008
+        if self._invalid_logged:
+            log.debug("Invalid WS message from %s (len=%d)", self.host, length)
+        else:
+            self._invalid_logged = True
+            st.log.warning(
+                "Invalid WS message from %s (len=%d); further invalid "
+                "frames for this connection are debug", self.host, length)
+        return None
+
+    def take_sync_prefs(self) -> bool:
+        """Admit one sync_prefs, logging a rejection once per connection."""
+        now = self._clock()
+        self._sync_times[:] = [
+            t for t in self._sync_times if now - t < _SYNC_PREFS_WINDOW]
+        if len(self._sync_times) >= _SYNC_PREFS_MAX:
+            if self._sync_logged:
+                log.debug("WS sync_prefs rate limited (%s)", self.host)
+            else:
+                self._sync_logged = True
+                st.log.warning("WS sync_prefs rate limited (%s)", self.host)
+            return False
+        self._sync_times.append(now)
+        return True
+
+
+def _handle_text_frame(ws: WebSocket, data: str, guard: _InboundGuard) -> int | None:
+    """Apply one inbound text frame; return a close code when abuse ends it."""
+    if not data.startswith("{"):
+        return None
+    try:
+        parsed = orjson.loads(data)
+        if not isinstance(parsed, dict):
+            return None
+        if parsed.get("type") == "sync_prefs":
+            if not guard.take_sync_prefs():
+                return None
+            raw_prefs = parsed.get("prefs", {})
+            if isinstance(raw_prefs, dict):
+                ws_mgr.set_prefs(ws, sanitize_prefs(raw_prefs))
+    except (orjson.JSONDecodeError, ValueError):
+        return guard.invalid_close_code(len(data))
+    return None
+
 
 async def websocket_endpoint(ws: WebSocket):
     # The ASGI scope's client can be absent (in-process test transports, some
@@ -394,54 +513,41 @@ async def websocket_endpoint(ws: WebSocket):
         await ws_mgr.refuse(ws, _client_ip, conn.value)
         return
     st.log.info("WS client connected (%s)", _client_host)
-    _sync_prefs_times: list[float] = []
+    guard = _InboundGuard(_client_host)
     try:
         while True:
             msg = await ws.receive()
             if msg["type"] == "websocket.disconnect":
                 break
-            if msg["type"] == "websocket.receive":
-                # One bound for both frame kinds. Uvicorn already materialises
-                # the frame, so the cap cannot prevent that allocation; what it
-                # owns is the parse and the retained reference. Applying it only
-                # to text let a binary client hold a frame per connection
-                # without ever being warned or closed.
-                payload = (msg["bytes"] if msg.get("bytes") is not None
-                           else msg.get("text", ""))
-                if len(payload) > _MAX_WS_MESSAGE_SIZE:
-                    # Text is capped in characters and binary in bytes; naming
-                    # the measured unit keeps the warning honest for a
-                    # multi-byte text frame whose UTF-8 length is larger.
-                    kind, unit = (("binary", "bytes") if msg.get("bytes") is not None
-                                  else ("text", "characters"))
-                    st.log.warning("WS oversized %s message (%d %s, %s)",
-                                   kind, len(payload), unit, _client_host)
-                    await ws_mgr.close_bounded(ws, 1009, "message too big")
-                    break
-                if msg.get("bytes") is not None:
-                    continue  # undersized binary frame: tolerated, no JSON command
-                data = payload
-            else:
+            if msg["type"] != "websocket.receive":
                 continue
-            if data.startswith("{"):
-                try:
-                    parsed = orjson.loads(data)
-                    if not isinstance(parsed, dict):
-                        continue
-                    if parsed.get("type") == "sync_prefs":
-                        now = time.monotonic()
-                        _sync_prefs_times[:] = [t for t in _sync_prefs_times if now - t < _SYNC_PREFS_WINDOW]
-                        if len(_sync_prefs_times) >= _SYNC_PREFS_MAX:
-                            st.log.warning("WS sync_prefs rate limited (%s)", _client_host)
-                            continue
-                        _sync_prefs_times.append(now)
-                        raw_prefs = parsed.get("prefs", {})
-                        if not isinstance(raw_prefs, dict):
-                            continue
-                        prefs = sanitize_prefs(raw_prefs)
-                        ws_mgr.set_prefs(ws, prefs)
-                except (orjson.JSONDecodeError, ValueError):
-                    st.log.warning("Invalid WS message from %s (len=%d)", _client_host, len(data))
+            code = guard.frame_close_code()
+            if code is not None:
+                await ws_mgr.close_bounded(ws, code, "frame rate exceeded")
+                break
+            # One bound for both frame kinds. Uvicorn already materialises the
+            # frame, so the cap cannot prevent that allocation; what it owns is
+            # the parse and the retained reference. Applying it only to text let
+            # a binary client hold a frame per connection without ever being
+            # warned or closed.
+            payload = (msg["bytes"] if msg.get("bytes") is not None
+                       else msg.get("text", ""))
+            if len(payload) > _MAX_WS_MESSAGE_SIZE:
+                # Text is capped in characters and binary in bytes; naming the
+                # measured unit keeps the warning honest for a multi-byte text
+                # frame whose UTF-8 length is larger.
+                kind, unit = (("binary", "bytes") if msg.get("bytes") is not None
+                              else ("text", "characters"))
+                st.log.warning("WS oversized %s message (%d %s, %s)",
+                               kind, len(payload), unit, _client_host)
+                await ws_mgr.close_bounded(ws, 1009, "message too big")
+                break
+            if msg.get("bytes") is not None:
+                continue  # undersized binary frame: tolerated, no JSON command
+            code = _handle_text_frame(ws, payload, guard)
+            if code is not None:
+                await ws_mgr.close_bounded(ws, code, "invalid message rate")
+                break
     except WebSocketDisconnect as e:
         if e.code in (1000, 1001):
             st.log.info("WS client disconnected (%s, code %d)", _client_host, e.code)

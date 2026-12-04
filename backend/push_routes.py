@@ -19,7 +19,7 @@ from backend.http_utils import (
     GLOBAL_RATE_LIMIT_KEY,
     check_client_id_lookup,
     check_rate_limit,
-    client_ip,
+    client_bucket,
     error_response,
     orjson_response,
 )
@@ -97,6 +97,7 @@ PUSH_VALIDATE_ERRORS = frozenset({ERR_NULL_BYTES, ERR_CLIENT_ID_CHARS})
 ERR_PUSH_UNAVAILABLE = "Push not available"
 ERR_SAVE_SUB_FAILED = "Failed to save subscription"
 ERR_SUB_LIMIT = "Push subscription limit reached"
+ERR_SOURCE_SUB_LIMIT = "Push subscription limit reached for this network"
 ERR_ENDPOINT_CONFLICT = "Endpoint already registered to another client"
 ERR_REMOVE_SUB_FAILED = "Failed to remove subscription"
 ERR_UPDATE_PREFS_FAILED = "Failed to update preferences"
@@ -157,7 +158,8 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
     """
     if not push_available:
         return error_response(ERR_PUSH_UNAVAILABLE, 503)
-    rl = check_rate_limit(_subscribe_times, client_ip(request), 60, c.notif_rate_limit_subscribe)
+    source_key = client_bucket(request)
+    rl = check_rate_limit(_subscribe_times, source_key, 60, c.notif_rate_limit_subscribe)
     if rl:
         return rl
     endpoint = body.endpoint
@@ -181,12 +183,15 @@ async def handle_push_subscribe(request: Request, body: PushSubscribeBody):
         db_push.upsert_push_sub_bounded, endpoint, p256dh, auth,
         client_id, prefs, now, now,
         c.notif_push_max_per_client, c.notif_push_max_total, c.notif_push_retention_days,
+        source_key=source_key, max_per_source=c.notif_push_max_per_source,
     )
     if cancelled:
         raise asyncio.CancelledError
     if status is False or status == db_push.PUSH_SUBSCRIBE_UNAVAILABLE:
         log_error("Push subscription write failed")
         return error_response(ERR_SAVE_SUB_FAILED, 500)
+    if status == db_push.PUSH_SUBSCRIBE_SOURCE_FULL:
+        return error_response(ERR_SOURCE_SUB_LIMIT, 429)
     if status == db_push.PUSH_SUBSCRIBE_FULL:
         return error_response(ERR_SUB_LIMIT, 503)
     if status == db_push.PUSH_SUBSCRIBE_CONFLICT:
@@ -210,7 +215,7 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
     # client_id is a 32-bit device identifier, so every endpoint that accepts it
     # must be throttled; otherwise it can be guessed and used to remove another
     # visitor's subscription.
-    rl = check_rate_limit(_unsubscribe_times, client_ip(request), 60, c.notif_rate_limit_subscribe)
+    rl = check_rate_limit(_unsubscribe_times, client_bucket(request), 60, c.notif_rate_limit_subscribe)
     if rl:
         return rl
     client_id = body.client_id or ""
@@ -262,7 +267,7 @@ async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
     secret. Every success, mismatch, and unknown subscription gets the same
     ``{"ok": true}`` body so this route is not an existence oracle.
     """
-    rl = check_rate_limit(_prefs_update_times, client_ip(request), 60, c.notif_rate_limit_prefs)
+    rl = check_rate_limit(_prefs_update_times, client_bucket(request), 60, c.notif_rate_limit_prefs)
     if rl:
         return rl
     # Only recognised, correctly typed keys survive sanitization. They are

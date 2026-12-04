@@ -100,20 +100,27 @@ def _dry_run(conn, window: int, period: int, codec: str, level: int) -> int:
     total_rows = total_bytes = failures = 0
     for group in groups:
         start = float(group["period_start"])
+        sql = (
+            "SELECT * FROM test_results WHERE model_key = ? AND test_type = ? "
+            "AND ts_epoch >= ? AND ts_epoch < ? ORDER BY ts_epoch ASC, id ASC"
+        )
+        params = (group["model_key"], group["test_type"], start, start + period)
         try:
-            rows = conn.execute(
-                "SELECT * FROM test_results WHERE model_key = ? AND test_type = ? "
-                "AND ts_epoch >= ? AND ts_epoch < ? ORDER BY ts_epoch ASC, id ASC",
-                (group["model_key"], group["test_type"], start, start + period),
-            ).fetchall()
-            if not rows:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM test_results WHERE model_key = ? "
+                "AND test_type = ? AND ts_epoch >= ? AND ts_epoch < ?", params,
+            ).fetchone()[0]
+            if not count:
                 continue
             # Same admission rule as the fold, before encoding: a group the
             # live row cap refuses forever is a FAIL here, not verified=ok.
-            cold_db.assert_group_fits(
-                rows, group["model_key"], group["test_type"], start)
+            cold_db.assert_count_fits(
+                count, group["model_key"], group["test_type"], start)
+            # A re-openable cursor, never a fetchall(): encode_verified reads it
+            # once to build the payload and verifies against a second cursor.
+            source = coldstore.ChunkRowSource(conn, sql, params)
             chunk = coldstore.encode_verified(
-                rows, group["model_key"], group["test_type"],
+                source, group["model_key"], group["test_type"],
                 columns=_columns(conn), codec=codec, level=level,
                 project=db._row_to_dict,
             )
@@ -123,16 +130,16 @@ def _dry_run(conn, window: int, period: int, codec: str, level: int) -> int:
                 f"  FAIL {group['model_key']} {group['test_type']} "
                 f"period={start:.0f}: {exc}"))
             continue
-        total_rows += len(rows)
+        total_rows += count
         total_bytes += chunk["payload_len"]
-        print(
+        print(single_line(
             f"  {group['model_key']} {group['test_type']} "
-            f"period={start:.0f} rows={len(rows)} "
+            f"period={start:.0f} rows={count} "
             f"bytes={chunk['payload_len']} "
-            f"b/row={chunk['payload_len'] / len(rows):.1f} "
+            f"b/row={chunk['payload_len'] / count:.1f} "
             f"sha256={chunk['payload_sha256'].hex()[:16]} "
             f"verified=ok"
-        )
+        ))
     print(
         f"dry-run: {len(groups)} period(s), {total_rows} row(s), "
         f"{total_bytes} payload byte(s), "
@@ -142,24 +149,12 @@ def _dry_run(conn, window: int, period: int, codec: str, level: int) -> int:
     return 1 if failures else 0
 
 
-def _expected(chunk, rows) -> dict:
-    digits = coldstore.summarize(rows)
-    return {
-        "row_count": digits["row_count"],
-        "min_ts": digits["min_ts"],
-        "max_ts": digits["max_ts"],
-        "min_id": digits["min_id"],
-        "max_id": digits["max_id"],
-        "max_success_ts": digits["max_success_ts"],
-    }
-
-
 def _audit(conn) -> int:
     try:
         # Iterate the cursor: each payload row is released after its decode,
         # so the audit's RSS stays bounded by one chunk instead of the whole
-        # store. ``decode_chunk`` runs no statement on this connection, so the
-        # cursor stays valid across the loop.
+        # store. ``decode_chunk_iter`` runs no statement on this connection,
+        # so the cursor stays valid across the loop.
         chunks = conn.execute(
             "SELECT * FROM cold_chunks ORDER BY model_key, test_type, period_start"
         )
@@ -177,37 +172,47 @@ def _audit(conn) -> int:
     failures = 0
     for chunk in chunks:
         period = coldstore.period_label(chunk["period_start"])
+        # Stored identity fields are external data. Every line that prints one
+        # goes through the shared single-line rule, so a newline or ESC in a
+        # restored/imported key cannot forge an audit summary or drive the
+        # operator's terminal.
+        label = single_line(
+            f"{chunk['model_key']} {chunk['test_type']}",
+            st.MAX_MODEL_KEY_LEN * 2 + 1)
+        row_count = 0
         try:
-            rows = coldstore.decode_chunk(chunk, columns)
+            # Stream the decode: the iterator re-derives every metadata claim
+            # and refuses a mismatch with the field and both values, so the
+            # audit never materialises a whole chunk to compare it again.
+            for _row in coldstore.decode_chunk_iter(chunk, columns):
+                row_count += 1
         except coldstore.ColdStoreError as e:
-            print(f"  FAIL {chunk['model_key']} {chunk['test_type']} "
-                  f"period={period}: {e}")
+            print(single_line(f"  FAIL {label} period={period}: {e}"))
             failures += 1
             continue
-        stored = {key: chunk[key] for key in (
-            "row_count", "min_ts", "max_ts", "min_id", "max_id",
-            "max_success_ts")}
-        expected = _expected(chunk, rows)
-        if stored != expected:
-            print(f"  FAIL {chunk['model_key']} {chunk['test_type']} "
-                  f"period={period}: metadata {stored} != {expected}")
-            failures += 1
         if chunk["payload_len"] != len(chunk["payload"]):
-            print(f"  FAIL {chunk['model_key']} {chunk['test_type']} period="
-                  f"{period}: payload_len disagrees with payload")
+            print(single_line(
+                f"  FAIL {label} period={period}: "
+                "payload_len disagrees with payload"))
             failures += 1
-        entry = census[chunk["model_key"]]
+        # The census key is the sanitized spelling: a BLOB/None key would
+        # otherwise raise on sorted() against a text key, and a newline would
+        # split the census line.
+        census_key = single_line(
+            str(chunk["model_key"]), st.MAX_MODEL_KEY_LEN)
+        entry = census[census_key]
         entry["chunks"] += 1
-        entry["rows"] += len(rows)
+        entry["rows"] += row_count
         entry["bytes"] += chunk["payload_len"]
     total = {"chunks": 0, "rows": 0, "bytes": 0}
     for model_key in sorted(census):
         entry = census[model_key]
         for key in total:
             total[key] += entry[key]
-        print(f"  {model_key}: {entry['chunks']} chunk(s), {entry['rows']} row(s), "
-              f"{entry['bytes']} byte(s), "
-              f"{entry['bytes'] / entry['rows'] if entry['rows'] else 0:.1f} B/row")
+        print(single_line(
+            f"  {model_key}: {entry['chunks']} chunk(s), {entry['rows']} row(s), "
+            f"{entry['bytes']} byte(s), "
+            f"{entry['bytes'] / entry['rows'] if entry['rows'] else 0:.1f} B/row"))
     print(
         f"audit: {total['chunks']} chunk(s), {total['rows']} row(s), "
         f"{total['bytes']} payload byte(s), "

@@ -517,14 +517,15 @@ def test_encode_verified_refuses_a_different_field_value(fresh_db, monkeypatch):
     columns = _columns()
     rows = [dict(h.record(1000.0), id=1, model_key="V::m"),
             dict(h.record(1060.0), id=2, model_key="V::m")]
-    real_decode = coldstore.decode_chunk
+    real_decode = coldstore.decode_chunk_iter
 
     def shifted(meta, decode_columns):
-        decoded = real_decode(meta, decode_columns)
-        decoded[0]["tps"] = (decoded[0].get("tps") or 0.0) + 1.0
-        return decoded
+        for index, row in enumerate(real_decode(meta, decode_columns)):
+            if index == 0:
+                row["tps"] = (row.get("tps") or 0.0) + 1.0
+            yield row
 
-    monkeypatch.setattr(coldstore, "decode_chunk", shifted)
+    monkeypatch.setattr(coldstore, "decode_chunk_iter", shifted)
     with pytest.raises(coldstore.ColdVerifyError, match="column tps"):
         coldstore.encode_verified(
             rows, "V::m", "benchmark", columns=columns, codec="zlib", level=9)

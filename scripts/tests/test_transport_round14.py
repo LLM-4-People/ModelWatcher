@@ -270,6 +270,7 @@ def test_push_status_descriptions_name_the_handler_message():
         ("post", "/api/push/test", "502", push_routes.ERR_DELIVERY_FAILED),
         ("post", "/api/push/test", "503", push_routes.ERR_PUSH_UNAVAILABLE),
         ("post", "/api/push/subscribe", "409", push_routes.ERR_ENDPOINT_CONFLICT),
+        ("post", "/api/push/subscribe", "429", push_routes.ERR_SOURCE_SUB_LIMIT),
         ("post", "/api/push/subscribe", "503", push_routes.ERR_SUB_LIMIT),
         ("get", "/api/vapid-key", "503", push_routes.ERR_PUSH_UNAVAILABLE),
     )

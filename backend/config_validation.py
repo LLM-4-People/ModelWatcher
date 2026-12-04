@@ -202,8 +202,8 @@ APP_KEYS: dict[str, KeySpec] = {
         "api_response_cap",
     )),
     "notifications.push": KeySpec((
-        "max_per_client", "max_total", "retention_days", "dispatch_concurrency",
-        "dispatch_timeout",
+        "max_per_client", "max_per_source", "max_total", "retention_days",
+        "dispatch_concurrency", "dispatch_timeout",
     )),
     "notifications.rate_limits": KeySpec((
         "prefs_per_minute", "push_test_per_minute", "subscribe_per_minute",
@@ -884,12 +884,33 @@ def _validate_cold_storage_section(metrics: dict, testing: dict) -> None:
     _validate_raw_window_cover(metrics, window, period)
 
 
-# Measured heap cost of one ``db._history_record()`` projection carrying a
-# unique ``request_id`` (200,000 records, recheck 6): 383 B amortised. It sizes
-# the process-wide budget rejection message and the budget check; it is never a
-# runtime clamp.
-_HISTORY_RECORD_BYTES = 383
+# Measured RSS of one retained ``db._history_record()`` projection, amortised
+# over a fresh-child ``db.load_all_recent_history()`` load. The deployment limit
+# is process RSS, not traced heap, so this is the admission owner; a 383 B
+# traced-heap figure undercounted the default mix by 1.65x and admitted a
+# 486-model / 291k-record registry whose load cost 210.7 MiB against a 128 MiB
+# budget. Measured fresh-child deltas (``_HISTORY_RECORD_BYTES`` is the
+# worst-case shape, rounded up):
+#   * 1 benchmark per 25 health records (the shipped intervals): 759 B/record
+#     over 291k records;
+#   * all benchmark records (health disabled): 1,328 B/record over 115k
+#     records, because that projection carries the full metric set.
+# 1536 B keeps ~16% margin over the widest measured shape and covers the
+# allocator/arena cost the heap number did not. It sizes the budget rejection
+# message and the budget check; it is never a runtime clamp.
+_HISTORY_RECORD_BYTES = 1536
 _BYTES_PER_MB = 1024 * 1024
+
+
+def _history_budget_bytes(model_count: int, cap: int) -> int:
+    """The one owner of the admission arithmetic: models x cap x RSS/record.
+
+    ``cap`` is ``state.history_cap()``'s 1.2x-buffered count, so the estimate
+    also carries the buffer the runtime list can never exceed. Both the check
+    and its message (and the tests deriving the accepted maximum) use this
+    function, so the constant cannot drift from the published limit.
+    """
+    return model_count * cap * _HISTORY_RECORD_BYTES
 
 
 def _validate_recent_history_cap(metrics: dict, testing: dict) -> None:
@@ -914,9 +935,9 @@ def _validate_recent_history_cap(metrics: dict, testing: dict) -> None:
             f"testing.health_check.interval ({health['interval']}s) and "
             f"testing.benchmark.interval ({bench['interval']}s) needs {cap} in-memory "
             f"records per model, above metrics.recent_history_max_records "
-            f"({ceiling}, ~{ceiling * _HISTORY_RECORD_BYTES / _BYTES_PER_MB:.2f} MB/model). "
+            f"({ceiling}, ~{_history_budget_bytes(1, ceiling) / _BYTES_PER_MB:.2f} MB/model). "
             f"Shorten metrics.recent_history, lengthen the test intervals, or raise the "
-            f"ceiling ({cap} records ~= {cap * _HISTORY_RECORD_BYTES / _BYTES_PER_MB:.1f} MB/model)."
+            f"ceiling ({cap} records ~= {_history_budget_bytes(1, cap) / _BYTES_PER_MB:.1f} MB/model)."
         )
     # The inverse of the "recent_history < uptime_window" warning: a ceiling
     # below the uptime window's record count would make calc_uptime_pct report
@@ -1031,6 +1052,7 @@ def _validate_notification_push(push_limits) -> None:
     _validate_mapping("notifications.push", push_limits)
     _check_keys("app.yaml:", "notifications.push", push_limits, APP_KEYS["notifications.push"])
     _validate_int("notifications.push.max_per_client", push_limits["max_per_client"], min_value=1)
+    _validate_int("notifications.push.max_per_source", push_limits["max_per_source"], min_value=1)
     _validate_int("notifications.push.max_total", push_limits["max_total"], min_value=1)
     _validate_int("notifications.push.retention_days", push_limits["retention_days"], min_value=1)
     _validate_int("notifications.push.dispatch_concurrency", push_limits["dispatch_concurrency"], min_value=1)
@@ -1944,11 +1966,14 @@ def validate_history_budget(app_cfg: dict, models_cfg: dict) -> None:
 
     ``_validate_recent_history_cap`` is per model. The process holds one
     ``recent_history`` list per registry entry, so the accepted product is
-    ``models × cap × measured bytes``; without this check a valid 300-model
-    registry at the longest accepted window measured 459 MB against the shipped
-    512 MB container. The budget is a load-time rejection, never a runtime
-    clamp: a shortened list would make uptime and range eligibility describe a
-    different window than ``metrics.recent_history`` names.
+    ``models × cap × measured RSS per record``; without this check a valid
+    300-model registry at the longest accepted window measured 459 MB against
+    the shipped 512 MB container. The estimate is calibrated on process RSS in
+    a fresh child, because that is the resource the container limits; the old
+    traced-heap constant admitted a 486-model registry whose load cost 210.7
+    MiB against this 128 MB budget. The budget is a load-time rejection, never
+    a runtime clamp: a shortened list would make uptime and range eligibility
+    describe a different window than ``metrics.recent_history`` names.
     """
     from backend.state import history_cap
 
@@ -1962,7 +1987,7 @@ def validate_history_budget(app_cfg: dict, models_cfg: dict) -> None:
     window = parse_duration(metrics["recent_history"])
     cap = history_cap(window, health["interval"], bench["interval"], health["enabled"])
     budget_mb = metrics["recent_history_memory_budget_mb"]
-    estimated_bytes = model_count * cap * _HISTORY_RECORD_BYTES
+    estimated_bytes = _history_budget_bytes(model_count, cap)
     budget_bytes = budget_mb * _BYTES_PER_MB
     if estimated_bytes > budget_bytes:
         raise ValueError(

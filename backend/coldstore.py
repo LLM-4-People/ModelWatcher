@@ -40,6 +40,7 @@ permanently refused; no chunk is written in this shape any more, and a build
 that predates v2 refuses the v43 schema marker at boot.
 """
 
+import contextlib
 import hashlib
 import lzma
 import math
@@ -129,7 +130,7 @@ _CODECS = {
     "lzma": lambda data, level: lzma.compress(data, preset=level),
 }
 
-# One decoded row costs at most this many bytes: every text column is already
+# The decoder's pre-parse width budget per row: every text column is already
 # bounded (``error`` 512, ``error_trace`` 2000, ``request_id`` 256,
 # ``model_key`` 256, ``timestamp`` ~32, the rest are numbers), so a legitimate
 # encoded row measures well under 4 KiB even with a full trace. The ceiling is
@@ -304,6 +305,55 @@ def _check_finite(rows, columns) -> None:
                 )
 
 
+class _RowSummary:
+    """Incremental form of :func:`summarize`.
+
+    One owner for the metadata arithmetic: the streaming decoder updates this
+    while yielding rows, so it can verify the chunk's claims without ever
+    materialising the decoded list.
+    """
+
+    __slots__ = (
+        "max_id", "max_success_ts", "max_ts", "min_id", "min_ts", "row_count",
+    )
+
+    def __init__(self):
+        self.row_count = 0
+        self.min_ts = None
+        self.max_ts = None
+        self.min_id = None
+        self.max_id = None
+        self.max_success_ts = None
+
+    def add(self, row) -> None:
+        self.row_count += 1
+        row_id = _get(row, "id")
+        if row_id is not None:
+            self.min_id = row_id if self.min_id is None else min(
+                self.min_id, row_id)
+            self.max_id = row_id if self.max_id is None else max(
+                self.max_id, row_id)
+        ts = _get(row, "ts_epoch")
+        if ts is None:
+            return
+        if _get(row, "available") and _get(row, "success"):
+            self.max_success_ts = ts if self.max_success_ts is None else max(
+                self.max_success_ts, ts)
+        if _get(row, "retry_attempt") is None:
+            self.min_ts = ts if self.min_ts is None else min(self.min_ts, ts)
+            self.max_ts = ts if self.max_ts is None else max(self.max_ts, ts)
+
+    def as_dict(self) -> dict:
+        return {
+            "row_count": self.row_count,
+            "min_ts": self.min_ts,
+            "max_ts": self.max_ts,
+            "min_id": self.min_id,
+            "max_id": self.max_id,
+            "max_success_ts": self.max_success_ts,
+        }
+
+
 def summarize(rows, columns=None) -> dict:
     """Metadata a chunk advertises, computed from its rows.
 
@@ -315,29 +365,10 @@ def summarize(rows, columns=None) -> dict:
     included), which is the archive prune's cutoff definition. The id range
     spans every row.
     """
-    final_ts = []
-    success_ts = None
-    min_id = max_id = None
+    summary = _RowSummary()
     for row in rows:
-        row_id = _get(row, "id")
-        if row_id is not None:
-            min_id = row_id if min_id is None else min(min_id, row_id)
-            max_id = row_id if max_id is None else max(max_id, row_id)
-        ts = _get(row, "ts_epoch")
-        if ts is None:
-            continue
-        if _get(row, "available") and _get(row, "success"):
-            success_ts = ts if success_ts is None else max(success_ts, ts)
-        if _get(row, "retry_attempt") is None:
-            final_ts.append(ts)
-    return {
-        "row_count": len(rows),
-        "min_ts": min(final_ts) if final_ts else None,
-        "max_ts": max(final_ts) if final_ts else None,
-        "min_id": min_id,
-        "max_id": max_id,
-        "max_success_ts": success_ts,
-    }
+        summary.add(row)
+    return summary.as_dict()
 
 
 def _payload_columns(rows, columns) -> list[str]:
@@ -886,15 +917,14 @@ def _decode_row(values, cols, columns, model_key, test_type, provider,
     return stored
 
 
-def _verify_metadata(meta, rows) -> None:
-    """Recompute every metadata claim from the decoded rows.
+def _verify_summary(meta, summary) -> None:
+    """Recompute every metadata claim from an accumulated row summary.
 
     The readers that trust these columns (chart range edges, the archive prune
     cutoff, the newest-slot loaders) never see the payload, so a forged bound
     must be refused here, where a tolerant path can quarantine it and an
     exactness path can raise.
     """
-    summary = summarize(rows)
     for field in _METADATA_FIELDS:
         if not _same_metadata(_get(meta, field), summary[field]):
             raise ColdChunkCorrupt(
@@ -915,15 +945,19 @@ def _verify_metadata(meta, rows) -> None:
             raise ColdChunkCorrupt("chunk min_ts is after max_ts")
 
 
-def _decode_document(document, meta, columns, version) -> list[dict]:
-    """Validate the payload's shape and cross-check it against the chunk row.
+def _verify_metadata(meta, rows) -> None:
+    """Verify metadata against a materialised row list (the list-form path)."""
+    _verify_summary(meta, summarize(rows))
 
-    A digest proves the bytes were not altered, not that they describe a usable
-    chunk: a top-level array, a row of the wrong width, a string timestamp, or
-    metadata that disagrees with the rows all reached readers as an
-    ``AttributeError``/``TypeError`` (quarantine caught only ``ColdStoreError``)
-    or as a wrong answer. Every check here raises ``ColdChunkCorrupt``, which is
-    the one class both the tolerant and the exactness paths understand.
+
+def _iter_decoded_rows(document, meta, columns, version):
+    """Validate the payload and yield one decoded row at a time.
+
+    The outer shape, identity, declared row count, and every metadata claim are
+    checked exactly as the list-form decoder checks them, but only one decoded
+    dict is live at a time: the metadata summary is accumulated while rows are
+    yielded and compared after the last one. The generator must be exhausted
+    for that final comparison; every production consumer does.
     """
     cols, raw_rows = _document_rows(document, columns, meta, version)
     declared_count = _get(meta, "row_count")
@@ -938,26 +972,35 @@ def _decode_document(document, meta, columns, version) -> list[dict]:
     if not isinstance(test_type, str) or not test_type:
         raise ColdChunkCorrupt("chunk test_type is not a non-empty string")
     provider = parse_model_key(model_key)[0]
-    rows = [
-        _decode_row(values, cols, columns, model_key, test_type, provider,
-                    version)
-        for values in raw_rows
-    ]
-    _verify_metadata(meta, rows)
-    return rows
+    summary = _RowSummary()
+    for values in raw_rows:
+        row = _decode_row(values, cols, columns, model_key, test_type,
+                          provider, version)
+        summary.add(row)
+        yield row
+    _verify_summary(meta, summary.as_dict())
 
 
-def decode_chunk(meta, columns) -> list[dict]:
-    """Decode one chunk into the full stored-row shape, in stored order.
+def _decode_document(document, meta, columns, version) -> list[dict]:
+    """Validate the payload's shape and cross-check it against the chunk row.
+
+    The list form of :func:`_iter_decoded_rows`, kept for callers that truly
+    need every row resident. The streaming form is what the fold, the read
+    bridge, and the audit use.
+    """
+    return list(_iter_decoded_rows(document, meta, columns, version))
+
+
+def decode_chunk_iter(meta, columns):
+    """Yield one chunk's stored-row dicts, in stored order, one at a time.
 
     Both payload versions are accepted, and the document's own version must
-    equal the chunk metadata's. A build that only knows v1 refuses a v2 chunk
-    here; the v43 ledger marker makes that refusal a boot failure instead of a
-    per-chunk one.
-
-    The geometry is validated and the raw document structurally pre-scanned
-    before ``orjson`` materialises a node graph, so ``--audit`` and direct
-    decodes refuse a hostile payload for the same reason as a reader.
+    equal the chunk metadata's. The geometry is validated and the raw document
+    structurally pre-scanned before ``orjson`` materialises a node graph, so an
+    audit or a bridge read refuses a hostile payload for the same reason as
+    ``decode_chunk``. The inflated bytes are released as soon as the document
+    is parsed, and the parsed document is the only full-chunk representation
+    live while rows are consumed.
     """
     validate_chunk_geometry(meta)
     version = _get(meta, "encoding_version")
@@ -971,8 +1014,9 @@ def decode_chunk(meta, columns) -> list[dict]:
         raise
     except Exception as e:
         raise ColdChunkCorrupt("payload is not valid JSON") from e
+    del raw
     try:
-        return _decode_document(document, meta, columns, version)
+        yield from _iter_decoded_rows(document, meta, columns, version)
     except ColdChunkCorrupt:
         raise
     except Exception as e:
@@ -981,6 +1025,80 @@ def decode_chunk(meta, columns) -> list[dict]:
         # a half-decoded page.
         raise ColdChunkCorrupt(
             f"payload shape is invalid ({type(e).__name__})") from e
+
+
+def decode_chunk(meta, columns) -> list[dict]:
+    """Decode one chunk into the full stored-row shape, in stored order.
+
+    The list form of :func:`decode_chunk_iter`, for small/one-row consumers and
+    tests. Every heavy path (fold verification, the read bridge, the audit)
+    consumes the iterator so a whole decoded chunk is never materialised.
+    """
+    return list(decode_chunk_iter(meta, columns))
+
+
+class ChunkRowSource:
+    """A re-openable server-side source for one chunk's raw rows.
+
+    ``encode_verified`` reads it once to build the payload and opens a second
+    cursor to verify the decode one row at a time, so the raw row list and the
+    parsed document are never resident together. The SQL and parameters are
+    supplied by the caller (the fold group, the dry-run preflight); this class
+    only re-executes them on the same connection and transaction.
+    """
+
+    def __init__(self, conn, sql: str, params=()):
+        self._conn = conn
+        self._sql = sql
+        self._params = tuple(params)
+
+    def open(self):
+        return self._conn.execute(self._sql, self._params)
+
+    def __iter__(self):
+        return iter(self.open())
+
+    def __len__(self):
+        return int(self._conn.execute(
+            f"SELECT COUNT(*) FROM ({self._sql})", self._params,
+        ).fetchone()[0])
+
+
+@contextlib.contextmanager
+def staged_rows(conn, rows, columns, *, replace: bool = False):
+    """Stage ``rows`` in a temp table and yield a re-openable row source.
+
+    Merge and retention-trim rewrites have no original table to re-read: the
+    rows are a transformation of one chunk. Materialising them as a Python
+    list put the whole decoded/merged set back beside the parsed verification
+    document. The temp table gives ``encode_verified`` the same one-row-at-a-
+    time source it uses for the fold, so only the encode batch is resident.
+    ``replace`` keeps the newest copy of a duplicated id (a raw row wins over
+    the existing chunk row), which is the merge rule.
+    """
+    conn.execute("DROP TABLE IF EXISTS temp.cold_rewrite_rows")
+    conn.execute(
+        "CREATE TEMP TABLE cold_rewrite_rows AS "
+        "SELECT * FROM test_results WHERE 0")
+    placeholders = ",".join("?" for _ in columns)
+    verb = "INSERT OR REPLACE" if replace else "INSERT"
+    insert = (
+        f"{verb} INTO cold_rewrite_rows ({','.join(columns)}) "
+        f"VALUES ({placeholders})"
+    )
+    if replace:
+        conn.execute(
+            "CREATE UNIQUE INDEX cold_rewrite_id ON cold_rewrite_rows (id)")
+    try:
+        conn.executemany(
+            insert, ([_get(row, col) for col in columns] for row in rows))
+        yield ChunkRowSource(
+            conn,
+            "SELECT * FROM temp.cold_rewrite_rows "
+            "ORDER BY ts_epoch ASC, id ASC",
+        )
+    finally:
+        conn.execute("DROP TABLE IF EXISTS temp.cold_rewrite_rows")
 
 
 def encode_verified(rows, model_key: str, test_type: str, *, columns,
@@ -992,27 +1110,65 @@ def encode_verified(rows, model_key: str, test_type: str, *, columns,
     replace raw rows after its own payload reproduces them. ``project`` is the
     database's ``_row_to_dict``, so the served shape is proved too, not only
     the stored columns. Any mismatch raises and the caller rolls back.
+
+    ``rows`` is either a sequence (tests and tiny rewrites) or a
+    :class:`ChunkRowSource`. A source is read into a list for ``encode_rows``,
+    that list is released before the payload is parsed, and the comparison
+    re-reads the rows from a second server-side cursor one row per decoded row.
+    A list from the caller cannot be released by this function, so production
+    callers that hold a whole fold group use a source.
+
     ``row_cap`` carries a rewrite's inherited promise (see ``encode_rows``).
     """
-    chunk = encode_rows(rows, model_key, test_type, columns=columns,
+    source = rows if isinstance(rows, ChunkRowSource) else None
+    batch = list(source.open()) if source is not None else (
+        rows if isinstance(rows, (list, tuple)) else list(rows))
+    chunk = encode_rows(batch, model_key, test_type, columns=columns,
                         codec=codec, level=level, row_cap=row_cap)
-    decoded = decode_chunk(chunk, columns)
-    if len(decoded) != len(rows):
-        raise ColdVerifyError(
-            f"{model_key} {test_type}: {len(rows)} rows encoded, "
-            f"{len(decoded)} decoded")
-    for index, (raw, cold) in enumerate(zip(rows, decoded, strict=True)):
-        for col in columns:
-            if _get(raw, col) != cold.get(col):
+    encoded_count = len(batch)
+    if source is not None:
+        # The fold group is re-read for verification; only the payload and its
+        # metadata stay live across the parse.
+        del batch
+        cursor = source.open()
+    else:
+        cursor = iter(batch)
+    decoded = 0
+    previous_ts = None
+    try:
+        for cold in decode_chunk_iter(chunk, columns):
+            try:
+                raw = next(cursor)
+            except StopIteration:
+                raise ColdVerifyError(
+                    f"{model_key} {test_type}: {encoded_count} rows encoded, "
+                    f"{decoded} decoded") from None
+            for col in columns:
+                if _get(raw, col) != cold.get(col):
+                    raise ColdVerifyError(
+                        f"{model_key} {test_type} id={_get(raw, 'id')}: "
+                        f"column {col} {_get(raw, col)!r} != {cold.get(col)!r}")
+            if project is not None and project(dict(raw)) != project(cold):
                 raise ColdVerifyError(
                     f"{model_key} {test_type} id={_get(raw, 'id')}: "
-                    f"column {col} {_get(raw, col)!r} != {cold.get(col)!r}")
-        if project is not None and project(dict(raw)) != project(cold):
+                    "projected row differs after the round trip")
+            if previous_ts is not None and cold["ts_epoch"] < previous_ts:
+                raise ColdVerifyError(
+                    "decoded rows are not in (ts_epoch, id) order")
+            previous_ts = cold["ts_epoch"]
+            decoded += 1
+        if next(cursor, None) is not None:
             raise ColdVerifyError(
-                f"{model_key} {test_type} id={_get(raw, 'id')}: "
-                "projected row differs after the round trip")
-        if index and cold["ts_epoch"] < decoded[index - 1]["ts_epoch"]:
-            raise ColdVerifyError("decoded rows are not in (ts_epoch, id) order")
+                f"{model_key} {test_type}: {encoded_count} rows encoded, "
+                f"more raw rows remain after {decoded} decoded")
+    finally:
+        close = getattr(cursor, "close", None)
+        if close is not None:
+            close()
+    if decoded != encoded_count:
+        raise ColdVerifyError(
+            f"{model_key} {test_type}: {encoded_count} rows encoded, "
+            f"{decoded} decoded")
     return chunk
 
 
@@ -1224,22 +1380,23 @@ def insert_or_merge_chunk(conn, chunk: dict, rows, *, columns, codec: str,
             "outside the new period. Restore the previous period; changing it "
             "requires an empty or rebuilt cold tier"
         )
-    merged = {_get(row, "id"): row for row in decode_chunk(existing, columns)}
-    for row in rows:
-        merged[_get(row, "id")] = row
-    # ``encode_verified`` requires the decoded rows in ``(ts_epoch, id)``
-    # order. Sorting by id alone let a stray raw row with an older timestamp
-    # but a newer id sit at the end, so every merge of it raised and the group
-    # backed off forever while its raw row stayed.
-    ordered = sorted(
-        merged.values(),
-        key=lambda row: (_get(row, "ts_epoch"), _get(row, "id")),
-    )
-    rebuilt = encode_verified(
-        ordered, chunk["model_key"], chunk["test_type"], columns=columns,
-        codec=codec, level=level, project=project,
-        row_cap=int(existing["decode_row_cap"] or 0),
-    )
+    # Existing rows decode one at a time into a staging table; the raw rows
+    # then replace their ids. ``encode_verified`` reads the ordered temp table
+    # as a source, so no Python list of the merged set is ever resident. The
+    # ordering is still ``(ts_epoch, id)``: sorting by id alone let a stray raw
+    # row with an older timestamp but a newer id sit at the end, so every merge
+    # of it raised and the group backed off forever while its raw row stayed.
+    def merged_rows():
+        yield from decode_chunk_iter(existing, columns)
+        yield from rows
+
+    with staged_rows(
+            conn, merged_rows(), columns, replace=True) as ordered:
+        rebuilt = encode_verified(
+            ordered, chunk["model_key"], chunk["test_type"], columns=columns,
+            codec=codec, level=level, project=project,
+            row_cap=int(existing["decode_row_cap"] or 0),
+        )
     # The merge inherits both promises: the chunk that is already stored was
     # legally readable under its own ceiling, and the new batch under the live
     # one. Lowering either config afterwards must not invalidate the result;
@@ -1260,10 +1417,13 @@ def replace_chunk_rows(conn, chunk, rows, *, columns, codec: str,
     """Replace one chunk's contents with ``rows`` (delete when empty).
 
     Used by the retention and archive prunes, which remove a trailing slice of
-    one period. Returns the number of rows removed.
+    one period. ``rows`` is a sequence or a :class:`ChunkRowSource` over the
+    staging table, so a large surviving slice is not materialised in Python.
+    Returns the number of rows removed.
     """
-    removed = int(chunk["row_count"] or 0) - len(rows)
-    if not rows:
+    count = len(rows)
+    removed = int(chunk["row_count"] or 0) - count
+    if not count:
         delete_chunk(conn, chunk)
         return removed
     rebuilt = encode_verified(
@@ -1311,10 +1471,46 @@ def delete_chunk(conn, chunk) -> int:
 
 # ── Decoded-chunk cache ────────────────────────────────────────────────────
 
-# One decoded row costs a dict plus its values; the estimate charges the
-# payload twice and 2 KiB per row so a chunk counts at its real order of
-# magnitude rather than its compressed size.
+# The decoded-cache charge is a retained-memory estimate, not an RSS cap: a
+# decoded row is a dict whose slots scale with the stored schema width, plus
+# distinct string objects (their headers and bytes) and numeric values. A
+# single 2 KiB constant undercharged the widest legal shape by ~1.8x (round-29
+# S8-2: 20k x 53 full-field charged 40.2 MiB, retained 72.0 MiB). The base
+# stays at 2 KiB (the documented narrow-row figure), the width term covers the
+# dict slots, and the string term covers the decoded values' own storage; the
+# payload is charged twice as before. Streaming whole-window reads bypass the
+# cache, so this estimate covers only the decoded lists that remain cacheable.
 _ROW_BYTES_ESTIMATE = 2048
+_ROW_BYTES_PER_COLUMN = 28
+_STRING_BYTES_OVERHEAD = 49
+
+
+def _decoded_cache_bytes(rows, payload_len) -> int:
+    """Conservative retained bytes for one decoded chunk.
+
+    One owner for both the cache limit and the charge compared against it:
+    callers and tests must never hand-copy a second per-row figure. The
+    width term is the measured dict-slot cost above the 2 KiB base; the string
+    term adds each distinct decoded string's header and contents, so a chunk
+    carrying long traces is charged for them even though its compressed
+    ``payload_len`` is small. Every term is a conservative over-estimate of a
+    CPython allocation, which makes ``cold_cache_mb`` a real upper bound on
+    retained decoded rows.
+    """
+    width = string_count = string_bytes = 0
+    for row in rows:
+        width = max(width, len(row))
+        for value in row.values():
+            if isinstance(value, str):
+                string_count += 1
+                string_bytes += len(value)
+    stored_bytes = payload_len if _is_int(payload_len) else 0
+    return (
+        len(rows) * (_ROW_BYTES_ESTIMATE + _ROW_BYTES_PER_COLUMN * width)
+        + string_count * _STRING_BYTES_OVERHEAD
+        + string_bytes
+        + stored_bytes * 2
+    )
 
 
 class _ChunkCache:
@@ -1436,15 +1632,18 @@ def clear_cache() -> None:
 
 
 def decode_cached(chunk, columns) -> list[dict]:
-    """Decode through the bounded cache (0 MB disables it)."""
+    """Decode through the bounded cache (0 MB disables it).
+
+    The charge comes from :func:`_decoded_cache_bytes`, so a wide or
+    string-heavy chunk is charged for the rows it actually retains. A
+    whole-window bridge read streams through :func:`decode_chunk_iter` and
+    bypasses this function; only small paged consumers cache a full list.
+    """
     store = cache()
     key = store.key(chunk)
     rows = store.get(key)
     if rows is not None:
         return rows
     rows = decode_chunk(chunk, columns)
-    payload_len = _get(chunk, "payload_len")
-    stored_bytes = payload_len if _is_int(payload_len) else 0
-    size = len(rows) * _ROW_BYTES_ESTIMATE + stored_bytes * 2
-    store.put(key, rows, size)
+    store.put(key, rows, _decoded_cache_bytes(rows, _get(chunk, "payload_len")))
     return rows

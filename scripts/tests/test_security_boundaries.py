@@ -49,7 +49,7 @@ from backend.schemas import (
     PushUnsubscribeBody,
     PushUpdatePrefsBody,
 )
-from backend.security import format_api_error
+from backend.security import format_api_error, scrub_pii, scrub_urls
 from backend.state import _PREF_BOOL_KEYS, _PREF_LIST_KEYS, _PREF_STR_KEYS, _PREF_TIER_KEYS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -93,6 +93,10 @@ def push_db(fresh_db, monkeypatch):
     monkeypatch.setattr(push_routes, "_prefs_update_times", {})
     monkeypatch.setattr(push_routes, "_subscribe_times", {})
     monkeypatch.setattr(push_routes, "_unsubscribe_times", {})
+    # These tests exercise the per-client trim and ownership rules from one
+    # source; the new per-source cap has its own boundary tests in
+    # test_push_source_cap.py, so keep it out of their way.
+    monkeypatch.setattr(push_routes.c, "notif_push_max_per_source", 100, raising=False)
     monkeypatch.setattr(http_utils, "_CLIENT_ID_LOOKUP_TIMES", {})
     db_push.upsert_push_sub(ENDPOINT, "p256dh-placeholder", AUTH, "c_victim",
                             {"enabled": True}, 1.0, 1.0)
@@ -1992,3 +1996,152 @@ def test_the_new_causes_are_members_of_the_published_tables():
     assert push_service.ERR_ENDPOINT_USERINFO in push_service.PUSH_ENDPOINT_ERRORS
     assert push_service.ERR_ENDPOINT_USERINFO in PUSH_REQUEST_ERRORS
     assert push_routes.ERR_CLIENT_ID_CHARS in PUSH_REQUEST_ERRORS
+
+
+# ── scrub_pii: provider key shapes and full RFC 6750 bearer tokens ─────────
+#
+# Round 29 S3-6: Google ``AIza`` keys, xAI ``xai-`` keys, and dotted bearer
+# tokens (JWTs, Google OAuth ``ya29.``) reached logs and /api/audit because the
+# value class stopped at the first dot and the prefix list lacked those
+# providers. The table pins every shipped prefix and the negative cases that
+# keep ordinary prose intact.
+
+_GOOGLE_KEY = "AIzaSyD-1234567890abcdefghijklmnopqrstu"
+_XAI_KEY = "xai-1234567890abcdefghijklmnopqrstuvwxyz"
+_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"
+_YA29_TOKEN = "ya29.a0AfH6SMBx-1234567890"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    # New provider prefixes keep their short marker, like ``sk-ant-****``.
+    (f"key={_GOOGLE_KEY}", "key=AIza****"),
+    (f"key={_XAI_KEY}", "key=xai-****"),
+    ("hf_abcdefghijklmnop", "hf_****"),
+    ("pplx-abcdefghijklmnop", "pplx-****"),
+    # Existing prefixes still redact.
+    ("sk-ant-api03-abcdefghijklmnop", "sk-ant-****"),
+    ("sk-proj-abcdefghijklmnop", "sk-proj-****"),
+    ("sk-svcacct-abcdefghijklmnop", "sk-svcacct-****"),
+    ("sk-None-abcdefghijklmnop", "sk-None-****"),
+    ("sk-live-SECRET1234", "sk-****"),
+    ("wfr_abcdefghijklmnop", "wfr_****"),
+    ("gsk_abcdefghijklmnop", "gsk_****"),
+    ("ak-abcdefghijklmnop", "ak-****"),
+    # A bearer value is consumed whole, including dots and ``=`` padding.
+    (f"Authorization: Bearer {_JWT}", "Authorization: Bearer ****"),
+    (f"Authorization: Bearer {_YA29_TOKEN}", "Authorization: Bearer ****"),
+    ("Authorization: Bearer abcdefgh==", "Authorization: Bearer ****"),
+    ("Authorization: Bearer ab+cd/ef.gh~ij==", "Authorization: Bearer ****"),
+    # Org/project IDs and UUIDs keep their existing rules.
+    ("org-abcdefghijklmnopqrstuvwx", "org-****"),
+    ("proj_abcdefghijklmnopqrstuvwxyz", "proj_****"),
+    ("organization(12345678-1234-1234-1234-123456789abc)",
+     "organization(redacted)"),
+])
+def test_scrub_pii_redacts_every_shipped_key_shape(text, expected):
+    assert scrub_pii(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "see file config.name.yaml for details",
+    "task-force met at ten",
+    "risk assessment complete",
+    "peak-load stayed under budget",
+    "the UUID 12345678-1234-1234-1234-123456789abc is not a URL path",
+    "sk-ant-****",
+    "organization(redacted)",
+])
+def test_scrub_pii_leaves_ordinary_prose_and_scrubbed_text_alone(text):
+    assert scrub_pii(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    f"key={_GOOGLE_KEY}",
+    f"key={_XAI_KEY}",
+    f"Authorization: Bearer {_JWT}",
+    f"Authorization: Bearer {_YA29_TOKEN}",
+    "sk-ant-api03-abcdefghijklmnop",
+])
+def test_scrub_pii_is_idempotent(text):
+    """A key is redacted as a unit, never re-redacted from a shorter prefix."""
+    once = scrub_pii(text)
+    assert "****" in once
+    assert scrub_pii(once) == once
+
+
+def test_scrub_pii_redacts_bearer_keys_inside_exception_text():
+    try:
+        raise RuntimeError(
+            f"upstream 401: key={_GOOGLE_KEY} token=Bearer {_JWT}")
+    except RuntimeError as exc:
+        cleaned = scrub_pii(str(exc))
+
+    assert _GOOGLE_KEY not in cleaned
+    assert "AIzaSyD" not in cleaned
+    assert _JWT not in cleaned
+    assert _JWT.split(".")[1] not in cleaned
+    assert cleaned == "upstream 401: key=AIza**** token=Bearer ****"
+
+
+def test_provider_trace_field_reaches_format_api_error_scrubbed():
+    """The trace field is another provider-text path into /api/metrics."""
+    body = json.dumps({"error": {
+        "code": "server_error",
+        "trace": f"call failed key={_XAI_KEY} Authorization: Bearer {_JWT}",
+    }})
+    _message, trace = format_api_error(500, body)
+    assert trace is not None
+    assert _XAI_KEY not in trace
+    assert _JWT not in trace
+    assert "xai-****" in trace and "Bearer ****" in trace
+
+
+def test_audit_sanitizer_redacts_provider_keys_and_dotted_bearer_tokens():
+    from backend.audit import _clean_audit_error
+
+    raw = (
+        f"Error: 401 invalid key {_GOOGLE_KEY} for endpoint "
+        "https://api.example.com/v1?key=AIzaSyD-1234567890abcdefghijklmnopqrstu\n"
+        f"retry with Authorization: Bearer {_JWT}"
+    )
+    cleaned = _clean_audit_error(raw)
+    assert cleaned is not None
+    assert _GOOGLE_KEY not in cleaned
+    assert _JWT not in cleaned
+    assert _JWT.split(".")[1] not in cleaned
+    assert "Bearer ****" in cleaned
+
+
+def test_provider_exception_reaches_the_real_log_handler_scrubbed(tmp_path):
+    """The shipped retry/failure expression, through the app's own logger.
+
+    scheduler.py and streaming.py log ``scrub_urls(scrub_pii(str(exc)), N)``
+    through ``backend.state.log``; the Google key used to survive both the
+    scrubber and the real ``modelwatcher`` handler and land in the log file.
+    """
+    from backend import state as st
+
+    log_file = tmp_path / "modelwatcher.log"
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    st.log.addHandler(handler)
+    try:
+        try:
+            raise RuntimeError(
+                f"upstream 401: key={_GOOGLE_KEY} token=Bearer {_JWT}")
+        except RuntimeError as exc:
+            st.log.warning("Test failed for %s: %s", "Demo::model",
+                           scrub_urls(scrub_pii(str(exc)), 200))
+    finally:
+        handler.flush()
+        st.log.removeHandler(handler)
+        handler.close()
+
+    logged = log_file.read_text(encoding="utf-8")
+    assert "Test failed for Demo::model: upstream 401" in logged
+    assert _GOOGLE_KEY not in logged
+    assert "AIzaSyD" not in logged
+    assert _JWT not in logged
+    assert _JWT.split(".")[1] not in logged
+    assert "key=AIza**** token=Bearer ****" in logged
+    assert len(logged.splitlines()) == 1

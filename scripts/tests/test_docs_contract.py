@@ -774,7 +774,7 @@ def test_verification_followup_owners_match_the_code():
 
     chart = inspect.getsource(stats.build_chart_response)
     assert "query_range_reliability" in chart and "_reliability_from_counts" in chart
-    assert "write_seq = 0" in inspect.getsource(db._seed_entry_from_db)
+    assert 'entry["_write_seq"] = 0' in inspect.getsource(db._apply_adoption_snapshot)
     assert "model_key IS NOT NULL" in db.NOT_ARCHIVED_SQL
     assert not hasattr(stats, "_availability_pct")
 

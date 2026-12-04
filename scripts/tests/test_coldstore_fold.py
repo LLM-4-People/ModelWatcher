@@ -124,15 +124,17 @@ def test_merge_is_verified_too(foldable, monkeypatch):
     original = coldstore.encode_verified
 
     def checked(rows, model_key, test_type, **kwargs):
-        calls.append(len(rows))
+        calls.append((len(rows), type(rows)))
         return original(rows, model_key, test_type, **kwargs)
 
     monkeypatch.setattr(coldstore, "encode_verified", checked)
     h.fold()
     # The stray batch is verified (1 row) and the merged chunk is re-encoded
     # and re-verified (4 rows): the verification wraps the merge, not just the
-    # first insert.
-    assert calls == [1, 4]
+    # first insert. Both are re-openable sources: the merge stages its rows in
+    # a temp table instead of passing a Python list beside the parse.
+    assert [count for count, _kind in calls] == [1, 4]
+    assert all(kind is coldstore.ChunkRowSource for _count, kind in calls)
     assert h.raw_count(KEY) == 0
     with db._ReadConn() as conn:
         assert conn.execute("SELECT row_count FROM cold_chunks").fetchone()[0] == 4

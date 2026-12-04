@@ -21,6 +21,7 @@ import os
 import shutil
 import socket
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -769,6 +770,7 @@ def test_all_archived_provider_is_omitted_from_the_live_summary(fresh_db):
 
 
 def test_request_body_cap_is_inclusive():
+    from backend.middleware import BODY_TOO_LARGE_413_MESSAGE
     from backend.state import MAX_REQUEST_BODY_BYTES
 
     assert MAX_REQUEST_BODY_BYTES == 1_048_576, (
@@ -782,10 +784,28 @@ def test_request_body_cap_is_inclusive():
         "/api/client-error", content=b"x" * (MAX_REQUEST_BODY_BYTES + 1),
         headers={"Content-Type": "application/json"})
     assert rejected.status_code == 413
-    assert rejected.json() == {"error": "Request body too large"}
+    assert rejected.json() == {"error": BODY_TOO_LARGE_413_MESSAGE}
     assert rejected.headers.get("x-content-type-options") == "nosniff"
     assert rejected.headers.get("connection") == "close", (
         "a rejected body may be unread; the connection must not be reused")
+
+
+def _asgi_scope(headers):
+    """The minimal HTTP scope the body limiter reads."""
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/client-error",
+        "raw_path": b"/api/client-error",
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
 
 
 def _asgi_exchange(headers, body, *, chunk=65536):
@@ -827,21 +847,8 @@ def _asgi_exchange(headers, body, *, chunk=65536):
     async def send(message):
         messages.append(message)
 
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": "/api/client-error",
-        "raw_path": b"/api/client-error",
-        "query_string": b"",
-        "root_path": "",
-        "headers": headers,
-        "client": ("127.0.0.1", 12345),
-        "server": ("testserver", 80),
-    }
-    asyncio.run(RequestSizeLimitMiddleware(inner)(scope, receive, send))
+    asyncio.run(RequestSizeLimitMiddleware(inner)(
+        _asgi_scope(headers), receive, send))
     start = next(m for m in messages if m["type"] == "http.response.start")
     response_headers = {
         name.lower(): value for name, value in start.get("headers", [])
@@ -852,6 +859,45 @@ def _asgi_exchange(headers, body, *, chunk=65536):
             seen["bytes"], seen["receives"])
 
 
+def _run_rejection(headers, receive, *, timeout=5.0):
+    """Run the limiter against a caller-supplied receive; return its answer.
+
+    Returns ``(status, headers, payload, inner_calls, receive_calls)``. The
+    receive is counted before it is awaited, so a stalled or failing stream is
+    attributed to the drain. The wrapped run has its own outer timeout so a
+    regression in the drain deadline fails instead of hanging the suite.
+    """
+    from backend.middleware import RequestSizeLimitMiddleware
+
+    seen = {"calls": 0, "receives": 0}
+
+    async def inner(scope, receive, send):
+        seen["calls"] += 1
+
+    async def counted_receive():
+        seen["receives"] += 1
+        return await receive()
+
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    async def run():
+        await RequestSizeLimitMiddleware(inner)(
+            _asgi_scope(headers), counted_receive, send)
+
+    asyncio.run(asyncio.wait_for(run(), timeout))
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    response_headers = {
+        name.lower(): value for name, value in start.get("headers", [])
+    }
+    payload = b"".join(
+        m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return (start["status"], response_headers, payload, seen["calls"],
+            seen["receives"])
+
+
 def test_te_cl_pair_is_rejected_before_the_handler():
     """Both framing headers are ambiguous; never trust the smaller one.
 
@@ -860,7 +906,9 @@ def test_te_cl_pair_is_rejected_before_the_handler():
     2 MiB body whose declared length was 2 (the wire-level test below proves
     the 200). RFC 9112 §6.3 requires the pair to be rejected, and rejecting it
     with 400 also removes the CL.TE request-smuggling primitive that merely
-    capping the stream would leave in place.
+    capping the stream would leave in place. The rejection also drains a
+    bounded prefix so the documented JSON body survives the close, but the
+    bytes are never forwarded and the bound is fixed.
     """
     from backend import middleware
     from backend.state import MAX_REQUEST_BODY_BYTES
@@ -868,6 +916,8 @@ def test_te_cl_pair_is_rejected_before_the_handler():
     body = b'{"message":"x","pad":"' + b"p" * (2 * 1024 * 1024) + b'"}'
     over_cap = len(body)
     assert over_cap > MAX_REQUEST_BODY_BYTES
+    drain_bound = (
+        MAX_REQUEST_BODY_BYTES + middleware._DRAIN_SLACK_BYTES + 65535) // 65536
 
     status, response_headers, payload, calls, read, receives = _asgi_exchange(
         [(b"content-length", b"2"), (b"transfer-encoding", b"chunked")],
@@ -878,23 +928,32 @@ def test_te_cl_pair_is_rejected_before_the_handler():
     assert json.loads(payload) == {
         "error": middleware.AMBIGUOUS_FRAMING_400_MESSAGE}
     assert calls == 0, "the inner app must not see an ambiguous request"
-    assert read == 0 and receives == 0, (
-        "the pair must be rejected before reading the body")
+    assert read == 0, "the pair's body must never reach the inner app"
+    assert 0 < receives <= drain_bound, (
+        "only the bounded close-clean drain may read an ambiguous body")
 
     # Negative controls: these must keep their existing answers.
     status, response_headers, payload, calls, _, receives = _asgi_exchange(
         [(b"transfer-encoding", b"chunked")], body)
     assert status == 413
     assert response_headers.get(b"connection") == b"close"
-    assert json.loads(payload) == {"error": "Request body too large"}
+    assert json.loads(payload) == {
+        "error": middleware.BODY_TOO_LARGE_413_MESSAGE}
     assert calls == 0 and receives > 0, "the stream is counted to cap+1"
+    # The counting loop reads until cap+1 (at most cap//chunk + 1 messages in
+    # this fixture); only the drain that follows is capped separately.
+    assert receives <= (MAX_REQUEST_BODY_BYTES // 65536 + 1) + drain_bound, (
+        "the streamed-body drain is bounded")
 
     status, response_headers, payload, calls, _, receives = _asgi_exchange(
         [(b"content-length", str(over_cap).encode())], body)
     assert status == 413
     assert response_headers.get(b"connection") == b"close"
-    assert json.loads(payload) == {"error": "Request body too large"}
-    assert calls == 0 and receives == 0, "a declared over-cap body is not read"
+    assert json.loads(payload) == {
+        "error": middleware.BODY_TOO_LARGE_413_MESSAGE}
+    assert calls == 0 and read == 0, "a declared over-cap body is not forwarded"
+    assert 0 < receives <= drain_bound, (
+        "the declared over-cap body is drained only up to the fixed bound")
 
     at_cap = b"x" * MAX_REQUEST_BODY_BYTES
     status, response_headers, payload, calls, read, receives = _asgi_exchange(
@@ -904,6 +963,100 @@ def test_te_cl_pair_is_rejected_before_the_handler():
         "a forwarded response must keep keep-alive")
     assert json.loads(payload) == {"ok": True}
     assert calls == 1 and read == len(at_cap) and receives > 0
+
+
+@pytest.mark.parametrize("case", [
+    "disconnect", "transport-error", "non-request", "stalled",
+    "expect-continue",
+])
+def test_rejected_body_drain_survives_every_failure_mode(case):
+    """A failed drain never replaces the rejection with an exception.
+
+    A disconnect, a transport error, an unexpected ASGI message, and a client
+    that stops mid-body all leave the same 413 with ``Connection: close``. A
+    ``100-continue`` client is never read at all: soliciting its body would
+    defeat the refusal and a conforming client has not sent it yet.
+    """
+    from backend import middleware
+    from backend.state import MAX_REQUEST_BODY_BYTES
+
+    headers = [(b"content-length", str(MAX_REQUEST_BODY_BYTES + 1).encode())]
+
+    if case == "disconnect":
+        async def receive():
+            return {"type": "http.disconnect"}
+        expected_receives = 1
+    elif case == "transport-error":
+        async def receive():
+            raise ConnectionResetError("peer gone")
+        expected_receives = 1
+    elif case == "non-request":
+        async def receive():
+            return {"type": "http.response.start", "status": 500,
+                    "headers": []}
+        expected_receives = 1
+    elif case == "stalled":
+        async def receive():
+            await asyncio.Event().wait()
+        expected_receives = 1
+    else:
+        headers.append((b"expect", b"100-continue"))
+
+        async def receive():
+            raise AssertionError("receive must not run for 100-continue")
+        expected_receives = 0
+
+    started = time.monotonic()
+    status, response_headers, payload, calls, receives = _run_rejection(
+        headers, receive)
+    elapsed = time.monotonic() - started
+
+    assert status == 413, case
+    assert response_headers.get(b"connection") == b"close", case
+    assert json.loads(payload) == {
+        "error": middleware.BODY_TOO_LARGE_413_MESSAGE}, case
+    assert calls == 0, case
+    assert receives == expected_receives, case
+    assert elapsed < 2.0, f"{case}: the drain deadline must bound the wait"
+
+
+@pytest.mark.parametrize("case", ["declared", "cl-te"])
+def test_rejected_body_drain_stops_at_the_fixed_byte_bound(case):
+    """An endless body is read only up to cap+slack, never once more.
+
+    The bound is the declared length for a declared over-cap body and the
+    request cap plus ``_DRAIN_SLACK_BYTES`` for an unknown length (the
+    ambiguous pair); the clamp is what keeps a hostile endless body from
+    turning the close-clean drain into an unbounded read.
+    """
+    from backend import middleware
+    from backend.state import MAX_REQUEST_BODY_BYTES
+
+    if case == "declared":
+        headers = [(b"content-length",
+                    str(MAX_REQUEST_BODY_BYTES + 1).encode())]
+        budget = MAX_REQUEST_BODY_BYTES + 1
+        status_expected = 413
+        error = middleware.BODY_TOO_LARGE_413_MESSAGE
+    else:
+        headers = [(b"content-length", b"2"),
+                   (b"transfer-encoding", b"chunked")]
+        budget = MAX_REQUEST_BODY_BYTES + middleware._DRAIN_SLACK_BYTES
+        status_expected = 400
+        error = middleware.AMBIGUOUS_FRAMING_400_MESSAGE
+
+    async def receive():
+        return {"type": "http.request", "body": b"x" * 65536,
+                "more_body": True}
+
+    status, response_headers, payload, calls, receives = _run_rejection(
+        headers, receive)
+    assert status == status_expected, case
+    assert response_headers.get(b"connection") == b"close", case
+    assert json.loads(payload) == {"error": error}, case
+    assert calls == 0, case
+    assert receives == (budget + 65535) // 65536, (
+        case, receives, "the drain must stop exactly at the byte bound")
 
 
 @pytest.mark.parametrize("case,headers,body,expected_status,expected_bytes", [
@@ -1191,10 +1344,13 @@ def test_te_cl_pair_is_rejected_on_the_wire_under_h11(tmp_path):
                 _chunked(over_cap) + _GET_LIVEZ)
             _, body = rejected(
                 chunked_over, "HTTP/1.1 413 Content Too Large", "chunked-over")
-            assert json.loads(body) == {"error": "Request body too large"}
+            assert json.loads(body) == {
+                "error": middleware.BODY_TOO_LARGE_413_MESSAGE}
 
-            # 3. A truthful over-cap Content-Length is refused before reading;
-            # the response still closes so any following body bytes cannot be
+            # 3. A truthful over-cap Content-Length is refused from the
+            # header. A headers-only request still gets the JSON body: the
+            # bounded drain waits for a body that never comes and then answers.
+            # The response still closes so any later body bytes cannot be
             # parsed as a new request.
             declared_over = _raw_request(
                 port, "POST", "/api/client-error",
@@ -1202,7 +1358,8 @@ def test_te_cl_pair_is_rejected_on_the_wire_under_h11(tmp_path):
                  b"Content-Type: application/json"])
             _, body = rejected(
                 declared_over, "HTTP/1.1 413 Content Too Large", "declared-over")
-            assert json.loads(body) == {"error": "Request body too large"}
+            assert json.loads(body) == {
+                "error": middleware.BODY_TOO_LARGE_413_MESSAGE}
 
             # 4. A truthful under-cap body is forwarded and keeps keep-alive:
             # a second request on the same socket must still be served.

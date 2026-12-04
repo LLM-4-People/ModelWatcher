@@ -93,7 +93,7 @@ def test_required_job_tests_the_css_artifact_the_frontend_built():
     python_steps = workflow["jobs"]["python"]["steps"]
     download = next(step for step in python_steps if "download-artifact" in str(step.get("uses", "")))
     assert download["with"]["name"] == upload["with"]["name"]
-    pytest_step = next(step for step in python_steps if "pytest scripts/tests/" in str(step.get("run", "")))
+    pytest_step = next(step for step in python_steps if "python -m pytest" in str(step.get("run", "")))
     assert pytest_step["env"]["MW_RELEASE"] == "1"
 
 
@@ -122,7 +122,7 @@ def test_dev_requirements_are_tools_only_and_exactly_pinned():
 
 def test_parity_accepts_an_identical_locked_set():
     checker = _checker()
-    locked = {"fastapi": ("0.165.0", None), "httpx": ("0.29.0", None)}
+    locked = {"fastapi": [("0.165.0", None)], "httpx": [("0.29.0", None)]}
     installed = {"fastapi": "0.165.0", "httpx": "0.29.0", "pytest": "9.0.3"}
     failures, skipped = checker.compare(locked, installed)
     assert failures == []
@@ -131,21 +131,21 @@ def test_parity_accepts_an_identical_locked_set():
 
 def test_parity_fails_a_wrong_version():
     checker = _checker()
-    locked = {"fastapi": ("0.165.0", None)}
+    locked = {"fastapi": [("0.165.0", None)]}
     failures, _ = checker.compare(locked, {"fastapi": "0.166.0"})
     assert failures == ["fastapi: installed 0.166.0 != locked 0.165.0"]
 
 
 def test_parity_fails_a_missing_locked_package():
     checker = _checker()
-    locked = {"fastapi": ("0.165.0", None), "starlette": ("1.10.0", None)}
+    locked = {"fastapi": [("0.165.0", None)], "starlette": [("1.10.0", None)]}
     failures, _ = checker.compare(locked, {"fastapi": "0.165.0"})
     assert failures == ["starlette: locked 1.10.0 is not installed"]
 
 
 def test_parity_skips_a_package_excluded_by_the_platform_marker():
     checker = _checker()
-    locked = {"uvloop": ("0.23.0", "sys_platform != 'win32'")}
+    locked = {"uvloop": [("0.23.0", "sys_platform != 'win32'")]}
     failures, skipped = checker.compare(locked, {}, env={"sys_platform": "win32"})
     assert failures == []
     assert skipped == 1

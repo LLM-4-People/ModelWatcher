@@ -176,7 +176,7 @@ def _install_probe(monkeypatch, *, park_first: int = 0) -> _Probe:
     probe = _Probe(park_first)
     real_chart = db.chart_read
     real_raw = db.raw_read
-    real_decode = coldstore.decode_chunk
+    real_decode = coldstore.decode_chunk_iter
 
     @contextlib.contextmanager
     def chart_scope(*args, **kwargs):
@@ -208,7 +208,7 @@ def _install_probe(monkeypatch, *, park_first: int = 0) -> _Probe:
 
     monkeypatch.setattr(db, "chart_read", chart_scope)
     monkeypatch.setattr(db, "raw_read", raw_scope)
-    monkeypatch.setattr(coldstore, "decode_chunk", decode)
+    monkeypatch.setattr(coldstore, "decode_chunk_iter", decode)
     return probe
 
 

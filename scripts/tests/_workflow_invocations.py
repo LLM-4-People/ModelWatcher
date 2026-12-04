@@ -5,8 +5,9 @@ contract here. Presence of a command's text is not an invocation: a step-level
 ``if:``, ``continue-on-error``, ``shell:``, ``defaults.run``, an ``echo`` that
 quotes the command, ``|| true``, ``set +e``, ``exit 0`` before it, a
 ``-k``/``--deselect`` selection flag, a narrowing or execution-only pytest
-option, ``-o``/``--override-ini`` (which can inject ``addopts``) or
-``-c``/``--config-file`` (which can select another config file), an
+option, ``-o``/``--override-ini`` (which can inject ``addopts``), or a
+``-c``/``--config-file``/``--confcutdir`` value other than the one approved
+config owner (a competing file would replace the reviewed gate), an
 environment variable that redirects the interpreter, a matrix that can exclude
 its only leg, a job ``container`` that replaces the runtime, or a ``needs`` job
 that can be skipped all leave the job green while the gate never runs.
@@ -23,8 +24,10 @@ the lock diff. Consumers are ``test_workflow_pipelines``,
 ``test_pytest_config``.
 
 The approved pytest invocation is composed from independent owners
-(``REQUIRED_CI_PYTEST_TARGET`` and ``REQUIRED_CI_PYTEST_FLAGS``), so a test can
-prove the target is still the whole suite directory and no flag was dropped.
+(``REQUIRED_CI_PYTEST_TARGET``, ``REQUIRED_CI_PYTEST_FLAGS``, and
+``REQUIRED_CI_PYTEST_OPTION_PAIRS``), so a test can prove the target is still
+the whole suite directory, no flag was dropped, and the config file and conftest
+cutoff still name the only config owner.
 The environment a step inherits has one allowlist per scope; the keys that
 redirect an interpreter or reshape pytest are refused even if a later edit
 adds them to an allowlist.
@@ -48,6 +51,19 @@ REQUIRED_CI_JOB = "python"
 # The suite command is composed, not spelled once: a single literal could be
 # narrowed to one test file (or gain `--collect-only`) and every consumer would
 # follow it. `pytest_invocation_errors()` re-checks these owners on every run.
+#
+# The two option pairs name the one config owner. `-c pyproject.toml` makes the
+# reviewed file authoritative even when a `pytest.ini`/`.pytest.ini`/
+# `pytest.toml` appears; `--confcutdir scripts/tests` stops pytest from loading
+# an ancestor or root `conftest.py`, while `scripts/tests/conftest.py` still
+# loads. Both are relative to the invocation directory, which the workflow fixes
+# at the repository root (the step may not carry `working-directory`).
+REQUIRED_CI_PYTEST_CONFIG = "pyproject.toml"
+REQUIRED_CI_PYTEST_CONF_CUT = "scripts/tests"
+REQUIRED_CI_PYTEST_OPTION_PAIRS = (
+    ("-c", REQUIRED_CI_PYTEST_CONFIG),
+    ("--confcutdir", REQUIRED_CI_PYTEST_CONF_CUT),
+)
 REQUIRED_CI_PYTEST_TARGET = "scripts/tests/"
 REQUIRED_CI_PYTEST_FLAGS = (
     "-v",
@@ -58,10 +74,15 @@ REQUIRED_CI_PYTEST_FLAGS = (
 )
 REQUIRED_CI_PYTEST_PREFIX = ("python", "-m", "pytest")
 REQUIRED_CI_PYTEST_COMMAND = " ".join(
-    (*REQUIRED_CI_PYTEST_PREFIX, REQUIRED_CI_PYTEST_TARGET, *REQUIRED_CI_PYTEST_FLAGS)
+    (
+        *REQUIRED_CI_PYTEST_PREFIX,
+        REQUIRED_CI_PYTEST_TARGET,
+        *(token for pair in REQUIRED_CI_PYTEST_OPTION_PAIRS for token in pair),
+        *REQUIRED_CI_PYTEST_FLAGS,
+    )
 )
 REQUIRED_CI_COMMANDS: tuple[str, ...] = (
-    "python -m ruff check backend scripts",
+    "python -m ruff check --config pyproject.toml backend scripts",
     "python -m compileall -q backend",
     REQUIRED_CI_PYTEST_COMMAND,
 )
@@ -324,12 +345,14 @@ REQUIRED_LOCK_STEP_PINS: tuple[dict[str, object], ...] = (
     },
 )
 
-# Options that narrow a pytest run, or exit successfully without running it.
-# `addopts` and the CI command line are both checked against this one list: a
-# selection or execution-only flag added to either shrinks the gate while the
-# reviewed command still looks complete. Two more channels rewrite the run
-# without naming a selector: `-o`/`--override-ini` can inject `addopts`, and
-# `-c`/`--config-file` can select a different config file that does the same.
+# Options that narrow a pytest run, reshape its config, or exit successfully
+# without running it. `addopts` and the CI command line are both checked against
+# this one list: a selection or execution-only flag added to either shrinks the
+# gate while the reviewed command still looks complete. Two more channels
+# rewrite the run without naming a selector: `-o`/`--override-ini` can inject
+# `addopts`, and `-c`/`--config-file`/`--confcutdir` can change which config or
+# ancestor conftest applies. Only the exact approved option pairs in
+# `REQUIRED_CI_PYTEST_OPTION_PAIRS` are exempt; any other value is reported.
 NARROWING_OPTIONS = (
     "-k",
     "-m",
@@ -338,6 +361,7 @@ NARROWING_OPTIONS = (
     "--override-ini",
     "-c",
     "--config-file",
+    "--confcutdir",
     "--deselect",
     "--ignore",
     "--ignore-glob",
@@ -614,7 +638,7 @@ def required_ci_step(
 
 
 def narrowing_options(command: str) -> list[str]:
-    """Selection-narrowing or execution-only pytest options in a command line.
+    """Selection-narrowing or config-rewriting pytest options in a command line.
 
     A full invocation starts with the interpreter (``python -m pytest``), whose
     ``-m`` runs a module and is not pytest's marker selector, so the scan starts
@@ -622,7 +646,11 @@ def narrowing_options(command: str) -> list[str]:
     such prefix and is scanned whole. Attached values count: ``--deselect=x``,
     ``--maxfail=1``, ``-kexpr``, ``-mexpr``, ``-pno:cacheprovider``,
     ``-oaddopts=...`` and ``-cother.ini`` all narrow or rewrite a run just as
-    their separated spellings do.
+    their separated spellings do. The only exception is the exact approved
+    config pair: ``-c pyproject.toml`` and ``--confcutdir scripts/tests`` are
+    skipped, because naming the reviewed file and cutoff is the gate. A
+    different value or an attached spelling is still reported here;
+    ``pytest_invocation_errors()`` also rejects a duplicate approved pair.
     """
     try:
         tokens = shlex.split(command)
@@ -630,31 +658,39 @@ def narrowing_options(command: str) -> list[str]:
         return ["<unparseable command>"]
     if "pytest" in tokens:
         tokens = tokens[tokens.index("pytest") + 1:]
+    approved = frozenset(REQUIRED_CI_PYTEST_OPTION_PAIRS)
     found: list[str] = []
-    for token in tokens:
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if index + 1 < len(tokens) and (token, tokens[index + 1]) in approved:
+            index += 2
+            continue
         if token in NARROWING_OPTIONS:
             found.append(token)
-            continue
-        if token.startswith("--"):
+        elif token.startswith("--"):
             name = token.split("=", 1)[0]
             if name in NARROWING_OPTIONS:
                 found.append(name)
-            continue
-        for short in _SHORT_VALUE_OPTIONS:
-            if token.startswith(short) and len(token) > len(short):
-                found.append(short)
-                break
+        else:
+            for short in _SHORT_VALUE_OPTIONS:
+                if token.startswith(short) and len(token) > len(short):
+                    found.append(short)
+                    break
+        index += 1
     return found
 
 
 def pytest_invocation_errors(command: str, owner: str = "ci.yml") -> list[str]:
-    """The approved invocation must keep its one target and every required flag.
+    """The approved invocation must keep its target, flags, and config owner.
 
     Equality with the workflow step is not enough: if the approved constant
     itself is narrowed to one test file, or gains ``-x``/``--collect-only``, the
-    step can still match it exactly. The target must also be a real directory
-    containing ``test_*.py`` at validation time, so a narrowed target cannot pass
-    because the file happens to exist.
+    step can still match it exactly. The invocation must also carry exactly one
+    ``-c pyproject.toml`` and one ``--confcutdir scripts/tests``, so a competing
+    pytest config file or an ancestor/root conftest cannot replace the gate. The
+    target must be a real directory containing ``test_*.py`` at validation time,
+    so a narrowed target cannot pass because the file happens to exist.
     """
     errors: list[str] = []
     try:
@@ -670,7 +706,33 @@ def pytest_invocation_errors(command: str, owner: str = "ci.yml") -> list[str]:
     if "pytest" not in tokens:
         return [*errors, f"{owner}: approved pytest invocation does not invoke pytest"]
     rest = tokens[tokens.index("pytest") + 1:]
-    positional = [token for token in rest if not token.startswith("-")]
+    approved = frozenset(REQUIRED_CI_PYTEST_OPTION_PAIRS)
+    for option, value in REQUIRED_CI_PYTEST_OPTION_PAIRS:
+        occurrences = sum(
+            1
+            for index in range(len(rest) - 1)
+            if (rest[index], rest[index + 1]) == (option, value)
+        )
+        if occurrences == 0:
+            errors.append(
+                f"{owner}: approved pytest invocation must pass "
+                f"`{option} {value}` to name the one config owner"
+            )
+        elif occurrences > 1:
+            errors.append(
+                f"{owner}: approved pytest invocation passes "
+                f"`{option} {value}` more than once"
+            )
+    positional: list[str] = []
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if index + 1 < len(rest) and (token, rest[index + 1]) in approved:
+            index += 2
+            continue
+        if not token.startswith("-"):
+            positional.append(token)
+        index += 1
     if positional != [REQUIRED_CI_PYTEST_TARGET]:
         errors.append(
             f"{owner}: approved pytest invocation must name exactly one target "
@@ -685,6 +747,17 @@ def pytest_invocation_errors(command: str, owner: str = "ci.yml") -> list[str]:
     if narrowing:
         errors.append(
             f"{owner}: approved pytest invocation narrows the run with {narrowing}"
+        )
+    config = ROOT / REQUIRED_CI_PYTEST_CONFIG
+    if not config.is_file():
+        errors.append(
+            f"{owner}: approved pytest config {REQUIRED_CI_PYTEST_CONFIG!r} is not a file"
+        )
+    conf_cut = ROOT / REQUIRED_CI_PYTEST_CONF_CUT
+    if not conf_cut.is_dir():
+        errors.append(
+            f"{owner}: approved pytest conftest cutoff "
+            f"{REQUIRED_CI_PYTEST_CONF_CUT!r} is not a directory"
         )
     target = ROOT / REQUIRED_CI_PYTEST_TARGET
     if not target.is_dir():

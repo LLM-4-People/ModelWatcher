@@ -6,6 +6,7 @@ CSP with a per-request nonce for every HTML response (the app shell, the
 service worker, and the API documentation pages).
 """
 
+import asyncio
 import re
 import secrets
 import time
@@ -35,11 +36,11 @@ UNSUPPORTED_TRANSFER_ENCODING_400_MESSAGE = (
     "Only a single chunked transfer coding is supported"
 )
 # RFC 9112 §6.1 requires the connection to be closed after answering an
-# ambiguous pair, and every 4xx/413 rejection here also leaves the body unread
-# (a declared over-cap length or a bad framing is refused before reading; a
-# streamed body is refused at cap+1). A keep-alive connection would leave those
-# unread bytes to be parsed as a pipelined request, so both rejection responses
-# close it. A normal forwarded response never carries this header.
+# ambiguous pair, and every 4xx/413 rejection here is decided before the body is
+# used. A keep-alive connection would leave the unread remainder to be parsed as
+# a pipelined request, so every rejection response closes it; the bounded drain
+# below only makes that close clean, it never makes the connection reusable. A
+# normal forwarded response never carries this header.
 _REJECT_HEADERS = {"Connection": "close"}
 _AMBIGUOUS_FRAMING = JSONResponse(
     status_code=400,
@@ -51,9 +52,10 @@ _UNSUPPORTED_TRANSFER_ENCODING = JSONResponse(
     content={"error": UNSUPPORTED_TRANSFER_ENCODING_400_MESSAGE},
     headers=_REJECT_HEADERS,
 )
+BODY_TOO_LARGE_413_MESSAGE = "Request body too large"
 _BODY_TOO_LARGE = JSONResponse(
     status_code=413,
-    content={"error": "Request body too large"},
+    content={"error": BODY_TOO_LARGE_413_MESSAGE},
     headers=_REJECT_HEADERS,
 )
 
@@ -155,20 +157,164 @@ def _parse_content_length(values: list[bytes]) -> int | None:
     return lengths[0]
 
 
+# Closing a socket that still holds unread request bytes makes the kernel send
+# RST instead of FIN, and the client can lose the rejection response that was
+# already written (measured 4-6/8 when the body shared the headers' write).
+# Before a rejection is sent, consume a bounded prefix of the rejected body so
+# the ordinary over-cap request reaches end-of-body and the close is a clean
+# FIN. Both bounds are fixed: a client can never make this an unbounded read or
+# hold the connection past the deadline.
+_DRAIN_SLACK_BYTES = 64 * 1024
+_DRAIN_DEADLINE_S = 0.25
+
+
+def _expects_continue(scope) -> bool:
+    """Whether the client waits for ``100 Continue`` before sending the body."""
+    for name, value in scope.get("headers", []):
+        if name.lower() == b"expect" and value.strip().lower() == b"100-continue":
+            return True
+    return False
+
+
+def _framing_headers(scope):
+    """Return the raw Content-Length and Transfer-Encoding field values."""
+    content_lengths = []
+    transfer_encodings = []
+    for name, value in scope.get("headers", []):
+        name = name.lower()
+        if name == b"content-length":
+            content_lengths.append(value)
+        elif name == b"transfer-encoding":
+            transfer_encodings.append(value)
+    return content_lengths, transfer_encodings
+
+
+async def _drain_rejected_body(scope, receive, declared: int | None) -> None:
+    """Consume a bounded prefix of a body whose request is about to be rejected.
+
+    ``declared`` is the trustworthy ``Content-Length`` when the request has one
+    and ``None`` when the length is unknown (chunked, or a length made
+    untrustworthy by ambiguous framing). The read budget is the request cap plus
+    one fixed slack, further limited to ``declared`` when it is known, and the
+    whole drain shares one fixed deadline. The only purpose is to leave the
+    transport at end-of-body so ``Connection: close`` sends FIN rather than RST;
+    the bytes are discarded and never parsed or forwarded.
+
+    A ``100-continue`` request is not drained at all: calling ``receive`` would
+    make the server solicit the body that the rejection exists to refuse, and a
+    conforming client is still waiting to send it, so nothing is in flight. Any
+    failure ends the drain and lets the caller answer: a disconnect, a timeout,
+    a transport error, or a non-``http.request`` message is not raised.
+
+    Residual: a body larger than the budget, or still arriving at the deadline,
+    leaves unread bytes and may reset the connection exactly as before; only
+    the ordinary over-cap request within the fixed bounds gets the clean close.
+    """
+    if _expects_continue(scope):
+        return
+    budget = MAX_REQUEST_BODY_BYTES + _DRAIN_SLACK_BYTES
+    if declared is not None:
+        budget = min(declared, budget)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _DRAIN_DEADLINE_S
+    while budget > 0:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return
+        try:
+            message = await asyncio.wait_for(receive(), remaining)
+        except Exception:
+            # Timeout, a disconnect surfaced as an exception, or a broken
+            # transport: the rejection is still the right answer.
+            return
+        if not isinstance(message, dict) or message.get("type") != "http.request":
+            return
+        budget -= len(message.get("body", b""))
+        if not message.get("more_body", False):
+            return
+
+
+async def _reject_bad_framing(scope, receive, send, content_lengths,
+                              transfer_encodings) -> bool:
+    """Answer every framing rejection that must precede the body.
+
+    Returns ``True`` when a response was sent. None of these paths forwards the
+    request, and every response closes the connection. The CL+TE pair is the
+    smuggling primitive; when the parser frames its body (h11 does), a bounded
+    drain keeps the documented JSON 400 from being lost to the close. Other
+    bad framing has no length this middleware can trust: the shipped parsers
+    reject it themselves before the app, so it is answered without reading.
+    """
+    if transfer_encodings and content_lengths:
+        # h11 frames the chunked body; consume a bounded prefix so the 400's
+        # JSON body survives the close. The bytes are never parsed here, and
+        # the connection still closes, so the pair cannot be forwarded or
+        # reused. httptools rejects the pair in its own parser before this
+        # middleware, so this path is best-effort for the parsers that reach it.
+        await _drain_rejected_body(scope, receive, None)
+        await _AMBIGUOUS_FRAMING(scope, receive, send)
+        return True
+
+    if transfer_encodings:
+        codings = [
+            token.strip().lower()
+            for value in transfer_encodings
+            for token in value.split(b",")
+        ]
+        if codings != [b"chunked"]:
+            # No body framing this middleware can trust. The shipped parsers
+            # reject an unsupported coding themselves before the app, so this
+            # path does not read: it answers and closes.
+            await _UNSUPPORTED_TRANSFER_ENCODING(scope, receive, send)
+            return True
+    return False
+
+
+async def _buffer_unknown_length(scope, receive, send) -> bytes | None:
+    """Count an unknown-length body to the cap and return it for replay.
+
+    Returns ``None`` when the client disconnected or the 413 (with its bounded
+    drain) was answered. A body that ends in the message crossing the cap needs
+    no drain; one that continues is drained only up to the fixed bound.
+    """
+    chunks = []
+    total = 0
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return None
+        body = message.get("body", b"")
+        total += len(body)
+        more_body = message.get("more_body", False)
+        if total > MAX_REQUEST_BODY_BYTES:
+            # The rejected body may continue past this point; drain only when
+            # the body has not already ended in the message that crossed the cap.
+            if more_body:
+                await _drain_rejected_body(scope, receive, None)
+            await _BODY_TOO_LARGE(scope, receive, send)
+            return None
+        chunks.append(body)
+        if not more_body:
+            return b"".join(chunks)
+
+
 class RequestSizeLimitMiddleware:
     """Pure ASGI middleware that rejects oversized request bodies (1MB cap).
 
-    A declared ``Content-Length`` over the cap is rejected before the body is
-    read. Requests without a trustworthy length (chunked encoding, malformed
-    header) are buffered up to the cap and replayed to the application, so an
-    oversized chunked body gets the same 413 from this middleware instead of
-    being handed to the body parser (which answered 400 for it). Framing is
-    checked once, at this boundary: a request carrying both ``Content-Length``
-    and ``Transfer-Encoding``, duplicate/comma-listed lengths that disagree, or
-    any transfer coding other than a single ``chunked`` is rejected with 400
-    before reading because it is a request-smuggling primitive, not merely an
-    unbounded stream. Every rejection answers ``Connection: close`` because the
-    body may still be unread; a forwarded request keeps keep-alive.
+    A declared ``Content-Length`` over the cap is rejected from the headers,
+    before the body is used; requests without a trustworthy length (chunked
+    encoding, malformed header) are buffered up to the cap and replayed to the
+    application, so an oversized chunked body gets the same 413 from this
+    middleware instead of being handed to the body parser (which answered 400
+    for it). Framing is checked once, at this boundary: a request carrying both
+    ``Content-Length`` and ``Transfer-Encoding``, duplicate/comma-listed lengths
+    that disagree, or any transfer coding other than a single ``chunked`` is
+    rejected with 400 before use because it is a request-smuggling primitive,
+    not merely an unbounded stream. Every rejection answers ``Connection:
+    close`` because the body may still be unread; the over-cap 413s and the
+    CL+TE 400 first drain a bounded prefix (``_drain_rejected_body``) so the
+    close does not reset the documented error body. A forwarded request keeps
+    keep-alive.
     """
 
     def __init__(self, app):
@@ -179,70 +325,51 @@ class RequestSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        content_lengths = []
-        transfer_encodings = []
-        for name, value in scope.get("headers", []):
-            name = name.lower()
-            if name == b"content-length":
-                content_lengths.append(value)
-            elif name == b"transfer-encoding":
-                transfer_encodings.append(value)
-
-        if transfer_encodings and content_lengths:
-            await _AMBIGUOUS_FRAMING(scope, receive, send)
+        content_lengths, transfer_encodings = _framing_headers(scope)
+        if await _reject_bad_framing(
+                scope, receive, send, content_lengths, transfer_encodings):
             return
-
-        if transfer_encodings:
-            codings = [
-                token.strip().lower()
-                for value in transfer_encodings
-                for token in value.split(b",")
-            ]
-            if codings != [b"chunked"]:
-                await _UNSUPPORTED_TRANSFER_ENCODING(scope, receive, send)
-                return
 
         declared = None
         if content_lengths:
             try:
                 declared = _parse_content_length(content_lengths)
             except ValueError:
+                # No length here is trustworthy enough to bound a drain, and
+                # the shipped parsers reject conflicting field values before
+                # the app. Answer and close without guessing a body.
                 await _AMBIGUOUS_FRAMING(scope, receive, send)
                 return
 
         if declared is not None:
-            if declared > MAX_REQUEST_BODY_BYTES:
-                await _BODY_TOO_LARGE(scope, receive, send)
-                return
-            await self.app(scope, receive, send)
+            await self._serve_declared(scope, receive, send, declared)
             return
 
-        chunks = []
-        total = 0
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            body = message.get("body", b"")
-            total += len(body)
-            if total > MAX_REQUEST_BODY_BYTES:
-                await _BODY_TOO_LARGE(scope, receive, send)
-                return
-            chunks.append(body)
-            if not message.get("more_body", False):
-                break
+        buffered = await _buffer_unknown_length(scope, receive, send)
+        if buffered is not None:
+            await _replay_buffered(self.app, scope, receive, send, buffered)
 
-        buffered = b"".join(chunks)
-        replayed = False
+    async def _serve_declared(self, scope, receive, send, declared: int):
+        """Serve a trustworthy Content-Length, draining an over-cap refusal."""
+        if declared > MAX_REQUEST_BODY_BYTES:
+            await _drain_rejected_body(scope, receive, declared)
+            await _BODY_TOO_LARGE(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
-        async def replay_receive():
-            nonlocal replayed
-            if not replayed:
-                replayed = True
-                return {"type": "http.request", "body": buffered, "more_body": False}
-            return await receive()
 
-        await self.app(scope, replay_receive, send)
+async def _replay_buffered(app, scope, receive, send, buffered: bytes):
+    """Forward a length-less body buffered up to the cap, then the real stream."""
+    replayed = False
+
+    async def replay_receive():
+        nonlocal replayed
+        if not replayed:
+            replayed = True
+            return {"type": "http.request", "body": buffered, "more_body": False}
+        return await receive()
+
+    await app(scope, replay_receive, send)
 
 
 class ConnectionLimiterMiddleware:

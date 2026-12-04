@@ -309,6 +309,18 @@ def _decode_chunk(conn, chunk, columns):
     return coldstore.decode_cached(chunk, columns)
 
 
+def _iter_decoded_chunk(conn, chunk, columns):
+    """Yield one chunk's rows without caching or materialising the list.
+
+    The whole-window bridge and the retention/prune rewrites consume this: a
+    full decoded chunk in the cache (or in a local list) held beside the next
+    chunk's decode is what made a two-chunk window exceed the container. The
+    payload is hydrated immediately before the decode, one chunk at a time.
+    """
+    meta = coldstore.hydrate_chunk(conn, chunk)
+    return coldstore.decode_chunk_iter(meta, columns)
+
+
 def _decode_or_quarantine(conn, chunk, columns, sanitize=None):
     """Decode for a tolerant reader; return None when the chunk is quarantined.
 
@@ -400,6 +412,52 @@ def _page_is_full(conn, where_sql, where_params, boundary, side,
     return held >= page_limit
 
 
+def _insert_cached_chunk(conn, chunk, columns, insert, decode_columns,
+                         tolerant: bool) -> bool:
+    """Insert one paged-read chunk from its (possibly cached) decoded list."""
+    if tolerant:
+        decoded = _decode_or_quarantine(conn, chunk, decode_columns)
+        if decoded is None:
+            return False
+    else:
+        decoded = _decode_chunk(conn, chunk, decode_columns)
+    conn.executemany(
+        insert, ([row.get(col) for col in columns] for row in decoded))
+    del decoded
+    return True
+
+
+def _insert_streamed_chunk(conn, chunk, columns, insert, decode_columns,
+                           tolerant: bool) -> bool:
+    """Insert one whole-window chunk row by row, never materialising its list.
+
+    A tolerant read must contribute either every row of a chunk or none: a
+    decode that fails on a later row has already inserted its earlier rows, so
+    the savepoint makes the quarantine all-or-nothing. Returns ``False`` when
+    a tolerant decode quarantined the chunk; exactness errors propagate.
+    """
+    if tolerant:
+        conn.execute("SAVEPOINT cold_fill_chunk")
+    decoded = None
+    try:
+        decoded = _iter_decoded_chunk(conn, chunk, decode_columns)
+        conn.executemany(
+            insert, ([row.get(col) for col in columns] for row in decoded))
+    except BaseException as exc:
+        if tolerant:
+            conn.execute("ROLLBACK TO cold_fill_chunk")
+            conn.execute("RELEASE cold_fill_chunk")
+        decoded = None
+        if tolerant and isinstance(exc, coldstore.ColdStoreError):
+            _quarantine_chunk(chunk, exc)
+            return False
+        raise
+    decoded = None
+    if tolerant:
+        conn.execute("RELEASE cold_fill_chunk")
+    return True
+
+
 def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
                     window_until=None, tolerant: bool = False) -> bool:
     """Create ``temp.cold_rows``, decode ``chunks`` into it, stop at the page.
@@ -451,21 +509,24 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
     )
     # The true edge of what is still undecoded, for every stopping point.
     remaining_edge = _remaining_edges(chunks, oldest_first)
-    # One chunk at a time: the decoded cache already bounds what is held, and
-    # accumulating the whole window here would make a wide read scale with the
-    # model's entire history instead of with one chunk.
+    # One chunk at a time, one row at a time: the payload's parsed document is
+    # the only full-chunk representation live, and it is released before the
+    # next chunk is hydrated. The decoded cache is deliberately bypassed here:
+    # a cached full list served to a whole-window read is the same double-hold
+    # this loop exists to remove. A paged reader still gets its rows from the
+    # temp table, not a Python list.
+    decode_columns = cold_columns(conn)
     for index, chunk in enumerate(chunks):
-        if tolerant:
-            decoded = _decode_or_quarantine(conn, chunk, cold_columns(conn))
-            if decoded is None:
-                continue
+        # A paged read keeps the small-read cache; a whole-window read streams
+        # and bypasses it, because a cached full list beside the next decode is
+        # exactly the two-chunk hold this path exists to remove.
+        if page is not None:
+            inserted = _insert_cached_chunk(
+                conn, chunk, columns, insert, decode_columns, tolerant)
         else:
-            decoded = _decode_chunk(conn, chunk, cold_columns(conn))
-        conn.executemany(
-            insert,
-            ([row.get(col) for col in columns] for row in decoded),
-        )
-        if page is None or index + 1 >= len(chunks):
+            inserted = _insert_streamed_chunk(
+                conn, chunk, columns, insert, decode_columns, tolerant)
+        if not inserted or page is None or index + 1 >= len(chunks):
             continue
         # Enough already-held rows beyond the remaining chunks' extreme edge
         # means no undecoded chunk can contribute to this page.
@@ -886,20 +947,28 @@ def next_fold_groups(conn, window_start: float, period: int, limit: int) -> list
     return groups
 
 
-def assert_group_fits(rows, model_key: str, test_type: str, start) -> None:
-    """Refuse a fold group the live configuration cannot admit.
+def assert_count_fits(count: int, model_key: str, test_type: str,
+                      start) -> None:
+    """Refuse a fold group of ``count`` rows the live configuration rejects.
 
     One owner of the fold's admission rule: ``_fold_group`` and the operator
     preflight (``verify_cold_store --dry-run``) both call this before encoding,
     so a period the fold permanently refuses can never be reported
     ``verified=ok``. The document promises one period fits this many rows
-    (retry headroom included); the raw rows stay and the fold backs off.
+    (retry headroom included); the raw rows stay and the fold backs off. The
+    count is passed, not the rows, so the fold never has to materialise the
+    group just to admit it.
     """
     row_cap, _ = coldstore.decoded_limits()
-    if len(rows) > row_cap:
+    if count > row_cap:
         raise coldstore.ColdEncodingError(
-            f"{model_key} {test_type} period={int(start)}: {len(rows)} row(s) "
+            f"{model_key} {test_type} period={int(start)}: {count} row(s) "
             f"exceed the live {row_cap}-row fold cap")
+
+
+def assert_group_fits(rows, model_key: str, test_type: str, start) -> None:
+    """List-form wrapper for :func:`assert_count_fits` (tests, small callers)."""
+    assert_count_fits(len(rows), model_key, test_type, start)
 
 
 def _fold_group(conn, group, period: int, codec: str, level: int,
@@ -908,14 +977,21 @@ def _fold_group(conn, group, period: int, codec: str, level: int,
     model_key, test_type = group["model_key"], group["test_type"]
     start = float(group["period_start"])
     bounds = (model_key, test_type, start, start + period)
-    rows = conn.execute(
+    sql = (
         "SELECT * FROM test_results WHERE model_key = ? AND test_type = ? "
-        "AND ts_epoch >= ? AND ts_epoch < ? ORDER BY ts_epoch ASC, id ASC",
-        bounds,
-    ).fetchall()
-    if not rows:
+        "AND ts_epoch >= ? AND ts_epoch < ? ORDER BY ts_epoch ASC, id ASC"
+    )
+    count = conn.execute(
+        "SELECT COUNT(*) FROM test_results WHERE model_key = ? "
+        "AND test_type = ? AND ts_epoch >= ? AND ts_epoch < ?", bounds,
+    ).fetchone()[0]
+    if not count:
         return 0, 0, False
-    assert_group_fits(rows, model_key, test_type, start)
+    assert_count_fits(count, model_key, test_type, start)
+    # A re-openable cursor, not a fetchall(): encode_verified reads the rows
+    # once for the payload, releases them, then verifies against a fresh
+    # server-side cursor one row per decoded row.
+    rows = coldstore.ChunkRowSource(conn, sql, bounds)
     chunk = coldstore.encode_verified(
         rows, model_key, test_type, columns=cold_columns(conn),
         codec=codec, level=level, project=project,
@@ -934,19 +1010,19 @@ def _fold_group(conn, group, period: int, codec: str, level: int,
         st.log.warning(
             "Cold chunk %s %s %s already held rows; merged %d stray raw row(s)",
             _log_key(model_key), _log_key(test_type),
-            start, len(rows),
+            start, count,
         )
     deleted = conn.execute(
         "DELETE FROM test_results WHERE model_key = ? AND test_type = ? "
         "AND ts_epoch >= ? AND ts_epoch < ?", bounds,
     ).rowcount
-    if deleted != len(rows):
+    if deleted != count:
         st.log.error(
             "Cold fold %s %s %s encoded %d row(s) but deleted %d",
             _log_key(model_key), _log_key(test_type),
-            start, len(rows), deleted,
+            start, count, deleted,
         )
-    return deleted, len(rows), merged
+    return deleted, count, merged
 
 
 def _cold_fold_refusal_delay(attempts: int) -> float:
@@ -1025,6 +1101,64 @@ def _fold_one_group(conn, group, period: int, codec: str, level: int,
     return outcome
 
 
+def _prune_candidates(conn, model_key: str, cutoff: float) -> list:
+    """Chunk geometry candidates for one model's archive prune.
+
+    The query does not trust the period arithmetic: SQLite orders TEXT/BLOB
+    above every number, so a corrupt value used to fail the ``>`` predicate and
+    vanish before ``validate_chunk_geometry`` could quarantine it. A
+    non-numeric value is selected here and refused by the caller, which defers
+    this model's prune and leaves the chunk for repair.
+    """
+    return list(conn.execute(
+        "SELECT kind, model_key, test_type, period_start, period_seconds, "
+        "row_count FROM cold_chunks WHERE kind = ? AND model_key = ? "
+        "AND (typeof(period_start) NOT IN ('real', 'integer') "
+        "OR typeof(period_seconds) NOT IN ('real', 'integer') "
+        "OR period_start + period_seconds > ?) ORDER BY period_start ASC",
+        (COLD_KIND, model_key, cutoff),
+    ))
+
+
+def _rewrite_cold_straddler(conn, full, cutoff: float, *, keep_le: bool,
+                            codec: str, level: int, project,
+                            tolerant: bool):
+    """Stage one straddler's surviving rows and replace the chunk.
+
+    ``keep_le`` keeps rows at or before the cutoff (archive prune); otherwise
+    it keeps rows at or after it (retention purge). Returns the removed count,
+    or ``None`` when a tolerant decode quarantined the chunk. A decode/staging
+    failure is quarantined once; a rewrite/verification failure keeps its own
+    path and always raises, so the caller's transaction rolls it back.
+    """
+    staging = True
+    try:
+        with coldstore.staged_rows(
+                conn,
+                (row for row in _iter_decoded_chunk(
+                    conn, full, cold_columns(conn))
+                 if row.get("ts_epoch") is not None
+                 and (row["ts_epoch"] <= cutoff if keep_le
+                      else row["ts_epoch"] >= cutoff)),
+                cold_columns(conn)) as kept:
+            staging = False
+            return coldstore.replace_chunk_rows(
+                conn, full, kept, columns=cold_columns(conn), codec=codec,
+                level=level, project=project,
+            )
+    except coldstore.ColdStoreError as exc:
+        if staging:
+            _quarantine_chunk(full, exc)
+            if tolerant:
+                return None
+        raise
+    except Exception as exc:
+        if staging and tolerant:
+            _quarantine_chunk(full, exc)
+            return None
+        raise
+
+
 def _cold_prune_after(conn, model_key: str, cutoff: float, project) -> int:
     """Delete cold rows newer than ``cutoff`` (the archive prune's rule).
 
@@ -1041,13 +1175,17 @@ def _cold_prune_after(conn, model_key: str, cutoff: float, project) -> int:
     are deleted by identity first, and only the straddler (at most one per test
     type) fetches its payload, one chunk at a time.
     """
-    chunks = list(conn.execute(
-        "SELECT kind, model_key, test_type, period_start, period_seconds, "
-        "row_count FROM cold_chunks WHERE kind = ? AND model_key = ? "
-        "AND period_start + period_seconds > ? ORDER BY period_start ASC",
-        (COLD_KIND, model_key, cutoff),
-    ))
+    chunks = _prune_candidates(conn, model_key, cutoff)
     codec, level = cold_codec()
+    return _prune_cold_chunks(
+        conn, chunks, cutoff, model_key=model_key, codec=codec, level=level,
+        project=project,
+    )
+
+
+def _prune_cold_chunks(conn, chunks, cutoff, *, model_key, codec, level,
+                       project) -> int:
+    """Delete/trim the archive-prune candidate set, one payload at a time."""
     removed = 0
     expired = []
     for chunk in chunks:
@@ -1074,25 +1212,30 @@ def _cold_prune_after(conn, model_key: str, cutoff: float, project) -> int:
             # Nothing left to trim for this identity. The single-writer path
             # cannot race us, but a repaired/restored store can.
             continue
-        try:
-            decoded = _decode_chunk(conn, full, cold_columns(conn))
-        except coldstore.ColdStoreError as exc:
-            # The caller gives this model its own savepoint: record the
-            # damaged chunk once and re-raise so only this model's prune is
-            # deferred, never the whole archive batch.
-            _quarantine_chunk(full, exc)
-            raise
-        kept = [
-            row for row in decoded
-            if row.get("ts_epoch") is not None and row["ts_epoch"] <= cutoff
-        ]
-        removed += coldstore.replace_chunk_rows(
-            conn, full, kept, columns=cold_columns(conn), codec=codec,
-            level=level, project=project,
+        removed += _rewrite_cold_straddler(
+            conn, full, cutoff, keep_le=True, codec=codec, level=level,
+            project=project, tolerant=False,
         )
     if expired:
         removed += coldstore.delete_chunks(conn, expired)
     return removed
+
+
+def _retention_candidates(conn, max_bound) -> list:
+    """Chunk geometry candidates for retention, corrupt values included.
+
+    A TEXT/BLOB period sorts above every number and fails ``period_start <``
+    silently; select it too, then let ``validate_chunk_geometry`` quarantine
+    it. Retention must report a damaged chunk, never hide it from the operator
+    by filtering it out of the candidate set.
+    """
+    return list(conn.execute(
+        "SELECT kind, model_key, test_type, period_start, period_seconds, "
+        "row_count FROM cold_chunks WHERE kind = ? "
+        "AND (typeof(period_start) NOT IN ('real', 'integer') "
+        "OR period_start < ?) ORDER BY period_start ASC",
+        (COLD_KIND, max_bound),
+    ))
 
 
 def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
@@ -1118,12 +1261,18 @@ def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
         row["model_key"] for row in conn.execute(
             "SELECT model_key FROM model_state WHERE archived = 1").fetchall()
     }
-    chunks = list(conn.execute(
-        "SELECT kind, model_key, test_type, period_start, period_seconds, "
-        "row_count FROM cold_chunks WHERE kind = ? AND period_start < ? "
-        "ORDER BY period_start ASC", (COLD_KIND, max(bounds)),
-    ))
+    chunks = _retention_candidates(conn, max(bounds))
     codec, level = cold_codec()
+    return _purge_cold_chunks(
+        conn, chunks, live_cutoff=live_cutoff,
+        archived_cutoff=archived_cutoff, archived=archived, codec=codec,
+        level=level, project=project,
+    )
+
+
+def _purge_cold_chunks(conn, chunks, *, live_cutoff, archived_cutoff, archived,
+                       codec, level, project) -> int:
+    """Apply retention to the candidate set, one straddler payload at a time."""
     removed = 0
     expired = []
     for chunk in chunks:
@@ -1155,20 +1304,12 @@ def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
         )
         if full is None:
             continue
-        decoded = _decode_or_quarantine(conn, full, cold_columns(conn))
-        if decoded is None:
-            # Retention must not be blocked by one unreadable chunk: its rows
-            # stay until an operator repairs it, every other chunk and every
-            # raw delete still commits.
-            continue
-        kept = [
-            row for row in decoded
-            if row.get("ts_epoch") is not None and row["ts_epoch"] >= cutoff
-        ]
-        removed += coldstore.replace_chunk_rows(
-            conn, full, kept, columns=cold_columns(conn), codec=codec,
-            level=level, project=project,
+        trimmed = _rewrite_cold_straddler(
+            conn, full, cutoff, keep_le=False, codec=codec, level=level,
+            project=project, tolerant=True,
         )
+        if trimmed is not None:
+            removed += trimmed
     if expired:
         removed += coldstore.delete_chunks(conn, expired)
     return removed

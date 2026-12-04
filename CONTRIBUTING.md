@@ -56,9 +56,9 @@ Thank you for your interest in contributing. This guide covers the essentials.
 
 ## Testing
 
-- Run the test suite: `npm test` (or `python3 -m pytest scripts/tests/ -v`)
+- Run the test suite: `python3 -m pytest scripts/tests/ -c pyproject.toml --confcutdir scripts/tests -v`
 - The suite lives in `scripts/tests/`; `conftest.py` provides shared fixtures and
-  data-directory isolation. `npm test` reports the current count - do not restate it here.
+  data-directory isolation. The pytest command reports the current count - do not restate it here.
 - Add tests for bug fixes that reproduce the issue
 - Tests are offline and write only to an isolated `MW_DATA_DIR`; they never touch the deployment database
 - Do not run performance test scripts (`npm run perf`, `npm run stress`) - these are for the deployment environment only

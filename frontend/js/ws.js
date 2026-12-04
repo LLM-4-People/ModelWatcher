@@ -501,23 +501,35 @@ let _staleProbePending = false;
 // shutdown) is a dead transport. On a healthy answer the watermark is moved
 // forward, so a quiet page probes once per stale window rather than on every
 // 60 s tick.
+// A probe answer has authority only over the socket it was started for. The
+// socket can be replaced while `/livez` is in flight (a reconnect, the stale
+// watchdog itself, a foreground check); closing `state.ws` then would kill a
+// healthy, freshly opened transport with a stale verdict. One helper owns the
+// identity rule for every close site.
+function _closeProbedSocket(probed) {
+  if (probed && state.ws === probed) probed.close(_STALE_CLOSE_CODE, 'stale');
+}
+
 function _checkStale() {
   if (!state._wsConnected || _staleProbePending) return;
   const stale = Date.now() - state._lastWsMsg;
   if (stale <= _STALE_MS) return;
+  // Capture the probed socket before the request. A newer socket owns its own
+  // heartbeat watermark and its own stale decision.
+  const probed = state.ws;
   _staleProbePending = true;
   probeLiveness().then(up => {
-    if (!state._wsConnected) return;
+    if (!probed || state.ws !== probed) return;
     if (up) {
       state._lastWsMsg = Date.now();
       return;
     }
     logWarn(logTag('WS', '←', 'Stale', `${Math.round(stale / 1000)}s`));
-    if (state.ws) state.ws.close(_STALE_CLOSE_CODE, 'stale');
+    _closeProbedSocket(probed);
   }).catch(() => {
-    if (!state._wsConnected) return;
+    if (!probed || state.ws !== probed) return;
     logWarn(logTag('WS', '←', 'Stale', `${Math.round(stale / 1000)}s`));
-    if (state.ws) state.ws.close(_STALE_CLOSE_CODE, 'stale');
+    _closeProbedSocket(probed);
   }).finally(() => { _staleProbePending = false; });
 }
 
@@ -525,21 +537,22 @@ function _checkStale() {
 // full provider outage while `/livez` stays 200, and readiness must never close
 // a socket that is still delivering. Only an unreachable process (or a liveness
 // 503, i.e. shutdown) is a dead transport.
-function _dropStaleSocket() {
-  if (state.ws) state.ws.close(_STALE_CLOSE_CODE, 'stale');
+function _dropStaleSocket(probed) {
+  _closeProbedSocket(probed);
 }
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   _wsBackoff = 3000;
   if (state._wsConnected) {
+    const probed = state.ws;
     probeLiveness().then(up => {
       if (up) return;
       logWarn(logTag('WS', '→', 'Reconnect', 'Foreground'));
-      _dropStaleSocket();
+      _dropStaleSocket(probed);
     }).catch(err => {
       logWarn(logTag('WS', '→', 'Reconnect', 'Foreground'), err);
-      _dropStaleSocket();
+      _dropStaleSocket(probed);
     });
   } else if (state._backendDown) {
     probeBackend().then(up => { if (up) connectWS(); });

@@ -170,7 +170,7 @@ def _probe_epoch_from_row(lpr):
     return probe_epoch_for_attempt(lpr.get("ts_epoch"), lpr.get("success") is not False)
 
 
-async def _persist_startup_analysis():
+async def _persist_startup_analysis(invalid_trends=frozenset()):
     """Recompute and persist trends + reliability for the loaded cache.
 
     A restart must persist the same trend map the write path would: the metric
@@ -178,22 +178,49 @@ async def _persist_startup_analysis():
     the stored reliability arrow cannot disagree with the badge after a
     restart. Extracted from ``_startup`` so the restart computation is directly
     testable.
+
+    ``invalid_trends`` names entries whose stored ``trends_json`` was not a
+    JSON object. Their durable columns are cleared unless the history just
+    produced a fresh valid map. A model with no retained row at all is cleared
+    too; a model whose recent window is empty only because its history is
+    folded into cold chunks keeps its valid durable map/score.
     """
-    trends_to_persist = {}
-    reliability_to_persist = {}
+    trends_to_persist: dict[str, str | None] = {}
+    reliability_to_persist: dict[str, float | None] = {}
+    # The startup loaders are the row-existence evidence: a model with any raw
+    # or cold row has a first start, a non-empty window, or a last result.
+    # This distinguishes "no rows at all, clear the stale map" from "the
+    # recent window is empty only because history is folded into a cold
+    # chunk", without a second SQL read on the loop.
+    retained = {mk for mk, entry in st.model_cache.items()
+                if st.entry_has_retained_rows(entry)}
     for mk, entry in st.model_cache.items():
         new_trends = entry_trends(entry)
         if new_trends is not None:
             entry["trends"] = new_trends
         trends = entry.get("trends")
-        if trends:
+        if new_trends is not None:
+            trends_to_persist[mk] = orjson.dumps(new_trends).decode()
+        elif (mk in retained and isinstance(trends, dict) and trends
+              and mk not in invalid_trends):
+            # Empty recent window, but raw/cold rows still exist: the loaded
+            # map describes retained history, not deleted rows. Rewriting the
+            # same value is harmless; clearing it here would lose a valid map.
             trends_to_persist[mk] = orjson.dumps(trends).decode()
+        else:
+            # No surviving row (or an invalid stored shape with no history to
+            # recompute from): express the clear as an explicit NULL.
+            trends_to_persist[mk] = None
         rs = compute_reliability_score(mk)
         if rs is not None:
             entry["reliability_score"] = rs
             reliability_to_persist[mk] = rs
+        elif mk in retained and entry.get("reliability_score") is not None:
+            reliability_to_persist[mk] = entry["reliability_score"]
+        else:
+            reliability_to_persist[mk] = None
 
-    if trends_to_persist:
+    if trends_to_persist or reliability_to_persist:
         persisted, cancelled = await db.run_write(
             db.persist_trends, trends_to_persist, reliability_to_persist
         )
@@ -220,6 +247,36 @@ def _publish_model_info(all_model_info: dict) -> None:
         {key: row for key, row in all_model_info.items() if key in registered})
     st.log.info("Loaded model info for %d models (%d retained outside the registry)",
                 len(st.model_info_cache), len(all_model_info) - len(st.model_info_cache))
+
+
+def _load_entry_trends(model_key: str, state: dict, cache_entry: dict,
+                       invalid_trends: set[str]) -> None:
+    """Install a stored trend map only when it is a JSON object.
+
+    A syntactically valid array/string/number is not a trend map. Leave the
+    entry at its default ``{}``, remember the key so the startup analysis
+    persists an explicit NULL, and log once per bad row; /api/metrics must
+    never receive a non-mapping here.
+    """
+    trends_json = state.get("trends_json")
+    if not trends_json:
+        return
+    try:
+        loaded = orjson.loads(trends_json)
+    except Exception as e:
+        st.log_error(f"Corrupt trends_json in model_state for {model_key}", e)
+        invalid_trends.add(model_key)
+        return
+    if isinstance(loaded, dict):
+        cache_entry["trends"] = loaded
+        return
+    invalid_trends.add(model_key)
+    st.log_error(
+        f"Invalid trends_json shape in model_state for {model_key} "
+        f"(expected an object, got {type(loaded).__name__}); "
+        "the stored map was cleared",
+        False,
+    )
 
 
 async def _startup():
@@ -286,6 +343,7 @@ async def _startup():
         asyncio.to_thread(db.get_all_model_states),
     )
 
+    invalid_trends: set[str] = set()
     for entry in st.model_registry:
         mk = entry["id"]
         lr = last_results.get(mk)
@@ -322,8 +380,8 @@ async def _startup():
             last_audit_result=lar if lar else None,
             last_probe_epoch=_probe_epoch_from_row(lpr),
             last_probe_result=lpr if lpr else None,
-            first_ts_epoch=ms.get("first_ts_epoch"),
-            degraded_since=ms.get("degraded_since"),
+            first_ts_epoch=db._known_ts(ms.get("first_ts_epoch")),
+            degraded_since=db._known_ts(ms.get("degraded_since")),
             total_tests=ms.get("total_tests", 0),
             total_success=ms.get("total_success", 0),
             recent_history=rh,
@@ -333,12 +391,7 @@ async def _startup():
             # durable one" (the adoption rule lives in _seed_entry_from_db).
             _write_seq=int(ms.get("write_seq") or 0),
         )
-        trends_json = ms.get("trends_json")
-        if trends_json:
-            try:
-                cache_entry["trends"] = orjson.loads(trends_json)
-            except Exception as e:
-                st.log_error(f"Corrupt trends_json in model_state for {mk}", e)
+        _load_entry_trends(mk, ms, cache_entry, invalid_trends)
         if lr and lr.get("retry_attempt") and lr.get("retry_total"):
             ra = lr["retry_attempt"]
             rt = lr["retry_total"]
@@ -384,7 +437,7 @@ async def _startup():
         from backend.config import apply_reset_epochs
         apply_reset_epochs(pending_reset_keys)
 
-    await _persist_startup_analysis()
+    await _persist_startup_analysis(invalid_trends)
 
     st.invalidate_metrics_cache()
 
@@ -811,10 +864,111 @@ _INLINE_SCRIPT_RE = re.compile(
 _DOCS_SWAGGER_BOOTSTRAP = ("const ui = SwaggerUIBundle(",)
 _DOCS_OAUTH2_BOOTSTRAP = ("'use strict';",)
 
+# ── Subresource Integrity for the pinned docs assets ────────────────────────
+#
+# The docs CSP pins the origin (``backend.middleware`` owns those URLs and the
+# policy); SRI pins the exact bytes served at them. The digests below were
+# computed once from the pinned jsDelivr assets and each was fetched twice
+# with the same result (2026-12-04):
+#
+#   curl -fsSL <url> | openssl dgst -sha384 -binary | openssl base64 -A
+#
+# jsDelivr sends ``access-control-allow-origin: *``, so ``crossorigin=
+# "anonymous"`` is what makes the digest check possible. A CDN that changes
+# the bytes at a pinned path now fails the browser's check instead of running.
+DOCS_ASSET_INTEGRITY: dict[str, str] = {
+    SWAGGER_UI_CSS_URL: (
+        "sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc"
+    ),
+    SWAGGER_UI_JS_URL: (
+        "sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+"
+    ),
+    REDOC_JS_URL: (
+        "sha384-w447zOpYfw/1Tv/5AK9NfHTlQIqE3RVR6KY62jCyy9zNDgO64cMwGGP1Fj0zJVf5"
+    ),
+}
+
+# The one declaration of what each docs page loads. The route, the SRI step
+# and the contract test all read this mapping, so a page cannot silently drop
+# an expected asset or gain an undeclared cross-origin one.
+_DOCS_PAGE_ASSETS: dict[str, tuple[str, ...]] = {
+    DOCS_SWAGGER_PATH: (SWAGGER_UI_CSS_URL, SWAGGER_UI_JS_URL),
+    DOCS_REDOC_PATH: (REDOC_JS_URL,),
+}
+
+_SRI_DIGEST_RE = re.compile(r"sha384-[A-Za-z0-9+/]{64}")
+_DOCS_ASSET_TAG_RE = re.compile(r"<(?:script|link)\b[^>]*>", re.IGNORECASE)
+_DOCS_ASSET_URL_RE = re.compile(r'\b(?:src|href)="([^"]+)"', re.IGNORECASE)
+_SRI_ATTRIBUTE_RE = re.compile(r'\bintegrity="([^"]*)"', re.IGNORECASE)
+_CROSSORIGIN_ATTRIBUTE_RE = re.compile(r'\bcrossorigin="([^"]*)"', re.IGNORECASE)
+_CROSSORIGIN_VALUE = "anonymous"
+
+
+def _validate_docs_asset_integrity() -> None:
+    """Refuse to start with a page asset that has no pinned sha384 digest."""
+    for url, digest in DOCS_ASSET_INTEGRITY.items():
+        if not _SRI_DIGEST_RE.fullmatch(digest):
+            raise RuntimeError(f"malformed docs asset digest for {url}: {digest!r}")
+    for page, urls in _DOCS_PAGE_ASSETS.items():
+        missing = [url for url in urls if url not in DOCS_ASSET_INTEGRITY]
+        if missing:
+            raise RuntimeError(f"{page} pins assets without a digest: {', '.join(missing)}")
+
+
+_validate_docs_asset_integrity()
+
 
 def _docs_url(request: Request, path: str) -> str:
     """A root-relative URL under the app's mount point (FastAPI's own rule)."""
     return request.scope.get("root_path", "").rstrip("/") + path
+
+
+def _apply_docs_sri(page: HTMLResponse, assets: tuple[str, ...]) -> HTMLResponse:
+    """Pin every third-party asset the page loads to its declared digest.
+
+    ``assets`` is the page's entry in ``_DOCS_PAGE_ASSETS``. The rewrite
+    fails closed: an expected asset the template stopped emitting, a digest
+    missing from ``DOCS_ASSET_INTEGRITY``, an asset its route did not declare,
+    or any other absolute script/stylesheet URL raises instead of serving
+    browser-executable code that only the origin-level CSP constrains.
+    """
+    expected = set(assets)
+    seen: set[str] = set()
+
+    def _tag(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        url_match = _DOCS_ASSET_URL_RE.search(tag)
+        if not url_match:
+            return tag
+        url = url_match.group(1)
+        if url not in DOCS_ASSET_INTEGRITY:
+            if url.startswith(("http://", "https://")):
+                raise RuntimeError(f"docs page loads an asset without a pinned digest: {url}")
+            return tag
+        if url not in expected:
+            raise RuntimeError(f"docs page loads an asset its route did not declare: {url}")
+        digest = DOCS_ASSET_INTEGRITY[url]
+        seen.add(url)
+        existing = _SRI_ATTRIBUTE_RE.search(tag)
+        if existing:
+            if existing.group(1) != digest:
+                raise RuntimeError(f"docs page carries a stale digest for {url}")
+            crossorigin = _CROSSORIGIN_ATTRIBUTE_RE.search(tag)
+            if not crossorigin or crossorigin.group(1) != _CROSSORIGIN_VALUE:
+                raise RuntimeError(f"docs page carries integrity without crossorigin for {url}")
+            return tag
+        closing = "/>" if tag.endswith("/>") else ">"
+        inner = tag[:-len(closing)].rstrip()
+        return f'{inner} integrity="{digest}" crossorigin="{_CROSSORIGIN_VALUE}"{closing}'
+
+    body = page.body.decode("utf-8")
+    rewritten = _DOCS_ASSET_TAG_RE.sub(_tag, body)
+    missing = expected - seen
+    if missing:
+        raise RuntimeError(f"docs page is missing its pinned assets: {', '.join(sorted(missing))}")
+    if rewritten == body:
+        return page
+    return HTMLResponse(rewritten, status_code=page.status_code)
 
 
 def _nonce_inline_scripts(page: HTMLResponse, nonce: str, bootstraps=()) -> HTMLResponse:
@@ -858,6 +1012,7 @@ def _swagger_ui(request: Request):
         swagger_ui_parameters=app.swagger_ui_parameters,
         init_oauth=app.swagger_ui_init_oauth,
     )
+    page = _apply_docs_sri(page, _DOCS_PAGE_ASSETS[DOCS_SWAGGER_PATH])
     return _nonce_inline_scripts(
         page, getattr(request.state, "csp_nonce", ""), _DOCS_SWAGGER_BOOTSTRAP)
 
@@ -872,6 +1027,7 @@ def _redoc(request: Request):
             "icon-32.png", request.scope.get("root_path", "")),
         with_google_fonts=False,
     )
+    page = _apply_docs_sri(page, _DOCS_PAGE_ASSETS[DOCS_REDOC_PATH])
     return _nonce_inline_scripts(page, getattr(request.state, "csp_nonce", ""))
 
 
@@ -1006,7 +1162,7 @@ def _vapid_key():
          responses={
              400: {"description": _PUSH_400_DESCRIPTION},
              409: {"description": push_routes.ERR_ENDPOINT_CONFLICT},
-             429: {"description": "Rate limited"},
+             429: {"description": f"Rate limited, or this client source already holds `notifications.push.max_per_source` subscriptions ({push_routes.ERR_SOURCE_SUB_LIMIT})"},
              500: {"description": f"{push_routes.ERR_SAVE_SUB_FAILED}. {_PUSH_WRITE_REFUSED}"},
              503: {"description": f"{push_routes.ERR_PUSH_UNAVAILABLE}, or a NEW endpoint cannot be admitted while the table is at `notifications.push.max_total` with no stale row old enough to evict ({push_routes.ERR_SUB_LIMIT}). Re-subscribing an endpoint that already exists is always accepted."},
          })

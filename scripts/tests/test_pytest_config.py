@@ -18,18 +18,25 @@ halves: each spelling fails a bad ini, and the CI invocation carries the flags.
 from __future__ import annotations
 
 import ast
+import configparser
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 from _workflow_invocations import (
+    REQUIRED_CI_COMMANDS,
     REQUIRED_CI_PYTEST_COMMAND,
+    REQUIRED_CI_PYTEST_CONF_CUT,
+    REQUIRED_CI_PYTEST_CONFIG,
     REQUIRED_CI_PYTEST_FLAGS,
+    REQUIRED_CI_PYTEST_OPTION_PAIRS,
     REQUIRED_CI_PYTEST_TARGET,
     REQUIRED_CI_STEP_ENV,
     narrowing_options,
@@ -49,6 +56,30 @@ TESTS_DIR = ROOT / "scripts" / "tests"
 # visible diff to the test command anyone reviews. The option list lives in
 # `_workflow_invocations` so `addopts` and the CI command share one definition.
 APPROVED_ADDOPTS = ("-q",)
+
+# `pyproject.toml` is the one config owner for both gates. The CI invocation
+# names it explicitly (`-c pyproject.toml`, `--config pyproject.toml`) and cuts
+# conftest discovery at `scripts/tests`, so a shadow file added later is inert.
+# These are independent pins, not read back from the file they guard.
+APPROVED_RUFF_SELECT = ("E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RUF")
+APPROVED_RUFF_IGNORE = ("E501", "RUF001", "RUF002", "RUF003")
+_PYTEST_SHADOW_NAMES = frozenset(
+    {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml"}
+)
+_RUFF_SHADOW_NAMES = frozenset({"ruff.toml", ".ruff.toml"})
+_CONFIG_SCAN_SKIP = frozenset(
+    {
+        ".git",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "__pycache__",
+        "data",
+        "node_modules",
+        "venv",
+    }
+)
 
 # Wall-clock inequalities are only legitimate when the time bound *is* the
 # behaviour (a deadline, cancellation, or bounded wait). A throughput ceiling
@@ -74,6 +105,12 @@ DEADLINE_ALLOWLIST: dict[str, str] = {
         "the bound is derived from the configured close-lock timeout",
     "test_deploy_update.py::test_install_preflight_times_out_instead_of_prompting":
         "the installer preflight must time out rather than prompt",
+    "test_deploy_update.py::test_build_mode_bounds_the_config_preflight_and_refuses":
+        "the updater must return within the configured config-preflight deadline",
+    "test_deploy_update.py::test_config_preflight_hard_kills_a_checker_that_ignores_term":
+        "the hard kill after the config-preflight deadline is the behaviour",
+    "test_http_contract.py::test_rejected_body_drain_survives_every_failure_mode":
+        "the bounded drain deadline is the refusal behaviour under test",
     "test_notification_dispatch.py::test_concurrency_rebuild_does_not_cancel_a_live_fanout":
         "one slow send must not exhaust the dispatch budget",
     "test_probe_metadata.py::test_hf_candidate_loop_has_a_total_budget":
@@ -210,6 +247,12 @@ _SYNC_WAIT_TESTS: dict[str, set[str]] = {
         "test_a_parked_worker_cannot_commit_into_the_next_generation",
         "test_a_real_audit_insert_parked_before_its_lock_is_refused",
         "test_the_reconcile_read_window_cannot_write_into_the_next_generation",
+    },
+    "test_round29_durability.py": {
+        "test_a_flush_trim_does_not_count_a_staged_failed_write",
+    },
+    "test_round29_projection.py": {
+        "test_fold_policy_is_sampled_under_the_writer_lock",
     },
     "test_routes_cache_publication.py": {
         "test_a_build_from_the_invalidation_sentinel_is_revalidated",
@@ -625,7 +668,13 @@ def test_addopts_is_exactly_the_approved_allowlist():
 
 
 def test_the_approved_target_and_flags_are_pinned():
-    """The target and flags are independent owners, not one narrowable literal."""
+    """The target, flags, and config owner are independent pinned owners."""
+    assert REQUIRED_CI_PYTEST_CONFIG == "pyproject.toml"
+    assert REQUIRED_CI_PYTEST_CONF_CUT == "scripts/tests"
+    assert REQUIRED_CI_PYTEST_OPTION_PAIRS == (
+        ("-c", "pyproject.toml"),
+        ("--confcutdir", "scripts/tests"),
+    )
     assert REQUIRED_CI_PYTEST_TARGET == "scripts/tests/", (
         "the approved target must stay the whole suite directory"
     )
@@ -641,6 +690,294 @@ def test_the_approved_target_and_flags_are_pinned():
     assert list(target.glob("test_*.py")), "the approved target has no test files"
     assert pytest_invocation_errors(REQUIRED_CI_PYTEST_COMMAND) == []
     assert narrowing_options(REQUIRED_CI_PYTEST_COMMAND) == []
+
+
+def test_the_ci_suite_command_names_the_one_config_owner():
+    """Both shadow channels are closed at the invocation, not by file presence.
+
+    `-c pyproject.toml` makes the reviewed file authoritative even if a
+    `pytest.ini`/`.pytest.ini`/`pytest.toml` appears, and `--confcutdir
+    scripts/tests` keeps an ancestor or root `conftest.py` from loading while
+    the suite's own `conftest.py` still does.
+    """
+    document = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    assert required_ci_step_errors(document) == []
+    step = required_ci_step(document, REQUIRED_CI_PYTEST_COMMAND)
+    assert step is not None, "the required CI suite step is missing"
+    command = normalized_step_run(step)
+    for option, value in REQUIRED_CI_PYTEST_OPTION_PAIRS:
+        assert f"{option} {value}" in command, command
+    assert narrowing_options(command) == [], command
+    assert pytest_invocation_errors(command) == [], command
+
+
+def _shadow_config_paths(names: frozenset[str]) -> list[Path]:
+    """Every file with one of ``names`` anywhere in the working tree.
+
+    A tracked-file query is not enough: the attack is an untracked file added
+    just before the gate runs, so the scan is over the filesystem.
+    """
+    found: list[Path] = []
+    for directory, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in _CONFIG_SCAN_SKIP
+        )
+        found.extend(
+            Path(directory) / name for name in sorted(filenames) if name in names
+        )
+    return found
+
+
+def _nested_tool_config_owners() -> list[str]:
+    """Nested `pyproject.toml` files that configure pytest or ruff.
+
+    A nested `pyproject.toml` is a legitimate package marker, but a
+    `[tool.pytest]`/`[tool.pytest.ini_options]` or `[tool.ruff]` section in one
+    is a second config owner. Both gates name the root file explicitly, so this
+    is a tree-hygiene check rather than the protection itself.
+    """
+    offenders: list[str] = []
+    for path in _shadow_config_paths(frozenset({"pyproject.toml"})):
+        if path == PYPROJECT:
+            continue
+        tool = tomllib.loads(path.read_text(encoding="utf-8")).get("tool", {})
+        if not isinstance(tool, dict) or "pytest" in tool or "ruff" in tool:
+            offenders.append(path.relative_to(ROOT).as_posix())
+    return offenders
+
+
+def _legacy_pytest_sections() -> list[str]:
+    """`[pytest]`/`[tool:pytest]` sections in the files pytest still reads."""
+    offenders: list[str] = []
+    for name in ("tox.ini", "setup.cfg"):
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(path, encoding="utf-8")
+        offenders.extend(
+            f"{name}: [{section}]"
+            for section in ("pytest", "tool:pytest")
+            if parser.has_section(section)
+        )
+    return offenders
+
+
+def test_pytest_has_exactly_one_config_owner(pytestconfig):
+    """The effective ini and the tree both name only `pyproject.toml`."""
+    assert pytestconfig.inipath is not None
+    assert Path(pytestconfig.inipath).resolve() == PYPROJECT.resolve(), (
+        f"pytest is configured by {pytestconfig.inipath}, not {PYPROJECT}")
+    assert (TESTS_DIR / "conftest.py").is_file()
+    assert _shadow_config_paths(_PYTEST_SHADOW_NAMES) == [], (
+        "a competing pytest config file exists; delete it and keep "
+        "pyproject.toml as the only owner")
+    assert _nested_tool_config_owners() == [], (
+        "a nested pyproject.toml also configures pytest/ruff")
+    assert not (ROOT / "conftest.py").exists(), (
+        "a repository-root conftest.py can reshape collection; the CI gate "
+        "cuts it off, but the tree must keep scripts/tests/conftest.py as the "
+        "only conftest")
+    assert not (ROOT / "scripts" / "conftest.py").exists(), (
+        "a scripts/conftest.py is above the approved conftest cutoff")
+    assert _legacy_pytest_sections() == [], (
+        "tox.ini/setup.cfg must not carry a pytest section")
+
+
+def _ruff_effective_settings(cwd: Path) -> tuple[Path, set[str]]:
+    """The settings path and enabled rule codes `ruff --show-settings` reports."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ruff",
+            "check",
+            "--config",
+            "pyproject.toml",
+            "--show-settings",
+            "scripts/tests/test_pytest_config.py",
+        ],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    match = re.search(
+        r'^Settings path: "(?P<path>[^"]+)"$', result.stdout, re.MULTILINE
+    )
+    assert match, result.stdout[:2000]
+    blocks = result.stdout.split("linter.rules.enabled = [", 1)
+    assert len(blocks) == 2, result.stdout[:2000]
+    enabled = set(re.findall(r"\(([A-Z]+[0-9]+)\)", blocks[1].split("\n]", 1)[0]))
+    return Path(match.group("path")).resolve(), enabled
+
+
+def test_ruff_has_exactly_one_config_owner():
+    """The approved families survive edits and `ignore = ["ALL"]` is refused."""
+    settings = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    lint = settings["tool"]["ruff"]["lint"]
+    assert tuple(lint["select"]) == APPROVED_RUFF_SELECT, (
+        "the approved ruff rule families changed; removing one weakens the gate")
+    assert tuple(lint["ignore"]) == APPROVED_RUFF_IGNORE, (
+        "the approved ruff ignore list changed")
+    assert "ALL" not in lint["ignore"], (
+        'ignore = ["ALL"] disables every rule while the command still looks green')
+    assert _shadow_config_paths(_RUFF_SHADOW_NAMES) == [], (
+        "a ruff.toml/.ruff.toml competes with pyproject.toml; even though CI "
+        "passes --config, the tree must have one owner")
+    settings_path, enabled = _ruff_effective_settings(ROOT)
+    assert settings_path == PYPROJECT.resolve(), (
+        f"ruff resolves settings from {settings_path}, not {PYPROJECT}")
+    assert "B006" in enabled, (
+        "the effective settings no longer enable B006; a shadow config or an "
+        "ignore change has dropped the approved family")
+
+
+# --- the real gate on a scratch copy ---------------------------------------
+#
+# The file-presence checks above cannot defend themselves: a root conftest can
+# deselect them, and a pytest.ini can do the same. These tests run the exact
+# pinned commands in a scratch project (the real pyproject.toml copied in) and
+# prove each shadow is inert only because the invocation names the owner. Each
+# control run removes that one flag and shows the shadow *would* have worked,
+# so a broken fixture cannot make the protection test vacuously green.
+
+_GATE_TEST_SOURCE = (
+    "def test_one():\n"
+    "    assert True\n"
+    "\n"
+    "def test_two():\n"
+    "    assert True\n"
+    "\n"
+    "def test_package_conftest_loads(package_conftest):\n"
+    "    assert package_conftest is True\n"
+)
+_GATE_CONFTEST_SOURCE = (
+    "import pytest\n"
+    "\n"
+    "\n"
+    "@pytest.fixture\n"
+    "def package_conftest():\n"
+    "    return True\n"
+)
+_SHADOW_PYTEST_CONFIG = {
+    "pytest.ini": "[pytest]\naddopts = -k test_one\n",
+    ".pytest.ini": "[pytest]\naddopts = -k test_one\n",
+    "pytest.toml": '[pytest]\naddopts = ["-k", "test_one"]\n',
+    ".pytest.toml": '[pytest]\naddopts = ["-k", "test_one"]\n',
+}
+_SHADOW_RUFF_CONFIG = {
+    "ruff.toml": (
+        "line-length = 120\n"
+        "[lint]\n"
+        'select = ["E", "F", "W", "I", "UP", "SIM", "C4", "PIE", "RUF"]\n'
+        'ignore = ["E501", "RUF001", "RUF002", "RUF003"]\n'
+    ),
+    ".ruff.toml": 'line-length = 120\n[lint]\nignore = ["ALL"]\n',
+    "backend/ruff.toml": 'line-length = 120\n[lint]\nignore = ["ALL"]\n',
+}
+
+
+def _gate_scratch(tmp_path: Path) -> Path:
+    """A scratch copy of the real config owner plus three synthetic tests."""
+    project = tmp_path / "gate"
+    tests = project / "scripts" / "tests"
+    tests.mkdir(parents=True)
+    (project / "backend").mkdir()
+    (project / "pyproject.toml").write_text(
+        PYPROJECT.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (tests / "conftest.py").write_text(_GATE_CONFTEST_SOURCE, encoding="utf-8")
+    (tests / "test_gate.py").write_text(_GATE_TEST_SOURCE, encoding="utf-8")
+    return project
+
+
+def _run_pinned(project: Path, command: str) -> subprocess.CompletedProcess:
+    """Run a pinned command verbatim (interpreter swapped for this one)."""
+    tokens = shlex.split(command)
+    assert tokens[0] == "python", tokens
+    env = {key: value for key, value in os.environ.items()
+           if key != "PYTEST_ADDOPTS"}
+    return subprocess.run(
+        [sys.executable, *tokens[1:]],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+
+
+def _passed(result: subprocess.CompletedProcess) -> int:
+    match = re.search(r"(\d+) passed", result.stdout + result.stderr)
+    assert match, result.stdout + result.stderr
+    return int(match.group(1))
+
+
+def test_the_pristine_gate_scratch_runs_every_test(tmp_path):
+    project = _gate_scratch(tmp_path)
+    result = _run_pinned(project, REQUIRED_CI_PYTEST_COMMAND)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _passed(result) == 3, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("name", sorted(_SHADOW_PYTEST_CONFIG))
+def test_a_shadow_pytest_config_cannot_deselect_the_gate(tmp_path, name):
+    project = _gate_scratch(tmp_path)
+    (project / name).write_text(_SHADOW_PYTEST_CONFIG[name], encoding="utf-8")
+    unguarded = REQUIRED_CI_PYTEST_COMMAND.replace(" -c pyproject.toml", "")
+    control = _run_pinned(project, unguarded)
+    assert control.returncode == 0, control.stdout + control.stderr
+    assert _passed(control) == 1, (
+        f"the {name} fixture did not deselect on the unguarded command:\n"
+        + control.stdout + control.stderr)
+    result = _run_pinned(project, REQUIRED_CI_PYTEST_COMMAND)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _passed(result) == 3, (
+        f"{name} still shrank the explicitly configured gate:\n"
+        + result.stdout + result.stderr)
+
+
+def test_a_root_conftest_cannot_drop_tests_from_the_gate(tmp_path):
+    project = _gate_scratch(tmp_path)
+    (project / "conftest.py").write_text(
+        "def pytest_collection_modifyitems(items):\n    del items[1:]\n",
+        encoding="utf-8",
+    )
+    control = _run_pinned(
+        project, "python -m pytest -c pyproject.toml scripts/tests/ -v"
+    )
+    assert control.returncode == 0, control.stdout + control.stderr
+    assert _passed(control) == 1, (
+        "the root conftest fixture did not drop tests on the unguarded "
+        "command:\n" + control.stdout + control.stderr)
+    result = _run_pinned(project, REQUIRED_CI_PYTEST_COMMAND)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _passed(result) == 3, (
+        "a root conftest.py still loaded inside the gate:\n"
+        + result.stdout + result.stderr)
+
+
+@pytest.mark.parametrize("name", sorted(_SHADOW_RUFF_CONFIG))
+def test_a_shadow_ruff_config_cannot_drop_b006(tmp_path, name):
+    project = _gate_scratch(tmp_path)
+    probe = project / "backend" / "probe_mutable_default.py"
+    probe.write_text("def f(x=[]):\n    return x\n", encoding="utf-8")
+    shadow = project / name
+    shadow.parent.mkdir(parents=True, exist_ok=True)
+    shadow.write_text(_SHADOW_RUFF_CONFIG[name], encoding="utf-8")
+    unguarded = REQUIRED_CI_COMMANDS[0].replace(" --config pyproject.toml", "")
+    control = _run_pinned(project, unguarded)
+    assert control.returncode == 0, (
+        f"the {name} fixture did not hide B006 on the unguarded command:\n"
+        + control.stdout + control.stderr)
+    assert "B006" not in control.stdout
+    result = _run_pinned(project, REQUIRED_CI_COMMANDS[0])
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "B006" in result.stdout, (
+        f"{name} still replaced the explicitly configured rule set:\n"
+        + result.stdout + result.stderr)
 
 
 def test_no_wall_clock_throughput_ceiling_is_added_silently():

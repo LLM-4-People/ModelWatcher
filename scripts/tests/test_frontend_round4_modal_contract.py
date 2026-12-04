@@ -350,6 +350,58 @@ def test_modal_metric_grid_and_header_survive_enlarged_text() -> None:
 # ── Shared contract: the token is declared once, in both themes ─────────────
 
 
+def test_modal_cap_and_compact_date_sheet_respect_the_safe_area() -> None:
+    """S5-2: the cap measured the viewport, not the inset-padded content box.
+
+    ``max-h-[90vh]`` let the panel and its scrollport extend into a top/bottom
+    cutout: at 568x320 with a 44 px top inset the panel began at y 6 and the
+    close at y 10 while the safe box started at 24. The one padding owner is
+    now the same custom property the cap subtracts, and the compact date sheet
+    pads its content past the top cutout. Desktop keeps 90vh because min()
+    only prefers the inset-aware term when it is smaller.
+    """
+    import re
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parents[2] / "frontend" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    modal = re.search(r"#modal\s*\{([^}]*)\}", html).group(1)
+    for declaration in (
+        "--modal-pad-top: max(0.25rem, var(--safe-top))",
+        "--modal-pad-bottom: max(0.25rem, var(--safe-bottom))",
+        "padding: var(--modal-pad-top) var(--modal-pad-right) "
+        "var(--modal-pad-bottom) var(--modal-pad-left)",
+    ):
+        assert declaration in modal, f"the modal padding owner is missing `{declaration}`"
+
+    panel = re.search(r"#modal-panel\s*\{([^}]*)\}", html).group(1)
+    assert (
+        "max-height: min(90vh, calc(100dvh - var(--modal-pad-top) "
+        "- var(--modal-pad-bottom)))"
+    ) in panel, (
+        "the panel cap still reads the raw viewport instead of the padded box: " + panel
+    )
+    assert "max-h-[90vh]" not in html, (
+        "the Tailwind cap is a second, inset-blind owner on #modal-panel"
+    )
+
+    desktop = re.search(
+        r"@media \(min-width: 640px\) \{\s*#modal \{([^}]*)\}", html
+    )
+    assert desktop and "--modal-pad-top: max(1rem, var(--safe-top))" in desktop.group(1), (
+        "the desktop modal lost its 1rem/safe-area floor"
+    )
+
+    sheet = re.search(
+        r"\.date-range-popover \{ width: 100%;[^}]*\}", html
+    ).group(0)
+    assert "padding-top: max(16px, var(--safe-top))" in sheet, (
+        "the compact date sheet can still paint its month header under the top cutout: "
+        + sheet
+    )
+
+
 def test_threshold_token_has_one_owner_and_no_js_fallback_table() -> None:
     light, dark = _theme_tokens()
     assert light["--color-chart-threshold"] != dark["--color-chart-threshold"], (

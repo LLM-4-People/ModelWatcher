@@ -54,7 +54,7 @@ class _ColdCounter:
         self.overlaps = 0
         self.checkouts = 0
         store = coldstore.cache()
-        real_decode = coldstore.decode_chunk
+        real_decode = coldstore.decode_chunk_iter
         real_cached = coldstore.decode_cached
         real_fill = cold_db._fill_cold_rows
         real_overlap = coldstore.overlapping_chunks
@@ -82,7 +82,7 @@ class _ColdCounter:
             self.checkouts += 1
             return real_enter(instance)
 
-        monkeypatch.setattr(coldstore, "decode_chunk", decode)
+        monkeypatch.setattr(coldstore, "decode_chunk_iter", decode)
         monkeypatch.setattr(coldstore, "decode_cached", cached)
         monkeypatch.setattr(cold_db, "_fill_cold_rows", fill)
         monkeypatch.setattr(coldstore, "overlapping_chunks", overlap)

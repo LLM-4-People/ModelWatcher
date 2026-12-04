@@ -96,7 +96,17 @@ let _modalOpenGen = 0;
 let _auditFetchSeq = 0;
 let _modelInfoFetchSeq = 0;
 let _modelInfoOpen = null;
-let _auditFetchWanted = { key: null, epoch: null };
+// The epoch whose full record has been answered for the open modal, and the
+// request currently allowed to write it (one poll per run, never per result).
+let _auditFetchedEpoch = { key: null, epoch: null };
+let _auditFetchInFlight = { key: null, epoch: null, seq: 0 };
+// /api/audit can still serve the previous run while the new one is written.
+// Retry the same epoch with capped backoff until it catches up, so LAST AUDITS
+// cannot stay empty for the session after a normal audit.
+const _AUDIT_RETRY_BASE_MS = 2000;
+const _AUDIT_RETRY_MAX_MS = 60000;
+let _auditRetryTimer = null;
+let _auditRetryEpoch = null;
 
 // One repaint owner for the two surfaces that display the audit fact. A full
 // /api/audit response and the authoritative "no latest" clear must move both
@@ -113,60 +123,97 @@ function _repaintAudit(modelId, md) {
   }
 }
 
-function _fetchAuditEvals(modelId) {
+// lightweight_audit() deletes `suites`; its array is the one strip discriminator.
+function _auditRecordIsFull(result) {
+  return Array.isArray(result?.suites) && result.suites.length > 0;
+}
+
+function _cancelAuditRetry() {
+  if (_auditRetryTimer) clearTimeout(_auditRetryTimer);
+  _auditRetryTimer = null;
+  _auditRetryEpoch = null;
+}
+
+function _markAuditSatisfied(modelId, epoch) {
+  _auditFetchedEpoch = { key: modelId, epoch };
+  _cancelAuditRetry();
+}
+
+function _fetchAuditEvals(modelId, opts = {}) {
   const md = state.metrics[modelId];
   if (!md) return;
-  // Always fetch full audit data on modal open - last_audit_result from /api/metrics
-  // has suites stripped by stats.lightweight_audit, so we need /api/audit for the full data
+  // /api/metrics strips suites; /api/audit is the full record.
   const seq = ++_auditFetchSeq;
-  // The displayed audit when this request started. A no-latest answer is only
-  // authoritative for that state; a live audit_result or metrics poll that
-  // advances the result/epoch while the request is in flight is newer and wins.
+  const targetEpoch = opts.epoch ?? md.last_audit_epoch;
+  const attempt = opts.attempt ?? 0;
+  // A no-latest answer is authoritative only for the state it was based on.
   const basedOnEpoch = md.last_audit_epoch;
   const basedOnResult = md.last_audit_result;
+  _auditFetchInFlight = { key: modelId, epoch: targetEpoch, seq };
   api(`/api/audit?model=${encodeURIComponent(modelId)}`).then(data => {
-    if (_auditFetchSeq !== seq || _openModelKey !== modelId || !data) return;
+    if (_auditFetchSeq !== seq || _openModelKey !== modelId) return;
+    // Failure: the next live update retries (the epoch stays unsatisfied).
+    if (!data) return;
     if (!data.latest) {
-      // An answer with no `latest` clears the record it was based on, but only
-      // if that record is still displayed. The sequence guard alone cannot see a
-      // newer live audit that landed during this fetch.
+      // Clear only the record this answer was based on; a newer live audit wins.
       if (md.last_audit_epoch !== basedOnEpoch || md.last_audit_result !== basedOnResult) return;
       if (md.last_audit_result != null || md.last_audit_epoch != null) {
         md.last_audit_result = null;
         md.last_audit_epoch = null;
         _repaintAudit(modelId, md);
       }
+      _markAuditSatisfied(modelId, null);
       return;
     }
     const latest = data.latest;
-    // A summary epoch newer than this record means the record is a previous
-    // run; never resurrect it as the current one.
+    // An older record is a previous run: never resurrect it as the current one.
     if (md.last_audit_epoch != null && latest.ts_epoch != null
-        && latest.ts_epoch < md.last_audit_epoch) return;
-    if (latest.suites && latest.suites.length && latest.suites[0].evals) {
+        && latest.ts_epoch < md.last_audit_epoch) {
+      if (_auditRetryTimer) clearTimeout(_auditRetryTimer);
+      _auditRetryEpoch = md.last_audit_epoch;
+      const delay = Math.min(_AUDIT_RETRY_BASE_MS * (2 ** Math.min(attempt, 5)), _AUDIT_RETRY_MAX_MS);
+      _auditRetryTimer = setTimeout(() => {
+        _auditRetryTimer = null;
+        if (_openModelKey === modelId
+            && state.metrics[modelId]?.last_audit_epoch === _auditRetryEpoch) {
+          _fetchAuditEvals(modelId, { attempt: attempt + 1 });
+        }
+      }, delay);
+      return;
+    }
+    if (_auditRecordIsFull(latest)) {
       md.last_audit_result = latest;
-      // The full record carries its own run identity. Without this assignment a
-      // re-request after an explicit null clear restores the result but leaves
-      // the epoch null, so the check line paints an Audit slot with no age until
-      // the next metrics poll. The newer-epoch guard above has already rejected
-      // an older record, so this can only move the displayed epoch forward.
+      // The full record owns its run identity; the guard above rejected older.
       if (typeof latest.ts_epoch === 'number') md.last_audit_epoch = latest.ts_epoch;
       _repaintAudit(modelId, md);
+      _markAuditSatisfied(modelId, latest.ts_epoch ?? md.last_audit_epoch);
+      return;
     }
-  }).catch(e => logWarn(logTag('Modal', '\u2190', 'Warn', 'AuditFetch'), e));
+    // Authoritative answer with no suites: nothing to show, handled.
+    _markAuditSatisfied(modelId, latest.ts_epoch ?? md.last_audit_epoch);
+  }).catch(e => {
+    logWarn(logTag('Modal', '\u2190', 'Warn', 'AuditFetch'), e);
+  }).finally(() => {
+    if (_auditFetchInFlight.seq === seq) _auditFetchInFlight = { key: null, epoch: null, seq: 0 };
+  });
 }
 
-// An audit that ran while the WS was down arrives as a stripped summary in the
-// next poll; the cached full record still describes the previous run. Refetch it
-// once per (model, epoch) so a stable summary cannot poll /api/audit on every
-// live result.
+// A stripped summary (or an older full record) for a newer run refetches once
+// per (model, epoch); an authoritative empty answer also counts as handled, so
+// a stable summary cannot poll /api/audit on every live result.
 function _maybeFetchAuditEvals(modelId, data) {
   const epoch = data.last_audit_epoch;
-  const have = data.last_audit_result?.ts_epoch;
-  if (epoch == null || (have != null && have >= epoch)) return;
-  if (_auditFetchWanted.key === modelId && _auditFetchWanted.epoch === epoch) return;
-  _auditFetchWanted = { key: modelId, epoch };
-  _fetchAuditEvals(modelId);
+  const result = data.last_audit_result;
+  const have = result?.ts_epoch;
+  if (epoch == null || (_auditRecordIsFull(result) && have != null && have >= epoch)) {
+    _markAuditSatisfied(modelId, epoch ?? null);
+    return;
+  }
+  if (_auditFetchedEpoch.key === modelId && _auditFetchedEpoch.epoch === epoch) return;
+  if (_auditFetchInFlight.key === modelId && _auditFetchInFlight.epoch === epoch) return;
+  // The retry timer owns this epoch until it fires.
+  if (_auditRetryTimer && _auditRetryEpoch === epoch) return;
+  _fetchAuditEvals(modelId, { epoch });
 }
 
 function _fetchModelInfoDetail(modelId) {
@@ -588,10 +635,10 @@ export function openModal(key) {
   const bodyEl = document.getElementById('modal-body');
   if (bodyEl) bodyEl.innerHTML = `
     <div id="modal-info" class="shrink-0">${_modalInfoHTML(entry, data)}</div>
-    <div class="flex items-center gap-1.5 mb-2 shrink-0 modal-range-row" role="group" aria-label="Chart time range">
+    <div class="flex items-center gap-1.5 mb-2 shrink-0 modal-pill-row" role="group" aria-label="Chart time range">
       ${rangePillsHTML}
     </div>
-    <div class="flex items-center gap-1.5 mb-2 shrink-0" role="group" aria-label="Chart view">
+    <div class="flex items-center gap-1.5 mb-2 shrink-0 modal-pill-row" role="group" aria-label="Chart view">
       ${CHART_VIEWS.map(v => `<button type="button" id="chart-view-${v.key}" class="chart-view-pill${view === v.key ? ' active' : ''}" data-view="${v.key}" data-tip="${v.tip}" tabindex="0" aria-pressed="${view === v.key}">${v.label}</button>`).join('')}
     </div>
     <div class="mb-5 relative shrink-0 h-[300px]"><canvas id="modal-chart" class="w-full h-full"></canvas>${chartPhHTML('modal-chart', 'Loading chart\u2026')}</div>
@@ -610,13 +657,13 @@ export function openModal(key) {
     // used to render was empty and the table stayed blank until a sort click.
     const history = _activeHistory();
     slot.outerHTML = `
-    <div class="flex items-center gap-2 mb-2 shrink-0" role="group" aria-label="History test type">
+    <div class="flex items-center gap-2 mb-2 shrink-0 modal-pill-row" role="group" aria-label="History test type">
       <span class="text-xs font-medium text-text-primary">History</span>
       <button type="button" id="hist-tab-health" class="chart-view-pill${getHistoryTab() === 'health' ? ' active' : ''}" data-hist-tab="health" aria-pressed="${getHistoryTab() === 'health'}">Health</button>
       <button type="button" id="hist-tab-benchmark" class="chart-view-pill${getHistoryTab() === 'benchmark' ? ' active' : ''}" data-hist-tab="benchmark" aria-pressed="${getHistoryTab() === 'benchmark'}">Bench</button>
         <button type="button" id="toggle-cols" class="chart-view-pill${_showTier2() ? ' active' : ''}${BENCH_COLS.some(c => c.tier2) && getHistoryTab() === 'benchmark' ? '' : ' hidden'}" data-tip="toggleColumns" aria-pressed="${_showTier2()}">+ Columns</button>
      </div>
-     <div class="flex items-center gap-2 mb-2 shrink-0 modal-range-row" role="group" aria-label="History time range">
+     <div class="flex items-center gap-2 mb-2 shrink-0 modal-pill-row" role="group" aria-label="History time range">
        <span class="text-[10px] text-text-muted" id="hist-range-label">${_rangeLabel(getHistSince(), getHistUntil())}</span>
        ${historyPillsHTML}
        <span id="hist-window-notice" class="hist-window-notice" hidden></span>
@@ -776,6 +823,7 @@ export function closeModal() {
   // Every close path (Escape, backdrop, the close button, a lazy-loader close)
   // reaches this function; release only this dialog's owner.
   setBodyLock(_MODAL_LOCK_OWNER, false);
+  _cancelAuditRetry();
   resetRangeState();
   resetHistoryState();
   setRangeOpenModelKey(null);

@@ -75,9 +75,14 @@ function _updateBackendUI() {
 }
 
 export function recoverBackend() {
+  // A successful socket open or liveness answer is proof of reachability even
+  // when the breaker never tripped. Clearing the streak only on the down->up
+  // transition let it survive every successful reconnect, so three transient
+  // closes separated by good opens were miscounted as "3+ consecutive
+  // failures". Failures after the open still accumulate from zero.
+  state._apiFailStreak = 0;
   if (!state._backendDown) return;
   state._backendDown = false;
-  state._apiFailStreak = 0;
   _updateBackendUI();
 }
 
@@ -98,12 +103,25 @@ export function recoverBackend() {
 // every reachability check goes through `probeLiveness()` - the single place
 // that spells the endpoint.
 const LIVENESS_PATH = '/livez';
+// The stale watchdog ticks every 60 s, so the bound must be comfortably below
+// one tick: a hung TCP/TLS path then releases the latch and the next tick can
+// retry, while 10 s without an answer is already "unreachable" for the
+// reachability decision this probe feeds.
+export const LIVENESS_TIMEOUT_MS = 10_000;
 
-// Resolves `true` only for a 2xx liveness answer. A transport failure rejects;
-// callers map that to "unreachable" where they own the recovery decision.
+// Resolves `true` only for a 2xx liveness answer. A transport failure or a
+// timeout rejects; callers map that to "unreachable" where they own the recovery
+// decision. The timeout lives here, at the one owner of the endpoint, so no
+// caller can leave a liveness promise pending forever.
 export async function probeLiveness() {
-  const res = await fetch(LIVENESS_PATH, { cache: 'no-store' });
-  return res.ok;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LIVENESS_TIMEOUT_MS);
+  try {
+    const res = await fetch(LIVENESS_PATH, { cache: 'no-store', signal: controller.signal });
+    return res.ok;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function probeBackend() {

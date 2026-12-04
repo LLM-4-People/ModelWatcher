@@ -7,7 +7,7 @@ Developer tooling for the ModelWatcher backend. The test suite, its isolation mo
 | Directory | Purpose |
 |-----------|---------|
 | `deploy/` | The zero-touch host updater: a systemd or cron installer and the update cycle it runs. See [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md). |
-| `tests/` | The repository's pytest suite. Run it with `npm test` or `python3 -m pytest scripts/tests/ -v`; the linked testing section lists every suite and the invariant it protects. It opens a real temporary SQLite database through the `fresh_db` fixture, so "isolated" does not mean database-free. |
+| `tests/` | The repository's pytest suite. Run it with `python3 -m pytest scripts/tests/ -c pyproject.toml --confcutdir scripts/tests -v`; the linked testing section lists every suite and the invariant it protects. It opens a real temporary SQLite database through the `fresh_db` fixture, so "isolated" does not mean database-free. |
 | `util/` | Standalone gates and generators. Each exits non-zero on failure, so CI and the tests can invoke them directly. |
 
 ## Utilities

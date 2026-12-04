@@ -64,7 +64,7 @@ typography:
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
     fontSize: "12px"
     fontWeight: 400
-    lineHeight: 1.5
+    lineHeight: 1.333
   data:
     fontFamily: "Inter, Inter Fallback, system-ui, sans-serif"
     fontSize: "16px"
@@ -280,7 +280,7 @@ as instrumentation because of consistency, not because it is condensed or monosp
   widths, where the pill also grows to a 32 px touch target.
 - **Table** (400, 12 px, 1.5): history cells and the model-info grid. The header
   above a table cell stays at the 10 px Label scale.
-- **Mono** (400, 12 px, 1.33): machine identifiers - model ids. The provider
+- **Mono** (400, 12 px, 16 px line box / 1.333): machine identifiers - model ids. The provider
   request-id sub-line inside the modal's error box is the same mono face at
   10 px/1.5, one step below the role: it is metadata about a single record, not
   an identifier the reader compares across rows. Not a costume for "technical";
@@ -347,14 +347,16 @@ On an installed phone the shell respects the displayed cutouts (`env(safe-area-i
 the four inset values are declared once as `--safe-top/right/bottom/left` on `:root`, and
 each surface applies `max(<design value>, var(--safe-*))` at its own containing block.
 The sticky header adds the top inset, the footer bar adds the bottom inset, and the
-modal's padding uses the inset as a floor so a notch, a rounded corner, or the home
-indicator never covers a control or the last line of a table. The scrolling main field
+modal's padding uses the inset as a floor while its panel cap subtracts the same
+top/bottom pads, so a notch, a rounded corner, or the home indicator never covers a
+control or the last line of a table. The scrolling main field
 is the third inset surface: its mobile gutters are 0 left / 0.375rem right and its
 `sm` gutter is 1.5rem, each used as a `max()` minimum so a landscape cutout cannot
 cover the filter, the provider controls, a card title, or the second card column. The
 compact notification and date-range sheets are body-level fixed children, so each
 pads its own content box by the side insets while its background keeps painting under
-the cutout. The Help side sheet is a fixed child of `<body>`, so it carries its own
+the cutout. The date-range sheet also floors its top padding at `--safe-top`: its
+measured height cap can leave the month header under a landscape cutout. The Help side sheet is a fixed child of `<body>`, so it carries its own
 top/right/bottom insets; its compact bottom-sheet form keeps the side and bottom insets
 and sets `padding-top: 0`, because the top inset cannot matter there. The toast tray's
 side edges are `max(16px, var(--safe-left/right))`, so a landscape cutout cannot cover
@@ -365,11 +367,13 @@ scrolls with `overscroll-behavior: contain`, so the oldest toast stays reachable
 of growing over the header, while only toasts take pointer events and the gaps stay
 click-through.
 
-The detail dialog is capped at 896 px and 300 px chart height, with an eight-column
+The detail dialog is capped at 56 rem (896 px at the default 16 px root) and 300 px chart height, with an eight-column
 metric grid on desktop, four at `sm`, two on phones while the modal body's content box
 fits the root-relative `52rem/27rem/14rem` track thresholds. At 200 % text the row
 steps down with the tracks instead of spilling values across tile borders, preserving
-the same 8/4/2 split at the default root. Layout spacing is a compact 2 px
+the same 8/4/2 split at the default root. The rem cap is intentional for text zoom:
+it grows with the root so the panel keeps its character measure, while `896 px` is
+only the measured width at the default root. Layout spacing is a compact 2 px
 base: 4/6/8 px intra-group steps, 10 px between cards, 8 px between tiles, 8 px between provider
 sections, and 16–20 px between modal blocks, with a single 56 px block for the filter empty state and a
 root-relative close-button clearance (`calc(2.75rem + 0.75rem)`: 56 px at the default

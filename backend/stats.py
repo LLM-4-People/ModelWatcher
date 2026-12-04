@@ -1809,6 +1809,36 @@ def find_critical_metrics(result: dict, color_thresholds: dict | None = None) ->
     return critical
 
 
+def _trend_sample(t: object, unit: str) -> tuple[str, float, int] | None:
+    """Validate one stored trend entry; ``None`` when it cannot be aggregated.
+
+    A durable trend map can predate a shape change or be hand-edited. A bad
+    entry must be skipped, never raise from the provider aggregate: direction
+    must be known, ``change`` finite numeric, ``data_points`` an integer, and a
+    non-empty unit must agree with the map's unit.
+    """
+    if not isinstance(t, dict):
+        return None
+    direction = t.get("direction")
+    if not isinstance(direction, str) or direction not in (
+            "improving", "degrading", "stable"):
+        return None
+    trend_unit = t.get("unit")
+    if trend_unit and (not isinstance(trend_unit, str) or trend_unit != unit):
+        return None
+    try:
+        change = float(t.get("change") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(change):
+        return None
+    try:
+        points = int(t.get("data_points") or 0)
+    except (TypeError, ValueError):
+        points = 0
+    return direction, change, max(0, points)
+
+
 def _median_trend(trends: list[dict], *, signed: bool,
                   metric: str | None = None) -> dict | None:
     """Aggregate per-model trend dicts into one provider-level trend.
@@ -1839,23 +1869,24 @@ def _median_trend(trends: list[dict], *, signed: bool,
     improving = degrading = 0
     valid = 0
     samples = 0
-    unit = trends[0].get("unit", "") if trends[0] else ""
+    unit = trends[0].get("unit", "") if isinstance(trends[0], dict) else ""
+    if not isinstance(unit, str):
+        unit = ""
     changes: list[float] = []
     for t in trends:
-        if not t.get("direction"):
+        sample = _trend_sample(t, unit)
+        if sample is None:
             continue
-        if t.get("unit") and t["unit"] != unit:
-            continue
-        if t["direction"] == "improving":
+        direction, change, points = sample
+        if direction == "improving":
             improving += 1
-        elif t["direction"] == "degrading":
+        elif direction == "degrading":
             degrading += 1
-        changes.append(t.get("change") or 0)
+        changes.append(change)
         valid += 1
-        samples += int(t.get("data_points") or 0)
+        samples += points
     if not valid:
         return None
-
     threshold = _TREND_THRESHOLDS.get(metric, 5.0) if metric else 5.0
     decimals = _TREND_DECIMALS.get(metric, 1) if metric else 1
 
@@ -1920,6 +1951,20 @@ def _testing_type(entry: dict) -> str | None:
     return None
 
 
+def _trend_map(entry: dict) -> dict:
+    """The mapping shape a cached or loaded trend value must have."""
+    trends = entry.get("trends") or {}
+    return trends if isinstance(trends, dict) else {}
+
+
+def _trend_since_ts(trends: dict):
+    """A numeric ``since_ts`` from a trend map, or None for a foreign value."""
+    ts = trends.get("since_ts")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        return ts
+    return None
+
+
 def compute_provider_summaries(
     providers: list[str] | None = None,
     pre_accumulated: dict[str, list[tuple[dict, dict | None]]] | None = None,
@@ -1976,12 +2021,12 @@ def compute_provider_summaries(
                     ss.append(scores["speed"])
                 if scores.get("reliability") is not None:
                     rs.append(scores["reliability"])
-            trends = entry.get("trends") or {}
+            trends = _trend_map(entry)
             for key, arr in (("consistency_score", ct), ("speed_score", st_t), ("reliability_score", rt)):
                 t = trends.get(key)
-                if t and t.get("direction"):
+                if isinstance(t, dict) and t.get("direction"):
                     arr.append(t)
-            ts = trends.get("since_ts")
+            ts = _trend_since_ts(trends)
             if ts is not None and (since_ts is None or ts < since_ts):
                 since_ts = ts
 
@@ -2019,12 +2064,16 @@ def ui_trends(trends: dict | None) -> dict:
     The full map is kept in memory and in the database; only the three score
     trends are consumed by cards, provider headers, and the modal.
     """
-    if not trends:
+    if not trends or not isinstance(trends, dict):
         return {}
-    projected = {k: trends[k] for k in _UI_TREND_METRICS if k in trends}
+    projected = {
+        k: trends[k] for k in _UI_TREND_METRICS
+        if isinstance(trends.get(k), dict)
+    }
     # "Since ..." is rendered from the same map; it is a timestamp, not a trend.
-    if "since_ts" in trends:
-        projected["since_ts"] = trends["since_ts"]
+    since_ts = _trend_since_ts(trends)
+    if since_ts is not None:
+        projected["since_ts"] = since_ts
     return projected
 
 

@@ -513,6 +513,7 @@ def reload_config(log_changes: bool = False, *,
     c.notif_in_app_api_response_cap = in_app["api_response_cap"]
     push_limits = notif["push"]
     c.notif_push_max_per_client = push_limits["max_per_client"]
+    c.notif_push_max_per_source = push_limits["max_per_source"]
     c.notif_push_max_total = push_limits["max_total"]
     c.notif_push_retention_days = push_limits["retention_days"]
     c.notif_push_dispatch_concurrency = push_limits["dispatch_concurrency"]
@@ -651,23 +652,36 @@ def reload_config(log_changes: bool = False, *,
     return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys, "trends": trends_map, "reliability": reliability_map, "history_refill": history_refill}
 
 
-def _analysis_maps() -> tuple[dict[str, str], dict[str, float]]:
+def _analysis_maps() -> tuple[dict[str, str | None], dict[str, float | None]]:
     """Serialize every cached entry's current analysis into the durable maps.
 
     The one per-entry collection shared by the synchronous refresh and the
     asynchronous refill, so the two reload phases cannot disagree about what a
-    trend or reliability value is.
+    trend or reliability value is. A missing map or score is an explicit
+    ``None`` (a clear), never an omitted key: omission can only preserve a
+    stale durable value.
     """
     from backend.db import _serialize_trends
 
-    trends_map: dict[str, str] = {}
-    reliability_map: dict[str, float] = {}
+    trends_map: dict[str, str | None] = {}
+    reliability_map: dict[str, float | None] = {}
     for model_key, entry in list(model_cache.items()):
-        serialized = _serialize_trends(entry.get("trends"))
-        if serialized is not None:
-            trends_map[model_key] = serialized
-        if entry.get("reliability_score") is not None:
-            reliability_map[model_key] = entry["reliability_score"]
+        # The stored columns have exactly one owner. A fully purged model (no
+        # first start, recent rows, or last result) is an explicit None so
+        # persist_trends writes NULL and cannot preserve a stale map. A
+        # retained cold-only model can have an empty RAM window by design;
+        # omitting its key preserves the still-valid durable map/score instead
+        # of clearing it. The serializer already rejects a non-object value.
+        if not st.entry_has_retained_rows(entry):
+            trends_map[model_key] = None
+            reliability_map[model_key] = None
+            continue
+        trends = entry.get("trends")
+        if trends:
+            trends_map[model_key] = _serialize_trends(trends)
+        score = entry.get("reliability_score")
+        if score is not None:
+            reliability_map[model_key] = score
     return trends_map, reliability_map
 
 

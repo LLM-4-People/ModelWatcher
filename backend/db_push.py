@@ -15,15 +15,17 @@ from backend.validation import canonical_key_matches
 
 # Result codes for upsert_push_sub_bounded. Callers map these to HTTP statuses.
 # The subscribe ownership decision is inside that function's transaction, so
-# these five codes are the whole outcome contract:
-#   OK         row written; no prior row, or the same client_id resubscribed
-#   RECLAIMED  row written; another client owned it and its keys matched
-#   CONFLICT   another client owns it and the keys do not match; nothing written
-#   FULL       the global cap cannot admit a new row
-#   UNAVAILABLE the write connection is closed
+# these six codes are the whole outcome contract:
+#   OK           row written; no prior row, or the same client_id resubscribed
+#   RECLAIMED    row written; another client owned it and its keys matched
+#   CONFLICT     another client owns it and the keys do not match; nothing written
+#   SOURCE_FULL  this source already holds its per-source cap; nothing written
+#   FULL         the global cap cannot admit a new row
+#   UNAVAILABLE  the write connection is closed
 PUSH_SUBSCRIBE_OK = "ok"
 PUSH_SUBSCRIBE_RECLAIMED = "reclaimed"
 PUSH_SUBSCRIBE_CONFLICT = "conflict"
+PUSH_SUBSCRIBE_SOURCE_FULL = "source_full"
 PUSH_SUBSCRIBE_FULL = "full"
 PUSH_SUBSCRIBE_UNAVAILABLE = "unavailable"
 
@@ -32,8 +34,66 @@ class _PushTableFull(Exception):
     """Internal: the global cap cannot admit a new row without evicting a recent one."""
 
 
+class _PushSourceFull(Exception):
+    """Internal: this source already holds its per-source cap."""
+
+
 class _PushOwnershipConflict(Exception):
     """Internal: another client owns this endpoint and the keys do not match."""
+
+
+# Per-source accounting for ``notifications.push.max_per_source``.
+#
+# The table has no source column and this fix deliberately adds no migration,
+# so attribution is in-process: endpoint -> source bucket for the rows this
+# process admitted, plus a count per bucket. It cannot survive a restart or a
+# database generation swap (both start from zero), which is the documented
+# residual; it can still stop one source from filling the durable global cap
+# during the process lifetime that admitted its rows. Counters move only under
+# ``db._write_lock``, the same lock every push write holds, so two concurrent
+# subscribes cannot both pass the cap check.
+_source_counts: dict[str, int] = {}
+_source_endpoints: dict[str, str] = {}
+_source_generation: int | None = None
+
+
+def _sync_source_tracking() -> None:
+    """Reset attribution when the writer generation is replaced.
+
+    ``init``/``close`` replace the connection (a test fixture does this too);
+    rows attributed to the old database must not consume budget in the new one.
+    The caller holds ``db._write_lock``.
+    """
+    global _source_generation
+    generation = db.database_generation()
+    if generation != _source_generation:
+        _source_counts.clear()
+        _source_endpoints.clear()
+        _source_generation = generation
+
+
+def _source_count(source_key: str) -> int:
+    return _source_counts.get(source_key, 0)
+
+
+def _track_source(endpoint: str, source_key: str) -> None:
+    """Attribute a newly committed row to its source (caller holds the lock)."""
+    if endpoint in _source_endpoints:
+        return
+    _source_endpoints[endpoint] = source_key
+    _source_counts[source_key] = _source_count(source_key) + 1
+
+
+def _forget_source(endpoint: str) -> None:
+    """Drop a deleted row's attribution (caller holds the lock)."""
+    source_key = _source_endpoints.pop(endpoint, None)
+    if source_key is None:
+        return
+    remaining = _source_count(source_key) - 1
+    if remaining > 0:
+        _source_counts[source_key] = remaining
+    else:
+        _source_counts.pop(source_key, None)
 
 
 def _serialize_prefs(prefs) -> str:
@@ -118,6 +178,60 @@ def _claim_endpoint(conn, endpoint: str, client_id: str, p256dh: str, auth: str)
             and canonical_key_matches(stored_auth, auth, 16, "auth")):
         raise _PushOwnershipConflict
     return True, True, created_at
+
+
+def _insert_push_row(conn, endpoint: str, p256dh: str, auth: str, client_id: str,
+                     prefs: dict, created: float, created_at: float,
+                     last_active: float) -> None:
+    """Upsert one row inside the caller's transaction (created_at is durable)."""
+    conn.execute(
+        "INSERT INTO push_subscriptions (endpoint, p256dh, auth, client_id, prefs, created_at, last_active) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (endpoint) DO UPDATE SET "
+        "p256dh = excluded.p256dh, auth = excluded.auth, client_id = excluded.client_id, "
+        "prefs = excluded.prefs, last_active = excluded.last_active",
+        (endpoint, p256dh, auth, client_id,
+         _serialize_prefs(prefs_with_grounding(prefs, created)),
+         created_at, last_active),
+    )
+
+
+def _trim_client_rows(conn, client_id: str, auth: str, max_per_client: int) -> list[str]:
+    """Trim one ``(client_id, auth)`` key material's own excess rows.
+
+    The scope is the presented auth secret: an unauthenticated subscribe must
+    never trim another subscriber's rows for a guessed client_id. Returns the
+    removed endpoints so their in-process source attribution can follow.
+    """
+    trim_sql = (
+        "FROM push_subscriptions WHERE client_id = ? AND auth = ? AND endpoint NOT IN ("
+        "SELECT endpoint FROM push_subscriptions WHERE client_id = ? AND auth = ? "
+        "ORDER BY last_active DESC, rowid DESC LIMIT ?)"
+    )
+    params = (client_id, auth, client_id, auth, max_per_client)
+    removed = [row[0] for row in conn.execute(f"SELECT endpoint {trim_sql}", params)]
+    conn.execute(f"DELETE {trim_sql}", params)
+    return removed
+
+
+def _evict_stale_rows(conn, cutoff: float, limit: int) -> list[str]:
+    """Delete up to ``limit`` rows older than ``cutoff``; return their endpoints."""
+    removed = [row[0] for row in conn.execute(
+        "SELECT endpoint FROM push_subscriptions WHERE last_active < ? "
+        "ORDER BY last_active ASC, rowid ASC LIMIT ?",
+        (cutoff, limit),
+    ).fetchall()]
+    conn.execute(
+        "DELETE FROM push_subscriptions WHERE endpoint IN ("
+        "SELECT endpoint FROM push_subscriptions WHERE last_active < ? "
+        "ORDER BY last_active ASC, rowid ASC LIMIT ?)",
+        (cutoff, limit),
+    )
+    return removed
+
+
+def _count_push_rows(conn) -> int:
+    return conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0]
 
 
 def _load_prefs(raw) -> dict:
@@ -225,10 +339,13 @@ def delete_push_sub(endpoint: str) -> int:
     """Delete a push subscription. Returns number of rows deleted."""
     if db._write_conn is None:
         return 0
-    with db._write_lock, db._write_transaction():
-        cursor = db._write_conn.execute(
-            "DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
-        )
+    with db._write_lock:
+        _sync_source_tracking()
+        with db._write_transaction():
+            cursor = db._write_conn.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,)
+            )
+        _forget_source(endpoint)
         return cursor.rowcount
 
 
@@ -240,11 +357,19 @@ def delete_push_subs_by_client(client_id: str, auth: str) -> int:
     """
     if db._write_conn is None:
         return 0
-    with db._write_lock, db._write_transaction():
-        cursor = db._write_conn.execute(
-            "DELETE FROM push_subscriptions WHERE client_id = ? AND auth = ?",
-            (client_id, auth),
-        )
+    with db._write_lock:
+        _sync_source_tracking()
+        with db._write_transaction():
+            removed = [row[0] for row in db._write_conn.execute(
+                "SELECT endpoint FROM push_subscriptions WHERE client_id = ? AND auth = ?",
+                (client_id, auth),
+            ).fetchall()]
+            cursor = db._write_conn.execute(
+                "DELETE FROM push_subscriptions WHERE client_id = ? AND auth = ?",
+                (client_id, auth),
+            )
+        for endpoint in removed:
+            _forget_source(endpoint)
         return cursor.rowcount
 
 
@@ -253,85 +378,85 @@ def delete_stale_push_subs(retention_days: int) -> int:
     if db._write_conn is None:
         return 0
     cutoff = time.time() - retention_days * 86400
-    with db._write_lock, db._write_transaction():
-        cursor = db._write_conn.execute(
-            "DELETE FROM push_subscriptions WHERE last_active < ?",
-            (cutoff,),
-        )
+    with db._write_lock:
+        _sync_source_tracking()
+        with db._write_transaction():
+            removed = [row[0] for row in db._write_conn.execute(
+                "SELECT endpoint FROM push_subscriptions WHERE last_active < ?", (cutoff,)
+            ).fetchall()]
+            cursor = db._write_conn.execute(
+                "DELETE FROM push_subscriptions WHERE last_active < ?",
+                (cutoff,),
+            )
+        for endpoint in removed:
+            _forget_source(endpoint)
         return cursor.rowcount
 
 
 def upsert_push_sub_bounded(endpoint: str, p256dh: str, auth: str, client_id: str,
                             prefs: dict, created_at: float, last_active: float,
                             max_per_client: int, max_total: int,
-                            retention_days: int) -> str:
+                            retention_days: int, *, source_key: str = "",
+                            max_per_source: int | None = None) -> str:
     """Upsert one endpoint, enforcing ownership and the storage caps.
 
-    Everything happens in one transaction: the ownership decision, the upsert,
-    the per-client trim, and the global prune. Returns one of the five
-    ``PUSH_SUBSCRIBE_*`` codes; a refusal raises internally so the whole
-    subscribe rolls back and nothing is half-applied.
+    One transaction decides ownership, the per-source admission, the upsert,
+    the per-client trim, and the global prune. Returns one of the six
+    ``PUSH_SUBSCRIBE_*`` codes; a refusal rolls the whole subscribe back.
 
     Ownership: an endpoint owned by another ``client_id`` is only taken over
-    when the stored key material canonically matches the presented keys
-    (``RECLAIMED``); otherwise nothing is written (``CONFLICT``). Reading the
-    row in a separate transaction let two racing subscribes both pass the check
-    and the second silently take the endpoint without any key proof.
+    when the stored keys canonically match (``RECLAIMED``); otherwise nothing
+    is written (``CONFLICT``).
 
-    Global eviction only considers rows inactive for ``retention_days``; a row
-    that is still active is never sacrificed to admit an unknown subscriber.
-    An endpoint that already exists is always accepted (a re-subscribe), even
-    while the table is over a lowered cap.
+    Per-source cap: the route passes ``ip_bucket`` and
+    ``notifications.push.max_per_source``. A NEW endpoint from a source at its
+    cap is refused (``SOURCE_FULL``) before the INSERT, so it consumes no global
+    slot; an existing endpoint is always updated in place. Attribution is
+    in-process (the table has no source column): a restart starts at zero.
+
+    Global eviction only considers rows inactive for ``retention_days``.
     """
     if db._write_conn is None:
         return PUSH_SUBSCRIBE_UNAVAILABLE
     reclaimed = False
+    exists = False
+    trimmed: list[str] = []
+    evicted: list[str] = []
     try:
-        with db._write_lock, db._write_transaction():
-            exists, reclaimed, stored_created = _claim_endpoint(
-                db._write_conn, endpoint, client_id, p256dh, auth)
-            created = stored_created if stored_created is not None else created_at
-            db._write_conn.execute(
-                "INSERT INTO push_subscriptions (endpoint, p256dh, auth, client_id, prefs, created_at, last_active) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT (endpoint) DO UPDATE SET "
-                "p256dh = excluded.p256dh, auth = excluded.auth, client_id = excluded.client_id, "
-                "prefs = excluded.prefs, last_active = excluded.last_active",
-                (endpoint, p256dh, auth, client_id,
-                 _serialize_prefs(prefs_with_grounding(prefs, created)),
-                 created_at, last_active),
-            )
-            # Keep only the rows this key material proves it owns. An
-            # unauthenticated subscribe must never trim another subscriber's
-            # rows for a guessed client_id: the scope is (client_id, auth),
-            # exactly like prefs/unsubscribe.
-            db._write_conn.execute(
-                "DELETE FROM push_subscriptions "
-                "WHERE client_id = ? AND auth = ? AND endpoint NOT IN ("
-                "SELECT endpoint FROM push_subscriptions WHERE client_id = ? AND auth = ? "
-                "ORDER BY last_active DESC, rowid DESC LIMIT ?)",
-                (client_id, auth, client_id, auth, max_per_client),
-            )
-            total = db._write_conn.execute(
-                "SELECT COUNT(*) FROM push_subscriptions"
-            ).fetchone()[0]
-            if total > max_total:
-                cutoff = last_active - retention_days * 86400
-                db._write_conn.execute(
-                    "DELETE FROM push_subscriptions WHERE endpoint IN ("
-                    "SELECT endpoint FROM push_subscriptions WHERE last_active < ? "
-                    "ORDER BY last_active ASC, rowid ASC LIMIT ?)",
-                    (cutoff, total - max_total),
-                )
-                total = db._write_conn.execute(
-                    "SELECT COUNT(*) FROM push_subscriptions"
-                ).fetchone()[0]
-                if total > max_total and not exists:
-                    raise _PushTableFull
+        with db._write_lock:
+            _sync_source_tracking()
+            with db._write_transaction():
+                exists, reclaimed, stored_created = _claim_endpoint(
+                    db._write_conn, endpoint, client_id, p256dh, auth)
+                if (source_key and not exists and max_per_source is not None
+                        and _source_count(source_key) >= max_per_source):
+                    raise _PushSourceFull
+                created = stored_created if stored_created is not None else created_at
+                _insert_push_row(db._write_conn, endpoint, p256dh, auth, client_id,
+                                 prefs, created, created_at, last_active)
+                trimmed = _trim_client_rows(
+                    db._write_conn, client_id, auth, max_per_client)
+                total = _count_push_rows(db._write_conn)
+                if total > max_total:
+                    cutoff = last_active - retention_days * 86400
+                    evicted = _evict_stale_rows(db._write_conn, cutoff, total - max_total)
+                    total = _count_push_rows(db._write_conn)
+                    if total > max_total and not exists:
+                        raise _PushTableFull
+            # Committed: move attribution with the rows this transaction
+            # actually deleted/admitted. A rollback above skips both loops.
+            for removed in (*trimmed, *evicted):
+                _forget_source(removed)
+            if source_key and not exists and endpoint not in trimmed and endpoint not in evicted:
+                _track_source(endpoint, source_key)
     except _PushOwnershipConflict:
         # No log line: the endpoint URL is a bearer capability and this branch
         # is reachable by any unauthenticated caller (the route answers 409).
         return PUSH_SUBSCRIBE_CONFLICT
+    except _PushSourceFull:
+        log.warning("Push subscription source limit reached (%d) - rejecting new endpoint",
+                    max_per_source)
+        return PUSH_SUBSCRIBE_SOURCE_FULL
     except _PushTableFull:
         log.warning("Push subscription table is full (%d >= %d) - rejecting new subscriber",
                     total, max_total)

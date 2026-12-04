@@ -67,9 +67,14 @@ export function providerName(name, url, extraClasses = '', logoSrc = '', title =
     registerTextTip(id, title);
     tipAttr = ` data-tip-id="${id}"`;
   }
+  // The text owns its own box. `.provider-link` is an inline-flex row, so a
+  // bare text node becomes an anonymous flex item that its `text-overflow:
+  // ellipsis` cannot paint; the box shrank and cut the provider mid-word. The
+  // span is the one truncation owner for every caller (card and modal title).
+  const nameHTML = `<span class="provider-name-text">${text}</span>`;
   const inner = url
-    ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="${cls}"${tipAttr}>${img}${text}</a>`
-    : `${img}<span class="${extraClasses}"${tipAttr}>${text}</span>`;
+    ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="${cls}"${tipAttr}>${img}${nameHTML}</a>`
+    : `${img}<span class="${extraClasses}"${tipAttr}>${nameHTML}</span>`;
   return inner;
 }
 
@@ -236,7 +241,13 @@ function _scoreGroupHTML(items, tipLines, tipId, headerLine, ariaText = '') {
   // compact summary stops a screen reader reading the raw child spans and
   // arrow glyphs, without adding a tab stop per card.
   const aria = ariaText || plainText(tipLines.join(' ') + ' ' + (headerLine || ''));
-  return `<span class="score-group" role="img" aria-label="${esc(aria)}" data-tip-id="${tipId}">${items.join(_SEP)}</span>`;
+  // One atomic flex item per score: its label, value, trend and trailing rule
+  // cannot split across rows. Without the wrapper the group's flex-wrap broke
+  // between a label and its value, leaving an unlabelled "100pts" on the next
+  // line at 320 px / 200 % text.
+  const groupItems = items.map((item, i) =>
+    `<span class="score-item">${item}${i < items.length - 1 ? _SEP : ''}</span>`);
+  return `<span class="score-group" role="img" aria-label="${esc(aria)}" data-tip-id="${tipId}">${groupItems.join('')}</span>`;
 }
 
 function _trendSinceLine(data) {
@@ -433,10 +444,10 @@ export function reliableIndicator(reliable, compact, lt, tipKey = 'itlReliable')
 // ── Check status line (single chip with inline last-OK) ─────────────────
 
 const _CHK_SYM = {
-  ok:       { ch: '●', cls: 'text-tier-success' },
-  degraded: { ch: '▲', cls: 'text-tier-warn' },
-  failed:   { ch: '✗', cls: 'text-tier-danger' },
-  unknown:  { ch: '●', cls: 'text-text-faint' },
+  ok:       { ch: '●', cls: 'text-tier-success', word: 'OK' },
+  degraded: { ch: '▲', cls: 'text-tier-warn', word: 'Degraded' },
+  failed:   { ch: '✗', cls: 'text-tier-danger', word: 'Failed' },
+  unknown:  { ch: '●', cls: 'text-text-faint', word: 'Not tested' },
 };
 
 function _healthSym(success) {
@@ -452,13 +463,14 @@ function _benchSym(lt) {
   return _CHK_SYM.ok;
 }
 
-function _checkSlot(sym, label, age, interval, lastOkEpoch, trailingSep = false) {
+function _checkSlot(sym, { full, short }, age, interval, lastOkEpoch, trailingSep = false) {
   const hasData = age != null && interval > 0;
   const timeText = hasData ? fmtSeconds(age) : '-';
   const timeCls = hasData ? freshnessTextCls(age, interval) : 'text-text-faint';
   const failed = sym === _CHK_SYM.failed;
   let html = `<span class="${sym.cls} text-xs leading-none">${sym.ch}</span>`;
-  html += `<span class="text-text-muted text-xs">${label}</span>`;
+  html += `<span class="chk-label-full text-text-muted text-xs">${full}</span>`;
+  html += `<span class="chk-label-short text-text-muted text-xs">${short}</span>`;
   html += `<span class="${timeCls} text-xs font-medium">${timeText}</span>`;
   if (failed && lastOkEpoch != null) {
     const okAge = Date.now() / 1000 - lastOkEpoch;
@@ -467,11 +479,17 @@ function _checkSlot(sym, label, age, interval, lastOkEpoch, trailingSep = false)
     html += `<span class="text-text-muted text-xs">OK</span>`;
     html += `<span class="${okCls} text-xs font-medium">${fmtSeconds(okAge)}</span></span>`;
   }
+  // The compact CSS hides the full label and shows the abbreviation, so the
+  // visible text alone read "HC 12h 38m" to assistive tech. One owner names
+  // the slot from the same full/short pair: the full word, the age as spoken
+  // text, and the state word (success and the never-tested dot share ●).
+  const spokenAge = hasData ? `${timeText} ago` : 'time unknown';
+  const aria = esc(`${full} ${spokenAge}, ${sym.word}`);
   // The separator belongs to the slot before it, so a wrapped line never
   // starts with a stray rule: the whole slot, rule included, moves as one
   // flex item.
   if (trailingSep) html += '<span class="score-sep"></span>';
-  return `<span class="chk-slot">${html}</span>`;
+  return `<span class="chk-slot" role="img" aria-label="${aria}">${html}</span>`;
 }
 
 export function modalCheckLineHTML(data) {
@@ -490,9 +508,9 @@ export function modalCheckLineHTML(data) {
 
   let slots = '';
   if (state.healthEnabled) {
-    slots += _checkSlot(hSym, '<span class="chk-label-full">Health</span><span class="chk-label-short">HC</span>', hAge, hInterval, data.health_success_epoch, true);
+    slots += _checkSlot(hSym, { full: 'Health', short: 'HC' }, hAge, hInterval, data.health_success_epoch, true);
   }
-  slots += _checkSlot(bSym, '<span class="chk-label-full">Bench</span><span class="chk-label-short">BM</span>', bAge, bInterval, data.last_success_epoch, auditShown);
+  slots += _checkSlot(bSym, { full: 'Bench', short: 'BM' }, bAge, bInterval, data.last_success_epoch, auditShown);
   if (auditShown) {
     const aInterval = state.auditInterval;
     const aAge = data.last_audit_epoch != null ? (now - data.last_audit_epoch) : null;
@@ -500,7 +518,7 @@ export function modalCheckLineHTML(data) {
     const aTotal = ar?.total;
     const aPassRate = ar?.pass_rate;
     const aSym = !ar ? _CHK_SYM.unknown : aPassRate == null ? _CHK_SYM.unknown : aTotal === 0 ? _CHK_SYM.degraded : aPassRate >= 1 ? _CHK_SYM.ok : aPassRate > 0 ? _CHK_SYM.degraded : _CHK_SYM.failed;
-    slots += _checkSlot(aSym, '<span class="chk-label-full">Audit</span><span class="chk-label-short">AU</span>', aAge, aInterval, null);
+    slots += _checkSlot(aSym, { full: 'Audit', short: 'AU' }, aAge, aInterval, null);
   }
 
   return `<span class="badge-chip test-line">${slots}</span>`;

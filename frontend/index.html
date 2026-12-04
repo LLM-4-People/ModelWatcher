@@ -64,17 +64,22 @@
   }
   footer.float-bar { padding-bottom: var(--safe-bottom); }
   #modal {
-    padding-top: max(0.25rem, var(--safe-top));
-    padding-right: max(0.25rem, var(--safe-right));
-    padding-bottom: max(0.25rem, var(--safe-bottom));
-    padding-left: max(0.25rem, var(--safe-left));
+    /* One owner for the dialog's safe-area floor. The panel's height cap reads
+       the same two values, so a top/bottom cutout can never be measured as
+       usable height by `90vh` while the flex centring splits the excess above
+       and below it. */
+    --modal-pad-top: max(0.25rem, var(--safe-top));
+    --modal-pad-right: max(0.25rem, var(--safe-right));
+    --modal-pad-bottom: max(0.25rem, var(--safe-bottom));
+    --modal-pad-left: max(0.25rem, var(--safe-left));
+    padding: var(--modal-pad-top) var(--modal-pad-right) var(--modal-pad-bottom) var(--modal-pad-left);
   }
   @media (min-width: 640px) {
     #modal {
-      padding-top: max(1rem, var(--safe-top));
-      padding-right: max(1rem, var(--safe-right));
-      padding-bottom: max(1rem, var(--safe-bottom));
-      padding-left: max(1rem, var(--safe-left));
+      --modal-pad-top: max(1rem, var(--safe-top));
+      --modal-pad-right: max(1rem, var(--safe-right));
+      --modal-pad-bottom: max(1rem, var(--safe-bottom));
+      --modal-pad-left: max(1rem, var(--safe-left));
     }
   }
   /* The scrolling field is the third inset surface: the header moves inboard,
@@ -148,6 +153,9 @@
        inside #scores-*, and `row-gap` keeps a wrapped line readable. The 420 px
        query still owns the roomier spacing and the provider separator. */
     .score-group { display: inline-flex; flex-wrap: wrap; justify-content: center; align-items: center; column-gap: 3px; row-gap: 2px; max-width: 100%; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--color-border-default); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  /* The group wraps between scores, never inside one. The separator belongs to
+     the score before it, so a wrapped row can never start with a bare rule. */
+  .score-item { display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; }
   @media (min-width: 420px) { .score-group { gap: 3px; padding: 3px 8px; } }
   .provider-score-sep { display: none; width: 1px; height: 14px; background: var(--color-border-default); flex-shrink: 0; }
   @media (min-width: 420px) { .provider-score-sep { display: inline-block; } }
@@ -227,9 +235,13 @@
    #schedule-info:not(:empty) + .header-meta-sep { display: inline; }
    .header-clock { flex: 0 0 auto; }
    .footer-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
-   /* Range rows wrap instead of clipping: the modal cannot scroll horizontally,
-      so a clipped pill could be focused while invisible (WCAG 2.4.7). */
-   .modal-range-row { flex-wrap: wrap; row-gap: 4px; }
+   /* Every pill row wraps instead of clipping: the modal cannot scroll
+      horizontally, so a clipped pill could be focused while invisible
+      (WCAG 2.4.7). The four chart/history rows share this one owner. */
+   .modal-pill-row { flex-wrap: wrap; row-gap: 4px; }
+   /* A pill is atomic: its label never hyphenates or shrinks into a neighbour;
+      the row wraps before that. */
+   .modal-pill-row > .chart-view-pill { flex-shrink: 0; white-space: nowrap; }
    /* Five-step severity cue: one filled bar per tier, inherited from the value
       color, so the scale survives grayscale and protanopia. The count is the
       signal; the hue is redundant. */
@@ -487,6 +499,14 @@
     text-decoration: none; color: inherit; touch-action: manipulation; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     display: inline-flex; align-items: center; padding-top: 6px; padding-bottom: 6px;
   }
+  /* The provider text is a flex item, not an anonymous text node: only an
+     element of its own can carry the ellipsis. Without this the link clipped
+     mid-word at the modal header's compact width. */
+  .provider-name-text {
+    display: inline-block; max-width: 100%; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    vertical-align: middle;
+  }
   .provider-logo {
     display: inline-block;
     width: 18px; height: 18px;
@@ -645,13 +665,17 @@
    owns it as row padding because the right cluster may wrap onto a second line;
    the compact block owns it as title padding because only the title shares the
    close's first row. */
-#modal-panel { position: relative; /* CSS owner for rounded.dialog; markup uses rounded-2xl. */ border-radius: 16px; --modal-close-reserve: calc(2.75rem + 0.75rem); }
+#modal-panel { position: relative; /* CSS owner for rounded.dialog; markup uses rounded-2xl. */ border-radius: 16px; --modal-close-reserve: calc(2.75rem + 0.75rem); max-height: min(90vh, calc(100dvh - var(--modal-pad-top) - var(--modal-pad-bottom))); }
 .modal-header-row { flex-shrink: 0; margin-bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.5rem 0 0.5rem 1rem; box-shadow: inset 0 -1px 0 var(--color-surface-500); }
 @media (min-width: 640px) { .modal-header-row { padding: 0.75rem var(--modal-close-reserve) 0.75rem 1.5rem; gap: 0.75rem; } #modal-decor.degraded-glow::before, #modal-decor.error-glow::before, #modal-decor.online-glow::before { border-radius: 12px; } #modal-decor.testing-pulse::after { border-radius: 16px; } }
 /* The title keeps a readable floor instead of collapsing to 0 under the
    right-hand cluster; below that floor the row wraps and the right cluster
    moves to its own line. */
 .modal-header-title { min-width: 10rem; max-width: 100%; box-sizing: border-box; flex: 1 1 0; overflow: hidden; }
+/* Desktop widens the floor so the provider and name are readable before the
+   right cluster wraps. `min(18rem, 100%)` is required: a bare 18rem floor is
+   wider than a 640/root32 header's content box and overlaps the close reserve. */
+@media (min-width: 640px) { .modal-header-title { min-width: min(18rem, 100%); } }
 /* The display name truncates like the model id line beneath it. The heading is
    flex:1 1 0 with min-width:0 and #modal-panel clips overflow, so an over-long
    name used to be cut mid-glyph under the badges, with no ellipsis. */
@@ -676,6 +700,15 @@
        16/24/32 px roots. The right cluster moves to its own full-width row,
        where no close clearance is needed. */
     .modal-header-title { flex: 1 1 100%; min-width: 0; padding-right: var(--modal-close-reserve); box-sizing: border-box; overflow: hidden; }
+    /* The identity row stacks the model name on its own line instead of
+       squeezing it beside the provider text. The provider keeps its natural
+       width but may shrink (with an ellipsis) when a long name would otherwise
+       run under the close button; the name gets the full title content box
+       (minus the close reserve). */
+    #modal-title > span:first-child { flex-wrap: wrap; row-gap: 0; }
+    #modal-title .provider-link,
+    #modal-title .provider-name-text { flex: 0 1 auto; }
+    #modal-title .modal-title-name { flex: 1 1 100%; }
     .modal-header-right { flex: 1 1 100%; flex-wrap: wrap; margin-left: 0; flex-shrink: 1; align-items: flex-start; gap: 0.5rem; margin-top: 0; }
     .modal-header-badges { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
     .modal-header-badges .badge-chip { margin-top: 0; }
@@ -719,8 +752,10 @@
   @media (max-width: 639px) {
     /* Full-width bottom sheet: the 16 px design inset is the minimum, the
        landscape cutout is the floor. The background keeps painting under the
-       cutout because only the content box is padded. */
-    .date-range-popover { width: 100%; border-radius: 16px 16px 0 0; padding: 16px; padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right)); padding-bottom: calc(16px + var(--safe-bottom)); animation: cal-in-mobile .2s ease-out; }
+       cutout because only the content box is padded; that includes the top
+       edge, where the sheet's fixed cap leaves only 8 px of viewport above it
+       and a 44 px cutout would otherwise cover the month header. */
+    .date-range-popover { width: 100%; border-radius: 16px 16px 0 0; padding: 16px; padding-top: max(16px, var(--safe-top)); padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right)); padding-bottom: calc(16px + var(--safe-bottom)); animation: cal-in-mobile .2s ease-out; }
   }
   /* Declared after both base animation rules so equal specificity resolves in
      favour of the reduce override. The early reduced-motion block cannot win
@@ -1531,7 +1566,7 @@
 
 <div id="modal" class="fixed inset-0 bg-overlay-bg z-50 hidden items-center justify-center p-1 sm:p-4" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div id="modal-decor" class="max-w-4xl w-full relative rounded-2xl">
-    <div id="modal-panel" class="bg-raised rounded-2xl flex flex-col overflow-hidden max-h-[90vh]">
+    <div id="modal-panel" class="bg-raised rounded-2xl flex flex-col overflow-hidden">
       <div class="modal-header-row">
         <div class="modal-header-title">
           <h2 id="modal-title" class="text-lg font-semibold tracking-tight text-text-primary" aria-live="polite"></h2>

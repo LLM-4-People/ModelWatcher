@@ -8,9 +8,10 @@ import asyncio
 import logging
 import sys
 import threading
+import time
 import traceback
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,25 +44,116 @@ for _fw_name, _fw_level in [("uvicorn", logging.WARNING), ("uvicorn.error", logg
     logging.getLogger(_fw_name).setLevel(_fw_level)
 
 
+# ── Shared log flood guard ───────────────────────────────────────────────────
+#
+# One guard at the logging choke point, keyed on the message TEMPLATE
+# (``record.msg`` with formatting args excluded) and level. A public probe such
+# as /health, or an unauthenticated WS peer, can emit one template tens of
+# thousands of times per second while its rendered args differ per event (host,
+# length, counter); keying on the formatted text would defeat the guard. The
+# first occurrence in each window is always kept, the next ``LOG_FLOOD_BURST``
+# occurrences are kept, and the rest are counted. When the window rolls, the
+# next emitted record of that template carries one
+# ``(suppressed N similar in the previous Xs)`` suffix. ERROR and CRITICAL are
+# never suppressed: the failure that explains an outage must never be lost.
+# The key table is a bounded LRU, so a stream of distinct templates costs at
+# most ``LOG_FLOOD_MAX_KEYS`` entries.
+#
+# These are fixed safety invariants, not per-deployment settings. The guard is
+# what keeps the log path bounded while a public endpoint is abused; the values
+# preserve ordinary one-off warnings while turning a burst of thousands of
+# lines into a handful. Making them app.yaml keys would add mandatory config
+# and repeat the v1.2.x rollback hazard, and an operator cannot calibrate them
+# from the deployment.
+LOG_FLOOD_WINDOW_SECONDS = 5.0
+LOG_FLOOD_BURST = 3
+LOG_FLOOD_MAX_KEYS = 1024
+
+
+class _FloodGuard(logging.Filter):
+    """Collapse repeated non-error records; see the constants above.
+
+    ``clock`` is injectable so tests can drive window rolls without sleeping.
+    One lock protects the table because logging can run from worker threads.
+    ``reset()`` clears it for test isolation.
+    """
+
+    def __init__(self, clock=time.monotonic):
+        super().__init__()
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, int, str], list] = OrderedDict()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if record.levelno >= logging.ERROR:
+                return True
+            key = (record.name, record.levelno, str(record.msg))
+            now = self._clock()
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is None or now - entry[0] >= LOG_FLOOD_WINDOW_SECONDS:
+                    suppressed = entry[2] if entry is not None else 0
+                    if entry is None and len(self._entries) >= LOG_FLOOD_MAX_KEYS:
+                        self._entries.popitem(last=False)
+                    self._entries[key] = [now, 1, 0]
+                    self._entries.move_to_end(key)
+                    if suppressed:
+                        self._append_summary(record, suppressed)
+                    return True
+                self._entries.move_to_end(key)
+                entry[1] += 1
+                if entry[1] <= LOG_FLOOD_BURST:
+                    return True
+                entry[2] += 1
+                return False
+        except Exception:
+            # A logging filter must never break the caller or hide the record.
+            return True
+
+    @staticmethod
+    def _append_summary(record: logging.LogRecord, suppressed: int) -> None:
+        """Attach the one summary suffix without touching the caller's args.
+
+        Appending to the template (instead of rendering the record) leaves
+        ``record.args`` intact, so handlers still format the original values;
+        the extra suffix carries no placeholders. The mutation is confined to
+        this record, which is already being emitted by the guard.
+        """
+        suffix = (f" (suppressed {suppressed} similar in the previous "
+                  f"{LOG_FLOOD_WINDOW_SECONDS:g}s)")
+        try:
+            record.msg = f"{record.msg}{suffix}"
+        except Exception:
+            # Never emit an unformattable record; the summary is best-effort.
+            record.msg = "<log message omitted: flood summary failed>"
+
+
 class _ScrubExceptionUrls(logging.Filter):
-    """Render every exception's traceback through the shared URL rule.
+    """Render every exception's traceback through the shared log scrubbers.
 
     ``log_error(msg, exc)`` keeps ``exc_info`` for structured diagnostics, but
     a formatter renders ``str(exc)`` from it - and a transport or subprocess
     error can embed the request URL whose path/query/userinfo is a bearer
-    capability. Computing ``exc_text`` here, before any handler formats it,
-    means every formatter uses the scrubbed traceback while the original
-    exception object stays available to callers. One line is scrubbed at a
-    time so the traceback keeps its shape. This filter is the logging-layer
-    choke point; individual log sites still apply the rule when they put
-    external text in the message itself.
+    capability, or a provider key/token in its message. Computing ``exc_text``
+    here, before any handler formats it, means every formatter uses the
+    scrubbed traceback while the original exception object stays available to
+    callers. ``scrub_pii`` runs first (it redacts key/token shapes), then
+    ``scrub_urls`` replaces each URL with its origin and bounds the line. One
+    line is scrubbed at a time so the traceback keeps its shape. This filter is
+    the logging-layer choke point; individual log sites still apply the rules
+    when they put external text in the message itself.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.exc_info and not record.exc_text:
             try:
                 # security imports state, so this dependency stays lazy.
-                from backend.security import MAX_ERROR_TRACE_LEN, scrub_urls
+                from backend.security import MAX_ERROR_TRACE_LEN, scrub_pii, scrub_urls
                 raw = "".join(traceback.format_exception(*record.exc_info))
                 # Split on the record boundary only. str.splitlines() also
                 # breaks on U+2028/U+2029, vertical tab, form feed, NEL, and
@@ -75,18 +167,40 @@ class _ScrubExceptionUrls(logging.Filter):
                     # keep their exact shipped shape.
                     lines.pop()
                 record.exc_text = "\n".join(
-                    scrub_urls(line, MAX_ERROR_TRACE_LEN)
+                    scrub_urls(scrub_pii(line), MAX_ERROR_TRACE_LEN)
                     for line in lines
                 )
             except Exception:
                 # A logging filter must never break the caller, and an
                 # unscrubbed traceback would defeat the rule: replace the
                 # rendering with a fixed line instead of leaking it.
-                record.exc_text = "Traceback omitted: URL scrubbing failed"
+                record.exc_text = "Traceback omitted: log scrubbing failed"
         return True
 
 
+# Keep the scrubber first, exactly where it was: every record (including the
+# ERROR/CRITICAL records the flood guard never drops) is scrubbed before the
+# guard can append a summary or suppress a repeat.
 log.addFilter(_ScrubExceptionUrls())
+_flood_guard = _FloodGuard()
+log.addFilter(_flood_guard)
+
+
+def entry_has_retained_rows(entry: Mapping) -> bool:
+    """Whether a cache entry is backed by any raw or cold history.
+
+    The startup loaders are the one evidence owner: a model with any raw or
+    cold row has a first start, a non-empty recent window, or a last result.
+    An empty recent window alone does not mean the model was fully purged: a
+    cold-only model can have no RAM rows while its durable trend map still
+    describes retained history. Retention/reload analysis uses this same
+    predicate so an empty RAM window cannot clear a valid cold-only map.
+    """
+    return (
+        entry.get("first_ts_epoch") is not None
+        or bool(entry.get("recent_history"))
+        or entry.get("last_test") is not None
+    )
 
 
 def log_error(msg: str, exc: BaseException | Literal[False] | None = None):
@@ -98,8 +212,9 @@ def log_error(msg: str, exc: BaseException | Literal[False] | None = None):
     ``except`` block; this is the explicit suppress-the-traceback form.
 
     ``msg`` can embed provider or subprocess text (``... for {e}``), so it goes
-    through the shared URL rule before formatting; the exception traceback is
-    scrubbed once by ``_ScrubExceptionUrls``. Ordinary text is untouched.
+    through the shared PII and URL rules before formatting; the exception
+    traceback is scrubbed once by ``_ScrubExceptionUrls``. Ordinary text is
+    untouched.
     """
     if exc is False:
         exc = None
@@ -108,11 +223,11 @@ def log_error(msg: str, exc: BaseException | Literal[False] | None = None):
     if isinstance(msg, str):
         try:
             # security imports state, so this dependency stays lazy.
-            from backend.security import MAX_ERROR_TRACE_LEN, scrub_urls
-            msg = scrub_urls(msg, MAX_ERROR_TRACE_LEN)
+            from backend.security import MAX_ERROR_TRACE_LEN, scrub_pii, scrub_urls
+            msg = scrub_urls(scrub_pii(msg), MAX_ERROR_TRACE_LEN)
         except Exception:
             # Never emit the raw message when the scrubber is unavailable.
-            msg = "<log message omitted: URL scrubbing failed>"
+            msg = "<log message omitted: log scrubbing failed>"
     if exc is not None:
         log.error("%s", msg, exc_info=exc)
     else:

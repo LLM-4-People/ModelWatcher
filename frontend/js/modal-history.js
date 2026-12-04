@@ -536,6 +536,11 @@ export function _setHistoryTab(tab) {
   // The empty note describes the active tab's request. A cached tab renders its
   // rows without a new request, so it must not inherit the other tab's failure.
   setHistFetchStatus('idle');
+  // The active tab owns the caption, columns and rows immediately; the request
+  // only fills or replaces them. Without this paint the previous tab's table
+  // stayed on screen for the whole pending window and forever on a failure, so
+  // the active pill and the visible data described different tabs.
+  _renderSortedData(false);
 }
 export function getBenchmarkHistory() { return _benchmarkHistory; }
 export function getHealthTableRows() { return _healthTableRows; }
@@ -677,6 +682,10 @@ let _openGen = 0;
 export function _fetchInitialHistory(modelId) {
   const seq = ++_histSeq;
   const gen = _openGen;
+  // A first page supersedes every cursor walk: the in-flight page's guard
+  // rejects it, so the new request must own the lock. Without this a sort
+  // change during Load more left the button disabled forever.
+  _loadingMore = false;
   _loadMoreFailed = false;
   const isHealth = _historyTab === 'health';
   const tab = isHealth ? 'health' : 'benchmark';
@@ -738,8 +747,12 @@ function _histFetchFailed(modelId, gen, seq) {
 // `_loadMoreHistory` with the same cached cursor; it never replaces the pages
 // the reader already has with a fresh first page.
 function _loadMoreDidFail(modelId, gen, seq) {
-  _loadingMore = false;
+  // A superseded page has no authority over the current page's lock: clearing
+  // it here let the next click issue a second request for the same cursor while
+  // the current page was still in flight, and both responses appended the same
+  // rows. Generation transitions reset the lock themselves.
   if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
+  _loadingMore = false;
   _loadMoreFailed = true;
   _renderSortedData(true);
 }
@@ -778,15 +791,17 @@ export function _loadMoreHistory() {
   // The page must stay inside the selected range: without since/until the
   // server answers from all history and has_more describes that wider set.
   fetchHistory(modelId, before, HISTORY_PAGE_SIZE, testType, since, until, null, beforeId).then(data => {
-    if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) { _loadingMore = false; return; }
+    // A superseded page must not touch the current page's lock, rows, or
+    // has-more fact; the generation that owns the table resets the lock itself.
+    if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
     if (!data) { _loadMoreDidFail(modelId, gen, seq); return; }
     const newRows = data.history || [];
     if (isHealth) {
       _hasMoreHealth = data.has_more || false;
-      _healthTableRows = (_healthTableRows || []).concat(newRows);
+      _healthTableRows = _appendHistoryRows(_healthTableRows || [], newRows);
     } else {
       _hasMoreBenchmark = data.has_more || false;
-      _benchmarkHistory = _benchmarkHistory.concat(newRows);
+      _benchmarkHistory = _appendHistoryRows(_benchmarkHistory, newRows);
     }
     _loadingMore = false;
     _loadMoreFailed = false;
@@ -804,6 +819,18 @@ function _sameHistoryRow(a, b) {
   if (a.ts_epoch !== b.ts_epoch) return false;
   if (a.row_id != null && b.row_id != null) return String(a.row_id) === String(b.row_id);
   return a.tps === b.tps;
+}
+
+// Append a next page without repeating a row the table already holds. The
+// cursor is a row identity, so an overlapping or retried page can legitimately
+// repeat a boundary row; the table must not show it twice. Defense in depth: the
+// load-more lock above already prevents a superseded request from issuing the
+// same cursor twice.
+function _appendHistoryRows(rows, incoming) {
+  for (const row of incoming) {
+    if (!rows.some(existing => _sameHistoryRow(existing, row))) rows.push(row);
+  }
+  return rows;
 }
 
 // Keep the newest `cap` rows regardless of the active sort.

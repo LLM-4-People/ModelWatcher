@@ -142,6 +142,11 @@ def restore_shared_state():
     from backend import models as models_mod
     from backend import state as st
 
+    # The template-keyed log flood guard is another process-global cache. Its
+    # window is seconds long, so a burst in one test would otherwise suppress
+    # the first occurrence another test asserts on.
+    st._flood_guard.reset()
+
     db = sys.modules.get("backend.db")
     routes = sys.modules.get("backend.routes")
     scheduler = sys.modules.get("backend.scheduler")

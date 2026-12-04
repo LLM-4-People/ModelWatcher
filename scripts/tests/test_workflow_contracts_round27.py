@@ -37,7 +37,10 @@ from _frontend_harness import require_node
 from _workflow_invocations import (
     REQUIRED_CI_COMMANDS,
     REQUIRED_CI_PYTEST_COMMAND,
+    REQUIRED_CI_PYTEST_CONF_CUT,
+    REQUIRED_CI_PYTEST_CONFIG,
     REQUIRED_CI_PYTEST_FLAGS,
+    REQUIRED_CI_PYTEST_OPTION_PAIRS,
     REQUIRED_CI_PYTEST_TARGET,
     REQUIRED_LOCK_COMMANDS,
     env_errors,
@@ -51,7 +54,7 @@ from _workflow_invocations import (
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
-RUFF_COMMAND = "python -m ruff check backend scripts"
+RUFF_COMMAND = REQUIRED_CI_COMMANDS[0]
 
 
 def _pristine() -> dict:
@@ -518,9 +521,10 @@ def test_the_pristine_ci_workflow_satisfies_the_required_gate_contract():
 
 _SUITE_GATE_FOLDED = (
     "run: >-\n"
-    "  python -m pytest\n"
+    "  python -m pytest scripts/tests/\n"
     "\n"
-    "  scripts/tests/ -v --timeout=60 --strict-config --strict-markers -ra\n"
+    "  -c pyproject.toml --confcutdir scripts/tests -v --timeout=60 "
+    "--strict-config --strict-markers -ra\n"
 )
 
 
@@ -646,7 +650,7 @@ def test_folded_and_literal_exact_gate_commands_are_still_accepted():
         "jobs:\n"
         "  python:\n"
         "    steps:\n"
-        "      - run: python -m ruff check backend scripts\n"
+        f"      - run: {RUFF_COMMAND}\n"
         "      - run: python -m compileall -q backend\n"
         "      - env:\n"
         '          MW_REQUIRE_NODE: "1"\n'
@@ -671,7 +675,13 @@ def test_required_ci_step_is_an_exact_lookup():
 
 
 def test_the_approved_pytest_target_is_the_whole_suite_directory():
-    """The target and flags are independent owners, not one narrowable literal."""
+    """The target, flags, and config owner are independent pinned owners."""
+    assert REQUIRED_CI_PYTEST_CONFIG == "pyproject.toml"
+    assert REQUIRED_CI_PYTEST_CONF_CUT == "scripts/tests"
+    assert REQUIRED_CI_PYTEST_OPTION_PAIRS == (
+        ("-c", "pyproject.toml"),
+        ("--confcutdir", "scripts/tests"),
+    )
     assert REQUIRED_CI_PYTEST_TARGET == "scripts/tests/"
     target = ROOT / REQUIRED_CI_PYTEST_TARGET
     assert target.is_dir(), REQUIRED_CI_PYTEST_TARGET
@@ -688,10 +698,14 @@ def test_the_approved_pytest_target_is_the_whole_suite_directory():
 
 
 def test_a_command_that_mirrors_the_flags_but_narrows_the_run_is_rejected():
-    """A target swap or an execution-only flag cannot pass as the approved run."""
+    """A target swap, a config-owner swap, or an execution-only flag is refused."""
     base = REQUIRED_CI_PYTEST_COMMAND
     for command in (
         base.replace(REQUIRED_CI_PYTEST_TARGET, "scripts/tests/test_structure.py"),
+        base.replace(" -c pyproject.toml", ""),
+        base.replace(" --confcutdir scripts/tests", ""),
+        base.replace(" -c pyproject.toml", " -c other.ini"),
+        base.replace(" --confcutdir scripts/tests", " --confcutdir ."),
         f"{base} -x",
         f"{base} --maxfail=1",
         f"{base} --collect-only",
@@ -716,6 +730,11 @@ def test_attached_narrowing_spellings_are_rejected():
         ("python -m pytest scripts/tests/ --pyargs scripts.tests", "--pyargs"),
         ("python -m pytest scripts/tests/ -cother.ini", "-c"),
         ("python -m pytest scripts/tests/ --config-file=other.ini", "--config-file"),
+        ("python -m pytest scripts/tests/ --confcutdir .", "--confcutdir"),
+        (
+            "python -m pytest scripts/tests/ --confcutdir=scripts/tests",
+            "--confcutdir",
+        ),
         ("python -m pytest scripts/tests/ -oaddopts=-knot_structure", "-o"),
         (
             "python -m pytest scripts/tests/ --override-ini=addopts=-k not",

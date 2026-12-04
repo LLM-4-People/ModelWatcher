@@ -75,8 +75,10 @@ jobs:
           TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
         run: python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"
 
+      # Name the one config owner explicitly: a ruff.toml/.ruff.toml in the
+      # tree would otherwise replace the reviewed rule set for every target.
       - name: Lint (ruff)
-        run: python -m ruff check backend scripts
+        run: python -m ruff check --config pyproject.toml backend scripts
 
       - name: Byte-compile backend
         run: python -m compileall -q backend
@@ -96,7 +98,11 @@ jobs:
           TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
         # -ra keeps every skip (including the optional integration contract)
         # visible in the log instead of only in the final count.
-        run: python -m pytest scripts/tests/ -v --timeout=60 --strict-config --strict-markers -ra
+        # `-c pyproject.toml` pins the one config owner (pytest.ini/.pytest.ini/
+        # pytest.toml would otherwise replace it) and `--confcutdir
+        # scripts/tests` stops an ancestor or root conftest.py from reshaping
+        # collection; the suite's own conftest.py still loads.
+        run: python -m pytest scripts/tests/ -c pyproject.toml --confcutdir scripts/tests -v --timeout=60 --strict-config --strict-markers -ra
 
   lock:
     name: Dependency lock is current

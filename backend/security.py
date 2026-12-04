@@ -268,9 +268,18 @@ def scrub_urls(text: object, limit: int = MAX_SINGLE_LINE_LEN) -> str:
 
 # Defense-in-depth PII scrubbing for stack traces and httpx/Python exception
 # messages. NOT used for provider error.message (template messages replace those).
+#
+# The value class is RFC 6750's ``b64token`` alphabet - ALPHA / DIGIT /
+# "-" / "." / "_" / "~" / "+" / "/" then trailing "=" padding - so a dotted
+# JWT or Google OAuth ``ya29.`` token is consumed whole instead of losing only
+# its first segment. ``*`` stays in the class so an already-scrubbed value is
+# matched as a unit (scrubbing is idempotent) rather than re-redacted from a
+# shorter prefix. The leading lookbehind keeps short prefixes such as ``sk-``,
+# ``ak-`` and ``AIza`` from matching inside ordinary words ("task-force").
 _PII_RE = re.compile(
-    r'(sk-ant-|sk-proj-|sk-svcacct-|sk-None-|sk-|wfr_|gsk_|ak-|Bearer\s+)'
-    r'([\w\-*]{4,})'                          # g1+g2: key prefix + value
+    r'(?<![A-Za-z0-9_-])'
+    r'(sk-ant-|sk-proj-|sk-svcacct-|sk-None-|sk-|wfr_|gsk_|ak-|AIza|xai-|hf_|pplx-|Bearer\s+)'
+    r'([A-Za-z0-9\-._~+/*]{4,}=*)'            # g1+g2: key prefix + value
     r'|'
     r'(org-[A-Za-z0-9]{20,})'                 # g3: OpenAI org IDs
     r'|'
@@ -284,7 +293,13 @@ _PII_RE = re.compile(
 
 
 def scrub_pii(text: str) -> str:
-    """Redact PII from text: API keys, org/project IDs, auth tokens, and UUIDs in URLs."""
+    """Redact PII from text: API keys, org/project IDs, bearer tokens, and UUIDs in URLs.
+
+    Recognised key prefixes are the shipped providers (OpenAI, Anthropic,
+    Google ``AIza``, xAI ``xai-``, Hugging Face, Perplexity, and the existing
+    generic set) plus any RFC 6750 bearer token value; a key shape without one
+    of those prefixes is not recognised and remains a documented residual.
+    """
     def _replace(m):
         if m.group(1):
             return m.group(1) + '****'

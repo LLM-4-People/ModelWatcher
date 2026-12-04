@@ -750,7 +750,7 @@ jobs:
   python:
     steps:
       - name: Lint (ruff)
-        run: python -m ruff check backend scripts
+        run: {REQUIRED_CI_COMMANDS[0]}
       - name: Byte-compile backend
         run: python -m compileall -q backend
       - name: Unit, contract, and invariant tests
@@ -809,7 +809,7 @@ def test_deleting_a_required_ci_step_is_rejected_by_the_contract():
         if "ruff" not in str(step.get("run", ""))
     ]
     assert required_ci_step_errors(document, REQUIRED_CI_COMMANDS) == [
-        "ci.yml:python: missing required gate step `python -m ruff check backend scripts`"
+        f"ci.yml:python: missing required gate step `{REQUIRED_CI_COMMANDS[0]}`"
     ]
 
 
@@ -820,8 +820,8 @@ def test_a_wrapped_required_step_is_still_recognized():
         "  python:\n"
         "    steps:\n"
         "      - run: |\n"
-        "          python -m ruff check backend \\\n"
-        "            scripts\n"
+        "          python -m ruff check --config pyproject.toml \\\n"
+        "            backend scripts\n"
         "      - run: python -m compileall -q backend\n"
         + _CI_PYTEST_STEP
     )
@@ -834,12 +834,12 @@ def test_a_commented_out_required_step_is_not_an_invoked_gate():
         "  python:\n"
         "    steps:\n"
         "      - run: |\n"
-        "          # python -m ruff check backend scripts\n"
+        f"          # {REQUIRED_CI_COMMANDS[0]}\n"
         "      - run: python -m compileall -q backend\n"
         + _CI_PYTEST_STEP
     )
     assert required_ci_step_errors(document, REQUIRED_CI_COMMANDS) == [
-        "ci.yml:python: missing required gate step `python -m ruff check backend scripts`"
+        f"ci.yml:python: missing required gate step `{REQUIRED_CI_COMMANDS[0]}`"
     ]
 
 
@@ -850,13 +850,13 @@ def test_a_required_command_only_quoted_inside_a_larger_step_is_not_invoked():
         "  python:\n"
         "    steps:\n"
         "      - run: |\n"
-        '          echo "python -m ruff check backend scripts"\n'
+        f'          echo "{REQUIRED_CI_COMMANDS[0]}"\n'
         "      - run: python -m compileall -q backend\n"
         + _CI_PYTEST_STEP
     )
     errors = required_ci_step_errors(document, REQUIRED_CI_COMMANDS)
     assert len(errors) == 1, errors
-    assert "python -m ruff check backend scripts" in errors[0]
+    assert REQUIRED_CI_COMMANDS[0] in errors[0]
     assert "whole step" in errors[0]
 
 

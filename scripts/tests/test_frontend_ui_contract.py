@@ -2699,6 +2699,85 @@ def _write_modal_harness(tmp_path) -> None:
     (tmp_path / "modal.mjs").write_text(src, encoding="utf-8")
 
 
+def test_provider_text_owns_its_ellipsis_and_the_title_stacks_at_compact():
+    """S5-3: an anonymous flex item cannot paint `text-overflow: ellipsis`.
+
+    ``.provider-link`` declared the ellipsis but its provider text was a bare
+    text node inside an inline-flex row, so the link clipped mid-word (``Autc``
+    at 844/root16) and squeezed the model name to 57 px at 320/root32. The text
+    is now its own span, the compact identity row wraps the name onto its own
+    line, and the desktop title floor is ``min(18rem, 100%)`` so it can never
+    overlap the close reserve at 640/root32.
+    """
+    dom = _read("dom.js")
+    body = re.search(r"(?:export )?function providerName\((.*?)\n\}", dom, re.S).group(1)
+    module = (
+        "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;')"
+        ".replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\n"
+        "const slug = (s) => String(s).toLowerCase();\n"
+        "const registerTextTip = () => {};\n"
+        "export function providerName(" + body + "\n}\n"
+    )
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "prov.mjs").write_text(module, encoding="utf-8")
+        _run_plain_node(Path(tmp), r"""
+import assert from 'node:assert/strict';
+const P = await import('./prov.mjs');
+const linked = P.providerName('Autoloops', 'https://example.test', 'text-text-primary', '/logo.png', '');
+assert.match(linked, /<span class="provider-name-text">Autoloops<\/span>/, linked);
+assert.ok(linked.indexOf('provider-name-text') < linked.indexOf('</a>'), linked);
+const plain = P.providerName('A & B', '', '', '', '');
+assert.match(plain, /<span class="provider-name-text">A &amp; B<\/span>/, plain);
+console.log('provider text owner ok');
+""")
+
+    rules = _index_style_rules()
+
+    def bodies(selector: str, compact: bool = False) -> list[str]:
+        return [
+            body for context, rule_selector, body in rules
+            if rule_selector == selector
+            and (not compact or any("max-width: 639px" in c for c in context))
+        ]
+
+    text = bodies(".provider-name-text")
+    assert text, "index.html has no .provider-name-text owner"
+    css = " ".join(text)
+    for declaration in (
+        "display: inline-block",
+        "max-width: 100%",
+        "min-width: 0",
+        "overflow: hidden",
+        "text-overflow: ellipsis",
+        "white-space: nowrap",
+    ):
+        assert declaration in css, f".provider-name-text is missing `{declaration}`: {css}"
+
+    assert any(
+        "flex-wrap: wrap" in body
+        for body in bodies("#modal-title > span:first-child", compact=True)
+    ), "the compact identity row still forces provider and name onto one line"
+    assert any(
+        "flex: 1 1 100%" in body
+        for body in bodies("#modal-title .modal-title-name", compact=True)
+    ), "the compact model name does not get its own full-width line"
+    assert any(
+        "flex: 0 1 auto" in body
+        for body in bodies("#modal-title .provider-link, #modal-title .provider-name-text",
+                           compact=True)
+    ), "the compact provider cannot shrink to an ellipsis under the close reserve"
+
+    desktop = re.search(
+        r"@media \(min-width: 640px\) \{ \.modal-header-title \{([^}]*)\}",
+        (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    )
+    assert desktop and "min-width: min(18rem, 100%)" in desktop.group(1), (
+        "the desktop title floor can overlap the close reserve"
+    )
+
+
 def test_modal_title_is_phrasing_content_with_one_separator(tmp_path):
     """A <div> inside the <h2> was invalid and the name ran the parts together."""
     modal = _read("modal.js")
@@ -4057,8 +4136,15 @@ def test_newer_stripped_audit_epoch_does_not_keep_the_old_full_result(tmp_path):
     assert "carryFullAuditResult(state.metrics[msg.model].last_audit_result, ar)" in ws, (
         "ws.js still keeps the old full audit result unconditionally"
     )
-    assert "if (epoch == null || (have != null && have >= epoch)) return;" in _read("modal.js"), (
-        "an open modal does not refetch when the summary epoch advances"
+    modal = _read("modal.js")
+    assert "function _auditRecordIsFull(result)" in modal, (
+        "modal.js has no full-record predicate for the audit gate"
+    )
+    assert "Array.isArray(result?.suites) && result.suites.length > 0" in modal, (
+        "the full-record predicate no longer distinguishes a stripped summary"
+    )
+    assert "if (epoch == null || (_auditRecordIsFull(result) && have != null && have >= epoch)) {" in modal, (
+        "an open modal does not refetch when the summary is stripped or a newer run starts"
     )
 
     _write_modal_audit_harness(tmp_path)
@@ -6308,8 +6394,8 @@ def test_installed_window_respects_safe_area_insets():
     checks = {
         r"header\.float-bar\s*\{[^}]*padding-top:\s*var\(--safe-top\)": "header top inset",
         r"footer\.float-bar\s*\{[^}]*padding-bottom:\s*var\(--safe-bottom\)": "footer bottom inset",
-        r"#modal\s*\{[^}]*padding-top:\s*max\(0\.25rem,\s*var\(--safe-top\)\)": "modal top inset",
-        r"#modal\s*\{[^}]*padding-bottom:\s*max\(0\.25rem,\s*var\(--safe-bottom\)\)": "modal bottom inset",
+        r"#modal\s*\{[^}]*--modal-pad-top:\s*max\(0\.25rem,\s*var\(--safe-top\)\)": "modal top inset",
+        r"#modal\s*\{[^}]*--modal-pad-bottom:\s*max\(0\.25rem,\s*var\(--safe-bottom\)\)": "modal bottom inset",
         r"#notif-panel\s*\{[^}]*padding-bottom:\s*var\(--safe-bottom\)": "compact sheet bottom inset",
         r"#notif-panel\s*\{[^}]*padding-left:\s*var\(--safe-left\)": "compact sheet left inset",
         r"#notif-panel\s*\{[^}]*padding-right:\s*var\(--safe-right\)": "compact sheet right inset",
@@ -6317,12 +6403,16 @@ def test_installed_window_respects_safe_area_insets():
         r"#help-panel\s*\{[^}]*padding-right:\s*var\(--safe-right\)": "help side-sheet right inset",
         r"#help-panel\s*\{[^}]*padding-bottom:\s*var\(--safe-bottom\)": "help bottom inset",
         r"#help-panel\s*\{[^}]*padding-left:\s*var\(--safe-left\)": "help compact sheet left inset",
+        r"\.date-range-popover\s*\{[^}]*padding-top:\s*max\(16px,\s*var\(--safe-top\)\)": "compact date sheet top inset",
     }
     missing = [label for pattern, label in checks.items() if not get(pattern)]
     assert not missing, "safe-area padding missing: " + ", ".join(missing)
 
     # The desktop modal keeps its p-4 geometry rather than collapsing to p-1.
-    assert get(r"#modal\s*\{[^}]*padding-top:\s*max\(1rem,\s*var\(--safe-top\)\)")
+    assert get(
+        r"@media\s*\(min-width:\s*640px\)\s*\{\s*#modal\s*\{"
+        r"[^}]*--modal-pad-top:\s*max\(1rem,\s*var\(--safe-top\)\)"
+    )
 
     # The scrolling field was the one surface that never consumed the insets.
     # Its mobile gutters are design minima (0 left / 0.375rem right), not a

@@ -23,8 +23,10 @@ from pathlib import Path
 import _cold_helpers as h
 import pytest
 from fastapi.testclient import TestClient
+from starlette.responses import HTMLResponse
 
-from backend import db, routes
+from backend import db, middleware, routes
+from backend import main as backend_main
 from backend import state as st
 from backend.main import app
 from backend.metrics import make_cache_entry
@@ -392,3 +394,91 @@ def test_api_md_qualifies_both_body_400_lists_with_the_global_rule():
     assert "the JSON parser cannot decode" in push and "#conventions" in push
     client_error = _section("### POST /api/client-error")
     assert "parser-level `400`" in client_error and "#conventions" in client_error
+
+
+# ── Docs assets: SRI pins the bytes, the CSP still pins the one origin ──────
+
+DOCS_PAGE_PATHS = (middleware.DOCS_SWAGGER_PATH, middleware.DOCS_REDOC_PATH)
+_ASSET_TAG_RE = re.compile(r"<(?:script|link)\b[^>]*>", re.IGNORECASE)
+_SRI_DIGEST_RE = re.compile(r"sha384-[A-Za-z0-9+/]{64}")
+
+
+def _cdn_tags(body: str) -> list[str]:
+    return [tag for tag in _ASSET_TAG_RE.findall(body) if "cdn.jsdelivr.net" in tag]
+
+
+@pytest.mark.parametrize("path", DOCS_PAGE_PATHS)
+def test_docs_page_pins_every_cdn_asset_with_one_sri_attribute(path):
+    """Each CDN script/stylesheet is exactly one tag with one sha384 digest.
+
+    Without SRI the CSP pins only the origin: a CDN compromise or a
+    republished npm version at the same path ran unpinned. The test uses the
+    shipped digest constants (verified against the live assets once); it never
+    fetches the network.
+    """
+    response = _client().get(path)
+    assert response.status_code == 200, path
+    tags = _cdn_tags(response.text)
+    expected = backend_main._DOCS_PAGE_ASSETS[path]
+    assert len(tags) == len(expected), (path, tags)
+    for url in expected:
+        digest = backend_main.DOCS_ASSET_INTEGRITY[url]
+        assert _SRI_DIGEST_RE.fullmatch(digest), (url, digest)
+        matching = [tag for tag in tags if f'"{url}"' in tag]
+        assert len(matching) == 1, (path, url)
+        tag = matching[0]
+        assert tag.count("integrity=") == 1, tag
+        assert f'integrity="{digest}"' in tag, tag
+        assert 'crossorigin="anonymous"' in tag, tag
+    # One integrity attribute per CDN tag, with none left over on inline tags.
+    assert response.text.count("integrity=") == len(expected), path
+
+
+@pytest.mark.parametrize("path", DOCS_PAGE_PATHS)
+def test_docs_csp_still_allows_only_the_pinned_cdn_origin(path):
+    """The origin stays pinned; SRI adds the byte-level pin on top.
+
+    ``connect-src`` also carries the configured websocket origins, so only
+    the directives that can load the docs assets are compared.
+    """
+    csp = _client().get(path).headers["content-security-policy"]
+    directives = {
+        name: value.split()
+        for name, _, value in (
+            segment.strip().partition(" ") for segment in csp.split(";"))
+    }
+    for directive in ("script-src", "style-src"):
+        origins = {source for source in directives.get(directive, [])
+                   if source.startswith("http")}
+        assert origins == {middleware._DOCS_CDN_ORIGIN}, (directive, csp)
+    assert directives["default-src"] == ["'self'"], csp
+    for url in backend_main._DOCS_PAGE_ASSETS[path]:
+        assert url.startswith(middleware._DOCS_CDN_ORIGIN + "/"), url
+
+
+def test_sri_step_fails_closed_when_the_page_lost_an_asset():
+    page = HTMLResponse("<html><head></head></html>")
+    with pytest.raises(RuntimeError, match="missing its pinned assets"):
+        backend_main._apply_docs_sri(page, (middleware.SWAGGER_UI_CSS_URL,))
+
+
+def test_sri_step_fails_closed_when_a_digest_is_missing(monkeypatch):
+    url = middleware.REDOC_JS_URL
+    page = HTMLResponse(f'<html><head><script src="{url}"></script></head></html>')
+    monkeypatch.delitem(backend_main.DOCS_ASSET_INTEGRITY, url)
+    with pytest.raises(RuntimeError, match="without a pinned digest"):
+        backend_main._apply_docs_sri(page, (url,))
+
+
+def test_sri_step_refuses_an_undeclared_cross_origin_asset():
+    page = HTMLResponse(
+        '<html><head><script src="https://evil.example/x.js"></script></head></html>')
+    with pytest.raises(RuntimeError, match="without a pinned digest"):
+        backend_main._apply_docs_sri(page, ())
+
+
+def test_docs_route_fails_closed_when_a_digest_is_missing(monkeypatch):
+    """A missing digest is a 500 at the route, never a page without SRI."""
+    monkeypatch.delitem(backend_main.DOCS_ASSET_INTEGRITY, middleware.SWAGGER_UI_JS_URL)
+    with pytest.raises(RuntimeError, match="without a pinned digest"):
+        _client().get(middleware.DOCS_SWAGGER_PATH)

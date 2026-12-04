@@ -9,6 +9,7 @@ in ``security``.
 """
 
 import hashlib
+import ipaddress
 import os
 import re
 import threading
@@ -300,6 +301,46 @@ def _make_room(buckets: dict, now: float, window_s: float) -> None:
         buckets.pop(next(iter(buckets)))
 
 
+def ip_bucket(host: str) -> str:
+    """Return the one per-source key used by address-keyed limits and caps.
+
+    IPv4 is one bucket per address. IPv6 is one bucket per /64: a single
+    residential allocation is normally a /64 (often larger), so rotating the
+    interface identifier must not grant a fresh budget. IPv4-mapped IPv6
+    addresses collapse to their IPv4 bucket instead of sharing one
+    ``::ffff:0:0/64`` bucket. An unparseable or absent peer address keeps its
+    raw spelling as its own bucket, so ``_unknown`` callers still share one.
+    """
+    text = (host or "").strip()
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return f"raw:{text}"
+    if address.version == 4:
+        return f"v4:{address}"
+    mapped = address.ipv4_mapped
+    if mapped is not None:
+        return f"v4:{mapped}"
+    return f"v6:{ipaddress.ip_network((address, 64), strict=False)}"
+
+
+def _rate_limit_key(key: str) -> str:
+    """Collapse an IPv6 key to its /64; leave IPv4 and non-address keys alone.
+
+    IPv4 already is one bucket per address, so keeping its spelling unchanged
+    preserves existing bucket layouts. Only an IPv6 caller can rotate interface
+    identifiers within its allocation and recharge a budget, so only that case
+    needs normalisation. Already-bucketed keys are returned untouched.
+    """
+    if key == GLOBAL_RATE_LIMIT_KEY or key.startswith(("v4:", "v6:", "raw:")):
+        return key
+    try:
+        address = ipaddress.ip_address(key)
+    except ValueError:
+        return key
+    return ip_bucket(key) if address.version == 6 else key
+
+
 def check_rate_limit(buckets: dict, key: str, window_s: float, max_count: int,
                      label: str = "Rate limited") -> JSONResponse | None:
     """Sliding-window rate limiter. Per-key (e.g. per-IP) or global (key='_g').
@@ -307,7 +348,12 @@ def check_rate_limit(buckets: dict, key: str, window_s: float, max_count: int,
     The entire read - filter - decide - append - store sequence (for both the
     per-key and bucket-wide branches) runs under one module lock, so two callers
     cannot admit each other's hit or observe a key mid-update.
+
+    Address-shaped keys pass through ``_rate_limit_key`` here, at the one
+    choke point every per-IP limiter passes through, so an IPv6 caller cannot
+    rotate interface identifiers inside its /64 to recharge a budget.
     """
+    key = _rate_limit_key(key)
     with _RATE_LIMIT_LOCK:
         # Stamp the hit when it is actually recorded, after any wait for the
         # lock, so time spent queued is not counted against its own window.
@@ -355,6 +401,15 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "_unknown"
 
 
+def client_bucket(request: Request) -> str:
+    """The canonical per-source key for a request's client address.
+
+    Every address-keyed limit and the push per-source cap read this one helper,
+    so they cannot disagree about whether an IPv6 caller is one source or many.
+    """
+    return ip_bucket(client_ip(request))
+
+
 # One budget for every route that resolves a client_id to a push subscription
 # (/api/notifications and /api/push/validate). Both routes perform the same
 # per-IP lookup, so alternating between them must not double the ceiling. The
@@ -369,4 +424,4 @@ def check_client_id_lookup(request: Request, max_per_minute: int) -> JSONRespons
     Callers pass the configured ``notifications.rate_limits.validate_per_minute``
     ceiling; the bucket is shared, so the limit is per IP across both routes.
     """
-    return check_rate_limit(_CLIENT_ID_LOOKUP_TIMES, client_ip(request), 60, max_per_minute)
+    return check_rate_limit(_CLIENT_ID_LOOKUP_TIMES, client_bucket(request), 60, max_per_minute)

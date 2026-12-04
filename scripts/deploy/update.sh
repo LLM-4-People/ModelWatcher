@@ -19,12 +19,21 @@
 # Both modes validate the deployment's mounted config with the candidate image
 # (scripts/deploy/check_config.py) after building or pulling and before the
 # stop, so a release the new image would refuse at startup cannot take the
-# service down. A refused preflight leaves the container and marker untouched,
-# records nothing, and exits 1; when the pull moved a tag reference, the tag is
-# put back on the running image so a later manual `up` cannot start the
-# refused candidate. The rollback target is preflighted the same way before it
-# is retagged or recreated, so an unbootable previous image is refused while
-# the failure is already being reported instead of after another doomed start.
+# service down. The checker is candidate code with no deadline of its own, so
+# it runs under MW_CONFIG_CHECK_TIMEOUT (default 60 s, hard-killed 10 s later):
+# a hung checker is a refusal like any other, never a lock held forever while
+# every timer tick reports "already running" and exits 0. A refused preflight
+# leaves the container and marker untouched, records nothing, and exits 1; when
+# the pull moved a tag reference, the tag is put back on the running image so a
+# later manual `up` cannot start the refused candidate. The rollback target is
+# preflighted the same way before it is retagged or recreated, so an unbootable
+# previous image is refused while the failure is already being reported instead
+# of after another doomed start.
+#
+# A failed start in build mode recreates the snapshot through a one-run compose
+# override pinned to the snapshot tag, not through the newly fast-forwarded
+# compose file's `image:` reference: a release may rename that reference, and
+# the retag alone would then start the candidate while the log claimed success.
 #
 # Image mode also records a failed target beside the marker
 # (`.git/modelwatcher-update.deployed.failed`, the marker path plus `.failed`)
@@ -95,6 +104,10 @@ die() { log "ERROR: $*" >&2; exit 2; }
 : "${MW_GITHUB_REPO:=}"
 : "${MW_CI_WORKFLOW:=ci.yml}"
 : "${MW_STOP_TIMEOUT:=60}"
+# The candidate checker runs arbitrary release code; every other external wait
+# in this file is bounded, so this one is too. A positive whole number of
+# seconds; `timeout --kill-after=10` makes a TERM-ignoring checker die.
+: "${MW_CONFIG_CHECK_TIMEOUT:=60}"
 # Failed-target backoff for image mode. base/cap are this file's defaults; the
 # installer and docs point here instead of restating the numbers. A base of 0
 # disables the backoff (a failed target is then retried every tick).
@@ -112,11 +125,16 @@ if [ "$MW_MODE" = "image" ] && [ "$MW_BRANCH" != "-" ]; then
 fi
 case "$MW_STOP_TIMEOUT" in ''|*[!0-9]*) die "MW_STOP_TIMEOUT must be a whole number of seconds" ;; esac
 case "$MW_WAIT_TIMEOUT" in ''|*[!0-9]*) die "MW_WAIT_TIMEOUT must be a whole number of seconds" ;; esac
+# Zero means "no timeout" to `timeout`, which is exactly the unbounded preflight
+# this deadline exists to remove, so only a positive value is accepted.
+case "$MW_CONFIG_CHECK_TIMEOUT" in ''|*[!0-9]*) die "MW_CONFIG_CHECK_TIMEOUT must be a positive whole number of seconds" ;; esac
+[ "$MW_CONFIG_CHECK_TIMEOUT" -gt 0 ] || die "MW_CONFIG_CHECK_TIMEOUT must be a positive whole number of seconds"
 case "$MW_RETRY_BASE_SECONDS" in ''|*[!0-9]*) die "MW_RETRY_BASE_SECONDS must be a whole number of seconds" ;; esac
 case "$MW_RETRY_MAX_SECONDS" in ''|*[!0-9]*) die "MW_RETRY_MAX_SECONDS must be a whole number of seconds" ;; esac
 [ -d "$MW_REPO/.git" ] || die "MW_REPO is not a git checkout: $MW_REPO"
 [ -f "$MW_COMPOSE_FILE" ] || die "compose file not found: $MW_COMPOSE_FILE"
 command -v flock >/dev/null || die "flock is required"
+command -v timeout >/dev/null || die "timeout is required for the config preflight deadline"
 
 # Normalize before deriving paths: the marker/lock live under the checkout and
 # the script changes directory below, so a relative MW_REPO would resolve twice.
@@ -340,9 +358,11 @@ snapshot_rollback() {
   esac
   rollback_tag="${MW_PROJECT}-${MW_SERVICE}:rollback"
   have_rollback=0
+  rollback_image_id=""
   if [ -n "$image_id" ] && [ -n "$image_name" ]; then
     if run docker tag "$image_id" "$rollback_tag"; then
       have_rollback=1
+      rollback_image_id="$image_id"
     else
       log "WARNING: could not snapshot $image_name for rollback; a failed start will not be reverted" >&2
     fi
@@ -352,18 +372,51 @@ snapshot_rollback() {
 }
 
 rollback() {
+  local override="" restored=0 snapshot_id services
   if [ "$have_rollback" != "1" ]; then
     log "no rollback image available; leaving the current container as-is" >&2
     return 1
   fi
-  log "rolling back $MW_SERVICE to $rollback_tag ($image_name)" >&2
-  if run docker tag "$rollback_tag" "$image_name" \
-    && run "${compose[@]}" up -d --no-deps --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
-    log "rollback succeeded; still running ${old_rev:-the previous image}" >&2
-    return 0
+  # `up` resolves the newly fast-forwarded compose file. If that file renamed or
+  # removed the service, an override would either add a bare service or start
+  # the candidate under the new name, so refuse before creating anything.
+  services="$("${compose[@]}" config --services 2>/dev/null || true)"
+  if ! printf '%s\n' "$services" | grep -qxF -- "$MW_SERVICE"; then
+    log "ERROR: refusing to roll back $MW_SERVICE: the deployed compose file does not resolve or no longer defines that service; the previous image was not restored" >&2
+    return 1
   fi
-  log "ERROR: rollback also failed" >&2
-  return 1
+  # The snapshot tag must still name the id captured before the build. A release
+  # that reused the rollback tag as its own `image:` (or a prune/collision) would
+  # otherwise make the override start the candidate while this logged success.
+  snapshot_id="$(docker image inspect --format '{{.Id}}' "$rollback_tag" 2>/dev/null || true)"
+  if [ "$snapshot_id" != "$rollback_image_id" ]; then
+    log "ERROR: refusing to roll back $MW_SERVICE: $rollback_tag no longer names the snapshot image $rollback_image_id (found ${snapshot_id:-nothing}); the previous image was not restored" >&2
+    return 1
+  fi
+  override="$(mktemp "${MW_STATE_FILE}.rollback.compose.XXXXXX")" || {
+    log "ERROR: cannot create a compose override for the rollback" >&2
+    return 1
+  }
+  register_temp_file "$override"
+  if ! printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$rollback_tag" >"$override"; then
+    log "ERROR: cannot write the rollback compose override" >&2
+    return 1
+  fi
+  log "rolling back $MW_SERVICE to $rollback_tag (image $rollback_image_id, previous reference ${image_name:-unknown})" >&2
+  # Keep the old compose reference usable for a later manual `up` of the old
+  # checkout; the recreate itself is pinned by the override above.
+  if ! run docker tag "$rollback_tag" "$image_name"; then
+    log "WARNING: could not retag $image_name for a manual rollback; the override still pins $rollback_tag" >&2
+  fi
+  if run "${compose[@]}" -f "$override" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
+    restored=1
+  fi
+  if [ "$restored" != "1" ]; then
+    log "ERROR: rollback also failed" >&2
+    return 1
+  fi
+  log "rollback succeeded; still running ${old_rev:-the previous image} from $rollback_tag (image $rollback_image_id)" >&2
+  return 0
 }
 
 stop_and_start() {
@@ -407,7 +460,7 @@ service_image() {
 # selects the two messages that describe what the refusal protected; the check
 # itself is identical.
 config_preflight() {
-  local image=$1 stage=${2:-deploy} checker override="" output reason note
+  local image=$1 stage=${2:-deploy} checker override="" output reason note rc=0
   local -a check
   checker="$MW_REPO/scripts/deploy/check_config.py"
   if [ ! -f "$checker" ]; then
@@ -445,9 +498,20 @@ config_preflight() {
     run "${check[@]}"
     return 0
   fi
-  if ! output="$("${check[@]}" 2>&1)"; then
-    reason="$(printf '%s\n' "$output" | awk 'NF { line = $0 } END { print line }' \
-      | tr -d '\r' | cut -c1-"$MW_CONFIG_CHECK_REASON_MAX")"
+  # The checker is candidate code and this deadline is the only bound on it.
+  # Exit 124 (timeout) and 137 (the --kill-after KILL) are refusals with a fixed
+  # reason: the last stderr line of a killed compose client is progress noise,
+  # not a cause. Every other non-zero status keeps the checker's own last line.
+  # `--foreground` keeps the checker in this script's process group, so a TERM
+  # to the updater reaches it too instead of leaving it holding the output pipe.
+  output="$(timeout --foreground --kill-after=10 "$MW_CONFIG_CHECK_TIMEOUT" "${check[@]}" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      reason="the config preflight exceeded ${MW_CONFIG_CHECK_TIMEOUT}s and was stopped"
+    else
+      reason="$(printf '%s\n' "$output" | awk 'NF { line = $0 } END { print line }' \
+        | tr -d '\r' | cut -c1-"$MW_CONFIG_CHECK_REASON_MAX")"
+    fi
     log "ERROR: config preflight failed for $image: ${reason:-the checker produced no reason}; $note" >&2
     return 1
   fi

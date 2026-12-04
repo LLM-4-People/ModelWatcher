@@ -2236,6 +2236,69 @@ def _surface_triplet(selector: str, media: str | None = None) -> tuple[float, in
     return _type_triplet(";".join(bodies))
 
 
+def test_design_mono_leading_matches_the_shipped_sixteen_px_line_box() -> None:
+    """The mono role's 1.333 leading is 16 px at its 12 px size, not 1.5/18.
+
+    The docs writer changed the frontmatter from 1.5 to 1.333 and the prose to
+    "16 px line box"; both copies must agree with the compiled `text-xs`
+    utility (`.75rem` size, `calc(1 / .75)` leading), which is what the model-id
+    line actually ships. A drift back to 1.5 makes the documented role 18 px
+    while the page renders 16 px.
+    """
+    mono = _design_frontmatter()["typography"]["mono"]
+    assert mono["fontSize"] == "12px", mono
+    assert mono["lineHeight"] == 1.333, mono
+    line_box = 12 * float(mono["lineHeight"])
+    assert abs(line_box - 16) <= 0.01, (
+        f"12 px x {mono['lineHeight']} is {line_box} px, not the documented 16 px line box"
+    )
+    text = DESIGN_PATH.read_text(encoding="utf-8")
+    assert "**Mono** (400, 12 px, 16 px line box / 1.333)" in text, (
+        "the Mono bullet no longer names the shipped 16 px / 1.333 role"
+    )
+    assert "| Model id line | Mono | 12 / 400 / 16 |" in text, (
+        "the shipped role table disagrees with the Mono leading"
+    )
+    bundle = FRONTEND / "tailwind.min.css"
+    if bundle.exists():
+        css = bundle.read_text(encoding="utf-8")
+        assert re.search(r"--text-xs:\s*\.75rem", css), (
+            "the built bundle no longer ships the 12 px text-xs size"
+        )
+        assert re.search(r"--text-xs--line-height:\s*calc\(1\s*/\s*\.75\)", css), (
+            "the built bundle no longer ships the 1.333 text-xs leading"
+        )
+
+
+def test_design_dialog_cap_names_the_rem_owner_and_default_root_pixels() -> None:
+    """S5-4: DESIGN.md said 896 px for a `max-w-4xl`/56 rem panel.
+
+    Measured 896/1120/1344/1792 px at roots 16/20/24/32. The rem cap is the
+    deliberate owner for text zoom; the prose must name 56 rem and treat 896 px
+    as the default-root measurement, never as a pixel cap the CSS should use.
+    """
+    text = DESIGN_PATH.read_text(encoding="utf-8")
+    assert (
+        "The detail dialog is capped at 56 rem (896 px at the default 16 px root)"
+        in text
+    ), "DESIGN.md still describes the dialog cap as a pixel width"
+    assert "The rem cap is intentional for text zoom" in text, (
+        "DESIGN.md does not state that the rem cap is deliberate"
+    )
+    assert "capped at 896 px and" not in text, (
+        "the stale 896 px cap sentence survived the correction"
+    )
+    index = INDEX_PATH.read_text(encoding="utf-8")
+    assert re.search(
+        r'<div id="modal-decor" class="[^"]*\bmax-w-4xl\b', index
+    ), "the modal decor no longer uses the 56 rem max-w-4xl owner"
+    bundle = FRONTEND / "tailwind.min.css"
+    if bundle.exists():
+        assert re.search(r"--container-4xl:\s*56rem", bundle.read_text(encoding="utf-8")), (
+            "the built bundle no longer resolves max-w-4xl to 56 rem"
+        )
+
+
 def test_type_scale_role_surfaces() -> None:
     """The shipped dense role scale is documented, not accidental.
 

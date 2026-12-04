@@ -37,6 +37,7 @@ from _deploy_harness import (
     push,
     run_update,
     tag_state,
+    write_compose,
 )
 
 IMAGE = "ghcr.io/llm-4-people/modelwatcher:latest"
@@ -1959,6 +1960,143 @@ def test_config_preflight_reason_is_one_bounded_line(world):
     reason = reason.split("; modelwatcher was not stopped", 1)[0]
     assert len(reason) == 200
     assert reason.endswith("x" * 50)
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "00", "-1", "1.5"])
+def test_config_check_timeout_must_be_a_positive_whole_number(world, value):
+    result = run_update(world, MW_CONFIG_CHECK_TIMEOUT=value)
+    assert result.returncode == 2, result.stderr
+    assert "MW_CONFIG_CHECK_TIMEOUT must be a positive whole number of seconds" in result.stderr
+    assert calls(world) == [], calls(world)
+
+
+def test_build_mode_bounds_the_config_preflight_and_refuses(world):
+    """A parked checker is refused by the updater, not by an external signal."""
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    started = time.monotonic()
+    result = run_update(
+        world, MW_CONFIG_CHECK_TIMEOUT="2", FAKE_CONFIG_CHECK_SLEEP="30",
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 1, result.stderr
+    assert elapsed < 20, f"the preflight deadline did not bound the tick ({elapsed:.1f}s)"
+    reasons = [line for line in result.stderr.splitlines() if "config preflight failed" in line]
+    assert len(reasons) == 1, reasons
+    assert "the config preflight exceeded 2s and was stopped" in result.stderr
+    assert "modelwatcher was not stopped and the marker is unchanged" in result.stderr
+    calls_ = calls(world)[before:]
+    assert not any(re.search(r" (stop|up)( |$)", f" {c} ") for c in calls_), calls_
+    assert marker(world).read_text().strip() == deployed
+    assert not failure_record(world).exists()
+    _assert_no_preflight_residue(world)
+    assert list(marker(world).parent.glob("deployed.rollback.compose.*")) == []
+    # The next tick is neither locked out nor still parked: it deploys.
+    retry = run_update(world)
+    assert retry.returncode == 0, retry.stderr
+    assert marker(world).read_text().strip() == head(world)
+
+
+def test_config_preflight_hard_kills_a_checker_that_ignores_term(world):
+    """`timeout --kill-after` turns a TERM-ignoring checker into a refusal."""
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    started = time.monotonic()
+    result = run_update(
+        world, MW_CONFIG_CHECK_TIMEOUT="1", FAKE_CONFIG_CHECK_SLEEP="30",
+        FAKE_CONFIG_CHECK_IGNORE_TERM="1",
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 1, result.stderr
+    assert elapsed < 25, f"the hard kill did not bound the tick ({elapsed:.1f}s)"
+    assert "the config preflight exceeded 1s and was stopped" in result.stderr
+    assert marker(world).read_text().strip() == deployed
+    assert not failure_record(world).exists()
+    assert not any(re.search(r" (stop|up)( |$)", f" {c} ") for c in calls(world)[before:])
+    _assert_no_preflight_residue(world)
+
+
+def test_image_mode_bounded_preflight_restores_the_compose_tag(world):
+    deployed = _first_image_deploy(world)
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=IMAGE, FAKE_CONTAINER_IMAGE=DIGEST_A,
+        MW_CONFIG_CHECK_TIMEOUT="2", FAKE_CONFIG_CHECK_SLEEP="30",
+    ))
+    assert result.returncode == 1, result.stderr
+    assert "the config preflight exceeded 2s and was stopped" in result.stderr
+    calls_ = calls(world)[before:]
+    assert f"image tag sha256:0123456789abcdef {IMAGE}" in calls_
+    assert not any(re.search(r" (stop|up)( |$)", f" {c} ") for c in calls_), calls_
+    assert marker(world).read_text().strip() == deployed
+    assert not failure_record(world).exists()
+    _assert_no_preflight_residue(world)
+
+
+@pytest.mark.parametrize(
+    ("new_image", "renamed_service"),
+    [
+        ("testproj-modelwatcher", False),
+        ("testproj-modelwatcher-v2", False),
+        ("testproj-modelwatcher-v2", True),
+    ],
+)
+def test_build_rollback_recreates_the_snapshot_image_not_the_new_reference(
+    world, new_image, renamed_service
+):
+    """A release may rename the compose image or service; rollback must not care."""
+    assert run_update(world).returncode == 0
+    deployed = marker(world).read_text().strip()
+    old_id = "sha256:0123456789abcdef"
+    candidate_id = "sha256:fedcba9876543210"
+    if new_image != "testproj-modelwatcher":
+        write_compose(
+            world,
+            f"services:\n  modelwatcher:\n    image: {new_image}\n    build: .\n"
+            "  sidecar:\n    image: sidecar-image\n",
+        )
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    started_images = len(ilog(world, "up-image.log"))
+    overrides = {"FAKE_COMPOSE_SERVICES": "modelwatcher-v2\nsidecar"} if renamed_service else {}
+    result = run_update(
+        world,
+        FAKE_IMAGES=new_image,
+        FAKE_CONTAINER_IMAGE="testproj-modelwatcher",
+        FAKE_BUILD_IMAGE_ID=candidate_id,
+        FAKE_UP_FAIL_TIMES="1",
+        **overrides,
+    )
+    assert result.returncode == 1
+    assert "start failed" in result.stderr
+    calls_ = calls(world)[before:]
+    ups = [c for c in calls_ if " up " in f" {c} "]
+    started = ilog(world, "up-image.log")[started_images:]
+    if renamed_service:
+        # A safe restore is impossible: refuse loudly instead of recreating a
+        # bare service from the override and claiming the snapshot is back.
+        assert len(ups) == 1, calls_
+        assert "refusing to roll back modelwatcher" in result.stderr
+        assert "no longer defines that service" in result.stderr
+        assert "rollback succeeded" not in result.stderr
+        assert started == [candidate_id], started
+    else:
+        assert len(ups) == 2, calls_
+        assert "--force-recreate" in ups[1] and ".rollback.compose." in ups[1]
+        assert f"image {old_id}" in result.stderr
+        assert "rollback succeeded" in result.stderr
+        # The candidate start resolved the new compose reference; the rollback
+        # recreate resolved the snapshot tag, which still names the old id.
+        assert started == [candidate_id, old_id], started
+        assert f"tag {old_id} testproj-modelwatcher:rollback" in calls_
+        assert "tag testproj-modelwatcher:rollback testproj-modelwatcher" in calls_
+    assert marker(world).read_text().strip() == deployed
+    assert list(marker(world).parent.glob("deployed.rollback.compose.*")) == []
+    _assert_no_preflight_residue(world)
 
 
 # ---------------------------------------------------------------------------

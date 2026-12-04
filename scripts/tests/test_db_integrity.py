@@ -1956,19 +1956,19 @@ def test_adoption_read_failure_fails_the_write_and_the_next_write_adopts(
     model_cache.pop(key, None)
     ensure_model(key)
     calls = {"n": 0}
-    real_read = db.get_persisted_state
+    real_read = db._read_adoption_snapshot
 
     def broken_read(_key):
         calls["n"] += 1
         raise OSError("simulated read failure")
 
-    monkeypatch.setattr(db, "get_persisted_state", broken_read)
+    monkeypatch.setattr(db, "_read_adoption_snapshot", broken_read)
     try:
         out = asyncio.run(db.record_result_async(
             key, _record(now, available=False, success=False), False, model_cache,
         ))
     finally:
-        monkeypatch.setattr(db, "get_persisted_state", real_read)
+        monkeypatch.setattr(db, "_read_adoption_snapshot", real_read)
 
     assert out == (None, None, None, None), f"write claimed success: {out}"
     assert calls["n"] == 2, "the adoption read was not retried exactly once"
@@ -2220,12 +2220,15 @@ def test_restart_after_a_full_purge_keeps_lifetime_counters(fresh_db, monkeypatc
         # a state row whose counters exist and whose results do not.
         assert db.delete_old_results(now + 1, db.cache_stamp()) == 4
         assert _count_rows(fresh_db._db_path) == 0
-        assert state_row() == (4, 3, "online")
+        # The purge recomputes status from the survivors: no row survives, so
+        # the durable projection is "unknown" (the same answer a restart
+        # reaches), while the lifetime counters are untouched.
+        assert state_row() == (4, 3, "unknown")
 
         # Restart-equivalent: reopen the file, then run the startup reconcile.
         db.close()
         db.init(fresh_db._db_path)
-        assert state_row() == (4, 3, "online"), \
+        assert state_row() == (4, 3, "unknown"), \
             "the counters must be durable, not only in the cache"
         db.reconcile_model_state()
 
@@ -3303,7 +3306,8 @@ def test_reconcile_replays_only_models_whose_watermark_moved(fresh_db, monkeypat
             self._conn = conn
 
         def execute(self, sql, params=()):
-            if "FROM test_results WHERE model_key = ? ORDER BY ts_epoch ASC, id ASC" in sql:
+            if ("FROM test_results WHERE model_key = ?" in sql
+                    and "ORDER BY ts_epoch ASC, id ASC" in sql):
                 calls.append(params[0])
             return self._conn.execute(sql, params)
 
