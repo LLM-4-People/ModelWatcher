@@ -28,13 +28,11 @@ compact wordmark/separator hierarchy (S5-5).
 """
 from __future__ import annotations
 
-import os
 import re
 
 import pytest
 from _frontend_fixture import (
     Fixture,
-    browser,
     metrics,
     open_design_modal,
     providers,

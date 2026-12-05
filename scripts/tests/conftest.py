@@ -17,6 +17,12 @@ from pathlib import Path
 
 import pytest
 
+# The shared rendered-frontend fixtures live in one module. Importing them here
+# registers the fixture objects for every rendered suite; the test modules use
+# the fixture names as parameters instead of importing them (which ruff would
+# read as an unused/redefined name).
+from _frontend_fixture import base_url, browser  # noqa: F401
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _CONFIG_FILES = ("app", "models")
 

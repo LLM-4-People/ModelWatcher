@@ -20,10 +20,9 @@ import time
 
 import pytest
 from _frontend_fixture import (
+    _NOTIF_SEED,
     DESIGN_MODEL,
     Fixture,
-    _NOTIF_SEED,
-    browser,
     open_design_modal,
     prepare_design_page,
     server_url,

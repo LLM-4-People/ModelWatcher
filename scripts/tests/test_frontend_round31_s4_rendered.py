@@ -24,8 +24,6 @@ from _frontend_fixture import (
     _open,
     _result,
     _wait_rows,
-    base_url,
-    browser,
 )
 
 # ── S4-F1: a fast page still owns a bound Load more ─────────────────────────
