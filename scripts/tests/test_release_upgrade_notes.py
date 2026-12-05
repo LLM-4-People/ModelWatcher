@@ -12,6 +12,7 @@ CI job that supplies the history and browser those gates need.
 """
 from __future__ import annotations
 
+import ast
 import copy
 import importlib.util
 import json
@@ -636,7 +637,8 @@ def _fake_playwright(tmp_path: Path, *, browser: bool) -> Path:
 
 def _run_rendered(tmp_path: Path, *, module: str = S4_RENDERED,
                   browser: bool = False, release: bool = False,
-                  select: str | None = None) -> subprocess.CompletedProcess:
+                  select: str | None = None,
+                  extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(_fake_playwright(tmp_path, browser=browser))
     if release:
@@ -644,7 +646,7 @@ def _run_rendered(tmp_path: Path, *, module: str = S4_RENDERED,
     else:
         env.pop("MW_RELEASE", None)
     args = [
-        sys.executable, "-m", "pytest", module,
+        sys.executable, "-m", "pytest", module, *extra,
         "-c", "pyproject.toml", "--confcutdir", "scripts/tests",
         "-q", "-o", "addopts=", "-rs",
     ]
@@ -706,7 +708,142 @@ def test_the_python_step_list_is_pinned_and_rejects_insert_delete_reorder():
     assert any("does not match the shipped step" in error for error in errors), errors
 
 
-RENDERED_MODULE_GLOB = "test_frontend_*_rendered.py"
+BROWSER_FIXTURES = frozenset({"browser", "base_url", "page"})
+RENDERED_IMPORT_OWNERS = ("_frontend_fixture", "playwright")
+TESTS_DIR = ROOT / "scripts" / "tests"
+
+
+def _dotted_name(node: ast.AST) -> str:
+    """The dotted source name of a Name/Attribute chain, or an empty string."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return ""
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _is_rendered_module_name(name: str) -> bool:
+    return any(
+        name == owner or name.startswith(owner + ".")
+        for owner in RENDERED_IMPORT_OWNERS
+    )
+
+
+def _imports_rendered(tree: ast.AST) -> bool:
+    """Whether the module loads the shared fixture owner or Playwright.
+
+    Parse the AST, not the text: this test file names both modules in strings
+    and comments, so a substring scan would count itself as a browser suite. A
+    literal ``pytest.importorskip("playwright.sync_api")`` is an import too,
+    and it is the shape that raises the collection-time skip.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+        elif isinstance(node, ast.Call):
+            callee = _dotted_name(node.func)
+            if callee not in {"pytest.importorskip", "importlib.import_module"}:
+                continue
+            first = node.args[0] if node.args else None
+            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                continue
+            names = [first.value]
+        else:
+            continue
+        if any(_is_rendered_module_name(name) for name in names):
+            return True
+    return False
+
+
+def _explicit_fixture_requests(tree: ast.AST) -> frozenset[str]:
+    """Literal fixture names a module asks for outside a test signature.
+
+    ``pytest.mark.usefixtures("browser")`` and
+    ``request.getfixturevalue("browser")`` open the browser without naming it
+    in the test's arguments, so the fixture graph must start from those names.
+    Only string literals are resolved; a computed fixture name is out of scope
+    for this static inventory.
+    """
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = _dotted_name(node.func).rsplit(".", 1)[-1]
+        if callee not in {"usefixtures", "getfixturevalue"}:
+            continue
+        names.update(
+            argument.value
+            for argument in node.args
+            if isinstance(argument, ast.Constant) and isinstance(argument.value, str)
+        )
+    return frozenset(names)
+
+
+def _requests_rendered_fixture(tree: ast.AST) -> bool:
+    """Whether a test reaches ``browser``/``base_url``/``page`` via fixtures.
+
+    The graph is module-local: a suite whose ``page`` fixture depends on the
+    shared ``browser`` is rendered even when it never imports Playwright itself.
+    Dependencies are unioned by name so two classes cannot hide one branch.
+    """
+    fixture_deps: dict[str, frozenset[str]] = {}
+    tests: list[frozenset[str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        arguments = node.args
+        params = frozenset(
+            argument.arg
+            for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)
+        )
+        if node.name.startswith("test"):
+            tests.append(params)
+        else:
+            fixture_deps[node.name] = fixture_deps.get(node.name, frozenset()) | params
+    requested = _explicit_fixture_requests(tree)
+    rendered_fixtures = set(BROWSER_FIXTURES)
+    changed = True
+    while changed:
+        changed = False
+        for name, deps in fixture_deps.items():
+            if name not in rendered_fixtures and deps & rendered_fixtures:
+                rendered_fixtures.add(name)
+                changed = True
+    return bool(requested & rendered_fixtures) or any(
+        params & rendered_fixtures for params in tests
+    )
+
+
+def _browser_using_modules(directory: Path = TESTS_DIR) -> dict[str, Path]:
+    """Every test module that can open a browser, by import or fixture closure.
+
+    The shipped inventory was the top-level ``test_frontend_*_rendered.py`` glob,
+    which only proves the registry matches one naming convention. A suite with
+    another name (``test_frontend_round32_s4.py``), a suite in a subdirectory,
+    or one that reaches ``browser`` through a module-local fixture skipped green
+    in release mode while the guard stayed silent. Detect the property instead:
+    recursive walk, AST import detection, and the transitive fixture graph.
+    """
+    paths = [path for path in sorted(directory.rglob("test_*.py")) if path.is_file()]
+    stems: dict[str, Path] = {}
+    for path in paths:
+        if path.stem in stems:
+            raise AssertionError(
+                "two test modules share a stem; the release registry keys on the "
+                f"stem: {stems[path.stem]} and {path}"
+            )
+        stems[path.stem] = path
+    found: dict[str, Path] = {}
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if _imports_rendered(tree) or _requests_rendered_fixture(tree):
+            found[path.stem] = path
+    return found
 
 
 def test_every_rendered_module_is_release_required():
@@ -715,32 +852,101 @@ def test_every_rendered_module_is_release_required():
     `conftest.py` makes a release-mode skip fail by matching the module stem
     against its registry. A hand-maintained registry drifts when a new rendered
     suite lands, and the release then goes green with the browser half unrun.
-    Enumerate the files the guard sees and compare both sets, so a new suite,
-    a stale entry, or an unjustified exemption fails review instead.
+    Enumerate every module that can use the browser and compare both sets, so a
+    new suite, a stale entry, or an unjustified exemption fails review instead.
     """
-    modules = {
-        path.stem
-        for path in (ROOT / "scripts" / "tests").glob(RENDERED_MODULE_GLOB)
-        if path.is_file()
-    }
+    modules = _browser_using_modules()
     required = conftest.RELEASE_REQUIRED_RENDERED_MODULES
     exempt = conftest.RELEASE_EXEMPT_RENDERED_MODULES
-    assert modules, f"no {RENDERED_MODULE_GLOB} files under scripts/tests"
+    assert modules, "no browser-using test modules found under scripts/tests"
+    # Keep the registry contract explicit: required stems are a frozenset and
+    # every exemption carries a review reason; neither may be inferred by name.
+    assert isinstance(required, frozenset), type(required)
+    assert isinstance(exempt, dict), type(exempt)
     assert required.isdisjoint(exempt), (
         "rendered modules are both required and exempt: "
         f"{sorted(required & exempt)}"
     )
-    assert not (missing := sorted(required - modules)), (
-        f"RELEASE_REQUIRED_RENDERED_MODULES names missing modules: {missing}"
+    assert all(isinstance(reason, str) and reason.strip() for reason in exempt.values()), (
+        "every RELEASE_EXEMPT_RENDERED_MODULES entry needs a review reason: "
+        f"{exempt}"
     )
-    assert not (stale := sorted(exempt - modules)), (
-        f"RELEASE_EXEMPT_RENDERED_MODULES names missing modules: {stale}"
+    assert not (missing := sorted(required - modules.keys())), (
+        f"RELEASE_REQUIRED_RENDERED_MODULES names non-browser modules: {missing}"
     )
-    assert not (unregistered := sorted(modules - required - exempt)), (
-        f"{unregistered} are rendered browser suites but are not in "
+    assert not (stale := sorted(exempt.keys() - modules.keys())), (
+        f"RELEASE_EXEMPT_RENDERED_MODULES names non-browser modules: {stale}"
+    )
+    assert not (unregistered := sorted(modules.keys() - required - exempt.keys())), (
+        f"{unregistered} can use the browser but are not in "
         "RELEASE_REQUIRED_RENDERED_MODULES; add the stem or record a reviewed "
         "exemption in RELEASE_EXEMPT_RENDERED_MODULES"
     )
+
+
+_SUBDIRECTORY_BROWSER_SUITE = """\
+def test_a_subdirectory_case_opens_the_browser(browser):
+    assert browser is not None
+"""
+
+_INDIRECT_BROWSER_SUITE = """\
+import pytest
+
+
+@pytest.fixture
+def custom_page(browser):
+    return browser
+
+
+def test_an_indirect_fixture_case(custom_page):
+    assert custom_page is not None
+"""
+
+_USEFIXTURES_BROWSER_SUITE = """\
+import pytest
+
+pytestmark = pytest.mark.usefixtures("browser")
+
+
+def test_a_marked_case_runs():
+    assert True
+"""
+
+_STATIC_SUITE = """\
+def test_a_static_contract():
+    assert True
+"""
+
+
+@pytest.mark.parametrize(
+    ("relative", "source", "expected"),
+    [
+        ("nested/test_a_subdirectory_case.py", _SUBDIRECTORY_BROWSER_SUITE,
+         ["test_a_subdirectory_case"]),
+        ("test_an_indirect_fixture_case.py", _INDIRECT_BROWSER_SUITE,
+         ["test_an_indirect_fixture_case"]),
+        ("test_a_marked_case.py", _USEFIXTURES_BROWSER_SUITE,
+         ["test_a_marked_case"]),
+        ("test_a_static_contract.py", _STATIC_SUITE, []),
+    ],
+    ids=["subdirectory", "indirect-fixture", "usefixtures-marker", "static"],
+)
+def test_the_rendered_inventory_infers_the_property_not_the_file_name(
+    tmp_path, relative, source, expected,
+):
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    assert sorted(_browser_using_modules(tmp_path)) == expected
+
+
+def test_two_test_modules_may_not_share_a_release_registry_stem(tmp_path):
+    for subdirectory in ("a", "b"):
+        path = tmp_path / subdirectory / "test_duplicate_stem.py"
+        path.parent.mkdir()
+        path.write_text(_STATIC_SUITE, encoding="utf-8")
+    with pytest.raises(AssertionError, match="share a stem"):
+        _browser_using_modules(tmp_path)
 
 
 def test_release_mode_fails_a_skipped_rendered_contract(tmp_path):
@@ -749,11 +955,33 @@ def test_release_mode_fails_a_skipped_rendered_contract(tmp_path):
     The fake Playwright launches and reports Chromium missing, so the shared
     browser fixture skips a real release-required module. With MW_RELEASE=1 the
     conftest hook must turn that skip into a failed run and name the install
-    command instead of letting the release go green.
+    command instead of letting the release go green. This is the test-level
+    skip path (`pytest_runtest_makereport`).
     """
     result = _run_rendered(
         tmp_path, module=BROWSER_RENDERED, browser=True, release=True,
         select=BROWSER_RENDERED_CASE,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "playwright install --with-deps chromium" in output, output
+
+
+def test_release_mode_fails_a_collection_skipped_rendered_module(tmp_path):
+    """The collection-skip path is separate and must fail the session too.
+
+    `test_frontend_round30_s4_rendered.py` calls ``pytest.importorskip`` at
+    module import, which is handled by ``pytest_collectreport``, not the
+    test-report wrapper. Run it beside a passing test so a missing hook exits 0
+    instead of the ``no tests collected`` exit 5, which would otherwise look
+    like the guard worked.
+    """
+    result = _run_rendered(
+        tmp_path, module=S4_RENDERED, browser=False, release=True,
+        extra=(
+            "scripts/tests/test_release_upgrade_notes.py::"
+            "test_the_python_checkout_carries_the_release_tags",
+        ),
     )
     output = result.stdout + result.stderr
     assert result.returncode != 0, output

@@ -204,16 +204,15 @@ def test_second_wide_read_answers_the_shared_503_then_capacity_returns(
 
 def test_admission_follows_the_read_shape_not_the_request_label(
         monkeypatch, client, seeded_model, builders):
-    """RAM-covered charts run beside a parked wide read; old-since card does not.
+    """RAM-covered and timeline reads bypass the gate; wide shapes are refused.
 
-    The parked modal request is genuinely wide (its default range starts at
-    ``first_ts_epoch``). While it holds the slot:
-    * a covered modal and the default card chart are RAM reads and answer
-      immediately without entering the gate;
-    * a card chart with a ``since`` older than ``recent_history`` opens the
-      same whole-window read as a modal and is refused;
-    * the health view stays wide (SQL-only bucketing) and is refused;
-    * timeline history keeps its page budget, while a non-timeline sort is wide.
+    Every single-model read now shares one physical worker, so a non-wide read
+    cannot *complete* beside a parked wide read. Shape routing is therefore
+    observed after the parked read is released: covered modal/card charts and
+    timeline history answer 200 and reach the builder with ``wide=False``. A
+    second parked wide read then proves the wide shapes (an old-since card, the
+    SQL-only health view, and a non-timeline history sort) are refused before
+    they reach the builder.
     """
     _install(monkeypatch, builders)
     monkeypatch.setattr(st, "WINDOW_READ_WAIT_SECONDS", 0.2)
@@ -222,16 +221,34 @@ def test_admission_follows_the_read_shape_not_the_request_label(
     try:
         assert builders.two_entered.wait(5), (
             "the wide request did not enter the builder, so no slot was held")
+    finally:
+        builders.release.set()
+        _joined(first, results, "first")
 
-        covered_modal = client.get("/api/metrics", params={
-            "model": MODEL, "type": "modal", "since": COVERED_SINCE})
-        assert covered_modal.status_code == 200, covered_modal.text
-        assert ("modal", "benchmark", False) in builders.chart_calls
+    covered_modal = client.get("/api/metrics", params={
+        "model": MODEL, "type": "modal", "since": COVERED_SINCE})
+    assert covered_modal.status_code == 200, covered_modal.text
+    assert ("modal", "benchmark", False) in builders.chart_calls
 
-        card = client.get("/api/metrics", params={"model": MODEL, "type": "card"})
-        assert card.status_code == 200, card.text
-        assert ("card", "benchmark", False) in builders.chart_calls
+    card = client.get("/api/metrics", params={"model": MODEL, "type": "card"})
+    assert card.status_code == 200, card.text
+    assert ("card", "benchmark", False) in builders.chart_calls
 
+    timeline = client.get("/api/metrics", params={
+        "model": MODEL, "type": "history", "sort": "time"})
+    assert timeline.status_code == 200, timeline.text
+    assert "time" in builders.history_calls
+
+    # Park a fresh wide read; the wide shapes must be refused by the gate and
+    # never dispatched to the shared worker.
+    builders.release.clear()
+    with builders._lock:
+        builders.wide_entered = 0
+    builders.two_entered.clear()
+    second = _start(client, WIDE_PARAMS, results, "second")
+    try:
+        assert builders.two_entered.wait(5), (
+            "the second wide request did not enter the builder")
         old_card = client.get("/api/metrics", params={
             "model": MODEL, "type": "card", "since": OLD_SINCE})
         _assert_busy(old_card)
@@ -243,12 +260,6 @@ def test_admission_follows_the_read_shape_not_the_request_label(
             "view": "health", "since": COVERED_SINCE})
         _assert_busy(health)
 
-        timeline = client.get("/api/metrics", params={
-            "model": MODEL, "type": "history", "sort": "time"})
-        assert timeline.status_code == 200, timeline.text
-        assert "time" in builders.history_calls
-
-        # A non-timeline history sort has no cursor/page budget: it is wide.
         wide = client.get("/api/metrics", params={
             "model": MODEL, "type": "history", "sort": "-tps"})
         _assert_busy(wide)
@@ -256,7 +267,7 @@ def test_admission_follows_the_read_shape_not_the_request_label(
             "a refused wide history read must not reach the builder")
     finally:
         builders.release.set()
-        _joined(first, results, "first")
+        _joined(second, results, "second")
 
 
 def test_a_builder_exception_releases_the_slot(monkeypatch, seeded_model):
@@ -329,12 +340,14 @@ def test_cancelled_waiter_and_cancelled_holder_never_leak_a_permit(
         holder.cancel()
         with pytest.raises(asyncio.CancelledError):
             await holder
+        # The shared model-read worker is physically one thread: let the
+        # abandoned builder finish before admitting the next read, then prove
+        # the cancelled holder did not leak the semaphore permit.
+        worker_release.set()
+        await asyncio.sleep(0.05)
         admitted = await routes._run_window_read(lambda: {"ok": True})
         assert admitted.status_code == 200, (
             "a cancelled holder leaked its permit: " f"{admitted.status_code}")
-        # Let the abandoned worker finish before the loop shuts down.
-        worker_release.set()
-        await asyncio.sleep(0.05)
 
     asyncio.run(scenario())
 

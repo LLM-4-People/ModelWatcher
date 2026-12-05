@@ -332,6 +332,172 @@ def test_stale_generation_drop_compensates_the_cache(fresh_db, tmp_path,
     assert entry["total_tests"] == 0
 
 
+def _populated_entry(now: float) -> dict:
+    """A cache entry carrying every field a previous database could own."""
+    entry = make_cache_entry(
+        status="online",
+        degraded_source="http",
+        degraded_since=now - 300,
+        total_tests=7,
+        total_success=5,
+        first_ts_epoch=now - 7200,
+        uptime_pct=99.0,
+        last_test={"request_id": "old-bench"},
+        last_success_test={"request_id": "old-success"},
+        last_success_epoch=now - 600,
+        last_benchmark_epoch=now - 600,
+        last_health_epoch=now - 500,
+        last_health_success=True,
+        last_health_error=None,
+        last_health_ttft_ms=120.0,
+        last_health_request_id="old-health",
+        last_health_success_epoch=now - 500,
+        last_audit_epoch=now - 400,
+        last_audit_result={"passed": 1},
+        last_probe_epoch=now - 300,
+        last_probe_result={"success": True},
+        recent_history=[{"row_id": "old-1"}, {"row_id": "old-2"}],
+        reliability_score=88.0,
+        trends={"speed_score": {"direction": "up"}},
+        _scores_version=4,
+        _cached_scores={"consistency": 77},
+        _card_buckets={"speed": [{"ts": now - 60}]},
+    )
+    entry["_write_seq"] = 9
+    entry["testing_benchmark"] = True
+    entry["testing_health"] = True
+    entry["testing_audit"] = True
+    entry["testing_probe"] = True
+    entry["_pending_retry"] = {"attempt": 1, "total": 3}
+    entry[db._STAGED_HISTORY_KEY] = {("old-1", 1)}
+    db._publish_state_projection(entry)
+    return entry
+
+
+def test_a_reentrant_init_resets_every_cached_projection_field(fresh_db, tmp_path):
+    """Re-opening must discard every field computed from the retired file.
+
+    The stale-generation case above asserts only ``total_tests``. That leaves
+    status, outage state, uptime, trends, reliability, the last-run slots,
+    history/staged rows, first start, sequence, testing flags, score memo, card
+    buckets, and the projector publication untested: each can survive while the
+    suite stays green, and a reader then serves data that lives only in the old
+    file.
+    """
+    key = "R32::reentrant-reset"
+    now = time.time()
+    entry = _populated_entry(now)
+    st.model_cache[key] = entry
+
+    db.init(tmp_path / "replacement.db")
+
+    assert entry["status"] == "unknown"
+    assert entry["uptime_pct"] is None
+    assert entry["degraded_source"] is None
+    assert entry["degraded_since"] is None
+    assert entry["trends"] == {}
+    assert entry["reliability_score"] is None
+    assert entry["total_tests"] == 0
+    assert entry["total_success"] == 0
+    assert entry["first_ts_epoch"] is None
+    assert entry["_write_seq"] == 0
+    assert entry["recent_history"] == []
+    assert db._STAGED_HISTORY_KEY not in entry
+    assert entry["testing_benchmark"] is False
+    assert entry["testing_health"] is False
+    assert entry["testing_audit"] is False
+    assert entry["testing_probe"] is False
+    assert "_pending_retry" not in entry
+    assert entry["_scores_version"] == 0
+    assert entry["_cached_scores"] is None
+    assert entry["_cached_scores_version"] == -1
+    assert entry["_card_buckets"] is None
+    assert entry["_card_buckets_version"] == -1
+    for slot in ("last_test", "last_success_test", "last_success_epoch",
+                 "last_benchmark_epoch", "last_health_epoch",
+                 "last_health_success", "last_health_error",
+                 "last_health_ttft_ms", "last_health_request_id",
+                 "last_health_success_epoch", "last_audit_epoch",
+                 "last_audit_result", "last_probe_epoch", "last_probe_result"):
+        assert entry[slot] is None, slot
+    projection = entry[db._STATE_PROJECTION_KEY]
+    assert projection["total_tests"] == 0
+    assert projection["total_success"] == 0
+    assert projection["write_seq"] == 0
+    assert db._live_state_projection(entry, 0) is projection
+
+
+def test_a_reentrant_init_adopts_the_open_files_projection(
+        fresh_db, tmp_path, monkeypatch):
+    """The reset adopts the replacement's row and history, not always zero.
+
+    A function that zeroed every field would pass the empty-replacement case
+    and still break a re-init onto a file that already has this model's
+    counters, start, sequence, status, outage, analysis, and last-run slots.
+    """
+    key = "R32::reentrant-row"
+    replacement = tmp_path / "replacement.db"
+    now = time.time()
+    first = now - 3600
+    db.init(replacement)
+    row = h.record(now - 60, request_id="b-row")
+    h.seed({key: [row]})
+    trend = {"speed_score": {"direction": "up", "change": 3.0,
+                             "unit": "tps", "data_points": 12},
+             "since_ts": first}
+    db.upsert_model_state(key, {
+        "status": "offline",
+        "degraded_source": "http",
+        "degraded_since": now - 300,
+        "total_tests": 3,
+        "total_success": 2,
+        "first_ts_epoch": first,
+        "write_seq": 7,
+        "uptime_pct": 66.0,
+        "trends_json": json.dumps(trend),
+        "reliability_score": 88.0,
+    })
+    db.commit()
+    with db._write_lock, db._write_transaction():
+        db._write_conn.execute(
+            "INSERT INTO audit_results (model_key, ts_epoch, passed, total, "
+            "pass_rate, success, suites_json) VALUES (?, ?, 1, 1, 100.0, 1, '[]')",
+            (key, now - 40))
+        db._write_conn.execute(
+            "INSERT INTO probe_results (model_key, ts_epoch, provider, success) "
+            "VALUES (?, ?, 'test', 1)", (key, now - 30))
+
+    entry = _populated_entry(now)
+    st.model_cache[key] = entry
+
+    db.init(replacement)
+
+    assert entry["status"] == "offline"
+    assert entry["degraded_source"] == "http"
+    assert entry["degraded_since"] == now - 300
+    assert entry["uptime_pct"] == 66.0
+    assert entry["total_tests"] == 3
+    assert entry["total_success"] == 2
+    assert entry["first_ts_epoch"] == first
+    assert entry["_write_seq"] == 7
+    assert entry["trends"] == trend
+    assert entry["reliability_score"] == 88.0
+    assert [r["request_id"] for r in entry["recent_history"]] == ["b-row"]
+    assert entry["_scores_version"] == 1
+    assert entry["last_test"]["request_id"] == "b-row"
+    assert entry["last_benchmark_epoch"] == row["ts_epoch"]
+    assert entry["last_audit_result"]["passed"] == 1
+    assert entry["last_audit_epoch"] == now - 40
+    assert entry["last_probe_result"]["success"] is True
+    assert entry["last_probe_epoch"] == now - 30
+    assert db._STAGED_HISTORY_KEY not in entry
+    projection = entry[db._STATE_PROJECTION_KEY]
+    assert projection["total_tests"] == 3
+    assert projection["total_success"] == 2
+    assert projection["write_seq"] == 7
+    assert db._live_state_projection(entry, 7) is projection
+
+
 # ── Cluster C: state integer contract ─────────────────────────────────────
 
 

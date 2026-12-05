@@ -135,16 +135,12 @@ _DEFAULT_EXECUTOR_ALLOWLIST = {
     "prune_orphan_favicons": "filesystem unlink of orphaned icon files",
     "gzip.compress": "CPU: pre-compresses a cached response body",
     "webpush": "blocking HTTPS delivery of one push message (network)",
-    "_read_adoption_snapshot": "one indexed state read + its recent-history window, adopted before a write",
-    "get_providers_grouped": "reads + serialisation of the provider registry",
-    "builder": (
-        "the chart/history builder get_metrics selected for this request "
-        "(reads + aggregation; the page-less whole-window form is admitted by "
-        "routes._run_window_read, the page-budgeted form runs directly)"
+    "_read_adoption_snapshot": (
+        "one pinned adoption read: state, history, last slots, no-state replay"
     ),
-    "_build_under_heavy_operation": (
-        "the admitted whole-window builder wrapped by the shared "
-        "heavy-chunk-operation owner (one chart/page/fold transient at a time)"
+    "get_providers_grouped": "reads + serialisation of the provider registry",
+    "executor.shutdown": (
+        "waits for the shared single-model read worker after requests drain"
     ),
     "select_cold_fold_groups": (
         "read: the fold's due-group scan, deliberately outside the single-thread "

@@ -25,6 +25,7 @@ import {
   _renderSortedData,
   _fetchInitialHistory,
   _showTier2, BENCH_COLS,
+  paintTableColsControl, setTier2Session, clearTier2Session,
   setOpenModelKey as setHistOpenModelKey, prependHistoryRecord,
   resetHistoryState, resetHistoryForOpen, _syncHistoryOrder,
   getHistoryTab, _setHistoryTab, getBenchmarkHistory, getHealthTableRows,
@@ -738,16 +739,19 @@ export function openModal(key) {
     const histTabHealth = document.getElementById('hist-tab-health');
 
     if (toggleBtn) {
-      toggleBtn.classList.toggle('active', _showTier2());
+      paintTableColsControl();
       toggleBtn.addEventListener('click', () => {
-        const show = storageGet(LS.TABLE_COLS) !== '1';
-        storageSet(LS.TABLE_COLS, show ? '1' : '0');
+        const show = !_showTier2();
+        // Persisting may fail (quota/blocked site data). Keep the session value
+        // and paint from it anyway; a later successful write, or another tab's
+        // storage event, clears the override.
+        if (storageSet(LS.TABLE_COLS, show ? '1' : '0')) clearTier2Session();
+        else setTier2Session(show);
         // Hiding the sorted tier-2 column resets the sort inside the history
         // owner, so the cached order may no longer match the header.
         if (_syncHistoryOrder()) _fetchInitialHistory(openId);
         else _renderSortedData(true);
-        toggleBtn.classList.toggle('active', show);
-        toggleBtn.setAttribute('aria-pressed', String(show));
+        paintTableColsControl();
       });
     }
     if (histTabBenchmark) {
@@ -758,7 +762,7 @@ export function openModal(key) {
         histTabBenchmark.setAttribute('aria-pressed', 'true');
         histTabHealth?.classList.remove('active');
         histTabHealth?.setAttribute('aria-pressed', 'false');
-        if (toggleBtn) { toggleBtn.classList.remove('hidden'); toggleBtn.classList.toggle('active', _showTier2()); toggleBtn.setAttribute('aria-pressed', String(_showTier2())); }
+        if (toggleBtn) { toggleBtn.classList.remove('hidden'); paintTableColsControl(); }
         // Cached rows keep the sort they were fetched with; an incomplete set
         // cannot be re-ordered into a valid cursor, so it is refetched.
         if (getBenchmarkHistory().length === 0 || _syncHistoryOrder('benchmark')) {

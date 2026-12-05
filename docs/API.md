@@ -430,7 +430,7 @@ An unusable `client_id` has exactly one published grammar, owned by `push_servic
 
 **Example**:
 ```bash
-curl -H "X-Push-Auth: q1w2e3r4t5y6u7i8o9p0" \
+curl -H "X-Push-Auth: MDEyMzQ1Njc4OWFiY2RlZg" \
   "http://localhost:8080/api/notifications?client_id=c_a1b2c3d4"
 ```
 ```json
@@ -558,7 +558,7 @@ Unsubscribe from web push. Without `client_id` the endpoint URL itself is the be
 ```bash
 curl -X DELETE http://localhost:8080/api/push/subscribe \
   -H "Content-Type: application/json" \
-  -d '{"client_id": "c_1a2b3c4d", "auth": "q1w2e3r4t5y6u7i8o9p0"}'
+  -d '{"client_id": "c_1a2b3c4d", "auth": "MDEyMzQ1Njc4OWFiY2RlZg"}'
 ```
 
 ### PUT /api/push/preferences
@@ -591,7 +591,7 @@ the same `{"ok": true}` body; the route is not an existence oracle.
 ```bash
 curl -X PUT http://localhost:8080/api/push/preferences \
   -H "Content-Type: application/json" \
-  -d '{"client_id": "c_1a2b3c4d", "auth": "q1w2e3r4t5y6u7i8o9p0", "prefs": {"enabled": true, "offline": true, "degraded_tps_tier": 2}}'
+  -d '{"client_id": "c_1a2b3c4d", "auth": "MDEyMzQ1Njc4OWFiY2RlZg", "prefs": {"enabled": true, "offline": true, "degraded_tps_tier": 2}}'
 ```
 
 ### POST /api/push/test
@@ -637,7 +637,7 @@ The optional `X-Push-Auth` request header carries the subscription's `auth` secr
 
 **Example**:
 ```bash
-curl -H "X-Push-Auth: q1w2e3r4t5y6u7i8o9p0" \
+curl -H "X-Push-Auth: MDEyMzQ1Njc4OWFiY2RlZg" \
   "http://localhost:8080/api/push/validate?client_id=c_a1b2c3d4"
 ```
 ```json

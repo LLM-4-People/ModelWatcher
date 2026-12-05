@@ -301,6 +301,14 @@
    #repo-link { flex: 0 0 auto; }
    #repo-link + a { min-width: 0; }
    #repo-link + a h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+   /* The measured wordmark owner adds this class whenever the one-line name
+      does not fit, at any viewport/root, so every name shape wraps instead of
+      being clipped. The base ellipsis stays for names that fit on normal
+      desktop widths. */
+   #repo-link + a h1.wordmark-wrap {
+     white-space: normal; overflow-wrap: anywhere; text-overflow: clip;
+     line-height: 1.2;
+   }
 
   /* A card must never leave the accessibility tree. `[id^="card-"]` also
      matched `#card-desc-*` (the model-name button's description), so Chrome
@@ -391,14 +399,12 @@
     .float-bar .flex.items-center.gap-3 { gap:8px; }
     /* Above root24 the measured tight header can be narrower than the mark,
        the socket dot and the one-token wordmark together, especially with
-       horizontal safe insets. Give the dot back 8 px of its rem gutter and
-       let the h1 wrap at the camel-case <wbr> boundaries inserted at init;
-       the base ellipsis stays the owner at normal roots and desktop widths. */
+       horizontal safe insets. Give the dot back 8 px of its rem gutter; the
+       measured wordmark owner (utils.js) adds `.wordmark-wrap` to the h1 for
+       every name shape, so wrapping is no longer tied to camel transitions.
+       The tighter line-height stays for the one-line compact case. */
     .header-tight #ws-status { margin-left: 8px; }
-    .header-tight #repo-link + a h1 {
-      white-space: normal; overflow-wrap: anywhere; text-overflow: clip;
-      line-height: 1.2;
-    }
+    .header-tight #repo-link + a h1 { line-height: 1.2; }
   }
   button, a, [role="button"], .chart-view-pill, .notif-toggle, .notif-chip, .tier-seg-opt, .toast, .notif-close-btn, .notif-icon-btn, .notif-dropdown-item, .notif-link-btn, .notif-empty-cta, .help-close-btn, .help-tab, #modal-close, [data-sort], [data-acc-toggle] { touch-action: manipulation; }
   [data-tip], [data-tip-id] { cursor: help; touch-action: manipulation; }
@@ -768,16 +774,18 @@
    right cluster wraps. `min(18rem, 100%)` is required: a bare 18rem floor is
    wider than a 640/root32 header's content box and overlaps the close reserve. */
 @media (min-width: 640px) { .modal-header-title { min-width: min(18rem, 100%); } }
-/* The identity line is budgeted by its slot, not the viewport. A three-line
-   clamp keeps the full name readable when the close/right cluster leaves less
-   than one line, and paints a single line whenever the slot has room; no
-   breakpoint reverts to nowrap merely because the viewport grew. */
+/* The identity line is budgeted by its slot, not the viewport. The name takes
+   its own wrapped row whenever the provider plus a readable 7em name basis
+   cannot share one line. The 4.8-line cap is a scroll disclosure for an
+   extreme name: a legal four-line name paints whole, while a five-line id
+   keeps the modal body usable and stays reachable by scrolling the title. */
+#modal-title > span:first-child { flex-wrap: wrap; row-gap: 0; }
 .modal-title-name {
-  min-width: 0; overflow: hidden; text-overflow: clip;
+  min-width: 0; overflow: hidden; overflow-y: auto; text-overflow: clip;
   white-space: normal; overflow-wrap: anywhere;
-  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  display: block; flex: 1 1 7em; max-height: 4.8lh;
 }
-.modal-provider-group { display: inline-flex; align-items: center; min-width: 0; white-space: nowrap; }
+.modal-provider-group { display: inline-flex; align-items: center; min-width: 0; flex: 0 0 auto; max-width: 100%; white-space: nowrap; }
 .modal-header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; flex-shrink: 1; min-width: 0; margin-left: auto; }
 /* The close button is an icon target, not text: at a 32 px root the rem box
    would be 88 px and eat most of the compact title row. 44 CSS px is the
@@ -800,19 +808,18 @@
        the full content width on the row below, so the close reserve is applied
        to the provider group, not to the whole title box. */
     .modal-header-title { flex: 1 1 100%; min-width: 0; padding-right: 0; box-sizing: border-box; overflow: hidden; }
-    #modal-title > span:first-child { flex-wrap: wrap; row-gap: 0; }
     #modal-title .provider-link,
     #modal-title .provider-name-text { flex: 0 1 auto; }
     #modal-title .modal-provider-group {
       flex: 0 1 100%; max-width: 100%;
       padding-right: var(--modal-close-reserve); box-sizing: border-box;
     }
-    /* The name is the identity line, not a one-line ellipsis. The shared
-       three-line clamp sizes it against the row the header actually leaves,
-       so a narrow desktop title and the compact 200 % case both keep the full
-       string; the full name also remains in the heading's accessible name. */
+    /* The name is the identity line, not a clamped preview. A compact 1.2
+       line-height keeps a four-line 30-character name inside the same header
+       height the old three-line 1.75 clamp consumed, so the body stays
+       scrollable while the full string paints. */
     #modal-title .modal-title-name {
-      flex: 1 1 100%;
+      flex: 1 1 100%; line-height: 1.2; padding-top: 2px;
     }
     .modal-header-right { flex: 1 1 100%; flex-wrap: wrap; margin-left: 0; flex-shrink: 1; align-items: flex-start; gap: 0.5rem; margin-top: 0; }
     .modal-header-badges { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
@@ -876,22 +883,23 @@
   #toast-container {
     /* Below both panels (60) so a toast never covers open notification/help content. */
     position: fixed;
-    /* The 70 px is the design anchor, not the whole header height: a top
-       safe-area inset shifts the sticky header and its action cluster down, so
-       the tray anchor follows it. At inset 0 the computed top stays 70 px. */
-    top: calc(70px + var(--safe-top));
+    /* The measured header is the anchor: `--header-h` already includes the
+       safe-top inset and every wrapped meta line, so a 200 % root cannot leave
+       the tray inside the header over the Help cluster. 70 px is only the
+       no-observer fallback. */
+    top: calc(max(70px, var(--header-h, 70px)) + 8px);
     right: max(16px, var(--safe-right));
     z-index: 55;
     display: flex; flex-direction: column; gap: 8px;
     pointer-events: none; max-width: 360px; width: calc(100vw - 32px);
     /* The tray is a bounded stack, not an unbounded overlay: four long toasts
        used to grow upward off a short landscape viewport and cover the header.
-       The bound clears the top inset and the larger of the 16 px edge gap and
-       the bottom inset, so the last toast's border stays above a home
-       indicator; at both insets 0 it reduces to viewport - 70 - 16. Only toasts
+       The bound subtracts the measured header, both 8 px gaps and the measured
+       footer (which already includes the safe-bottom inset), so the last
+       toast's border stays above the footer and a home indicator. Only toasts
        take pointer events, so the gaps stay click-through while a wheel/touch
        over a toast scrolls the tray. */
-    max-height: calc(100dvh - 70px - var(--safe-top) - max(16px, var(--safe-bottom)));
+    max-height: calc(100dvh - max(70px, var(--header-h, 70px)) - 8px - max(2rem, var(--footer-h, 4rem)) - 8px);
     overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
   }
   /* While the detail modal is open its panel and close button are the top

@@ -233,6 +233,8 @@ export function trapTabIn(container, e, extraScopes = []) {
 const _DIALOG_STACK = [];
 const _PROJECTION_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT']);
 let _projectionSaved = null;
+let _projectionEnrolled = null;
+let _dialogSurfaceSaved = null;
 
 function _projectionExposed() {
   const exposed = new Set();
@@ -243,36 +245,122 @@ function _projectionExposed() {
   return exposed;
 }
 
+function _stackSurfaces() {
+  const dialogs = new Set();
+  const all = new Set();
+  for (const entry of _DIALOG_STACK) {
+    dialogs.add(entry.dialog);
+    all.add(entry.dialog);
+    for (const extra of entry.extras) all.add(extra);
+  }
+  return { dialogs, all };
+}
+
 function _projectionTargets() {
   if (typeof document === 'undefined' || !document.body) return [];
   const children = document.body.children;
   if (!children) return [];
   const exposed = _projectionExposed();
   return Array.from(children).filter(el =>
-    !_PROJECTION_SKIP_TAGS.has(el.tagName) && !exposed.has(el));
+    !_PROJECTION_SKIP_TAGS.has(el.tagName) && !exposed.has(el)
+    // Already hidden by its owner: projecting it would only hide stale
+    // attributes to restore on close.
+    && !el.hidden
+    && !(el.hasAttribute('inert') && el.getAttribute('aria-hidden') === 'true'));
+}
+
+function _saveProjectionAttrs(el) {
+  return { inert: el.hasAttribute('inert'), ariaHidden: el.getAttribute('aria-hidden') };
+}
+
+function _restoreProjectionAttrs(el, prev) {
+  if (prev.inert) el.setAttribute('inert', '');
+  else el.removeAttribute('inert');
+  if (prev.ariaHidden === null) el.removeAttribute('aria-hidden');
+  else el.setAttribute('aria-hidden', prev.ariaHidden);
+}
+
+function _projectElement(el) {
+  el.setAttribute('inert', '');
+  el.setAttribute('aria-hidden', 'true');
 }
 
 function _restoreProjection() {
-  if (!_projectionSaved) return;
-  for (const [el, prev] of _projectionSaved) {
-    if (!prev.inert) el.removeAttribute('inert');
-    if (prev.ariaHidden === null) el.removeAttribute('aria-hidden');
-    else el.setAttribute('aria-hidden', prev.ariaHidden);
+  if (_projectionSaved) {
+    for (const [el, prev] of _projectionSaved) _restoreProjectionAttrs(el, prev);
+    _projectionSaved = null;
   }
-  _projectionSaved = null;
+  _projectionEnrolled = null;
+  if (_dialogSurfaceSaved) {
+    for (const [el, prev] of _dialogSurfaceSaved) _restoreProjectionAttrs(el, prev);
+    _dialogSurfaceSaved = null;
+  }
 }
 
 function _applyDialogProjection(active) {
   if (!active) { _restoreProjection(); return; }
-  if (_projectionSaved) return;
-  _projectionSaved = new Map();
-  for (const el of _projectionTargets()) {
-    _projectionSaved.set(el, {
-      inert: el.hasAttribute('inert'),
-      ariaHidden: el.getAttribute('aria-hidden'),
-    });
-    el.setAttribute('inert', '');
-    el.setAttribute('aria-hidden', 'true');
+  const exposed = _projectionExposed();
+  const { dialogs, all } = _stackSurfaces();
+  const firstProjection = !_projectionSaved;
+  if (!_projectionSaved) {
+    _projectionSaved = new Map();
+    _projectionEnrolled = new Set();
+  }
+  if (!_dialogSurfaceSaved) _dialogSurfaceSaved = new Map();
+  // Page chrome. An element that just became a dialog surface is removed from
+  // this map without restoring a stale snapshot when its own open path already
+  // cleared the projected attributes; if it still carries exactly our
+  // `inert` + `aria-hidden` pair, the projection is restored first.
+  for (const [el, prev] of [..._projectionSaved]) {
+    if (!el.isConnected) { _projectionSaved.delete(el); continue; }
+    if (!exposed.has(el)) {
+      // Reassert the projection on every stack mutation: a dialog close must
+      // not leave page chrome exposed because an attribute was cleared while
+      // another dialog owned the stack.
+      _projectElement(el);
+      continue;
+    }
+    if (!dialogs.has(el)
+        || (el.hasAttribute('inert') && el.getAttribute('aria-hidden') === 'true')) {
+      _restoreProjectionAttrs(el, prev);
+    }
+    _projectionSaved.delete(el);
+  }
+  // A body child created after the first projection (the date popover and the
+  // outside focus probe are the real cases) stays outside the saved set, so a
+  // later stack mutation must not retroactively make it inert. Only the first
+  // projection enrolls new page chrome; an enrolled element that is promoted
+  // to a dialog and then released is re-projected by the enrolled pass.
+  if (firstProjection) {
+    for (const el of _projectionTargets()) {
+      _projectionEnrolled.add(el);
+      _projectionSaved.set(el, _saveProjectionAttrs(el));
+      _projectElement(el);
+    }
+  } else {
+    for (const el of _projectionEnrolled) {
+      if (!el.isConnected) { _projectionEnrolled.delete(el); continue; }
+      if (exposed.has(el) || all.has(el) || _projectionSaved.has(el)) continue;
+      _projectionSaved.set(el, _saveProjectionAttrs(el));
+      _projectElement(el);
+    }
+  }
+  // The dialog stack. Only the topmost dialog and its extras stay exposed; a
+  // lower dialog is saved once and projected until it becomes top again. Every
+  // stack mutation reconciles both directions, so a second pre-existing dialog
+  // is promoted instead of leaving the lower dialog exposed.
+  const top = _DIALOG_STACK[_DIALOG_STACK.length - 1];
+  const topSurfaces = new Set(top ? [top.dialog, ...top.extras] : []);
+  for (const [el, prev] of [..._dialogSurfaceSaved]) {
+    if (!el.isConnected || topSurfaces.has(el) || !all.has(el)) {
+      _restoreProjectionAttrs(el, prev);
+      _dialogSurfaceSaved.delete(el);
+    }
+  }
+  for (const el of all) {
+    if (!el || topSurfaces.has(el) || _dialogSurfaceSaved.has(el)) continue;
+    _dialogSurfaceSaved.set(el, _saveProjectionAttrs(el));
+    _projectElement(el);
   }
 }
 
@@ -309,8 +397,73 @@ function _publishChromeMetrics(header, footer) {
   const tight = compact && rootPx >= _CHROME_TIGHT_ROOT;
   if (tight !== _chromeTight) {
     _chromeTight = tight;
-    root.classList.toggle('header-tight', tight);
+    _applyHeaderTight(root, tight);
   }
+  // The measured wordmark is the one owner of wrap vs ellipsis. At compact
+  // widths and 200 % roots any name shape wraps when its one-line width does
+  // not fit; normal desktop roots keep the base ellipsis. The single-line
+  // width is measured on a detached clone, not by removing the class from the
+  // live h1 inside this ResizeObserver callback: a live flip changes the header
+  // height and produces a ResizeObserver loop error.
+  const title = document.querySelector('.header-home-link h1');
+  if (title) {
+    const wrap = (compact || rootPx >= _CHROME_TIGHT_ROOT)
+      && _wordmarkSingleLineWidth(title) > title.clientWidth + 1;
+    _applyWordmarkWrap(title, wrap);
+  }
+}
+
+let _headerTightRaf = 0;
+
+function _applyHeaderTight(root, tight) {
+  const apply = () => {
+    _headerTightRaf = 0;
+    root.classList.toggle('header-tight', tight);
+  };
+  if (typeof requestAnimationFrame !== 'function') { apply(); return; }
+  // The class changes the header height; toggling it inside the observer
+  // callback makes the same ResizeObserver deliver an undelivered-notification
+  // loop on the 640 -> 320/root32 resize. Apply it on the next frame instead.
+  if (_headerTightRaf) cancelAnimationFrame(_headerTightRaf);
+  _headerTightRaf = requestAnimationFrame(apply);
+}
+
+let _wordmarkWrapRaf = 0;
+
+function _applyWordmarkWrap(title, wrap) {
+  if (title.classList.contains('wordmark-wrap') === wrap) return;
+  const apply = () => {
+    _wordmarkWrapRaf = 0;
+    if (title.isConnected) title.classList.toggle('wordmark-wrap', wrap);
+  };
+  if (typeof requestAnimationFrame !== 'function') { apply(); return; }
+  // Defer the live class mutation out of the ResizeObserver callback: the
+  // header height changes, and a synchronous flip makes Chromium report an
+  // undelivered-notification loop. The next observer pass sees a stable state.
+  if (_wordmarkWrapRaf) cancelAnimationFrame(_wordmarkWrapRaf);
+  _wordmarkWrapRaf = requestAnimationFrame(apply);
+}
+
+function _wordmarkSingleLineWidth(el) {
+  const cs = getComputedStyle(el);
+  const clone = el.cloneNode(true);
+  clone.textContent = el.textContent;
+  clone.removeAttribute('id');
+  clone.classList.remove('wordmark-wrap');
+  clone.style.cssText = [
+    'position:fixed', 'left:-10000px', 'top:0', 'visibility:hidden',
+    'display:block', 'margin:0', 'padding:0', 'border:0',
+    'box-sizing:border-box', 'white-space:nowrap', 'width:max-content',
+    'max-width:none', 'overflow:visible', 'text-overflow:clip',
+    `font-family:${cs.fontFamily}`, `font-size:${cs.fontSize}`,
+    `font-weight:${cs.fontWeight}`, `font-style:${cs.fontStyle}`,
+    `letter-spacing:${cs.letterSpacing}`, `line-height:${cs.lineHeight}`,
+    `text-transform:${cs.textTransform}`, `word-spacing:${cs.wordSpacing}`,
+  ].join(';');
+  document.body.appendChild(clone);
+  const width = clone.getBoundingClientRect().width;
+  clone.remove();
+  return width;
 }
 
 export function initChromeMetrics() {

@@ -514,7 +514,7 @@ export function modalChartFocusFallback() { return null; }
 
 
 def _write_history_harness(tmp_path: Path) -> None:
-    """Copy the real api.js + modal-history.js with only their leaf imports stubbed."""
+    """Copy real api.js + modal-history.js + history-rows.js with leaf imports stubbed."""
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     for name, body in _HISTORY_STUBS.items():
@@ -527,4 +527,8 @@ def _write_history_harness(tmp_path: Path) -> None:
     for target in ("state", "utils", "format", "tooltips", "modal-ranges"):
         history = history.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     history = history.replace("'./api.js'", "'./api.mjs'")
+    # The pure row owner is real production code with no imports; copy it beside
+    # the history module and keep the relative specifier resolvable.
+    history = history.replace("'./history-rows.js'", "'./history-rows.mjs'")
+    (tmp_path / "history-rows.mjs").write_text(_read("history-rows.js"), encoding="utf-8")
     (tmp_path / "modal-history.mjs").write_text(history, encoding="utf-8")

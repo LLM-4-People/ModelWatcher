@@ -691,9 +691,11 @@ console.log('frame modal queue ok');
 
 def test_history_prepend_respects_sort_and_dedupes(tmp_path):
     source = _read("modal-history.js")
-    assert "function _historyRowIdentity(h)" in source
-    assert "return h.row_id != null ? String(h.row_id) : _rowIdentity(h);" in source
-    assert "rows.findIndex(r => cmp(r, record) > 0)" in source
+    rows = _read("history-rows.js")
+    assert "function historyRowIdentity(h)" in rows
+    assert "return h.row_id != null ? String(h.row_id) : rowIdentity(h);" in rows
+    assert "rows.findIndex(r => cmp(r, record) > 0)" in rows
+    assert "sameHistoryRow as _sameHistoryRow" in source
     assert "Sorted view shows the latest page" in source
 
     _write_history_harness(tmp_path)
@@ -2787,6 +2789,7 @@ export const _updateSortHeaders = () => {}; export const _fetchInitialHistory = 
 export const _bindDaySepClicks = () => {}; export const _measureTheadHeight = () => {}; export const _showTier2 = () => {};
 export const _headerHTML = () => ''; export const _accordionItems = () => ''; export const _activeHistory = () => [];
 export const BENCH_COLS = []; export const setOpenModelKey = () => {}; export const prependHistoryRecord = () => {};
+export const paintTableColsControl = () => {}; export const setTier2Session = () => {}; export const clearTier2Session = () => {};
 export const resetHistoryState = () => {}; export const resetHistoryForOpen = () => {}; export const _syncHistoryOrder = () => {};
 export const getHistoryTab = () => 'benchmark'; export const _setHistoryTab = () => {};
 export const getBenchmarkHistory = () => []; export const getHealthTableRows = () => [];
@@ -2872,8 +2875,8 @@ console.log('provider text owner ok');
 
     assert any(
         "flex-wrap: wrap" in body
-        for body in bodies("#modal-title > span:first-child", compact=True)
-    ), "the compact identity row still forces provider and name onto one line"
+        for body in bodies("#modal-title > span:first-child")
+    ), "the identity row still forces provider and name onto one line"
     assert any(
         "flex: 1 1 100%" in body
         for body in bodies("#modal-title .modal-title-name", compact=True)
@@ -2915,7 +2918,7 @@ def test_modal_title_is_phrasing_content_with_one_separator(tmp_path):
     assert re.search(r"overflow:\s*hidden", css), ".modal-title-name does not clip"
     assert re.search(r"white-space:\s*normal", css), ".modal-title-name cannot wrap"
     assert re.search(r"overflow-wrap:\s*anywhere", css), ".modal-title-name cannot break a long token"
-    assert re.search(r"-webkit-line-clamp:\s*3", css), ".modal-title-name lost its three-line identity budget"
+    assert re.search(r"max-height:\s*4\.8lh", css), ".modal-title-name lost its measured identity budget"
     assert not re.search(r"white-space:\s*nowrap", css), ".modal-title-name reverted to nowrap"
     assert re.search(r"min-width:\s*0", css), ".modal-title-name cannot shrink in the flex row"
     assert "titleEl.innerHTML = _modalTitleHTML(entry);" in modal
@@ -4822,6 +4825,8 @@ def _write_modal_runtime_harness(tmp_path) -> None:
         history = history.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     history = history.replace("'./api.js'", "'./stubs/api.mjs'")
     history = history.replace("'./modal-ranges.js'", "'./modal-ranges.mjs'")
+    history = history.replace("'./history-rows.js'", "'./history-rows.mjs'")
+    (tmp_path / "history-rows.mjs").write_text(_read("history-rows.js"), encoding="utf-8")
     (tmp_path / "modal-history.mjs").write_text(history, encoding="utf-8")
     modal = _read("modal.js")
     for target in ("state", "utils", "format", "chart", "dom", "api", "tooltips"):
@@ -4850,6 +4855,7 @@ function makeEl(id) {
                contains: (c) => s.has(c) };
     })(),
     addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+    hasAttribute() { return false; },
     getAttribute() { return null; }, focus() { document.activeElement = el; },
     querySelector() { return null; }, querySelectorAll() { return []; },
     closest() { return null; }, appendChild() {},
@@ -5627,7 +5633,7 @@ def test_every_chart_and_history_pill_group_announces_aria_pressed():
     assert 'aria-pressed="${_showTier2()}"' in modal
     assert 'role="group" aria-label="History test type"' in modal
     assert 'role="group" aria-label="History time range"' in modal
-    assert "toggleBtn.setAttribute('aria-pressed', String(show));" in modal
+    assert "paintTableColsControl();" in modal
     assert "histTabHealth.setAttribute('aria-pressed', 'true');" in modal
     assert "histTabBenchmark?.setAttribute('aria-pressed', 'false');" in modal
     assert 'aria-pressed="${active}"' in ranges

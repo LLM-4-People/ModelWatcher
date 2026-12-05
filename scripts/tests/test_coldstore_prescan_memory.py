@@ -229,18 +229,36 @@ def test_boot_geometry_tolerates_a_pre_migration_table(tmp_path, drop):
         conn.close()
 
 
-@pytest.mark.parametrize("statement,params", [
-    ("min_ts = ?", ("x",)),
-    ("decode_row_cap = ?", ("x",)),
+@pytest.mark.parametrize("statement,params,strict", [
+    ("decode_row_cap = ?", ("x",), True),
+    ("min_ts = ?", ("x",), False),
 ])
-def test_boot_geometry_covers_every_field(folded, statement, params):
-    """The boot scan selects the full geometry, not only the period fields."""
+def test_boot_geometry_covers_every_field(folded, statement, params, strict):
+    """The boot scan selects every field, refusing only damaged geometry.
+
+    A TEXT ``decode_row_cap`` leaves the reader without a provable row ceiling,
+    so boot still refuses with the documented restore remedy. A stored
+    timestamp bound is advisory metadata instead: a TEXT ``min_ts`` is UNKNOWN
+    under ``coldstore.chunk_bound_state`` (S2-33-02 / S2-N1), so the same scan
+    must accept the chunk and its payload must still decode and serve.
+    """
     with db._write_lock:
         db._write_conn.execute(
             f"UPDATE cold_chunks SET {statement} WHERE model_key = ?",
             (*params, KEY))
         db._write_conn.commit()
-    with (db._ReadConn() as conn,
-          pytest.raises(RuntimeError, match="unreadable") as excinfo):
+    if strict:
+        with (db._ReadConn() as conn,
+              pytest.raises(RuntimeError, match="unreadable") as excinfo):
+            cold_db.validate_stored_cold_geometry(conn)
+        assert "Restore the pre-upgrade database pair" in str(excinfo.value)
+        return
+    with db._ReadConn() as conn:
         cold_db.validate_stored_cold_geometry(conn)
-    assert "Restore the pre-upgrade database pair" in str(excinfo.value)
+        chunk = conn.execute(
+            "SELECT * FROM cold_chunks WHERE model_key = ?", (KEY,)
+        ).fetchone()
+        assert coldstore.chunk_bound_state(chunk, "min_ts") == (
+            coldstore.BOUND_UNKNOWN)
+        decoded = coldstore.decode_chunk(chunk, cold_db.cold_columns(conn))
+    assert len(decoded) == 3

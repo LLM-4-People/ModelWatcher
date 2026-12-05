@@ -847,17 +847,33 @@ def test_integer_outside_sqlite_range_is_refused_before_the_bridge(folded):
 
 
 @pytest.mark.parametrize("statement,params", [
-    ("min_ts = ?", (0.0,)),
-    ("max_ts = ?", (9e18,)),
     ("min_id = ?", (0,)),
     ("max_id = ?", (10**6,)),
-    ("max_success_ts = ?", (0.0,)),
 ])
-def test_tampered_metadata_is_refused_not_served(folded, statement, params):
+def test_tampered_id_metadata_is_refused_not_served(folded, statement, params):
     _tamper_metadata(statement, params)
     _assert_refused(_chunk())
     with pytest.raises(coldstore.ColdStoreError):
         db.get_model_history(KEY, 10)
+
+
+@pytest.mark.parametrize("statement,params", [
+    ("min_ts = ?", (0.0,)),
+    ("max_ts = ?", (9e18,)),
+    ("max_success_ts = ?", (0.0,)),
+])
+def test_advisory_timestamp_metadata_is_served(folded, statement, params):
+    """A stored timestamp bound outside its period is advisory, not corrupt.
+
+    The payload's rows are the truth (the round-33 one-bound contract): a
+    usable but out-of-period bound or an out-of-range value must be decoded,
+    not hide a readable chunk.
+    """
+    _tamper_metadata(statement, params)
+    chunk = _chunk()
+    assert len(list(coldstore.decode_chunk_iter(
+        chunk, cold_db.cold_columns()))) == 6
+    assert len(db.get_model_history(KEY, 10)) == 6
 
 
 def _audit_read_only() -> int:
@@ -880,8 +896,6 @@ def _audit_read_only() -> int:
     ("period_seconds = ?", ("x",)),
     ("row_count = ?", ("many",)),
     ("row_count = ?", (-1,)),
-    ("min_ts = ?", ("x",)),
-    ("max_ts = ?", ("x",)),
 ])
 def test_non_numeric_geometry_is_refused_at_every_boundary(
         folded, statement, params, capsys):
@@ -922,6 +936,26 @@ def test_non_numeric_geometry_is_refused_at_every_boundary(
     assert "FAIL" in out and "period=" in out
     assert "Traceback" not in out
     assert "0 failure(s)" not in out
+
+
+@pytest.mark.parametrize("statement,params", [
+    ("min_ts = ?", ("x",)),
+    ("max_ts = ?", ("x",)),
+])
+def test_text_timestamp_metadata_is_advisory(folded, statement, params, capsys):
+    """A TEXT timestamp bound is UNKNOWN, not structural corruption.
+
+    Only the period/row-count/id geometry still refuses. The readable payload
+    is decoded, served, and the shipped audit does not report it as a failure.
+    """
+    _tamper_metadata(statement, params)
+    chunk = _chunk()
+    assert len(list(coldstore.decode_chunk_iter(
+        chunk, cold_db.cold_columns()))) == 6
+    assert len(db.get_model_history(KEY, 10)) == 6
+    assert _audit_read_only() == 0
+    out = capsys.readouterr().out
+    assert "0 failure(s)" in out, out
 
 
 def test_retention_skips_a_text_period_instead_of_crashing(folded):

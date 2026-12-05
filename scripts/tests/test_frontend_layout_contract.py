@@ -593,13 +593,16 @@ def test_compact_header_keeps_the_wordmark_root_relative_and_wraps_icons():
                         "overflow: hidden"):
         assert declaration in base, (
             "the base header still needs its normal-width ellipsis: " + base)
-    tight = _rule(block, ".header-tight #repo-link + a h1 {")
-    assert "white-space: normal" in tight, (
-        "the tight header wordmark cannot wrap: " + tight)
-    assert "overflow-wrap: anywhere" in tight, (
-        "a one-token wordmark still cannot break inside a narrow slot: " + tight)
-    assert "text-overflow: clip" in tight, (
-        "the wrapped wordmark still paints an ellipsis: " + tight)
+    wrap = _exact_rule(css, "#repo-link + a h1.wordmark-wrap")
+    assert "white-space: normal" in wrap, (
+        "the measured wordmark cannot wrap: " + wrap)
+    assert "overflow-wrap: anywhere" in wrap, (
+        "a one-token wordmark still cannot break inside a narrow slot: " + wrap)
+    assert "text-overflow: clip" in wrap, (
+        "the wrapped wordmark still paints an ellipsis: " + wrap)
+    utils = _strip_js_comments(_read("utils.js"))
+    assert "classList.toggle('wordmark-wrap', wrap)" in utils, (
+        "the measured wordmark owner never applies the wrap state")
     dot = _rule(block, ".header-tight #ws-status {")
     assert "margin-left: 8px" in dot, (
         "the socket dot still reserves its full rem gutter at the tight root: " + dot)
@@ -980,10 +983,10 @@ def test_mobile_toast_clears_the_footer_and_the_home_indicator():
     ), "the compact toast still sits in a landscape side inset: " + str(mobile)
     desktop = [
         body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html)
-        if re.search(r"top:\s*calc\(70px \+ var\(--safe-top\)\)", body)
+        if re.search(r"top:\s*calc\(max\(70px,\s*var\(--header-h,\s*70px\)\) \+ 8px\)", body)
     ]
     assert desktop and all("bottom:" not in body for body in desktop), (
-        "the desktop toast rule was moved off its top anchor: " + str(desktop)
+        "the desktop toast rule was moved off its measured top anchor: " + str(desktop)
     )
     assert any(
         re.search(r"right:\s*max\(16px,\s*var\(--safe-right\)\)", body)
@@ -1013,13 +1016,13 @@ def test_toast_tray_is_viewport_bounded_and_scrollable():
     html = _index()
     desktop = [
         body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html)
-        if re.search(r"top:\s*calc\(70px \+ var\(--safe-top\)\)", body)
+        if re.search(r"top:\s*calc\(max\(70px,\s*var\(--header-h,\s*70px\)\) \+ 8px\)", body)
     ]
-    assert desktop, "the desktop toast rule lost its inset-aware top anchor"
+    assert desktop, "the desktop toast rule lost its measured top anchor"
     assert any(
         re.search(
-            r"max-height:\s*calc\(100dvh - 70px - var\(--safe-top\)"
-            r" - max\(16px,\s*var\(--safe-bottom\)\)\)",
+            r"max-height:\s*calc\(100dvh - max\(70px,\s*var\(--header-h,\s*70px\)\)"
+            r" - 8px - max\(2rem,\s*var\(--footer-h,\s*4rem\)\) - 8px\)",
             body,
         )
         and re.search(r"overflow-y:\s*auto", body)
@@ -1294,7 +1297,7 @@ def test_mobile_modal_title_reserves_the_close_button():
         "the compact name does not get its own full-width row: " + name
     )
     base_name = _exact_rule(css, ".modal-title-name")
-    assert "white-space: normal" in base_name and "-webkit-line-clamp: 3" in base_name, (
+    assert "white-space: normal" in base_name and "max-height: 4.8lh" in base_name, (
         "the identity line is still a breakpoint-keyed one-line ellipsis: " + base_name
     )
     assert "white-space: nowrap" not in base_name, (

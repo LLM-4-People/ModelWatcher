@@ -43,8 +43,17 @@ SUITE_RE = re.compile(r"`(test_[A-Za-z0-9_]+\.py)`")
 SUITE_ROW_RE = re.compile(r"^\| `(test_[A-Za-z0-9_]+\.py)` \|", re.M)
 SUITE_TABLE_HEADER = "| Test file | What it covers |"
 # The pytest command and requirements-dev.txt own the counts and tool list; a
-# suite row that copies either is a second owner that drifts silently.
-HAND_MAINTAINED_COUNT_RE = re.compile(r"\b\d+\s+(?:cases|tests)\b")
+# suite row that copies either is a second owner that drifts silently. The
+# leading-description form catches a count that opens the cell with an
+# adjective between the number and the noun ("3 rendered cases"), while a
+# number in the narrative ("the round-10 durability cases") is not the row's
+# own count.
+HAND_MAINTAINED_COUNT_RE = re.compile(
+    r"\b\d+\s+(?:cases|tests)\b"
+    r"|^\| `test_[A-Za-z0-9_]+\.py` \| \d[\d,]*\s+"
+    r"(?:[A-Za-z][A-Za-z0-9-]*\s+){0,2}(?:cases|tests)\b",
+    re.M,
+)
 VALID_RESTART = re.compile(r"^(no|always|unless-stopped|on-failure(:\d+)?)$")
 
 
@@ -149,6 +158,21 @@ def test_no_documented_suite_is_missing_from_the_tree():
 
 def test_development_suite_counts_and_dev_tools_have_one_owner():
     """The command owns test counts and requirements-dev.txt owns the tool list."""
+    # Positive and negative controls keep the matcher from narrowing back to
+    # the direct "N cases"/"N tests" form only; the two real adjective forms
+    # were the S7-R33-1 blind spot.
+    for synthetic in (
+        "| `test_x.py` | 3 cases |",
+        "| `test_x.py` | 3 rendered cases |",
+        "| `test_x.py` | 8 Node-harness cases |",
+    ):
+        assert HAND_MAINTAINED_COUNT_RE.search(synthetic), synthetic
+    for narrative in (
+        "| `test_x.py` | the round-10 durability cases still cover the schema |",
+        "| `test_x.py` | 91/92 full-document cases pass through one decoder |",
+    ):
+        assert not HAND_MAINTAINED_COUNT_RE.search(narrative), narrative
+
     rows = _development_suite_table_rows()
     assert rows, "the suite-table parser found no rows; the gate is blind"
     counts = [
@@ -298,6 +322,19 @@ def test_scripts_readme_keeps_the_standalone_gates():
     text = _text(README)
     for name in ("_check_imports.py", "check_brand_assets.py", "scale_test_db.py"):
         assert name in text
+
+
+def test_scripts_readme_qualifies_the_breaking_bang_rule():
+    """A bare `!` is a patch; only a conventional header makes it major."""
+    row = next(
+        (line for line in _text(README).splitlines()
+         if line.startswith("| `util/next_version.py` |")),
+        None,
+    )
+    assert row, "scripts/README.md has no next_version.py row"
+    assert "conventional header (`type(scope)!:` / `type!:`)" in row
+    assert "a bare `!` is not" in row
+    assert "`!`/`BREAKING CHANGE` is major" not in row
 
 
 # --- shared helpers for the cross-document contracts ------------------------
@@ -594,6 +631,37 @@ def test_configuration_documents_the_two_ws_capacity_populations():
     assert "separate population" in row
 
 
+def _example_comment_above(lines: list[str], key: str) -> str:
+    """The contiguous operator comment immediately above a YAML key line."""
+    comment: list[str] = []
+    for line in reversed(lines[:lines.index(key)]):
+        if not line.lstrip().startswith("#"):
+            break
+        comment.append(line)
+    return "\n".join(reversed(comment))
+
+
+def test_app_example_documents_the_ws_transport_and_per_source_caps():
+    """The copied example must name the transport owners and the /64 bucket."""
+    lines = _text(ROOT / "config" / "app.yaml.example").splitlines()
+    transport_key = "  max_connections: 2000"
+    per_source_key = "  max_connections_per_ip: 32"
+    assert transport_key in lines, "the example no longer sets max_connections"
+    assert per_source_key in lines, "the example no longer sets max_connections_per_ip"
+
+    transport = _example_comment_above(lines, transport_key)
+    assert "UVICORN_WS_PING_INTERVAL" in transport
+    assert "UVICORN_WS_PING_TIMEOUT" in transport
+    assert "UVICORN_WS_MAX_SIZE" in transport
+    assert "inbound frame ceiling" in " ".join(transport.replace("#", " ").split())
+
+    per_source = _example_comment_above(lines, per_source_key)
+    assert per_source, "max_connections_per_ip lost its operator comment"
+    assert "Per-client-source" in per_source
+    assert "IPv4 address or IPv6 /64" in per_source
+    assert "Per-client-IP" not in per_source
+
+
 def test_durable_writer_executor_claim_matches_the_call_sites():
     """The executor claim is the inverted one: every durable write uses it.
 
@@ -727,6 +795,56 @@ def test_quality_record_keeps_each_round_separate():
     assert "config_validation.py" in round7_flat
 
 
+def test_tracked_chart_residual_matches_the_v128_owner():
+    """The public residual row must carry the shipped measurement and bound."""
+    from backend import config_validation as cv
+
+    rows = [
+        line for line in _text(QUALITY).splitlines()
+        if line.startswith("| A legal 20,000-row text chunk charts at")
+    ]
+    assert len(rows) == 1, "the tracked chart residual row is missing or duplicated"
+    row = rows[0]
+    assert "98.7 MiB" in row
+    assert "deferred" not in row
+    assert "93.13" not in row and "4.13" not in row
+    assert "516 MiB" not in row and "23.8 MiB" not in row
+    accepted = cv._history_worst_model_limit(720, 64, 512)
+    assert accepted == 91
+    assert f"{accepted} models" in row
+    total = (accepted * 720 * cv._HISTORY_WORST_RECORD_BYTES
+             / cv._BYTES_PER_MB + cv._history_reserved_mib(64))
+    assert f"{total:.2f} MiB" in row
+    assert "515.98 MiB" in row
+
+
+def test_quality_delivery_row_attributes_the_v128_counts_to_round_32():
+    """The cumulative row must not credit a historical round with today's counts.
+
+    The numeric gate lives in test_docs_round28_contract.py; this one pins the
+    attribution so a global number refresh cannot leave a false history.
+    """
+    rows = [
+        line for line in _text(QUALITY).splitlines()
+        if line.startswith("| Delivery and docs |")
+    ]
+    assert len(rows) == 1, "the Delivery and docs status row is missing or duplicated"
+    row = rows[0]
+    claim = re.compile(
+        r"\b\d[\d,]*\s+(?:workflow/release|updater/preflight|installer)\b"
+        r"|remain \d[\d,]*, \d[\d,]*, and \d[\d,]*")
+    sentences = re.split(r"(?<=\.)\s+", row)
+    for sentence in sentences:
+        if "Round 28" in sentence or "Round 31" in sentence:
+            assert not claim.search(sentence), (
+                "current suite counts are credited to a historical round: "
+                + sentence)
+    round32 = [sentence for sentence in sentences if "Round 32" in sentence]
+    assert len(round32) == 1, "the Delivery row must keep one Round 32 sentence"
+    assert "workflow/release" in round32[0]
+    assert "updater/preflight deploy tests" in round32[0]
+
+
 def test_write_seq_and_unused_index_end_state_match_the_schema_and_docs():
     from backend import db, migrations
 
@@ -826,7 +944,8 @@ def test_verification_followup_owners_match_the_code():
 
     chart = inspect.getsource(stats.build_chart_response)
     assert "query_range_reliability" in chart and "_reliability_from_counts" in chart
-    assert 'entry["_write_seq"] = 0' in inspect.getsource(db._apply_adoption_snapshot)
+    assert 'entry["_write_seq"] = 0' in inspect.getsource(
+        db._install_no_state_projection)
     assert "model_key IS NOT NULL" in db.NOT_ARCHIVED_SQL
     assert not hasattr(stats, "_availability_pct")
 

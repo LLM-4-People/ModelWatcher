@@ -3,7 +3,7 @@
 // application-message silence is checked against liveness (not treated as a
 // dead socket by itself). Routes result/audit/probe/notification messages to
 // the appropriate state mutations and UI scheduling.
-import { state, setMetrics, adjustCount, applyConfig, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries, noteServerEvent } from './state.js';
+import { state, setMetrics, adjustCount, applyConfig, beginConfigRequest, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries, noteServerEvent } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral, setWSStatusText } from './utils.js';
 import { STATUS_DOT } from './format.js';
 import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail, requestedMetricsScope, setBackendUIHook } from './api.js';
@@ -467,10 +467,11 @@ function handleWS(msg) {
   }
   if (msg.type === 'config_updated') {
     logInfo(logTag('WS', '←', 'Config', 'Updated'));
+    const cfgGen = beginConfigRequest();
     api('/api/config').then(cfg => {
       if (!cfg) return;
+      if (applyConfig(cfg, { confirmed: true, gen: cfgGen }) === false) return;
       cacheSet('config', cfg, 3600);
-      applyConfig(cfg, { confirmed: true });
       if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
       renderSchedule();
     }).catch(e => logError(logTag('API', '←', 'Error', 'Config'), e));

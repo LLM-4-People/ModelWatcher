@@ -45,8 +45,8 @@ _DURATION_RE = re.compile(r"^(\d+)\s*(s|m|h|d|w|mo)$", re.IGNORECASE)
 # can overflow a float or SQLite's int64. 100 years is far beyond any real
 # retention/timeout value and keeps ``state.history_cap()``'s division and
 # ``time.time() - days * 86400`` finite for every accepted document.
-_MAX_DAYS = 36_500
-_MAX_DURATION_SECONDS = _MAX_DAYS * 86_400
+MAX_DAYS = 36_500  # public: the one horizon owner generators also read
+_MAX_DURATION_SECONDS = MAX_DAYS * 86_400
 # SQLite INTEGER and orjson both accept only int64. Every count validated here
 # is stored, bound, or compared somewhere; the default upper bound keeps an
 # absurd value from reaching a SQLite bind or an integer conversion.
@@ -651,7 +651,7 @@ def _validate_metrics_section(metrics: dict, testing: dict) -> None:
     retention_days = metrics["retention_days"]
     if retention_days is not None:
         _validate_int("metrics.retention_days", retention_days,
-                      min_value=1, max_value=_MAX_DAYS)
+                      min_value=1, max_value=MAX_DAYS)
     # Registry omissions are maintenance, not retention: a model absent from
     # models.yaml (a typo, a temporarily commented entry) must not become a
     # measurement deletion. ``false`` keeps every per-model row and prunes only
@@ -669,7 +669,7 @@ def _validate_metrics_section(metrics: dict, testing: dict) -> None:
     archived_days = metrics["archived_retention_days"]
     if archived_days is not None:
         _validate_number("metrics.archived_retention_days", archived_days,
-                         min_value=0, inclusive=False, max_value=_MAX_DAYS)
+                         min_value=0, inclusive=False, max_value=MAX_DAYS)
     _validate_number("metrics.uptime_window", metrics["uptime_window"],
                      min_value=0, inclusive=False, max_value=_MAX_DURATION_SECONDS)
     _validate_int("metrics.min_data_points_score", metrics["min_data_points_score"], min_value=1)
@@ -948,13 +948,17 @@ def _history_budget_bytes(model_count: int, cap: int) -> int:
 
 
 def _history_reserved_mib(cold_cache_mb: int) -> int:
-    """Non-history container terms: baseline, every admitted chart, cache.
+    """Non-history container terms: baseline, the shared read workers, cache.
 
-    The chart count is read from the gate's owner, never copied: the route
-    admits ``state.WINDOW_READ_CONCURRENCY`` whole-window reads, and the
-    container bound must price exactly those. Before round 32 the reserve priced
-    one chart while the gate admitted two, so the accepted 91-model document
-    could hold two legal charts (597.5 MiB measured against 512).
+    The worker count is read from the gate's owner, never copied:
+    ``state.WINDOW_READ_CONCURRENCY`` sizes both the wide-read semaphore and the
+    physical single-model read executor, and the container bound must price
+    exactly those workers. Every timeline page and chart runs on that same
+    pool, so a page does not add a second term: it reuses a priced worker and
+    its decoded ceiling is below the measured chart cost. Before round 32 the
+    reserve priced one chart while the gate admitted two, so the accepted
+    91-model document could hold two legal charts (597.5 MiB measured against
+    512).
     """
     from backend.state import WINDOW_READ_CONCURRENCY
 

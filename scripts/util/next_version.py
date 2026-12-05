@@ -69,7 +69,7 @@ GROUPS = (BREAKING_GROUP, FEATURE_GROUP, FIX_GROUP, OTHER_GROUP)
 # satisfies the release job's check. Four leading spaces (an indented code
 # block) and ``##v1.0.5`` (no space after the hashes) are not headings.
 UPGRADE_HEADING_RE = re.compile(
-    r"^ {0,3}##[ \t]+(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
+    rf"^ {{0,3}}##[ \t]+(v{TAG_COMPONENT}\.{TAG_COMPONENT}\.{TAG_COMPONENT})"
     r"(?:[ \t]+#+)?[ \t]*$"
 )
 # A fenced code block may be indented up to three spaces. The info string after
@@ -196,6 +196,17 @@ def next_version(
     else:
         kind = "major" if "major" in kinds else "minor" if "minor" in kinds else "patch"
         tag = version_text(bump(kind, parse_tag(previous)))
+
+    # `bump` increments an already-legal 18-digit component past the tag grammar
+    # (a max-width major/minor/patch becomes 19 digits). Re-validate the computed
+    # value with the same owner `parse_tag` uses, before upgrade notes or output,
+    # so the release job cannot publish a tag its own next run refuses.
+    if parse_tag(tag) is None:
+        raise VersionError(
+            f"computed release tag {tag!r} is not v<major>.<minor>.<patch> with "
+            f"each component at most 18 digits; the current release line has "
+            f"reached the tag-component bound"
+        )
 
     if tag in tags:
         raise VersionError(

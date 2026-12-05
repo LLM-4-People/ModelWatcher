@@ -5,7 +5,13 @@ import { state, CC, LS, storageGet, storageSet } from './state.js';
 const _systemMql = window.matchMedia('(prefers-color-scheme: dark)');
 const _CHART_BATCH = 5;
 
+// A failed preference write still has to drive this session's theme. Set only
+// after storageSet returns false; a successful write or another tab's storage
+// event clears it.
+let _themeSession = null;
+
 function isDark() {
+  if (_themeSession !== null) return _themeSession;
   const stored = storageGet(LS.THEME);
   if (stored === 'dark') return true;
   if (stored === 'light') return false;
@@ -164,7 +170,9 @@ function _transitionTheme() {
 }
 
 function toggleTheme() {
-  storageSet(LS.THEME, isDark() ? 'light' : 'dark');
+  const dark = !isDark();
+  if (storageSet(LS.THEME, dark ? 'dark' : 'light')) _themeSession = null;
+  else _themeSession = dark;
   _transitionTheme();
 }
 
@@ -173,6 +181,15 @@ function initTheme() {
 
   _systemMql.addEventListener('change', () => {
     if (!storageGet(LS.THEME)) _transitionTheme();
+  });
+
+  // Another tab's theme write is the newer preference. Repaint through the same
+  // local transition owner; the listener never writes storage, so the write that
+  // produced the event cannot echo back into a loop.
+  window.addEventListener('storage', (e) => {
+    if (!e || e.key !== LS.THEME) return;
+    _themeSession = null;
+    _transitionTheme();
   });
 
   const btn = document.getElementById('theme-btn');

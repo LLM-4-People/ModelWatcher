@@ -205,7 +205,12 @@ def test_the_paged_insert_stops_at_the_page_limit(fresh_db):
 
 def test_a_byte_cap_page_takes_the_heavy_operation_owner(
         fresh_db, monkeypatch):
-    """A page over state.MAX_PAGE_DECODE_BYTES serializes with charts/fold."""
+    """A page over state.MAX_PAGE_DECODE_BYTES serializes with the cold fold.
+
+    The shared single model-read worker already serializes pages with each
+    other and with charts; only a byte-cap page additionally takes the fold
+    and chart owner, so its large decode cannot stack with a fold transient.
+    """
     config.reload_config()
     heavy_key, small_key = "Ghost::heavy-page", "Ghost::small-page"
     now = time.time()
@@ -237,7 +242,9 @@ def test_a_byte_cap_page_takes_the_heavy_operation_owner(
         assert acquisitions, "the byte-cap page never took the heavy owner"
         acquisitions.clear()
         assert len(db.get_model_history(small_key, 10, sort="-time")) == 10
-        assert acquisitions == [], "a small daily page was serialized"
+        assert acquisitions == [], (
+            "the shared single model-read worker already serializes a small "
+            "daily page; it must not also take the fold/chart owner")
     finally:
         monkeypatch.setattr(cold_db, "heavy_chunk_operation", real)
 

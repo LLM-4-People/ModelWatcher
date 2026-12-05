@@ -91,6 +91,11 @@ export const state = {
   // fact is monotonic (the first accepted network body proves the page has
   // one); a 304 is not a body, so it never sets it.
   configConfirmed: false,
+  // Monotonic request generation for `/api/config`. A response may only be
+  // applied while it still belongs to the newest request; a WS
+  // `config_updated` fetch therefore invalidates a phase-2/recovery response
+  // that was already in flight, and no stale body can set `configConfirmed`.
+  _configRequestGen: 0,
   // Auto-archive cadence from /api/config. Null recheck means automatic
   // resurrection is disabled; it is never replaced with a guessed default.
   autoArchiveOfflineSeconds: null,
@@ -683,13 +688,24 @@ export let _chartReady = null;
 
 export function setChartReady(promise) { _chartReady = promise; }
 
+// Start one config request and return its generation. The generation rises for
+// every caller (cached paint, phase 2, recovery, WS); `applyConfig` accepts a
+// body only while its generation still owns the newest request.
+export function beginConfigRequest() {
+  state._configRequestGen += 1;
+  return state._configRequestGen;
+}
+
 // `confirmed` names the provenance of the body: only a network answer may set
 // `configConfirmed` (the config-retry gate reads it). The IndexedDB first paint
 // calls this with `{ confirmed: false }`, and a 304 never reaches this function
 // at all (`api()` returns null), so neither can claim the page holds a current
-// copy. This stays the only writer of the config fields.
-export function applyConfig(cfg, { confirmed = false } = {}) {
-  if (!cfg) return;
+// copy. `gen` is the request generation; a body from an older request is
+// rejected before it can mutate any field or confirm the gate. This stays the
+// only writer of the config fields.
+export function applyConfig(cfg, { confirmed = false, gen = null } = {}) {
+  if (!cfg) return false;
+  if (gen != null && gen !== state._configRequestGen) return false;
   if (confirmed) state.configConfirmed = true;
   if (cfg.color_thresholds) state.colorThresholds = cfg.color_thresholds;
   if (cfg.event_labels) state.eventLabels = cfg.event_labels;
@@ -712,4 +728,5 @@ export function applyConfig(cfg, { confirmed = false } = {}) {
   if (cfg.time_ranges) state.timeRanges = cfg.time_ranges;
   if (cfg.time_range_defaults) state.timeRangeDefaults = cfg.time_range_defaults;
   if (cfg.audit_suites) state.auditSuites = cfg.audit_suites;
+  return true;
 }

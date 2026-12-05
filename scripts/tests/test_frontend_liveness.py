@@ -324,6 +324,7 @@ export const state = {
 export const setMetrics = () => {};
 export const adjustCount = () => {};
 export const applyConfig = () => {};
+export const beginConfigRequest = () => 1;
 export const carryFullAuditResult = (prev, next) => next ?? prev;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];
@@ -574,6 +575,7 @@ export const _etags = {};
 export const setMetrics = () => {};
 export const adjustCount = () => {};
 export const applyConfig = () => {};
+export const beginConfigRequest = () => 1;
 export const carryFullAuditResult = (prev, next) => next ?? prev;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];

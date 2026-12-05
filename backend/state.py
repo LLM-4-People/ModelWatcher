@@ -908,11 +908,14 @@ MAX_WINDOW_ROWS = 250_000
 # exactly this many charts. It is one, not two: two concurrent legal charts
 # measured +172.8 MiB and a same-database accepted-max process peaked at
 # 597.5 MiB against the 512 MiB container. A second wide read therefore waits
-# and answers WINDOW_READ_BUSY_ERROR after WINDOW_READ_WAIT_SECONDS. This is a
-# fixed safety constant, not an app.yaml key: a rollback to an image without a
-# new mandatory key must still boot. config_validation._history_worst_model_limit
-# multiplies its chart term by this value, so the gate and the reservation
-# cannot drift apart again.
+# and answers WINDOW_READ_BUSY_ERROR after WINDOW_READ_WAIT_SECONDS. This is
+# also the physical width of routes' shared single-model read executor: every
+# timeline page and chart is built on those same workers, so their per-thread
+# allocator arenas cannot stack beyond the chart term the reservation prices.
+# A fixed safety constant, not an app.yaml key: a rollback to an image without
+# a new mandatory key must still boot. config_validation._history_worst_model_limit
+# multiplies its chart term by this value, so the gate, the worker pool, and
+# the reservation cannot drift apart again.
 WINDOW_READ_CONCURRENCY = 1
 WINDOW_READ_WAIT_SECONDS = 10.0
 WINDOW_READ_BUSY_ERROR = "Too many whole-window reads in progress; retry shortly"
@@ -922,12 +925,15 @@ WINDOW_READ_BUSY_ERROR = "Too many whole-window reads in progress; retry shortly
 # +357 MiB). The bridge now streams every decode, and a page whose selected
 # chunk advertises a decoded ceiling above this byte bound takes the same
 # heavy-chunk-operation owner as a whole-window chart and the cold fold, so it
-# cannot overlap either. The bound is the chunk's `coldstore.chunk_limits`
-# byte ceiling (rows x 8 KiB, clamped to MAX_DECODE_BYTES), not its compressed
-# payload size: compression ratio must never decide admission. A normal daily
-# chunk (288 x 8 KiB = 2.25 MiB) stays outside the owner; a 20k-row period
-# (40.96 MiB ceiling) is admitted. A fixed safety constant, not an app.yaml
-# key, for the same rollback reason as WINDOW_READ_CONCURRENCY.
+# serializes with a fold/chart transient. That owner is not the memory bound:
+# every page and chart shares the single model-read worker above, which limits
+# the number of decode-thread arenas. The bound is the chunk's
+# `coldstore.chunk_limits` byte ceiling (rows x 8 KiB, clamped to
+# MAX_DECODE_BYTES), not its compressed payload size: compression ratio must
+# never decide admission. A normal daily chunk (288 x 8 KiB = 2.25 MiB) stays
+# outside the heavy owner; a 20k-row period (40,960,000 bytes = 39.06 MiB) is
+# admitted. A fixed safety constant, not an app.yaml key, for the same
+# rollback reason as WINDOW_READ_CONCURRENCY.
 MAX_PAGE_DECODE_BYTES = 8 * 1024 * 1024
 # One wording owner for the refusal. ``routes.METRICS_PARAM_ERRORS`` publishes
 # this exact sentence (the OpenAPI 400 list and docs/API.md quote it) and

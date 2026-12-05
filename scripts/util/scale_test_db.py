@@ -407,18 +407,25 @@ def _non_negative_months(value: str) -> float:
     return number
 
 
+def _history_span_seconds(months: float) -> Fraction:
+    """The derived history in exact seconds; one owner for both bounds.
+
+    A float product overflows to ``inf`` for a large finite ``--months`` and
+    ``int(inf)`` raises only after the database and schema exist. ``Fraction``
+    keeps the multiplication exact, so both the row budget and the datetime-span
+    check see the real value instead of an ``OverflowError``.
+    """
+    return Fraction(months) * 30 * 86400
+
+
 def _history_counts(
     months: float, bench_interval: int, health_interval: int
 ) -> tuple[int, int]:
     """Derived benchmark/health rows per model, in exact arithmetic.
 
-    A float product overflows to ``inf`` for a large finite ``--months`` and
-    ``int(inf)`` raises only after the database and schema exist. ``Fraction``
-    keeps the multiplication and division exact, so the budget check below sees
-    the real count instead of an ``OverflowError``. The existing truncation and
-    one-row floor are preserved.
+    The existing truncation and one-row floor are preserved.
     """
-    history_seconds = Fraction(months) * 30 * 86400
+    history_seconds = _history_span_seconds(months)
     return (
         max(1, int(history_seconds / bench_interval)),
         max(1, int(history_seconds / health_interval)),
@@ -430,12 +437,21 @@ def _validate_scale_budget(
 ) -> tuple[int, int, int]:
     """Refuse an unbounded derived run immediately after argument parsing.
 
-    The check runs before ``_load_app_template`` (which imports the backend and
-    would create the data root), before ``data_dir.mkdir``, and before
-    ``sqlite3.connect``. ``parser.error`` gives the documented argparse exit 2
-    with one error line, never a traceback or a partial output file.
+    Both the row budget and the derived time span are checked before
+    ``_load_app_template`` (which imports the backend and would create the data
+    root), before ``data_dir.mkdir``, and before ``sqlite3.connect``.
+    ``parser.error`` gives the documented argparse exit 2 with one error line,
+    never a traceback or a partial output file.
+
+    The 100-year span bound is the loader's ``MAX_DAYS`` owner, imported lazily
+    the same way ``_history_window`` imports ``parse_duration``: a copied literal
+    here would be a second source of truth that can drift, and the import must
+    not pull in backend state before the refusal.
     """
+    from backend.config_validation import MAX_DAYS
+
     total_models = args.providers * args.models_per
+    history_seconds = _history_span_seconds(args.months)
     n_bench, n_health = _history_counts(
         args.months, args.bench_interval, args.health_interval
     )
@@ -445,6 +461,11 @@ def _validate_scale_budget(
             f"the derived history is {rows:,} test_results rows for "
             f"{total_models:,} models, above the scale-test maximum of "
             f"{MAX_ROWS:,}; reduce --months, --providers, or --models-per"
+        )
+    if history_seconds > MAX_DAYS * 86400:
+        parser.error(
+            f"the derived history of {args.months:g} months is longer than the "
+            f"scale-test maximum of {MAX_DAYS:,} days; reduce --months"
         )
     return total_models, n_bench, n_health
 
@@ -541,9 +562,9 @@ def main(argv=None) -> int:
     )
     args = ap.parse_args(argv)
 
-    # Refuse an unbounded derived run before the first backend import, output
-    # directory, or database. This is deliberately before random.seed and the
-    # optional Pillow import: neither may run for an input that cannot finish.
+    # Refuse an unbounded derived run before the first output directory,
+    # database, or backend-state import (also before random.seed and the
+    # optional Pillow import: neither may run for an input that cannot finish).
     total_models, n_bench, n_health = _validate_scale_budget(ap, args)
 
     random.seed(args.seed)

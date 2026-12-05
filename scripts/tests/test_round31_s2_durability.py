@@ -368,13 +368,14 @@ def test_retention_keeps_the_legitimate_zero_ts_sentinel(fresh_db, monkeypatch):
 
 def test_non_finite_cold_timestamp_metadata_cannot_500_a_chart(
         fresh_db, monkeypatch):
-    """A poisoned chunk bound is ignored at decode; boot refuses the store.
+    """A poisoned chunk bound is ignored at decode and does not refuse boot.
 
     A pre-fix fold could compute ``min_ts``/``max_ts``/``max_success_ts`` from
     a non-finite row before the write-side contract existed. The payload rows
     are finite and remain the truth, so the decode/summary boundary treats the
-    poisoned bound as unknown instead of raising through the chart. The stored
-    period-bounds boot check still refuses the chunk with its repair message.
+    poisoned bound as unknown instead of raising through the chart. The boot
+    guard decodes the suspicious chunk: the payload is in period, so the
+    advisory metadata must not refuse the store (round-33 one-bound contract).
     """
     reload_config()
     cold_db.reset_generation()
@@ -404,9 +405,8 @@ def test_non_finite_cold_timestamp_metadata_cannot_500_a_chart(
     assert len(body["buckets"]) == 4, body["buckets"]
     assert all(math.isfinite(bucket["ts"]) for bucket in body["buckets"])
 
-    with db._ReadConn() as conn, pytest.raises(
-            RuntimeError, match="stored timestamp bounds"):
-        db._check_stored_cold_bounds(conn)
+    with db._ReadConn() as conn:
+        db._check_stored_cold_bounds(conn)  # advisory metadata: must not raise
 
 
 # ── S2-R31-4: the refusal writes nothing into a restored directory ─────────

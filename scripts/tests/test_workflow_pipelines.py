@@ -11,17 +11,22 @@ Only the release job may write repository contents. Every CI gate command is
 documented in `docs/DEVELOPMENT.md`, so a step added without a doc row fails.
 """
 
+import copy
 import re
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 import yaml
 from _workflow_contracts import (
+    REQUIRED_JOB_TIMEOUTS,
     action_paths,
     creates_release,
+    job_timeout_errors,
     local_action_paths,
     pipe_offenders,
+    reviewed_job_timeout_errors,
     tag_push_errors,
     unbounded_jobs,
     undocumented_gate_commands,
@@ -190,16 +195,86 @@ def test_every_job_has_a_bounded_run_time():
     )
 
 
-def test_the_python_job_timeout_is_the_reviewed_budget():
+def test_every_job_timeout_is_the_reviewed_budget():
     """A positive timeout is not enough: GitHub's default is 360 minutes.
 
-    The suite is the deploy gate, so a wedged install or test step must fail
-    within the reviewed budget instead of parking the gate for six hours. The
-    bounded-run-time test above admits any positive value; this pins the
-    shipped 25-minute decision.
+    The suite is the deploy gate, so a wedged install, lock regeneration,
+    Docker build, CodeQL analysis, or publish build must fail within the
+    reviewed budget instead of parking the gate for six hours. The
+    bounded-run-time test above admits any positive value; this compares every
+    job with the one reviewed-budget table. A job missing from the table is an
+    error too, so a new job cannot inherit the six-hour default.
     """
+    assert reviewed_job_timeout_errors(ROOT) == []
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [
+        (workflow, job)
+        for workflow, jobs in REQUIRED_JOB_TIMEOUTS.items()
+        for job in jobs
+    ],
+)
+def test_a_single_wedged_job_budget_is_rejected(workflow, job):
+    document = yaml.safe_load((WORKFLOW_DIR / workflow).read_text(encoding="utf-8"))
+    mutant = copy.deepcopy(document)
+    mutant_value = 360 if REQUIRED_JOB_TIMEOUTS[workflow][job] != 360 else 1
+    mutant["jobs"][job]["timeout-minutes"] = mutant_value
+    errors = job_timeout_errors(mutant, workflow)
+    assert any(
+        error.startswith(f"{workflow}:{job}:") and str(mutant_value) in error
+        for error in errors
+    ), errors
+
+
+def test_a_multi_job_timeout_mutation_is_rejected(tmp_path):
+    """The audit's mutant changed five jobs at once across three workflows."""
+    workflows = tmp_path / ".github" / "workflows"
+    shutil.copytree(WORKFLOW_DIR, workflows)
+    for workflow, jobs in REQUIRED_JOB_TIMEOUTS.items():
+        path = workflows / workflow
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job in jobs:
+            document["jobs"][job]["timeout-minutes"] = 360
+        path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    errors = reviewed_job_timeout_errors(tmp_path)
+    for workflow, jobs in REQUIRED_JOB_TIMEOUTS.items():
+        for job in jobs:
+            assert any(
+                error.startswith(f"{workflow}:{job}:") and "360" in error
+                for error in errors
+            ), (workflow, job, errors)
+
+
+def test_a_new_job_without_a_reviewed_budget_is_rejected():
     document = yaml.safe_load(CI.read_text(encoding="utf-8"))
-    assert document["jobs"]["python"]["timeout-minutes"] == 25
+    mutant = copy.deepcopy(document)
+    mutant["jobs"]["escape"] = {
+        "runs-on": "ubuntu-latest", "timeout-minutes": 5, "steps": [],
+    }
+    errors = job_timeout_errors(mutant, "ci.yml")
+    assert "ci.yml:escape: no reviewed timeout budget" in errors, errors
+
+
+def test_a_reviewed_budget_without_the_job_is_rejected():
+    document = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    mutant = copy.deepcopy(document)
+    del mutant["jobs"]["lock"]
+    errors = job_timeout_errors(mutant, "ci.yml")
+    assert "ci.yml:lock: reviewed job is missing" in errors, errors
+
+
+def test_a_workflow_outside_the_reviewed_budget_table_is_rejected(tmp_path):
+    workflows = tmp_path / ".github" / "workflows"
+    shutil.copytree(WORKFLOW_DIR, workflows)
+    (workflows / "escape.yml").write_text(
+        "jobs:\n  escape:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n",
+        encoding="utf-8",
+    )
+    assert reviewed_job_timeout_errors(tmp_path) == [
+        "escape.yml: no reviewed job-timeout table"
+    ]
 
 
 def test_dependabot_keeps_github_actions_pinned_updates_available():
@@ -697,7 +772,8 @@ def test_release_job_needs_the_build_and_uses_its_digest():
 
 def test_release_job_is_bounded_serialized_and_write_scoped():
     release = yaml.safe_load(DOCKER_PUBLISH.read_text(encoding="utf-8"))["jobs"]["release"]
-    assert release["timeout-minutes"] == 10
+    # The exact run-time budget lives in REQUIRED_JOB_TIMEOUTS and is checked by
+    # test_every_job_timeout_is_the_reviewed_budget.
     # The exact permission set (including the read scopes the CI gate needs) is
     # owned by test_release_job_holds_only_the_read_permissions_its_queries_need.
     assert release["permissions"]["contents"] == "write"

@@ -177,9 +177,11 @@ _BACKSLASH = 0x5C
 _METADATA_FIELDS = (
     "row_count", "min_ts", "max_ts", "min_id", "max_id", "max_success_ts",
 )
-# The stored timestamp bounds. A numeric value outside the served-time
-# contract is advisory (the payload's rows are the truth), while a non-numeric
-# column is structural corruption. Readers use ``usable_ts`` before arithmetic.
+# The stored timestamp bounds. Every non-NULL value the chunk's own period
+# cannot prove (wrong type, out of the served range, or outside
+# ``[period_start, period_start + period_seconds)``) is advisory: the payload's
+# rows are the truth. Readers decode against the period; the destructive prune
+# fails closed. Only an absent (NULL) bound is a fact.
 _TS_METADATA_FIELDS = ("min_ts", "max_ts", "max_success_ts")
 
 
@@ -241,7 +243,9 @@ def decoded_bytes_for_rows(row_count) -> int:
     live configuration's fold cap is deliberately not consulted, because it
     describes what a future fold may write, not this chunk's rows. A forged or
     missing row count is treated as the absolute row ceiling, so admission
-    stays conservative.
+    stays conservative. The result is clamped to the decoder's actual absolute
+    byte cap (``state.MAX_DECODE_BYTES``): a chunk can never advertise more
+    decoded width than ``chunk_limits`` will admit.
     """
     try:
         count = int(row_count)
@@ -249,7 +253,8 @@ def decoded_bytes_for_rows(row_count) -> int:
         count = _MAX_DECODE_ROWS
     if count <= 0:
         return 0
-    return min(count, _MAX_DECODE_ROWS) * _DECODED_ROW_BYTES
+    return min(min(count, _MAX_DECODE_ROWS) * _DECODED_ROW_BYTES,
+               _MAX_DECODE_BYTES)
 
 
 def chunk_limits(meta) -> tuple[int, int]:
@@ -871,32 +876,73 @@ def _is_number(value) -> bool:
 
 
 # The three states of one stored chunk timestamp bound. ``NULL`` means the
-# summary recorded no row for that field (absent); a value that passes
-# ``usable_ts`` is an exact fact (known); any other non-NULL value - a TEXT
-# cell, a negative epoch, or a non-finite REAL - is unusable metadata whose
-# true extent is unknown. Readers must decode an unknown bound against the
-# period instead of treating it as a real fact or as "no rows".
+# summary recorded no row for that field (absent); a value that is a served
+# timestamp **and** lies inside the chunk's own period is an exact fact
+# (known); any other non-NULL value - a TEXT cell, a negative epoch, a
+# non-finite REAL, or a usable epoch outside ``[period_start,
+# period_start + period_seconds)`` - cannot be proved by this chunk and is
+# unknown. Readers must decode an unknown bound against the period instead of
+# treating it as a real fact or as "no rows"; the destructive prune fails
+# closed on it.
 BOUND_ABSENT = "absent"
 BOUND_KNOWN = "known"
 BOUND_UNKNOWN = "unknown"
 
 
-def bound_state(value) -> str:
-    """Classify one stored cold bound into the absent/known/unknown contract."""
+def bound_state(value, period_start, period_seconds) -> str:
+    """Classify one stored cold bound into the absent/known/unknown contract.
+
+    One owner for the timestamp-bound contract. A bound is KNOWN only when it
+    is a served timestamp **and** the chunk's own period can contain it. The
+    legacy ``0`` sentinel and a positive value below ``period_start`` are
+    usable numbers but not facts about this chunk: a modern period cannot
+    contain epoch 0, and a bound before the period's first row is impossible.
+    Treating either as KNOWN let the archive prune use it as a cutoff and
+    delete the readable chunk.
+    """
     if value is None:
         return BOUND_ABSENT
-    return BOUND_KNOWN if usable_ts(value) else BOUND_UNKNOWN
+    if not usable_ts(value):
+        return BOUND_UNKNOWN
+    if not (_is_number(period_start) and _is_int(period_seconds)
+            and period_seconds > 0):
+        # A caller without a provable period cannot promote the value to a
+        # fact; fail closed and let the reader decode the payload.
+        return BOUND_UNKNOWN
+    if not (period_start <= value < period_start + period_seconds):
+        return BOUND_UNKNOWN
+    return BOUND_KNOWN
+
+
+def chunk_bound_state(meta, field: str) -> str:
+    """The period-aware state of one chunk's stored timestamp bound."""
+    return bound_state(
+        _get(meta, field), _get(meta, "period_start"),
+        _get(meta, "period_seconds"))
+
+
+def _outside_period_sql(column: str) -> str:
+    """SQL: a usable bound its own chunk period cannot contain.
+
+    The one SQL twin of the period half of :func:`bound_state`. It is only
+    true for a non-NULL, in-range number; a wrong-typed/negative/non-finite
+    value is already UNKNOWN through ``usable_ts_sql``.
+    """
+    return (f"({usable_ts_sql(column)} AND ({column} < period_start "
+            f"OR {column} >= period_start + period_seconds))")
 
 
 def unknown_bound_sql(column: str) -> str:
     """SQL predicate for the UNKNOWN state of one stored bound.
 
-    The SQL twin of ``bound_state(...) == BOUND_UNKNOWN``, built on the one
-    timestamp predicate. The destructive archive prune uses it to fail closed
-    without decoding every chunk's payload; readers use ``bound_state`` so a
-    non-NULL unusable bound is decoded rather than skipped.
+    The SQL twin of ``chunk_bound_state(...) == BOUND_UNKNOWN``: unusable or
+    outside the chunk's own period. The destructive archive prune uses it to
+    fail closed without decoding every chunk's payload; readers use
+    ``chunk_bound_state`` so a non-NULL advisory bound is decoded rather than
+    skipped.
     """
-    return f"{column} IS NOT NULL AND NOT ({usable_ts_sql(column)})"
+    return (f"{column} IS NOT NULL AND (NOT ({usable_ts_sql(column)}) "
+            f"OR {_outside_period_sql(column)})")
 
 
 def period_label(value) -> str:
@@ -938,22 +984,12 @@ def validate_chunk_geometry(meta) -> None:
     if row_count is not None and (not _is_int(row_count) or row_count < 0):
         raise ColdChunkCorrupt(
             f"chunk row_count {row_count!r} is not a non-negative integer")
-    for field in _TS_METADATA_FIELDS:
-        value = _get(meta, field)
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ColdChunkCorrupt(
-                f"chunk {field} {value!r} is not a number or null")
-        if isinstance(value, float) and not math.isfinite(value):
-            # A non-finite numeric value is unusable metadata, not a structural
-            # refusal: the payload rows are still decoded and verified, and
-            # readers treat this bound as unknown. A TEXT/BLOB cell is a wrong
-            # column type and stays corrupt.
-            continue
-        if not usable_ts(value):
-            raise ColdChunkCorrupt(
-                f"chunk {field} {value!r} is outside the served timestamp range")
+    # Timestamp bounds are advisory metadata, never chunk geometry: the
+    # payload's rows are the truth and the readers decode them. A wrong type,
+    # an out-of-range number, and a usable value outside this chunk's own
+    # period all classify as UNKNOWN (``chunk_bound_state``); refusing here
+    # hid a readable chunk from every window. Only the period/row-count/id
+    # geometry below is strict.
     for field in ("min_id", "max_id"):
         value = _get(meta, field)
         if value is not None and not _is_int(value):
@@ -1125,35 +1161,28 @@ def _verify_summary(meta, summary) -> None:
     """Recompute every metadata claim from an accumulated row summary.
 
     The readers that trust these columns (chart range edges, the archive prune
-    cutoff, the newest-slot loaders) never see the payload, so a forged bound
-    must be refused here, where a tolerant path can quarantine it and an
-    exactness path can raise.
+    cutoff, the newest-slot loaders) never see the payload, so a KNOWN or
+    ABSENT bound must agree with the decoded rows here, where a tolerant path
+    can quarantine it and an exactness path can raise. A UNKNOWN timestamp
+    bound is advisory and is not compared: the payload is the truth.
     """
     for field in _METADATA_FIELDS:
         stored = _get(meta, field)
         if (field in _TS_METADATA_FIELDS
-                and isinstance(stored, float)
-                and not math.isfinite(stored)):
-            # A non-finite timestamp bound is advisory: the payload's rows are
-            # verified below and are what every reader serves.
+                and chunk_bound_state(meta, field) == BOUND_UNKNOWN):
+            # An advisory timestamp bound (wrong type, out-of-range, or
+            # outside this chunk's own period) is not a claim to compare: the
+            # payload's rows are what every reader serves. An absent bound is
+            # still a fact ("no row of that kind") and must match the decoded
+            # summary exactly.
             continue
         if not _same_metadata(stored, summary[field]):
             raise ColdChunkCorrupt(
                 f"chunk metadata {field}={_get(meta, field)!r} disagrees "
                 f"with the decoded rows ({summary[field]!r})")
-    period_start = _get(meta, "period_start")
-    period_seconds = _get(meta, "period_seconds")
-    if _is_number(period_start) and _is_number(period_seconds):
-        low = float(period_start)
-        high = low + float(period_seconds)
-        for field in _TS_METADATA_FIELDS:
-            value = _get(meta, field)
-            if value is not None and usable_ts(value) and not (low <= value < high):
-                raise ColdChunkCorrupt(
-                    f"chunk metadata {field}={value!r} lies outside its period")
-        min_ts, max_ts = summary["min_ts"], summary["max_ts"]
-        if min_ts is not None and max_ts is not None and min_ts > max_ts:
-            raise ColdChunkCorrupt("chunk min_ts is after max_ts")
+    min_ts, max_ts = summary["min_ts"], summary["max_ts"]
+    if min_ts is not None and max_ts is not None and min_ts > max_ts:
+        raise ColdChunkCorrupt("chunk min_ts is after max_ts")
 
 
 def _verify_metadata(meta, rows) -> None:
@@ -1254,6 +1283,9 @@ def _top_level_members(raw: bytes):
             if depth == 0:
                 if colon is None:
                     raise ColdChunkCorrupt("payload member has no value")
+                if _skip_ws(raw, index + 1) != size:
+                    raise ColdChunkCorrupt(
+                        "payload has trailing bytes after the outer object")
                 yield _payload_member(raw, member_start, colon, index)
                 return
         elif ch == 0x3A and depth == 1 and colon is None:  # :
@@ -1284,12 +1316,17 @@ def _payload_member(raw: bytes, start: int, colon: int, end: int):
 def _iter_row_spans(raw: bytes, start: int, end: int):
     """Yield each element's byte span from the row array ``[start:end]``.
 
-    Rows are JSON arrays of scalars; the scanner still tracks nested brackets
-    so a forged nested value is handed to ``_decode_row`` and refused there
-    (the structural prescan bounds how many there can be).
+    Every element must be a JSON array of scalars; the scanner tracks nested
+    brackets so a forged nested value is handed to ``_decode_row`` and refused
+    there (the structural prescan bounds how many there can be). The array
+    grammar is enforced here: a comma is required exactly between elements,
+    and a leading, doubled, or trailing comma is a corrupt payload rather than
+    a silently skipped span.
     """
     depth = 0
     element_start = None
+    expect_element = True
+    have_element = False
     index = start
     spans = _iter_json_string_spans(raw)
     span = next(spans, None)
@@ -1301,26 +1338,45 @@ def _iter_row_spans(raw: bytes, start: int, end: int):
             span = next(spans, None)
             continue
         ch = raw[index]
-        if ch == 0x5B:  # [
+        if depth == 0:
+            if ch != 0x5B:  # [
+                raise ColdChunkCorrupt("payload rows array is malformed")
+            depth = 1
+        elif ch == 0x5B:  # [
             if depth == 1:
+                if not expect_element:
+                    raise ColdChunkCorrupt(
+                        "payload rows array is missing a comma")
                 element_start = index
+                expect_element = False
             depth += 1
         elif ch == 0x5D:  # ]
+            if depth == 1:
+                if have_element and expect_element:
+                    raise ColdChunkCorrupt(
+                        "payload rows array has a trailing comma")
+                return
             depth -= 1
             if depth == 1:
                 yield element_start, index + 1
                 element_start = None
-            elif depth == 0:
-                return
-        elif ch == 0x2C and depth == 1:  # ,
-            if element_start is not None:
-                yield element_start, index
-                element_start = None
-        elif (depth == 1 and element_start is None
-              and ch not in _JSON_WS and ch != 0x2C):
-            # A non-array row is still a span; _decode_row refuses its type.
-            element_start = index
+                have_element = True
+                expect_element = False
+        elif depth == 1:
+            if ch in _JSON_WS:
+                pass
+            elif ch == 0x2C:  # ,
+                if not have_element:
+                    raise ColdChunkCorrupt(
+                        "payload rows array has a leading comma")
+                if expect_element:
+                    raise ColdChunkCorrupt(
+                        "payload rows array has a doubled comma")
+                expect_element = True
+            else:
+                raise ColdChunkCorrupt("payload row is not a JSON array")
         index += 1
+    raise ColdChunkCorrupt("payload rows array is unterminated")
 
 
 def _row_values(raw: bytes, start: int, end: int):
@@ -1591,14 +1647,18 @@ def overlapping_chunks(conn, kind: str, *, model_key: str | None = None,
     if finals_only:
         where.append("max_ts IS NOT NULL")
         if since is not None:
-            # A non-NULL unusable bound is unknown, not a fact: include the
-            # chunk so its readable payload is decoded and filtered, exactly
-            # like the decode-time advisory contract. Only a real NULL means
-            # this summary recorded no final row.
-            where.append(f"(NOT ({usable_ts_sql('max_ts')}) OR max_ts >= ?)")
+            # A bound is a fact only when it is KNOWN for this chunk's own
+            # period. Include every advisory value (wrong type, out of range,
+            # epoch 0 or below the period) so the readable payload is decoded
+            # and filtered, exactly like the decode-time advisory contract.
+            where.append(
+                f"(NOT ({usable_ts_sql('max_ts')}) "
+                f"OR {_outside_period_sql('max_ts')} OR max_ts >= ?)")
             params.append(since)
         if until is not None:
-            where.append(f"(NOT ({usable_ts_sql('min_ts')}) OR min_ts <= ?)")
+            where.append(
+                f"(NOT ({usable_ts_sql('min_ts')}) "
+                f"OR {_outside_period_sql('min_ts')} OR min_ts <= ?)")
             params.append(until)
     else:
         if since is not None:

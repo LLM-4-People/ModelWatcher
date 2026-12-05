@@ -36,6 +36,7 @@ from backend.coltypes import (
     unservable_ts_sql,
     usable_ts,
 )
+from backend.metrics import make_cache_entry
 from backend.security import single_line
 from backend.state import (
     ARCHIVED_BY_VALUES,
@@ -664,12 +665,16 @@ _write_admission = threading.local()
 # rows own the cache, but a config-reload refill reads a snapshot and then
 # unions it (``merge_recent_history`` never removes rows), so a snapshot taken
 # before a retention/archive/removed-model delete would resurrect a purged row.
-# Every deleter bumps this *after* its cache projection sync while holding
-# ``_cache_history_lock``; a refill captures it before its read, and merges
-# only when it is unchanged inside that same lock. The lock is held only for
-# the generation check and the list mutation - never across SQL, a durable
-# write, or a read helper - so the event-loop refill cannot stall behind a
-# commit or deadlock with ``_write_lock``.
+# Every deleter advances this at its commit point while holding
+# ``_cache_history_lock``: retention and archive move it after the transaction
+# commits and before the writer lock is released (so a captured analysis write
+# cannot slip into the window between commit and the cache sync); the
+# removed-model delete moves it after its transaction. A refill captures the
+# epoch before its read and merges only when it is unchanged inside that same
+# lock. The lock is held only for the generation check and the list mutation -
+# never across SQL, a durable write, or a read helper - and no path takes it
+# before ``_write_lock``, so the event-loop refill cannot stall behind a commit
+# or deadlock with the writer.
 _cache_history_lock = threading.Lock()
 _purge_generation = 0
 
@@ -1080,6 +1085,11 @@ _REQUIRED_MODEL_STATE_COLUMNS = (
     "degraded_since", "archived_by", "write_seq", "last_result_id",
 )
 _REQUIRED_COLD_CHUNK_COLUMNS = ("decode_row_cap",)
+# The boot audit decodes at most this many suspicious chunks: a poisoned store
+# must not turn startup into an unbounded payload scan. The refusal no longer
+# depends on the sample (advisory metadata never refuses boot), so a cap only
+# bounds the diagnostic work and the count in the log line.
+_COLD_BOUND_AUDIT_CHUNKS = 8
 
 
 def _close_quietly(conn):
@@ -1117,37 +1127,73 @@ def _stored_cold_periods(conn) -> tuple[int, ...]:
 
 
 def _check_stored_cold_bounds(conn) -> None:
-    """Refuse a boot whose stored chunk metadata lies outside its own period.
+    """Report, but never refuse, advisory chunk timestamp bounds at boot.
 
-    The one path that can produce this is a pre-guard period change: the merge
-    wrote rows from a new sub-period into a chunk that already existed at the
-    same ``period_start``, then deleted the raw rows. Every exactness read then
-    refuses that chunk as ``ColdChunkCorrupt``, so booting would serve a store
-    that raises on history and charts. The metadata is enough to detect it
-    without decoding: ``min_ts``/``max_ts``/``max_success_ts`` must lie inside
-    ``[period_start, period_start + period_seconds)``.
+    A stored timestamp bound outside its own period is UNKNOWN under the one
+    bound contract: the payload's rows are the truth and the running readers
+    decode against the chunk period. Refusing boot on that metadata turned a
+    recoverable cell into a service that could not start, even though the
+    payload decoded (S2-33-02 / S8-N1). The one genuinely structural case - a
+    pre-guard period change that merged rows from a new sub-period into an
+    existing chunk - is also readable: the readers serve its rows, so it must
+    boot as well.
 
-    Builds written before this guard are the only ones that can fail; a valid
-    chunk always satisfies the bound. Repair is restoring the pre-upgrade
-    database pair or rebuilding the cold tier from an export.
+    This boot-time audit keeps the operator signal without a refusal. It
+    selects the suspicious chunks by metadata, decodes a bounded sample, and
+    logs one line distinguishing a merely advisory bound (the payload lies
+    inside the period) from a readable payload whose rows really are outside
+    the period and from a payload that cannot be decoded. Undecodable chunks
+    are left to the existing tolerant quarantine path on read; nothing here
+    raises, so a boot never depends on advisory metadata.
     """
-    bad = conn.execute(
-        "SELECT COUNT(*) FROM cold_chunks WHERE "
-        "(min_ts IS NOT NULL AND (min_ts < period_start "
-        " OR min_ts >= period_start + period_seconds)) "
-        "OR (max_ts IS NOT NULL AND (max_ts < period_start "
-        " OR max_ts >= period_start + period_seconds)) "
-        "OR (max_success_ts IS NOT NULL AND (max_success_ts < period_start "
-        " OR max_success_ts >= period_start + period_seconds))"
-    ).fetchone()[0]
-    if not bad:
-        return
-    raise RuntimeError(
-        f"cold_chunks has {bad} chunk(s) whose stored timestamp bounds lie "
-        "outside their own period; a pre-guard period change merged rows into "
-        "a shared chunk and the raw rows were already deleted, so those "
-        "chunks cannot be decoded. Restore the pre-upgrade database pair or "
-        "rebuild the cold tier from an export"
+    previous_factory = conn.row_factory
+    conn.row_factory = sqlite3.Row
+    try:
+        suspicious_sql = (
+            "FROM cold_chunks WHERE "
+            "(min_ts IS NOT NULL AND (min_ts < period_start "
+            " OR min_ts >= period_start + period_seconds)) "
+            "OR (max_ts IS NOT NULL AND (max_ts < period_start "
+            " OR max_ts >= period_start + period_seconds)) "
+            "OR (max_success_ts IS NOT NULL AND (max_success_ts < period_start "
+            " OR max_success_ts >= period_start + period_seconds))"
+        )
+        total = conn.execute(
+            f"SELECT COUNT(*) {suspicious_sql}").fetchone()[0]
+        if not total:
+            return
+        suspicious = conn.execute(
+            f"SELECT * {suspicious_sql} "
+            "ORDER BY kind, model_key, test_type, period_start LIMIT ?",
+            (_COLD_BOUND_AUDIT_CHUNKS,),
+        ).fetchall()
+        columns = cold_db.cold_columns(conn)
+        advisory = outside = undecodable = 0
+        for chunk in suspicious:
+            try:
+                coldstore.validate_chunk_geometry(chunk)
+                low = chunk["period_start"]
+                high = low + chunk["period_seconds"]
+                decoded_outside = any(
+                    row.get("ts_epoch") is not None
+                    and not (low <= row["ts_epoch"] < high)
+                    for row in coldstore.decode_chunk_iter(chunk, columns))
+            except coldstore.ColdStoreError:
+                undecodable += 1
+                continue
+            if decoded_outside:
+                outside += 1
+            else:
+                advisory += 1
+    finally:
+        conn.row_factory = previous_factory
+    log.warning(
+        "cold_chunks has %d chunk(s) whose stored timestamp bounds lie outside "
+        "their own period; %d sampled advisory bound(s), %d readable payload(s) "
+        "whose rows also lie outside the period, %d undecodable. Advisory "
+        "metadata never refuses boot: readers decode the payloads and the "
+        "tolerant path quarantines an unreadable chunk on read",
+        total, advisory, outside, undecodable,
     )
 
 
@@ -1480,42 +1526,111 @@ def _connect_for_layout(path: Path):
     return conn
 
 
-def _reset_cache_projection_after_open() -> None:
-    """Point every served cache entry at the database generation just opened.
+def _open_database_projection(served: set[str]) -> dict:
+    """Load every replacement-database projection map the rebuild needs.
 
-    ``init`` is re-entrant. The cache may still hold lifetime counters, a data
-    start, and staged/history rows from the file that was just retired; the
-    batcher's stale-generation branch then drops the old rows, so leaving those
-    counters behind would let a replacement database persist totals for rows it
-    never received (S2-32-08). Each existing entry is reset in place to the new
-    file's ``model_state`` projection (zero/None when it has no row), and the
-    old file's history/staged set is discarded. Normal startup opens before the
-    cache is populated, so this is a no-op there.
+    One owner for the loader set shared with the startup builder, so a
+    re-entrant ``init`` cannot adopt one field from the old file by forgetting
+    a loader here. ``probe_epochs`` uses the scheduler's own restart rule.
+    """
+    from backend import db_probe
+
+    last_health_success = load_all_last_successful_health_results(
+        model_keys=served)
+    probes = db_probe.get_latest_probe_results()
+    probe_epochs: dict[str, float] = {}
+    if probes:
+        from backend.scheduler import probe_epoch_for_attempt
+        probe_epochs = {
+            model_key: probe_epoch_for_attempt(
+                row.get("ts_epoch"), row.get("success") is not False)
+            for model_key, row in probes.items()
+        }
+    return {
+        "states": get_all_model_states(),
+        "last_results": load_all_last_results(model_keys=served),
+        "last_benchmarks": load_all_last_benchmark_results(model_keys=served),
+        "last_successes": load_all_last_successful_benchmarks(
+            model_keys=served),
+        "last_health": load_all_last_health_results(model_keys=served),
+        "last_health_success": last_health_success,
+        "recent": load_all_recent_history(model_keys=served),
+        "audits": db_probe.get_latest_audit_results(),
+        "probes": probes,
+        "probe_epochs": probe_epochs,
+    }
+
+
+def _rebuilt_cache_entry(model_key: str, projection: dict) -> dict:
+    """Build one cache entry from the replacement database's projection.
+
+    ``model_state`` owns status/uptime/outage/trends/reliability/counters/
+    start/sequence; the startup loaders own the last benchmark/health/audit/
+    probe slots and the recent-history window. ``make_cache_entry`` starts
+    every memo/bookkeeping field and testing flag at its factory value, so
+    nothing from the retired entry can survive. An empty replacement yields
+    the factory defaults.
+    """
+    state = projection["states"].get(model_key, {})
+    has_result = model_key in projection["last_results"]
+    benchmark = projection["last_benchmarks"].get(model_key)
+    success = projection["last_successes"].get(model_key)
+    health = projection["last_health"].get(model_key)
+    health_success = projection["last_health_success"].get(model_key)
+    audit = projection["audits"].get(model_key)
+    history = projection["recent"].get(model_key, [])
+    clean_health = bool(
+        health and health.get("available") and health.get("success"))
+    return make_cache_entry(
+        status=(state.get("status", "unknown") if has_result else "unknown"),
+        degraded_source=state.get("degraded_source"),
+        degraded_since=_known_ts(state.get("degraded_since")),
+        uptime_pct=state.get("uptime_pct") if has_result else None,
+        last_test=benchmark,
+        last_success_test=success,
+        last_success_epoch=(success or {}).get("ts_epoch"),
+        last_benchmark_epoch=(benchmark or {}).get("ts_epoch"),
+        last_health_epoch=(health or {}).get("ts_epoch"),
+        last_health_success=(clean_health if health else None),
+        last_health_error=(health.get("error")
+                           if health and not clean_health else None),
+        last_health_ttft_ms=(health or {}).get("ttft_ms"),
+        last_health_request_id=(health or {}).get("request_id"),
+        last_health_success_epoch=(health_success or {}).get("ts_epoch"),
+        last_audit_epoch=(audit or {}).get("ts_epoch"),
+        last_audit_result=audit,
+        last_probe_epoch=projection["probe_epochs"].get(model_key),
+        last_probe_result=projection["probes"].get(model_key),
+        first_ts_epoch=_known_ts(state.get("first_ts_epoch")),
+        total_tests=state.get("total_tests", 0),
+        total_success=state.get("total_success", 0),
+        recent_history=history,
+        reliability_score=state.get("reliability_score"),
+        trends=_trends_from_json(state.get("trends_json")),
+        _scores_version=len(history),
+        _write_seq=(_bounded_int(state["write_seq"], "write_seq")
+                    if "write_seq" in state else 0),
+    )
+
+
+def _reset_cache_projection_after_open() -> None:
+    """Rebuild every served cache entry from the database generation opened.
+
+    ``init`` is re-entrant. The cache may still hold every projection field -
+    status, outage state, uptime, trends, reliability, last-run slots, history,
+    and counters - from the file that was just retired. Resetting only the
+    counters/sequence left the retired status/analysis served and persisted
+    into the replacement (S2-33-06). ``_open_database_projection`` loads the
+    replacement's maps, ``_rebuilt_cache_entry`` rebuilds each entry in place,
+    and ``_publish_state_projection`` installs the new sequence. Normal startup
+    opens before the cache is populated, so this is a no-op there.
     """
     if not model_cache:
         return
-    rows = {
-        row["model_key"]: row
-        for row in _write_conn.execute(
-            "SELECT model_key, total_tests, total_success, first_ts_epoch, write_seq "
-            "FROM model_state"
-        )
-    }
+    projection = _open_database_projection(set(model_cache))
     for model_key, entry in list(model_cache.items()):
-        row = rows.get(model_key)
-        entry["total_tests"] = (
-            _bounded_int(row["total_tests"], "total_tests") if row else 0)
-        entry["total_success"] = (
-            _bounded_int(row["total_success"], "total_success") if row else 0)
-        entry["first_ts_epoch"] = (
-            _known_ts(row["first_ts_epoch"]) if row else None)
-        entry["_write_seq"] = (
-            _bounded_int(row["write_seq"], "write_seq") if row else 0)
-        entry["recent_history"] = []
-        entry.pop(_STAGED_HISTORY_KEY, None)
-        entry["testing_benchmark"] = False
-        entry["testing_health"] = False
-        _bump_entry_versions(entry)
+        entry.clear()
+        entry.update(_rebuilt_cache_entry(model_key, projection))
         _publish_state_projection(entry)
     invalidate_metrics_cache()
     update_healthy_model_count()
@@ -2256,18 +2371,20 @@ def _refresh_compensated_analysis(entry: dict, model_key: str) -> None:
     _publish_state_projection(entry)
 
 
-def _reconcile_lifetime_projection(entry: dict, durable, records) -> None:
-    """Re-derive the lifetime projection from durable state plus staged rows.
+def _post_drop_lifetime_projection(durable, records) -> tuple:
+    """The post-drop ``(total_tests, total_success, first_ts_epoch)``.
 
-    One owner for the post-drop counter/start repair (S2-32-05/-06/-08).
-    ``durable`` is ``(total_tests, total_success, first_ts_epoch)`` read from
-    the live database for this model; ``records`` are the staged history rows
-    that survive the batch. Additive counters cannot be repaired from a
-    dropped row's own snapshot: two overlapping drops each staged the other's
-    increment, so the second snapshot no longer describes the live total. The
-    durable row plus the rows that are still staged is the only authoritative
-    basis, and it covers a drop staged while an earlier batch was in flight.
+    One owner for the arithmetic shared by the private compensated cache view
+    and the batch commit point. ``durable`` is the committed lifetime
+    projection; ``records`` are the staged history rows that survive the
+    batch. Additive counters cannot be repaired from a dropped row's own
+    snapshot: two overlapping drops each staged the other's increment, so the
+    second snapshot no longer describes the live total. The durable row plus
+    the rows that are still staged is the only authoritative basis, and it
+    covers a drop staged while an earlier batch was in flight.
 
+    The counters use the one saturating increment owner, so the cache view and
+    the row ``upsert_model_state`` persists agree even at the storable ceiling.
     The start is monotone over surviving history: a dropped first record must
     not restore the pre-write ``None`` when a later record is durable.
     """
@@ -2277,11 +2394,28 @@ def _reconcile_lifetime_projection(entry: dict, durable, records) -> None:
     for record in records:
         inc_tests, inc_success = _counter_increments(
             record.get("retry_attempt"), record.get("available"))
-        total_tests += inc_tests
-        total_success += inc_success
+        total_tests = _saturating_increment(
+            total_tests, inc_tests, "total_tests")
+        total_success = _saturating_increment(
+            total_success, inc_success, "total_success")
         ts = _known_ts(record.get("ts_epoch"))
         if ts is not None and (start is None or ts < start):
             start = ts
+    return total_tests, total_success, start
+
+
+def _reconcile_lifetime_projection(entry: dict, durable, records) -> None:
+    """Re-derive the lifetime projection from durable state plus staged rows.
+
+    One owner for the post-drop counter/start repair (S2-32-05/-06/-08).
+    ``durable`` is ``(total_tests, total_success, first_ts_epoch)`` read from
+    the live database for this model; ``records`` are the staged history rows
+    that survive the batch. The arithmetic is shared with the batch commit
+    point (``_post_drop_lifetime_projection``), so the private cache view and
+    the persisted row cannot disagree.
+    """
+    total_tests, total_success, start = _post_drop_lifetime_projection(
+        durable, records)
     entry["total_tests"] = total_tests
     entry["total_success"] = total_success
     entry["first_ts_epoch"] = start
@@ -2579,16 +2713,19 @@ def insert_result(model_key: str, record: dict) -> int:
 def _write_seq_cas(column: str = "write_seq") -> str:
     """The one type-robust expression for a stored writer sequence.
 
-    Only a stored INTEGER with room for the writer's next ``+1`` is a sequence
-    this writer may order against. A foreign/edited TEXT/REAL cell must read as
-    0: casting a numeric TEXT spelling would honour a magnitude the next write
-    can never pass, and the row could not repair itself. The same holds for an
-    INTEGER at SQLite's ceiling (no headroom), matching ``_bounded_int``. An
-    unusable cell reads as 0 and the next write replaces it.
+    Only a stored INTEGER the writer can advance and persist is a sequence
+    this writer may order against: ``0 .. MAX-2``. A foreign/edited TEXT/REAL,
+    a negative cell, and the last two storable values (``MAX-1``/``MAX``, where
+    the next ``+1`` cannot be persisted) read as 0: casting a numeric TEXT
+    spelling would honour a magnitude the next write can never pass, and a
+    near-ceiling row could not repair itself. ``_next_write_seq`` rebases the
+    cache to 1 before producing ``MAX-1``; this normalization is the write-lock
+    half of that one repair, so the rebased snapshot is accepted and the durable
+    row is rewritten (S2-33-03).
     """
     return (
         f"CASE WHEN typeof({column}) = 'integer' AND {column} >= 0 "
-        f"AND {column} <= {_SQLITE_INT_MAX - 1} THEN {column} ELSE 0 END"
+        f"AND {column} <= {_SQLITE_INT_MAX - 2} THEN {column} ELSE 0 END"
     )
 
 
@@ -2754,28 +2891,40 @@ def prune_trailing_failures_and_set_archived(model_keys, source: str) -> dict[st
     # One read: a concurrent reload must not split this archive between the two
     # behaviours.
     prune_failures = st.c.auto_archive_prune_failures
-    with _write_lock, _write_transaction():
-        # Start the transaction before the first savepoint: a SAVEPOINT opened
-        # outside one becomes the transaction, and releasing it would commit
-        # each model's prune before the archived flag is written.
-        _write_conn.execute("BEGIN IMMEDIATE")
-        if prune_failures:
-            deleted, cutoffs, recompute, skipped = _prune_trailing_failures_locked(
-                model_keys, _write_conn
-            )
-        else:
-            deleted, cutoffs, recompute, skipped = {}, {}, {}, set()
+    with _write_lock:
+        with _write_transaction():
+            # Start the transaction before the first savepoint: a SAVEPOINT
+            # opened outside one becomes the transaction, and releasing it
+            # would commit each model's prune before the archived flag is
+            # written.
+            _write_conn.execute("BEGIN IMMEDIATE")
+            if prune_failures:
+                deleted, cutoffs, recompute, skipped = (
+                    _prune_trailing_failures_locked(model_keys, _write_conn))
+            else:
+                deleted, cutoffs, recompute, skipped = {}, {}, {}, set()
+            if cutoffs:
+                # The durable analysis repair runs on this transaction, not only
+                # in the post-commit cache sync: a crash between commit and sync
+                # would leave a map over the pruned trailing failures for the
+                # next boot to reload and re-persist. The commit-point sync
+                # persists a fresh map when a complete RAM window survived.
+                _repair_analysis_after_delete(
+                    _write_conn, cutoffs, pruned_after=True)
+            archived = set(model_keys) - skipped
+            if archived:
+                _set_archived_locked(archived, True, source, _write_conn)
+        # Move the deletion epoch after the commit and before the writer lock
+        # is released: a persist_trends caller holding maps captured before this
+        # prune must see the epoch move and refuse them, even in the window
+        # before the post-commit cache sync. This is the one bump for this
+        # purge; the sync below must not advance it a second time, or one prune
+        # would exhaust a retrying refill's budget. A call that pruned nothing
+        # must not bump: a racing no-op retry would otherwise look like a new
+        # delete.
         if cutoffs:
-            # The durable analysis repair runs on this transaction, not only in
-            # the post-commit cache sync: a crash between commit and sync would
-            # leave a map over the pruned trailing failures for the next boot to
-            # reload and re-persist. The commit-point sync persists a fresh map
-            # when a complete RAM window survived.
-            _repair_analysis_after_delete(
-                _write_conn, cutoffs, pruned_after=True)
-        archived = set(model_keys) - skipped
-        if archived:
-            _set_archived_locked(archived, True, source, _write_conn)
+            with _cache_history_lock:
+                _bump_purge_generation_locked()
     _sync_after_prune(deleted, cutoffs, recompute)
     if skipped:
         st.log.warning(
@@ -2804,12 +2953,14 @@ def _prune_one_model_locked(conn, model_key):
         "SELECT MAX(max_success_ts) AS last_ts FROM cold_chunks "
         "WHERE kind = ? AND model_key = ?", (cold_db.COLD_KIND, model_key),
     ).fetchone()
-    # A non-NULL but unusable max_success_ts is UNKNOWN, never "no cold
-    # success": MAX() can hide the poisoned chunk behind another chunk's finite
-    # value, and the cutoff then falls back to an older raw success. The prune
-    # deletes whole chunks after its cutoff without decoding them, so an
-    # unknown bound must fail closed. The caller's per-model savepoint skips
-    # this model and the rest of the archive batch still commits.
+    # A non-NULL max_success_ts its own period cannot prove is UNKNOWN, never
+    # "no cold success": MAX() can hide the poisoned chunk behind another
+    # chunk's finite value, and the cutoff then falls back to an older raw
+    # success. The prune deletes whole chunks after its cutoff without
+    # decoding them, so an unknown bound must fail closed. The caller's
+    # per-model savepoint skips this model and the rest of the archive batch
+    # still commits. The predicate is period-aware: a usable epoch 0 or a
+    # value below ``period_start`` cannot be a cutoff for this chunk either.
     poisoned = conn.execute(
         "SELECT 1 FROM cold_chunks WHERE kind = ? AND model_key = ? AND "
         f"{coldstore.unknown_bound_sql('max_success_ts')} LIMIT 1",
@@ -2817,8 +2968,9 @@ def _prune_one_model_locked(conn, model_key):
     ).fetchone()
     if poisoned is not None:
         raise coldstore.ColdStoreError(
-            f"{model_key}: a cold chunk has a non-NULL unusable "
-            "max_success_ts; refusing to prune on an unknown success cutoff"
+            f"{model_key}: a cold chunk has a max_success_ts its own period "
+            "cannot prove (non-NULL UNKNOWN); refusing to prune on an unknown "
+            "success cutoff"
         )
     stamps = [value for value in (
         row["last_ts"] if row else None,
@@ -2881,17 +3033,19 @@ def _sync_after_prune(deleted, cutoffs, recompute):
     """Sync in-memory cache after a committed archive prune.
 
     Safe without a barrier because archived models have no concurrent writers.
-    The purge's history filter and the deletion-epoch bump run together under
-    ``_cache_history_lock``: a reload refill that read its snapshot before this
-    delete must either merge before the filter (which then removes the pruned
-    rows) or observe the new epoch and skip. The last-run/analysis rebuild runs
-    after the lock - it reads durable rows and must not stall the refill.
+    The purge's history filter runs under ``_cache_history_lock`` after the
+    delete already advanced the deletion epoch at commit: a reload refill that
+    read its snapshot before this delete must either merge before the filter
+    (which then removes the pruned rows) or observe the new epoch and skip.
+    The last-run/analysis rebuild runs after the lock - it reads durable rows
+    and must not stall the refill.
 
     The prune transaction already cleared the durable analysis for every pruned
-    model. This half recomputes it from the filtered RAM window when one
+    model and advanced the epoch once, before releasing the writer lock. This
+    half recomputes the analysis from the filtered RAM window when one
     survived (a cold-only entry has none: its columns stay cleared) and
     persists that map with the entry's own sequence as the CAS, the same owner
-    retention uses.
+    retention uses. It must not bump the epoch again.
 
     A sync failure must not turn a committed prune+flag into "nothing
     archived": the durable decision already exists, and the next reload
@@ -2911,7 +3065,6 @@ def _sync_after_prune(deleted, cutoffs, recompute):
                 # startup loader fills it); an empty one is cold-only, whose
                 # durable columns the transaction just cleared.
                 persist_analysis[mk] = bool(entry.get("recent_history"))
-        _bump_purge_generation_locked()
     for mk, last_ts in cutoffs.items():
         try:
             _finish_cached_after_purge(
@@ -2923,7 +3076,7 @@ def _sync_after_prune(deleted, cutoffs, recompute):
             log_error(f"Cache sync after pruning archived model {mk} failed", e)
             continue
         log.info(
-            "Archived model %s: pruned %d trailing row(s) newer than the last "
+            "Archived model %s: pruned %d trailing row(s) after the last "
             "success at %.3f", mk, deleted[mk], cutoffs[mk],
         )
 
@@ -3666,53 +3819,57 @@ def _trend_map_since(trends_json):
     return _known_ts(parsed.get("since_ts"))
 
 
+def _update_model_analysis(conn, guard, column: str, model_key: str, value):
+    """Update one analysis column, guarded by the shared sequence CAS."""
+    expected = guard.get(model_key)
+    if expected is None:
+        conn.execute(
+            f"UPDATE model_state SET {column} = ? WHERE model_key = ?",
+            (value, model_key),
+        )
+        return
+    # The same type-robust CAS owner as ``upsert_model_state``: a TEXT
+    # sequence must not win the comparison, and a successful guarded update
+    # pays the column back as an integer.
+    conn.execute(
+        f"UPDATE model_state SET {column} = ?, "
+        f"write_seq = {_write_seq_repair_sql()} "
+        f"WHERE model_key = ? AND {_write_seq_cas()} <= ?",
+        (value, model_key, expected),
+    )
+
+
 def persist_trends(trends_map: dict[str, str | None],
                    reliability_map: dict[str, float | None] | None = None,
-                   write_seq_guard: dict[str, int | None] | None = None):
+                   write_seq_guard: dict[str, int | None] | None = None,
+                   *, captured_epoch: int | None = None):
     """Batch-update trends_json and optionally reliability_score in model_state.
 
     trends_map: {model_key: trends_json_string or None (clear the column)}
     reliability_map: {model_key: reliability_score or None (clear it)} (optional)
     write_seq_guard: optional {model_key: expected write_seq}; an update is
-      skipped when the row has advanced past it (a newer result write owns the
-      analysis and will persist its own recompute).
-    Must be called from thread executor.
+      skipped when the row has advanced past it. A guarded caller owns the
+      projection it just recomputed and is written as given.
+    captured_epoch: the deletion/purge epoch observed when these maps were
+      collected. A retention/archive delete that committed since then makes
+      them stale; the write is refused so the delete's own clear/fresh
+      recompute is not overwritten.
 
-    A caller may capture its maps before an ``await`` (the reload persist) and a
-    retention/archive purge may run in between. Inside this write transaction,
-    the durable store is re-checked: a map whose ``since_ts`` predates the
-    stored data start is skipped (the purge already cleared it; writing the
-    captured map would resurrect analysis over deleted rows), and a map that
-    starts on deleted history while the model has no retained raw/cold row gets
-    both columns cleared (a full purge). A map without ``since_ts`` cannot
-    prove it describes deleted rows - the one real producer, ``entry_trends``,
-    stamps every non-empty map - so it keeps the caller's type-repair contract.
-    This is the same decision ``_repair_analysis_after_delete`` owns, applied at
-    the one write owner so every caller is covered.
+    Inside this write transaction the durable store is re-checked: a proven
+    full purge clears both columns for every key in either map regardless of
+    ``since_ts``/value; a map whose ``since_ts`` predates the stored start, or
+    cannot prove one (absent/0), is stale and its trend column is cleared.
+    This is the decision ``_repair_analysis_after_delete`` owns, applied at the
+    one write owner.
     """
     if _write_conn is None or not (trends_map or reliability_map):
         return
     guard = write_seq_guard or {}
-
-    def _update(column: str, model_key: str, value):
-        expected = guard.get(model_key)
-        if expected is None:
-            _write_conn.execute(
-                f"UPDATE model_state SET {column} = ? WHERE model_key = ?",
-                (value, model_key),
-            )
-        else:
-            # The same type-robust CAS owner as ``upsert_model_state``: a TEXT
-            # sequence must not win the comparison. A successful guarded
-            # update also pays the column back as an integer.
-            _write_conn.execute(
-                f"UPDATE model_state SET {column} = ?, "
-                f"write_seq = {_write_seq_repair_sql()} "
-                f"WHERE model_key = ? AND {_write_seq_cas()} <= ?",
-                (value, model_key, expected),
-            )
-
     with _write_lock, _write_transaction():
+        if (captured_epoch is not None
+                and captured_epoch != history_purge_generation()):
+            # A delete committed after collection; never overwrite its decision.
+            return
         keys = set(trends_map)
         if reliability_map:
             keys.update(reliability_map)
@@ -3727,22 +3884,41 @@ def persist_trends(trends_map: dict[str, str | None],
             start = _known_ts(row["first_ts_epoch"])
             value = trends_map.get(mk) if mk in trends_map else None
             since = _trend_map_since(value) if value is not None else None
-            if since is not None and not has_rows:
-                # A full purge leaves no retained row; both captured columns
-                # describe deleted history and must stay cleared.
-                _update("trends_json", mk, None)
+            if guard.get(mk) is not None:
+                # A commit-point caller passed its expected sequence: it owns
+                # the projection it just recomputed. Write exactly what it
+                # decided; the captured-map heuristics below are for callers
+                # that collected maps before an await.
+                if mk in trends_map:
+                    _update_model_analysis(
+                        _write_conn, guard, "trends_json", mk, value)
                 if reliability_map is not None and mk in reliability_map:
-                    _update("reliability_score", mk, None)
+                    _update_model_analysis(
+                        _write_conn, guard, "reliability_score", mk,
+                        reliability_map[mk])
+                continue
+            if not has_rows:
+                # A full purge (no retained row) leaves both columns cleared
+                # for every key in either map, including reliability-only and
+                # absent/0-since maps.
+                _update_model_analysis(
+                    _write_conn, guard, "trends_json", mk, None)
+                if reliability_map is not None and mk in reliability_map:
+                    _update_model_analysis(
+                        _write_conn, guard, "reliability_score", mk, None)
                 continue
             if mk in trends_map:
-                stale_map = (
-                    since is not None and start is not None and since < start)
-                if not stale_map:
-                    _update("trends_json", mk, value)
-                # else: the partial purge already cleared trends_json; skipping
-                # it is the clear.
+                # An unprovable start (absent/0) may name a deleted row;
+                # clearing it is the fail-closed decision.
+                stale_map = (since is None
+                             or (start is not None and since < start))
+                _update_model_analysis(
+                    _write_conn, guard, "trends_json", mk,
+                    None if stale_map else value)
             if reliability_map is not None and mk in reliability_map:
-                _update("reliability_score", mk, reliability_map[mk])
+                _update_model_analysis(
+                    _write_conn, guard, "reliability_score", mk,
+                    reliability_map[mk])
 
 
 # ── Test results: read ─────────────────────────────────────────────────────
@@ -4655,26 +4831,59 @@ _STATE_NUMERIC_COLUMNS = (
 
 
 def _bounded_int(value, column: str) -> int:
-    """Coerce one stored integer cell to a bounded non-negative int.
+    """Coerce one stored integer cell to SQLite's storable integer range.
 
-    Only a stored INTEGER is a value the writer can order and increment. A
+    Only a stored INTEGER is a value the writer can order and persist. A
     foreign/edited TEXT or REAL cell reads as 0 - never raises, never coerces a
-    numeric spelling, and never poisons the writer's counter arithmetic. An
-    integer above ``_SQLITE_INT_MAX - 1`` has no room for the writer's ``+1``
-    and also reads as 0; the next write and ``_repair_state_numerics`` repair
-    the durable cell. Resetting such an impossible lifetime counter is
-    deliberate and documented: saturating would only defer the overflow by one
-    write.
+    numeric spelling, and never poisons the writer's counter arithmetic. A
+    negative integer reads as 0. A Python integer above ``_SQLITE_INT_MAX`` is
+    not storable as an INTEGER at all; the writer's own arithmetic saturates
+    before producing it (``_saturating_increment``/``_next_write_seq``), so
+    such a cell is foreign and reads as 0. The previous "no room for +1" reset
+    made ``MAX-1`` a landmine: the first write produced ``MAX``, this function
+    returned 0, and the CAS then refused the state update forever (S2-33-03).
     """
     if isinstance(value, bool):
         return int(value)
     if not isinstance(value, int):
         note_projection_drop(column, value, "an integer")
         return 0
-    if value < 0 or value > _SQLITE_INT_MAX - 1:
+    if value < 0 or value > _SQLITE_INT_MAX:
         note_projection_drop(column, value, "a bounded integer")
         return 0
     return value
+
+
+# ``model_state`` counters are lifetime values: at the storable ceiling they
+# saturate instead of wrapping to zero (zeroing would lose the whole lifetime
+# count). One owner for the produced increment so staging, the commit-point
+# projection, and the drop repair cannot disagree with ``_bounded_int``.
+_COUNTER_CEILINGS_LOGGED: set[str] = set()
+
+
+def _saturating_increment(value, increment: int, column: str) -> int:
+    """Add one accepted result's increment to a lifetime counter, saturating.
+
+    ``value`` may be a cache counter (an int the event loop just produced) or a
+    durable cell; both are normalized by ``_bounded_int`` first. A produced
+    value above ``_SQLITE_INT_MAX`` is saturated to the ceiling with one log
+    per column, never silently reset: the flush then persists exactly the
+    cache's value and the lifetime total stays truthful.
+    """
+    current = _bounded_int(value, column)
+    if increment <= 0:
+        return current
+    produced = current + increment
+    if produced <= _SQLITE_INT_MAX:
+        return produced
+    if column not in _COUNTER_CEILINGS_LOGGED:
+        _COUNTER_CEILINGS_LOGGED.add(column)
+        log.warning(
+            "%s reached SQLite's storable integer ceiling (%d); further "
+            "increments saturate instead of wrapping to zero",
+            column, _SQLITE_INT_MAX,
+        )
+    return _SQLITE_INT_MAX
 
 
 def _finite_float(value, column: str) -> float | None:
@@ -4775,10 +4984,44 @@ def _model_keys_with_results(conn, cutoff: float | None = None) -> list[str]:
     return list(_result_model_keys(conn, cutoff))
 
 
+def _scan_last_winners(conn, keys, condition: str, params: tuple,
+                       cold_test_type: str | None,
+                       cold_success: bool) -> dict[str, dict]:
+    """Per-key raw winner plus cold candidate on one pinned connection."""
+    result: dict[str, dict] = {}
+    for model_key in keys:
+        row = conn.execute(
+            f"SELECT * FROM test_results WHERE model_key = ? {condition} "
+            f"AND {_TS_EPOCH_GUARD} "
+            "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+            (model_key, *params),
+        ).fetchone()
+        best = _row_to_dict(row) if row is not None else None
+        best_ts = _known_ts(best.get("ts_epoch")) if best else None
+        if best_ts is None:
+            best = None
+        cold = cold_db._cold_last_row(
+            conn, model_key, cold_test_type, success_final=cold_success,
+            floor_ts=best_ts,
+        )
+        if cold is not None:
+            cold_ts = _known_ts(cold.get("ts_epoch"))
+            if cold_ts is not None:
+                candidate = (cold_ts, cold.get("id") or 0)
+                current = ((best_ts, best.get("id") or 0)
+                           if best is not None else None)
+                if current is None or candidate > current:
+                    best = _row_to_dict(cold)
+        if best is not None:
+            result[model_key] = best
+    return result
+
+
 def _load_all_last(where_clause: str = "", params: tuple = (), *,
                    cold_test_type: str | None = None,
                    cold_success: bool = False,
-                   model_keys: set[str] | None = None) -> dict[str, dict]:
+                   model_keys: set[str] | None = None,
+                   conn=None) -> dict[str, dict]:
     """Get the most recent result per model with optional WHERE filter.
 
     One indexed ``ORDER BY ts_epoch DESC, id DESC LIMIT 1`` per model instead
@@ -4788,10 +5031,12 @@ def _load_all_last(where_clause: str = "", params: tuple = (), *,
     used.
 
     ``model_keys`` is the served key set at a boot boundary. ``None`` keeps the
-    unfiltered discovery used by tests and diagnostics; a set intersects the
-    distinct scan before the first per-model query, so retained rows for models
-    removed from ``models.yaml`` are never loaded. The discovery primitive
-    itself stays unfiltered because reconcile still needs every persisted key.
+    unfiltered discovery used by tests and diagnostics; a multi-key set
+    intersects the distinct scan before the first per-model query, so retained
+    rows for models removed from ``models.yaml`` are never loaded. A one-key set
+    (the adoption owner) queries that key directly instead of scanning every
+    distinct key. The discovery primitive itself stays unfiltered because
+    reconcile still needs every persisted key.
 
     ``cold_test_type``/``cold_success`` describe the same filter for the cold
     tier: the newest chunk row is compared with the raw winner only when the
@@ -4802,40 +5047,25 @@ def _load_all_last(where_clause: str = "", params: tuple = (), *,
     The raw winner and every cold hydration share one pinned snapshot
     (``cold_db._pinned_read``): a retention delete between the metadata lookup
     and the decode would otherwise quarantine a chunk that is simply gone and
-    report no newest row for an intact model.
+    report no newest row for an intact model. ``conn`` lets the adoption read
+    run its four projections on the one snapshot it already pinned.
     """
     condition = f"AND {where_clause}" if where_clause else ""
-    result: dict[str, dict] = {}
     served = None if model_keys is None else set(model_keys)
-    with _ReadConn() as conn, cold_db._pinned_read(conn):
-        for model_key in _model_keys_with_results(conn):
-            if served is not None and model_key not in served:
-                continue
-            row = conn.execute(
-                f"SELECT * FROM test_results WHERE model_key = ? {condition} "
-                f"AND {_TS_EPOCH_GUARD} "
-                "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
-                (model_key, *params),
-            ).fetchone()
-            best = _row_to_dict(row) if row is not None else None
-            best_ts = _known_ts(best.get("ts_epoch")) if best else None
-            if best_ts is None:
-                best = None
-            cold = cold_db._cold_last_row(
-                conn, model_key, cold_test_type, success_final=cold_success,
-                floor_ts=best_ts,
-            )
-            if cold is not None:
-                cold_ts = _known_ts(cold.get("ts_epoch"))
-                if cold_ts is not None:
-                    candidate = (cold_ts, cold.get("id") or 0)
-                    current = ((best_ts, best.get("id") or 0)
-                               if best is not None else None)
-                    if current is None or candidate > current:
-                        best = _row_to_dict(cold)
-            if best is not None:
-                result[model_key] = best
-    return result
+
+    def scan(conn) -> dict[str, dict]:
+        # The one-key adoption path never needs the fleet-wide discovery scan.
+        keys = (served if served is not None and len(served) == 1
+                else _model_keys_with_results(conn))
+        if served is not None:
+            keys = [model_key for model_key in keys if model_key in served]
+        return _scan_last_winners(
+            conn, keys, condition, params, cold_test_type, cold_success)
+
+    if conn is not None:
+        return scan(conn)
+    with _ReadConn() as read_conn, cold_db._pinned_read(read_conn):
+        return scan(read_conn)
 
 
 def load_all_last_results(*, model_keys: set[str] | None = None) -> dict[str, dict]:
@@ -5146,12 +5376,20 @@ def delete_old_results(cutoff_epoch: float | None,
     """
     if _write_conn is None:
         return 0
-    with _write_lock, _write_transaction():
-        (deleted, archived_cutoff_epoch, before, starts, incomplete,
-         recompute) = _purge_old_results_locked(
-            cutoff_epoch, archived_cutoff_epoch)
-        if not deleted:
-            return 0
+    with _write_lock:
+        with _write_transaction():
+            (deleted, archived_cutoff_epoch, before, starts, incomplete,
+             recompute) = _purge_old_results_locked(
+                cutoff_epoch, archived_cutoff_epoch)
+            if not deleted:
+                return 0
+        # Same epoch ordering as the archive prune: advance the deletion epoch
+        # after the commit and before releasing the writer lock, so a captured
+        # reload map cannot overwrite the delete's analysis decision between
+        # commit and the cache sync. This is the one bump for this purge; the
+        # sync below must not advance it a second time.
+        with _cache_history_lock:
+            _bump_purge_generation_locked()
     changed, synced = _sync_after_retention(
         starts, before, cutoff_epoch, archived_cutoff_epoch, cache_stamp,
         incomplete, recompute,
@@ -5455,10 +5693,10 @@ def _filter_cached_after_retention(starts, changed, durable_starts,
                                    incomplete, recompute):
     """Filter the cache under the deletion-epoch lock; return its repairs.
 
-    The caller re-read the durable starts after the commit. This half owns the
-    in-memory start repair, the history filter, the epoch bump, and the
-    recompute-vs-staged sequence check; the durable/SQL finish work runs after
-    the lock in ``_sync_after_retention``.
+    The caller re-read the durable starts after the commit and advanced the
+    deletion epoch at commit. This half owns the in-memory start repair, the
+    history filter, and the recompute-vs-staged sequence check; the durable/SQL
+    finish work runs after the lock in ``_sync_after_retention``.
     """
     synced = 0
     repairs: list[tuple[str, float, tuple | None, int | None, bool]] = []
@@ -5517,11 +5755,10 @@ def _filter_cached_after_retention(starts, changed, durable_starts,
                 mk, cut, info, stamp.get(mk, (None, None))[1],
                 persist_analysis,
             ))
-        # Bump after every purge filter while still holding the lock: a refill
-        # that already read a pre-delete snapshot must see the epoch move and
-        # skip its union. Even a purge that found no cached entry bumps, so the
-        # union cannot resurrect rows for a model the cache dropped.
-        _bump_purge_generation_locked()
+        # The delete advanced the deletion epoch at commit, before releasing
+        # ``_write_lock``. That bump already invalidates a refill that read a
+        # pre-delete snapshot, and it covers a purge that found no cached
+        # entry; a second bump here would make one purge look like two.
     return synced, repairs
 
 
@@ -6386,38 +6623,126 @@ def get_persisted_state(model_key: str) -> dict | None:
         return _persisted_state_row(conn, model_key)
 
 
+def _adoption_last_slots(conn, model_key: str) -> dict:
+    """The four boot winner projections for one key on a caller's snapshot."""
+    return {
+        "benchmark": _load_all_last(
+            "test_type = ?", ('benchmark',), cold_test_type='benchmark',
+            model_keys={model_key}, conn=conn).get(model_key),
+        "health": _load_all_last(
+            "test_type = ?", ('health',), cold_test_type='health',
+            model_keys={model_key}, conn=conn).get(model_key),
+        "success_benchmark": _load_all_last(
+            _SUCCESS_FINAL_FILTER, ('benchmark',), cold_test_type='benchmark',
+            cold_success=True, model_keys={model_key}, conn=conn).get(model_key),
+        "success_health": _load_all_last(
+            _SUCCESS_FINAL_FILTER, ('health',), cold_test_type='health',
+            cold_success=True, model_keys={model_key}, conn=conn).get(model_key),
+    }
+
+
 def _read_adoption_snapshot(model_key: str):
-    """Durable state row plus the recent-history window for one re-created entry.
+    """Durable state row, recent-history window, and last-result slots.
 
-    One read pair on the loop's default executor: the state row owns counters,
-    status, outage start, and the write sequence, while the history window is
-    what makes the first post-adoption ``calc_uptime_pct()`` fast path agree
-    with the SQL window (a re-added model's prior results must not be
-    forgotten). ``None`` means no durable row exists.
+    One read on the loop's default executor: the state row owns counters,
+    status, outage start, and the write sequence; the history window is what
+    makes the first post-adoption ``calc_uptime_pct()`` fast path agree with
+    the SQL window; and the four last-result projections are what a boot would
+    show as the last test/health/success slots. ``persisted`` is ``None`` when
+    the model has no state row, but the history window, slots, and the boot
+    reconcile's one-model replay are still returned so a hot-added model with
+    retained rows shows them before its first write.
 
-    Both halves read one pinned snapshot. Two autocommit reads could pair a
-    pre-delete state row with a post-delete history window when a purge
+    All projections read one pinned snapshot. Two autocommit reads could pair
+    a pre-delete state row with a post-delete history window when a purge
     commits between them; the adoption's deletion-epoch check would then have
-    nothing to compare against. ``persisted`` is ``None`` when the model has no
-    state row, but the history window is still returned so a hot-added model
-    with retained rows shows them before its first write.
+    nothing to compare against.
     """
     if _write_conn is None:
         return None, None
     with _ReadConn() as conn, cold_db._pinned_read(conn):
         persisted = _persisted_state_row(conn, model_key)
-        return persisted, load_recent_history_for_model(model_key, conn=conn)
+        snapshot = {
+            "history": load_recent_history_for_model(model_key, conn=conn),
+            "slots": _adoption_last_slots(conn, model_key),
+            "no_state": None,
+        }
+        if persisted is None:
+            # The boot reconcile's one-model decision: the all-time data start
+            # and the replayed status/counters, not history[0]/newest-row
+            # guesses. A destroyed model keeps its history window if the
+            # replay cannot read anything.
+            replay = _reconcile_model_read(conn, model_key, None, False)
+            if replay is not None:
+                snapshot["no_state"] = (replay[0], replay[1])
+        return persisted, snapshot
 
 
-def _apply_adoption_snapshot(entry: dict, persisted: dict | None, history) -> None:
-    """Install one validated durable snapshot into a re-created cache entry."""
+def _install_adoption_slots(entry: dict, slots: dict) -> None:
+    """Install the boot's last benchmark/health/success projections."""
+    benchmark = slots.get("benchmark")
+    health = slots.get("health")
+    success_benchmark = slots.get("success_benchmark")
+    success_health = slots.get("success_health")
+    entry["last_test"] = benchmark
+    entry["last_benchmark_epoch"] = (
+        _known_ts(benchmark.get("ts_epoch")) if benchmark else None)
+    entry["last_success_test"] = success_benchmark
+    entry["last_success_epoch"] = (
+        _known_ts(success_benchmark.get("ts_epoch"))
+        if success_benchmark else None)
+    entry["last_health_epoch"] = (
+        _known_ts(health.get("ts_epoch")) if health else None)
+    health_ok = bool(health and health.get("available")
+                     and health.get("success"))
+    entry["last_health_success"] = health_ok if health else None
+    entry["last_health_error"] = (
+        health.get("error") if health and not health_ok else None)
+    entry["last_health_ttft_ms"] = health.get("ttft_ms") if health else None
+    entry["last_health_request_id"] = (
+        health.get("request_id") if health else None)
+    entry["last_health_success_epoch"] = (
+        _known_ts(success_health.get("ts_epoch"))
+        if success_health else None)
+
+
+def _install_no_state_projection(entry: dict, replay) -> None:
+    """Install the boot replay's state-less status/counters/start."""
+    entry["_write_seq"] = 0
+    if replay is None:
+        return
+    replay_row, start = replay
+    entry["first_ts_epoch"] = _known_ts(start)
+    if replay_row is None:
+        return
+    (entry["status"], entry["degraded_source"], entry["degraded_since"],
+     entry["total_tests"], entry["total_success"], _) = replay_row
+
+
+def _apply_adoption_snapshot(entry: dict, persisted: dict | None,
+                             snapshot) -> None:
+    """Install one validated durable snapshot into a re-created cache entry.
+
+    One owner for every durable slot a boot would project: state/counters and
+    the last benchmark/health/success rows, not only history and status. A
+    re-created entry must not serve "last test: —" or plan a chart from
+    ``now - 86400`` while a restart shows the retained result.
+    """
+    if isinstance(snapshot, dict):
+        history = snapshot.get("history") or []
+        slots = snapshot.get("slots") or {}
+        no_state = snapshot.get("no_state")
+    else:  # a bare history list from a caller/test that owns one projection
+        history, slots, no_state = snapshot or [], {}, None
+    _install_adoption_slots(entry, slots)
     if not persisted:
-        entry["_write_seq"] = 0
+        _install_no_state_projection(entry, no_state)
         # A model with retained rows but no state row (the row was cleared, or
         # the model was hot-added between the result write and its boot
         # repair) still gets the window the same model would show after a
         # restart; the first write recomputes uptime from it.
-        entry["recent_history"] = history or []
+        entry["recent_history"] = history
+        _publish_state_projection(entry)
         return
     entry["_write_seq"] = persisted.get("write_seq") or 0
     # Counters are lifetime values owned by the write path: a row can only be
@@ -6464,9 +6789,11 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
     reads the row before writing: adopting only the sequence would stamp the
     row with the recreated entry's lifetime counters (0 + 1), status
     ("unknown"), and lost outage start. The same read adopts the recent-history
-    window through the startup loader; without it a removed-then-re-added model
-    (kept by ``metrics.purge_removed_models: false``) recomputed uptime from
-    the single new row and persisted 100% over the SQL window's real rate.
+    window and the four last-result slots through the startup loaders; without
+    it a removed-then-re-added model (kept by
+    ``metrics.purge_removed_models: false``) recomputed uptime from the single
+    new row, persisted 100% over the SQL window's real rate, and served "last
+    test: —" until its next scheduled run.
 
     ``expected_generation`` is the generation captured at the top of the
     caller's async sequence. A re-entrant ``init``/``close`` during the read
@@ -6483,7 +6810,8 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
 
     Returns False when the read cannot be established after one retry; the
     caller then fails the write before staging. An absent state row adopts
-    sequence 0 and the retained history window (empty with no rows).
+    sequence 0, the retained history window, and the boot reconcile's replayed
+    status/counters/start (empty when no rows remain).
     """
     if "_write_seq" in entry:
         return True
@@ -6492,7 +6820,7 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
         try:
             # A read stays on the loop's default executor: the write executor
             # must not serialize chart/history reads behind a commit.
-            persisted, history = await asyncio.to_thread(
+            persisted, snapshot = await asyncio.to_thread(
                 _read_adoption_snapshot, model_key
             )
         except Exception as e:
@@ -6521,7 +6849,7 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
                 # after this snapshot was read. Applying it would resurrect
                 # deleted rows; retry from a fresh read.
                 continue
-            _apply_adoption_snapshot(entry, persisted, history)
+            _apply_adoption_snapshot(entry, persisted, snapshot)
             return True
     log_error(
         f"_seed_entry_from_db: deletion epoch kept moving for {model_key}; "
@@ -6531,9 +6859,29 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
     return False
 
 
-def _next_write_seq(entry: dict) -> int:
-    """Advance the per-model writer sequence for one accepted record."""
-    seq = int(entry.get("_write_seq") or 0) + 1
+def _next_write_seq(model_key: str, entry: dict) -> int:
+    """Advance the per-model writer sequence for one accepted record.
+
+    The sequence is an ordering token, not a lifetime count: at ``MAX-1`` it
+    cannot be advanced and persisted (the next value ``MAX`` has no ``+1`` the
+    CAS can order), so it rebases to 1 in the same state write. The write-lock
+    half (``_write_seq_cas``) treats a stored ``MAX-1``/``MAX`` as 0, so the
+    rebased snapshot is accepted and the durable row is repaired in that
+    commit; an older staged snapshot has a larger sequence and could only win
+    if a batch older than the rebase committed later, which the batcher's
+    single serialized flush order excludes. Never clamp to 0: zero is not an
+    ordering position, and a flush that reports success must persist the value
+    the cache shows (S2-33-03).
+    """
+    current = int(entry.get("_write_seq") or 0)
+    if not 0 <= current < _SQLITE_INT_MAX - 1:
+        log.warning(
+            "%s: write_seq %d is outside the usable ordering range; "
+            "rebasing to 1",
+            single_line(str(model_key), MAX_MODEL_KEY_LEN), current,
+        )
+        current = 0
+    seq = current + 1
     entry["_write_seq"] = seq
     return seq
 
@@ -6868,28 +7216,38 @@ def _batch_insert_rows(current: list[_BatchItem]):
     return drops, inserted, groups, order
 
 
-def _batch_repaired_copies(drops, groups) -> dict[str, dict | None]:
-    """Private post-drop views for the surviving rows of each dropped model.
+def _batch_repaired_copies(drops, groups) -> tuple[dict, dict]:
+    """Private post-drop views and commit-point projections per dropped model.
 
     The copy removes the dropped records and is then re-derived from the
     committed lifetime projection plus the surviving batch rows, never from a
     dropped row's overlapping snapshot. Only the write executor touches it.
+
+    The projection is also computed independently of ``model_cache``: a model
+    can be removed or re-created while its result batch is buffered, and the
+    commit point must still persist the counters of the rows it actually
+    stored (S2-33-04). A missing/re-created entry must not discard that
+    arithmetic.
     """
     repaired: dict[str, dict | None] = {}
+    projections: dict[str, tuple] = {}
     for model_key, model_drops in drops.items():
         durable = _durable_lifetime_projection(model_key)
         surviving_records = [
             item[4] for item in groups[model_key]
             if not item[2].get("_dropped") and item[4] is not None
         ]
+        projections[model_key] = _post_drop_lifetime_projection(
+            durable, surviving_records)
         copy = _compensated_entry_copy(model_key, model_drops)
         if copy is not None:
             _reconcile_lifetime_projection(copy, durable, surviving_records)
         repaired[model_key] = copy
-    return repaired
+    return repaired, projections
 
 
-def _persist_batch_model(model_key, group, *, latest_seq, repaired, inserted):
+def _persist_batch_model(model_key, group, *, latest_seq, repaired, projections,
+                         inserted):
     """Persist one model's surviving rows under a per-model savepoint.
 
     Returns ``(committed_in_group, failure_drops)``. A state-upsert failure
@@ -6911,6 +7269,15 @@ def _persist_batch_model(model_key, group, *, latest_seq, repaired, inserted):
             _refresh_state_kwargs_from_entry(
                 model_key, skw, live_seq=latest_seq.get(model_key),
                 entry=repaired.get(model_key))
+            # The post-drop lifetime projection is derived from durable state
+            # plus the surviving batch rows, not from the live cache entry: a
+            # model removed/re-created while this batch was buffered must still
+            # persist the rows it actually stored. Status/analysis stay on the
+            # row's staged snapshot (``_refresh_state_kwargs_from_entry``).
+            projection = projections.get(model_key)
+            if projection is not None:
+                (skw["total_tests"], skw["total_success"],
+                 skw["first_ts_epoch"]) = projection
             upsert_model_state(model_key, skw)
             skw["_committed"] = True
             committed += 1
@@ -6963,12 +7330,13 @@ def _insert_batch_rows(current: list[_BatchItem]) -> tuple[int, int]:
     """
     drops, inserted, groups, order = _batch_insert_rows(current)
     latest_seq = _batch_latest_sequences(current)
-    repaired = _batch_repaired_copies(drops, groups)
+    repaired, projections = _batch_repaired_copies(drops, groups)
     persisted = 0
     for model_key in order:
         committed, failure_drops = _persist_batch_model(
             model_key, groups[model_key], latest_seq=latest_seq,
-            repaired=repaired, inserted=inserted,
+            repaired=repaired, projections=projections,
+            inserted=inserted,
         )
         persisted += committed
         if failure_drops is not None:
@@ -7128,7 +7496,23 @@ class WriteBatcher(PeriodicBatcher):
                 return ok
 
     def _apply_committed_batch(self, batch, flush_generation: int) -> None:
-        """Apply one committed batch's cache effects (event loop, after commit)."""
+        """Apply one committed batch's cache effects (event loop, after commit).
+
+        A re-entrant ``init`` between the commit and this pass retired the
+        database this batch was written to. The replacement cache was already
+        rebuilt from the new file's projection; every marker, drop
+        compensation, unstage, stale repair, and trim in this batch belongs to
+        the old file and must not touch it (S2-33-05). Refuse the whole pass,
+        not only the history trim: rows taken after ``init`` carry the new
+        generation and go through the next flush normally.
+        """
+        if _generation != flush_generation:
+            log.warning(
+                "Committed batch for a retired database generation (%d -> %d) "
+                "was not applied to the replacement cache",
+                flush_generation, _generation,
+            )
+            return
         committed_models: set[str] = set()
         drops_by_model: dict[str, list] = {}
         stale_models: set[str] = set()
@@ -7160,14 +7544,10 @@ class WriteBatcher(PeriodicBatcher):
                     stale_models.add(model_key)
         self._reconcile_dropped_projection(drops_by_model, reconcile_models)
         self._reconcile_stale_projection(stale_models, reconcile_models)
-        # A generation swap during the flush means the cache entry belongs to
-        # the new database (or was restored by the result path): do not trim it
-        # from a retired batch.
-        if _generation == flush_generation:
-            for model_key in committed_models:
-                entry = model_cache.get(model_key)
-                if entry is not None:
-                    _trim_history(entry)
+        for model_key in committed_models:
+            entry = model_cache.get(model_key)
+            if entry is not None:
+                _trim_history(entry)
 
     def _reconcile_dropped_projection(self, drops_by_model, reconcile_models):
         """One newest-first compensation pass per model, then re-derive."""
@@ -7397,14 +7777,16 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     )
 
     inc_tests, inc_success = _counter_increments(record.get("retry_attempt"), available)
-    tt = entry.get("total_tests", 0) + inc_tests
-    ts_ok = entry.get("total_success", 0) + inc_success
+    tt = _saturating_increment(entry.get("total_tests", 0), inc_tests,
+                               "total_tests")
+    ts_ok = _saturating_increment(entry.get("total_success", 0), inc_success,
+                                  "total_success")
 
     ts = _extract_ts(record)
     record["ts_epoch"] = ts
     stripped = strip_internal(record)
     appended = _append_history(entry, stripped)
-    _next_write_seq(entry)
+    _next_write_seq(model_key, entry)
     entry["status"] = new_status
     entry["degraded_source"] = degraded_source
     entry["total_tests"] = tt
@@ -7527,12 +7909,14 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     rec["ts_epoch"] = ts
     stripped = strip_internal(rec)
     appended = _append_history(entry, stripped)
-    _next_write_seq(entry)
+    _next_write_seq(model_key, entry)
     entry["status"] = new_status
     entry["degraded_source"] = degraded_source
     inc_tests, inc_success = _counter_increments(rec.get("retry_attempt"), bool(rec.get("available")))
-    entry["total_tests"] = entry.get("total_tests", 0) + inc_tests
-    entry["total_success"] = entry.get("total_success", 0) + inc_success
+    entry["total_tests"] = _saturating_increment(
+        entry.get("total_tests", 0), inc_tests, "total_tests")
+    entry["total_success"] = _saturating_increment(
+        entry.get("total_success", 0), inc_success, "total_success")
     uptime_pct = calc_uptime_pct(model_key)
     entry["uptime_pct"] = uptime_pct
     # The retry path can be a brand-new model's first durable write, exactly

@@ -175,7 +175,7 @@ _SYNC_WAIT_TESTS: dict[str, set[str]] = {
     "test_chart_read_plan.py": {
         "test_a_card_old_since_is_admitted_like_a_modal",
         "test_four_concurrent_card_old_since_reads_do_not_oversubscribe",
-        "test_ram_covered_charts_take_no_slot_while_wide_reads_run",
+        "test_ram_covered_charts_bypass_the_wide_slot",
     },
     "test_cold_read_snapshot.py": {
         "test_a_fold_committing_mid_read_cannot_shorten_the_page",
@@ -258,6 +258,16 @@ _SYNC_WAIT_TESTS: dict[str, set[str]] = {
     },
     "test_round29_projection.py": {
         "test_fold_policy_is_sampled_under_the_writer_lock",
+    },
+    "test_round33_s1_prevention.py": {
+        "test_a_chart_waits_for_a_straddler_rewrite",
+    },
+    "test_round33_s3_prevention.py": {
+        "_wait_live",
+        "test_runner_fails_loudly_on_invalid_transport_env",
+    },
+    "test_round33_s6_prevention.py": {
+        "_wait",
     },
     "test_routes_cache_publication.py": {
         "test_a_build_from_the_invalidation_sentinel_is_revalidated",

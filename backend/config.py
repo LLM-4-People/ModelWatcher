@@ -603,6 +603,12 @@ def reload_config(log_changes: bool = False, *,
     # collection-cache invalidation. It is synchronous and in-memory only - the
     # durable cache write belongs to the async post-apply path, which can flush
     # the write batcher and await the db-owned executor first.
+    #
+    # Capture the deletion epoch with the map collection: a delete that commits
+    # after this point invalidates the maps, and ``persist_trends`` refuses the
+    # captured-epoch write rather than overwriting the delete's clear.
+    from backend import db as _db
+    analysis_epoch = _db.history_purge_generation()
     trends_map, reliability_map, history_refill = _refresh_cached_analysis(
         old_score_config, old_recent_history_seconds, old_history_cap
     )
@@ -649,7 +655,7 @@ def reload_config(log_changes: bool = False, *,
         warn_if_ws_origins_empty(c.allowed_ws_origins)
 
     current_provider_names = {e.get("name") for e in models_cfg.get("providers", [])}
-    return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys, "trends": trends_map, "reliability": reliability_map, "history_refill": history_refill}
+    return {"added": list(added), "removed": list(stale), "old_provider_names": old_provider_names, "current_provider_names": current_provider_names, "old_model_names": old_model_names, "reset_keys": reset_keys, "trends": trends_map, "reliability": reliability_map, "history_refill": history_refill, "analysis_epoch": analysis_epoch}
 
 
 def _analysis_maps() -> tuple[dict[str, str | None], dict[str, float | None]]:
@@ -759,7 +765,8 @@ def _refresh_cached_analysis(
     return trends_map, reliability_map, history_refill
 
 
-def _persist_trends_captured(trends_map: dict[str, str], reliability_map: dict[str, float]) -> Exception | None:
+def _persist_trends_captured(trends_map: dict[str, str], reliability_map: dict[str, float],
+                             captured_epoch: int | None = None) -> Exception | None:
     """Run on the db-owned executor; return the failure instead of raising it.
 
     ``run_write`` logs and swallows an exception raised by its target. Return
@@ -767,11 +774,16 @@ def _persist_trends_captured(trends_map: dict[str, str], reliability_map: dict[s
     failure classes contained in one context line while a programming error
     still propagates. The write itself is unchanged - this is
     ``db.persist_trends`` behind a capture, not a second implementation.
+
+    ``captured_epoch`` is the deletion epoch observed when the maps were
+    collected; ``persist_trends`` refuses the write when a purge committed
+    since then.
     """
     from backend.db import persist_trends
 
     try:
-        persist_trends(trends_map, reliability_map)
+        persist_trends(trends_map, reliability_map,
+                       captured_epoch=captured_epoch)
     except Exception as e:
         return e
     return None
@@ -875,7 +887,7 @@ async def _refill_cached_history() -> tuple[dict[str, str], dict[str, float]] | 
 
 async def _persist_reload_analysis(
     trends_map: dict[str, str], reliability_map: dict[str, float], *,
-    refill: bool = False,
+    refill: bool = False, analysis_epoch: int | None = None,
 ) -> None:
     """Persist the analysis a reload refreshed, after draining the batcher.
 
@@ -886,10 +898,11 @@ async def _persist_reload_analysis(
     old snapshot commits, the reload's analysis is written last, and any later
     result write recomputes the analysis from the new config anyway.
 
-    ``refill`` adds the post-flush window reload (see
-    ``_refill_cached_history``); the recomputed maps replace the synchronous
-    ones and only those final maps are persisted. It defaults off so a direct
-    caller keeps the persist-only contract.
+    ``refill`` adds the post-flush window reload (see ``_refill_cached_history``); the recomputed maps replace the
+    synchronous ones and only those final maps are persisted. It defaults off so a direct caller keeps the
+    persist-only contract.
+
+    ``analysis_epoch`` is the deletion epoch captured with the synchronous maps; ``persist_trends`` refuses a write a later delete invalidated.
 
     A failed flush means that ordering cannot be established, so the durable
     write is skipped and so is the refill: the in-memory trends are already
@@ -901,7 +914,6 @@ async def _persist_reload_analysis(
     if not (trends_map or reliability_map) and not refill:
         return
     import backend.db as db
-
     affected = len(set(trends_map) | set(reliability_map))
     # This sequence began when reload_config() applied the document. A
     # re-entrant init/close during the flush or refill must refuse the analysis
@@ -923,10 +935,12 @@ async def _persist_reload_analysis(
         if recomputed is not None:
             trends_map, reliability_map = recomputed
             affected = len(set(trends_map) | set(reliability_map))
+            # The refilled maps were collected after the purge filters.
+            analysis_epoch = db.history_purge_generation()
         if not (trends_map or reliability_map):
             return
     error, cancelled = await db.run_write(
-        _persist_trends_captured, trends_map, reliability_map,
+        _persist_trends_captured, trends_map, reliability_map, analysis_epoch,
         _expected_generation=generation,
     )
     if isinstance(error, (sqlite3.Error, OSError)):
@@ -940,9 +954,8 @@ async def _persist_reload_analysis(
     elif isinstance(error, Exception):
         raise error
     elif error is not None:
-        # run_write refused before invoking the target (the executor is
-        # closed or the generation this reload began under was retired) and
-        # reports that as ``False`` rather than an exception.
+        # run_write refused before invoking the target (closed executor or a
+        # retired generation), reporting ``False`` rather than an exception.
         log_error(
             f"Trend cache persistence (persist_trends) skipped for {affected} "
             f"model(s) - the db write executor is closed or the database "
@@ -1435,6 +1448,7 @@ async def apply_db_changes(result: dict) -> bool:
     await _persist_reload_analysis(
         result.get("trends") or {}, result.get("reliability") or {},
         refill=bool(result.get("history_refill")),
+        analysis_epoch=result.get("analysis_epoch"),
     )
 
     if added:

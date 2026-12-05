@@ -416,16 +416,18 @@ def test_a_period_refusal_precedes_migrations(fresh_db, monkeypatch):
     assert calls == [], "migrations ran before the period guard refused"
 
 
-def test_a_chunk_with_bounds_outside_its_period_refuses_boot(
+def test_a_chunk_with_bounds_outside_its_period_boots_as_advisory(
     fresh_db, monkeypatch,
 ):
-    """A pre-guard merge wrote rows outside the chunk's period.
+    """A metadata bound outside its period is advisory, never a boot refusal.
 
-    The raw rows were deleted with that merge, so the chunk can never be
-    decoded exactly; booting would serve a store that raises on history and
-    charts. The metadata check catches it without decoding every chunk.
+    The pre-guard merge that wrote rows outside a chunk's period left a
+    readable payload behind; refusing the whole store on that metadata turned
+    an intact database into a service that could not start. The one bound
+    contract classifies the bound UNKNOWN, boot decodes and reports it, and
+    the readers serve the payload (round-33 S2-33-02 / S8-N1).
     """
-    _fold_one_chunk(monkeypatch)
+    start = _fold_one_chunk(monkeypatch)
     path = db._db_path
     db.close()
     conn = sqlite3.connect(str(path))
@@ -436,14 +438,14 @@ def test_a_chunk_with_bounds_outside_its_period_refuses_boot(
     finally:
         conn.close()
 
-    with pytest.raises(RuntimeError) as excinfo:
-        db.init(path)
+    db.init(path)
 
-    message = str(excinfo.value)
-    assert "outside their own period" in message, message
-    assert "Restore the pre-upgrade database pair" in message, message
-    assert db._closed is True
-    assert db._write_conn is None
+    assert db._write_conn is not None
+    assert db._closed is False
+    rows = db.get_model_history(STORE_KEY, 10)
+    assert len(rows) == 3, rows
+    assert db.query_time_range(STORE_KEY, "benchmark", start - 3600) == (
+        start, start + 120)
 
 
 def test_a_mixed_period_store_offers_the_rebuild_remedy(fresh_db, monkeypatch):

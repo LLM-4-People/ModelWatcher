@@ -261,16 +261,18 @@ stalls:
 
 # WebSocket settings
 websocket:
-  # Protocol-level WS ping/pong is owned by the Dockerfile ENV block
-  # (UVICORN_WS_PING_INTERVAL / UVICORN_WS_PING_TIMEOUT); uvicorn and the
-  # __main__ runner read those names. Do not restate the values here.
+  # Protocol-level WebSocket transport bounds are owned by the Dockerfile ENV
+  # block (UVICORN_WS_PING_INTERVAL / UVICORN_WS_PING_TIMEOUT and the inbound
+  # frame ceiling UVICORN_WS_MAX_SIZE); uvicorn and the __main__ runner read
+  # those names. Do not restate the values here.
   # Connected WebSocket cap, separate from server.max_connections (which limits
   # in-flight HTTP requests). An idle socket measures ~31 KB of RSS across the
   # ASGI/uvicorn/websockets objects, so this count is the process-memory lever:
   # 2000 x 31 KB is ~62 MB. Must be an integer >= 1.
   max_connections: 2000
-  # Per-client-IP WebSocket cap. Prevents one peer from taking the whole WS
-  # population. Must be an integer >= 1 and <= websocket.max_connections.
+  # Per-client-source (IPv4 address or IPv6 /64) WebSocket cap. Prevents one
+  # client source from taking the whole WS population. Must be an integer >= 1
+  # and <= websocket.max_connections.
   max_connections_per_ip: 32
   # Per-send deadline (seconds) for every broadcast, result/notification
   # message and the shutdown close. A client that stops reading (full receive

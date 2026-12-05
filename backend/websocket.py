@@ -160,9 +160,11 @@ class WSManager:
         that was never accepted has nothing to drain and is left untouched.
 
         The socket is also marked close-pending until ``close_bounded``
-        reports the close reached the wire. The normal timer is armed first
-        (so a successful close is released by it), and a close still pending
-        when it fires re-arms to ``WS_STALLED_CLOSE_TIMEOUT`` instead.
+        reports the close reached the wire. The normal timer is armed first so
+        a close that is already queued when ``_begin_drain`` runs is released
+        by it; a close still pending when it fires re-arms to
+        ``WS_STALLED_CLOSE_TIMEOUT`` instead. A close that only queues later
+        re-arms the normal window from that completion in ``close_bounded``.
         """
         if ws in self._drains:
             return
@@ -421,11 +423,17 @@ class WSManager:
         slot) for the transport's ping timeout instead of
         ``websocket.send_timeout_seconds``.
 
-        Returns whether the close completed. On success the socket's
-        close-pending marker is cleared, so the drain armed by
-        ``_begin_drain`` releases it at the normal transport window. On
-        timeout or failure the marker stays set, so that drain re-arms to the
-        stalled deadline instead of freeing a buffer the socket still owns.
+        Returns whether the close completed. The normal drain is armed by
+        ``_begin_drain`` before this coroutine runs, so its deadline is the
+        begin time, not the time the close frame actually queues. On success
+        the close frame is only now on the wire and the transport's own
+        close-drain window starts here: re-arm the one drain timer from this
+        completion so a close that parked on a full send buffer still holds
+        its admission charge through the transport window. A close that
+        already lost the pending marker (the normal timer fired and re-armed
+        to the stalled deadline) keeps that longer deadline. On timeout or
+        failure the marker stays set, so the drain re-arms to the stalled
+        deadline instead of freeing a buffer the socket still owns.
         """
         try:
             await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=c.ws_send_timeout)
@@ -436,7 +444,14 @@ class WSManager:
         except Exception as e:
             log.warning("WS close (code %d) failed: %s", code, e)
             return False
-        self._close_pending.discard(ws)
+        if ws in self._drains and ws in self._close_pending:
+            handle = self._drains.pop(ws)
+            handle.cancel()
+            self._close_pending.discard(ws)
+            self._drains[ws] = asyncio.get_running_loop().call_later(
+                WS_TRANSPORT_CLOSE_TIMEOUT, self._release_drain, ws)
+        else:
+            self._close_pending.discard(ws)
         return True
 
     async def shutdown_notify(self, reason: str = "restart"):

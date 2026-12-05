@@ -54,7 +54,7 @@ ENV NODE_PATH=/opt/node_modules
 ENV SYNBAD_BIN=/opt/node_modules/.bin/synbad
 # Protocol-level WebSocket transport bounds are owned here, once: uvicorn's CLI
 # reads the UVICORN_* names from the environment (auto_envvar_prefix), and
-# backend/main.py's __main__ reads the same ping names. UVICORN_WS_MAX_SIZE
+# backend/main.py's __main__ forwards the same three names. UVICORN_WS_MAX_SIZE
 # bounds one inbound frame before the app's 10 240-character receive cap can
 # see it (at most 4 UTF-8 bytes per character, so 40 960 is the app cap's
 # worst case); uvicorn's own default is 16 MiB.

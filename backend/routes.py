@@ -5,7 +5,10 @@ import hashlib
 import html
 import json
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import orjson
 from fastapi import Request
@@ -61,13 +64,18 @@ _model_info_rebuild_lock = asyncio.Lock()
 # recent_history does not cover (or the SQL-only health view), so a card chart
 # with an old `since` is admitted exactly like a modal, while a RAM-covered
 # chart of either detail takes no slot.
-# Timeline history pages carry a direction-aware page budget and take no async
-# slot; a page whose selected chunk exceeds state.MAX_PAGE_DECODE_BYTES takes
-# the shared heavy-chunk-operation owner inside its worker instead (see
-# cold_db._fill_cold_rows).
-# A fixed process constant, not a config key (state.WINDOW_READ_* owns the
-# values and the busy wording).
+# Timeline history pages carry a direction-aware page budget, so they do not
+# take a whole-window slot. Every single-model builder - a timeline page, a
+# RAM-covered chart, or an admitted wide chart - runs on the one shared worker
+# pool below. Its width is the same state.WINDOW_READ_CONCURRENCY that owns the
+# semaphore, so the physical builder-thread count and the container reserve's
+# chart term cannot drift apart: pages and charts reuse the same workers and
+# their per-thread allocator arenas cannot stack beyond that term. A heavy page
+# still takes the shared heavy-chunk-operation owner inside its worker so it
+# serializes with the cold fold.
 _window_reads = asyncio.Semaphore(st.WINDOW_READ_CONCURRENCY)
+_model_reads: ThreadPoolExecutor | None = None
+_model_reads_lock = threading.Lock()
 _config_cache: dict = {"body": None, "expires": 0.0}  # body = (raw, etag), one pair
 _CONFIG_TTL_SECONDS = 10.0
 
@@ -188,7 +196,7 @@ def _get_prefix_re(pattern_template: str) -> re.Pattern:
     return compiled
 
 
-_file_version_cache: dict[str, tuple[float, str, float]] = {}
+_file_version_cache: dict[str, tuple[tuple[int, int, int], str, float]] = {}
 # (tree mtime, fingerprint): the mtime is the cheap change signal, so a
 # long-lived process notices a deploy instead of freezing the SW cache version.
 _asset_fingerprint_cache: tuple[float, str] | None = None
@@ -229,24 +237,43 @@ def _asset_fingerprint() -> str:
     return fp
 
 
+def _built_css_path() -> Path:
+    """The stylesheet body ``built_css`` serves: image path first, repo fallback.
+
+    One resolver owns the served file so the body and its ``?v=`` version can
+    never name different bundles. ``BUILT_CSS_PATH`` wins whenever it exists;
+    otherwise the in-repo build is the fallback.
+    """
+    path = st.BUILT_CSS_PATH
+    if not path.is_file():
+        path = st.FRONTEND_DIR / "tailwind.min.css"
+    return path
+
+
 def _file_version(path_suffix: str, js_mtime: float | None = None) -> str:
-    """Content-based version hash for a frontend file, cached by mtime, else global mtime.
+    """Content-based version hash for a frontend file, cached by file identity.
 
     A JS hash also incorporates ``_js_max_mtime()``: an unchanged app.js must
     get a new ``?v=`` when any module changes, or the browser reuses a cached
-    module whose rewritten child imports point at superseded URLs.
+    module whose rewritten child imports point at superseded URLs. The
+    tailwind suffix resolves through ``_built_css_path`` so the hash always
+    names the bundle the handler serves, including a custom ``MW_BUILT_CSS_PATH``
+    override.
     """
-    f = st.FRONTEND_DIR / path_suffix
-    if not f.is_file() and path_suffix == "tailwind.min.css":
-        f = st.BUILT_CSS_PATH
+    f = _built_css_path() if path_suffix == "tailwind.min.css" else st.FRONTEND_DIR / path_suffix
     is_js = path_suffix.startswith("js/") and path_suffix.endswith(".js")
     try:
-        mt = f.stat().st_mtime
+        stat = f.stat()
     except (OSError, FileNotFoundError):
         return str(_static_version())
+    # Identity includes ctime and size, not just mtime: an operator can replace
+    # the served bundle in place while preserving its mtime (cp -p, rsync -t,
+    # reproducible builds), and an immutable ?v= must still name the bytes.
+    identity = (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
     jmt = (js_mtime if js_mtime is not None else _js_max_mtime()) if is_js else 0.0
-    cached = _file_version_cache.get(path_suffix)
-    if cached and cached[0] == mt and cached[2] == jmt:
+    cache_key = str(f)
+    cached = _file_version_cache.get(cache_key)
+    if cached and cached[0] == identity and cached[2] == jmt:
         return cached[1]
     try:
         h = short_hash(f.read_bytes())
@@ -254,7 +281,7 @@ def _file_version(path_suffix: str, js_mtime: float | None = None) -> str:
         return str(_static_version())
     if is_js and jmt:
         h = short_hash((h + str(jmt)).encode())
-    _file_version_cache[path_suffix] = (mt, h, jmt)
+    _file_version_cache[cache_key] = (identity, h, jmt)
     return h
 
 
@@ -576,19 +603,56 @@ def _model_result_response(result):
 def _build_under_heavy_operation(builder, *args):
     """Run one admitted whole-window builder under the shared heavy owner.
 
-    The event-loop semaphore serializes *requests*; this lock serializes the
-    worker-thread transients themselves (a chart, a heavy timeline page, a cold
-    fold) so a page or fold cannot stack its own chunk decode beside an admitted
-    chart. It is acquired inside the worker, never on the event loop.
+    The model-read worker already serializes every page and chart in time. This
+    lock adds the cold fold, which runs on the db write executor: a chart (or a
+    heavy page) must not stack its chunk decode beside a fold rewrite. It is
+    acquired inside the worker, never on the event loop.
     """
     with cold_db.heavy_chunk_operation():
         return builder(*args)
 
 
+def _model_read_executor() -> ThreadPoolExecutor:
+    """Return the one shared single-model read worker, creating it on demand.
+
+    The width is ``state.WINDOW_READ_CONCURRENCY`` - the same constant that
+    sizes the wide-read semaphore - so at most that many page/chart builders
+    exist and their allocator arenas cannot stack beyond the container's
+    chart term. Lazy creation keeps import free of threads and lets a test
+    lifespan recreate the pool after ``shutdown_model_reads``.
+    """
+    global _model_reads
+    with _model_reads_lock:
+        if _model_reads is None:
+            _model_reads = ThreadPoolExecutor(
+                max_workers=st.WINDOW_READ_CONCURRENCY,
+                thread_name_prefix="mw-model-read")
+        return _model_reads
+
+
+async def shutdown_model_reads() -> None:
+    """Retire the shared model-read worker; safe to call more than once.
+
+    Clears the module reference before waiting, so a later lifespan (tests run
+    several) creates a fresh pool instead of submitting to a retired executor.
+    """
+    global _model_reads
+    with _model_reads_lock:
+        executor, _model_reads = _model_reads, None
+    if executor is not None:
+        await asyncio.to_thread(executor.shutdown, wait=True)
+
+
+async def _run_model_read(builder, *args):
+    """Run one single-model builder on the shared worker thread."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_model_read_executor(), builder, *args)
+
+
 async def _run_window_read(builder, *args):
     """Run one page-less whole-window builder under the shared admission gate.
 
-    The slot is held across the ``asyncio.to_thread`` build **and** the
+    The slot is held across the shared-worker build **and** the
     ``_model_result_response`` serialization, so one admitted response's memory
     is still live while the next request is admitted. A waiter that cannot get
     a slot within ``state.WINDOW_READ_WAIT_SECONDS`` answers the shared 503;
@@ -596,14 +660,14 @@ async def _run_window_read(builder, *args):
     cancelled waiter takes no permit, and the ``finally`` releases the slot on
     every other exit (including a builder exception or a cancellation while the
     build is in flight). The worker also takes the shared heavy-chunk-operation
-    owner, which is what serializes it with a heavy history page and the fold.
+    owner, which serializes it with the cold fold.
     """
     try:
         await asyncio.wait_for(_window_reads.acquire(), st.WINDOW_READ_WAIT_SECONDS)
     except TimeoutError:
         return error_response(st.WINDOW_READ_BUSY_ERROR, 503)
     try:
-        result = await asyncio.to_thread(
+        result = await _run_model_read(
             _build_under_heavy_operation, builder, *args)
         return _model_result_response(result)
     finally:
@@ -850,6 +914,7 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
             # A non-timeline sort has no cursor and no direction-aware page
             # budget: it may hold the whole window. Timeline pages keep that
             # budget; a byte-cap chunk takes the heavy owner inside the builder.
+            # Either form is built on the shared single-model worker below.
             wide = history_sort_is_wide(sort)
         else:
             builder = build_chart_response
@@ -866,7 +931,7 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
             wide = bool(plan and plan.wide)
         if wide:
             return await _run_window_read(builder, *builder_args)
-        result = await asyncio.to_thread(builder, *builder_args)
+        result = await _run_model_read(builder, *builder_args)
         return _model_result_response(result)
     # Collection mode: the same validator owns the collection-only rules.
     err = _validate_metrics_query(type_, test_type, view, since, until, sort,
@@ -1150,9 +1215,7 @@ def built_css(request: Request):
     goes through the shared conditional-GET owner, so the ~56 KB bundle
     revalidates with an ETag instead of being re-downloaded on every page load.
     """
-    path = st.BUILT_CSS_PATH
-    if not path.is_file():
-        path = st.FRONTEND_DIR / "tailwind.min.css"
+    path = _built_css_path()
     if not path.is_file():
         return error_response("Built CSS not found", 404)
     _warn_if_css_stale(path)

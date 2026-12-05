@@ -30,6 +30,7 @@ from backend import main as backend_main
 from backend import state as st
 from backend.main import app
 from backend.metrics import make_cache_entry
+from backend.validation import canonical_b64url
 
 ROOT = Path(__file__).resolve().parents[2]
 API_DOC = ROOT / "docs" / "API.md"
@@ -343,6 +344,24 @@ def test_served_push_contract_declares_the_proof_and_the_source_bucket():
 
     assert "X-Push-Auth" in spec["/api/notifications"]["get"]["description"]
     assert "X-Push-Auth" in spec["/api/push/validate"]["get"]["description"]
+
+
+def test_published_push_auth_examples_pass_the_route_validator():
+    """S3-R33-5: a copied example must reproduce the documented authority.
+
+    The route owns the 16-byte ``canonical_b64url`` contract, so the docs gate
+    uses that same validator instead of a second length check. The ``"auth":
+    "..."`` shape sketch is not an example and is excluded.
+    """
+    text = API_DOC.read_text(encoding="utf-8")
+    header_values = re.findall(r"X-Push-Auth:\s*([A-Za-z0-9_=-]+)", text)
+    body_values = re.findall(r'"auth":\s*"([^"]+)"', text)
+    values = [value for value in header_values + body_values if value != "..."]
+    assert len(values) >= 4, values
+    for value in values:
+        canonical, error = canonical_b64url(value, 16, "auth")
+        assert error is None, (value, error)
+        assert canonical == value, (value, canonical)
 
 
 def test_push_validate_documents_the_enforced_client_id_bound():

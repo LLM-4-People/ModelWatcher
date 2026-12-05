@@ -77,6 +77,12 @@ set -euo pipefail
 # SIGKILL cannot be trapped and can still leave a file behind.
 temp_files=()
 
+# Set when this tick has moved the compose service reference (pull or build)
+# and no explicit refusal/success path has put it back yet. The signal/EXIT
+# cleanup owns the last-resort restore, so an interrupted tick cannot leave a
+# manual `up` pointed at an unvalidated candidate.
+compose_tag_moved=0
+
 # The previous last-good snapshot while `replace_config_snapshot` installs the
 # new one. It is deliberately not a temp file: cleanup must restore it when the
 # live snapshot path is absent, so a signal in the two-rename window cannot lose
@@ -124,11 +130,60 @@ restore_snapshot_aside() {
   return 0
 }
 
+# Recover an aside left by an untrappable SIGKILL in the two-rename window, and
+# never leave a `.old.*` credential copy behind. The live snapshot path is
+# authoritative: only when it is absent is the newest valid aside restored.
+# Validation is directory, not symlink, with both documents, so a stray file or
+# an attacker-planted link is never installed as last-good.
+#
+# Defined before the mode branches: the SIGKILL recovery must run before either
+# mode's "already deployed" fast path, including the build-mode marker exit,
+# which is above the main deploy sequence.
+recover_config_snapshot_aside() {
+  local candidate newest="" newest_mtime=0 mtime
+  if [ "$MW_DRY_RUN" = "1" ]; then
+    return 0
+  fi
+  if [ ! -e "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
+    for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.*; do
+      [ -e "$candidate" ] || [ -L "$candidate" ] || continue
+      if [ -d "$candidate" ] && [ ! -L "$candidate" ] \
+          && [ -f "$candidate/app.yaml" ] && [ -f "$candidate/models.yaml" ]; then
+        mtime="$(stat -c '%Y' "$candidate" 2>/dev/null || printf '0')"
+        case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
+        if [ -z "$newest" ] || [ "$mtime" -ge "$newest_mtime" ]; then
+          newest=$candidate
+          newest_mtime=$mtime
+        fi
+      fi
+    done
+    if [ -n "$newest" ]; then
+      if mv -- "$newest" "$MW_CONFIG_SNAPSHOT_DIR"; then
+        log "recovered the last-good config snapshot from $newest after an interrupted replacement"
+      else
+        log "WARNING: could not recover the last-good config snapshot from $newest" >&2
+      fi
+    fi
+  fi
+  for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.*; do
+    [ -e "$candidate" ] || [ -L "$candidate" ] || continue
+    [ "$candidate" = "$newest" ] && continue
+    remove_snapshot_tree "$candidate" \
+      || log "WARNING: could not remove the stale config snapshot $candidate" >&2
+  done
+}
+
 cleanup_temp_files() {
   local path
   # Restore first: the temporary directory is the new snapshot, not the one a
   # rollback needs.
   restore_snapshot_aside || true
+  if [ "$compose_tag_moved" = "1" ] && [ "$MW_DRY_RUN" != "1" ]; then
+    # A signal or unexpected exit after the pull/build moved the tag: put the
+    # last-good reference back without removing a container (the previous one
+    # may still be the healthy service, and a rollback override may own it).
+    restore_compose_tag "after an interrupted update" || true
+  fi
   if [ "${#temp_files[@]}" -gt 0 ]; then
     for path in "${temp_files[@]}"; do
       # The registry also carries the temporary config-snapshot directory;
@@ -388,6 +443,13 @@ fi
 
 image_mode=0
 if [ "$MW_MODE" = "image" ]; then image_mode=1; fi
+
+# A SIGKILL cannot run the cleanup trap. Recover a snapshot left in the
+# two-rename window (and remove any superseded `.old.*` copy) before either mode
+# can take its "already deployed" fast path for a marker whose snapshot is gone.
+# The build-mode fast path is below, inside the `image_mode = 0` branch, so this
+# call must precede that branch; the function is defined above for that reason.
+recover_config_snapshot_aside
 
 if [ "$image_mode" = "0" ]; then
   old_rev="$(git_logged rev-parse HEAD)" || die "cannot resolve HEAD in $MW_REPO"
@@ -714,45 +776,6 @@ replace_config_snapshot() {
   return 0
 }
 
-# Recover an aside left by an untrappable SIGKILL in the two-rename window, and
-# never leave a `.old.*` credential copy behind. The live snapshot path is
-# authoritative: only when it is absent is the newest valid aside restored.
-# Validation is directory, not symlink, with both documents, so a stray file or
-# an attacker-planted link is never installed as last-good.
-recover_config_snapshot_aside() {
-  local candidate newest="" newest_mtime=0 mtime
-  if [ "$MW_DRY_RUN" = "1" ]; then
-    return 0
-  fi
-  if [ ! -e "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
-    for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.*; do
-      [ -e "$candidate" ] || [ -L "$candidate" ] || continue
-      if [ -d "$candidate" ] && [ ! -L "$candidate" ] \
-          && [ -f "$candidate/app.yaml" ] && [ -f "$candidate/models.yaml" ]; then
-        mtime="$(stat -c '%Y' "$candidate" 2>/dev/null || printf '0')"
-        case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
-        if [ -z "$newest" ] || [ "$mtime" -ge "$newest_mtime" ]; then
-          newest=$candidate
-          newest_mtime=$mtime
-        fi
-      fi
-    done
-    if [ -n "$newest" ]; then
-      if mv -- "$newest" "$MW_CONFIG_SNAPSHOT_DIR"; then
-        log "recovered the last-good config snapshot from $newest after an interrupted replacement"
-      else
-        log "WARNING: could not recover the last-good config snapshot from $newest" >&2
-      fi
-    fi
-  fi
-  for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.*; do
-    [ -e "$candidate" ] || [ -L "$candidate" ] || continue
-    [ "$candidate" = "$newest" ] && continue
-    remove_snapshot_tree "$candidate" \
-      || log "WARNING: could not remove the stale config snapshot $candidate" >&2
-  done
-}
-
 # A single-quoted YAML scalar: literal bytes (a path is not a format string)
 # with an embedded quote doubled. One owner for every override value.
 yaml_squote() {
@@ -1043,6 +1066,12 @@ _rollback() {
     return 1
   fi
   log "rollback succeeded; still running ${old_rev:-the previous image} from $rollback_tag (image $rollback_image_id)" >&2
+  # The successful recreate is pinned by the override, but the compose file the
+  # next manual `up` resolves may have renamed its image reference. That
+  # reference is still on the failed build candidate (`pull_name`); point it back
+  # at the image that was just restored. Do not use restore_last_good_reference:
+  # its discard_failed_candidate would remove the container just restored.
+  restore_compose_tag "after the successful rollback" || true
   return 0
 }
 
@@ -1442,10 +1471,12 @@ restore_compose_tag() {
   local reason=$1
   case "$pull_name" in
     *@*)
+      compose_tag_moved=0
       log "the compose reference $pull_name is digest-pinned; no tag to restore $reason"
       return 0 ;;
   esac
   if [ -z "$rollback_image_id" ] || ! is_image_id "$rollback_image_id"; then
+    compose_tag_moved=0
     log "no captured previous image is available to restore $pull_name $reason"
     return 0
   fi
@@ -1453,6 +1484,7 @@ restore_compose_tag() {
     log "ERROR: could not restore the compose tag $pull_name to $rollback_image_id $reason" >&2
     return 1
   fi
+  compose_tag_moved=0
   log "restored the compose tag $pull_name to $rollback_image_id $reason"
   return 0
 }
@@ -1629,10 +1661,8 @@ failed_target_backoff_gate() {
   return 1
 }
 
-# A SIGKILL cannot run the cleanup trap. Recover a snapshot left in the
-# two-rename window (and remove any superseded `.old.*` copy) before either mode
-# can take its "already deployed" fast path for a marker whose snapshot is gone.
-recover_config_snapshot_aside
+# A SIGKILL cannot run the cleanup trap. Recovery runs before either mode's
+# "already deployed" fast path (see the single call above the mode branches).
 
 identity=""
 image_revision=""
@@ -1658,6 +1688,9 @@ if [ "$image_mode" = "1" ]; then
     if [ -n "$skipped" ]; then
       die "image mode needs a registry-backed image for service '$MW_SERVICE' in $MW_COMPOSE_FILE: docker compose pull reported '$skipped'. Use an 'image: registry/repo:tag' reference (no build:), or --mode build for a local build."
     fi
+    # The pull succeeded and moved the service tag; from here an interrupt must
+    # put the previous reference back.
+    compose_tag_moved=1
     # The deployed identity is the registry digest, never a local image id. A
     # build-only service has no RepoDigests and must not be restarted as if a
     # new release had been pulled. The same inspect returns the revision label.
@@ -1666,11 +1699,12 @@ if [ "$image_mode" = "1" ]; then
     image_revision="${image_info#*|}"
     if [ "$image_revision" = "$image_info" ]; then image_revision=""; fi
     if [ -z "$identity" ]; then
+      compose_tag_moved=0
       die "image mode needs a registry-backed image for service '$MW_SERVICE' in $MW_COMPOSE_FILE: '$pull_name' has no RepoDigests (a local-only build). Use an 'image: registry/repo:tag' reference (no build:), or --mode build for a local build."
     fi
     case "$identity" in
       *@*) ;;
-      *) die "image mode resolved '$pull_name' to '$identity' for service '$MW_SERVICE' in $MW_COMPOSE_FILE, not a registry digest; use an 'image: registry/repo:tag' reference, or --mode build for a local build." ;;
+      *) compose_tag_moved=0; die "image mode resolved '$pull_name' to '$identity' for service '$MW_SERVICE' in $MW_COMPOSE_FILE, not a registry digest; use an 'image: registry/repo:tag' reference, or --mode build for a local build." ;;
     esac
     deployed_rev="$(cat "$MW_STATE_FILE" 2>/dev/null || true)"
     # The marker holds the registry digest (`repo@sha256:...`). A legacy bare
@@ -1678,6 +1712,10 @@ if [ "$image_mode" = "1" ]; then
     # is replaced after the deploy instead of short-circuiting as deployed.
     if [ "$deployed_rev" = "$identity" ] && [ "$MW_FORCE" != "1" ]; then
       if service_running; then
+        # This tick pulled the digest that is already deployed and serving, so
+        # the reference legitimately names the running candidate; do not let the
+        # EXIT cleanup restore the previous image over it.
+        compose_tag_moved=0
         # A record is only useful while a release is pending; a kill between the
         # marker write and the cleanup must not leave it behind forever.
         rm -f "$MW_ROLLBACK_FILE" || log "WARNING: could not remove the stale rollback record $MW_ROLLBACK_FILE" >&2
@@ -1762,6 +1800,7 @@ else
     log "ERROR: build failed; $MW_SERVICE keeps running the previous image" >&2
     exit 1
   fi
+  compose_tag_moved=1
   # The candidate is built; validate the deployment's mounted config with its
   # loader before the stop, so a release the new image would refuse at startup
   # cannot take the running service down. The build moved the service tag to the
@@ -1783,6 +1822,11 @@ if [ "$image_mode" = "1" ]; then
 else
   deploy_and_verify || exit 1
 fi
+
+# The verified candidate is now the intended reference; the marker write that
+# follows is the only remaining step, and a signal there leaves the next tick
+# rebuilding rather than restoring the previous image.
+compose_tag_moved=0
 
 if [ "$MW_DRY_RUN" = "1" ]; then
   log "dry-run complete: would deploy $identity ($MW_MODE)"

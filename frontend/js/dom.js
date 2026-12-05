@@ -738,7 +738,14 @@ export function renderSchedule() {
     ?.classList.toggle('has-schedule', parts.length > 0);
 }
 
+// A rejected preference write still has to drive this session's view. Set only
+// when storageSet returned false; cleared by the next successful write or by a
+// cross-tab storage event, so a stale local failure cannot hide another tab's
+// choice. `_collapsedProviders()` is the single read owner for every caller.
+let _collapsedSession = null;
+
 function _collapsedProviders() {
+  if (_collapsedSession) return [..._collapsedSession];
   try { return JSON.parse(storageGet(LS.COLLAPSED) || '[]'); } catch (e) { logError(logTag('DOM', '←', 'Error', 'CollapsedState'), e); return []; }
 }
 // First visit only: a wall of archived cards dilutes the handful of live
@@ -755,7 +762,9 @@ function _initialCollapsedProviders(grouped) {
   return collapsed;
 }
 function _saveCollapsed(arr) {
-  storageSet(LS.COLLAPSED, JSON.stringify(arr));
+  const saved = storageSet(LS.COLLAPSED, JSON.stringify(arr));
+  _collapsedSession = saved ? null : new Set(arr);
+  return saved;
 }
 
 function _deferProviderCards(providerSlug) {
@@ -1346,4 +1355,17 @@ export async function refreshModelList({ rebuild = true } = {}) {
   if (rebuild) buildProviderSections();
   return providers;
   } catch (e) { logError(logTag('DOM', '←', 'Error', 'ModelList'), e); setRegistryLoad('failed'); updateFleetSummary(); return null; }
+}
+
+// Another tab's provider choice is the newer preference. Repaint from the same
+// storage owner local toggles use, so the section and its aria-expanded control
+// cannot keep a stale state. The listener only reads and repaints: a storage
+// event is never delivered to the document that wrote the key, so it cannot
+// echo a write back into a loop.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => {
+    if (!e || e.key !== LS.COLLAPSED) return;
+    _collapsedSession = null;
+    applyProviderCollapse();
+  });
 }

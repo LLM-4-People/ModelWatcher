@@ -260,7 +260,7 @@ def test_modal_header_provider_and_name_are_readable(page, base_url, width, heig
             assert header["sep"]["box"]["top"] < header["provider"]["bottom"], header
             assert header["sep"]["box"]["bottom"] > header["provider"]["top"], header
         assert header["name"]["whiteSpace"] == "normal", header
-        assert header["name"]["lineClamp"] == "3", header
+        assert header["name"]["lineClamp"] == "none", header
         assert header["name"]["clientWidth"] + 0.5 >= header["name"]["scrollWidth"], header
         assert header["name"]["clientHeight"] + 0.5 >= header["name"]["scrollHeight"], header
         assert header["name"]["box"]["top"] >= header["close"]["bottom"] - 0.5, header

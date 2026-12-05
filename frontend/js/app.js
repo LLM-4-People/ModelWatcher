@@ -2,7 +2,7 @@
 // instantly on revisit (Phase 1), then fresh data overwrites (Phase 2).
 // initNotifSystem MUST run before connectWS so prefs load before the WS
 // onopen sync - otherwise the server filters out all notifications.
-import { state, setMetrics, applyConfig, LS, storageGet, storageSet } from './state.js';
+import { state, setMetrics, applyConfig, beginConfigRequest, LS, storageGet, storageSet } from './state.js';
 import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral, initChromeMetrics, addCamelCaseBreaks } from './utils.js';
 import { api, deployVersionAction, probeBackend, probeLiveness, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
 import { initTooltips } from './tooltips.js';
@@ -18,7 +18,7 @@ import { scheduleUI } from './frame.js';
 import { cacheGet, cacheSet } from './cache.js';
 import { initFilter, refreshScoreRanges } from './filter.js';
 
-function _applyCfg(cfg, { confirmed = false } = {}) {
+function _applyCfg(cfg, { confirmed = false, gen = null } = {}) {
   // `api()` returns null for 304 as well as for transport/backend-down, so every
   // caller (init, recovery poll) can pass a missing config. One guard here.
   // A missing answer still renders the schedule: the header shows the em-dash
@@ -28,11 +28,14 @@ function _applyCfg(cfg, { confirmed = false } = {}) {
   // `confirmed` defaults to false: only a caller that knows this body came from
   // the network may set `state.configConfirmed`, so a future caller cannot
   // accidentally claim a cached/default answer is current. `api()` returns null
-  // on a 304, so no 304 path can reach `applyConfig` at all.
-  if (!cfg) { renderSchedule(); return; }
-  applyConfig(cfg, { confirmed });
+  // on a 304, so no 304 path can reach `applyConfig` at all. `gen` is captured
+  // when the request starts; a body overtaken by a WS config fetch is rejected
+  // here before it can revert fields or confirm the retry gate.
+  if (!cfg) { renderSchedule(); return false; }
+  if (applyConfig(cfg, { confirmed, gen }) === false) return false;
   if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
   renderSchedule();
+  return true;
 }
 
 // One deploy-poll pass: read the deployed static version and apply the single
@@ -215,7 +218,7 @@ async function init() {
   }
   let renderedFromCache = false;
   let cachedKeys = null;
-  if (cachedConfig) { _applyCfg(cachedConfig, { confirmed: false }); }
+  if (cachedConfig) { _applyCfg(cachedConfig, { confirmed: false, gen: 0 }); }
   if (cachedProviders) {
     // A first paint, not a live answer: a stamped `/api/metrics` body applied by
     // a socket-driven refresh may already be displayed, and this cached copy is
@@ -241,13 +244,13 @@ async function init() {
   }
 
   // Phase 2: fetch fresh data (parallel) - providers + model capabilities
+  const cfgGen = beginConfigRequest();
   const [cfg, registry, capsData] = await Promise.all([
     api('/api/config'),
     fetchProviders(null),
     fetchModelInfoCapabilities(),
   ]);
-  if (cfg) cacheSet('config', cfg, 3600);
-  _applyCfg(cfg, { confirmed: true });
+  if (_applyCfg(cfg, { confirmed: true, gen: cfgGen })) cacheSet('config', cfg, 3600);
   if (registry.providers) {
     applyProvidersData(registry.providers);
     cacheSet('providers_full', registry.providers, 3600);
@@ -353,7 +356,8 @@ async function init() {
         if (!up) return;
         logInfo(logTag('App', '←', 'Recovered', 'Backend up'));
         if (!state.ws) { updateWSStatus('connecting'); connectWS(); }
-        api('/api/config').then(c => _applyCfg(c, { confirmed: true })).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
+        const cfgGen = beginConfigRequest();
+        api('/api/config').then(c => _applyCfg(c, { confirmed: true, gen: cfgGen })).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
         _retryRegistryLoad();
       });
       return;
@@ -369,9 +373,10 @@ async function init() {
     // On a real answer the whole card fleet is repainted so the new tier
     // thresholds and labels land instead of waiting for the next result.
     if (!state.configConfirmed) {
+      const cfgGen = beginConfigRequest();
       api('/api/config').then(c => {
-        _applyCfg(c, { confirmed: true });
-        if (c) scheduleUI({ models: Object.keys(state.metrics), summary: true, providers: true });
+        const applied = _applyCfg(c, { confirmed: true, gen: cfgGen });
+        if (applied) scheduleUI({ models: Object.keys(state.metrics), summary: true, providers: true });
       }).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
     }
     // (c) `/api/providers` has not answered. Route-specific, so it has its own

@@ -6,7 +6,14 @@ import { LS, storageGet } from './state.js';
 import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtLatencyCompact, fmtTps, fmtTail, fmtBatching, fmtMsCompact, fmtClock, STATUS_TEXT, recordErrorText, degradedDescHTML, metricLabel } from './format.js';
 import { registerTip } from './tooltips.js';
 import { fetchHistory, HISTORY_PAGE_SIZE } from './api.js';
+import {
+  rowIdentity as _rowIdentity, historyRowIdentity as _historyRowIdentity,
+  sameHistoryRow, adoptRowId, compareRows, sortComparator, insertHistoryRow,
+  appendHistoryRows, mergeLiveRows, uncommittedRows, capHistoryRows,
+} from './history-rows.js';
 import { _updateHistRangeLabel, getHistSince, getHistUntil, histWindowTag, setHistFetchStatus, setHistWindowResetFn, setHistFocusHandoffFn, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
+
+export { _rowIdentity, _historyRowIdentity, sameHistoryRow as _sameHistoryRow };
 
 let _sortCol = 'time';
 let _sortDir = 'desc';
@@ -67,23 +74,10 @@ let _openModelKey = null;
 // provider-supplied separator cannot merge two identities, and the result is
 // attribute-safe (no quotes, spaces, or newlines). No counter, row position, or
 // page participates.
-export function _rowIdentity(h) {
-  const ts = h.timestamp ?? h.ts_epoch ?? '';
-  const rid = h.request_id == null ? '' : encodeURIComponent(String(h.request_id));
-  const retry = h.retry_attempt == null ? '' : String(h.retry_attempt);
-  const type = h.test_type == null ? '' : encodeURIComponent(String(h.test_type));
-  return `${ts}|${rid}|${retry}|${type}`;
-}
-
-// One identity for a history row, derived only from the row itself. It is the
-// one rule for dedupe (page append, live buffer, live prepend), provenance
-// (which rows the reader got from a server page, so the live cap can protect
-// them) and the surface keys (data-history-key / data-acc-row-key). The SQLite
-// rowid is authoritative when the server supplied one; the fallback is the
-// measurement identity below.
-export function _historyRowIdentity(h) {
-  return h.row_id != null ? String(h.row_id) : _rowIdentity(h);
-}
+//
+// Identity, same-row dedupe and order live in history-rows.js so the cursor and
+// merge rules are executable without the DOM; this module re-exports the two
+// names its other consumers and contracts use.
 
 export function setOpenModelKey(key) { _openModelKey = key; _setOpenModelKey(key); }
 
@@ -227,7 +221,9 @@ const _HEALTH_ACC_SUMMARY = new Set(HEALTH_COLS.filter(c => !c.tier2).map(c => c
 const _HEALTH_ACC_DETAIL = HEALTH_COLS.filter(c => c.tier2);
 
 function _tier2VisibleNow() {
-  return _historyTab === 'health' || storageGet(LS.TABLE_COLS) === '1';
+  if (_historyTab === 'health') return true;
+  if (_tier2Session !== null) return _tier2Session;
+  return storageGet(LS.TABLE_COLS) === '1';
 }
 function _colsFor(tab, showTier2) {
   const cols = tab === 'health' ? HEALTH_COLS : BENCH_COLS;
@@ -254,6 +250,27 @@ export function _showTier2() {
   }
   _tier2Visible = visible;
   return visible;
+}
+
+// A failed preference write still has to drive this session's view. The
+// override is set only by the control owner after storageSet returned false,
+// cleared by the next successful write, and cleared when another tab's write
+// arrives so a stale local failure cannot hide the external choice.
+let _tier2Session = null;
+export function setTier2Session(show) { _tier2Session = !!show; }
+export function clearTier2Session() { _tier2Session = null; }
+
+// One painter for the + Columns control, derived from the same effective
+// visibility fact the table uses. The initial build, the click handler, the tab
+// handoff and a cross-tab storage event all call this, so class/aria-pressed
+// cannot describe a different state than the rendered columns.
+export function paintTableColsControl() {
+  const btn = document.getElementById('toggle-cols');
+  if (!btn) return null;
+  const show = _showTier2();
+  btn.classList.toggle('active', show);
+  btn.setAttribute('aria-pressed', String(show));
+  return show;
 }
 
 function _activeCols() {
@@ -509,26 +526,6 @@ export function _sortParam() {
   return `${prefix}${_sortCol}`;
 }
 
-// Newest first, then newest row id: the stable tie-break for equal timestamps,
-// matching the backend's (ts_epoch, id) ordering.
-function _rowTimeDesc(a, b) {
-  const at = a.ts_epoch ?? 0;
-  const bt = b.ts_epoch ?? 0;
-  if (at !== bt) return bt - at;
-  return (Number(b.row_id) || 0) - (Number(a.row_id) || 0);
-}
-
-function _compareRows(field, mul) {
-  return (a, b) => {
-    const av = a[field];
-    const bv = b[field];
-    // Missing values sort last in both directions. SQLite puts NULL last on DESC.
-    if (av == null || bv == null) return av == null ? (bv == null ? _rowTimeDesc(a, b) : 1) : -1;
-    if (av !== bv) return (av < bv ? -1 : 1) * mul;
-    return _rowTimeDesc(a, b);
-  };
-}
-
 // Owner of "are the cached rows in the order the header and the pagination
 // assume?". A tab switch or a column hide resets the requested sort to time/desc
 // without refetching, leaving rows in the previous sort's server order. Returns
@@ -541,11 +538,11 @@ export function _syncHistoryOrder(tab = _historyTab) {
   // Supersede it here, before comparing the cached sort: the caller's refetch
   // (or the storage listener's) then cannot race a response that would install
   // rows the header no longer names. The seq bump rejects the stale answer even
-  // if a caller only repaints.
+  // if a caller only repaints. Live rows buffered for it stay in the buffer: the
+  // replacing first page owns their disposition and merges them after install.
   const firstPage = _firstPage;
   if (firstPage && firstPage.tab === tab && firstPage.sort !== _sortParam()) {
     _firstPage = null;
-    _liveBuffer = [];
     _histSeq++;
     return true;
   }
@@ -561,7 +558,7 @@ export function _syncHistoryOrder(tab = _historyTab) {
   const field = _SORT_FIELDS.get(_sortCol);
   if (!field) return true;
   const rows = tab === 'health' ? (_healthTableRows || []) : _benchmarkHistory;
-  rows.sort(_compareRows(field, _sortDir === 'desc' ? -1 : 1));
+  rows.sort(compareRows(field, _sortDir === 'desc' ? -1 : 1));
   _rowsSort[tab] = wanted;
   return false;
 }
@@ -932,7 +929,9 @@ export function _fetchInitialHistory(modelId) {
   // the request (the publish gate hides the old sort and `_loadMoreHTML` is
   // absent), and remember the exact request whose live rows may be buffered.
   _firstPage = { tab, modelId, gen, seq, windowTag, sort };
-  _liveBuffer = [];
+  // `_liveBuffer` is deliberately not cleared here. A first page that
+  // supersedes another request inherits the rows buffered for the table it is
+  // about to install; the table-scope owners (open/model, range, tab) clear it.
   _pinnedCursor[tab] = null;
   _renderSortedData(false);
   fetchHistory(modelId, null, limit, testType, since, until, sort).then(data => {
@@ -953,6 +952,11 @@ export function _fetchInitialHistory(modelId) {
       return;
     }
     const rows = data.history || [];
+    // Live rows in the cache were never delivered by a page; a replacement page
+    // that does not contain them must carry them, exactly like the rows buffered
+    // while this request was in flight. The page stays authoritative for every
+    // row it did deliver.
+    const carried = _uncommittedRows(tab, rows);
     // The page owns the provenance of every row it delivered. A first page
     // replaces the tab's page-row set; live rows never join it.
     const pageIds = new Set(rows.map(_historyRowIdentity));
@@ -969,14 +973,15 @@ export function _fetchInitialHistory(modelId) {
     // expose is a cursor for this exact request.
     _rowsWindow[tab] = windowTag;
     _loadedBaseline[tab] = pageIds.size;
-    const buffered = _takeLiveBuffer(tab, modelId, gen, seq, windowTag, sort);
+    const buffered = _takeLiveBuffer(tab, modelId, gen, windowTag);
+    const incoming = carried.concat(buffered);
     let unplaced = 0;
-    if (buffered.length) unplaced = _mergeLiveRows(rows, buffered, sort);
+    if (incoming.length) unplaced = _mergeLiveRows(rows, incoming, sort);
     if (unplaced) {
       logWarn(logTag('Modal', '\u2190', 'Warn', 'HistoryOrder'),
-        `${unplaced} buffered row(s) had no field for sort ${sort}`);
+        `${unplaced} carried row(s) had no field for sort ${sort}`);
     }
-    _capRows(rows, _historyCap(tab), _pinnedCursor[tab], pageIds);
+    capHistoryRows(rows, _historyCap(tab), _pinnedCursor[tab], pageIds);
     setHistFetchStatus('done');
     _renderSortedData(false);
   }).catch(e => {
@@ -985,16 +990,28 @@ export function _fetchInitialHistory(modelId) {
   });
 }
 
-// The live rows that arrived while this exact first page was in flight. A
-// buffer for another model, window, sort, or request is not ours and is
-// discarded: only the page that owns the table may merge its window's truth.
-function _takeLiveBuffer(tab, modelId, gen, seq, windowTag, sort) {
+// The cached rows this replacement page does not own: they are either live rows
+// that were never delivered by any page (`_pageRowIds` lacks them) or rows that
+// arrived while a previous page was in flight. A page row that is also in the
+// new page is not carried; if the cached copy has the row id and the new page
+// row does not, the server's id is adopted so the cursor still names it.
+function _uncommittedRows(tab, pageRows) {
+  const rows = tab === 'health' ? (_healthTableRows || []) : _benchmarkHistory;
+  return uncommittedRows(rows, pageRows, _pageRowIds[tab]);
+}
+
+// The live rows that arrived for this table while a first page was in flight.
+// The request's seq/sort may have been superseded by the page now installing;
+// the table scope (tab/model/open-generation/window) is the ownership rule, so
+// a replacement page inherits the truth the abandoned request buffered. Scope
+// changes clear the buffer at their owners.
+function _takeLiveBuffer(tab, modelId, gen, windowTag) {
   const fp = _firstPage;
   const rows = _liveBuffer;
   _liveBuffer = [];
   _firstPage = null;
   if (!fp || fp.tab !== tab || fp.modelId !== modelId || fp.gen !== gen
-      || fp.seq !== seq || fp.windowTag !== windowTag || fp.sort !== sort) return [];
+      || fp.windowTag !== windowTag) return [];
   return rows;
 }
 
@@ -1007,8 +1024,22 @@ function _histFetchFailed(modelId, gen, seq) {
   if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
   const fp = _firstPage;
   if (fp && fp.modelId === modelId && fp.gen === gen && fp.seq === seq) {
+    const buffered = _liveBuffer.slice();
     _firstPage = null;
-    _liveBuffer = [];
+    // The buffer is retained, not consumed: a Retry must still merge rows the
+    // server has not committed yet. The failed request's rows are also adopted
+    // into the cache now, so the failure does not hide truth the page could not
+    // have contained.
+    if (buffered.length) {
+      const rows = fp.tab === 'health' ? (_healthTableRows || []) : _benchmarkHistory;
+      if (fp.tab === 'health') _healthTableRows = rows;
+      const unplaced = _mergeLiveRows(rows, buffered, fp.sort);
+      if (unplaced) {
+        logWarn(logTag('Modal', '\u2190', 'Warn', 'HistoryOrder'),
+          `${unplaced} buffered row(s) had no field for sort ${fp.sort}`);
+      }
+      capHistoryRows(rows, _historyCap(fp.tab), _pinnedCursor[fp.tab], _pageRowIds[fp.tab]);
+    }
   }
   setHistFetchStatus('failed');
   _renderSortedData(true);
@@ -1044,7 +1075,17 @@ export function _loadMoreHistory() {
   // one fact, so the button and the click cannot disagree.
   if (!_historyCursorUsable(tab)) return;
   const history = _activeHistory();
-  const last = history.length ? history[history.length - 1] : null;
+  // The cursor is a server page row whenever one exists: it carries the row_id
+  // half of the composite (ts_epoch, id) cursor. A live row below it has no id;
+  // using that row as the cursor would send before_id=null and let the server
+  // skip same-timestamp rows. The next page walks below the oldest page row and
+  // will re-deliver (and dedupe) any committed live row in between.
+  const pageIds = _pageRowIds[tab];
+  let last = null;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (pageIds && pageIds.has(_historyRowIdentity(history[i]))) { last = history[i]; break; }
+  }
+  if (!last) last = history.length ? history[history.length - 1] : null;
   const before = last ? last.ts_epoch : null;
   if (before == null) return;
   // Composite cursor: (ts_epoch, id). Legacy/cached rows have no row_id, so the
@@ -1093,18 +1134,12 @@ export function _loadMoreHistory() {
 
 // Append a next page without repeating a row the table already holds. The
 // cursor is a row identity, so an overlapping or retried page can legitimately
-// repeat a boundary row; the table must not show it twice. Defense in depth: the
-// load-more lock above already prevents a superseded request from issuing the
-// same cursor twice.
+// repeat a boundary row; the shared merge adopts the page's row id and field
+// values instead of showing the record twice. Defense in depth: the load-more
+// lock above already prevents a superseded request from issuing the same cursor
+// twice.
 function _appendHistoryRows(rows, incoming) {
-  const seen = new Set(rows.map(_historyRowIdentity));
-  for (const row of incoming) {
-    const identity = _historyRowIdentity(row);
-    if (seen.has(identity)) continue;
-    seen.add(identity);
-    rows.push(row);
-  }
-  return rows;
+  return appendHistoryRows(rows, incoming);
 }
 
 // The live cap belongs to the cache, not to the caller: three pages is the floor,
@@ -1116,67 +1151,19 @@ function _historyCap(tab) {
   return Math.max(HISTORY_PAGE_SIZE * 3, _loadedBaseline[tab]) + _LIVE_ROW_BUFFER;
 }
 
-// Keep the newest `cap` rows, by provenance: a row that came from a server page
-// is protected, the oldest live row is trimmed first, and the row an in-flight
-// page is cursored on is never removed. Only a cache with no live row left may
-// fall back to a non-pinned page row (and then its provenance is removed with
-// it). The pin is released when its page lands or the table resets.
-function _capRows(rows, cap, keep = null, pageIds = null) {
-  const keepId = keep ? _historyRowIdentity(keep) : null;
-  while (rows.length > cap) {
-    let oldestLive = -1;
-    let oldestPage = -1;
-    for (let i = 0; i < rows.length; i++) {
-      const identity = _historyRowIdentity(rows[i]);
-      if (keepId && identity === keepId) continue;
-      const isPage = !!pageIds && pageIds.has(identity);
-      const oldest = isPage ? oldestPage : oldestLive;
-      if (oldest < 0 || (rows[i].ts_epoch ?? 0) < (rows[oldest].ts_epoch ?? 0)) {
-        if (isPage) oldestPage = i;
-        else oldestLive = i;
-      }
-    }
-    const victim = oldestLive >= 0 ? oldestLive : oldestPage;
-    if (victim < 0) return;
-    const [removed] = rows.splice(victim, 1);
-    if (pageIds && oldestLive < 0) pageIds.delete(_historyRowIdentity(removed));
-  }
-}
-
-// Insert one record at the position the given sort assigns it. Missing values
-// sort last in both directions: `_compareRows` implements the server's NULL-last
-// policy, so a record without the sorted field still has one correct place.
-// Only an unknown sort id has no field and is unplaceable; the caller reports
-// that programming error instead of guessing.
+// Insert one record at the position the given sort assigns it. The comparator
+// owner is in history-rows.js; only an unknown sort id has no field and is
+// unplaceable, so the caller reports that programming error instead of guessing.
 function _insertHistoryRow(rows, record, sort) {
-  const desc = sort.startsWith('-');
-  const field = _SORT_FIELDS.get(desc ? sort.slice(1) : sort);
-  if (!field) return false;
-  const cmp = _compareRows(field, desc ? -1 : 1);
-  let idx = rows.findIndex(r => cmp(r, record) > 0);
-  if (idx < 0) idx = rows.length;
-  rows.splice(idx, 0, record);
-  return true;
+  const cmp = sortComparator(sort, _SORT_FIELDS);
+  return cmp ? insertHistoryRow(rows, record, cmp) : false;
 }
 
-// Merge the rows buffered during a first page through the same sort-aware
-// insertion and identity dedupe as a live prepend. The page supplies the order;
-// these rows are only the truth it could not have contained. Returns the number
-// of records whose sort id has no field (an unplaceable record is still kept at
-// the end so the buffer never silently loses truth, but the caller must report
-// the inconsistency).
+// Merge rows that a page could not contain through the same sort-aware
+// insertion and same-row dedupe as a live prepend. Returns the number of records
+// whose sort id has no field (kept at the end so truth is never silently lost).
 function _mergeLiveRows(rows, incoming, sort) {
-  let unplaced = 0;
-  const seen = new Set(rows.map(_historyRowIdentity));
-  for (const record of incoming) {
-    const identity = _historyRowIdentity(record);
-    if (seen.has(identity)) continue;
-    seen.add(identity);
-    if (_insertHistoryRow(rows, record, sort)) continue;
-    rows.push(record);
-    unplaced++;
-  }
-  return unplaced;
+  return mergeLiveRows(rows, incoming, sortComparator(sort, _SORT_FIELDS));
 }
 
 export function prependHistoryRecord(record, isHealth) {
@@ -1191,15 +1178,18 @@ export function prependHistoryRecord(record, isHealth) {
   if (firstPage && firstPage.tab === tab && firstPage.modelId === _openModelKey
       && firstPage.gen === _openGen && firstPage.seq === _histSeq
       && firstPage.windowTag === histWindowTag() && firstPage.sort === _sortParam()) {
-    if (!_liveBuffer.some(r => _historyRowIdentity(r) === _historyRowIdentity(record))) _liveBuffer.push(record);
+    if (!_liveBuffer.some(r => sameHistoryRow(r, record))) _liveBuffer.push(record);
     return;
   }
   // A live record belongs to the window that ends now, which is not necessarily
   // the window this cache was fetched under. Dropping the prepend keeps two
   // windows' rows from mixing; an in-flight page would have buffered it above.
   if (_rowsWindow[tab] !== histWindowTag()) return;
-  const identity = _historyRowIdentity(record);
-  if (rows.some(r => _historyRowIdentity(r) === identity)) return;
+  const existing = rows.find(r => sameHistoryRow(r, record));
+  if (existing) {
+    adoptRowId(existing, record);
+    return;
+  }
   // The cached array is ordered by the sort that produced it (`_rowsSort`), which
   // can trail the header while a new sort's first page is in flight. There is no
   // page to buffer into in that state, so the by-sort insertion below is only a
@@ -1219,7 +1209,7 @@ export function prependHistoryRecord(record, isHealth) {
     _rowsSort[tab] = null;
     rows.unshift(record);
   }
-  _capRows(rows, _historyCap(tab), _pinnedCursor[tab], _pageRowIds[tab]);
+  capHistoryRows(rows, _historyCap(tab), _pinnedCursor[tab], _pageRowIds[tab]);
   if (active) _renderSortedData(true);
 }
 
@@ -1306,11 +1296,17 @@ setHistFocusHandoffFn(() => _historyFocusLanding(document.getElementById('modal'
 // A second tab can hide the sorted column. `storage` is the only signal this
 // module gets for that write, and the effective-sort owner is the only place
 // that may reset the sort, supersede an in-flight page, and refetch. An
-// unchanged sort still repaints because the visible columns changed.
+// unchanged sort still repaints because the visible columns changed. Another
+// tab's write is the newer preference; a local failed-write override must not
+// hide it, and the control repaints from the same effective fact as the table.
 function _onHistoryStorage(e) {
-  if (!e || e.key !== LS.TABLE_COLS || !_openModelKey) return;
-  if (_syncHistoryOrder()) _fetchInitialHistory(_openModelKey);
-  else _renderSortedData(true);
+  if (!e || e.key !== LS.TABLE_COLS) return;
+  clearTier2Session();
+  if (_openModelKey) {
+    if (_syncHistoryOrder()) _fetchInitialHistory(_openModelKey);
+    else _renderSortedData(true);
+  }
+  paintTableColsControl();
 }
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

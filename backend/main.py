@@ -561,7 +561,8 @@ async def _shutdown():
     close is logged with context and must not skip the remaining steps. The DB
     close runs in a ``finally`` so the write connection and read pool are always
     released. Order: notify, cancel producers, drain both batchers, close WebSockets,
-    drain tasks, then client/DB - a stalled close cannot delay durable work.
+    drain tasks, then client, the model-read worker, and DB - a stalled close
+    cannot delay durable work.
     """
     st._shutting_down = True
 
@@ -636,6 +637,7 @@ async def _shutdown():
         await step("push executor stop", _stop_push_executor)
         await step("http client close", _close_http_client)
     finally:
+        await step("model read executor stop", routes.shutdown_model_reads)
         await step("db close", lambda: asyncio.to_thread(db.close))  # closes store, retires executor
 
 
@@ -1301,7 +1303,11 @@ async def _push_test(request: Request, body: PushTestBody):
                      "The push endpoint is a bearer capability and is never accepted or read by this route. "
                      "A `client_id` longer than "
                      + str(MAX_CLIENT_ID_LEN) +
-                     " characters is rejected by the declared query bound as a 422.",
+                     " characters is rejected by the declared query bound as a 422. "
+                     + _PER_SOURCE_RATE_LIMIT +
+                     " Shares the per-client-source client-id lookup budget with "
+                     "`/api/notifications` (`notifications.rate_limits.validate_per_minute`), "
+                     "so mixed traffic cannot double the ceiling.",
          responses={
              400: {"description": _PUSH_VALIDATE_400_DESCRIPTION},
              429: {"description": "Rate limited"},
@@ -1354,15 +1360,25 @@ if __name__ == "__main__":
         uvloop.install()
     except ImportError:
         st.log.info("uvloop not available, using default event loop")
-    # WS ping/timeout are owned by the launch environment (the Dockerfile ENV
-    # block). Read the same UVICORN_* names the CLI reads and pass them only
-    # when set; absent means uvicorn's own default, never a second literal here.
+    # WS transport bounds are owned by the launch environment (the Dockerfile
+    # ENV block). Read the same UVICORN_* names the CLI reads and pass them
+    # only when set; absent means uvicorn's own default, never a second literal
+    # here. The runner forwards the whole image-owned set: ping interval, pong
+    # timeout, and the inbound frame ceiling.
     ws_options = {}
-    for env_name, option in (("UVICORN_WS_PING_INTERVAL", "ws_ping_interval"),
-                             ("UVICORN_WS_PING_TIMEOUT", "ws_ping_timeout")):
+    for env_name, option, convert, minimum in (
+            ("UVICORN_WS_PING_INTERVAL", "ws_ping_interval", float, 0.0),
+            ("UVICORN_WS_PING_TIMEOUT", "ws_ping_timeout", float, 0.0),
+            ("UVICORN_WS_MAX_SIZE", "ws_max_size", int, 1)):
         raw = os.environ.get(env_name)
         if raw is not None:
-            ws_options[option] = float(raw)
+            try:
+                value = convert(raw)
+            except ValueError:
+                raise SystemExit(f"{env_name} must be a valid {convert.__name__}") from None
+            if value < minimum:
+                raise SystemExit(f"{env_name} must be at least {minimum:g}")
+            ws_options[option] = value
     uvicorn.run(
         "backend.main:app",
         host=os.environ.get("HOST", DEFAULT_HOST),

@@ -14,6 +14,104 @@ upgrade action required."). Name every new required `config/app.yaml` key and
 every changed admission bound; the contract tests derive the required-key set
 from `backend.config_validation` rather than a hand-maintained list.
 
+## v1.2.9
+
+Round 33 audits v1.2.8 in eight scopes and closes **51 findings: 1 P1, 12 P2,
+30 P3, and 8 P4**, including nine adjacent defects found by the independent
+rechecks. There are **no new required config keys** and **no schema migration**
+(schema stays 43); the runtime lock is unchanged. This section is cumulative for
+readers upgrading from v1.2.5 or earlier: `notifications.push.max_per_source`
+remains the newest required key, and a rollback below v1.2.4 still needs the
+pre-v43 schema-42 database pair.
+
+### Fixes
+
+- **Read execution.** Every single-model builder - a timeline history page, a
+  RAM-covered chart, and a wide chart/history - runs on one shared worker whose
+  width is `state.WINDOW_READ_CONCURRENCY` (one). Page and chart allocator
+  arenas can no longer stack beyond the 89 MiB chart term, while the async gate
+  still answers the wide-read 503. A lone `before` cursor is strict like SQL so
+  same-timestamp rows remain pageable; a re-created model adopts every
+  last-result slot; the streamed decoder enforces the outer-object/rows-array
+  grammar; the straddler rewrite takes the shared heavy owner; and the
+  decoded-byte estimate is clamped to the absolute decode cap.
+- **Cold metadata.** Stored `min_ts`/`max_ts`/`max_success_ts` are period-aware
+  advisory metadata: a readable out-of-period or period-change merge boots and
+  is served by decoding against the chunk period, the boot audit decodes at most
+  eight suspicious chunks and never refuses a readable store, and an
+  undecodable payload stays on the tolerant quarantine path. The destructive
+  archive prune still fails closed on any non-KNOWN success bound. The write
+  sequence rebases before the unorderable ceiling and lifetime counters
+  saturate at `MAX`; drop compensation survives a missing staging entry, a
+  retired batch cannot compensate the replacement cache, the reported
+  trend/archive purge shapes are guarded, and a re-entrant init rebuilds the
+  whole projection. A reload map collected after a purge commit but before its
+  cache-projection sync remains a narrow documented residual (`QUALITY.md`).
+- **WebSocket and CSS identity.** A close that succeeds after parking re-arms
+  its drain from the close completion, so the admission slot is held through
+  the transport window. The served custom stylesheet and its `?v=` resolve the
+  same path, and the version identity includes ctime and size so an
+  mtime-preserving bundle replacement cannot keep an immutable URL.
+  `python3 -m backend.main` forwards `UVICORN_WS_MAX_SIZE` together with the
+  two ping names and fails loudly on an invalid transport value.
+- **Frontend history and storage.** Page and live rows share one measurement
+  identity, so a duplicate tail keeps the composite cursor; NULL rows follow
+  the server order in both directions; buffered live rows survive a
+  superseded/failed page and a cross-tab hide; a cross-tab column write
+  repaints the columns control; a rejected storage write keeps the user's
+  choice through a session override for columns, provider, or theme; and
+  `/api/config` request generations prevent a stale phase from overwriting or
+  confirming a newer WebSocket config.
+- **Design and accessibility.** The desktop toast tray is anchored to the
+  measured header instead of a fixed offset, any wordmark paints in full, a
+  legal long modal identity gets a four-line scroll disclosure, the provider
+  label keeps a readable width at 200 % text, a second pre-existing body dialog
+  joins the inert projection, and `ResizeObserver` class mutations are deferred
+  to `requestAnimationFrame` so a header resize logs no client error.
+- **Deploy and release tooling.** A successful build rollback restores the
+  current (possibly renamed) compose reference, and the already-deployed fast
+  path recovers a SIGKILL snapshot aside. The scale generator refuses a
+  history that overflows `datetime` or the loader span before writing anything,
+  a bumped tag outside the 18-digit grammar is refused instead of emitted, and
+  a trappable signal after a pull/build restores the last-good compose
+  reference without discarding a container.
+- **Documentation and test gates.** The suite table carries no hand counts, the
+  scale isolation test tolerates a legal pre-existing `data/`, the scripts
+  index qualifies `!` only in a conventional header, the tracked chart residual
+  and delivery attribution are current, and `config/app.yaml.example` says per
+  client source (IPv4 or IPv6 /64) and names the WS frame ceiling. The
+  release-required rendered inventory is import-based and recursive, the
+  collectreport hook is proved by a real collection skip, one timeout table
+  pins every CI job, and the re-entrant-init reset test covers the row-adoption
+  branch.
+
+### Upgrade notes
+
+- **No new required config keys.** The v1.2.6 key set is unchanged
+  (`notifications.push.max_per_source` is still the newest required key).
+- **Schema and runtime lock unchanged.** v1.2.9 adds no migration; a schema-42
+  store still migrates to 43 on the first v1.2.4+ start.
+- **Capacity unchanged.** Admission is still 91 non-staggered models at the
+  512 MiB container (48 with the shipped stagger interval); the worst legal
+  20k-row text chart remains the accepted ~98.7 MiB residual against the
+  unchanged 89 MiB reserve.
+- **Advisory cold bounds.** An operator who relied on boot refusing
+  out-of-period timestamp metadata should know it now boots and serves readable
+  data; readers decode against the chunk period. A period change, row-count
+  mismatch, or malformed chunk/id geometry still refuses, and the destructive
+  archive prune still fails closed on a non-KNOWN success bound.
+- **Deploy rollback.** The last-good config snapshot binding is unchanged: a
+  stale snapshot is never trusted, and an unbound pre-v1.2.7 snapshot is
+  adopted only when the rollback target loads it. A successful build rollback
+  now restores the current compose reference, and a trappable signal after a
+  pull/build restores it without discarding the container.
+- **Bare metal and proxy.** `python3 -m backend.main` still binds
+  `127.0.0.1`; the reverse proxy remains mandatory for non-loopback exposure,
+  and the runner now forwards the image's inbound WS frame ceiling when
+  `UVICORN_WS_MAX_SIZE` is set.
+- **No manual action required.** No key, migration, or capacity change is
+  needed for a v1.2.8 -> v1.2.9 image swap.
+
 ## v1.2.8
 
 Round 32 closes the durability, resource, security, frontend, design, deploy,
@@ -43,8 +141,10 @@ schema-42 database pair.
   Hot refill reads one model at a time and a hot-added model adopts its durable
   history/status before publication.
 - WebSocket admission holds a stalled server-close slot past the 10 s drain to
-  the explicit `WS_STALLED_CLOSE_TIMEOUT`; a successful close still releases at
-  10 s. The 10 s drain is a conservative timer, not a transport-death proof.
+  the explicit `WS_STALLED_CLOSE_TIMEOUT`; a successful close holds its slot
+  through the 10 s transport window measured from when the close frame is
+  actually queued. The 10 s drain is a conservative timer, not a
+  transport-death proof.
 - Non-finite push tiers are dropped (200, no ERROR traceback), the served
   OpenAPI declares `X-Push-Auth` on both push reads and says "per client
   source" on all five affected operations, and push write proofs (including
@@ -91,8 +191,10 @@ schema-42 database pair.
   a manual `docker compose up` cannot start the failed candidate.
 - **WebSocket drain.** A server-closed socket whose `close()` is still pending
   is held to `WS_STALLED_CLOSE_TIMEOUT` (180 s) rather than released at 10 s;
-  a successful close releases its slot at the normal 10 s drain. This is a
-  conservative admission bound, not proof that the transport died.
+  a close that succeeds after parking re-arms the normal 10 s window from the
+  completion, so its slot is not released while the transport still owns the
+  buffer. This is a conservative admission bound, not proof that the
+  transport died.
 - **Push clients.** The shipped frontend already sends `X-Push-Auth`; a custom
   client that sends only `client_id` still receives unscoped history and
   `{"valid": false}`.

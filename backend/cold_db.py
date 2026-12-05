@@ -65,14 +65,15 @@ class ColdWindowTooLarge(Exception):
 # One owner for every operation whose transient is priced by the container's
 # single-chart term: a page-less chart build (``routes._run_window_read``), a
 # timeline page whose selected chunk advertises more than
-# ``state.MAX_PAGE_DECODE_BYTES``, and the cold fold's encode/verify. It is
-# process-wide and blocking because those operations run on worker threads
-# (``asyncio.to_thread`` and the db-owned write executor); the async gate keeps
-# its own 503/wait contract for whole-window route admission. Re-entrant rather
-# than a bare ``BoundedSemaphore(1)``: a chart builder that adopts a re-created
-# cache entry may reach a paged history read on the same worker thread, and a
-# non-reentrant owner would deadlock against itself. Across threads the
-# exclusive lock is exactly one operation at a time.
+# ``state.MAX_PAGE_DECODE_BYTES``, the cold fold's encode/verify, and a
+# straddler rewrite. It is process-wide and blocking because those operations
+# run on worker threads (the shared model-read worker and the db-owned write
+# executor); the async gate keeps its own 503/wait contract for whole-window
+# route admission. Re-entrant rather than a bare ``BoundedSemaphore(1)``: a
+# chart builder that adopts a re-created cache entry may reach a paged history
+# read on the same worker thread, and a non-reentrant owner would deadlock
+# against itself. Across threads the exclusive lock is exactly one operation
+# at a time.
 _HEAVY_CHUNK_OPERATION = threading.RLock()
 
 
@@ -81,9 +82,10 @@ def heavy_chunk_operation():
     """Serialize one heavy chunk operation across worker threads.
 
     Acquired inside the worker, never on the event loop: a chart holds it for
-    the builder call, a heavy timeline page for its bridge fill, and the cold
-    fold for its encode/verify. The ``finally`` release covers every exit,
-    including an exception or a cancelled worker.
+    the builder call, a heavy timeline page for its bridge fill, the cold fold
+    for its encode/verify, and a straddler rewrite for its stage/replace. The
+    ``finally`` release covers every exit, including an exception or a
+    cancelled worker.
     """
     _HEAVY_CHUNK_OPERATION.acquire()
     try:
@@ -93,14 +95,16 @@ def heavy_chunk_operation():
 
 
 def _chunk_needs_heavy_admission(chunk) -> bool:
-    """Whether decoding this chunk is priced by the heavy-operation owner.
+    """Whether this page's fill also takes the shared heavy-operation owner.
 
     The chunk's advertised decoded byte ceiling (``row_count`` x 8 KiB, clamped
-    to the absolute ``state.MAX_DECODE_BYTES``) is the worst shape its payload
-    may expand to; compression ratio and the live fold cap are deliberately not
-    consulted. A normal daily chunk stays below
-    ``state.MAX_PAGE_DECODE_BYTES`` and pages on it keep their old concurrency;
-    a legal 20k-row period is over and must serialize with charts and the fold.
+    to the absolute ``state.MAX_DECODE_BYTES``) selects a page that should
+    serialize with the cold fold: a legal 20k-row period decodes tens of MiB,
+    while a normal daily chunk stays below ``state.MAX_PAGE_DECODE_BYTES``.
+    This is no longer a memory-admission boundary - every timeline page is
+    built on the one shared model-read worker (``state.WINDOW_READ_CONCURRENCY``),
+    which bounds the per-thread decode arenas. The owner only keeps a heavy
+    page from stacking a fold/chart transient on the DB write executor.
     """
     try:
         row_count = chunk["row_count"]
@@ -477,7 +481,10 @@ def _page_row_matches(row, since, until, finals_only: bool, *,
     The cursor must be reproduced exactly: ``until`` is already narrowed to the
     cursor by the caller, but its equality is inclusive. A chunk's newest
     ``page_limit`` rows would otherwise include the cursor row itself and the
-    final strict predicate would return a short page.
+    final strict predicate would return a short page. A lone ``before`` (no
+    ``before_id``) is strict in SQL too, so a cursor-equal row is outside the
+    page in both directions; the composite cursor compares the id only on the
+    equal timestamp.
     """
     ts = row.get("ts_epoch")
     if ts is None:
@@ -490,14 +497,14 @@ def _page_row_matches(row, since, until, finals_only: bool, *,
         if ascending:
             if ts < before:
                 return False
-            if (ts == before and before_id is not None
-                    and (row.get("id") or 0) <= before_id):
+            if ts == before and (before_id is None
+                                 or (row.get("id") or 0) <= before_id):
                 return False
         else:
             if ts > before:
                 return False
-            if (ts == before and before_id is not None
-                    and (row.get("id") or 0) >= before_id):
+            if ts == before and (before_id is None
+                                 or (row.get("id") or 0) >= before_id):
                 return False
     return not finals_only or row.get("retry_attempt") is None
 
@@ -660,8 +667,10 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
 
     A page whose selected chunk advertises more than
     ``state.MAX_PAGE_DECODE_BYTES`` takes the shared heavy-chunk-operation
-    owner for the fill, so it cannot overlap an admitted chart or the cold
-    fold. Small daily-chunk pages keep their old concurrency.
+    owner for the fill, so a heavy page cannot stack with the cold fold or a
+    chart. That owner is no longer the memory boundary: every timeline page is
+    built on one shared model-read worker, so pages cannot overlap regardless
+    of chunk size; this branch only serializes a heavy decode with the fold.
 
     ``tolerant`` decodes what is readable and quarantines a damaged chunk
     instead of raising; the boot/hot-reload projections opt in (the startup
@@ -674,8 +683,8 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
     if (page is not None and not oldest_first and _raw_page_satisfies(
             conn, where_sql, where_params, page_limit, chunks, window_until)):
         return False
-    # The selected chunks are the ones this fill may decode; a single heavy
-    # chunk prices the whole page at the chart/fold term.
+    # Only a byte-cap page needs the fold/chart owner; the shared single-model
+    # worker already serializes pages with each other and with charts.
     heavy = page is not None and any(
         _chunk_needs_heavy_admission(chunk) for chunk in chunks)
     with heavy_chunk_operation() if heavy else contextlib.nullcontext():
@@ -989,12 +998,14 @@ def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
             # No remaining chunk can hold a row after the newest readable one.
             break
         bound = chunk["max_success_ts"] if success_final else chunk["max_ts"]
-        state = coldstore.bound_state(bound)
+        state = coldstore.chunk_bound_state(
+            chunk, "max_success_ts" if success_final else "max_ts")
         if state != coldstore.BOUND_KNOWN:
             # Only a NULL bound means the summary recorded no row for this
-            # field. A non-NULL unusable value is unknown, not absent: use the
-            # period end as the candidate and decode the readable payload,
-            # exactly like the non-success branch already does.
+            # field. A non-NULL advisory value (including one outside this
+            # chunk's own period) is unknown, not absent: use the period end
+            # as the candidate and decode the readable payload, exactly like
+            # the non-success branch already does.
             if success_final and state == coldstore.BOUND_ABSENT:
                 continue
             bound = chunk["period_start"] + chunk["period_seconds"]
@@ -1036,8 +1047,8 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
     ordered = chunks if edge == "min" else list(reversed(chunks))
     bounds = _remaining_edges(ordered, oldest_first=(edge == "min"))
     for index, chunk in enumerate(ordered):
-        low_state = coldstore.bound_state(chunk["min_ts"])
-        high_state = coldstore.bound_state(chunk["max_ts"])
+        low_state = coldstore.chunk_bound_state(chunk, "min_ts")
+        high_state = coldstore.chunk_bound_state(chunk, "max_ts")
         if (low_state == coldstore.BOUND_ABSENT
                 or high_state == coldstore.BOUND_ABSENT):
             # NULL means the summary recorded no final row in this chunk; it
@@ -1048,7 +1059,7 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
         if known:
             low, high = chunk["min_ts"], chunk["max_ts"]
         else:
-            # A non-NULL unusable bound is unknown, not absent. The period
+            # A non-NULL advisory bound is unknown, not absent. The period
             # still proves which chunks can overlap the window; an overlapping
             # chunk is decoded because its stored extent cannot answer.
             low = chunk["period_start"]
@@ -1347,7 +1358,11 @@ def _rewrite_cold_straddler(conn, full, cutoff: float, *, keep_le: bool,
     """
     staging = True
     try:
-        with coldstore.staged_rows(
+        # The rewrite runs the same decode/stage/encode/verify transient as
+        # the fold; take the shared owner so it cannot stack with an admitted
+        # chart or a heavy page. Re-entrant, so a caller already under it is
+        # safe, and the write lock is still ordered before the heavy owner.
+        with heavy_chunk_operation(), coldstore.staged_rows(
                 conn,
                 (row for row in _iter_decoded_chunk(
                     conn, full, cold_columns(conn))

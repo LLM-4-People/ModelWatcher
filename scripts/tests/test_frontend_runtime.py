@@ -1112,18 +1112,18 @@ def test_apply_config_tolerates_a_missing_config(tmp_path):
     """Regression: `_applyCfg(await api('/api/config'))` dereferenced cfg on a
     304 (`api()` returns null by contract) and threw from the recovery timer."""
     app = _read("app.js")
-    assert "function _applyCfg(cfg, { confirmed = false } = {}) {" in app, (
+    assert "function _applyCfg(cfg, { confirmed = false, gen = null } = {}) {" in app, (
         "the private config applier must not assume a caller's body is a network answer"
     )
-    assert "if (!cfg) { renderSchedule(); return; }" in app, (
+    assert "if (!cfg) { renderSchedule(); return false; }" in app, (
         "a missing config must render the schedule placeholder and stop before applyConfig"
     )
-    assert "applyConfig(cfg, { confirmed });" in app, (
-        "the config owner no longer receives the caller's provenance fact"
+    assert "applyConfig(cfg, { confirmed, gen })" in app, (
+        "the config owner no longer receives the caller's provenance/generation"
     )
     # Every network site says so explicitly; no caller may rely on the default.
-    assert "_applyCfg(cfg, { confirmed: true })" in app, "init Phase 2 lost its confirmation"
-    assert app.count("_applyCfg(c, { confirmed: true })") == 2, (
+    assert "_applyCfg(cfg, { confirmed: true, gen: cfgGen })" in app, "init Phase 2 lost its confirmation"
+    assert app.count("_applyCfg(c, { confirmed: true, gen: cfgGen })") == 2, (
         "the recovery/reload sites must confirm the network body explicitly"
     )
     assert "_applyCfg(c)" not in app and "_applyCfg(cfg)" not in app
@@ -1302,6 +1302,7 @@ export const state = {
 export const _etags = {};
 export function setMetrics() {}
 export function applyConfig(cfg) { (globalThis.__applied ??= []).push(cfg); }
+export const beginConfigRequest = () => 1;
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
 export function storageGet(key) {
   try {
@@ -1375,7 +1376,7 @@ def test_a_failed_registry_fetch_is_recorded_and_retried_with_a_warm_cache(tmp_p
         "export const state = { providerOrder: [], metrics: {}, fetchedProviders: new Set(),\n"
         "  _deployVersion: null, _backendDown: false, clientRTT: null, registryLoad: 'loading' };\n"
         "export function setMetrics() {}\n"
-        "export function applyConfig() {}\n"
+        "export const beginConfigRequest = () => 1;\nexport function applyConfig() {}\n"
         "export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };\n"
         "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
         encoding="utf-8")
@@ -2586,6 +2587,7 @@ export const state = {
 export const setMetrics = () => {};
 export const adjustCount = () => {};
 export const applyConfig = () => {};
+export const beginConfigRequest = () => 1;
 export const carryFullAuditResult = (prev, next) => next ?? prev;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];
@@ -3006,6 +3008,7 @@ export const state = {
 export const _etags = {};
 export function setMetrics() {}
 export function applyConfig() {}
+export const beginConfigRequest = () => 1;
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
 export function storageGet(key) {
   try {
@@ -5588,6 +5591,9 @@ export const _activeHistory = () => [];
 export const BENCH_COLS = [];
 export const setOpenModelKey = () => {};
 export const prependHistoryRecord = () => {};
+export const paintTableColsControl = () => {};
+export const setTier2Session = () => {};
+export const clearTier2Session = () => {};
 export const resetHistoryState = () => {};
 export const resetHistoryForOpen = () => {};
 export const _syncHistoryOrder = () => {};
@@ -5910,6 +5916,7 @@ export const state = {
 };
 export const _etags = {};
 export function setMetrics() {}
+export const beginConfigRequest = () => 1;
 export function applyConfig(cfg, { confirmed = false } = {}) {
   (globalThis.__applied ??= []).push(cfg);
   if (confirmed) state.configConfirmed = true;
@@ -6023,6 +6030,7 @@ export const state = {
 };
 export const _etags = {};
 export function setMetrics() {}
+export const beginConfigRequest = () => 1;
 export function applyConfig(cfg, { confirmed = false } = {}) {
   (globalThis.__applied ??= []).push({ cfg, confirmed });
   if (confirmed) state.configConfirmed = true;

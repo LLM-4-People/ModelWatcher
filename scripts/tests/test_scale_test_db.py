@@ -8,6 +8,7 @@ the default output locations, and a real end-to-end run into a throwaway tree.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import shutil
@@ -79,17 +80,26 @@ def test_usage_block_names_the_real_script_path():
     assert "python scripts/scale_test_db.py" not in docstring
 
 
-def test_generator_writes_only_into_the_given_dirs(tmp_path):
-    """End-to-end: 1x1 for a tenth of a month, with both outputs redirected."""
+def _assert_generator_writes_only_into_the_given_dirs(
+    tmp_path: Path, script: Path = SCRIPT
+) -> subprocess.CompletedProcess:
+    """Run 1x1 for a tenth of a month with both outputs redirected.
+
+    The isolation guard is the ``_live_tree()`` comparison: it proves the
+    generator added no path to the deployment tree. A pre-existing ``data/`` is
+    legal (the README's ``mkdir -p config data`` and any bare-metal run create
+    it), so its absolute existence is not a generator write.
+    """
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     shutil.copy(ROOT / "config" / "app.yaml.example", config_dir / "app.yaml")
     data_dir = tmp_path / "data"
     before = _live_tree()
+    data_dir_existed = (ROOT / "data").exists()
 
     result = subprocess.run(
         [
-            sys.executable, str(SCRIPT),
+            sys.executable, str(script),
             "--providers", "1", "--models-per", "1", "--months", "0.1",
             "--data-dir", str(data_dir), "--config-dir", str(config_dir),
         ],
@@ -107,10 +117,54 @@ def test_generator_writes_only_into_the_given_dirs(tmp_path):
     assert rows > 0
 
     assert _live_tree() == before, "the generator wrote into the deployment tree"
-    assert not (ROOT / "data").exists(), (
-        "the generator created the repository's deployment data directory "
-        "even though --data-dir was redirected"
+    if not data_dir_existed:
+        assert not (ROOT / "data").exists(), (
+            "the generator created the repository's deployment data directory "
+            "even though --data-dir was redirected"
+        )
+    return result
+
+
+def test_generator_writes_only_into_the_given_dirs(tmp_path):
+    _assert_generator_writes_only_into_the_given_dirs(tmp_path)
+
+
+def test_generator_isolation_tolerates_a_pre_existing_data_directory(tmp_path):
+    """A legal checkout with ``data/`` must not be accused of a generator write."""
+    data_dir = ROOT / "data"
+    created = not data_dir.exists()
+    try:
+        data_dir.mkdir(exist_ok=True)
+        _assert_generator_writes_only_into_the_given_dirs(tmp_path)
+        assert data_dir.is_dir(), "the isolation check removed a pre-existing data/"
+    finally:
+        if created:
+            with contextlib.suppress(OSError):
+                data_dir.rmdir()
+
+
+def test_generator_isolation_rejects_a_generator_that_creates_repo_data(tmp_path):
+    """Negative control: the ``_live_tree()`` guard still catches the write."""
+    marker = ROOT / "data" / ".isolation-negative-control"
+    data_dir_existed = (ROOT / "data").exists()
+    script = tmp_path / "writes-repo-data.py"
+    script.write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        f"marker = Path({str(marker)!r})\n"
+        "marker.parent.mkdir(parents=True, exist_ok=True)\n"
+        "marker.write_text('x', encoding='utf-8')\n"
+        f"os.execv(sys.executable, [sys.executable, {str(SCRIPT)!r}, *sys.argv[1:]])\n",
+        encoding="utf-8",
     )
+    try:
+        with pytest.raises(AssertionError, match="wrote into the deployment tree"):
+            _assert_generator_writes_only_into_the_given_dirs(tmp_path, script=script)
+    finally:
+        marker.unlink(missing_ok=True)
+        if not data_dir_existed:
+            with contextlib.suppress(OSError):
+                (ROOT / "data").rmdir()
 
 
 def test_generator_fails_fast_without_an_app_template(tmp_path):

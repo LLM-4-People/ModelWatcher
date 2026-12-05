@@ -116,6 +116,8 @@ def _write_history_window_harness(tmp_path: Path) -> None:
         history = history.replace(f"'./{target}.js'", f"'./stubs/{target}.mjs'")
     history = history.replace("'./api.js'", "'./api.mjs'")
     history = history.replace("'./modal-ranges.js'", "'./modal-ranges.mjs'")
+    history = history.replace("'./history-rows.js'", "'./history-rows.mjs'")
+    (tmp_path / "history-rows.mjs").write_text(_read("history-rows.js"), encoding="utf-8")
     (tmp_path / "modal-history.mjs").write_text(history, encoding="utf-8")
 
 

@@ -440,9 +440,15 @@ def test_four_concurrent_card_old_since_reads_do_not_oversubscribe(
     assert later.status_code == 200, later.text
 
 
-def test_ram_covered_charts_take_no_slot_while_wide_reads_run(
+def test_ram_covered_charts_bypass_the_wide_slot(
         served, client, monkeypatch):
-    """A covered modal/card is a raw read and is not refused (A2-2)."""
+    """A covered modal/card is a raw read and never enters the gate (A2-2).
+
+    Every single-model read shares one physical worker, so a not-wide chart
+    cannot *complete* beside a parked wide read. Admission is still observable:
+    while the wide read holds its slot the SQL-only health view is refused, and
+    after release the covered shapes run with the gate spy untouched.
+    """
     monkeypatch.setattr(st, "WINDOW_READ_WAIT_SECONDS", 0.3)
     probe = _install_probe(monkeypatch, park_first=1)
     params = {"model": MODEL, "type": "modal", "since": OLD_SINCE}
@@ -450,35 +456,6 @@ def test_ram_covered_charts_take_no_slot_while_wide_reads_run(
     holders = [_start(client, params, results, "h1")]
     try:
         assert probe.entered.wait(10), "the wide slot was not held"
-        decodes_at_entry = len(probe.decodes)
-
-        # A modal default resolves to first_ts_epoch. When that instant is the
-        # oldest recent record the plan is covered even with no `since`, so it
-        # is the same RAM read and must not queue behind the wide read.
-        recent = [dict(row) for row in st.model_cache[MODEL]["recent_history"][:2]]
-        st.model_cache["Plan::recent"] = make_cache_entry(
-            first_ts_epoch=recent[0]["ts_epoch"], recent_history=recent)
-        default_modal = client.get("/api/metrics", params={
-            "model": "Plan::recent", "type": "modal"})
-        assert default_modal.status_code == 200, default_modal.text
-        assert len(probe.raw) == 1
-        assert len(probe.chart) == 1, (
-            "a covered modal default was gated as a wide read")
-
-        covered_modal = client.get("/api/metrics", params={
-            "model": MODEL, "type": "modal", "since": COVERED_SINCE})
-        assert covered_modal.status_code == 200, covered_modal.text
-        assert len(probe.chart) == 1, (
-            "the covered modal was queued behind the wide read")
-        assert len(probe.raw) == 2
-        assert len(probe.decodes) == decodes_at_entry, (
-            "the covered modal decoded a cold chunk")
-
-        covered_card = client.get("/api/metrics", params={
-            "model": MODEL, "type": "card"})
-        assert covered_card.status_code == 200, covered_card.text
-        assert len(probe.raw) == 3
-        assert len(probe.chart) == 1
 
         # The health view is SQL-only today, so it stays wide and is refused.
         health = client.get("/api/metrics", params={
@@ -487,8 +464,47 @@ def test_ram_covered_charts_take_no_slot_while_wide_reads_run(
         _assert_busy(health)
     finally:
         probe.release.set()
-        for name, thread in zip(("h1",), holders, strict=True):
-            _joined(thread, results, name)
+        _joined(holders[0], results, "h1")
+
+    real_window = routes._run_window_read
+    window_calls = []
+
+    async def spy(*args, **kwargs):
+        window_calls.append(1)
+        return await real_window(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "_run_window_read", spy)
+    decodes_at_entry = len(probe.decodes)
+
+    # A modal default resolves to first_ts_epoch. When that instant is the
+    # oldest recent record the plan is covered even with no `since`, so it is
+    # the same RAM read and must not enter the wide-read gate.
+    recent = [dict(row) for row in st.model_cache[MODEL]["recent_history"][:2]]
+    st.model_cache["Plan::recent"] = make_cache_entry(
+        first_ts_epoch=recent[0]["ts_epoch"], recent_history=recent)
+    default_modal = client.get("/api/metrics", params={
+        "model": "Plan::recent", "type": "modal"})
+    assert default_modal.status_code == 200, default_modal.text
+    assert len(probe.raw) == 1
+    assert len(probe.chart) == 1, (
+        "a covered modal default was gated as a wide read")
+
+    covered_modal = client.get("/api/metrics", params={
+        "model": MODEL, "type": "modal", "since": COVERED_SINCE})
+    assert covered_modal.status_code == 200, covered_modal.text
+    assert len(probe.chart) == 1, (
+        "the covered modal was gated as a wide read")
+    assert len(probe.raw) == 2
+    assert len(probe.decodes) == decodes_at_entry, (
+        "the covered modal decoded a cold chunk")
+
+    covered_card = client.get("/api/metrics", params={
+        "model": MODEL, "type": "card"})
+    assert covered_card.status_code == 200, covered_card.text
+    assert len(probe.raw) == 3
+    assert len(probe.chart) == 1
+    assert not window_calls, (
+        "a RAM-covered chart entered the wide-read gate")
 
 
 def test_a_route_until_bound_is_inclusive_and_reaches_the_read(

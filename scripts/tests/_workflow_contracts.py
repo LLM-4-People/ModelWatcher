@@ -286,6 +286,59 @@ def remote_reusable_job_errors(document: dict, allowlist: frozenset[str]) -> lis
     return errors
 
 
+# --- job budgets ------------------------------------------------------------
+
+# One reviewed budget per workflow job. GitHub's default is 360 minutes, so a
+# positive `timeout-minutes` is not a policy: a wedged install, lock
+# regeneration, Docker build, CodeQL analysis, or publish build would park the
+# deploy/release gate for six hours. This table is the single owner of the
+# reviewed decision; every job in every workflow must appear here, so a new job
+# fails the contract until a budget is chosen deliberately.
+REQUIRED_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
+    "ci.yml": {"python": 25, "lock": 10, "frontend": 15, "docker": 45},
+    "docker-publish.yml": {"build-and-push": 45, "release": 10},
+    "codeql.yml": {"analyze": 20},
+}
+
+
+def job_timeout_errors(document: dict, workflow: str) -> list[str]:
+    """Every job must carry the exact budget reviewed for that workflow."""
+    jobs = document.get("jobs") or {}
+    budgets = REQUIRED_JOB_TIMEOUTS.get(workflow)
+    if budgets is None:
+        return [f"{workflow}: no reviewed job-timeout table"]
+    errors: list[str] = []
+    for name, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        if name not in budgets:
+            errors.append(f"{workflow}:{name}: no reviewed timeout budget")
+            continue
+        actual = job.get("timeout-minutes")
+        if actual != budgets[name]:
+            errors.append(
+                f"{workflow}:{name}: timeout-minutes is {actual!r}, "
+                f"reviewed budget is {budgets[name]}"
+            )
+    for name in budgets:
+        if name not in jobs:
+            errors.append(f"{workflow}:{name}: reviewed job is missing")
+    return errors
+
+
+def reviewed_job_timeout_errors(root: Path | None = None) -> list[str]:
+    """The whole workflow tree against the reviewed-budget table."""
+    errors: list[str] = []
+    seen: set[str] = set()
+    for path in workflow_paths(root):
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        errors.extend(job_timeout_errors(document, path.name))
+        seen.add(path.name)
+    for name in sorted(REQUIRED_JOB_TIMEOUTS.keys() - seen):
+        errors.append(f"{name}: reviewed-budget table names a missing workflow")
+    return errors
+
+
 def unbounded_jobs(
     path: Path, allowlist: frozenset[str], seen: frozenset[Path] = frozenset()
 ) -> list[str]:

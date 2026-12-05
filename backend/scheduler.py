@@ -6,8 +6,8 @@ Concurrency is bounded by a global semaphore and per-provider semaphores.
 Also owns retry logic, critical-tier degradation detection, auto-archiving of
 long-offline models, and the BroadcastBatcher that coalesces WS result messages.
 Durable progress gates the cycle: a dispatch that records nothing backs off,
-a retry is broadcast only after its epoch advances, and a test refuses a key
-whose archive sequence has already reserved it.
+a retry is broadcast only when its write returned a pre-write status, and a
+test refuses a key whose archive sequence has already reserved it.
 """
 
 import asyncio
@@ -595,12 +595,11 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
     if db.is_archiving(model_key):
         # The archive sequence owns this key; a result here would land after its prune.
         return {"error": "Model is being archived"}
-    interval, epoch_key = st.test_type_schedule(test_type)
+    interval, _ = st.test_type_schedule(test_type)
     if test_type == TEST_HEALTH:
         # A resurrection recheck resumes/backs off at the recheck cadence, not
         # at the live health interval it never participated in.
         interval = _model_interval_for(model_key, test_type) or interval
-    start_epoch = st.model_cache.get(model_key, {}).get(epoch_key)
     recorded = False
     # Defensive add (scheduler pre-adds, but this handles direct calls)
     if test_type == TEST_HEALTH:
@@ -676,12 +675,14 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
                     _log_retry(model_key, attempt + 1, total_attempts, result)
                     retry_record = _build_retry_record(result, attempt + 1, total_attempts)
                     # A retry row does not count toward uptime, so uptime_pct is
-                    # None even when the row was persisted. The type's epoch
-                    # advances only inside a committed write and rolls back with
-                    # the cache, so it is the durable-write signal here.
-                    epoch_before_retry = st.model_cache.get(model_key, {}).get(epoch_key)
+                    # None even when the row was persisted. The durable-write
+                    # signal is the returned previous status: a refused write
+                    # returns all-None, while a committed retry always carries
+                    # the pre-write status. The per-type epoch cannot serve as
+                    # the signal because a re-created entry may adopt a durable
+                    # slot (possibly absent) before the retry stages.
                     uptime_pct, changed, prev_status, degraded_since = await db.record_retry_async(model_key, retry_record, st.model_cache)
-                    if st.model_cache.get(model_key, {}).get(epoch_key) != epoch_before_retry:
+                    if prev_status is not None:
                         recorded = True
                         await _broadcast_result(model_key, retry_record, uptime_pct, changed, prev_status, degraded_since)
                     await asyncio.sleep(st.c.retry_delay)
@@ -781,11 +782,7 @@ async def run_test(model_key: str, test_type: str = TEST_BENCHMARK):
         st.running_tests.discard(model_key)
         st.running_health.discard(model_key)
         await _clear_testing_state(model_key, test_type, invalidate=False, broadcast=False)
-        current_epoch = st.model_cache.get(model_key, {}).get(epoch_key)
-        _note_dispatch_outcome(
-            model_key, test_type,
-            recorded=recorded or current_epoch != start_epoch,
-        )
+        _note_dispatch_outcome(model_key, test_type, recorded=recorded)
         if st._wake_event:
             st._wake_event.set()
 
