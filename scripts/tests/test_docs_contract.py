@@ -41,6 +41,10 @@ SUITE_RE = re.compile(r"`(test_[A-Za-z0-9_]+\.py)`")
 # A documented suite is a *table row*: the row is the operational index, while
 # prose that happens to name the same file cannot stand in for it.
 SUITE_ROW_RE = re.compile(r"^\| `(test_[A-Za-z0-9_]+\.py)` \|", re.M)
+SUITE_TABLE_HEADER = "| Test file | What it covers |"
+# The pytest command and requirements-dev.txt own the counts and tool list; a
+# suite row that copies either is a second owner that drifts silently.
+HAND_MAINTAINED_COUNT_RE = re.compile(r"\b\d+\s+(?:cases|tests)\b")
 VALID_RESTART = re.compile(r"^(no|always|unless-stopped|on-failure(:\d+)?)$")
 
 
@@ -71,6 +75,24 @@ def _named_suites(text: str | None = None) -> set[str]:
 def _documented_suites(text: str | None = None) -> set[str]:
     """Suites that own a table row; a prose mention is not documentation."""
     return set(SUITE_ROW_RE.findall(_text(DEVELOPMENT) if text is None else text))
+
+
+def _development_suite_table_rows() -> list[tuple[str, str]]:
+    """The suite table only, as ``(file name, row text)`` pairs."""
+    lines = _text(DEVELOPMENT).splitlines()
+    try:
+        start = lines.index(SUITE_TABLE_HEADER) + 1
+    except ValueError:
+        raise AssertionError(
+            "docs/DEVELOPMENT.md has no suite-table header") from None
+    rows: list[tuple[str, str]] = []
+    for line in lines[start:]:
+        if not line.startswith("|"):
+            break
+        match = SUITE_ROW_RE.match(line)
+        if match:
+            rows.append((match.group(1), line))
+    return rows
 
 
 # --- DEVELOPMENT.md figures -------------------------------------------------
@@ -123,6 +145,36 @@ def test_no_documented_suite_is_missing_from_the_tree():
     """A stale row sends the reader to a file that no longer exists."""
     ghosts = sorted(name for name in _named_suites() if not (TESTS / name).is_file())
     assert not ghosts, f"docs/DEVELOPMENT.md names deleted suites: {ghosts}"
+
+
+def test_development_suite_counts_and_dev_tools_have_one_owner():
+    """The command owns test counts and requirements-dev.txt owns the tool list."""
+    rows = _development_suite_table_rows()
+    assert rows, "the suite-table parser found no rows; the gate is blind"
+    counts = [
+        f"{name}: {hit}"
+        for name, row in rows
+        for hit in HAND_MAINTAINED_COUNT_RE.findall(row)
+    ]
+
+    tool_line = next(
+        (line for line in _text(DEVELOPMENT).splitlines()
+         if "`requirements-dev.txt` is **tools only**" in line),
+        None,
+    )
+    assert tool_line, "DEVELOPMENT.md no longer states the requirements-dev contract"
+    pins = re.findall(
+        r"^([A-Za-z0-9_.-]+)==", _text(ROOT / "requirements-dev.txt"), re.M)
+    assert pins, "requirements-dev.txt has no exact pins"
+    missing = [name for name in pins if f"`{name}`" not in tool_line]
+
+    problems = []
+    if counts:
+        problems.append(f"suite rows carry hand-maintained counts {counts}")
+    if missing:
+        problems.append(
+            f"requirements-dev pins missing from the tools-only sentence {missing}")
+    assert not problems, "; ".join(problems)
 
 
 def test_development_names_the_tracked_architecture_reference():

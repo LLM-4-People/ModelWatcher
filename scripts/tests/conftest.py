@@ -71,7 +71,15 @@ RELEASE_REQUIRED_RENDERED_MODULES = frozenset({
     "test_frontend_round29_s5_rendered",
     "test_frontend_round30_s4_rendered",
     "test_frontend_round31_s4_rendered",
+    "test_frontend_round31_s5_rendered",
 })
+
+# Rendered modules that are deliberately developer-only and exempt from the
+# release requirement above. The set is empty: a rendered suite blocks the
+# release unless a reviewed change moves its stem here and records why. The
+# registry test compares this exemption set with the files on disk, so a stale
+# entry or an unregistered new suite fails the suite rather than skipping green.
+RELEASE_EXEMPT_RENDERED_MODULES: frozenset[str] = frozenset()
 _RENDERED_SKIP_HINT = (
     "rendered contract was skipped in release mode; install the dev "
     "requirements and run `python -m playwright install --with-deps chromium`"

@@ -606,7 +606,12 @@ def test_verify_tool_reports_a_database_without_the_cold_tier(fresh_db, monkeypa
 def test_delete_removed_entries_evicts_decoded_chunks(fully_cold, monkeypatch):
     monkeypatch.setattr(st.c, "purge_removed_models", True)
     coldstore.cache().clear()
+    # The paged bridge streams and deliberately does not fill the small-read
+    # cache, so warm it through the point reader that owns that cache.
     assert db.get_model_history(KEY, 100)
+    assert coldstore.cache().usage() == (0, 0), (
+        "a streamed history page filled the decoded-chunk cache")
+    assert db.load_all_last_benchmark_results(model_keys={KEY})[KEY]
     assert coldstore.cache().usage()[0] > 0
     db.delete_removed_entries(set(), {"Cold"})
     assert coldstore.cache().usage() == (0, 0)

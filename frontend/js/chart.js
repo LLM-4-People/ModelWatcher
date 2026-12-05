@@ -1,8 +1,8 @@
 // Chart.js lifecycle: lazy loading, lazy init via IntersectionObserver, cleanup
 // of offscreen charts, and card view switching. Chart instances store _buckets,
 // _view, _full, _modelId as the source of truth for updates.
-import { state, _chartReady, setChartReady, LS } from './state.js';
-import { slug, logError, logDebug, logTag } from './utils.js';
+import { state, _chartReady, setChartReady, LS, storageGet, storageSet } from './state.js';
+import { slug, logError, logDebug, logTag, focusIfRendered } from './utils.js';
 import { emptyChartText } from './format.js';
 import {
   evenTimeTicksPlugin, dayBoundaryPlugin, thresholdPlugin,
@@ -68,12 +68,12 @@ export const CARD_VIEWS = [
 ];
 
 export function getCardView() {
-  const saved = localStorage.getItem(LS.CARD_VIEW);
+  const saved = storageGet(LS.CARD_VIEW);
   return CARD_VIEWS.some(v => v.key === saved) ? saved : 'speed';
 }
 
 function setCardView(view) {
-  localStorage.setItem(LS.CARD_VIEW, view);
+  storageSet(LS.CARD_VIEW, view);
 }
 
 // Single owner for "the vendored Chart.js bundle did not load". Callers must
@@ -82,10 +82,40 @@ export function chartLoadErrorHTML() {
   return '<span class="text-status-error">Chart library failed to load. Reload the page to retry.</span>';
 }
 
-export function reportChartLoadFailure(canvasId, err) {
+// The chart placeholder can contain an interactive Retry. Replacing its
+// innerHTML or hiding it removes the focused control and drops focus to
+// <body> inside the open dialog, so every writer releases focus first. The
+// fallback is supplied by the surface owner (modal range pill vs. card control)
+// because the two surfaces have different stable controls; this helper never
+// guesses with a generic focus key.
+function _releasePlaceholderFocus(ph, fallback = null) {
+  const active = document.activeElement;
+  if (!ph || !active || active === ph || typeof ph.contains !== 'function' || !ph.contains(active)) return;
+  focusIfRendered(typeof fallback === 'function' ? fallback() : fallback);
+}
+
+// The default fallback when a caller does not name one: the chart's own
+// surface supplies the control. The modal's active range pill is the nearest
+// stable control; a card's own view pill is the card's equivalent.
+function _chartPlaceholderFallback(canvasId) {
+  const canvas = document.getElementById(canvasId);
+  const modalBody = canvas && typeof canvas.closest === 'function'
+    ? canvas.closest('#modal-body') : null;
+  if (modalBody) {
+    return modalBody.querySelector('[data-range].active')
+      || modalBody.querySelector('[data-view].active')
+      || document.getElementById('modal-close');
+  }
+  const pills = document.getElementById('chart-view-pills');
+  return pills ? (pills.querySelector('[data-card-view].active')
+    || pills.querySelector('[data-card-view]')) : null;
+}
+
+export function reportChartLoadFailure(canvasId, err, focusFallback = null) {
   logError(logTag('Chart', '\u2190', 'Error', 'VendorLoad', canvasId), err);
   const ph = document.getElementById(_phId(canvasId));
   if (!ph) return;
+  _releasePlaceholderFocus(ph, focusFallback || (() => _chartPlaceholderFallback(canvasId)));
   ph.classList.remove('hidden');
   ph.innerHTML = chartLoadErrorHTML();
   if (ph.dataset) ph.dataset.state = 'failed';
@@ -96,14 +126,15 @@ export function reportChartLoadFailure(canvasId, err) {
 // `html` is trusted module text (the empty-state owner in format.js, plus the
 // caller's retry control when the fetch failed); `interactive` keeps that
 // control clickable instead of the placeholder's default pointer-events-none.
-export function setChartPlaceholder(canvasId, html, { interactive = false, phState = 'auto' } = {}) {
+export function setChartPlaceholder(canvasId, html, { interactive = false, phState = 'auto', focusFallback = null } = {}) {
+  const ph = document.getElementById(_phId(canvasId));
+  _releasePlaceholderFocus(ph, focusFallback || (() => _chartPlaceholderFallback(canvasId)));
   const chart = state.charts[canvasId];
   if (chart) { chart.destroy(); delete state.charts[canvasId]; }
   const canvas = document.getElementById(canvasId);
   _releaseOrphanedChart(canvas);
   const ctx = canvas && canvas.getContext('2d');
   if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const ph = document.getElementById(_phId(canvasId));
   if (!ph) return null;
   ph.innerHTML = html;
   if (ph.dataset) ph.dataset.state = phState;
@@ -116,12 +147,12 @@ export function setChartPlaceholder(canvasId, html, { interactive = false, phSta
 // so the instance painted before the archive must go, along with any queued
 // build that a later scroll would otherwise resurrect. Modal charts are never
 // touched: the archive projection only reaches a card.
-export function releaseCardChart(modelId, html, phState = 'auto') {
+export function releaseCardChart(modelId, html, phState = 'auto', focusFallback = null) {
   if (!modelId) return;
   const canvasId = `chart-${slug(modelId)}`;
   _pendingCharts.delete(canvasId);
   _staleInitRequeues.delete(canvasId);
-  setChartPlaceholder(canvasId, html, { phState });
+  setChartPlaceholder(canvasId, html, { phState, focusFallback });
 }
 
 // Chart.js ships Helvetica/#666 defaults. The page is Inter with token colors,
@@ -275,7 +306,7 @@ function _releaseOrphanedChart(canvas) {
   if (orphan) orphan.destroy();
 }
 
-export function initChart(canvasId, buckets, full, view = 'speed', modelId = '', size = null) {
+export function initChart(canvasId, buckets, full, view = 'speed', modelId = '', size = null, focusFallback = null) {
   logDebug(logTag('Chart', '\u2192', 'Init', modelId || canvasId, full ? 'Full' : 'Card'));
   const canvas = document.getElementById(canvasId);
   if (!canvas) return;
@@ -363,7 +394,10 @@ export function initChart(canvasId, buckets, full, view = 'speed', modelId = '',
   _nameCanvas(canvas, buckets, full, view);
   chart.update('none');
   state.charts[canvasId] = chart;
-  if (phEl && phEl !== canvas) phEl.classList.add('hidden');
+  if (phEl && phEl !== canvas) {
+    _releasePlaceholderFocus(phEl, focusFallback || (() => _chartPlaceholderFallback(canvasId)));
+    phEl.classList.add('hidden');
+  }
 }
 
 export function updateChartView(canvasId, buckets, full, view, modelId = '') {

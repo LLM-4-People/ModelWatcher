@@ -16,6 +16,13 @@ queues the ASGI ``websocket.disconnect`` at close time and closes the transport
 ``WS_TRANSPORT_CLOSE_TIMEOUT`` later, so the endpoint returns while the socket
 still owns a buffer. The manager transfers each server-closed socket to a
 timer-owned drain and releases it only when that timer fires.
+
+Both drain deadlines are conservative approximations of transport death, not
+signals from it: the ASGI layer exposes no transport-close event. A close that
+has not reached the wire when the normal window expires (a paused peer parks
+``ws.close()`` on the same write drain as the failed send) keeps its admission
+charge until ``WS_STALLED_CLOSE_TIMEOUT``. That longer deadline is a bound, not
+proof that the transport is gone.
 """
 
 import asyncio
@@ -37,6 +44,13 @@ from backend.state import c, log, sanitize_prefs
 # charged for at least this long. ``test_ws_close_drain.py`` fails when the
 # installed protocol's ``close_timeout`` exceeds this pin.
 WS_TRANSPORT_CLOSE_TIMEOUT = 10.0
+# A close still parked on a paused write drain when the normal window expires
+# has not reached the wire: the socket still owns its buffer, so its admission
+# charge is held to this conservative deadline instead of being released under
+# a live socket. Longer than the shipped 30 s ping interval plus its 90 s pong
+# timeout (``UVICORN_WS_PING_INTERVAL`` / ``UVICORN_WS_PING_TIMEOUT``), so the
+# transport's own keepalive normally wins. This is a bound, not transport death.
+WS_STALLED_CLOSE_TIMEOUT = 180.0
 
 
 class AdmissionReject(StrEnum):
@@ -63,6 +77,11 @@ class WSManager:
         # transport dies. Presence here is the ownership marker; ``disconnect``
         # must never release one of these.
         self._drains: dict[WebSocket, asyncio.TimerHandle] = {}
+        # Drain-owned sockets whose ``close_bounded`` coroutine has not
+        # completed. A paused peer parks ``close()`` before the close frame is
+        # queued, so the normal drain must re-arm to the stalled deadline
+        # rather than release a buffer the transport still owns.
+        self._close_pending: set[WebSocket] = set()
         # Live (registered + closing) sockets per source bucket. ``_ips`` and
         # ``_closing`` remain the owners; these are the O(1) admission view.
         self._live_by_ip: dict[str, int] = {}
@@ -139,6 +158,11 @@ class WSManager:
         in ``_drains`` transfers the release to one ``call_later`` per socket;
         a second call (or an endpoint exit) cannot release it early. A socket
         that was never accepted has nothing to drain and is left untouched.
+
+        The socket is also marked close-pending until ``close_bounded``
+        reports the close reached the wire. The normal timer is armed first
+        (so a successful close is released by it), and a close still pending
+        when it fires re-arms to ``WS_STALLED_CLOSE_TIMEOUT`` instead.
         """
         if ws in self._drains:
             return
@@ -148,12 +172,26 @@ class WSManager:
             self._closing[ws] = self._ips.pop(ws, None)
         elif ws not in self._closing:
             return
+        self._close_pending.add(ws)
         self._drains[ws] = asyncio.get_running_loop().call_later(
             WS_TRANSPORT_CLOSE_TIMEOUT, self._release_drain, ws)
 
     def _release_drain(self, ws: WebSocket) -> None:
-        """Release one drain-owned socket after the transport close window."""
+        """Release one drain-owned socket after its transport close window.
+
+        If ``close()`` has not completed, neither the close frame nor the ASGI
+        disconnect is guaranteed to have reached the transport: the socket can
+        still own a full send buffer. Hold the admission charge to the stalled
+        deadline instead. The pending marker is consumed here so the stalled
+        deadline always releases; a later successful close is too late to make
+        the normal window observable again.
+        """
         self._drains.pop(ws, None)
+        if ws in self._close_pending:
+            self._close_pending.discard(ws)
+            self._drains[ws] = asyncio.get_running_loop().call_later(
+                WS_STALLED_CLOSE_TIMEOUT, self._release_drain, ws)
+            return
         if ws in self._closing:
             self._release_live(self._closing.pop(ws))
         self._prefs.pop(ws, None)
@@ -169,6 +207,7 @@ class WSManager:
         for ws in list(self._drains):
             handle = self._drains.pop(ws)
             handle.cancel()
+            self._close_pending.discard(ws)
             if ws in self._closing:
                 self._release_live(self._closing.pop(ws))
 
@@ -290,7 +329,9 @@ class WSManager:
         the endpoint task is parked in ``receive()`` and a close frame queues
         behind the same unread buffer. The drain timer owns the slot from here,
         so a burst of unresponsive peers cannot admit new sockets over the
-        memory budget while those buffers are still resident.
+        memory budget while those buffers are still resident. If the scheduled
+        close is still parked when the normal window expires, the drain re-arms
+        to ``WS_STALLED_CLOSE_TIMEOUT`` rather than releasing the slot.
         """
         if ws not in self.connections:
             return
@@ -369,7 +410,7 @@ class WSManager:
         for ws in failed:
             self._retire(ws, 1011, "send failed")
 
-    async def close_bounded(self, ws: WebSocket, code: int, reason: str):
+    async def close_bounded(self, ws: WebSocket, code: int, reason: str) -> bool:
         """Close one managed socket under the shared per-send budget.
 
         Every app-initiated close goes through this owner: a dropped
@@ -379,14 +420,24 @@ class WSManager:
         so an unbounded close would hold the endpoint task (and its admission
         slot) for the transport's ping timeout instead of
         ``websocket.send_timeout_seconds``.
+
+        Returns whether the close completed. On success the socket's
+        close-pending marker is cleared, so the drain armed by
+        ``_begin_drain`` releases it at the normal transport window. On
+        timeout or failure the marker stays set, so that drain re-arms to the
+        stalled deadline instead of freeing a buffer the socket still owns.
         """
         try:
             await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=c.ws_send_timeout)
         except TimeoutError:
             log.warning("WS close (code %d) did not complete within %gs; leaving the socket to the peer",
                         code, c.ws_send_timeout)
+            return False
         except Exception as e:
             log.warning("WS close (code %d) failed: %s", code, e)
+            return False
+        self._close_pending.discard(ws)
+        return True
 
     async def shutdown_notify(self, reason: str = "restart"):
         """Best-effort broadcast of a server_shutdown message before closing."""
@@ -578,8 +629,8 @@ def _handle_text_frame(ws: WebSocket, data: str, guard: _InboundGuard) -> int | 
 async def websocket_endpoint(ws: WebSocket):
     # The ASGI scope's client can be absent (in-process test transports, some
     # proxies). Keep the log word and the admission bucket separate: the log
-    # needs a printable label, while a missing peer is one shared per-IP bucket
-    # rather than a crash.
+    # needs a printable label, while a missing peer is the one shared ``raw:``
+    # bucket rather than a crash.
     _client = getattr(ws, "client", None)
     _client_ip = getattr(_client, "host", None)
     _client_host = _client_ip or "unknown"

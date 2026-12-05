@@ -201,8 +201,11 @@ def test_a_one_row_page_reads_one_chunk_payload(fresh_db, monkeypatch):
         "get_model_history(limit=1) fetched "
         f"{len(fetched)} chunk payload(s): {fetched}")
 
-    # The second read is served from the warm decoded-chunk cache, so it must
-    # not hydrate (or decode) the payload again.
+    # A warm decoded-chunk cache is reused without a payload read. The paged
+    # bridge streams cold chunks and does not fill the cache, so warm it through
+    # the point loader that owns the small-read cache.
+    coldstore.clear_cache()
+    assert db.load_all_last_benchmark_results(model_keys={key})[key]
     fetched.clear()
     rows = db.get_model_history(key, 1, test_type="benchmark")
     assert len(rows) == 1

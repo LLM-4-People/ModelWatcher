@@ -316,6 +316,24 @@ def test_push_per_source_cap_is_documented_from_its_owners():
         assert push_routes.ERR_SOURCE_SUB_LIMIT in agents
         assert "ERR_SOURCE_SUB_LIMIT" in agents
 
+    # S7-6: only an absent/empty address shares the raw bucket; each
+    # unparseable spelling keeps its own. Only the two named modules import
+    # ipbucket directly; HTTP/push reach it through the client_bucket bridge.
+    architecture = _flat(ROOT / "docs" / "ARCHITECTURE.md")
+    for name, text in (("CONFIGURATION.md", configuration),
+                       ("ARCHITECTURE.md", architecture)):
+        assert "absent or empty" in text, name
+        assert "shared `raw:` bucket" in text, name
+        assert "each unparseable spelling" in text, name
+        assert "`raw:<text>` bucket" in text, name
+        assert "one shared `raw:` bucket" not in text, name
+        assert "missing/unparseable" not in text, name
+    direct = "`http_utils.py` and `websocket.py` are the only direct importers"
+    assert direct in architecture
+    assert "`http_utils.client_bucket()` is the HTTP and push bridge" in architecture
+    assert "`websocket.py` is the WebSocket caller" in architecture
+    assert "all import this stdlib-only leaf" not in architecture
+
 
 def _admission_models(count: int) -> dict:
     return {

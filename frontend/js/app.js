@@ -2,8 +2,8 @@
 // instantly on revisit (Phase 1), then fresh data overwrites (Phase 2).
 // initNotifSystem MUST run before connectWS so prefs load before the WS
 // onopen sync - otherwise the server filters out all notifications.
-import { state, setMetrics, applyConfig, LS } from './state.js';
-import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral, initChromeMetrics } from './utils.js';
+import { state, setMetrics, applyConfig, LS, storageGet, storageSet } from './state.js';
+import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral, initChromeMetrics, addCamelCaseBreaks } from './utils.js';
 import { api, deployVersionAction, probeBackend, probeLiveness, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
 import { initTooltips } from './tooltips.js';
 import { _resizeCharts, invalidateBucketCache, _fetchMetaClear } from './chart.js';
@@ -152,8 +152,8 @@ if ('serviceWorker' in navigator) {
   });
   navigator.serviceWorker.addEventListener('message', (e) => {
     if (e.data?.type === 'sw_needs_prefs' && e.ports?.[0]) {
-      let cid = localStorage.getItem(LS.CLIENT_ID);
-      if (!cid) { cid = 'c_' + Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, '0')).join(''); localStorage.setItem(LS.CLIENT_ID, cid); }
+      let cid = storageGet(LS.CLIENT_ID);
+      if (!cid) { cid = 'c_' + Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, '0')).join(''); storageSet(LS.CLIENT_ID, cid); }
       const prefs = buildNotifPrefs();
       e.ports[0].postMessage({ client_id: cid, prefs });
     }
@@ -183,6 +183,10 @@ function _retryRegistryLoad() {
 
 async function init() {
   logInfo(logTag('App', '→', 'Init', 'Loading'));
+  // A one-word app name has no natural break opportunity for the compact
+  // header's two-line fallback; the zero-width boundaries keep the full visible
+  // identity instead of clipping it at root32 with horizontal insets.
+  addCamelCaseBreaks(document.querySelector?.('.header-home-link h1'));
   setScheduleUI(scheduleUI);
   initTooltips();
   initTheme();

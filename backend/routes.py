@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
 import backend.state as st
-from backend import http_cache
+from backend import cold_db, http_cache
 from backend.db import (
     CURSOR_BEFORE_ID_ERROR,
     CURSOR_TIME_SORT_ERROR,
@@ -28,7 +28,9 @@ from backend.http_utils import (
     error_response,
     etag_response,
     is_canonical_asset_path,
+    mark_static_version,
     orjson_response,
+    push_auth_proof,
     short_hash,
 )
 from backend.models import get_providers_grouped, parse_provider_filter
@@ -48,17 +50,21 @@ from backend.stats import (
 
 _client_error_times: dict[str, list[float]] = {}
 # /api/notifications resolves a client_id exactly like /api/push/validate:
-# both spend the one per-IP lookup budget owned by http_utils.
+# both spend the one per-client-source lookup budget owned by http_utils.
 _metrics_rebuild_lock = asyncio.Lock()
 _model_info_rebuild_lock = asyncio.Lock()
 # The process-wide admission gate for page-less whole-window reads. One chart
 # or non-timeline history page can hold the full state.MAX_WINDOW_ROWS budget
-# (~71 MB measured), so the row ceiling alone does not bound memory. Admission
-# follows the read shape, not the request label: a chart is wide when
-# stats.plan_chart_read resolves a window recent_history does not cover (or the
-# SQL-only health view), so a card chart with an old `since` is admitted exactly
-# like a modal, while a RAM-covered chart of either detail takes no slot.
-# Timeline history pages carry a direction-aware page budget and take no slot.
+# (~98 MiB measured at the worst legal text shape), so the row ceiling alone
+# does not bound memory. Admission follows the read shape, not the request
+# label: a chart is wide when stats.plan_chart_read resolves a window
+# recent_history does not cover (or the SQL-only health view), so a card chart
+# with an old `since` is admitted exactly like a modal, while a RAM-covered
+# chart of either detail takes no slot.
+# Timeline history pages carry a direction-aware page budget and take no async
+# slot; a page whose selected chunk exceeds state.MAX_PAGE_DECODE_BYTES takes
+# the shared heavy-chunk-operation owner inside its worker instead (see
+# cold_db._fill_cold_rows).
 # A fixed process constant, not a config key (state.WINDOW_READ_* owns the
 # values and the busy wording).
 _window_reads = asyncio.Semaphore(st.WINDOW_READ_CONCURRENCY)
@@ -414,6 +420,11 @@ def serve_js(request: Request, path_suffix: str) -> Response:
         body = _rewrite_js_imports(f.read_bytes(), path_suffix, jmt)
         _js_rewrite_cache[path_suffix] = (mt, jmt, body)
 
+    # A dedicated static route is as much a version owner as the mount: record
+    # whether the request's ?v= names this rewrite's version, so the shared
+    # header policy grants immutable only to the canonical generated URL.
+    mark_static_version(request.scope, path_suffix,
+                        lambda suffix: _file_version(suffix, jmt))
     return etag_response(request, body=body, media_type="application/javascript")
 
 
@@ -562,6 +573,18 @@ def _model_result_response(result):
     return JSONResponse(status_code=status, content=body)
 
 
+def _build_under_heavy_operation(builder, *args):
+    """Run one admitted whole-window builder under the shared heavy owner.
+
+    The event-loop semaphore serializes *requests*; this lock serializes the
+    worker-thread transients themselves (a chart, a heavy timeline page, a cold
+    fold) so a page or fold cannot stack its own chunk decode beside an admitted
+    chart. It is acquired inside the worker, never on the event loop.
+    """
+    with cold_db.heavy_chunk_operation():
+        return builder(*args)
+
+
 async def _run_window_read(builder, *args):
     """Run one page-less whole-window builder under the shared admission gate.
 
@@ -572,14 +595,16 @@ async def _run_window_read(builder, *args):
     ``asyncio.Semaphore.acquire`` compensates its own grant/cancel race, so a
     cancelled waiter takes no permit, and the ``finally`` releases the slot on
     every other exit (including a builder exception or a cancellation while the
-    build is in flight).
+    build is in flight). The worker also takes the shared heavy-chunk-operation
+    owner, which is what serializes it with a heavy history page and the fold.
     """
     try:
         await asyncio.wait_for(_window_reads.acquire(), st.WINDOW_READ_WAIT_SECONDS)
     except TimeoutError:
         return error_response(st.WINDOW_READ_BUSY_ERROR, 503)
     try:
-        result = await asyncio.to_thread(builder, *args)
+        result = await asyncio.to_thread(
+            _build_under_heavy_operation, builder, *args)
         return _model_result_response(result)
     finally:
         _window_reads.release()
@@ -822,9 +847,9 @@ async def get_metrics(request: Request, model: str | None, type_: str | None,
             builder = build_history_response
             builder_args = (model, before, limit, test_type, since, until, sort,
                             before_id)
-            # A non-timeline sort has no cursor and therefore no direction-aware
-            # page budget: it reads (and may hold) the whole window. Timeline
-            # pages keep that budget and take no slot.
+            # A non-timeline sort has no cursor and no direction-aware page
+            # budget: it may hold the whole window. Timeline pages keep that
+            # budget; a byte-cap chunk takes the heavy owner inside the builder.
             wide = history_sort_is_wide(sort)
         else:
             builder = build_chart_response
@@ -1131,12 +1156,14 @@ def built_css(request: Request):
     if not path.is_file():
         return error_response("Built CSS not found", 404)
     _warn_if_css_stale(path)
+    mark_static_version(request.scope, "tailwind.min.css", _file_version)
     return etag_response(request, body=path.read_bytes(), media_type="text/css")
 
 
 async def handle_client_error(request: Request, body: ClientErrorBody):
-    """POST /api/client-error - Receive client-side error reports (rate-limited per IP).
+    """POST /api/client-error - Receive client-side error reports.
 
+    Rate-limited per client source (one IPv4 address or one IPv6 /64).
     Logged at WARNING, not ERROR, because this text is entirely client-supplied:
     the template-keyed flood guard deliberately never suppresses ERROR, so an
     ERROR sink would let one source (or an IPv6 allocation larger than the /64
@@ -1169,20 +1196,26 @@ async def handle_client_error(request: Request, body: ClientErrorBody):
     return orjson_response({"ok": True})
 
 
-def get_notifications(request: Request, since: str | None = None, client_id: str | None = None):
-    """GET /api/notifications - history + config, rate-limited per IP.
+def get_notifications(request: Request, since: str | None = None,
+                      client_id: str | None = None,
+                      x_push_auth: str | None = None):
+    """GET /api/notifications - history + config, rate-limited per client source.
 
+    The source is one IPv4 address or one IPv6 /64 (``ipbucket.ip_bucket``).
     Resolving ``client_id`` spends the shared lookup budget (same ceiling as
     ``/api/push/validate``). ``X-Push-Auth`` is the subscription auth proof:
     only its matching row supplies prefs and scope, so a guessed client_id
-    cannot mute history. ``build_notifications_payload`` owns the domain answer.
+    cannot mute history. The route wrapper threads the declared header
+    parameter here; ``push_auth_proof`` keeps direct callers working.
+    ``build_notifications_payload`` owns the domain answer.
     """
     rl = check_client_id_lookup(request, st.c.notif_rate_limit_validate)
     if rl:
         return rl
     from backend.notifications import build_notifications_payload
     try:
-        payload = build_notifications_payload(since, client_id, request.headers.get("x-push-auth"))
+        payload = build_notifications_payload(
+            since, client_id, push_auth_proof(request, x_push_auth))
     except ValueError as e:
         return _query_error(str(e))
     return orjson_response(payload)

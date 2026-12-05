@@ -805,7 +805,8 @@ def test_every_fetch_helper_logs_a_non_2xx_status_once(tmp_path):
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     (stubs / "state.mjs").write_text(
-        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
         encoding="utf-8",
     )
     (stubs / "utils.mjs").write_text(
@@ -920,7 +921,8 @@ def test_status_classifier_separates_refusals_from_outages(tmp_path):
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     (stubs / "state.mjs").write_text(
-        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
         encoding="utf-8",
     )
     (stubs / "utils.mjs").write_text(
@@ -1095,7 +1097,8 @@ def test_the_registry_revalidates_its_cached_entity(tmp_path):
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     (stubs / "state.mjs").write_text(
-        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
         encoding="utf-8",
     )
     (stubs / "utils.mjs").write_text(
@@ -1225,7 +1228,8 @@ def test_an_unread_or_failed_body_never_files_the_validator(tmp_path):
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     (stubs / "state.mjs").write_text(
-        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
         encoding="utf-8",
     )
     (stubs / "utils.mjs").write_text(
@@ -1437,7 +1441,8 @@ def test_provider_metrics_query_encodes_every_name(tmp_path):
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     (stubs / "state.mjs").write_text(
-        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n",
+        "export const state = { _backendDown: false, _apiFailStreak: 0 };\nexport const _etags = {};\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
         encoding="utf-8",
     )
     (stubs / "utils.mjs").write_text(
@@ -1482,7 +1487,7 @@ def test_history_range_presets_are_revalidated_and_max_is_sticky(tmp_path):
     assert "if (savedKey === 'max') return 'max';" not in ranges
     assert "const key = resolveRangeKey(savedHistRange, ranges, isHistEligible);" in ranges
     assert "if (rangeKey !== 'custom') {" in ranges
-    assert "localStorage.setItem(LS.CHART_RANGE, rangeKey);" in ranges
+    assert "storageSet(LS.CHART_RANGE, rangeKey);" in ranges
     assert "export function _histWindowNotice(dataStartEpoch, histSince)" in ranges
     assert "rangeKey: 'max'" in ranges
     assert "function _renderHistWindowNotice()" in ranges

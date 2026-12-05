@@ -181,10 +181,16 @@ class _ScriptedWS:
 
 @pytest.fixture
 def fast_drain(monkeypatch):
-    """Use a short transport close-drain window so assertions stay fast."""
+    """Use short transport and stalled-close windows so assertions stay fast.
+
+    A close that is still parked when the normal window expires is held to the
+    stalled-close deadline, so the fixture must shorten both for a test whose
+    fake ``close()`` never completes.
+    """
     import backend.websocket as ws_mod
 
     monkeypatch.setattr(ws_mod, "WS_TRANSPORT_CLOSE_TIMEOUT", 0.5)
+    monkeypatch.setattr(ws_mod, "WS_STALLED_CLOSE_TIMEOUT", 0.05)
 
 
 def _admitted(mgr: WSManager) -> int:

@@ -205,7 +205,15 @@ def test_canonical_built_css_still_serves(client, built_css):
 
 
 def test_hashed_asset_url_is_still_immutable(client):
-    response = client.get(f"{STATIC_PREFIX}/icon-32.png?v=deadbeef",
+    """The canonical generated URL is immutable; an unvalidated version is not.
+
+    The mount now resolves ``?v=`` against the file's content version, so the
+    test must ask for the URL the generator emits (a fixed bogus value is the
+    S3-5 defect, covered by ``test_round32_s3_findings.py``).
+    """
+    from backend import routes
+
+    response = client.get(routes.static_asset_url("icon-32.png"),
                           headers={"Accept-Encoding": "identity"})
     assert response.status_code == 200
     assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
@@ -218,7 +226,7 @@ def test_the_mount_root_still_redirects(client):
 
 
 def test_no_html_under_the_static_prefix_carries_the_asset_policy(client):
-    """The 30-day policy is for immutable assets, never for a document."""
+    """The immutable policy is for validated assets, never for a document."""
     responses = [(response.status_code, dict(response.headers))
                  for response in (
                      client.get(path, headers={"Accept-Encoding": "identity"})
@@ -227,7 +235,7 @@ def test_no_html_under_the_static_prefix_carries_the_asset_policy(client):
     for status, headers in responses:
         content_type = headers.get("content-type", "")
         cache_control = headers.get("cache-control", "")
-        assert not (content_type.startswith("text/html") and "max-age=2592000" in cache_control), (
+        assert not (content_type.startswith("text/html") and "immutable" in cache_control), (
             status, content_type, cache_control)
 
 

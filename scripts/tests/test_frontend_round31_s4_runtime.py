@@ -258,8 +258,11 @@ def test_the_rebuilt_controls_carry_stable_focus_keys():
 
 def test_the_survivor_is_chosen_from_the_removed_controls_surface():
     history = _read("modal-history.js")
+    utils = _read("utils.js")
     assert "function _renderedFocusTarget(el)" in history
-    assert "getClientRects().length === 0" in history
+    assert "return isRendered(el) ? el : null;" in history
+    assert "export function isRendered(el)" in utils
+    assert "export function focusIfRendered(el)" in utils
     assert "key === 'load:acc' || key.startsWith('row:acc:') || key.startsWith('day:acc:')" in history
     assert "return _lastAccordionRow(root) || _historyTabControl(root);" in history
     assert "return _tableTimeHeader(root) || _historyTabControl(root);" in history

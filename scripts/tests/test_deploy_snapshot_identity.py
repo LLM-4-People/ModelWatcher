@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 from _deploy_harness import (
     calls,
+    ilog,
     marker,
     popen_update,
     run_update,
@@ -327,6 +328,126 @@ def test_sigterm_between_the_marker_and_the_snapshot_never_leaves_a_trusted_docu
     _assert_c_refuses_before_stop(world)
 
 
+def test_sigterm_between_snapshot_renames_keeps_the_last_good_snapshot(world):
+    """A signal after the aside move restores the snapshot, with no .old orphan."""
+    config_dir = _deploy_a_with_snapshot(world)
+    snapshot = _snapshot_dir(world)
+    after = world["tmp"] / "after-old"
+    bindir = world["tmp"] / "mv-window-bin"
+    bindir.mkdir()
+    stub = bindir / "mv"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'exec_real={shlex.quote(shutil.which("mv") or "/bin/mv")}\n'
+        '"$exec_real" "$@"; rc=$?\n'
+        # Park only on the aside-out move: the cleanup's restore move also
+        # contains `.old.` and must finish so the trap can put the snapshot back.
+        'case "$*" in *".old."*)\n'
+        '  if [ ! -e "${FAKE_MV_AFTER_OLD:?}" ]; then\n'
+        '    : > "${FAKE_MV_AFTER_OLD}"\n'
+        '    exec sleep "${FAKE_MV_SLEEP:-10}"\n'
+        '  fi\n'
+        '  ;;\n'
+        'esac\n'
+        'exit "$rc"\n'
+    )
+    stub.chmod(0o755)
+    proc = popen_update(
+        world, new_session=True,
+        **_image(
+            FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+            FAKE_CONTAINER_ID="container-b", FAKE_CONTAINER_IMAGE=DIGEST_A,
+            FAKE_CONTAINER_IMAGE_ID=B_IMAGE_ID, FAKE_IMAGE_ID=A_IMAGE_ID,
+            FAKE_UP_IMAGE_ID=B_IMAGE_ID, FAKE_CONFIG_DIR=str(config_dir),
+            FAKE_MV_AFTER_OLD=str(after), FAKE_MV_SLEEP="30",
+            PATH=f"{bindir}:{world['env']['PATH']}",
+        ),
+    )
+    try:
+        _wait_for_file(after, "the snapshot aside move")
+        _stdout, stderr = _sigterm_update(proc)
+        assert proc.returncode == 143, stderr
+    finally:
+        _reap_update(proc)
+
+    assert (snapshot / "app.yaml").read_text() == OLD_APP
+    assert _snapshot_identity(world)["image_id"] == A_IMAGE_ID
+    leftovers = sorted(
+        path.name for path in snapshot.parent.glob(snapshot.name + ".old.*")
+    )
+    assert leftovers == [], f"SIGTERM left a credential-bearing aside: {leftovers}"
+
+
+def test_a_sigkill_aside_is_recovered_on_the_next_tick(world):
+    """An orphaned aside from SIGKILL is restored before the fast path exits."""
+    config_dir = _deploy_a_with_snapshot(world)
+    snapshot = _snapshot_dir(world)
+    orphan = Path(str(snapshot) + ".old.999999")
+    snapshot.rename(orphan)
+
+    result = run_update(
+        world,
+        **_image(
+            FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+            FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID,
+            FAKE_UP_IMAGE_ID=A_IMAGE_ID, FAKE_CONFIG_DIR=str(config_dir),
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "recovered the last-good config snapshot" in result.stdout
+    assert (snapshot / "app.yaml").read_text() == OLD_APP
+    assert _snapshot_identity(world)["image_id"] == A_IMAGE_ID
+    assert list(snapshot.parent.glob(snapshot.name + ".old.*")) == []
+
+
+def test_an_invalid_or_symlinked_aside_is_never_installed_as_last_good(world):
+    """Only a real directory with both documents is recovered; the rest is removed."""
+    config_dir = _deploy_a_with_snapshot(world)
+    snapshot = _snapshot_dir(world)
+    incomplete = Path(str(snapshot) + ".old.1")
+    snapshot.rename(incomplete)
+    (incomplete / "models.yaml").unlink()
+
+    decoy = world["tmp"] / "decoy-snapshot"
+    decoy.mkdir()
+    (decoy / "app.yaml").write_text(OLD_APP)
+    (decoy / "models.yaml").write_text("providers: []\n")
+    linked = Path(str(snapshot) + ".old.2")
+    linked.symlink_to(decoy, target_is_directory=True)
+
+    result = run_update(
+        world,
+        **_image(
+            FAKE_DIGEST=DIGEST_A, FAKE_IMAGES=DIGEST_A,
+            FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID,
+            FAKE_UP_IMAGE_ID=A_IMAGE_ID, FAKE_CONFIG_DIR=str(config_dir),
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert not snapshot.exists(), "an invalid aside was installed as last-good"
+    assert not incomplete.exists()
+    assert not linked.exists(), "the symlink itself must be removed"
+    assert decoy.exists(), "removing the symlink must not remove its target"
+
+
+def test_a_successful_replacement_leaves_no_aside_copy(world):
+    """The normal two-rename path removes the aside after installing the new one."""
+    config_dir = _deploy_a_with_snapshot(world)
+    snapshot = _snapshot_dir(world)
+    result = run_update(
+        world,
+        **_image(
+            FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+            FAKE_CONTAINER_ID="container-b", FAKE_CONTAINER_IMAGE=DIGEST_B,
+            FAKE_CONTAINER_IMAGE_ID=B_IMAGE_ID, FAKE_IMAGE_ID=A_IMAGE_ID,
+            FAKE_UP_IMAGE_ID=B_IMAGE_ID, FAKE_CONFIG_DIR=str(config_dir),
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert _snapshot_identity(world)["image_id"] == B_IMAGE_ID
+    assert list(snapshot.parent.glob(snapshot.name + ".old.*")) == []
+
+
 def test_a_fresh_snapshot_still_rolls_the_same_failure_back(world):
     """Control: when B's capture succeeds, C's failed start rolls back to B."""
     _deploy_a_with_snapshot(world)
@@ -408,6 +529,55 @@ def test_an_unbound_snapshot_is_adopted_when_the_rollback_target_loads_it(world)
     assert sum(1 for c in calls(world)[before:] if " up " in f" {c} ") == 2
 
 
+def test_a_short_rollback_id_resolves_to_the_full_snapshot_identity(world):
+    """A short id resolves to the full id bound in the snapshot, so it is used."""
+    config_dir = _deploy_a_with_snapshot(world)
+    short_a = "sha256:" + "a" * 12
+    Path(world["env"]["FAKE_RUNNING_IMAGE_STATE"]).write_text(short_a)
+    Path(world["env"]["FAKE_IMAGE_ALIASES"]).write_text(f"{short_a}={A_IMAGE_ID}\n")
+    result = run_update(
+        world,
+        **_image(
+            FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+            FAKE_CONTAINER_ID="container-b", FAKE_CONTAINER_IMAGE=DIGEST_A,
+            FAKE_CONTAINER_IMAGE_ID="", FAKE_IMAGE_ID="",
+            FAKE_UP_IMAGE_ID=B_IMAGE_ID,
+            FAKE_CONFIG_DIR=str(config_dir),
+            PATH=_docker_refusing_image_without_snapshot(world, A_IMAGE_ID),
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker(world).read_text().strip() == DIGEST_B
+    # The canonical rollback target makes the matching snapshot selected, so the
+    # first-update guard never preflights the live document (which this stub
+    # refuses). The update stops and starts the candidate.
+    assert f"rollback target: {DIGEST_A} (image {A_IMAGE_ID}" in result.stdout
+    assert any(" stop " in f" {c} " for c in calls(world))
+
+
+def test_a_bare_64_hex_compose_fallback_resolves_to_the_snapshot(world):
+    """Real compose images -q prints 64 bare hex; the fallback must still bind."""
+    config_dir = _deploy_a_with_snapshot(world)
+    bare = "a" * 64
+    result = run_update(
+        world,
+        **_image(
+            FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
+            FAKE_CONTAINER_ID="container-b", FAKE_CONTAINER_IMAGE=DIGEST_A,
+            FAKE_CONTAINER_IMAGE_ID="", FAKE_IMAGE_ID=bare,
+            FAKE_CONTAINER_IMAGE_EMPTY_WHEN_STATE=A_IMAGE_ID,
+            FAKE_UP_IMAGE_ID=B_IMAGE_ID,
+            FAKE_CONFIG_DIR=str(config_dir),
+            PATH=_docker_refusing_image_without_snapshot(world, A_IMAGE_ID),
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker(world).read_text().strip() == DIGEST_B
+    assert any("images -q" in call for call in calls(world)), calls(world)
+    assert f"rollback target: {DIGEST_A} (image {A_IMAGE_ID}" in result.stdout
+    assert any(" stop " in f" {c} " for c in calls(world))
+
+
 def test_snapshot_identity_is_private_and_names_the_running_image(world):
     _deploy_a_with_snapshot(world)
     identity = _snapshot_dir(world) / "identity"
@@ -416,3 +586,54 @@ def test_snapshot_identity_is_private_and_names_the_running_image(world):
     assert values["image_id"] == A_IMAGE_ID
     assert values["deployed"] == DIGEST_A
     assert values["captured_at"].endswith("Z")
+
+
+def test_snapshot_identity_is_chowned_to_the_snapshot_directory_owner(world):
+    """A root-run capture must leave the binding readable by a later non-root tick.
+
+    The identity is written as 0600 by whoever ran the capture; the snapshot
+    directory already carries the live config owner. Without an explicit
+    `chown --reference=<snapshot dir>`, a root-run capture leaves a root-owned
+    binding the scheduled user cannot read, and the next tick loses the safe
+    rollback target. The stat stub models that root-owned identity; the chown
+    spy records the reference the fix must issue.
+    """
+    bindir = world["tmp"] / "identity-owner-bin"
+    bindir.mkdir()
+    stat_stub = bindir / "stat"
+    stat_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$*" in\n'
+        "  *%u:%g*)\n"
+        '    case "${!#}" in\n'
+        "      */identity) printf '0:0\\n'; exit 0 ;;\n"
+        "    esac ;;\n"
+        "esac\n"
+        f"exec {shlex.quote(shutil.which('stat') or '/usr/bin/stat')} \"$@\"\n"
+    )
+    stat_stub.chmod(0o755)
+    config_dir = _live_config(world)
+    _first_image_deploy(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_ID="container-a", FAKE_CONTAINER_IMAGE=DIGEST_A,
+        FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=A_IMAGE_ID,
+        FAKE_IMAGE_ID="", PATH=f"{bindir}:{world['env']['PATH']}",
+    )
+
+    snapshot = _snapshot_dir(world)
+    identity = snapshot / "identity"
+    assert stat.S_IMODE(identity.stat().st_mode) == 0o600
+    chown_log = ilog(world, "chown.log")
+    assert len(chown_log) == 1, chown_log
+    reference, _, target = chown_log[0].partition(" ")
+    assert reference.startswith("--reference="), chown_log
+    staging = Path(reference.removeprefix("--reference="))
+    # The identity is chowned before the atomic rename, against the staging
+    # directory that becomes the snapshot; that is why the reference is a
+    # `.tmp.` path rather than the visible name.
+    assert staging.name.startswith(snapshot.name + ".tmp."), chown_log
+    assert target == str(staging / "identity"), chown_log
+    assert identity.stat().st_uid == snapshot.stat().st_uid
+    # The reference owner is the one the snapshot directory carries, so the
+    # scheduled user that can read the directory can read the binding too.
+    assert os.access(identity, os.R_OK)

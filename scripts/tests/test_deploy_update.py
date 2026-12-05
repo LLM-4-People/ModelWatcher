@@ -43,6 +43,8 @@ from _deploy_harness import (
 IMAGE = "ghcr.io/llm-4-people/modelwatcher:latest"
 DIGEST_A = f"{IMAGE}@sha256:aaa"
 DIGEST_B = f"{IMAGE}@sha256:bbb"
+A_IMAGE_ID = "sha256:" + "a" * 64
+B_IMAGE_ID = "sha256:" + "b" * 64
 DIGEST_C = f"{IMAGE}@sha256:ccc"
 OCI_REVISION = "0123456789abcdef0123456789abcdef01234567"
 
@@ -1806,8 +1808,8 @@ def _snapshot_dir(world) -> Path:
     return Path(world["env"]["MW_STATE_FILE"] + ".config")
 
 
-def _docker_refusing_image_without_snapshot(world, image: str) -> str:
-    """Fail ``image``'s preflight only when it runs without the config snapshot."""
+def _docker_refusing_image(world, image: str, *, snapshot: bool = False) -> str:
+    """Fail ``image``'s preflight with (or without) the config snapshot mount."""
     bindir = world["tmp"] / "snapshot-refusal-bin"
     bindir.mkdir()
     stub = bindir / "docker"
@@ -1825,7 +1827,7 @@ def _docker_refusing_image_without_snapshot(world, image: str) -> str:
         '  esac\n'
         '  previous=$argument\n'
         'done\n'
-        f'[ "$image" = {shlex.quote(image)} ] && [ "$snapshot" = 0 ] && export FAKE_CONFIG_CHECK=invalid\n'
+        f'[ "$image" = {shlex.quote(image)} ] && [ "$snapshot" = {int(snapshot)} ] && export FAKE_CONFIG_CHECK=invalid\n'
         f'exec {shlex.quote(str(world["tmp"] / "bin" / "docker"))} "$@"\n'
     )
     stub.chmod(0o755)
@@ -1855,7 +1857,7 @@ def test_image_rollback_uses_the_last_good_config_snapshot(world):
         FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=DIGEST_B,
         FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_UP_FAIL_TIMES="1",
         FAKE_CONFIG_DIR=str(config_dir),
-        PATH=_docker_refusing_image_without_snapshot(world, "sha256:0123456789abcdef"),
+        PATH=_docker_refusing_image(world, "sha256:0123456789abcdef"),
         MW_RETRY_BASE_SECONDS="600", MW_RETRY_MAX_SECONDS="3600",
     ))
     assert result.returncode == 1
@@ -1884,9 +1886,29 @@ def test_image_rollback_uses_the_last_good_config_snapshot(world):
     assert (snapshot / "app.yaml").read_text() == OLD_APP
 
 
+def _docker_reporting_a_root_owned_live_config(world) -> str:
+    """Make `stat` report the live config as root-owned (a root-run updater)."""
+    bindir = world["tmp"] / "root-owner-bin"
+    bindir.mkdir(exist_ok=True)
+    stub = bindir / "stat"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$*" in\n'
+        "  *%u:%g*)\n"
+        '    case "${!#}" in\n'
+        "      *config-live*) printf '0:0\\n'; exit 0 ;;\n"
+        "    esac ;;\n"
+        "esac\n"
+        f"exec {shlex.quote(shutil.which('stat') or '/usr/bin/stat')} \"$@\"\n"
+    )
+    stub.chmod(0o755)
+    return f"{bindir}:{world['env']['PATH']}"
+
+
 def test_last_good_snapshot_is_private_and_keeps_source_modes(world):
-    """Secret-bearing config is copied 0700/private, never wider than the live file."""
+    """The snapshot keeps the live visibility, never wider than the live file."""
     config_dir = _live_config(world)
+    config_dir.chmod(0o700)
     (config_dir / "app.yaml").chmod(0o600)
     (config_dir / "models.yaml").chmod(0o640)
     _first_image_deploy(
@@ -1895,14 +1917,187 @@ def test_last_good_snapshot_is_private_and_keeps_source_modes(world):
     )
 
     snapshot = _snapshot_dir(world)
+    # A private live config stays private: the snapshot is never more permissive
+    # and never more restrictive than the mount the container already reads.
     assert stat.S_IMODE(snapshot.stat().st_mode) == 0o700
     app_mode = stat.S_IMODE((snapshot / "app.yaml").stat().st_mode)
     assert app_mode == 0o600
     assert app_mode & 0o077 == 0
     # A group-readable source keeps its mode, but is never made more permissive.
     assert stat.S_IMODE((snapshot / "models.yaml").stat().st_mode) == 0o640
-    # An absent audits.yaml is created private rather than with a copied 0644.
+    # An absent audits.yaml takes app.yaml's owner and mode, not a hard-coded
+    # 0600 that a non-owner container uid could not read.
     assert stat.S_IMODE((snapshot / "audits.yaml").stat().st_mode) == 0o600
+    assert stat.S_IMODE((snapshot / "identity").stat().st_mode) == 0o600
+
+
+def test_snapshot_stays_readable_when_the_live_config_owner_is_not_uid_1000(world):
+    """A root-owned 0755 live config produces a 0755 snapshot, not a 0700 one.
+
+    The image runs as uid 1000. A `0700` snapshot owned by root would deny it
+    traversal and the rollback would fail on the snapshot it is supposed to use.
+    The mode assertion is owner-independent; the stat stub models the root-run
+    updater whose live config owner is not the container's uid.
+    """
+    config_dir = _live_config(world)
+    config_dir.chmod(0o755)
+    for name in ("app.yaml", "models.yaml"):
+        (config_dir / name).chmod(0o644)
+    _first_image_deploy(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_ID="container123", FAKE_CONTAINER_IMAGE="",
+        PATH=_docker_reporting_a_root_owned_live_config(world),
+    )
+
+    snapshot = _snapshot_dir(world)
+    snapshot_mode = stat.S_IMODE(snapshot.stat().st_mode)
+    assert snapshot_mode == 0o755
+    # uid 1000 is not the owner, so only the other bits can grant traversal.
+    assert snapshot_mode & 0o005 == 0o005
+    app_mode = stat.S_IMODE((snapshot / "app.yaml").stat().st_mode)
+    assert app_mode == 0o644
+    assert stat.S_IMODE((snapshot / "models.yaml").stat().st_mode) == 0o644
+    audits_mode = stat.S_IMODE((snapshot / "audits.yaml").stat().st_mode)
+    assert audits_mode == app_mode
+    assert audits_mode & 0o004 == 0o004
+    assert stat.S_IMODE((snapshot / "identity").stat().st_mode) == 0o600
+
+    # The copy kept the live owner (reported as root here), and the synthesized
+    # document follows app.yaml's owner, so ownership is aligned with the mode.
+    chown_log = ilog(world, "chown.log")
+    assert any(
+        line.startswith(f"--reference={config_dir} ") for line in chown_log
+    ), chown_log
+    assert any(
+        line.startswith(f"--reference={config_dir / 'app.yaml'} ")
+        and line.endswith("/audits.yaml")
+        for line in chown_log
+    ), chown_log
+
+
+def test_failed_image_rollback_restores_the_compose_tag_for_a_manual_up(world):
+    """A failed rollback must not leave the compose reference on the candidate."""
+    config_dir = _live_config(world)
+    _first_image_deploy(
+        world, FAKE_CONFIG_DIR=str(config_dir), FAKE_IMAGES=IMAGE,
+        FAKE_CONTAINER_ID="container123", FAKE_CONTAINER_IMAGE=DIGEST_A,
+        FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=A_IMAGE_ID,
+    )
+    before = len(calls(world))
+    result = run_update(world, **_image(
+        FAKE_DIGEST=DIGEST_B, FAKE_IMAGES=IMAGE,
+        FAKE_CONTAINER_IMAGE=DIGEST_A, FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID,
+        FAKE_UP_FAIL_TIMES="1", FAKE_CONFIG_DIR=str(config_dir),
+        # The rollback target cannot load the snapshot it is preflighted with,
+        # so the rollback returns before its own retag of IMAGE.
+        PATH=_docker_refusing_image(world, A_IMAGE_ID, snapshot=True),
+    ))
+    assert result.returncode == 1, result.stderr
+    assert "rollback to" in result.stderr and "failed" in result.stderr
+    assert tag_state(world, IMAGE) == A_IMAGE_ID, (
+        "compose tag left on the failed candidate: a manual `docker compose up` "
+        f"starts {tag_state(world, IMAGE)}"
+    )
+    # The failed candidate is removed before the manual-up reference is restored.
+    calls_ = calls(world)[before:]
+    assert any(" rm -f -s modelwatcher" in f" {c} " for c in calls_), calls_
+    assert any(
+        f"image tag {A_IMAGE_ID} {IMAGE}" in f" {c} " for c in calls_
+    ), calls_
+
+
+def test_refused_build_preflight_restores_the_compose_tag(world):
+    """A pre-stop build refusal points the service tag back at the running image."""
+    config_dir = _live_config(world)
+    first = run_update(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=A_IMAGE_ID,
+        FAKE_BUILD_IMAGE_ID=A_IMAGE_ID,
+    )
+    assert first.returncode == 0, first.stderr
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    result = run_update(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=B_IMAGE_ID,
+        FAKE_BUILD_IMAGE_ID=B_IMAGE_ID, FAKE_CONFIG_CHECK="invalid",
+    )
+    assert result.returncode == 1, result.stderr
+    assert "was not stopped and the marker is unchanged" in result.stderr
+    assert tag_state(world, "testproj-modelwatcher") == A_IMAGE_ID
+    calls_ = calls(world)[before:]
+    assert not any(re.search(r" (stop|up)( |$)", f" {c} ") for c in calls_), calls_
+
+
+def test_refused_build_rollback_preflight_restores_the_compose_tag(world):
+    """The first-update guard refuses while up; the built candidate tag is undone."""
+    first = run_update(
+        world, FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=A_IMAGE_ID,
+        FAKE_BUILD_IMAGE_ID=A_IMAGE_ID, FAKE_CONFIG_DIR="",
+    )
+    assert first.returncode == 0, first.stderr
+    assert not _snapshot_dir(world).exists()
+    push(world, "two\n", "two")
+    before = len(calls(world))
+    result = run_update(
+        world, FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=B_IMAGE_ID,
+        FAKE_BUILD_IMAGE_ID=B_IMAGE_ID, FAKE_CONFIG_DIR="",
+        PATH=_docker_refusing_image(world, A_IMAGE_ID),
+    )
+    assert result.returncode == 1, result.stderr
+    assert "keeps running" in result.stderr
+    assert tag_state(world, "testproj-modelwatcher") == A_IMAGE_ID
+    calls_ = calls(world)[before:]
+    assert not any(re.search(r" (stop|up)( |$)", f" {c} ") for c in calls_), calls_
+
+
+def test_failed_build_rollback_restores_the_compose_tag_for_a_manual_up(world):
+    """A failed build rollback leaves the service tag on the previous image."""
+    config_dir = _live_config(world)
+    first = run_update(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=A_IMAGE_ID,
+        FAKE_BUILD_IMAGE_ID=A_IMAGE_ID,
+    )
+    assert first.returncode == 0, first.stderr
+    push(world, "two\n", "two")
+    result = run_update(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=B_IMAGE_ID,
+        FAKE_BUILD_IMAGE_ID=B_IMAGE_ID, FAKE_UP_FAIL_TIMES="1",
+        PATH=_docker_refusing_image(world, A_IMAGE_ID, snapshot=True),
+    )
+    assert result.returncode == 1, result.stderr
+    assert f"config preflight failed for {A_IMAGE_ID}" in result.stderr
+    assert "the rollback was not attempted" in result.stderr
+    assert tag_state(world, "testproj-modelwatcher") == A_IMAGE_ID, (
+        "a manual `docker compose up` would start the failed build candidate"
+    )
+
+
+def test_build_rollback_resolves_a_short_running_image_id(world):
+    """A short `.Image` resolves to the full id the rollback tag names."""
+    config_dir = _live_config(world)
+    short_a = "sha256:" + "a" * 12
+    Path(world["env"]["FAKE_IMAGE_ALIASES"]).write_text(f"{short_a}={A_IMAGE_ID}\n")
+    first = run_update(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_IMAGE_ID=A_IMAGE_ID, FAKE_UP_IMAGE_ID=A_IMAGE_ID,
+        FAKE_BUILD_IMAGE_ID=A_IMAGE_ID,
+    )
+    assert first.returncode == 0, first.stderr
+    # The next tick sees the running container through a short id, as a
+    # hand-written record or a short inspect can supply.
+    Path(world["env"]["FAKE_RUNNING_IMAGE_STATE"]).write_text(short_a)
+    push(world, "two\n", "two")
+    result = run_update(
+        world, FAKE_CONFIG_DIR=str(config_dir),
+        FAKE_CONTAINER_IMAGE_ID=short_a, FAKE_UP_IMAGE_ID=B_IMAGE_ID,
+        FAKE_BUILD_IMAGE_ID=B_IMAGE_ID, FAKE_UP_FAIL_TIMES="1",
+    )
+    assert result.returncode == 1, result.stderr
+    assert "rollback succeeded" in result.stderr, result.stderr
+    assert tag_state(world, "testproj-modelwatcher") == A_IMAGE_ID
 
 
 def test_first_update_without_a_snapshot_refuses_before_stopping(world):
@@ -1975,7 +2170,12 @@ def test_build_rollback_preflights_the_snapshot_document(world):
     assert len(ups) == 1, calls_
     assert "--force-recreate" not in ups[0], calls_
     tags = [c for c in calls_ if " tag " in f" {c} "]
-    assert tags == ["tag sha256:0123456789abcdef testproj-modelwatcher:rollback"], tags
+    # The snapshot tag is created before the rollback preflight, and the failed
+    # rollback restores the compose reference to the running image so a manual
+    # `up` cannot start the failed candidate.
+    assert tags[0] == "tag sha256:0123456789abcdef testproj-modelwatcher:rollback", tags
+    assert "image tag sha256:0123456789abcdef testproj-modelwatcher" in tags, tags
+    assert tag_state(world, "testproj-modelwatcher") == "sha256:0123456789abcdef"
     assert marker(world).read_text().strip() == deployed
     assert not failure_record(world).exists()
 
@@ -1994,7 +2194,7 @@ def test_build_rollback_recreates_with_the_last_good_snapshot(world):
         world,
         FAKE_CONFIG_DIR=str(config_dir),
         FAKE_UP_FAIL_TIMES="1",
-        PATH=_docker_refusing_image_without_snapshot(world, "sha256:0123456789abcdef"),
+        PATH=_docker_refusing_image(world, "sha256:0123456789abcdef"),
     )
     assert result.returncode == 1
     assert "start failed" in result.stderr

@@ -26,10 +26,10 @@ from starlette.staticfiles import NotModifiedResponse, StaticFiles
 
 from backend.ipbucket import ip_bucket
 
-# Client-controlled rate-limit keys (IPs) must not accumulate forever. Ten
-# floats per entry costs ~0.5 MB per dict at this bound, so the five per-IP
-# dicts stay near 2.5 MB under a distinct-IP flood. Hot keys are kept by the
-# LRU order, not by the size of the bound.
+# Client-controlled rate-limit keys (source buckets) must not accumulate
+# forever. Ten floats per entry costs ~0.5 MB per dict at this bound, so the
+# five per-source dicts stay near 2.5 MB under a distinct-source flood. Hot
+# keys are kept by the LRU order, not by the size of the bound.
 RATE_LIMIT_MAX_KEYS = 1_000
 
 # Bucket-wide limits use this key. They are stored outside the per-key dict so a
@@ -208,6 +208,32 @@ def is_canonical_asset_path(path: str) -> bool:
 _STATIC_MEDIA_TYPES = {".woff2": "font/woff2"}
 
 
+# Request-scoped result of the ``?v=`` check. Every static handler (the mount
+# and the dedicated JS/CSS routes) resolves the file and compares the requested
+# value with ``routes._file_version`` through ``mark_static_version``; the
+# header owner reads this flag from the ASGI scope instead of hashing a second
+# time in middleware.
+STATIC_VERSION_VALID_KEY = "static_version_valid"
+
+
+def mark_static_version(scope, path: str, resolver) -> bool:
+    """Record whether the request's ``?v=`` names this file's content version.
+
+    This is the one version validator. ``resolver`` is the canonical generator
+    (``routes._file_version``), so the served policy and the generated URL
+    cannot disagree. The generated shape is exactly ``?v=<hash>``; an extra
+    parameter, an empty value, or no value is not a validated version and must
+    revalidate. Returns the verdict for direct callers and tests.
+    """
+    valid = False
+    query = scope.get("query_string", b"")
+    if resolver is not None and query.startswith(b"v=") and b"&" not in query:
+        requested = query[2:].decode("latin-1")
+        valid = bool(requested) and requested == resolver(path)
+    scope.setdefault("state", {})[STATIC_VERSION_VALID_KEY] = valid
+    return valid
+
+
 class ConditionalStaticFiles(StaticFiles):
     """``StaticFiles`` whose conditional GET uses the shared ``etag_matches``.
 
@@ -230,11 +256,22 @@ class ConditionalStaticFiles(StaticFiles):
     ``normpath``, so before this guard ``/frontend//manifest.json`` and
     ``/frontend/./index.html`` reached a second serving path: templates came
     back raw (unsubstituted placeholders) and the cache policy, which reads the
-    URL, granted them the 30-day static-asset policy. The dedicated routes own
+    URL, granted them an immutable policy. The dedicated routes own
     ``index.html``/``sw.js``/``manifest.json``/``js/**`` (they substitute
     placeholders and add ``?v=`` to imports), so the mount rejects them and any
     non-canonical spelling with the shared 404.
+
+    The mount is also the ``?v=`` validator. Only a query that is exactly
+    ``v=<the file's content version>`` (resolved by ``version_resolver``, the
+    canonical generator) is recorded as valid in the ASGI scope; the header
+    owner then grants the immutable policy. A missing, extra, or unknown value
+    stays revalidating, so an arbitrary ``?v=`` can never pin a shared cache to
+    a body for a year.
     """
+
+    def __init__(self, *, version_resolver=None, **kwargs):
+        super().__init__(**kwargs)
+        self._version_resolver = version_resolver
 
     async def get_response(self, path, scope):
         # ``get_route_path`` is Mount's own root_path arithmetic, and ``path``
@@ -246,7 +283,14 @@ class ConditionalStaticFiles(StaticFiles):
             raise HTTPException(status_code=404)
         if path in _TEMPLATE_OWNERS or path == "js" or path.startswith("js/"):
             raise HTTPException(status_code=404)
-        return await super().get_response(path, scope)
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            # The header owner runs after the handler, on the same scope, so
+            # this is how the validated result reaches it without a second
+            # hasher. Only a real file representation can claim a version; a
+            # directory redirect or the shared 404 never can.
+            mark_static_version(scope, path, self._version_resolver)
+        return response
 
     def file_response(self, full_path, stat_result, scope, status_code: int = 200) -> Response:
         request_headers = Headers(scope=scope)
@@ -273,7 +317,7 @@ class ConditionalStaticFiles(StaticFiles):
 # the lifetime of the entry: these entries are per call site, never per client.
 _global_buckets: dict[int, tuple[dict, list[float]]] = {}
 
-# One lock owns every bucket read-modify-write. The five per-IP dicts and
+# One lock owns every bucket read-modify-write. The five per-source dicts and
 # _global_buckets are shared by the event loop (async routes) and worker threads
 # (sync routes such as /api/notifications), so an unlocked check-then-store let
 # two callers read the same window, both admit, and overwrite each other's hit.
@@ -322,15 +366,15 @@ def _rate_limit_key(key: str) -> str:
 
 def check_rate_limit(buckets: dict, key: str, window_s: float, max_count: int,
                      label: str = "Rate limited") -> JSONResponse | None:
-    """Sliding-window rate limiter. Per-key (e.g. per-IP) or global (key='_g').
+    """Sliding-window rate limiter. Per-key (e.g. per client source) or global (key='_g').
 
     The entire read - filter - decide - append - store sequence (for both the
     per-key and bucket-wide branches) runs under one module lock, so two callers
     cannot admit each other's hit or observe a key mid-update.
 
     Address-shaped keys pass through ``_rate_limit_key`` here, at the one
-    choke point every per-IP limiter passes through, so an IPv6 caller cannot
-    rotate interface identifiers inside its /64 to recharge a budget.
+    choke point every source-keyed limiter passes through, so an IPv6 caller
+    cannot rotate interface identifiers inside its /64 to recharge a budget.
     """
     key = _rate_limit_key(key)
     with _RATE_LIMIT_LOCK:
@@ -375,7 +419,7 @@ def client_ip(request: Request) -> str:
     Uses ``request.client.host``, which uvicorn sets from the peer address (or the
     forwarded address when ``--proxy-headers`` is enabled). Never trusts
     ``X-Forwarded-For`` directly: it is client-controlled and trivially spoofed,
-    which would let a caller bypass every per-IP limit.
+    which would let a caller bypass every source-keyed limit.
     """
     return request.client.host if request.client else "_unknown"
 
@@ -389,18 +433,40 @@ def client_bucket(request: Request) -> str:
     return ip_bucket(client_ip(request))
 
 
+# The one spelling of the push-authority proof header. The served OpenAPI
+# declares it on both read routes, and the handlers resolve it through
+# ``push_auth_proof`` so the declared parameter is authoritative while direct
+# handler callers (which have no FastAPI dependency graph) still work.
+PUSH_AUTH_HEADER = "X-Push-Auth"
+
+
+def push_auth_proof(request: Request, declared: str | None) -> str | None:
+    """The subscription auth proof: the declared header parameter, else the raw header.
+
+    FastAPI extracts ``X-Push-Auth`` into the route's ``Header`` parameter, so
+    that value is the single source the wrapper threads to the handler. The
+    fallback exists for direct handler calls (tests and internal callers) that
+    construct a request without the framework's parameter binding; it reads the
+    same header name, never a second proof mechanism.
+    """
+    if declared is not None:
+        return declared
+    return request.headers.get(PUSH_AUTH_HEADER.lower())
+
+
 # One budget for every route that resolves a client_id to a push subscription
 # (/api/notifications and /api/push/validate). Both routes perform the same
-# per-IP lookup, so alternating between them must not double the ceiling. The
-# dict lives here (the leaf module both adapters already import) rather than in
-# either route module, so neither owns a second copy.
+# per-source lookup, so alternating between them must not double the ceiling.
+# The dict lives here (the leaf module both adapters already import) rather
+# than in either route module, so neither owns a second copy.
 _CLIENT_ID_LOOKUP_TIMES: dict[str, list[float]] = {}
 
 
 def check_client_id_lookup(request: Request, max_per_minute: int) -> JSONResponse | None:
-    """Consume one client-id lookup from the shared per-IP budget.
+    """Consume one client-id lookup from the shared per-client-source budget.
 
     Callers pass the configured ``notifications.rate_limits.validate_per_minute``
-    ceiling; the bucket is shared, so the limit is per IP across both routes.
+    ceiling; the bucket is shared, so the limit is one IPv4 address or one IPv6
+    /64 across both routes.
     """
     return check_rate_limit(_CLIENT_ID_LOOKUP_TIMES, client_bucket(request), 60, max_per_minute)

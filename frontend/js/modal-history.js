@@ -1,12 +1,12 @@
 // Modal history table: sortable columns, day separators, load-more pagination,
 // and mobile accordion view. Benchmark and health tabs share rendering but
 // use different column sets (BENCH_COLS vs HEALTH_COLS).
-import { esc, plainText, setHTML, logError, logTag, withPreservedFocus, _localDateISO } from './utils.js';
-import { LS } from './state.js';
+import { esc, plainText, setHTML, logError, logWarn, logTag, withPreservedFocus, _localDateISO, isRendered } from './utils.js';
+import { LS, storageGet } from './state.js';
 import { tpsColor, ttftColor, stallColor, p99ItlColor, tailColor, batchingColor, fmtLatency, fmtLatencyCompact, fmtTps, fmtTail, fmtBatching, fmtMsCompact, fmtClock, STATUS_TEXT, recordErrorText, degradedDescHTML, metricLabel } from './format.js';
 import { registerTip } from './tooltips.js';
 import { fetchHistory, HISTORY_PAGE_SIZE } from './api.js';
-import { _updateHistRangeLabel, getHistSince, getHistUntil, histWindowTag, setHistFetchStatus, setHistWindowResetFn, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
+import { _updateHistRangeLabel, getHistSince, getHistUntil, histWindowTag, setHistFetchStatus, setHistWindowResetFn, setHistFocusHandoffFn, setOpenModelKey as _setOpenModelKey } from './modal-ranges.js';
 
 let _sortCol = 'time';
 let _sortDir = 'desc';
@@ -32,8 +32,11 @@ let _loadMoreFailed = false;
 // The rows each tab got from server pages. The live-row cap is derived from this
 // baseline, so a live prepend can never evict a page the reader deliberately
 // loaded. One page of live rows sits above the baseline before the oldest live
-// row is trimmed.
+// row is trimmed. `_pageRowIds` is the provenance set behind that count: it is
+// replaced on a first page, extended on Load more, and never joined by a live
+// row.
 let _loadedBaseline = { benchmark: 0, health: 0 };
+let _pageRowIds = { benchmark: new Set(), health: new Set() };
 // The cursor row of a next page that is in flight. Trimming must keep it until
 // the page lands: the server cursor is strictly older than that row, so a
 // discarded cursor can never be returned and the loaded sequence would gap.
@@ -72,10 +75,13 @@ export function _rowIdentity(h) {
   return `${ts}|${rid}|${retry}|${type}`;
 }
 
-// Focus keys keep the SQLite rowid when the server supplied one; cached/live
-// rows may not have it, and a bare timestamp can be shared by two rows, so the
-// fallback is the same measurement identity the OK tip uses.
-export function _rowKey(h) {
+// One identity for a history row, derived only from the row itself. It is the
+// one rule for dedupe (page append, live buffer, live prepend), provenance
+// (which rows the reader got from a server page, so the live cap can protect
+// them) and the surface keys (data-history-key / data-acc-row-key). The SQLite
+// rowid is authoritative when the server supplied one; the fallback is the
+// measurement identity below.
+export function _historyRowIdentity(h) {
   return h.row_id != null ? String(h.row_id) : _rowIdentity(h);
 }
 
@@ -221,7 +227,7 @@ const _HEALTH_ACC_SUMMARY = new Set(HEALTH_COLS.filter(c => !c.tier2).map(c => c
 const _HEALTH_ACC_DETAIL = HEALTH_COLS.filter(c => c.tier2);
 
 function _tier2VisibleNow() {
-  return _historyTab === 'health' || localStorage.getItem(LS.TABLE_COLS) === '1';
+  return _historyTab === 'health' || storageGet(LS.TABLE_COLS) === '1';
 }
 function _colsFor(tab, showTier2) {
   const cols = tab === 'health' ? HEALTH_COLS : BENCH_COLS;
@@ -335,7 +341,7 @@ export function _historyRowsHTML(history) {
     // The row identity is also the scroll anchor: a live prepend inserts above
     // the reader, so the renderer re-anchors to the first visible row instead of
     // restoring a numeric offset that now names a different row.
-    parts.push(`<tr${rowCls ? ` class="${rowCls}"` : ''} data-history-key="${esc(_rowKey(h))}">${cols.map(c => _cellHTML(c, h)).join('')}</tr>`);
+    parts.push(`<tr${rowCls ? ` class="${rowCls}"` : ''} data-history-key="${esc(_historyRowIdentity(h))}">${cols.map(c => _cellHTML(c, h)).join('')}</tr>`);
   }
   return parts.join('');
 }
@@ -389,7 +395,7 @@ export function _accordionItems(history) {
       return `<span class="${cls}">${content}</span>`;
     }).join('');
     const hasDetail = msgHTML.length > 0 || detailHTML.length > 0;
-    const rowKey = _rowKey(h);
+    const rowKey = _historyRowIdentity(h);
     const expanded = hasDetail && _expandedRows.has(rowKey);
     const chevron = hasDetail ? `<svg class="w-3 h-3 text-text-faint transition-transform${expanded ? ' rotate-180' : ''}" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>` : '';
     // Only a row with something to reveal is a control. A clean health success
@@ -404,7 +410,7 @@ export function _accordionItems(history) {
       ? ` type="button" data-focus-key="row:acc:${esc(rowKey)}" data-acc-toggle data-acc-key="${esc(rowKey)}" aria-expanded="${expanded}"`
       : '';
     return html + `
-    <div class="acc-item ${borderCls}" data-acc-row>
+    <div class="acc-item ${borderCls}" data-acc-row data-acc-row-key="${esc(rowKey)}">
       <${summaryTag}${summaryAttrs} class="w-full flex items-center justify-between px-2 py-2 text-left">
         <div class="acc-summary ${isHealth ? 'acc-summary-health' : 'acc-summary-bench'} grid items-center text-xs" style="${gridCols};flex:1;min-width:0">
           ${summaryCols}
@@ -531,6 +537,18 @@ function _compareRows(field, mul) {
 // server placed last for THIS sort.
 export function _syncHistoryOrder(tab = _historyTab) {
   _showTier2();  // may reset a sort whose tier-2 column was just hidden
+  // A first page captured for another sort has no authority over this order.
+  // Supersede it here, before comparing the cached sort: the caller's refetch
+  // (or the storage listener's) then cannot race a response that would install
+  // rows the header no longer names. The seq bump rejects the stale answer even
+  // if a caller only repaints.
+  const firstPage = _firstPage;
+  if (firstPage && firstPage.tab === tab && firstPage.sort !== _sortParam()) {
+    _firstPage = null;
+    _liveBuffer = [];
+    _histSeq++;
+    return true;
+  }
   // A cached payload belongs to the window it was fetched under. The range owner
   // invalidates both tabs on a range change, and this check is the reader's own
   // proof: a payload from another window is a cache miss even when its sort
@@ -605,26 +623,80 @@ export function getHealthTableRows() { return _healthTableRows; }
 // the active tab instead. Every candidate is checked for a box before it is
 // returned: a connected-but-hidden control cannot accept focus.
 function _renderedFocusTarget(el) {
-  if (!el || !el.isConnected) return null;
-  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return null;
-  return el;
+  return isRendered(el) ? el : null;
 }
 
 function _historyTabControl(root) {
+  if (!root || typeof root.querySelector !== 'function') return null;
   return _renderedFocusTarget(root.querySelector(`#hist-tab-${_historyTab}`))
     || _renderedFocusTarget(root.querySelector('#hist-tab-benchmark, #hist-tab-health'));
 }
 
+// One answer for "which history surface is on screen?" and the identity of its
+// rows. The table wins when it has boxes (desktop); otherwise the accordion is
+// the visible surface (mobile, where the table's wrapper is display:none).
+// Anchor capture/restore and the focus survivor both call this, so they cannot
+// disagree about the surface or about which row/day identity it prints.
+function _hasBox(el) {
+  return !!el && typeof el.getClientRects === 'function' && el.getClientRects().length > 0;
+}
+
+function _visibleHistorySurface(root) {
+  if (!root || typeof root.querySelector !== 'function') return null;
+  const table = root.querySelector('#history-grid');
+  if (_hasBox(table)) return { name: 'table', prefix: 'table', root: table };
+  const accordion = root.querySelector('#history-accordion');
+  if (_hasBox(accordion)) return { name: 'accordion', prefix: 'acc', root: accordion };
+  return null;
+}
+
+function _historySurfaceRows(surface) {
+  if (!surface || !surface.root || typeof surface.root.querySelectorAll !== 'function') return [];
+  if (surface.name === 'table') {
+    const rows = [];
+    for (const el of surface.root.querySelectorAll('tbody tr:not(.load-more-row)')) {
+      if (el.classList?.contains('hist-day')) {
+        if (el.dataset?.date) rows.push({ el, key: `day:${surface.prefix}:${el.dataset.date}` });
+      } else if (el.dataset?.historyKey) {
+        rows.push({ el, key: `row:${surface.prefix}:${el.dataset.historyKey}` });
+      }
+    }
+    return rows;
+  }
+  // Accordion day separators are siblings of the items, not children.
+  const rows = [];
+  for (const el of surface.root.children) {
+    if (el.classList?.contains('day-sep-acc')) {
+      if (el.dataset?.date) rows.push({ el, key: `day:${surface.prefix}:${el.dataset.date}` });
+    } else if (el.classList?.contains('acc-item')) {
+      if (el.dataset?.accRowKey) rows.push({ el, key: `row:${surface.prefix}:${el.dataset.accRowKey}` });
+    }
+  }
+  return rows;
+}
+
 function _lastAccordionRow(root) {
-  const rows = root.querySelectorAll('#history-accordion [data-focus-key^="row:acc:"]');
+  const ms = (root && typeof root.querySelector === 'function' ? root.querySelector('#modal-scroll') : null)
+    || document.getElementById('modal-scroll');
+  const surface = _visibleHistorySurface(ms);
+  // A measurable surface that is not the accordion means the table is on screen:
+  // never focus a hidden control. A harness without layout has no visible
+  // surface at all; the removed control's own key is then the only evidence.
+  if (surface && surface.name !== 'accordion') return null;
+  const rows = root.querySelectorAll(
+    '#history-accordion [data-focus-key^="row:acc:"], #history-accordion [data-focus-key^="day:acc:"]');
   for (let i = rows.length - 1; i >= 0; i--) {
-    const row = _renderedFocusTarget(rows[i]);
-    if (row) return row;
+    const target = _renderedFocusTarget(rows[i]);
+    if (target) return target;
   }
   return null;
 }
 
 function _tableTimeHeader(root) {
+  const ms = (root && typeof root.querySelector === 'function' ? root.querySelector('#modal-scroll') : null)
+    || document.getElementById('modal-scroll');
+  const surface = _visibleHistorySurface(ms);
+  if (surface && surface.name !== 'table') return null;
   return _renderedFocusTarget(root.querySelector('#history-grid th[data-sort="time"] button[data-focus-key]'));
 }
 
@@ -638,53 +710,62 @@ function _focusSurvivor(root, key) {
   return null;
 }
 
+// The stable landing for a control the note/chart owner is about to remove.
+// The active history tab is visible on every breakpoint, so it is the one
+// candidate that needs no surface decision; the surface controls are fallbacks.
+function _historyFocusLanding(root) {
+  return _historyTabControl(root) || _tableTimeHeader(root) || _lastAccordionRow(root);
+}
+
 // Scroll identity is a row, not a number. A live prepend inserts above the
 // reader, so restoring the old scrollTop names a different row and shifts the
-// reading position by the inserted height. Capture the first row that crosses
-// the scroll container's top edge and its offset, then put the same row back at
-// that offset. Only do this once the table's top is above the container: when
-// the reader is at the top of the table, the new row is supposed to appear.
+// reading position by the inserted height. Capture the first row visible in the
+// scroll container and its offset, then put the same row back at that offset in
+// the same surface. At scrollTop 0 the new row is supposed to appear, so there
+// is no reading position to preserve.
 function _captureScrollAnchor(ms) {
   if (!ms || typeof ms.getBoundingClientRect !== 'function') return null;
-  const grid = ms.querySelector('#history-grid');
-  if (!grid || typeof grid.getBoundingClientRect !== 'function') return null;
-  const viewTop = ms.getBoundingClientRect().top;
-  if (grid.getBoundingClientRect().top >= viewTop) return null;
-  const rows = grid.querySelectorAll('tbody tr:not(.load-more-row)');
-  for (const row of rows) {
-    const rect = row.getBoundingClientRect();
-    if (rect.bottom <= viewTop) continue;
-    const key = row.dataset.historyKey
-      || (row.classList && row.classList.contains('hist-day') ? `day:${row.dataset.date}` : null);
-    if (!key) continue;
-    return { key, offset: rect.top - viewTop, scrollTop: ms.scrollTop };
+  const surface = _visibleHistorySurface(ms);
+  if (!surface) return null;
+  const view = ms.getBoundingClientRect();
+  // At the very top of the container the new row is supposed to appear; there is
+  // no reading position above it to preserve.
+  if (!(ms.scrollTop > 0)) return null;
+  const rows = _historySurfaceRows(surface);
+  // The key carries its surface, so a cross-surface row can never be mistaken
+  // for this one. Prefer a data row over its day separator: a prepend joins the
+  // day, so anchoring the separator would let the first row below it move.
+  const ordered = [...rows.filter(r => r.key.startsWith(`row:${surface.prefix}:`)),
+                   ...rows.filter(r => r.key.startsWith(`day:${surface.prefix}:`))];
+  for (const { el, key } of ordered) {
+    if (typeof el.getBoundingClientRect !== 'function') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom <= view.top || rect.top >= view.bottom) continue;
+    return { surface: surface.name, key, offset: rect.top - view.top, scrollTop: ms.scrollTop };
   }
   return null;
 }
 
-function _scrollAnchorTarget(ms, key) {
-  if (key.startsWith('day:')) {
-    const date = key.slice(4);
-    return [...ms.querySelectorAll('#history-grid tbody tr.hist-day')]
-      .find(row => row.dataset.date === date) || null;
-  }
-  return [...ms.querySelectorAll('#history-grid tbody tr[data-history-key]')]
-    .find(row => row.dataset.historyKey === key) || null;
-}
-
 function _restoreScrollAnchor(ms, anchor) {
-  const target = _scrollAnchorTarget(ms, anchor.key);
-  if (!target || typeof target.getBoundingClientRect !== 'function') {
+  const surface = _visibleHistorySurface(ms);
+  const match = surface && surface.name === anchor.surface
+    ? _historySurfaceRows(surface).find(r => r.key === anchor.key)
+    : null;
+  if (!match || typeof match.el.getBoundingClientRect !== 'function') {
     ms.scrollTop = anchor.scrollTop;
     return;
   }
-  const delta = (target.getBoundingClientRect().top - ms.getBoundingClientRect().top) - anchor.offset;
+  const delta = (match.el.getBoundingClientRect().top - ms.getBoundingClientRect().top) - anchor.offset;
   if (delta) ms.scrollTop += delta;
 }
 
 export function _renderSortedData(preserveScroll = false) {
   const modal = document.getElementById('modal');
   const tab = _historyTab === 'health' ? 'health' : 'benchmark';
+  // Column visibility is an input to the effective sort. Observe it before the
+  // publish gate: a cross-tab hide that this tab has not acted on yet must reset
+  // the sort and hide the rows here, not one frame later in `_headerHTML`.
+  _showTier2();
   // A tab switch/column hide resets the requested sort without refetching, and
   // a live result can repaint while that refetch is pending. The cached rows
   // still carry the sort that produced them (`_rowsSort`), so publishing them
@@ -860,7 +941,22 @@ export function _fetchInitialHistory(modelId) {
       _histFetchFailed(modelId, gen, seq);
       return;
     }
+    // Column visibility is part of the effective sort. Observe it before
+    // installing: a cross-tab hide can reset the sort while this page is in
+    // flight, and installing its rows/_rowsSort would publish the old order
+    // under the new header (or blank the table on the next render). Starting the
+    // current sort's page is the recovery; a discarded response must never leave
+    // the pending/blank state behind.
+    _showTier2();
+    if (_sortParam() !== sort) {
+      _fetchInitialHistory(modelId);
+      return;
+    }
     const rows = data.history || [];
+    // The page owns the provenance of every row it delivered. A first page
+    // replaces the tab's page-row set; live rows never join it.
+    const pageIds = new Set(rows.map(_historyRowIdentity));
+    _pageRowIds[tab] = pageIds;
     if (isHealth) {
       _healthTableRows = rows;
       _hasMoreHealth = data.has_more || false;
@@ -872,9 +968,15 @@ export function _fetchInitialHistory(modelId) {
     // Publish the window only with the rows it produced: the cursor these rows
     // expose is a cursor for this exact request.
     _rowsWindow[tab] = windowTag;
-    _loadedBaseline[tab] = rows.length;
+    _loadedBaseline[tab] = pageIds.size;
     const buffered = _takeLiveBuffer(tab, modelId, gen, seq, windowTag, sort);
-    if (buffered.length) _mergeLiveRows(rows, buffered, sort);
+    let unplaced = 0;
+    if (buffered.length) unplaced = _mergeLiveRows(rows, buffered, sort);
+    if (unplaced) {
+      logWarn(logTag('Modal', '\u2190', 'Warn', 'HistoryOrder'),
+        `${unplaced} buffered row(s) had no field for sort ${sort}`);
+    }
+    _capRows(rows, _historyCap(tab), _pinnedCursor[tab], pageIds);
     setHistFetchStatus('done');
     _renderSortedData(false);
   }).catch(e => {
@@ -966,14 +1068,18 @@ export function _loadMoreHistory() {
     if (_openModelKey !== modelId || _openGen !== gen || _histSeq !== seq) return;
     if (!data) { _loadMoreDidFail(modelId, gen, seq); return; }
     const newRows = data.history || [];
+    const pageIds = _pageRowIds[tab];
+    // Every row this page delivered is a page row from now on, even when it was
+    // already present as a duplicate boundary/live row: the reader loaded it.
+    for (const row of newRows) pageIds.add(_historyRowIdentity(row));
     if (isHealth) {
       _hasMoreHealth = data.has_more || false;
       _healthTableRows = _appendHistoryRows(_healthTableRows || [], newRows);
-      _loadedBaseline.health = Math.max(_loadedBaseline.health, _healthTableRows.length);
+      _loadedBaseline.health = pageIds.size;
     } else {
       _hasMoreBenchmark = data.has_more || false;
       _benchmarkHistory = _appendHistoryRows(_benchmarkHistory, newRows);
-      _loadedBaseline.benchmark = Math.max(_loadedBaseline.benchmark, _benchmarkHistory.length);
+      _loadedBaseline.benchmark = pageIds.size;
     }
     _pinnedCursor[tab] = null;
     _loadingMore = false;
@@ -985,23 +1091,18 @@ export function _loadMoreHistory() {
   });
 }
 
-// (ts_epoch, row_id) is the identity the backend cursor uses. Cached and live
-// records may lack row_id, so those fall back to (ts_epoch, tps) only: keying on
-// the timestamp alone would drop distinct records that share it.
-function _sameHistoryRow(a, b) {
-  if (a.ts_epoch !== b.ts_epoch) return false;
-  if (a.row_id != null && b.row_id != null) return String(a.row_id) === String(b.row_id);
-  return a.tps === b.tps;
-}
-
 // Append a next page without repeating a row the table already holds. The
 // cursor is a row identity, so an overlapping or retried page can legitimately
 // repeat a boundary row; the table must not show it twice. Defense in depth: the
 // load-more lock above already prevents a superseded request from issuing the
 // same cursor twice.
 function _appendHistoryRows(rows, incoming) {
+  const seen = new Set(rows.map(_historyRowIdentity));
   for (const row of incoming) {
-    if (!rows.some(existing => _sameHistoryRow(existing, row))) rows.push(row);
+    const identity = _historyRowIdentity(row);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    rows.push(row);
   }
   return rows;
 }
@@ -1009,39 +1110,48 @@ function _appendHistoryRows(rows, incoming) {
 // The live cap belongs to the cache, not to the caller: three pages is the floor,
 // the rows the reader actually loaded are never evicted, and one page of live
 // rows is allowed above that baseline before the oldest live row is trimmed.
+// `_loadedBaseline` is the number of page rows, never `rows.length`: live rows
+// must not ratchet the budget up by one page per prepend.
 function _historyCap(tab) {
   return Math.max(HISTORY_PAGE_SIZE * 3, _loadedBaseline[tab]) + _LIVE_ROW_BUFFER;
 }
 
-// Keep the newest `cap` rows regardless of the active sort, except the row an
-// in-flight page is cursored on. If the pin is the oldest row, trim the next
-// oldest instead; the pin is released when its page lands or the table resets.
-function _capRows(rows, cap, keep = null) {
+// Keep the newest `cap` rows, by provenance: a row that came from a server page
+// is protected, the oldest live row is trimmed first, and the row an in-flight
+// page is cursored on is never removed. Only a cache with no live row left may
+// fall back to a non-pinned page row (and then its provenance is removed with
+// it). The pin is released when its page lands or the table resets.
+function _capRows(rows, cap, keep = null, pageIds = null) {
+  const keepId = keep ? _historyRowIdentity(keep) : null;
   while (rows.length > cap) {
-    let oldest = -1;
+    let oldestLive = -1;
+    let oldestPage = -1;
     for (let i = 0; i < rows.length; i++) {
-      if (keep && _sameHistoryRow(rows[i], keep)) continue;
-      if (oldest < 0 || (rows[i].ts_epoch ?? 0) < (rows[oldest].ts_epoch ?? 0)) oldest = i;
+      const identity = _historyRowIdentity(rows[i]);
+      if (keepId && identity === keepId) continue;
+      const isPage = !!pageIds && pageIds.has(identity);
+      const oldest = isPage ? oldestPage : oldestLive;
+      if (oldest < 0 || (rows[i].ts_epoch ?? 0) < (rows[oldest].ts_epoch ?? 0)) {
+        if (isPage) oldestPage = i;
+        else oldestLive = i;
+      }
     }
-    if (oldest < 0) return;
-    rows.splice(oldest, 1);
+    const victim = oldestLive >= 0 ? oldestLive : oldestPage;
+    if (victim < 0) return;
+    const [removed] = rows.splice(victim, 1);
+    if (pageIds && oldestLive < 0) pageIds.delete(_historyRowIdentity(removed));
   }
 }
 
-// Insert one record at the position the given sort assigns it. Returns false
-// when the sort has no place for the record (its sorted field is absent), so the
-// caller can refetch instead of guessing.
+// Insert one record at the position the given sort assigns it. Missing values
+// sort last in both directions: `_compareRows` implements the server's NULL-last
+// policy, so a record without the sorted field still has one correct place.
+// Only an unknown sort id has no field and is unplaceable; the caller reports
+// that programming error instead of guessing.
 function _insertHistoryRow(rows, record, sort) {
   const desc = sort.startsWith('-');
   const field = _SORT_FIELDS.get(desc ? sort.slice(1) : sort);
   if (!field) return false;
-  if (record[field] == null) {
-    // Time order is the one order a record without the field can still join:
-    // newest first for descending, oldest first for ascending.
-    if (sort === '-time') { rows.unshift(record); return true; }
-    if (sort === 'time') { rows.push(record); return true; }
-    return false;
-  }
   const cmp = _compareRows(field, desc ? -1 : 1);
   let idx = rows.findIndex(r => cmp(r, record) > 0);
   if (idx < 0) idx = rows.length;
@@ -1051,12 +1161,22 @@ function _insertHistoryRow(rows, record, sort) {
 
 // Merge the rows buffered during a first page through the same sort-aware
 // insertion and identity dedupe as a live prepend. The page supplies the order;
-// these rows are only the truth it could not have contained.
+// these rows are only the truth it could not have contained. Returns the number
+// of records whose sort id has no field (an unplaceable record is still kept at
+// the end so the buffer never silently loses truth, but the caller must report
+// the inconsistency).
 function _mergeLiveRows(rows, incoming, sort) {
+  let unplaced = 0;
+  const seen = new Set(rows.map(_historyRowIdentity));
   for (const record of incoming) {
-    if (rows.some(r => _sameHistoryRow(r, record))) continue;
-    _insertHistoryRow(rows, record, sort);
+    const identity = _historyRowIdentity(record);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    if (_insertHistoryRow(rows, record, sort)) continue;
+    rows.push(record);
+    unplaced++;
   }
+  return unplaced;
 }
 
 export function prependHistoryRecord(record, isHealth) {
@@ -1071,14 +1191,15 @@ export function prependHistoryRecord(record, isHealth) {
   if (firstPage && firstPage.tab === tab && firstPage.modelId === _openModelKey
       && firstPage.gen === _openGen && firstPage.seq === _histSeq
       && firstPage.windowTag === histWindowTag() && firstPage.sort === _sortParam()) {
-    if (!_liveBuffer.some(r => _sameHistoryRow(r, record))) _liveBuffer.push(record);
+    if (!_liveBuffer.some(r => _historyRowIdentity(r) === _historyRowIdentity(record))) _liveBuffer.push(record);
     return;
   }
   // A live record belongs to the window that ends now, which is not necessarily
   // the window this cache was fetched under. Dropping the prepend keeps two
   // windows' rows from mixing; an in-flight page would have buffered it above.
   if (_rowsWindow[tab] !== histWindowTag()) return;
-  if (rows.some(r => _sameHistoryRow(r, record))) return;
+  const identity = _historyRowIdentity(record);
+  if (rows.some(r => _historyRowIdentity(r) === identity)) return;
   // The cached array is ordered by the sort that produced it (`_rowsSort`), which
   // can trail the header while a new sort's first page is in flight. There is no
   // page to buffer into in that state, so the by-sort insertion below is only a
@@ -1086,7 +1207,9 @@ export function prependHistoryRecord(record, isHealth) {
   const active = _historyTab === tab;
   const sort = _rowsSort[tab] || (active ? _sortParam() : '-time');
   if (!_insertHistoryRow(rows, record, sort)) {
-    // A row without the sorted column cannot be placed without guessing.
+    // An unknown sort id has no field to place the record by. The active tab
+    // re-enters the first-page owner; a hidden tab marks its order untrustworthy
+    // and keeps the record so reopening refetches around it.
     if (active) {
       if (_openModelKey) _fetchInitialHistory(_openModelKey);
       return;
@@ -1096,7 +1219,7 @@ export function prependHistoryRecord(record, isHealth) {
     _rowsSort[tab] = null;
     rows.unshift(record);
   }
-  _capRows(rows, _historyCap(tab), _pinnedCursor[tab]);
+  _capRows(rows, _historyCap(tab), _pinnedCursor[tab], _pageRowIds[tab]);
   if (active) _renderSortedData(true);
 }
 
@@ -1116,6 +1239,7 @@ function _resetHistoryWindow() {
   _rowsSort = { benchmark: null, health: null };
   _rowsWindow = { benchmark: null, health: null };
   _loadedBaseline = { benchmark: 0, health: 0 };
+  _pageRowIds = { benchmark: new Set(), health: new Set() };
   _pinnedCursor = { benchmark: null, health: null };
   _firstPage = null;
   _liveBuffer = [];
@@ -1146,6 +1270,7 @@ export function resetHistoryState() {
   _rowsSort = { benchmark: null, health: null };
   _rowsWindow = { benchmark: null, health: null };
   _loadedBaseline = { benchmark: 0, health: 0 };
+  _pageRowIds = { benchmark: new Set(), health: new Set() };
   _pinnedCursor = { benchmark: null, health: null };
   _firstPage = null;
   _liveBuffer = [];
@@ -1166,8 +1291,28 @@ export function resetHistoryForOpen() {
   _rowsSort = { benchmark: null, health: null };
   _rowsWindow = { benchmark: null, health: null };
   _loadedBaseline = { benchmark: 0, health: 0 };
+  _pageRowIds = { benchmark: new Set(), health: new Set() };
   _pinnedCursor = { benchmark: null, health: null };
   _firstPage = null;
   _liveBuffer = [];
   _expandedRows.clear();
+}
+
+// The history owner registers the one "the note lost its focused control" hand
+// off. modal-ranges.js owns the note and cannot import this module back without
+// a cycle; the same registration seam already carries the window reset.
+setHistFocusHandoffFn(() => _historyFocusLanding(document.getElementById('modal')));
+
+// A second tab can hide the sorted column. `storage` is the only signal this
+// module gets for that write, and the effective-sort owner is the only place
+// that may reset the sort, supersede an in-flight page, and refetch. An
+// unchanged sort still repaints because the visible columns changed.
+function _onHistoryStorage(e) {
+  if (!e || e.key !== LS.TABLE_COLS || !_openModelKey) return;
+  if (_syncHistoryOrder()) _fetchInitialHistory(_openModelKey);
+  else _renderSortedData(true);
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', _onHistoryStorage);
 }

@@ -133,17 +133,33 @@ class PeriodicBatcher:
         if self._task is None or self._task.done():
             self._task = asyncio.ensure_future(self._flush_loop())
 
-    async def stop(self):
+    async def stop(self) -> bool:
+        """Stop the loop and flush outstanding work.
+
+        Returns True when the final flush succeeded (or there was nothing to
+        flush) and False when work is still buffered. Subclasses with a safe
+        retry path override ``_final_flush``; the shared default flushes once so
+        a broadcaster cannot duplicate notifications.
+        """
+        await self._cancel_loop()
+        flushed = await self._final_flush()
+        if flushed is False:
+            _log.error(
+                "%s: final flush failed; %d item(s) remain buffered",
+                type(self).__name__, self.buffered_count(),
+            )
+        return flushed is not False
+
+    async def _cancel_loop(self) -> None:
+        """Cancel and await the periodic loop, suppressing its cancellation."""
         if self._task and not self._task.done():
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-        flushed = await self.flush()
-        if flushed is False:
-            _log.error(
-                "%s: final flush failed; %d item(s) retained for retry",
-                type(self).__name__, self.buffered_count(),
-            )
+
+    async def _final_flush(self):
+        """One final flush attempt; subclasses may retry where it is safe."""
+        return await self.flush()
 
     async def flush(self):
         raise NotImplementedError

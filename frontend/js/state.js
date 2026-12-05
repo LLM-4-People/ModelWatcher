@@ -34,6 +34,36 @@ export const LS = {
   BUCKET_CACHE: 'mw_buckets2_modal',
 };
 
+// One guarded accessor for browser storage. Reading the `localStorage`
+// property itself can throw a SecurityError when the browser blocks site data,
+// and some embedded engines expose it as null; a write can also fail on quota
+// or privacy mode. Persisting a preference is best-effort and must never abort
+// module init (the render-blocking FOUC bootstrap already guards the same API;
+// it cannot import this module, so its try/catch is the one justified
+// duplicate). The return values are the accessor's contract: a missing read is
+// null, a failed write/remove is false.
+function _ls() {
+  try { return globalThis.localStorage || null; } catch (e) { return null; }
+}
+
+export function storageGet(key) {
+  const store = _ls();
+  if (!store) return null;
+  try { return store.getItem(key); } catch (e) { return null; }
+}
+
+export function storageSet(key, value) {
+  const store = _ls();
+  if (!store) return false;
+  try { store.setItem(key, String(value)); return true; } catch (e) { return false; }
+}
+
+export function storageRemove(key) {
+  const store = _ls();
+  if (!store) return false;
+  try { store.removeItem(key); return true; } catch (e) { return false; }
+}
+
 export const state = {
   models: [],
   metrics: {},

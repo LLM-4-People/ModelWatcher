@@ -299,6 +299,28 @@ export const LS = {
   HIST_SINCE: 'mw_hist_since',
   HIST_UNTIL: 'mw_hist_until',
 };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "api.mjs": """
 export function fetchChartData(...a) { return globalThis.__fetchChartData(...a); }
@@ -400,6 +422,28 @@ export const state = {
 };
 export const _etags = {};
 export const LS = { TABLE_COLS: 'mw_table_cols' };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
@@ -416,6 +460,8 @@ export const logWarn = () => {};
 export const logInfo = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const setWSStatusText = () => '';
+export const isRendered = (el) => !!el;
+export const focusIfRendered = (el) => { if (el && typeof el.focus === 'function') { el.focus(); return true; } return false; };
 """,
     "format.mjs": """
 import { state } from './state.mjs';
@@ -461,6 +507,8 @@ export function getHistUntil() { return _until; }
 export function _updateHistRangeLabel() {}
 export function setHistFetchStatus() {}
 export function setOpenModelKey() {}
+export function setHistFocusHandoffFn() {}
+export function modalChartFocusFallback() { return null; }
 """,
 }
 

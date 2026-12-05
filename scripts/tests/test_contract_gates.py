@@ -1402,10 +1402,11 @@ def test_in_place_js_edit_refreshes_the_parent_and_child_urls(tmp_path, monkeypa
 
 
 def test_srcset_candidates_are_versioned_with_the_per_file_hash():
-    """The 2x header mark must not ship on a 30-day asset cache unversioned.
+    """The 2x header mark must not ship unversioned.
 
-    ``?v=`` is the only cache-busting signal for PNG assets (30-day max-age),
-    and the versioning pass rewrote ``href``/``src`` only. A ``srcset`` was
+    ``?v=`` is the only signal that lets a PNG asset be cached immutably (an
+    unknown or missing version revalidates), and the versioning pass rewrote
+    ``href``/``src`` only. A ``srcset`` was
     therefore served from the previous deploy until the cache expired, which
     is exactly when the retina source matters most. Every candidate must carry
     its own file's hash: ``icon-48.png`` and ``icon-96.png`` are different

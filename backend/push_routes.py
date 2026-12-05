@@ -1,6 +1,6 @@
 """Push subscription HTTP adapter.
 
-Parses and validates request bodies, applies per-IP/global rate limits, maps
+Parses and validates request bodies, applies per-client-source/global rate limits, maps
 outcomes to status codes, and returns JSON. Every delivery or subscription
 domain concern (VAPID keys, fan-out, dead-subscription removal, startup
 maintenance, subscriber preference policy) lives in ``backend.push_service``.
@@ -22,6 +22,7 @@ from backend.http_utils import (
     client_bucket,
     error_response,
     orjson_response,
+    push_auth_proof,
 )
 from backend.schemas import PushSubscribeBody, PushTestBody, PushUnsubscribeBody, PushUpdatePrefsBody
 from backend.security import has_unsafe_text, scrub_urls
@@ -266,8 +267,9 @@ async def handle_push_unsubscribe(request: Request, body: PushUnsubscribeBody):
 async def handle_push_update_prefs(request: Request, body: PushUpdatePrefsBody):
     """PUT /api/push/preferences - Update notification prefs for a push subscriber.
 
-    Rate limited per-IP. With ``client_id`` the caller must also send the
-    subscription's ``auth`` secret: a guessed client_id cannot mute another
+    Rate limited per client source (one IPv4 address or one IPv6 /64). With
+    ``client_id`` the caller must also send the subscription's ``auth`` secret:
+    a guessed client_id cannot mute another
     subscriber. Without ``client_id`` the endpoint URL itself is the bearer
     secret. Every success, mismatch, and unknown subscription gets the same
     ``{"ok": true}`` body so this route is not an existence oracle.
@@ -361,7 +363,8 @@ async def handle_push_test(request: Request, body: PushTestBody):
         return error_response(ERR_DELIVERY_FAILED, 502)
 
 
-async def handle_push_validate(request: Request, client_id: str = ""):
+async def handle_push_validate(request: Request, client_id: str = "",
+                               x_push_auth: str | None = None):
     """GET /api/push/validate - Check whether this client still has a subscription.
 
     A push endpoint URL is a bearer capability: anyone holding it can have
@@ -387,9 +390,9 @@ async def handle_push_validate(request: Request, client_id: str = ""):
     err = _validate_client_id_str(client_id)
     if err:
         return err
-    # Read-only lookup; the route writes nothing. The header is untrusted: an
-    # invalid or absent proof simply matches no row and answers false.
-    auth = request.headers.get("x-push-auth", "")
+    # Read-only lookup; the route writes nothing. The proof is untrusted: an
+    # invalid or absent value simply matches no row and answers false.
+    auth = push_auth_proof(request, x_push_auth) or ""
     sub, _scope = await asyncio.to_thread(
         db_push.get_push_authority, client_id, auth)
     return {"valid": True} if sub else {"valid": False}

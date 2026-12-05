@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 import _workflow_invocations as wi
+import conftest
 import pytest
 import yaml
 
@@ -32,6 +33,8 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 DEV_REQUIREMENTS = ROOT / "requirements-dev.txt"
 PACKAGE_LOCK = ROOT / "package-lock.json"
 S4_RENDERED = "scripts/tests/test_frontend_round30_s4_rendered.py"
+BROWSER_RENDERED = "scripts/tests/test_frontend_round31_s4_rendered.py"
+BROWSER_RENDERED_CASE = "test_a_fast_first_page_paints_a_bound_load_more"
 BROWSER_COMMAND = "python -m playwright install --with-deps chromium"
 DEPLOYMENT = ROOT / "docs" / "DEPLOYMENT.md"
 
@@ -322,6 +325,43 @@ def test_fenced_examples_do_not_end_or_create_sections():
     assert sections["v1.0.5"] == "No upgrade action required."
 
 
+VALID_HEADING_FORMS = [
+    "## v1.0.5",
+    "  ## v1.0.5",
+    "   ## v1.0.5",
+    "## v1.0.5 ##",
+    "## v1.0.5 ###",
+    "## v1.0.5 ## ",
+    "##  v1.0.5",
+    "##\tv1.0.5",
+    "## v1.0.5\t",
+]
+
+INVALID_HEADING_FORMS = [
+    "    ## v1.0.5",   # four leading spaces is an indented code block
+    "##v1.0.5",        # no space after the hashes
+    "### v1.0.5",      # level 3
+    "## v1.0.5#",      # closing hashes need a separating space
+    "## v1.0.5 ## extra",
+    "## v01.0.5",
+    "\t## v1.0.5",
+]
+
+
+@pytest.mark.parametrize("heading", VALID_HEADING_FORMS)
+def test_valid_commonmark_atx_headings_are_sections(heading):
+    document = f"{heading}\n\nNo upgrade action required.\n"
+    assert NV.parse_upgrade_notes(document) == {
+        "v1.0.5": "No upgrade action required."
+    }
+
+
+@pytest.mark.parametrize("heading", INVALID_HEADING_FORMS)
+def test_non_atx_forms_are_not_sections(heading):
+    document = f"{heading}\n\nNo upgrade action required.\n"
+    assert NV.parse_upgrade_notes(document) == {}
+
+
 def test_render_notes_appends_the_upgrade_section_before_the_artifact_block():
     notes = NV.render_notes(
         "v1.0.5",
@@ -350,6 +390,48 @@ def test_each_release_section_names_every_required_key_its_example_gained():
         f"docs/UPGRADING.md {tag} does not name the new required keys {missing}"
         for tag, missing in problems
     )
+
+
+def test_the_newest_section_does_not_default_a_required_websocket_key():
+    """A required key refuses the boot when absent, so "N by default" is false."""
+    sections = NV.parse_upgrade_notes(UPGRADING.read_text(encoding="utf-8"))
+    newest = max(sections, key=_version)
+    section = " ".join(sections[newest].split())
+    required = APP_KEYS["websocket"].required
+    assert required, "the websocket KeySpec no longer declares required keys"
+    defaulted = [
+        name for name in required
+        if re.search(
+            rf"`(?:websocket\.)?{re.escape(name)}`[^.;]{{0,80}}?\bby default\b",
+            section,
+        )
+    ]
+    assert not defaulted, (
+        f"docs/UPGRADING.md {newest} calls required websocket keys defaulted: "
+        f"{defaulted}"
+    )
+
+
+def test_upgrade_and_deploy_agree_on_unbound_snapshot_adoption():
+    """An unbound pre-v1.2.7 snapshot is adopted only when the target loads it."""
+    sections = NV.parse_upgrade_notes(UPGRADING.read_text(encoding="utf-8"))
+    newest = max(sections, key=_version)
+    upgrading = " ".join(sections[newest].split())
+    deployment = _flat(DEPLOYMENT)
+    old_claim = re.compile(r"stale or unbound[^.]*?never trusted")
+    for label, text in (("UPGRADING.md", upgrading), ("DEPLOYMENT.md", deployment)):
+        assert not old_claim.search(text), (
+            f"docs/{label} still says a stale or unbound snapshot is never trusted"
+        )
+    assert "stale snapshot is never trusted" in upgrading, (
+        "the newest upgrade notes must say a stale snapshot is never trusted"
+    )
+    adoption = re.compile(r"unbound.{0,160}?adopted only when the rollback target")
+    for label, text in (("UPGRADING.md", upgrading), ("DEPLOYMENT.md", deployment)):
+        assert adoption.search(text), (
+            f"docs/{label} does not say an unbound snapshot is adopted only "
+            "when the rollback target loads it"
+        )
 
 
 # --- the release job path: next_version renders the section -----------------
@@ -504,6 +586,24 @@ def test_cli_fails_when_the_upgrade_notes_file_is_missing(tmp_path):
 # --- the CI job that supplies the gate's history and browser ---------------
 
 
+def _workflow() -> dict:
+    return yaml.safe_load(CI.read_text(encoding="utf-8"))
+
+
+def _steps() -> list[dict]:
+    return _workflow()["jobs"]["python"]["steps"]
+
+
+def _pins() -> dict[str, str]:
+    pins = {}
+    for line in DEV_REQUIREMENTS.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            name, _, version = line.partition("==")
+            pins[name.lower()] = version
+    return pins
+
+
 _FAKE_BROWSER = """\
 import contextlib
 
@@ -523,25 +623,8 @@ def sync_playwright():
 """
 
 
-def _workflow() -> dict:
-    return yaml.safe_load(CI.read_text(encoding="utf-8"))
-
-
-def _steps() -> list[dict]:
-    return _workflow()["jobs"]["python"]["steps"]
-
-
-def _pins() -> dict[str, str]:
-    pins = {}
-    for line in DEV_REQUIREMENTS.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            name, _, version = line.partition("==")
-            pins[name.lower()] = version
-    return pins
-
-
 def _fake_playwright(tmp_path: Path, *, browser: bool) -> Path:
+    """A fake `playwright`: absent sync_api, or one whose Chromium is missing."""
     package = tmp_path / "fake-pw"
     module = package / "playwright"
     module.mkdir(parents=True)
@@ -551,7 +634,8 @@ def _fake_playwright(tmp_path: Path, *, browser: bool) -> Path:
     return package
 
 
-def _run_rendered(tmp_path: Path, *, browser: bool, release: bool,
+def _run_rendered(tmp_path: Path, *, module: str = S4_RENDERED,
+                  browser: bool = False, release: bool = False,
                   select: str | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(_fake_playwright(tmp_path, browser=browser))
@@ -560,7 +644,7 @@ def _run_rendered(tmp_path: Path, *, browser: bool, release: bool,
     else:
         env.pop("MW_RELEASE", None)
     args = [
-        sys.executable, "-m", "pytest", S4_RENDERED,
+        sys.executable, "-m", "pytest", module,
         "-c", "pyproject.toml", "--confcutdir", "scripts/tests",
         "-q", "-o", "addopts=", "-rs",
     ]
@@ -622,11 +706,54 @@ def test_the_python_step_list_is_pinned_and_rejects_insert_delete_reorder():
     assert any("does not match the shipped step" in error for error in errors), errors
 
 
-@pytest.mark.parametrize("browser", [False, True], ids=["no-package", "no-browser"])
-def test_release_mode_fails_a_skipped_rendered_contract(tmp_path, browser):
+RENDERED_MODULE_GLOB = "test_frontend_*_rendered.py"
+
+
+def test_every_rendered_module_is_release_required():
+    """Every rendered browser suite is release-blocking unless explicitly exempt.
+
+    `conftest.py` makes a release-mode skip fail by matching the module stem
+    against its registry. A hand-maintained registry drifts when a new rendered
+    suite lands, and the release then goes green with the browser half unrun.
+    Enumerate the files the guard sees and compare both sets, so a new suite,
+    a stale entry, or an unjustified exemption fails review instead.
+    """
+    modules = {
+        path.stem
+        for path in (ROOT / "scripts" / "tests").glob(RENDERED_MODULE_GLOB)
+        if path.is_file()
+    }
+    required = conftest.RELEASE_REQUIRED_RENDERED_MODULES
+    exempt = conftest.RELEASE_EXEMPT_RENDERED_MODULES
+    assert modules, f"no {RENDERED_MODULE_GLOB} files under scripts/tests"
+    assert required.isdisjoint(exempt), (
+        "rendered modules are both required and exempt: "
+        f"{sorted(required & exempt)}"
+    )
+    assert not (missing := sorted(required - modules)), (
+        f"RELEASE_REQUIRED_RENDERED_MODULES names missing modules: {missing}"
+    )
+    assert not (stale := sorted(exempt - modules)), (
+        f"RELEASE_EXEMPT_RENDERED_MODULES names missing modules: {stale}"
+    )
+    assert not (unregistered := sorted(modules - required - exempt)), (
+        f"{unregistered} are rendered browser suites but are not in "
+        "RELEASE_REQUIRED_RENDERED_MODULES; add the stem or record a reviewed "
+        "exemption in RELEASE_EXEMPT_RENDERED_MODULES"
+    )
+
+
+def test_release_mode_fails_a_skipped_rendered_contract(tmp_path):
+    """The registry entry must change behaviour, not just be listed.
+
+    The fake Playwright launches and reports Chromium missing, so the shared
+    browser fixture skips a real release-required module. With MW_RELEASE=1 the
+    conftest hook must turn that skip into a failed run and name the install
+    command instead of letting the release go green.
+    """
     result = _run_rendered(
-        tmp_path, browser=browser, release=True,
-        select="notification" if browser else None,
+        tmp_path, module=BROWSER_RENDERED, browser=True, release=True,
+        select=BROWSER_RENDERED_CASE,
     )
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
@@ -634,7 +761,7 @@ def test_release_mode_fails_a_skipped_rendered_contract(tmp_path, browser):
 
 
 def test_outside_release_mode_a_missing_browser_still_skips(tmp_path):
-    result = _run_rendered(tmp_path, browser=False, release=False)
+    result = _run_rendered(tmp_path)
     output = result.stdout + result.stderr
     assert "rendered contract was skipped in release mode" not in output
     assert result.returncode in (0, 5), output

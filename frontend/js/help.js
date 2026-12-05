@@ -205,7 +205,7 @@ function openHelpPanel() {
   panel.removeAttribute('inert');
   panel.removeAttribute('aria-hidden');
   panel.setAttribute('aria-modal', 'true');
-  setDialogProjection(panel);
+  setDialogProjection(panel, [backdrop]);
   if (_closeNotifPanelFn) _closeNotifPanelFn();
   _renderTab();
   // Flush the closed layout so the browser has a "from" style to animate; a

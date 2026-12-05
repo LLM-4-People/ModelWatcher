@@ -45,6 +45,7 @@ import contextlib
 import hashlib
 import lzma
 import math
+import tempfile
 import threading
 import zlib
 from collections import OrderedDict
@@ -53,7 +54,7 @@ from datetime import UTC, datetime, timedelta
 import orjson
 
 import backend.state as st
-from backend.coltypes import usable_ts
+from backend.coltypes import usable_ts, usable_ts_sql
 from backend.state import c, parse_model_key, utc_now_iso
 
 KIND_TEST_RESULT = "test_result"
@@ -233,6 +234,24 @@ def stored_decode_row_cap(meta) -> int:
     return min(value, _MAX_DECODE_ROWS)
 
 
+def decoded_bytes_for_rows(row_count) -> int:
+    """Worst-case decoded width of one chunk with ``row_count`` rows.
+
+    The read admissions compare this against a per-operation byte term; the
+    live configuration's fold cap is deliberately not consulted, because it
+    describes what a future fold may write, not this chunk's rows. A forged or
+    missing row count is treated as the absolute row ceiling, so admission
+    stays conservative.
+    """
+    try:
+        count = int(row_count)
+    except (TypeError, ValueError):
+        count = _MAX_DECODE_ROWS
+    if count <= 0:
+        return 0
+    return min(count, _MAX_DECODE_ROWS) * _DECODED_ROW_BYTES
+
+
 def chunk_limits(meta) -> tuple[int, int]:
     """``(row cap, decoded byte cap)`` for one stored chunk.
 
@@ -381,24 +400,6 @@ def summarize(rows, columns=None) -> dict:
     return summary.as_dict()
 
 
-def _payload_columns(rows, columns) -> list[str]:
-    """Column subset for a v2 payload; ``timestamp``/``provider`` always kept.
-
-    Every other column appears only when at least one row has a non-null value
-    for it. ``timestamp`` and ``provider`` are exact stored values, so they are
-    emitted even when every value is null: omitting them would make the decoder
-    fall back to a reconstructed value, and the fold would refuse a legal row.
-    """
-    used = []
-    for col in columns:
-        if col in ("timestamp", "provider"):
-            used.append(col)
-            continue
-        if any(_get(row, col) is not None for row in rows):
-            used.append(col)
-    return used
-
-
 def _check_literal_columns(rows, cols, model_key, test_type) -> None:
     """Refuse a row whose literal ``timestamp``/``provider`` cannot round-trip.
 
@@ -422,55 +423,204 @@ def _check_literal_columns(rows, cols, model_key, test_type) -> None:
                     f"is not a string: {provider!r}")
 
 
+def _compress_stream(codec: str, level: int, source) -> tuple[bytes, bytes, int]:
+    """Compress a seekable JSON file, hashing and counting it in one pass.
+
+    Returns ``(payload, sha256_digest, raw_len)``. The raw document never has to
+    be resident: the caller writes it to an anonymous temp file and this reads
+    it in bounded blocks, so neither the row batch, the ``body`` list, nor the
+    full uncompressed bytes coexist with the compressed payload.
+    """
+    digest = hashlib.sha256()
+    compressor = (zlib.compressobj(level) if codec == "zlib"
+                  else lzma.LZMACompressor(preset=level))
+    payload = bytearray()
+    total = 0
+    source.seek(0)
+    while True:
+        block = source.read(1024 * 1024)
+        if not block:
+            break
+        total += len(block)
+        digest.update(block)
+        payload += compressor.compress(block)
+    payload += compressor.flush()
+    return bytes(payload), digest.digest(), total
+
+
+def _encode_raw_body(columns, cols, rows, codec: str, level: int) -> tuple:
+    """Write the final v2 document to a temp file from full column-value rows.
+
+    ``rows`` yields each row's array in ``columns`` order (a second pass over a
+    re-openable source, or the spool of a one-shot iterable). This pass projects
+    each array onto ``cols`` and writes the document incrementally; the
+    compressed payload and one row array are the only live representations.
+    """
+    positions = [columns.index(col) for col in cols]
+    with tempfile.TemporaryFile() as raw:
+        raw.write(b'{"v":' + str(ENCODING_VERSION).encode()
+                  + b',"cols":' + orjson.dumps(cols) + b',"rows":[')
+        first = True
+        for values in rows:
+            selected = [values[index] for index in positions]
+            if not first:
+                raw.write(b",")
+            raw.write(orjson.dumps(selected))
+            first = False
+        raw.write(b"]}")
+        raw.flush()
+        return _compress_stream(codec, level, raw)
+
+
+def _row_reader(rows):
+    """A re-openable row iterator for the two-pass encode, or ``None``.
+
+    Production fold/merge sources and the test/API list form can be iterated
+    twice; a caller's one-shot generator falls back to a disk spool instead of
+    being materialised.
+    """
+    if isinstance(rows, ChunkRowSource):
+        return rows.open
+    if isinstance(rows, (list, tuple)):
+        return lambda: iter(rows)
+    return None
+
+
+def _scan_rows(rows, columns, model_key: str, test_type: str):
+    """Validate, summarise, and discover the payload columns in one pass."""
+    used: set[str] = set()
+    summary = _RowSummary()
+    string_values = 0
+    count = 0
+    for row in rows:
+        count += 1
+        _check_finite((row,), columns)
+        # The table's own provider column decides whether provider is an exact
+        # stored value here; a column absent from the table is not required
+        # (the v1 shape reconstructs it).
+        _check_literal_columns((row,), columns, model_key, test_type)
+        values = [_get(row, col) for col in columns]
+        try:
+            # Prove every value is encodable before the document pass writes
+            # anything (a BLOB in a folded column is a refusal, not a crash).
+            orjson.dumps(values)
+        except (TypeError, ValueError, OverflowError, UnicodeError) as exc:
+            raise ColdEncodingError(
+                f"{model_key} {test_type}: a stored value cannot be encoded "
+                f"({type(exc).__name__})") from exc
+        string_values += sum(1 for value in values if isinstance(value, str))
+        for col, value in zip(columns, values, strict=True):
+            if value is not None:
+                used.add(col)
+        summary.add(row)
+    return used, string_values, summary, count
+
+
+def _column_values(rows, columns):
+    """Yield each row's values in ``columns`` order (the document pass)."""
+    for row in rows:
+        yield [_get(row, col) for col in columns]
+
+
+@contextlib.contextmanager
+def _spooled_temp_file():
+    """An anonymous temporary file whose lifetime the caller's stack owns."""
+    with tempfile.TemporaryFile() as handle:
+        yield handle
+
+
+def _scan_spooled_rows(rows, columns, model_key, test_type, stack):
+    """Spool a one-shot iterable to disk, scan it, and return its body rows."""
+    spool = stack.enter_context(_spooled_temp_file())
+
+    def spooled_rows():
+        for row in rows:
+            values = [_get(row, col) for col in columns]
+            spool.write(orjson.dumps(values))
+            spool.write(b"\n")
+            yield row
+
+    used, string_values, summary, count = _scan_rows(
+        spooled_rows(), columns, model_key, test_type)
+    spool.seek(0)
+    return (used, string_values, summary, count,
+            (orjson.loads(line) for line in spool))
+
+
+def _checked_payload_columns(columns, used, string_values, model_key,
+                             test_type) -> list[str]:
+    """Pick the stored columns and refuse a document over the decode caps."""
+    cols = [col for col in columns
+            if col in ("timestamp", "provider") or col in used]
+    if "timestamp" not in cols:
+        raise ColdEncodingError(
+            f"{model_key} {test_type}: the stored columns have no timestamp")
+    # Same string count the reader's prescan will see: the three top-level
+    # keys, every column name, and every stored string value. A chunk over
+    # this cap would be refused on every decode, so never write it.
+    string_values += 3 + len(cols)
+    if string_values > _MAX_DECODE_STRINGS:
+        raise ColdEncodingError(
+            f"{model_key} {test_type}: {string_values} stored string "
+            f"value(s) exceed the {_MAX_DECODE_STRINGS}-string cold-chunk "
+            "cap; lower metrics.cold_fold_max_rows/testing.max_retries, "
+            "shorten stored text, or reduce the period"
+        )
+    return cols
+
+
 def encode_rows(rows, model_key: str, test_type: str, *, columns,
                 codec: str, level: int, row_cap: int | None = None) -> dict:
-    """Encode one chunk. Returns its chunk metadata plus ``payload`` bytes.
+    """Encode one chunk as a streamed document. Returns metadata plus payload.
 
     A stored value orjson cannot represent (a BLOB in a folded column from an
     import or a restored database) is a data-shaped refusal, not a bug in the
     fold: it becomes ``ColdEncodingError`` so the caller's per-group savepoint
     rolls back only that period and records a bounded refusal.
 
+    The batch, the ``body`` list, and the full uncompressed document are never
+    resident together. A re-openable source is scanned once (validate,
+    summarise, discover the used columns) and written once directly to an
+    anonymous temp file; the compressed payload and one row are the only live
+    representations. A one-shot iterable is spooled to disk on the scan pass so
+    it is never materialised in memory. One legal 20,000-row worst-text chunk
+    used to add ~126 MiB VmHWM; it now measures ~54 MiB.
+
     ``row_cap`` is the promise a rewrite inherits (a merge or trim of an
     existing chunk), so a legal configuration reduction cannot make the
     rebuilt payload fail its own verification.
     """
-    if not rows:
-        raise ColdEncodingError("refusing to encode an empty chunk")
-    encoder = _CODECS.get(codec)
-    if encoder is None:
+    if codec not in _CODECS:
         raise ColdEncodingError(f"unknown codec {codec!r}")
-    _check_finite(rows, columns)
-    cols = _payload_columns(rows, columns)
-    if "timestamp" not in cols:
-        raise ColdEncodingError(
-            f"{model_key} {test_type}: the stored columns have no timestamp")
-    _check_literal_columns(rows, cols, model_key, test_type)
-    try:
-        body = [[_get(row, col) for col in cols] for row in rows]
-        # Same string count the reader's prescan will see: the three top-level
-        # keys, every column name, and every stored string value. A chunk over
-        # this cap would be refused on every decode, so never write it.
-        string_values = 3 + len(cols) + sum(
-            1 for values in body for value in values if isinstance(value, str))
-        if string_values > _MAX_DECODE_STRINGS:
+    reader = _row_reader(rows)
+    with contextlib.ExitStack() as stack:
+        if reader is not None:
+            used, string_values, summary, count = _scan_rows(
+                reader(), columns, model_key, test_type)
+            body_rows = _column_values(reader(), columns)
+        else:
+            (used, string_values, summary, count,
+             body_rows) = _scan_spooled_rows(
+                rows, columns, model_key, test_type, stack)
+        if not count:
+            raise ColdEncodingError("refusing to encode an empty chunk")
+        cols = _checked_payload_columns(
+            columns, used, string_values, model_key, test_type)
+        try:
+            payload, digest, raw_len = _encode_raw_body(
+                columns, cols, body_rows, codec, level)
+        except ColdEncodingError:
+            raise
+        except (TypeError, ValueError, OverflowError, UnicodeError) as exc:
             raise ColdEncodingError(
-                f"{model_key} {test_type}: {string_values} stored string "
-                f"value(s) exceed the {_MAX_DECODE_STRINGS}-string cold-chunk "
-                "cap; lower metrics.cold_fold_max_rows/testing.max_retries, "
-                "shorten stored text, or reduce the period"
-            )
-        raw = orjson.dumps({"v": ENCODING_VERSION, "cols": cols, "rows": body})
-    except (TypeError, ValueError, OverflowError, UnicodeError) as exc:
-        raise ColdEncodingError(
-            f"{model_key} {test_type}: a stored value cannot be encoded "
-            f"({type(exc).__name__})") from exc
+                f"{model_key} {test_type}: a stored value cannot be encoded "
+                f"({type(exc).__name__})") from exc
     live_cap, _ = decoded_limits()
     # The promise this payload is readable under. A live configuration above
     # the absolute ceiling is still honoured at read time (the live cap
     # participates in the max), but the stored property itself never exceeds
     # the ceiling a corrupted value could abuse.
-    promised = max(len(rows), live_cap, int(row_cap or 0))
+    promised = max(count, live_cap, int(row_cap or 0))
     stored_cap = min(_MAX_DECODE_ROWS, promised)
     # Write/read budget parity: the reader will refuse this exact payload
     # through chunk_limits(), so refuse to store it. Otherwise a live config
@@ -479,15 +629,14 @@ def encode_rows(rows, model_key: str, test_type: str, *, columns,
     # success, but every read after a cache clear would refuse the chunk and
     # the raw rows are gone. One predicate, the same one the reader uses.
     effective_rows, byte_cap = chunk_limits({"decode_row_cap": stored_cap})
-    if len(raw) > byte_cap:
+    if raw_len > byte_cap:
         raise ColdEncodingError(
-            f"{model_key} {test_type}: encoded payload is {len(raw)} byte(s), "
+            f"{model_key} {test_type}: encoded payload is {raw_len} byte(s), "
             f"over the {byte_cap}-byte cold-chunk cap for {effective_rows} "
-            f"row(s) ({len(rows)} row(s) in this batch). Lower "
+            f"row(s) ({count} row(s) in this batch). Lower "
             "metrics.cold_fold_max_rows/testing.max_retries, shorten the "
             "chunk period, or reduce stored text"
         )
-    payload = encoder(raw, level)
     return {
         "kind": KIND_TEST_RESULT,
         "model_key": model_key,
@@ -496,9 +645,9 @@ def encode_rows(rows, model_key: str, test_type: str, *, columns,
         "encoding_version": ENCODING_VERSION,
         "decode_row_cap": stored_cap,
         "payload_len": len(payload),
-        "payload_sha256": hashlib.sha256(raw).digest(),
+        "payload_sha256": digest,
         "payload": payload,
-        **summarize(rows),
+        **summary.as_dict(),
     }
 
 
@@ -721,6 +870,35 @@ def _is_number(value) -> bool:
             and math.isfinite(value))
 
 
+# The three states of one stored chunk timestamp bound. ``NULL`` means the
+# summary recorded no row for that field (absent); a value that passes
+# ``usable_ts`` is an exact fact (known); any other non-NULL value - a TEXT
+# cell, a negative epoch, or a non-finite REAL - is unusable metadata whose
+# true extent is unknown. Readers must decode an unknown bound against the
+# period instead of treating it as a real fact or as "no rows".
+BOUND_ABSENT = "absent"
+BOUND_KNOWN = "known"
+BOUND_UNKNOWN = "unknown"
+
+
+def bound_state(value) -> str:
+    """Classify one stored cold bound into the absent/known/unknown contract."""
+    if value is None:
+        return BOUND_ABSENT
+    return BOUND_KNOWN if usable_ts(value) else BOUND_UNKNOWN
+
+
+def unknown_bound_sql(column: str) -> str:
+    """SQL predicate for the UNKNOWN state of one stored bound.
+
+    The SQL twin of ``bound_state(...) == BOUND_UNKNOWN``, built on the one
+    timestamp predicate. The destructive archive prune uses it to fail closed
+    without decoding every chunk's payload; readers use ``bound_state`` so a
+    non-NULL unusable bound is decoded rather than skipped.
+    """
+    return f"{column} IS NOT NULL AND NOT ({usable_ts_sql(column)})"
+
+
 def period_label(value) -> str:
     """One bounded, single-line spelling of a period for logs and reports.
 
@@ -791,8 +969,8 @@ def _same_metadata(left, right) -> bool:
     return left == right
 
 
-def _document_rows(document, columns, meta, version) -> tuple[list, list]:
-    """Validate the payload's outer shape and return ``(cols, raw_rows)``.
+def _validate_document_header(payload_version, cols, columns, version) -> None:
+    """Validate the payload's version and column set (shared by both forms).
 
     The document's own ``v`` must agree with the chunk metadata's
     ``encoding_version``: a payload rewritten into another version without its
@@ -801,10 +979,6 @@ def _document_rows(document, columns, meta, version) -> tuple[list, list]:
     reconstructs ``provider``; v2 stores both literally and requires
     ``provider`` in the payload whenever the table snapshot owns the column.
     """
-    if not isinstance(document, dict):
-        raise ColdChunkCorrupt(
-            f"payload document is a {type(document).__name__}, not an object")
-    payload_version = document.get("v")
     if not _is_int(payload_version):
         raise ColdChunkCorrupt(
             f"payload version {payload_version!r} is not an integer")
@@ -812,7 +986,6 @@ def _document_rows(document, columns, meta, version) -> tuple[list, list]:
         raise ColdChunkCorrupt(
             f"payload version {payload_version!r} disagrees with the chunk "
             f"metadata ({version!r})")
-    cols = document.get("cols")
     if not isinstance(cols, list) or not cols:
         raise ColdChunkCorrupt("payload columns are missing")
     known = set(columns) | {"_t"}
@@ -845,6 +1018,16 @@ def _document_rows(document, columns, meta, version) -> tuple[list, list]:
             # column legitimately omits it and must still round-trip.
             raise ColdChunkCorrupt(
                 "payload columns are missing the stored provider")
+
+
+def _document_rows(document, columns, meta, version) -> tuple[list, list]:
+    """Validate the payload's outer shape and return ``(cols, raw_rows)``."""
+    if not isinstance(document, dict):
+        raise ColdChunkCorrupt(
+            f"payload document is a {type(document).__name__}, not an object")
+    payload_version = document.get("v")
+    cols = document.get("cols")
+    _validate_document_header(payload_version, cols, columns, version)
     raw_rows = document.get("rows")
     if not isinstance(raw_rows, list) or not raw_rows:
         raise ColdChunkCorrupt("payload rows are missing")
@@ -978,21 +1161,15 @@ def _verify_metadata(meta, rows) -> None:
     _verify_summary(meta, summarize(rows))
 
 
-def _iter_decoded_rows(document, meta, columns, version):
-    """Validate the payload and yield one decoded row at a time.
+def _iter_validated_rows(cols, raw_rows, meta, columns, version, *,
+                         row_cap: int | None = None):
+    """Decode and validate one document's rows, one row dict at a time.
 
-    The outer shape, identity, declared row count, and every metadata claim are
-    checked exactly as the list-form decoder checks them, but only one decoded
-    dict is live at a time: the metadata summary is accumulated while rows are
-    yielded and compared after the last one. The generator must be exhausted
-    for that final comparison; every production consumer does.
+    Shared by the materialised (``orjson`` object) and streamed (byte-span)
+    document forms, so both check the same identity, declared count, row cap,
+    and metadata summary. The generator must be exhausted for the final
+    count/summary comparison; every production consumer does.
     """
-    cols, raw_rows = _document_rows(document, columns, meta, version)
-    declared_count = _get(meta, "row_count")
-    if not _is_int(declared_count) or declared_count != len(raw_rows):
-        raise ColdChunkCorrupt(
-            f"chunk row_count {declared_count!r} disagrees with "
-            f"{len(raw_rows)} decoded row(s)")
     model_key = _get(meta, "model_key")
     test_type = _get(meta, "test_type")
     if not isinstance(model_key, str) or not model_key:
@@ -1001,12 +1178,192 @@ def _iter_decoded_rows(document, meta, columns, version):
         raise ColdChunkCorrupt("chunk test_type is not a non-empty string")
     provider = parse_model_key(model_key)[0]
     summary = _RowSummary()
+    decoded = 0
     for values in raw_rows:
+        decoded += 1
+        if row_cap is not None and decoded > row_cap:
+            raise ColdChunkCorrupt(
+                f"payload row count exceeds the {row_cap} row cap")
         row = _decode_row(values, cols, columns, model_key, test_type,
                           provider, version)
         summary.add(row)
         yield row
+    if not decoded:
+        raise ColdChunkCorrupt("payload rows are missing")
+    declared_count = _get(meta, "row_count")
+    if not _is_int(declared_count) or declared_count != decoded:
+        raise ColdChunkCorrupt(
+            f"chunk row_count {declared_count!r} disagrees with "
+            f"{decoded} decoded row(s)")
     _verify_summary(meta, summary.as_dict())
+
+
+def _iter_decoded_rows(document, meta, columns, version):
+    """Validate a materialised document and yield one decoded row at a time."""
+    cols, raw_rows = _document_rows(document, columns, meta, version)
+    yield from _iter_validated_rows(cols, raw_rows, meta, columns, version)
+
+
+_JSON_WS = b" \t\r\n"
+
+
+def _skip_ws(raw: bytes, index: int) -> int:
+    size = len(raw)
+    while index < size and raw[index] in _JSON_WS:
+        index += 1
+    return index
+
+
+def _trim_end(raw: bytes, start: int, end: int) -> int:
+    while end > start and raw[end - 1] in _JSON_WS:
+        end -= 1
+    return end
+
+
+def _top_level_members(raw: bytes):
+    """Yield ``(key, value_start, value_end)`` for the payload object's keys.
+
+    A bounded byte scanner over the fixed outer object, not a JSON parser: it
+    skips string spans with the same linear scanner the prescan uses and tracks
+    bracket depth, so the ``rows`` array can be streamed without materialising
+    it. The prescan has already proved the object has exactly three top-level
+    keys and no nested objects; this scanner preserves the same refusal for a
+    malformed shape.
+    """
+    size = len(raw)
+    index = _skip_ws(raw, 0)
+    if index >= size or raw[index] != 0x7B:
+        raise ColdChunkCorrupt(
+            f"payload document starts with {raw[index:index + 1]!r}, not a JSON object")
+    index += 1
+    depth = 1
+    member_start = index
+    colon = None
+    spans = _iter_json_string_spans(raw)
+    span = next(spans, None)
+    while index < size:
+        if span is not None and index == span[0]:
+            index = span[1]
+            span = next(spans, None)
+            continue
+        ch = raw[index]
+        if ch in (0x7B, 0x5B):  # { [
+            depth += 1
+        elif ch in (0x7D, 0x5D):  # } ]
+            depth -= 1
+            if depth == 0:
+                if colon is None:
+                    raise ColdChunkCorrupt("payload member has no value")
+                yield _payload_member(raw, member_start, colon, index)
+                return
+        elif ch == 0x3A and depth == 1 and colon is None:  # :
+            colon = index
+        elif ch == 0x2C and depth == 1:  # ,
+            if colon is None:
+                raise ColdChunkCorrupt("payload member has no value")
+            yield _payload_member(raw, member_start, colon, index)
+            member_start = index + 1
+            colon = None
+        index += 1
+    raise ColdChunkCorrupt("payload is not valid JSON")
+
+
+def _payload_member(raw: bytes, start: int, colon: int, end: int):
+    """Decode one top-level member's key and return its trimmed value span."""
+    try:
+        key = orjson.loads(raw[start:colon].strip())
+    except Exception as e:
+        raise ColdChunkCorrupt("payload is not valid JSON") from e
+    if not isinstance(key, str):
+        raise ColdChunkCorrupt("payload member key is not a string")
+    value_start = _skip_ws(raw, colon + 1)
+    value_end = _trim_end(raw, value_start, end)
+    return key, value_start, value_end
+
+
+def _iter_row_spans(raw: bytes, start: int, end: int):
+    """Yield each element's byte span from the row array ``[start:end]``.
+
+    Rows are JSON arrays of scalars; the scanner still tracks nested brackets
+    so a forged nested value is handed to ``_decode_row`` and refused there
+    (the structural prescan bounds how many there can be).
+    """
+    depth = 0
+    element_start = None
+    index = start
+    spans = _iter_json_string_spans(raw)
+    span = next(spans, None)
+    while span is not None and span[0] < start:
+        span = next(spans, None)
+    while index < end:
+        if span is not None and index == span[0]:
+            index = span[1]
+            span = next(spans, None)
+            continue
+        ch = raw[index]
+        if ch == 0x5B:  # [
+            if depth == 1:
+                element_start = index
+            depth += 1
+        elif ch == 0x5D:  # ]
+            depth -= 1
+            if depth == 1:
+                yield element_start, index + 1
+                element_start = None
+            elif depth == 0:
+                return
+        elif ch == 0x2C and depth == 1:  # ,
+            if element_start is not None:
+                yield element_start, index
+                element_start = None
+        elif (depth == 1 and element_start is None
+              and ch not in _JSON_WS and ch != 0x2C):
+            # A non-array row is still a span; _decode_row refuses its type.
+            element_start = index
+        index += 1
+
+
+def _row_values(raw: bytes, start: int, end: int):
+    """Parse one row span with the same parser a materialised document uses."""
+    try:
+        return orjson.loads(raw[start:end])
+    except Exception as e:
+        raise ColdChunkCorrupt("payload is not valid JSON") from e
+
+
+def _iter_streamed_document_rows(raw: bytes, meta, columns, version):
+    """Stream a v2/v1 payload from its bytes without a full node graph.
+
+    The ``cols``/``v`` members are parsed normally (both are tiny); the ``rows``
+    array is walked as byte spans and each row is parsed on its own. The
+    inflated document stays resident (it is bounded by ``MAX_DECODE_BYTES``),
+    but the parsed Python list of every row never does. Verification of the
+    declared count and advertised metadata is the same final check as the
+    materialised form.
+    """
+    fields: dict = {}
+    rows_span = None
+    for key, value_start, value_end in _top_level_members(raw):
+        if key == "rows":
+            rows_span = (value_start, value_end)
+            continue
+        try:
+            fields[key] = orjson.loads(raw[value_start:value_end])
+        except Exception as e:
+            raise ColdChunkCorrupt("payload is not valid JSON") from e
+    if rows_span is None:
+        raise ColdChunkCorrupt("payload rows are missing")
+    cols = fields.get("cols")
+    _validate_document_header(fields.get("v"), cols, columns, version)
+    if raw[rows_span[0]:rows_span[0] + 1] != b"[":
+        raise ColdChunkCorrupt("payload rows are missing")
+    row_cap, _ = chunk_limits(meta)
+    rows = (
+        _row_values(raw, start, end)
+        for start, end in _iter_row_spans(raw, rows_span[0], rows_span[1])
+    )
+    yield from _iter_validated_rows(
+        cols, rows, meta, columns, version, row_cap=row_cap)
 
 
 def _decode_document(document, meta, columns, version) -> list[dict]:
@@ -1024,11 +1381,12 @@ def decode_chunk_iter(meta, columns):
 
     Both payload versions are accepted, and the document's own version must
     equal the chunk metadata's. The geometry is validated and the raw document
-    structurally pre-scanned before ``orjson`` materialises a node graph, so an
-    audit or a bridge read refuses a hostile payload for the same reason as
-    ``decode_chunk``. The inflated bytes are released as soon as the document
-    is parsed, and the parsed document is the only full-chunk representation
-    live while rows are consumed.
+    structurally pre-scanned before any parse, so an audit or a bridge read
+    refuses a hostile payload for the same reason as ``decode_chunk``. The
+    inflated bytes stay live while the row spans are read; the parsed document
+    (every row as a Python list) is never built. A page can therefore stop
+    inserting after its limit while the decoder still drains and verifies the
+    chunk.
     """
     validate_chunk_geometry(meta)
     version = _get(meta, "encoding_version")
@@ -1037,14 +1395,12 @@ def decode_chunk_iter(meta, columns):
     try:
         raw = _decompress(meta)
         _prescan_document(raw, meta, columns)
-        document = orjson.loads(raw)
     except ColdChunkCorrupt:
         raise
     except Exception as e:
         raise ColdChunkCorrupt("payload is not valid JSON") from e
-    del raw
     try:
-        yield from _iter_decoded_rows(document, meta, columns, version)
+        yield from _iter_streamed_document_rows(raw, meta, columns, version)
     except ColdChunkCorrupt:
         raise
     except Exception as e:
@@ -1053,6 +1409,8 @@ def decode_chunk_iter(meta, columns):
         # a half-decoded page.
         raise ColdChunkCorrupt(
             f"payload shape is invalid ({type(e).__name__})") from e
+    finally:
+        del raw
 
 
 def decode_chunk(meta, columns) -> list[dict]:
@@ -1140,27 +1498,19 @@ def encode_verified(rows, model_key: str, test_type: str, *, columns,
     the stored columns. Any mismatch raises and the caller rolls back.
 
     ``rows`` is either a sequence (tests and tiny rewrites) or a
-    :class:`ChunkRowSource`. A source is read into a list for ``encode_rows``,
-    that list is released before the payload is parsed, and the comparison
-    re-reads the rows from a second server-side cursor one row per decoded row.
-    A list from the caller cannot be released by this function, so production
-    callers that hold a whole fold group use a source.
+    :class:`ChunkRowSource`. A source is consumed once by the streaming encoder
+    (which spools the document, never the row batch), then re-opened for the
+    one-row-at-a-time verification; the raw rows and the parsed document are
+    never resident together. A list from the caller cannot be released by this
+    function but is already the caller's representation.
 
     ``row_cap`` carries a rewrite's inherited promise (see ``encode_rows``).
     """
     source = rows if isinstance(rows, ChunkRowSource) else None
-    batch = list(source.open()) if source is not None else (
-        rows if isinstance(rows, (list, tuple)) else list(rows))
-    chunk = encode_rows(batch, model_key, test_type, columns=columns,
+    chunk = encode_rows(rows, model_key, test_type, columns=columns,
                         codec=codec, level=level, row_cap=row_cap)
-    encoded_count = len(batch)
-    if source is not None:
-        # The fold group is re-read for verification; only the payload and its
-        # metadata stay live across the parse.
-        del batch
-        cursor = source.open()
-    else:
-        cursor = iter(batch)
+    encoded_count = int(chunk["row_count"])
+    cursor = source.open() if source is not None else iter(rows)
     decoded = 0
     previous_ts = None
     try:
@@ -1241,10 +1591,14 @@ def overlapping_chunks(conn, kind: str, *, model_key: str | None = None,
     if finals_only:
         where.append("max_ts IS NOT NULL")
         if since is not None:
-            where.append("max_ts >= ?")
+            # A non-NULL unusable bound is unknown, not a fact: include the
+            # chunk so its readable payload is decoded and filtered, exactly
+            # like the decode-time advisory contract. Only a real NULL means
+            # this summary recorded no final row.
+            where.append(f"(NOT ({usable_ts_sql('max_ts')}) OR max_ts >= ?)")
             params.append(since)
         if until is not None:
-            where.append("min_ts <= ?")
+            where.append(f"(NOT ({usable_ts_sql('min_ts')}) OR min_ts <= ?)")
             params.append(until)
     else:
         if since is not None:

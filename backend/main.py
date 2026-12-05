@@ -8,7 +8,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 
 import orjson
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import (
     get_redoc_html,
@@ -33,7 +33,11 @@ from backend.config import (
     reload_config,
     warn_if_ws_origins_empty,
 )
-from backend.http_utils import GZIP_COMPRESS_LEVEL, ConditionalStaticFiles
+from backend.http_utils import (
+    GZIP_COMPRESS_LEVEL,
+    PUSH_AUTH_HEADER,
+    ConditionalStaticFiles,
+)
 from backend.metrics import make_cache_entry
 from backend.middleware import (
     DOCS_OAUTH2_REDIRECT_PATH,
@@ -140,6 +144,18 @@ _PUSH_VALIDATE_400_DESCRIPTION = _query_400_description("push_routes.PUSH_VALIDA
 _NOTIFICATIONS_400_DESCRIPTION = (
     _PUSH_VALIDATE_400_DESCRIPTION
     + f" The `since` parser adds `{notifications.ERR_SINCE}`."
+)
+# The one source wording for every address-keyed served operation. The bucket
+# is one IPv4 address or one IPv6 /64 (backend.ipbucket.ip_bucket), never the
+# raw spelling; the OpenAPI sentences and the adapters' docstrings use it.
+_PER_SOURCE_RATE_LIMIT = "Rate-limited per client source (IPv4 address or IPv6 /64)."
+# The served OpenAPI declares the proof header on both push read routes; the
+# handler threads that declared parameter to the one proof resolver.
+_PUSH_AUTH_HEADER_DESCRIPTION = (
+    "Subscription auth secret. With `client_id`, it proves push authority: only "
+    "a row matching both values supplies notification prefs, history scope, or "
+    "a true `/api/push/validate` answer. Optional; an absent or non-matching "
+    "proof grants no authority and is never a 400."
 )
 # /api/model-info's only handler 400 is an explicitly empty key; the declared
 # query bound answers an over-long key with 422 before the handler runs.
@@ -513,6 +529,31 @@ async def _startup():
     st.log.info("Startup complete - %d models registered", len(st.model_registry))
 
 
+async def _stop_write_batcher():
+    """Drain the write batcher; a still-failing final flush is fatal.
+
+    ``main`` clears the module reference first so late records take the
+    synchronous path while this flush is in flight. ``WriteBatcher.stop()``
+    retries its final flush; if accepted rows remain, shutting down silently
+    would discard them after ``db.close``. Log the count and a bounded model
+    set at CRITICAL and raise so the shutdown step reports a hard failure.
+    """
+    write_batcher = db.write_batcher
+    db.write_batcher = None
+    if write_batcher and not await write_batcher.stop():
+        pending = write_batcher.pending_count()
+        models = write_batcher.pending_models()
+        st.log.critical(
+            "WriteBatcher: final flush failed after %d attempt(s) - "
+            "%d accepted row(s) lost at shutdown for models: %s",
+            db._STOP_FLUSH_ATTEMPTS, pending, ", ".join(models) or "none",
+        )
+        raise RuntimeError(
+            f"FATAL: write batcher final flush failed with {pending} "
+            "accepted row(s) still buffered"
+        )
+
+
 async def _shutdown():
     """Graceful shutdown: notify WS clients, cancel tasks, close DB and HTTP client.
 
@@ -561,12 +602,6 @@ async def _shutdown():
                     continue
                 with suppress(asyncio.CancelledError, Exception):
                     await asyncio.wait({task}, timeout=1.0)
-
-    async def _stop_write_batcher():
-        write_batcher = db.write_batcher
-        db.write_batcher = None
-        if write_batcher:
-            await write_batcher.stop()
 
     async def _stop_broadcast_batcher():
         import backend.scheduler as _sched2
@@ -874,7 +909,9 @@ def _serve_js_file(request: Request, filepath: str):
 # own comparison ignored `*` and repeated field lines, and its 304 dropped the
 # Vary the 200 carries.
 app.mount(st.c.static_url_prefix,
-          ConditionalStaticFiles(directory=str(st.FRONTEND_DIR)), name="frontend")
+          ConditionalStaticFiles(directory=str(st.FRONTEND_DIR),
+                                 version_resolver=routes._file_version),
+          name="frontend")
 
 
 # ── HTML & service worker (excluded from OpenAPI schema) ────────────────────
@@ -1109,7 +1146,7 @@ def _deploy_version():
 
 @app.post("/api/client-error", tags=["Config"], summary="Report a client-side error",
          description="Receives error reports from the browser's `window.onerror` and `unhandledrejection` handlers. "
-                     "Rate-limited per IP.",
+                     + _PER_SOURCE_RATE_LIMIT,
          responses={
              400: {"description": "Blank message (a missing `message` field is rejected by request validation with 422). " + _BODY_PARSE_400},
              429: {"description": "Rate limited"},
@@ -1203,8 +1240,8 @@ def _vapid_key():
 
 
 @app.post("/api/push/subscribe", tags=["Notifications"], summary="Subscribe to web push",
-         description="Subscribe to web push notifications. Rate-limited per IP. "
-                     "Returns 409 if endpoint already registered to a different client.",
+         description="Subscribe to web push notifications. " + _PER_SOURCE_RATE_LIMIT
+                     + " Returns 409 if endpoint already registered to a different client.",
          responses={
              400: {"description": _PUSH_400_DESCRIPTION},
              409: {"description": push_routes.ERR_ENDPOINT_CONFLICT},
@@ -1219,7 +1256,7 @@ async def _push_subscribe(request: Request, body: PushSubscribeBody):
 @app.delete("/api/push/subscribe", tags=["Notifications"], summary="Unsubscribe from web push",
          description="Unsubscribe. With `client_id`, the request must also carry that subscription's "
                      "`auth` secret and deletes the matching subscription(s); without `client_id` the "
-                     "endpoint URL itself is the bearer secret. Rate-limited per IP.",
+                     "endpoint URL itself is the bearer secret. " + _PER_SOURCE_RATE_LIMIT,
          responses={
              400: {"description": _PUSH_400_DESCRIPTION},
              429: {"description": "Rate limited"},
@@ -1232,8 +1269,9 @@ async def _push_unsubscribe(request: Request, body: PushUnsubscribeBody):
 @app.put("/api/push/preferences", tags=["Notifications"], summary="Update notification preferences",
          description="Update notification prefs for a push subscriber. With `client_id`, the request "
                      "must also carry the subscription's `auth` secret and updates the matching "
-                     "subscription(s) for that client (sync across tabs/devices). Rate-limited per IP. "
-                     "Unknown subscriptions and mismatched credentials get the same `{\"ok\": true}` response, "
+                     "subscription(s) for that client (sync across tabs/devices). "
+                     + _PER_SOURCE_RATE_LIMIT +
+                     " Unknown subscriptions and mismatched credentials get the same `{\"ok\": true}` response, "
                      "so this route is not an existence oracle and never returns 404.",
          responses={
              400: {"description": _PUSH_400_DESCRIPTION + " A non-object `prefs` body is rejected by request validation with 422."},
@@ -1257,9 +1295,11 @@ async def _push_test(request: Request, body: PushTestBody):
 
 
 @app.get("/api/push/validate", tags=["Notifications"], summary="Validate push subscription for a client",
-         description="Check whether this client still has a push subscription. Requires `client_id`; "
-                     "returns `{valid: false}` otherwise (blocks enumeration). The push endpoint is a bearer "
-                     "capability and is never accepted or read by this route. A `client_id` longer than "
+         description="Check whether this client still has a push subscription. Requires `client_id` plus "
+                     "the subscription's `auth` secret in the `X-Push-Auth` header; every absent or "
+                     "non-matching proof answers `{valid: false}` (blocks enumeration and is never a 400). "
+                     "The push endpoint is a bearer capability and is never accepted or read by this route. "
+                     "A `client_id` longer than "
                      + str(MAX_CLIENT_ID_LEN) +
                      " characters is rejected by the declared query bound as a 422.",
          responses={
@@ -1267,23 +1307,30 @@ async def _push_test(request: Request, body: PushTestBody):
              429: {"description": "Rate limited"},
          })
 async def _push_validate(request: Request,
-                         client_id: str = Query(default="", max_length=MAX_CLIENT_ID_LEN, description="Client identifier (generated by the frontend, stored in localStorage).")):
-    return await push_routes.handle_push_validate(request, client_id)
+                         client_id: str = Query(default="", max_length=MAX_CLIENT_ID_LEN, description="Client identifier (generated by the frontend, stored in localStorage)."),
+                         x_push_auth: str | None = Header(default=None, alias=PUSH_AUTH_HEADER,
+                                                          description=_PUSH_AUTH_HEADER_DESCRIPTION)):
+    return await push_routes.handle_push_validate(request, client_id, x_push_auth)
 
 
 @app.get("/api/notifications", tags=["Notifications"], summary="Get notification config and history",
          description="Returns notification config (`app_name`, `enabled`, `in_app`) and in-app notification history. "
-                     "History is scoped by `client_id` (only notifications after subscription time) and `since` timestamp. "
-                     "Rate-limited per IP on the shared client-id lookup budget (`validate_per_minute`), "
-                     "the same budget `/api/push/validate` spends, so alternating the two cannot double it.",
+                     "History is scoped by `client_id` **only with a matching `X-Push-Auth` proof** (the "
+                     "subscription's `auth` secret): that proof supplies the preference filter and the "
+                     "history scope, so without it history stays unfiltered and unscoped. `since` bounds "
+                     "the returned instants. " + _PER_SOURCE_RATE_LIMIT +
+                     " This route shares the client-id lookup budget (`validate_per_minute`) with "
+                     "`/api/push/validate`, so alternating the two cannot double it.",
          responses={
              400: {"description": _NOTIFICATIONS_400_DESCRIPTION},
              429: {"description": "Rate limited"},
          })
 def _get_notifications(request: Request,
                       since: str = Query(default=None, description="ISO 8601 datetime string - only return notifications after this timestamp."),
-                      client_id: str = Query(default=None, max_length=MAX_CLIENT_ID_LEN, description="Client identifier. Scopes history to notifications after the client's subscription `created_at`.")):
-    return routes.get_notifications(request, since, client_id)
+                      client_id: str = Query(default=None, max_length=MAX_CLIENT_ID_LEN, description="Client identifier. With a matching `X-Push-Auth` proof, scopes history to notifications after the client's subscription `created_at`."),
+                      x_push_auth: str | None = Header(default=None, alias=PUSH_AUTH_HEADER,
+                                                       description=_PUSH_AUTH_HEADER_DESCRIPTION)):
+    return routes.get_notifications(request, since, client_id, x_push_auth)
 
 
 # ── WebSocket endpoint ───────────────────────────────────────────────────────
@@ -1292,6 +1339,13 @@ app.websocket("/ws")(websocket_endpoint)
 
 
 # ── CLI entry point ──────────────────────────────────────────────────────────
+
+# The bare-metal runner binds loopback by default. The reverse proxy is the hard
+# deployment requirement for any non-loopback exposure (see docs/DEPLOYMENT.md),
+# and the container passes HOST explicitly, so this default never changes the
+# image's `--host ${HOST:-0.0.0.0}` behaviour.
+DEFAULT_HOST = "127.0.0.1"
+
 
 if __name__ == "__main__":
     import uvicorn
@@ -1311,7 +1365,7 @@ if __name__ == "__main__":
             ws_options[option] = float(raw)
     uvicorn.run(
         "backend.main:app",
-        host=os.environ.get("HOST", "0.0.0.0"),
+        host=os.environ.get("HOST", DEFAULT_HOST),
         port=int(os.environ.get("PORT", "8080")),
         proxy_headers=True,
         forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"),

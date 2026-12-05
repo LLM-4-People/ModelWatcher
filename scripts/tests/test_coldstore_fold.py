@@ -11,6 +11,7 @@ import time
 
 import _cold_helpers as h
 import pytest
+from _registry_fixtures import register_models
 
 from backend import cold_db, coldstore, db
 from backend import state as st
@@ -487,6 +488,7 @@ def test_a_corrupt_oldest_chunk_keeps_the_stored_start_and_reconciles(quarantine
         lambda p: [h.record(p + 60 * i) for i in range(2)],
         lambda p: [h.record(p + 60 * i) for i in range(3)],
     )
+    register_models(QKEY)
     db.reconcile_model_state()
     stored = db.get_all_model_states()[QKEY]
     assert stored["first_ts_epoch"] == p1
@@ -532,6 +534,7 @@ def test_a_corrupt_retry_only_newest_chunk_is_trusted_not_fatal(quarantine):
         lambda p: [h.record(p + 60 * i, retry_attempt=0, retry_total=1)
                    for i in range(2)],
     )
+    register_models(key)
     db.reconcile_model_state()
     stored = db.get_all_model_states()[key]
     _corrupt(p2, key)
@@ -566,8 +569,10 @@ def test_startup_reaches_ready_with_a_corrupt_chunk(monkeypatch):
         _corrupt(p1, QKEY)
 
         async def keep_registry(result):
-            # The seeded model is not in the tracked test config; registry
-            # sync would purge it before reconciliation is exercised.
+            # The seeded model is not in the tracked test config; register it
+            # after the reload so startup's scoped reconcile treats it as served
+            # (a removed model's corrupt chunk is intentionally not probed).
+            register_models(QKEY)
             return True
 
         monkeypatch.setattr(main, "apply_db_changes", keep_registry)
@@ -606,6 +611,7 @@ def test_a_state_less_model_without_readable_rows_is_skipped(quarantine):
     assert h.fold()["chunks"] == 1
     _drop_state(key)
     _corrupt(p1, key)
+    register_models(key)
 
     result, cancelled = asyncio.run(db.run_write(db.reconcile_model_state))
     second, again = asyncio.run(db.run_write(db.reconcile_model_state))
@@ -627,6 +633,7 @@ def test_a_state_less_model_with_readable_rows_is_repaired(quarantine):
     h.seed({key: [h.record(raw_ts)]})
     _drop_state(key)
     _corrupt(p1, key)
+    register_models(key)
 
     result, cancelled = asyncio.run(db.run_write(db.reconcile_model_state))
 
@@ -648,6 +655,7 @@ def test_a_healthy_state_less_model_still_creates_its_row(quarantine):
     h.seed({key: [h.record(ts) for ts in stamps]})
     assert h.fold()["chunks"] == 1
     _drop_state(key)
+    register_models(key)
 
     result, cancelled = asyncio.run(db.run_write(db.reconcile_model_state))
 
@@ -689,6 +697,7 @@ def test_startup_reaches_ready_for_a_state_less_corrupt_model(monkeypatch):
         _corrupt(p1, key)
 
         async def keep_registry(result):
+            register_models(key)
             return True
 
         monkeypatch.setattr(main, "apply_db_changes", keep_registry)

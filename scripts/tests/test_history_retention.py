@@ -16,6 +16,7 @@ import time
 import _cold_helpers as h
 import pytest
 from _record_fixture import benchmark_record as _record
+from _registry_fixtures import register_models
 
 from backend import coldstore, db, db_probe
 from backend import scheduler as sch
@@ -180,6 +181,7 @@ def test_startup_repair_reconciles_first_ts_and_clears_empty_models(fresh_db):
     now = time.time()
     repaired = "Retention::repair"
     empty = "Retention::no-rows"
+    register_models(repaired)
     db.insert_result(repaired, _record(now - 10 * DAY))
     db.insert_result(repaired, _record(now - 5 * DAY))
     _state(repaired, now - 200 * DAY, total=2)

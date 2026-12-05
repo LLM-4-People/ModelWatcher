@@ -16,10 +16,10 @@ def test_modal_chart_receives_the_open_model_key():
     ranges = (JS / "modal-ranges.js").read_text(encoding="utf-8")
     modal = (JS / "modal.js").read_text(encoding="utf-8")
 
-    assert "initChart('modal-chart', buckets, true, requestedView, modelId, false)" in ranges
-    assert "initChart('modal-chart', _healthBuckets, true, 'health', modelId, false)" in ranges
-    assert "initChart('modal-chart', getHealthBuckets(), true, 'health', openId, false)" in modal
-    assert "initChart('modal-chart', _modalBuckets, true, newView, openId, false)" in modal
+    assert "initChart('modal-chart', buckets, true, requestedView, modelId, false, modalChartFocusFallback)" in ranges
+    assert "initChart('modal-chart', _healthBuckets, true, 'health', modelId, false, modalChartFocusFallback)" in ranges
+    assert "initChart('modal-chart', getHealthBuckets(), true, 'health', openId, false, modalChartFocusFallback)" in modal
+    assert "initChart('modal-chart', _modalBuckets, true, newView, openId, false, modalChartFocusFallback)" in modal
 
     # A raw model-less call would silently reintroduce the defect.
     for source in (ranges, modal):

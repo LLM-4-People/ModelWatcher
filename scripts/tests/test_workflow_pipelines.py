@@ -190,6 +190,18 @@ def test_every_job_has_a_bounded_run_time():
     )
 
 
+def test_the_python_job_timeout_is_the_reviewed_budget():
+    """A positive timeout is not enough: GitHub's default is 360 minutes.
+
+    The suite is the deploy gate, so a wedged install or test step must fail
+    within the reviewed budget instead of parking the gate for six hours. The
+    bounded-run-time test above admits any positive value; this pins the
+    shipped 25-minute decision.
+    """
+    document = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    assert document["jobs"]["python"]["timeout-minutes"] == 25
+
+
 def test_dependabot_keeps_github_actions_pinned_updates_available():
     """Dependabot updates a SHA pin and its version comment; keep the updater."""
     document = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))

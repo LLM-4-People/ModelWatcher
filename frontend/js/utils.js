@@ -160,6 +160,16 @@ export function reportClientError(payload) {
 
 const _TAB_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+// Outside-click focus policy: a real control the user clicked keeps focus; a
+// non-focusable surface does not. An inert subtree is not focusable even when
+// its markup matches the tab-stop selector.
+export function isFocusableClickTarget(target) {
+  if (!target || typeof target.closest !== 'function') return false;
+  const el = target.closest(_TAB_SELECTOR);
+  if (!el || el.closest('[inert]')) return false;
+  return typeof el.getClientRects !== 'function' || el.getClientRects().length > 0;
+}
+
 // One owner for "which modal dialog is on top". Several dialogs publish
 // aria-modal="true"; without this, two document-level Tab handlers both trap
 // and the older one can pull focus out of the topmost sheet. The highest
@@ -212,55 +222,70 @@ export function trapTabIn(container, e, extraScopes = []) {
 // ── Dialog projection ────────────────────────────────────────────────────────
 // `aria-modal` is declarative; the page behind an open dialog stays in the
 // accessibility tree unless it is actually inert. One stack-aware owner here
-// covers every dialog: the chrome (header, main, footer, skip link, toast tray)
-// is projected only while at least one dialog is open, and the previous values
-// are restored when the last one closes. Body-attached dialogs (the date
-// popover) are outside the projected set, so they remain usable while the
-// dialog underneath them is inert.
+// covers every dialog: every element child of <body> that is not the active
+// dialog (or its scrim) is projected only while at least one dialog is open,
+// and the previous values are restored when the last one closes. The
+// projection is generic, so a body-level surface added by another module
+// cannot reintroduce a leak; script/style/noscript are left untouched, and a
+// body-attached popover created after the projection (the date picker) is
+// outside the saved set, so it remains usable while the dialog underneath it
+// is inert.
 const _DIALOG_STACK = [];
-const _CHROME_SELECTORS = [
-  'body > header.float-bar',
-  'body > main',
-  'body > footer.float-bar',
-  'body > .skip-link',
-  'body > #toast-container',
-];
+const _PROJECTION_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT']);
 let _projectionSaved = null;
 
+function _projectionExposed() {
+  const exposed = new Set();
+  for (const entry of _DIALOG_STACK) {
+    exposed.add(entry.dialog);
+    for (const extra of entry.extras) exposed.add(extra);
+  }
+  return exposed;
+}
+
 function _projectionTargets() {
-  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return [];
-  return _CHROME_SELECTORS.map(sel => document.querySelector(sel)).filter(Boolean);
+  if (typeof document === 'undefined' || !document.body) return [];
+  const children = document.body.children;
+  if (!children) return [];
+  const exposed = _projectionExposed();
+  return Array.from(children).filter(el =>
+    !_PROJECTION_SKIP_TAGS.has(el.tagName) && !exposed.has(el));
+}
+
+function _restoreProjection() {
+  if (!_projectionSaved) return;
+  for (const [el, prev] of _projectionSaved) {
+    if (!prev.inert) el.removeAttribute('inert');
+    if (prev.ariaHidden === null) el.removeAttribute('aria-hidden');
+    else el.setAttribute('aria-hidden', prev.ariaHidden);
+  }
+  _projectionSaved = null;
 }
 
 function _applyDialogProjection(active) {
-  if (active && !_projectionSaved) {
-    _projectionSaved = new Map();
-    for (const el of _projectionTargets()) {
-      _projectionSaved.set(el, {
-        inert: el.hasAttribute('inert'),
-        ariaHidden: el.getAttribute('aria-hidden'),
-      });
-      el.setAttribute('inert', '');
-      el.setAttribute('aria-hidden', 'true');
-    }
-  } else if (!active && _projectionSaved) {
-    for (const [el, prev] of _projectionSaved) {
-      if (!prev.inert) el.removeAttribute('inert');
-      if (prev.ariaHidden === null) el.removeAttribute('aria-hidden');
-      else el.setAttribute('aria-hidden', prev.ariaHidden);
-    }
-    _projectionSaved = null;
+  if (!active) { _restoreProjection(); return; }
+  if (_projectionSaved) return;
+  _projectionSaved = new Map();
+  for (const el of _projectionTargets()) {
+    _projectionSaved.set(el, {
+      inert: el.hasAttribute('inert'),
+      ariaHidden: el.getAttribute('aria-hidden'),
+    });
+    el.setAttribute('inert', '');
+    el.setAttribute('aria-hidden', 'true');
   }
 }
 
-export function setDialogProjection(dialog) {
+export function setDialogProjection(dialog, extras = []) {
   if (!dialog) return;
-  if (!_DIALOG_STACK.includes(dialog)) _DIALOG_STACK.push(dialog);
+  if (!_DIALOG_STACK.some(entry => entry.dialog === dialog)) {
+    _DIALOG_STACK.push({ dialog, extras: (extras || []).filter(Boolean) });
+  }
   _applyDialogProjection(true);
 }
 
 export function clearDialogProjection(dialog) {
-  const i = _DIALOG_STACK.indexOf(dialog);
+  const i = _DIALOG_STACK.findIndex(entry => entry.dialog === dialog);
   if (i !== -1) _DIALOG_STACK.splice(i, 1);
   _applyDialogProjection(_DIALOG_STACK.length > 0);
 }
@@ -321,6 +346,31 @@ export function setText(el, text) {
 
 export function setClass(el, cls) {
   if (el && el.className !== cls) el.className = cls;
+}
+
+// A one-word brand name has no natural break opportunity, so a narrow header
+// would clip it instead of wrapping. Insert zero-width <wbr> boundaries at
+// lower/digit-to-upper-case transitions; <wbr> contributes no text, so
+// textContent and the accessible name stay exactly the configured app name.
+export function addCamelCaseBreaks(el) {
+  if (!el || typeof document === 'undefined') return;
+  const text = el.textContent || '';
+  if (text.length < 2) return;
+  const chunks = [];
+  let start = 0;
+  for (let i = 1; i < text.length; i++) {
+    if (/[a-z0-9]/.test(text[i - 1]) && /[A-Z]/.test(text[i])) {
+      chunks.push(text.slice(start, i));
+      start = i;
+    }
+  }
+  if (!chunks.length) return;
+  chunks.push(text.slice(start));
+  el.textContent = '';
+  chunks.forEach((chunk, i) => {
+    if (i > 0) el.appendChild(document.createElement('wbr'));
+    el.appendChild(document.createTextNode(chunk));
+  });
 }
 
 // The WebSocket dot is a live region, so its state has to be a word, not only a
@@ -606,6 +656,23 @@ export function setBodyLock(owner, locked) {
 // Focus on `<body>`/`<html>` moved nowhere meaningful, so it still belongs to
 // the opener; a focused control outside the scope keeps it.
 // Call this BEFORE the scope is hidden so `contains` still sees the live control.
+// One answer for "can this element actually receive focus right now?": it must
+// be connected, and an element with layout must have a box (display:none has
+// none). `focusIfRendered` is the one focus handoff every "the focused control
+// is about to be removed/hidden" owner uses, so the box test and the no-scroll
+// contract cannot drift between the history note, chart placeholder and
+// notification view switch.
+export function isRendered(el) {
+  if (!el || el.isConnected === false) return false;
+  return !(typeof el.getClientRects === 'function' && el.getClientRects().length === 0);
+}
+
+export function focusIfRendered(el) {
+  if (!isRendered(el) || el === document.activeElement || typeof el.focus !== 'function') return false;
+  el.focus({ preventScroll: true });
+  return true;
+}
+
 export function restoreFocusIfInside(scope, target) {
   const doc = typeof document !== 'undefined' ? document : null;
   const active = doc ? doc.activeElement : null;

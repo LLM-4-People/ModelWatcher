@@ -53,6 +53,28 @@ export const state = { charts: {}, metrics: {}, _modelMap: {}, colorThresholds: 
 export let _chartReady = null;
 export const LS = { CARD_VIEW: 'mw_card_view' };
 export function setChartReady(promise) { _chartReady = promise; }
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const slug = (s) => String(s).replace(/[^a-zA-Z0-9]/g, '_');
@@ -63,6 +85,7 @@ export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const esc = (v) => String(v ?? '');
 export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
 export const fmtSeconds = (s) => String(s);
+export const focusIfRendered = () => false;
 """,
     "chart-plugins.mjs": """
 export const evenTimeTicksPlugin = { id: 'evenTimeTicks' };
@@ -398,7 +421,7 @@ def test_archiving_releases_the_live_card_chart_only(tmp_path):
     dom = _read("dom.js")
     chart = _read("chart.js")
     assert "releaseCardChart(entry.id, emptyChartText({ archived: true, hasData: data.data_start_epoch != null }), 'archived')" in dom
-    assert "export function releaseCardChart(modelId, html, phState = 'auto')" in chart
+    assert "export function releaseCardChart(modelId, html, phState = 'auto', focusFallback = null)" in chart
     assert "const canvasId = `chart-${slug(modelId)}`;" in chart
 
     _write_chart_harness(tmp_path)
@@ -443,6 +466,28 @@ export const CC = {
   tps: '#0ff', ttft: '#a0f', uptime: '#fa0', tails: '#f0a',
   batching: '#0aa', scoreC: '#1', scoreS: '#2', scoreR: '#3',
 };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
@@ -750,6 +795,16 @@ _LOG_CALL = re.compile(
 # that call site logs (see `api.js`, `recoverBackend`).
 _CROSS_OWNER_EXEMPT = {("api.js", "() => false")}
 
+# The one guarded storage accessor returns its documented sentinel when the
+# browser denies storage (a throwing getter, null localStorage, or a failed
+# write). That is the supported degradation, not an actionable failure: the
+# render-blocking bootstrap has exactly the same contract, and logging every
+# blocked read would be the noise rather than the signal.
+_STORAGE_CATCH_EXEMPT = {
+    ("state.js", "return null;"),
+    ("state.js", "return false;"),
+}
+
 
 def _paren_body(src: str, open_paren: int) -> str:
     depth = 0
@@ -777,6 +832,8 @@ def test_every_frontend_catch_logs_or_rethrows():
         for match in re.finditer(r"catch\s*(?:\([^)]*\))?\s*\{", src):
             body = strip_comments(brace_body(src, match.end() - 1))
             if not _LOG_CALL.search(body):
+                if (path.name, " ".join(body.split())) in _STORAGE_CATCH_EXEMPT:
+                    continue
                 offenders.append((path.name, src[:match.start()].count("\n") + 1,
                                   "catch {" + " ".join(body.split())[:80] + "}"))
         for match in re.finditer(r"\.catch\(", src):
@@ -809,6 +866,28 @@ export const LS = {
   HIST_RANGE: 'mw_hist_range', HIST_SINCE: 'mw_hist_since', HIST_UNTIL: 'mw_hist_until',
   CHART_VIEW: 'mw_chart_view',
 };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "api.mjs": """
 export const fetchChartData = async () => null;
@@ -923,6 +1002,28 @@ _API_STUBS = {
     "state.mjs": """
 export const state = { _backendDown: false, _apiFailStreak: 0, _deployVersion: null };
 export const _etags = {};
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const logError = () => {};
@@ -1202,6 +1303,28 @@ export const _etags = {};
 export function setMetrics() {}
 export function applyConfig(cfg) { (globalThis.__applied ??= []).push(cfg); }
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """, encoding="utf-8")
     (stubs / "dom.mjs").write_text("""
 import { state } from './state.mjs';
@@ -1253,7 +1376,8 @@ def test_a_failed_registry_fetch_is_recorded_and_retried_with_a_warm_cache(tmp_p
         "  _deployVersion: null, _backendDown: false, clientRTT: null, registryLoad: 'loading' };\n"
         "export function setMetrics() {}\n"
         "export function applyConfig() {}\n"
-        "export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };\n",
+        "export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
         encoding="utf-8")
     (stubs / "api.mjs").write_text("""
 export { deployVersionAction } from '../../api/api.mjs';
@@ -2466,6 +2590,28 @@ export const carryFullAuditResult = (prev, next) => next ?? prev;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];
 export const noteServerEvent = () => true;
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const isOK = () => true;
@@ -2478,6 +2624,7 @@ export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const stripEphemeral = (m) => m;
 export const setWSStatusText = () => '';
 export const initChromeMetrics = () => {};
+export const addCamelCaseBreaks = () => {};
 """,
     "api.mjs": """
 export const events = [];
@@ -2860,6 +3007,28 @@ export const _etags = {};
 export function setMetrics() {}
 export function applyConfig() {}
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const logError = () => {};
@@ -2871,6 +3040,7 @@ export const reportClientError = () => {};
 export const stripEphemeral = (x) => x;
 export const setWSStatusText = () => '';
 export const initChromeMetrics = () => {};
+export const addCamelCaseBreaks = () => {};
 """,
     "api.mjs": """
 export { deployVersionAction } from '../../api/api.mjs';
@@ -4508,7 +4678,8 @@ def test_auto_archive_broadcasts_one_event_per_persisted_batch(monkeypatch):
 # (1.8e307 * 10 overflows a double). The guard returns the raw finite value.
 
 _FORMAT_STUBS = {
-    "state.mjs": "export const state = { colorThresholds: {} };\n",
+    "state.mjs": "export const state = { colorThresholds: {} };\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
     "utils.mjs": (
         "export const esc = (v) => String(v ?? '');\n"
         "export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n"
@@ -5295,6 +5466,28 @@ export const state = {
 };
 export const _NOTIF_OPTS = [];
 export const LS = { ACC_COLLAPSED: 'mw_acc_collapsed' };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "api.mjs": """
 export const api = async () => null;
@@ -5371,6 +5564,8 @@ export const initRangeStateForOpen = () => {};
 export const defaultRangeKeys = () => ({});
 export const resolveRangeKey = () => null;
 export const _updateHistRangeLabel = () => {};
+export function setHistFocusHandoffFn() {}
+export function modalChartFocusFallback() { return null; }
 """,
     "datepicker.mjs": """
 export const toggleDatePicker = () => {};
@@ -5721,6 +5916,28 @@ export function applyConfig(cfg, { confirmed = false } = {}) {
   if (cfg.benchmark_interval_seconds != null) state.benchmarkInterval = cfg.benchmark_interval_seconds;
 }
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """, encoding="utf-8")
     (tmp_path / "app" / "stubs" / "dom.mjs").write_text("""
 export function renderSchedule() { (globalThis.__scheduleRender ??= []).push(1); }
@@ -5812,6 +6029,28 @@ export function applyConfig(cfg, { confirmed = false } = {}) {
   if (cfg.benchmark_interval_seconds != null) state.benchmarkInterval = cfg.benchmark_interval_seconds;
 }
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """, encoding="utf-8")
     (stubs / "dom.mjs").write_text("""
 export function renderSchedule() {}

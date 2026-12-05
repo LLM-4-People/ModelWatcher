@@ -375,56 +375,56 @@ def test_a_card_old_since_decodes_the_same_chunks_as_a_modal(served, monkeypatch
 
 
 def test_a_card_old_since_is_admitted_like_a_modal(served, client, monkeypatch):
-    """Two parked wide reads refuse a third modal AND an old-since card."""
+    """One parked wide read refuses a modal AND an old-since card."""
     monkeypatch.setattr(st, "WINDOW_READ_WAIT_SECONDS", 0.3)
-    probe = _install_probe(monkeypatch, park_first=2)
+    probe = _install_probe(monkeypatch, park_first=1)
     params = {"model": MODEL, "type": "modal", "since": OLD_SINCE}
     results: dict[str, object] = {}
-    holders = [_start(client, params, results, name) for name in ("h1", "h2")]
+    holders = [_start(client, params, results, "h1")]
     try:
-        assert probe.entered.wait(10), "both wide slots were not held"
-        assert len(probe.chart) == 2
+        assert probe.entered.wait(10), "the wide slot was not held"
+        assert len(probe.chart) == 1
 
-        third = client.get("/api/metrics", params=params)
-        _assert_busy(third)
+        second = client.get("/api/metrics", params=params)
+        _assert_busy(second)
 
         card = client.get("/api/metrics", params={
             "model": MODEL, "type": "card", "since": OLD_SINCE})
         _assert_busy(card)
-        assert len(probe.chart) == 2, (
+        assert len(probe.chart) == 1, (
             "a refused card chart reached the whole-window builder")
     finally:
         probe.release.set()
-        for name, thread in zip(("h1", "h2"), holders, strict=True):
+        for name, thread in zip(("h1",), holders, strict=True):
             _joined(thread, results, name)
 
 
 def test_four_concurrent_card_old_since_reads_do_not_oversubscribe(
         served, client, monkeypatch):
-    """The two-slot bound holds for the shape that used to bypass it."""
+    """The one-slot bound holds for the shape that used to bypass it."""
     monkeypatch.setattr(st, "WINDOW_READ_WAIT_SECONDS", 0.3)
-    probe = _install_probe(monkeypatch, park_first=2)
+    probe = _install_probe(monkeypatch, park_first=1)
     params = {"model": MODEL, "type": "card", "since": OLD_SINCE}
     results: dict[str, object] = {}
     threads = [_start(client, params, results, f"r{index}") for index in range(4)]
     try:
-        assert probe.entered.wait(10), "both wide slots were not held"
-        # Exactly two requests may be admitted; the other two answer the shared
-        # 503. Which thread finishes first is not deterministic, so wait for
-        # two answers instead of assuming an index order. The two holders are
+        assert probe.entered.wait(10), "the wide slot was not held"
+        # Exactly one request may be admitted; the other three answer the
+        # shared 503. Which thread finishes first is not deterministic, so wait
+        # for three answers instead of assuming an index order. The holder is
         # still parked, so only the refused answers exist at this point. The
         # wait is a fixed iteration budget, not a wall-clock deadline.
         for _ in range(500):
-            if len(results) >= 2:
+            if len(results) >= 3:
                 break
             time.sleep(0.01)
         else:
             pytest.fail(
-                f"{len(results)} requests finished while two slots were held")
+                f"{len(results)} requests finished while the slot was held")
         refused = list(results.values())
         assert all(response.status_code == 503 for response in refused), [
             (response.status_code, response.text) for response in refused]
-        assert len(probe.chart) == 2, (
+        assert len(probe.chart) == 1, (
             f"{len(probe.chart)} concurrent whole-window reads entered")
     finally:
         probe.release.set()
@@ -432,9 +432,9 @@ def test_four_concurrent_card_old_since_reads_do_not_oversubscribe(
             thread.join(15)
             assert not thread.is_alive(), f"r{index} never finished"
     codes = sorted(response.status_code for response in results.values())
-    assert codes == [200, 200, 503, 503], [
+    assert codes == [200, 503, 503, 503], [
         (response.status_code, response.text) for response in results.values()]
-    # Capacity is restored after the parked readers release.
+    # Capacity is restored after the parked reader releases.
     later = client.get("/api/metrics", params={"model": MODEL, "type": "modal",
                                                "since": OLD_SINCE})
     assert later.status_code == 200, later.text
@@ -444,17 +444,17 @@ def test_ram_covered_charts_take_no_slot_while_wide_reads_run(
         served, client, monkeypatch):
     """A covered modal/card is a raw read and is not refused (A2-2)."""
     monkeypatch.setattr(st, "WINDOW_READ_WAIT_SECONDS", 0.3)
-    probe = _install_probe(monkeypatch, park_first=2)
+    probe = _install_probe(monkeypatch, park_first=1)
     params = {"model": MODEL, "type": "modal", "since": OLD_SINCE}
     results: dict[str, object] = {}
-    holders = [_start(client, params, results, name) for name in ("h1", "h2")]
+    holders = [_start(client, params, results, "h1")]
     try:
-        assert probe.entered.wait(10), "both wide slots were not held"
+        assert probe.entered.wait(10), "the wide slot was not held"
         decodes_at_entry = len(probe.decodes)
 
         # A modal default resolves to first_ts_epoch. When that instant is the
         # oldest recent record the plan is covered even with no `since`, so it
-        # is the same RAM read and must not queue behind the wide reads.
+        # is the same RAM read and must not queue behind the wide read.
         recent = [dict(row) for row in st.model_cache[MODEL]["recent_history"][:2]]
         st.model_cache["Plan::recent"] = make_cache_entry(
             first_ts_epoch=recent[0]["ts_epoch"], recent_history=recent)
@@ -462,14 +462,14 @@ def test_ram_covered_charts_take_no_slot_while_wide_reads_run(
             "model": "Plan::recent", "type": "modal"})
         assert default_modal.status_code == 200, default_modal.text
         assert len(probe.raw) == 1
-        assert len(probe.chart) == 2, (
+        assert len(probe.chart) == 1, (
             "a covered modal default was gated as a wide read")
 
         covered_modal = client.get("/api/metrics", params={
             "model": MODEL, "type": "modal", "since": COVERED_SINCE})
         assert covered_modal.status_code == 200, covered_modal.text
-        assert len(probe.chart) == 2, (
-            "the covered modal was queued behind the wide reads")
+        assert len(probe.chart) == 1, (
+            "the covered modal was queued behind the wide read")
         assert len(probe.raw) == 2
         assert len(probe.decodes) == decodes_at_entry, (
             "the covered modal decoded a cold chunk")
@@ -478,7 +478,7 @@ def test_ram_covered_charts_take_no_slot_while_wide_reads_run(
             "model": MODEL, "type": "card"})
         assert covered_card.status_code == 200, covered_card.text
         assert len(probe.raw) == 3
-        assert len(probe.chart) == 2
+        assert len(probe.chart) == 1
 
         # The health view is SQL-only today, so it stays wide and is refused.
         health = client.get("/api/metrics", params={
@@ -487,7 +487,7 @@ def test_ram_covered_charts_take_no_slot_while_wide_reads_run(
         _assert_busy(health)
     finally:
         probe.release.set()
-        for name, thread in zip(("h1", "h2"), holders, strict=True):
+        for name, thread in zip(("h1",), holders, strict=True):
             _joined(thread, results, name)
 
 

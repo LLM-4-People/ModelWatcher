@@ -1,7 +1,7 @@
 // Detail modal: full metrics grid, four chart views, fullscreen chart, history
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
-import { state, LS } from './state.js';
+import { state, LS, storageGet, storageSet } from './state.js';
 import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, kvRow, kvSep, kvGrids, setHTML, setBodyLock, trapTabIn, topModalDialog, withPreservedFocus, setDialogProjection, clearDialogProjection, HELP } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, _fmtMs, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, fmtMetricPercent, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
 import { statusLabel } from './status.js';
@@ -18,6 +18,7 @@ import {
   setOpenModelKey as setRangeOpenModelKey, setHealthBuckets,
   getHealthBuckets, getHistSince, getHistUntil, getChartSince, getChartUntil, getTimeRange,
   resetRangeState, initRangeStateForOpen, defaultRangeKeys, resolveRangeKey,
+  modalChartFocusFallback,
 } from './modal-ranges.js';
 import { toggleDatePicker, isDatePickerOpen, getDatePickerElement } from './datepicker.js';
 import {
@@ -445,12 +446,12 @@ id: 'audit-results', title: 'LAST AUDITS',
 // ── Modal info section (DRY: shared by openModal + updateModalIfNeeded) ───
 
 function _accState(id) {
-  try { return JSON.parse(localStorage.getItem(LS.ACC_COLLAPSED) || '{}'); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); return {}; }
+  try { return JSON.parse(storageGet(LS.ACC_COLLAPSED) || '{}'); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); return {}; }
 }
 function _setAccCollapsed(id, closed) {
   const s = _accState();
   s[id] = closed;
-  try { localStorage.setItem(LS.ACC_COLLAPSED, JSON.stringify(s)); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); }
+  try { storageSet(LS.ACC_COLLAPSED, JSON.stringify(s)); } catch (e) { logWarn(logTag('Modal', '\u2190', 'Warn', 'AccordionState'), e); }
 }
 function _isAccOpen(id, fallback) {
   const s = _accState();
@@ -631,7 +632,7 @@ export function openModal(key) {
   const ranges = state.timeRanges;
 
   const { chart: defaultChartRange, history: defaultHistRange } = defaultRangeKeys();
-  const savedRange = localStorage.getItem(LS.CHART_RANGE) || '';
+  const savedRange = storageGet(LS.CHART_RANGE) || '';
   const availableRanges = data.available_ranges || [];
   // Chart eligibility needs enough resolution to plot several points; a history
   // table needs only a window with records. The backend ships both lists so the
@@ -681,7 +682,7 @@ export function openModal(key) {
 
   _modalBuckets = [];
 
-  const savedView = (localStorage.getItem(LS.CHART_VIEW) || '').trim();
+  const savedView = (storageGet(LS.CHART_VIEW) || '').trim();
   const view = (savedView === 'speed' || savedView === 'consistency' || savedView === 'scores' || savedView === 'health') ? savedView : 'speed';
 
   const rangePillsHTML = _rangePillsHTML(ranges, rangeKey, availableRanges, 'range', esc(HELP.customDateRange));
@@ -739,8 +740,8 @@ export function openModal(key) {
     if (toggleBtn) {
       toggleBtn.classList.toggle('active', _showTier2());
       toggleBtn.addEventListener('click', () => {
-        const show = localStorage.getItem(LS.TABLE_COLS) !== '1';
-        localStorage.setItem(LS.TABLE_COLS, show ? '1' : '0');
+        const show = storageGet(LS.TABLE_COLS) !== '1';
+        storageSet(LS.TABLE_COLS, show ? '1' : '0');
         // Hiding the sorted tier-2 column resets the sort inside the history
         // owner, so the cached order may no longer match the header.
         if (_syncHistoryOrder()) _fetchInitialHistory(openId);
@@ -827,21 +828,21 @@ export function openModal(key) {
       btn.addEventListener('click', () => {
         const newView = btn.dataset.view;
         if (!newView) return;
-        const current = localStorage.getItem(LS.CHART_VIEW) || 'speed';
+        const current = storageGet(LS.CHART_VIEW) || 'speed';
         if (newView === current) return;
-        localStorage.setItem(LS.CHART_VIEW, newView);
+        storageSet(LS.CHART_VIEW, newView);
         const since = getTimeRange() === 'custom' ? getChartSince() : _sinceForRange(getTimeRange());
         if (newView === 'health' && getHealthBuckets() === null) {
           // The fetch owns the sequence; it invalidates any benchmark response
           // still in flight so a stale render cannot repaint this view.
           _fetchHealthForRange(openId, since);
         } else if (newView === 'health' && getHealthBuckets()) {
-          if (!updateChartView('modal-chart', getHealthBuckets(), true, 'health', openId)) initChart('modal-chart', getHealthBuckets(), true, 'health', openId, false);
+          if (!updateChartView('modal-chart', getHealthBuckets(), true, 'health', openId)) initChart('modal-chart', getHealthBuckets(), true, 'health', openId, false, modalChartFocusFallback);
         } else {
           // Opening straight into the health view never fetched benchmark
           // buckets, so the first switch back needs a benchmark fetch.
           if (!_modalBuckets.length) _fetchForRange(openId, getTimeRange());
-          else if (!updateChartView('modal-chart', _modalBuckets, true, newView, openId)) initChart('modal-chart', _modalBuckets, true, newView, openId, false);
+          else if (!updateChartView('modal-chart', _modalBuckets, true, newView, openId)) initChart('modal-chart', _modalBuckets, true, newView, openId, false, modalChartFocusFallback);
         }
         _updateChartViewUI(newView);
       });
@@ -852,7 +853,7 @@ export function openModal(key) {
     // loader replays it once the bundle exists, for every view. Nothing here may
     // replay a bucket list of its own - the old health/benchmark branch covered
     // one view and left the other blank.
-  }).catch(e => reportChartLoadFailure('modal-chart', e));
+  }).catch(e => reportChartLoadFailure('modal-chart', e, modalChartFocusFallback));
 
   _fetchForRange(entry.id, rangeKey, view);
   _fetchInitialHistory(entry.id);

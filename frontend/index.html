@@ -389,6 +389,16 @@
     .header-main { flex-wrap: wrap; }
     .float-bar h1 { font-size: 1rem; line-height: 1.5; }
     .float-bar .flex.items-center.gap-3 { gap:8px; }
+    /* Above root24 the measured tight header can be narrower than the mark,
+       the socket dot and the one-token wordmark together, especially with
+       horizontal safe insets. Give the dot back 8 px of its rem gutter and
+       let the h1 wrap at the camel-case <wbr> boundaries inserted at init;
+       the base ellipsis stays the owner at normal roots and desktop widths. */
+    .header-tight #ws-status { margin-left: 8px; }
+    .header-tight #repo-link + a h1 {
+      white-space: normal; overflow-wrap: anywhere; text-overflow: clip;
+      line-height: 1.2;
+    }
   }
   button, a, [role="button"], .chart-view-pill, .notif-toggle, .notif-chip, .tier-seg-opt, .toast, .notif-close-btn, .notif-icon-btn, .notif-dropdown-item, .notif-link-btn, .notif-empty-cta, .help-close-btn, .help-tab, #modal-close, [data-sort], [data-acc-toggle] { touch-action: manipulation; }
   [data-tip], [data-tip-id] { cursor: help; touch-action: manipulation; }
@@ -614,7 +624,6 @@
   @media (prefers-reduced-motion: reduce) {
     .provider-content { transition: none; }
     .provider-chevron { transition: none; }
-    .filter-specs-chevron { transition: none; }
     .testing-pulse::after { animation: none; background: var(--color-status-testing); }
     /* The card variant above is more specific (0,2,1), so the generic rule
        here loses the background even though it sets the solidify. Restate the
@@ -759,10 +768,15 @@
    right cluster wraps. `min(18rem, 100%)` is required: a bare 18rem floor is
    wider than a 640/root32 header's content box and overlaps the close reserve. */
 @media (min-width: 640px) { .modal-header-title { min-width: min(18rem, 100%); } }
-/* The display name truncates like the model id line beneath it. The heading is
-   flex:1 1 0 with min-width:0 and #modal-panel clips overflow, so an over-long
-   name used to be cut mid-glyph under the badges, with no ellipsis. */
-.modal-title-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The identity line is budgeted by its slot, not the viewport. A three-line
+   clamp keeps the full name readable when the close/right cluster leaves less
+   than one line, and paints a single line whenever the slot has room; no
+   breakpoint reverts to nowrap merely because the viewport grew. */
+.modal-title-name {
+  min-width: 0; overflow: hidden; text-overflow: clip;
+  white-space: normal; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+}
 .modal-provider-group { display: inline-flex; align-items: center; min-width: 0; white-space: nowrap; }
 .modal-header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; flex-shrink: 1; min-width: 0; margin-left: auto; }
 /* The close button is an icon target, not text: at a 32 px root the rem box
@@ -793,13 +807,12 @@
       flex: 0 1 100%; max-width: 100%;
       padding-right: var(--modal-close-reserve); box-sizing: border-box;
     }
-    /* The name is the identity line, not a one-line ellipsis. Two lines at the
-       full content width fit every supported compact case; the full string also
-       remains in the heading's accessible name. */
+    /* The name is the identity line, not a one-line ellipsis. The shared
+       three-line clamp sizes it against the row the header actually leaves,
+       so a narrow desktop title and the compact 200 % case both keep the full
+       string; the full name also remains in the heading's accessible name. */
     #modal-title .modal-title-name {
-      flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere;
-      text-overflow: clip; display: -webkit-box; -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical; overflow: hidden;
+      flex: 1 1 100%;
     }
     .modal-header-right { flex: 1 1 100%; flex-wrap: wrap; margin-left: 0; flex-shrink: 1; align-items: flex-start; gap: 0.5rem; margin-top: 0; }
     .modal-header-badges { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
@@ -1305,12 +1318,12 @@
        edges clear a landscape notch too; `width: auto` is required because the
        inherited calc(100vw - 32px) would overflow the right edge once both
        insets move the box inwards. */
-    /* Bottom-anchored: bound the tray to half the viewport, never to a guessed
-       header height. The sticky header wraps and measured 107 px at both
-       390x844 and 568x320 (its Help button ends at 40 px), so a fixed reserve
-       would have to track it. Half a viewport can never reach a sticky header
-       that occupies the top, and `dvh` follows a dynamic toolbar. */
-    #toast-container { top: auto; bottom: calc(max(2rem, var(--footer-h, 4rem)) + 8px + var(--safe-bottom)); right: max(16px, var(--safe-right)); left: max(16px, var(--safe-left)); width: auto; max-width: none; max-height: 50dvh; }
+    /* Bottom-anchored between the two measured bars. `--footer-h` is the
+       footer's border-box height and already includes `--safe-bottom`, so the
+       anchor adds only the design gap; the cap subtracts the measured header,
+       the measured footer and the 8 px gap at each end. `dvh` follows a
+       dynamic toolbar. */
+    #toast-container { top: auto; bottom: calc(max(2rem, var(--footer-h, 4rem)) + 8px); right: max(16px, var(--safe-right)); left: max(16px, var(--safe-left)); width: auto; max-width: none; max-height: calc(100dvh - var(--header-h, 6.5rem) - max(2rem, var(--footer-h, 4rem)) - 16px); }
     .toast { max-width: none; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -1435,6 +1448,12 @@
   }
   .filter-specs-chevron { transition: transform .15s ease-out; flex-shrink: 0; }
   .filter-specs-btn.active .filter-specs-chevron { transform: rotate(180deg); }
+  /* The base transition is declared above; this reduce block must follow it to
+     win at equal specificity (the early block at the top of the file lost the
+     cascade). One owner for the filter chevron's motion override. */
+  @media (prefers-reduced-motion: reduce) {
+    .filter-specs-chevron { transition: none; }
+  }
   .filter-badge {
     display: inline-flex; align-items: center; justify-content: center;
     min-width: 16px; height: 16px; padding: 0 4px;

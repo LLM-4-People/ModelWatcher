@@ -43,6 +43,30 @@ tag_set() {
   [ -n "${FAKE_TAG_STATE:-}" ] || return 0
   printf '%s=%s\n' "$1" "$2" >> "$FAKE_TAG_STATE"
 }
+# Docker resolves a reference to the image's full local id. A test names an
+# explicit short->full alias file (reference=id per line); otherwise a reference
+# that is itself an id is echoed (a bare 64-hex `compose images -q` form gets the
+# sha256: prefix), and a tag resolves through the tag store.
+resolve_image() {
+  local ref=$1 alias value hex
+  if [ -n "${FAKE_IMAGE_ALIASES:-}" ] && [ -f "$FAKE_IMAGE_ALIASES" ]; then
+    alias="$(awk -v key="$ref" 'index($0, key "=") == 1 { value = substr($0, length(key) + 2) } END { print value }' "$FAKE_IMAGE_ALIASES")"
+    if [ -n "$alias" ]; then printf '%s' "$alias"; return 0; fi
+  fi
+  value="$(tag_get "$ref")"
+  if [ -n "$value" ]; then printf '%s' "$value"; return 0; fi
+  case "$ref" in
+    sha256:*) hex=${ref#sha256:} ;;
+    *) hex=$ref ;;
+  esac
+  case "$hex" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  case "$ref" in
+    sha256:*) printf '%s' "$ref" ;;
+    *) printf 'sha256:%s' "$ref" ;;
+  esac
+}
 case " $* " in
   *" config --quiet "*)
     [ "${FAKE_COMPOSE_BAD:-0}" = 1 ] && { echo 'compose error: env file not found' >&2; exit 1; }
@@ -119,9 +143,11 @@ case " $* " in
     esac ;;
   *" image inspect "*"{{.Id}}"*)
     # The build-mode rollback proves its snapshot tag still names the captured
-    # image id before recreating from it.
-    reference="${!#}"
-    printf '%s\n' "$(tag_get "$reference")"
+    # image id before recreating from it. Docker resolves a short id to the full
+    # id here; FAKE_IMAGE_INSPECT_FAIL models an image that is gone.
+    [ "${FAKE_IMAGE_INSPECT_FAIL:-0}" = 1 ] && exit 1
+    if ! resolved="$(resolve_image "${!#}")"; then exit 1; fi
+    [ -n "$resolved" ] && printf '%s\n' "$resolved"
     exit 0 ;;
   *" image inspect "*)
     case " $* " in
@@ -144,6 +170,14 @@ case " $* " in
     # binds the last-good snapshot to and the rollback target it compares
     # against, so both sides read the same value. A successful `up` can move it
     # to FAKE_UP_IMAGE_ID, modelling the container the updater just recreated.
+    # FAKE_CONTAINER_IMAGE_EMPTY_WHEN_STATE models a transient inspect failure
+    # only while the named id is running, so a test can reach the compose
+    # fallback without breaking the post-deploy capture.
+    if [ -n "${FAKE_CONTAINER_IMAGE_EMPTY_WHEN_STATE:-}" ] \
+        && [ -f "$FAKE_RUNNING_IMAGE_STATE" ] \
+        && [ "$(cat "$FAKE_RUNNING_IMAGE_STATE")" = "$FAKE_CONTAINER_IMAGE_EMPTY_WHEN_STATE" ]; then
+      exit 0
+    fi
     if [ -n "${FAKE_RUNNING_IMAGE_STATE:-}" ] && [ -f "$FAKE_RUNNING_IMAGE_STATE" ]; then
       cat "$FAKE_RUNNING_IMAGE_STATE"
     else
@@ -173,11 +207,15 @@ case " $* " in
     exit 0 ;;
   *" tag "*) [ "${FAKE_DOCKER_FAIL_TAG:-0}" = 1 ] && exit 1
     if [ "${1:-}" = "image" ]; then
-      tag_set "${4:-}" "${3:-}"
+      source=${3:-} target=${4:-}
     else
       # Build mode uses `docker tag <source> <target>` (three argv).
-      tag_set "${3:-}" "${2:-}"
+      source=${2:-} target=${3:-}
     fi
+    # A tag points at the resolved full image id, exactly like Docker; a short
+    # source with a FAKE_IMAGE_ALIASES entry therefore inspects as the full id.
+    resolved="$(resolve_image "$source")" || resolved=$source
+    tag_set "$target" "$resolved"
     exit 0 ;;
   *" stop "*) [ "${FAKE_DOCKER_FAIL_STOP:-0}" = 1 ] && exit 1; exit 0 ;;
   *" up "*)
@@ -505,6 +543,7 @@ def make_world(tmp_path: Path) -> dict:
             "FAKE_REVISION": "1111111111111111111111111111111111111111",
             "FAKE_UP_COUNT": str(tmp_path / "up.count"),
             "FAKE_TAG_STATE": str(tmp_path / "tag.state"),
+            "FAKE_IMAGE_ALIASES": str(tmp_path / "image-aliases"),
             "FAKE_RUNNING_IMAGE_STATE": str(tmp_path / "running-image.state"),
             "FAKE_UP_IMAGE_LOG": str(tmp_path / "up-image.log"),
             "FAKE_ROLLBACK_OVERRIDE_LOG": str(tmp_path / "rollback-override.log"),

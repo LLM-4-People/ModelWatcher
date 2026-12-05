@@ -42,6 +42,28 @@ export const LS = {
   CHART_SINCE: 'mw_chart_since', CHART_UNTIL: 'mw_chart_until',
   HIST_RANGE: 'mw_hist_range', HIST_SINCE: 'mw_hist_since', HIST_UNTIL: 'mw_hist_until',
 };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "tooltips.mjs": """
 export function registerTip() {}

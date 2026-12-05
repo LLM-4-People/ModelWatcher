@@ -3,7 +3,7 @@
 **History start:** v1.2.6. This file first shipped with v1.2.7, so it declares
 its start point rather than claiming a section for every historical release;
 every section from v1.2.6 onward is present, newest first, and the newest
-section is the untagged next release. The v1.2.7 section is cumulative for
+section is the untagged next release. The newest section is cumulative for
 readers upgrading from v1.2.5 or earlier, so a deployment that skipped releases
 still sees every required key, schema migration, and rollback pair.
 
@@ -13,6 +13,91 @@ missing or empty. A release with no upgrade impact must say so explicitly ("No
 upgrade action required."). Name every new required `config/app.yaml` key and
 every changed admission bound; the contract tests derive the required-key set
 from `backend.config_validation` rather than a hand-maintained list.
+
+## v1.2.8
+
+Round 32 closes the durability, resource, security, frontend, design, deploy,
+and release-gate gaps found against v1.2.7. There are **no new required config
+keys** and **no schema migration** (schema stays 43); the runtime lock is
+unchanged. v1.2.4-v1.2.7 -> v1.2.8 is an image swap; from v1.2.5/v1.2.4 the
+pre-update `app.yaml` without `notifications.push.max_per_source` is still
+needed for a rollback, and a rollback below v1.2.4 still needs the pre-v43
+schema-42 database pair.
+
+### Fixes
+
+- Cold metadata is one three-state contract (absent / known / unusable):
+  poisoned `min_ts`/`max_ts`/`max_success_ts` can no longer hide a readable
+  chunk from charts/ranges, hide the last-success slot, or make the archive
+  prune delete newer successes; the data-start scan ignores the retained `0`
+  sentinel and refuses no longer on a TEXT raw timestamp.
+- Drop compensation and shutdown are durable: overlapping dropped rows cannot
+  leave a lifetime-counter increment, a dropped first record keeps the
+  surviving start, the final batcher flush is retried, and extreme/numeric-TEXT
+  `model_state` integers are repaired before they can wedge every write.
+- A refused future-schema boot leaves a pre-existing WAL/SHM pair byte
+  untouched, and reload analysis can no longer resurrect a purged trend map.
+- Heavy chunk reads are admitted: chart, timeline page, and cold-fold work
+  share one gate, a page streams instead of materialising a whole chunk, and
+  boot reconcile only decodes served keys while preserving retained state.
+  Hot refill reads one model at a time and a hot-added model adopts its durable
+  history/status before publication.
+- WebSocket admission holds a stalled server-close slot past the 10 s drain to
+  the explicit `WS_STALLED_CLOSE_TIMEOUT`; a successful close still releases at
+  10 s. The 10 s drain is a conservative timer, not a transport-death proof.
+- Non-finite push tiers are dropped (200, no ERROR traceback), the served
+  OpenAPI declares `X-Push-Auth` on both push reads and says "per client
+  source" on all five affected operations, and push write proofs (including
+  the trim path) use the shared constant-time comparator.
+- A bogus static `?v=` no longer earns a one-year immutable cache; the static
+  handler validates it against the content version. Bare-metal `backend.main`
+  defaults to loopback; the reverse proxy remains mandatory.
+- Frontend history keeps loaded page rows under a live burst, invalidates an
+  in-flight sorted page when the sorted column is hidden (including a
+  cross-tab storage event), uses one guarded storage accessor, anchors the
+  mobile accordion, inserts buffered live rows under the NULL-last sort, and
+  hands focus off before removing Retry/CTA controls.
+- Compact design fixes: the toast tray consumes the measured header/footer,
+  the modal identity uses its actual slot (3 lines until it fits), the inert
+  projection covers all body-level chrome, reduced motion owns the filter
+  chevrons, the fleet summary repaints after a registry change, the compact
+  wordmark survives horizontal insets, and the date popover restores focus on
+  a non-focusable outside click.
+- Deploy/release: snapshot modes mirror the live mount (so uid 1000 can read
+  it), the rename window restores the aside on SIGTERM and cleans `.old.*`,
+  image ids are canonicalized (including the real bare-64 compose output), a
+  failed rollback restores the last-good compose tag in image and build mode,
+  the scale generator refuses unbounded `--months` before writing and honors
+  `--data-dir` without creating `<repo>/data`, and `next_version` classifies
+  `!` only in a conventional header, accepts CommonMark ATX release headings,
+  and treats an oversized tag component as a one-line refusal.
+- Test/CI gates: startup loader wiring and the five-loader scope are pinned,
+  every rendered frontend module is release-required, the snapshot identity
+  ownership chown is tested, the python job timeout is pinned at 25 minutes,
+  and the docs-subset command uses the reviewed pytest config pair.
+
+### Upgrade notes
+
+- **No new required config keys.** The v1.2.6 key set is unchanged
+  (`notifications.push.max_per_source` is still the newest required key).
+- **Schema and runtime lock unchanged.** v1.2.8 adds no migration; a schema-42
+  store still migrates to 43 on the first v1.2.4+ start.
+- **mmap remains a boot requirement.** A normal writer boot still refuses when
+  `PRAGMA mmap_size` reads 0; there is no config switch.
+- **Deploy rollback.** The last-good config snapshot remains bound to the
+  running image id; a stale snapshot is never trusted; an unbound pre-v1.2.7
+  snapshot is adopted only when the rollback target loads it. A failed
+  rollback now restores the last-good compose tag in image and build mode, so
+  a manual `docker compose up` cannot start the failed candidate.
+- **WebSocket drain.** A server-closed socket whose `close()` is still pending
+  is held to `WS_STALLED_CLOSE_TIMEOUT` (180 s) rather than released at 10 s;
+  a successful close releases its slot at the normal 10 s drain. This is a
+  conservative admission bound, not proof that the transport died.
+- **Push clients.** The shipped frontend already sends `X-Push-Auth`; a custom
+  client that sends only `client_id` still receives unscoped history and
+  `{"valid": false}`.
+- **Bare metal.** `python3 -m backend.main` now binds `127.0.0.1`; expose it
+  only behind the documented reverse proxy.
 
 ## v1.2.7
 
@@ -48,7 +133,8 @@ from `backend.config_validation` rather than a hand-maintained list.
   history and `{"valid": false}` rather than electing an unproven row; update
   it to store the subscription auth and send the header.
 - **WebSocket admission is per source.** The per-source allowance
-  (`websocket.max_connections_per_ip`, 32 by default) now buckets IPv6 at /64,
+  (`websocket.max_connections_per_ip`, required; the example uses 32) now
+  buckets IPv6 at /64,
   so addresses in one /64 share it instead of each getting a fresh allowance.
   A server-closed socket also stays charged through the transport drain (up to
   the pinned 10 s close timeout) before its slot is
@@ -83,14 +169,15 @@ from `backend.config_validation` rather than a hand-maintained list.
 - **Deploy and rollback safety.** The updater saves the last-good mounted config
   after a successful deploy and binds that snapshot to the local image id that
   was running. A snapshot is used for an automatic rollback only when it belongs
-  to the rollback target; a stale or unbound snapshot is never trusted, and a
+  to the rollback target; a stale snapshot is never trusted; an unbound
+  pre-v1.2.7 snapshot is adopted only when the rollback target loads it, and a
   later failed start preflights the target against the live document before
-  stopping instead. A snapshot written by a pre-v1.2.7 updater has no identity
-  file: the first new-target tick adopts it only if the rollback target loads
-  it, otherwise it preflights the live document and may refuse while the service
-  is still up. On a first update with no snapshot, the updater preflights the
-  rollback target before stopping and refuses the update with the service still
-  running (with the save/restore instruction) unless
+  stopping instead. An unbound snapshot has no identity file: the first
+  new-target tick applies that rule; otherwise it preflights the live document
+  and may refuse while the service is still up. On a first update with no
+  snapshot, the updater preflights the rollback target before stopping and
+  refuses the update with the service still running (with the save/restore
+  instruction) unless
   `MW_ALLOW_UNRECOVERABLE_ROLLBACK=1` explicitly accepts an unrestorable
   failure. Build mode now backs off a failed target after a successful rollback
   instead of bouncing the healthy service on every timer tick.

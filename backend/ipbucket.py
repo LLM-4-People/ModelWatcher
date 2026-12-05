@@ -18,9 +18,15 @@ def ip_bucket(host: str | None) -> str:
     residential allocation is normally a /64 (often larger), so rotating the
     interface identifier must not grant a fresh budget. IPv4-mapped IPv6
     addresses collapse to their IPv4 bucket instead of sharing one
-    ``::ffff:0:0/64`` bucket. An unparseable or absent peer address keeps its
-    raw spelling as its own bucket, so all unknown callers share one ``raw:``
-    bucket.
+    ``::ffff:0:0/64`` bucket.
+
+    An absent or empty peer is the single shared ``raw:`` bucket. Any other
+    text that is not a parseable address is its own ``raw:<text>`` bucket: the
+    leaf does not normalise an unparseable spelling, because it cannot decide
+    which unknown spellings are the same caller. Real socket peers always
+    parse; a distinct raw bucket therefore only appears when a caller supplies
+    an untrusted string, and the caller (not this leaf) owns that trust
+    boundary. The raw address is kept separately as a log word.
     """
     text = (host or "").strip()
     try:

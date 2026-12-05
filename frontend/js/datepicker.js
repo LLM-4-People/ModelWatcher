@@ -2,7 +2,7 @@
 // roving tab stop, month navigation, and viewport-aware placement. Range state,
 // presets, eligibility and fetching stay in modal-ranges.js; this module only
 // reports the chosen window through callbacks.
-import { esc, isMobileViewport, watchBreakpoint, popoverPlacement, _localDateISO, setDialogProjection, clearDialogProjection } from './utils.js';
+import { esc, isMobileViewport, watchBreakpoint, popoverPlacement, _localDateISO, setDialogProjection, clearDialogProjection, isFocusableClickTarget } from './utils.js';
 
 let _popover = null;
 let _trigger = null;
@@ -553,8 +553,14 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
 
   _outsideClickHandler = (e) => {
     if (_dateRangeOutsideClickCloses(_popover, e.target, _trigger)) {
-      // The click already moved focus where the user aimed it; do not steal it back.
-      closeDatePicker({ restoreFocus: false });
+      // A click on a real control keeps the focus it moved (or is about to
+      // move); only a non-focusable surface leaves the page on <body>. Restore
+      // the trigger in that case, after `_leaveModalScope` has made it
+      // focusable again, instead of stealing focus from the user's target.
+      const active = document.activeElement;
+      const restoreFocus = !isFocusableClickTarget(e.target)
+        && (!active || active === document.body || active === document.documentElement);
+      closeDatePicker({ restoreFocus });
     }
   };
   restorePopoverFocus('');

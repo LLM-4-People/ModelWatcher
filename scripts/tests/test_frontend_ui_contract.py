@@ -353,6 +353,7 @@ def test_date_popover_is_a_modal_dialog_and_restores_the_modal_panel(tmp_path):
 export const esc = (v) => String(v ?? '');
 export const isMobileViewport = () => false;
 export const watchBreakpoint = () => () => {}; export const setDialogProjection = () => {}, clearDialogProjection = () => {};
+export const isFocusableClickTarget = () => false;
 export const popoverPlacement = (rect, viewport, popHeight, opts) => ({ top: 120 });
 export const _localDateISO = (val) => {
   const d = typeof val === 'number' ? new Date(val * 1000) : new Date(val);
@@ -603,7 +604,8 @@ console.log('lru ok');
 # so the first history row never reached the table.
 
 _FRAME_STUBS = {
-    "state.mjs": "export const state = { charts: {} };\n",
+    "state.mjs": "export const state = { charts: {} };\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
     "utils.mjs": "export const slug = (s) => String(s);\n",
     "dom.mjs": """
 export const updateFleetSummary = () => {};
@@ -689,8 +691,8 @@ console.log('frame modal queue ok');
 
 def test_history_prepend_respects_sort_and_dedupes(tmp_path):
     source = _read("modal-history.js")
-    assert "function _sameHistoryRow(a, b)" in source
-    assert "return a.tps === b.tps;" in source
+    assert "function _historyRowIdentity(h)" in source
+    assert "return h.row_id != null ? String(h.row_id) : _rowIdentity(h);" in source
     assert "rows.findIndex(r => cmp(r, record) > 0)" in source
     assert "Sorted view shows the latest page" in source
 
@@ -753,23 +755,24 @@ assert.equal(globalThis.__fetches.length, fetched, 'a non-time sort sent a curso
 H.prependHistoryRecord({ ts_epoch: 1004, row_id: 14, tps: 700, success: true }, false, 150);
 assert.deepEqual(ts(), [1005, 1004, 1003, 1001], 'duplicate (ts, row_id) inserted twice');
 
-// Legacy rows without row_id dedupe on (ts_epoch, tps) only.
+// A row without row_id has its own measurement identity: it is not silently
+// merged into a different row that happens to share ts_epoch. Repeating the
+// same measurement identity (including a different tps on the same timestamp)
+// still dedupes, because `_rowIdentity` is the one identity rule.
 H.prependHistoryRecord({ ts_epoch: 1003, tps: 500, success: true }, false, 150);
-assert.deepEqual(ts(), [1005, 1004, 1003, 1001], 'legacy duplicate inserted twice');
+assert.deepEqual(ts(), [1005, 1004, 1003, 1003, 1001], 'a distinct row identity was dropped');
+H.prependHistoryRecord({ ts_epoch: 1003, tps: 500, success: true }, false, 150);
+assert.deepEqual(ts(), [1005, 1004, 1003, 1003, 1001], 'the same measurement identity inserted twice');
 H.prependHistoryRecord({ ts_epoch: 1003, tps: 501, success: true }, false, 150);
-assert.deepEqual(ts(), [1005, 1004, 1003, 1003, 1001], 'a distinct record sharing ts_epoch was dropped');
+assert.deepEqual(ts(), [1005, 1004, 1003, 1003, 1001], 'the measurement identity was not used for dedupe');
 
-// A row without the TPS column cannot be placed by a TPS sort: refetch.
-const beforeRefetch = globalThis.__fetches.length;
+// A row without the TPS column is placed by the server's NULL-last policy: a
+// refetch of the 200-row sorted page cannot be relied on to contain it.
+const beforeInsert = globalThis.__fetches.length;
 H.prependHistoryRecord({ ts_epoch: 1006, success: false }, false, 150);
-assert.equal(globalThis.__fetches.length, beforeRefetch + 1, 'a row without the sort column must refetch');
-assert.equal(params(last()).get('sort'), '-tps');
-reply(last(), { has_more: true, history: [
-  { ts_epoch: 1006, row_id: 16, success: false },
-  { ts_epoch: 1005, row_id: 15, tps: 900, success: true },
-] });
-await tick();
-assert.deepEqual(ts(), [1006, 1005]);
+assert.equal(globalThis.__fetches.length, beforeInsert, 'a NULL row guessed a refetch');
+assert.deepEqual(ts(), [1005, 1004, 1003, 1003, 1001, 1006],
+  'the NULL-TPS row was not placed last: ' + JSON.stringify(ts()));
 
 // Switching back to a time sort restores Load more and the composite cursor.
 headers.get('time').handlers.click();
@@ -977,6 +980,28 @@ export function reconcileArchivedSummaries() { return []; }
 export function adoptRegistryArchives() { return []; }
 export function setMetrics(metrics) {
   for (const [k, v] of Object.entries(metrics || {})) state.metrics[k] = v;
+}
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
 }
 """,
     "utils.mjs": """
@@ -1541,6 +1566,28 @@ export const state = {
   colorThresholds: {}, statusLabels: {}, registryLoad: 'loading',
 };
 export const LS = { FILTERS: 'mw_filters' };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 // The real escaper, not an identity stub: the chip test must fail when a label
@@ -2282,6 +2329,28 @@ export const state = { colorThresholds: null, statusLabels: {
   online: 'Online', degraded: 'Degraded', error: 'Offline', unknown: 'Not tested yet',
 } };
 export const _NOTIF_OPTS = [];
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
 }
 
@@ -2635,6 +2704,28 @@ export const state = {
   _modelCaps: null, charts: {},
 };
 export const LS = {};
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
@@ -2683,6 +2774,8 @@ export const resetRangeState = () => {}; export const initRangeStateForOpen = ()
 export const defaultRangeKeys = () => ({});
 export const resolveRangeKey = (key) => key;
 export const _updateHistRangeLabel = () => {};
+export function setHistFocusHandoffFn() {}
+export function modalChartFocusFallback() { return null; }
 """,
     "datepicker.mjs": """
 export const toggleDatePicker = () => {}; export const isDatePickerOpen = () => false;
@@ -2809,8 +2902,10 @@ def test_modal_title_is_phrasing_content_with_one_separator(tmp_path):
     index = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     assert re.search(r'<h2 id="modal-title"', index), "#modal-title must stay a heading"
     assert _rule_bodies(".visually-hidden"), "index.html must own the visually-hidden rule"
-    # The name truncates like the id line; the panel clips overflow, so without
-    # an ellipsis owner an over-long name is cut mid-glyph under the badges.
+    # The name is sized by its slot, not the viewport: a three-line clamp keeps
+    # the full identity when the close/right cluster leaves less than one line,
+    # and paints one line whenever the slot has room. No breakpoint reintroduces
+    # a nowrap ellipsis.
     assert 'class="modal-title-name text-text-secondary"' in title_block, (
         "the display name has no truncation hook"
     )
@@ -2818,8 +2913,10 @@ def test_modal_title_is_phrasing_content_with_one_separator(tmp_path):
     assert trunc, "index.html has no .modal-title-name rule"
     css = " ".join(trunc)
     assert re.search(r"overflow:\s*hidden", css), ".modal-title-name does not clip"
-    assert re.search(r"text-overflow:\s*ellipsis", css), ".modal-title-name has no ellipsis"
-    assert re.search(r"white-space:\s*nowrap", css), ".modal-title-name can wrap"
+    assert re.search(r"white-space:\s*normal", css), ".modal-title-name cannot wrap"
+    assert re.search(r"overflow-wrap:\s*anywhere", css), ".modal-title-name cannot break a long token"
+    assert re.search(r"-webkit-line-clamp:\s*3", css), ".modal-title-name lost its three-line identity budget"
+    assert not re.search(r"white-space:\s*nowrap", css), ".modal-title-name reverted to nowrap"
     assert re.search(r"min-width:\s*0", css), ".modal-title-name cannot shrink in the flex row"
     assert "titleEl.innerHTML = _modalTitleHTML(entry);" in modal
     assert "setHTML(document.getElementById('modal-title'), _modalTitleHTML(entry));" in modal
@@ -4617,6 +4714,28 @@ export const LS = {
   HIST_RANGE: 'mw_hist_range', HIST_SINCE: 'mw_hist_since', HIST_UNTIL: 'mw_hist_until',
   TABLE_COLS: 'mw_table_cols', ACC_COLLAPSED: 'mw_acc_collapsed',
 };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "format.mjs": """
 // The real format.js is the empty-state wording owner, so its text must be the
@@ -6168,7 +6287,8 @@ def test_glossary_status_rows_cover_the_legend_vocabulary(tmp_path):
     (stubs / "state.mjs").write_text(
         "export const state = { statusLabels: { online: 'Online', degraded: 'Degraded',"
         " error: 'Offline', unknown: 'Not tested yet' } };\n"
-        "export const _NOTIF_OPTS = [];\n", encoding="utf-8")
+        "export const _NOTIF_OPTS = [];\n"
+        "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n", encoding="utf-8")
     (stubs / "format.mjs").write_text(
         "export const tierScaleHTML = () => '';\n"
         "export const FRESHNESS_TIERS = [];\n"
@@ -6478,7 +6598,7 @@ def test_corrupt_read_ids_do_not_abort_notification_refresh(tmp_path):
         "one definition and both read sites (mark-read and refresh) must share "
         "the tolerant reader"
     )
-    assert notif.count("JSON.parse(localStorage.getItem(LS.NOTIF_READ_IDS)") == 1, (
+    assert notif.count("JSON.parse(storageGet(LS.NOTIF_READ_IDS)") == 1, (
         "the raw parse must live only inside _readReadIds"
     )
 

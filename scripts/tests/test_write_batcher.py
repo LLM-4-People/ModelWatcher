@@ -93,11 +93,11 @@ def test_stop_after_failed_flush_keeps_the_batch(fresh_db, caplog):
     batcher._flush_batch = lambda batch: False
 
     with caplog.at_level(logging.ERROR, logger="modelwatcher"):
-        asyncio.run(batcher.stop())
+        assert asyncio.run(batcher.stop()) is False
 
     assert batcher.buffered_count() == 2
     assert "final flush failed" in caplog.text
-    assert "retained for retry" in caplog.text
+    assert "remain buffered" in caplog.text
 
 
 def test_row_to_dict_strips_row_number_artifact():

@@ -661,6 +661,28 @@ export const LS = {
   NOTIF_ENABLED_ONCE: 'mw_notif_enabled_once', SW_CLEANUP: 'mw_sw_cleanup_done',
   PUSH_OPT_OUT: 'mw_push_opt_out',
 };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const esc = (v) => String(v ?? '');
@@ -677,6 +699,7 @@ export const logDebug = (tag) => logs.push(['debug', String(tag)]);
 export const logTag = (...a) => a.filter(Boolean).join(' ');
 export const cap = (s) => String(s ?? '');
 export const parseModelKey = (k) => ({ provider: '', model: String(k) });
+export const focusIfRendered = () => false;
 export const initSheetDrag = () => {};
 export const BP_SM = 640;
 export const isMobileViewport = () => globalThis.window.innerWidth < BP_SM;

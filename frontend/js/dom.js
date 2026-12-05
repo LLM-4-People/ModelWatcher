@@ -1,7 +1,7 @@
 // DOM rendering: cards, provider sections, badges, status decorations.
 // buildCardDOM constructs full innerHTML; updateCardDOM does targeted element
 // updates on WS messages. Metric tiles render from last_test only (no fallback).
-import { state, recalcCounts, setMetrics, adoptRegistryArchives, LS } from './state.js';
+import { state, recalcCounts, setMetrics, adoptRegistryArchives, LS, storageGet, storageSet } from './state.js';
 import { slug, esc, plainText, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText, archivedTip, archivedHistoryLine } from './utils.js';
 import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtScore, fmtScoreValue, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML, syncMetricCell, metricLabel, tierWord, emptyChartText, REGISTRY_COPY } from './format.js';
 import { STATUS_VIEW, statusLabel, statusViewLabel, statusSentence, cardStatusKey, ARCHIVED_LABELS } from './status.js';
@@ -739,13 +739,13 @@ export function renderSchedule() {
 }
 
 function _collapsedProviders() {
-  try { return JSON.parse(localStorage.getItem(LS.COLLAPSED) || '[]'); } catch (e) { logError(logTag('DOM', '←', 'Error', 'CollapsedState'), e); return []; }
+  try { return JSON.parse(storageGet(LS.COLLAPSED) || '[]'); } catch (e) { logError(logTag('DOM', '←', 'Error', 'CollapsedState'), e); return []; }
 }
 // First visit only: a wall of archived cards dilutes the handful of live
 // models. Collapse sections that have no live model and persist the choice, so
 // expanding one sticks and a later provider change never re-collapses it.
 function _initialCollapsedProviders(grouped) {
-  if (localStorage.getItem(LS.COLLAPSED) != null) return _collapsedProviders();
+  if (storageGet(LS.COLLAPSED) != null) return _collapsedProviders();
   const providers = Object.keys(grouped);
   // A registry with nothing live would otherwise open on an empty page: the
   // archived models are the only content, so leave every section expanded.
@@ -755,7 +755,7 @@ function _initialCollapsedProviders(grouped) {
   return collapsed;
 }
 function _saveCollapsed(arr) {
-  localStorage.setItem(LS.COLLAPSED, JSON.stringify(arr));
+  storageSet(LS.COLLAPSED, JSON.stringify(arr));
 }
 
 function _deferProviderCards(providerSlug) {
@@ -1258,6 +1258,11 @@ export function applyProvidersData(providers, { source = 'live' } = {}) {
   invalidateFilterCache(); // names/provider/model_id may have changed → drop search haystacks
   recalcCounts();
   updateStatusLegend();
+  // The fleet live region reads the membership and counts this function owns.
+  // Repaint only after models and counts are rebuilt: `setRegistryLoad('ready')`
+  // above runs before the old registry is cleared, so a repaint there would
+  // still print the old fleet (the empty/non-empty reload defect).
+  updateFleetSummary();
 }
 
 function _pruneToRegistry(modelKeys, providerNames) {
@@ -1320,10 +1325,13 @@ export async function refreshModelList({ rebuild = true } = {}) {
   // The load fact is written where the answer is known, exactly like the initial
   // load: a later failure must arm the 15 s retry (app.js gates on it) or the
   // page keeps the old registry silently for the session, while a 304 proves the
-  // rendered copy is current and must never be recorded as a failure.
-  if (!registry.ok) { setRegistryLoad('failed'); return null; }
+  // rendered copy is current and must never be recorded as a failure. The fleet
+  // live region follows the load fact here because no metrics body is guaranteed
+  // to schedule a summary repaint on either path.
+  if (!registry.ok) { setRegistryLoad('failed'); updateFleetSummary(); return null; }
   if (registry.unchanged) {
     setRegistryLoad('ready');
+    updateFleetSummary();
     // A 304 revalidates only the registry. `/api/model-info` is its own
     // conditional GET, so a config reload can leave the provider list unchanged
     // while capability/context fields did change; applying that answer here
@@ -1337,5 +1345,5 @@ export async function refreshModelList({ rebuild = true } = {}) {
   if (caps) mergeModelInfo(caps);
   if (rebuild) buildProviderSections();
   return providers;
-  } catch (e) { logError(logTag('DOM', '←', 'Error', 'ModelList'), e); setRegistryLoad('failed'); return null; }
+  } catch (e) { logError(logTag('DOM', '←', 'Error', 'ModelList'), e); setRegistryLoad('failed'); updateFleetSummary(); return null; }
 }

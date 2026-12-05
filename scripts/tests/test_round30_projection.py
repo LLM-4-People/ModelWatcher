@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 import pytest
+from _registry_fixtures import register_models
 from _round29_helpers import (
     DAY,
 )
@@ -245,6 +246,7 @@ def test_every_model_state_numeric_cell_is_normalized(
     """A text cell must not refuse boot or crash the next write."""
     reload_config()
     key = "R30::s2-6"
+    register_models(key)
     now = time.time()
     db.insert_result(key, _record(now - 60, "base"))
     db.upsert_model_state(key, {

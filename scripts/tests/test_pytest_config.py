@@ -50,6 +50,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 PYPROJECT = ROOT / "pyproject.toml"
 TESTS_DIR = ROOT / "scripts" / "tests"
+QUALITY = ROOT / "docs" / "QUALITY.md"
 
 # `addopts` may only carry the quiet flag. A `-k`/`-m`/`--deselect`/`--ignore`
 # there would silently shrink the gate on every run, including CI, with no
@@ -243,9 +244,9 @@ _SYNC_WAIT_TESTS: dict[str, set[str]] = {
         "test_the_watcher_cap_read_waits_for_an_in_flight_fold",
     },
     "test_round26_window_admission.py": {
+        "test_second_wide_read_answers_the_shared_503_then_capacity_returns",
         "test_admission_follows_the_read_shape_not_the_request_label",
         "test_cancelled_waiter_and_cancelled_holder_never_leak_a_permit",
-        "test_third_wide_read_answers_the_shared_503_then_capacity_returns",
     },
     "test_round27_durability.py": {
         "test_a_parked_worker_cannot_commit_into_the_next_generation",
@@ -716,6 +717,36 @@ def test_the_ci_suite_command_names_the_one_config_owner():
         assert f"{option} {value}" in command, command
     assert narrowing_options(command) == [], command
     assert pytest_invocation_errors(command) == [], command
+
+
+DOCS_SUBSET_MARKER = "The documentation-specific subset is useful while editing docs:"
+
+
+def _documented_docs_subset_command() -> str:
+    """The bash block under the one docs-subset marker in `docs/QUALITY.md`."""
+    text = QUALITY.read_text(encoding="utf-8")
+    assert text.count(DOCS_SUBSET_MARKER) == 1, (
+        f"docs/QUALITY.md must carry {DOCS_SUBSET_MARKER!r} exactly once")
+    block = re.search(r"```bash\n(.*?)```", text.split(DOCS_SUBSET_MARKER, 1)[1],
+                      re.DOTALL)
+    assert block is not None, (
+        "docs/QUALITY.md lost the bash block for the documentation-specific subset")
+    return block.group(1)
+
+
+def test_the_documented_docs_subset_names_the_one_config_owner():
+    """The docs-only subset must use the same reviewed config and cutoff as CI.
+
+    A contributor following the subset in a checkout with a stray `pytest.ini`
+    or root `conftest.py` would otherwise run a different fixture/collection
+    surface. The pair is read from its shared owner, not restated here, and the
+    test is scoped to the documented docs block so one-off examples stay free.
+    """
+    command = _documented_docs_subset_command()
+    for option, value in REQUIRED_CI_PYTEST_OPTION_PAIRS:
+        assert f"{option} {value}" in command, (
+            f"the documented docs subset lost `{option} {value}`, so a shadow "
+            f"config can reshape it: {command}")
 
 
 def _shadow_config_paths(names: frozenset[str]) -> list[Path]:

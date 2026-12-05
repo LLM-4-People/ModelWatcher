@@ -2,7 +2,7 @@
 // server-bucket -> chart-row transforms. chart-helpers.js owns the dataset
 // builders, tooltips, and Chart.js option assembly; this module is a leaf so
 // one numeric definition serves the option builder and the chart lifecycle.
-import { LS } from './state.js';
+import { LS, storageGet, storageSet } from './state.js';
 import { logWarn } from './utils.js';
 import { fmtMsCompactPlain } from './format.js';
 
@@ -332,7 +332,7 @@ const _BUCKET_PX_PER_POINT = 12;
 
 function _readBucketCache() {
   try {
-    const raw = localStorage.getItem(LS.BUCKET_CACHE);
+    const raw = storageGet(LS.BUCKET_CACHE);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     const n = parsed?.n;
@@ -348,7 +348,7 @@ function _readBucketCache() {
 
 function _writeBucketCache(width, count) {
   try {
-    localStorage.setItem(LS.BUCKET_CACHE, JSON.stringify({ w: width, n: count }));
+    storageSet(LS.BUCKET_CACHE, JSON.stringify({ w: width, n: count }));
   } catch (e) {
     logWarn('Chart: bucket cache write failed: %s', e?.message || e);
   }

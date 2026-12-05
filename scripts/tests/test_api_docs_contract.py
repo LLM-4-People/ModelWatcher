@@ -313,6 +313,38 @@ def test_transport_limits_section_documents_the_enforced_values():
     assert "LIVENESS_PATH" in (ROOT / "backend" / "middleware.py").read_text(encoding="utf-8")
 
 
+def test_served_push_contract_declares_the_proof_and_the_source_bucket():
+    """S3-2/S7-1: the machine-readable contract names the proof and the bucket.
+
+    Neither read route declared ``X-Push-Auth``, so a generated client could
+    not send the proof the handler reads, and every served rate-limit sentence
+    said "per IP" although the bucket is one IPv4 address or one IPv6 /64.
+    """
+    spec = _client().get("/api/openapi.json").json()["paths"]
+    for path in ("/api/notifications", "/api/push/validate"):
+        parameters = spec[path]["get"].get("parameters", [])
+        assert any(
+            parameter.get("in") == "header"
+            and parameter.get("name", "").lower() == "x-push-auth"
+            for parameter in parameters
+        ), f"{path} does not declare X-Push-Auth: {parameters!r}"
+
+    for method, path in (
+        ("post", "/api/push/subscribe"),
+        ("delete", "/api/push/subscribe"),
+        ("put", "/api/push/preferences"),
+        ("get", "/api/notifications"),
+        ("post", "/api/client-error"),
+    ):
+        description = spec[path][method]["description"]
+        assert "per client source (IPv4 address or IPv6 /64)" in description, (
+            method, path, description)
+        assert "per IP" not in description, (method, path, description)
+
+    assert "X-Push-Auth" in spec["/api/notifications"]["get"]["description"]
+    assert "X-Push-Auth" in spec["/api/push/validate"]["get"]["description"]
+
+
 def test_push_validate_documents_the_enforced_client_id_bound():
     """The 422 bound is one fact: it must not drift between code and docs."""
     from backend.state import MAX_CLIENT_ID_LEN

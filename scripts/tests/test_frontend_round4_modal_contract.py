@@ -85,7 +85,29 @@ def test_threshold_plugin_paints_the_token_not_the_zone_alpha(tmp_path) -> None:
         "  _chartColorsDirty: true,\n"
         "};\n"
         "export const CC = {};\n"
-        "export const LS = { THEME: 'mw_theme' };\n",
+        "export const LS = { THEME: 'mw_theme' };\n"
+        "export function storageGet(key) {\n"
+        "  try {\n"
+        "    const store = globalThis.localStorage;\n"
+        "    return store ? store.getItem(key) : null;\n"
+        "  } catch (e) { return null; }\n"
+        "}\n"
+        "export function storageSet(key, value) {\n"
+        "  try {\n"
+        "    const store = globalThis.localStorage;\n"
+        "    if (!store) return false;\n"
+        "    store.setItem(key, String(value));\n"
+        "    return true;\n"
+        "  } catch (e) { return false; }\n"
+        "}\n"
+        "export function storageRemove(key) {\n"
+        "  try {\n"
+        "    const store = globalThis.localStorage;\n"
+        "    if (!store) return false;\n"
+        "    store.removeItem(key);\n"
+        "    return true;\n"
+        "  } catch (e) { return false; }\n"
+        "}\n",
         encoding="utf-8",
     )
     (stubs / "format.mjs").write_text(

@@ -165,6 +165,25 @@ def test_a_malformed_explicit_previous_tag_is_an_error():
         NV.next_version(["v1.0.4"], [], previous="1.0.4")
 
 
+HUGE_TAG = "v" + "1" * 5000 + ".0.0"
+
+
+def test_a_huge_version_component_is_not_a_release_tag():
+    """A crafted tag cannot reach `int()`; the parser is total."""
+    assert NV.parse_tag(HUGE_TAG) is None
+    assert NV.highest_tag([HUGE_TAG, "v1.2.6"]) == "v1.2.6"
+    assert NV.next_version([HUGE_TAG, "v1.2.6"], [NV.Commit("fix: repair")]) == (
+        "v1.2.7",
+        "v1.2.6",
+        "patch",
+    )
+
+
+def test_version_components_are_bounded_to_the_documented_18_digits():
+    assert NV.parse_tag("v" + "1" * 18 + ".0.0") == (int("1" * 18), 0, 0)
+    assert NV.parse_tag("v" + "1" * 19 + ".0.0") is None
+
+
 def test_highest_tag_ignores_malformed_and_non_release_tags():
     assert NV.highest_tag(["v1.0.4", "v1.10.0", "v1.9.9", "v2.0", "v2.0.0-rc1"]) == "v1.10.0"
     assert NV.highest_tag([]) is None
@@ -183,6 +202,24 @@ def test_a_bang_in_the_header_is_classified_before_every_other_rule():
     assert NV.classify("feat(api)!: drop the old field") == "major"
     assert NV.classify("fix!: change behaviour", "BREAKING CHANGE: also this") == "major"
     assert NV.classify("feat: add a field") == "minor"
+
+
+@pytest.mark.parametrize(
+    ("subject", "expected"),
+    [
+        # The bug: the old raw partition found the `!` before the first colon,
+        # which may be inside a scope or in prose.
+        ("Round 32!: close the audit gaps", "patch"),
+        ("feat(api: v2)!: drop the old field", "major"),
+        ("fix(ui:mobile)!: remove the button", "major"),
+        # Controls: the conventional header still decides both directions.
+        ("feat: add a field", "minor"),
+        ("fix(api)!: remove a field", "major"),
+        ("Round 32: close the audit gaps", "patch"),
+    ],
+)
+def test_classifier_uses_the_conventional_header_bang(subject, expected):
+    assert NV.classify(subject) == expected
 
 
 def test_duplicate_subjects_each_get_a_release_note():
@@ -332,6 +369,17 @@ def test_cli_refuses_a_missing_explicit_previous_tag(tmp_path):
     result = _run(repo, "--since", "v9.9.9")
     assert result.returncode == 1
     assert "refs/tags/v9.9.9" in result.stderr
+
+
+def test_cli_refuses_a_huge_version_component_without_a_traceback(tmp_path):
+    """A 5,000-digit --since is a one-line refusal, not a ValueError traceback."""
+    repo = _repo(tmp_path)
+    result = _run(repo, "--since", HUGE_TAG)
+    assert result.returncode == 1, (result.returncode, result.stderr[-300:])
+    assert "Traceback" not in result.stderr
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert len(lines) == 1, lines
+    assert lines[0].startswith("next_version: previous tag"), lines
 
 
 def test_cli_starts_at_v0_1_0_without_a_release_tag(tmp_path):

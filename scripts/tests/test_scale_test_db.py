@@ -32,13 +32,33 @@ def _load():
 
 
 def _live_tree() -> set[str]:
-    """Every file name under the deployment's config/ and data/ directories."""
+    """Every path under the deployment's config/ and data/ directories.
+
+    Directories are included: the bug this guards against creates an empty
+    `<repo>/data`, which a file-only walk cannot see.
+    """
     names: set[str] = set()
     for sub in ("config", "data"):
-        for path in (ROOT / sub).rglob("*"):
-            if path.is_file():
-                names.add(str(path.relative_to(ROOT)))
+        root = ROOT / sub
+        if not root.exists():
+            continue
+        names.add(sub)
+        for path in root.rglob("*"):
+            names.add(str(path.relative_to(ROOT)))
     return names
+
+
+def _generator_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The subprocess environment without the test runner's MW_* overrides.
+
+    conftest.py sets MW_DATA_DIR for the in-process suites. A generator test
+    that inherited it would redirect the import-time backend state away from the
+    repository, hiding the very `<repo>/data` side effect these tests guard.
+    """
+    env = {key: value for key, value in os.environ.items() if not key.startswith("MW_")}
+    if extra:
+        env.update(extra)
+    return env
 
 
 def test_project_root_is_the_repository_root():
@@ -73,7 +93,7 @@ def test_generator_writes_only_into_the_given_dirs(tmp_path):
             "--providers", "1", "--models-per", "1", "--months", "0.1",
             "--data-dir", str(data_dir), "--config-dir", str(config_dir),
         ],
-        capture_output=True, text=True, timeout=180,
+        capture_output=True, text=True, timeout=180, env=_generator_env(),
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -87,6 +107,10 @@ def test_generator_writes_only_into_the_given_dirs(tmp_path):
     assert rows > 0
 
     assert _live_tree() == before, "the generator wrote into the deployment tree"
+    assert not (ROOT / "data").exists(), (
+        "the generator created the repository's deployment data directory "
+        "even though --data-dir was redirected"
+    )
 
 
 def test_generator_fails_fast_without_an_app_template(tmp_path):
@@ -98,7 +122,7 @@ def test_generator_fails_fast_without_an_app_template(tmp_path):
             "--data-dir", str(tmp_path / "data"),
             "--config-dir", str(tmp_path / "missing-config"),
         ],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, env=_generator_env(),
     )
     assert result.returncode != 0
     assert "no app template" in (result.stdout + result.stderr)
@@ -137,7 +161,7 @@ def test_impossible_inputs_exit_2_without_writing_files(tmp_path, args):
             sys.executable, str(SCRIPT), *args,
             "--data-dir", str(data_dir), "--config-dir", str(config_dir),
         ],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, env=_generator_env(),
     )
     assert result.returncode == 2, result.stdout + result.stderr
     assert "Traceback" not in result.stderr
@@ -145,6 +169,52 @@ def test_impossible_inputs_exit_2_without_writing_files(tmp_path, args):
     assert lines and "error:" in lines[-1], lines
     assert not data_dir.exists() or list(data_dir.iterdir()) == []
     assert sorted(path.name for path in config_dir.iterdir()) == ["app.yaml"]
+
+
+@pytest.mark.parametrize("months", ["1e308", "1e10"])
+def test_huge_finite_months_is_refused_before_output(tmp_path, months):
+    """A finite but unbounded history is an argparse refusal, not a partial DB."""
+    config_dir = _config_with_example(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir_existed = (ROOT / "data").exists()
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--providers", "1", "--models-per", "1", "--months", months,
+            "--data-dir", str(data_dir), "--config-dir", str(config_dir),
+        ],
+        capture_output=True, text=True, timeout=60, env=_generator_env(),
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert lines and "error:" in lines[-1], lines
+    assert "scale-test maximum" in lines[-1], lines
+    assert not (data_dir / "metrics-scale-test.db").exists()
+    assert sorted(path.name for path in config_dir.iterdir()) == ["app.yaml"]
+    if not data_dir_existed:
+        assert not (ROOT / "data").exists()
+
+
+def test_data_dir_wins_over_an_inherited_mw_data_dir(tmp_path):
+    """--data-dir is this generator's output owner; the inherited env is replaced."""
+    config_dir = _config_with_example(tmp_path)
+    inherited = tmp_path / "inherited-data"
+    requested = tmp_path / "requested-data"
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--providers", "1", "--models-per", "1", "--months", "0.001",
+            "--data-dir", str(requested), "--config-dir", str(config_dir),
+        ],
+        capture_output=True, text=True, timeout=120,
+        env=_generator_env({"MW_DATA_DIR": str(inherited)}),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (requested / "metrics-scale-test.db").is_file()
+    assert not inherited.exists(), (
+        "the generator honoured the inherited MW_DATA_DIR instead of --data-dir"
+    )
 
 
 @pytest.mark.parametrize("months", ["0", "0.001"])
@@ -157,7 +227,7 @@ def test_zero_months_is_a_valid_non_negative_input(tmp_path, months):
             "--providers", "1", "--models-per", "1", "--months", months,
             "--data-dir", str(tmp_path / "data"), "--config-dir", str(config_dir),
         ],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True, text=True, timeout=120, env=_generator_env(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert (config_dir / "models-scale-test.yaml").is_file()
@@ -179,7 +249,7 @@ def test_validation_runs_before_the_database_or_yaml_are_written(tmp_path):
             "--providers", "1", "--models-per", "1", "--months", "0.001",
             "--data-dir", str(data_dir), "--config-dir", str(config_dir),
         ],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, env=_generator_env(),
     )
     assert result.returncode != 0
     assert "does not pass the deployment preflight" in result.stderr
@@ -199,7 +269,7 @@ def test_an_unadmittable_history_is_refused_before_the_first_row(tmp_path):
             "--history-window", "2d",
             "--data-dir", str(data_dir), "--config-dir", str(config_dir),
         ],
-        capture_output=True, text=True, timeout=180,
+        capture_output=True, text=True, timeout=180, env=_generator_env(),
     )
     assert result.returncode != 0
     assert "does not pass the deployment preflight" in result.stderr
@@ -227,7 +297,7 @@ def test_default_100x50_scale_config_passes_its_own_preflight(tmp_path):
             "--providers", "100", "--models-per", "50", "--months", "0.001",
             "--data-dir", str(tmp_path / "data"), "--config-dir", str(config_dir),
         ],
-        capture_output=True, text=True, timeout=180,
+        capture_output=True, text=True, timeout=180, env=_generator_env(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

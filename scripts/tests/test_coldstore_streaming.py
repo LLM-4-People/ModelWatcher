@@ -156,9 +156,9 @@ def test_whole_window_fill_streams_one_chunk_and_bypasses_the_cache(
     assert state["active"] == 0
 
 
-def test_encode_verified_releases_the_raw_batch_before_verification(
+def test_encode_verified_never_materialises_the_raw_batch(
         fresh_db, monkeypatch):
-    """Encode once from the source, release it, then verify from a new cursor."""
+    """The source is scanned and written row by row; ``list()`` is refused."""
     reload_config()
     start = 1_700_000_000.0
     h.seed({KEY: [h.record(start + 60 * index) for index in range(5)]})
@@ -169,16 +169,14 @@ def test_encode_verified_releases_the_raw_batch_before_verification(
             "SELECT * FROM test_results WHERE model_key = ? AND test_type = ? "
             "AND ts_epoch >= ? AND ts_epoch < ? ORDER BY ts_epoch ASC, id ASC"
         )
-        calls = {"encode": 0, "decode_chunk": 0, "opens": []}
+        calls = {"encode": 0, "decode_chunk": 0, "opens": 0}
 
-        class ProbeSource(coldstore.ChunkRowSource):
+        class NoListSource(coldstore.ChunkRowSource):
             def open(self):
-                frame = sys._getframe(1)
-                calls["opens"].append(
-                    ("batch" in frame.f_locals, calls["encode"]))
-                return super().open()
+                calls["opens"] += 1
+                return h.StreamOnlyIterator(super().open())
 
-        source = ProbeSource(
+        source = NoListSource(
             conn, sql, (KEY, "benchmark", start, start + DAY))
         real_encode = coldstore.encode_rows
 
@@ -199,12 +197,11 @@ def test_encode_verified_releases_the_raw_batch_before_verification(
             project=db._row_to_dict,
         )
 
-    # First open builds the encode batch; the second happens only after the
-    # batch name has been deleted, so the raw rows and the parsed document are
-    # never resident together. The list-form decode is never touched.
+    # Scan, document pass, then verification: three one-row cursors, never a
+    # ``list(source.open())`` batch. The list-form decoder is never touched.
     assert calls["encode"] == 1
     assert calls["decode_chunk"] == 0
-    assert calls["opens"] == [(False, 0), (False, 1)]
+    assert calls["opens"] == 3, calls
     assert chunk["row_count"] == 5
 
 

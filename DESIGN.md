@@ -362,7 +362,7 @@ and sets `padding-top: 0`, because the top inset cannot matter there. The toast 
 side edges are `max(16px, var(--safe-left/right))`, so a landscape cutout cannot cover
 a toast. Its desktop anchor is `calc(70px + var(--safe-top))` and its cap is
 `calc(100dvh - 70px - var(--safe-top) - max(16px, var(--safe-bottom)))`,
-so the vertical insets are reserved too; the compact sheet caps at `50dvh`. The stack
+so the vertical insets are reserved too; the compact tray is anchored above the measured footer (`bottom: calc(max(2rem, var(--footer-h, 4rem)) + 8px)`) and capped by the measured header and footer (`max-height: calc(100dvh - var(--header-h, 6.5rem) - max(2rem, var(--footer-h, 4rem)) - 16px)`), with no second `--safe-bottom` term because the footer measurement already includes it. The stack
 scrolls with `overscroll-behavior: contain`, so the oldest toast stays reachable instead
 of growing over the header, while only toasts take pointer events and the gaps stay
 click-through.
@@ -543,7 +543,9 @@ accessibility tree, not only in pixels.
   sibling on `<body>`. While it is open the detail dialog's `#modal-panel` is `inert`
   **and** `aria-hidden="true"`; both are restored on every close path (apply, clear,
   Escape, outside click), and focus returns to the popover's trigger only after the
-  panel is interactive again. A dialog underneath therefore never keeps a Tab stop or a
+  panel is interactive again; an outside click on a real control the user chose keeps
+  the focus it moved, so only a non-focusable surface restores the trigger. A dialog
+  underneath therefore never keeps a Tab stop or a
   screen-reader stop while a higher one owns the interaction.
 - **Focus returns to the first opener.** The detail dialog remembers the focused control
   that opened it for the dialog's whole lifetime. Opening another model without closing

@@ -10,7 +10,10 @@ the default executor's thread count are not memory bounds.
 The fix is a route-level admission gate owned by ``routes._run_window_read``:
 at most ``state.WINDOW_READ_CONCURRENCY`` page-less reads run at once, a waiter
 answers the shared 503 after ``state.WINDOW_READ_WAIT_SECONDS``, and the slot is
-held across the builder call and the response serialization.
+held across the builder call and the response serialization. Round 32 sets the
+gate to one and derives the container reserve from it: two concurrent legal
+charts measured ~173 MiB and a same-database accepted-max process peaked at
+597.5 MiB against the 512 MiB container.
 
 Admission follows the **read shape**, not the request label. A chart is wide
 when ``stats.plan_chart_read`` resolves a window ``recent_history`` does not
@@ -61,11 +64,11 @@ COVERED_SINCE = NOW - 3500.0      # inside the recent window
 
 
 class _ParkedBuilders:
-    """Chart/history stubs that park the first two wide chart builds.
+    """Chart/history stubs that park the first wide chart build.
 
     The stub reads the route's plan argument, so parking keyed on ``plan.wide``
     proves the route admitted by the read shape, not by ``detail``. Only the
-    first ``WINDOW_READ_CONCURRENCY`` wide calls park; a call that should have
+    first ``WINDOW_READ_CONCURRENCY`` wide call parks; a call that should have
     been refused but leaked through answers immediately, so a broken gate fails
     the assertion instead of hanging the test.
     """
@@ -87,7 +90,7 @@ class _ParkedBuilders:
         with self._lock:
             self.wide_entered += 1
             park = self.wide_entered <= st.WINDOW_READ_CONCURRENCY
-            if self.wide_entered >= 2:
+            if self.wide_entered >= st.WINDOW_READ_CONCURRENCY:
                 self.two_entered.set()
         if not park:
             return {"model_key": model_key, "buckets": [], "leaked": True}
@@ -173,40 +176,38 @@ def _assert_busy(response):
     assert response.json() == {"error": st.WINDOW_READ_BUSY_ERROR}
 
 
-def test_third_wide_read_answers_the_shared_503_then_capacity_returns(
+def test_second_wide_read_answers_the_shared_503_then_capacity_returns(
         monkeypatch, client, seeded_model, builders):
-    """Two modal builders hold both slots; a third waits and is refused."""
+    """One modal builder holds the slot; a second waits and is refused."""
     _install(monkeypatch, builders)
     monkeypatch.setattr(st, "WINDOW_READ_WAIT_SECONDS", 0.2)
     results: dict[str, object] = {}
     first = _start(client, WIDE_PARAMS, results, "first")
-    second = _start(client, WIDE_PARAMS, results, "second")
     try:
         assert builders.two_entered.wait(5), (
-            "both wide requests did not enter the builder, so no slot was held")
+            "the wide request did not enter the builder, so no slot was held")
         busy = client.get("/api/metrics", params=WIDE_PARAMS)
         _assert_busy(busy)
-        assert builders.wide_entered == 2, (
+        assert builders.wide_entered == 1, (
             "the refused request must not reach the builder: "
             f"{builders.wide_entered} entries")
     finally:
         builders.release.set()
         _joined(first, results, "first")
-        _joined(second, results, "second")
 
     # Capacity is restored: a fresh wide read is admitted (a leaked permit
-    # would leave both slots permanently held and answer the same 503).
+    # would leave the slot permanently held and answer the same 503).
     later = client.get("/api/metrics", params=WIDE_PARAMS)
     assert later.status_code == 200, later.text
-    assert builders.wide_entered == 3
+    assert builders.wide_entered == 2
 
 
 def test_admission_follows_the_read_shape_not_the_request_label(
         monkeypatch, client, seeded_model, builders):
-    """RAM-covered charts run beside parked wide reads; old-since card does not.
+    """RAM-covered charts run beside a parked wide read; old-since card does not.
 
-    The two parked modal requests are genuinely wide (their default range
-    starts at ``first_ts_epoch``). While they hold both slots:
+    The parked modal request is genuinely wide (its default range starts at
+    ``first_ts_epoch``). While it holds the slot:
     * a covered modal and the default card chart are RAM reads and answer
       immediately without entering the gate;
     * a card chart with a ``since`` older than ``recent_history`` opens the
@@ -218,10 +219,9 @@ def test_admission_follows_the_read_shape_not_the_request_label(
     monkeypatch.setattr(st, "WINDOW_READ_WAIT_SECONDS", 0.2)
     results: dict[str, object] = {}
     first = _start(client, WIDE_PARAMS, results, "first")
-    second = _start(client, WIDE_PARAMS, results, "second")
     try:
         assert builders.two_entered.wait(5), (
-            "both wide requests did not enter the builder, so no slot was held")
+            "the wide request did not enter the builder, so no slot was held")
 
         covered_modal = client.get("/api/metrics", params={
             "model": MODEL, "type": "modal", "since": COVERED_SINCE})
@@ -257,7 +257,6 @@ def test_admission_follows_the_read_shape_not_the_request_label(
     finally:
         builders.release.set()
         _joined(first, results, "first")
-        _joined(second, results, "second")
 
 
 def test_a_builder_exception_releases_the_slot(monkeypatch, seeded_model):
@@ -311,8 +310,8 @@ def test_cancelled_waiter_and_cancelled_holder_never_leak_a_permit(
         assert admitted.status_code == 200, admitted.body
 
         # (b) Cancelled after acquisition while the worker thread is in the
-        # builder. The manual acquire below is the other live permit.
-        assert await sem.acquire()
+        # builder. The single permit is held by the holder itself; a leaked
+        # permit would leave the gate at zero and refuse the next read.
         worker_entered = threading.Event()
         worker_release = threading.Event()
 
@@ -333,7 +332,6 @@ def test_cancelled_waiter_and_cancelled_holder_never_leak_a_permit(
         admitted = await routes._run_window_read(lambda: {"ok": True})
         assert admitted.status_code == 200, (
             "a cancelled holder leaked its permit: " f"{admitted.status_code}")
-        sem.release()
         # Let the abandoned worker finish before the loop shuts down.
         worker_release.set()
         await asyncio.sleep(0.05)

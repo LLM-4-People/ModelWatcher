@@ -1,8 +1,8 @@
 // Notification UI, toasts, push init, and settings panel. Server-side prefs
 // are the single enforcement point; client-side handleNotification applies
 // partial defense-in-depth (master toggle + popups + recovery grounding).
-import { state, _NOTIF_OPTS, LS } from './state.js';
-import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, topModalDialog, isMobileViewport, popoverPlacement, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus, setDialogProjection, clearDialogProjection } from './utils.js';
+import { state, _NOTIF_OPTS, LS, storageGet, storageSet, storageRemove } from './state.js';
+import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, topModalDialog, isMobileViewport, popoverPlacement, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus, setDialogProjection, clearDialogProjection, focusIfRendered } from './utils.js';
 import { TIER_TEXT, TIER_BG, timeAgo, fmtLatency } from './format.js';
 import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -67,37 +67,37 @@ function _iterOptsFlat() {
 
 function _loadNotifSettings() {
   try {
-    const s = JSON.parse(localStorage.getItem(LS.NOTIF_SETTINGS));
+    const s = JSON.parse(storageGet(LS.NOTIF_SETTINGS));
     if (s) {
       // Clean up legacy `recovered` field - derived in prefs.js from recovered_offline||recovered_degraded
       delete s.recovered;
       Object.assign(state._notifSettings, s);
     }
-    const enabledAt = localStorage.getItem(LS.NOTIF_ENABLED_AT);
+    const enabledAt = storageGet(LS.NOTIF_ENABLED_AT);
     if (enabledAt) state._notifEnabledAt = enabledAt;
-    if (localStorage.getItem(LS.NOTIF_LOCAL) === '1' && _HAS_NOTIFICATION && _notifPermission() === 'granted') state._notifyLocal = true;
+    if (storageGet(LS.NOTIF_LOCAL) === '1' && _HAS_NOTIFICATION && _notifPermission() === 'granted') state._notifyLocal = true;
   } catch (e) { logError(logTag('Notif', '←', 'Error', 'SettingsLoad'), e); }
 }
 
 function _saveNotifSettings() {
-  localStorage.setItem(LS.NOTIF_SETTINGS, JSON.stringify(state._notifSettings));
+  storageSet(LS.NOTIF_SETTINGS, JSON.stringify(state._notifSettings));
   syncWSPrefs();
   _syncPushPrefs().catch(e => { logError(logTag('Push', '←', 'Error', 'PrefsSync'), e); });
 }
 
 function _saveNotifyLocal() {
-  localStorage.setItem(LS.NOTIF_LOCAL, state._notifyLocal ? '1' : '0');
+  storageSet(LS.NOTIF_LOCAL, state._notifyLocal ? '1' : '0');
 }
 
 function _saveNotifHistory() {
   try {
-    localStorage.setItem(LS.NOTIF_HISTORY, JSON.stringify(state._notifHistory));
+    storageSet(LS.NOTIF_HISTORY, JSON.stringify(state._notifHistory));
   } catch (e) { logError(logTag('Notif', '←', 'Error', 'HistorySave'), e); }
 }
 
 function _loadNotifHistory() {
   try {
-    const stored = JSON.parse(localStorage.getItem(LS.NOTIF_HISTORY));
+    const stored = JSON.parse(storageGet(LS.NOTIF_HISTORY));
     if (Array.isArray(stored) && stored.length) {
       const enabledAt = state._notifEnabledAt;
       state._notifHistory = enabledAt ? stored.filter(n => n.timestamp > enabledAt) : stored;
@@ -109,12 +109,12 @@ function _loadNotifHistory() {
 }
 
 function _getClientId() {
-  let id = localStorage.getItem(LS.CLIENT_ID);
+  let id = storageGet(LS.CLIENT_ID);
   if (!id) {
     const bytes = new Uint8Array(4);
     crypto.getRandomValues(bytes);
     id = 'c_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
-    localStorage.setItem(LS.CLIENT_ID, id);
+    storageSet(LS.CLIENT_ID, id);
   }
   return id;
 }
@@ -156,7 +156,7 @@ function _clearNotifHistory() {
 // throw aborted the whole history/badge update.
 function _readReadIds() {
   try {
-    const ids = JSON.parse(localStorage.getItem(LS.NOTIF_READ_IDS) || '[]');
+    const ids = JSON.parse(storageGet(LS.NOTIF_READ_IDS) || '[]');
     return Array.isArray(ids) ? ids : [];
   } catch (e) {
     logError(logTag('Notif', '←', 'Error', 'ReadIdsRead'), e);
@@ -171,7 +171,7 @@ function _markNotifRead(id) {
     if (!ids.includes(id)) {
       ids.push(id);
       if (ids.length > _MAX_READ_IDS) ids.splice(0, ids.length - _MAX_READ_IDS);
-      localStorage.setItem(LS.NOTIF_READ_IDS, JSON.stringify(ids));
+      storageSet(LS.NOTIF_READ_IDS, JSON.stringify(ids));
     }
   } catch (e) { logError(logTag('Notif', '←', 'Error', 'ReadIdsSave'), e); }
 }
@@ -475,7 +475,7 @@ function _toggleNotifPanel(forceView, triggerId) {
   if (!panel) return;
   if (panel.classList.contains('open')) {
     if (forceView && _panelView !== forceView) {
-      _switchPanelView(forceView);
+      _switchPanelView(forceView, { focus: true });
     } else {
       if (triggerId) _panelOpenTrigger = triggerId;
       closeNotifPanel();
@@ -502,7 +502,7 @@ function _setPanelModal(open) {
   if (!panel) return;
   if (open) {
     panel.setAttribute('aria-modal', 'true');
-    setDialogProjection(panel);
+    setDialogProjection(panel, [document.getElementById('notif-backdrop')]);
   } else {
     panel.removeAttribute('aria-modal');
     clearDialogProjection(panel);
@@ -573,10 +573,7 @@ function _openNotifPanel(forceView, triggerId) {
   renderNotifDropdownList();
   if (Date.now() - _lastRefreshAt > _REFRESH_INTERVAL_MS) refreshNotifHistory();
   // Focus the first actionable element in the active view header (accessibility)
-  requestAnimationFrame(() => {
-    const activeHeader = document.querySelector('.notif-panel-header:not(.hidden)');
-    activeHeader?.querySelector('button')?.focus();
-  });
+  requestAnimationFrame(() => { focusIfRendered(_visibleNotifViewControl()); });
 }
 
 export function closeNotifPanel() {
@@ -614,12 +611,21 @@ document.addEventListener('keydown', (e) => {
   trapTabIn(panel, e);
 });
 
-function _switchPanelView(view) {
-  _panelView = view;
+function _visibleNotifViewControl() {
+  const header = document.querySelector('.notif-panel-header:not(.hidden)');
+  return header?.querySelector('button') || null;
+}
+
+function _switchPanelView(view, { focus = false } = {}) {
+  const previousView = _panelView;
   const listView = document.getElementById('notif-view-list');
   const settingsView = document.getElementById('notif-view-settings');
   const listHeader = document.querySelector('.notif-panel-header-list');
   const settingsHeader = document.querySelector('.notif-panel-header-back');
+  const hiddenView = view === 'settings' ? listView : settingsView;
+  const activeInsideHidden = !!hiddenView && typeof hiddenView.contains === 'function'
+    && hiddenView.contains(document.activeElement);
+  _panelView = view;
   if (view === 'settings') {
     listView?.classList.remove('notif-view-active');
     settingsView?.classList.add('notif-view-active');
@@ -648,6 +654,13 @@ function _switchPanelView(view) {
     settingsHeader?.classList.add('hidden');
     listHeader?.classList.remove('hidden');
     renderNotifDropdownList();
+  }
+  // The view transition owns the focus landing. A user activation inside the
+  // view being hidden (the empty-state CTA) or an explicit view switch moves
+  // focus to the revealed view's first control; a programmatic open keeps the
+  // trigger's focus until `_openNotifPanel`'s rAF lands it.
+  if (previousView !== view && (focus || activeInsideHidden)) {
+    focusIfRendered(_visibleNotifViewControl());
   }
 }
 
@@ -966,10 +979,10 @@ async function _handleToggleClick(opt, el) {
   if (isMaster) {
     if (newVal) {
       state._notifEnabledAt = new Date().toISOString();
-      localStorage.setItem(LS.NOTIF_ENABLED_AT, state._notifEnabledAt);
+      storageSet(LS.NOTIF_ENABLED_AT, state._notifEnabledAt);
     } else {
       state._notifEnabledAt = null;
-      localStorage.removeItem(LS.NOTIF_ENABLED_AT);
+      storageRemove(LS.NOTIF_ENABLED_AT);
     }
   }
   _setToggle(el.id, newVal);
@@ -984,9 +997,9 @@ async function _handleToggleClick(opt, el) {
       if (window._disablePush) await window._disablePush();
       else await _teardownPushWithoutInit();
     }
-    if (isMaster && newVal && opt.onFirstEnable && !localStorage.getItem(LS.NOTIF_ENABLED_ONCE)) {
+    if (isMaster && newVal && opt.onFirstEnable && !storageGet(LS.NOTIF_ENABLED_ONCE)) {
       for (const k of opt.onFirstEnable) state._notifSettings[k] = true;
-      localStorage.setItem(LS.NOTIF_ENABLED_ONCE, '1');
+      storageSet(LS.NOTIF_ENABLED_ONCE, '1');
     }
     _saveNotifSettings();
     syncNotifSettingsUI();
@@ -994,11 +1007,11 @@ async function _handleToggleClick(opt, el) {
       _clearNotifHistory();
     } else if (isMaster && newVal) {
       refreshNotifHistory();
-      if (_notifPermission() !== 'denied' && !window._pushSub && !localStorage.getItem(LS.PUSH_OPT_OUT)) {
+      if (_notifPermission() !== 'denied' && !window._pushSub && !storageGet(LS.PUSH_OPT_OUT)) {
         logInfo(logTag('Push', '→', 'AutoEnable', 'master toggle on - requesting push permission'));
         ensurePushInit().then(() => window._requestPushPermission?.()).then(() => syncNotifSettingsUI()).catch(e => logError(logTag('Push', '←', 'Error', 'PermissionRequest'), e));
       } else {
-        logDebug(logTag('Push', '→', 'AutoEnable', `skipped - perm=${_notifPermission()} hasSub=${!!window._pushSub} optOut=${localStorage.getItem(LS.PUSH_OPT_OUT) === '1'}`));
+        logDebug(logTag('Push', '→', 'AutoEnable', `skipped - perm=${_notifPermission()} hasSub=${!!window._pushSub} optOut=${storageGet(LS.PUSH_OPT_OUT) === '1'}`));
       }
     }
   } catch (e) {
@@ -1007,8 +1020,8 @@ async function _handleToggleClick(opt, el) {
     else { s[opt.key] = prevVal; }
     if (isMaster) {
       state._notifEnabledAt = prevEnabledAt;
-      if (prevEnabledAt) localStorage.setItem(LS.NOTIF_ENABLED_AT, prevEnabledAt);
-      else localStorage.removeItem(LS.NOTIF_ENABLED_AT);
+      if (prevEnabledAt) storageSet(LS.NOTIF_ENABLED_AT, prevEnabledAt);
+      else storageRemove(LS.NOTIF_ENABLED_AT);
     }
     _setToggle(el.id, !newVal);
     logError(logTag('Notif', '←', 'Error', 'Toggle'), e);
@@ -1242,7 +1255,7 @@ async function _teardownPushWithoutInit() {
   // endpoint - the endpoint is the bearer secret for this delete. Opting out
   // also keeps the next auto-enable from recreating it.
   logInfo(logTag('Push', '\u2192', 'Disable', 'init-unavailable fallback'));
-  localStorage.setItem(LS.PUSH_OPT_OUT, '1');
+  storageSet(LS.PUSH_OPT_OUT, '1');
   let sub = null;
   try {
     if ('serviceWorker' in navigator && 'PushManager' in window) {
@@ -1286,7 +1299,7 @@ export async function initPush() {
   if (!_HAS_NOTIFICATION) { logInfo(logTag('Push', '←', 'Unavailable')); document.documentElement.classList.remove('bell-fouc-on', 'bell-fouc-active'); _updateBellIcon(); return; }
   const perm = _notifPermission();
   const canPush = 'serviceWorker' in navigator && 'PushManager' in window;
-  const optOut = localStorage.getItem(LS.PUSH_OPT_OUT) === '1';
+  const optOut = storageGet(LS.PUSH_OPT_OUT) === '1';
   logInfo(logTag('Push', '→', 'Init', `perm=${perm} canPush=${canPush} optOut=${optOut} clientId=${_getClientId()}`));
   if (perm === 'denied') {
     logInfo(logTag('Push', '←', 'Denied'));
@@ -1303,10 +1316,10 @@ export async function initPush() {
         reg = await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
         await navigator.serviceWorker.ready;
         logDebug(logTag('Push', '←', 'SW', 'registered'));
-        if (!localStorage.getItem(LS.SW_CLEANUP)) {
+        if (!storageGet(LS.SW_CLEANUP)) {
           const oldRegs = await navigator.serviceWorker.getRegistrations();
           for (const r of oldRegs) { if (r.scope.includes('/static/') || r.scope.includes(window.__STATIC_PREFIX__ + '/')) await r.unregister(); }
-          localStorage.setItem(LS.SW_CLEANUP, '1');
+          storageSet(LS.SW_CLEANUP, '1');
         }
         try { sub = await reg.pushManager.getSubscription(); } catch (e) { logError(logTag('Push', '←', 'Error', 'GetSubscription'), e); }
         logDebug(logTag('Push', '←', 'GetSub', sub ? `found ${sub.endpoint.slice(0, 40)}…` : 'null (no subscription)'));
@@ -1362,7 +1375,7 @@ export async function initPush() {
   }
 
   if (!sub) {
-    const savedLocal = localStorage.getItem(LS.NOTIF_LOCAL);
+    const savedLocal = storageGet(LS.NOTIF_LOCAL);
     logDebug(logTag('Push', '←', 'NoSub', `local=${savedLocal} perm=${_notifPermission()} optOut=${optOut}`));
     if (savedLocal === '1' && _notifPermission() === 'granted') {
       state._notifyLocal = true;
@@ -1376,7 +1389,7 @@ export async function initPush() {
         const saveResRaw = await fetch('/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...sub.toJSON(), client_id: _getClientId(), prefs: buildNotifPrefs() }) });
         if (saveResRaw.ok) {
           window._pushSub = sub;
-          localStorage.removeItem(LS.PUSH_OPT_OUT);
+          storageRemove(LS.PUSH_OPT_OUT);
           setLocal(false);
           syncNotifSettingsUI();
           _syncPushPrefs();
@@ -1401,7 +1414,7 @@ export async function initPush() {
       if (perm !== 'granted') return false;
     } catch (e) { logError(logTag('Push', '←', 'Error', 'Permission'), e); return false; }
     state._pushExpired = false;
-    if (sub) { localStorage.removeItem(LS.PUSH_OPT_OUT); setLocal(false); syncNotifSettingsUI(); _syncPushPrefs(); return true; }
+    if (sub) { storageRemove(LS.PUSH_OPT_OUT); setLocal(false); syncNotifSettingsUI(); _syncPushPrefs(); return true; }
     if (canPush && reg && vapidKey) {
       try {
         sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKey });
@@ -1417,7 +1430,7 @@ export async function initPush() {
           state._pushExpired = false;
           setLocal(false);
           window._pushSub = sub;
-          localStorage.removeItem(LS.PUSH_OPT_OUT);
+          storageRemove(LS.PUSH_OPT_OUT);
           syncNotifSettingsUI();
           return true;
         }
@@ -1431,7 +1444,7 @@ export async function initPush() {
   };
   window._disablePush = async () => {
     logInfo(logTag('Push', '→', 'Disable', `hasSub=${!!sub} hasPushSub=${!!window._pushSub}`));
-    localStorage.setItem(LS.PUSH_OPT_OUT, '1');
+    storageSet(LS.PUSH_OPT_OUT, '1');
     if (!sub && !window._pushSub) {
       setLocal(false);
       syncNotifSettingsUI();

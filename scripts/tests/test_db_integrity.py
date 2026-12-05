@@ -15,6 +15,7 @@ import time
 
 import pytest
 from _config_helpers import loaded_config as _loaded_config  # noqa: F401 - pytest fixture
+from _registry_fixtures import register_models
 
 from backend import db, migrations, storage
 from backend import state as st
@@ -455,6 +456,7 @@ def test_reconcile_streams_rows_without_fetchall(fresh_db, monkeypatch):
     reload_config()
     now = time.time()
     key = "Replay::ties"
+    register_models(key)
     rows = [
         _record(now - 50, available=True, success=True),
         _record(now - 40, test_type="health", available=False, success=False),
@@ -902,6 +904,7 @@ def test_delete_old_results_failure_keeps_retained_rows(fresh_db, monkeypatch):
 
 def test_reconcile_failure_keeps_previous_status(fresh_db, monkeypatch):
     """Reconcile's bulk reset ran before the per-model update failed."""
+    register_models("P::m")
     db.insert_result("P::m", _record(1000.0, available=True, success=True))
     db.upsert_model_state("P::m", _state_kwargs("error", 9, 0))
     db.commit()
@@ -2004,6 +2007,7 @@ def test_legacy_zero_first_ts_is_repaired_and_reloads_ranges(fresh_db):
     reload_config()
     now = time.time()
     key = "Legacy::zero"
+    register_models(key)
     for days in (10, 5):
         db.insert_result(key, _record(now - days * 86400))
     db.insert_result(key, _record(now - 3600))
@@ -3280,6 +3284,7 @@ def test_reconcile_replays_only_models_whose_watermark_moved(fresh_db, monkeypat
     now = time.time()
     trusted = "Watermark::trusted"
     stale = "Watermark::stale"
+    register_models(trusted, stale)
     for i in range(30):
         fresh_db.insert_result(trusted, _record(now - 3600 + i * 10))
         fresh_db.insert_result(stale, _record(now - 3600 + i * 10))
@@ -3337,6 +3342,7 @@ def test_reconcile_replays_only_models_whose_watermark_moved(fresh_db, monkeypat
 
 def test_reconcile_full_flag_repairs_every_model(fresh_db):
     key = "Watermark::full"
+    register_models(key)
     for i in range(5):
         fresh_db.insert_result(key, _record(1000.0 + i))
     fresh_db.commit()
@@ -3359,6 +3365,7 @@ def test_reconcile_full_flag_repairs_every_model(fresh_db):
 
 def test_reconcile_empty_uptime_window_is_none(fresh_db):
     key = "Watermark::old"
+    register_models(key)
     old = time.time() - 10 * 86400
     for i in range(5):
         fresh_db.insert_result(key, _record(old + i))

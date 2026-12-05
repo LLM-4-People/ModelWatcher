@@ -1,8 +1,8 @@
 // Modal time-range state + date-range picker. Manages chart and history range
 // independently, persists to localStorage, and provides the shared fetch
 // functions (_fetchForRange, _fetchHealthForRange) with a race-guard counter.
-import { state, LS } from './state.js';
-import { logError, logTag, esc, isMobileViewport, _localDateISO } from './utils.js';
+import { state, LS, storageGet, storageSet, storageRemove } from './state.js';
+import { logError, logTag, esc, isMobileViewport, _localDateISO, focusIfRendered } from './utils.js';
 import { fetchChartData, requestRefusal } from './api.js';
 import { emptyChartText, emptyChartState, NO_RECORDS_TEXT } from './format.js';
 import { _transformModalBuckets, _calculateBuckets, initChart, updateChartView, setChartPlaceholder } from './chart.js';
@@ -23,13 +23,22 @@ let _inflightFetches = 0;
 // "no records" after a completed successful response; 'failed' is reported as a
 // failure with a retry, never as an empty model.
 let _histStatus = 'idle';
+// The note's last written signature. Re-rendering an unchanged note was
+// removing a focused Retry and replacing it with an identical button, so the
+// writer skips a no-op (and therefore keeps the focus).
+let _histNoteSig = null;
 
 let _histFetchFn = null;
 let _histWindowResetFn = null;
+let _histFocusHandoffFn = null;
 let _modalBucketsFn = null;
 let _modalInfoRepaintFn = null;
 
 export function setHistFetchFn(fn) { _histFetchFn = fn; }
+// The history owner registers its stable focus landing here. The note owns the
+// Retry control and must hand focus off before it clears that control, but it
+// cannot import the history module back without a cycle.
+export function setHistFocusHandoffFn(fn) { _histFocusHandoffFn = fn; }
 // The history owner registers the one "a new window starts" reset here. The
 // range module owns what a window IS, so it also owns when every cache built
 // under the previous one stops being usable.
@@ -70,7 +79,7 @@ export function defaultRangeKeys() {
 // resolve time. The counter is monotonic across modal opens, so a close/reopen
 // can never make an old response look current.
 function _selectedView() {
-  const v = (localStorage.getItem(LS.CHART_VIEW) || '').trim();
+  const v = (storageGet(LS.CHART_VIEW) || '').trim();
   return (v === 'health' || v === 'consistency' || v === 'scores') ? v : 'speed';
 }
 export function beginFetch() {
@@ -214,6 +223,20 @@ function _renderHistEmptyNote(count) {
   const el = document.getElementById('hist-empty-note');
   if (!el) return;
   const note = _histEmptyNote(count);
+  const signature = note ? `${note.text}\u0000${note.retry}` : '';
+  // An unchanged note is already on screen. Rewriting it would replace a focused
+  // Retry with an identical button and drop focus to <body>; a live prepend or a
+  // repeated pending render must not do that.
+  if (signature === _histNoteSig) return;
+  // The control being removed may own focus. Hand it to the history surface
+  // before the write, so a successful retry and a second failure both keep focus
+  // inside the open dialog. The history module registers the landing through
+  // `setHistFocusHandoffFn` (it cannot be imported back here without a cycle).
+  if (_histFocusHandoffFn && typeof el.contains === 'function'
+      && el.contains(document.activeElement)) {
+    focusIfRendered(_histFocusHandoffFn());
+  }
+  _histNoteSig = signature;
   if (!note) {
     el.hidden = true;
     el.textContent = '';
@@ -225,6 +248,16 @@ function _renderHistEmptyNote(count) {
   el.innerHTML = `<span>${esc(note.text)}</span><button type="button" class="chart-view-pill hist-retry">Retry</button>`;
   const btn = el.querySelector('.hist-retry');
   if (btn) btn.addEventListener('click', () => { if (_histFetchFn) _histFetchFn(_openModelKey); });
+}
+
+// The stable control a released chart placeholder hands focus to in this
+// dialog: the active range pill is nearest, then the active view pill, then the
+// dialog's close button. The card surface supplies its own control; focusing a
+// generic [data-focus-key] here would land on an arbitrary element.
+export function modalChartFocusFallback() {
+  return document.querySelector('#modal-body [data-range].active')
+    || document.querySelector('#modal-body [data-view].active')
+    || document.getElementById('modal-close');
 }
 
 // The modal chart's resolved no-series state. The facts come from data the page
@@ -257,14 +290,14 @@ function _renderChartEmpty(modelId, { failed, since, until, retry, tooFew, view,
     // failure: the same window would be refused again, so no Retry control is
     // offered and no lower preset is chosen for the reader. The server's
     // sentence is the one message; `esc` treats it as text, never as markup.
-    setChartPlaceholder('modal-chart', esc(text), { phState });
+    setChartPlaceholder('modal-chart', esc(text), { phState, focusFallback: modalChartFocusFallback });
     return;
   }
-  if (!failed && !refusal) { setChartPlaceholder('modal-chart', esc(text), { phState }); return; }
+  if (!failed && !refusal) { setChartPlaceholder('modal-chart', esc(text), { phState, focusFallback: modalChartFocusFallback }); return; }
   const ph = setChartPlaceholder(
     'modal-chart',
     `<span>${esc(text)}</span><button type="button" class="chart-view-pill chart-retry">Retry</button>`,
-    { interactive: true, phState },
+    { interactive: true, phState, focusFallback: modalChartFocusFallback },
   );
   const btn = ph ? ph.querySelector('.chart-retry') : null;
   if (btn && typeof retry === 'function') btn.addEventListener('click', retry);
@@ -387,8 +420,8 @@ export function _updateRangeUI(activeKey) {
 export function _lsSetOrRemove(key, value) {
   // `setItem(k, undefined)` stores the literal "undefined"; a resolved range is
   // always a key or a finite epoch.
-  if (value != null && value !== '') localStorage.setItem(key, String(value));
-  else localStorage.removeItem(key);
+  if (value != null && value !== '') storageSet(key, value);
+  else storageRemove(key);
 }
 
 export function _applyChartRange(rangeKey) {
@@ -403,8 +436,8 @@ export function _applyChartRange(rangeKey) {
   _chartUntil = null;
   if (rangeKey !== 'custom') {
     _lsSetOrRemove(LS.CHART_RANGE, rangeKey);
-    localStorage.removeItem(LS.CHART_SINCE);
-    localStorage.removeItem(LS.CHART_UNTIL);
+    storageRemove(LS.CHART_SINCE);
+    storageRemove(LS.CHART_UNTIL);
   }
   _updatePillUI('range', rangeKey);
   _fetchForRange(_openModelKey, rangeKey);
@@ -455,7 +488,7 @@ export function _applyCustomRange(since, until, target = 'chart') {
     _chartSince = since;
     _chartUntil = until;
     _timeRange = 'custom';
-    localStorage.setItem(LS.CHART_RANGE, 'custom');
+    storageSet(LS.CHART_RANGE, 'custom');
     _lsSetOrRemove(LS.CHART_SINCE, since);
     _lsSetOrRemove(LS.CHART_UNTIL, until);
     _updatePillUI('range', 'custom');
@@ -463,7 +496,7 @@ export function _applyCustomRange(since, until, target = 'chart') {
   }
   if (target === 'history') {
     _histRangeKey = 'custom';
-    localStorage.setItem(LS.HIST_RANGE, 'custom');
+    storageSet(LS.HIST_RANGE, 'custom');
     _histSince = since;
     _histUntil = until;
     _lsSetOrRemove(LS.HIST_SINCE, since);
@@ -535,7 +568,7 @@ export function _fetchForRange(modelId, rangeKey, view) {
       return;
     }
     if (_modalBucketsFn) _modalBucketsFn(buckets);
-    if (!updateChartView('modal-chart', buckets, true, requestedView, modelId)) initChart('modal-chart', buckets, true, requestedView, modelId, false);
+    if (!updateChartView('modal-chart', buckets, true, requestedView, modelId)) initChart('modal-chart', buckets, true, requestedView, modelId, false, modalChartFocusFallback);
     // The modal owns the #modal-info repaint (and its focus preservation); the
     // chart answer only supplies the reason to repaint.
     if (_modalInfoRepaintFn) _modalInfoRepaintFn(modelId);
@@ -573,7 +606,7 @@ export function _fetchHealthForRange(modelId, since, switchChart = true) {
       return;
     }
     if (switchChart) {
-      if (!updateChartView('modal-chart', _healthBuckets, true, 'health', modelId)) initChart('modal-chart', _healthBuckets, true, 'health', modelId, false);
+      if (!updateChartView('modal-chart', _healthBuckets, true, 'health', modelId)) initChart('modal-chart', _healthBuckets, true, 'health', modelId, false, modalChartFocusFallback);
     }
   }).catch(e => {
     logError(logTag('Modal', '\u2190', 'Error', 'HealthFetch'), e);
@@ -610,6 +643,7 @@ export function resetRangeState() {
   _histRangeKey = null;
   _timeRange = null;
   _histStatus = 'idle';
+  _histNoteSig = null;
   // _fetchSeq is deliberately NOT reset: it is monotonic so that a response
   // from a previous open can never look current after close → reopen.
   _healthBuckets = null;
@@ -620,6 +654,7 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
   // may not exist yet, so the note must stay silent until this open's fetch
   // reports back.
   _histStatus = 'idle';
+  _histNoteSig = null;
   if (!Array.isArray(ranges) || ranges.length === 0) {
     // /api/config has not arrived, so no key can be resolved against the
     // configured list. Resolving anyway wrote `max` over the saved chart and
@@ -637,8 +672,8 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
   }
   _timeRange = rangeKey;
   if (rangeKey === 'custom') {
-    const savedSince = localStorage.getItem(LS.CHART_SINCE);
-    const savedUntil = localStorage.getItem(LS.CHART_UNTIL);
+    const savedSince = storageGet(LS.CHART_SINCE);
+    const savedUntil = storageGet(LS.CHART_UNTIL);
     _chartSince = savedSince ? Number(savedSince) : null;
     _chartUntil = savedUntil ? Number(savedUntil) : null;
   } else {
@@ -652,18 +687,18 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
   // revalidated through `resolveRangeKey` like any retired key and may resolve
   // to a named preset; only the history table restores its absolute pair
   // verbatim.
-  const savedChartRange = localStorage.getItem(LS.CHART_RANGE);
+  const savedChartRange = storageGet(LS.CHART_RANGE);
   if (rangeKey !== 'custom') {
     if (_persistResolvedKey(savedChartRange, rangeKey, ranges)) {
-      localStorage.setItem(LS.CHART_RANGE, rangeKey);
-      localStorage.removeItem(LS.CHART_SINCE);
-      localStorage.removeItem(LS.CHART_UNTIL);
+      storageSet(LS.CHART_RANGE, rangeKey);
+      storageRemove(LS.CHART_SINCE);
+      storageRemove(LS.CHART_UNTIL);
     }
   }
 
-  const savedHistRange = localStorage.getItem(LS.HIST_RANGE);
-  const savedHistSince = localStorage.getItem(LS.HIST_SINCE);
-  const savedHistUntil = localStorage.getItem(LS.HIST_UNTIL);
+  const savedHistRange = storageGet(LS.HIST_RANGE);
+  const savedHistSince = storageGet(LS.HIST_SINCE);
+  const savedHistUntil = storageGet(LS.HIST_UNTIL);
   if (savedHistRange && savedHistRange !== 'custom') {
     // Saved named preset: discard the frozen absolute pair, revalidate the key
     // against this model's eligibility, and recompute the window at open time.
@@ -673,7 +708,7 @@ export function initRangeStateForOpen(rangeKey, ranges, isHistEligible, defaultH
     _histRangeKey = key;
     [_histSince, _histUntil] = _rangeSinceUntil(key);
     if (_persistResolvedKey(savedHistRange, key, ranges)) {
-      localStorage.setItem(LS.HIST_RANGE, key);
+      storageSet(LS.HIST_RANGE, key);
       _lsSetOrRemove(LS.HIST_SINCE, _histSince);
       _lsSetOrRemove(LS.HIST_UNTIL, _histUntil);
     }

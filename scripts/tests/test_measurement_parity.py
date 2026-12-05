@@ -489,6 +489,11 @@ def test_startup_persists_the_all_check_r_trend(fresh_db, monkeypatch):
     now = time.time()
     history = _trend_history(now)
     key = "Parity::startup-trend"
+    # A real startup has the served window in SQLite, not only in the cache;
+    # persist_trends uses that retained-row evidence to distinguish a stale
+    # captured map from a reload with no rows.
+    for row in history:
+        db.insert_result(key, row)
     model_cache[key] = make_cache_entry(recent_history=history, _scores_version=len(history))
     db.upsert_model_state(key, {
         "status": "online", "uptime_pct": 100.0, "total_tests": len(history),

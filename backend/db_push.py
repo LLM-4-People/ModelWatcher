@@ -199,18 +199,19 @@ def _insert_push_row(conn, endpoint: str, p256dh: str, auth: str, client_id: str
 def _trim_client_rows(conn, client_id: str, auth: str, max_per_client: int) -> list[str]:
     """Trim one ``(client_id, auth)`` key material's own excess rows.
 
-    The scope is the presented auth secret: an unauthenticated subscribe must
-    never trim another subscriber's rows for a guessed client_id. Returns the
-    removed endpoints so their in-process source attribution can follow.
+    The scope is the proven key material: an unauthenticated subscribe must
+    never trim another subscriber's rows for a guessed client_id. Reads the
+    same proof owner as every other push read/write, so the secret is never a
+    SQL predicate. Returns the removed endpoints so their in-process source
+    attribution can follow.
     """
-    trim_sql = (
-        "FROM push_subscriptions WHERE client_id = ? AND auth = ? AND endpoint NOT IN ("
-        "SELECT endpoint FROM push_subscriptions WHERE client_id = ? AND auth = ? "
-        "ORDER BY last_active DESC, rowid DESC LIMIT ?)"
-    )
-    params = (client_id, auth, client_id, auth, max_per_client)
-    removed = [row[0] for row in conn.execute(f"SELECT endpoint {trim_sql}", params)]
-    conn.execute(f"DELETE {trim_sql}", params)
+    proven = _proven_client_rows(conn, client_id, auth)
+    removed = [row["endpoint"] for row in proven[max_per_client:]]
+    if removed:
+        conn.executemany(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?",
+            [(endpoint,) for endpoint in removed],
+        )
     return removed
 
 
@@ -299,6 +300,32 @@ def get_push_sub_by_client(client_id: str) -> dict | None:
         return _row_to_push_sub(row) if row else None
 
 
+def _proven_client_rows(conn, client_id: str, auth: str) -> list:
+    """Rows for ``client_id`` whose stored auth matches ``auth``.
+
+    The one proof owner for every push read and write. SQL selects by
+    ``client_id`` only; the secret comparison happens in Python with the
+    shared constant-time comparator, so no secret ever reaches a SQL predicate
+    (SQLite string equality is not a constant-time comparison).
+
+    Ordered newest-active first with insertion order as the tiebreak, the
+    order the newest authority and the per-client trim both rely on. An
+    invalid or absent proof proves nothing.
+    """
+    canonical, err = canonical_b64url(auth, 16, "auth")
+    if err:
+        return []
+    rows = conn.execute(
+        "SELECT * FROM push_subscriptions WHERE client_id = ? "
+        "ORDER BY last_active DESC, rowid DESC",
+        (client_id,),
+    ).fetchall()
+    return [
+        row for row in rows
+        if canonical_key_matches(row["auth"] or "", canonical, 16, "auth")
+    ]
+
+
 def get_push_authority(client_id: str, auth: str) -> tuple[dict | None, float | None]:
     """Return the push authority a caller can prove, or ``(None, None)``.
 
@@ -307,8 +334,9 @@ def get_push_authority(client_id: str, auth: str) -> tuple[dict | None, float | 
     whose stored auth matches the presented value may supply preferences,
     history scope, or a true ``/api/push/validate`` answer.
 
-    Rows are selected by ``client_id`` and compared in Python with the shared
-    constant-time key comparison; SQL equality is not a secret comparison. The
+    The proof is ``_proven_client_rows`` - the same owner every write uses:
+    rows are selected by ``client_id`` and compared in Python with the shared
+    constant-time key comparison, so SQL equality never decides a secret. The
     newest proven row supplies prefs, while the earliest ``created_at`` among
     the proven rows supplies the history scope, so a resubscribe with the same
     auth cannot hide history the subscriber already received. A second device
@@ -317,19 +345,8 @@ def get_push_authority(client_id: str, auth: str) -> tuple[dict | None, float | 
     """
     if not client_id or not auth:
         return None, None
-    canonical, err = canonical_b64url(auth, 16, "auth")
-    if err:
-        return None, None
     with db._ReadConn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM push_subscriptions WHERE client_id = ? "
-            "ORDER BY last_active DESC, rowid DESC",
-            (client_id,),
-        ).fetchall()
-    proven = [
-        row for row in rows
-        if canonical_key_matches(row["auth"] or "", canonical, 16, "auth")
-    ]
+        proven = _proven_client_rows(conn, client_id, auth)
     if not proven:
         return None, None
     scope = min((row["created_at"] for row in proven if row["created_at"]),
@@ -375,24 +392,25 @@ def delete_push_subs_by_client(client_id: str, auth: str) -> int:
     """Delete the subscriptions a client can prove it owns.
 
     ``auth`` is the subscription's auth secret. Without it a guessed client_id
-    would let anyone silently mute another subscriber.
+    would let anyone silently mute another subscriber. The proof and the delete
+    run against ``_proven_client_rows`` inside one transaction, so the secret
+    never becomes a SQL predicate.
     """
     if db._write_conn is None:
         return 0
     with db._write_lock:
         _sync_source_tracking()
         with db._write_transaction():
-            removed = [row[0] for row in db._write_conn.execute(
-                "SELECT endpoint FROM push_subscriptions WHERE client_id = ? AND auth = ?",
-                (client_id, auth),
-            ).fetchall()]
-            cursor = db._write_conn.execute(
-                "DELETE FROM push_subscriptions WHERE client_id = ? AND auth = ?",
-                (client_id, auth),
-            )
+            removed = [row["endpoint"] for row in _proven_client_rows(
+                db._write_conn, client_id, auth)]
+            if removed:
+                db._write_conn.executemany(
+                    "DELETE FROM push_subscriptions WHERE endpoint = ?",
+                    [(endpoint,) for endpoint in removed],
+                )
         for endpoint in removed:
             _forget_source(endpoint)
-        return cursor.rowcount
+        return len(removed)
 
 
 def delete_stale_push_subs(retention_days: int) -> int:
@@ -515,19 +533,18 @@ def update_all_push_sub_prefs_by_client(client_id: str, auth: str, prefs_delta: 
     ``auth`` is the subscription's auth secret, so a guessed client_id alone
     cannot update (or mute) another client's subscriptions. Each row merges over
     its own stored dict so one global default cannot overwrite a per-tab choice.
+    The proof is the shared ``_proven_client_rows`` owner, so the write compares
+    the secret exactly like the read path does.
     """
     if db._write_conn is None:
         return 0
     with db._write_lock, db._write_transaction() as conn:
-        rows = conn.execute(
-            "SELECT endpoint, prefs FROM push_subscriptions WHERE client_id = ? AND auth = ?",
-            (client_id, auth),
-        ).fetchall()
-        for endpoint, raw in rows:
-            merged = _merge_prefs(_load_prefs(raw), prefs_delta)
+        rows = _proven_client_rows(conn, client_id, auth)
+        for row in rows:
+            merged = _merge_prefs(_load_prefs(row["prefs"]), prefs_delta)
             conn.execute(
                 "UPDATE push_subscriptions SET prefs = ?, last_active = ? WHERE endpoint = ?",
-                (_serialize_prefs(merged), last_active, endpoint),
+                (_serialize_prefs(merged), last_active, row["endpoint"]),
             )
         return len(rows)
 

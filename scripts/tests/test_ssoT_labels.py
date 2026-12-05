@@ -235,6 +235,8 @@ export const initRangeStateForOpen = () => {};
 export const defaultRangeKeys = () => ({ chart: '1h', history: '1h' });
 export const resolveRangeKey = (k) => k;
 export const _updateHistRangeLabel = () => {};
+export function setHistFocusHandoffFn() {}
+export function modalChartFocusFallback() { return null; }
 """,
     "modal-history.mjs": """
 export const _historyRowsHTML = () => '';

@@ -566,7 +566,16 @@ def test_short_page_footer_frames_the_viewport():
 
 
 def test_compact_header_keeps_the_wordmark_root_relative_and_wraps_icons():
-    """S5-5: a fixed 16 px h1 sat under 24 px metadata at a 32 px root."""
+    """S5-5 / R32-S5-06: the compact wordmark must keep its full identity.
+
+    A fixed 16 px h1 sat under 24 px metadata at a 32 px root. The title group's
+    10.5rem basis still owns the action-cluster wrap, but the actual squeeze at
+    root32 with horizontal insets is inside the title row: the h1 is a one-token
+    nowrap string beside the rem-scaled socket dot. The tight header therefore
+    lets the h1 wrap at the camel-case boundaries inserted at init and returns
+    8 px of the dot's gutter; the base nowrap/ellipsis contract stays the owner
+    at normal roots and desktop widths.
+    """
     html = _index()
     css = _strip_css_comments(html)
     block = _compact_block(css, ".float-bar h1 {")
@@ -579,6 +588,27 @@ def test_compact_header_keeps_the_wordmark_root_relative_and_wraps_icons():
     assert "flex: 1 1 10.5rem" in title_group, (
         "the title group's compact basis no longer matches the wordmark budget: "
         + title_group)
+    base = _exact_rule(css, "#repo-link + a h1")
+    for declaration in ("white-space: nowrap", "text-overflow: ellipsis",
+                        "overflow: hidden"):
+        assert declaration in base, (
+            "the base header still needs its normal-width ellipsis: " + base)
+    tight = _rule(block, ".header-tight #repo-link + a h1 {")
+    assert "white-space: normal" in tight, (
+        "the tight header wordmark cannot wrap: " + tight)
+    assert "overflow-wrap: anywhere" in tight, (
+        "a one-token wordmark still cannot break inside a narrow slot: " + tight)
+    assert "text-overflow: clip" in tight, (
+        "the wrapped wordmark still paints an ellipsis: " + tight)
+    dot = _rule(block, ".header-tight #ws-status {")
+    assert "margin-left: 8px" in dot, (
+        "the socket dot still reserves its full rem gutter at the tight root: " + dot)
+    utils = _strip_js_comments(_read("utils.js"))
+    assert "export function addCamelCaseBreaks" in utils, (
+        "the wordmark has no camel-case break owner")
+    app = _strip_js_comments(_read("app.js"))
+    assert "addCamelCaseBreaks(document.querySelector?.('.header-home-link h1'))" in app, (
+        "init does not install the wordmark break boundaries")
     assert 'class="header-schedule-group"' in html, "the schedule lost its nowrap group"
     assert ".header-meta.has-fleet #fleet-summary.has-schedule::before" in html, (
         "the separator is no longer owned by the fleet summary")
@@ -902,13 +932,28 @@ def test_header_meta_separator_is_sized_like_the_text_it_separates():
     assert re.search(r"line-height:\s*1rem", css), "the separator kept its 24px line box: " + css
 
 
+# The compact toast tray is bounded by the two measured chrome bars, not by a
+# guessed height: `--footer-h` is a border-box measurement and already includes
+# `--safe-bottom`, so the anchor adds only its 8 px gap, and the cap subtracts
+# both measured bars plus 8 px at each end. One owner for both tests.
+_TOAST_BOTTOM = (
+    r"bottom:\s*calc\(max\(2rem,\s*var\(--footer-h,\s*4rem\)\)"
+    r"\s*\+\s*8px\)"
+)
+_TOAST_MAX_HEIGHT = (
+    r"max-height:\s*calc\(100dvh\s*-\s*var\(--header-h,\s*6\.5rem\)"
+    r"\s*-\s*max\(2rem,\s*var\(--footer-h,\s*4rem\)\)\s*-\s*16px\)"
+)
+
+
 def test_mobile_toast_clears_the_footer_and_the_home_indicator():
-    """P2-7 / A5-4: the bottom toast covered the footer and ignored side insets.
+    """P2-7 / A5-4 / R32-S5-01: the bottom toast cleared neither measured bar.
 
     At 320/390 with a 34px inset it overlapped the footer by 43px; even with no
     inset it covered the link's top 4px. The mobile rule must place the layer
-    above the 25px footer and add the inset. A landscape notch also sits over
-    the fixed tray's side edge, so both edges use `max(16px, var(--safe-*))` and the
+    above the measured footer without counting the inset twice (the footer
+    measurement already contains it); a landscape notch also sits over the fixed
+    tray's side edge, so both edges use `max(16px, var(--safe-*))` and the
     compact rule must release the inherited `calc(100vw - 32px)` width (with
     both insets moving the box inwards, a fixed width overflowed the right
     edge by 62px in the measured 568x320 case).
@@ -919,14 +964,14 @@ def test_mobile_toast_clears_the_footer_and_the_home_indicator():
         if "bottom:" in body
     ]
     assert mobile, "the mobile toast placement rule is gone"
-    assert any(
-        re.search(
-            r"bottom:\s*calc\(max\(2rem,\s*var\(--footer-h,\s*4rem\)\)"
-            r" \+ 8px \+ var\(--safe-bottom\)\)",
-            body,
-        )
-        for body in mobile
-    ), "the mobile toast does not clear the measured footer/safe area: " + str(mobile)
+    assert any(re.search(_TOAST_BOTTOM, body) for body in mobile), (
+        "the mobile toast does not clear the measured footer exactly once: "
+        + str(mobile))
+    assert all("--safe-bottom" not in body for body in mobile), (
+        "the compact toast counts the footer's safe-bottom inset twice: " + str(mobile))
+    assert any(re.search(_TOAST_MAX_HEIGHT, body) for body in mobile), (
+        "the compact tray cap does not subtract both measured chrome bars: "
+        + str(mobile))
     assert any(
         re.search(r"left:\s*max\(16px,\s*var\(--safe-left\)\)", body)
         and re.search(r"right:\s*max\(16px,\s*var\(--safe-right\)\)", body)
@@ -947,15 +992,15 @@ def test_mobile_toast_clears_the_footer_and_the_home_indicator():
 
 
 def test_toast_tray_is_viewport_bounded_and_scrollable():
-    """P3: 3-4 long toasts grew past the viewport and covered the header.
+    """P3 / R32-S5-01: 3-4 long toasts grew past the viewport and covered Help.
 
     The tray had no height bound: at 568x320 two long toasts put its top at
     20.44 px, three at -106.8 px and four at -234.12 px, over the header's Help
     button. Desktop is bounded below its inset-aware 70 px anchor; the compact
-    bottom sheet is bounded to half the viewport (header-independent - the
-    sticky header measured 107 px at both 390x844 and 568x320 and wraps with the
-    viewport, so a fixed header reserve would have to track it). The stack
-    scrolls instead, while the gaps stay click-through.
+    bottom sheet is bounded by the measured header and footer (not half the
+    viewport, which reached the header once the measured footer and insets
+    consumed the lower half). The stack scrolls instead, while the gaps stay
+    click-through.
 
     The verifier then found two safe-area gaps in the desktop anchor: with a
     24 px top inset the header shifted so Help ended at y=88 while the tray
@@ -990,19 +1035,13 @@ def test_toast_tray_is_viewport_bounded_and_scrollable():
     mobile = [body for body in re.findall(r"#toast-container\s*\{([^}]*)\}", html) if "bottom:" in body]
     assert mobile, "the mobile toast placement rule is gone"
     assert any(
-        re.search(r"max-height:\s*50dvh", body)
+        re.search(_TOAST_MAX_HEIGHT, body)
         and re.search(r"width:\s*auto", body)
         and re.search(r"max-width:\s*none", body)
         for body in mobile
-    ), "the compact tray is not bounded to half the viewport: " + str(mobile)
-    assert any(
-        re.search(
-            r"bottom:\s*calc\(max\(2rem,\s*var\(--footer-h,\s*4rem\)\)"
-            r" \+ 8px \+ var\(--safe-bottom\)\)",
-            body,
-        )
-        for body in mobile
-    ), "the compact tray no longer clears the measured footer/safe area: " + str(mobile)
+    ), "the compact tray is not bounded between the measured header and footer: " + str(mobile)
+    assert any(re.search(_TOAST_BOTTOM, body) for body in mobile), (
+        "the compact tray no longer clears the measured footer exactly once: " + str(mobile))
 
     # The container is click-through; only a toast takes pointer events, so the
     # band between toasts cannot capture a click aimed at the page.
@@ -1042,7 +1081,7 @@ def test_fleet_summary_states_what_it_counts():
         "first paint still renders every all-archived provider expanded"
     )
     helper = re.search(r"function _initialCollapsedProviders\(grouped\) \{(.*?)\n\}", dom, re.S)
-    assert helper and "localStorage.getItem(LS.COLLAPSED) != null" in helper.group(1), (
+    assert helper and "storageGet(LS.COLLAPSED) != null" in helper.group(1), (
         "the first-visit rule must not override a saved collapse choice"
     )
     assert "_allArchived(grouped[p])" in helper.group(1)
@@ -1251,8 +1290,15 @@ def test_mobile_modal_title_reserves_the_close_button():
         "the compact provider row must reserve the close button's footprint"
     )
     name = _rule_in_media(css, "#modal-title .modal-title-name", "max-width: 639px")
-    assert "white-space: normal" in name and "-webkit-line-clamp: 2" in name, (
-        "the compact name is still a one-line ellipsis: " + name
+    assert "flex: 1 1 100%" in name, (
+        "the compact name does not get its own full-width row: " + name
+    )
+    base_name = _exact_rule(css, ".modal-title-name")
+    assert "white-space: normal" in base_name and "-webkit-line-clamp: 3" in base_name, (
+        "the identity line is still a breakpoint-keyed one-line ellipsis: " + base_name
+    )
+    assert "white-space: nowrap" not in base_name, (
+        "the 640 breakpoint reverts the identity line to nowrap: " + base_name
     )
 
     base = _exact_rule(css, ".modal-header-title")

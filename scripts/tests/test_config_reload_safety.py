@@ -1328,10 +1328,10 @@ def test_a_failed_refill_read_is_a_contained_cache_failure(
         assert result["history_refill"] is True
         sync_trends = result["trends"][key]
 
-        def _fail(**_kwargs):
+        def _fail(_model_key):
             raise sqlite3.OperationalError("disk I/O error")
 
-        monkeypatch.setattr(db, "load_all_recent_history", _fail)
+        monkeypatch.setattr(db, "load_recent_history_for_model", _fail)
         caplog.clear()
         with caplog.at_level(logging.ERROR, logger="modelwatcher"):
             assert asyncio.run(config.apply_db_changes(result)) is True
@@ -2115,20 +2115,20 @@ def test_a_refill_read_cannot_resurrect_a_retention_purge(
         entry["recent_history"].insert(0, db._history_record(dict(old)))
         entry["first_ts_epoch"] = old["ts_epoch"]
 
-        real_load = db.load_all_recent_history
+        real_load = db.load_recent_history_for_model
         purges: list[int] = []
 
-        def racing_load(**kwargs):
+        def racing_load(model_key):
             if when == "before_read":
                 purges.append(db.delete_old_results(
                     now - 3600, db.cache_stamp(), archived_cutoff_epoch=-1))
-            snapshot = real_load(**kwargs)
+            snapshot = real_load(model_key)
             if when == "after_read":
                 purges.append(db.delete_old_results(
                     now - 3600, db.cache_stamp(), archived_cutoff_epoch=-1))
             return snapshot
 
-        monkeypatch.setattr(db, "load_all_recent_history", racing_load)
+        monkeypatch.setattr(db, "load_recent_history_for_model", racing_load)
         maps = asyncio.run(config._refill_cached_history())
         assert maps is not None, "the retry did not produce a merge"
 
@@ -2181,16 +2181,16 @@ def test_a_refill_read_cannot_resurrect_an_archive_prune(
         entry = _refill_entry(key, good, status="error")
         entry["recent_history"].append(db._history_record(dict(bad)))
 
-        real_load = db.load_all_recent_history
+        real_load = db.load_recent_history_for_model
         prunes: list[dict] = []
 
-        def racing_load(**kwargs):
-            snapshot = real_load(**kwargs)
+        def racing_load(model_key):
+            snapshot = real_load(model_key)
             prunes.append(dict(db.prune_trailing_failures_and_set_archived(
-                [key], "auto")))
+                [model_key], "auto")))
             return snapshot
 
-        monkeypatch.setattr(db, "load_all_recent_history", racing_load)
+        monkeypatch.setattr(db, "load_recent_history_for_model", racing_load)
         maps = asyncio.run(config._refill_cached_history())
         assert maps is not None
         assert prunes and prunes[0].get(key) == 1, prunes
@@ -2244,20 +2244,20 @@ def test_a_purge_and_refill_under_contention_finish_and_keep_a_newer_write(
         entry["first_ts_epoch"] = old["ts_epoch"]
         stamp = db.cache_stamp()
 
-        real_load = db.load_all_recent_history
+        real_load = db.load_recent_history_for_model
         entered = threading.Event()
         release = threading.Event()
         calls = {"count": 0}
 
-        def gated_load(**kwargs):
+        def gated_load(model_key):
             calls["count"] += 1
-            snapshot = real_load(**kwargs)  # may predate the purge
+            snapshot = real_load(model_key)  # may predate the purge
             if calls["count"] == 1:
                 entered.set()
                 assert release.wait(10), "the refill read was never released"
             return snapshot
 
-        monkeypatch.setattr(db, "load_all_recent_history", gated_load)
+        monkeypatch.setattr(db, "load_recent_history_for_model", gated_load)
         outcome = {}
 
         def refill():

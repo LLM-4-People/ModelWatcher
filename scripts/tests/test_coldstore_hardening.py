@@ -33,6 +33,7 @@ from pathlib import Path
 import _cold_helpers as h
 import orjson
 import pytest
+from _registry_fixtures import register_models
 
 from backend import cold_db, coldstore, coltypes, db, security, stats
 from backend import state as st
@@ -61,7 +62,9 @@ def _seed_and_fold(key: str, monkeypatch, *, rows: int = 6):
 
 @pytest.fixture
 def folded(fresh_db, monkeypatch):
-    return _seed_and_fold(KEY, monkeypatch)
+    start = _seed_and_fold(KEY, monkeypatch)
+    register_models(KEY)
+    return start
 
 
 def _chunk(key: str = KEY) -> dict:

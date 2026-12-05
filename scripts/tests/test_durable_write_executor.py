@@ -142,6 +142,10 @@ _DEFAULT_EXECUTOR_ALLOWLIST = {
         "(reads + aggregation; the page-less whole-window form is admitted by "
         "routes._run_window_read, the page-budgeted form runs directly)"
     ),
+    "_build_under_heavy_operation": (
+        "the admitted whole-window builder wrapped by the shared "
+        "heavy-chunk-operation owner (one chart/page/fold transient at a time)"
+    ),
     "select_cold_fold_groups": (
         "read: the fold's due-group scan, deliberately outside the single-thread "
         "write executor so result writes stay admitted while it runs"
@@ -158,6 +162,7 @@ _DEFAULT_EXECUTOR_ALLOWLIST = {
     "db.load_all_last_successful_health_results": "read: latest successful health per model",
     "db.load_all_model_info": "read: model metadata rows",
     "db.load_all_recent_history": "read: recent history windows",
+    "db.load_recent_history_for_model": "read: one model's recent-history window (hot refill)",
     "db.providers_needing_fetch": "read: providers past the metadata TTL",
     "db.refresh_audit_projection": "read + in-memory projection of the newest audit",
     "db.refresh_probe_projection": "read + in-memory projection of the newest probe",

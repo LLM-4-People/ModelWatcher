@@ -777,25 +777,58 @@ def _persist_trends_captured(trends_map: dict[str, str], reliability_map: dict[s
     return None
 
 
+async def _refill_one_model(model_key: str, affected: int) -> bool | None:
+    """Read and merge one entry's window; ``False`` asks for a retried pass."""
+    import backend.db as db
+
+    epoch = db.history_purge_generation()
+    try:
+        records = await asyncio.to_thread(
+            db.load_recent_history_for_model, model_key)
+    except (sqlite3.Error, OSError) as e:
+        log_error(
+            f"Recent-history refill after config reload failed for "
+            f"{affected} model(s) - the in-memory window stays trimmed "
+            f"and the next reload or startup repairs it: "
+            f"{single_line(str(e))}",
+            False,
+        )
+        return None
+    with db.cache_history_lock():
+        if db.history_purge_generation() != epoch:
+            # A delete committed after this model's window was read. Merging
+            # it would union rows the purge just removed, and no later filter
+            # can take them out again (merge_recent_history is a union). Retry
+            # the pass; an earlier model merged before the purge had the same
+            # filter applied to its entry, so it cannot resurrect a row.
+            return False
+        entry = model_cache.get(model_key)
+        if entry is not None:
+            db.merge_recent_history(entry, records)
+    return True
+
+
 async def _refill_cached_history() -> tuple[dict[str, str], dict[str, float]] | None:
     """Reload every cache entry's recent-history window after a raise.
 
     A raised ``metrics.recent_history`` (or a raised computed cap) cannot be
     satisfied by trimming: periods folded under the old raw window sit only in
-    ``cold_chunks``. The startup loader is the one projection owner and is
-    tolerant to a damaged chunk, so re-read it on the loop's default executor
-    after the batcher flush, merge each model through
-    ``db.merge_recent_history`` (dedupe, sort, cap, trim), and recompute the
-    answers that read the cached window.
+    ``cold_chunks``. The per-model projection owner is
+    ``db.load_recent_history_for_model``; read one model, merge it through
+    ``db.merge_recent_history`` (dedupe, sort, cap, trim), then release it
+    before the next read. Only one model's old and new windows coexist, and the
+    fleet-wide snapshot the retired ``load_all_recent_history`` built is never
+    live. Recompute the answers that read the cached window afterwards.
 
-    The merge is a union, so a snapshot taken before a retention/archive/
+    The merge is a union, so a window read before a retention/archive/
     removed-model delete would resurrect a purged row. The deletion epoch is
-    captured before the read and checked under ``db.cache_history_lock()`` -
-    the same lock every deleter holds while it filters the cache and bumps the
-    epoch. If it moved, retry once from a fresh read; a second change skips the
-    merge entirely (a contained cache miss) and the caller persists the
-    synchronous maps. The lock is held only for the epoch check and the list
-    mutation, never across SQL or the analysis recompute.
+    captured before each model's read and checked under
+    ``db.cache_history_lock()`` - the same lock every deleter holds while it
+    filters the cache and bumps the epoch. If it moved, retry the pass once
+    from fresh reads; a second change skips the merge entirely (a contained
+    cache miss) and the caller persists the synchronous maps. The lock is held
+    only for the epoch check and the list mutation, never across SQL or the
+    analysis recompute.
 
     Returns the recomputed durable maps, or ``None`` when the read failed or a
     delete kept moving. The caller keeps and persists the synchronous maps then:
@@ -809,29 +842,20 @@ async def _refill_cached_history() -> tuple[dict[str, str], dict[str, float]] | 
     affected = len(model_cache)
     merged = False
     for _attempt in range(2):
-        epoch = db.history_purge_generation()
-        try:
-            # The refill only merges into the entries already in the cache, so
-            # load exactly that served key set: retained history for models
-            # removed from models.yaml must not be re-read into a live process.
-            snapshot = await asyncio.to_thread(
-                db.load_all_recent_history, model_keys=set(model_cache))
-        except (sqlite3.Error, OSError) as e:
-            log_error(
-                f"Recent-history refill after config reload failed for {affected} "
-                f"model(s) - the in-memory window stays trimmed and the next "
-                f"reload or startup repairs it: {single_line(str(e))}",
-                False,
-            )
-            return None
-        with db.cache_history_lock():
-            if db.history_purge_generation() != epoch:
-                # A delete committed after this snapshot was taken. Merging it
-                # would union rows the purge just removed, and no later filter
-                # can take them out again (merge_recent_history is a union).
-                continue
-            for model_key, entry in list(model_cache.items()):
-                db.merge_recent_history(entry, snapshot.get(model_key, []))
+        retry = False
+        # One model at a time: the old window of one entry and its new window
+        # are the only records that coexist. The retired fleet snapshot built
+        # every new window before merging any entry (720 old + 1,080 new per
+        # entry, 1,798 at the first merge) and then held the whole fleet's new
+        # records live at once.
+        for model_key in list(model_cache):
+            outcome = await _refill_one_model(model_key, affected)
+            if outcome is None:
+                return None
+            if not outcome:
+                retry = True
+                break
+        if not retry:
             merged = True
             break
     if not merged:
@@ -1338,6 +1362,40 @@ async def _apply_archive_intent(db, current: dict[str, str | None]) -> None:
             )
 
 
+async def _publish_added_models(added) -> None:
+    """Publish a hot-added model with its durable state and history.
+
+    Runtime membership is owned by the registry, but /api/metrics iterates
+    model_cache. A hot-added model must exist in both from this moment, not
+    only after its first scheduled test, or the frontend rebuild receives a
+    registry entry with no metrics and aborts rendering. ``ensure_model`` stays
+    the cheap cache-entry constructor; the durable state/history adoption is
+    ``db._seed_entry_from_db``, the same projection the first write uses. A
+    removed-then-re-added model therefore shows its retained history,
+    first_ts_epoch, and status immediately instead of staying "unknown" until
+    its first test (up to the stagger interval) while a restart would show
+    them at once.
+    """
+    import backend.db as db
+    from backend.metrics import ensure_model
+
+    for model_key in added:
+        ensure_model(model_key)
+        entry = model_cache.get(model_key)
+        if entry is None:
+            continue
+        if await db._seed_entry_from_db(model_key, entry):
+            # The adoption changed the entry in place; a filtered metrics
+            # body built from the empty constructor must not survive it.
+            st.invalidate_metrics_cache()
+        else:
+            log.warning(
+                "Hot-added model %s could not adopt its retained state; "
+                "the first durable write retries the adoption",
+                model_key,
+            )
+
+
 async def apply_db_changes(result: dict) -> bool:
     """Apply pending DB changes from reload_config().
 
@@ -1357,15 +1415,10 @@ async def apply_db_changes(result: dict) -> bool:
     if added or removed:
         clear_hf_cache()
 
-    # Runtime membership is owned by the registry, but /api/metrics iterates
-    # model_cache. A hot-added model must exist in both from this moment, not
-    # only after its first scheduled test, or the frontend rebuild receives a
-    # registry entry with no metrics and aborts rendering. ensure_model() is the
-    # existing cache-entry owner (it also invalidates the metrics cache).
+    # A hot-added model must be served with its durable state/history, not
+    # the empty constructor, before the next metrics rebuild.
     if added:
-        from backend.metrics import ensure_model
-        for model_key in added:
-            ensure_model(model_key)
+        await _publish_added_models(added)
 
     # reload_config() prunes model_cache on removal; model_info_cache is the
     # other per-model projection /api/model-info serves, so drop it here too.

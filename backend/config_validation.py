@@ -903,7 +903,7 @@ def _validate_cold_storage_section(metrics: dict, testing: dict) -> None:
 _HISTORY_RECORD_BYTES = 1536
 _BYTES_PER_MB = 1024 * 1024
 # The container bound is not the operator budget: the process also holds the
-# interpreter/import baseline, the cold cache, and one admitted chart. The
+# interpreter/import baseline, the cold cache, and every admitted chart. The
 # budget check above sizes the typical record mix; this second bound proves the
 # accepted registry still fits the process's container when every retained
 # record is the heaviest legal shape (all-benchmark metrics plus the bounded
@@ -922,7 +922,15 @@ _BYTES_PER_MB = 1024 * 1024
 # to 176 to absorb interpreter/allocator variation; the chart term is the
 # fresh-child VmHWM delta measured for one admitted 250,000-row window. It stays
 # at the round-29 two-cursor bound (89 MiB); the round-30 daily-chunk re-measure
-# is 23.5 MiB, so the reservation remains conservative rather than tight.
+# is 23.5 MiB, so the reservation remains conservative rather than tight. The
+# worst legal 20k-row text chart re-measured 98.7 MiB, the known accepted
+# residual of this single-chart term. A heavy timeline page and the cold fold's
+# encode/verify take the same process-wide heavy-chunk-operation owner as an
+# admitted chart, so they never stack with one another; the one-chart term
+# prices whichever of them runs. ``_history_worst_model_limit`` multiplies this
+# term by ``state.WINDOW_READ_CONCURRENCY`` (the admission gate's owner, lazily
+# imported so the constant cannot be copied and drift); at the shipped gate of
+# one that is still 89 MiB.
 _HISTORY_BASELINE_MIB = 176
 _HISTORY_MAX_CHART_MIB = 89
 _HISTORY_WORST_RECORD_BYTES = 2928
@@ -939,6 +947,22 @@ def _history_budget_bytes(model_count: int, cap: int) -> int:
     return model_count * cap * _HISTORY_RECORD_BYTES
 
 
+def _history_reserved_mib(cold_cache_mb: int) -> int:
+    """Non-history container terms: baseline, every admitted chart, cache.
+
+    The chart count is read from the gate's owner, never copied: the route
+    admits ``state.WINDOW_READ_CONCURRENCY`` whole-window reads, and the
+    container bound must price exactly those. Before round 32 the reserve priced
+    one chart while the gate admitted two, so the accepted 91-model document
+    could hold two legal charts (597.5 MiB measured against 512).
+    """
+    from backend.state import WINDOW_READ_CONCURRENCY
+
+    return (_HISTORY_BASELINE_MIB
+            + WINDOW_READ_CONCURRENCY * _HISTORY_MAX_CHART_MIB
+            + max(0, int(cold_cache_mb)))
+
+
 def _history_worst_model_limit(cap: int, cold_cache_mb: int,
                                container_mib: int | None = None) -> int:
     """Largest registry that fits the container at the worst legal record shape.
@@ -953,8 +977,7 @@ def _history_worst_model_limit(cap: int, cold_cache_mb: int,
     """
     if container_mib is None:
         container_mib = hostlimits.container_memory_mib()
-    reserved = (_HISTORY_BASELINE_MIB + _HISTORY_MAX_CHART_MIB
-                + max(0, int(cold_cache_mb)))
+    reserved = _history_reserved_mib(cold_cache_mb)
     available = max(0, container_mib - reserved) * _BYTES_PER_MB
     return available // (cap * _HISTORY_WORST_RECORD_BYTES)
 

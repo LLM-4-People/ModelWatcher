@@ -122,6 +122,18 @@ def _ts_epoch_sql_guard(column: str) -> str:
     )
 
 
+def usable_ts_sql(column: str) -> str:
+    """The SQL twin of :func:`usable_ts` for one stored timestamp column.
+
+    Selection, the raw data-start scan, and the destructive cold prune all
+    consume the same timestamp contract; each must reject the values the Python
+    reader rejects (wrong type, negative, ``Inf``, out of range). They pass the
+    column name, never a value, so this is the one SQL expression owner rather
+    than a second predicate next to every caller.
+    """
+    return _ts_epoch_sql_guard(column)
+
+
 def unservable_ts_sql() -> str:
     """Rows no reader can ever serve: wrong type, negative, or out of range.
 

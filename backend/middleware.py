@@ -16,7 +16,7 @@ from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
 
 import backend.state as st
-from backend.http_utils import accepts_gzip
+from backend.http_utils import STATIC_VERSION_VALID_KEY, accepts_gzip
 from backend.security import url_origin
 from backend.state import MAX_REQUEST_BODY_BYTES, c
 
@@ -451,22 +451,26 @@ class HeadMethodMiddleware:
 # cannot ship without nosniff / frame-options / referrer-policy / no-cache.
 
 _CACHE_IMMUTABLE = b"public, max-age=31536000, immutable"
-_CACHE_STATIC_ASSET = b"public, max-age=2592000"
 _CACHE_REVALIDATE = b"no-cache"
 _CACHE_PRIVATE = b"no-cache, private"
 
 
-def _cache_policy(path: str, query_string: bytes = b"") -> bytes:
-    """Per-path cache policy: hashed assets immutable, API private, rest revalidate."""
-    has_version = query_string.startswith(b"v=")
+def _cache_policy(path: str, query_string: bytes = b"",
+                  static_version_valid: bool = False) -> bytes:
+    """Per-path cache policy: validated assets immutable, API private, rest revalidate.
+
+    ``static_version_valid`` is the static handler's verdict on the request's
+    ``?v=`` value, not a property of the URL text: the handler resolves the
+    file and compares the value with its content version. A version string the
+    server did not validate (or no version at all) revalidates, so a shared
+    cache cannot store an arbitrary ``?v=`` as immutable for a year.
+    """
     if path.startswith(st.c.static_url_prefix + "/"):
         if path == f"{st.c.static_url_prefix}/manifest.json":
             return _CACHE_REVALIDATE
-        if has_version:
+        if static_version_valid and query_string.startswith(b"v="):
             return _CACHE_IMMUTABLE
-        if path.endswith((".js", ".mjs", ".css")):
-            return _CACHE_REVALIDATE
-        return _CACHE_STATIC_ASSET
+        return _CACHE_REVALIDATE
     if path in ("/", "/sw.js"):
         return _CACHE_REVALIDATE
     if path.startswith("/api/"):
@@ -616,21 +620,26 @@ def _merge_vary(headers: list) -> list:
 
 
 def apply_security_headers(headers, *, path: str, query_string: bytes = b"",
-                           status_code: int = 200, nonce: str = ""):
+                           status_code: int = 200, nonce: str = "",
+                           static_version_valid: bool = False):
     """Return ASGI header pairs with the cache policy and security headers applied.
 
     ``headers`` is an iterable of ``[name, value]`` byte pairs (the ASGI shape).
     Existing cache-control/pragma/expires values are replaced so exactly one
-    policy can apply. Error responses (status >= 400) always revalidate, so a
-    404 or 500 is never cached. A non-empty ``nonce`` adds the CSP for that
-    HTML surface; ``_csp_for()`` picks the app or docs policy by path.
+    policy can apply. ``static_version_valid`` is the static mount's validated
+    ``?v=`` verdict (see ``_cache_policy``). Error responses (status >= 400)
+    always revalidate, so a 404 or 500 is never cached. A non-empty ``nonce``
+    adds the CSP for that HTML surface; ``_csp_for()`` picks the app or docs
+    policy by path.
     """
-    effective_cache = _CACHE_REVALIDATE if status_code >= 400 else _cache_policy(path, query_string)
+    effective_cache = (
+        _CACHE_REVALIDATE if status_code >= 400
+        else _cache_policy(path, query_string, static_version_valid))
     out = [list(h) for h in headers
            if h[0].lower() not in (b"cache-control", b"pragma", b"expires")]
     out = _merge_vary(out)
     out.append([b"cache-control", effective_cache])
-    if effective_cache not in (_CACHE_IMMUTABLE, _CACHE_STATIC_ASSET):
+    if effective_cache != _CACHE_IMMUTABLE:
         out.append([b"pragma", b"no-cache"])
         out.append([b"expires", b"0"])
     out.append([b"x-content-type-options", b"nosniff"])
@@ -644,8 +653,9 @@ def apply_security_headers(headers, *, path: str, query_string: bytes = b"",
 class SecurityHeadersMiddleware:
     """ASGI middleware applying the shared header policy to every response.
 
-    Differentiates cache policy by path: hashed assets (?v=) are immutable,
-    JS/CSS revalidate, images long-cached, API routes private/no-cache.
+    Differentiates cache policy by path: a static asset whose ``?v=`` the
+    mount validated is immutable, every other static request revalidates,
+    API routes are private/no-cache.
     Forces no-cache on all error responses (status >= 400) so 404s and
     5xxs are never cached. Injects a per-request CSP nonce for every HTML
     surface (``_needs_csp``) and the policy that fits it. Only intercepts
@@ -673,6 +683,8 @@ class SecurityHeadersMiddleware:
                     query_string=query_string,
                     status_code=message.get("status", 200),
                     nonce=nonce,
+                    static_version_valid=scope.get("state", {}).get(
+                        STATIC_VERSION_VALID_KEY, False),
                 )
             await send(message)
 

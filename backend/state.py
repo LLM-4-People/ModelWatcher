@@ -6,6 +6,7 @@ All domain modules import from here.
 
 import asyncio
 import logging
+import math
 import sys
 import threading
 import time
@@ -903,16 +904,31 @@ MAX_WINDOW_ROWS = 250_000
 # `recent_history` does not cover, the SQL-only health view, or a history sort
 # outside the timeline cursor order may aggregate the full MAX_WINDOW_ROWS
 # budget, so the row ceiling alone does not bound memory. At the measured cost
-# of one Max chart (~71 MB, mostly the decoded-chunk cache plus the per-request
-# temp-table build), two concurrent reads stay inside the 512 MB container; ten
-# reached ~505 MB RSS. These are fixed safety constants, not app.yaml keys: a
-# rollback to an image without a new mandatory key must still boot. The row
-# ceiling is MAX_WINDOW_ROWS above; the gate admits at most
-# WINDOW_READ_CONCURRENCY wide reads and a waiter answers
-# WINDOW_READ_BUSY_ERROR after WINDOW_READ_WAIT_SECONDS.
-WINDOW_READ_CONCURRENCY = 2
+# of one Max chart the container-bound reservation in config_validation prices
+# exactly this many charts. It is one, not two: two concurrent legal charts
+# measured +172.8 MiB and a same-database accepted-max process peaked at
+# 597.5 MiB against the 512 MiB container. A second wide read therefore waits
+# and answers WINDOW_READ_BUSY_ERROR after WINDOW_READ_WAIT_SECONDS. This is a
+# fixed safety constant, not an app.yaml key: a rollback to an image without a
+# new mandatory key must still boot. config_validation._history_worst_model_limit
+# multiplies its chart term by this value, so the gate and the reservation
+# cannot drift apart again.
+WINDOW_READ_CONCURRENCY = 1
 WINDOW_READ_WAIT_SECONDS = 10.0
 WINDOW_READ_BUSY_ERROR = "Too many whole-window reads in progress; retry shortly"
+# A timeline page bounds its chunk *count* by the direction-aware page budget,
+# not the decoded size of one chunk: a 50-row page of a legal 20,000-row period
+# used to materialise the whole chunk (measured +99.7 MiB VmHWM, four pages
+# +357 MiB). The bridge now streams every decode, and a page whose selected
+# chunk advertises a decoded ceiling above this byte bound takes the same
+# heavy-chunk-operation owner as a whole-window chart and the cold fold, so it
+# cannot overlap either. The bound is the chunk's `coldstore.chunk_limits`
+# byte ceiling (rows x 8 KiB, clamped to MAX_DECODE_BYTES), not its compressed
+# payload size: compression ratio must never decide admission. A normal daily
+# chunk (288 x 8 KiB = 2.25 MiB) stays outside the owner; a 20k-row period
+# (40.96 MiB ceiling) is admitted. A fixed safety constant, not an app.yaml
+# key, for the same rollback reason as WINDOW_READ_CONCURRENCY.
+MAX_PAGE_DECODE_BYTES = 8 * 1024 * 1024
 # One wording owner for the refusal. ``routes.METRICS_PARAM_ERRORS`` publishes
 # this exact sentence (the OpenAPI 400 list and docs/API.md quote it) and
 # stats.py returns it, so the enforced bound and the documented cause cannot
@@ -973,6 +989,11 @@ def sanitize_prefs(prefs: dict) -> dict:
     (case-insensitive); tiers are clamped ints; provider entries must be
     non-empty strings after control-character removal. Nothing is minted from
     another type, so an invalid value is dropped instead of silently flipped.
+
+    A non-finite number (``Infinity``/``-Infinity``, including the float an
+    overflowing literal such as ``1e400`` decodes to) is invalid input, not a
+    crash: JSON decoders accept those literals, and ``int(inf)`` raises
+    ``OverflowError`` outside the int conversion's usual value/type failures.
     """
     if not isinstance(prefs, dict):
         return {}
@@ -988,9 +1009,11 @@ def sanitize_prefs(prefs: dict) -> dict:
         elif k in _PREF_TIER_KEYS:
             if v is None:
                 continue
+            if isinstance(v, float) and not math.isfinite(v):
+                continue
             try:
                 result[k] = max(0, min(int(v), _tier_max()))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 continue
         elif k in _PREF_LIST_KEYS:
             if isinstance(v, list):

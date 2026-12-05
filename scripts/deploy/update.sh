@@ -77,17 +77,63 @@ set -euo pipefail
 # SIGKILL cannot be trapped and can still leave a file behind.
 temp_files=()
 
+# The previous last-good snapshot while `replace_config_snapshot` installs the
+# new one. It is deliberately not a temp file: cleanup must restore it when the
+# live snapshot path is absent, so a signal in the two-rename window cannot lose
+# the rollback document or leave a credential-bearing `.old.*` copy behind.
+snapshot_aside=""
+
 register_temp_file() {
   temp_files+=("$1")
 }
 
+# Remove a path this script owns, including a snapshot directory whose preserved
+# live mode is read-only (0555): unlinking its files needs owner write on the
+# directory first. A symlink is removed as a link, never followed.
+remove_snapshot_tree() {
+  local path=$1
+  [ -e "$path" ] || [ -L "$path" ] || return 0
+  if [ -d "$path" ] && [ ! -L "$path" ]; then
+    chmod u+rwx -- "$path" 2>/dev/null || true
+  fi
+  rm -rf -- "$path" 2>/dev/null
+}
+
+# Put the aside snapshot back before removing the temporary registry. A signal
+# between the two renames leaves `MW_CONFIG_SNAPSHOT_DIR` absent and the aside
+# complete; restoring it makes the next tick see the same last-good document.
+# When the live path already exists the aside is a superseded copy and is
+# removed. The path variables may not exist yet when the trap is installed, so
+# the snapshot directory is read with a default.
+restore_snapshot_aside() {
+  local aside=$snapshot_aside live=${MW_CONFIG_SNAPSHOT_DIR:-}
+  [ -n "$aside" ] || return 0
+  if [ -n "$live" ] && [ ! -e "$live" ] && [ ! -L "$live" ]; then
+    if mv -- "$aside" "$live" 2>/dev/null; then
+      snapshot_aside=""
+      return 0
+    fi
+    printf 'modelwatcher-update: ERROR: cannot restore the previous config snapshot %s to %s\n' \
+      "$aside" "$live" >&2
+    return 1
+  fi
+  if [ -e "$aside" ] || [ -L "$aside" ]; then
+    remove_snapshot_tree "$aside" || return 1
+  fi
+  snapshot_aside=""
+  return 0
+}
+
 cleanup_temp_files() {
   local path
+  # Restore first: the temporary directory is the new snapshot, not the one a
+  # rollback needs.
+  restore_snapshot_aside || true
   if [ "${#temp_files[@]}" -gt 0 ]; then
     for path in "${temp_files[@]}"; do
       # The registry also carries the temporary config-snapshot directory;
       # `rm -rf` removes a directory and leaves a file's behavior unchanged.
-      rm -rf -- "$path" 2>/dev/null || true
+      remove_snapshot_tree "$path" || true
     done
   fi
   temp_files=()
@@ -435,18 +481,19 @@ fi
 # reference names the compose reference `up` will use. `compose images -q` is a
 # fallback for a caller whose inspect output has no image id.
 snapshot_rollback() {
-  local image_id container_id
+  local image_id raw_image_id container_id
   container_id="$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
-  image_id=""
+  raw_image_id=""
   if [ -n "$container_id" ]; then
-    image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
+    raw_image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
   fi
-  if [ -z "$image_id" ]; then
-    image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  if [ -z "$raw_image_id" ]; then
+    # Real `compose images -q` prints the full 64-hex id without `sha256:`.
+    raw_image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
   fi
-  if [ -n "$image_id" ] && ! is_image_id "$image_id"; then
-    log "WARNING: ignoring unusable rollback image id '$image_id' for $MW_SERVICE" >&2
-    image_id=""
+  image_id="$(canonical_image_id "$raw_image_id")"
+  if [ -z "$image_id" ] && [ -n "$raw_image_id" ]; then
+    log "WARNING: ignoring unusable rollback image id '$raw_image_id' for $MW_SERVICE" >&2
   fi
   image_name=""
   if [ -n "$container_id" ]; then
@@ -488,19 +535,56 @@ rollback_snapshot=""
 snapshot_image_id=""
 MW_CONFIG_SNAPSHOT_IDENTITY=identity
 
-# A local image id as Docker prints it: `sha256:` plus hexadecimal. A shortened
-# id is accepted (Docker resolves it) because the harness and a hand-written
-# record may carry one, but nothing outside that alphabet can reach `docker tag`.
+# A local image id as Docker prints it: `sha256:` plus hexadecimal. A bare
+# 64-hex value is also accepted because that is the real `docker compose images
+# -q` output (Compose strips the prefix); `canonical_image_id` is the one owner
+# that turns either form into the full prefixed id. A shortened id is accepted
+# too, because Docker resolves it, but a raw short id is never compared with a
+# full one. Nothing outside this alphabet can reach `docker tag`.
 is_image_id() {
   local value=$1 hex
   case "$value" in
     sha256:*) hex=${value#sha256:} ;;
-    *) return 1 ;;
+    *) hex=$value ;;
   esac
   case "$hex" in
     ''|*[!0-9a-f]*) return 1 ;;
   esac
   [ "${#hex}" -ge 7 ] && [ "${#hex}" -le 64 ]
+}
+
+# Resolve one image reference to Docker's full local id. `docker image inspect
+# --format '{{.Id}}'` resolves a short id and returns the full `sha256:` id; a
+# bare 64-hex id (the real `compose images -q` form) gets the prefix. Every
+# persisted identity and every comparison goes through this owner, so a short
+# fallback or a hand-written record can never be compared as a raw string
+# against a full id. When inspect fails the image is gone or unusable: print
+# nothing and let the caller treat the identity as unbound.
+canonical_image_id() {
+  local value=$1 resolved
+  [ -n "$value" ] || return 0
+  resolved="$(docker image inspect --format '{{.Id}}' "$value" 2>/dev/null || true)"
+  if ! is_image_id "$resolved"; then
+    return 0
+  fi
+  case "$resolved" in
+    sha256:*) printf '%s' "$resolved" ;;
+    *) printf 'sha256:%s' "$resolved" ;;
+  esac
+}
+
+# The permission bits of a live path with setuid/setgid/sticky dropped. Every
+# snapshot mode is derived from its source through this one owner, so a copy is
+# never more restrictive than the live mount the container already reads (which
+# would make a rollback unreadable to its uid) and never broader than what the
+# operator granted the source.
+path_mode() {
+  local value=$1
+  value="$(stat -c '%a' "$1" 2>/dev/null)" || return 1
+  case "$value" in
+    ''|*[!0-7]*) return 1 ;;
+  esac
+  printf '%04o' $((0$value & 0777))
 }
 
 snapshot_documents_present() {
@@ -535,46 +619,138 @@ snapshot_identity() {
 # it only if the rollback target can load it, so the first tick after an updater
 # upgrade is not needlessly refused; otherwise the live document is preflighted.
 select_rollback_snapshot() {
-  local image_id=$1 bound
+  local image_id=$1 bound canonical_bound canonical_target
   rollback_snapshot=""
   [ -n "$image_id" ] || return 0
   snapshot_documents_present || return 0
+  canonical_target="$(canonical_image_id "$image_id")"
+  if [ -z "$canonical_target" ]; then
+    # The image is gone (or inspect failed). The identity is unknown, not a
+    # raw-prefix match: the caller preflights the live document instead.
+    log "ignoring the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR: the rollback target $image_id no longer resolves to a local image" >&2
+    return 0
+  fi
   bound="$(snapshot_identity)"
   if [ -z "$bound" ]; then
-    if config_preflight "$image_id" rollback "$MW_CONFIG_SNAPSHOT_DIR"; then
+    # A legacy snapshot written before the identity existed is adopted only when
+    # the rollback target can load it; otherwise the live document is used.
+    if config_preflight "$canonical_target" rollback "$MW_CONFIG_SNAPSHOT_DIR"; then
       rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
-      log "using the unbound last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR (preflighted against the rollback target $image_id)"
+      log "using the unbound last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR (preflighted against the rollback target $canonical_target)"
     else
-      log "ignoring the unbound last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR: the rollback target $image_id cannot load it" >&2
+      log "ignoring the unbound last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR: the rollback target $canonical_target cannot load it" >&2
     fi
     return 0
   fi
-  if [ "$bound" = "$image_id" ]; then
+  canonical_bound="$(canonical_image_id "$bound")"
+  if [ -z "$canonical_bound" ]; then
+    # The recorded image is gone: the binding is unknown, so the snapshot is
+    # not trusted for another image. The caller preflights the live document.
+    log "ignoring the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR: its recorded image $bound no longer resolves to a local image" >&2
+    return 0
+  fi
+  if [ "$canonical_bound" = "$canonical_target" ]; then
     rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
   else
-    log "ignoring the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR: it was captured for $bound, not the rollback target $image_id" >&2
+    log "ignoring the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR: it was captured for $canonical_bound, not the rollback target $canonical_target" >&2
   fi
 }
 
+# A unique aside path for one replacement. `$$` alone is not unique across a
+# PID reuse: `mv` into an existing directory would nest the snapshot inside it
+# and the later `rm -rf` would delete both. Refuse an existing path and add a
+# bounded counter suffix instead.
+snapshot_aside_path() {
+  local base="${MW_CONFIG_SNAPSHOT_DIR}.old.$$"
+  local candidate=$base n=0
+  while [ -e "$candidate" ] || [ -L "$candidate" ]; do
+    n=$((n + 1))
+    [ "$n" -le 100 ] || return 1
+    candidate="${base}.${n}"
+  done
+  printf '%s' "$candidate"
+}
+
 # Install a complete temporary snapshot directory atomically. The previous
-# snapshot is moved aside first; a failed rename restores it, so a crash never
-# leaves a half snapshot advertised as last-good.
+# snapshot is moved aside first; a failed rename restores it, and the aside is
+# owned by the cleanup trap, so a signal between the two renames restores the
+# last-good document instead of losing it. The aside is removed only after the
+# new snapshot is installed.
 replace_config_snapshot() {
   local tmp=$1 old=""
   if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
-    old="${MW_CONFIG_SNAPSHOT_DIR}.old.$$"
+    if ! old="$(snapshot_aside_path)"; then
+      log "ERROR: cannot allocate an aside path beside $MW_CONFIG_SNAPSHOT_DIR" >&2
+      return 1
+    fi
+    # Register the aside before the rename: a signal can arrive while `mv` is
+    # still running, and the trap must already know what to restore.
+    snapshot_aside=$old
     if ! mv -- "$MW_CONFIG_SNAPSHOT_DIR" "$old"; then
+      snapshot_aside=""
       log "ERROR: cannot replace the previous config snapshot $MW_CONFIG_SNAPSHOT_DIR" >&2
       return 1
     fi
   fi
   if ! mv -- "$tmp" "$MW_CONFIG_SNAPSHOT_DIR"; then
-    if [ -n "$old" ]; then mv -- "$old" "$MW_CONFIG_SNAPSHOT_DIR" || true; fi
+    if [ -n "$old" ]; then
+      if mv -- "$old" "$MW_CONFIG_SNAPSHOT_DIR"; then
+        snapshot_aside=""
+      fi
+    fi
     log "ERROR: cannot install the new config snapshot at $MW_CONFIG_SNAPSHOT_DIR" >&2
     return 1
   fi
-  if [ -n "$old" ]; then rm -rf -- "$old" || true; fi
+  if [ -n "$old" ]; then
+    if remove_snapshot_tree "$old" && [ ! -e "$old" ] && [ ! -L "$old" ]; then
+      snapshot_aside=""
+    else
+      # Keep the aside registered so the EXIT trap retries the removal; never
+      # advertise a successful replacement while a credential-bearing copy is
+      # still on disk.
+      log "WARNING: could not remove the previous config snapshot $old; the exit cleanup will retry" >&2
+    fi
+  fi
   return 0
+}
+
+# Recover an aside left by an untrappable SIGKILL in the two-rename window, and
+# never leave a `.old.*` credential copy behind. The live snapshot path is
+# authoritative: only when it is absent is the newest valid aside restored.
+# Validation is directory, not symlink, with both documents, so a stray file or
+# an attacker-planted link is never installed as last-good.
+recover_config_snapshot_aside() {
+  local candidate newest="" newest_mtime=0 mtime
+  if [ "$MW_DRY_RUN" = "1" ]; then
+    return 0
+  fi
+  if [ ! -e "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
+    for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.*; do
+      [ -e "$candidate" ] || [ -L "$candidate" ] || continue
+      if [ -d "$candidate" ] && [ ! -L "$candidate" ] \
+          && [ -f "$candidate/app.yaml" ] && [ -f "$candidate/models.yaml" ]; then
+        mtime="$(stat -c '%Y' "$candidate" 2>/dev/null || printf '0')"
+        case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
+        if [ -z "$newest" ] || [ "$mtime" -ge "$newest_mtime" ]; then
+          newest=$candidate
+          newest_mtime=$mtime
+        fi
+      fi
+    done
+    if [ -n "$newest" ]; then
+      if mv -- "$newest" "$MW_CONFIG_SNAPSHOT_DIR"; then
+        log "recovered the last-good config snapshot from $newest after an interrupted replacement"
+      else
+        log "WARNING: could not recover the last-good config snapshot from $newest" >&2
+      fi
+    fi
+  fi
+  for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.*; do
+    [ -e "$candidate" ] || [ -L "$candidate" ] || continue
+    [ "$candidate" = "$newest" ] && continue
+    remove_snapshot_tree "$candidate" \
+      || log "WARNING: could not remove the stale config snapshot $candidate" >&2
+  done
 }
 
 # A single-quoted YAML scalar: literal bytes (a path is not a format string)
@@ -607,7 +783,7 @@ write_service_override() {
 # the same temporary directory before the atomic rename, so a visible snapshot
 # always carries the identity of the image whose documents it holds.
 capture_config_snapshot() {
-  local container_id source tmp mode name owner_ref image_id
+  local container_id source tmp mode name owner_ref image_id raw_image_id document_mode=""
   snapshot_image_id=""
   [ "$MW_DRY_RUN" = "1" ] && return 0
   container_id="$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
@@ -615,9 +791,10 @@ capture_config_snapshot() {
     log "WARNING: cannot save the last-good config snapshot: $MW_SERVICE is not running" >&2
     return 1
   fi
-  image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
-  if ! is_image_id "$image_id"; then
-    log "WARNING: cannot save the last-good config snapshot: cannot read the running image id of $MW_SERVICE" >&2
+  raw_image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
+  image_id="$(canonical_image_id "$raw_image_id")"
+  if [ -z "$image_id" ]; then
+    log "WARNING: cannot save the last-good config snapshot: cannot resolve the running image id of $MW_SERVICE" >&2
     return 1
   fi
   snapshot_image_id="$image_id"
@@ -639,10 +816,10 @@ capture_config_snapshot() {
     return 1
   }
   register_temp_file "$tmp"
-  # The documents can carry provider keys and notification secrets. Keep the
-  # snapshot private like data/ instead of the old 0755/0644 pair; the
-  # container's app user still needs to traverse it, so ownership is preserved
-  # below (mktemp already creates 0700).
+  # The documents can carry provider keys and notification secrets, so staging
+  # is private (mktemp already creates 0700). The completed snapshot then takes
+  # the live config directory's mode below: the invariant is that it is never
+  # more restrictive than the live mount, which the container already reads.
   chmod 0700 "$tmp" || {
     log "ERROR: cannot set private permissions on the config snapshot $tmp" >&2
     return 1
@@ -655,26 +832,38 @@ capture_config_snapshot() {
       }
       # Keep the live file's permission bits, dropping setuid/setgid/sticky,
       # but never grant anything the source did not have.
-      mode="$(stat -c '%a' "$source/$name")" || {
+      mode="$(path_mode "$source/$name")" || {
         log "ERROR: cannot read the mode of $source/$name" >&2
         return 1
       }
-      mode=$((0$mode & 0777))
-      chmod "$(printf '%04o' "$mode")" "$tmp/$name" || {
+      chmod "$mode" "$tmp/$name" || {
         log "ERROR: cannot preserve the mode of $source/$name in the config snapshot" >&2
         return 1
       }
+      if [ "$name" = "app.yaml" ]; then
+        # An absent audits.yaml is synthesized with app.yaml's owner and mode,
+        # so it is exactly as visible as a document the container already reads.
+        document_mode=$mode
+      fi
       owner_ref="$source/$name"
     elif [ "$name" = "audits.yaml" ]; then
       # Absent audits.yaml means "auditing disabled"; the old image accepts an
-      # empty document as the same state. It has no source file, so use the
-      # live config directory's owner and the most private file mode.
+      # empty document as the same state. It has no source file, so copy the
+      # visibility of app.yaml (which the container loads) instead of a
+      # hard-coded private mode that a non-owner uid cannot read.
+      if [ -z "$document_mode" ]; then
+        log "ERROR: cannot synthesize audits.yaml without the app.yaml mode" >&2
+        return 1
+      fi
       : >"$tmp/audits.yaml" || {
         log "ERROR: cannot create an empty audits.yaml in the config snapshot" >&2
         return 1
       }
-      chmod 0600 "$tmp/audits.yaml" || return 1
-      owner_ref="$source"
+      chmod "$document_mode" "$tmp/audits.yaml" || {
+        log "ERROR: cannot set the synthesized audits.yaml mode" >&2
+        return 1
+      }
+      owner_ref="$source/app.yaml"
     else
       log "ERROR: $source is missing $name; cannot save a usable config snapshot" >&2
       return 1
@@ -712,6 +901,18 @@ capture_config_snapshot() {
       return 1
     }
   fi
+  # Preserve the live directory's mode (special bits dropped) after the complete
+  # snapshot, including the identity, is staged. A 0755 live config produces a
+  # 0755 snapshot that the fixed uid 1000 container can traverse; a 0700 live
+  # config stays private. Staging stays 0700 until this last step.
+  mode="$(path_mode "$source")" || {
+    log "ERROR: cannot read the mode of the live config directory $source" >&2
+    return 1
+  }
+  chmod "$mode" "$tmp" || {
+    log "ERROR: cannot preserve the mode of $source on the config snapshot" >&2
+    return 1
+  }
   replace_config_snapshot "$tmp" || return 1
   rollback_snapshot="$MW_CONFIG_SNAPSHOT_DIR"
   log "saved the last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR (image $image_id)"
@@ -747,7 +948,7 @@ invalidate_config_snapshot() {
       return 0
     fi
   fi
-  if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ] && rm -rf -- "$MW_CONFIG_SNAPSHOT_DIR"; then
+  if [ -d "$MW_CONFIG_SNAPSHOT_DIR" ] && remove_snapshot_tree "$MW_CONFIG_SNAPSHOT_DIR"; then
     log "removed the stale last-good config snapshot in $MW_CONFIG_SNAPSHOT_DIR (image ${image_id:-unknown}, no document captured)" >&2
     return 0
   fi
@@ -763,8 +964,28 @@ snapshot_config() {
   return 1
 }
 
-rollback() {
-  local override="" restored=0 snapshot_id services
+# A failed candidate may still be created or restarting after `up --wait`
+# fails. Remove it before the compose reference is pointed back at the
+# last-good image, so a later manual `up` cannot adopt it. A removal failure is
+# logged, never fatal: the tag restore is still the recovery action.
+discard_failed_candidate() {
+  if ! run "${compose[@]}" rm -f -s "$MW_SERVICE" >/dev/null 2>&1; then
+    log "WARNING: could not remove the failed $MW_SERVICE container; restoring the compose tag anyway" >&2
+  fi
+}
+
+# The one failure-path owner for a compose reference a build or pull moved to a
+# candidate that will not serve. It removes the failed candidate first and then
+# restores the last-good reference; `restore_compose_tag` keeps the digest-pinned
+# no-op and logs a failed restore as an error.
+restore_last_good_reference() {
+  local reason=$1
+  discard_failed_candidate
+  restore_compose_tag "$reason"
+}
+
+_rollback() {
+  local override="" restored=0 snapshot_id canonical_snapshot_id canonical_rollback_id services
   if [ "$have_rollback" != "1" ]; then
     log "no rollback image available; leaving the current container as-is" >&2
     return 1
@@ -781,7 +1002,10 @@ rollback() {
   # that reused the rollback tag as its own `image:` (or a prune/collision) would
   # otherwise make the override start the candidate while this logged success.
   snapshot_id="$(docker image inspect --format '{{.Id}}' "$rollback_tag" 2>/dev/null || true)"
-  if [ "$snapshot_id" != "$rollback_image_id" ]; then
+  canonical_snapshot_id="$(canonical_image_id "$snapshot_id")"
+  canonical_rollback_id="$(canonical_image_id "$rollback_image_id")"
+  if [ -z "$canonical_snapshot_id" ] || [ -z "$canonical_rollback_id" ] \
+      || [ "$canonical_snapshot_id" != "$canonical_rollback_id" ]; then
     log "ERROR: refusing to roll back $MW_SERVICE: $rollback_tag no longer names the snapshot image $rollback_image_id (found ${snapshot_id:-nothing}); the previous image was not restored" >&2
     return 1
   fi
@@ -820,6 +1044,17 @@ rollback() {
   fi
   log "rollback succeeded; still running ${old_rev:-the previous image} from $rollback_tag (image $rollback_image_id)" >&2
   return 0
+}
+
+# Every failure path inside `_rollback` returns before its own retag of the
+# compose reference. Restore the last-good reference once here, so a manual
+# `docker compose up` after a failed rollback cannot start the failed candidate.
+rollback() {
+  if _rollback; then
+    return 0
+  fi
+  restore_last_good_reference "after the failed rollback" || true
+  return 1
 }
 
 stop_and_start() {
@@ -1032,6 +1267,11 @@ capture_from_rollback_record() {
     log "WARNING: ignoring rollback record $MW_ROLLBACK_FILE: previous_image_id is missing or malformed" >&2
     return 0
   fi
+  image_id="$(canonical_image_id "$image_id")"
+  if [ -z "$image_id" ]; then
+    log "WARNING: ignoring rollback record $MW_ROLLBACK_FILE: previous_image_id no longer resolves to a local image" >&2
+    return 0
+  fi
   rollback_image_id=$image_id
   if [ -n "$digest" ] && is_digest "$digest"; then
     rollback_digest=$digest
@@ -1040,7 +1280,7 @@ capture_from_rollback_record() {
 }
 
 capture_image_rollback() {
-  local container_id info digest revision
+  local container_id info digest revision raw_image_id
   rollback_image_id=""
   rollback_digest=""
   rollback_reference=""
@@ -1055,13 +1295,14 @@ capture_image_rollback() {
   # actually use, and it is the identity snapshot_config records. Prefer it over
   # the compose image listing, which may be a shorter id; fall back only when the
   # inspect output has no usable id.
-  rollback_image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
-  if [ -z "$rollback_image_id" ]; then
-    rollback_image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  raw_image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
+  if [ -z "$raw_image_id" ]; then
+    # Real `compose images -q` prints the full 64-hex id without `sha256:`.
+    raw_image_id="$("${compose[@]}" images -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
   fi
-  if [ -n "$rollback_image_id" ] && ! is_image_id "$rollback_image_id"; then
-    log "WARNING: ignoring unusable rollback image id '$rollback_image_id' for $MW_SERVICE" >&2
-    rollback_image_id=""
+  rollback_image_id="$(canonical_image_id "$raw_image_id")"
+  if [ -z "$rollback_image_id" ] && [ -n "$raw_image_id" ]; then
+    log "WARNING: ignoring unusable rollback image id '$raw_image_id' for $MW_SERVICE" >&2
   fi
   rollback_reference="$(docker inspect --format '{{.Config.Image}}' "$container_id" 2>/dev/null || true)"
   [ -n "$rollback_image_id" ] || return 0
@@ -1119,6 +1360,14 @@ restore_image_rollback() {
     log "no previous running image for $MW_SERVICE; cannot restore it" >&2
     return 1
   fi
+  # The pull moved the compose reference to the failed candidate before the
+  # deploy decision. Point it back at the last-good image before the config
+  # preflight, so every early return below leaves a manual `up` on the previous
+  # image, not on the candidate that just failed. The failed candidate is
+  # removed first; the digest-pinned no-op is kept by restore_compose_tag.
+  # A tag restore failure is logged by the helper; it must not abort the
+  # rollback itself, whose override pins the rollback tag independently.
+  restore_last_good_reference "before the rollback" || true
   # The restore target runs the same compose service and the same documents as
   # the candidate, so it must pass the same check. With a last-good snapshot it
   # is checked (and recreated) against that document; without one it uses the
@@ -1380,6 +1629,11 @@ failed_target_backoff_gate() {
   return 1
 }
 
+# A SIGKILL cannot run the cleanup trap. Recover a snapshot left in the
+# two-rename window (and remove any superseded `.old.*` copy) before either mode
+# can take its "already deployed" fast path for a marker whose snapshot is gone.
+recover_config_snapshot_aside
+
 identity=""
 image_revision=""
 if [ "$image_mode" = "1" ]; then
@@ -1477,7 +1731,11 @@ if [ "$image_mode" = "1" ]; then
     log "no previous running image for $MW_SERVICE; a failed start cannot be rolled back"
   fi
   if [ "$MW_DRY_RUN" != "1" ]; then
-    write_rollback_record || exit 2
+    if ! write_rollback_record; then
+      # The pull already moved the tag; the service is still the previous image.
+      restore_compose_tag "after the rollback record failure" || true
+      exit 2
+    fi
   fi
 else
   identity="$new_rev"
@@ -1506,10 +1764,18 @@ else
   fi
   # The candidate is built; validate the deployment's mounted config with its
   # loader before the stop, so a release the new image would refuse at startup
-  # cannot take the running service down.
-  config_preflight "$pull_name" || exit 1
+  # cannot take the running service down. The build moved the service tag to the
+  # candidate; every refusal while the previous service is still running puts
+  # the tag back so a later manual `up` cannot start the refused candidate.
+  if ! config_preflight "$pull_name"; then
+    restore_compose_tag "after the refused build preflight"
+    exit 1
+  fi
   select_rollback_snapshot "$rollback_image_id"
-  rollback_preflight_guard "$rollback_image_id" || exit 1
+  if ! rollback_preflight_guard "$rollback_image_id"; then
+    restore_compose_tag "after the refused build rollback preflight"
+    exit 1
+  fi
 fi
 
 if [ "$image_mode" = "1" ]; then

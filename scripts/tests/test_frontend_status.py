@@ -66,6 +66,28 @@ export const state = {
   colorThresholds: {},
 };
 export const LS = { FILTERS: 'mw_filters' };
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');

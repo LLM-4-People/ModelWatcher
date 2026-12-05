@@ -23,9 +23,15 @@ Usage (paths resolve from the repository root, whatever the working directory):
     python3 scripts/util/scale_test_db.py --months 1           # 1 month only
 
 `--data-dir` and `--config-dir` redirect every generated file, so a test or a
-throwaway run never touches the deployment's `data/` or `config/`. The app
-template is read from `<config-dir>/app.yaml`, falling back to the tracked
-`<config-dir>/app.yaml.example` when no live config exists.
+throwaway run never touches the deployment's `data/` or `config/`. `--data-dir`
+is the generator's output owner and overrides an inherited `MW_DATA_DIR` for
+the backend modules it imports; the app template is read from
+`<config-dir>/app.yaml`, falling back to the tracked `<config-dir>/app.yaml.example`
+when no live config exists.
+
+A derived history above ``MAX_ROWS`` is refused through the argument parser
+(exit 2) before any file or schema exists, so a typo'd huge `--months` cannot
+write a partial database or run an unbounded insert loop.
 
 Then (`MW_DB_NAME` is a filename inside `MW_DATA_DIR`):
     MW_DB_NAME=metrics-scale-test.db MW_MODELS_YAML=config/models-scale-test.yaml \
@@ -36,11 +42,13 @@ Then (`MW_DB_NAME` is a filename inside `MW_DATA_DIR`):
 import argparse
 import json
 import math
+import os
 import random
 import sqlite3
 import sys
 import time
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 
 import yaml
@@ -55,6 +63,13 @@ APP_YAML_NAME = "app-scale-test.yaml"
 # reject. A generated fleet above this bound is refused instead of written.
 SCALE_TEST_CONTAINER_MIB = 512
 DEFAULT_HISTORY_WINDOW = "30m"
+
+# The generator's own output budget. The documented 6-month 100x50 run is about
+# 92 million test_results rows; this ceiling leaves room for a larger fleet or a
+# longer history while refusing a typo'd "very large" value before the database
+# or schema exists. Without it, a finite-but-huge --months (1e308 overflows the
+# float product; 1e10 would run for days) only fails after a partial file.
+MAX_ROWS = 250_000_000
 
 
 def project_root() -> Path:
@@ -392,6 +407,48 @@ def _non_negative_months(value: str) -> float:
     return number
 
 
+def _history_counts(
+    months: float, bench_interval: int, health_interval: int
+) -> tuple[int, int]:
+    """Derived benchmark/health rows per model, in exact arithmetic.
+
+    A float product overflows to ``inf`` for a large finite ``--months`` and
+    ``int(inf)`` raises only after the database and schema exist. ``Fraction``
+    keeps the multiplication and division exact, so the budget check below sees
+    the real count instead of an ``OverflowError``. The existing truncation and
+    one-row floor are preserved.
+    """
+    history_seconds = Fraction(months) * 30 * 86400
+    return (
+        max(1, int(history_seconds / bench_interval)),
+        max(1, int(history_seconds / health_interval)),
+    )
+
+
+def _validate_scale_budget(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> tuple[int, int, int]:
+    """Refuse an unbounded derived run immediately after argument parsing.
+
+    The check runs before ``_load_app_template`` (which imports the backend and
+    would create the data root), before ``data_dir.mkdir``, and before
+    ``sqlite3.connect``. ``parser.error`` gives the documented argparse exit 2
+    with one error line, never a traceback or a partial output file.
+    """
+    total_models = args.providers * args.models_per
+    n_bench, n_health = _history_counts(
+        args.months, args.bench_interval, args.health_interval
+    )
+    rows = total_models * (n_bench + n_health)
+    if rows > MAX_ROWS:
+        parser.error(
+            f"the derived history is {rows:,} test_results rows for "
+            f"{total_models:,} models, above the scale-test maximum of "
+            f"{MAX_ROWS:,}; reduce --months, --providers, or --models-per"
+        )
+    return total_models, n_bench, n_health
+
+
 def _history_window(value: str) -> str:
     """Validate ``--history-window`` through the loader's duration owner."""
     root = project_root()
@@ -471,7 +528,9 @@ def main(argv=None) -> int:
         "--data-dir",
         type=Path,
         default=root / "data",
-        help="output directory for the database and favicons (default: %(default)s)",
+        help="output directory for the database and favicons; also the "
+        "MW_DATA_DIR for imported backend modules, overriding an inherited "
+        "MW_DATA_DIR (default: %(default)s)",
     )
     ap.add_argument(
         "--config-dir",
@@ -481,6 +540,11 @@ def main(argv=None) -> int:
         "(default: %(default)s)",
     )
     args = ap.parse_args(argv)
+
+    # Refuse an unbounded derived run before the first backend import, output
+    # directory, or database. This is deliberately before random.seed and the
+    # optional Pillow import: neither may run for an input that cannot finish.
+    total_models, n_bench, n_health = _validate_scale_budget(ap, args)
 
     random.seed(args.seed)
 
@@ -493,11 +557,17 @@ def main(argv=None) -> int:
     data_dir = args.data_dir.expanduser().resolve()
     config_dir = args.config_dir.expanduser().resolve()
 
+    # The backend modules imported below create their data root at import time
+    # (backend.state). Point that existing configuration owner at the
+    # generator's own output directory before the first backend import, so a
+    # redirected run never creates <repo>/data. --data-dir wins over an
+    # inherited MW_DATA_DIR: it is this generator's output owner.
+    os.environ["MW_DATA_DIR"] = str(data_dir)
+
     # Build and validate both documents before the first row and before any
     # output file (the database is the expensive part). The validator is the
     # authority the deployment preflight calls, so a generated pair the
     # deployment would refuse is never emitted.
-    total_models = args.providers * args.models_per
     app_cfg = _load_app_template(config_dir, total_models, args.history_window)
     models_cfg = _generated_models(args.providers, args.models_per)
     _validate_generated_pair(app_cfg, models_cfg)
@@ -529,11 +599,7 @@ def main(argv=None) -> int:
     ]:
         conn.execute(p)
 
-    history_s = args.months * 30 * 86400
     now = time.time()
-
-    n_bench = max(1, int(history_s / args.bench_interval))
-    n_health = max(1, int(history_s / args.health_interval))
 
     print(f"Generating {args.providers} providers × {args.models_per} models = {total_models} models")
     print(f"  {args.months} months history = {n_bench:,} benchmarks + {n_health:,} health per model")

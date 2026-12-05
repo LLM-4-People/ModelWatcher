@@ -226,7 +226,7 @@ docker compose -f compose.modelwatcher.yaml up -d
 
 | Variable | Example | Description |
 |----------|---------|-------------|
-| `HOST` | `0.0.0.0` | Bind host (container-internal; always `0.0.0.0` for Docker) |
+| `HOST` | `0.0.0.0` | Bind host. Docker: the image CMD passes `--host ${HOST:-0.0.0.0}`, so the container-internal default stays `0.0.0.0`. Bare metal: `python3 -m backend.main` defaults to `127.0.0.1`; keep it on loopback and expose it only through the reverse proxy. |
 | `PORT` | `8080` | Bind port |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted proxy IPs for `X-Forwarded-*` headers. Set to your nginx proxy IP when behind a reverse proxy. |
 | `TZ` | `UTC` | Timezone. `tzdata` is installed in the Docker image. Set to your local timezone (e.g. `America/Toronto`) for correct log timestamps. |
@@ -743,14 +743,18 @@ After every successful start and health check the updater copies the mounted
 as empty) from the running container's `/app/config` bind mount into a last-good
 snapshot beside the marker, `.git/modelwatcher-update.deployed.config`. It reads
 the files; it never edits or removes the live documents. The snapshot directory
-is mode `0700`, each copied document keeps the live file's permission bits
-(special bits dropped, never broader than the source), and an `identity` file
-(mode `0600`, same owner as the directory) records the local image id the
-documents belong to. When the updater runs as root it also keeps the live owner,
-so the container's app user can still traverse the mount and read the documents.
-The snapshot is usable only for a rollback to that exact image. A later
-automatic rollback selects it once, before the stop: a matching identity is
-preflighted and recreated with the snapshot mounted read-only at
+keeps the live config directory's mode (special bits dropped), and each copied
+document keeps the live file's permission bits (never broader than the source);
+an absent `audits.yaml` is synthesized with `app.yaml`'s owner and mode, so it
+is exactly as readable as a document the container already loads. An `identity` file (mode `0600`, same owner as the directory)
+records the local image id the documents belong to. The invariant is that the
+snapshot is never more restrictive than the live mount: a root-owned or
+service-account `config/` at `0755/0644` produces a `0755/0644` snapshot that
+the container's fixed uid 1000 can traverse and read, while a private
+`0700/0600` config stays private. When the updater runs as root it also keeps
+the live owner. The snapshot is usable only for a rollback to that exact image.
+A later automatic rollback selects it once, before the stop: a matching
+identity is preflighted and recreated with the snapshot mounted read-only at
 `/opt/modelwatcher-config-snapshot` and `MW_APP_YAML` / `MW_MODELS_YAML` /
 `MW_AUDITS_YAML` absolute overrides in a one-run compose override; a stale
 identity is ignored and the rollback target is preflighted against the live
@@ -1084,7 +1088,7 @@ Round 11 adds three more required keys, also shipped in `config/app.yaml.example
 
 - `metrics.recent_history_memory_budget_mb` - process-wide budget for every model's in-memory `recent_history` (example `128`; must be an integer `>= 16`). The load-time check applies the lower of this budget at `1,536 B/record` (measured RSS, not traced heap) and a **512 MiB container bound** at `2,928 B/record` for the worst legal record shape (176 MiB baseline allowance, measured 151-162 MiB + one 89 MiB chart + `metrics.cold_cache_mb`; the text budgets are UTF-8 bytes); it never clamps the per-model cap at runtime. The container bound is the process's real cgroup memory limit, not a code constant: the shipped compose `deploy.resources.limits.memory: 512M` is only the fallback when no finite cgroup limit is visible, so raising the compose limit raises the admitted count and raising this budget cannot move that bound. At the shipped 2-day window (720-record cap, 64 MB cache) and the 512 MiB compose limit the history bound is 91 models (budget 121), but the full shipped document admits **48 models**: `testing.benchmark.stagger: true` gives each model 150 s, so 49 need 7,350 s; `stagger: false` makes the 91/92 history boundary the effective limit, and with stagger enabled 93 requires `benchmark.interval >= 15027` (the cap then falls to 704) and 94 requires `>= 30495` (cap 697). A 486-model registry is rejected, and the `2500` record ceiling costs ~3.66 MB/model.
 - `websocket.max_connections` - connected-WebSocket cap, separate from `server.max_connections` (in-flight HTTP). An idle WS connection measures ~31 KB of RSS, so the example's `2000` is ~62 MB.
-- `websocket.max_connections_per_ip` - per-client-IP WS cap (example `32`); must be `>= 1` and `<= websocket.max_connections`.
+- `websocket.max_connections_per_ip` - per-client-source WS cap (example `32`); one client source is an IPv4 address or an IPv6 /64. It must be `>= 1` and `<= websocket.max_connections`.
 
 Add all three to a deployment's `config/app.yaml` before pulling a release that requires them. `server.max_connections` keeps its existing meaning (the HTTP cap); do not lower it to compensate for the WS cap.
 
@@ -1238,7 +1242,7 @@ rules, and `test_next_version.py` pins this table):
 
 | Message | Bump | Example after `v1.0.4` |
 |---------|------|------------------------|
-| `!` before the colon, a `BREAKING CHANGE:`/`BREAKING-CHANGE:` header, or either spelling in the body | major | `v2.0.0` |
+| `!` in a conventional header (`type(scope)!:`), a `BREAKING CHANGE:`/`BREAKING-CHANGE:` header, or either spelling in the body | major | `v2.0.0` |
 | conventional `feat` (`feat:`, `feat(scope):`) | minor | `v1.1.0` |
 | everything else - `fix:`, `chore:`, a hand-written summary | patch | `v1.0.5` |
 
@@ -1335,8 +1339,10 @@ python3 -m pip install --require-hashes -r requirements.lock
 npm install               # installs synbad (audit runner) + Tailwind (CSS build)
 npm run build:css
 # Set up .env and config/ as described above
-python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8080 --loop uvloop
+python3 -m uvicorn backend.main:app --host 127.0.0.1 --port 8080 --loop uvloop
 ```
+
+`--host 127.0.0.1` keeps this listener on loopback. The [nginx reverse proxy](#nginx-reverse-proxy) remains the hard requirement for any non-loopback exposure; set `FORWARDED_ALLOW_IPS` to the proxy's address.
 
 The Docker image exports `UVICORN_WS_PING_INTERVAL=30`, `UVICORN_WS_PING_TIMEOUT=90`, and `UVICORN_WS_MAX_SIZE=65536` in its `ENV` block, and uvicorn reads those names automatically. A bare-metal run has none of them, so uvicorn's own defaults apply (20 s for both keepalives, 16 MiB for one inbound frame) unless you export the three variables first; the app's 10,240-character / 10 KiB receive cap still rejects an oversized text or binary frame and closes with 1009, but uvicorn has already materialised it at its own ceiling. `python3 -m backend.main` reads the two ping names and forwards them only when present.
 
@@ -1351,7 +1357,7 @@ ModelWatcher is designed as a **single-process** application:
 - **uvloop** - The event loop uses `uvloop` for high-performance async I/O.
 - **`max_concurrent_tests`** (example: 50) - Limits total concurrent test tasks. This prevents overwhelming the httpx connection pool and remote provider APIs. The pool size is `server.http_pool_max` (example: 20).
 - **Per-provider concurrency** - `concurrent_models` (example: 1) limits concurrent tests per provider. Most providers should be tested sequentially to avoid rate-limiting.
-- **Connection limits** - `server.max_connections` (example: 10000) caps in-flight HTTP connections as a safety net; nginx should be the primary limiter. Connected WebSockets are a separate population (an idle socket measures ~31 KB of RSS), so `websocket.max_connections` (example: 2000) and `websocket.max_connections_per_ip` (example: 32) are their own required caps enforced by the WS manager, including sockets dropped by a timed-out send that are still waiting for their endpoint task to exit. Size the WS cap as `max_connections x 31 KB` against the container limit plus history, response cache, and stream state.
+- **Connection limits** - `server.max_connections` (example: 10000) caps in-flight HTTP connections as a safety net; nginx should be the primary limiter. Connected WebSockets are a separate population (an idle socket measures ~31 KB of RSS), so `websocket.max_connections` (example: 2000) and `websocket.max_connections_per_ip` (per-client-source, example: 32) are their own required caps enforced by the WS manager, including server-closed sockets still owned by the transport drain (10 s normally, or up to `WS_STALLED_CLOSE_TIMEOUT` = 180 s while the close is still pending). Size the WS cap as `max_connections x 31 KB` against the container limit plus history, response cache, and stream state.
 - **Memory** - The `model_cache` holds all models in memory, including `recent_history` (capped to cover both test intervals and proved at load against `metrics.recent_history_memory_budget_mb` at 1,536 B/record and against the process's real cgroup memory limit at 2,928 B/record). The validator reads that cgroup limit, so `deploy.resources.limits.memory` (512M in the shipped compose examples, and the fallback when no finite cgroup limit is visible) is a real history-admission lever: raising it raises the container bound and therefore the admitted model count. The 128 MB budget does not move that bound; at the 720-record cap it binds at 121 models once the container is large enough. The full document's stagger rule is a third limit: `testing.benchmark.stagger: true` at the shipped 7200 s interval admits 48 models.
 
 For a fleet larger than the shipped example admits, consider:

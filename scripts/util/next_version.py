@@ -6,9 +6,9 @@ image publish workflow, and then the release job. The mirror is rebuilt into one
 commit per sync, and the operator writes that commit's message, so the message
 is the release input:
 
-- a subject with ``!`` before the colon, a conventional ``BREAKING CHANGE:`` or
-  ``BREAKING-CHANGE:`` header, or a body line containing ``BREAKING CHANGE`` or
-  ``BREAKING-CHANGE``, is a major change;
+- a subject whose conventional header carries ``!`` (``type(scope)!:``), a
+  conventional ``BREAKING CHANGE:`` or ``BREAKING-CHANGE:`` header, or a body
+  line containing ``BREAKING CHANGE`` or ``BREAKING-CHANGE``, is a major change;
 - a conventional ``feat`` subject is a minor change;
 - any other subject - ``fix``, ``chore``, a hand-written sync summary - is a
   patch change.
@@ -42,7 +42,13 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+# A release version component is capped at 18 digits: enough for an unsigned
+# 64-bit counter, and far below Python's 4,300-digit int/str guard. A crafted
+# repository tag with a longer run is not a release version (see `parse_tag`).
+TAG_COMPONENT = r"(?:0|[1-9][0-9]{0,17})"
+TAG_RE = re.compile(
+    rf"^v({TAG_COMPONENT})\.({TAG_COMPONENT})\.({TAG_COMPONENT})$"
+)
 BREAKING_RE = re.compile(r"\bBREAKING[ -]CHANGE\b")
 # The breaking-change marker is a conventional header as well as a footer. The
 # header form may be written with a space or a hyphen in the type; both are
@@ -56,10 +62,16 @@ FIX_GROUP = "Fixes"
 OTHER_GROUP = "Other changes"
 GROUPS = (BREAKING_GROUP, FEATURE_GROUP, FIX_GROUP, OTHER_GROUP)
 
-# One level-2 heading per released version in docs/UPGRADING.md. Only the exact
-# release spelling is a section; a changelog heading such as ``## Unreleased``
-# is not a release and never satisfies the release job's check.
-UPGRADE_HEADING_RE = re.compile(r"^## (v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))[ \t]*$")
+# One level-2 heading per released version in docs/UPGRADING.md. CommonMark ATX
+# headings allow 0-3 leading spaces and an optional closing hash sequence, and
+# GitHub renders both as <h2>; only the release version itself is a section.
+# A changelog heading such as ``## Unreleased`` is not a release and never
+# satisfies the release job's check. Four leading spaces (an indented code
+# block) and ``##v1.0.5`` (no space after the hashes) are not headings.
+UPGRADE_HEADING_RE = re.compile(
+    r"^ {0,3}##[ \t]+(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
+    r"(?:[ \t]+#+)?[ \t]*$"
+)
 # A fenced code block may be indented up to three spaces. The info string after
 # an opening fence is not part of the fence; a closing fence carries only
 # whitespace. Both backtick and tilde fences are recognized so an example cannot
@@ -89,9 +101,19 @@ def parse_tag(tag: str) -> tuple[int, int, int] | None:
     separators (U+2028/U+2029) as well as ``\\r\\n``, so a tag spelled
     ``v1.0.5\\u2028`` used to parse as a release; a tag is a single token and
     surrounding whitespace is not part of it.
+
+    This function is total: a component longer than the documented 18 digits
+    does not match ``TAG_RE``, and the ``int()`` conversion is still guarded so
+    a future grammar change cannot reintroduce a ``ValueError`` traceback. A
+    crafted repository tag is ignored instead of crashing every release.
     """
     match = TAG_RE.fullmatch(tag)
-    return tuple(int(part) for part in match.groups()) if match else None
+    if not match:
+        return None
+    try:
+        return tuple(int(part) for part in match.groups())
+    except ValueError:
+        return None
 
 
 def highest_tag(tags: list[str] | tuple[str, ...]) -> str | None:
@@ -113,15 +135,17 @@ def conventional_type(subject: str) -> str | None:
 def classify(subject: str, body: str = "") -> str:
     """Classify one commit as ``major``, ``minor``, or ``patch``.
 
-    The rules are deliberately narrow. ``!`` must sit before the colon
-    (``feat(api)!: ...``) and is checked first, so it always wins. A
+    The rules are deliberately narrow. ``!`` must sit in the conventional header
+    (``type(scope)!: ...``), matched by the same ``CONVENTIONAL_RE`` that names
+    the type, and is checked first, so it always wins. A ``!`` in prose before
+    an unrelated colon (``Round 32!: ...``) is not a header marker. A
     conventional header whose type is ``BREAKING CHANGE`` or
     ``BREAKING-CHANGE`` is major too, and either spelling is accepted in the
     body. A subject that merely contains the word "feat" mid-sentence stays a
     patch, so a hand-written sync summary cannot promote a release by accident.
     """
-    head, separator, _ = subject.partition(":")
-    if separator and head.rstrip().endswith("!"):
+    match = CONVENTIONAL_RE.match(subject.strip())
+    if match and match.group("bang"):
         return "major"
     if BREAKING_HEADER_RE.match(subject.strip()):
         return "major"

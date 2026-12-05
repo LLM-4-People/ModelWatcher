@@ -786,20 +786,20 @@ def test_a_removed_models_rows_are_readable_when_readded(fresh_db):
 
 
 def test_the_refill_reads_only_the_cached_keys(fresh_db, monkeypatch):
-    """The hot refill passes the served set; it never reads retained keys."""
+    """The hot refill reads one cached key at a time; no retained keys."""
     config.reload_config()
     st.model_cache.clear()
     st.model_cache["P::one"] = make_cache_entry(status="online")
     st.model_cache["P::two"] = make_cache_entry(status="online")
-    captured: list[object] = []
+    captured: list[str] = []
 
-    def _load(**kwargs):
-        captured.append(kwargs.get("model_keys"))
-        return {}
+    def _load(model_key):
+        captured.append(model_key)
+        return []
 
-    monkeypatch.setattr(db, "load_all_recent_history", _load)
+    monkeypatch.setattr(db, "load_recent_history_for_model", _load)
     assert asyncio.run(config._refill_cached_history()) is not None
-    assert captured == [set(st.model_cache)], captured
+    assert sorted(captured) == sorted(st.model_cache), captured
 
 
 def _seed_scope(path: Path) -> list[str]:

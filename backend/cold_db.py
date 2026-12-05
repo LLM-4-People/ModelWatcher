@@ -36,9 +36,11 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 import threading
+from collections import deque
 
 import backend.coldstore as coldstore
 import backend.state as st
+from backend.coltypes import usable_ts_sql
 
 COLD_KIND = coldstore.KIND_TEST_RESULT
 RAW_SOURCE = "test_results"
@@ -58,6 +60,54 @@ class ColdWindowTooLarge(Exception):
         self.rows = rows
         self.limit = limit
         super().__init__(f"window holds {rows} rows (limit {limit})")
+
+
+# One owner for every operation whose transient is priced by the container's
+# single-chart term: a page-less chart build (``routes._run_window_read``), a
+# timeline page whose selected chunk advertises more than
+# ``state.MAX_PAGE_DECODE_BYTES``, and the cold fold's encode/verify. It is
+# process-wide and blocking because those operations run on worker threads
+# (``asyncio.to_thread`` and the db-owned write executor); the async gate keeps
+# its own 503/wait contract for whole-window route admission. Re-entrant rather
+# than a bare ``BoundedSemaphore(1)``: a chart builder that adopts a re-created
+# cache entry may reach a paged history read on the same worker thread, and a
+# non-reentrant owner would deadlock against itself. Across threads the
+# exclusive lock is exactly one operation at a time.
+_HEAVY_CHUNK_OPERATION = threading.RLock()
+
+
+@contextlib.contextmanager
+def heavy_chunk_operation():
+    """Serialize one heavy chunk operation across worker threads.
+
+    Acquired inside the worker, never on the event loop: a chart holds it for
+    the builder call, a heavy timeline page for its bridge fill, and the cold
+    fold for its encode/verify. The ``finally`` release covers every exit,
+    including an exception or a cancelled worker.
+    """
+    _HEAVY_CHUNK_OPERATION.acquire()
+    try:
+        yield
+    finally:
+        _HEAVY_CHUNK_OPERATION.release()
+
+
+def _chunk_needs_heavy_admission(chunk) -> bool:
+    """Whether decoding this chunk is priced by the heavy-operation owner.
+
+    The chunk's advertised decoded byte ceiling (``row_count`` x 8 KiB, clamped
+    to the absolute ``state.MAX_DECODE_BYTES``) is the worst shape its payload
+    may expand to; compression ratio and the live fold cap are deliberately not
+    consulted. A normal daily chunk stays below
+    ``state.MAX_PAGE_DECODE_BYTES`` and pages on it keep their old concurrency;
+    a legal 20k-row period is over and must serialize with charts and the fold.
+    """
+    try:
+        row_count = chunk["row_count"]
+    except (IndexError, KeyError):
+        row_count = None
+    return (coldstore.decoded_bytes_for_rows(row_count)
+            > st.MAX_PAGE_DECODE_BYTES)
 
 
 # SQL spelling of coldstore.period_start(): FLOOR keeps a row that lands
@@ -412,18 +462,115 @@ def _page_is_full(conn, where_sql, where_params, boundary, side,
     return held >= page_limit
 
 
-def _insert_cached_chunk(conn, chunk, columns, insert, decode_columns,
-                         tolerant: bool) -> bool:
-    """Insert one paged-read chunk from its (possibly cached) decoded list."""
+def _page_row_matches(row, since, until, finals_only: bool, *,
+                      before=None, before_id=None, ascending: bool) -> bool:
+    """Whether a decoded row satisfies the page's own row predicate.
+
+    A paged reader's SQL predicate is built from model/test type (the chunk
+    selection already proved both), the resolved inclusive time bounds, the
+    direction-relative cursor, and - only for a finals reader - the retry
+    exclusion. The decoded row's model/type identity is verified against the
+    chunk metadata by the decoder, and ``ts_epoch`` is validated as a served
+    timestamp, so these are the only row-level tests the temp-table row must
+    pass before it can reach the final ``ORDER BY`` slice.
+
+    The cursor must be reproduced exactly: ``until`` is already narrowed to the
+    cursor by the caller, but its equality is inclusive. A chunk's newest
+    ``page_limit`` rows would otherwise include the cursor row itself and the
+    final strict predicate would return a short page.
+    """
+    ts = row.get("ts_epoch")
+    if ts is None:
+        return False
+    if since is not None and ts < since:
+        return False
+    if until is not None and ts > until:
+        return False
+    if before is not None:
+        if ascending:
+            if ts < before:
+                return False
+            if (ts == before and before_id is not None
+                    and (row.get("id") or 0) <= before_id):
+                return False
+        else:
+            if ts > before:
+                return False
+            if (ts == before and before_id is not None
+                    and (row.get("id") or 0) >= before_id):
+                return False
+    return not finals_only or row.get("retry_attempt") is None
+
+
+def _insert_paged_chunk(conn, chunk, columns, insert, decode_columns,
+                        tolerant: bool, *, since, until, page_limit: int,
+                        newest_first: bool, finals_only: bool,
+                        before=None, before_id=None) -> bool:
+    """Stream one paged-read chunk and insert at most ``page_limit`` rows.
+
+    A page needs at most ``page_limit`` rows from any one chunk: the final
+    ``ORDER BY (ts_epoch, id)`` slice can take no more, and a descending page's
+    newest N global rows must be among each chunk's newest N rows. The chunk is
+    still decoded to its end so the decoder's metadata verification (and a
+    tolerant quarantine) completes; only the temp-table insert is bounded.
+    Memory is the decoder's streaming document plus a ``page_limit``-sized
+    deque - never the whole-chunk Python list the retired
+    ``_insert_cached_chunk`` built.
+
+    A tolerant read contributes either every row of a chunk or none, so the
+    savepoint makes a late decode failure all-or-nothing exactly like
+    :func:`_insert_streamed_chunk`. Returns ``False`` for a quarantined chunk;
+    exactness errors propagate.
+    """
     if tolerant:
-        decoded = _decode_or_quarantine(conn, chunk, decode_columns)
-        if decoded is None:
+        conn.execute("SAVEPOINT cold_fill_chunk")
+    decoded = None
+    try:
+        store = coldstore.cache()
+        cached = store.get(store.key(chunk))
+        # A warm small-read cache is already the chunk's representation;
+        # iterating it adds no list. A cold page streams instead of filling the
+        # cache, which is what keeps a 20k chunk out of the heap.
+        decoded = (iter(cached) if cached is not None
+                   else _iter_decoded_chunk(conn, chunk, decode_columns))
+        if newest_first:
+            held: deque = deque(maxlen=page_limit)
+            for row in decoded:
+                if _page_row_matches(
+                        row, since, until, finals_only, before=before,
+                        before_id=before_id, ascending=False):
+                    held.append(row)
+            row_source = held
+        else:
+            def oldest_rows():
+                held_count = 0
+                for row in decoded:
+                    if not _page_row_matches(
+                            row, since, until, finals_only, before=before,
+                            before_id=before_id, ascending=True):
+                        continue
+                    if held_count >= page_limit:
+                        # Keep draining the decoder so its end-of-chunk
+                        # metadata verification still runs.
+                        continue
+                    held_count += 1
+                    yield row
+            row_source = oldest_rows()
+
+        conn.executemany(
+            insert, ([row.get(col) for col in columns] for row in row_source))
+    except BaseException as exc:
+        if tolerant:
+            conn.execute("ROLLBACK TO cold_fill_chunk")
+            conn.execute("RELEASE cold_fill_chunk")
+        decoded = None
+        if tolerant and isinstance(exc, coldstore.ColdStoreError):
+            _quarantine_chunk(chunk, exc)
             return False
-    else:
-        decoded = _decode_chunk(conn, chunk, decode_columns)
-    conn.executemany(
-        insert, ([row.get(col) for col in columns] for row in decoded))
-    del decoded
+        raise
+    decoded = None
+    if tolerant:
+        conn.execute("RELEASE cold_fill_chunk")
     return True
 
 
@@ -458,15 +605,47 @@ def _insert_streamed_chunk(conn, chunk, columns, insert, decode_columns,
     return True
 
 
+def _raw_page_satisfies(conn, where_sql, where_params, page_limit, chunks,
+                        window_until) -> bool:
+    """Whether the raw rows alone already fill a descending page."""
+    raw_held = conn.execute(
+        f"SELECT COUNT(*) FROM test_results WHERE {where_sql}", where_params
+    ).fetchone()[0]
+    return raw_held >= page_limit and _raw_rows_are_newest(
+        conn, where_sql, where_params, chunks, window_until)
+
+
+def _create_cold_rows_table(conn) -> tuple[list[str], str]:
+    """Create and index the temp table; return its columns and insert SQL."""
+    conn.execute("CREATE TEMP TABLE cold_rows AS SELECT * FROM test_results WHERE 0")
+    # Index before the rows arrive: the in-loop page-budget count queries the
+    # union with the reader's ``model_key``/``ts_epoch`` predicate, so an index
+    # created after the loop left every budget check scanning the temp table.
+    conn.execute("CREATE INDEX temp.idx_cold_ts ON cold_rows (ts_epoch, id)")
+    conn.execute(
+        "CREATE INDEX temp.idx_cold_model_ts ON cold_rows (model_key, ts_epoch, id)"
+    )
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(cold_rows)")]
+    placeholders = ",".join("?" for _ in columns)
+    return columns, (
+        f"INSERT INTO temp.cold_rows ({','.join(columns)}) VALUES ({placeholders})"
+    )
+
+
 def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
-                    window_until=None, tolerant: bool = False) -> bool:
-    """Create ``temp.cold_rows``, decode ``chunks`` into it, stop at the page.
+                    window_since=None, window_until=None,
+                    finals_only: bool = False,
+                    page_before=None, page_before_id=None,
+                    tolerant: bool = False) -> bool:
+    """Create ``temp.cold_rows``, stream ``chunks`` into it, stop at the page.
 
     Returns ``False`` when the raw rows alone provably satisfy a descending
     page, in which case nothing was created. ``page`` is the caller's
     ``(where_sql, params, limit)``; the count runs over the same union the page
     SELECT slices, so the bridge never spends its budget on rows the page
-    excludes.
+    excludes. A paged chunk is decoded by the one streaming decoder and at most
+    ``limit`` matching rows are inserted, so a 50-row page never materialises
+    the whole 20,000-row chunk or writes it to the temp table.
 
     The budget is direction-aware: a chunk is skipped only when the union
     already holds ``limit`` rows on the page's side of every undecoded chunk's
@@ -479,6 +658,11 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
     folded chunk) can neither hide a newer folded chunk from a descending page
     nor make an ascending page substitute the raw tail.
 
+    A page whose selected chunk advertises more than
+    ``state.MAX_PAGE_DECODE_BYTES`` takes the shared heavy-chunk-operation
+    owner for the fill, so it cannot overlap an admitted chart or the cold
+    fold. Small daily-chunk pages keep their old concurrency.
+
     ``tolerant`` decodes what is readable and quarantines a damaged chunk
     instead of raising; the boot/hot-reload projections opt in (the startup
     repair, the startup/adoption history loaders, the SQL uptime aggregate,
@@ -487,54 +671,44 @@ def _fill_cold_rows(conn, chunks, page, *, oldest_first: bool,
     """
     where_sql, where_params, page_limit = page if page is not None else (None, (), 0)
     conn.execute("DROP TABLE IF EXISTS temp.cold_rows")
-    if page is not None and not oldest_first:
-        raw_held = conn.execute(
-            f"SELECT COUNT(*) FROM test_results WHERE {where_sql}", where_params
-        ).fetchone()[0]
-        if raw_held >= page_limit and _raw_rows_are_newest(
-                conn, where_sql, where_params, chunks, window_until):
-            return False
-    conn.execute("CREATE TEMP TABLE cold_rows AS SELECT * FROM test_results WHERE 0")
-    # Index before the rows arrive: the in-loop page-budget count queries the
-    # union with the reader's ``model_key``/``ts_epoch`` predicate, so an index
-    # created after the loop left every budget check scanning the temp table.
-    conn.execute("CREATE INDEX temp.idx_cold_ts ON cold_rows (ts_epoch, id)")
-    conn.execute(
-        "CREATE INDEX temp.idx_cold_model_ts ON cold_rows (model_key, ts_epoch, id)"
-    )
-    columns = [row[1] for row in conn.execute("PRAGMA table_info(cold_rows)")]
-    placeholders = ",".join("?" for _ in columns)
-    insert = (
-        f"INSERT INTO temp.cold_rows ({','.join(columns)}) VALUES ({placeholders})"
-    )
-    # The true edge of what is still undecoded, for every stopping point.
-    remaining_edge = _remaining_edges(chunks, oldest_first)
-    # One chunk at a time, one row at a time: the payload's parsed document is
-    # the only full-chunk representation live, and it is released before the
-    # next chunk is hydrated. The decoded cache is deliberately bypassed here:
-    # a cached full list served to a whole-window read is the same double-hold
-    # this loop exists to remove. A paged reader still gets its rows from the
-    # temp table, not a Python list.
-    decode_columns = cold_columns(conn)
-    for index, chunk in enumerate(chunks):
-        # A paged read keeps the small-read cache; a whole-window read streams
-        # and bypasses it, because a cached full list beside the next decode is
-        # exactly the two-chunk hold this path exists to remove.
-        if page is not None:
-            inserted = _insert_cached_chunk(
-                conn, chunk, columns, insert, decode_columns, tolerant)
-        else:
-            inserted = _insert_streamed_chunk(
-                conn, chunk, columns, insert, decode_columns, tolerant)
-        if not inserted or page is None or index + 1 >= len(chunks):
-            continue
-        # Enough already-held rows beyond the remaining chunks' extreme edge
-        # means no undecoded chunk can contribute to this page.
-        if _page_is_full(
-            conn, where_sql, where_params, remaining_edge[index + 1],
-            "<" if oldest_first else ">=", page_limit,
-        ):
-            break
+    if (page is not None and not oldest_first and _raw_page_satisfies(
+            conn, where_sql, where_params, page_limit, chunks, window_until)):
+        return False
+    # The selected chunks are the ones this fill may decode; a single heavy
+    # chunk prices the whole page at the chart/fold term.
+    heavy = page is not None and any(
+        _chunk_needs_heavy_admission(chunk) for chunk in chunks)
+    with heavy_chunk_operation() if heavy else contextlib.nullcontext():
+        columns, insert = _create_cold_rows_table(conn)
+        # The true edge of what is still undecoded, for every stopping point.
+        remaining_edge = _remaining_edges(chunks, oldest_first)
+        # One chunk at a time, one row at a time: the streaming decoder's
+        # parsed document is the only full-chunk representation live, and it is
+        # released before the next chunk is hydrated. The decoded cache is
+        # deliberately bypassed here: a cached full list beside the next decode
+        # is the double-hold this loop exists to remove.
+        decode_columns = cold_columns(conn)
+        newest_first = not oldest_first
+        for index, chunk in enumerate(chunks):
+            if page is not None:
+                inserted = _insert_paged_chunk(
+                    conn, chunk, columns, insert, decode_columns, tolerant,
+                    since=window_since, until=window_until,
+                    page_limit=page_limit, newest_first=newest_first,
+                    finals_only=finals_only, before=page_before,
+                    before_id=page_before_id)
+            else:
+                inserted = _insert_streamed_chunk(
+                    conn, chunk, columns, insert, decode_columns, tolerant)
+            if not inserted or page is None or index + 1 >= len(chunks):
+                continue
+            # Enough already-held rows beyond the remaining chunks' extreme edge
+            # means no undecoded chunk can contribute to this page.
+            if _page_is_full(
+                conn, where_sql, where_params, remaining_edge[index + 1],
+                "<" if oldest_first else ">=", page_limit,
+            ):
+                break
     return True
 
 
@@ -633,7 +807,8 @@ def _pinned_read(conn, *, owns_transaction: bool = True):
 @contextlib.contextmanager
 def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
                finals_only=True, oldest_first=False, owns_transaction=True,
-               page=None, tolerant=False, row_budget=None):
+               page=None, tolerant=False, row_budget=None,
+               page_before=None, page_before_id=None):
     """Yield the ``FROM`` source a reader should use: raw, or raw plus chunks.
 
     When no chunk can hold a row in the requested window the reader keeps its
@@ -690,7 +865,9 @@ def _cold_rows(conn, *, model_key=None, test_type=None, since=None, until=None,
             )
         if not chunks or not _fill_cold_rows(
                 conn, chunks, page, oldest_first=oldest_first,
-                window_until=until, tolerant=tolerant):
+                window_since=since, window_until=until,
+                finals_only=finals_only, page_before=page_before,
+                page_before_id=page_before_id, tolerant=tolerant):
             yield RAW_SOURCE
             return
         try:
@@ -729,8 +906,16 @@ def _data_start_epoch_state(conn, model_key: str) -> tuple:
     model. A caller already inside a transaction keeps its own boundary.
     """
     with _pinned_read(conn):
+        # ``ts_epoch = 0`` is the retained legacy unknown sentinel, and a
+        # corrupt TEXT/negative/Inf cell is not a timestamp either. Either one
+        # used to become ``MIN`` and stop the chunk scan before the real cold
+        # start, whose loss then disabled every range/chart window. The served
+        # timestamp contract owns the raw half too; a model with no usable raw
+        # start simply has none here.
         row = conn.execute(
-            "SELECT MIN(ts_epoch) AS ts FROM test_results WHERE model_key = ?",
+            "SELECT MIN(CASE WHEN "
+            f"{usable_ts_sql('ts_epoch')} AND ts_epoch > 0 "
+            "THEN ts_epoch END) AS ts FROM test_results WHERE model_key = ?",
             (model_key,),
         ).fetchone()
         best = row["ts"] if row else None
@@ -754,8 +939,14 @@ def _data_start_epoch_state(conn, model_key: str) -> tuple:
                 if decoded is None:
                     complete = False
                     continue
-                stamps = [r["ts_epoch"] for r in decoded
-                          if r.get("ts_epoch") is not None]
+                # A hot-edited payload can carry a TEXT/0/out-of-range stamp;
+                # only a served positive epoch may become the data start.
+                stamps = [
+                    r["ts_epoch"] for r in decoded
+                    if r.get("ts_epoch") is not None
+                    and coldstore.usable_ts(r["ts_epoch"])
+                    and r["ts_epoch"] > 0
+                ]
                 if stamps:
                     best = min(stamps) if best is None else min(best, min(stamps))
     return best, complete
@@ -798,13 +989,13 @@ def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
             # No remaining chunk can hold a row after the newest readable one.
             break
         bound = chunk["max_success_ts"] if success_final else chunk["max_ts"]
-        if bound is not None and not coldstore.usable_ts(bound):
-            # Poisoned timestamp metadata is advisory; the period bound below
-            # still decides whether this chunk can win, and the rows are
-            # decoded (and verified) rather than trusted from the bound.
-            bound = None
-        if bound is None:
-            if success_final:
+        state = coldstore.bound_state(bound)
+        if state != coldstore.BOUND_KNOWN:
+            # Only a NULL bound means the summary recorded no row for this
+            # field. A non-NULL unusable value is unknown, not absent: use the
+            # period end as the candidate and decode the readable payload,
+            # exactly like the non-success branch already does.
+            if success_final and state == coldstore.BOUND_ABSENT:
                 continue
             bound = chunk["period_start"] + chunk["period_seconds"]
         if floor_ts is not None and bound < floor_ts:
@@ -845,10 +1036,23 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
     ordered = chunks if edge == "min" else list(reversed(chunks))
     bounds = _remaining_edges(ordered, oldest_first=(edge == "min"))
     for index, chunk in enumerate(ordered):
-        low = chunk["min_ts"] if coldstore.usable_ts(chunk["min_ts"]) else None
-        high = chunk["max_ts"] if coldstore.usable_ts(chunk["max_ts"]) else None
-        if low is None or high is None:
+        low_state = coldstore.bound_state(chunk["min_ts"])
+        high_state = coldstore.bound_state(chunk["max_ts"])
+        if (low_state == coldstore.BOUND_ABSENT
+                or high_state == coldstore.BOUND_ABSENT):
+            # NULL means the summary recorded no final row in this chunk; it
+            # cannot contribute either edge.
             continue
+        known = (low_state == coldstore.BOUND_KNOWN
+                 and high_state == coldstore.BOUND_KNOWN)
+        if known:
+            low, high = chunk["min_ts"], chunk["max_ts"]
+        else:
+            # A non-NULL unusable bound is unknown, not absent. The period
+            # still proves which chunks can overlap the window; an overlapping
+            # chunk is decoded because its stored extent cannot answer.
+            low = chunk["period_start"]
+            high = low + chunk["period_seconds"]
         if edge == "min":
             if best is not None and bounds[index] >= best:
                 return best
@@ -858,11 +1062,11 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
                 continue
             if since is not None and high < since:
                 continue
-            if since is not None and low < since:
+            if not known or (since is not None and low < since):
                 stamps = [
                     r["ts_epoch"] for r in _decode_chunk(conn, chunk, cold_columns(conn))
                     if r.get("retry_attempt") is None and r.get("ts_epoch") is not None
-                    and r["ts_epoch"] >= since
+                    and (since is None or r["ts_epoch"] >= since)
                     and (until is None or r["ts_epoch"] <= until)
                 ]
                 if stamps and (best is None or min(stamps) < best):
@@ -876,11 +1080,11 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
                 return best
             if until is not None and low > until:
                 continue
-            if until is not None and high > until:
+            if not known or (until is not None and high > until):
                 stamps = [
                     r["ts_epoch"] for r in _decode_chunk(conn, chunk, cold_columns(conn))
                     if r.get("retry_attempt") is None and r.get("ts_epoch") is not None
-                    and r["ts_epoch"] <= until
+                    and (until is None or r["ts_epoch"] <= until)
                     and (since is None or r["ts_epoch"] >= since)
                 ]
                 if stamps and (best is None or max(stamps) > best):
@@ -996,18 +1200,22 @@ def _fold_group(conn, group, period: int, codec: str, level: int,
     assert_count_fits(count, model_key, test_type, start)
     # A re-openable cursor, not a fetchall(): encode_verified reads the rows
     # once for the payload, releases them, then verifies against a fresh
-    # server-side cursor one row per decoded row.
+    # server-side cursor one row per decoded row. The encode/verify transient
+    # is the operation the container prices at one chart, so it takes the
+    # shared heavy owner; a concurrent chart or heavy page waits instead of
+    # stacking a second unpriced term on top of it.
     rows = coldstore.ChunkRowSource(conn, sql, bounds)
-    chunk = coldstore.encode_verified(
-        rows, model_key, test_type, columns=cold_columns(conn),
-        codec=codec, level=level, project=project,
-    )
-    chunk["period_start"] = start
-    chunk["period_seconds"] = period
-    action = coldstore.insert_or_merge_chunk(
-        conn, chunk, rows, columns=cold_columns(conn), codec=codec, level=level,
-        project=project,
-    )
+    with heavy_chunk_operation():
+        chunk = coldstore.encode_verified(
+            rows, model_key, test_type, columns=cold_columns(conn),
+            codec=codec, level=level, project=project,
+        )
+        chunk["period_start"] = start
+        chunk["period_seconds"] = period
+        action = coldstore.insert_or_merge_chunk(
+            conn, chunk, rows, columns=cold_columns(conn), codec=codec, level=level,
+            project=project,
+        )
     merged = action == "merged"
     if merged:
         # Raw rows and a chunk for the same period should be impossible once a

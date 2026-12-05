@@ -2,7 +2,7 @@
 // hide/show (preserves chart instances) rather than DOM rebuild. Section
 // visibility is derived from the data model, not DOM presence, so collapsed
 // providers (skeleton placeholders) are handled correctly.
-import { state, LS } from './state.js';
+import { state, LS, storageGet, storageSet } from './state.js';
 import { slug, esc, logError, logInfo, logTag, dotHTML, setHTML, setText, withPreservedFocus, restoreFocusIfInside } from './utils.js';
 import { refreshVisibleCharts } from './chart.js';
 import { TIER_TEXT, TIER_BG, scoreTiers, fmtScoreValue, displayScore, SCORE_UNIT, REGISTRY_COPY } from './format.js';
@@ -337,7 +337,7 @@ function _isProviderCollapsed(provider, cache) {
 
 function _save() {
   try {
-    localStorage.setItem(LS.FILTERS, JSON.stringify({
+    storageSet(LS.FILTERS, JSON.stringify({
       search: filter.search,
       status: filter.status,
       consistencyRange: filter.consistencyRange,
@@ -352,7 +352,7 @@ function _save() {
 
 function _load() {
   try {
-    const raw = localStorage.getItem(LS.FILTERS);
+    const raw = storageGet(LS.FILTERS);
     if (!raw) return;
     const s = JSON.parse(raw);
     filter.search    = s.search    || '';

@@ -34,6 +34,28 @@ export const carryFullAuditResult = (_prev, fresh) => fresh;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];
 export const noteServerEvent = () => true;
+export function storageGet(key) {
+  try {
+    const store = globalThis.localStorage;
+    return store ? store.getItem(key) : null;
+  } catch (e) { return null; }
+}
+export function storageSet(key, value) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.setItem(key, String(value));
+    return true;
+  } catch (e) { return false; }
+}
+export function storageRemove(key) {
+  try {
+    const store = globalThis.localStorage;
+    if (!store) return false;
+    store.removeItem(key);
+    return true;
+  } catch (e) { return false; }
+}
 """,
     "utils.mjs": """
 export const isOK = (r) => !!r && r.success !== false;
