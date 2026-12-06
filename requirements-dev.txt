@@ -12,7 +12,7 @@
 pytest==9.2.0
 pytest-timeout==2.4.0
 # Rendered S4/S5 contracts (Chromium is installed by the CI browser step).
-playwright==1.65.1
+playwright==1.65.3
 ruff==0.17.6
 # Brand composer + regeneration gate (build-time only; the app does not use them).
 fonttools==4.69.1
