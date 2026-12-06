@@ -1162,14 +1162,23 @@ def _check_stored_cold_bounds(conn) -> None:
             f"SELECT COUNT(*) {suspicious_sql}").fetchone()[0]
         if not total:
             return
+        # Selection is metadata only; each suspicious payload is hydrated and
+        # released one chunk at a time. A SELECT * here kept every sampled
+        # payload resident for the whole audit, an avoidable boot-memory term
+        # proportional to eight maximum decode documents.
         suspicious = conn.execute(
-            f"SELECT * {suspicious_sql} "
+            f"SELECT {', '.join(coldstore.METADATA_COLUMNS)} {suspicious_sql} "
             "ORDER BY kind, model_key, test_type, period_start LIMIT ?",
             (_COLD_BOUND_AUDIT_CHUNKS,),
         ).fetchall()
         columns = cold_db.cold_columns(conn)
         advisory = outside = undecodable = 0
         for chunk in suspicious:
+            full = coldstore.get_chunk(
+                conn, chunk["kind"], chunk["model_key"],
+                chunk["test_type"], chunk["period_start"])
+            if full is None:
+                continue
             try:
                 coldstore.validate_chunk_geometry(chunk)
                 low = chunk["period_start"]
@@ -1177,10 +1186,12 @@ def _check_stored_cold_bounds(conn) -> None:
                 decoded_outside = any(
                     row.get("ts_epoch") is not None
                     and not (low <= row["ts_epoch"] < high)
-                    for row in coldstore.decode_chunk_iter(chunk, columns))
+                    for row in coldstore.decode_chunk_iter(full, columns))
             except coldstore.ColdStoreError:
                 undecodable += 1
                 continue
+            finally:
+                del full
             if decoded_outside:
                 outside += 1
             else:
@@ -1491,6 +1502,8 @@ def _begin_generation(path: Path):
     """
     global _db_path, _wal_identity, _last_recovery_attempt, _pool_generation
     global _closed, _write_executor, _generation
+    # Repairs belong to the retired file's rows; cancel before the swap.
+    cancel_adoption_repairs()
     _shutdown_write_executor()
     with _write_lock:
         _generation += 1
@@ -1561,6 +1574,27 @@ def _open_database_projection(served: set[str]) -> dict:
     }
 
 
+def _pending_retry_memo(latest: dict | None) -> dict | None:
+    """The interrupted-retry resume memo for one latest result row.
+
+    One owner for the startup loader and the re-entrant rebuild: a retry that
+    stopped between attempts is resumed immediately only when the last row is
+    an unfinished retry inside the test type's schedule.
+    """
+    if not latest:
+        return None
+    attempt = latest.get("retry_attempt")
+    total = latest.get("retry_total")
+    if not attempt or not total or attempt >= total:
+        return None
+    ts = latest.get("ts_epoch") or 0
+    test_type = latest.get("test_type", TEST_BENCHMARK)
+    interval, _ = st.test_type_schedule(test_type)
+    if (time.time() - ts) > interval:
+        return None
+    return {"attempt": attempt, "total": total, "test_type": test_type}
+
+
 def _rebuilt_cache_entry(model_key: str, projection: dict) -> dict:
     """Build one cache entry from the replacement database's projection.
 
@@ -1581,7 +1615,7 @@ def _rebuilt_cache_entry(model_key: str, projection: dict) -> dict:
     history = projection["recent"].get(model_key, [])
     clean_health = bool(
         health and health.get("available") and health.get("success"))
-    return make_cache_entry(
+    entry = make_cache_entry(
         status=(state.get("status", "unknown") if has_result else "unknown"),
         degraded_source=state.get("degraded_source"),
         degraded_since=_known_ts(state.get("degraded_since")),
@@ -1611,6 +1645,10 @@ def _rebuilt_cache_entry(model_key: str, projection: dict) -> dict:
         _write_seq=(_bounded_int(state["write_seq"], "write_seq")
                     if "write_seq" in state else 0),
     )
+    memo = _pending_retry_memo(projection["last_results"].get(model_key))
+    if memo is not None:
+        entry["_pending_retry"] = memo
+    return entry
 
 
 def _reset_cache_projection_after_open() -> None:
@@ -1753,6 +1791,10 @@ def _close_locked():
     the pending writes.
     """
     global _write_conn, _wal_identity, _pool_generation, _closed, _generation
+    # Scheduled repairs read the database being closed; cancel them before the
+    # writer/read pool teardown. Their generation guard would refuse the apply
+    # anyway, but cancellation keeps the task from waiting on a dead pool.
+    cancel_adoption_repairs()
     # The column snapshot and the refusals describe the database generation
     # being closed: a later init on another file must not inherit either.
     cold_db.reset_columns()
@@ -2284,27 +2326,6 @@ def _snapshot_cache_entry(entry: dict) -> dict:
     return dict(entry)
 
 
-def _snapshot_entry_state(entry: dict) -> dict:
-    """Capture a restorable entry view across the adoption ``await``.
-
-    ``dict(entry)`` would share the ``recent_history`` list, which adoption
-    and staging replace; a generation-refused write must put back the entry
-    exactly as the new database's cache had it, not A's adopted projection.
-    """
-    snapshot = dict(entry)
-    snapshot["recent_history"] = list(entry.get("recent_history") or [])
-    staged = entry.get(_STAGED_HISTORY_KEY)
-    if isinstance(staged, set):
-        snapshot[_STAGED_HISTORY_KEY] = set(staged)
-    return snapshot
-
-
-def _restore_entry_state(entry: dict, snapshot: dict) -> None:
-    """Restore an entry in place from ``_snapshot_entry_state``."""
-    entry.clear()
-    entry.update(snapshot)
-
-
 def _staged_cache_entry(entry: dict) -> dict:
     """Capture the write-owned values after staging and before the await."""
     return {key: entry.get(key) for key in _WRITE_OWNED_KEYS}
@@ -2713,19 +2734,23 @@ def insert_result(model_key: str, record: dict) -> int:
 def _write_seq_cas(column: str = "write_seq") -> str:
     """The one type-robust expression for a stored writer sequence.
 
-    Only a stored INTEGER the writer can advance and persist is a sequence
-    this writer may order against: ``0 .. MAX-2``. A foreign/edited TEXT/REAL,
-    a negative cell, and the last two storable values (``MAX-1``/``MAX``, where
-    the next ``+1`` cannot be persisted) read as 0: casting a numeric TEXT
+    Only a stored INTEGER the writer can advance and persist without relying
+    on a rebase is a sequence this writer may order against: ``0 .. MAX-3``.
+    A foreign/edited TEXT/REAL, a negative cell, and the last two storable
+    values (``MAX-1``/``MAX``, where the next ``+1`` cannot be persisted) read
+    as 0. ``MAX-2`` also reads as 0: it is the last value from which a normal
+    ``+1`` can be persisted, but a batch that dropped the ``MAX-1`` row and
+    rebased its survivor to 1 must still be able to replace it, or a flush that
+    returned True silently loses the row's state. Casting a numeric TEXT
     spelling would honour a magnitude the next write can never pass, and a
     near-ceiling row could not repair itself. ``_next_write_seq`` rebases the
     cache to 1 before producing ``MAX-1``; this normalization is the write-lock
     half of that one repair, so the rebased snapshot is accepted and the durable
-    row is rewritten (S2-33-03).
+    row is rewritten (S2-33-03, S2-34-03).
     """
     return (
         f"CASE WHEN typeof({column}) = 'integer' AND {column} >= 0 "
-        f"AND {column} <= {_SQLITE_INT_MAX - 2} THEN {column} ELSE 0 END"
+        f"AND {column} <= {_SQLITE_INT_MAX - 3} THEN {column} ELSE 0 END"
     )
 
 
@@ -2892,6 +2917,11 @@ def prune_trailing_failures_and_set_archived(model_keys, source: str) -> dict[st
     # behaviours.
     prune_failures = st.c.auto_archive_prune_failures
     with _write_lock:
+        # Capture after the writer lock: init() cannot swap the connection
+        # under it, so a pre-lock re-init retires A before the capture and the
+        # prune's legitimate sync is not skipped as a stale generation
+        # (A-FC-S2-1). The between-commit-and-sync guard below remains.
+        generation = _generation
         with _write_transaction():
             # Start the transaction before the first savepoint: a SAVEPOINT
             # opened outside one becomes the transaction, and releasing it
@@ -2925,7 +2955,7 @@ def prune_trailing_failures_and_set_archived(model_keys, source: str) -> dict[st
         if cutoffs:
             with _cache_history_lock:
                 _bump_purge_generation_locked()
-    _sync_after_prune(deleted, cutoffs, recompute)
+    _sync_after_prune(deleted, cutoffs, recompute, generation=generation)
     if skipped:
         st.log.warning(
             "%s-archive: skipped %d model(s) whose cold data could not prove "
@@ -3029,7 +3059,7 @@ def _prune_trailing_failures_locked(model_keys, conn) -> tuple:
     return deleted, cutoffs, recompute, skipped
 
 
-def _sync_after_prune(deleted, cutoffs, recompute):
+def _sync_after_prune(deleted, cutoffs, recompute, *, generation=None):
     """Sync in-memory cache after a committed archive prune.
 
     Safe without a barrier because archived models have no concurrent writers.
@@ -3053,6 +3083,13 @@ def _sync_after_prune(deleted, cutoffs, recompute):
     """
     if not cutoffs:
         return
+    if generation is not None and _generation != generation:
+        log.warning(
+            "Archive prune committed to database generation %s, but the live "
+            "generation is %s; the replacement cache owns its projection",
+            generation, _generation,
+        )
+        return
     stamps: dict[str, int | None] = {}
     persist_analysis: dict[str, bool] = {}
     with _cache_history_lock:
@@ -3071,6 +3108,7 @@ def _sync_after_prune(deleted, cutoffs, recompute):
                 mk, last_ts, recompute.get(mk), keep_newer=False,
                 expected_seq=stamps.get(mk),
                 persist_analysis=persist_analysis.get(mk, False),
+                generation=generation,
             )
         except Exception as e:
             log_error(f"Cache sync after pruning archived model {mk} failed", e)
@@ -3721,7 +3759,8 @@ def _apply_purge_recompute(model_key: str, ce: dict, recompute_info,
 
 def _finish_cached_after_purge(model_key: str, cutoff_ts: float, recompute_info,
                                *, keep_newer: bool, expected_seq: int | None = None,
-                               persist_analysis: bool = False):
+                               persist_analysis: bool = False,
+                               generation: int | None = None):
     """Rebuild the last-run/analysis projection after a purged history filter.
 
     Runs outside ``_cache_history_lock``: ``_refresh_last_run_projection`` and
@@ -3750,6 +3789,12 @@ def _finish_cached_after_purge(model_key: str, cutoff_ts: float, recompute_info,
     recomputing an empty map over nothing. A staged entry is never persisted
     here; its flush owns the commit-point projection.
     """
+    if generation is not None and _generation != generation:
+        log.warning(
+            "Purge sync for %s skipped: database generation moved (%s -> %s)",
+            model_key, generation, _generation,
+        )
+        return
     ce = model_cache.get(model_key)
     if ce is None:
         return
@@ -5377,6 +5422,13 @@ def delete_old_results(cutoff_epoch: float | None,
     if _write_conn is None:
         return 0
     with _write_lock:
+        # Capture the generation only after the writer lock is held: init()
+        # cannot swap the connection under this lock, so a re-init that lands
+        # while this call waits retires the old connection before the capture.
+        # A capture before the lock would describe A while the purge runs on B,
+        # and the post-commit guard would then skip B's legitimate sync
+        # (A-FC-S2-1). The between-commit-and-sync guard below remains.
+        generation = _generation
         with _write_transaction():
             (deleted, archived_cutoff_epoch, before, starts, incomplete,
              recompute) = _purge_old_results_locked(
@@ -5392,7 +5444,7 @@ def delete_old_results(cutoff_epoch: float | None,
             _bump_purge_generation_locked()
     changed, synced = _sync_after_retention(
         starts, before, cutoff_epoch, archived_cutoff_epoch, cache_stamp,
-        incomplete, recompute,
+        incomplete, recompute, generation=generation,
     )
     if deleted or changed or synced:
         invalidate_metrics_cache()
@@ -5628,7 +5680,8 @@ def _retention_start(ce: dict, durable_start, cutoff_ts):
 
 
 def _sync_after_retention(starts, before, cutoff_epoch, archived_cutoff_epoch,
-                          stamp, incomplete=frozenset(), recompute=None):
+                          stamp, incomplete=frozenset(), recompute=None, *,
+                          generation=None):
     """Reconcile the cache after a committed retention purge.
 
     Two independent domains decide a repair. The purge's own evidence - a model
@@ -5661,6 +5714,13 @@ def _sync_after_retention(starts, before, cutoff_epoch, archived_cutoff_epoch,
     change count), and the durable start is re-read after the commit because a
     result write can land in between.
     """
+    if generation is not None and _generation != generation:
+        log.warning(
+            "Retention committed to database generation %s, but the live "
+            "generation is %s; the replacement cache owns its projection",
+            generation, _generation,
+        )
+        return 0, 0
     changed = {mk: start for mk, (start, _a) in starts.items() if before.get(mk) != start}
     durable_starts = {mk: start for mk, (start, _a) in starts.items()}
     with _write_lock:
@@ -5679,7 +5739,7 @@ def _sync_after_retention(starts, before, cutoff_epoch, archived_cutoff_epoch,
         try:
             _finish_cached_after_purge(
                 mk, cut, info, keep_newer=True, expected_seq=stamp_seq,
-                persist_analysis=persist_analysis)
+                persist_analysis=persist_analysis, generation=generation)
         except Exception as e:
             log_error(f"Cache sync after retention purge for {mk} failed", e)
             ce = model_cache.get(mk)
@@ -5839,10 +5899,16 @@ def delete_removed_entries(registered_model_keys: set[str], registered_provider_
         # into an entry the reload is about to drop.
         with _cache_history_lock:
             _bump_purge_generation_locked()
+    if stale:
+        # A removed model is no longer served; stop its scheduled exact repair
+        # promptly (the task's identity/generation guard is the correctness
+        # boundary, this is cleanup).
+        cancel_adoption_repairs(stale)
     return {"models": model_count, "results": result_count, "providers": provider_count, "model_info": info_count}
 
 
-def _replay_model_state(conn, model_key: str, tolerant: bool = False) -> tuple[str, str | None, float | None, int, int]:
+def _replay_model_state(conn, model_key: str, tolerant: bool = False,
+                        row_budget: int | None = None) -> tuple[str, str | None, float | None, int, int]:
     """Derive one model's status, source, outage start, and counters from rows.
 
     The exact runtime rules in ``(ts_epoch, id)`` order: retry attempts set
@@ -5853,12 +5919,19 @@ def _replay_model_state(conn, model_key: str, tolerant: bool = False) -> tuple[s
     ``tolerant`` replays only the rows a damaged chunk can still prove (the
     reconcile repair for a state-less model); the default keeps an unreadable
     chunk fatal so an exact replay never silently drops rows.
+
+    ``row_budget`` is the optional whole-window ceiling for a caller that must
+    not pay for an unbounded lifetime replay on a request path. The bridge
+    raises ``ColdWindowTooLarge`` before the first decode; the adoption owner
+    then installs its bounded projection and schedules the exact background
+    repair instead.
     """
     status, degraded_source = "unknown", None
     degraded_since = None
     total = success = 0
     with cold_db._cold_rows(
         conn, model_key=model_key, finals_only=False, tolerant=tolerant,
+        row_budget=row_budget,
     ) as source:
         cursor = conn.execute(
             f"SELECT test_type, available, degraded, retry_attempt, ts_epoch "
@@ -5886,7 +5959,79 @@ def _replay_model_state(conn, model_key: str, tolerant: bool = False) -> tuple[s
     return status, degraded_source, degraded_since, total, success
 
 
-def _reconcile_read(conn, full: bool):
+def _bounded_no_state_replay(conn, model_key: str, newest, history=None):
+    """Bounded state-less projection when the lifetime replay is too large.
+
+    The adoption path may not scan a model's entire cold history on the
+    config-reload request (a legal 100k-row store costs seconds; a million rows
+    much more). Status/source/outage are replayed from the recent in-memory
+    window - the same runtime rules, bounded by ``MAX_WINDOW_ROWS`` - falling
+    back to the newest readable row when the window is empty. ``history`` lets
+    the adoption owner reuse the window it already loaded on the same pinned
+    snapshot instead of decoding it a second time. ``total_tests`` is
+    provisional: exact raw finals plus each cold chunk's ``row_count`` (which
+    also counts any retry rows the chunk holds).
+
+    A cold chunk does not advertise its success count, so ``total_success``
+    counts raw successes only here. That is a transient undercount, never a
+    silent final answer: the caller schedules ``_exact_adoption_repair`` on the
+    shared worker, which streams the whole history and installs the exact
+    counters and uptime. The write path still owns the durable counters.
+    """
+    rows = (load_recent_history_for_model(model_key, conn=conn)
+            if history is None else history)
+    status, degraded_source = "unknown", None
+    degraded_since = None
+    for row in rows:
+        old_status = status
+        status, degraded_source = _derive_status_from_result(
+            degraded_source,
+            row.get("test_type"),
+            bool(row.get("available")),
+            bool(row.get("degraded")),
+            row.get("retry_attempt"),
+        )
+        degraded_since = _replay_degraded_since(
+            degraded_since, old_status, status, _known_ts(row.get("ts_epoch")),
+        )
+    if not rows and newest is not None:
+        status, degraded_source = _derive_status_from_result(
+            None,
+            newest.get("test_type"),
+            bool(newest.get("available")),
+            bool(newest.get("degraded")),
+            newest.get("retry_attempt"),
+        )
+        degraded_since = (
+            _known_ts(newest.get("ts_epoch"))
+            if status in ("error", "degraded") else None)
+    raw = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN retry_attempt IS NULL THEN 1 "
+        "ELSE 0 END), 0) AS total, "
+        "COALESCE(SUM(CASE WHEN retry_attempt IS NULL AND available THEN 1 "
+        "ELSE 0 END), 0) AS success "
+        f"FROM test_results WHERE model_key = ? AND {_TS_EPOCH_GUARD}",
+        (model_key,),
+    ).fetchone()
+    cold_rows = conn.execute(
+        "SELECT COALESCE(SUM(row_count), 0) FROM cold_chunks "
+        "WHERE kind = ? AND model_key = ?",
+        (cold_db.COLD_KIND, model_key),
+    ).fetchone()[0]
+    total = int(raw["total"] or 0) + int(cold_rows or 0)
+    success = int(raw["success"] or 0)
+    if int(cold_rows or 0):
+        log.warning(
+            "Bounded state-less adoption for %s: %d cold row(s) counted for "
+            "the provisional total_tests (chunk metadata includes any retry "
+            "rows); cold successes are not advertised and stay unprojected "
+            "until the exact background repair completes",
+            single_line(model_key, MAX_MODEL_KEY_LEN), int(cold_rows),
+        )
+    return status, degraded_source, degraded_since, total, success
+
+
+def _reconcile_read(conn, full):
     """Read phase: decide trust, replay only models whose watermark moved.
 
     Returns ``(persisted, result_models, replay, starts, uptimes)``. Candidates
@@ -5990,7 +6135,9 @@ def _reconcile_retained_read(conn, model_key, state):
     return None, state["first_ts_epoch"], state["uptime_pct"]
 
 
-def _reconcile_model_read(conn, model_key, state, full):
+def _reconcile_model_read(conn, model_key, state, full,
+                          replay_row_budget=None, overflow=None,
+                          bounded_history=None):
     """Newest union fact, replay decision, start, and uptime for one model.
 
     Returns ``None`` when neither tier retains a readable row for this model
@@ -6001,14 +6148,22 @@ def _reconcile_model_read(conn, model_key, state, full):
     orphan a model or refuse the boot. A replay that hits a damaged chunk in
     its union is trusted for the same reason, while the state-less repair
     derives its row from the rows that are still readable.
+
+    ``replay_row_budget`` bounds a state-less replay on a request path. When
+    the lifetime history exceeds it, the bounded recent-window projection is
+    installed instead and ``overflow`` (a caller-owned list) receives the
+    reason, so the caller can schedule the exact background repair. Boot
+    passes neither and keeps the exact unbounded operator path.
     """
     latest = conn.execute(
-        "SELECT id, ts_epoch FROM test_results WHERE model_key = ? "
+        "SELECT * FROM test_results WHERE model_key = ? "
         f"AND {_TS_EPOCH_GUARD} "
         "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
         (model_key,),
     ).fetchone()
-    best = (latest["ts_epoch"], latest["id"]) if latest is not None else None
+    latest_row = _row_to_dict(latest) if latest is not None else None
+    best = ((latest["ts_epoch"], latest["id"]) if latest is not None else None)
+    newest_row = latest_row
     cold = cold_db._cold_last_row(conn, model_key)
     if cold is not None:
         cold_ts = _known_ts(cold.get("ts_epoch"))
@@ -6016,6 +6171,7 @@ def _reconcile_model_read(conn, model_key, state, full):
             candidate = (cold_ts, cold.get("id") or 0)
             if best is None or candidate > best:
                 best = candidate
+                newest_row = cold
     if best is None and not cold_db.model_has_chunks(conn, model_key):
         return None
     first, complete = cold_db._data_start_epoch_state(conn, model_key)
@@ -6049,7 +6205,22 @@ def _reconcile_model_read(conn, model_key, state, full):
     replay_row = None
     if stale:
         try:
-            replay_row = (*_replay_model_state(conn, model_key), best[1])
+            replay_row = (*_replay_model_state(
+                conn, model_key, row_budget=replay_row_budget), best[1])
+        except cold_db.ColdWindowTooLarge:
+            if state is not None or replay_row_budget is None:
+                raise
+            # The adoption owner asked for a bounded replay and the lifetime
+            # history is larger than the budget. Install the documented
+            # bounded projection instead of scanning it all on the reload
+            # request; the exact background repair recomputes the counters.
+            if overflow is not None:
+                overflow.append("lifetime")
+            replay_row = (
+                *_bounded_no_state_replay(
+                    conn, model_key, newest_row, history=bounded_history),
+                best[1],
+            )
         except coldstore.ColdStoreError:
             # The replay union hit a quarantined chunk. A persisted row keeps
             # its status, source, and outage start (the write path owns them)
@@ -6057,16 +6228,33 @@ def _reconcile_model_read(conn, model_key, state, full):
             # the rows that are readable rather than refused, because the
             # created-row branch has no other shape to consume.
             if state is None:
-                replay_row = (
-                    *_replay_model_state(conn, model_key, tolerant=True),
-                    best[1],
-                )
+                if replay_row_budget is not None:
+                    # The tolerant replay would walk the whole lifetime too;
+                    # keep the request bounded and let the exact repair stream
+                    # the readable rows in the background.
+                    if overflow is not None:
+                        overflow.append("unreadable")
+                    replay_row = (
+                        *_bounded_no_state_replay(
+                            conn, model_key, newest_row,
+                            history=bounded_history),
+                        best[1],
+                    )
+                else:
+                    replay_row = (
+                        *_replay_model_state(conn, model_key, tolerant=True),
+                        best[1],
+                    )
     uptime, refused = _uptime_pct_state(model_key, conn=conn)
     if refused and state is not None:
         # The bridge refused the window (a legal near-cap chunk), so the SQL
         # value is a raw-only undercount. Keep the persisted value the write
         # path owns instead of clearing it; "no rows" still returns None.
         uptime = state["uptime_pct"]
+    elif refused and state is None and overflow is not None:
+        # The state-less adoption serves this raw-only value only until the
+        # exact background repair installs the full-window aggregate.
+        overflow.append("uptime")
     return replay_row, first, uptime
 
 
@@ -6623,67 +6811,167 @@ def get_persisted_state(model_key: str) -> dict | None:
         return _persisted_state_row(conn, model_key)
 
 
+def _adoption_pair_slots(conn, model_key: str, test_type: str) -> tuple:
+    """One test type's any-slot and success-slot boot winners.
+
+    The two slots describe the same candidate chunk; ``_cold_last_pair``
+    decodes it once and keeps only the two winning rows, so adoption no longer
+    decodes a legal 20k chunk twice and never inserts a decoded list into the
+    shared cache.
+    """
+    def raw(condition: str, params: tuple):
+        where = f"AND {condition}" if condition else ""
+        row = conn.execute(
+            f"SELECT * FROM test_results WHERE model_key = ? {where} "
+            f"AND {_TS_EPOCH_GUARD} "
+            "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+            (model_key, *params),
+        ).fetchone()
+        best = _row_to_dict(row) if row is not None else None
+        best_ts = _known_ts(best.get("ts_epoch")) if best else None
+        return (best if best_ts is not None else None), best_ts
+
+    any_row, any_ts = raw("test_type = ?", (test_type,))
+    success_row, success_ts = raw(_SUCCESS_FINAL_FILTER, (test_type,))
+    cold_any, cold_success = cold_db._cold_last_pair(
+        conn, model_key, test_type,
+        floor_any=any_ts, floor_success=success_ts,
+    )
+
+    def pick(cold, best):
+        if cold is None:
+            return best
+        cold_ts = _known_ts(cold.get("ts_epoch"))
+        if cold_ts is None:
+            return best
+        candidate = (cold_ts, cold.get("id") or 0)
+        current = ((_known_ts(best.get("ts_epoch")), best.get("id") or 0)
+                   if best is not None else None)
+        if current is None or candidate > current:
+            return _row_to_dict(cold)
+        return best
+
+    return pick(cold_any, any_row), pick(cold_success, success_row)
+
+
+def _newest_result(*rows):
+    """The newest of the per-type any-slot winners (the boot ``last_results``).
+
+    Boot takes the newest row across every test type; each type's any slot is
+    already the newest raw-or-cold row for that type, so the maximum of those
+    slots is the same row without a second fleet/cold scan.
+    """
+    best = None
+    for row in rows:
+        if row is None:
+            continue
+        ts = _known_ts(row.get("ts_epoch"))
+        if ts is None:
+            continue
+        candidate = (ts, row.get("id") or 0)
+        if best is None or candidate > best[0]:
+            best = (candidate, row)
+    return best[1] if best else None
+
+
 def _adoption_last_slots(conn, model_key: str) -> dict:
-    """The four boot winner projections for one key on a caller's snapshot."""
+    """The boot winner projections for one key on a caller's snapshot.
+
+    Every candidate is keyed: each test type's cold pair shares one streamed
+    decode, the audit/probe getters pass ``model_keys`` so a hot add never runs
+    the unfiltered fleet scan, and ``last`` (the raw/cold newest row the boot
+    ``_pending_retry`` memo is derived from) is the max of the two any slots.
+    """
+    from backend import db_probe
+
+    benchmark, success_benchmark = _adoption_pair_slots(
+        conn, model_key, 'benchmark')
+    health, success_health = _adoption_pair_slots(conn, model_key, 'health')
     return {
-        "benchmark": _load_all_last(
-            "test_type = ?", ('benchmark',), cold_test_type='benchmark',
+        "benchmark": benchmark,
+        "success_benchmark": success_benchmark,
+        "health": health,
+        "success_health": success_health,
+        "last": _newest_result(benchmark, health),
+        "audit": db_probe.get_latest_audit_results(
             model_keys={model_key}, conn=conn).get(model_key),
-        "health": _load_all_last(
-            "test_type = ?", ('health',), cold_test_type='health',
+        "probe": db_probe.get_latest_probe_results(
             model_keys={model_key}, conn=conn).get(model_key),
-        "success_benchmark": _load_all_last(
-            _SUCCESS_FINAL_FILTER, ('benchmark',), cold_test_type='benchmark',
-            cold_success=True, model_keys={model_key}, conn=conn).get(model_key),
-        "success_health": _load_all_last(
-            _SUCCESS_FINAL_FILTER, ('health',), cold_test_type='health',
-            cold_success=True, model_keys={model_key}, conn=conn).get(model_key),
     }
 
 
 def _read_adoption_snapshot(model_key: str):
     """Durable state row, recent-history window, and last-result slots.
 
-    One read on the loop's default executor: the state row owns counters,
-    status, outage start, and the write sequence; the history window is what
-    makes the first post-adoption ``calc_uptime_pct()`` fast path agree with
-    the SQL window; and the four last-result projections are what a boot would
-    show as the last test/health/success slots. ``persisted`` is ``None`` when
-    the model has no state row, but the history window, slots, and the boot
-    reconcile's one-model replay are still returned so a hot-added model with
-    retained rows shows them before its first write.
+    One read on the shared single-model worker under the heavy-chunk owner: the
+    state row owns counters, status, outage start, and the write sequence; the
+    history window is what makes the first post-adoption ``calc_uptime_pct()``
+    fast path agree with the SQL window; and the last-result projections are
+    what a boot would show for the last test/health/success/audit/probe slots
+    (plus the raw newest row the pending-retry memo derives from). ``persisted``
+    is ``None`` when the model has no state row, but the history window, slots,
+    and the boot reconcile's bounded one-model projection are still returned so
+    a hot-added model with retained rows shows them before its first write.
 
     All projections read one pinned snapshot. Two autocommit reads could pair
     a pre-delete state row with a post-delete history window when a purge
     commits between them; the adoption's deletion-epoch check would then have
     nothing to compare against.
+
+    The chunk winner projections stream (``_cold_last_pair``/``_cold_last_row``)
+    and retain only the winning rows: a point decode must not fill or flush the
+    shared decoded cache. The no-state lifetime replay is bounded by the uptime
+    row budget; a larger history installs the documented bounded projection and
+    sets ``repair_needed`` so the caller schedules the exact streaming repair
+    instead of leaving the undercount in place.
     """
     if _write_conn is None:
         return None, None
-    with _ReadConn() as conn, cold_db._pinned_read(conn):
+    with cold_db.heavy_chunk_operation(), _ReadConn() as conn, \
+            cold_db._pinned_read(conn):
         persisted = _persisted_state_row(conn, model_key)
+        slots = _adoption_last_slots(conn, model_key)
+        history = load_recent_history_for_model(model_key, conn=conn)
         snapshot = {
-            "history": load_recent_history_for_model(model_key, conn=conn),
-            "slots": _adoption_last_slots(conn, model_key),
+            "history": history,
+            "slots": slots,
             "no_state": None,
+            "repair_needed": False,
         }
         if persisted is None:
             # The boot reconcile's one-model decision: the all-time data start
             # and the replayed status/counters, not history[0]/newest-row
             # guesses. A destroyed model keeps its history window if the
-            # replay cannot read anything.
-            replay = _reconcile_model_read(conn, model_key, None, False)
+            # replay cannot read anything. The lifetime replay is bounded here
+            # because this runs on the config-reload request.
+            overflow: list[str] = []
+            replay = _reconcile_model_read(
+                conn, model_key, None, False,
+                replay_row_budget=_cold_uptime_row_budget(c.uptime_window),
+                overflow=overflow,
+                bounded_history=history,
+            )
             if replay is not None:
-                snapshot["no_state"] = (replay[0], replay[1])
+                snapshot["no_state"] = (replay[0], replay[1], replay[2])
+            snapshot["repair_needed"] = bool(overflow)
+            if overflow:
+                log.warning(
+                    "State-less adoption for %s served a bounded projection "
+                    "(%s); the exact counter/uptime repair is scheduled",
+                    single_line(model_key, MAX_MODEL_KEY_LEN),
+                    ",".join(sorted(set(overflow))),
+                )
         return persisted, snapshot
 
 
 def _install_adoption_slots(entry: dict, slots: dict) -> None:
-    """Install the boot's last benchmark/health/success projections."""
+    """Install the boot's last benchmark/health/success/audit/probe slots."""
     benchmark = slots.get("benchmark")
     health = slots.get("health")
     success_benchmark = slots.get("success_benchmark")
     success_health = slots.get("success_health")
+    audit = slots.get("audit")
+    probe = slots.get("probe")
     entry["last_test"] = benchmark
     entry["last_benchmark_epoch"] = (
         _known_ts(benchmark.get("ts_epoch")) if benchmark else None)
@@ -6704,15 +6992,43 @@ def _install_adoption_slots(entry: dict, slots: dict) -> None:
     entry["last_health_success_epoch"] = (
         _known_ts(success_health.get("ts_epoch"))
         if success_health else None)
+    # The boot projection's audit/probe slots are part of the same durable
+    # winner set; a re-created entry must not serve no last audit/probe (and
+    # make the scheduler treat both as immediately due) until the first run.
+    entry["last_audit_epoch"] = (
+        _known_ts(audit.get("ts_epoch")) if audit else None)
+    entry["last_audit_result"] = audit
+    probe_ts = _known_ts(probe.get("ts_epoch")) if probe else None
+    if probe_ts is not None:
+        from backend.scheduler import probe_epoch_for_attempt
+        entry["last_probe_epoch"] = probe_epoch_for_attempt(
+            probe_ts, probe.get("success") is not False)
+    else:
+        entry["last_probe_epoch"] = None
+    entry["last_probe_result"] = probe
+    # The interrupted-retry resume memo is derived by the one startup/rebuild
+    # owner; a hot add must adopt it from the same raw newest row.
+    memo = _pending_retry_memo(slots.get("last"))
+    if memo is not None:
+        entry["_pending_retry"] = memo
+    else:
+        entry.pop("_pending_retry", None)
 
 
 def _install_no_state_projection(entry: dict, replay) -> None:
-    """Install the boot replay's state-less status/counters/start."""
+    """Install the boot replay's state-less status/counters/start/uptime."""
     entry["_write_seq"] = 0
     if replay is None:
         return
-    replay_row, start = replay
+    if len(replay) == 3:
+        replay_row, start, uptime = replay
+    else:  # a caller with the old two-part projection
+        replay_row, start = replay
+        uptime = None
     entry["first_ts_epoch"] = _known_ts(start)
+    # Preserve the reconcile's uptime aggregate instead of discarding work
+    # already paid for; the first write recomputes it from the same window.
+    entry["uptime_pct"] = uptime
     if replay_row is None:
         return
     (entry["status"], entry["degraded_source"], entry["degraded_since"],
@@ -6742,6 +7058,7 @@ def _apply_adoption_snapshot(entry: dict, persisted: dict | None,
         # repair) still gets the window the same model would show after a
         # restart; the first write recomputes uptime from it.
         entry["recent_history"] = history
+        entry["_scores_version"] = len(history)
         _publish_state_projection(entry)
         return
     entry["_write_seq"] = persisted.get("write_seq") or 0
@@ -6774,6 +7091,7 @@ def _apply_adoption_snapshot(entry: dict, persisted: dict | None,
     # first write stamps ``_write_seq`` before its durable await), so the
     # durable window is the complete truth for this entry.
     entry["recent_history"] = history or []
+    entry["_scores_version"] = len(entry["recent_history"])
     # Publish the adopted projection: a commit point that snapshots this model
     # on the write executor must not pair the new sequence with a half-applied
     # status/counter set.
@@ -6811,17 +7129,24 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
     Returns False when the read cannot be established after one retry; the
     caller then fails the write before staging. An absent state row adopts
     sequence 0, the retained history window, and the boot reconcile's replayed
-    status/counters/start (empty when no rows remain).
+    status/counters/start (empty when no rows remain). When that replay was
+    bounded, the exact counter/uptime repair is scheduled on the shared worker
+    instead of leaving the bounded undercount in place.
     """
     if "_write_seq" in entry:
         return True
     for attempt in range(2):
         epoch = history_purge_generation()
         try:
-            # A read stays on the loop's default executor: the write executor
-            # must not serialize chart/history reads behind a commit.
-            persisted, snapshot = await asyncio.to_thread(
-                _read_adoption_snapshot, model_key
+            # The read runs on the one shared single-model worker (the same
+            # pool as charts/pages) under the heavy-chunk owner, not on the
+            # loop's default executor: the default thread's allocator arena
+            # would persist beside the chart and stack an unpriced term.
+            from backend import routes
+            loop = asyncio.get_running_loop()
+            persisted, snapshot = await loop.run_in_executor(
+                routes._model_read_executor(),
+                _read_adoption_snapshot, model_key,
             )
         except Exception as e:
             if attempt == 0:
@@ -6843,6 +7168,7 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
         # are newer than this snapshot; leave them and let its write proceed.
         if "_write_seq" in entry:
             return True
+        repair = False
         with _cache_history_lock:
             if history_purge_generation() != epoch:
                 # A purge filtered the cache and advanced the deletion epoch
@@ -6850,7 +7176,13 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
                 # deleted rows; retry from a fresh read.
                 continue
             _apply_adoption_snapshot(entry, persisted, snapshot)
-            return True
+            if isinstance(snapshot, dict) and snapshot.get("repair_needed"):
+                repair = True
+                entry["_adoption_repair_pending"] = True
+                entry.pop("_adoption_repair_failed", None)
+        if repair:
+            _schedule_adoption_repair(model_key, entry)
+        return True
     log_error(
         f"_seed_entry_from_db: deletion epoch kept moving for {model_key}; "
         "adoption write refused",
@@ -6859,19 +7191,393 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
     return False
 
 
+# ── Bounded state-less adoption: exact background repair ───────────────────
+#
+# The config-reload request must not replay a model's whole cold history (see
+# ``_bounded_no_state_replay``). Its counters are then exact for raw rows and
+# provisional for folded rows. This owner streams the exact lifetime counters
+# and rolling uptime on the shared model-read worker, without retaining the
+# history: one chunk is decoded at a time and accumulated into scalars.
+#
+# One repair task per model (coalesced), cancelled on removal/re-init and
+# generation/purge guarded so a retired snapshot is never installed. A failed
+# or unreadable repair is logged and marked on the entry, never reported as an
+# empty success.
+_ADOPTION_REPAIR_ATTEMPTS = 2
+_ADOPTION_REPAIR_RETRY_SECS = 1.0
+_adoption_repairs: dict[str, asyncio.Task] = {}
+_adoption_repair_entries: dict[str, dict] = {}
+
+
+def _chunks_are_chronological(conn, model_key: str) -> bool:
+    """Whether a sequential oldest-first chunk stream is globally ordered.
+
+    ``_stream_model_rollup`` merges one chunk at a time with the raw cursor.
+    That is exact when chunk periods are disjoint and every row is proven to
+    sit inside its period. An advisory (accepted out-of-period) bound breaks
+    the proof, so the caller takes the bridge fallback whose SQL owns the
+    order.
+    """
+    chunks = coldstore.overlapping_chunks(
+        conn, cold_db.COLD_KIND, model_key=model_key, finals_only=False,
+        oldest_first=True,
+    )
+    previous_end = None
+    for chunk in chunks:
+        for field in ("min_ts", "max_ts"):
+            if coldstore.chunk_bound_state(chunk, field) == coldstore.BOUND_UNKNOWN:
+                return False
+        start = chunk["period_start"]
+        end = start + chunk["period_seconds"]
+        if previous_end is not None and start < previous_end:
+            return False
+        previous_end = end if previous_end is None else max(previous_end, end)
+    return True
+
+
+def _stream_model_rollup(conn, model_key: str) -> dict:
+    """Exact counters, status, and rolling uptime without retaining rows.
+
+    Raw rows and cold chunks are merged in ``(ts_epoch, id)`` order, one chunk
+    decoded at a time; only scalar accumulators live across the scan. A chunk
+    that cannot be decoded is quarantined and marks the rollup incomplete, so
+    the caller keeps the bounded projection instead of installing a silent
+    undercount. A payload whose rows are not in ``(ts_epoch, id)`` order is
+    reported as ``ordered=False`` so the caller replays it through the bridge,
+    whose SQL owns the global order.
+    """
+    cutoff = time.time() - c.uptime_window
+    status, degraded_source, degraded_since = "unknown", None, None
+    total = success = 0
+    uptime_total = uptime_ok = 0
+    first_ts = None
+    complete = True
+
+    def apply(row) -> None:
+        nonlocal status, degraded_source, degraded_since, total, success
+        nonlocal uptime_total, uptime_ok, first_ts
+        ts = _known_ts(row.get("ts_epoch"))
+        if ts is None:
+            return
+        if first_ts is None or ts < first_ts:
+            first_ts = ts
+        old_status = status
+        status, degraded_source = _derive_status_from_result(
+            degraded_source,
+            row.get("test_type"),
+            bool(row.get("available")),
+            bool(row.get("degraded")),
+            row.get("retry_attempt"),
+        )
+        degraded_since = _replay_degraded_since(
+            degraded_since, old_status, status, ts)
+        if row.get("retry_attempt") is None:
+            total += 1
+            if row.get("available"):
+                success += 1
+            if ts > cutoff:
+                uptime_total += 1
+                if row.get("available"):
+                    uptime_ok += 1
+
+    columns = cold_db.cold_columns(conn)
+    chunks = coldstore.overlapping_chunks(
+        conn, cold_db.COLD_KIND, model_key=model_key, finals_only=False,
+        oldest_first=True,
+    )
+    raw_cursor = conn.execute(
+        "SELECT test_type, available, degraded, retry_attempt, ts_epoch, id "
+        f"FROM test_results WHERE model_key = ? AND {_TS_EPOCH_GUARD} "
+        "ORDER BY ts_epoch ASC, id ASC",
+        (model_key,),
+    )
+
+    def next_raw():
+        row = raw_cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    def raw_key(row):
+        return (_known_ts(row["ts_epoch"]) or 0.0, row["id"] or 0)
+
+    def cold_key(row):
+        return (_known_ts(row.get("ts_epoch")) or 0.0, row.get("id") or 0)
+
+    raw_row = next_raw()
+    ordered = True
+    last_cold = None
+    for chunk in chunks:
+        try:
+            for row in cold_db._iter_decoded_chunk(conn, chunk, columns):
+                chunk_key = cold_key(row)
+                # This streaming merge assumes the payload itself is ordered.
+                # A rewrite, import, or corrupted chunk that carries rows out
+                # of order is replayed by the bridge fallback instead, whose
+                # SQL owns the global order.
+                if last_cold is not None and chunk_key < last_cold:
+                    ordered = False
+                last_cold = chunk_key
+                while raw_row is not None and raw_key(raw_row) < chunk_key:
+                    apply(raw_row)
+                    raw_row = next_raw()
+                apply(row)
+        except Exception as exc:
+            cold_db._quarantine_chunk(chunk, exc)
+            complete = False
+            break
+    if complete:
+        while raw_row is not None:
+            apply(raw_row)
+            raw_row = next_raw()
+    uptime_pct = (
+        round(uptime_ok * 100.0 / uptime_total, 1)
+        if uptime_total else None)
+    return {
+        "status": status,
+        "degraded_source": degraded_source,
+        "degraded_since": degraded_since,
+        "total_tests": total,
+        "total_success": success,
+        "uptime_pct": uptime_pct,
+        "first_ts_epoch": first_ts,
+        "complete": complete,
+        "ordered": ordered,
+    }
+
+
+def _bridge_model_rollup(conn, model_key: str) -> dict:
+    """Bridge-based exact fallback for an advisory-bound history.
+
+    The bridge materialises the union in ``temp.cold_rows`` (one chunk decoded
+    at a time), but its SQL owns the global order, so an accepted
+    out-of-period merge cannot be replayed out of order.
+    """
+    status, degraded_source, degraded_since, total, success = \
+        _replay_model_state(conn, model_key)
+    cutoff = time.time() - c.uptime_window
+    with cold_db._cold_rows(
+            conn, model_key=model_key, since=cutoff,
+            finals_only=False) as sql_source:
+        row = conn.execute(
+            "SELECT SUM(available) AS ok, COUNT(*) AS n "
+            f"FROM {sql_source} WHERE model_key = ? AND ts_epoch > ? "
+            f"AND retry_attempt IS NULL AND {_TS_EPOCH_GUARD}",
+            (model_key, cutoff),
+        ).fetchone()
+    uptime_pct = (
+        round(row["ok"] * 100.0 / row["n"], 1)
+        if row and row["n"] else None)
+    return {
+        "status": status,
+        "degraded_source": degraded_source,
+        "degraded_since": degraded_since,
+        "total_tests": total,
+        "total_success": success,
+        "uptime_pct": uptime_pct,
+        "first_ts_epoch": None,
+        "complete": True,
+    }
+
+
+def _exact_adoption_repair(model_key: str) -> dict | None:
+    """Run one exact streaming repair on the shared model-read worker."""
+    if _write_conn is None:
+        return None
+    with cold_db.heavy_chunk_operation(), _ReadConn() as conn, \
+            cold_db._pinned_read(conn):
+        if _chunks_are_chronological(conn, model_key):
+            rollup = _stream_model_rollup(conn, model_key)
+            if rollup.get("ordered", True):
+                return rollup
+        return _bridge_model_rollup(conn, model_key)
+
+
+def _mark_adoption_repair_failed(model_key: str, entry: dict, exc,
+                                 *, reason: str = "error") -> None:
+    current = model_cache.get(model_key)
+    if current is None or current is entry:
+        entry["_adoption_repair_pending"] = False
+        entry["_adoption_repair_failed"] = {
+            "reason": reason,
+            "error": (type(exc).__name__ if isinstance(exc, BaseException)
+                      else str(exc)),
+            "at": time.time(),
+        }
+    log_error(
+        f"adoption repair for {model_key} failed ({reason}); the bounded "
+        "projection stays until a later retry",
+        exc if isinstance(exc, BaseException) else False,
+    )
+
+
+async def _adoption_repair_task(model_key: str, entry: dict, generation: int,
+                                seq_at_start) -> None:
+    """Coalesced exact repair: one task per model, generation purged.
+
+    ``seq_at_start`` is the sequence at scheduling time. A result write that
+    lands while the repair reads owns status and uptime; the repair may only
+    advance the lifetime counters then. When the entry still belongs to the
+    repair's sequence, the streamed rollup is the exact lifetime projection and
+    replaces the bounded provisional counters, which counted every folded row
+    including retries. The repaired projection is live-entry state: the next
+    result write persists it. A restart before that write serves the creation
+    row's bounded counters until a full repair (the documented repair residual).
+    """
+    loop = asyncio.get_running_loop()
+    from backend import routes
+
+    for attempt in range(_ADOPTION_REPAIR_ATTEMPTS):
+        purge_epoch = history_purge_generation()
+        try:
+            rollup = await loop.run_in_executor(
+                routes._model_read_executor(),
+                _exact_adoption_repair, model_key,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if _generation != generation:
+                return
+            if attempt + 1 < _ADOPTION_REPAIR_ATTEMPTS:
+                await asyncio.sleep(_ADOPTION_REPAIR_RETRY_SECS)
+                continue
+            _mark_adoption_repair_failed(model_key, entry, exc)
+            return
+        if _generation != generation:
+            return
+        retry = False
+        with _cache_history_lock:
+            if _generation != generation:
+                return
+            if history_purge_generation() != purge_epoch:
+                # The durable rows moved after the snapshot: retry once.
+                retry = True
+            elif model_cache.get(model_key) is not entry:
+                # Removed or replaced (a re-init/rebuild owns the new view).
+                return
+            elif rollup is None:
+                _mark_adoption_repair_failed(
+                    model_key, entry, "database closed", reason="closed")
+                return
+            elif not rollup.get("complete", True):
+                _mark_adoption_repair_failed(
+                    model_key, entry, "unreadable chunk", reason="incomplete")
+                return
+            else:
+                # A write that staged while the repair read owns status and
+                # uptime and may have advanced the counters. When this entry
+                # still belongs to the repair's sequence, the streamed rollup
+                # is the exact lifetime projection: replace the bounded
+                # provisional counters instead of taking a monotonic max. The
+                # provisional total counted every cold row_count, including
+                # folded retries, so it can be an overcount (A-FC-S1-1).
+                owned = entry.get("_write_seq") == seq_at_start
+                if owned:
+                    entry["total_tests"] = _bounded_int(
+                        int(rollup["total_tests"]), "total_tests")
+                    entry["total_success"] = _bounded_int(
+                        int(rollup["total_success"]), "total_success")
+                    if rollup["status"] != "unknown":
+                        entry["status"] = rollup["status"]
+                        entry["degraded_source"] = rollup["degraded_source"]
+                    entry["degraded_since"] = rollup["degraded_since"]
+                    entry["uptime_pct"] = rollup["uptime_pct"]
+                    start = _known_ts(rollup.get("first_ts_epoch"))
+                    if entry.get("first_ts_epoch") is None and start is not None:
+                        entry["first_ts_epoch"] = start
+                else:
+                    entry["total_tests"] = max(
+                        _bounded_int(entry.get("total_tests"), "total_tests"),
+                        int(rollup["total_tests"]),
+                    )
+                    entry["total_success"] = max(
+                        _bounded_int(entry.get("total_success"), "total_success"),
+                        int(rollup["total_success"]),
+                    )
+                entry["_adoption_repair_pending"] = False
+                entry.pop("_adoption_repair_failed", None)
+                _publish_state_projection(entry)
+                return
+        if not retry:
+            return
+    # The deletion epoch kept moving for every attempt: keep the bounded
+    # projection and make the unfinished repair visible.
+    _mark_adoption_repair_failed(
+        model_key, entry, "history purge moved during repair", reason="purge")
+
+
+def _forget_adoption_repair(model_key: str, task: asyncio.Task) -> None:
+    if _adoption_repairs.get(model_key) is task:
+        _adoption_repairs.pop(model_key, None)
+        _adoption_repair_entries.pop(model_key, None)
+
+
+def _schedule_adoption_repair(model_key: str, entry: dict) -> bool:
+    """Start (or coalesce onto) the exact repair for one adopted model."""
+    # Captured in the same synchronous step that installed the snapshot, so a
+    # later write is distinguishable from the projection the repair read.
+    seq_at_start = entry.get("_write_seq")
+    task = _adoption_repairs.get(model_key)
+    if task is not None and not task.done():
+        if _adoption_repair_entries.get(model_key) is entry:
+            return True
+        # A replacement entry (cache cleanup followed by a re-add) must not
+        # wait behind a task whose identity guard will refuse its result.
+        task.cancel()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        log_error(
+            f"adoption repair for {model_key} could not be scheduled: no "
+            "running event loop",
+            False,
+        )
+        return False
+    task = loop.create_task(
+        _adoption_repair_task(model_key, entry, _generation, seq_at_start),
+        name=f"adoption-repair:{model_key}",
+    )
+    _adoption_repairs[model_key] = task
+    _adoption_repair_entries[model_key] = entry
+    task.add_done_callback(
+        lambda finished: _forget_adoption_repair(model_key, finished))
+    return True
+
+
+def cancel_adoption_repairs(model_keys=None) -> None:
+    """Cancel scheduled exact repairs (one model, a set, or all).
+
+    Safe from any thread: cancellation is scheduled on the task's own loop.
+    The task's generation/identity guards also refuse to apply a stale result,
+    so this is prompt cleanup rather than the correctness boundary.
+    """
+    keys = list(_adoption_repairs) if model_keys is None else list(model_keys)
+    for model_key in keys:
+        task = _adoption_repairs.pop(model_key, None)
+        _adoption_repair_entries.pop(model_key, None)
+        if task is None or task.done():
+            continue
+        loop = task.get_loop()
+        if loop.is_closed():
+            continue
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(task.cancel)
+
+
 def _next_write_seq(model_key: str, entry: dict) -> int:
     """Advance the per-model writer sequence for one accepted record.
 
     The sequence is an ordering token, not a lifetime count: at ``MAX-1`` it
     cannot be advanced and persisted (the next value ``MAX`` has no ``+1`` the
     CAS can order), so it rebases to 1 in the same state write. The write-lock
-    half (``_write_seq_cas``) treats a stored ``MAX-1``/``MAX`` as 0, so the
-    rebased snapshot is accepted and the durable row is repaired in that
-    commit; an older staged snapshot has a larger sequence and could only win
-    if a batch older than the rebase committed later, which the batcher's
-    single serialized flush order excludes. Never clamp to 0: zero is not an
-    ordering position, and a flush that reports success must persist the value
-    the cache shows (S2-33-03).
+    half (``_write_seq_cas``) treats a stored ``MAX-2``/``MAX-1``/``MAX`` as 0:
+    ``MAX-2`` is the last value a dropped ``MAX-1`` row's rebase must be able
+    to replace, or the rebased survivor loses the CAS while the flush reports
+    success. The durable row is repaired in that commit; an older staged
+    snapshot has a larger sequence and could only win if a batch older than the
+    rebase committed later, which the batcher's single serialized flush order
+    excludes. Never clamp to 0: zero is not an ordering position, and a flush
+    that reports success must persist the value the cache shows
+    (S2-33-03, S2-34-03).
     """
     current = int(entry.get("_write_seq") or 0)
     if not 0 <= current < _SQLITE_INT_MAX - 1:
@@ -7028,24 +7734,26 @@ def _refresh_state_kwargs_from_entry(model_key: str, state_kwargs: dict,
     return True
 
 
-def _restore_after_generation_change(entry, pre_seed, generation,
-                                     operation: str, model_key: str) -> bool:
-    """Restore the pre-adoption entry when the database generation moved.
+def _restore_after_generation_change(generation, operation: str,
+                                     model_key: str) -> bool:
+    """Report a generation change without restoring a retired projection.
 
     A re-entrant ``init``/``close`` during the adoption read or the durable
-    await means this sequence belongs to the retired database. Its staged cache
-    values (and any A-seeded counters/history) describe a file this process no
-    longer serves, so the whole entry goes back to the view B had before the
-    call. Returns True when a restore happened.
+    await means this sequence belongs to the retired database. ``init`` has
+    already rebuilt the entry in place from the replacement's projection; the
+    pre-adoption snapshot describes A (or a re-created empty entry), so putting
+    it back would overwrite B's authoritative status/counters/history and can
+    wedge B's later writes with A's lower sequence (S2-34-04). Every refusal
+    path returns before applying its snapshot, so there is nothing to undo.
+    Returns True when the generation moved.
     """
     if _generation == generation:
         return False
-    _restore_entry_state(entry, pre_seed)
     invalidate_metrics_cache()
     update_healthy_model_count()
     log.warning(
         "%s %s: database generation changed during the write (admitted %s, "
-        "live %s); the cache entry was restored",
+        "live %s); the replacement projection is left in place",
         operation, model_key, generation, _generation,
     )
     return True
@@ -7246,6 +7954,37 @@ def _batch_repaired_copies(drops, groups) -> tuple[dict, dict]:
     return repaired, projections
 
 
+def _proven_batch_rebase_base(group, latest_surviving, has_drops):
+    """The durable sequence a dropped-row rebase may safely replace.
+
+    A batch that dropped every row that advanced the cache to ``MAX-1`` wraps
+    its survivor to 1 while the durable row still holds the batch's starting
+    sequence. The first item's compensation snapshot is the cache view before
+    this batch staged anything, so equality with the durable value proves no
+    other writer advanced the row since; the commit may reset that stale tail
+    and let the rebased survivor persist (S2-34-03). Anything else is a stale
+    batch or a newer writer and must not be reset.
+    """
+    if not has_drops or latest_surviving is None:
+        return None
+    item = group[0] if group else None
+    compensation = item[5] if item is not None else None
+    snapshot = compensation[0] if compensation is not None else None
+    base = snapshot.get("_write_seq") if isinstance(snapshot, dict) else None
+    if not isinstance(base, int) or base < 0:
+        return None
+    row = _write_conn.execute(
+        "SELECT write_seq FROM model_state WHERE model_key = ?",
+        (item[0],),
+    ).fetchone()
+    durable = row["write_seq"] if row is not None else None
+    if not isinstance(durable, int):
+        return None
+    if latest_surviving < durable and base == durable:
+        return durable
+    return None
+
+
 def _persist_batch_model(model_key, group, *, latest_seq, repaired, projections,
                          inserted):
     """Persist one model's surviving rows under a per-model savepoint.
@@ -7261,6 +8000,18 @@ def _persist_batch_model(model_key, group, *, latest_seq, repaired, projections,
     committed = 0
     _write_conn.execute("SAVEPOINT batch_state")
     try:
+        has_drops = any(item[2].get("_dropped") for item in group)
+        rebase_base = _proven_batch_rebase_base(
+            group, latest_seq.get(model_key), has_drops)
+        if rebase_base is not None:
+            # The dropped rows consumed the durable tail before the survivor
+            # rebased; reset the stale base inside this savepoint so the
+            # survivor's sequence can be persisted atomically with its row.
+            _write_conn.execute(
+                "UPDATE model_state SET write_seq = 0 "
+                "WHERE model_key = ? AND write_seq = ?",
+                (model_key, rebase_base),
+            )
         for _mk, _row, skw, _tag, _staged, _comp in survivors:
             # The row may have been staged before a retention/archive delete.
             # When its sequence is the batch's final surviving one for the
@@ -7746,7 +8497,6 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     # database; reading the global inside the sink would stamp this sequence
     # with the new database's generation.
     generation = _generation
-    pre_seed = _snapshot_entry_state(entry)
     # Normalize before the cache publish: the cache and the batched write are
     # two sinks for the same record, and a provider-controlled value that
     # SQLite/orjson cannot store (a 10**30 integer, a lone surrogate, a 20 MB
@@ -7759,8 +8509,7 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     # silently drop the state for every write until the cache caught up.
     if not await _seed_entry_from_db(model_key, entry, generation):
         _restore_after_generation_change(
-            entry, pre_seed, generation, "record_result_async", model_key)
-        _restore_entry_state(entry, pre_seed)
+            generation, "record_result_async", model_key)
         log_error(
             f"record_result_async {model_key}: durable adoption failed; result not recorded"
         )
@@ -7849,14 +8598,14 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     except _WriteFailedCancelled:
         if _generation != generation:
             _restore_after_generation_change(
-                entry, pre_seed, generation, "record_result_async", model_key)
+                generation, "record_result_async", model_key)
         else:
             _rollback_failed_write(entry, cache_snapshot, staged, appended, test_type, model_key)
         log_error(f"record_result_async {model_key}: write failed during cancellation, cache rolled back")
         raise asyncio.CancelledError from None
     if _generation != generation:
         _restore_after_generation_change(
-            entry, pre_seed, generation, "record_result_async", model_key)
+            generation, "record_result_async", model_key)
         return None, None, None, None
     if not persisted:
         _rollback_failed_write(entry, cache_snapshot, staged, appended, test_type, model_key)
@@ -7880,7 +8629,6 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     # Same pre-submit admission as record_result_async: capture the generation
     # before the adoption read and carry it through both sinks.
     generation = _generation
-    pre_seed = _snapshot_entry_state(entry)
     # Same normalization contract as record_result_async: a retry record is
     # published to the cache and buffered for SQLite too.
     record = _normalized_record(record)
@@ -7888,8 +8636,7 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     # counters/status/outage start and is read before the snapshot is stamped.
     if not await _seed_entry_from_db(model_key, entry, generation):
         _restore_after_generation_change(
-            entry, pre_seed, generation, "record_retry_async", model_key)
-        _restore_entry_state(entry, pre_seed)
+            generation, "record_retry_async", model_key)
         log_error(
             f"record_retry_async {model_key}: durable adoption failed; record not recorded"
         )
@@ -7953,14 +8700,14 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     except _WriteFailedCancelled:
         if _generation != generation:
             _restore_after_generation_change(
-                entry, pre_seed, generation, "record_retry_async", model_key)
+                generation, "record_retry_async", model_key)
         else:
             _rollback_failed_write(entry, cache_snapshot, staged, appended, test_type, model_key)
         log_error(f"record_retry_async {model_key}: write failed during cancellation, cache rolled back")
         raise asyncio.CancelledError from None
     if _generation != generation:
         _restore_after_generation_change(
-            entry, pre_seed, generation, "record_retry_async", model_key)
+            generation, "record_retry_async", model_key)
         return None, None, None, None
     if not persisted:
         _rollback_failed_write(entry, cache_snapshot, staged, appended, test_type, model_key)

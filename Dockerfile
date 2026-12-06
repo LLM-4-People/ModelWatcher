@@ -56,8 +56,8 @@ ENV SYNBAD_BIN=/opt/node_modules/.bin/synbad
 # reads the UVICORN_* names from the environment (auto_envvar_prefix), and
 # backend/main.py's __main__ forwards the same three names. UVICORN_WS_MAX_SIZE
 # bounds one inbound frame before the app's 10 240-character receive cap can
-# see it (at most 4 UTF-8 bytes per character, so 40 960 is the app cap's
-# worst case); uvicorn's own default is 16 MiB.
+# see it; the floor is the app owner's WS_MIN_TRANSPORT_FRAME_BYTES (4 UTF-8
+# bytes per character, 40 960 bytes), and uvicorn's own default is 16 MiB.
 ENV UVICORN_WS_PING_INTERVAL=30 UVICORN_WS_PING_TIMEOUT=90 UVICORN_WS_MAX_SIZE=65536
 
 # Install the hashed lock, not the ranges: requirements.txt is the editable

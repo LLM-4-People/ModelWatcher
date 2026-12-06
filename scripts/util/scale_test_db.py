@@ -467,6 +467,22 @@ def _validate_scale_budget(
             f"the derived history of {args.months:g} months is longer than the "
             f"scale-test maximum of {MAX_DAYS:,} days; reduce --months"
         )
+    # The generator does not start at ``now - history_seconds``: the first row
+    # for each test type is ``n * interval`` before now, with the one-row floor.
+    # A small/zero --months with a large interval therefore derives rows that
+    # are outside the span just checked. Bound that actual earliest offset too,
+    # before any output exists.
+    first_offset = max(
+        n_bench * args.bench_interval,
+        n_health * args.health_interval,
+    )
+    if first_offset > MAX_DAYS * 86400:
+        parser.error(
+            f"the first generated test timestamp is {first_offset:,} seconds "
+            f"({first_offset // 86400:,} days) before now, longer than the "
+            f"scale-test maximum of {MAX_DAYS:,} days; reduce --bench-interval "
+            f"or --health-interval"
+        )
     return total_models, n_bench, n_health
 
 
@@ -590,6 +606,23 @@ def main(argv=None) -> int:
     # authority the deployment preflight calls, so a generated pair the
     # deployment would refuse is never emitted.
     app_cfg = _load_app_template(config_dir, total_models, args.history_window)
+    # MAX_ROWS is a row budget, not a model budget: at --months 0 each model
+    # contributes only two rows, so a huge fleet can pass it. Bound the model
+    # count through the same container-derived owner the deployment preflight
+    # uses before _generated_models allocates one dict per model. The refusal is
+    # therefore the owner's limit, not an unbounded allocation/OOM.
+    from backend.config_validation import history_model_limit
+
+    model_limit = history_model_limit(
+        app_cfg, container_mib=SCALE_TEST_CONTAINER_MIB
+    )
+    if total_models > model_limit:
+        ap.error(
+            f"the generated fleet of {total_models:,} models is above the "
+            f"{SCALE_TEST_CONTAINER_MIB} MiB container's derived limit of "
+            f"{model_limit:,} models; reduce --providers or --models-per, or "
+            f"shorten --history-window"
+        )
     models_cfg = _generated_models(args.providers, args.models_per)
     _validate_generated_pair(app_cfg, models_cfg)
 

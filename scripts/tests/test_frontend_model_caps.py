@@ -31,6 +31,7 @@ export const setMetrics = () => {};
 export const adjustCount = () => {};
 export const applyConfig = () => {};
 export const beginConfigRequest = () => 1;
+export const settleConfigRequest = () => {};
 export const carryFullAuditResult = (_prev, fresh) => fresh;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];

@@ -361,13 +361,13 @@ def test_f5_retention_sync_must_not_clear_a_newer_first_ts(fresh_db, monkeypatch
     real_sync = db._sync_after_retention
     calls = {"count": 0}
 
-    def gated_sync(*args):
+    def gated_sync(*args, **kwargs):
         # Signature-agnostic: the pre-fix function took four arguments, the
         # fixed one carries the compare-and-set stamp as a fifth.
         calls["count"] += 1
         reached.set()
         assert release.wait(10), "the test never released the retention sync"
-        return real_sync(*args)
+        return real_sync(*args, **kwargs)
 
     monkeypatch.setattr(db, "_sync_after_retention", gated_sync)
 

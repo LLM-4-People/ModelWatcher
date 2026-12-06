@@ -116,8 +116,6 @@ DEADLINE_ALLOWLIST: dict[str, str] = {
         "the bounded drain deadline is the refusal behaviour under test",
     "test_notification_dispatch.py::test_concurrency_rebuild_does_not_cancel_a_live_fanout":
         "one slow send must not exhaust the dispatch budget",
-    "test_preheader_bound_contract.py::test_shipped_parser_holds_a_preheader_socket_beside_the_connection_cap":
-        "the parsed-request slot must engage promptly; the deadline only stops a hung poll",
     "test_probe_metadata.py::test_hf_candidate_loop_has_a_total_budget":
         "the candidate loop must respect its total enrichment budget",
     "test_rate_limits.py::test_push_dispatch_does_not_occupy_the_default_executor":
@@ -268,6 +266,11 @@ _SYNC_WAIT_TESTS: dict[str, set[str]] = {
     },
     "test_round33_s6_prevention.py": {
         "_wait",
+    },
+    "test_round34_s1_prevention.py": {
+        # The exact repair is held open while a result write races it; the
+        # timeout only keeps a broken gate from hanging the suite.
+        "test_a_repair_keeps_the_status_and_uptime_of_a_newer_write",
     },
     "test_routes_cache_publication.py": {
         "test_a_build_from_the_invalidation_sentinel_is_revalidated",

@@ -14,10 +14,10 @@
 # The mirror commit is NOT the local `main` commit: it is a new commit whose
 # parent is the previous public tip. Releases are automatic: the commit message
 # written here is the bump input for the release job that runs after CI and the
-# image publish (a `feat:` subject is a minor bump, `!`/`BREAKING CHANGE` is a
-# major, anything else is a patch). The workflow creates the release tag at the
-# mirrored commit it built, so no local tag exists to point outside
-# `github/main`.
+# image publish (a `feat:` subject is a minor bump; `!` in a conventional header
+# or `BREAKING CHANGE` is a major; anything else is a patch). The workflow
+# creates the release tag at the mirrored commit it built, so no local tag
+# exists to point outside `github/main`.
 #
 # Usage:
 #   scripts/util/sync_github_tree.sh [--dry-run] [--retry] ["commit message"]
@@ -58,7 +58,8 @@ Usage: scripts/util/sync_github_tree.sh [--dry-run] [--retry] ["commit message"]
                (only when the mirror tip has no release yet)
 
   The commit message is the release input: the workflow classifies it after CI
-  and the image publish (feat: minor, !/BREAKING CHANGE: major, else patch).
+  and the image publish (feat: minor, ! in a conventional header: major,
+  BREAKING CHANGE: major, else patch).
 
 Environment: MAIN_REF (default main), GITHUB_REMOTE (default github),
 GITHUB_BRANCH (default main).

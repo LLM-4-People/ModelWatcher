@@ -84,18 +84,31 @@ export const state = {
   probeEnabled: false,
   probeInterval: null,
   benchmarkInterval: null,
-  // Whether a `/api/config` body has ever been applied from the network. The
-  // IndexedDB first paint also writes `benchmarkInterval`, so a non-null
-  // interval is not proof the network answered: a cached config plus one failed
-  // Phase-2 fetch used to close the config-retry gate for the session. This
-  // fact is monotonic (the first accepted network body proves the page has
-  // one); a 304 is not a body, so it never sets it.
+  // Whether the NEWEST `/api/config` request generation has produced an
+  // accepted network body. The IndexedDB first paint also writes
+  // `benchmarkInterval`, so a non-null interval is not proof the network
+  // answered: a cached config plus one failed Phase-2 fetch used to close the
+  // config-retry gate for the session. Starting a newer request clears it, so
+  // the gate never inherits an older generation's confirmation; only an
+  // accepted body for the newest generation (or a 304 for the validator that
+  // body filed, which proves the body is unchanged) re-arms it.
   configConfirmed: false,
   // Monotonic request generation for `/api/config`. A response may only be
   // applied while it still belongs to the newest request; a WS
   // `config_updated` fetch therefore invalidates a phase-2/recovery response
   // that was already in flight, and no stale body can set `configConfirmed`.
   _configRequestGen: 0,
+  // The generation whose accepted body last confirmed the newest request. The
+  // recovery gate compares this with `_configRequestGen`; keeps the fact that
+  // `configConfirmed` is derived rather than an ever-latch.
+  _configConfirmedGen: 0,
+  // The newest config request that has not settled (0 = none) and its start
+  // time. The 15 s recovery tick skips while a request is in flight, so it
+  // cannot supersede a slow-but-successful answer with a newer generation every
+  // tick; `CONFIG_IN_FLIGHT_LIMIT_MS` bounds a hung request so the tick can
+  // eventually retry instead of waiting forever.
+  _configInFlightGen: 0,
+  _configInFlightAt: 0,
   // Auto-archive cadence from /api/config. Null recheck means automatic
   // resurrection is disabled; it is never replaced with a guessed default.
   autoArchiveOfflineSeconds: null,
@@ -688,12 +701,50 @@ export let _chartReady = null;
 
 export function setChartReady(promise) { _chartReady = promise; }
 
+// A hung config request must not close the recovery gate forever. Four 15 s
+// recovery ticks is long enough for a genuinely slow-but-successful route (the
+// single-flight guard protects it) and short enough that a dead transport is
+// retried within a minute.
+export const CONFIG_IN_FLIGHT_LIMIT_MS = 60000;
+
 // Start one config request and return its generation. The generation rises for
 // every caller (cached paint, phase 2, recovery, WS); `applyConfig` accepts a
-// body only while its generation still owns the newest request.
-export function beginConfigRequest() {
+// body only while its generation still owns the newest request. Starting the
+// request also retires the previous generation's confirmation, so a failed
+// newer fetch leaves the recovery tick armed instead of inheriting the old
+// fact, and records this generation as the one in flight for the single-flight
+// recovery gate. `now` is injectable for the lifecycle contract.
+export function beginConfigRequest(now = Date.now()) {
   state._configRequestGen += 1;
+  state._configInFlightGen = state._configRequestGen;
+  state._configInFlightAt = now;
+  if (state._configConfirmedGen !== state._configRequestGen) state.configConfirmed = false;
   return state._configRequestGen;
+}
+
+// The recovery gate's in-flight fact. A request older than the bound is
+// considered abandoned: the tick may start a newer generation, which supersedes
+// it. This is the bounded waiter, not a second retry policy.
+export function configRequestInFlight(now = Date.now()) {
+  return state._configInFlightGen !== 0
+    && now - state._configInFlightAt < CONFIG_IN_FLIGHT_LIMIT_MS;
+}
+
+// Settle a config request that produced no body (failure, or a 304 whose
+// representation is unchanged). Only its own generation may clear the
+// in-flight token: a late failure must not release a newer request's guard.
+// `unchanged` is the 304 fact: the validator is only filed after an accepted
+// body, so a 304 proves the newest generation already holds that body; it
+// re-confirms the generation without mutating any field.
+export function settleConfigRequest(gen, unchanged = false) {
+  if (state._configInFlightGen === gen) {
+    state._configInFlightGen = 0;
+    state._configInFlightAt = 0;
+  }
+  if (unchanged && gen === state._configRequestGen) {
+    state._configConfirmedGen = gen;
+    state.configConfirmed = true;
+  }
 }
 
 // `confirmed` names the provenance of the body: only a network answer may set
@@ -706,7 +757,14 @@ export function beginConfigRequest() {
 export function applyConfig(cfg, { confirmed = false, gen = null } = {}) {
   if (!cfg) return false;
   if (gen != null && gen !== state._configRequestGen) return false;
-  if (confirmed) state.configConfirmed = true;
+  if (confirmed) {
+    state._configConfirmedGen = state._configRequestGen;
+    state.configConfirmed = true;
+    if (state._configInFlightGen === state._configRequestGen) {
+      state._configInFlightGen = 0;
+      state._configInFlightAt = 0;
+    }
+  }
   if (cfg.color_thresholds) state.colorThresholds = cfg.color_thresholds;
   if (cfg.event_labels) state.eventLabels = cfg.event_labels;
   if (cfg.metric_labels) state.metricLabels = cfg.metric_labels;

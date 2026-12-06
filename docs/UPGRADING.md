@@ -14,6 +14,154 @@ upgrade action required."). Name every new required `config/app.yaml` key and
 every changed admission bound; the contract tests derive the required-key set
 from `backend.config_validation` rather than a hand-maintained list.
 
+## v1.2.10
+
+Round 34 audits v1.2.9 in eight scopes and closes **55 findings: 1 P1, 6 P2,
+36 P3, and 12 P4**, including the adjacent defects the independent rechecks
+confirmed. There are **no new required config keys** and **no schema
+migration** (schema stays 43); the runtime lock is unchanged. This section is
+cumulative for readers upgrading from v1.2.5 or earlier:
+`notifications.push.max_per_source` remains the newest required key, and a
+rollback below v1.2.4 still needs the pre-v43 schema-42 database pair.
+
+### Fixes
+
+- **Durability and retention.** Retention and the archive prune no longer
+  delete a whole cold chunk from stored period geometry alone. A chunk whose
+  timestamp extents are not KNOWN is decoded one chunk at a time and its row
+  slice decides; an undecodable suspicious chunk stays quarantined on the
+  retention path and defers that model's archive prune instead of being
+  destroyed. Candidate selection includes unknown extents on both sides of a
+  cutoff, so an advisory period can neither hide expired rows nor preserve a
+  pruned tail; the healthy whole-chunk fast path remains only for KNOWN
+  in-period extents. Windowed ranges, retry-inclusive history, and the
+  last-success slot decode an advisory extent instead of treating the stored
+  period as a row bound, and the any-slot floor scans to the chunk period end
+  so a newer interrupted retry is not hidden by an older final. The rollover
+  rebase commits with the surviving batch, so a dropped advancing row cannot
+  leave the survivor losing the CAS; `MAX-2` is the last replaceable tail
+  value; a generation-refused write or adoption leaves the replacement
+  database's in-place rebuild authoritative while a same-generation failure
+  still rolls back; post-commit prune/retention syncs compare the generation
+  they began under; the boot audit hydrates suspicious payloads one at a time;
+  and a re-entrant init rebuilds the interrupted-retry memo.
+- **Resources.** A hot add adopts its durable benchmark/health/success,
+  audit/probe, and retry slots through keyed one-model reads on the shared
+  model-read worker under the heavy owner. Its point decode streams once (the
+  success slot shares the pass), never inserts a decoded list into the 64 MiB
+  cache, and an over-limit list cannot flush the warm cache. A state-less
+  model's lifetime replay is bounded on the reload request and followed by one
+  coalesced exact streaming repair. The cold fold's measured VmHWM transient
+  now has its own `_HISTORY_MAX_FOLD_MIB` term; the documented 91-model/512 MiB
+  capacity is unchanged and is held by the same-database runtime guard.
+- **HTTP and WebSocket.** An empty or whitespace-only `HOST` resolves to the
+  loopback default, while explicit `0.0.0.0`/`::` and the container's
+  `${HOST:-0.0.0.0}` entrypoint stay valid. `PORT` is either absent (8080) or
+  an ASCII decimal port in `1..65535`, with empty, whitespace, non-numeric,
+  out-of-range, and `0` refused before uvicorn. One JS tree identity (path,
+  mtime, size, ctime) keys the rewrite, preload, and `?v=` caches, so an
+  mtime+size-preserving replacement serves the new bytes at the new immutable
+  URL and a child change invalidates its parent. Ping interval and timeout must
+  be finite, the pong timeout positive, and `0` interval remains the documented
+  keepalive disable; the `UVICORN_WS_MAX_SIZE` floor is
+  `WS_MIN_TRANSPORT_FRAME_BYTES` (40,960). The preheader test owns its listener
+  (`--fd`/`pass_fds`) and makes the slot-holding POST the first parsed request
+  with `Expect: 100-continue`, removing the free-port cross-talk and the prior
+  request's ASGI `finally` race.
+- **Frontend.** Config confirmation is scoped to the newest request
+  generation: a newer WS request start disarms the old confirmation, and only
+  its accepted body (or a 304 for the validator that body filed) re-arms it.
+  An ETag is filed only after the caller accepts the body, so a
+  generation-rejected config cannot poison the next conditional GET. The 15 s
+  recovery fetch is single-flight with a bounded waiter instead of superseding
+  its own slow request every tick. Focus is handed off across the provider grid
+  and registry-container rebuilds, including a cross-tab collapse and a WS
+  `config_updated`; an ascending Time sort orders equal timestamps by id ASC
+  with a live row last, matching the server.
+- **Design and accessibility.** One `restoreDialogFocus` owner releases a
+  dialog's inert projection before restoring its opener, verifies that focus
+  landed, and falls back to the exposed dialog's first control when a lower
+  sheet still owns the page; Help, the compact notification sheet, the date
+  popover, and the model modal use it. A parser-blocking `chrome-boot.js` adds
+  the large-text/tight header classes from the root size and breakpoint before
+  the body parses, the module's initial measurement is synchronous, fonts use
+  `font-display: optional` with a preloaded Inter woff2, and the declared
+  fallback resolves through `local('Arial'), local('Liberation Sans')`. The
+  pre-metrics no-results fleet sentence is clamped while its full text and
+  accessible name stay, the large-text meta row is reserved, a compact
+  text-only provider gets its measured full row below the close band, and the
+  modal provider title refits on either breakpoint crossing.
+- **Deploy and scale.** The compose-tag guard is armed before `pull`/`build`,
+  so a trappable signal at command completion restores the captured previous
+  reference; a failed command clears it. A failed post-pull `docker image
+  inspect` is reported as an inspect failure and restores the previous image
+  instead of being misdiagnosed as "no RepoDigests". Startup recovery scans
+  `.tmp.*` snapshot staging directories with the same validation as `.old.*`;
+  a staging copy is adopted only with its identity, and partial or superseded
+  copies are removed without following symlinks. The scale generator validates
+  the actual first-row offset (including the one-row floor) against the
+  loader's `MAX_DAYS` before creating the database, and refuses an oversized
+  fleet through the deployment's one container-derived model owner before
+  materialising the O(models) document. The installer traps its unit temp
+  (including the `mktemp` completion window with a PID-scoped prefix) and
+  sweeps a stale temp on install and `--uninstall` without following symlinks;
+  the build-refusal manual-up paragraph now matches the restored reference.
+- **Documentation and test gates.** The DEVELOPMENT module count and frontend
+  graph, ARCHITECTURE's cold-tier `coltypes`/`security` edges, DEPLOYMENT's
+  advisory cold-bound wording, the qualified bare-`!` rule, and the
+  workflow/render-inventory attribution are corrected and gated. The
+  release-required rendered inventory is transitive through `conftest.py`
+  fixtures and imported helper modules, including a helper whose module body
+  `importorskip`s Playwright; the round-34 ResizeObserver case and the rendered
+  S4/S5 suites are registered so a browser-less release skip fails. The
+  round-34 prevention suites are in the suite table, and the structure ratchet
+  is re-pinned for the reviewed code growth.
+
+### Upgrade notes
+
+- **No new required config keys.** The v1.2.6 key set is unchanged
+  (`notifications.push.max_per_source` is still the newest required key).
+- **Schema and runtime lock unchanged.** v1.2.10 adds no migration; a
+  schema-42 store still migrates to 43 on the first v1.2.4+ start.
+- **Capacity unchanged.** Admission is still 91 non-staggered models at the
+  512 MiB container (48 with the shipped stagger interval). The worst legal
+  20k-row text chart remains the accepted ~98.7 MiB residual against the
+  unchanged 89 MiB chart reserve; the fold's new measured term is a runtime
+  guard, not an admission cut.
+- **Advisory cold extents are decoded before a destructive decision.** An
+  operator who relied on retention or the archive prune deleting a whole chunk
+  from its stored period should expect the chunk to be decoded when its
+  timestamp extents are advisory; an undecodable suspicious chunk is
+  quarantined (retention) or defers that model's prune. A healthy in-period
+  chunk with KNOWN extents still deletes by identity.
+- **Deploy rollback.** The last-good config snapshot binding is unchanged: a
+  stale snapshot is never trusted, and an unbound pre-v1.2.7 snapshot is
+  adopted only when the rollback target loads it. A trappable signal after a
+  pull or build restores the captured compose reference, and a failed post-pull
+  inspect restores the previous image instead of leaving the pulled candidate.
+- **Rollback.** v1.2.10 -> v1.2.9/v1.2.8/v1.2.7/v1.2.6 is image-only: all are
+  schema 43 and accept `notifications.push.max_per_source`. Rolling back to
+  v1.2.5 or v1.2.4 also needs the saved pre-edit `app.yaml`, because those
+  builds reject that key. Rolling back to v1.2.3 or v1.2.2 needs the pre-v43
+  schema-42 database pair restored with the image and the matching config. The
+  registry publishes no version-tag image; pin the release digest.
+- **Bare metal and proxy.** `python3 -m backend.main` still binds loopback by
+  default; an empty `HOST` now means that default instead of every interface.
+  A bad `PORT` exits with a named error before uvicorn. The reverse proxy
+  remains mandatory for non-loopback exposure.
+- **No manual action required.** No key, migration, or capacity change is
+  needed for a v1.2.9 -> v1.2.10 image swap.
+
+### Residual
+
+A failed retry whose timestamp lies outside its chunk's stored period has no
+metadata bound: `max_ts` covers final rows and `max_success_ts` covers
+successful retries, so retry-inclusive history and the any-slot can omit that
+row. It is a pre-existing limitation, not introduced by v1.2.10; the
+successful-retry and final-row shapes are fixed, and a `max_retry_ts`-style
+metadata owner is deferred to round 35. The residual adds no new required key
+and no migration in v1.2.10; schema 43 and the runtime lock are unchanged.
+
 ## v1.2.9
 
 Round 33 audits v1.2.8 in eight scopes and closes **51 findings: 1 P1, 12 P2,

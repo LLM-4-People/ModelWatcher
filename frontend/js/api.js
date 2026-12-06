@@ -252,12 +252,19 @@ function _httpAnswer(path, res, account = true) {
 // 304 for the rest of the session. Every helper calls this only on its
 // `res.ok` path, after `json()` resolved; `etagKey === null` means the body is
 // a different representation (a filtered registry) and must not file the cached
-// entity's validator.
-async function _acceptJson(res, etagKey) {
+// entity's validator. `accept` is the caller's acceptance gate (config passes
+// the same generation-checked apply owner): a body it rejects is returned as
+// `null` and files nothing, so a stale/rejected config body can never poison
+// the conditional cache. An accepted replacement with no validator clears the
+// old one, because that validator no longer describes the held body and a 304
+// for it would falsely "confirm" an unchanged representation.
+async function _acceptJson(res, etagKey, accept = null) {
   const body = await res.json();
   if (!etagKey) return body;
+  if (accept && accept(body) === false) return null;
   const etag = res.headers.get('ETag');
   if (etag) _etags[etagKey] = etag;
+  else delete _etags[etagKey];
   return body;
 }
 
@@ -314,17 +321,21 @@ async function _refusalMessage(path, res) {
 export async function api(path, opts = {}) {
   if (state._backendDown) return null;
   logDebug(logTag('API', '→', 'Fetch', path));
-  const { pushAuth, ...requestOpts } = opts;
+  const { pushAuth, accept = null, onNotModified = null, ...requestOpts } = opts;
   const headers = requestOpts.headers || {};
   if (_etags[path]) headers['If-None-Match'] = _etags[path];
   Object.assign(headers, pushAuthHeaders(pushAuth));
   try {
     const res = await fetch(path, { ...requestOpts, headers });
-    if (res.status === 304) { _onApiResult(true); return null; }
+    if (res.status === 304) {
+      _onApiResult(true);
+      if (onNotModified) onNotModified();
+      return null;
+    }
     if (!res.ok) return _httpAnswer(path, res);
     // Success accounting follows the accepted body: a 200 whose body never
     // arrives is a failure, not a success that briefly resets the streak.
-    const body = await _acceptJson(res, path);
+    const body = await _acceptJson(res, path, accept);
     _onApiResult(true);
     return body;
   } catch (err) {

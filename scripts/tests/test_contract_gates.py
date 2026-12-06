@@ -1313,7 +1313,7 @@ def test_card_bucket_default_is_owned_by_one_constant():
 def test_serve_js_walks_the_tree_once_per_request(monkeypatch):
     """A module with N imports costs one tree scan per request, and no more.
 
-    ``_file_version()`` used to call ``_js_max_mtime()`` for every import
+    ``_file_version()`` used to resolve the JS tree identity for every import
     specifier, so serving a 20-import module walked frontend/js 20 times. The
     value is resolved once by the caller and threaded through, and it is
     deliberately not memoized across requests (see the in-place edit test).
@@ -1601,8 +1601,12 @@ def test_ws_frame_ceiling_is_set_once_and_admits_the_app_cap():
     refuse a legal app-level frame first - and any lower value re-opens the
     allocation the cap exists to bound.
     """
-    from backend.websocket import _MAX_WS_MESSAGE_SIZE
+    from backend.websocket import (
+        _MAX_WS_MESSAGE_SIZE,
+        WS_MIN_TRANSPORT_FRAME_BYTES,
+    )
 
+    assert WS_MIN_TRANSPORT_FRAME_BYTES == 4 * _MAX_WS_MESSAGE_SIZE == 40_960
     dockerfile = (ROOT / "Dockerfile").read_text()
     compose = (ROOT / "compose.modelwatcher.build.yaml").read_text()
     match = re.search(r"\bUVICORN_WS_MAX_SIZE=(\d+)\b", dockerfile)
@@ -1610,4 +1614,4 @@ def test_ws_frame_ceiling_is_set_once_and_admits_the_app_cap():
     assert dockerfile.count("UVICORN_WS_MAX_SIZE=") == 1
     assert "UVICORN_WS_MAX_SIZE" not in compose, (
         "compose must inherit the image ENV, not restate it")
-    assert int(match.group(1)) >= 4 * _MAX_WS_MESSAGE_SIZE
+    assert int(match.group(1)) >= WS_MIN_TRANSPORT_FRAME_BYTES

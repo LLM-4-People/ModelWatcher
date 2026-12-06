@@ -1662,10 +1662,21 @@ def overlapping_chunks(conn, kind: str, *, model_key: str | None = None,
             params.append(until)
     else:
         if since is not None:
-            where.append("period_start + period_seconds > ?")
+            # The retry-inclusive readers cannot select on the final extents.
+            # A non-NULL UNKNOWN max_ts is the accepted out-of-period merge's
+            # signal; an UNKNOWN max_success_ts is the same signal when the
+            # only out-of-period row is a successful retry. Include both so
+            # the decoder filters the readable payload instead of letting the
+            # stored period hide rows past its end (R-FC-S2-1).
+            where.append(
+                "(period_start + period_seconds > ? "
+                f"OR {unknown_bound_sql('max_ts')} "
+                f"OR {unknown_bound_sql('max_success_ts')})")
             params.append(since)
         if until is not None:
-            where.append("period_start <= ?")
+            where.append(
+                f"(period_start <= ? OR {unknown_bound_sql('min_ts')} "
+                f"OR {unknown_bound_sql('max_success_ts')})")
             params.append(until)
     order = "period_start ASC" if oldest_first else "period_start DESC"
     # Iterate instead of fetchall(): the reconcile path runs on a connection
@@ -2014,6 +2025,14 @@ class _ChunkCache:
     def put(self, key, rows, size: int) -> None:
         with self._lock:
             if self._limit <= 0:
+                return
+            if size > self._limit:
+                # A single decode larger than the whole cache can never be
+                # served from it without flushing every warm entry (the old
+                # insert-then-evict loop did exactly that, including evicting
+                # the just-inserted over-limit entry). Refuse the entry and
+                # leave the warm cache intact; the caller already owns the
+                # decoded list and a point reader must not cache one.
                 return
             if key in self._entries:
                 self._bytes -= self._entries[key][1]

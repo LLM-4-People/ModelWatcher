@@ -12,7 +12,6 @@ CI job that supplies the history and browser those gates need.
 """
 from __future__ import annotations
 
-import ast
 import copy
 import importlib.util
 import json
@@ -26,6 +25,7 @@ import _workflow_invocations as wi
 import conftest
 import pytest
 import yaml
+from _release_inventory import _browser_using_modules
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "util" / "next_version.py"
@@ -706,144 +706,6 @@ def test_the_python_step_list_is_pinned_and_rejects_insert_delete_reorder():
     steps[3], steps[4] = steps[4], steps[3]
     errors = wi.required_ci_jobs_errors(reordered)
     assert any("does not match the shipped step" in error for error in errors), errors
-
-
-BROWSER_FIXTURES = frozenset({"browser", "base_url", "page"})
-RENDERED_IMPORT_OWNERS = ("_frontend_fixture", "playwright")
-TESTS_DIR = ROOT / "scripts" / "tests"
-
-
-def _dotted_name(node: ast.AST) -> str:
-    """The dotted source name of a Name/Attribute chain, or an empty string."""
-    parts: list[str] = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if not isinstance(node, ast.Name):
-        return ""
-    parts.append(node.id)
-    return ".".join(reversed(parts))
-
-
-def _is_rendered_module_name(name: str) -> bool:
-    return any(
-        name == owner or name.startswith(owner + ".")
-        for owner in RENDERED_IMPORT_OWNERS
-    )
-
-
-def _imports_rendered(tree: ast.AST) -> bool:
-    """Whether the module loads the shared fixture owner or Playwright.
-
-    Parse the AST, not the text: this test file names both modules in strings
-    and comments, so a substring scan would count itself as a browser suite. A
-    literal ``pytest.importorskip("playwright.sync_api")`` is an import too,
-    and it is the shape that raises the collection-time skip.
-    """
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            names = [node.module or ""]
-        elif isinstance(node, ast.Call):
-            callee = _dotted_name(node.func)
-            if callee not in {"pytest.importorskip", "importlib.import_module"}:
-                continue
-            first = node.args[0] if node.args else None
-            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
-                continue
-            names = [first.value]
-        else:
-            continue
-        if any(_is_rendered_module_name(name) for name in names):
-            return True
-    return False
-
-
-def _explicit_fixture_requests(tree: ast.AST) -> frozenset[str]:
-    """Literal fixture names a module asks for outside a test signature.
-
-    ``pytest.mark.usefixtures("browser")`` and
-    ``request.getfixturevalue("browser")`` open the browser without naming it
-    in the test's arguments, so the fixture graph must start from those names.
-    Only string literals are resolved; a computed fixture name is out of scope
-    for this static inventory.
-    """
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        callee = _dotted_name(node.func).rsplit(".", 1)[-1]
-        if callee not in {"usefixtures", "getfixturevalue"}:
-            continue
-        names.update(
-            argument.value
-            for argument in node.args
-            if isinstance(argument, ast.Constant) and isinstance(argument.value, str)
-        )
-    return frozenset(names)
-
-
-def _requests_rendered_fixture(tree: ast.AST) -> bool:
-    """Whether a test reaches ``browser``/``base_url``/``page`` via fixtures.
-
-    The graph is module-local: a suite whose ``page`` fixture depends on the
-    shared ``browser`` is rendered even when it never imports Playwright itself.
-    Dependencies are unioned by name so two classes cannot hide one branch.
-    """
-    fixture_deps: dict[str, frozenset[str]] = {}
-    tests: list[frozenset[str]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        arguments = node.args
-        params = frozenset(
-            argument.arg
-            for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)
-        )
-        if node.name.startswith("test"):
-            tests.append(params)
-        else:
-            fixture_deps[node.name] = fixture_deps.get(node.name, frozenset()) | params
-    requested = _explicit_fixture_requests(tree)
-    rendered_fixtures = set(BROWSER_FIXTURES)
-    changed = True
-    while changed:
-        changed = False
-        for name, deps in fixture_deps.items():
-            if name not in rendered_fixtures and deps & rendered_fixtures:
-                rendered_fixtures.add(name)
-                changed = True
-    return bool(requested & rendered_fixtures) or any(
-        params & rendered_fixtures for params in tests
-    )
-
-
-def _browser_using_modules(directory: Path = TESTS_DIR) -> dict[str, Path]:
-    """Every test module that can open a browser, by import or fixture closure.
-
-    The shipped inventory was the top-level ``test_frontend_*_rendered.py`` glob,
-    which only proves the registry matches one naming convention. A suite with
-    another name (``test_frontend_round32_s4.py``), a suite in a subdirectory,
-    or one that reaches ``browser`` through a module-local fixture skipped green
-    in release mode while the guard stayed silent. Detect the property instead:
-    recursive walk, AST import detection, and the transitive fixture graph.
-    """
-    paths = [path for path in sorted(directory.rglob("test_*.py")) if path.is_file()]
-    stems: dict[str, Path] = {}
-    for path in paths:
-        if path.stem in stems:
-            raise AssertionError(
-                "two test modules share a stem; the release registry keys on the "
-                f"stem: {stems[path.stem]} and {path}"
-            )
-        stems[path.stem] = path
-    found: dict[str, Path] = {}
-    for path in paths:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        if _imports_rendered(tree) or _requests_rendered_fixture(tree):
-            found[path.stem] = path
-    return found
 
 
 def test_every_rendered_module_is_release_required():

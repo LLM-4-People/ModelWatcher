@@ -2,7 +2,7 @@
 // buildCardDOM constructs full innerHTML; updateCardDOM does targeted element
 // updates on WS messages. Metric tiles render from last_test only (no fallback).
 import { state, recalcCounts, setMetrics, adoptRegistryArchives, LS, storageGet, storageSet } from './state.js';
-import { slug, esc, plainText, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText, archivedTip, archivedHistoryLine } from './utils.js';
+import { slug, esc, plainText, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText, withPreservedFocus, archivedTip, archivedHistoryLine, isLargeTextRoot } from './utils.js';
 import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtScore, fmtScoreValue, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML, syncMetricCell, metricLabel, tierWord, emptyChartText, REGISTRY_COPY } from './format.js';
 import { STATUS_VIEW, statusLabel, statusViewLabel, statusSentence, cardStatusKey, ARCHIVED_LABELS } from './status.js';
 import { updateStatusLegend } from './help.js';
@@ -564,7 +564,7 @@ function buildCardDOM(entry, data) {
   const { isD, isE, isUnknown, isArchived, isBenchmarkTesting } = statusDecorState(data);
   const glowCls = (isBenchmarkTesting ? ' testing-pulse' : '') + (isArchived ? ' archived-glow' : isD ? ' degraded-glow' : isE ? ' error-glow' : isUnknown ? '' : ' online-glow');
   const descId = `card-desc-${safeId}`;
-  const nameTag = `<button type="button" class="card-open font-semibold transition-colors" aria-describedby="${descId}">${esc(entry.name)}</button>`;
+  const nameTag = `<button type="button" class="card-open font-semibold transition-colors" data-focus-key="card-open:${esc(entry.id)}" aria-describedby="${descId}">${esc(entry.name)}</button>`;
   // An archived model is not being tested: its retained benchmark/health
   // measurements are history, not current status. Keep the four-cell grid so
   // the card height does not collapse, but every cell reads "—". The modal is
@@ -767,6 +767,34 @@ function _saveCollapsed(arr) {
   return saved;
 }
 
+// The provider toggle survives every card-grid rebuild (collapse, expand, a
+// fresh registry render). When the card grid is replaced while a card control
+// has focus, the card is intentionally gone; land on the section's disclosure
+// control instead of dropping the keyboard user to <body>. The same focus-key
+// owner every other rebuild uses does the restore; this is only the survivor
+// when the focused key (a card button) no longer exists.
+function _providerFocusSurvivor(root) {
+  const section = root && typeof root.closest === 'function'
+    ? root.closest('.provider-section') : null;
+  return section ? section.querySelector('.provider-toggle') : null;
+}
+
+// The registry rebuild replaces every section at once. A focused card key is
+// restored by `withPreservedFocus` when that model survives the refresh (the
+// common case); if it was removed, land on the first disclosure control rather
+// than <body>.
+function _providerContainerSurvivor(root) {
+  return root && typeof root.querySelector === 'function'
+    ? root.querySelector('.provider-toggle') : null;
+}
+
+function _replaceProviderGrid(grid, html) {
+  const content = grid && typeof grid.closest === 'function'
+    ? grid.closest('.provider-content') : null;
+  if (!content) { grid.innerHTML = html; return; }
+  withPreservedFocus(content, () => { grid.innerHTML = html; }, _providerFocusSurvivor);
+}
+
 function _deferProviderCards(providerSlug) {
   const content = document.getElementById(`content-${providerSlug}`);
   if (!content) return;
@@ -785,7 +813,7 @@ function _deferProviderCards(providerSlug) {
   const providerName = state.providerOrder.find(p => slug(p) === providerSlug);
   if (providerName) state.fetchedProviders.delete(providerName);
   grid.dataset.deferred = cardCount;
-  grid.innerHTML = deferredCardsHTML(cardCount);
+  _replaceProviderGrid(grid, deferredCardsHTML(cardCount));
 }
 
 const _STALE_THRESHOLD = 5 * 60 * 1000;
@@ -904,7 +932,8 @@ function _rebuildGridCards(grid, providerSlug) {
     }
   }
   const entries = visibleModels(providerSlug);
-  grid.innerHTML = entries.map(entry => buildCardDOM(entry, state.metrics[entry.id] || {})).join('');
+  _replaceProviderGrid(
+    grid, entries.map(entry => buildCardDOM(entry, state.metrics[entry.id] || {})).join(''));
   _fetchMetaClear();
   for (const entry of entries) observeChart(`chart-${slug(entry.id)}`, entry.id);
 }
@@ -1046,7 +1075,7 @@ function _providerSectionHTML(provider, entries, m, collapsed) {
   return `
   <div class="mb-2 provider-section rounded-xl${allArchived ? ' provider-archived' : ''}" data-provider-slug="${providerSlug}" id="section-${providerSlug}">
     <div class="provider-header" id="header-${providerSlug}" data-provider-slug="${providerSlug}">
-      <button class="provider-toggle" aria-expanded="${!isCollapsed}" aria-controls="content-${providerSlug}" aria-label="Toggle ${esc(provider)} models" tabindex="0">
+      <button class="provider-toggle" data-focus-key="provider-toggle:${providerSlug}" aria-expanded="${!isCollapsed}" aria-controls="content-${providerSlug}" aria-label="Toggle ${esc(provider)} models" tabindex="0">
         ${chevronSVG('provider-chevron', 16)}
       </button>
       <h2 class="provider-heading" id="pname-${providerSlug}">${providerName(provider, url, 'text-sm font-semibold text-text-secondary uppercase tracking-wider', state.providerLogos[provider], state.providerTitles[provider])}<span class="visually-hidden"> models</span></h2>
@@ -1088,10 +1117,12 @@ export function buildProviderSections() {
     .sort((a, b) => (_allArchived(grouped[a]) ? 1 : 0) - (_allArchived(grouped[b]) ? 1 : 0));
   const collapsed = _initialCollapsedProviders(grouped);
 
-  container.innerHTML = order.map(provider => {
+  const sectionsHTML = order.map(provider => {
     const entries = grouped[provider];
     return entries ? _providerSectionHTML(provider, entries, m, collapsed) : '';
   }).join('');
+  withPreservedFocus(container, () => { container.innerHTML = sectionsHTML; },
+    _providerContainerSurvivor);
 
   applyProviderCollapse();
 
@@ -1124,6 +1155,7 @@ export function updateFleetSummary() {
   const writeSummary = (summary) => {
     setHTML(el, `<span class="text-text-faint">${esc(summary)}</span>`);
     el.setAttribute('aria-label', summary);
+    el.classList.remove('fleet-summary-clamped');
     meta?.classList.toggle('has-fleet', !!summary);
   };
   // A failed fetch is a reachability answer, not an empty configuration. The
@@ -1169,6 +1201,10 @@ export function updateFleetSummary() {
       ? '<span class="text-text-faint" aria-hidden="true">\u00b7</span>' : ''}</span>`).join('')
     : `<span class="text-text-faint">${esc(summary)}</span>`);
   el.setAttribute('aria-label', summary);
+  // Only the pre-metrics no-results sentence is a three-line transient at
+  // 200 % text; clamp it to the settled line count while the full sentence
+  // stays in textContent and the aria-label.
+  el.classList.toggle('fleet-summary-clamped', noResults && isLargeTextRoot());
   meta?.classList.toggle('has-fleet', !!summary);
 }
 

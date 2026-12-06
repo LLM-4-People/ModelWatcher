@@ -291,3 +291,27 @@ def test_round33_nested_dialog_projection_reprojects_the_stack(page, base_url):
     assert not restored["helpOpen"] and restored["modalOpen"], restored
     assert not restored["modalInert"] and restored["modalAria"] is None, restored
     assert restored["headerInert"] and restored["headerAria"] == "true", restored
+
+
+def test_round33_resize_observer_defers_class_mutations(page, base_url):
+    """R33-S5-06: a header resize must not log a ResizeObserver loop error.
+
+    The measured header watches its own height. Toggling ``header-tight`` or
+    ``wordmark-wrap`` inside the observer callback changes that height in the
+    same delivery, and Chromium reports ``ResizeObserver loop completed with
+    undelivered notifications``. The shipped callbacks apply both classes on
+    the next animation frame; a synchronous apply must fail this case.
+    """
+    messages: list[str] = []
+    errors: list[str] = []
+    page.on("console", lambda message: messages.append(message.text))
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    prepare_design_page(page, base_url, 640, 900, root=32,
+                        insets=(44, 44, 44, 44))
+    for width in (1280, 640, 320, 640, 1280, 640, 320, 1280):
+        page.set_viewport_size({"width": width, "height": 900})
+        page.wait_for_timeout(350)
+    page.wait_for_timeout(300)
+    loop_errors = [text for text in (*messages, *errors)
+                   if "ResizeObserver loop completed" in text]
+    assert not loop_errors, loop_errors

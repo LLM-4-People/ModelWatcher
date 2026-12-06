@@ -174,7 +174,6 @@ def test_a_second_purge_during_adoption_refuses_the_write(fresh_db, monkeypatch)
     _seed_state(key, [old1, old2, mid], uptime=33.3)
     st.model_cache[key] = make_cache_entry()
     entry = st.model_cache[key]
-    before = dict(entry)
 
     real_read = db._read_adoption_snapshot
     cutoffs = iter([now - 6300, now - 3600])
@@ -195,7 +194,13 @@ def test_a_second_purge_during_adoption_refuses_the_write(fresh_db, monkeypatch)
     assert outcome == (None, None, None, None), outcome
     assert purged == [1, 1], purged
     assert "_write_seq" not in entry, "a refused adoption kept a sequence"
-    assert entry == before, "a refused adoption mutated the cache entry"
+    # The refused adoption must not restore the pre-purge snapshot over the
+    # purge's own cache repair (S2-34-05): the purged rows stay absent and the
+    # surviving projection is the durable one.
+    cached_ids = [r.get("request_id") for r in entry["recent_history"]]
+    assert "old1" not in cached_ids and "old2" not in cached_ids
+    assert entry["total_tests"] == 3
+    assert (entry.get("last_success_test") or {}).get("request_id") == "mid"
     assert "new" not in _durable_ids(key), "a refused adoption wrote its result"
 
 

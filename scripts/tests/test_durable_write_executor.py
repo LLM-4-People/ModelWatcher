@@ -135,9 +135,6 @@ _DEFAULT_EXECUTOR_ALLOWLIST = {
     "prune_orphan_favicons": "filesystem unlink of orphaned icon files",
     "gzip.compress": "CPU: pre-compresses a cached response body",
     "webpush": "blocking HTTPS delivery of one push message (network)",
-    "_read_adoption_snapshot": (
-        "one pinned adoption read: state, history, last slots, no-state replay"
-    ),
     "get_providers_grouped": "reads + serialisation of the provider registry",
     "executor.shutdown": (
         "waits for the shared single-model read worker after requests drain"

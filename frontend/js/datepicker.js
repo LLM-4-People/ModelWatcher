@@ -2,7 +2,7 @@
 // roving tab stop, month navigation, and viewport-aware placement. Range state,
 // presets, eligibility and fetching stay in modal-ranges.js; this module only
 // reports the chosen window through callbacks.
-import { esc, isMobileViewport, watchBreakpoint, popoverPlacement, _localDateISO, setDialogProjection, clearDialogProjection, isFocusableClickTarget } from './utils.js';
+import { esc, isMobileViewport, watchBreakpoint, popoverPlacement, _localDateISO, setDialogProjection, restoreDialogFocus, isFocusableClickTarget } from './utils.js';
 
 let _popover = null;
 let _trigger = null;
@@ -41,11 +41,9 @@ function _enterModalScope(anchor) {
   panel.setAttribute('aria-hidden', 'true');
 }
 
+// The popover's own projection is released by the shared close owner; this
+// restores the modal panel's attributes that `_enterModalScope` saved.
 function _leaveModalScope() {
-  if (_projectionEl) {
-    clearDialogProjection(_projectionEl);
-    _projectionEl = null;
-  }
   const panel = _modalPanel;
   _modalPanel = null;
   if (panel) {
@@ -65,11 +63,15 @@ export function closeDatePicker({ restoreFocus = true } = {}) {
   if (_outsideClickHandler) { document.removeEventListener('click', _outsideClickHandler); _outsideClickHandler = null; }
   document.removeEventListener('keydown', _datePickerEscHandler, true);
   _trigger = null;
-  // Restore the dialog underneath before focusing its trigger: a focus() call
-  // on a control inside an inert subtree is a no-op.
-  _leaveModalScope();
+  // The shared close owner releases the popover projection, restores the modal
+  // panel, and only then focuses the trigger - a focus() call on a control
+  // inside an inert subtree is a no-op.
+  const projectionEl = _projectionEl;
+  _projectionEl = null;
+  const focusTarget = (wasOpen && restoreFocus && trigger && trigger.isConnected)
+    ? trigger : null;
+  restoreDialogFocus(projectionEl, focusTarget, { beforeFocus: _leaveModalScope });
   _setExpanded(trigger, false);
-  if (wasOpen && restoreFocus && trigger && trigger.isConnected) trigger.focus();
 }
 
 // Capture phase: the document-level Escape handler in app.js closes the whole
@@ -555,7 +557,7 @@ export function openDatePicker({ anchor, initial = {}, minEpoch = null, onApply,
     if (_dateRangeOutsideClickCloses(_popover, e.target, _trigger)) {
       // A click on a real control keeps the focus it moved (or is about to
       // move); only a non-focusable surface leaves the page on <body>. Restore
-      // the trigger in that case, after `_leaveModalScope` has made it
+      // the trigger in that case, after the close owner has made it
       // focusable again, instead of stealing focus from the user's target.
       const active = document.activeElement;
       const restoreFocus = !isFocusableClickTarget(e.target)

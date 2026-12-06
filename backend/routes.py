@@ -196,7 +196,7 @@ def _get_prefix_re(pattern_template: str) -> re.Pattern:
     return compiled
 
 
-_file_version_cache: dict[str, tuple[tuple[int, int, int], str, float]] = {}
+_file_version_cache: dict[str, tuple[tuple[int, int, int], str, tuple]] = {}
 # (tree mtime, fingerprint): the mtime is the cheap change signal, so a
 # long-lived process notices a deploy instead of freezing the SW cache version.
 _asset_fingerprint_cache: tuple[float, str] | None = None
@@ -250,13 +250,15 @@ def _built_css_path() -> Path:
     return path
 
 
-def _file_version(path_suffix: str, js_mtime: float | None = None) -> str:
+def _file_version(path_suffix: str, js_identity: tuple | None = None) -> str:
     """Content-based version hash for a frontend file, cached by file identity.
 
-    A JS hash also incorporates ``_js_max_mtime()``: an unchanged app.js must
-    get a new ``?v=`` when any module changes, or the browser reuses a cached
-    module whose rewritten child imports point at superseded URLs. The
-    tailwind suffix resolves through ``_built_css_path`` so the hash always
+    A JS hash also incorporates ``_js_tree_identity()``: an unchanged app.js
+    must get a new ``?v=`` when any module changes, or the browser reuses a
+    cached module whose rewritten child imports point at superseded URLs. The
+    tree identity carries ctime and size per module as well as mtime, so an
+    mtime-preserving replacement is visible at both the parent and child URL.
+    The tailwind suffix resolves through ``_built_css_path`` so the hash always
     names the bundle the handler serves, including a custom ``MW_BUILT_CSS_PATH``
     override.
     """
@@ -270,18 +272,19 @@ def _file_version(path_suffix: str, js_mtime: float | None = None) -> str:
     # the served bundle in place while preserving its mtime (cp -p, rsync -t,
     # reproducible builds), and an immutable ?v= must still name the bytes.
     identity = (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
-    jmt = (js_mtime if js_mtime is not None else _js_max_mtime()) if is_js else 0.0
+    jit = ((js_identity if js_identity is not None else _js_tree_identity())
+           if is_js else ())
     cache_key = str(f)
     cached = _file_version_cache.get(cache_key)
-    if cached and cached[0] == identity and cached[2] == jmt:
+    if cached and cached[0] == identity and cached[2] == jit:
         return cached[1]
     try:
         h = short_hash(f.read_bytes())
     except (FileNotFoundError, OSError):
         return str(_static_version())
-    if is_js and jmt:
-        h = short_hash((h + str(jmt)).encode())
-    _file_version_cache[cache_key] = (identity, h, jmt)
+    if is_js and jit:
+        h = short_hash((h + repr(jit)).encode())
+    _file_version_cache[cache_key] = (identity, h, jit)
     return h
 
 
@@ -316,29 +319,35 @@ def _safe_frontend_file(path_suffix: str, *, required_root=None, suffixes: froze
 
 _JS_FROM_RE = re.compile(r"""(from\s+)(['"])(\.[^'"]+\.js)\2""")
 _JS_DYNAMIC_RE = re.compile(r"""(import\(\s*)(['"])(\.[^'"]+\.js)\2""")
-_js_rewrite_cache: dict[str, tuple[float, float, bytes]] = {}
-_module_preload_cache: tuple[float, tuple[str, ...]] | None = None
+_js_rewrite_cache: dict[str, tuple[tuple[int, int, int], tuple, bytes]] = {}
+_module_preload_cache: tuple[tuple, tuple[str, ...]] | None = None
 
 
-def _scan_js_tree() -> float:
-    """One walk of ``frontend/js``: the newest ``.js`` mtime in the tree."""
+def _scan_js_tree() -> tuple[tuple[str, int, int, int], ...]:
+    """One walk of ``frontend/js``: every module's content identity.
+
+    ``(relative path, st_mtime_ns, st_size, st_ctime_ns)`` per module, sorted.
+    ctime and size are part of the identity so an in-place replacement that
+    preserves mtime (cp -p, rsync -t, reproducible builds) still invalidates
+    the parent rewrite and every versioned child import.
+    """
     root = st.FRONTEND_DIR / "js"
-    newest = 0.0
+    entries: list[tuple[str, int, int, int]] = []
     try:
-        for f in root.rglob("*.js"):
+        for f in sorted(root.rglob("*.js")):
             try:
-                mt = f.stat().st_mtime
+                stat = f.stat()
+                entries.append((str(f.relative_to(root)), stat.st_mtime_ns,
+                                stat.st_size, stat.st_ctime_ns))
             except OSError:
                 continue
-            if mt > newest:
-                newest = mt
     except (OSError, ValueError):
-        return 0.0
-    return newest
+        return ()
+    return tuple(entries)
 
 
-def _js_max_mtime() -> float:
-    """Newest mtime in ``frontend/js``, scanned once per request.
+def _js_tree_identity() -> tuple[tuple[str, int, int, int], ...]:
+    """Identity of the whole ``frontend/js`` tree, scanned once per request.
 
     Deliberately NOT memoized across requests: a directory-mtime key cannot see
     an in-place rewrite, so the memo left a parent module's URL (and the child
@@ -348,10 +357,11 @@ def _js_max_mtime() -> float:
     return _scan_js_tree()
 
 
-def _rewrite_js_imports(content: bytes, path_suffix: str, js_mtime: float) -> bytes:
+def _rewrite_js_imports(content: bytes, path_suffix: str,
+                        js_identity: tuple) -> bytes:
     """Rewrite relative ES module imports to add each target's own ``?v=`` hash.
 
-    ``js_mtime`` is resolved once by the caller and threaded through, so a
+    ``js_identity`` is resolved once by the caller and threaded through, so a
     module with many imports costs no extra tree walks.
     """
     file_dir = (st.FRONTEND_DIR / path_suffix).parent
@@ -364,7 +374,7 @@ def _rewrite_js_imports(content: bytes, path_suffix: str, js_mtime: float) -> by
         except ValueError:
             return m.group(0)
         target_suffix = str(rel).replace("\\", "/")
-        v = _file_version(target_suffix, js_mtime)
+        v = _file_version(target_suffix, js_identity)
         return f"{prefix}{quote}{specifier}?v={v}{quote}"
 
     text = content.decode("utf-8")
@@ -373,7 +383,7 @@ def _rewrite_js_imports(content: bytes, path_suffix: str, js_mtime: float) -> by
     return text.encode("utf-8")
 
 
-def _module_preload_order(js_mtime: float) -> list[str]:
+def _module_preload_order(js_identity: tuple) -> list[str]:
     """Every statically imported module, dependencies first, entry excluded.
 
     The page preloads the graph it is about to execute, but the graph has one
@@ -383,7 +393,7 @@ def _module_preload_order(js_mtime: float) -> list[str]:
     Dynamic imports (the lazy modal and chart vendor) are deliberately absent.
     """
     global _module_preload_cache
-    if _module_preload_cache is not None and _module_preload_cache[0] == js_mtime:
+    if _module_preload_cache is not None and _module_preload_cache[0] == js_identity:
         return list(_module_preload_cache[1])
     order: list[str] = []
     seen: set[str] = set()
@@ -412,19 +422,20 @@ def _module_preload_order(js_mtime: float) -> list[str]:
             order.append(suffix)
 
     visit("js/app.js")
-    _module_preload_cache = (js_mtime, tuple(order))
+    _module_preload_cache = (js_identity, tuple(order))
     return order
 
 
 def serve_js(request: Request, path_suffix: str) -> Response:
     """Serve a JS file with ?v= params added to ES module import specifiers.
 
-    Cache key is (file_mtime, js_max_mtime), so any JS change invalidates every
-    rewrite. ``etag_response`` owns the conditional GET and the 304 headers.
-    Only the canonical ``/frontend/js/<path>.js`` spelling is served:
-    ``_safe_frontend_file`` resolves ``//``/``.``/trailing-slash variants to the
-    same file, and each such URL would be a second cache entry for the same
-    rewritten body.
+    Cache key is the requested file's ``(mtime_ns, size, ctime_ns)`` plus the
+    whole-tree identity, so any JS metadata change (including an
+    mtime-preserving replacement) invalidates every rewrite. ``etag_response``
+    owns the conditional GET and the 304 headers. Only the canonical
+    ``/frontend/js/<path>.js`` spelling is served: ``_safe_frontend_file``
+    resolves ``//``/``.``/trailing-slash variants to the same file, and each
+    such URL would be a second cache entry for the same rewritten body.
     """
     if not is_canonical_asset_path("/" + path_suffix):
         return error_response("Not Found", 404)
@@ -436,22 +447,24 @@ def serve_js(request: Request, path_suffix: str) -> Response:
     if f is None:
         return error_response("Not Found", 404)
     try:
-        mt = f.stat().st_mtime
+        stat = f.stat()
     except OSError:
-        mt = 0
-    jmt = _js_max_mtime()
+        file_identity = (0, 0, 0)
+    else:
+        file_identity = (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
+    js_identity = _js_tree_identity()
     cached = _js_rewrite_cache.get(path_suffix)
-    if cached and cached[0] == mt and cached[1] == jmt:
+    if cached and cached[0] == file_identity and cached[1] == js_identity:
         body = cached[2]
     else:
-        body = _rewrite_js_imports(f.read_bytes(), path_suffix, jmt)
-        _js_rewrite_cache[path_suffix] = (mt, jmt, body)
+        body = _rewrite_js_imports(f.read_bytes(), path_suffix, js_identity)
+        _js_rewrite_cache[path_suffix] = (file_identity, js_identity, body)
 
     # A dedicated static route is as much a version owner as the mount: record
     # whether the request's ?v= names this rewrite's version, so the shared
     # header policy grants immutable only to the canonical generated URL.
     mark_static_version(request.scope, path_suffix,
-                        lambda suffix: _file_version(suffix, jmt))
+                        lambda suffix: _file_version(suffix, js_identity))
     return etag_response(request, body=body, media_type="application/javascript")
 
 
@@ -747,22 +760,25 @@ def index(request: Request):
 
     Replaces __STATIC_PREFIX__/__APP_NAME__/__APP_DESCRIPTION__, appends per-file
     content-hash ?v= params to asset URLs, injects modulepreload tags, and adds the
-    FOUC + CSP nonce scripts. Version caches are mtime-keyed and self-invalidate.
+    FOUC + CSP nonce scripts. Version caches are content-identity-keyed and
+    self-invalidate.
     """
     nonce = getattr(request.state, 'csp_nonce', '')
     prefix = st.c.static_url_prefix
-    # The version/rewrite/fingerprint caches are mtime-keyed and self-invalidate:
-    # clearing them per page view forced a full re-read, re-hash, and re-splice.
+    # The version/rewrite/fingerprint caches key on content identity and
+    # self-invalidate: clearing them per page view forced a full re-read,
+    # re-hash, and re-splice.
     html = (st.FRONTEND_DIR / "index.html").read_text()
     html = _render_html(html)
-    # One stat pass for the whole page: each JS version needs the shared JS mtime,
-    # and recomputing it per file made a page view glob the js/ tree 17 times.
-    js_mtime = _js_max_mtime()
+    # One walk for the whole page: each JS version needs the shared tree
+    # identity, and recomputing it per file made a page view glob the js/ tree
+    # 17 times.
+    js_identity = _js_tree_identity()
 
     def _version_replacer(m):
         prefix_part = m.group(1)
         file_path = m.group(2)
-        v = _file_version(file_path, js_mtime)
+        v = _file_version(file_path, js_identity)
         return f"{prefix_part}{prefix}/{file_path}?v={v}\""
 
     html = _get_prefix_re(r'((?:href|src)="){}/([^"]+)"').sub(_version_replacer, html)
@@ -779,7 +795,7 @@ def index(request: Request):
             url = parts[0]
             if url.startswith(prefix + '/'):
                 rel = url[len(prefix) + 1:].split('?', 1)[0]
-                url = f"{prefix}/{rel}?v={_file_version(rel, js_mtime)}"
+                url = f"{prefix}/{rel}?v={_file_version(rel, js_identity)}"
             candidates.append(' '.join([url, *parts[1:]]))
         return f'{m.group(1)}{", ".join(candidates)}"'
 
@@ -787,8 +803,8 @@ def index(request: Request):
     html = _version_css_urls(html)
 
     preload_tags = []
-    for suffix in _module_preload_order(js_mtime):
-        v = _file_version(suffix, js_mtime)
+    for suffix in _module_preload_order(js_identity):
+        v = _file_version(suffix, js_identity)
         preload_tags.append(f'<link rel="modulepreload" href="{prefix}/{suffix}?v={v}">')
     preload_block = "\n".join(preload_tags)
     html = html.replace('<script type="module"', preload_block + "\n<script type=\"module\"", 1)

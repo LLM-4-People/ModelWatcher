@@ -2,7 +2,7 @@
 // table with sort/pagination, and audit suites. updateModalIfNeeded does a
 // lightweight DOM refresh (no rebuild) when the open model receives a WS result.
 import { state, LS, storageGet, storageSet } from './state.js';
-import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, kvRow, kvSep, kvGrids, setHTML, setBodyLock, trapTabIn, topModalDialog, withPreservedFocus, setDialogProjection, clearDialogProjection, HELP } from './utils.js';
+import { slug, esc, logWarn, logDebug, logTag, collapsibleHTML, toggleCollapsible, isMobileViewport, watchBreakpoint, kvRow, kvSep, kvGrids, setHTML, setBodyLock, trapTabIn, topModalDialog, withPreservedFocus, setDialogProjection, restoreDialogFocus, HELP } from './utils.js';
 import { _tierColor, tpsColor, ttftColor, uptimeColor, p99ItlColor, tailColor, batchingColor, stallColor, fmtNum, _fmtMs, fmtTps, fmtTTFT, fmtUptime, fmtTail, fmtBatching, fmtCritical, fmtMsCompact, fmtContext, fmtPrice, fmtPricePair, fmtEventTime, fmtMetricPercent, timeAgo, STATUS_TEXT, recordErrorText, degradedDescHTML, metricCellHTML, metricLabel, moeDetail } from './format.js';
 import { statusLabel } from './status.js';
 import { _loadChartJS, initChart, updateChartView, CHART_VIEWS, clearModelChartCache, chartPhHTML, reportChartLoadFailure, cancelPendingChart } from './chart.js';
@@ -84,6 +84,119 @@ export function _modalTitleHTML(entry) {
   // on a line between them.
   const providerGroup = `<span class="modal-provider-group">${provider}<span class="modal-title-sep text-text-faint mx-1">&middot;</span></span>`;
   return `<span class="flex items-center whitespace-nowrap">${providerGroup}<span class="modal-title-name text-text-secondary">${esc(entry.name)}</span></span><span class="block text-xs font-mono font-normal text-text-muted ml-0 overflow-hidden text-ellipsis whitespace-nowrap"><span class="visually-hidden">model id: </span>${esc(entry.model_id)}</span>`;
+}
+
+// A text-only provider wider than the compact close-reserved slot would paint
+// as a three-glyph ellipsis. Give it the full row below the close band. The
+// decision compares the intrinsic width with the *reserved token* (not the
+// current padding), so applying the class cannot make the next measurement
+// disagree and flap.
+function _fitModalProvider(el) {
+  if (!el) return;
+  const group = el.querySelector('.modal-provider-group');
+  const text = el.querySelector('.provider-name-text');
+  if (!group || !text) {
+    el.classList.remove('provider-wide');
+    delete el.dataset.providerSlot;
+    return;
+  }
+  if (!isMobileViewport()) {
+    // The wide row is a compact-only rule; the desktop title already has the
+    // full content width.
+    el.classList.remove('provider-wide');
+    delete el.dataset.providerSlot;
+    return;
+  }
+  // The reservation is the narrow text width the close band leaves. The wide
+  // class drops that reservation, so a slot cached from the previous width
+  // (or measured with the class on) is stale: a 320->360 resize would keep
+  // the 106 px token and an unnecessary own row. Measure with the narrow rule
+  // applied, then decide. The synchronous toggle is never painted, and the
+  // observer below filters on width changes so the height change cannot feed
+  // the callback.
+  if (el.classList.contains('provider-wide')) el.classList.remove('provider-wide');
+  const slot = text.clientWidth;
+  el.dataset.providerSlot = String(slot);
+  el.classList.toggle('provider-wide', slot > 0 && text.scrollWidth > slot + 1);
+}
+
+// The compact branch (a logo alone) and the desktop branch (logo and name) are
+// chosen at render from `isMobileViewport()`. The branch must follow a viewport
+// crossing while the dialog stays open: a compact logo-only title keeps its
+// compact styling on the desktop grid (the provider name never returns), and a
+// desktop title keeps a text box that the compact close reserve truncates. One
+// breakpoint subscription owns the crossing; re-rendering the same branch is a
+// no-op, so the measured decision stays idempotent in both directions.
+let _modalTitleEntry = null;
+let _modalTitleUnwatch = null;
+
+function _setModalTitle(el, entry) {
+  if (!el) return;
+  _modalTitleEntry = entry || null;
+  // A previous compact open may have left the measured class on this element;
+  // replacing innerHTML does not touch the title's own classes. Clear both so
+  // a close-at-320 / reopen-at-360 starts from the new width.
+  el.classList.remove('provider-wide');
+  delete el.dataset.providerSlot;
+  el.innerHTML = _modalTitleHTML(entry);
+  el.dataset.modalBranch = isMobileViewport() ? 'compact' : 'desktop';
+  _fitModalProvider(el);
+}
+
+function _refitModalTitle() {
+  const el = document.getElementById('modal-title');
+  if (!el || !_modalTitleEntry) return;
+  const branch = isMobileViewport() ? 'compact' : 'desktop';
+  if (el.dataset.modalBranch === branch) { _fitModalProvider(el); return; }
+  // The provider link is a focusable control inside the replaced subtree; the
+  // shared focus owner restores it by its stable key.
+  withPreservedFocus(document.getElementById('modal'), () => _setModalTitle(el, _modalTitleEntry));
+}
+
+let _modalTitleResize = null;
+let _modalTitleFrame = 0;
+let _modalTitleWidth = 0;
+
+function _scheduleModalTitleFit() {
+  if (_modalTitleFrame) return;
+  const schedule = typeof requestAnimationFrame === 'function'
+    ? requestAnimationFrame
+    : (fn) => setTimeout(fn, 0);
+  _modalTitleFrame = schedule(() => {
+    _modalTitleFrame = 0;
+    _refitModalTitle();
+  });
+}
+
+function _watchModalTitle() {
+  if (_modalTitleUnwatch) return;
+  _modalTitleUnwatch = watchBreakpoint(() => _refitModalTitle());
+  const el = document.getElementById('modal-title');
+  if (!el || typeof ResizeObserver !== 'function') return;
+  _modalTitleWidth = el.getBoundingClientRect().width;
+  // A same-compact width change fires no matchMedia event. The title box is
+  // the slot's parent, so observe its width (not the header height, which the
+  // wide class itself changes) and refit on the next frame.
+  _modalTitleResize = new ResizeObserver((entries) => {
+    const width = entries[0] && entries[0].contentRect
+      ? entries[0].contentRect.width : 0;
+    if (!(width > 0) || Math.abs(width - _modalTitleWidth) < 0.5) return;
+    _modalTitleWidth = width;
+    _scheduleModalTitleFit();
+  });
+  _modalTitleResize.observe(el);
+}
+
+function _unwatchModalTitle() {
+  if (_modalTitleUnwatch) { _modalTitleUnwatch(); _modalTitleUnwatch = null; }
+  if (_modalTitleResize) { _modalTitleResize.disconnect(); _modalTitleResize = null; }
+  if (_modalTitleFrame) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(_modalTitleFrame);
+    else clearTimeout(_modalTitleFrame);
+    _modalTitleFrame = 0;
+  }
+  _modalTitleWidth = 0;
+  _modalTitleEntry = null;
 }
 
 let _dataAgeSec = 0;
@@ -667,7 +780,8 @@ export function openModal(key) {
   _dataAgeSec = dataStartEpoch ? (Date.now() / 1000 - dataStartEpoch) : 0;
 
   const titleEl = document.getElementById('modal-title');
-  if (titleEl) titleEl.innerHTML = _modalTitleHTML(entry);
+  _setModalTitle(titleEl, entry);
+  _watchModalTitle();
   const chkEl = document.getElementById('modal-chk');
   if (chkEl) { chkEl.innerHTML = modalCheckLineHTML(data); chkEl.dataset.mwModel = entry.id; }
   const badgesEl = document.getElementById('modal-badges');
@@ -676,6 +790,9 @@ export function openModal(key) {
   applyStatusDecor(decor, data);
   if (decor) decor.classList.add('fade-in');
   if (modalEl) { modalEl.classList.remove('hidden'); modalEl.classList.add('flex'); }
+  // The title was built while the dialog was still display:none, so its
+  // provider row has no measured width yet. Fit it now that it is rendered.
+  _fitModalProvider(titleEl);
   // `aria-modal` is a promise the page chrome must keep too, not only focus.
   setDialogProjection(modalEl);
   // Move focus into the dialog after the projection has made the page inert.
@@ -876,6 +993,7 @@ export function closeModal() {
   setHistOpenModelKey(null);
   const key = _openModelKey;
   _openModelKey = null;
+  _unwatchModalTitle();
   _modalBuckets = [];
   clearTips('ok-');
   if (key) clearModelChartCache(key);
@@ -886,7 +1004,6 @@ export function closeModal() {
   const decor = document.getElementById('modal-decor');
   if (decor) decor.classList.remove('fade-in');
   if (modalEl) { modalEl.classList.add('hidden'); modalEl.classList.remove('flex'); }
-  clearDialogProjection(modalEl);
   applyStatusDecor(decor, {});
   if (state.charts['modal-chart']) { state.charts['modal-chart'].destroy(); delete state.charts['modal-chart']; }
   // Return focus to the control that opened the dialog for as long as it is
@@ -896,7 +1013,9 @@ export function closeModal() {
   const focusTarget = _returnFocusEl && _returnFocusEl.isConnected
     ? _returnFocusEl
     : document.getElementById('provider-sections');
-  if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();
+  // The shared close owner releases the projection before focusing the return
+  // target, and falls back into the exposed dialog when a lower one remains.
+  restoreDialogFocus(modalEl, focusTarget);
   _returnFocusEl = null;
 }
 
@@ -924,7 +1043,7 @@ export function updateModalIfNeeded(modelId, { record, testType } = {}) {
   // One capture around the whole modal-info rebuild (not per field): a live
   // result replaces the subtree that owns the focused control.
   withPreservedFocus(document.getElementById('modal'), () => {
-    setHTML(document.getElementById('modal-title'), _modalTitleHTML(entry));
+    _setModalTitle(document.getElementById('modal-title'), entry);
     setHTML(document.getElementById('modal-chk'), modalCheckLineHTML(data));
     setHTML(document.getElementById('modal-badges'), cardBadges(data.last_test || {}, data.status, data, entry));
     applyStatusDecor(document.getElementById('modal-decor'), data);

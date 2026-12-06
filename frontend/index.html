@@ -26,9 +26,10 @@
 <meta name="twitter:title" content="__APP_NAME__">
 <meta name="twitter:description" content="__APP_DESCRIPTION__">
 <meta name="twitter:image" content="__OG_IMAGE_URL__">
-<style>@font-face{font-family:'Inter Fallback';src:local('Arial');ascent-override:90.20%;descent-override:22.48%;line-gap-override:0.00%;size-adjust:107.40%}@font-face{font-family:'Inter';font-style:normal;font-weight:100 900;font-display:swap;src:url('__STATIC_PREFIX__/fonts/inter-latin-wght-normal.woff2') format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}html{background:#f8fafc;color:#0f172a;font-family:'Inter','Inter Fallback',system-ui,-apple-system,sans-serif}html.dark{background:#0c1220;color:#e2e8f0}.float-bar{position:sticky;z-index:50}header.float-bar{top:0}footer.float-bar{bottom:0}html:not(.dark) #theme-btn .icon-sun{display:none}html.dark #theme-btn .icon-moon{display:none}</style>
+<style>@font-face{font-family:'Inter Fallback';src:local('Arial'),local('Liberation Sans');ascent-override:90.20%;descent-override:22.48%;line-gap-override:0.00%;size-adjust:107.40%}@font-face{font-family:'Inter';font-style:normal;font-weight:100 900;font-display:optional;src:url('__STATIC_PREFIX__/fonts/inter-latin-wght-normal.woff2') format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}html{background:#f8fafc;color:#0f172a;font-family:'Inter','Inter Fallback',system-ui,-apple-system,sans-serif}html.dark{background:#0c1220;color:#e2e8f0}.float-bar{position:sticky;z-index:50}header.float-bar{top:0}footer.float-bar{bottom:0}html:not(.dark) #theme-btn .icon-sun{display:none}html.dark #theme-btn .icon-moon{display:none}</style>
 <link rel="preload" href="__STATIC_PREFIX__/tailwind.min.css" as="style">
 <link rel="stylesheet" href="__STATIC_PREFIX__/tailwind.min.css">
+<link rel="preload" href="__STATIC_PREFIX__/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <!-- Token values are owned by tokens.css. Loaded after the built bundle so the
      runtime values win even when the deployed tailwind.min.css is stale. -->
 <link rel="stylesheet" href="__STATIC_PREFIX__/tokens.css">
@@ -244,17 +245,48 @@
      breakpoint is introduced. */
   .header-meta { min-height: 60px; }
   @media (min-width: 640px) { .header-meta { min-height: 42px; } }
+  /* The desktop 42 px reservation is the normal-text two-row height. At 200 %
+     text the settled meta row grows with the schedule: at 640 px a 24-26 px
+     root still fits the schedule on one line (two rows with the fleet), while
+     a 28 px+ root wraps it to a second line (three rows). The pre-paint boot
+     adds the 3-line class from that measured boundary, so each root reserves
+     exactly its settled height instead of a flat three-row cap. Normal text
+     keeps 42 px exactly. */
+  @media (min-width: 640px) {
+    html.header-large-text .header-meta { min-height: calc(2rem + 2px); }
+    html.header-large-text.header-meta-3line .header-meta {
+      min-height: calc(3rem + 2px);
+    }
+  }
   /* Counts wrap at group boundaries. Each group keeps its glyph, number, word
      and separator in one nowrap box, so a wrap can never split "9" from
      "online" or leave a separator alone; `#fleet-summary` is the wrap owner. */
   #fleet-summary { flex-wrap: wrap; row-gap: 2px; }
+  /* The pre-metrics "N models - no results yet, M archived" sentence is a
+     transient: the live counts replace it within a frame or two. At 200 % text
+     it is three lines while the settled state is one, and the fixed
+     .header-meta reservation cannot cover it. Clamp only that transient to the
+     settled line count; the full sentence stays in textContent and the
+     aria-label, and the group-boundary wrapping at normal roots is untouched. */
+  #fleet-summary.fleet-summary-clamped {
+    display: block; flex: 1 1 100%; min-width: 0; max-width: 100%;
+    height: 1rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
   .fleet-count { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   /* At 200 % text the compact header has no viewport budget of its own. The
      measured chrome owner adds `header-tight` above root24; the fleet is the
      primary status, so the cadence line yields to it and the separator (which
-     would have nothing to separate) disappears with that line. */
+     would have nothing to separate) disappears with that line. The cadence
+     line never paints in the tight header, not only after the fleet arrives:
+     the config answer can land before the registry, and that schedule-only
+     meta row is the tall transient (60 -> 98 px at 320/root32) that grew the
+     settled header. Until the fleet arrives the reserved compact height stays
+     blank, so the header cannot move in the config -> registry window. */
   @media (max-width: 639px) {
-    .header-tight .header-meta.has-fleet .header-schedule-group { display: none; }
+    .header-tight .header-meta .header-schedule-group { display: none; }
+    /* The separator is meaningful only while the fleet is present: keep the
+       higher-specificity `has-fleet` owner so the base pseudo-item rule below
+       cannot re-add it. */
     .header-tight .header-meta.has-fleet #fleet-summary.has-schedule::before { content: none; }
   }
   @media (min-width: 640px) {
@@ -306,6 +338,15 @@
       being clipped. The base ellipsis stays for names that fit on normal
       desktop widths. */
    #repo-link + a h1.wordmark-wrap {
+     white-space: normal; overflow-wrap: anywhere; text-overflow: clip;
+     line-height: 1.2;
+   }
+   /* The pre-paint boot adds `header-large-text` in the head. From the first
+      paint on, a 200 % wordmark may wrap (and uses the tight line-height); the
+      measured class only records whether it actually does. This keeps the
+      header geometry independent of when the module's (or the loaded font's)
+      measurement runs. */
+   html.header-large-text #repo-link + a h1 {
      white-space: normal; overflow-wrap: anywhere; text-overflow: clip;
      line-height: 1.2;
    }
@@ -813,6 +854,16 @@
     #modal-title .modal-provider-group {
       flex: 0 1 100%; max-width: 100%;
       padding-right: var(--modal-close-reserve); box-sizing: border-box;
+    }
+    /* A text-only provider wider than the close-reserved slot keeps its own
+       full row below the close band instead of painting three glyphs and an
+       ellipsis. The measured class is set by the modal title owner; the reserve
+       is dropped only then, and the header row gains the close band as top
+       padding so the wider text can never sit under the close target. Logo
+       providers keep the compact 44 px chip row. */
+    #modal-title.provider-wide .modal-provider-group { padding-right: 0; }
+    .modal-header-row:has(#modal-title.provider-wide) {
+      padding-top: calc(min(2.75rem, 44px) + 0.75rem);
     }
     /* The name is the identity line, not a clamped preview. A compact 1.2
        line-height keeps a four-line 30-character name inside the same header
@@ -1545,6 +1596,11 @@
     .filter-clear { padding: 8px 12px; font-size: 12px; }
   }
 </style>
+<!-- The one pre-paint chrome reservation. A classic parser-blocking script in
+     the head (not a post-body fetch) so the root/width classes are on the
+     document before the header can be painted; it publishes the measurement
+     helper the module reuses for the wordmark. -->
+<script src="__STATIC_PREFIX__/js/chrome-boot.js"></script>
 </head>
 <body class="text-text-primary">
 

@@ -202,10 +202,16 @@ def test_a_one_row_page_reads_one_chunk_payload(fresh_db, monkeypatch):
         f"{len(fetched)} chunk payload(s): {fetched}")
 
     # A warm decoded-chunk cache is reused without a payload read. The paged
-    # bridge streams cold chunks and does not fill the cache, so warm it through
-    # the point loader that owns the small-read cache.
+    # bridge and the point loaders stream and do not fill the cache, so warm it
+    # through the cache owner directly.
     coldstore.clear_cache()
-    assert db.load_all_last_benchmark_results(model_keys={key})[key]
+    with db._ReadConn() as conn:
+        columns = cold_db.cold_columns(conn)
+        chunk = coldstore.hydrate_chunk(conn, dict(conn.execute(
+            "SELECT * FROM cold_chunks WHERE model_key = ? "
+            "ORDER BY period_start DESC LIMIT 1",
+            (key,)).fetchone()))
+    assert coldstore.decode_cached(chunk, columns)
     fetched.clear()
     rows = db.get_model_history(key, 1, test_type="benchmark")
     assert len(rows) == 1

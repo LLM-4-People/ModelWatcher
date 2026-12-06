@@ -1,6 +1,6 @@
 // Help/reference panel with Legend + Glossary tabs. Uses callback pattern
 // (setCloseNotifPanel) instead of importing notifications.js to avoid a cycle.
-import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, topModalDialog, toggleCollapsible, watchBreakpoint, setBodyLock, restoreFocusIfInside, setDialogProjection, clearDialogProjection } from './utils.js';
+import { HELP, esc, initSheetDrag, collapsibleHTML, setHTML, dotHTML, trapTabIn, topModalDialog, toggleCollapsible, watchBreakpoint, setBodyLock, restoreDialogFocus, setDialogProjection } from './utils.js';
 import { tierScaleHTML, FRESHNESS_TIERS, TIER_DOT_BG } from './format.js';
 import { STATUS_LEGEND, STATUS_VIEW, statusViewLabel } from './status.js';
 import { state, _NOTIF_OPTS } from './state.js';
@@ -238,10 +238,11 @@ export function closeHelpPanel() {
   // date popover): Escape / the close button leave focus inside the panel, a
   // scrim press parks it on <body>, and both return to the opener; a click on a
   // real outside control has already moved focus there and must keep it.
-  restoreFocusIfInside(panel, btn);
+  // Release the projection before restoring focus: the opener is header
+  // chrome, and focus() on an inert control is a no-op.
+  restoreDialogFocus(panel, btn, { onlyInside: true });
   if (panel) panel.classList.remove('open');
   if (backdrop) backdrop.classList.remove('open');
-  clearDialogProjection(panel);
   setBodyLock(_HELP_LOCK_OWNER, false);
   if (panel) {
     panel.removeAttribute('aria-modal');

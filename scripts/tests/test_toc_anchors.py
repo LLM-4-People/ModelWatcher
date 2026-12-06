@@ -14,8 +14,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 def _anchor_from_heading(h):
     h = h.strip().lower()
     h = re.sub(r"[^\w\s-]", "", h)
-    h = re.sub(r"[\s]+", "-", h)
-    return h
+    # GitHub's slugger replaces every space with a hyphen; it does not
+    # collapse a run, so a removed punctuation mark leaves two hyphens.
+    return re.sub(r"\s", "-", h)
+
+
+def test_anchor_removes_punctuation_without_collapsing_spaces():
+    """A removed `+` leaves two hyphens, matching GitHub's per-space rule."""
+    assert _anchor_from_heading(
+        "Frontend (`frontend/js/` - 28 files: 27 ES modules + 1 classic script)"
+    ) == "frontend-frontendjs---28-files-27-es-modules--1-classic-script"
 
 
 def _extract_broken_anchors(path):

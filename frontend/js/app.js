@@ -2,7 +2,7 @@
 // instantly on revisit (Phase 1), then fresh data overwrites (Phase 2).
 // initNotifSystem MUST run before connectWS so prefs load before the WS
 // onopen sync - otherwise the server filters out all notifications.
-import { state, setMetrics, applyConfig, beginConfigRequest, LS, storageGet, storageSet } from './state.js';
+import { state, setMetrics, applyConfig, beginConfigRequest, settleConfigRequest, configRequestInFlight, LS, storageGet, storageSet } from './state.js';
 import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral, initChromeMetrics, addCamelCaseBreaks } from './utils.js';
 import { api, deployVersionAction, probeBackend, probeLiveness, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
 import { initTooltips } from './tooltips.js';
@@ -246,11 +246,21 @@ async function init() {
   // Phase 2: fetch fresh data (parallel) - providers + model capabilities
   const cfgGen = beginConfigRequest();
   const [cfg, registry, capsData] = await Promise.all([
-    api('/api/config'),
+    // The acceptance hook applies the body while the request still owns the
+    // lifecycle, so the API owner files the ETag only for an accepted
+    // representation. Settle the generation as soon as the config answer lands
+    // (including a transport failure or 304), so the recovery tick is not
+    // blocked by a slow registry/capabilities fetch and a failed generation is
+    // retried.
+    api('/api/config', {
+      accept: c => _applyCfg(c, { confirmed: true, gen: cfgGen }),
+      onNotModified: () => settleConfigRequest(cfgGen, true),
+    }).finally(() => settleConfigRequest(cfgGen)),
     fetchProviders(null),
     fetchModelInfoCapabilities(),
   ]);
-  if (_applyCfg(cfg, { confirmed: true, gen: cfgGen })) cacheSet('config', cfg, 3600);
+  if (cfg) cacheSet('config', cfg, 3600);
+  else _applyCfg(null);   // a missing body still paints the em-dash placeholder
   if (registry.providers) {
     applyProvidersData(registry.providers);
     cacheSet('providers_full', registry.providers, 3600);
@@ -357,27 +367,38 @@ async function init() {
         logInfo(logTag('App', '←', 'Recovered', 'Backend up'));
         if (!state.ws) { updateWSStatus('connecting'); connectWS(); }
         const cfgGen = beginConfigRequest();
-        api('/api/config').then(c => _applyCfg(c, { confirmed: true, gen: cfgGen })).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
+        api('/api/config', {
+          accept: c => _applyCfg(c, { confirmed: true, gen: cfgGen }),
+          onNotModified: () => settleConfigRequest(cfgGen, true),
+        }).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e)).finally(() => settleConfigRequest(cfgGen));
         _retryRegistryLoad();
       });
       return;
     }
-    // (b) `/api/config` has never been confirmed by the network. The
-    // IndexedDB first paint also writes `benchmarkInterval` (and the other
-    // config fields), so a non-null interval only says "some config was
-    // applied", not "the server answered this session": a warm cache plus one
-    // failed Phase-2 fetch kept hour-old words/thresholds/intervals forever.
-    // `state.configConfirmed` is that missing fact, written only by
-    // `applyConfig(cfg, { confirmed: true })`; a 304 never confirms because it
-    // carries no body, so the retry stays armed until a real one lands.
+    // (b) `/api/config` has not been confirmed by the network for the newest
+    // request generation. The IndexedDB first paint also writes
+    // `benchmarkInterval` (and the other config fields), so a non-null interval
+    // only says "some config was applied", not "the server answered this
+    // session": a warm cache plus one failed Phase-2 fetch kept hour-old
+    // words/thresholds/intervals forever. `state.configConfirmed` is that fact
+    // for the newest generation: `beginConfigRequest()` clears it, and only
+    // `applyConfig(cfg, { confirmed: true })` for that generation sets it; a
+    // 304 carries no body but confirms the representation its filed validator
+    // describes (the validator is only filed after an accepted body). A request
+    // already in flight blocks this tick: a slow-but-successful answer must not
+    // be superseded every 15 s by a newer generation that can never apply.
+    // `configRequestInFlight` bounds a hung request so the gate cannot stay
+    // closed forever.
     // On a real answer the whole card fleet is repainted so the new tier
     // thresholds and labels land instead of waiting for the next result.
-    if (!state.configConfirmed) {
+    if (!state.configConfirmed && !configRequestInFlight()) {
       const cfgGen = beginConfigRequest();
-      api('/api/config').then(c => {
-        const applied = _applyCfg(c, { confirmed: true, gen: cfgGen });
-        if (applied) scheduleUI({ models: Object.keys(state.metrics), summary: true, providers: true });
-      }).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e));
+      api('/api/config', {
+        accept: c => _applyCfg(c, { confirmed: true, gen: cfgGen }),
+        onNotModified: () => settleConfigRequest(cfgGen, true),
+      }).then(c => {
+        if (c) scheduleUI({ models: Object.keys(state.metrics), summary: true, providers: true });
+      }).catch(e => logError(logTag('App', '\u2190', 'Error', 'RecoveryConfig'), e)).finally(() => settleConfigRequest(cfgGen));
     }
     // (c) `/api/providers` has not answered. Route-specific, so it has its own
     // load fact (`state.registryLoad`) and no liveness probe: /livez, the socket

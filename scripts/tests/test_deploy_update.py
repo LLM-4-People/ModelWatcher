@@ -914,7 +914,15 @@ def test_image_mode_refuses_a_local_only_identity(world, digest, pull_output, ne
     assert needle in result.stderr
     assert str(world["compose"]) in result.stderr and "modelwatcher" in result.stderr
     assert "image: registry/repo:tag" in result.stderr and "--mode build" in result.stderr
-    assert _no_stop_up_tag(calls(world)[before:])
+    # A skipped pull did not move the tag. An empty RepoDigests after a successful
+    # pull did move it, so the refusal must put the captured previous image back;
+    # this is the safe form of the same refusal and never stops or starts.
+    if digest:
+        assert _no_stop_up_tag(calls(world)[before:])
+    else:
+        assert f"image tag sha256:0123456789abcdef {IMAGE}" in calls(world)[before:]
+        assert not any(re.search(r" (stop|up)( |$)", f" {c} ")
+                       for c in calls(world)[before:])
     assert marker(world).read_text().strip() == deployed
 
 

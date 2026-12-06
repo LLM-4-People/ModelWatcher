@@ -112,7 +112,10 @@ def _start_shipped_parser(work: Path) -> tuple[subprocess.Popen, int]:
 
     ``uvicorn[standard]`` installs httptools, so uvicorn's ``auto`` selects it;
     the Dockerfile contract test above pins that no ``--http`` flag changes it.
-    Retry a lost-port race instead of accepting a stranger's listener.
+    The test owns the listening socket and passes it with ``--fd``: a
+    free-port probe that closes before uvicorn binds can race another process
+    onto the port, and the readiness ``/livez`` would then adopt a stranger's
+    listener (503 at the cap, or connection-refused after it exits).
     """
     config_dir = work / "config"
     config_dir.mkdir()
@@ -139,47 +142,50 @@ def _start_shipped_parser(work: Path) -> tuple[subprocess.Popen, int]:
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
     })
 
-    for attempt in range(5):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        log_path = work / f"uvicorn-{attempt}.log"
+    # Own the port: the child inherits this bound/listening socket, so no
+    # other process can take the port between the probe and the bind.
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2048)
+    port = listener.getsockname()[1]
+    log_path = work / "uvicorn.log"
+    try:
         with open(log_path, "w", encoding="utf-8") as log:
             proc = subprocess.Popen(
-                # No --http: this is the shipped parser selection.
+                # No --http: this is the shipped parser selection. --fd keeps
+                # the test-owned listener; uvicorn never re-binds.
                 [sys.executable, "-m", "uvicorn", "backend.main:app",
-                 "--host", "127.0.0.1", "--port", str(port),
-                 "--log-level", "warning"],
+                 "--fd", str(listener.fileno()), "--log-level", "warning"],
                 cwd=str(ROOT), env=env, stdout=log,
                 stderr=subprocess.STDOUT,
+                pass_fds=(listener.fileno(),),
             )
-        deadline = time.monotonic() + 40
-        try:
-            while True:
-                if proc.poll() is not None:
-                    output = log_path.read_text(encoding="utf-8")
-                    if "address already in use" in output.lower():
-                        break
-                    raise AssertionError(
-                        f"uvicorn exited before readiness:\n{output}")
-                try:
-                    with urllib.request.urlopen(
-                            f"http://127.0.0.1:{port}/livez", timeout=1) as ready:
-                        if (ready.status == 200
-                                and json.load(ready) == {"status": "alive"}):
-                            return proc, port
-                except (OSError, ValueError):
-                    pass
-                if time.monotonic() > deadline:
-                    raise AssertionError(
-                        "uvicorn did not start:\n"
-                        + log_path.read_text(encoding="utf-8"))
-                time.sleep(0.1)
-        except BaseException:
-            _stop(proc)
-            raise
+    finally:
+        listener.close()
+    deadline = time.monotonic() + 40
+    try:
+        while True:
+            if proc.poll() is not None:
+                output = log_path.read_text(encoding="utf-8")
+                raise AssertionError(
+                    f"uvicorn exited before readiness:\n{output}")
+            try:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/livez", timeout=1) as ready:
+                    if (ready.status == 200
+                            and json.load(ready) == {"status": "alive"}):
+                        return proc, port
+            except (OSError, ValueError):
+                pass
+            if time.monotonic() > deadline:
+                raise AssertionError(
+                    "uvicorn did not start:\n"
+                    + log_path.read_text(encoding="utf-8"))
+            time.sleep(0.1)
+    except BaseException:
         _stop(proc)
-    raise AssertionError("no free port after 5 attempts")
+        raise
 
 
 def _status(port: int, path: str = "/api/config") -> str:
@@ -195,6 +201,19 @@ def _status(port: int, path: str = "/api/config") -> str:
                 break
             data.extend(chunk)
     return bytes(data).split(b"\r\n", 1)[0].decode("latin-1")
+
+
+def _read_until(sock: socket.socket, marker: bytes, deadline: float) -> bytes:
+    """Read one frame header, bounded, without closing the connection."""
+    data = bytearray()
+    while marker not in data:
+        sock.settimeout(max(0.01, deadline - time.monotonic()))
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise AssertionError(
+                f"the server closed before {marker!r}: {bytes(data)!r}")
+        data.extend(chunk)
+    return bytes(data)
 
 
 def _interface_ip() -> str | None:
@@ -213,8 +232,8 @@ def test_shipped_parser_holds_a_preheader_socket_beside_the_connection_cap(tmp_p
 
     This is deliberately a characterisation of the shipped parser, not a pass:
     the 1 MiB incomplete header must still be held (if a future parser closes
-    it, this assertion fails and the deployment contract is re-reviewed), a
-    normal request must still be admitted beside it, and a second parsed
+    it, this assertion fails and the deployment contract is re-reviewed), the
+    first parsed request must be admitted beside it, and a second parsed
     request must then see the one-slot cap. That is exactly why the compose
     mapping and the proxy directives above are hard requirements.
     """
@@ -244,26 +263,35 @@ def test_shipped_parser_holds_a_preheader_socket_beside_the_connection_cap(tmp_p
             "re-evaluate the S3-2 deployment contract (h11 still leaves the "
             "per-socket aggregate, so a parser change alone is not the fix)")
 
-        # A parsed request is still admitted beside the held header: the cap
-        # does not count it.
-        assert _status(port) == "HTTP/1.1 200 OK"
-
-        # Consume the single parsed-request slot with a body that never ends.
+        # The slot-holding POST must be the *first* parsed request. The
+        # previous shape opened a completed probe first and then a slow POST;
+        # it lost when the probe's ASGI ``finally`` still owned the one slot,
+        # because uvicorn writes the response and closes the transport inside
+        # ``send()`` before ``ConnectionLimiterMiddleware`` decrements, and no
+        # client-visible event follows that decrement. ``Expect: 100-continue``
+        # is emitted only from the running ASGI ``receive()``, so it is the
+        # deterministic proof that this POST is the admitted slot holder.
         slow = socket.create_connection(("127.0.0.1", port), timeout=5)
         slow.sendall(
             b"POST /api/client-error HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-            b"Content-Type: application/json\r\nContent-Length: 50\r\n\r\n{")
-        deadline = time.monotonic() + 5
-        while True:
-            status = _status(port)
-            if status == "HTTP/1.1 503 Service Unavailable":
-                break
-            assert time.monotonic() < deadline, (
-                f"the parsed-request cap never engaged: {status}")
-            time.sleep(0.05)
+            b"Content-Type: application/json\r\nContent-Length: 50\r\n"
+            b"Expect: 100-continue\r\n\r\n{")
+        interim = _read_until(slow, b"\r\n\r\n", time.monotonic() + 5)
+        assert interim.startswith(b"HTTP/1.1 100 Continue"), (
+            "the one slot was not held by the first parsed request: "
+            f"{interim[:80]!r}")
 
-        # The pre-header socket is still outside the count.
-        assert _status(port) == "HTTP/1.1 503 Service Unavailable"
+        # The pre-header socket is outside the count while the POST holds the
+        # single parsed-request slot, so the next parsed request is capped.
+        assert _status(port) == "HTTP/1.1 503 Service Unavailable", (
+            "the first parsed request did not hold the one-slot cap")
+
+        # Prove the POST was admitted (not a rejected 503): complete its body
+        # and read the handler's own response while it still held the slot.
+        slow.sendall(b'"pad":"' + b"a" * 40 + b'"}')
+        final = _read_until(slow, b"\r\n\r\n", time.monotonic() + 5)
+        assert final.startswith(b"HTTP/1.1 422"), (
+            f"the slot-holding POST was rejected: {final[:80]!r}")
 
         ip = _interface_ip()
         if ip is not None:

@@ -130,31 +130,53 @@ restore_snapshot_aside() {
   return 0
 }
 
+# A candidate the startup recovery may adopt or must remove: a real directory
+# (never a symlink) with both documents. A `.tmp.*` staging directory is
+# adoptable only when its identity file was also written, because the capture
+# writes that file after the documents and before the rename: a tmp without it
+# was interrupted mid-copy and is incomplete, never last-good. A `.old.*`
+# directory is a completed snapshot and predates the identity requirement.
+snapshot_recovery_candidate() {
+  local candidate=$1 require_identity=$2
+  [ -d "$candidate" ] && [ ! -L "$candidate" ] || return 1
+  [ -f "$candidate/app.yaml" ] && [ -f "$candidate/models.yaml" ] || return 1
+  if [ "$require_identity" = "1" ] \
+      && [ ! -f "$candidate/$MW_CONFIG_SNAPSHOT_IDENTITY" ]; then
+    return 1
+  fi
+  return 0
+}
+
 # Recover an aside left by an untrappable SIGKILL in the two-rename window, and
-# never leave a `.old.*` credential copy behind. The live snapshot path is
-# authoritative: only when it is absent is the newest valid aside restored.
-# Validation is directory, not symlink, with both documents, so a stray file or
-# an attacker-planted link is never installed as last-good.
+# never leave a `.old.*` or `.tmp.*` credential copy behind. The live snapshot
+# path is authoritative: only when it is absent is the newest valid candidate
+# restored. `capture_config_snapshot` and `invalidate_config_snapshot` create
+# `.tmp.*` staging directories; a SIGKILL there leaves the same documents a
+# `.old.*` window does, so both names are scanned. Validation is directory, not
+# symlink, with both documents (and, for a staging directory, its identity), so
+# a stray, partial, or attacker-planted link is never installed as last-good.
 #
 # Defined before the mode branches: the SIGKILL recovery must run before either
 # mode's "already deployed" fast path, including the build-mode marker exit,
 # which is above the main deploy sequence.
 recover_config_snapshot_aside() {
-  local candidate newest="" newest_mtime=0 mtime
+  local candidate newest="" newest_mtime=0 mtime require_identity
   if [ "$MW_DRY_RUN" = "1" ]; then
     return 0
   fi
   if [ ! -e "$MW_CONFIG_SNAPSHOT_DIR" ] && [ ! -L "$MW_CONFIG_SNAPSHOT_DIR" ]; then
-    for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.*; do
+    for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.* "$MW_CONFIG_SNAPSHOT_DIR".tmp.*; do
       [ -e "$candidate" ] || [ -L "$candidate" ] || continue
-      if [ -d "$candidate" ] && [ ! -L "$candidate" ] \
-          && [ -f "$candidate/app.yaml" ] && [ -f "$candidate/models.yaml" ]; then
-        mtime="$(stat -c '%Y' "$candidate" 2>/dev/null || printf '0')"
-        case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
-        if [ -z "$newest" ] || [ "$mtime" -ge "$newest_mtime" ]; then
-          newest=$candidate
-          newest_mtime=$mtime
-        fi
+      case "$candidate" in
+        "$MW_CONFIG_SNAPSHOT_DIR".tmp.*) require_identity=1 ;;
+        *) require_identity=0 ;;
+      esac
+      snapshot_recovery_candidate "$candidate" "$require_identity" || continue
+      mtime="$(stat -c '%Y' "$candidate" 2>/dev/null || printf '0')"
+      case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
+      if [ -z "$newest" ] || [ "$mtime" -ge "$newest_mtime" ]; then
+        newest=$candidate
+        newest_mtime=$mtime
       fi
     done
     if [ -n "$newest" ]; then
@@ -165,7 +187,7 @@ recover_config_snapshot_aside() {
       fi
     fi
   fi
-  for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.*; do
+  for candidate in "$MW_CONFIG_SNAPSHOT_DIR".old.* "$MW_CONFIG_SNAPSHOT_DIR".tmp.*; do
     [ -e "$candidate" ] || [ -L "$candidate" ] || continue
     [ "$candidate" = "$newest" ] && continue
     remove_snapshot_tree "$candidate" \
@@ -332,6 +354,10 @@ MW_COMPOSE_FILE="$(readlink -f "$MW_COMPOSE_FILE")"
 # preflights and recreates from this snapshot, never from the operator's live
 # document (which may already contain the new release's required keys).
 : "${MW_CONFIG_SNAPSHOT_DIR:=${MW_STATE_FILE}.config}"
+# The identity filename inside a snapshot. Defined before the startup
+# recovery call (which validates a staging directory's identity) so the
+# recovery never reads an unset variable.
+MW_CONFIG_SNAPSHOT_IDENTITY=identity
 # The failed-target record is the durable "attempted and failed" state the
 # success-only marker cannot express. It is derived from the marker path so the
 # installer, cron, and a default run all agree on one location. Both modes use
@@ -595,7 +621,6 @@ rollback_snapshot=""
 # It lets invalidation record "this image has no document" instead of leaving a
 # document that belongs to an older image.
 snapshot_image_id=""
-MW_CONFIG_SNAPSHOT_IDENTITY=identity
 
 # A local image id as Docker prints it: `sha256:` plus hexadecimal. A bare
 # 64-hex value is also accepted because that is the real `docker compose images
@@ -1678,7 +1703,13 @@ if [ "$image_mode" = "1" ]; then
     run "${compose[@]}" pull "$MW_SERVICE"
     identity="$pull_name"
   else
+    # From the moment the pull client starts, it can move the service tag. Set
+    # the guard before the command, not after it: a trappable signal delivered
+    # while the client is finishing still has to restore the previous
+    # reference, and the command's success cannot be observed in that window.
+    compose_tag_moved=1
     if ! pull_output="$("${compose[@]}" pull "$MW_SERVICE" 2>&1)"; then
+      compose_tag_moved=0
       printf '%s\n' "$pull_output" >&2
       log "ERROR: pull failed; $MW_SERVICE keeps running the previous image" >&2
       exit 1
@@ -1686,25 +1717,39 @@ if [ "$image_mode" = "1" ]; then
     if [ -n "$pull_output" ]; then printf '%s\n' "$pull_output"; fi
     skipped="$(printf '%s\n' "$pull_output" | grep -iE 'no image to be pulled|skipped' | head -n1 || true)"
     if [ -n "$skipped" ]; then
+      # A skipped pull did not move the tag, so the guard is cleared before the
+      # refusal; only a successful pull reaches the paths below with it set.
+      compose_tag_moved=0
       die "image mode needs a registry-backed image for service '$MW_SERVICE' in $MW_COMPOSE_FILE: docker compose pull reported '$skipped'. Use an 'image: registry/repo:tag' reference (no build:), or --mode build for a local build."
     fi
-    # The pull succeeded and moved the service tag; from here an interrupt must
-    # put the previous reference back.
-    compose_tag_moved=1
     # The deployed identity is the registry digest, never a local image id. A
     # build-only service has no RepoDigests and must not be restarted as if a
     # new release had been pulled. The same inspect returns the revision label.
-    image_info="$(docker image inspect --format "$IMAGE_IDENTITY_FORMAT" "$pull_name" 2>/dev/null || true)"
+    image_inspect_rc=0
+    image_info="$(docker image inspect --format "$IMAGE_IDENTITY_FORMAT" "$pull_name" 2>/dev/null)" \
+      || image_inspect_rc=$?
+    if [ "$image_inspect_rc" -ne 0 ]; then
+      # A failed inspect is not evidence that the pull did not move the tag.
+      # Restore like every other post-pull refusal instead of clearing the
+      # guard and calling the unreadable image "local-only".
+      restore_compose_tag "after the unreadable image identity" || true
+      die "image mode could not read the image identity for service '$MW_SERVICE' in $MW_COMPOSE_FILE: docker image inspect '$pull_name' exited $image_inspect_rc. The pull may already have moved the compose reference; check the daemon and retry."
+    fi
     identity="${image_info%%|*}"
     image_revision="${image_info#*|}"
     if [ "$image_revision" = "$image_info" ]; then image_revision=""; fi
     if [ -z "$identity" ]; then
-      compose_tag_moved=0
+      # The pull succeeded; whether the image is local-only or its digest is
+      # missing, the reference may name the pulled candidate and must be put
+      # back. restore_compose_tag clears the guard (and says why) when there
+      # is no captured previous image to restore.
+      restore_compose_tag "after the missing image digest" || true
       die "image mode needs a registry-backed image for service '$MW_SERVICE' in $MW_COMPOSE_FILE: '$pull_name' has no RepoDigests (a local-only build). Use an 'image: registry/repo:tag' reference (no build:), or --mode build for a local build."
     fi
     case "$identity" in
       *@*) ;;
-      *) compose_tag_moved=0; die "image mode resolved '$pull_name' to '$identity' for service '$MW_SERVICE' in $MW_COMPOSE_FILE, not a registry digest; use an 'image: registry/repo:tag' reference, or --mode build for a local build." ;;
+      *) restore_compose_tag "after the non-digest image identity" || true
+         die "image mode resolved '$pull_name' to '$identity' for service '$MW_SERVICE' in $MW_COMPOSE_FILE, not a registry digest; use an 'image: registry/repo:tag' reference, or --mode build for a local build." ;;
     esac
     deployed_rev="$(cat "$MW_STATE_FILE" 2>/dev/null || true)"
     # The marker holds the registry digest (`repo@sha256:...`). A legacy bare
@@ -1796,11 +1841,15 @@ else
   pull_name="$(service_image)"
   [ -n "$pull_name" ] || die "cannot resolve the image for $MW_SERVICE from the compose file"
   log "building $MW_SERVICE"
+  # The build tags the service reference as its last action. Set the guard
+  # before the command so a trappable signal at completion restores the
+  # previous reference; a failed build did not tag, so its branch clears it.
+  compose_tag_moved=1
   if ! run "${compose[@]}" build "$MW_SERVICE"; then
+    compose_tag_moved=0
     log "ERROR: build failed; $MW_SERVICE keeps running the previous image" >&2
     exit 1
   fi
-  compose_tag_moved=1
   # The candidate is built; validate the deployment's mounted config with its
   # loader before the stop, so a release the new image would refuse at startup
   # cannot take the running service down. The build moved the service tag to the

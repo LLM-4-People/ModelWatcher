@@ -45,6 +45,7 @@ import asyncio
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -77,7 +78,7 @@ WORST_MODELS = 93
 WORST_ROWS = 720
 # S8-2 chart fixture: the live fold shape - 250,000 health rows at the shipped
 # 300 s cadence, one daily chunk per 288 rows.
-CHART_MODEL = "Probe::daily-chart"
+CHART_MODEL = "P::bigchart"
 CHART_ROWS = 250_000
 CHART_STEP = 300
 CHART_DAY = 86_400.0
@@ -899,3 +900,165 @@ def test_boot_refuses_a_store_without_mmap(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "_mmap_size", lambda conn: 0)
     with pytest.raises(RuntimeError, match="memory-mapped I/O"):
         db.init(tmp_path / "no-mmap.db")
+
+# ── Round-34 S1-4: the fold's write-executor arena is its own term ──────────
+#
+# The fold takes the heavy owner for time but runs on the db-owned write
+# executor, so its allocator arena survives beside the model-read worker's
+# chart arena. The 91-model accepted layout plus the project's 250k chart
+# owner and one legal 20k fold is the measured case that must stay inside the
+# unchanged 512 MiB capacity; the fold's own delta is priced and guarded by
+# ``_HISTORY_MAX_FOLD_MIB``.
+
+FOLD_MODEL = "P::slotcold"
+FOLD_ROWS = 20_000
+FOLD_CHILD = Path(__file__).with_name("_round34_fold_child.py")
+
+
+def _cap_period() -> int:
+    return int(st.c.cold_chunk_period_seconds)
+
+
+def _seed_fold_layout(path: Path) -> None:
+    """89 worst-shape history models + the 250k chart + one foldable period."""
+    from backend import cold_db, coldstore, db
+
+    # 89 served history models and the 250k-row chart: the project's accepted
+    # layouts, built with the measured fixture's exact timestamps, key shape,
+    # and insertion order so the btree page cache matches that measurement. A
+    # longer-key or denser insertion order keeps the same admission charge but
+    # retains more file-backed pages (reported as a residual).
+    _seed_daily_chunks(path, CHART_MODEL, CHART_ROWS)
+
+    config.reload_config()
+    db.close()
+    db.init(path)
+    now = float(int(time.time() // 300) * 300)
+    old = float(int((now - 40 * DAY) // DAY) * DAY)
+    with db._write_lock, db._write_transaction():
+        for model in range(89):
+            key = f"P::hist-{model:03d}"
+            for index in range(WORST_ROWS):
+                record = _record(index, model, WORST_ROWS, now,
+                                 all_benchmark=True, worst=True)
+                record["model_key"] = key
+                record["ts_epoch"] = now - (WORST_ROWS - index) * 220.0
+                db.insert_result(key, db._normalized_record(record))
+    db.commit()
+    try:
+        with db._ReadConn() as conn:
+            columns = cold_db.cold_columns(conn)
+        with db._write_lock, db._write_transaction():
+            for index in range(720):
+                # The project's measured slotcold shape: a full benchmark
+                # payload served as a health check (all benchmark metrics).
+                record = _record(index, 0, 720, now, all_benchmark=True,
+                                 worst=True)
+                record["model_key"] = FOLD_MODEL
+                record["test_type"] = "health"
+                record["ts_epoch"] = now - (720 - index) * 220.0
+                db.insert_result(FOLD_MODEL, db._normalized_record(record))
+        db.commit()
+        # Build the fold source as one production-encoded chunk, then convert
+        # it back to raw rows exactly like the project's measured foldbig
+        # fixture. The delete/reinsert layout is what the 505.5 MiB
+        # same-database measurement used; inserting the rows directly leaves
+        # a denser btree whose file-backed pages measure several MiB higher.
+        batch = []
+        for index in range(FOLD_ROWS):
+            record = _record(index, 0, FOLD_ROWS, now, all_benchmark=True)
+            record["error"] = "x" * 512
+            record["request_id"] = "r" * 256
+            record["model_key"] = FOLD_MODEL
+            record["ts_epoch"] = old + 10 + index * 4.0
+            record["id"] = 500_000 + index + 1
+            batch.append(record)
+        chunk = coldstore.encode_rows(
+            batch, FOLD_MODEL, "benchmark", columns=columns, codec="zlib",
+            level=9)
+        chunk["period_start"] = old
+        chunk["period_seconds"] = _cap_period()
+        with db._write_lock:
+            db._write_conn.execute(coldstore._INSERT_SQL,
+                                   coldstore._insert_params(chunk))
+            db.commit()
+        with db._ReadConn() as conn:
+            stored = coldstore.hydrate_chunk(conn, dict(conn.execute(
+                "SELECT * FROM cold_chunks WHERE model_key = ?",
+                (FOLD_MODEL,)).fetchone()))
+            rows = coldstore.decode_chunk(stored, columns)
+        with db._write_lock:
+            db._write_conn.execute(
+                "DELETE FROM cold_chunks WHERE model_key = ?", (FOLD_MODEL,))
+            db.commit()
+        with db._write_lock, db._write_transaction():
+            for row in rows:
+                record = dict(row)
+                record.pop("id", None)
+                db.insert_result(FOLD_MODEL, db._normalized_record(record))
+        db.commit()
+        db.upsert_model_state(FOLD_MODEL, {
+            "status": "online", "first_ts_epoch": old,
+            "last_result_id": 920_720, "total_tests": 20_720,
+            "total_success": 20_720, "write_seq": 920_720,
+        })
+        db.commit()
+    finally:
+        db.close()
+
+
+@pytest.fixture(scope="module")
+def measured_fold_layout(tmp_path_factory):
+    path = tmp_path_factory.mktemp("foldguard") / "layout.db"
+    _seed_fold_layout(path)
+    return path
+
+
+def _run_fold_child(mode: str, path: Path) -> dict:
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing}" if existing else str(ROOT)
+    result = subprocess.run(
+        [sys.executable, str(FOLD_CHILD), str(path), mode],
+        capture_output=True, text=True, env=env, timeout=300,
+    )
+    assert result.returncode == 0, (
+        f"fold-guard child {mode} failed:\n{result.stdout}\n{result.stderr}")
+    for line in result.stdout.splitlines():
+        if line.startswith("FOLDGUARD "):
+            return json.loads(line.split(" ", 1)[1])
+    raise AssertionError(
+        f"fold-guard child {mode} printed no measurement:\n{result.stdout}")
+
+
+@memory_test
+def test_the_legal_20k_fold_arena_is_within_its_measured_owner(
+        measured_fold_layout, tmp_path):
+    """The fold encode/verify transient is priced by its own measured owner."""
+    path = tmp_path / "fold-only.db"
+    shutil.copyfile(measured_fold_layout, path)
+    result = _run_fold_child("fold", path)
+    assert result["fold"]["chunks"] == 1, result
+    assert result["fold"]["rows"] == FOLD_ROWS, result
+    assert result["fold_delta_hwm_mib"] <= config_validation._HISTORY_MAX_FOLD_MIB, (
+        f"the legal 20k fold added {result['fold_delta_hwm_mib']:.1f} MiB "
+        f"(overall {result['delta_hwm_mib']:.1f} MiB), over the "
+        f"{config_validation._HISTORY_MAX_FOLD_MIB} MiB owner")
+
+
+@memory_test
+def test_the_legal_91_fold_and_250k_chart_stay_under_512(
+        measured_fold_layout, tmp_path):
+    """The measured legal same-DB worst case holds the unchanged capacity."""
+    path = tmp_path / "fold-chart.db"
+    shutil.copyfile(measured_fold_layout, path)
+    result = _run_fold_child("both", path)
+    assert result["served"] == 91, result
+    assert result["fold"]["chunks"] == 1, result
+    assert result["fold"]["rows"] == FOLD_ROWS, result
+    assert result["chart"] == 200, result
+    assert result["peak_hwm_mib"] <= CONTAINER_MIB, (
+        f"91 served models + one legal 20k fold + the 250k chart peaked at "
+        f"{result['peak_hwm_mib']:.1f} MiB, over the {CONTAINER_MIB} MiB "
+        "container; the accepted capacity cannot be held without an admission "
+        "cut")

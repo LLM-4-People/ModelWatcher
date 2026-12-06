@@ -1065,7 +1065,7 @@ def test_the_registry_revalidates_its_cached_entity(tmp_path):
     assert "if (!qs && _etags[etagKey]) headers['If-None-Match'] = _etags[etagKey];" in api, (
         "the registry still never sends the conditional header it decodes"
     )
-    helper = api[api.index("async function _acceptJson(res, etagKey)"):]
+    helper = api[api.index("async function _acceptJson(res, etagKey"):]
     helper = helper[:helper.index("\n}") + 2]
     assert "const etag = res.headers.get('ETag');" in helper, (
         "the one accept owner no longer reads the validator"
@@ -1208,10 +1208,16 @@ def test_an_unread_or_failed_body_never_files_the_validator(tmp_path):
     parses; these cases drive the real module with a fetch stub.
     """
     api = _read("api.js")
-    helper_at = api.index("async function _acceptJson(res, etagKey)")
+    helper_at = api.index("async function _acceptJson(res, etagKey")
     helper = api[helper_at:]
     helper = helper[:helper.index("\n}") + 2]
     assert "const body = await res.json();" in helper
+    assert "if (accept && accept(body) === false) return null;" in helper, (
+        "the accept owner no longer gates filing on the caller's acceptance"
+    )
+    assert helper.index("accept(body)") < helper.index("_etags[etagKey] = etag"), (
+        "the accept owner files the validator before the caller accepts the body"
+    )
     assert helper.index("await res.json()") < helper.index("_etags[etagKey] = etag"), (
         "the accept owner files the validator before the body resolves"
     )

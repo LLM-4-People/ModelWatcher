@@ -57,29 +57,48 @@ export function adoptRowId(target, source) {
   }
 }
 
-// Newest first, then newest row id: the stable tie-break for equal timestamps,
-// matching the backend's (ts_epoch, id) ordering.
-function rowTimeDesc(a, b) {
+// Newest first, then newest row id: the backend's secondary order for every
+// metric sort and for `time DESC`. `time ASC` is different: `parse_sort('time')`
+// emits `ts_epoch ASC, id ASC`, so the id tie-break follows the time direction.
+// A live row has no committed id yet; its committed id will be the newest, so
+// it ranks as +∞: last in an ascending tie group and first in a descending one.
+// The direction is the one fact the caller knows, so it is passed in rather
+// than duplicated here.
+function rowIdRank(row) {
+  if (row.row_id == null) return Infinity;
+  const id = Number(row.row_id);
+  return Number.isFinite(id) ? id : Infinity;
+}
+
+function rowTimeTie(a, b, tieDir) {
   const at = a.ts_epoch ?? 0;
   const bt = b.ts_epoch ?? 0;
   if (at !== bt) return bt - at;
-  return (Number(b.row_id) || 0) - (Number(a.row_id) || 0);
+  const ai = rowIdRank(a);
+  const bi = rowIdRank(b);
+  if (ai === bi) return 0;
+  if (tieDir > 0) return ai < bi ? -1 : 1;
+  return ai > bi ? -1 : 1;
 }
 
 export function compareRows(field, mul) {
+  // The SQL secondary order is selected by the sort, not by the primary field
+  // alone: only `time ASC` flips the id tie-break to ASC. Every metric sort and
+  // `time DESC` keep `ts_epoch DESC, id DESC`.
+  const tieDir = field === 'ts_epoch' && mul > 0 ? 1 : -1;
   return (a, b) => {
     const av = a[field];
     const bv = b[field];
     // SQLite orders NULL before every value in ASC and after every value in
     // DESC. The multiplier carries the requested direction, so the NULL group
-    // follows it; `rowTimeDesc` is the tie-break inside that group.
+    // follows it; the tie-break matches the sort's own secondary order.
     if (av == null || bv == null) {
-      if (av == null && bv == null) return rowTimeDesc(a, b);
+      if (av == null && bv == null) return rowTimeTie(a, b, tieDir);
       const nullFirst = mul > 0;
       return av == null ? (nullFirst ? -1 : 1) : (nullFirst ? 1 : -1);
     }
     if (av !== bv) return (av < bv ? -1 : 1) * mul;
-    return rowTimeDesc(a, b);
+    return rowTimeTie(a, b, tieDir);
   };
 }
 

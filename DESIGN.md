@@ -248,6 +248,14 @@ voices in this document; the CSS tokens are `--chart-cc-tps` / `--chart-cc-batch
 **Character:** A working sans with a tall x-height and true tabular figures. It reads
 as instrumentation because of consistency, not because it is condensed or monospaced.
 
+**Loading contract:** `font-display: optional` with a preloaded latin woff2. A cold
+load either paints Inter or keeps the declared fallback for the whole view; it never
+swaps the header after first paint. `'Inter Fallback'` is the declared
+metric-compatible face (`size-adjust: 107.40%`, Inter's ascent/descent/line-gap
+overrides), and its `src` names both `local('Arial')` and `local('Liberation
+Sans')`, the metric clone that exists on the Linux render hosts, so the face
+resolves instead of silently falling through to `system-ui`.
+
 ### Hierarchy
 - **Headline** (600, 18 px, 1.56, -0.025em): app name and modal model name. Never
   larger; the data is the hero. Below 640 px the app name drops to 16 px/1.5

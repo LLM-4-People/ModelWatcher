@@ -343,7 +343,7 @@ def test_runner_forwards_ws_max_size_env(tmp_path):
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     [
-        ("UVICORN_WS_MAX_SIZE", "0", "UVICORN_WS_MAX_SIZE must be at least 1"),
+        ("UVICORN_WS_MAX_SIZE", "0", "UVICORN_WS_MAX_SIZE must be at least 40960"),
         ("UVICORN_WS_PING_INTERVAL", "-1", "UVICORN_WS_PING_INTERVAL must be at least 0"),
         ("UVICORN_WS_MAX_SIZE", "not-an-int", "UVICORN_WS_MAX_SIZE must be a valid int"),
         ("UVICORN_WS_PING_TIMEOUT", "not-a-float", "UVICORN_WS_PING_TIMEOUT must be a valid float"),

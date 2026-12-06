@@ -1121,10 +1121,15 @@ def test_apply_config_tolerates_a_missing_config(tmp_path):
     assert "applyConfig(cfg, { confirmed, gen })" in app, (
         "the config owner no longer receives the caller's provenance/generation"
     )
-    # Every network site says so explicitly; no caller may rely on the default.
-    assert "_applyCfg(cfg, { confirmed: true, gen: cfgGen })" in app, "init Phase 2 lost its confirmation"
-    assert app.count("_applyCfg(c, { confirmed: true, gen: cfgGen })") == 2, (
-        "the recovery/reload sites must confirm the network body explicitly"
+    # Every network site says so explicitly through the acceptance hook; no
+    # caller may rely on the default. Phase 2, backend recovery and the 15 s
+    # tick all hand the generation-checked apply to the API owner, which files
+    # the validator only after this hook accepts the body.
+    assert app.count("accept: c => _applyCfg(c, { confirmed: true, gen: cfgGen })") == 3, (
+        "a config call site lost the acceptance hook/generation"
+    )
+    assert app.count("_applyCfg(c, { confirmed: true, gen: cfgGen })") == 3, (
+        "the config call sites must confirm the network body explicitly"
     )
     assert "_applyCfg(c)" not in app and "_applyCfg(cfg)" not in app
 
@@ -1303,6 +1308,8 @@ export const _etags = {};
 export function setMetrics() {}
 export function applyConfig(cfg) { (globalThis.__applied ??= []).push(cfg); }
 export const beginConfigRequest = () => 1;
+export const configRequestInFlight = () => false;
+export const settleConfigRequest = () => {};
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
 export function storageGet(key) {
   try {
@@ -1376,7 +1383,9 @@ def test_a_failed_registry_fetch_is_recorded_and_retried_with_a_warm_cache(tmp_p
         "export const state = { providerOrder: [], metrics: {}, fetchedProviders: new Set(),\n"
         "  _deployVersion: null, _backendDown: false, clientRTT: null, registryLoad: 'loading' };\n"
         "export function setMetrics() {}\n"
-        "export const beginConfigRequest = () => 1;\nexport function applyConfig() {}\n"
+        "export const beginConfigRequest = () => 1;\n"
+        "export const configRequestInFlight = () => false;\n"
+        "export const settleConfigRequest = () => {};\nexport function applyConfig() {}\n"
         "export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };\n"
         "export function storageGet(key) {\n  try {\n    const store = globalThis.localStorage;\n    return store ? store.getItem(key) : null;\n  } catch (e) { return null; }\n}\nexport function storageSet(key, value) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.setItem(key, String(value));\n    return true;\n  } catch (e) { return false; }\n}\nexport function storageRemove(key) {\n  try {\n    const store = globalThis.localStorage;\n    if (!store) return false;\n    store.removeItem(key);\n    return true;\n  } catch (e) { return false; }\n}\n",
         encoding="utf-8")
@@ -2588,6 +2597,8 @@ export const setMetrics = () => {};
 export const adjustCount = () => {};
 export const applyConfig = () => {};
 export const beginConfigRequest = () => 1;
+export const configRequestInFlight = () => false;
+export const settleConfigRequest = () => {};
 export const carryFullAuditResult = (prev, next) => next ?? prev;
 export const applyArchivedProjection = () => [];
 export const reconcileArchivedSummaries = () => [];
@@ -3009,6 +3020,8 @@ export const _etags = {};
 export function setMetrics() {}
 export function applyConfig() {}
 export const beginConfigRequest = () => 1;
+export const configRequestInFlight = () => false;
+export const settleConfigRequest = () => {};
 export const LS = { COLLAPSED: 'mw_collapsed', CLIENT_ID: 'mw_client_id' };
 export function storageGet(key) {
   try {
@@ -3047,7 +3060,15 @@ export const addCamelCaseBreaks = () => {};
 """,
     "api.mjs": """
 export { deployVersionAction } from '../../api/api.mjs';
-export const api = (...args) => globalThis.__api(...args);
+// The application's api() applies a config body through the caller's acceptance
+// hook before returning it; the harness must model that contract or the config
+// owner is never called.
+export const api = async (...args) => {
+  const [url, opts = {}] = args;
+  const body = await globalThis.__api(url, opts);
+  if (body != null && typeof opts.accept === 'function' && opts.accept(body) === false) return null;
+  return body;
+};
 export const probeBackend = (...a) => (globalThis.__probeBackend ? globalThis.__probeBackend(...a) : false);
 export const probeLiveness = async () => false;
 export const fetchProviderMetrics = async () => null;
@@ -5917,6 +5938,8 @@ export const state = {
 export const _etags = {};
 export function setMetrics() {}
 export const beginConfigRequest = () => 1;
+export const configRequestInFlight = () => false;
+export const settleConfigRequest = () => {};
 export function applyConfig(cfg, { confirmed = false } = {}) {
   (globalThis.__applied ??= []).push(cfg);
   if (confirmed) state.configConfirmed = true;
@@ -6031,6 +6054,8 @@ export const state = {
 export const _etags = {};
 export function setMetrics() {}
 export const beginConfigRequest = () => 1;
+export const configRequestInFlight = () => false;
+export const settleConfigRequest = () => {};
 export function applyConfig(cfg, { confirmed = false } = {}) {
   (globalThis.__applied ??= []).push({ cfg, confirmed });
   if (confirmed) state.configConfirmed = true;

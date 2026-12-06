@@ -2,6 +2,7 @@
 
 import asyncio
 import html
+import math
 import os
 import re
 import time
@@ -71,10 +72,13 @@ from backend.state import (
     MAX_HISTORY_LIMIT,
     MAX_MODEL_KEY_LEN,
     MAX_PROVIDER_FILTER_LEN,
-    TEST_BENCHMARK,
 )
 from backend.stats import compute_reliability_score, entry_trends
-from backend.websocket import websocket_endpoint, ws_mgr
+from backend.websocket import (
+    WS_MIN_TRANSPORT_FRAME_BYTES,
+    websocket_endpoint,
+    ws_mgr,
+)
 
 # Load config at import time so st.c is populated before module-level
 # code that references st.c.app_name, st.c.static_url_prefix, etc.
@@ -415,15 +419,13 @@ async def _startup():
             _write_seq=int(ms.get("write_seq") or 0),
         )
         _load_entry_trends(mk, ms, cache_entry, invalid_trends)
-        if lr and lr.get("retry_attempt") and lr.get("retry_total"):
-            ra = lr["retry_attempt"]
-            rt = lr["retry_total"]
-            ts = lr.get("ts_epoch") or 0
-            test_type = lr.get("test_type", TEST_BENCHMARK)
-            interval, _ = st.test_type_schedule(test_type)
-            if ra < rt and (time.time() - ts) <= interval:
-                cache_entry["_pending_retry"] = {"attempt": ra, "total": rt, "test_type": test_type}
-                st.log.debug("%s: pending retry detected (attempt %d/%d, %.0fs ago) - will resume", mk, ra, rt, time.time() - ts)
+        memo = db._pending_retry_memo(lr)
+        if memo is not None:
+            cache_entry["_pending_retry"] = memo
+            st.log.debug(
+                "%s: pending retry detected (attempt %d/%d, %.0fs ago) - "
+                "will resume", mk, memo["attempt"], memo["total"],
+                time.time() - (lr.get("ts_epoch") or 0))
         st.model_cache[mk] = cache_entry
 
     for mk, entry in st.model_cache.items():
@@ -1351,6 +1353,86 @@ app.websocket("/ws")(websocket_endpoint)
 # and the container passes HOST explicitly, so this default never changes the
 # image's `--host ${HOST:-0.0.0.0}` behaviour.
 DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8080
+
+
+def _runner_bind_port(environ=None) -> int:
+    """The one bind-port resolver for the bare-metal runner.
+
+    The container CMD defaults with ``${PORT:-8080}``; the bare-metal path must
+    not convert an empty/whitespace value with a bare ``int()`` (an unhandled
+    traceback) or pass 0/out-of-range values to uvicorn (an ephemeral or
+    impossible bind). An absent ``PORT`` is the documented 8080 default; any
+    present value must be an ASCII decimal port in ``1..65535``, or the runner
+    exits with a named message. An empty/whitespace value is a named error too,
+    never a silent fallback or an ephemeral bind. A numeric value long enough to
+    hit CPython's integer-string digit limit is out of range and gets the same
+    named range error instead of a raw ``ValueError``.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get("PORT")
+    if raw is None:
+        return DEFAULT_PORT
+    text = raw.strip()
+    digits = text[1:] if text.startswith("-") else text
+    if not digits or not digits.isascii() or not digits.isdigit():
+        raise SystemExit("PORT must be an integer")
+    try:
+        port = int(text)
+    except ValueError:
+        # CPython refuses to convert a decimal string above its configured
+        # digit limit. Such a value is unambiguously outside 1..65535, so map
+        # the conversion refusal to the same named range error.
+        raise SystemExit("PORT must be between 1 and 65535") from None
+    if not 1 <= port <= 65535:
+        raise SystemExit("PORT must be between 1 and 65535")
+    return port
+
+
+def _runner_bind_host(environ=None) -> str:
+    """The one bind-host resolver for the bare-metal runner.
+
+    ``HOST`` is a deployment control, so an empty or whitespace-only value is
+    an unset value, never ``""``: uvicorn resolves an empty bind host to every
+    interface, which would silently bypass the documented loopback default and
+    the mandatory reverse proxy. An explicit ``HOST=0.0.0.0`` still passes
+    through for the container's all-interface opt-in.
+    """
+    env = os.environ if environ is None else environ
+    return (env.get("HOST") or "").strip() or DEFAULT_HOST
+
+
+# (env name, uvicorn option, converter, strict lower bound, exclusive bound).
+# Ping interval 0 is uvicorn's documented "disable keepalive"; a zero pong
+# timeout is not a disable (it arms an immediate timeout), so it is exclusive.
+# The frame ceiling floor is the app owner's worst-case UTF-8 width.
+_WS_ENV_OPTIONS = (
+    ("UVICORN_WS_PING_INTERVAL", "ws_ping_interval", float, 0.0, False),
+    ("UVICORN_WS_PING_TIMEOUT", "ws_ping_timeout", float, 0.0, True),
+    ("UVICORN_WS_MAX_SIZE", "ws_max_size", int,
+     WS_MIN_TRANSPORT_FRAME_BYTES, False),
+)
+
+
+def _ws_options(environ=None) -> dict:
+    """Validate and convert the three WS transport overrides, or exit loudly."""
+    env = os.environ if environ is None else environ
+    options = {}
+    for env_name, option, convert, minimum, exclusive in _WS_ENV_OPTIONS:
+        raw = env.get(env_name)
+        if raw is None:
+            continue
+        try:
+            value = convert(raw)
+        except ValueError:
+            raise SystemExit(f"{env_name} must be a valid {convert.__name__}") from None
+        if convert is float and not math.isfinite(value):
+            raise SystemExit(f"{env_name} must be a finite number")
+        if value < minimum or (exclusive and value == minimum):
+            bound = "greater than" if exclusive else "at least"
+            raise SystemExit(f"{env_name} must be {bound} {minimum:g}")
+        options[option] = value
+    return options
 
 
 if __name__ == "__main__":
@@ -1365,24 +1447,11 @@ if __name__ == "__main__":
     # only when set; absent means uvicorn's own default, never a second literal
     # here. The runner forwards the whole image-owned set: ping interval, pong
     # timeout, and the inbound frame ceiling.
-    ws_options = {}
-    for env_name, option, convert, minimum in (
-            ("UVICORN_WS_PING_INTERVAL", "ws_ping_interval", float, 0.0),
-            ("UVICORN_WS_PING_TIMEOUT", "ws_ping_timeout", float, 0.0),
-            ("UVICORN_WS_MAX_SIZE", "ws_max_size", int, 1)):
-        raw = os.environ.get(env_name)
-        if raw is not None:
-            try:
-                value = convert(raw)
-            except ValueError:
-                raise SystemExit(f"{env_name} must be a valid {convert.__name__}") from None
-            if value < minimum:
-                raise SystemExit(f"{env_name} must be at least {minimum:g}")
-            ws_options[option] = value
+    ws_options = _ws_options()
     uvicorn.run(
         "backend.main:app",
-        host=os.environ.get("HOST", DEFAULT_HOST),
-        port=int(os.environ.get("PORT", "8080")),
+        host=_runner_bind_host(),
+        port=_runner_bind_port(),
         proxy_headers=True,
         forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"),
         reload=st.c.debug,

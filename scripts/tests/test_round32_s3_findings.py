@@ -516,7 +516,12 @@ def test_the_leaf_documents_the_raw_bucket_contract_it_implements():
 def test_the_bare_metal_default_binds_loopback_and_keeps_the_proxy_required():
     """S3-7: the direct runner must not publish the pre-header port by default."""
     assert backend_main.DEFAULT_HOST == "127.0.0.1"
-    assert 'os.environ.get("HOST", DEFAULT_HOST)' in (
+    # Empty/whitespace HOST is unset, not uvicorn's all-interface "".
+    assert backend_main._runner_bind_host({}) == "127.0.0.1"
+    assert backend_main._runner_bind_host({"HOST": ""}) == "127.0.0.1"
+    assert backend_main._runner_bind_host({"HOST": "   "}) == "127.0.0.1"
+    assert backend_main._runner_bind_host({"HOST": "0.0.0.0"}) == "0.0.0.0"
+    assert "host=_runner_bind_host()" in (
         ROOT / "backend" / "main.py").read_text(encoding="utf-8")
 
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")

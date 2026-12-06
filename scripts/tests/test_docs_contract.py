@@ -324,8 +324,40 @@ def test_scripts_readme_keeps_the_standalone_gates():
         assert name in text
 
 
-def test_scripts_readme_qualifies_the_breaking_bang_rule():
-    """A bare `!` is a patch; only a conventional header makes it major."""
+def _wrapped_rule_blocks(path: Path) -> list[str]:
+    """Blank-line paragraphs, with each Markdown table row kept separate."""
+    blocks: list[str] = []
+    for chunk in re.split(r"\n\s*\n", _text(path)):
+        lines = [line.strip() for line in chunk.splitlines() if line.strip()]
+        if path.suffix != ".md":
+            blocks.append(" ".join(" ".join(lines).split()))
+            continue
+        prose: list[str] = []
+        for line in lines:
+            if line.startswith("|"):
+                if prose:
+                    blocks.append(" ".join(" ".join(prose).split()))
+                    prose = []
+                blocks.append(" ".join(line.split()))
+            else:
+                prose.append(line)
+        if prose:
+            blocks.append(" ".join(" ".join(prose).split()))
+    return blocks
+
+
+_CONVENTIONAL_HEADER_RE = re.compile(r"\b[a-z][a-z0-9-]*(?:\([^)]*\))?!:")
+
+
+def _bang_rule_is_qualified(block: str) -> bool:
+    """A block qualifies `!` by naming the rule or showing a real header."""
+    return ("conventional header" in block
+            or "bare `!` is not" in block
+            or _CONVENTIONAL_HEADER_RE.search(block) is not None)
+
+
+def test_every_breaking_bang_copy_is_qualified():
+    """A bare `!` is a patch in every document and script copy of the rule."""
     row = next(
         (line for line in _text(README).splitlines()
          if line.startswith("| `util/next_version.py` |")),
@@ -335,6 +367,14 @@ def test_scripts_readme_qualifies_the_breaking_bang_rule():
     assert "conventional header (`type(scope)!:` / `type!:`)" in row
     assert "a bare `!` is not" in row
     assert "`!`/`BREAKING CHANGE` is major" not in row
+    for path in (DEVELOPMENT, SCRIPTS / "util" / "sync_github_tree.sh", README):
+        for block in _wrapped_rule_blocks(path):
+            if "BREAKING CHANGE" in block and "!" in block:
+                assert _bang_rule_is_qualified(block), (path.name, block)
+    assert "`!`/`BREAKING CHANGE` major" not in _text(DEVELOPMENT)
+    sync = _text(SCRIPTS / "util" / "sync_github_tree.sh")
+    assert "`!`/`BREAKING CHANGE` is a" not in sync
+    assert "!/BREAKING CHANGE: major" not in sync
 
 
 # --- shared helpers for the cross-document contracts ------------------------
@@ -409,6 +449,21 @@ def test_ci_job_rows_and_uv_pin_come_from_the_workflow():
         assert "Docker job depends on this one" in flat
 
 
+def _frontend_composition() -> tuple[set[str], set[str]]:
+    """(ES modules, classic scripts) from each file's own module syntax."""
+    es: set[str] = set()
+    classic: set[str] = set()
+    for path in (ROOT / "frontend" / "js").glob("*.js"):
+        (es if re.search(r"(?m)^export\b", _text(path)) else classic).add(path.name)
+    return es, classic
+
+
+def _frontend_modules() -> set[str]:
+    """Every top-level frontend JS file; ``js/vendor/`` is a dependency, not a module."""
+    es, classic = _frontend_composition()
+    return es | classic
+
+
 def test_backend_and_frontend_listings_match_the_tree():
     """The structure blocks must name every module they claim to list."""
     modules = sorted(p.name for p in BACKEND.glob("*.py") if p.name != "__init__.py")
@@ -426,10 +481,146 @@ def test_backend_and_frontend_listings_match_the_tree():
     assert int(match.group(2)) == len(modules)
 
     backend_heading = re.search(r"### Backend \(`backend/` - (\d+) modules\)", architecture)
-    frontend_heading = re.search(r"### Frontend \(`frontend/js/` - (\d+) modules\)", architecture)
     assert backend_heading and int(backend_heading.group(1)) == len(modules)
-    frontend = len(list((ROOT / "frontend" / "js").glob("*.js")))
-    assert frontend_heading and int(frontend_heading.group(1)) == frontend
+    frontend_es, frontend_classic = _frontend_composition()
+    frontend = _frontend_modules()
+    assert not (frontend_es & frontend_classic)
+    assert frontend_es | frontend_classic == frontend
+    counts = (len(frontend), len(frontend_es), len(frontend_classic))
+
+    frontend_heading = re.search(
+        r"### Frontend \(`frontend/js/` - (\d+) files: (\d+) ES modules plus (\d+) classic script\)",
+        architecture,
+    )
+    assert frontend_heading, "docs/ARCHITECTURE.md no longer states the frontend composition"
+    assert tuple(int(value) for value in frontend_heading.groups()) == counts
+    development_modules = re.search(
+        r"js/\s+# (\d+) JS files \((\d+) ES modules \+ (\d+) classic pre-paint", development
+    )
+    assert development_modules, "docs/DEVELOPMENT.md no longer states the module composition"
+    assert tuple(int(value) for value in development_modules.groups()) == counts
+    toc_line = next(
+        line for line in architecture.splitlines() if line.startswith("  - [Frontend]")
+    )
+    assert f"{len(frontend)} files" in toc_line
+    assert f"{len(frontend_es)} ES modules" in toc_line
+    assert f"{len(frontend_classic)} classic" in toc_line
+    assert "ES modules, no bundler" not in toc_line
+
+
+def test_frontend_dependency_graph_names_every_module():
+    """The fenced dependency graph must name every module, not only count them."""
+    architecture = _text(ARCHITECTURE)
+    graph = architecture.split("### Frontend (", 1)[1].split("```", 2)[1]
+    named = set(re.findall(r"[a-z][a-z0-9-]*\.js", graph))
+    modules = _frontend_modules()
+    assert modules - named == set(), (
+        f"frontend dependency graph omits: {sorted(modules - named)}")
+    assert named - modules == set(), (
+        f"frontend dependency graph names unknown modules: {sorted(named - modules)}")
+
+
+# --- Architecture import graphs --------------------------------------------
+
+_IMPORT_MENTION_RE = re.compile(r"`?([a-z][a-z0-9_]*)\.py`?(\s+lazily)?")
+
+
+def _backend_imports(name: str) -> tuple[set[str], set[str]]:
+    """(module-level, lazy) backend imports declared by one module."""
+    module_level: set[str] = set()
+    lazy: set[str] = set()
+
+    def targets(node: ast.AST) -> set[str]:
+        if isinstance(node, ast.Import):
+            return {alias.name.split(".")[1] for alias in node.names
+                    if alias.name.startswith("backend.")}
+        if isinstance(node, ast.ImportFrom) and node.module == "backend":
+            return {alias.name.split(".")[0] for alias in node.names}
+        if (isinstance(node, ast.ImportFrom) and node.module
+                and node.module.startswith("backend.")):
+            return {node.module.split(".")[1]}
+        return set()
+
+    def visit(node: ast.AST, *, in_function: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, in_function=True)
+                continue
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                (lazy if in_function else module_level).update(targets(child))
+                continue
+            visit(child, in_function=in_function)
+
+    visit(ast.parse(_text(BACKEND / name)), in_function=False)
+    return module_level, lazy
+
+
+def _import_mentions(text: str) -> tuple[set[str], set[str]]:
+    """(module-level, explicitly lazy) names mentioned in one clause."""
+    module_level: set[str] = set()
+    lazy: set[str] = set()
+    for match in _IMPORT_MENTION_RE.finditer(text):
+        (lazy if match.group(2) else module_level).add(match.group(1))
+    return module_level, lazy
+
+
+def _cold_graph_clauses(architecture: str, module: str) -> tuple[str, str]:
+    """The forward-import and reverse-importer clauses of one cold graph line."""
+    line = next(
+        line for line in architecture.splitlines()
+        if line.startswith(f"{module}.py (imports ")
+    )
+    forward = line.split("(imports ", 1)[1].split(";", 1)[0]
+    reverse = line.split("imported by ", 1)[1]
+    reverse = re.split(r";\s|,\s+and receives\b|\)$", reverse, maxsplit=1)[0]
+    return forward, reverse
+
+
+def test_architecture_cold_tier_graph_derives_every_import_edge():
+    """The cold graph must derive forward, reverse, and lazy edges from AST."""
+    architecture = _text(ARCHITECTURE)
+    graph = {
+        path.stem: _backend_imports(path.name)
+        for path in BACKEND.glob("*.py")
+        if path.name != "__init__.py"
+    }
+    cold_modules = ("coldstore", "cold_db", "coltypes")
+    importers = {
+        module: {
+            name for name, (level, lazy) in graph.items()
+            if module in level or module in lazy
+        }
+        for module in cold_modules
+    }
+    for module in cold_modules:
+        forward, reverse = _cold_graph_clauses(architecture, module)
+        documented_level, documented_lazy = _import_mentions(forward)
+        actual_level, actual_lazy = graph[module]
+        assert documented_level == actual_level, (
+            f"{module}.py graph imports {sorted(documented_level)} "
+            f"!= AST {sorted(actual_level)}")
+        assert documented_lazy == actual_lazy, (
+            f"{module}.py graph lazy imports {sorted(documented_lazy)} "
+            f"!= AST {sorted(actual_lazy)}")
+        documented_importers, _ = _import_mentions(reverse)
+        assert documented_importers == importers[module], (
+            f"{module}.py graph importers {sorted(documented_importers)} "
+            f"!= AST {sorted(importers[module])}")
+    for marker in ("- `coldstore.py` owns", "- `cold_db.py` owns", "- `coltypes.py` owns"):
+        paragraph = next(
+            line for line in architecture.splitlines() if line.startswith(marker)
+        )
+        clause = re.split(r";|\.\s", paragraph.split("It imports ", 1)[1], maxsplit=1)[0]
+        documented_level, documented_lazy = _import_mentions(clause)
+        module = marker.split("`", 2)[1].removesuffix(".py")
+        actual_level, actual_lazy = graph[module]
+        assert documented_level == actual_level, (
+            f"{marker} imports {sorted(documented_level)} != AST {sorted(actual_level)}")
+        assert documented_lazy == actual_lazy, (
+            f"{marker} lazy imports {sorted(documented_lazy)} "
+            f"!= AST {sorted(actual_lazy)}")
+    assert "It imports only `state.py` (plus stdlib/`orjson`)" not in architecture
+    assert "It imports only `state.py` and `coldstore.py`" not in architecture
 
 
 # --- WebSocket / REST contracts --------------------------------------------
@@ -619,6 +810,20 @@ def test_archive_sequence_and_retention_reconcile_match_the_code():
     assert "A manual archive" in quality and "next config reload" in quality
 
 
+def test_deployment_reports_advisory_cold_bounds_without_refusing_boot():
+    """Timestamp bounds outside a chunk period never refuse boot."""
+    bullet = next(
+        line for line in _text(DEPLOYMENT).splitlines()
+        if line.startswith("- `metrics.cold_chunk_period_seconds`")
+    )
+    assert "refuses a chunk whose timestamp bounds" not in bullet
+    assert "reports, without refusing" in bullet
+    audit_chunks = _constant(BACKEND / "db.py", "_COLD_BOUND_AUDIT_CHUNKS")
+    word = _NUMBER_WORDS.get(audit_chunks)
+    assert word, f"extend the number-word map for {audit_chunks} audit chunks"
+    assert f"at most {word} suspicious chunks" in bullet
+
+
 def test_configuration_documents_the_two_ws_capacity_populations():
     """`server.max_connections` is HTTP-only; the WS caps are final, not pending."""
     configuration = _flat(CONFIGURATION)
@@ -768,7 +973,7 @@ def test_http_edge_and_js_rewrite_claims_match_the_code():
     architecture = _flat(ARCHITECTURE)
     for flat in (api, architecture):
         assert "gzip;q=0" in flat and "Accept-Encoding" in flat
-    assert "`_js_max_mtime()` is scanned once per request" in architecture
+    assert "`_js_tree_identity()` is scanned once per request" in architecture
     assert "not memoized across requests" in architecture
     assert "LIVENESS_PATH" in _text(BACKEND / "middleware.py")
     assert "connection limiter exempts `/livez` only" in architecture
@@ -843,6 +1048,23 @@ def test_quality_delivery_row_attributes_the_v128_counts_to_round_32():
     assert len(round32) == 1, "the Delivery row must keep one Round 32 sentence"
     assert "workflow/release" in round32[0]
     assert "updater/preflight deploy tests" in round32[0]
+
+
+def test_quality_attributes_the_round33_workflow_and_render_tests():
+    """The eleven workflow tests are job-timeout; render gates live elsewhere."""
+    row = next(
+        line for line in _text(QUALITY).splitlines()
+        if line.startswith("| Delivery and docs |")
+    )
+    assert "job-timeout and render-inventory gates" not in row
+    assert "eleven new workflow tests are the job-timeout/budget gates" in row
+    assert "six new rendered-inventory/release-registry tests are in `test_release_upgrade_notes.py`" in row
+    notes_row = next(
+        line for line in _text(DEVELOPMENT).splitlines()
+        if line.startswith("| `test_release_upgrade_notes.py` |")
+    )
+    assert "rendered inventory" in notes_row
+    assert "collectreport" in notes_row
 
 
 def test_write_seq_and_unused_index_end_state_match_the_schema_and_docs():

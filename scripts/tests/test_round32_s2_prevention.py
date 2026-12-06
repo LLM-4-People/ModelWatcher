@@ -441,7 +441,10 @@ def test_a_reentrant_init_adopts_the_open_files_projection(
     first = now - 3600
     db.init(replacement)
     row = h.record(now - 60, request_id="b-row")
-    h.seed({key: [row]})
+    health = h.record(now - 50, test_type="health", request_id="b-health")
+    health_bad = h.record(now - 30, test_type="health", available=False,
+                          success=False, request_id="b-health-bad")
+    h.seed({key: [row, health, health_bad]})
     trend = {"speed_score": {"direction": "up", "change": 3.0,
                              "unit": "tps", "data_points": 12},
              "since_ts": first}
@@ -482,10 +485,18 @@ def test_a_reentrant_init_adopts_the_open_files_projection(
     assert entry["_write_seq"] == 7
     assert entry["trends"] == trend
     assert entry["reliability_score"] == 88.0
-    assert [r["request_id"] for r in entry["recent_history"]] == ["b-row"]
-    assert entry["_scores_version"] == 1
+    assert [r["request_id"] for r in entry["recent_history"]] == [
+        "b-row", "b-health", "b-health-bad"]
+    assert entry["_scores_version"] == 3
     assert entry["last_test"]["request_id"] == "b-row"
     assert entry["last_benchmark_epoch"] == row["ts_epoch"]
+    # The health slots come from their own loaders, not the benchmark row: a
+    # newer failed health check owns the last-health slot while the older
+    # success owns the health success epoch (S8-F4 guard).
+    assert entry["last_health_epoch"] == health_bad["ts_epoch"]
+    assert entry["last_health_success"] is False
+    assert entry["last_health_request_id"] == "b-health-bad"
+    assert entry["last_health_success_epoch"] == health["ts_epoch"]
     assert entry["last_audit_result"]["passed"] == 1
     assert entry["last_audit_epoch"] == now - 40
     assert entry["last_probe_result"]["success"] is True

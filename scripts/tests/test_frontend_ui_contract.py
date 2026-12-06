@@ -346,13 +346,14 @@ def test_date_popover_is_a_modal_dialog_and_restores_the_modal_panel(tmp_path):
     assert "function _enterModalScope(anchor)" in picker
     assert "function _leaveModalScope()" in picker
     assert "_enterModalScope(anchor);" in picker
-    assert "_leaveModalScope();" in picker
+    assert "beforeFocus: _leaveModalScope" in picker
     assert "document.body.appendChild(pop);" in picker, "the popover must stay out of the clipped panel"
 
     (tmp_path / "utils.mjs").write_text(r"""
 export const esc = (v) => String(v ?? '');
 export const isMobileViewport = () => false;
 export const watchBreakpoint = () => () => {}; export const setDialogProjection = () => {}, clearDialogProjection = () => {};
+export const restoreDialogFocus = (dialog, target, opts = {}) => { if (opts.beforeFocus) opts.beforeFocus(); if (target) target.focus(); return true; };
 export const isFocusableClickTarget = () => false;
 export const popoverPlacement = (rect, viewport, popHeight, opts) => ({ top: 120 });
 export const _localDateISO = (val) => {
@@ -375,7 +376,7 @@ def test_date_range_popover_restores_focus_and_expanded_state():
     assert "_setExpanded(anchor, true);" in picker
     assert "_setExpanded(trigger, false);" in picker
     assert 'data-tip="customDateRange" aria-haspopup="dialog" aria-expanded="false"' in _read("modal-ranges.js")
-    assert "if (wasOpen && restoreFocus && trigger && trigger.isConnected) trigger.focus();" in picker
+    assert "restoreDialogFocus(projectionEl, focusTarget, { beforeFocus: _leaveModalScope });" in picker
     assert "function renderFocusKey()" in picker
     assert "function restorePopoverFocus(key)" in picker
     assert "const restoreFocusKey = renderFocusKey();" in picker
@@ -1011,6 +1012,7 @@ export const slug = (s) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '_');
 export const esc = (v) => String(v ?? '');
 export const plainText = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
 export const topModalDialog = () => null;
+export const isLargeTextRoot = () => false;
 export const logError = () => {};
 export const logDebug = () => {};
 export const logTag = (...a) => a.filter(Boolean).join(' ');
@@ -1020,7 +1022,7 @@ export const setClass = (el, cls) => { if (el && el.className !== cls) el.classN
 export const setText = (el, v) => { if (el && el.textContent !== (v ?? '')) el.textContent = v ?? ''; };
 // The archived-badge wording owner is production text (written as
 // utils-real.mjs below), never a stub copy that could drift.
-export { archivedHistoryLine, archivedTip, fmtSeconds } from '../utils-real.mjs';
+export { archivedHistoryLine, archivedTip, fmtSeconds, withPreservedFocus } from '../utils-real.mjs';
 """,
     "format.mjs": """
 import { state } from './state.mjs';
@@ -1605,6 +1607,7 @@ export const setHTML = (el, html) => { if (el && el.innerHTML !== html) el.inner
 export const setText = (el, v) => { if (el && el.textContent !== (v ?? '')) el.textContent = v ?? ''; };
 export const withPreservedFocus = (root, render) => render();
 export const restoreFocusIfInside = () => {};
+export const restoreDialogFocus = (dialog, target, opts = {}) => { if (opts.beforeFocus) opts.beforeFocus(); if (target) target.focus(); return true; };
 """,
     "chart.mjs": "export const refreshVisibleCharts = () => {};\n",
 }
@@ -2739,11 +2742,14 @@ export const logWarn = () => {}; export const logDebug = () => {}; export const 
 export const collapsibleHTML = () => ''; export const toggleCollapsible = () => true;
 export const BP_SM = 640; export const kvRow = () => ''; export const kvSep = () => ''; export const kvGrids = () => '';
 export const isMobileViewport = () => window.innerWidth < BP_SM;
+export const watchBreakpoint = () => () => {};
 export const setHTML = (el, html) => { if (el) el.innerHTML = html; };
 export const setBodyLock = () => {};
 export const trapTabIn = () => false;
 export const topModalDialog = () => null;
-export const setDialogProjection = () => {}, clearDialogProjection = () => {}; export const withPreservedFocus = (root, render) => render();
+export const setDialogProjection = () => {}, clearDialogProjection = () => {};
+export const restoreDialogFocus = (dialog, target, opts = {}) => { if (opts.beforeFocus) opts.beforeFocus(); if (target) target.focus(); return true; };
+export const withPreservedFocus = (root, render) => render();
 """,
     "chart.mjs": """
 export const _loadChartJS = () => Promise.resolve(); export const initChart = () => {}; export const updateChartView = () => {};
@@ -2921,8 +2927,9 @@ def test_modal_title_is_phrasing_content_with_one_separator(tmp_path):
     assert re.search(r"max-height:\s*4\.8lh", css), ".modal-title-name lost its measured identity budget"
     assert not re.search(r"white-space:\s*nowrap", css), ".modal-title-name reverted to nowrap"
     assert re.search(r"min-width:\s*0", css), ".modal-title-name cannot shrink in the flex row"
-    assert "titleEl.innerHTML = _modalTitleHTML(entry);" in modal
-    assert "setHTML(document.getElementById('modal-title'), _modalTitleHTML(entry));" in modal
+    assert "_setModalTitle(titleEl, entry);" in modal
+    assert "_setModalTitle(document.getElementById('modal-title'), entry);" in modal
+    assert "el.innerHTML = _modalTitleHTML(entry);" in modal
     _write_modal_harness(tmp_path)
     _run_plain_node(tmp_path, r"""
 import assert from 'node:assert/strict';
@@ -3704,7 +3711,6 @@ _ARCHIVED_STUBS = {
     **_DOM_STUBS,
     "utils.mjs": _DOM_STUBS["utils.mjs"] + """
 export const _EPHEMERAL = ['testing', 'testing_type', 'retry_attempt', 'retry_total', 'last_audit_result', 'last_audit_epoch', 'last_success_test', 'last_success_epoch'];
-export const withPreservedFocus = (root, render) => render();
 """,
 }
 
@@ -5402,8 +5408,8 @@ def test_focus_restore_uses_containment_not_call_site_flags(tmp_path):
     notif = _read("notifications.js")
     help = _read("help.js")
     filt = _read("filter.js")
-    assert "restoreFocusIfInside(panel, trigger);" in notif
-    assert "restoreFocusIfInside(panel, btn);" in help
+    assert "restoreDialogFocus(panel, trigger" in notif
+    assert "restoreDialogFocus(panel, btn" in help
     assert "restoreFocusIfInside(el, trigger);" in filt
     # The chip and clear paths land somewhere named instead of <body>.
     assert "function _focusResults()" in filt

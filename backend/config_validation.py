@@ -924,15 +924,30 @@ _BYTES_PER_MB = 1024 * 1024
 # at the round-29 two-cursor bound (89 MiB); the round-30 daily-chunk re-measure
 # is 23.5 MiB, so the reservation remains conservative rather than tight. The
 # worst legal 20k-row text chart re-measured 98.7 MiB, the known accepted
-# residual of this single-chart term. A heavy timeline page and the cold fold's
-# encode/verify take the same process-wide heavy-chunk-operation owner as an
-# admitted chart, so they never stack with one another; the one-chart term
-# prices whichever of them runs. ``_history_worst_model_limit`` multiplies this
-# term by ``state.WINDOW_READ_CONCURRENCY`` (the admission gate's owner, lazily
+# residual of this single-chart term. A heavy timeline page runs on the same
+# shared model-read worker as the chart and reuses that worker's arena, so the
+# one-chart term prices it. The cold fold's encode/verify takes the same
+# process-wide heavy-chunk-operation owner for time, but it runs on the db-owned
+# write executor, so its allocator arena is a *separate* VmHWM term: the heavy
+# lock serializes the instant, not the arena. Its legal 20k-row encode/verify
+# measures 66-71 MiB in the accepted 91-model same-database layout (isolated
+# after the selection read; a standalone encode measures ~54 MiB), which is the
+# allocator state that stacks with the chart. `_HISTORY_MAX_FOLD_MIB` is that
+# measured owner. It is deliberately not added to `_history_reserved_mib`: the
+# measured legal same-database case (accepted 91-model history + the 250k chart
+# owner + one legal fold) peaks at ~505.5 MiB, under the 512 MiB container, so
+# the documented 91-model capacity is held by the runtime guard in
+# `test_history_budget_rss.py` rather than by cutting admission. A store whose
+# chart text is over the write path's 512/256-byte budget is not a legal shape
+# (the production writer clips it before storage); the fold/chart guard would
+# refuse that over-budget case instead of the legal one.
+# ``_history_worst_model_limit`` multiplies the chart term by
+# ``state.WINDOW_READ_CONCURRENCY`` (the admission gate's owner, lazily
 # imported so the constant cannot be copied and drift); at the shipped gate of
 # one that is still 89 MiB.
 _HISTORY_BASELINE_MIB = 176
 _HISTORY_MAX_CHART_MIB = 89
+_HISTORY_MAX_FOLD_MIB = 71
 _HISTORY_WORST_RECORD_BYTES = 2928
 
 
@@ -959,6 +974,15 @@ def _history_reserved_mib(cold_cache_mb: int) -> int:
     reserve priced one chart while the gate admitted two, so the accepted
     91-model document could hold two legal charts (597.5 MiB measured against
     512).
+
+    The cold fold is a separate measured term (``_HISTORY_MAX_FOLD_MIB``) and
+    is *not* added here: it runs on the db-owned write executor and stacks in
+    VmHWM with the chart/page arena, but the legal same-database 91-model case
+    measures ~505.5 MiB, and the accepted 91-model capacity is held by a
+    measured runtime guard instead of an admission cut. This function stays
+    the one owner of the admission arithmetic it was before; the fold owner
+    is priced by the same-database guard, not silently assumed into the chart
+    term.
     """
     from backend.state import WINDOW_READ_CONCURRENCY
 
@@ -984,6 +1008,24 @@ def _history_worst_model_limit(cap: int, cold_cache_mb: int,
     reserved = _history_reserved_mib(cold_cache_mb)
     available = max(0, container_mib - reserved) * _BYTES_PER_MB
     return available // (cap * _HISTORY_WORST_RECORD_BYTES)
+
+
+def history_model_limit(app_cfg: dict, *, container_mib: int | None = None) -> int:
+    """The container-derived model bound for one app document.
+
+    One owner for the cap/window arithmetic the admission check uses, so the
+    scale generator can refuse an oversized fleet before it materialises the
+    O(models) document instead of copying this formula.
+    """
+    from backend.state import history_cap
+
+    metrics = app_cfg["metrics"]
+    health = app_cfg["testing"]["health_check"]
+    bench = app_cfg["testing"]["benchmark"]
+    window = parse_duration(metrics["recent_history"])
+    cap = history_cap(window, health["interval"], bench["interval"], health["enabled"])
+    return _history_worst_model_limit(
+        cap, metrics.get("cold_cache_mb", 0), container_mib)
 
 
 def _validate_recent_history_cap(metrics: dict, testing: dict) -> None:
@@ -2076,8 +2118,7 @@ def validate_history_budget(app_cfg: dict, models_cfg: dict, *,
         )
     if container_mib is None:
         container_mib = hostlimits.container_memory_mib()
-    worst_limit = _history_worst_model_limit(
-        cap, metrics.get("cold_cache_mb", 0), container_mib)
+    worst_limit = history_model_limit(app_cfg, container_mib=container_mib)
     if model_count > worst_limit:
         raise ValueError(
             f"app.yaml: {model_count} models x {cap} records fits the "

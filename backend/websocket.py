@@ -518,6 +518,12 @@ def is_allowed_origin(origin: str) -> bool:
 # deliberate security measure. One bound for both frame kinds: a cap that only
 # measured text frames left a binary client unbounded and never warned.
 _MAX_WS_MESSAGE_SIZE = 10 * 1024
+# The transport ceiling must materialise one legal text frame at its worst-case
+# UTF-8 width (4 bytes per character); a lower uvicorn ceiling closes a frame
+# the app's own receive contract accepts, before the handler sees it. This is
+# the one owner of that floor: the runner's UVICORN_WS_MAX_SIZE minimum and the
+# deployment docs cite it instead of restating the literal.
+WS_MIN_TRANSPORT_FRAME_BYTES = 4 * _MAX_WS_MESSAGE_SIZE
 _SYNC_PREFS_WINDOW = 60
 _SYNC_PREFS_MAX = 30
 

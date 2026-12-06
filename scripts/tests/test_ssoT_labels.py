@@ -368,7 +368,9 @@ const providerCount = DOM.providerCountBadges(
 assert.ok(providerCount.includes('2 retired'), providerCount);
 assert.ok(!providerCount.includes('archived'), providerCount);
 
-const fleetEl = { innerHTML: '', attrs: {}, closest() { return null; }, setAttribute(k, v) { this.attrs[k] = String(v); } };
+const fleetEl = { innerHTML: '', attrs: {}, closest() { return null; },
+  classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+  setAttribute(k, v) { this.attrs[k] = String(v); } };
 document.getElementById = (id) => (id === 'fleet-summary' ? fleetEl : null);
 S.state._counts = { online: 0, degraded: 0, error: 0, testing: 0 };
 DOM.updateFleetSummary();

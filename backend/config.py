@@ -588,6 +588,11 @@ def reload_config(log_changes: bool = False, *,
     #    prior reload crashed after rebuilding the registry but before popping.
     stale = (old_model_ids - new_model_ids) | {k for k in model_cache if k not in new_model_ids}
     if stale:
+        # Stop any scheduled exact adoption repair for a model that is no
+        # longer served; its task identity/generation guard is the correctness
+        # boundary, this is prompt cleanup.
+        from backend import db as _db_cancel
+        _db_cancel.cancel_adoption_repairs(stale)
         for k in stale:
             model_cache.pop(k, None)  # no-op if not in cache
         st.update_healthy_model_count()

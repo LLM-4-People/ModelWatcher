@@ -10,8 +10,8 @@ They pin four independent owners:
   re-entrant ``db.init()``. The generation is now captured at the top of each
   async sequence, carried through ``_seed_entry_from_db``/``_persist_record``
   to both sinks, and a batcher flush drops rows whose generation was retired.
-  A refused write also restores the pre-adoption cache entry, so B's cache does
-  not keep A's counters or history.
+  A refused write leaves the replacement's rebuild in place, so B's cache never
+  keeps A's counters or history and A's snapshot is not restored over it.
 * **S1-3 retention CAS domains.** A result staged after ``cache_stamp()`` made
   the post-purge sync skip the whole model; the cache kept a deleted start and
   the chart plan kept a deleted record.
@@ -23,7 +23,6 @@ They pin four independent owners:
 from __future__ import annotations
 
 import asyncio
-import copy
 import logging
 import sqlite3
 import time
@@ -109,7 +108,6 @@ def test_a_reentrant_init_during_adoption_leaves_the_cache_unchanged(
     })
     db.commit()
     st.model_cache[key] = make_cache_entry()
-    before = copy.deepcopy(st.model_cache[key])
 
     second = tmp_path / "second.db"
     real_read = db._read_adoption_snapshot
@@ -125,8 +123,11 @@ def test_a_reentrant_init_during_adoption_leaves_the_cache_unchanged(
 
     assert outcome == (None, None, None, None)
     entry = st.model_cache[key]
-    assert entry == before, "B's cache kept A's adopted counters/history"
-    assert "_write_seq" not in entry
+    # B's rebuild is authoritative: the refused adoption must not put A's
+    # pre-call (or an empty snapshot) projection back over it (S2-34-04).
+    assert entry["status"] == "unknown"
+    assert entry["total_tests"] == 0
+    assert entry["_write_seq"] == 0
     assert entry["recent_history"] == []
     assert _table_count(second, "test_results") == 0
     assert _table_count(second, "model_state") == 0
@@ -162,7 +163,9 @@ def test_the_coroutine_start_generation_reaches_the_batcher_tag(
     assert batcher._rows[0][3] == accepted_generation, (
         "add() must receive the captured generation, not the live one")
     assert batcher._rows[0][3] != db._generation
-    assert st.model_cache[key]["_write_seq"] == 1
+    # B is empty; its rebuild (not A's staged entry) owns the cache.
+    assert st.model_cache[key]["_write_seq"] == 0
+    assert st.model_cache[key]["status"] == "unknown"
     assert st.model_cache[key]["recent_history"] == []
 
     assert asyncio.run(batcher.flush()) is True
@@ -179,7 +182,6 @@ def test_a_reentrant_init_before_the_sync_sink_refuses_the_write(
     st.model_cache[key] = make_cache_entry(
         status="online", first_ts_epoch=now - 60, recent_history=[],
         _write_seq=1, total_tests=1, total_success=1)
-    before = copy.deepcopy(st.model_cache[key])
     second = tmp_path / "second.db"
     real_persist = db._persist_record
 
@@ -195,7 +197,11 @@ def test_a_reentrant_init_before_the_sync_sink_refuses_the_write(
         key, _record(now), True, st.model_cache))
 
     assert outcome == (None, None, None, None)
-    assert st.model_cache[key] == before
+    # B is empty; the replacement rebuild is the authoritative projection.
+    assert st.model_cache[key]["status"] == "unknown"
+    assert st.model_cache[key]["total_tests"] == 0
+    assert st.model_cache[key]["_write_seq"] == 0
+    assert st.model_cache[key]["recent_history"] == []
     assert _table_count(second, "test_results") == 0
     assert _table_count(second, "model_state") == 0
 

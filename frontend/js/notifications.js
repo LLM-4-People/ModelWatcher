@@ -2,7 +2,7 @@
 // are the single enforcement point; client-side handleNotification applies
 // partial defense-in-depth (master toggle + popups + recovery grounding).
 import { state, _NOTIF_OPTS, LS, storageGet, storageSet, storageRemove } from './state.js';
-import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, topModalDialog, isMobileViewport, popoverPlacement, watchBreakpoint, setBodyLock, restoreFocusIfInside, withPreservedFocus, setDialogProjection, clearDialogProjection, focusIfRendered } from './utils.js';
+import { esc, logError, logWarn, logInfo, logDebug, logTag, cap, parseModelKey, initSheetDrag, setText, setHTML, collapsibleHTML, toggleCollapsible, trapTabIn, topModalDialog, isMobileViewport, popoverPlacement, watchBreakpoint, setBodyLock, restoreDialogFocus, withPreservedFocus, setDialogProjection, clearDialogProjection, focusIfRendered } from './utils.js';
 import { TIER_TEXT, TIER_BG, timeAgo, fmtLatency } from './format.js';
 import { api, pushValidateAction, validatePushSubscription } from './api.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -585,7 +585,9 @@ export function closeNotifPanel() {
   // Containment rule (shared with help/filter/date popover): a keyboard or
   // backdrop close left focus inside the panel, so it returns to the opener; an
   // outside click already moved focus to the control the user chose.
-  if (wasOpen) restoreFocusIfInside(panel, trigger);
+  // The projection is released inside the shared close owner, before the
+  // inert header opener is focused.
+  if (wasOpen) restoreDialogFocus(panel, trigger, { onlyInside: true });
   panel.classList.remove('open');
   _setPanelExpanded(false);
   panel.style.top = '';

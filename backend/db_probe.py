@@ -97,7 +97,8 @@ def get_audit_history(model_key: str, limit: int = 50, since: float | None = Non
         return [_audit_row_to_dict(r) for r in rows]
 
 
-def get_latest_audit_results() -> dict[str, dict]:
+def get_latest_audit_results(*, model_keys: set[str] | None = None,
+                             conn=None) -> dict[str, dict]:
     """Get the most recent audit result per model, full suites included.
 
     Ties on ``ts_epoch`` resolve to the newest id, matching
@@ -107,9 +108,30 @@ def get_latest_audit_results() -> dict[str, dict]:
     ``suites_json`` blob is fetched afterwards for the winning ids, so it is
     read once per model instead of being carried through the window for every
     historical row (audit history is retained for the whole retention window).
+
+    ``model_keys`` is the bounded filter the hot-adoption owner passes (one
+    key): it queries that key directly instead of scanning the fleet, so a
+    hot add never pays the unfiltered window scan. ``None`` keeps the fleet
+    loader used at boot and by diagnostics. ``conn`` lets a caller keep the
+    read on a pinned snapshot.
     """
-    with db._ReadConn() as conn:
-        winners = conn.execute(
+    def _read(c) -> dict[str, dict]:
+        if model_keys is not None:
+            keys = list(model_keys)
+            if not keys:
+                return {}
+            rows = []
+            for model_key in keys:
+                row = c.execute(
+                    f"SELECT id, {_AUDIT_SUMMARY_SELECT}, suites_json "
+                    "FROM audit_results WHERE model_key = ? "
+                    "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+                    (model_key,),
+                ).fetchone()
+                if row is not None:
+                    rows.append(row)
+            return {r["model_key"]: _audit_row_to_dict(r) for r in rows}
+        winners = c.execute(
             "SELECT model_key, id FROM ("
             "SELECT model_key, id, ROW_NUMBER() OVER ("
             "PARTITION BY model_key ORDER BY ts_epoch DESC, id DESC"
@@ -119,12 +141,17 @@ def get_latest_audit_results() -> dict[str, dict]:
             return {}
         ids = [row["id"] for row in winners]
         placeholders = ",".join("?" for _ in ids)
-        rows = conn.execute(
+        rows = c.execute(
             f"SELECT id, {_AUDIT_SUMMARY_SELECT}, suites_json FROM audit_results "
             f"WHERE id IN ({placeholders})",
             ids,
         ).fetchall()
         return {r["model_key"]: _audit_row_to_dict(r) for r in rows}
+
+    if conn is None:
+        with db._ReadConn() as own:
+            return _read(own)
+    return _read(conn)
 
 
 def _purge_rows(sql: str, params) -> dict:
@@ -314,20 +341,44 @@ def insert_probe_result(model_key: str, result: dict) -> bool:
     return True
 
 
-def get_latest_probe_results() -> dict[str, dict]:
+def get_latest_probe_results(*, model_keys: set[str] | None = None,
+                             conn=None) -> dict[str, dict]:
     """Get the most recent probe result per model.
 
     Ties on ``ts_epoch`` resolve to the newest id, matching
     ``db._load_all_last`` so the same rule picks the latest row everywhere.
+
+    ``model_keys`` is the bounded one-key filter the hot-adoption owner uses;
+    ``None`` keeps the fleet scan for boot and diagnostics. ``conn`` keeps the
+    read on the caller's pinned snapshot.
     """
-    with db._ReadConn() as conn:
-        rows = conn.execute(
+    def _read(c) -> dict[str, dict]:
+        if model_keys is not None:
+            keys = list(model_keys)
+            if not keys:
+                return {}
+            rows = []
+            for model_key in keys:
+                row = c.execute(
+                    "SELECT * FROM probe_results WHERE model_key = ? "
+                    "ORDER BY ts_epoch DESC, id DESC LIMIT 1",
+                    (model_key,),
+                ).fetchone()
+                if row is not None:
+                    rows.append(row)
+            return {r["model_key"]: _probe_row_to_dict(r) for r in rows}
+        rows = c.execute(
             "SELECT * FROM ("
             "SELECT *, ROW_NUMBER() OVER ("
             "PARTITION BY model_key ORDER BY ts_epoch DESC, id DESC"
             ") AS rn FROM probe_results) WHERE rn = 1"
         ).fetchall()
         return {r["model_key"]: _probe_row_to_dict(r) for r in rows}
+
+    if conn is None:
+        with db._ReadConn() as own:
+            return _read(own)
+    return _read(conn)
 
 
 def get_probe_history(model_key: str, limit: int = 20, since: float | None = None) -> list[dict]:

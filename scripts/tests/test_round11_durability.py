@@ -259,10 +259,10 @@ def test_a1_archive_during_the_retention_window_clears_the_slot(
     release = threading.Event()
     real_sync = db._sync_after_retention
 
-    def gated_sync(*args):
+    def gated_sync(*args, **kwargs):
         reached.set()
         assert release.wait(10), "the test never released the retention sync"
-        return real_sync(*args)
+        return real_sync(*args, **kwargs)
 
     monkeypatch.setattr(db, "_sync_after_retention", gated_sync)
     outcome = {}

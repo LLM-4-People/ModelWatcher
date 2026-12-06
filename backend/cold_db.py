@@ -961,20 +961,20 @@ def _data_start_epoch_state(conn, model_key: str) -> tuple:
     return best, complete
 
 
-def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
-                   success_final: bool = False, floor_ts=None):
-    """Newest cold row for a model, decoded only when metadata cannot decide.
+def _cold_scan_best(conn, model_key: str, test_type: str | None, slots: dict):
+    """Newest cold row for each slot in ``slots``, decoded once per chunk.
 
-    ``floor_ts`` is the raw candidate this must beat. ``success_final`` asks
+    ``slots`` maps a caller name to ``(success_final, floor_ts)``. The scan
+    streams each candidate chunk through :func:`_iter_decoded_chunk` and keeps
+    only the winning row per slot, never the decoded list. A point decode
+    therefore cannot fill the shared decoded cache or evict its warm entries,
+    and two slot definitions over the same chunk share one decode.
+
+    ``floor_ts`` is the raw candidate a slot must beat. ``success_final`` asks
     for the success-slot definition (reachable, successful, not a retry) and
-    walks ``max_success_ts`` instead of ``max_ts``; a chunk that only holds
-    retry successes is skipped in favour of the previous one.
-
-    ``max_ts`` also covers final rows only, so a retry-only newest period has
-    no bound at all. Its period end is the upper bound of the rows it can hold,
-    and decoding it is the only way to see them: the raw query this loader
-    mirrors has no retry filter, and a process that died between its last retry
-    record and its final result leaves exactly that period.
+    walks ``max_success_ts``; the any-slot uses the chunk's period end as its
+    upper bound because ``max_ts`` covers final rows only and an interrupted
+    retry can be newer than every final row in the chunk.
 
     The chunks are ordered by ``period_start``, but a period length is per
     chunk: after a ``cold_chunk_period_seconds`` change an older-start weekly
@@ -982,52 +982,155 @@ def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
     scan may therefore stop only when the suffix maximum period end of every
     remaining chunk cannot beat the row already found - never on
     ``period_start`` alone - and only after a successful decode, so a
-    quarantined newest chunk cannot hide the older readable ones.
+    quarantined newest chunk cannot hide the older readable ones. An advisory
+    (accepted out-of-period) bound disables that proof for its slot.
     """
+    found = dict.fromkeys(slots)
     chunks = coldstore.overlapping_chunks(
         conn, COLD_KIND, model_key=model_key, test_type=test_type,
         finals_only=False, tolerant=True,
         on_corrupt=lambda row, exc: _quarantine_chunk(row, exc),
     )
     if not chunks:
-        return None
+        return found
     remaining_edge = _remaining_edges(chunks, oldest_first=False)
-    best = None
-    for index, chunk in enumerate(chunks):
-        if best is not None and remaining_edge[index] <= best[0][0]:
-            # No remaining chunk can hold a row after the newest readable one.
-            break
-        bound = chunk["max_success_ts"] if success_final else chunk["max_ts"]
-        state = coldstore.chunk_bound_state(
-            chunk, "max_success_ts" if success_final else "max_ts")
-        if state != coldstore.BOUND_KNOWN:
-            # Only a NULL bound means the summary recorded no row for this
-            # field. A non-NULL advisory value (including one outside this
-            # chunk's own period) is unknown, not absent: use the period end
-            # as the candidate and decode the readable payload, exactly like
-            # the non-success branch already does.
+    # A KNOWN or ABSENT bound is a period-bounded fact. An UNKNOWN (accepted
+    # out-of-period/period-change merge) can hold a row past its period, so the
+    # suffix period edge cannot stop the scan while one remains.
+    uncertain_suffix = {}
+    possible_suffix = {}
+    for name, (success_final, _floor_ts) in slots.items():
+        field = "max_success_ts" if success_final else "max_ts"
+        flags = []
+        possible = []
+        for chunk in chunks:
+            state = coldstore.chunk_bound_state(chunk, field)
             if success_final and state == coldstore.BOUND_ABSENT:
+                flags.append(False)  # no success row can extend the scan
+                possible.append(False)
+            else:
+                uncertain = state == coldstore.BOUND_UNKNOWN
+                if not success_final:
+                    # max_ts covers final rows only; a successful retry can
+                    # sit outside the period and is signalled by an UNKNOWN
+                    # max_success_ts. Its chunk can extend the any-slot scan
+                    # even when the period end looks older (R-FC-S2-1).
+                    uncertain = uncertain or (
+                        coldstore.chunk_bound_state(
+                            chunk, "max_success_ts")
+                        == coldstore.BOUND_UNKNOWN)
+                flags.append(uncertain)
+                possible.append(True)
+        suffix = [False] * (len(chunks) + 1)
+        reachable = [False] * (len(chunks) + 1)
+        for index in range(len(chunks) - 1, -1, -1):
+            suffix[index] = suffix[index + 1] or flags[index]
+            reachable[index] = reachable[index + 1] or possible[index]
+        uncertain_suffix[name] = suffix
+        possible_suffix[name] = reachable
+    columns = cold_columns(conn)
+    for index, chunk in enumerate(chunks):
+        if all(
+            not possible_suffix[name][index]
+            or (best is not None
+                and not uncertain_suffix[name][index]
+                and remaining_edge[index] <= best[0][0])
+            for name, best in found.items()
+        ):
+            # No remaining period-bounded chunk can hold a row after the
+            # newest readable one of every slot.
+            break
+        period_end = chunk["period_start"] + chunk["period_seconds"]
+        wanted = []
+        for name, (success_final, floor_ts) in slots.items():
+            if success_final:
+                # max_success_ts covers every reachable+successful row
+                # (retries included), so it is a valid upper bound for the
+                # success slot; an ABSENT bound means no success row at all.
+                state = coldstore.chunk_bound_state(chunk, "max_success_ts")
+                if state == coldstore.BOUND_ABSENT:
+                    continue
+                bound = (chunk["max_success_ts"]
+                         if state == coldstore.BOUND_KNOWN else period_end)
+                provable = state != coldstore.BOUND_UNKNOWN
+            else:
+                # max_ts covers final rows only. An interrupted retry chain
+                # can leave a retry row newer than every final row in the
+                # chunk, so it is not an upper bound for the any-slot: only
+                # the period end is. A retry-only newest period has a NULL
+                # max_ts, which is likewise bounded by the period end. An
+                # UNKNOWN max_success_ts says a successful retry may lie
+                # outside that period, so neither the floor nor the suffix
+                # period proof is decisive and the chunk is decoded
+                # (R-FC-S2-1).
+                state = coldstore.chunk_bound_state(chunk, "max_ts")
+                bound = period_end
+                provable = (
+                    state != coldstore.BOUND_UNKNOWN
+                    and coldstore.chunk_bound_state(
+                        chunk, "max_success_ts") != coldstore.BOUND_UNKNOWN
+                )
+            if provable and floor_ts is not None and bound < floor_ts:
+                # This chunk cannot beat the raw candidate. An older-start
+                # chunk with a longer span still can, so keep scanning.
                 continue
-            bound = chunk["period_start"] + chunk["period_seconds"]
-        if floor_ts is not None and bound < floor_ts:
-            # This chunk cannot beat the raw candidate. An older-start chunk
-            # with a longer span still can, so keep scanning.
+            wanted.append((name, success_final))
+        if not wanted:
             continue
-        decoded = _decode_or_quarantine(conn, chunk, cold_columns(conn))
-        if decoded is None:
+        # Merge only after a fully successful stream: a payload that fails
+        # mid-decode is quarantined whole, exactly like the list decoder.
+        local = {name: None for name, _ in wanted}
+        try:
+            for row in _iter_decoded_chunk(conn, chunk, columns):
+                if row.get("ts_epoch") is None:
+                    continue
+                for name, success_final in wanted:
+                    if success_final and not (
+                        row.get("available") and row.get("success")
+                        and row.get("retry_attempt") is None
+                    ):
+                        continue
+                    score = (row["ts_epoch"], row.get("id") or 0)
+                    if local[name] is None or score > local[name][0]:
+                        local[name] = (score, row)
+        except Exception as exc:
+            _quarantine_chunk(chunk, exc)
             continue
-        for row in decoded:
-            if row.get("ts_epoch") is None:
-                continue
-            if success_final and not (
-                row.get("available") and row.get("success")
-                and row.get("retry_attempt") is None
-            ):
-                continue
-            score = (row["ts_epoch"], row.get("id") or 0)
-            if best is None or score > best[0]:
-                best = (score, row)
+        for name, best in local.items():
+            if best is not None and (found[name] is None
+                                     or best[0] > found[name][0]):
+                found[name] = best
+    return found
+
+
+def _cold_last_row(conn, model_key: str, test_type: str | None = None, *,
+                   success_final: bool = False, floor_ts=None):
+    """Newest cold row for a model, streamed from the readable chunks.
+
+    A point read keeps only the winning row: it never materialises or caches
+    the decoded chunk. The benchmark and success-benchmark projections over
+    one chunk share a single decode through :func:`_cold_last_pair`.
+    """
+    best = _cold_scan_best(
+        conn, model_key, test_type,
+        {"row": (success_final, floor_ts)},
+    )["row"]
     return best[1] if best else None
+
+
+def _cold_last_pair(conn, model_key: str, test_type: str, *,
+                    floor_any=None, floor_success=None):
+    """The any-slot and success-slot newest cold rows in one streamed pass.
+
+    The adoption owner needs both projections of the same chunk; one decode
+    serves them instead of decoding the payload once per slot.
+    """
+    best = _cold_scan_best(conn, model_key, test_type, {
+        "any": (False, floor_any),
+        "success": (True, floor_success),
+    })
+    return ((best["any"][1] if best["any"] else None),
+            (best["success"][1] if best["success"] else None))
 
 
 def _cold_edge(conn, chunks, edge: str, best, since, until):
@@ -1046,6 +1149,18 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
     """
     ordered = chunks if edge == "min" else list(reversed(chunks))
     bounds = _remaining_edges(ordered, oldest_first=(edge == "min"))
+    # A chunk whose relevant extent is UNKNOWN (the accepted out-of-period or
+    # period-change merge) can hold a row beyond its stored period. The suffix
+    # period edge is then not a proof, so the early stop and the period-only
+    # skip are disabled while one can still be reached.
+    field = "min_ts" if edge == "min" else "max_ts"
+    unknown = [
+        coldstore.chunk_bound_state(chunk, field) == coldstore.BOUND_UNKNOWN
+        for chunk in ordered
+    ]
+    unknown_suffix = [False] * (len(ordered) + 1)
+    for index in range(len(ordered) - 1, -1, -1):
+        unknown_suffix[index] = unknown_suffix[index + 1] or unknown[index]
     for index, chunk in enumerate(ordered):
         low_state = coldstore.chunk_bound_state(chunk, "min_ts")
         high_state = coldstore.chunk_bound_state(chunk, "max_ts")
@@ -1059,19 +1174,19 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
         if known:
             low, high = chunk["min_ts"], chunk["max_ts"]
         else:
-            # A non-NULL advisory bound is unknown, not absent. The period
-            # still proves which chunks can overlap the window; an overlapping
-            # chunk is decoded because its stored extent cannot answer.
+            # A non-NULL advisory bound is unknown, not absent. Decode it: the
+            # period alone cannot prove which rows the readable payload holds.
             low = chunk["period_start"]
             high = low + chunk["period_seconds"]
         if edge == "min":
-            if best is not None and bounds[index] >= best:
-                return best
-            if until is not None and bounds[index] > until:
-                return best
-            if until is not None and low > until:
+            if not unknown_suffix[index]:
+                if best is not None and bounds[index] >= best:
+                    return best
+                if until is not None and bounds[index] > until:
+                    return best
+            if known and until is not None and low > until:
                 continue
-            if since is not None and high < since:
+            if known and since is not None and high < since:
                 continue
             if not known or (since is not None and low < since):
                 stamps = [
@@ -1085,11 +1200,14 @@ def _cold_edge(conn, chunks, edge: str, best, since, until):
                 continue
             best = low if best is None else min(best, low)
         else:
-            if best is not None and bounds[index] <= best:
-                return best
-            if since is not None and bounds[index] < since:
-                return best
-            if until is not None and low > until:
+            if not unknown_suffix[index]:
+                if best is not None and bounds[index] <= best:
+                    return best
+                if since is not None and bounds[index] < since:
+                    return best
+            if known and since is not None and high < since:
+                continue
+            if known and until is not None and low > until:
                 continue
             if not known or (until is not None and high > until):
                 stamps = [
@@ -1337,10 +1455,15 @@ def _prune_candidates(conn, model_key: str, cutoff: float) -> list:
     """
     return list(conn.execute(
         "SELECT kind, model_key, test_type, period_start, period_seconds, "
-        "row_count FROM cold_chunks WHERE kind = ? AND model_key = ? "
+        "row_count, min_ts, max_ts, max_success_ts FROM cold_chunks "
+        "WHERE kind = ? AND model_key = ? "
         "AND (typeof(period_start) NOT IN ('real', 'integer') "
         "OR typeof(period_seconds) NOT IN ('real', 'integer') "
-        "OR period_start + period_seconds > ?) ORDER BY period_start ASC",
+        "OR period_start + period_seconds > ? "
+        f"OR {coldstore.unknown_bound_sql('min_ts')} "
+        f"OR {coldstore.unknown_bound_sql('max_ts')} "
+        f"OR {coldstore.unknown_bound_sql('max_success_ts')}) "
+        "ORDER BY period_start ASC",
         (COLD_KIND, model_key, cutoff),
     ))
 
@@ -1426,7 +1549,7 @@ def _prune_cold_chunks(conn, chunks, cutoff, *, model_key, codec, level,
             # instead of crashing on period arithmetic.
             _quarantine_chunk(chunk, exc)
             raise
-        if chunk["period_start"] > cutoff:
+        if _chunk_bounds_provable(chunk) and chunk["period_start"] > cutoff:
             expired.append(chunk)
             continue
         if expired:
@@ -1460,9 +1583,14 @@ def _retention_candidates(conn, max_bound) -> list:
     """
     return list(conn.execute(
         "SELECT kind, model_key, test_type, period_start, period_seconds, "
-        "row_count FROM cold_chunks WHERE kind = ? "
+        "row_count, min_ts, max_ts, max_success_ts FROM cold_chunks "
+        "WHERE kind = ? "
         "AND (typeof(period_start) NOT IN ('real', 'integer') "
-        "OR period_start < ?) ORDER BY period_start ASC",
+        "OR period_start < ? "
+        f"OR {coldstore.unknown_bound_sql('min_ts')} "
+        f"OR {coldstore.unknown_bound_sql('max_ts')} "
+        f"OR {coldstore.unknown_bound_sql('max_success_ts')}) "
+        "ORDER BY period_start ASC",
         (COLD_KIND, max_bound),
     ))
 
@@ -1499,6 +1627,24 @@ def _purge_cold(conn, live_cutoff, archived_cutoff, project) -> int:
     )
 
 
+def _chunk_bounds_provable(chunk) -> bool:
+    """True when the stored timestamp extents are facts for this chunk.
+
+    A period-change/out-of-period merge leaves a readable payload whose rows
+    can extend past ``period_start + period_seconds``. Its stored bounds are
+    UNKNOWN under the shared bound contract, so the period alone cannot prove
+    which rows a destructive delete would remove. Only a chunk whose non-NULL
+    extents are all KNOWN (and whose final extents are both present) is safe to
+    decide from geometry; anything else is decoded first.
+    """
+    return (
+        coldstore.chunk_bound_state(chunk, "min_ts") == coldstore.BOUND_KNOWN
+        and coldstore.chunk_bound_state(chunk, "max_ts") == coldstore.BOUND_KNOWN
+        and coldstore.chunk_bound_state(
+            chunk, "max_success_ts") != coldstore.BOUND_UNKNOWN
+    )
+
+
 def _purge_cold_chunks(conn, chunks, *, live_cutoff, archived_cutoff, archived,
                        codec, level, project) -> int:
     """Apply retention to the candidate set, one straddler payload at a time."""
@@ -1516,6 +1662,28 @@ def _purge_cold_chunks(conn, chunks, *, live_cutoff, archived_cutoff, archived,
         if cutoff is None:
             continue
         end = chunk["period_start"] + chunk["period_seconds"]
+        if not _chunk_bounds_provable(chunk):
+            # A readable accepted merge can hold rows past the stored period.
+            # Never delete it on period geometry: decode and let the row slice
+            # decide (an all-old payload still becomes an empty replacement,
+            # which delete-on-empty owns). This is the destructive half of the
+            # same advisory contract the readers use.
+            if expired:
+                removed += coldstore.delete_chunks(conn, expired)
+                expired.clear()
+            full = coldstore.get_chunk(
+                conn, COLD_KIND, chunk["model_key"], chunk["test_type"],
+                chunk["period_start"],
+            )
+            if full is None:
+                continue
+            trimmed = _rewrite_cold_straddler(
+                conn, full, cutoff, keep_le=False, codec=codec, level=level,
+                project=project, tolerant=True,
+            )
+            if trimmed is not None:
+                removed += trimmed
+            continue
         if end <= cutoff:
             expired.append(chunk)
             continue

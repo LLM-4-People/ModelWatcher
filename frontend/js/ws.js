@@ -3,7 +3,7 @@
 // application-message silence is checked against liveness (not treated as a
 // dead socket by itself). Routes result/audit/probe/notification messages to
 // the appropriate state mutations and UI scheduling.
-import { state, setMetrics, adjustCount, applyConfig, beginConfigRequest, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries, noteServerEvent } from './state.js';
+import { state, setMetrics, adjustCount, applyConfig, beginConfigRequest, settleConfigRequest, carryFullAuditResult, applyArchivedProjection, reconcileArchivedSummaries, noteServerEvent } from './state.js';
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral, setWSStatusText } from './utils.js';
 import { STATUS_DOT } from './format.js';
 import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail, requestedMetricsScope, setBackendUIHook } from './api.js';
@@ -468,13 +468,16 @@ function handleWS(msg) {
   if (msg.type === 'config_updated') {
     logInfo(logTag('WS', '←', 'Config', 'Updated'));
     const cfgGen = beginConfigRequest();
-    api('/api/config').then(cfg => {
+    api('/api/config', {
+      accept: cfg => applyConfig(cfg, { confirmed: true, gen: cfgGen }),
+      onNotModified: () => settleConfigRequest(cfgGen, true),
+    }).then(cfg => {
       if (!cfg) return;
-      if (applyConfig(cfg, { confirmed: true, gen: cfgGen }) === false) return;
       cacheSet('config', cfg, 3600);
       if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
       renderSchedule();
-    }).catch(e => logError(logTag('API', '←', 'Error', 'Config'), e));
+    }).catch(e => logError(logTag('API', '←', 'Error', 'Config'), e))
+      .finally(() => settleConfigRequest(cfgGen));
     refreshNotifHistory();
     refreshModelList().then(providers => {
       if (providers) cacheSet('providers_full', providers, 3600);

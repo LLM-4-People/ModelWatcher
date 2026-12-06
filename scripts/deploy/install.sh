@@ -18,6 +18,33 @@ MW_DEPLOY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 die() { printf 'install: ERROR: %s\n' "$*" >&2; exit 2; }
 say() { printf 'install: %s\n' "$*"; }
 
+# Every temporary this installer creates is owned by this one cleanup, so a
+# SIGINT/SIGTERM cannot leave a mode-0644 unit file containing the health URL
+# (or the cron staging directory) behind. SIGKILL cannot be trapped; the unit
+# sweep below removes that leftover on the next install or --uninstall.
+MW_UNIT_TEMP=""
+MW_UNIT_TEMP_PREFIX=""
+cleanup_install_temps() {
+  # The prefix is armed before mktemp runs, so a signal at that command's
+  # completion is removed even though its output was never assigned.
+  if [ -n "$MW_UNIT_TEMP_PREFIX" ]; then
+    rm -f -- "$MW_UNIT_TEMP_PREFIX"* 2>/dev/null || true
+    MW_UNIT_TEMP_PREFIX=""
+    MW_UNIT_TEMP=""
+  fi
+  if [ -n "$MW_UNIT_TEMP" ]; then
+    rm -f -- "$MW_UNIT_TEMP" 2>/dev/null || true
+    MW_UNIT_TEMP=""
+  fi
+  if [ -n "${MW_CRON_TMP:-}" ]; then
+    rm -rf -- "$MW_CRON_TMP" 2>/dev/null || true
+    MW_CRON_TMP=""
+  fi
+}
+trap cleanup_install_temps EXIT
+trap 'cleanup_install_temps; exit 130' INT
+trap 'cleanup_install_temps; exit 143' TERM
+
 # A percent sign cannot be represented by either scheduler. systemd expands
 # specifiers in every value it interpolates (Environment=, WorkingDirectory=,
 # ExecStart=, Documentation=): %Q drops the variable and %n silently rewrites a
@@ -172,20 +199,48 @@ documentation_url() {
 # directory (the rename must stay on one filesystem), then move it into place.
 # Writing the destination in place truncates the previous unit before the new
 # bytes arrive, so an interrupted install (SIGKILL, ENOSPC, quota) would leave
-# an empty or partial unit that the next boot loads. A failed temporary is
-# removed on every path.
+# an empty or partial unit that the next boot loads. The temporary is owned by
+# cleanup_install_temps while it exists, so a trappable signal removes it too;
+# a failed temporary is removed on every path.
 write_unit_file() {
   local dest=$1 dir tmp
   dir="$(dirname "$dest")"
-  tmp="$(mktemp "$dir/.$(basename "$dest").XXXXXX")" || return 1
+  # Arm the PID-scoped prefix before mktemp: a signal at the command's
+  # completion runs the trap before the assignment, and the glob still owns
+  # the file mktemp just created. The PID keeps a concurrent installer's
+  # random suffix out of this cleanup.
+  MW_UNIT_TEMP_PREFIX="$dir/.$(basename "$dest").$$"
+  tmp="$(mktemp "$MW_UNIT_TEMP_PREFIX.XXXXXX")" || {
+    MW_UNIT_TEMP_PREFIX=""
+    return 1
+  }
+  MW_UNIT_TEMP=$tmp
   if ! cat >"$tmp"; then
-    rm -f "$tmp"
+    cleanup_install_temps
     return 1
   fi
   if ! { chmod 0644 "$tmp" && mv -f "$tmp" "$dest"; }; then
-    rm -f "$tmp"
+    cleanup_install_temps
     return 1
   fi
+  MW_UNIT_TEMP=""
+  MW_UNIT_TEMP_PREFIX=""
+}
+
+# Remove an atomic-write temporary left by an untrappable SIGKILL (a previous
+# installer's own in-memory cleanup cannot run then). Only the exact hidden
+# names this installer creates are considered; the destination is never a
+# candidate, and a symlink is removed as a link, never followed. A directory is
+# not a unit temporary and is refused instead of being recursively deleted.
+remove_stale_unit_temps() {
+  local path
+  for path in "$MW_UNIT_DIR/.$MW_UNIT.service".* "$MW_UNIT_DIR/.$MW_UNIT.timer".*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    if [ -d "$path" ] && [ ! -L "$path" ]; then
+      die "refusing to remove unexpected directory at a unit temporary path: $path"
+    fi
+    rm -f -- "$path" || die "could not remove the stale unit temporary $path"
+  done
 }
 
 # Every value interpolated into the installed cron line, as NAME=value rows and
@@ -319,7 +374,6 @@ cron_tmp_init() {
   [ -n "$MW_CRON_TMP" ] && return 0
   MW_CRON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/modelwatcher-install.XXXXXX")" \
     || die "could not create a temporary directory"
-  trap 'rm -rf "$MW_CRON_TMP"' EXIT
 }
 
 read_crontab() {
@@ -589,6 +643,10 @@ MW_UPDATE_SCRIPT="$MW_REPO/scripts/deploy/update.sh"
 MW_INSTALL_SCRIPT="$MW_REPO/scripts/deploy/install.sh"
 if [ "$MW_SCHEDULE" = "systemd" ]; then
   [ -d "$MW_UNIT_DIR" ] || die "unit directory does not exist: $MW_UNIT_DIR"
+  # A SIGKILL during a previous atomic unit write cannot run a trap. Clean its
+  # temp before this install (or before --uninstall below), so a stale mode-0644
+  # copy that may contain the health URL never survives a completed installer.
+  remove_stale_unit_temps
 fi
 command -v timeout >/dev/null || die "timeout is required for the preflight"
 

@@ -726,6 +726,22 @@ export const popoverPlacement = (triggerRect, viewport, panelHeight, { gap = 8, 
 export const watchBreakpoint = () => () => {};
 export const setBodyLock = () => {};
 export const restoreFocusIfInside = () => false;
+// Mirrors utils.restoreDialogFocus: the harness replaces the real module's
+// loggers and DOM owners, so the shared close-focus rule is restated with the
+// same order (release the projection, run beforeFocus, gate onlyInside).
+export const restoreDialogFocus = (dialog, target, { onlyInside = false, beforeFocus = null } = {}) => {
+  const doc = typeof document !== 'undefined' ? document : null;
+  const active = doc ? doc.activeElement : null;
+  const focusWentNowhere = !!doc && (active === doc.body || active === doc.documentElement);
+  const inside = !!(dialog && active && typeof dialog.contains === 'function' && dialog.contains(active));
+  clearDialogProjection(dialog);
+  if (beforeFocus) beforeFocus();
+  if (onlyInside && !focusWentNowhere && !inside) return false;
+  const canFocus = (el) => !!el && el.isConnected !== false && typeof el.focus === 'function'
+    && !(typeof el.closest === 'function' && el.closest('[inert]'));
+  if (canFocus(target)) { target.focus({ preventScroll: true }); return true; }
+  return false;
+};
 export const withPreservedFocus = (root, render) => {
   const active = typeof document !== 'undefined' ? document.activeElement : null;
   const key = active && root && typeof root.contains === 'function' && root.contains(active)

@@ -680,7 +680,7 @@ def test_help_dialog_keeps_focus_inside_across_a_crossing():
     assert "getClientRects().length > 0" in targets, "a display:none control must not be a target"
     assert "closest('[inert]')" in targets, "a collapsed accordion control must not be a target"
     assert "_applyHelpScrimMode();" in _js_function(code, "openHelpPanel")
-    assert "restoreFocusIfInside(panel, btn)" in code
+    assert "restoreDialogFocus(panel, btn" in code
 
 
 def test_help_trigger_advertises_the_dialog_it_opens():

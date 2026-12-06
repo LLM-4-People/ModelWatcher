@@ -174,10 +174,11 @@ export function isFocusableClickTarget(target) {
 // aria-modal="true"; without this, two document-level Tab handlers both trap
 // and the older one can pull focus out of the topmost sheet. The highest
 // painted z-index wins; a hidden/class-hidden dialog is not a candidate.
-export function topModalDialog() {
+export function topModalDialog(exclude = null) {
   let top = null;
   let topZ = -Infinity;
   for (const el of document.querySelectorAll('[aria-modal="true"]')) {
+    if (el === exclude) continue;
     if (el.classList.contains('hidden') || el.hidden) continue;
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || el.getClientRects().length === 0) continue;
@@ -382,22 +383,38 @@ export function clearDialogProjection(dialog) {
 // One ResizeObserver owns both sticky heights. The skip link and the toast tray
 // consume the measured values, so a safe-area inset, a root-font change, or a
 // wrapped meta line cannot leave either anchor calibrated to a stale size.
-const _CHROME_TIGHT_ROOT = 24;
+const _CHROME_BOOT = (typeof globalThis !== 'undefined' && globalThis.__MW_CHROME_BOOT__) || null;
+export const CHROME_TIGHT_ROOT = (_CHROME_BOOT && _CHROME_BOOT.tightRoot) || 24;
+export const CHROME_META_3LINE_ROOT =
+  (_CHROME_BOOT && _CHROME_BOOT.meta3LineRoot) || 27.25;
 let _chromeObserver = null;
 let _chromeTight = false;
+let _chromeLarge = null;
+let _chromeMeta3Line = null;
 
-function _publishChromeMetrics(header, footer) {
+function _publishChromeMetrics(header, footer, defer = true) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   if (header) root.style.setProperty('--header-h', `${Math.ceil(header.getBoundingClientRect().height)}px`);
   if (footer) root.style.setProperty('--footer-h', `${Math.ceil(footer.getBoundingClientRect().height)}px`);
   if (typeof window === 'undefined' || typeof getComputedStyle !== 'function') return;
-  const compact = window.innerWidth < 640;
+  const compact = window.innerWidth < BP_SM;
   const rootPx = parseFloat(getComputedStyle(root).fontSize) || 16;
-  const tight = compact && rootPx >= _CHROME_TIGHT_ROOT;
+  const large = rootPx >= CHROME_TIGHT_ROOT;
+  const meta3Line = large && rootPx >= CHROME_META_3LINE_ROOT;
+  if (_chromeLarge === null) {
+    _chromeLarge = root.classList.contains('header-large-text');
+    _chromeMeta3Line = root.classList.contains('header-meta-3line');
+  }
+  if (large !== _chromeLarge || meta3Line !== _chromeMeta3Line) {
+    _chromeLarge = large;
+    _chromeMeta3Line = meta3Line;
+    _applyHeaderLargeText(root, large, meta3Line, defer);
+  }
+  const tight = compact && large;
   if (tight !== _chromeTight) {
     _chromeTight = tight;
-    _applyHeaderTight(root, tight);
+    _applyHeaderTight(root, tight, defer);
   }
   // The measured wordmark is the one owner of wrap vs ellipsis. At compact
   // widths and 200 % roots any name shape wraps when its one-line width does
@@ -407,20 +424,45 @@ function _publishChromeMetrics(header, footer) {
   // height and produces a ResizeObserver loop error.
   const title = document.querySelector('.header-home-link h1');
   if (title) {
-    const wrap = (compact || rootPx >= _CHROME_TIGHT_ROOT)
+    // Keep one CSS px of tolerance at the fit boundary. `clientWidth` is an
+    // integer while the clone's one-line width is fractional; at 320/root16
+    // the name measured 107.2 px in a 107 px box, so a strict `>` added
+    // `wordmark-wrap` on the fonts.ready re-publish after the first paint
+    // (h1 24 -> 19.2) even though the name still paints on one line. A name
+    // that overflows by more than a pixel still wraps; the 200 %-text roots
+    // keep the same geometry because their CSS wrap rule is class-independent.
+    const wrap = (compact || rootPx >= CHROME_TIGHT_ROOT)
       && _wordmarkSingleLineWidth(title) > title.clientWidth + 1;
-    _applyWordmarkWrap(title, wrap);
+    _applyWordmarkWrap(title, wrap, defer);
   }
+}
+
+let _headerLargeRaf = 0;
+
+function _applyHeaderLargeText(root, large, meta3Line, defer = true) {
+  const apply = () => {
+    _headerLargeRaf = 0;
+    root.classList.toggle('header-large-text', large);
+    root.classList.toggle('header-meta-3line', meta3Line);
+  };
+  // Same split as the tight class: the initial measurement is pre-paint, a
+  // runtime root-font change defers out of the observer callback.
+  if (!defer || typeof requestAnimationFrame !== 'function') { apply(); return; }
+  if (_headerLargeRaf) return;
+  _headerLargeRaf = requestAnimationFrame(apply);
 }
 
 let _headerTightRaf = 0;
 
-function _applyHeaderTight(root, tight) {
+function _applyHeaderTight(root, tight, defer = true) {
   const apply = () => {
     _headerTightRaf = 0;
     root.classList.toggle('header-tight', tight);
   };
-  if (typeof requestAnimationFrame !== 'function') { apply(); return; }
+  // The initial measurement runs before the first paint, outside the observer:
+  // applying it synchronously keeps the first painted header settled instead of
+  // splitting the two classes across two post-paint frames.
+  if (!defer || typeof requestAnimationFrame !== 'function') { apply(); return; }
   // The class changes the header height; toggling it inside the observer
   // callback makes the same ResizeObserver deliver an undelivered-notification
   // loop on the 640 -> 320/root32 resize. Apply it on the next frame instead.
@@ -430,13 +472,15 @@ function _applyHeaderTight(root, tight) {
 
 let _wordmarkWrapRaf = 0;
 
-function _applyWordmarkWrap(title, wrap) {
+function _applyWordmarkWrap(title, wrap, defer = true) {
   if (title.classList.contains('wordmark-wrap') === wrap) return;
   const apply = () => {
     _wordmarkWrapRaf = 0;
     if (title.isConnected) title.classList.toggle('wordmark-wrap', wrap);
   };
-  if (typeof requestAnimationFrame !== 'function') { apply(); return; }
+  // Same split as the tight class: the initial call is pre-paint, observer
+  // callbacks still defer to avoid the ResizeObserver loop.
+  if (!defer || typeof requestAnimationFrame !== 'function') { apply(); return; }
   // Defer the live class mutation out of the ResizeObserver callback: the
   // header height changes, and a synchronous flip makes Chromium report an
   // undelivered-notification loop. The next observer pass sees a stable state.
@@ -445,6 +489,12 @@ function _applyWordmarkWrap(title, wrap) {
 }
 
 function _wordmarkSingleLineWidth(el) {
+  // The classic pre-paint boot owns the measurement; it runs before this
+  // module and its clone is identical. The local body is the Node-test
+  // fallback for modules imported without a document bootstrap.
+  if (_CHROME_BOOT && typeof _CHROME_BOOT.singleLineWidth === 'function') {
+    return _CHROME_BOOT.singleLineWidth(el);
+  }
   const cs = getComputedStyle(el);
   const clone = el.cloneNode(true);
   clone.textContent = el.textContent;
@@ -466,6 +516,8 @@ function _wordmarkSingleLineWidth(el) {
   return width;
 }
 
+let _fontsReadyBound = false;
+
 export function initChromeMetrics() {
   if (typeof ResizeObserver === 'undefined' || typeof document === 'undefined') return;
   const header = document.querySelector('header.float-bar');
@@ -477,7 +529,26 @@ export function initChromeMetrics() {
   // without changing its content box, and the content-box default misses it.
   if (header) _chromeObserver.observe(header, { box: 'border-box' });
   if (footer) _chromeObserver.observe(footer, { box: 'border-box' });
-  _publishChromeMetrics(header, footer);
+  // Synchronous: the initial measurement is not inside the observer callback,
+  // so both classes land in the first painted state.
+  _publishChromeMetrics(header, footer, false);
+  // A fault-tolerant fallback face can still change a measured width (a
+  // platform-local face is not byte-identical to Inter). Re-run the same owner
+  // once the real font is active, outside the observer callback. With the
+  // metric-compatible fallback this is a no-op for every documented case.
+  if (!_fontsReadyBound && document.fonts && document.fonts.ready) {
+    _fontsReadyBound = true;
+    document.fonts.ready
+      .then(() => _publishChromeMetrics(header, footer, false))
+      .catch(e => logWarn(logTag('Utils', '\u2190', 'Warn', 'FontsReady'), e));
+  }
+}
+
+// The 200 % text boundary shared by the header and the fleet-summary clamp.
+export function isLargeTextRoot() {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return false;
+  const rootPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  return rootPx >= CHROME_TIGHT_ROOT;
 }
 
 export function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : ''; }
@@ -838,6 +909,52 @@ export function restoreFocusIfInside(scope, target) {
   if (!target || target.isConnected === false || typeof target.focus !== 'function') return false;
   try { target.focus({ preventScroll: true }); } catch (e) { logWarn('Focus restore failed', e); return false; }
   return true;
+}
+
+/**
+ * One owner for closing a dialog and leaving focus where the user was.
+ *
+ * Order is the contract: a dialog's projection marks the page chrome inert,
+ * and `focus()` on a control inside an inert subtree is a silent no-op. The
+ * projection must be released *before* the opener is focused. When a lower
+ * dialog still owns the projection (stacked sheets), the opener remains inert;
+ * focus the exposed dialog instead of silently dropping to <body>.
+ *
+ * `onlyInside` is the containment rule shared with the filter panels: a close
+ * invoked from a real outside control must keep that control focused.
+ * `beforeFocus` restores a narrower scope (the date popover's modal panel)
+ * between the projection release and the focus attempt.
+ */
+export function restoreDialogFocus(dialog, target, { onlyInside = false, beforeFocus = null } = {}) {
+  const doc = typeof document !== 'undefined' ? document : null;
+  const active = doc ? doc.activeElement : null;
+  const focusWentNowhere = !!doc && (active === doc.body || active === doc.documentElement);
+  const inside = !!(dialog && active && typeof dialog.contains === 'function' && dialog.contains(active));
+  if (dialog) clearDialogProjection(dialog);
+  if (beforeFocus) beforeFocus();
+  if (onlyInside && !focusWentNowhere && !inside) return false;
+  const canFocus = el => !!el && el.isConnected !== false
+    && typeof el.focus === 'function'
+    && !(typeof el.closest === 'function' && el.closest('[inert]'))
+    && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0);
+  if (canFocus(target)) {
+    target.focus({ preventScroll: true });
+    if (!doc || doc.activeElement === target) return true;
+  }
+  // A null target means the caller deliberately keeps the focus that is
+  // already outside (a real control the user clicked). Only a target that was
+  // supplied but is still projected gets the exposed-dialog fallback.
+  if (!target) return false;
+  // A lower dialog still projects the opener. Keep the keyboard user inside
+  // the exposed surface instead of restarting at the top of the page. The
+  // closing dialog still advertises aria-modal at this point and its own
+  // controls are about to become inert, so exclude it from the search.
+  const top = topModalDialog(dialog);
+  if (top) {
+    const next = Array.from(top.querySelectorAll(_TAB_SELECTOR)).find(canFocus);
+    if (next) { next.focus({ preventScroll: true }); return true; }
+  }
+  return false;
 }
 
 const _CHEVRON_PATH = 'M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z';

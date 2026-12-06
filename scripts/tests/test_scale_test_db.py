@@ -313,7 +313,7 @@ def test_validation_runs_before_the_database_or_yaml_are_written(tmp_path):
 
 
 def test_an_unadmittable_history_is_refused_before_the_first_row(tmp_path):
-    """The validator, not a copied arithmetic check, refuses the fleet."""
+    """The owner-derived model bound refuses the fleet before the document."""
     config_dir = _config_with_example(tmp_path)
     data_dir = tmp_path / "data"
     result = subprocess.run(
@@ -326,7 +326,9 @@ def test_an_unadmittable_history_is_refused_before_the_first_row(tmp_path):
         capture_output=True, text=True, timeout=180, env=_generator_env(),
     )
     assert result.returncode != 0
-    assert "does not pass the deployment preflight" in result.stderr
+    # The deployment preflight's own container-derived limit, applied before the
+    # O(models) document is built; the message names the 94-model bound.
+    assert "container's derived limit of 94 models" in result.stderr
     assert not (data_dir / "metrics-scale-test.db").exists()
     assert sorted(path.name for path in config_dir.iterdir()) == ["app.yaml"]
 
