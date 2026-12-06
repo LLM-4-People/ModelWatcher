@@ -821,6 +821,8 @@ def test_asset_fingerprint_follows_the_frontend_tree(tmp_path, monkeypatch):
     (tmp_path / "a.js").write_text("one")
     (tmp_path / "b.css").write_text("two")
     monkeypatch.setattr(st, "FRONTEND_DIR", tmp_path)
+    # Keep a host deployment's /opt/frontend bundle out of the asset set.
+    monkeypatch.setattr(st, "BUILT_CSS_PATH", tmp_path / "missing-built.css")
     saved = routes._asset_fingerprint_cache
     routes._asset_fingerprint_cache = None
     original_read = PathCls.read_bytes
@@ -837,10 +839,10 @@ def test_asset_fingerprint_follows_the_frontend_tree(tmp_path, monkeypatch):
 
         css = tmp_path / "b.css"
         css.write_text("three")
-        newer = routes._frontend_tree_mtime() + 5
-        os.utime(css, (newer, newer))
+        stat = css.stat()
+        os.utime(css, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
         assert routes._asset_fingerprint() != first
-        assert routes._asset_fingerprint_cache[0] == routes._frontend_tree_mtime()
+        assert routes._asset_fingerprint_cache[0] == routes._frontend_asset_stamp()
     finally:
         routes._asset_fingerprint_cache = saved
 

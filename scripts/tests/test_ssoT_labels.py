@@ -172,6 +172,7 @@ export const fetchProviderMetrics = async () => null;
 export const fetchProviders = async () => null;
 export const fetchModelInfoCapabilities = async () => null;
 export const requestedMetricsScope = () => 'full';
+export const REGISTRY_FAILED = Object.freeze({ ok: false, unchanged: false, providers: null });
 export const api = async () => null;
 export const fetchModelInfoDetail = async () => null;
 export const HISTORY_PAGE_SIZE = 20;
@@ -370,7 +371,8 @@ assert.ok(!providerCount.includes('archived'), providerCount);
 
 const fleetEl = { innerHTML: '', attrs: {}, closest() { return null; },
   classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-  setAttribute(k, v) { this.attrs[k] = String(v); } };
+  setAttribute(k, v) { this.attrs[k] = String(v); },
+  removeAttribute(k) { delete this.attrs[k]; } };
 document.getElementById = (id) => (id === 'fleet-summary' ? fleetEl : null);
 S.state._counts = { online: 0, degraded: 0, error: 0, testing: 0 };
 DOM.updateFleetSummary();

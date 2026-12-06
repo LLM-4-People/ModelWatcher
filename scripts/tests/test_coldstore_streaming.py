@@ -293,7 +293,7 @@ def test_archive_trim_stages_the_surviving_rows(folded_chunk, monkeypatch):
         db._write_conn.execute("BEGIN IMMEDIATE")
         try:
             cold_db._cold_prune_after(
-                db._write_conn, KEY, start + 500, project=db._row_to_dict)
+                db._write_conn, KEY, start + 60, project=db._row_to_dict)
         finally:
             db._write_conn.rollback()
 

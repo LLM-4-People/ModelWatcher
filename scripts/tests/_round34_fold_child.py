@@ -1,8 +1,11 @@
-"""Fresh-child fold/chart guard for the round-34 S1 own term.
+"""Fresh-child fold/chart/adopt guard for the round-35 S1 capacity owner.
 
-The production import graph, the served 91-model cache, and one production
-fold pass (optionally concurrent with the project's 250,000-row chart owner).
-VmHWM is read exactly as the container contract and the chart owner do.
+The production import graph, the served layout, and one production fold pass
+(optionally concurrent with the 250,000-row chart owner and a 20,000-row
+hot-add adoption). VmHWM is read exactly as the container contract and the
+chart owner do. The adopt mode measures the legal state-less hot-add: it
+publishes the retained model through ``config._publish_added_models`` and
+awaits the exact repair, so the peak includes the production adoption path.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ def _vm(field: str) -> float:
 
 CHART = "P::bigchart"
 FOLD = "P::slotcold"
+ADOPT = "P::adoptcold"
 
 
 def _served_keys(conn) -> set[str]:
@@ -30,6 +34,7 @@ def _served_keys(conn) -> set[str]:
     keys.update(row[0] for row in conn.execute(
         "SELECT DISTINCT model_key FROM cold_chunks"))
     keys.discard(None)
+    keys.discard(ADOPT)
     keys.update((CHART, FOLD))
     return keys
 
@@ -46,6 +51,7 @@ async def main() -> None:
     with db._ReadConn() as conn:
         served = _served_keys(conn)
     history = db.load_all_recent_history(model_keys=served)
+    served_before = len(history)
     st.model_cache.clear()
     for key, rows in history.items():
         st.model_cache[key] = make_cache_entry(
@@ -74,6 +80,7 @@ async def main() -> None:
              b"d" * 8, 1, 500, 20000, 0.0, 0.0, 0, 0, None),
             [{"ts_epoch": float(j), "pad": pad + str(j)} for j in range(500)],
             1024 * 1024)
+    cache_before = list(store.usage())
     since = chart_start - 3 * 86_400.0
     outcome: dict = {}
 
@@ -94,23 +101,51 @@ async def main() -> None:
             "health", "speed")
         outcome["chart"] = response.status_code
 
+    async def adopt() -> None:
+        await config._publish_added_models([ADOPT])
+        # The state-less path starts one exact repair after the synchronous
+        # adoption. Await it so the guard's peak is the retained steady state,
+        # not the pre-repair snapshot (the repair streams the 20k chunk again).
+        task = db._adoption_repairs.get(ADOPT)
+        if task is not None:
+            await task
+        entry = st.model_cache.get(ADOPT) or {}
+        outcome["adopt"] = {
+            "ok": ADOPT in st.model_cache,
+            "total_tests": entry.get("total_tests"),
+            "total_success": entry.get("total_success"),
+            "write_seq": entry.get("_write_seq"),
+            "pending_repair": entry.get("_adoption_repair_pending"),
+            "repair_failed": entry.get("_adoption_repair_failed"),
+        }
+
     before = _vm("VmHWM")
     before_anon = _vm("RssAnon")
     if mode == "fold":
         await fold()
     elif mode == "chart":
         await chart()
-    else:
+    elif mode == "both":
         await asyncio.gather(fold(), chart())
+    elif mode == "fold-chart-adopt":
+        await asyncio.gather(fold(), chart(), adopt())
+    elif mode == "adopt":
+        await adopt()
+    else:
+        raise SystemExit(f"unknown mode {mode!r}")
     print("FOLDGUARD " + json.dumps({
         "mode": mode,
         "served": len(served),
+        "served_before": served_before,
+        "served_after": len(st.model_cache),
         "history_records": sum(len(rows) for rows in history.values()),
         "before_hwm_mib": round(before, 2),
         "peak_hwm_mib": round(_vm("VmHWM"), 2),
         "delta_hwm_mib": round(_vm("VmHWM") - before, 2),
         "peak_anon_mib": round(_vm("RssAnon"), 2),
         "delta_anon_mib": round(_vm("RssAnon") - before_anon, 2),
+        "cache_before": cache_before,
+        "cache_after": list(store.usage()),
         **outcome,
     }))
     await routes.shutdown_model_reads()

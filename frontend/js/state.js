@@ -109,6 +109,16 @@ export const state = {
   // eventually retry instead of waiting forever.
   _configInFlightGen: 0,
   _configInFlightAt: 0,
+  // Request ordering for the two Phase-2 collaborators fetched beside the
+  // config. A caller opens a sequence before its fetch; an answer may replace
+  // the rendered registry/capabilities only while no newer request has already
+  // answered. A slow older body therefore cannot revert a newer WS refresh or
+  // a reconnect's answer. `beginRegistryRefresh`/`beginCapsRefresh` and the
+  // apply gate live with the projection owner in dom.js.
+  _registryRequestSeq: 0,
+  _registryAppliedSeq: 0,
+  _capsRequestSeq: 0,
+  _capsAppliedSeq: 0,
   // Auto-archive cadence from /api/config. Null recheck means automatic
   // resurrection is disabled; it is never replaced with a guessed default.
   autoArchiveOfflineSeconds: null,

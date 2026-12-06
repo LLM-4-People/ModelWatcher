@@ -596,10 +596,25 @@ def test_compact_header_keeps_the_wordmark_root_relative_and_wraps_icons():
     wrap = _exact_rule(css, "#repo-link + a h1.wordmark-wrap")
     assert "white-space: normal" in wrap, (
         "the measured wordmark cannot wrap: " + wrap)
-    assert "overflow-wrap: anywhere" in wrap, (
-        "a one-token wordmark still cannot break inside a narrow slot: " + wrap)
+    assert "overflow-wrap: break-word" in wrap, (
+        "a one-token wordmark lost its whole-word break behavior: " + wrap)
     assert "text-overflow: clip" in wrap, (
         "the wrapped wordmark still paints an ellipsis: " + wrap)
+    # R35-S5-03 / R35-S5-06: the 275 % root reserves the settled four-line
+    # height and gives the two whole words the full header width, so the
+    # Inter/fallback width difference cannot move the header and the camel
+    # boundary is the only break.
+    reserve = _rule(css, "html.header-wordmark-reserve #repo-link + a h1 {")
+    assert "min-height: 4lh" in reserve, reserve
+    assert "text-indent: 40px" in reserve, reserve
+    assert "html.header-wordmark-reserve #repo-link { position: absolute" in css, (
+        "the 275 % logo still consumes the wordmark's line width")
+    assert "html.header-wordmark-reserve #ws-status { position: absolute" in css, (
+        "the 275 % socket dot still consumes the wordmark's line width")
+    assert "@container (max-width: 360px)" in css, (
+        "the narrow 640 px desktop wordmark has no container reservation")
+    assert "min-height: 3lh" in css, (
+        "the 640 px desktop wordmark lost its settled line reservation")
     utils = _strip_js_comments(_read("utils.js"))
     assert "classList.toggle('wordmark-wrap', wrap)" in utils, (
         "the measured wordmark owner never applies the wrap state")
@@ -947,6 +962,13 @@ _TOAST_MAX_HEIGHT = (
     r"max-height:\s*calc\(100dvh\s*-\s*var\(--header-h,\s*6\.5rem\)"
     r"\s*-\s*max\(2rem,\s*var\(--footer-h,\s*4rem\)\)\s*-\s*16px\)"
 )
+# R35-S5-04: the measured chrome owner marks the sub-half-toast case; the
+# overlay rule is the only owner that floors the tray and re-anchors it.
+_TOAST_OVERLAY = (
+    r"#toast-container\.toast-tray-overlay\s*\{[^}]*"
+    r"top:\s*calc\(max\(70px,\s*var\(--header-h,\s*70px\)\)\s*\+\s*8px\)"
+    r"[^}]*max-height:\s*max\(96px,"
+)
 
 
 def test_mobile_toast_clears_the_footer_and_the_home_indicator():
@@ -975,6 +997,8 @@ def test_mobile_toast_clears_the_footer_and_the_home_indicator():
     assert any(re.search(_TOAST_MAX_HEIGHT, body) for body in mobile), (
         "the compact tray cap does not subtract both measured chrome bars: "
         + str(mobile))
+    assert re.search(_TOAST_OVERLAY, html), (
+        "the sub-half-toast overlay rule is missing or lost its 96 px floor")
     assert any(
         re.search(r"left:\s*max\(16px,\s*var\(--safe-left\)\)", body)
         and re.search(r"right:\s*max\(16px,\s*var\(--safe-right\)\)", body)

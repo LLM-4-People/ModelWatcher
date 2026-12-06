@@ -7,12 +7,12 @@ import { logError, logWarn, logInfo, logTag, reportClientError, stripEphemeral, 
 import { api, deployVersionAction, probeBackend, probeLiveness, fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities } from './api.js';
 import { initTooltips } from './tooltips.js';
 import { _resizeCharts, invalidateBucketCache, _fetchMetaClear } from './chart.js';
-import { renderSchedule, toggleProvider, toggleAllProviders, applyProvidersData, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo, setRegistryLoad, updateFleetSummary } from './dom.js';
+import { renderSchedule, toggleProvider, toggleAllProviders, modelKeys, buildProviderSections, setScheduleUI, mergeModelInfo, acceptRegistryAnswer, beginRegistryRefresh, beginCapsRefresh, setRegistryLoad, updateFleetSummary } from './dom.js';
 import { openModal, closeModal } from './modal-loader.js';
 import { closeNotifPanel, initNotifSystem, ensurePushInit, setCloseHelpPanel, syncNotifSettingsUI } from './notifications.js';
 import { buildNotifPrefs } from './prefs.js';
 import { closeHelpPanel, initHelpPanel, isHelpPanelOpen, setCloseNotifPanel, renderHelpLegends } from './help.js';
-import { connectWS, updateWSStatus, refreshCardBuckets, syncRegistry } from './ws.js';
+import { connectWS, updateWSStatus, refreshCardBuckets, syncRegistry, setConfigAcceptedHook } from './ws.js';
 import { initTheme } from './theme.js';
 import { scheduleUI } from './frame.js';
 import { cacheGet, cacheSet } from './cache.js';
@@ -33,10 +33,34 @@ function _applyCfg(cfg, { confirmed = false, gen = null } = {}) {
   // here before it can revert fields or confirm the retry gate.
   if (!cfg) { renderSchedule(); return false; }
   if (applyConfig(cfg, { confirmed, gen }) === false) return false;
+  // The acceptance point persists the body. Writing the cache from a later
+  // continuation let an older accepted Phase-2 body overwrite a newer body a
+  // WS refresh had already accepted and cached; initiating the readwrite
+  // transaction here, in acceptance order, keeps IndexedDB from inverting them.
+  // A rejected/older body returned above and files neither cache entry nor
+  // validator (api() files the ETag only after this hook accepts).
+  if (confirmed) cacheSet('config', cfg, 3600);
   if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
   renderSchedule();
+  // A config answer can change the metric vocabulary and the tier palette
+  // without changing any measurement, and `/api/providers` + `/api/metrics`
+  // may both answer 304 to the same refresh. Repaint the whole fleet and the
+  // open modal from the accepted body so the labels, descriptions, aria tiers
+  // and colours land now instead of on the next result. A 304 has no body and
+  // reaches neither this function nor the cache.
+  if (confirmed) {
+    const openId = document.getElementById('modal-chk')?.dataset.mwModel;
+    scheduleUI({
+      models: Object.keys(state.metrics), summary: true, providers: true,
+      ...(openId ? { modal: { modelId: openId } } : {}),
+    });
+  }
   return true;
 }
+
+// The WS/reconnect trigger reaches the same acceptance owner without importing
+// app.js (which imports ws.js). `setConfigAcceptedHook` is the one wiring point.
+setConfigAcceptedHook(_applyCfg);
 
 // One deploy-poll pass: read the deployed static version and apply the single
 // decision owner's answer (api.js). The collaborators are injected so the Node
@@ -206,7 +230,14 @@ async function init() {
 
   // Phase 1: render from cache (instant on revisit). `cacheGet` resolves a miss
   // by contract, but a cache failure must still not skip Phase 2: `allSettled`
-  // keeps one rejected read from aborting the whole phase.
+  // keeps one rejected read from aborting the whole phase. The cache paint is
+  // the earliest registry/capabilities writer, so its request positions are
+  // opened before the cache read: a WS refresh delivered while IndexedDB is
+  // still opening begins after this participant and its newer answer wins at
+  // the one acceptance owner instead of being reverted by the older cached
+  // body (C-ADJ-2).
+  const cachedRegistrySeq = beginRegistryRefresh();
+  const cachedCapsSeq = beginCapsRefresh();
   const cached = await Promise.allSettled([
     cacheGet('providers_full'), cacheGet('config'), cacheGet('metrics_initial'), cacheGet('model_info_caps'),
   ]);
@@ -222,29 +253,40 @@ async function init() {
   if (cachedProviders) {
     // A first paint, not a live answer: a stamped `/api/metrics` body applied by
     // a socket-driven refresh may already be displayed, and this cached copy is
-    // older by construction. Its archive flags defer to that body.
-    applyProvidersData(cachedProviders, { source: 'cache' });
-    if (cachedCaps) mergeModelInfo(cachedCaps);
-    if (cachedMetrics) {
-      setMetrics(cachedMetrics);
-      for (const p of state.providerOrder) state.fetchedProviders.add(p);
+    // older by construction. Its archive flags defer to that body. The same
+    // sequence gate as Phase 2/reconnect/WS decides whether it still owns the
+    // registry; a newer live apply that answered during the cache read wins.
+    const cachedAnswer = { ok: true, unchanged: false, providers: cachedProviders };
+    if (acceptRegistryAnswer(cachedAnswer, cachedRegistrySeq, { source: 'cache' })) {
+      if (cachedCaps) mergeModelInfo(cachedCaps, { seq: cachedCapsSeq });
+      if (cachedMetrics) {
+        setMetrics(cachedMetrics);
+        for (const p of state.providerOrder) state.fetchedProviders.add(p);
+      }
+      buildProviderSections();
+      // The Phase-1 DOM mirrors this set, not the network registry the Phase-2
+      // acceptance applies below. Capture it here or the Phase-2 comparison
+      // always sees the network set twice and never rebuilds a stale cached
+      // card into the live registry.
+      cachedKeys = modelKeys();
+      if (cachedMetrics) {
+        scheduleUI({ models: Object.keys(cachedMetrics), summary: true, providers: true });
+      }
+      renderedFromCache = true;
+      initFilter();
+      logInfo(logTag('App', '←', 'Cache', 'Rendered', `${Object.keys(cachedMetrics || {}).length} models`));
+    } else {
+      logInfo(logTag('App', '←', 'Cache', 'Superseded'));
     }
-    buildProviderSections();
-    // The Phase-1 DOM mirrors this set, not the network registry that
-    // `applyProvidersData` installs below. Capture it here or the Phase-2
-    // comparison always sees the network set twice and never rebuilds a stale
-    // cached card into the live registry.
-    cachedKeys = modelKeys();
-    if (cachedMetrics) {
-      scheduleUI({ models: Object.keys(cachedMetrics), summary: true, providers: true });
-    }
-    renderedFromCache = true;
-    initFilter();
-    logInfo(logTag('App', '←', 'Cache', 'Rendered', `${Object.keys(cachedMetrics || {}).length} models`));
   }
 
-  // Phase 2: fetch fresh data (parallel) - providers + model capabilities
+  // Phase 2: fetch fresh data (parallel) - providers + model capabilities.
+  // The registry/capabilities request sequences are opened before the fetches;
+  // their acceptance owner drops a captured body when a newer refresh (a WS
+  // `config_updated` or a reconnect) has answered in the meantime.
   const cfgGen = beginConfigRequest();
+  const registrySeq = beginRegistryRefresh();
+  const capsSeq = beginCapsRefresh();
   const [cfg, registry, capsData] = await Promise.all([
     // The acceptance hook applies the body while the request still owns the
     // lifecycle, so the API owner files the ETag only for an accepted
@@ -259,24 +301,15 @@ async function init() {
     fetchProviders(null),
     fetchModelInfoCapabilities(),
   ]);
-  if (cfg) cacheSet('config', cfg, 3600);
-  else _applyCfg(null);   // a missing body still paints the em-dash placeholder
-  if (registry.providers) {
-    applyProvidersData(registry.providers);
+  if (!cfg) _applyCfg(null);   // a missing body still paints the em-dash placeholder
+  // One acceptance owner writes the registry/load/cache facts. It returns false
+  // when a newer socket/reconnect refresh already owns them, so this older
+  // captured Phase-2 body cannot revert membership, capability fields or the
+  // persisted registry.
+  if (acceptRegistryAnswer(registry, registrySeq) && registry.providers) {
     cacheSet('providers_full', registry.providers, 3600);
-  } else if (!registry.ok) {
-    // The load state records the NETWORK answer, not the render: a cached
-    // registry is a first paint (applyProvidersData marked it 'ready' a moment
-    // ago), so a failed fetch must still land as 'failed' or the registry region
-    // reports a successful load that never happened and nothing retries it.
-    // An empty object is a real answer and already landed as 'ready' above.
-    setRegistryLoad('failed');
-  } else {
-    // A 304 proves the copy this page already rendered is current.
-    setRegistryLoad('ready');
   }
-  if (capsData) {
-    mergeModelInfo(capsData);
+  if (mergeModelInfo(capsData, { seq: capsSeq })) {
     cacheSet('model_info_caps', capsData, 3600);
   }
 

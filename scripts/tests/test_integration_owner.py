@@ -12,33 +12,55 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _suite_files import suite_module_paths
+
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[1]
 INTEGRATION_MODULE = "test_api_errors_integration.py"
+_INTEGRATION_READ = re.compile(
+    r"os\.environ(?:\.get)?[\[(]\s*[\"']MW_INTEGRATION_URL")
+_INTEGRATION_IMPORT = re.compile(r"(?m)^from _integration import")
+
+
+def _readers(directory: Path = TESTS) -> list[str]:
+    return sorted(
+        path.name for path in suite_module_paths(directory)
+        if _INTEGRATION_READ.search(path.read_text(encoding="utf-8"))
+    )
+
+
+def _importers(directory: Path = TESTS) -> list[str]:
+    return sorted(
+        path.name for path in suite_module_paths(directory)
+        if _INTEGRATION_IMPORT.search(path.read_text(encoding="utf-8"))
+    )
 
 
 def test_only_the_declared_integration_module_reads_the_env_var():
-    read = re.compile(r"os\.environ(?:\.get)?[\[(]\s*[\"']MW_INTEGRATION_URL")
-    readers = sorted(
-        path.name
-        for path in TESTS.glob("test_*.py")
-        if read.search(path.read_text(encoding="utf-8"))
-    )
-    assert readers == [], (
+    assert _readers() == [], (
         "an in-process module reads MW_INTEGRATION_URL; only the marked "
-        f"integration module may: {readers}"
+        f"integration module may: {_readers()}"
     )
-    imports = re.compile(r"(?m)^from _integration import")
-    importers = sorted(
-        path.name
-        for path in TESTS.glob("test_*.py")
-        if imports.search(path.read_text(encoding="utf-8"))
-    )
-    assert importers == [INTEGRATION_MODULE], (
-        f"only the marked integration module may import _integration: {importers}"
+    assert _importers() == [INTEGRATION_MODULE], (
+        f"only the marked integration module may import _integration: {_importers()}"
     )
     text = (TESTS / INTEGRATION_MODULE).read_text(encoding="utf-8")
     assert "pytest.mark.integration" in text or "INTEGRATION" in text
+
+
+def test_the_integration_gate_scans_nested_and_suffix_modules(tmp_path):
+    """A nested or suffix-named reader is collected, so the gate must see it."""
+    for relative in ("nested/round35_nested_reader_test.py",
+                     "round35_suffix_reader_test.py"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "import os\n"
+            "URL = os.environ.get(\"MW_INTEGRATION_URL\")\n",
+            encoding="utf-8",
+        )
+    assert _readers(tmp_path) == [
+        "round35_nested_reader_test.py", "round35_suffix_reader_test.py"]
 
 
 def test_the_env_var_cannot_skip_an_in_process_case(tmp_path):

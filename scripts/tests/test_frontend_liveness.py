@@ -381,6 +381,7 @@ export const renderSchedule = () => {};
 export const buildProviderSections = () => {};
 export const modelKeys = () => new Set();
 export const mergeModelInfo = () => {};
+export const beginCapsRefresh = () => 1;
 export const updateWSStatus = () => {};
 """,
     "help.mjs": "export const renderHelpLegends = () => {};\n",
@@ -611,6 +612,7 @@ export const renderSchedule = () => {};
 export const buildProviderSections = () => {};
 export const modelKeys = () => new Set();
 export const mergeModelInfo = () => {};
+export const beginCapsRefresh = () => 1;
 """,
     "help.mjs": "export const renderHelpLegends = () => {};\n",
     "notifications.mjs": """

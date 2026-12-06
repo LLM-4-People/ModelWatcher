@@ -370,10 +370,9 @@ def _history_budget_facts() -> dict:
     history_limit = min(budget_limit, worst_limit)
     bench = testing["benchmark"]
     shipped_limit = bench["interval"] // cv.STAGGER_SECONDS_PER_MODEL
-    # The stagger-true pair: the first whole second at which 93 models are
-    # admitted again (the cap falls, so the container bound rises).
-    available = ((container_mib - cv._HISTORY_BASELINE_MIB
-                  - cv._HISTORY_MAX_CHART_MIB - cache_mib) * cv._BYTES_PER_MB)
+    # The stagger-true mapping: the first whole second at which the owner
+    # admits 56 and 57 models (the cap falls, so the container bound rises).
+    available = (container_mib - cv._history_reserved_mib(cache_mib)) * cv._BYTES_PER_MB
 
     def cap_at(interval: int) -> int:
         return history_cap(
@@ -383,13 +382,16 @@ def _history_budget_facts() -> dict:
     def min_interval(models: int) -> int:
         return next(
             interval for interval in range(
-                models * cv.STAGGER_SECONDS_PER_MODEL, 60_000)
+                models * cv.STAGGER_SECONDS_PER_MODEL, 300_000)
             if models * cap_at(interval) * cv._HISTORY_WORST_RECORD_BYTES
             <= available
         )
 
-    stagger_93 = min_interval(93)
-    stagger_94 = min_interval(94)
+    stagger_56 = min_interval(56)
+    stagger_57 = min_interval(57)
+    health_only_cap = cap_at(300_000)
+    health_only_limit = cv._history_worst_model_limit(
+        health_only_cap, cache_mib, container_mib)
     return {
         "cv": cv,
         "cap": cap,
@@ -399,10 +401,12 @@ def _history_budget_facts() -> dict:
         "history_limit": history_limit,
         "shipped_limit": shipped_limit,
         "cache_mib": cache_mib,
-        "stagger_93": stagger_93,
-        "stagger_93_cap": cap_at(stagger_93),
-        "stagger_94": stagger_94,
-        "stagger_94_cap": cap_at(stagger_94),
+        "stagger_56": stagger_56,
+        "stagger_56_cap": cap_at(stagger_56),
+        "stagger_57": stagger_57,
+        "stagger_57_cap": cap_at(stagger_57),
+        "health_only_cap": health_only_cap,
+        "health_only_limit": health_only_limit,
         "limit_1024": cv._history_worst_model_limit(cap, cache_mib, 1024),
         "per_model": (
             cv._history_budget_bytes(1, metrics["recent_history_max_records"])
@@ -456,9 +460,9 @@ def _history_doc_errors(facts: dict, documents: dict[str, str]) -> list[str]:
         ):
             if claim not in text:
                 errors.append(f"{name} lost {claim!r}")
-        if (f"{facts['stagger_93']:,}" not in text
-                and str(facts["stagger_93"]) not in text):
-            errors.append(f"{name} lost the {facts['stagger_93']}-second stagger pair")
+        if (f"{facts['stagger_56']:,}" not in text
+                and str(facts["stagger_56"]) not in text):
+            errors.append(f"{name} lost the {facts['stagger_56']}-second stagger pair")
         # A repeated number must be the one owner value everywhere it appears.
         if set(re.findall(r"([\d,]+) (?:B|bytes)/record", text)) != {
                 f"{record:,}", f"{worst:,}"}:
@@ -478,14 +482,14 @@ def _history_doc_errors(facts: dict, documents: dict[str, str]) -> list[str]:
                                   documents[name]))
         if boundary != {(str(history), str(history + 1))}:
             errors.append(f"{name} history boundary is not {history}/{history + 1}")
-        if str(facts["stagger_94"]) not in documents[name]:
-            errors.append(f"{name} lost the {facts['stagger_94']}-second 94 pair")
+        if str(facts["stagger_57"]) not in documents[name]:
+            errors.append(f"{name} lost the {facts['stagger_57']}-second 57 pair")
         if f"{facts['limit_1024']} models" not in documents[name]:
             errors.append(f"{name} lost the 1024 MiB {facts['limit_1024']}-model bound")
     upgrading = documents["upgrading"]
     for claim in (f"{worst:,} B/record", f"{history} models", str(budget),
-                  str(facts["limit_1024"]), f"{facts['stagger_93']:,}",
-                  f"{facts['stagger_94']:,}"):
+                  str(facts["limit_1024"]), f"{facts['stagger_56']:,}",
+                  f"{facts['stagger_57']:,}"):
         if claim not in upgrading:
             errors.append(f"UPGRADING v1.2.7 lost {claim!r}")
     bound = set(re.findall(r"history bound is \*{0,2}(\d+) models",
@@ -499,7 +503,7 @@ def _history_doc_errors(facts: dict, documents: dict[str, str]) -> list[str]:
         f"({budget} by budget alone)",
         f"{shipped} models",
         "stagger: false",
-        f"benchmark.interval >= {facts['stagger_93']}",
+        f"56 needs benchmark.interval >= {facts['stagger_56']}",
         f"{worst:,} bytes/record",
         f"{container}M",
     )
@@ -512,10 +516,10 @@ def _history_doc_errors(facts: dict, documents: dict[str, str]) -> list[str]:
     if "121 models by history" in example:
         errors.append("example advertises the budget-only 121 as the history bound")
     # The remedy is the interval alone: disabling stagger lowers the per-model
-    # slice but cannot raise the container-derived history bound, so a "93 needs
+    # slice but cannot raise the container-derived history bound, so a "56 needs
     # stagger: false" claim sends the operator into a refused boot.
-    if re.search(r"93\s+needs\s+stagger:\s*false", example):
-        errors.append("example claims 93 models need stagger: false")
+    if re.search(r"56\s+needs\s+stagger:\s*false", example):
+        errors.append("example claims 56 models need stagger: false")
     return errors
 
 
@@ -539,13 +543,15 @@ def test_history_budget_docs_use_the_measured_rss_owner():
     app = yaml.safe_load(APP_EXAMPLE.read_text(encoding="utf-8"))
     assert facts["cap"] == 720
     assert facts["budget_limit"] == 121
-    assert facts["history_limit"] == 91
+    assert facts["history_limit"] == 55
     assert facts["shipped_limit"] == 48
-    assert facts["stagger_93"] == 15_027
-    assert facts["stagger_93_cap"] == 704
-    assert facts["stagger_94"] == 30_495
-    assert facts["stagger_94_cap"] == 697
-    assert facts["limit_1024"] == 345
+    assert facts["stagger_56"] == 8_400
+    assert facts["stagger_56_cap"] == 715
+    assert facts["stagger_57"] == 16_200
+    assert facts["stagger_57_cap"] == 703
+    assert facts["health_only_limit"] == 58
+    assert facts["health_only_cap"] == 691
+    assert facts["limit_1024"] == 310
 
     cv.validate_documents(app, _admission_models(facts["shipped_limit"]), {},
                           container_mib=facts["container_mib"])
@@ -560,22 +566,32 @@ def test_history_budget_docs_use_the_measured_rss_owner():
     cv.validate_documents(
         stagger_off, _admission_models(facts["history_limit"]), {},
         container_mib=facts["container_mib"])
-    for count in (facts["history_limit"] + 1, 93):
+    for count in (facts["history_limit"] + 1,
+                  facts["health_only_limit"] + 1):
         with pytest.raises(
                 ValueError, match=rf"{facts['container_mib']} MB container"):
             cv.validate_documents(
                 stagger_off, _admission_models(count), {},
                 container_mib=facts["container_mib"])
 
-    # The stagger-true pair is loadable at the derived interval and rejects one
-    # more at the same container.
+    # The stagger-true mapping is loadable at the derived intervals and
+    # rejects one more at the same container.
     longer = copy.deepcopy(app)
-    longer["testing"]["benchmark"]["interval"] = facts["stagger_93"]
-    cv.validate_documents(longer, _admission_models(93), {},
+    longer["testing"]["benchmark"]["interval"] = facts["stagger_56"]
+    cv.validate_documents(longer, _admission_models(56), {},
+                          container_mib=facts["container_mib"])
+    # 57 at the 56-model interval is still below the stagger floor; longer_57
+    # below exercises the container boundary at 57's own interval.
+    with pytest.raises(ValueError, match=r"stagger"):
+        cv.validate_documents(longer, _admission_models(57), {},
+                              container_mib=facts["container_mib"])
+    longer_57 = copy.deepcopy(app)
+    longer_57["testing"]["benchmark"]["interval"] = facts["stagger_57"]
+    cv.validate_documents(longer_57, _admission_models(57), {},
                           container_mib=facts["container_mib"])
     with pytest.raises(
             ValueError, match=rf"{facts['container_mib']} MB container"):
-        cv.validate_documents(longer, _admission_models(94), {},
+        cv.validate_documents(longer_57, _admission_models(58), {},
                               container_mib=facts["container_mib"])
 
     documents = _read_history_documents()
@@ -620,10 +636,10 @@ def test_history_budget_doc_mutants_are_rejected():
         "example-count": ("example", f"{facts['history_limit']} models by history",
                           f"{facts['budget_limit']} models by history"),
         "example-remedy": ("example",
-                           f"93 needs benchmark.interval >= {facts['stagger_93']}",
-                           "93 needs stagger: false or benchmark.interval >= "
-                           f"{facts['stagger_93']}"),
-        "stagger-interval": ("configuration", str(facts['stagger_93']),
+                           f"56 needs benchmark.interval >= {facts['stagger_56']}",
+                           "56 needs stagger: false or benchmark.interval >= "
+                           f"{facts['stagger_56']}"),
+        "stagger-interval": ("configuration", str(facts['stagger_57']),
                              "13950"),
         "history-count": ("deployment", f"{facts['history_limit']} models",
                           f"{facts['history_limit'] - 1} models"),

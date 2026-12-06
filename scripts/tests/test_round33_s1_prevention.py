@@ -156,8 +156,9 @@ def test_the_shared_worker_width_is_the_gate_constant():
     assert executor._max_workers == st.WINDOW_READ_CONCURRENCY
     assert config_validation._history_reserved_mib(64) == (
         config_validation._HISTORY_BASELINE_MIB
-        + config_validation._HISTORY_MAX_CHART_MIB + 64)
-    assert config_validation._history_worst_model_limit(720, 64, 512) == 91
+        + config_validation._HISTORY_MAX_CHART_MIB
+        + config_validation._HISTORY_MAX_ADOPT_MIB + 64)
+    assert config_validation._history_worst_model_limit(720, 64, 512) == 55
 
 
 def test_a_page_and_a_chart_share_one_worker_and_never_overlap(monkeypatch):

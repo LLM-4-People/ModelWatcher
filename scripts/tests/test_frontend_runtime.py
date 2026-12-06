@@ -1175,9 +1175,9 @@ def test_phase_two_compares_the_cache_rendered_registry():
     could survive the whole session."""
     app = _read("app.js")
     cache_capture = app.index("cachedKeys = modelKeys();")
-    # The network registry apply is the one inside init's Phase 2 (`registry`
-    # is the fetch outcome; the cache render applies its copy earlier).
-    network_apply = app.index("applyProvidersData(registry.providers);")
+    # The network registry apply is the Phase-2 acceptance owner (`registry` is
+    # the fetch outcome; the cache render applies its copy earlier).
+    network_apply = app.index("acceptRegistryAnswer(registry, registrySeq)")
     assert cache_capture < network_apply, (
         "the cache-rendered key set must be captured before the network providers replace it"
     )
@@ -1345,7 +1345,16 @@ export function applyProvidersData() {}
 export function modelKeys() { return new Set(); }
 export function buildProviderSections() {}
 export function setScheduleUI() {}
-export function mergeModelInfo() {}
+export function mergeModelInfo() { return true; }
+export function beginRegistryRefresh() { return (state._registryRequestSeq = (state._registryRequestSeq || 0) + 1); }
+export function beginCapsRefresh() { return (state._capsRequestSeq = (state._capsRequestSeq || 0) + 1); }
+export function acceptRegistryAnswer(answer, seq) {
+  if (seq != null && seq < (state._registryAppliedSeq || 0)) return false;
+  if (seq != null) state._registryAppliedSeq = seq;
+  if (answer.providers) { applyProvidersData(answer.providers); return true; }
+  state.registryLoad = answer.ok ? 'ready' : 'failed';
+  return true;
+}
 export function setRegistryLoad(s) { state.registryLoad = s; }
 export function updateFleetSummary() {}
 """, encoding="utf-8")
@@ -1419,7 +1428,16 @@ export function applyProvidersData(p) { if (p) state.registryLoad = 'ready'; }
 export function modelKeys() { return new Set(); }
 export function buildProviderSections() {}
 export function setScheduleUI() {}
-export function mergeModelInfo() {}
+export function mergeModelInfo() { return true; }
+export function beginRegistryRefresh() { return (state._registryRequestSeq = (state._registryRequestSeq || 0) + 1); }
+export function beginCapsRefresh() { return (state._capsRequestSeq = (state._capsRequestSeq || 0) + 1); }
+export function acceptRegistryAnswer(answer, seq) {
+  if (seq != null && seq < (state._registryAppliedSeq || 0)) return false;
+  if (seq != null) state._registryAppliedSeq = seq;
+  if (answer.providers) { applyProvidersData(answer.providers); return true; }
+  setRegistryLoad(answer.ok ? 'ready' : 'failed');
+  return true;
+}
 export function setRegistryLoad(s) { registry.load.push(s); state.registryLoad = s; }
 export function updateFleetSummary() {}
 """, encoding="utf-8")
@@ -1428,6 +1446,7 @@ import { fetchProviders } from './api.mjs';
 export function connectWS() {}
 export function updateWSStatus() {}
 export function refreshCardBuckets() {}
+export function setConfigAcceptedHook(fn) { globalThis.__configAcceptedHook = fn; }
 export function syncRegistry() {
   (globalThis.__syncRegistry ??= []).push(1);
   return fetchProviders(null).then(p => (p.ok ? { changed: true, metrics: null } : null));
@@ -2128,6 +2147,7 @@ def test_a_stale_no_latest_audit_answer_cannot_clear_a_newer_live_audit(tmp_path
         "export const fetchModelInfoCapabilities = () => Promise.resolve(null);\n"
         "export const fetchProviderMetrics = () => Promise.resolve(null);\n"
         "export const fetchProviders = () => Promise.resolve(null);\n"
+        "export const REGISTRY_FAILED = Object.freeze({ ok: false, unchanged: false, providers: null });\n"
         "export const requestedMetricsScope = () => 'full';\n",
         encoding="utf-8",
     )
@@ -2651,7 +2671,7 @@ export function trackFail() { events.push('trackFail'); }
 export const requestedMetricsScope = () => 'full';
 export function setBackendUIHook() {}
 """,
-    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\nexport const buildProviderSections = () => {};\nexport const modelKeys = () => new Set();\nexport const mergeModelInfo = () => {};\nexport const setRegistryLoad = () => {};\n",
+    "dom.mjs": "export const refreshModelList = async () => null;\nexport const renderSchedule = () => {};\nexport const buildProviderSections = () => {};\nexport const modelKeys = () => new Set();\nexport const mergeModelInfo = () => true;\nexport const setRegistryLoad = () => {};\nexport const beginCapsRefresh = () => 1;\n",
     "help.mjs": "export const renderHelpLegends = () => {};\n",
     "notifications.mjs": """
 export const handleNotification = () => {};
@@ -3091,7 +3111,19 @@ export function applyProvidersData() {}
 export function modelKeys() { return new Set(); }
 export function buildProviderSections() {}
 export function setScheduleUI() {}
-export function mergeModelInfo() {}
+export function mergeModelInfo() { return true; }
+export function beginRegistryRefresh() { return (state._registryRequestSeq = (state._registryRequestSeq || 0) + 1); }
+export function beginCapsRefresh() { return (state._capsRequestSeq = (state._capsRequestSeq || 0) + 1); }
+// The registry acceptance owner records the load fact into the shared state,
+// exactly like production; a no-op stub hid the retry decision.
+export function acceptRegistryAnswer(answer, seq) {
+  if (seq != null && seq < (state._registryAppliedSeq || 0)) return false;
+  if (seq != null) state._registryAppliedSeq = seq;
+  if (answer.providers) { applyProvidersData(answer.providers); return true; }
+  if (!answer.ok) { state.registryLoad = 'failed'; return true; }
+  state.registryLoad = 'ready';
+  return true;
+}
 // The load fact is written by the owner (dom.setRegistryLoad) into the shared
 // state module, exactly like production; a no-op stub hid the retry decision.
 export function setRegistryLoad(s) { state.registryLoad = s; }
@@ -3125,6 +3157,7 @@ export function renderHelpLegends() {}
 export function connectWS() { (globalThis.__connectWS ??= []).push(1); }
 export function updateWSStatus() {}
 export function refreshCardBuckets() {}
+export function setConfigAcceptedHook(fn) { globalThis.__configAcceptedHook = fn; }
 export function syncRegistry() {
   (globalThis.__syncRegistry ??= []).push(1);
   if (globalThis.__syncRegistryHandler) return globalThis.__syncRegistryHandler();
@@ -3219,6 +3252,7 @@ import { setRegistryLoad } from './dom.mjs';
 export function connectWS() { (globalThis.__connectWS ??= []).push(1); }
 export function updateWSStatus() {}
 export function refreshCardBuckets() {}
+export function setConfigAcceptedHook(fn) { globalThis.__configAcceptedHook = fn; }
 export function syncRegistry() {
   (globalThis.__syncRegistry ??= []).push(1);
   return fetchProviders(null).then((r) => {
@@ -4056,8 +4090,9 @@ export const refreshModelList = async () => globalThis.__refreshModelList ? glob
 export const renderSchedule = () => {};
 export const buildProviderSections = () => { globalThis.__buildCalls = (globalThis.__buildCalls || 0) + 1; };
 export const modelKeys = () => new Set(state.models.map(m => m.id));
-export const mergeModelInfo = () => {};
+export const mergeModelInfo = () => true;
 export const setRegistryLoad = () => {};
+export const beginCapsRefresh = () => 1;
 export const updateFleetSummary = () => {};
 """,
     "help.mjs": "export const renderHelpLegends = () => {};\n",
@@ -5977,7 +6012,10 @@ export function applyProvidersData() {}
 export function modelKeys() { return new Set(['P::a']); }
 export function buildProviderSections() {}
 export function setScheduleUI() {}
-export function mergeModelInfo() {}
+export function mergeModelInfo() { return true; }
+export function beginRegistryRefresh() { return 1; }
+export function beginCapsRefresh() { return 1; }
+export function acceptRegistryAnswer(answer) { return true; }
 export function setRegistryLoad() {}
 export function updateFleetSummary() {}
 """, encoding="utf-8")
@@ -6093,7 +6131,10 @@ export function applyProvidersData() {}
 export function modelKeys() { return new Set(['P::a']); }
 export function buildProviderSections() {}
 export function setScheduleUI() {}
-export function mergeModelInfo() {}
+export function mergeModelInfo() { return true; }
+export function beginRegistryRefresh() { return 1; }
+export function beginCapsRefresh() { return 1; }
+export function acceptRegistryAnswer(answer) { return true; }
 export function setRegistryLoad() {}
 export function updateFleetSummary() {}
 """, encoding="utf-8")

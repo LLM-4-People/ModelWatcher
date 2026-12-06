@@ -586,6 +586,7 @@ def test_snapshot_identity_is_private_and_names_the_running_image(world):
     assert values["image_id"] == A_IMAGE_ID
     assert values["deployed"] == DIGEST_A
     assert values["captured_at"].endswith("Z")
+    assert values["dir_mode"] == f"{stat.S_IMODE(_snapshot_dir(world).stat().st_mode):04o}"
 
 
 def test_snapshot_identity_is_chowned_to_the_snapshot_directory_owner(world):

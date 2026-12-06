@@ -31,6 +31,12 @@ except Exception:  # pragma: no cover
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "frontend"
 
+# Readiness budget for the first model card. The page normally renders it in
+# well under a second; the budget only has to absorb a loaded full-suite host
+# (the 20 s budget false-failed once under the 5.8k gate while the same case
+# passed in 2.7 s alone). This is a setup deadline, not a throughput assertion.
+READY_TIMEOUT_MS = 30000
+
 CONFIG = {
     "benchmark_interval_seconds": 3600,
     "health_interval_seconds": 300,
@@ -315,7 +321,8 @@ class Fixture:
     def goto(self, url, *, wait_for_models=True):
         self.page.goto(url, wait_until="domcontentloaded")
         if wait_for_models:
-            self.page.wait_for_selector("[data-model-key]", timeout=20000)
+            self.page.wait_for_selector(
+                "[data-model-key]", timeout=READY_TIMEOUT_MS)
 
     def set_registry(self, providers_body, metrics_body, failed=False):
         self._providers_override = providers_body
@@ -479,7 +486,7 @@ def prepare_design_page(page, url, width, height, root=16, insets=(0, 0, 0, 0)):
     """Open the shared design page at one viewport/root/safe-area case."""
     page.set_viewport_size({"width": width, "height": height})
     page.goto(url.rstrip("/") + "/", wait_until="domcontentloaded")
-    page.wait_for_selector("[data-model-key]", timeout=20000)
+    page.wait_for_selector("[data-model-key]", timeout=READY_TIMEOUT_MS)
     page.wait_for_timeout(700)
     # Always set the override, including zeros: the CDP emulation persists
     # across navigations, so a later no-inset case would inherit 44 px.

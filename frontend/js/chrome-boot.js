@@ -18,11 +18,12 @@
 (function () {
   'use strict';
   var TIGHT_ROOT = 24; // px; the one 200 % text boundary
-  // At the 640 px desktop meta column the schedule wraps to a second line just
-  // below the old integer 28 px boundary: the measured transition is between
-  // 27.248 (one line) and 27.25 (two lines). Keep the exact subpixel boundary,
-  // not an integer, so the 27.3-27.9 band reserves the row the schedule paints.
-  var META_3LINE_ROOT = 27.25; // px; measured 640 px schedule-wrap boundary
+  // 275 % text. At 320 px the loaded Inter face is ~1.36 % wider than the
+  // metric-compatible fallback, which crosses the wordmark's line boundary and
+  // adds a line after the font swap. Beyond the WCAG 200 % requirement, so a
+  // conservative four-line reservation is acceptable; it keeps the first
+  // painted header equal to the settled header.
+  var WORDMARK_RESERVE_ROOT = 44; // px; measured Inter/fallback wordmark boundary
 
   function singleLineWidth(el) {
     if (!el) return 0;
@@ -57,12 +58,12 @@
   var compact = Number.isFinite(bpSm) && bpSm > 0 && window.innerWidth < bpSm;
   if (large) {
     root.classList.add('header-large-text');
-    if (rootPx >= META_3LINE_ROOT) root.classList.add('header-meta-3line');
+    if (rootPx >= WORDMARK_RESERVE_ROOT) root.classList.add('header-wordmark-reserve');
   }
   if (compact && large) root.classList.add('header-tight');
   window.__MW_CHROME_BOOT__ = {
     tightRoot: TIGHT_ROOT,
-    meta3LineRoot: META_3LINE_ROOT,
+    wordmarkReserveRoot: WORDMARK_RESERVE_ROOT,
     compactMax: bpSm,
     singleLineWidth: singleLineWidth,
   };

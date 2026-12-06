@@ -930,17 +930,28 @@ _BYTES_PER_MB = 1024 * 1024
 # process-wide heavy-chunk-operation owner for time, but it runs on the db-owned
 # write executor, so its allocator arena is a *separate* VmHWM term: the heavy
 # lock serializes the instant, not the arena. Its legal 20k-row encode/verify
-# measures 66-71 MiB in the accepted 91-model same-database layout (isolated
+# measures 66-71 MiB in the accepted 55-model same-database layout (isolated
 # after the selection read; a standalone encode measures ~54 MiB), which is the
 # allocator state that stacks with the chart. `_HISTORY_MAX_FOLD_MIB` is that
 # measured owner. It is deliberately not added to `_history_reserved_mib`: the
-# measured legal same-database case (accepted 91-model history + the 250k chart
-# owner + one legal fold) peaks at ~505.5 MiB, under the 512 MiB container, so
-# the documented 91-model capacity is held by the runtime guard in
-# `test_history_budget_rss.py` rather than by cutting admission. A store whose
-# chart text is over the write path's 512/256-byte budget is not a legal shape
-# (the production writer clips it before storage); the fold/chart guard would
-# refuse that over-budget case instead of the legal one.
+# measured legal fold+chart case at the accepted 55-model layout peaks at
+# ~439.4 MiB, under the 512 MiB container, so the fold owner is held by the
+# runtime guard in `test_history_budget_rss.py` rather than by a second
+# admission term.
+#
+# The hot-add adoption is a different, additive term. A legal 20,000-row
+# state-less adoption (the reload's own lifetime replay plus the exact repair)
+# took the primed 64 MiB cache fold+chart worst case from ~505 MiB to 569.8 MiB
+# at the old 91-model cap. The adoption transient is therefore part of the
+# container reserve, not a runtime-only guard: with it the 512 MiB / 720-record
+# / 64 MiB-cache bound is 55 models (56 refused), and the measured legal
+# fold+chart+adopt peak at 55 models is 502.46-503.90 MiB. A cache eviction at
+# adoption was measured at 563.7 MiB (the fold+chart peak is already recorded
+# and VmHWM is monotonic), so the reservation, not eviction, is the fix.
+# A store whose chart text is over the write path's 512/256-byte budget is not
+# a legal shape (the production writer clips it before storage); the
+# fold/chart/adopt guard would refuse that over-budget case instead of the
+# legal one.
 # ``_history_worst_model_limit`` multiplies the chart term by
 # ``state.WINDOW_READ_CONCURRENCY`` (the admission gate's owner, lazily
 # imported so the constant cannot be copied and drift); at the shipped gate of
@@ -948,6 +959,7 @@ _BYTES_PER_MB = 1024 * 1024
 _HISTORY_BASELINE_MIB = 176
 _HISTORY_MAX_CHART_MIB = 89
 _HISTORY_MAX_FOLD_MIB = 71
+_HISTORY_MAX_ADOPT_MIB = 71
 _HISTORY_WORST_RECORD_BYTES = 2928
 
 
@@ -963,7 +975,7 @@ def _history_budget_bytes(model_count: int, cap: int) -> int:
 
 
 def _history_reserved_mib(cold_cache_mb: int) -> int:
-    """Non-history container terms: baseline, the shared read workers, cache.
+    """Non-history container terms: baseline, the shared read workers, adoption, cache.
 
     The worker count is read from the gate's owner, never copied:
     ``state.WINDOW_READ_CONCURRENCY`` sizes both the wide-read semaphore and the
@@ -971,23 +983,26 @@ def _history_reserved_mib(cold_cache_mb: int) -> int:
     exactly those workers. Every timeline page and chart runs on that same
     pool, so a page does not add a second term: it reuses a priced worker and
     its decoded ceiling is below the measured chart cost. Before round 32 the
-    reserve priced one chart while the gate admitted two, so the accepted
+    reserve priced one chart while the gate admitted two, so the then-accepted
     91-model document could hold two legal charts (597.5 MiB measured against
     512).
 
     The cold fold is a separate measured term (``_HISTORY_MAX_FOLD_MIB``) and
     is *not* added here: it runs on the db-owned write executor and stacks in
-    VmHWM with the chart/page arena, but the legal same-database 91-model case
-    measures ~505.5 MiB, and the accepted 91-model capacity is held by a
-    measured runtime guard instead of an admission cut. This function stays
-    the one owner of the admission arithmetic it was before; the fold owner
-    is priced by the same-database guard, not silently assumed into the chart
-    term.
+    VmHWM with the chart/page arena, but the legal 55-model fold+chart control
+    measures ~439.4 MiB and is held by a measured runtime guard. The hot-add
+    adoption transient *is* added here (``_HISTORY_MAX_ADOPT_MIB``): a legal
+    20,000-row adoption stacks on the primed-cache fold+chart peak, and the
+    old 91-model reserve admitted a 569.8 MiB legal worst case against the
+    512 MiB container. This function stays the one owner of the admission
+    arithmetic; the fold owner is priced by the same-database guard, not
+    silently assumed into the chart term.
     """
     from backend.state import WINDOW_READ_CONCURRENCY
 
     return (_HISTORY_BASELINE_MIB
             + WINDOW_READ_CONCURRENCY * _HISTORY_MAX_CHART_MIB
+            + _HISTORY_MAX_ADOPT_MIB
             + max(0, int(cold_cache_mb)))
 
 

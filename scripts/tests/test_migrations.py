@@ -433,25 +433,140 @@ def test_v43_cold_encoding_marker_is_recorded_once(fresh_db):
         after = conn.execute(
             "SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
         assert before == after == len(migrations._MIGRATIONS)
-        assert after == 43
+        assert after == migrations._LATEST_VERSION
     finally:
         conn.close()
 
 
-def test_a_previous_build_refuses_the_v43_ledger(fresh_db, monkeypatch):
-    """An image without v2 support must fail the boot, not serve 500s.
+def test_v44_cold_retry_bounds_adds_the_three_columns(fresh_db):
+    """Schema v44 records retry extents and marks new chunks bounds_version 1."""
+    conn = sqlite3.connect(fresh_db._db_path)
+    try:
+        row = conn.execute(
+            "SELECT name FROM schema_migrations WHERE version = 44").fetchone()
+        assert row == ("cold_retry_bounds",)
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(cold_chunks)")
+        }
+        assert {"min_retry_ts", "max_retry_ts",
+                "bounds_version"} <= columns
+        migrations.run_migrations(conn)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == len(
+                migrations._MIGRATIONS)
+    finally:
+        conn.close()
 
-    Simulate the previous build by pinning its ceiling at v42: the same
-    ``refuse_future_schema()`` rule that every boot asks must name the v43
-    ledger and stop before any DML.
+
+def test_v44_adds_the_columns_without_backfilling_a_legacy_chunk(tmp_path):
+    """The migration is additive: an existing v43 chunk stays at version 0."""
+    conn = _migrated_conn(tmp_path, "retry_bounds.db")
+    try:
+        conn.execute(
+            "INSERT INTO cold_chunks (kind, model_key, test_type, period_start, "
+            "period_seconds, codec, encoding_version, row_count, min_ts, max_ts, "
+            "min_retry_ts, max_retry_ts, bounds_version, min_id, max_id, "
+            "max_success_ts, payload_len, payload_sha256, payload) "
+            "VALUES ('test_result', 'P::legacy', 'benchmark', 0, 86400, 'zlib', "
+            "2, 2, 0, 60, NULL, NULL, 0, 1, 2, 60, 1, X'00', X'00')"
+        )
+        for column in ("bounds_version", "max_retry_ts", "min_retry_ts"):
+            conn.execute(f"ALTER TABLE cold_chunks DROP COLUMN {column}")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 44")
+        conn.commit()
+
+        assert "bounds_version" not in migrations.table_columns(
+            conn, "cold_chunks")
+        migrations.run_migrations(conn)
+
+        assert {"min_retry_ts", "max_retry_ts",
+                "bounds_version"} <= migrations.table_columns(
+                    conn, "cold_chunks")
+        row = conn.execute(
+            "SELECT bounds_version, min_retry_ts, max_retry_ts "
+            "FROM cold_chunks WHERE model_key = 'P::legacy'").fetchone()
+        assert row == (0, None, None), (
+            "the migration backfilled a legacy chunk instead of leaving it "
+            "to the first rewrite")
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 44"
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_a_recorded_v44_without_its_columns_refuses_boot(tmp_path):
+    """A partial restore that keeps the ledger row cannot fold silently."""
+    from backend import db
+
+    path = tmp_path / "partial-v44.db"
+    db.init(path)
+    db.close()
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("ALTER TABLE cold_chunks DROP COLUMN min_retry_ts")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(RuntimeError) as excinfo:
+        db.init(path)
+    assert "cold_chunks is missing required column(s) after migrations" in str(
+        excinfo.value)
+    assert "min_retry_ts" in str(excinfo.value)
+
+
+def test_a_pre_v44_boot_audits_bounds_without_the_retry_columns(tmp_path):
+    """The boot audit runs before migrations; it must not select absent columns."""
+    from backend import db
+
+    path = tmp_path / "pre-v44-audit.db"
+    db.init(path)
+    db.close()
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            "INSERT INTO cold_chunks (kind, model_key, test_type, period_start, "
+            "period_seconds, codec, encoding_version, row_count, min_ts, max_ts, "
+            "min_id, max_id, max_success_ts, payload_len, payload_sha256, payload) "
+            "VALUES ('test_result', 'P::legacy', 'benchmark', 0, 86400, 'zlib', "
+            "2, 1, -5, -5, 1, 1, NULL, 1, X'00', X'00')"
+        )
+        for column in ("bounds_version", "max_retry_ts", "min_retry_ts"):
+            conn.execute(f"ALTER TABLE cold_chunks DROP COLUMN {column}")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 44")
+        conn.commit()
+    finally:
+        conn.close()
+
+    db.init(path)
+    try:
+        assert {"min_retry_ts", "max_retry_ts",
+                "bounds_version"} <= migrations.table_columns(
+                    db._write_conn, "cold_chunks")
+        assert db._write_conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 44"
+        ).fetchone()[0] == 1
+    finally:
+        db.close()
+
+
+def test_a_previous_build_refuses_the_current_ledger(fresh_db, monkeypatch):
+    """An image without the newest migration must fail the boot, not serve 500s.
+
+    Simulate the previous build by pinning its ceiling one below the current
+    ledger: the same ``refuse_future_schema()`` rule that every boot asks must
+    name the current ledger and stop before any DML.
     """
     conn = sqlite3.connect(fresh_db._db_path)
     try:
-        monkeypatch.setattr(migrations, "_LATEST_VERSION", 42)
+        latest = migrations._LATEST_VERSION
+        monkeypatch.setattr(migrations, "_LATEST_VERSION", latest - 1)
         with pytest.raises(RuntimeError) as excinfo:
             migrations.refuse_future_schema(conn)
         message = str(excinfo.value)
-        assert "database schema v43 is newer than this build supports (v42)" in message
+        assert (f"database schema v{latest} is newer than this build supports "
+                f"(v{latest - 1})") in message
         assert "newer release" in message
     finally:
         conn.close()

@@ -565,28 +565,37 @@ def test_p32_future_schema_refusal_must_not_rewrite_the_layout(tmp_path):
     db.close()
 
 
-# ── P3-3: cleanup must not iterate the live cache from a worker thread ────
+# ── P3-3: cleanup's cache snapshot must hold the history lock ─────────────
 
 
-def test_p33_delete_old_results_never_iterates_the_live_cache(fresh_db, monkeypatch):
-    class Churning(dict):
-        """``items()`` inserts a key after three yields, like a concurrent write."""
+def test_p33_delete_old_results_snapshots_under_the_history_lock(
+        fresh_db, monkeypatch):
+    class Guarded(dict):
+        """Record whether the purge iterates this mapping under the lock.
+
+        The scheduler's queue-time stamp is still taken on the event loop, but
+        a queued purge also snapshots the cache after its commit so a late
+        cache-only adoption is reconciled (A-NEW-2/A-NEW-3). That worker-side
+        copy is the only allowed traversal, and it must hold
+        ``_cache_history_lock``.
+        """
 
         def items(self):
-            for i, kv in enumerate(super().items()):
-                if i == 3:
-                    self["Late::insert"] = make_cache_entry(status="online")
-                yield kv
+            seen["locked"] = db._cache_history_lock.locked()
+            return super().items()
 
     plain = {f"R11::m{i}": make_cache_entry(status="online") for i in range(10)}
     stamp = {mk: (entry.get("first_ts_epoch"), entry.get("_write_seq"))
              for mk, entry in plain.items()}
-    churning = Churning(plain)
-    monkeypatch.setattr(db, "model_cache", churning)
+    seen: dict[str, bool] = {}
+    monkeypatch.setattr(db, "model_cache", Guarded(plain))
+    monkeypatch.setattr(st.c, "raw_detail_window_seconds", None)
+    now = time.time()
+    db.insert_result("R11::m0", _record(now - 100, request_id="snapshot-old"))
+    db.commit()
 
-    # The stamp is taken by the owner (event loop); the worker must not iterate
-    # the live dict, so the self-mutating mapping is never traversed here.
-    assert _purge(time.time(), stamp) == 0
+    assert _purge(now, stamp) == 1
+    assert seen == {"locked": True}, seen
 
 
 # ── P3-4: a completion newer than the purge snapshot is not lost ─────────

@@ -30,7 +30,7 @@ from _round29_helpers import (
     DAY,
 )
 
-from backend import db
+from backend import db, migrations
 from backend import main as main_mod
 from backend import state as st
 from backend import stats as stats_mod
@@ -412,7 +412,7 @@ def _make_future_db(path: Path) -> None:
     conn = sqlite3.connect(path)
     conn.execute(
         "INSERT INTO schema_migrations (version, name, applied_at) "
-        "VALUES (44, 'from-a-newer-release', ?)", (time.time(),))
+        "VALUES (?, 'from-a-newer-release', ?)", (migrations._LATEST_VERSION + 1, time.time(),))
     conn.commit()
     conn.close()
 
@@ -451,7 +451,7 @@ def test_a_pre_existing_wal_pair_survives_the_refusal(tmp_path):
         writer.execute("PRAGMA journal_mode=WAL")
         writer.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) "
-            "VALUES (45, 'still-newer', ?)", (time.time(),))
+            "VALUES (?, 'still-newer', ?)", (migrations._LATEST_VERSION + 2, time.time(),))
         writer.commit()
         before = _directory_state(path)
         assert (tmp_path / "future-pair.db-wal").exists()

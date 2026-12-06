@@ -327,8 +327,18 @@ def test_an_unadmittable_history_is_refused_before_the_first_row(tmp_path):
     )
     assert result.returncode != 0
     # The deployment preflight's own container-derived limit, applied before the
-    # O(models) document is built; the message names the 94-model bound.
-    assert "container's derived limit of 94 models" in result.stderr
+    # O(models) document is built. Derive the expected bound through the
+    # generator's own template owner (it derives the fleet interval and history
+    # window) and the same container constant, instead of pinning a literal.
+    import argparse
+
+    from backend.config_validation import history_model_limit
+    module = _load()
+    app_cfg = module._load_app_template(
+        config_dir, 100 * 50, "2d", argparse.ArgumentParser())
+    limit = history_model_limit(
+        app_cfg, container_mib=module.SCALE_TEST_CONTAINER_MIB)
+    assert f"container's derived limit of {limit} models" in result.stderr
     assert not (data_dir / "metrics-scale-test.db").exists()
     assert sorted(path.name for path in config_dir.iterdir()) == ["app.yaml"]
 

@@ -2,12 +2,12 @@
 // buildCardDOM constructs full innerHTML; updateCardDOM does targeted element
 // updates on WS messages. Metric tiles render from last_test only (no fallback).
 import { state, recalcCounts, setMetrics, adoptRegistryArchives, LS, storageGet, storageSet } from './state.js';
-import { slug, esc, plainText, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText, withPreservedFocus, archivedTip, archivedHistoryLine, isLargeTextRoot } from './utils.js';
+import { slug, esc, plainText, logError, logDebug, logTag, chevronSVG, setHTML, setClass, setText, withPreservedFocus, isRendered, focusIfRendered, archivedTip, archivedHistoryLine, isLargeTextRoot } from './utils.js';
 import { tpsColor, ttftColor, uptimeColor, p99ItlColor, scoreColor, trendArrow, trendColor, trendDelta, fmtTps, fmtScore, fmtScoreValue, fmtTTFT, fmtUptime, fmtSeconds, fmtMsCompact, timeAgo, fmtContext, fmtCritical, STATUS_TEXT, degradedDescHTML, recordErrorText, freshnessTextCls, fmtEventTime, fmtSince, metricCellHTML, syncMetricCell, metricLabel, tierWord, emptyChartText, REGISTRY_COPY } from './format.js';
 import { STATUS_VIEW, statusLabel, statusViewLabel, statusSentence, cardStatusKey, ARCHIVED_LABELS } from './status.js';
 import { updateStatusLegend } from './help.js';
 import { observeChart, unobserveChartsInContainer, initPendingChartsInContainer, disconnectLazyChartObserver, CARD_VIEWS, getCardView, switchCardView, _fetchMetaClear, chartPhHTML, releaseCardChart } from './chart.js';
-import { fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities, requestedMetricsScope } from './api.js';
+import { fetchProviderMetrics, fetchProviders, fetchModelInfoCapabilities, requestedMetricsScope, REGISTRY_FAILED } from './api.js';
 import { registerTip, registerTextTip } from './tooltips.js';
 import { applyFilter, invalidateFilterCache } from './filter.js';
 
@@ -728,10 +728,28 @@ export function renderSchedule() {
   const el = document.getElementById('schedule-info');
   if (!el) return;
   const parts = [];
-  if (state.healthEnabled) parts.push(`${_CLOCK_SVG}Health: ${_scheduleIntervalText(state.healthInterval)}`);
-  parts.push(`Bench: ${_scheduleIntervalText(state.benchmarkInterval)}`);
-  if (state.auditEnabled) parts.push(`Audit: ${_scheduleIntervalText(state.auditInterval)}`);
-  setHTML(el, parts.join(' \u00b7 '));
+  if (state.healthEnabled) parts.push({ key: 'health', label: 'Health', value: _scheduleIntervalText(state.healthInterval) });
+  parts.push({ key: 'bench', label: 'Bench', value: _scheduleIntervalText(state.benchmarkInterval) });
+  if (state.auditEnabled) parts.push({ key: 'audit', label: 'Audit', value: _scheduleIntervalText(state.auditInterval) });
+  const text = parts.map(p => `${p.label}: ${p.value}`).join(' \u00b7 ');
+  // Each cadence item is one nowrap box; the separator rides with the item it
+  // follows so a wrap can never split "1h 30m" or strand a lone separator on
+  // its own row.
+  setHTML(el, parts.map((p, i) => `<span class="header-schedule-item">${
+    p.key === 'health' ? _CLOCK_SVG : ''}${p.label}: ${esc(p.value)}${
+    i < parts.length - 1
+      ? ' <span class="text-text-faint" aria-hidden="true">\u00b7</span>'
+      : ''}</span>`).join(''));
+  // The accessible copy is the cadence owner in the tight compact header,
+  // where the visible group is display:none. It is in the AX tree at every
+  // width, so the text is never lost to a resize (and the visible group is
+  // aria-hidden, so nothing is announced twice). Help's Cadence section is
+  // the visible alternative and reads the same text.
+  const a11y = document.getElementById('schedule-a11y');
+  if (a11y) a11y.textContent = text;
+  const help = document.getElementById('schedule-help');
+  if (help) help.textContent = text;
+  el.title = text;
   // The separator is a leading pseudo-item on the fleet, not a schedule
   // sibling: it can never be the last item on the schedule's line.
   document.getElementById('fleet-summary')
@@ -853,11 +871,12 @@ async function _fetchAndRenderProvider(providerName, providerSlug) {
 
   _pendingFetches.add(providerName);
   logDebug(logTag('DOM', '→', 'LazyFetch', 'Provider', providerName));
+  const capsSeq = beginCapsRefresh();
   const fetches = [fetchProviderMetrics([providerName], { cardBuckets: true })];
   if (!state._modelCaps) fetches.push(fetchModelInfoCapabilities());
   const [metricsData, capsData] = await Promise.all(fetches);
   _pendingFetches.delete(providerName);
-  if (capsData) mergeModelInfo(capsData);
+  if (capsData) mergeModelInfo(capsData, { seq: capsSeq });
   if (!metricsData) {
     // api() collapses a 304 (``your copy is current'') and every failure into
     // null. Render the cached copy when there is one instead of waiting for a
@@ -952,8 +971,9 @@ export function toggleAllProviders(action) {
     _saveCollapsed([]);
     const unfetched = state.providerOrder.filter(p => !state.fetchedProviders.has(p));
     if (!state._modelCaps) {
+      const capsSeq = beginCapsRefresh();
       fetchModelInfoCapabilities().then(d => {
-        if (d) mergeModelInfo(d);
+        if (d) mergeModelInfo(d, { seq: capsSeq });
       }).catch(e => logError(logTag('DOM', '←', 'Error', 'ModelInfoCaps'), e));
     }
     if (unfetched.length > 0) {
@@ -1121,6 +1141,7 @@ export function buildProviderSections() {
     const entries = grouped[provider];
     return entries ? _providerSectionHTML(provider, entries, m, collapsed) : '';
   }).join('');
+  const focusWasInContainer = container.contains(document.activeElement);
   withPreservedFocus(container, () => { container.innerHTML = sectionsHTML; },
     _providerContainerSurvivor);
 
@@ -1137,6 +1158,23 @@ export function buildProviderSections() {
   if (skel) skel.remove();
   renderChartViewPills();
   applyFilter();
+  // The handoff above runs before the filter pass, so its survivor can be a
+  // provider toggle that `applyFilter` immediately hides (or no toggle at all
+  // when the registry is empty). Run the filter/empty-state decision first, then
+  // give the keyboard user a control that is actually rendered: the first
+  // surviving provider/card control, else the action in the revealed
+  // empty/filter state. Never leave focus on <body>.
+  if (focusWasInContainer) {
+    const active = document.activeElement;
+    const lost = !active || active === document.body
+      || active === document.documentElement || !isRendered(active);
+    if (lost) {
+      const target = [...container.querySelectorAll('[data-focus-key]')].find(isRendered)
+        || ['filter-empty-reload', 'filter-empty-clear']
+          .map(id => document.getElementById(id)).find(isRendered);
+      focusIfRendered(target);
+    }
+  }
   // The rebuild replaced every section element, so the previous observations
   // are gone. Re-arm the lazy provider fetches here, where the new DOM is
   // created: a provider added by a config reload would otherwise keep its
@@ -1155,6 +1193,9 @@ export function updateFleetSummary() {
   const writeSummary = (summary) => {
     setHTML(el, `<span class="text-text-faint">${esc(summary)}</span>`);
     el.setAttribute('aria-label', summary);
+    el.setAttribute('title', summary);
+    el.removeAttribute('tabindex');
+    el.removeAttribute('data-tip-id');
     el.classList.remove('fleet-summary-clamped');
     meta?.classList.toggle('has-fleet', !!summary);
   };
@@ -1201,6 +1242,20 @@ export function updateFleetSummary() {
       ? '<span class="text-text-faint" aria-hidden="true">\u00b7</span>' : ''}</span>`).join('')
     : `<span class="text-text-faint">${esc(summary)}</span>`);
   el.setAttribute('aria-label', summary);
+  el.setAttribute('title', summary);
+  // The large-text clamp paints one row, so a legal multi-status fleet is
+  // ellipsized. Make the full grouped counts available on hover and keyboard
+  // focus (the same text the live region announces); a single status group
+  // fits and stays a plain live region.
+  const grouped = parts.length && !noResults && parts.length > 1;
+  if (grouped && isLargeTextRoot()) {
+    el.tabIndex = 0;
+    el.setAttribute('data-tip-id', 'fleet-summary');
+    registerTextTip('fleet-summary', summary);
+  } else {
+    el.removeAttribute('tabindex');
+    el.removeAttribute('data-tip-id');
+  }
   // Only the pre-metrics no-results sentence is a three-line transient at
   // 200 % text; clamp it to the settled line count while the full sentence
   // stays in textContent and the aria-label.
@@ -1263,6 +1318,43 @@ export function setRegistryLoad(status) {
   if (!region) return;
   if (status === 'loading') region.setAttribute('aria-busy', 'true');
   else if (typeof region.removeAttribute === 'function') region.removeAttribute('aria-busy');
+}
+
+// ── Registry/capabilities request ordering ─────────────────────────────────
+// The registry and its capabilities are fetched beside `/api/config` at every
+// trigger (Phase 2, a reconnect's `syncRegistry`, and a `config_updated`
+// refresh). Completion order is not request order: a slow older answer can
+// land after a newer one and revert its membership/cache. Each caller opens a
+// sequence before its fetch; the acceptance owner applies only an answer no
+// newer request has already superseded. This is the registry counterpart of the
+// config generation gate.
+export function beginRegistryRefresh() {
+  state._registryRequestSeq += 1;
+  return state._registryRequestSeq;
+}
+
+export function beginCapsRefresh() {
+  state._capsRequestSeq += 1;
+  return state._capsRequestSeq;
+}
+
+function _answerOwns(seq, applied) {
+  return seq == null || seq >= applied;
+}
+
+// One acceptance owner for a `/api/providers` answer. Returns false when a
+// newer request already answered; the caller then skips every state, cache and
+// load write, including a stale `registryLoad='failed'`. A body is applied, a
+// 304 revalidates the rendered copy, and a failed answer records the retry fact.
+// `source` is forwarded to the archive projection: the Phase-1 IndexedDB first
+// paint is 'cache', every network answer is 'live'.
+export function acceptRegistryAnswer(answer, seq, { source = 'live' } = {}) {
+  if (!_answerOwns(seq, state._registryAppliedSeq)) return false;
+  if (seq != null) state._registryAppliedSeq = seq;
+  if (answer.providers) applyProvidersData(answer.providers, { source });
+  else if (!answer.ok) setRegistryLoad('failed');
+  else setRegistryLoad('ready');
+  return true;
 }
 
 // `source` is the registry copy's provenance ('live' or 'cache'), forwarded to
@@ -1344,8 +1436,10 @@ function _pruneToRegistry(modelKeys, providerNames) {
   }
 }
 
-export function mergeModelInfo(caps) {
-  if (!caps) return;
+export function mergeModelInfo(caps, { seq = null } = {}) {
+  if (!caps) return false;
+  if (!_answerOwns(seq, state._capsAppliedSeq)) return false;
+  if (seq != null) state._capsAppliedSeq = seq;
   if (!state._modelCaps) state._modelCaps = {};
   Object.assign(state._modelCaps, caps);
   for (const [mk, fields] of Object.entries(caps)) {
@@ -1355,6 +1449,7 @@ export function mergeModelInfo(caps) {
   // Spec fields (context_window, param_count, capabilities) may have changed,
   // so a previously filtered-out card could now match (or vice-versa).
   applyFilter();
+  return true;
 }
 
 export function modelKeys() {
@@ -1362,6 +1457,8 @@ export function modelKeys() {
 }
 
 export async function refreshModelList({ rebuild = true } = {}) {
+  const registrySeq = beginRegistryRefresh();
+  const capsSeq = beginCapsRefresh();
   try {
   const [registry, caps] = await Promise.all([
     fetchProviders(null),
@@ -1372,25 +1469,25 @@ export async function refreshModelList({ rebuild = true } = {}) {
   // page keeps the old registry silently for the session, while a 304 proves the
   // rendered copy is current and must never be recorded as a failure. The fleet
   // live region follows the load fact here because no metrics body is guaranteed
-  // to schedule a summary repaint on either path.
-  if (!registry.ok) { setRegistryLoad('failed'); updateFleetSummary(); return null; }
-  if (registry.unchanged) {
-    setRegistryLoad('ready');
-    updateFleetSummary();
-    // A 304 revalidates only the registry. `/api/model-info` is its own
-    // conditional GET, so a config reload can leave the provider list unchanged
-    // while capability/context fields did change; applying that answer here
-    // keeps the changed path's single merge from being the only one.
-    if (caps) mergeModelInfo(caps);
-    return null;
-  }
+  // to schedule a summary repaint on either path. A newer refresh that already
+  // answered owns all of it; this captured answer must not revert it (ADJ-1).
+  if (!acceptRegistryAnswer(registry, registrySeq)) return null;
+  if (!registry.ok) { updateFleetSummary(); return null; }
+  // A 304 revalidates only the registry. `/api/model-info` is its own
+  // conditional GET, so a config reload can leave the provider list unchanged
+  // while capability/context fields did change; applying that answer here
+  // keeps the changed path's single merge from being the only one.
+  if (caps) mergeModelInfo(caps, { seq: capsSeq });
+  if (registry.unchanged) { updateFleetSummary(); return null; }
   const providers = registry.providers;
   if (!providers) return null;
-  applyProvidersData(providers);
-  if (caps) mergeModelInfo(caps);
   if (rebuild) buildProviderSections();
   return providers;
-  } catch (e) { logError(logTag('DOM', '←', 'Error', 'ModelList'), e); setRegistryLoad('failed'); updateFleetSummary(); return null; }
+  } catch (e) {
+    logError(logTag('DOM', '←', 'Error', 'ModelList'), e);
+    if (acceptRegistryAnswer(REGISTRY_FAILED, registrySeq)) updateFleetSummary();
+    return null;
+  }
 }
 
 // Another tab's provider choice is the newer preference. Repaint from the same

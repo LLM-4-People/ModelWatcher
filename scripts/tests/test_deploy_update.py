@@ -153,7 +153,7 @@ def test_first_run_builds_then_fast_forwards_a_new_commit(world):
     calls_ = [c for c in calls(world) if " config --quiet" not in c]
     assert any(" build " in f" {c} " for c in calls_), calls_
     assert any(" stop -t 60 " in f" {c} " for c in calls_), calls_
-    assert any(" up -d --no-deps --wait " in f" {c} " for c in calls_), calls_
+    assert any(" up -d --no-deps --pull never --wait " in f" {c} " for c in calls_), calls_
     assert marker(world).read_text().strip() == head(world)
     new_rev = push(world, "two\n", "two")
     result = run_update(world)

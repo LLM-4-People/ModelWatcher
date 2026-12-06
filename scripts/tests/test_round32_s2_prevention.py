@@ -22,7 +22,7 @@ from _round29_helpers import DAY
 from _round29_helpers import entry as _entry_factory
 from _round29_helpers import seed_state as _seed_state
 
-from backend import cold_db, coldstore, db
+from backend import cold_db, coldstore, db, migrations
 from backend import state as st
 from backend import stats as stats_mod
 from backend.config import reload_config
@@ -710,7 +710,7 @@ def _future_db(path: Path) -> None:
     conn = sqlite3.connect(path)
     conn.execute(
         "INSERT INTO schema_migrations (version, name, applied_at) "
-        "VALUES (44, 'from-a-newer-release', ?)", (time.time(),))
+        "VALUES (?, 'from-a-newer-release', ?)", (migrations._LATEST_VERSION + 1, time.time(),))
     conn.commit()
     conn.close()
 
@@ -734,7 +734,7 @@ def test_refused_boot_leaves_a_pre_existing_full_pair_untouched(tmp_path):
         writer.execute("PRAGMA journal_mode=WAL")
         writer.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) "
-            "VALUES (45, 'still-newer', ?)", (time.time(),))
+            "VALUES (?, 'still-newer', ?)", (migrations._LATEST_VERSION + 2, time.time(),))
         writer.commit()
         target = tmp_path / "restored.db"
         shutil.copy2(source, target)

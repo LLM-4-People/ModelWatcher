@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _suite_files import TEST_FILE_PATTERNS, suite_module_paths
 from _workflow_invocations import (
     REQUIRED_CI_COMMANDS,
     REQUIRED_CI_PYTEST_COMMAND,
@@ -271,6 +272,26 @@ _SYNC_WAIT_TESTS: dict[str, set[str]] = {
         # The exact repair is held open while a result write races it; the
         # timeout only keeps a broken gate from hanging the suite.
         "test_a_repair_keeps_the_status_and_uptime_of_a_newer_write",
+    },
+    "test_round35_s1_prevention.py": {
+        # The repair thread is held open while a failed write rolls back; the
+        # timeout only keeps a broken gate from hanging the suite.
+        "test_a_failed_write_on_the_small_fixture_never_keeps_a_phantom",
+    },
+    "test_round35_s2_prevention.py": {
+        # The repair, write, cold-purge, and sync gates are held open so the
+        # purge lands in the exact window (including a purge that commits
+        # before a late adoption, one whose sync gap holds a first write, and
+        # state-less/durable adoptions installed while the purge transaction
+        # is open); the timeout only keeps a broken gate from hanging the
+        # suite.
+        "test_a_purge_during_a_pending_repair_reconciles_the_start",
+        "test_a_purge_while_a_write_is_in_flight_keeps_the_settle_exact",
+        "test_a_first_write_that_commits_during_the_sync_keeps_the_start",
+        "test_an_adoption_after_the_purge_commit_stays_post_purge",
+        "test_a_late_adoption_with_a_first_write_in_the_sync_gap_is_repaired",
+        "test_an_adoption_inside_the_open_purge_transaction_is_reconciled",
+        "test_a_durable_hot_add_inside_the_open_purge_transaction_is_reconciled",
     },
     "test_routes_cache_publication.py": {
         "test_a_build_from_the_invalidation_sentinel_is_revalidated",
@@ -1041,7 +1062,7 @@ def test_no_wall_clock_throughput_ceiling_is_added_silently():
     matching allowlist with a reason, so a machine-speed assertion or a
     deadlock-prone ordering wait cannot slip into the suite.
     """
-    paths = sorted(TESTS_DIR.glob("test_*.py"))
+    paths = suite_module_paths(TESTS_DIR)
     offenders = _unlisted_timing_assertions(paths)
     assert not offenders, (
         "wall-clock assertion not in DEADLINE_ALLOWLIST/SYNC_WAIT_ALLOWLIST "
@@ -1063,6 +1084,74 @@ def test_no_wall_clock_throughput_ceiling_is_added_silently():
         "SYNC_WAIT_ALLOWLIST names tests with no timed wait any more; "
         f"remove the stale entries: {stale_waits}"
     )
+
+
+def test_the_suite_file_patterns_are_the_pytest_defaults(tmp_path):
+    """The one enumerator and pytest itself must collect the same file set."""
+    config = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    configured = config["tool"]["pytest"]["ini_options"].get(
+        "python_files", TEST_FILE_PATTERNS)
+    assert tuple(configured) == TEST_FILE_PATTERNS, (
+        "pyproject.toml overrides pytest's collected file patterns; update "
+        f"_suite_files.TEST_FILE_PATTERNS and every gate together: {configured}")
+
+    project = tmp_path / "patterns"
+    project.mkdir()
+    for name in ("test_prefix.py", "prefix_test.py"):
+        (project / name).write_text(
+            "def test_ok():\n    assert True\n", encoding="utf-8")
+    env = {key: value for key, value in os.environ.items()
+           if key != "PYTEST_ADDOPTS"}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q",
+         "-p", "no:cacheprovider", "test_prefix.py", "prefix_test.py"],
+        cwd=project, capture_output=True, text=True, timeout=60, env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 tests collected" in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ("nested/test_clock_probe.py", "nested/clock_probe_test.py"),
+    ids=("nested-prefix", "nested-suffix"),
+)
+def test_the_wall_clock_gate_scans_nested_and_suffix_modules(
+        tmp_path, monkeypatch, relative,
+):
+    """A nested or suffix-named module is collected, so its ceiling must fail."""
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "import time\n"
+        "def test_a_nested_throughput_ceiling():\n"
+        "    started = time.perf_counter()\n"
+        "    time.sleep(0)\n"
+        "    assert time.perf_counter() - started < 2.0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "TESTS_DIR", tmp_path)
+    with pytest.raises(
+        AssertionError,
+        match=rf"{re.escape(path.name)}::test_a_nested_throughput_ceiling",
+    ):
+        test_no_wall_clock_throughput_ceiling_is_added_silently()
+
+
+def test_the_duplicate_name_gate_scans_nested_and_suffix_modules(
+        tmp_path, monkeypatch,
+):
+    """A suffix copy is collected, so the duplicate-name gate must name it."""
+    for relative in ("nested/test_dup_probe.py", "nested/dup_probe_test.py"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "def test_a_nested_duplicate_contract():\n    assert True\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(sys.modules[__name__], "TESTS_DIR", tmp_path)
+    with pytest.raises(AssertionError, match=r"dup_probe_test\.py"):
+        test_no_duplicate_test_name_across_the_suite()
 
 
 def test_every_test_starts_with_the_runtime_config_loaded():
@@ -1197,7 +1286,7 @@ def test_no_duplicate_test_name_across_the_suite():
     The audit lifecycle suite duplicated 14 tests in this way (10 exact, 4
     already drifted), so a duplicate-name gate catches both shapes.
     """
-    paths = sorted(TESTS_DIR.glob("test_*.py"))
+    paths = suite_module_paths(TESTS_DIR)
     duplicates = _duplicate_test_names(paths)
     assert not duplicates, (
         "the same test name is defined in more than one module; keep one "

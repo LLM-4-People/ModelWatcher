@@ -973,6 +973,8 @@ export const state = {
   },
   healthInterval: 60, healthEnabled: true, benchmarkInterval: 3600,
   auditEnabled: false, auditInterval: 21600,
+  _registryRequestSeq: 0, _registryAppliedSeq: 0,
+  _capsRequestSeq: 0, _capsAppliedSeq: 0,
 };
 export const LS = { COLLAPSED: 'mw_collapsed' };
 export function recalcCounts() {}
@@ -1022,7 +1024,7 @@ export const setClass = (el, cls) => { if (el && el.className !== cls) el.classN
 export const setText = (el, v) => { if (el && el.textContent !== (v ?? '')) el.textContent = v ?? ''; };
 // The archived-badge wording owner is production text (written as
 // utils-real.mjs below), never a stub copy that could drift.
-export { archivedHistoryLine, archivedTip, fmtSeconds, withPreservedFocus } from '../utils-real.mjs';
+export { archivedHistoryLine, archivedTip, fmtSeconds, withPreservedFocus, isRendered, focusIfRendered } from '../utils-real.mjs';
 """,
     "format.mjs": """
 import { state } from './state.mjs';
@@ -1062,6 +1064,7 @@ export const releaseCardChart = (id, html) => events.push({ type: 'release', id,
 """,
     "api.mjs": """
 export const calls = { metrics: [], info: 0 };
+export const REGISTRY_FAILED = Object.freeze({ ok: false, unchanged: false, providers: null });
 export function fetchProviderMetrics(names) {
   return new Promise((resolve) => calls.metrics.push({ names, resolve }));
 }
@@ -1704,14 +1707,21 @@ def test_empty_state_reports_the_registry_load_result(tmp_path):
     app = _read("app.js")
     phase_two = app[app.index("const [cfg, registry, capsData] = await Promise.all("):]
     phase_two = phase_two[:phase_two.index("const prevKeys = ")]
-    assert "if (!registry.ok)" in phase_two and "setRegistryLoad('failed')" in phase_two, (
-        "app.js does not mark a nothing-returned load as failed (a cache render included)"
+    assert "acceptRegistryAnswer(registry, registrySeq)" in phase_two, (
+        "app.js does not hand the registry answer to the load-fact owner "
+        "(a cache render included)"
     )
     assert "else if (!renderedFromCache)" not in app, (
         "the failed load is gated on the render again, so a warm cache hides it"
     )
     dom = _read("dom.js")
     assert "export function setRegistryLoad(status)" in dom
+    assert "export function acceptRegistryAnswer(answer, seq, " in dom
+    acceptance = dom[dom.index("export function acceptRegistryAnswer("):]
+    acceptance = acceptance[:acceptance.index("\n}")]
+    assert "setRegistryLoad('failed')" in acceptance, (
+        "the registry acceptance owner does not record a failed answer"
+    )
     assert "if (providers) setRegistryLoad('ready')" in dom, (
         "a successful registry response (including an empty one) must land as ready"
     )
@@ -3898,10 +3908,15 @@ def test_a_later_failed_registry_refresh_is_recorded_for_the_retry(tmp_path):
     dom = _read("dom.js")
     body = dom[dom.index("export async function refreshModelList("):]
     body = body[:body.index("\n}")]
-    assert "setRegistryLoad('failed')" in body, (
+    assert "acceptRegistryAnswer(registry, registrySeq)" in body, (
+        "a later registry refresh bypasses the one acceptance owner"
+    )
+    acceptance = dom[dom.index("export function acceptRegistryAnswer("):]
+    acceptance = acceptance[:acceptance.index("\n}")]
+    assert "setRegistryLoad('failed')" in acceptance, (
         "a failed later registry refresh is still not recorded for the retry"
     )
-    assert "registry.unchanged" in body and "setRegistryLoad('ready')" in body, (
+    assert "setRegistryLoad('ready')" in acceptance, (
         "a 304 is not distinguished from a failed registry fetch"
     )
 

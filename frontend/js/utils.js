@@ -385,12 +385,12 @@ export function clearDialogProjection(dialog) {
 // wrapped meta line cannot leave either anchor calibrated to a stale size.
 const _CHROME_BOOT = (typeof globalThis !== 'undefined' && globalThis.__MW_CHROME_BOOT__) || null;
 export const CHROME_TIGHT_ROOT = (_CHROME_BOOT && _CHROME_BOOT.tightRoot) || 24;
-export const CHROME_META_3LINE_ROOT =
-  (_CHROME_BOOT && _CHROME_BOOT.meta3LineRoot) || 27.25;
+export const CHROME_WORDMARK_RESERVE_ROOT =
+  (_CHROME_BOOT && _CHROME_BOOT.wordmarkReserveRoot) || 44;
 let _chromeObserver = null;
 let _chromeTight = false;
 let _chromeLarge = null;
-let _chromeMeta3Line = null;
+let _chromeWordmarkReserve = null;
 
 function _publishChromeMetrics(header, footer, defer = true) {
   if (typeof document === 'undefined') return;
@@ -401,20 +401,41 @@ function _publishChromeMetrics(header, footer, defer = true) {
   const compact = window.innerWidth < BP_SM;
   const rootPx = parseFloat(getComputedStyle(root).fontSize) || 16;
   const large = rootPx >= CHROME_TIGHT_ROOT;
-  const meta3Line = large && rootPx >= CHROME_META_3LINE_ROOT;
+  const reserveWordmark = large && rootPx >= CHROME_WORDMARK_RESERVE_ROOT;
   if (_chromeLarge === null) {
     _chromeLarge = root.classList.contains('header-large-text');
-    _chromeMeta3Line = root.classList.contains('header-meta-3line');
+    _chromeWordmarkReserve = root.classList.contains('header-wordmark-reserve');
   }
-  if (large !== _chromeLarge || meta3Line !== _chromeMeta3Line) {
+  if (large !== _chromeLarge || reserveWordmark !== _chromeWordmarkReserve) {
     _chromeLarge = large;
-    _chromeMeta3Line = meta3Line;
-    _applyHeaderLargeText(root, large, meta3Line, defer);
+    _chromeWordmarkReserve = reserveWordmark;
+    _applyHeaderLargeText(root, large, reserveWordmark, defer);
   }
   const tight = compact && large;
   if (tight !== _chromeTight) {
     _chromeTight = tight;
     _applyHeaderTight(root, tight, defer);
+  }
+  // The large-text clamp makes the fleet summary a keyboard disclosure. When a
+  // runtime root change leaves large text, the same owner clears the stale tab
+  // stop so a normal-root header does not keep an extra focus target.
+  if (!large) {
+    const fleet = document.getElementById('fleet-summary');
+    if (fleet) {
+      fleet.removeAttribute('tabindex');
+      fleet.removeAttribute('data-tip-id');
+    }
+  }
+  // The toast tray normally clears both measured bars. When the between-bars
+  // room is smaller than half a toast (the 275 % text + 44 px inset case), the
+  // bottom anchor would collapse the tray; mark it so the compact CSS anchors
+  // it below the header with a usable floor and lets it overlay the footer.
+  const tray = document.getElementById('toast-container');
+  if (tray && compact && header && footer) {
+    const room = window.innerHeight
+      - header.getBoundingClientRect().height
+      - footer.getBoundingClientRect().height - 16;
+    tray.classList.toggle('toast-tray-overlay', room < 64);
   }
   // The measured wordmark is the one owner of wrap vs ellipsis. At compact
   // widths and 200 % roots any name shape wraps when its one-line width does
@@ -439,11 +460,11 @@ function _publishChromeMetrics(header, footer, defer = true) {
 
 let _headerLargeRaf = 0;
 
-function _applyHeaderLargeText(root, large, meta3Line, defer = true) {
+function _applyHeaderLargeText(root, large, reserveWordmark, defer = true) {
   const apply = () => {
     _headerLargeRaf = 0;
     root.classList.toggle('header-large-text', large);
-    root.classList.toggle('header-meta-3line', meta3Line);
+    root.classList.toggle('header-wordmark-reserve', reserveWordmark);
   };
   // Same split as the tight class: the initial measurement is pre-paint, a
   // runtime root-font change defers out of the observer callback.
@@ -650,12 +671,14 @@ export function withPreservedFocus(root, render, fallback = null) {
   if (active && active.isConnected && root.contains(active)) return;
   const next = [...root.querySelectorAll('[data-focus-key]')]
     .find(el => el.getAttribute('data-focus-key') === key);
-  if (next && typeof next.focus === 'function') { next.focus({ preventScroll: true }); return; }
+  // A keyed control that survived but is no longer rendered (a collapsed
+  // provider, an active filter, a closed panel) cannot take focus; let the
+  // caller's fallback choose a visible control instead of silently dropping
+  // the keyboard user to <body>.
+  if (focusIfRendered(next)) return;
   if (typeof fallback !== 'function') return;
   const survivor = fallback(root, key);
-  if (survivor && survivor.isConnected && typeof survivor.focus === 'function') {
-    survivor.focus({ preventScroll: true });
-  }
+  focusIfRendered(survivor);
 }
 
 export function logTag(comp, dir, type, ...rest) {

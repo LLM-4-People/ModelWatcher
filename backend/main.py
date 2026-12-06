@@ -305,7 +305,8 @@ async def _startup():
 
     Steps: config reload, DB init/sync, model_cache population from SQLite,
     auto-archive, trend computation, WriteBatcher start, VAPID init, push sub
-    cleanup, and scheduler/config-watcher/favicon/model-info task startup.
+    cleanup, and scheduler, BroadcastBatcher, config_watcher, favicons,
+    model_info, and cold_fold task startup.
     Skips test-related tasks when MW_DISABLE_TESTS is set.
     """
     asyncio.get_running_loop().set_exception_handler(_async_exception_handler)
@@ -414,10 +415,14 @@ async def _startup():
             recent_history=rh,
             reliability_score=ms.get("reliability_score"),
             _scores_version=len(rh),
-            # Projection marker: presence means "this entry's sequence is the
-            # durable one" (the adoption rule lives in _seed_entry_from_db).
-            _write_seq=int(ms.get("write_seq") or 0),
         )
+        # Projection marker: presence means "this entry's sequence is the
+        # durable one" (the adoption rule lives in _seed_entry_from_db). A
+        # model with retained rows but no state row (a refused/quarantined
+        # reconcile) has no durable sequence, so it must adopt on the first
+        # write instead of stamping lifetime counters from the factory zeros.
+        db._install_projection_marker(
+            cache_entry, ms, has_result=bool(lr), history=rh)
         _load_entry_trends(mk, ms, cache_entry, invalid_trends)
         memo = db._pending_retry_memo(lr)
         if memo is not None:
@@ -695,9 +700,11 @@ class ErrorResponse(BaseModel):
 
 
 class DeployVersion(BaseModel):
-    """Body of ``/api/deploy-version``: the newest frontend file's mtime."""
+    """Body of ``/api/deploy-version``: an opaque stamp over served assets."""
 
-    version: float = Field(description="Modification time (Unix epoch) of the newest frontend file.")
+    version: float = Field(
+        description="Digest-derived change stamp over each served frontend "
+                    "asset's path, modification time, size, and ctime.")
 
 
 # Every 400/404/422/429/500 response is built from that shape
@@ -1142,7 +1149,7 @@ def _get_config(request: Request):
 
 
 @app.get("/api/deploy-version", tags=["Config"], summary="Get deployment version",
-         description="Returns the modification time (as a number) of the newest frontend file; it changes on each deploy. Polled by the frontend to detect updates.",
+         description="Returns the deployment change stamp as a number, derived from each served frontend asset's path, modification time, size, and ctime (including a `MW_BUILT_CSS_PATH` stylesheet outside the frontend tree); an unchanged set is stable. Polled by the frontend to detect updates.",
          response_model=DeployVersion)
 def _deploy_version():
     return routes.deploy_version()

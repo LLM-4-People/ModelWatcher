@@ -197,43 +197,92 @@ def _get_prefix_re(pattern_template: str) -> re.Pattern:
 
 
 _file_version_cache: dict[str, tuple[tuple[int, int, int], str, tuple]] = {}
-# (tree mtime, fingerprint): the mtime is the cheap change signal, so a
+# (served-asset stamp, fingerprint): the stamp is the cheap change signal, so a
 # long-lived process notices a deploy instead of freezing the SW cache version.
 _asset_fingerprint_cache: tuple[float, str] | None = None
 
 
-def _frontend_tree_mtime() -> float:
-    """Mtime of the most recently modified file in FRONTEND_DIR (live signal)."""
+def _frontend_asset_paths() -> list[Path]:
+    """Every file whose bytes the frontend can serve, not only the source tree.
+
+    ``_built_css_path`` resolves the stylesheet the CSS route actually serves;
+    the shipped image points ``MW_BUILT_CSS_PATH`` outside ``FRONTEND_DIR``, so
+    walking the tree alone misses a CSS-only deploy.
+    """
     try:
-        return max(f.stat().st_mtime for f in st.FRONTEND_DIR.rglob("*") if f.is_file())
+        paths = [f for f in st.FRONTEND_DIR.rglob("*") if f.is_file()]
     except (OSError, ValueError):
-        return 0.0
+        paths = []
+    css = _built_css_path()
+    if css.is_file():
+        paths.append(css)
+    return paths
 
 
-def _static_version() -> float:
-    """Mtime of the most recently modified file in FRONTEND_DIR."""
-    return _frontend_tree_mtime()
+def _frontend_asset_entries() -> tuple[tuple[str, int, int, int, Path], ...]:
+    """Sorted ``(key, st_mtime_ns, st_size, st_ctime_ns, path)`` per served asset.
+
+    The identity is the set, not its newest timestamp: adding or deleting a
+    non-newest file changes it, and a future-dated mtime cannot pin it. The
+    served stylesheet takes one logical ``built-css`` key, while tree files keep
+    their relative path, so the value does not depend on the deployment's
+    absolute directory.
+    """
+    root = st.FRONTEND_DIR.resolve()
+    entries: dict[str, tuple[str, int, int, int, Path]] = {}
+    for path in _frontend_asset_paths():
+        try:
+            stat = path.stat()
+            resolved = path.resolve()
+        except OSError:
+            continue
+        try:
+            key = "asset:" + resolved.relative_to(root).as_posix()
+        except ValueError:
+            key = "built-css"
+        entries[key] = (key, stat.st_mtime_ns, stat.st_size,
+                        stat.st_ctime_ns, path)
+    return tuple(entries[key] for key in sorted(entries))
+
+
+def _frontend_asset_identity() -> tuple[tuple[str, int, int, int], ...]:
+    """Sorted change identity of every served frontend asset (one owner)."""
+    return tuple(entry[:4] for entry in _frontend_asset_entries())
+
+
+def _frontend_asset_stamp() -> float:
+    """Opaque numeric change stamp for the served frontend asset identity.
+
+    A digest of the sorted identity set, so an unchanged tree returns the same
+    number while an add, delete, mtime change, ctime-only metadata change
+    (including a chmod), or an mtime+size-preserving replacement moves it. The
+    low 52 bits are an exact binary64 integer, so the value crosses JSON and
+    the frontend's strict equality without rounding.
+    """
+    digest = hashlib.blake2b(
+        repr(_frontend_asset_identity()).encode(), digest_size=8).digest()
+    return float((int.from_bytes(digest, "big") & ((1 << 52) - 1)) + 1)
 
 
 def _asset_fingerprint() -> str:
-    """Content-hash fingerprint for all frontend assets (sw.js cache versioning)."""
+    """Content-hash fingerprint for all served assets (sw.js cache versioning)."""
     global _asset_fingerprint_cache
-    mtime = _frontend_tree_mtime()
-    if _asset_fingerprint_cache is not None and _asset_fingerprint_cache[0] == mtime:
+    stamp = _frontend_asset_stamp()
+    if _asset_fingerprint_cache is not None and _asset_fingerprint_cache[0] == stamp:
         return _asset_fingerprint_cache[1]
     h = hashlib.sha1()
-    for f in sorted(st.FRONTEND_DIR.rglob("*")):
-        if not f.is_file():
-            continue
+    for key, _mtime, _size, _ctime, path in _frontend_asset_entries():
         try:
-            h.update(f.relative_to(st.FRONTEND_DIR).as_posix().encode())
-            h.update(f.read_bytes())
+            h.update(key.encode())
+            h.update(b"\0")
+            h.update(path.read_bytes())
+            h.update(b"\0")
         except OSError as e:
             # A file that vanished or is unreadable must not change the
             # fingerprint silently: the asset would keep an old ?v= value.
-            st.log.debug("Asset fingerprint skipped %s: %s", f.name, e)
+            st.log.debug("Asset fingerprint skipped %s: %s", path.name, e)
     fp = h.hexdigest()[:16]
-    _asset_fingerprint_cache = (mtime, fp)
+    _asset_fingerprint_cache = (stamp, fp)
     return fp
 
 
@@ -267,7 +316,7 @@ def _file_version(path_suffix: str, js_identity: tuple | None = None) -> str:
     try:
         stat = f.stat()
     except (OSError, FileNotFoundError):
-        return str(_static_version())
+        return str(_frontend_asset_stamp())
     # Identity includes ctime and size, not just mtime: an operator can replace
     # the served bundle in place while preserving its mtime (cp -p, rsync -t,
     # reproducible builds), and an immutable ?v= must still name the bytes.
@@ -281,7 +330,7 @@ def _file_version(path_suffix: str, js_identity: tuple | None = None) -> str:
     try:
         h = short_hash(f.read_bytes())
     except (FileNotFoundError, OSError):
-        return str(_static_version())
+        return str(_frontend_asset_stamp())
     if is_js and jit:
         h = short_hash((h + repr(jit)).encode())
     _file_version_cache[cache_key] = (identity, h, jit)
@@ -894,7 +943,7 @@ async def list_providers(request: Request, providers: str | None = None):
 
 
 def deploy_version():
-    return orjson_response({"version": _static_version()})
+    return orjson_response({"version": _frontend_asset_stamp()})
 
 
 async def get_metrics(request: Request, model: str | None, type_: str | None,

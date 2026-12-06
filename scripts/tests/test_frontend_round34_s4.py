@@ -302,6 +302,26 @@ def _wait_confirmed(page):
     return _wait_config(page, lambda s: s["confirmed"] is True, timeout=15000)
 
 
+def _cached_config_interval(page):
+    return page.evaluate("""async () => {
+      const c = await import('/frontend/js/cache.js');
+      const body = await c.cacheGet('config');
+      return body ? body.benchmark_interval_seconds : null;
+    }""")
+
+
+def _wait_cached_config(page, value, timeout=5000):
+    waited = 0
+    last = None
+    while waited < timeout:
+        last = _cached_config_interval(page)
+        if last == value:
+            return last
+        page.wait_for_timeout(50)
+        waited += 50
+    raise AssertionError(f"the config cache never held {value}: {last}")
+
+
 def test_round34_a_failed_ws_config_fetch_is_retried_and_applied(browser, base_url):
     old, new = _config_bodies()
     with _context(browser) as context:
@@ -407,9 +427,12 @@ def test_round34_a_phase2_config_body_is_applied_before_a_ws_supersede(browser, 
             waited += 50
         assert len(config_calls) == 1, "Phase 2 did not request the config"
         # The body must be applied while its generation still owns the
-        # lifecycle, not after the delayed Promise.all (providers are held).
+        # lifecycle, not after the delayed Promise.all (providers are held), and
+        # the acceptance owner must have persisted it: a later 304 writes
+        # neither a body nor a cache entry.
         _wait_config(page, lambda s: s["interval"] == 3600 and s["confirmed"],
                      timeout=5000)
+        _wait_cached_config(page, 3600)
         fixture.ws({"type": "config_updated"})
         waited = 0
         while len(config_calls) < 2 and waited < 5000:
@@ -419,6 +442,8 @@ def test_round34_a_phase2_config_body_is_applied_before_a_ws_supersede(browser, 
         _json_route(held_provider.pop(0), providers())
         final = _wait_config(page, lambda s: s["confirmed"] and s["interval"] == 3600)
         assert final["confirmedGen"] == final["requestGen"], final
+        assert _cached_config_interval(page) == 3600, (
+            "the accepted Phase-2 body was not cached, or the 304 changed it")
 
 
 def test_round34_a_slow_config_route_is_not_superseded_by_the_next_tick(browser, base_url):

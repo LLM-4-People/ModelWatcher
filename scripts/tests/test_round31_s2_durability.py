@@ -33,7 +33,7 @@ from _round29_helpers import DAY
 from _round29_helpers import entry as _entry
 from _round29_helpers import seed_state as _seed_state
 
-from backend import cold_db, coldstore, db
+from backend import cold_db, coldstore, db, migrations
 from backend import state as st
 from backend import stats as stats_mod
 from backend.coltypes import TS_EPOCH_MAX
@@ -418,7 +418,7 @@ def _future_db(path: Path) -> None:
     conn = sqlite3.connect(path)
     conn.execute(
         "INSERT INTO schema_migrations (version, name, applied_at) "
-        "VALUES (44, 'from-a-newer-release', ?)", (time.time(),))
+        "VALUES (?, 'from-a-newer-release', ?)", (migrations._LATEST_VERSION + 1, time.time(),))
     conn.commit()
     conn.close()
 
@@ -466,7 +466,7 @@ def test_a_refused_boot_with_a_pending_wal_removes_only_its_created_shm(
         writer.execute("PRAGMA journal_mode=WAL")
         writer.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) "
-            "VALUES (45, 'still-newer', ?)", (time.time(),))
+            "VALUES (?, 'still-newer', ?)", (migrations._LATEST_VERSION + 2, time.time(),))
         writer.commit()
         wal = source.with_name(source.name + "-wal")
         assert wal.stat().st_size > 0, "the fixture must leave frames in the WAL"

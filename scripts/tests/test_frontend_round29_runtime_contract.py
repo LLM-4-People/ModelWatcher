@@ -43,6 +43,7 @@ def _write_modal_audit_runtime_harness(tmp_path) -> None:
         "export const fetchModelInfoCapabilities = () => Promise.resolve(null);\n"
         "export const fetchProviderMetrics = () => Promise.resolve(null);\n"
         "export const fetchProviders = () => Promise.resolve(null);\n"
+        "export const REGISTRY_FAILED = Object.freeze({ ok: false, unchanged: false, providers: null });\n"
         "export const requestedMetricsScope = () => 'full';\n",
         encoding="utf-8",
     )
@@ -397,6 +398,7 @@ globalThis.clearInterval = () => {};
 globalThis.__lastInterval = () => intervals[intervals.length - 1];
 const requests = [];
 globalThis.fetch = (url, opts = {}) => new Promise((resolve, reject) => {
+  if (url !== '/livez') return resolve({ status: 304, ok: true }); // reconnect config
   requests.push({ url, opts, resolve, reject });
   if (opts.signal) {
     const abort = () => reject(new DOMException('aborted', 'AbortError'));

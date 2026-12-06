@@ -240,7 +240,7 @@ def test_unreadable_post_pull_identity_restores_the_previous_image(world):
     before = len(calls(world))
     result = run_update(world, PATH=path, **_image_world(FAKE_DIGEST=DIGEST_B))
     output = result.stdout + result.stderr
-    assert result.returncode == 2, output
+    assert result.returncode == 1, output
     assert inspect_failed.exists()
     assert "could not read the image identity" in output, output
     assert "no RepoDigests" not in output, output
@@ -366,8 +366,8 @@ def test_sigkill_after_the_identity_leaves_no_credential_temp(tmp_path):
         f'"{real_chmod}" "$@" || exit $?\n'
         'target=${!#}\n'
         'case "$target" in\n'
-        '  *".config.tmp."*)\n'
-        '    [ -f "$target/identity" ] && kill -KILL "$PPID" ;;\n'
+        '  *".config.tmp."*/identity)\n'
+        '    kill -KILL "$PPID" ;;\n'
         "esac\n"
         "exit 0\n"
     )
@@ -668,7 +668,7 @@ def test_sigkill_unit_temp_is_removed_by_the_next_install(world):
 
 def test_uninstall_removes_a_stale_unit_temp(world):
     assert install(world, "--no-first-run", "--health-url", URL).returncode == 0
-    stray = world["units"] / ".modelwatcher-update.timer.Dead123"
+    stray = world["units"] / ".modelwatcher-update.timer.123.Dead12"
     stray.write_text('[Service]\nEnvironment="MW_HEALTH_URL=old-secret"\n')
     stray.chmod(0o644)
     result = install(world, "--uninstall")
@@ -681,7 +681,7 @@ def test_unit_sweep_removes_a_symlink_but_not_its_target(world):
     assert install(world, "--no-first-run", "--health-url", URL).returncode == 0
     victim = world["tmp"] / "unit-victim"
     victim.write_text("target\n")
-    link = world["units"] / ".modelwatcher-update.service.Link123"
+    link = world["units"] / ".modelwatcher-update.service.123.Link12"
     link.symlink_to(victim)
     result = install(world, "--no-first-run", "--health-url", URL)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -1084,7 +1084,9 @@ def _recover_if_wal_replaced() -> bool | None:
 _REQUIRED_MODEL_STATE_COLUMNS = (
     "degraded_since", "archived_by", "write_seq", "last_result_id",
 )
-_REQUIRED_COLD_CHUNK_COLUMNS = ("decode_row_cap",)
+_REQUIRED_COLD_CHUNK_COLUMNS = (
+    "decode_row_cap", "min_retry_ts", "max_retry_ts", "bounds_version",
+)
 # The boot audit decodes at most this many suspicious chunks: a poisoned store
 # must not turn startup into an unbounded payload scan. The refusal no longer
 # depends on the sample (advisory metadata never refuses boot), so a cap only
@@ -1126,6 +1128,28 @@ def _stored_cold_periods(conn) -> tuple[int, ...]:
     return tuple(int(row[0]) for row in rows)
 
 
+def _cold_bound_audit_query(conn) -> tuple[list[str], str]:
+    """Metadata columns and predicate for the pre-migration bound audit.
+
+    The audit runs before migrations, so a pre-v44 table has no retry extent
+    columns yet. Select and match only the columns this file owns; the retry
+    extents join the predicate once their columns exist.
+    """
+    present = {
+        row[1] for row in conn.execute("PRAGMA table_info(cold_chunks)")
+    }
+    metadata = [name for name in coldstore.METADATA_COLUMNS if name in present]
+    bounds = ["min_ts", "max_ts", "max_success_ts"]
+    if "min_retry_ts" in present:
+        bounds += ["min_retry_ts", "max_retry_ts"]
+    where = " OR ".join(
+        f"({name} IS NOT NULL AND ({name} < period_start "
+        f"OR {name} >= period_start + period_seconds))"
+        for name in bounds
+    )
+    return metadata, "FROM cold_chunks WHERE " + where
+
+
 def _check_stored_cold_bounds(conn) -> None:
     """Report, but never refuse, advisory chunk timestamp bounds at boot.
 
@@ -1149,15 +1173,7 @@ def _check_stored_cold_bounds(conn) -> None:
     previous_factory = conn.row_factory
     conn.row_factory = sqlite3.Row
     try:
-        suspicious_sql = (
-            "FROM cold_chunks WHERE "
-            "(min_ts IS NOT NULL AND (min_ts < period_start "
-            " OR min_ts >= period_start + period_seconds)) "
-            "OR (max_ts IS NOT NULL AND (max_ts < period_start "
-            " OR max_ts >= period_start + period_seconds)) "
-            "OR (max_success_ts IS NOT NULL AND (max_success_ts < period_start "
-            " OR max_success_ts >= period_start + period_seconds))"
-        )
+        metadata, suspicious_sql = _cold_bound_audit_query(conn)
         total = conn.execute(
             f"SELECT COUNT(*) {suspicious_sql}").fetchone()[0]
         if not total:
@@ -1167,7 +1183,7 @@ def _check_stored_cold_bounds(conn) -> None:
         # payload resident for the whole audit, an avoidable boot-memory term
         # proportional to eight maximum decode documents.
         suspicious = conn.execute(
-            f"SELECT {', '.join(coldstore.METADATA_COLUMNS)} {suspicious_sql} "
+            f"SELECT {', '.join(metadata)} {suspicious_sql} "
             "ORDER BY kind, model_key, test_type, period_start LIMIT ?",
             (_COLD_BOUND_AUDIT_CHUNKS,),
         ).fetchall()
@@ -1595,6 +1611,23 @@ def _pending_retry_memo(latest: dict | None) -> dict | None:
     return {"attempt": attempt, "total": total, "test_type": test_type}
 
 
+def _install_projection_marker(entry: dict, state: dict, *,
+                               has_result: bool, history) -> None:
+    """Install ``_write_seq`` only when the entry may claim a durable sequence.
+
+    Presence of the marker means this entry's sequence is the durable one. A
+    state row (even a malformed one, whose sequence reads as 0) supplies that
+    claim. A model with retained rows but no state row has no durable sequence,
+    so omitting the marker lets ``_seed_entry_from_db`` adopt the retained
+    projection before the first write. Only an empty replacement - no state
+    row, no retained result, and no history - keeps the factory 0 marker.
+    """
+    if state:
+        entry["_write_seq"] = _bounded_int(state.get("write_seq"), "write_seq")
+    elif not has_result and not history:
+        entry["_write_seq"] = 0
+
+
 def _rebuilt_cache_entry(model_key: str, projection: dict) -> dict:
     """Build one cache entry from the replacement database's projection.
 
@@ -1642,9 +1675,12 @@ def _rebuilt_cache_entry(model_key: str, projection: dict) -> dict:
         reliability_score=state.get("reliability_score"),
         trends=_trends_from_json(state.get("trends_json")),
         _scores_version=len(history),
-        _write_seq=(_bounded_int(state["write_seq"], "write_seq")
-                    if "write_seq" in state else 0),
     )
+    # ``_write_seq`` is the projection marker: presence means this entry's
+    # sequence is the durable one. A model with retained rows but no state row
+    # has no durable sequence, so 0 is not an adoption (S2-35-03).
+    _install_projection_marker(
+        entry, state, has_result=has_result, history=history)
     memo = _pending_retry_memo(projection["last_results"].get(model_key))
     if memo is not None:
         entry["_pending_retry"] = memo
@@ -2824,7 +2860,8 @@ def upsert_model_state(model_key: str, state_kwargs: dict):
             "total_tests = excluded.total_tests, total_success = excluded.total_success, "
             "first_ts_epoch = CASE WHEN model_state.first_ts_epoch IS NULL "
             "OR typeof(model_state.first_ts_epoch) NOT IN ('integer', 'real') "
-            "OR model_state.first_ts_epoch <= 0 THEN excluded.first_ts_epoch "
+            "OR model_state.first_ts_epoch <= 0 "
+            "THEN COALESCE(?, excluded.first_ts_epoch) "
             "ELSE model_state.first_ts_epoch END, "
             f"{analysis_sql}, "
             "last_result_id = COALESCE(excluded.last_result_id, model_state.last_result_id), "
@@ -2834,7 +2871,8 @@ def upsert_model_state(model_key: str, state_kwargs: dict):
             (model_key, state_kwargs["status"], state_kwargs.get("degraded_source"),
              state_kwargs.get("degraded_since"), state_kwargs.get("uptime_pct"), tt, ts_ok,
              state_kwargs.get("first_ts_epoch"), state_kwargs.get("reliability_score"),
-             state_kwargs.get("trends_json"), seq, last_result_id, now),
+             state_kwargs.get("trends_json"), seq, last_result_id, now,
+             state_kwargs.get("first_ts_fallback")),
         )
 
 
@@ -5328,6 +5366,14 @@ def _entry_lost_newest(ce: dict, cutoff_ts: float) -> bool:
     )
 
 
+def _cache_token_map() -> dict[str, tuple]:
+    """The retention compare-and-set token for the current ``model_cache``."""
+    return {
+        mk: (entry.get("first_ts_epoch"), entry.get("_write_seq"))
+        for mk, entry in model_cache.items()
+    }
+
+
 def cache_stamp() -> dict[str, tuple]:
     """Snapshot the retention compare-and-set token where the dict is owned.
 
@@ -5336,11 +5382,35 @@ def cache_stamp() -> dict[str, tuple]:
     size during iteration`` when a model is inserted (first dispatch) or
     removed (config reload) mid-iteration, aborting the whole cleanup cycle.
     The returned mapping is ``{model_key: (first_ts_epoch, _write_seq)}``.
+
+    This token describes the cache when the cleanup *queues* its write. The
+    purge also snapshots the cache after that write commits
+    (``_post_commit_cache_stamp``), because an adoption can complete in
+    between. A durable model keeps this queue-time token when its start is
+    known, so the transaction's older projection cannot overwrite a write
+    staged after it; an absent or start-less token falls back to the
+    post-commit observation.
     """
-    return {
-        mk: (entry.get("first_ts_epoch"), entry.get("_write_seq"))
-        for mk, entry in model_cache.items()
-    }
+    return _cache_token_map()
+
+
+def _post_commit_cache_stamp() -> dict[str, tuple]:
+    """Snapshot the cache token after a purge commits (caller holds the lock).
+
+    ``cache_stamp()`` runs on the event loop before ``run_write`` queues the
+    purge, so an entry adopted while that write waits - or while its
+    transaction is open - is absent from it, or carries the empty factory
+    token. The caller holds ``_cache_history_lock`` across the deletion-epoch
+    bump and this copy, so no adoption can install a pre-purge projection in
+    between: one that installs later either observed the new epoch and read
+    post-purge rows, or captured an older epoch and retries at install. This
+    token is the expected ``first_ts_epoch``/``_write_seq`` for every
+    cache-only adopted key, and the fallback for a durable model whose
+    queue-time token has no known start; the lock is never held across the SQL
+    derivation, which stays on the write executor under ``_write_lock`` so no
+    durable write can interleave after the commit.
+    """
+    return _cache_token_map()
 
 
 def _reclaim_unservable_raw_rows(conn) -> int:
@@ -5406,18 +5476,21 @@ def delete_old_results(cutoff_epoch: float | None,
     an explicit epoch overrides the policy (tests). ``NOT_ARCHIVED_SQL``
     selects live models.
 
-    ``cache_stamp`` (from ``db.cache_stamp()`` on the event loop) is the
-    pre-purge compare-and-set token for the post-commit cache sync; it is
-    required so no caller can iterate the live cache from this worker thread.
-    The returned count includes cold rows removed from chunks, so storage
-    maintenance sees the whole purge.
+    ``cache_stamp`` (from ``db.cache_stamp()``) is the durable-model CAS token
+    when its start is known; an absent or start-less token uses the post-commit
+    snapshot taken under the history lock with the deletion-epoch bump
+    (``_post_commit_cache_stamp``), like the cache-only half. The count includes
+    cold rows removed from chunks, so storage maintenance sees the whole purge.
 
     The durable rows own the projection: after a delete, ``first_ts_epoch`` is
     re-derived from the oldest survivor (and cleared when none survives), and
     every model that lost its newest benchmark/health row is refreshed through
     ``_finish_cached_after_purge`` (which also owns the ``_bump_entry_versions``
     memo drop), so cards, ranges, and the modal never describe a purged row.
-    Nothing deleted means no repair, no cache sync, and no ETag invalidation.
+    A cache-only adoption with no ``model_state`` row is part of the same
+    repair (``_rederive_state_less_starts_after_purge`` derives its start from
+    the committed store and the sync installs it); nothing deleted means no
+    repair, sync, or ETag invalidation.
     """
     if _write_conn is None:
         return 0
@@ -5437,14 +5510,20 @@ def delete_old_results(cutoff_epoch: float | None,
                 return 0
         # Same epoch ordering as the archive prune: advance the deletion epoch
         # after the commit and before releasing the writer lock, so a captured
-        # reload map cannot overwrite the delete's analysis decision between
-        # commit and the cache sync. This is the one bump for this purge; the
-        # sync below must not advance it a second time.
+        # reload map cannot overwrite the delete's decision. The same lock
+        # covers the post-commit snapshot: no adoption can install a pre-purge
+        # projection between them (A-NEW-3).
         with _cache_history_lock:
             _bump_purge_generation_locked()
+            state_less_stamp = _post_commit_cache_stamp()
+        # Still under the writer lock on the single write executor: the store
+        # is the committed delete; the cache lock is not held across this SQL.
+        state_less = _rederive_state_less_starts_after_purge(
+            state_less_stamp, cutoff_epoch, starts, incomplete)
     changed, synced = _sync_after_retention(
         starts, before, cutoff_epoch, archived_cutoff_epoch, cache_stamp,
-        incomplete, recompute, generation=generation,
+        incomplete, recompute, generation=generation, state_less=state_less,
+        state_less_stamp=state_less_stamp,
     )
     if deleted or changed or synced:
         invalidate_metrics_cache()
@@ -5452,12 +5531,15 @@ def delete_old_results(cutoff_epoch: float | None,
 
 
 def _purge_old_results_locked(cutoff_epoch, archived_cutoff_epoch):
-    """Delete past either bound and derive the post-purge projection.
+    """Delete past either bound and derive the durable post-purge projection.
 
     The caller holds ``_write_lock`` and the write transaction, which is what
     makes the fold policy and the archived bound sample the mode in force at
     delete time. Returns ``(deleted, archived_cutoff, before, starts,
-    incomplete, recompute)``; nothing deleted returns empty projections.
+    incomplete, recompute)``; nothing deleted returns empty projections. The
+    cache-only state-less starts are derived after the commit from the
+    post-commit snapshot, not here: an adoption can install while this
+    transaction is open (see ``_post_commit_cache_stamp``).
     """
     # The fold policy and the archived bound are sampled at delete time, under
     # the writer lock that owns the delete. A purge can wait an arbitrary time
@@ -5564,6 +5646,59 @@ def _rederive_starts_after_purge(live_cutoff=None, archived_cutoff=None
     starts = {r["model_key"]: (r["first_ts_epoch"], r["archived"]) for r in state_rows}
     _clear_stale_analysis_after_purge(before, starts)
     return before, starts, incomplete
+
+
+def _rederive_state_less_starts_after_purge(stamp, live_cutoff, starts,
+                                            incomplete):
+    """Derive the post-purge start of a cache-only adopted model.
+
+    A hot-added model is adopted as a cache entry with no ``model_state`` row
+    until its first write (``_seed_entry_from_db``), so
+    ``_rederive_starts_after_purge`` cannot repair it. Its cached
+    ``first_ts_epoch`` is the exact adoption start (the boot/repair contract),
+    so a value below the live cutoff is the evidence that this delete can have
+    removed its oldest rows. The post-purge start comes from the same
+    retained-row owner the durable path uses
+    (``cold_db._data_start_epoch_state``). The derivation runs after the
+    commit, while the caller still holds ``_write_lock``: the single write
+    executor cannot interleave another durable write, so it sees exactly the
+    committed store, and no second start formula exists. An archived
+    state-less model cannot exist (the flag lives on ``model_state``), so only
+    ``live_cutoff`` applies.
+
+    ``stamp`` is the post-commit snapshot taken under ``_cache_history_lock``
+    with the deletion-epoch bump, not the scheduler's queue-time
+    ``cache_stamp``: an adoption that installed while the write waited or
+    while the transaction was open is included, and one that installs after
+    the snapshot either observed the new epoch and read post-purge rows or
+    retries at install. That observed ``first_ts_epoch`` is also the cache
+    sync's compare-and-set expectation.
+
+    Returns ``{model_key: exact_start}`` for the entries the cache sync must
+    reconcile; a model whose scan hits a quarantined chunk joins
+    ``incomplete`` instead, because its post-purge start is only a lower bound
+    and filtering its RAM window would drop a row the purge left durable.
+    Models that are not in ``stamp`` (no cache owner) or that already carry a
+    state row are left to the durable path.
+    """
+    if stamp is None or live_cutoff is None:
+        return {}
+    derived: dict[str, float | None] = {}
+    for model_key, (start, _seq) in stamp.items():
+        if model_key in starts:
+            continue
+        cached = _known_ts(start)
+        if cached is None or cached >= live_cutoff:
+            continue
+        exact, complete = cold_db._data_start_epoch_state(
+            _write_conn, model_key)
+        exact = _known_ts(exact)
+        if not complete:
+            incomplete.add(model_key)
+            continue
+        if exact != cached:
+            derived[model_key] = exact
+    return derived
 
 
 def _model_has_retained_rows(conn, model_key: str) -> bool:
@@ -5681,7 +5816,8 @@ def _retention_start(ce: dict, durable_start, cutoff_ts):
 
 def _sync_after_retention(starts, before, cutoff_epoch, archived_cutoff_epoch,
                           stamp, incomplete=frozenset(), recompute=None, *,
-                          generation=None):
+                          generation=None, state_less=None,
+                          state_less_stamp=None):
     """Reconcile the cache after a committed retention purge.
 
     Two independent domains decide a repair. The purge's own evidence - a model
@@ -5699,6 +5835,14 @@ def _sync_after_retention(starts, before, cutoff_epoch, archived_cutoff_epoch,
     only when the cache entry's writer sequence still equals the pre-purge
     stamp: a result staged after the stamp owns newer counters and must not be
     overwritten by the transaction's older snapshot.
+
+    ``state_less`` is the purge's ``{model_key: post-purge start}`` for
+    cache-only adopted models (no ``model_state`` row, so the durable loop
+    above never visits them), derived from the post-commit snapshot; a first
+    write that committed after the transaction is repaired through its own
+    sequence CAS. ``state_less_stamp`` is also the fallback token for a
+    durable model whose queue-time stamp has no known start; a queue-time
+    start that is known keeps winning.
 
     The history filter and the deletion-epoch bump run under
     ``_cache_history_lock`` so a reload refill cannot union its pre-delete
@@ -5723,18 +5867,22 @@ def _sync_after_retention(starts, before, cutoff_epoch, archived_cutoff_epoch,
         return 0, 0
     changed = {mk: start for mk, (start, _a) in starts.items() if before.get(mk) != start}
     durable_starts = {mk: start for mk, (start, _a) in starts.items()}
+    durable_seqs: dict[str, int] = {}
     with _write_lock:
         if _write_conn is not None:
+            rows = _write_conn.execute(
+                "SELECT model_key, first_ts_epoch, write_seq FROM model_state"
+            ).fetchall()
             durable_starts = {
-                row["model_key"]: row["first_ts_epoch"]
-                for row in _write_conn.execute(
-                    "SELECT model_key, first_ts_epoch FROM model_state"
-                ).fetchall()
-            }
-    synced, repairs = _filter_cached_after_retention(
-        starts, changed, durable_starts, cutoff_epoch, archived_cutoff_epoch,
-        stamp, incomplete, recompute,
+                row["model_key"]: row["first_ts_epoch"] for row in rows}
+            durable_seqs = {
+                row["model_key"]: row["write_seq"] for row in rows}
+    synced, repairs, start_repairs = _filter_cached_after_retention(
+        starts, changed, durable_starts, durable_seqs, cutoff_epoch,
+        archived_cutoff_epoch, stamp, incomplete, recompute, state_less,
+        state_less_stamp if state_less_stamp is not None else stamp,
     )
+    _apply_state_less_start_repairs(start_repairs, cutoff_epoch, generation)
     for mk, cut, info, stamp_seq, persist_analysis in repairs:
         try:
             _finish_cached_after_purge(
@@ -5748,15 +5896,80 @@ def _sync_after_retention(starts, before, cutoff_epoch, archived_cutoff_epoch,
     return len(changed), synced
 
 
+def _apply_state_less_start_repairs(start_repairs, cutoff, generation):
+    """Persist retained starts on first rows that committed in the sync gap."""
+    if not start_repairs or (
+            generation is not None and _generation != generation):
+        return
+    for mk, start, expected_seq in start_repairs:
+        try:
+            _repair_state_less_start_after_purge(
+                mk, start, expected_seq, cutoff)
+        except Exception as e:
+            log_error(
+                f"Cache sync after retention purge for {mk} failed to "
+                "persist the retained start", e)
+
+
+def _repair_state_less_start_after_purge(model_key, start, expected_seq,
+                                         cutoff):
+    """Persist the retained start on a state-less model's gap-inserted row.
+
+    A cache-only adoption has no ``model_state`` row for the purge transaction
+    to repair. When its first write commits between that transaction and this
+    post-commit sync, its INSERT stores the pre-purge adoption start, which
+    names a measurement the purge deleted. The sync owns the retained start;
+    the update is guarded by the write sequence this read observed (a newer
+    committed write keeps its own value) and by the cutoff (a stored start
+    that already names a surviving row is never lowered).
+    """
+    if start is None or _write_conn is None:
+        return False
+    with _write_lock, _write_transaction():
+        cur = _write_conn.execute(
+            "UPDATE model_state SET first_ts_epoch = ? "
+            "WHERE model_key = ? AND write_seq = ? "
+            "AND (first_ts_epoch IS NULL "
+            "OR typeof(first_ts_epoch) NOT IN ('integer', 'real') "
+            "OR first_ts_epoch <= 0 OR first_ts_epoch < ?)",
+            (start, model_key, expected_seq, cutoff),
+        )
+        return cur.rowcount > 0
+
+
+def _retention_start_token(model_key, stamp, observed_stamp):
+    """The start/sequence CAS token for one durable model's cache repair.
+
+    A queue-time token with a known start stays authoritative: a write staged
+    after the scheduler captured it owns that start, so the purge must not
+    overwrite it. When the queue-time key is absent or has no known start (an
+    empty factory entry, a model created during the wait or transaction, or a
+    non-timestamp sentinel), the post-commit snapshot is the only observation
+    of the adoption's start and sequence; it becomes the expectation. A later
+    write that moved the cache start away from the chosen token is unowned and
+    left to its own commit point.
+    """
+    queued = stamp.get(model_key, (None, None))
+    if _known_ts(queued[0]) is not None:
+        return queued
+    return (observed_stamp or {}).get(model_key, (None, None))
+
+
 def _filter_cached_after_retention(starts, changed, durable_starts,
-                                   cutoff_epoch, archived_cutoff_epoch, stamp,
-                                   incomplete, recompute):
+                                   durable_seqs, cutoff_epoch,
+                                   archived_cutoff_epoch, stamp, incomplete,
+                                   recompute, state_less=None,
+                                   state_less_stamp=None):
     """Filter the cache under the deletion-epoch lock; return its repairs.
 
-    The caller re-read the durable starts after the commit and advanced the
-    deletion epoch at commit. This half owns the in-memory start repair, the
-    history filter, and the recompute-vs-staged sequence check; the durable/SQL
-    finish work runs after the lock in ``_sync_after_retention``.
+    The caller re-read the durable starts (and their writer sequences) after
+    the commit. This half owns the in-memory start repair, the history filter,
+    the recompute-vs-staged check, and the cache-only reconciliation with
+    ``state_less_stamp``; the durable/SQL finish work runs after the lock.
+
+    Each durable model's token comes from ``_retention_start_token``: a known
+    queue-time start wins; an absent/start-less one uses the post-commit
+    observation, which also supplies its recompute/analysis sequence.
     """
     synced = 0
     repairs: list[tuple[str, float, tuple | None, int | None, bool]] = []
@@ -5781,9 +5994,8 @@ def _filter_cached_after_retention(starts, changed, durable_starts,
                 # The purge deleted nothing this cache row can name (or a
                 # quarantined chunk kept the row durable): leave it untouched.
                 continue
-            owns_start_ts = (
-                ce.get("first_ts_epoch") == stamp.get(mk, (None, None))[0]
-            )
+            token = _retention_start_token(mk, stamp, state_less_stamp)
+            owns_start_ts = ce.get("first_ts_epoch") == token[0]
             # A committed result write between the purge transaction and this
             # sync re-read has already moved the durable start; that owner's
             # value wins. A staged (buffered) write does not appear in the
@@ -5805,21 +6017,78 @@ def _filter_cached_after_retention(starts, changed, durable_starts,
             persist_analysis = (
                 bool(ce.get("recent_history")) or durable_starts[mk] is None)
             # The transaction's recompute is valid only for the writer
-            # sequence the stamp observed. A write staged after the stamp has
+            # sequence the chosen token observed. A write staged after it has
             # already advanced ``_write_seq`` and owns newer counters.
             info = (recompute or {}).get(mk)
-            if info is not None and ce.get("_write_seq") != stamp.get(
-                    mk, (None, None))[1]:
+            if info is not None and ce.get("_write_seq") != token[1]:
                 info = None
-            repairs.append((
-                mk, cut, info, stamp.get(mk, (None, None))[1],
-                persist_analysis,
-            ))
+            repairs.append((mk, cut, info, token[1], persist_analysis))
         # The delete advanced the deletion epoch at commit, before releasing
         # ``_write_lock``. That bump already invalidates a refill that read a
         # pre-delete snapshot, and it covers a purge that found no cached
         # entry; a second bump here would make one purge look like two.
-    return synced, repairs
+        state_synced, state_repairs, start_repairs = (
+            _filter_state_less_after_retention(
+                state_less, incomplete, durable_starts, durable_seqs,
+                cutoff_epoch,
+                state_less_stamp if state_less_stamp is not None else stamp))
+        synced += state_synced
+        repairs.extend(state_repairs)
+    return synced, repairs, start_repairs
+
+
+def _filter_state_less_after_retention(state_less, incomplete, durable_starts,
+                                       durable_seqs, cutoff_epoch, stamp):
+    """Reconcile the transaction's cache-only adopted starts (lock owner).
+
+    Called with ``_cache_history_lock`` held. ``stamp`` is the post-commit
+    token for these keys (``_post_commit_cache_stamp``), taken under this lock
+    with the deletion-epoch bump: an adoption that installed while the purge
+    waited or while its transaction was open has only that observed
+    start/sequence. A start that moved before this install belongs to a newer
+    owner and is left alone; a first write staged after the snapshot keeps its
+    own counters and history, and a committed one is repaired through the
+    durable sequence CAS below.
+
+    Returns its ``(synced, repairs, start_repairs)`` for the caller to merge
+    and finish after the lock. A quarantined chunk keeps rows durable, so the
+    cut cannot prove a RAM drop. A key that gained a row since the transaction
+    is the gap-inserted first write: its INSERT names the pre-purge adoption
+    start, so it is collected for the caller's sequence-CAS repair.
+    """
+    synced = 0
+    repairs: list[tuple[str, float, tuple | None, int | None, bool]] = []
+    start_repairs: list[tuple[str, float | None, int]] = []
+    for mk, exact in (state_less or {}).items():
+        if mk in incomplete:
+            continue
+        ce = model_cache.get(mk)
+        if ce is None:
+            continue
+        stamp_start, stamp_seq = stamp.get(mk, (None, None))
+        if ce.get("first_ts_epoch") != stamp_start:
+            # The exact repair or a first write already moved it; that owner's
+            # value is newer than the transaction's derivation.
+            continue
+        cut = cutoff_epoch
+        if cut is None:
+            continue
+        durable_start = _known_ts(durable_starts.get(mk))
+        durable_seq = durable_seqs.get(mk)
+        if durable_start is not None and durable_start < cut:
+            # The gap-inserted row's start names the pre-purge adoption
+            # snapshot, not a retained row; it is not a start candidate.
+            durable_start = None
+        retained = exact if exact is not None else durable_start
+        ce["first_ts_epoch"] = _retention_start(ce, retained, cut)
+        synced += 1
+        _filter_cached_history(mk, cut, keep_newer=True)
+        if mk in durable_seqs and durable_start is None:
+            start_repairs.append((mk, ce["first_ts_epoch"], durable_seq))
+        repairs.append((
+            mk, cut, None, stamp_seq, bool(ce.get("recent_history")),
+        ))
+    return synced, repairs, start_repairs
 
 
 def delete_removed_entries(registered_model_keys: set[str], registered_provider_names: set[str]) -> dict:
@@ -7205,6 +7474,12 @@ async def _seed_entry_from_db(model_key: str, entry: dict,
 # empty success.
 _ADOPTION_REPAIR_ATTEMPTS = 2
 _ADOPTION_REPAIR_RETRY_SECS = 1.0
+# A result write stages its sequence before the repair can run, then commits a
+# few milliseconds later. The repair waits in short passes for the cache and
+# durable sequences to agree; a write slower than this keeps the pending flag
+# set instead of installing a projection the rollup cannot prove.
+_ADOPTION_REPAIR_SETTLE_ATTEMPTS = 200
+_ADOPTION_REPAIR_SETTLE_SECS = 0.01
 _adoption_repairs: dict[str, asyncio.Task] = {}
 _adoption_repair_entries: dict[str, dict] = {}
 
@@ -7378,17 +7653,49 @@ def _bridge_model_rollup(conn, model_key: str) -> dict:
     }
 
 
+def _durable_write_seq_in(conn, model_key: str) -> int:
+    """The durable writer sequence inside an open read snapshot."""
+    row = conn.execute(
+        "SELECT write_seq FROM model_state WHERE model_key = ?",
+        (model_key,),
+    ).fetchone()
+    return 0 if row is None else _bounded_int(row["write_seq"], "write_seq")
+
+
+def _durable_write_seq(model_key: str) -> int | None:
+    """One cheap durable sequence read for the repair's settle loop.
+
+    ``None`` means the store is closed and the caller must stop. An absent row
+    reads as sequence 0: a state-less adoption starts there and a first write
+    creates the row with sequence 1.
+    """
+    if _write_conn is None:
+        return None
+    with _ReadConn() as conn:
+        return _durable_write_seq_in(conn, model_key)
+
+
 def _exact_adoption_repair(model_key: str) -> dict | None:
-    """Run one exact streaming repair on the shared model-read worker."""
+    """Run one exact streaming repair on the shared model-read worker.
+
+    The durable ``model_state.write_seq`` is read in the same pinned snapshot
+    as the rows. A repair may install the rollup only when the cache's staged
+    sequence equals that durable value: a write that staged but has not
+    committed (or has failed and rolled back) makes the two disagree, and the
+    rollup read here may not contain that row.
+    """
     if _write_conn is None:
         return None
     with cold_db.heavy_chunk_operation(), _ReadConn() as conn, \
             cold_db._pinned_read(conn):
         if _chunks_are_chronological(conn, model_key):
             rollup = _stream_model_rollup(conn, model_key)
-            if rollup.get("ordered", True):
-                return rollup
-        return _bridge_model_rollup(conn, model_key)
+            if not rollup.get("ordered", True):
+                rollup = _bridge_model_rollup(conn, model_key)
+        else:
+            rollup = _bridge_model_rollup(conn, model_key)
+        rollup["durable_seq"] = _durable_write_seq_in(conn, model_key)
+        return rollup
 
 
 def _mark_adoption_repair_failed(model_key: str, entry: dict, exc,
@@ -7409,23 +7716,72 @@ def _mark_adoption_repair_failed(model_key: str, entry: dict, exc,
     )
 
 
+def _adoption_repair_unsettled(model_key: str, entry: dict, passes: int) -> None:
+    """Leave the bounded projection pending after a write did not settle.
+
+    The counters may not be installed: the rollup cannot prove a write that
+    may still commit. The pending flag stays set so the write's own settle
+    point re-arms the repair, and the entry carries a visible "write in
+    flight" reason so the provisional projection is never read as exact.
+    """
+    current = model_cache.get(model_key)
+    if current is None or current is entry:
+        entry["_adoption_repair_pending"] = True
+        entry["_adoption_repair_failed"] = {
+            "reason": "write in flight",
+            "error": f"waited {passes} settle pass(es) for an in-flight write",
+            "at": time.time(),
+        }
+        _publish_state_projection(entry)
+    log_error(
+        f"adoption repair for {model_key} waited {passes} pass(es) for an "
+        "in-flight write; the bounded projection stays pending until the "
+        "write settles",
+        False,
+    )
+
+
+def _maybe_resume_adoption_repair(model_key: str, entry: dict) -> None:
+    """Re-arm an exact repair that a write's settle interrupted.
+
+    The repair only installs when the cache and durable sequences agree. A
+    write that outlived the repair's settle budget leaves the pending flag
+    set; the write's own settle point calls this to start a fresh pass, so the
+    overcount is not persisted forever. Coalesces onto a live task.
+    """
+    if not entry.get("_adoption_repair_pending"):
+        return
+    task = _adoption_repairs.get(model_key)
+    if task is not None and not task.done():
+        return
+    _schedule_adoption_repair(model_key, entry)
+
+
 async def _adoption_repair_task(model_key: str, entry: dict, generation: int,
-                                seq_at_start) -> None:
+                                seq_at_start, start_at_start) -> None:
     """Coalesced exact repair: one task per model, generation purged.
 
-    ``seq_at_start`` is the sequence at scheduling time. A result write that
-    lands while the repair reads owns status and uptime; the repair may only
-    advance the lifetime counters then. When the entry still belongs to the
-    repair's sequence, the streamed rollup is the exact lifetime projection and
-    replaces the bounded provisional counters, which counted every folded row
-    including retries. The repaired projection is live-entry state: the next
-    result write persists it. A restart before that write serves the creation
-    row's bounded counters until a full repair (the documented repair residual).
+    Ownership is decided against the durable ``model_state.write_seq`` read in
+    the rollup's snapshot, not against the scheduling-time ``seq_at_start``.
+    A result write stages its sequence synchronously before this task can run,
+    so the scheduling view can never distinguish an in-flight write from a
+    committed newer one. When the cache sequence equals the durable one, the
+    streamed rollup is the exact lifetime projection and replaces the bounded
+    provisional counters, which counted every folded row including retries
+    (A-FC-S1-1). When they disagree, a write is staged or in flight: the task
+    waits for it to settle and re-reads, so a commit is included and a
+    rollback leaves the entry exact. ``_adoption_repair_pending`` stays set
+    until a pass actually installs, so a slow write leaves a visible pending
+    repair instead of a silently cleared one. The exact start is installed
+    only while the entry still carries the scheduling-time ``start_at_start``;
+    a purge sync or committed write that moved it wins.
     """
     loop = asyncio.get_running_loop()
     from backend import routes
 
-    for attempt in range(_ADOPTION_REPAIR_ATTEMPTS):
+    attempt = 0
+    settle = 0
+    while True:
         purge_epoch = history_purge_generation()
         try:
             rollup = await loop.run_in_executor(
@@ -7437,20 +7793,22 @@ async def _adoption_repair_task(model_key: str, entry: dict, generation: int,
         except Exception as exc:
             if _generation != generation:
                 return
-            if attempt + 1 < _ADOPTION_REPAIR_ATTEMPTS:
-                await asyncio.sleep(_ADOPTION_REPAIR_RETRY_SECS)
-                continue
-            _mark_adoption_repair_failed(model_key, entry, exc)
-            return
+            attempt += 1
+            if attempt >= _ADOPTION_REPAIR_ATTEMPTS:
+                _mark_adoption_repair_failed(model_key, entry, exc)
+                return
+            await asyncio.sleep(_ADOPTION_REPAIR_RETRY_SECS)
+            continue
         if _generation != generation:
             return
-        retry = False
+        moved = False
+        unsettled = False
         with _cache_history_lock:
             if _generation != generation:
                 return
             if history_purge_generation() != purge_epoch:
-                # The durable rows moved after the snapshot: retry once.
-                retry = True
+                # The durable rows moved after the snapshot: re-read.
+                moved = True
             elif model_cache.get(model_key) is not entry:
                 # Removed or replaced (a re-init/rebuild owns the new view).
                 return
@@ -7462,47 +7820,84 @@ async def _adoption_repair_task(model_key: str, entry: dict, generation: int,
                 _mark_adoption_repair_failed(
                     model_key, entry, "unreadable chunk", reason="incomplete")
                 return
-            else:
-                # A write that staged while the repair read owns status and
-                # uptime and may have advanced the counters. When this entry
-                # still belongs to the repair's sequence, the streamed rollup
-                # is the exact lifetime projection: replace the bounded
-                # provisional counters instead of taking a monotonic max. The
-                # provisional total counted every cold row_count, including
-                # folded retries, so it can be an overcount (A-FC-S1-1).
-                owned = entry.get("_write_seq") == seq_at_start
-                if owned:
-                    entry["total_tests"] = _bounded_int(
-                        int(rollup["total_tests"]), "total_tests")
-                    entry["total_success"] = _bounded_int(
-                        int(rollup["total_success"]), "total_success")
+            elif entry.get("_write_seq") == int(
+                    rollup.get("durable_seq") or 0):
+                # The cache is the durable projection: the rollup's counters
+                # are exact, including any row a racing write committed. A
+                # write that committed after scheduling still owns
+                # status/uptime/outage, so only the counters are replaced.
+                committed_newer = entry.get("_write_seq") != seq_at_start
+                entry["total_tests"] = _bounded_int(
+                    int(rollup["total_tests"]), "total_tests")
+                entry["total_success"] = _bounded_int(
+                    int(rollup["total_success"]), "total_success")
+                if not committed_newer:
                     if rollup["status"] != "unknown":
                         entry["status"] = rollup["status"]
                         entry["degraded_source"] = rollup["degraded_source"]
                     entry["degraded_since"] = rollup["degraded_since"]
                     entry["uptime_pct"] = rollup["uptime_pct"]
                     start = _known_ts(rollup.get("first_ts_epoch"))
-                    if entry.get("first_ts_epoch") is None and start is not None:
+                    if start is not None and entry.get("first_ts_epoch") == start_at_start:
                         entry["first_ts_epoch"] = start
-                else:
-                    entry["total_tests"] = max(
-                        _bounded_int(entry.get("total_tests"), "total_tests"),
-                        int(rollup["total_tests"]),
-                    )
-                    entry["total_success"] = max(
-                        _bounded_int(entry.get("total_success"), "total_success"),
-                        int(rollup["total_success"]),
-                    )
                 entry["_adoption_repair_pending"] = False
                 entry.pop("_adoption_repair_failed", None)
                 _publish_state_projection(entry)
                 return
-        if not retry:
-            return
-    # The deletion epoch kept moving for every attempt: keep the bounded
-    # projection and make the unfinished repair visible.
-    _mark_adoption_repair_failed(
-        model_key, entry, "history purge moved during repair", reason="purge")
+            else:
+                # A result write has staged (or a newer one committed after
+                # the snapshot). Do not touch either counter: the rollup may
+                # not contain the in-flight row. Wait for the settle, then
+                # re-read so a committed row is included and a rolled-back one
+                # leaves the exact projection.
+                settle += 1
+                if settle >= _ADOPTION_REPAIR_SETTLE_ATTEMPTS:
+                    _adoption_repair_unsettled(model_key, entry, settle)
+                    return
+                unsettled = True
+        if moved:
+            attempt += 1
+            if attempt >= _ADOPTION_REPAIR_ATTEMPTS:
+                # The epoch moved every attempt; keep the bounded projection.
+                _mark_adoption_repair_failed(
+                    model_key, entry, "history purge moved during repair",
+                    reason="purge")
+                return
+            await asyncio.sleep(_ADOPTION_REPAIR_RETRY_SECS)
+            continue
+        if unsettled:
+            while True:
+                await asyncio.sleep(_ADOPTION_REPAIR_SETTLE_SECS)
+                if _generation != generation:
+                    return
+                try:
+                    current = await loop.run_in_executor(
+                        routes._model_read_executor(),
+                        _durable_write_seq, model_key,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _mark_adoption_repair_failed(model_key, entry, exc)
+                    return
+                if _generation != generation:
+                    return
+                if current is None:
+                    _mark_adoption_repair_failed(
+                        model_key, entry, "database closed", reason="closed")
+                    return
+                with _cache_history_lock:
+                    if model_cache.get(model_key) is not entry:
+                        return
+                    if entry.get("_write_seq") == current:
+                        break
+                settle += 1
+                if settle >= _ADOPTION_REPAIR_SETTLE_ATTEMPTS:
+                    _adoption_repair_unsettled(model_key, entry, settle)
+                    return
+            # The cache and durable sequences agree: re-read the rollup now
+            # that a committed row is visible (or a rolled-back one is gone).
+            continue
 
 
 def _forget_adoption_repair(model_key: str, task: asyncio.Task) -> None:
@@ -7514,8 +7909,11 @@ def _forget_adoption_repair(model_key: str, task: asyncio.Task) -> None:
 def _schedule_adoption_repair(model_key: str, entry: dict) -> bool:
     """Start (or coalesce onto) the exact repair for one adopted model."""
     # Captured in the same synchronous step that installed the snapshot, so a
-    # later write is distinguishable from the projection the repair read.
+    # later write is distinguishable from the projection the repair read. The
+    # start is part of that snapshot: only an unchanged value proves the
+    # repair still owns it.
     seq_at_start = entry.get("_write_seq")
+    start_at_start = _known_ts(entry.get("first_ts_epoch"))
     task = _adoption_repairs.get(model_key)
     if task is not None and not task.done():
         if _adoption_repair_entries.get(model_key) is entry:
@@ -7533,7 +7931,8 @@ def _schedule_adoption_repair(model_key: str, entry: dict) -> bool:
         )
         return False
     task = loop.create_task(
-        _adoption_repair_task(model_key, entry, _generation, seq_at_start),
+        _adoption_repair_task(
+            model_key, entry, _generation, seq_at_start, start_at_start),
         name=f"adoption-repair:{model_key}",
     )
     _adoption_repairs[model_key] = task
@@ -7595,12 +7994,20 @@ def _next_write_seq(model_key: str, entry: dict) -> int:
 
 def _build_state_kwargs(entry: dict, new_status: str, degraded_source: str | None,
                          uptime_pct: float | None,
-                         first_ts_epoch: float | None = None) -> dict:
+                         first_ts_epoch: float | None = None,
+                         first_ts_fallback: float | None = None) -> dict:
     """Build the state_kwargs dict for upsert_model_state (shared by both writers).
 
-    ``first_ts_epoch`` is the real timestamp or None, never a minted sentinel;
-    the upsert's COALESCE keeps an existing real value. ``write_seq`` comes
-    from the cache entry and is restored with the entry if the write fails.
+    ``first_ts_epoch`` is the cache entry's start (or an explicit override). On
+    an INSERT that value is stored, so a state-less adoption keeps its retained
+    start; the commit point re-reads it from the live entry, because a
+    retention purge can repair the adoption's start while the row is staged.
+    ``first_ts_fallback`` is the row's own timestamp, used only by the
+    ON CONFLICT branch when the durable start is NULL/invalid: a retention
+    purge that removed the old first row clears it, and the new row is then the
+    first survivor (round-10 F5). The CASE keeps an existing real value.
+    ``write_seq`` comes from the cache entry and is restored with the entry if
+    the write fails.
 
     ``_purge_epoch`` is the deletion epoch this snapshot was staged under; the
     commit point compares it with the live epoch to detect a purge that landed
@@ -7612,6 +8019,7 @@ def _build_state_kwargs(entry: dict, new_status: str, degraded_source: str | Non
         "total_tests": entry.get("total_tests", 0),
         "total_success": entry.get("total_success", 0),
         "first_ts_epoch": _known_ts(first_ts_epoch) or _known_ts(entry.get("first_ts_epoch")),
+        "first_ts_fallback": _known_ts(first_ts_fallback),
         "degraded_since": entry.get("degraded_since"),
         "reliability_score": entry.get("reliability_score"),
         "trends_json": _serialize_trends(entry.get("trends")),
@@ -7624,9 +8032,11 @@ def _build_state_kwargs(entry: dict, new_status: str, degraded_source: str | Non
 # The state fields the commit point persists. The row's own sequence,
 # watermark, and timestamps stay its own; these are the bounded/analysis half
 # a purge repair can change while the row is buffered. ``first_ts_epoch`` is
-# deliberately not refreshed: the upsert's CASE (and the purge's re-derived
-# start) owns it, and a cache start that a gated sync has not repaired yet
-# would overwrite the newer writer's start (round-10 F5).
+# refreshed from the live entry in the same owner because the purge repairs a
+# state-less adoption's start after its first write stages, and a first INSERT
+# must persist that retained value. The upsert's NULL-only CASE still keeps an
+# existing durable start (round-10 F5), so the refresh decides only the row a
+# write creates.
 _STATE_PROJECTION_KEYS = (
     "status", "degraded_source", "degraded_since", "uptime_pct",
     "total_tests", "total_success", "trends", "reliability_score",
@@ -7719,6 +8129,12 @@ def _refresh_state_kwargs_from_entry(model_key: str, state_kwargs: dict,
             "uptime_pct": projection["uptime_pct"],
             "total_tests": projection["total_tests"],
             "total_success": projection["total_success"],
+            # The entry is the post-purge start owner: a purge repairs a
+            # state-less adoption's start after this row was staged, and a
+            # first INSERT must carry it. The upsert's NULL-only CASE still
+            # keeps an existing durable start (round-10 F5), so this only
+            # decides the row a write creates.
+            "first_ts_epoch": _known_ts(entry.get("first_ts_epoch")),
             "trends_json": _serialize_trends(projection["trends"]),
             "reliability_score": projection["reliability_score"],
         })
@@ -8299,6 +8715,10 @@ class WriteBatcher(PeriodicBatcher):
             entry = model_cache.get(model_key)
             if entry is not None:
                 _trim_history(entry)
+                # The flush is this batch's settle point: a repair that
+                # waited on the staged sequence can now install its exact
+                # counters from the committed projection.
+                _maybe_resume_adoption_repair(model_key, entry)
 
     def _reconcile_dropped_projection(self, drops_by_model, reconcile_models):
         """One newest-first compensation pass per model, then re-derive."""
@@ -8590,7 +9010,8 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     if status_changed:
         update_healthy_model_count()
 
-    state_kwargs = _build_state_kwargs(entry, new_status, degraded_source, uptime_pct, first_ts_epoch=ts)
+    state_kwargs = _build_state_kwargs(
+        entry, new_status, degraded_source, uptime_pct, first_ts_fallback=ts)
     staged = _staged_cache_entry(entry)
 
     try:
@@ -8610,12 +9031,14 @@ async def record_result_async(model_key: str, record: dict, available: bool,
     if not persisted:
         _rollback_failed_write(entry, cache_snapshot, staged, appended, test_type, model_key)
         log_error(f"record_result_async {model_key}: write failed, cache rolled back")
+        _maybe_resume_adoption_repair(model_key, entry)
         return None, None, None, None
     if persisted is True:
         # The direct transaction committed; only now is the cap/cutoff trim
         # safe. A buffered row is trimmed by WriteBatcher.flush() after commit.
         _commit_staged_history(entry, appended)
 
+    _maybe_resume_adoption_repair(model_key, entry)
     changed = _status_change_event(old_status, new_status)
     return uptime_pct, changed, old_status, degraded_since
 
@@ -8692,7 +9115,8 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     if status_changed:
         update_healthy_model_count()
 
-    state_kwargs = _build_state_kwargs(entry, new_status, degraded_source, uptime_pct)
+    state_kwargs = _build_state_kwargs(
+        entry, new_status, degraded_source, uptime_pct, first_ts_fallback=ts)
     staged = _staged_cache_entry(entry)
 
     try:
@@ -8712,10 +9136,12 @@ async def record_retry_async(model_key: str, record: dict, model_cache: dict):
     if not persisted:
         _rollback_failed_write(entry, cache_snapshot, staged, appended, test_type, model_key)
         log_error(f"record_retry_async {model_key}: write failed, cache rolled back")
+        _maybe_resume_adoption_repair(model_key, entry)
         return None, None, None, None
     if persisted is True:
         _commit_staged_history(entry, appended)
 
+    _maybe_resume_adoption_repair(model_key, entry)
     changed = _status_change_event(old_status, new_status)
     if record.get("retry_attempt") is not None and new_status == "degraded" and old_status not in ("unknown", "degraded"):
         changed = "degraded"

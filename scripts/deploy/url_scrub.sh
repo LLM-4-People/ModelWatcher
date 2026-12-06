@@ -215,13 +215,26 @@ scrub_urls() {
 # Run git with its stderr captured and scrubbed. Stdout is untouched, so this
 # wrapper works inside command substitutions as well as at top level; the exit
 # status is the git command's own. A temp file keeps the scrub synchronous, so
-# a fatal line cannot race a following log message. If the file cannot be
-# created, fail closed rather than print an unscrubbed remote.
+# a fatal line cannot race a following log message. The updater creates and
+# registers MW_GIT_ERR_FILE once in its parent shell, after it enters the
+# repository: a per-call mktemp inside a command substitution cannot be
+# registered (the variable update is lost with the subshell), so a SIGTERM
+# could exit through the trap before the function's own rm. Callers that do not
+# define it (the mirror sync script) get the per-call temp and their own rm.
+# If no file can be created, fail closed rather than print an unscrubbed remote.
 git_logged() {
-  local err rc=0
-  if ! err="$(mktemp "${TMPDIR:-/tmp}/modelwatcher-git.XXXXXX")"; then
-    printf 'deploy: ERROR: cannot create a temporary file for git output\n' >&2
-    return 1
+  local err=${MW_GIT_ERR_FILE:-} rc=0 fallback=0
+  if [ -n "$err" ]; then
+    if ! : >"$err"; then
+      printf 'deploy: ERROR: cannot truncate the temporary git output file\n' >&2
+      return 1
+    fi
+  else
+    if ! err="$(mktemp "${TMPDIR:-/tmp}/modelwatcher-git.XXXXXX")"; then
+      printf 'deploy: ERROR: cannot create a temporary file for git output\n' >&2
+      return 1
+    fi
+    fallback=1
   fi
   if command git "$@" 2>"$err"; then
     rc=0
@@ -231,6 +244,12 @@ git_logged() {
   if [ -s "$err" ]; then
     scrub_urls <"$err" >&2
   fi
-  rm -f "$err"
+  if [ "$fallback" = "1" ]; then
+    rm -f -- "$err"
+  else
+    # Keep the registered file at its private mode and empty between calls;
+    # the EXIT/TERM cleanup owns the path itself.
+    : >"$err"
+  fi
   return "$rc"
 }

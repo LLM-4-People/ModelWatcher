@@ -19,6 +19,11 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _suite_files import (
+    SUITE_FILE_NAME_PATTERN,
+    suite_module_paths,
+    tracked_test_module_names,
+)
 from _workflow_contracts import compose_paths
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,10 +42,10 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 README = SCRIPTS / "README.md"
 COMPOSE_FILES = compose_paths(ROOT)
 
-SUITE_RE = re.compile(r"`(test_[A-Za-z0-9_]+\.py)`")
+SUITE_RE = re.compile(rf"`({SUITE_FILE_NAME_PATTERN})`")
 # A documented suite is a *table row*: the row is the operational index, while
 # prose that happens to name the same file cannot stand in for it.
-SUITE_ROW_RE = re.compile(r"^\| `(test_[A-Za-z0-9_]+\.py)` \|", re.M)
+SUITE_ROW_RE = re.compile(rf"^\| `({SUITE_FILE_NAME_PATTERN})` \|", re.M)
 SUITE_TABLE_HEADER = "| Test file | What it covers |"
 # The pytest command and requirements-dev.txt own the counts and tool list; a
 # suite row that copies either is a second owner that drifts silently. The
@@ -66,14 +71,16 @@ def _flat(path: Path) -> str:
     return " ".join(_text(path).split())
 
 
-def _tracked_suites() -> set[str]:
-    result = subprocess.run(
-        ["git", "ls-files", "scripts/tests/test_*.py"],
-        cwd=ROOT, capture_output=True, text=True, check=False,
-    )
-    if result.returncode != 0:
+def _tracked_suites(root: Path = ROOT) -> set[str]:
+    suites = tracked_test_module_names(root)
+    if suites is None:
         pytest.skip("not a git checkout")
-    return {Path(line).name for line in result.stdout.splitlines() if line}
+    return suites
+
+
+def _undocumented_suites(root: Path = ROOT, text: str | None = None) -> list[str]:
+    """Tracked pytest modules (either pattern, any depth) without a table row."""
+    return sorted(_tracked_suites(root) - _documented_suites(text))
 
 
 def _named_suites(text: str | None = None) -> set[str]:
@@ -119,7 +126,7 @@ def test_documented_backend_module_count_matches_tree():
 
 def test_every_tracked_suite_has_a_row_in_the_table():
     """A suite nobody documents is a gate nobody can discover."""
-    missing = sorted(_tracked_suites() - _documented_suites())
+    missing = _undocumented_suites()
     assert not missing, f"tracked suites missing from docs/DEVELOPMENT.md: {missing}"
 
 
@@ -152,8 +159,31 @@ def test_deleting_any_suite_row_fails_even_when_prose_names_it():
 
 def test_no_documented_suite_is_missing_from_the_tree():
     """A stale row sends the reader to a file that no longer exists."""
-    ghosts = sorted(name for name in _named_suites() if not (TESTS / name).is_file())
+    collected = {path.name for path in suite_module_paths(TESTS)}
+    ghosts = sorted(name for name in _named_suites() if name not in collected)
     assert not ghosts, f"docs/DEVELOPMENT.md names deleted suites: {ghosts}"
+
+
+def test_a_tracked_nested_or_suffix_suite_without_a_row_fails_by_name(tmp_path):
+    """Both pytest patterns count at every depth, not a one-level pathspec."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for relative in ("nested/round35_nested_test.py",
+                     "round35_suffix_test.py"):
+        path = repo / "scripts" / "tests" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def test_collected():\n    assert True\n",
+                        encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "scripts/tests"],
+                   check=True)
+    table = "| Test file | What it covers |\n|---|---|\n"
+    assert _undocumented_suites(repo, table) == [
+        "round35_nested_test.py", "round35_suffix_test.py"]
+    documented = table + (
+        "| `round35_nested_test.py` | nested |\n"
+        "| `round35_suffix_test.py` | suffix |\n")
+    assert _undocumented_suites(repo, documented) == []
 
 
 def test_development_suite_counts_and_dev_tools_have_one_owner():
@@ -169,7 +199,7 @@ def test_development_suite_counts_and_dev_tools_have_one_owner():
         assert HAND_MAINTAINED_COUNT_RE.search(synthetic), synthetic
     for narrative in (
         "| `test_x.py` | the round-10 durability cases still cover the schema |",
-        "| `test_x.py` | 91/92 full-document cases pass through one decoder |",
+        "| `test_x.py` | 55/56 full-document cases pass through one decoder |",
     ):
         assert not HAND_MAINTAINED_COUNT_RE.search(narrative), narrative
 
@@ -1015,12 +1045,13 @@ def test_tracked_chart_residual_matches_the_v128_owner():
     assert "93.13" not in row and "4.13" not in row
     assert "516 MiB" not in row and "23.8 MiB" not in row
     accepted = cv._history_worst_model_limit(720, 64, 512)
-    assert accepted == 91
+    assert accepted == 55
     assert f"{accepted} models" in row
     total = (accepted * 720 * cv._HISTORY_WORST_RECORD_BYTES
              / cv._BYTES_PER_MB + cv._history_reserved_mib(64))
     assert f"{total:.2f} MiB" in row
-    assert "515.98 MiB" in row
+    assert "510.58 MiB" in row
+    assert "512.59 MiB" in row
 
 
 def test_quality_delivery_row_attributes_the_v128_counts_to_round_32():

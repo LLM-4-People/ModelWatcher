@@ -87,6 +87,15 @@ CREATE TABLE IF NOT EXISTS cold_chunks (
     decode_row_cap      INTEGER NOT NULL DEFAULT 0,
     min_ts              REAL,
     max_ts              REAL,
+    -- Bounds over retry-attempt rows (ts only). NULL means the chunk proved it
+    -- holds no retry row; a value its own period cannot prove is UNKNOWN and
+    -- keeps the destructive prunes on the decode path. Legacy chunks carry
+    -- bounds_version 0 so an absent value is "not recorded", never "none".
+    min_retry_ts        REAL,
+    max_retry_ts        REAL,
+    -- 1 when every row shape's extent is recorded on this row. 0 is the v43
+    -- legacy contract (finals + successes only): never delete from geometry.
+    bounds_version      INTEGER NOT NULL DEFAULT 0,
     min_id              INTEGER NOT NULL,
     max_id              INTEGER NOT NULL,
     max_success_ts      REAL,
@@ -121,6 +130,9 @@ METADATA_COLUMNS = (
     "decode_row_cap",
     "min_ts",
     "max_ts",
+    "min_retry_ts",
+    "max_retry_ts",
+    "bounds_version",
     "min_id",
     "max_id",
     "max_success_ts",
@@ -173,16 +185,24 @@ _DEFAULT_DOCUMENT_WIDTH = 53
 # structural budget; an unbalanced quote (invalid JSON) leaves the remainder
 # counted as structure, which refuses rather than admits.
 _BACKSLASH = 0x5C
+# Metadata contract version. v1 records the retry extents (``min_retry_ts`` /
+# ``max_retry_ts``) beside the final/success extents; v43 chunks (0) never
+# recorded them, so their absent retry columns are unknown, not "no retries".
+BOUNDS_VERSION = 1
 # Every metadata column a chunk advertises, verified against the decoded rows.
 _METADATA_FIELDS = (
     "row_count", "min_ts", "max_ts", "min_id", "max_id", "max_success_ts",
 )
+# The extents that only a bounds_version >= 1 chunk advertises.
+_RETRY_METADATA_FIELDS = ("min_retry_ts", "max_retry_ts")
 # The stored timestamp bounds. Every non-NULL value the chunk's own period
 # cannot prove (wrong type, out of the served range, or outside
 # ``[period_start, period_start + period_seconds)``) is advisory: the payload's
 # rows are the truth. Readers decode against the period; the destructive prune
 # fails closed. Only an absent (NULL) bound is a fact.
-_TS_METADATA_FIELDS = ("min_ts", "max_ts", "max_success_ts")
+_TS_METADATA_FIELDS = (
+    "min_ts", "max_ts", "max_success_ts", "min_retry_ts", "max_retry_ts",
+)
 
 
 def decoded_limits() -> tuple[int, int]:
@@ -348,13 +368,16 @@ class _RowSummary:
     """
 
     __slots__ = (
-        "max_id", "max_success_ts", "max_ts", "min_id", "min_ts", "row_count",
+        "max_id", "max_retry_ts", "max_success_ts", "max_ts", "min_id",
+        "min_retry_ts", "min_ts", "row_count",
     )
 
     def __init__(self):
         self.row_count = 0
         self.min_ts = None
         self.max_ts = None
+        self.min_retry_ts = None
+        self.max_retry_ts = None
         self.min_id = None
         self.max_id = None
         self.max_success_ts = None
@@ -376,12 +399,23 @@ class _RowSummary:
         if _get(row, "retry_attempt") is None:
             self.min_ts = ts if self.min_ts is None else min(self.min_ts, ts)
             self.max_ts = ts if self.max_ts is None else max(self.max_ts, ts)
+        else:
+            # Retry attempts are excluded from min_ts/max_ts because the
+            # bucketed readers filter them. The destructive prunes must still
+            # prove every row's extent, so retries get their own owner fields.
+            self.min_retry_ts = (
+                ts if self.min_retry_ts is None else min(self.min_retry_ts, ts))
+            self.max_retry_ts = (
+                ts if self.max_retry_ts is None else max(self.max_retry_ts, ts))
 
     def as_dict(self) -> dict:
         return {
             "row_count": self.row_count,
             "min_ts": self.min_ts,
             "max_ts": self.max_ts,
+            "min_retry_ts": self.min_retry_ts,
+            "max_retry_ts": self.max_retry_ts,
+            "bounds_version": BOUNDS_VERSION,
             "min_id": self.min_id,
             "max_id": self.max_id,
             "max_success_ts": self.max_success_ts,
@@ -397,7 +431,9 @@ def summarize(rows, columns=None) -> dict:
     only retry rows therefore has NULL bounds while its period still bounds it.
     ``max_success_ts`` covers every reachable+successful row (retries
     included), which is the archive prune's cutoff definition. The id range
-    spans every row.
+    spans every row. ``min_retry_ts``/``max_retry_ts`` cover retry-attempt
+    rows, which no other timestamp bound covers; the destructive prunes need
+    them to prove a chunk can be decided from geometry alone.
     """
     summary = _RowSummary()
     for row in rows:
@@ -921,6 +957,16 @@ def chunk_bound_state(meta, field: str) -> str:
         _get(meta, "period_seconds"))
 
 
+def chunk_bounds_version(meta) -> int:
+    """One chunk's metadata contract version; a malformed cell is 0.
+
+    A v43 row has no column (0). A wrong-typed value cannot prove the retry
+    extents either, so it reads as 0 and the destructive prunes decode.
+    """
+    value = _get(meta, "bounds_version")
+    return value if _is_int(value) else 0
+
+
 def _outside_period_sql(column: str) -> str:
     """SQL: a usable bound its own chunk period cannot contain.
 
@@ -1164,7 +1210,9 @@ def _verify_summary(meta, summary) -> None:
     cutoff, the newest-slot loaders) never see the payload, so a KNOWN or
     ABSENT bound must agree with the decoded rows here, where a tolerant path
     can quarantine it and an exactness path can raise. A UNKNOWN timestamp
-    bound is advisory and is not compared: the payload is the truth.
+    bound is advisory and is not compared: the payload is the truth. The
+    retry extents are compared only for a ``bounds_version >= 1`` chunk; a
+    legacy row never recorded them, so its absent columns are not a claim.
     """
     for field in _METADATA_FIELDS:
         stored = _get(meta, field)
@@ -1180,6 +1228,17 @@ def _verify_summary(meta, summary) -> None:
             raise ColdChunkCorrupt(
                 f"chunk metadata {field}={_get(meta, field)!r} disagrees "
                 f"with the decoded rows ({summary[field]!r})")
+    if chunk_bounds_version(meta) >= BOUNDS_VERSION:
+        # A legacy v43 row never recorded the retry extents: comparing its
+        # absent columns to the payload would quarantine every old chunk. A
+        # v1 row must prove them (in-period or genuinely absent).
+        for field in _RETRY_METADATA_FIELDS:
+            if chunk_bound_state(meta, field) == BOUND_UNKNOWN:
+                continue
+            if not _same_metadata(_get(meta, field), summary[field]):
+                raise ColdChunkCorrupt(
+                    f"chunk metadata {field}={_get(meta, field)!r} disagrees "
+                    f"with the decoded rows ({summary[field]!r})")
     min_ts, max_ts = summary["min_ts"], summary["max_ts"]
     if min_ts is not None and max_ts is not None and min_ts > max_ts:
         raise ColdChunkCorrupt("chunk min_ts is after max_ts")
@@ -1764,13 +1823,15 @@ def hydrate_chunk(conn, chunk):
 _INSERT_SQL = (
     "INSERT INTO cold_chunks (kind, model_key, test_type, period_start, "
     "period_seconds, codec, encoding_version, row_count, decode_row_cap, "
-    "min_ts, max_ts, min_id, max_id, max_success_ts, payload_len, "
+    "min_ts, max_ts, min_retry_ts, max_retry_ts, bounds_version, "
+    "min_id, max_id, max_success_ts, payload_len, "
     "payload_sha256, payload) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _UPDATE_SQL = (
     "UPDATE cold_chunks SET period_seconds = ?, codec = ?, encoding_version = ?, "
     "row_count = ?, decode_row_cap = ?, min_ts = ?, max_ts = ?, "
+    "min_retry_ts = ?, max_retry_ts = ?, bounds_version = ?, "
     "min_id = ?, max_id = ?, max_success_ts = ?, payload_len = ?, "
     "payload_sha256 = ?, payload = ? "
     "WHERE kind = ? AND model_key = ? AND test_type = ? AND period_start = ?"
@@ -1782,7 +1843,9 @@ def _insert_params(chunk) -> tuple:
         chunk["kind"], chunk["model_key"], chunk["test_type"],
         chunk["period_start"], chunk["period_seconds"], chunk["codec"],
         chunk["encoding_version"], chunk["row_count"], chunk["decode_row_cap"],
-        chunk["min_ts"], chunk["max_ts"], chunk["min_id"], chunk["max_id"],
+        chunk["min_ts"], chunk["max_ts"], chunk["min_retry_ts"],
+        chunk["max_retry_ts"], chunk["bounds_version"],
+        chunk["min_id"], chunk["max_id"],
         chunk["max_success_ts"], chunk["payload_len"],
         chunk["payload_sha256"], chunk["payload"],
     )
@@ -1792,7 +1855,8 @@ def _update_params(chunk) -> tuple:
     return (
         chunk["period_seconds"], chunk["codec"], chunk["encoding_version"],
         chunk["row_count"], chunk["decode_row_cap"], chunk["min_ts"],
-        chunk["max_ts"], chunk["min_id"], chunk["max_id"],
+        chunk["max_ts"], chunk["min_retry_ts"], chunk["max_retry_ts"],
+        chunk["bounds_version"], chunk["min_id"], chunk["max_id"],
         chunk["max_success_ts"], chunk["payload_len"],
         chunk["payload_sha256"], chunk["payload"],
         chunk["kind"], chunk["model_key"], chunk["test_type"],
@@ -2010,6 +2074,8 @@ class _ChunkCache:
             _get(chunk, "payload_len"), _get(chunk, "row_count"),
             _get(chunk, "decode_row_cap"),
             _get(chunk, "min_ts"), _get(chunk, "max_ts"),
+            _get(chunk, "min_retry_ts"), _get(chunk, "max_retry_ts"),
+            _get(chunk, "bounds_version"),
             _get(chunk, "min_id"), _get(chunk, "max_id"),
             _get(chunk, "max_success_ts"),
         )

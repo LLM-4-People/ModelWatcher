@@ -1455,14 +1455,17 @@ def _prune_candidates(conn, model_key: str, cutoff: float) -> list:
     """
     return list(conn.execute(
         "SELECT kind, model_key, test_type, period_start, period_seconds, "
-        "row_count, min_ts, max_ts, max_success_ts FROM cold_chunks "
+        "row_count, min_ts, max_ts, min_retry_ts, max_retry_ts, "
+        "bounds_version, max_success_ts FROM cold_chunks "
         "WHERE kind = ? AND model_key = ? "
         "AND (typeof(period_start) NOT IN ('real', 'integer') "
         "OR typeof(period_seconds) NOT IN ('real', 'integer') "
         "OR period_start + period_seconds > ? "
         f"OR {coldstore.unknown_bound_sql('min_ts')} "
         f"OR {coldstore.unknown_bound_sql('max_ts')} "
-        f"OR {coldstore.unknown_bound_sql('max_success_ts')}) "
+        f"OR {coldstore.unknown_bound_sql('max_success_ts')} "
+        f"OR {coldstore.unknown_bound_sql('min_retry_ts')} "
+        f"OR {coldstore.unknown_bound_sql('max_retry_ts')}) "
         "ORDER BY period_start ASC",
         (COLD_KIND, model_key, cutoff),
     ))
@@ -1477,7 +1480,9 @@ def _rewrite_cold_straddler(conn, full, cutoff: float, *, keep_le: bool,
     it keeps rows at or after it (retention purge). Returns the removed count,
     or ``None`` when a tolerant decode quarantined the chunk. A decode/staging
     failure is quarantined once; a rewrite/verification failure keeps its own
-    path and always raises, so the caller's transaction rolls it back.
+    path and always raises, so the caller's transaction rolls it back. When the
+    staged survivors are the whole chunk, nothing is rewritten: the payload is
+    already verified against the row and re-encoding it cannot change a fact.
     """
     staging = True
     try:
@@ -1494,6 +1499,13 @@ def _rewrite_cold_straddler(conn, full, cutoff: float, *, keep_le: bool,
                       else row["ts_epoch"] >= cutoff)),
                 cold_columns(conn)) as kept:
             staging = False
+            if len(kept) == int(full["row_count"] or 0):
+                # Nothing expired. The decode already proved the payload
+                # matches every non-advisory claim on the row, and re-encoding
+                # the same rows yields the same payload and metadata. Replacing
+                # it would only hold the writer and owner, rewrite the WAL, and
+                # invalidate the decoded cache on every cleanup pass.
+                return 0
             return coldstore.replace_chunk_rows(
                 conn, full, kept, columns=cold_columns(conn), codec=codec,
                 level=level, project=project,
@@ -1583,13 +1595,16 @@ def _retention_candidates(conn, max_bound) -> list:
     """
     return list(conn.execute(
         "SELECT kind, model_key, test_type, period_start, period_seconds, "
-        "row_count, min_ts, max_ts, max_success_ts FROM cold_chunks "
+        "row_count, min_ts, max_ts, min_retry_ts, max_retry_ts, "
+        "bounds_version, max_success_ts FROM cold_chunks "
         "WHERE kind = ? "
         "AND (typeof(period_start) NOT IN ('real', 'integer') "
         "OR period_start < ? "
         f"OR {coldstore.unknown_bound_sql('min_ts')} "
         f"OR {coldstore.unknown_bound_sql('max_ts')} "
-        f"OR {coldstore.unknown_bound_sql('max_success_ts')}) "
+        f"OR {coldstore.unknown_bound_sql('max_success_ts')} "
+        f"OR {coldstore.unknown_bound_sql('min_retry_ts')} "
+        f"OR {coldstore.unknown_bound_sql('max_retry_ts')}) "
         "ORDER BY period_start ASC",
         (COLD_KIND, max_bound),
     ))
@@ -1636,12 +1651,26 @@ def _chunk_bounds_provable(chunk) -> bool:
     which rows a destructive delete would remove. Only a chunk whose non-NULL
     extents are all KNOWN (and whose final extents are both present) is safe to
     decide from geometry; anything else is decoded first.
+
+    ``bounds_version`` gates the retry extents: a v43 chunk (0) never recorded
+    them, so its absent columns are "unknown", never "absent", and it always
+    takes the decode path. A v1 chunk proves the failed-retry shape either in
+    period (KNOWN) or genuinely absent (NULL) before geometry may delete it.
     """
+    if coldstore.chunk_bounds_version(chunk) < coldstore.BOUNDS_VERSION:
+        # A v43 chunk recorded final and success extents only. Its absent
+        # retry columns mean "not recorded", not "no retry rows", so geometry
+        # cannot prove the whole chunk safe: decode before deleting.
+        return False
     return (
         coldstore.chunk_bound_state(chunk, "min_ts") == coldstore.BOUND_KNOWN
         and coldstore.chunk_bound_state(chunk, "max_ts") == coldstore.BOUND_KNOWN
         and coldstore.chunk_bound_state(
             chunk, "max_success_ts") != coldstore.BOUND_UNKNOWN
+        and coldstore.chunk_bound_state(
+            chunk, "min_retry_ts") != coldstore.BOUND_UNKNOWN
+        and coldstore.chunk_bound_state(
+            chunk, "max_retry_ts") != coldstore.BOUND_UNKNOWN
     )
 
 

@@ -38,7 +38,7 @@ These limits are enforced by middleware for every route before the handler runs,
   - [GET /api/providers](#get-apiproviders) - Provider and model registry listings
 - [Config](#config) - Runtime configuration, deploy version, client errors
   - [GET /api/config](#get-apiconfig) - Runtime configuration (thresholds, labels, intervals)
-  - [GET /api/deploy-version](#get-apideploy-version) - Deployment version (a numeric mtime, not a hash)
+  - [GET /api/deploy-version](#get-apideploy-version) - Deployment version (an opaque numeric stamp, not a hash)
   - [POST /api/client-error](#post-apiclient-error) - Client-side error reporting
 - [Audit](#audit) - SynBad audit test results
   - [GET /api/audit](#get-apiaudit) - Audit test results
@@ -305,7 +305,7 @@ curl http://localhost:8080/api/config
 
 ### GET /api/deploy-version
 
-Get the deployment version: the modification time (a Unix-epoch **number**, not a hash or string) of the most recently modified static file. It changes on each deploy, and the frontend polls it every 60s to detect deployments and trigger a reload. The wrapper declares a `DeployVersion` response model (`version: float`).
+Get the deployment version: an opaque **number** (not a hash string or `null`) that changes when the served frontend assets change. The value digests the served asset set: each frontend-tree file's relative path, and each file's modification time, size, and metadata-change time (ctime). The stylesheet `MW_BUILT_CSS_PATH` makes `built_css()` serve is always in the set, even when it lives outside the frontend directory. Adding or deleting a file, a normal edit, an in-place same-size replacement that restores mtime, and a ctime-only metadata change (for example a `chmod`) each move it; an unchanged set returns the same number. Because ctime is part of the identity, a chmod-only change can trigger one extra reload. The frontend polls it every 60s and reloads when the number changes. The wrapper declares a `DeployVersion` response model (`version: float`).
 
 **Responses**:
 - `200`: `{"version": <float>}`

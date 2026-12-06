@@ -29,7 +29,8 @@ def _per_model_api(tmp_path) -> None:
         "export const fetchModelInfoCapabilities = () => Promise.resolve(null);\n"
         "export const fetchProviderMetrics = () => Promise.resolve(null);\n"
         "export const fetchProviders = () => Promise.resolve(null);\n"
-        "export const requestedMetricsScope = () => 'full';\n",
+        "export const requestedMetricsScope = () => 'full';\n"
+        "export const REGISTRY_FAILED = Object.freeze({ ok: false, unchanged: false, providers: null });\n",
         encoding="utf-8",
     )
 

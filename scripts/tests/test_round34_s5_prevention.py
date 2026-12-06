@@ -16,8 +16,9 @@ Findings, each reproduced on `00e8d29` and fixed by this wave:
   registry/fleet existed; in the tight compact header that schedule-only meta
   row was 98 px against the 60 px reservation, so the header grew
   `247.8 -> 285.8 -> 247.8` and the next content moved with it. The tight
-  compact header now never paints the cadence line, so the first painted
-  meta row is the settled one.
+  compact header now paints no schedule line, but its text stays in the AX
+  copy and the visible Help Cadence section (R35-S5-02), so the first painted
+  meta row is the settled one without losing the cadence.
 * R34-S5-04 — a compact text-only provider was a shrinkable ellipsis under the
   close reserve; at 320/root32/insets44 the painted name was three glyphs.
 * R34X-S5-01 — the modal title branch was chosen only at render: rotating
@@ -456,14 +457,15 @@ def test_round34_cold_first_paint_header_equals_the_settled_header(
         context.close()
 
 
-def test_round34_compact_tight_schedule_never_grows_the_header(browser, base_url):
-    """The cadence line must not paint in the tight compact header.
+def test_round34_compact_tight_schedule_stays_available(browser, base_url):
+    """The tight compact cadence line is decorative, not lost.
 
     The config answer can land before the registry, and at 320/root32 the
     schedule-only meta row was 98 px against the 60 px reservation
-    (header 247.8 -> 285.8 -> 247.8). Pre-fix the schedule is visible for that
-    window; post-fix the tight header never shows it, so the first painted
-    header is the settled one.
+    (header 247.8 -> 285.8 -> 247.8). The visible group stays hidden so the
+    first painted header is the settled one, but the same text is always in
+    `#schedule-a11y` (the AX surface) and in the Help Cadence section (the
+    visible, keyboard-reachable surface); `display:none` alone is not enough.
     """
     context, page = _cold_frames(
         browser, base_url, 320, 568, root=32, insets=(44, 44, 44, 44),
@@ -485,6 +487,15 @@ def test_round34_compact_tight_schedule_never_grows_the_header(browser, base_url
         assert trace["header_cls"] < 0.05, {
             "page_cls": trace["cls"], "header_cls": trace["header_cls"],
             "shifts": trace["shifts"]}
+        a11y = page.text_content("#schedule-a11y").strip()
+        assert "Health:" in a11y and "Bench:" in a11y, a11y
+        assert page.get_attribute("#schedule-info", "title") == a11y
+        page.click("#help-btn")
+        page.wait_for_selector("#help-panel.open", timeout=10000)
+        page.wait_for_timeout(350)
+        cadence = page.locator('[data-section="legend-cadence"] .acc-body')
+        assert cadence.is_visible(), "the cadence has no visible Help surface"
+        assert page.inner_text("#schedule-help").strip() == a11y
     finally:
         context.close()
 
@@ -653,15 +664,22 @@ def test_round34_normal_root_header_reservation_keeps_its_old_geometry(
 
 
 @pytest.mark.parametrize("root,rows", [
-    (24, 2), (26, 2), (27.2, 2), (27.3, 3), (27.5, 3), (27.9, 3),
+    # R35-S5-01: the reservation is the conservative three-row desktop worst
+    # case at every large root. The old root-only 2/3 split let a legal long
+    # cadence or a mixed fleet paint a row after first paint.
+    (24, 3), (26, 3), (27.2, 3), (27.3, 3), (27.5, 3), (27.9, 3),
     (28, 3), (30, 3), (32, 3),
 ])
 def test_round34_desktop_large_text_meta_reserves_its_actual_rows(
         browser, base_url, root, rows):
-    """Pre-fix: the 3.0625rem cap reserved three rows at every large root, so
+    """The desktop meta reserves the three-row worst case at every large root.
+
+    Pre-fix the 3.0625rem cap reserved three rows at every large root, so
     640/root24-26 carried 73.5/79.6 px for 50/54 px of settled content. The
-    integer 28 px boundary then missed the 27.3-27.9 band (header grew
-    154.1 -> 181.3); the measured wrap boundary is 27.25."""
+    2/3 split then missed the schedule-text wrap (a legal 1h 30m cadence wraps
+    at 640/root24) and grew the header after first paint. The reservation is
+    now the measured worst case (two schedule rows + one fleet row), not a
+    root-only line count."""
     context, page = _cold_frames(
         browser, base_url, 640, 900, root=root, insets=(44, 44, 44, 44))
     try:

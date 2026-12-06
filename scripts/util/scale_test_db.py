@@ -353,12 +353,17 @@ def _trends():
     return json.dumps(trends)
 
 
-def _load_app_template(config_dir: Path, total_models: int, window: str) -> dict:
-    """Read the app template and apply the generated fleet's settings.
+def _load_app_template(
+    config_dir: Path, total_models: int, window: str, parser: argparse.ArgumentParser
+) -> dict:
+    """Read the app template, validate it, then apply the fleet's settings.
 
-    Fail before the first row when the template is missing or unreadable, and
-    size the in-memory history for the generated registry (the long insert loop
-    must not run for a document the deployment would refuse).
+    Fail before the first row when the template is missing, unreadable, or
+    invalid, and size the in-memory history for the generated registry (the
+    long insert loop must not run for a document the deployment would refuse).
+    The canonical validator runs before this function consumes or derives any
+    nested key, so a malformed template is the documented one-line argparse
+    refusal (exit 2), never a KeyError/ValueError traceback.
     """
     app_src = config_dir / "app.yaml"
     if not app_src.exists():
@@ -372,6 +377,17 @@ def _load_app_template(config_dir: Path, total_models: int, window: str) -> dict
         app_cfg = yaml.safe_load(src)
     if not isinstance(app_cfg, dict):
         raise SystemExit(f"error: app template {app_src} is not a mapping")
+
+    # The deployment preflight's structural owner runs first: _history_settings
+    # and history_model_limit below read testing.benchmark, testing.health_check,
+    # metrics.recent_history, and metrics.cold_cache_mb. Converting the
+    # validator's ValueError keeps the generator's contract (exit 2, one line).
+    from backend.config_validation import validate_app_config
+
+    try:
+        validate_app_config(app_cfg)
+    except ValueError as exc:
+        parser.error(f"the app template does not pass the deployment preflight: {exc}")
 
     # The generated registry disables stagger and spreads the benchmark cadence
     # across the whole fleet; derive the matching in-memory history settings.
@@ -451,6 +467,16 @@ def _validate_scale_budget(
     from backend.config_validation import MAX_DAYS
 
     total_models = args.providers * args.models_per
+    # The row message below formats the count with commas. Python refuses an
+    # int->str conversion above 4300 digits, so a legal-but-absurd fleet would
+    # raise a ValueError traceback instead of the one-line refusal. The fleet
+    # alone is already above the row budget once it exceeds MAX_ROWS (every
+    # model contributes at least two rows), and this branch never formats it.
+    if total_models > MAX_ROWS:
+        parser.error(
+            "the requested fleet is above the scale-test maximum; "
+            "reduce --providers or --models-per"
+        )
     history_seconds = _history_span_seconds(args.months)
     n_bench, n_health = _history_counts(
         args.months, args.bench_interval, args.health_interval
@@ -471,10 +497,14 @@ def _validate_scale_budget(
     # for each test type is ``n * interval`` before now, with the one-row floor.
     # A small/zero --months with a large interval therefore derives rows that
     # are outside the span just checked. Bound that actual earliest offset too,
-    # before any output exists.
+    # before any output exists. The emitted timestamp is
+    # ``now - n * interval + random.uniform(...)``: the negative jitter side
+    # (60 s benchmark, 5 s health) makes the actual earliest row older than
+    # n * interval, so price the worst case or an accepted exact boundary emits
+    # a row outside the loader's MAX_DAYS span.
     first_offset = max(
-        n_bench * args.bench_interval,
-        n_health * args.health_interval,
+        n_bench * args.bench_interval + 60,
+        n_health * args.health_interval + 5,
     )
     if first_offset > MAX_DAYS * 86400:
         parser.error(
@@ -605,7 +635,7 @@ def main(argv=None) -> int:
     # output file (the database is the expensive part). The validator is the
     # authority the deployment preflight calls, so a generated pair the
     # deployment would refuse is never emitted.
-    app_cfg = _load_app_template(config_dir, total_models, args.history_window)
+    app_cfg = _load_app_template(config_dir, total_models, args.history_window, ap)
     # MAX_ROWS is a row budget, not a model budget: at --months 0 each model
     # contributes only two rows, so a huge fleet can pass it. Bound the model
     # count through the same container-derived owner the deployment preflight

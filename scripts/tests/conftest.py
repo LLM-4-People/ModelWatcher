@@ -75,9 +75,11 @@ RELEASE_REQUIRED_RENDERED_MODULES = frozenset({
     "test_frontend_round32_s4",
     "test_frontend_round33_s4",
     "test_frontend_round34_s4",
+    "test_frontend_round35_s4",
     "test_round32_s5_prevention",
     "test_round33_s5_prevention",
     "test_round34_s5_prevention",
+    "test_round35_s5_prevention",
 })
 
 # Rendered modules that are deliberately developer-only and exempt from the

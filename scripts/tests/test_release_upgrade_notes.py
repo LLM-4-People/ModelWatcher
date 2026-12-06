@@ -785,13 +785,16 @@ def test_a_static_contract():
     [
         ("nested/test_a_subdirectory_case.py", _SUBDIRECTORY_BROWSER_SUITE,
          ["test_a_subdirectory_case"]),
+        ("nested/round35_a_suffix_case_test.py", _SUBDIRECTORY_BROWSER_SUITE,
+         ["round35_a_suffix_case_test"]),
         ("test_an_indirect_fixture_case.py", _INDIRECT_BROWSER_SUITE,
          ["test_an_indirect_fixture_case"]),
         ("test_a_marked_case.py", _USEFIXTURES_BROWSER_SUITE,
          ["test_a_marked_case"]),
         ("test_a_static_contract.py", _STATIC_SUITE, []),
     ],
-    ids=["subdirectory", "indirect-fixture", "usefixtures-marker", "static"],
+    ids=["subdirectory", "suffix", "indirect-fixture", "usefixtures-marker",
+         "static"],
 )
 def test_the_rendered_inventory_infers_the_property_not_the_file_name(
     tmp_path, relative, source, expected,

@@ -8,6 +8,14 @@ fixture functions imported from helper modules; a suite that reaches
 static graph so the inventory test and its synthetic cases share one
 implementation.
 
+The graph follows pytest's own registration rules: a fixture is keyed by its
+``@pytest.fixture(name=...)`` registration name, a ``fixture`` decorator
+imported from pytest is recognised, a shared module's imported alias chain is
+resolved to a fixpoint, and a fixture's own ``getfixturevalue`` request counts
+as a dependency. A browser suite named with either pytest pattern in any
+subdirectory is enumerated through ``_suite_files``, and a subdirectory
+conftest that skips Playwright at collection marks its subtree rendered.
+
 The graph is deliberately conservative: dependencies are unioned by name, and a
 helper that imports the shared browser fixture owner or Playwright counts for
 every module that imports the helper. A false positive asks for a reviewed
@@ -23,12 +31,14 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 
+from _suite_files import TESTS_DIR, is_test_module, suite_module_paths
+
 ROOT = Path(__file__).resolve().parents[2]
-TESTS_DIR = ROOT / "scripts" / "tests"
 BROWSER_FIXTURES = frozenset({"browser", "base_url", "page"})
 RENDERED_IMPORT_OWNERS = ("_frontend_fixture", "playwright")
 _EXPLICIT_FIXTURE_CALLS = frozenset({"usefixtures", "getfixturevalue"})
 _IMPORT_CALLS = frozenset({"pytest.importorskip", "importlib.import_module"})
+_NO_ALIASES: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -36,10 +46,15 @@ class _ModuleFacts:
     """Everything the inventory needs from one module, collected once."""
 
     imports_rendered: bool
+    imports_playwright: bool
+    skips_playwright: bool
     import_candidates: frozenset[str]
     imported_symbols: tuple[tuple[str, str], ...]
     explicit_fixtures: frozenset[str]
-    functions: tuple[tuple[str, bool, frozenset[str]], ...]
+    # (definition name, registration name, decorated, parameters, explicit)
+    functions: tuple[
+        tuple[str, str, bool, frozenset[str], frozenset[str]], ...
+    ]
 
 
 def _dotted_name(node: ast.AST) -> str:
@@ -61,6 +76,10 @@ def _is_rendered_module_name(name: str) -> bool:
     )
 
 
+def _is_playwright_module_name(name: str) -> bool:
+    return name == "playwright" or name.startswith("playwright.")
+
+
 def _string_args(node: ast.Call) -> tuple[str, ...]:
     return tuple(
         argument.value
@@ -78,14 +97,64 @@ def _parameter_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[
     )
 
 
-def _is_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Whether a function carries a ``@pytest.fixture`` decorator."""
+def _is_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef,
+                fixture_aliases: frozenset[str] = _NO_ALIASES) -> bool:
+    """Whether a function carries a pytest fixture decorator.
+
+    ``from pytest import fixture`` (optionally aliased) binds the decorator
+    under a plain name; pytest still registers the function as a fixture, so
+    the shared-module scan must recognise it. ``*.fixture`` already covers an
+    aliased ``import pytest as pt``.
+    """
     for decorator in node.decorator_list:
         target = decorator.func if isinstance(decorator, ast.Call) else decorator
         name = _dotted_name(target)
         if name == "pytest.fixture" or name.endswith(".fixture"):
             return True
+        if name in fixture_aliases:
+            return True
     return False
+
+
+def _fixture_registration_name(
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        fixture_aliases: frozenset[str] = _NO_ALIASES) -> str:
+    """The name pytest registers the fixture under.
+
+    ``@pytest.fixture(name="remote_page")`` registers ``remote_page``, not the
+    Python function name; keying the graph by the definition name missed every
+    test that requested the registered name.
+    """
+    for decorator in node.decorator_list:
+        if not isinstance(decorator, ast.Call):
+            continue
+        name = _dotted_name(decorator.func)
+        if not (name == "pytest.fixture" or name.endswith(".fixture")
+                or name in fixture_aliases):
+            continue
+        for keyword in decorator.keywords:
+            if (keyword.arg == "name" and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)):
+                return keyword.value.value
+    return node.name
+
+
+def _function_explicit_fixtures(
+        node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    """Fixture names a function requests dynamically inside its own body.
+
+    A conftest fixture can reach the browser with
+    ``request.getfixturevalue("browser")``; that dependency is not in the
+    signature, so the shared graph records it on the function that calls it
+    instead of discarding the module's ``explicit_fixtures``.
+    """
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            callee = _dotted_name(child.func)
+            if callee.rsplit(".", 1)[-1] in _EXPLICIT_FIXTURE_CALLS:
+                names.update(_string_args(child))
+    return frozenset(names)
 
 
 def _module_names(path: Path, directory: Path) -> tuple[str, tuple[str, ...]]:
@@ -139,19 +208,23 @@ def _scan_module(tree: ast.AST, *,
     it exists. Both resolve to a candidate the recursive helper map can own.
     """
     imports_rendered = False
+    imports_playwright = False
+    skips_playwright = False
     import_candidates: set[str] = set()
     imported_symbols: list[tuple[str, str]] = []
     explicit_fixtures: set[str] = set()
-    functions: list[tuple[str, bool, frozenset[str]]] = []
+    function_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 _add_module_candidates(import_candidates, alias.name)
                 imports_rendered |= _is_rendered_module_name(alias.name)
+                imports_playwright |= _is_playwright_module_name(alias.name)
         elif isinstance(node, ast.ImportFrom):
             module = _resolve_import(node.module or "", node.level, package)
             _add_module_candidates(import_candidates, module)
             imports_rendered |= _is_rendered_module_name(module)
+            imports_playwright |= _is_playwright_module_name(module)
             for alias in node.names:
                 if alias.name != "*":
                     _add_module_candidates(
@@ -164,19 +237,36 @@ def _scan_module(tree: ast.AST, *,
         elif isinstance(node, ast.Call):
             callee = _dotted_name(node.func)
             if callee in _IMPORT_CALLS:
-                imports_rendered |= any(
+                rendered = any(
                     _is_rendered_module_name(name) for name in _string_args(node)
                 )
+                imports_rendered |= rendered
+                skips_playwright |= rendered
             if callee.rsplit(".", 1)[-1] in _EXPLICIT_FIXTURE_CALLS:
                 explicit_fixtures.update(_string_args(node))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            functions.append((node.name, _is_fixture(node), _parameter_names(node)))
+            function_nodes.append(node)
+    fixture_aliases = frozenset(
+        bound for original, bound in imported_symbols if original == "fixture"
+    )
+    functions = tuple(
+        (
+            node.name,
+            _fixture_registration_name(node, fixture_aliases),
+            _is_fixture(node, fixture_aliases),
+            _parameter_names(node),
+            _function_explicit_fixtures(node),
+        )
+        for node in function_nodes
+    )
     return _ModuleFacts(
         imports_rendered=imports_rendered,
+        imports_playwright=imports_playwright,
+        skips_playwright=skips_playwright,
         import_candidates=frozenset(import_candidates),
         imported_symbols=tuple(imported_symbols),
         explicit_fixtures=frozenset(explicit_fixtures),
-        functions=tuple(functions),
+        functions=functions,
     )
 
 
@@ -184,21 +274,28 @@ def _fixture_dependencies(
         facts: _ModuleFacts,
         *,
         require_decorator: bool = False) -> dict[str, frozenset[str]]:
-    """Fixture-name -> parameter names for one module's function defs.
+    """Registration name -> dependency names for one module's function defs.
 
     ``require_decorator`` is for shared helper/conftest modules, where an
     undecorated function is a plain helper rather than a pytest fixture.
     Module-local test files keep the historical all-functions treatment: a test
     module's own non-test function can only be a fixture in practice, and the
     wider graph is the safe direction for a release inventory.
+
+    Keys are pytest registration names (``@pytest.fixture(name=...)``), and a
+    function's own ``getfixturevalue``/``usefixtures`` calls are dependencies
+    on that function.
     """
     fixture_deps: dict[str, frozenset[str]] = {}
-    for name, decorated, parameters in facts.functions:
+    for name, registered, decorated, parameters, explicit in facts.functions:
         if name.startswith("test"):
             continue
         if require_decorator and not decorated:
             continue
-        fixture_deps[name] = fixture_deps.get(name, frozenset()) | parameters
+        dependency = parameters | explicit
+        fixture_deps[registered] = (
+            fixture_deps.get(registered, frozenset()) | dependency
+        )
     return fixture_deps
 
 
@@ -211,22 +308,38 @@ def _shared_fixture_dependencies(directory: Path) -> dict[str, frozenset[str]]:
     them and a suite that reached ``browser`` that way skipped green in release
     mode. Scan every non-test module (all conftest files plus the shared helper
     modules) and union by fixture name, the same conservative rule the
-    module-local graph uses. Conftest *imports* are intentionally not treated
-    as a browser signal: the shipped conftest imports the fixture owner for
-    every suite, so that would flag the whole tree.
+    module-local graph uses.
+
+    A shared module can import a fixture under another name (a conftest alias
+    chain). Resolve those aliases to a fixpoint after all definitions are
+    collected, so ``from _relay import hp`` contributes the ``helper_page``
+    dependencies under ``hp`` as well.
     """
     shared: dict[str, frozenset[str]] = {}
+    facts_by_module: list[_ModuleFacts] = []
     for path in sorted(directory.rglob("*.py")):
-        if path.name.startswith("test_"):
+        if is_test_module(path):
             continue
         _module, package = _module_names(path, directory)
         facts = _scan_module(
             ast.parse(path.read_text(encoding="utf-8"), filename=str(path)),
             package=package,
         )
+        facts_by_module.append(facts)
         for name, deps in _fixture_dependencies(
                 facts, require_decorator=True).items():
             shared[name] = shared.get(name, frozenset()) | deps
+    changed = True
+    while changed:
+        changed = False
+        for facts in facts_by_module:
+            for original, bound in facts.imported_symbols:
+                if original not in shared:
+                    continue
+                merged = shared.get(bound, frozenset()) | shared[original]
+                if shared.get(bound) != merged:
+                    shared[bound] = merged
+                    changed = True
     return shared
 
 
@@ -251,12 +364,13 @@ def _helper_module_paths(directory: Path) -> dict[str, Path]:
 
     A flat helper is ``_helper``; a helper in a package is ``helpers._helper``
     and the package's ``__init__.py`` owns the ``helpers`` name. Conftest files
-    are excluded at every depth, and test modules are not helpers. The package
-    name wins over a same-named module file, matching Python's import order.
+    are excluded at every depth, and test modules (either pytest pattern) are
+    not helpers. The package name wins over a same-named module file, matching
+    Python's import order.
     """
     helpers: dict[str, Path] = {}
     for path in sorted(directory.rglob("*.py")):
-        if path.name.startswith("test_") or path.name == "conftest.py":
+        if is_test_module(path) or path.name == "conftest.py":
             continue
         name, _package = _module_names(path, directory)
         if not name:
@@ -267,7 +381,7 @@ def _helper_module_paths(directory: Path) -> dict[str, Path]:
     return helpers
 
 
-def _rendered_helper_modules(directory: Path) -> frozenset[str]:
+def _helper_import_closure(directory: Path, flag: str) -> frozenset[str]:
     """Helper modules whose import can launch or skip a browser, transitively.
 
     A ``_helper.py`` may call ``pytest.importorskip("playwright.sync_api")`` at
@@ -278,7 +392,7 @@ def _rendered_helper_modules(directory: Path) -> frozenset[str]:
     including helpers in subpackages and package/relative imports: a helper in
     ``helpers/_browser_skip.py`` is reachable from ``helpers`` or
     ``helpers._browser_skip``. Conftest files are excluded from that import
-    closure for the same reason their imports are not a browser signal above.
+    closure because ancestor conftests are handled by their own subtree rule.
     """
     helpers = _helper_module_paths(directory)
     facts: dict[Path, _ModuleFacts] = {}
@@ -299,7 +413,7 @@ def _rendered_helper_modules(directory: Path) -> frozenset[str]:
         if path in stack:
             return False
         module = facts_for(path)
-        result = module.imports_rendered
+        result = getattr(module, flag)
         if not result:
             result = any(
                 (target := helpers.get(name)) is not None
@@ -313,6 +427,60 @@ def _rendered_helper_modules(directory: Path) -> frozenset[str]:
     return frozenset(
         name for name, path in helpers.items() if marked(path, frozenset())
     )
+
+
+def _rendered_helper_modules(directory: Path) -> frozenset[str]:
+    return _helper_import_closure(directory, "imports_rendered")
+
+
+def _skipping_helper_modules(directory: Path) -> frozenset[str]:
+    return _helper_import_closure(directory, "skips_playwright")
+
+
+def _ancestor_conftests(path: Path, directory: Path) -> list[Path]:
+    """The conftest files that apply to ``path``, nearest last."""
+    found: list[Path] = []
+    current = path.parent
+    while True:
+        candidate = current / "conftest.py"
+        if candidate.is_file():
+            found.append(candidate)
+        if current == directory:
+            break
+        if directory not in current.parents:
+            break
+        current = current.parent
+    return found
+
+
+def _conftest_renders_subtree(
+        path: Path,
+        directory: Path,
+        skipping_helpers: frozenset[str],
+        cache: dict[Path, _ModuleFacts]) -> bool:
+    """Whether an ancestor conftest can skip its whole subtree at collection.
+
+    A conftest-level ``pytest.importorskip("playwright.sync_api")`` is reported
+    as a per-module collection skip and leaves the run green. Match the
+    conftest's own Playwright import/skip and the closure of helpers it imports
+    that raise the same skip; the shipped root conftest's ``_frontend_fixture``
+    import is not a skip and stays exempt.
+    """
+    for conftest in _ancestor_conftests(path, directory):
+        facts = cache.get(conftest)
+        if facts is None:
+            _module, package = _module_names(conftest, directory)
+            facts = _scan_module(
+                ast.parse(conftest.read_text(encoding="utf-8"),
+                          filename=str(conftest)),
+                package=package,
+            )
+            cache[conftest] = facts
+        if facts.imports_playwright or facts.skips_playwright:
+            return True
+        if facts.import_candidates & skipping_helpers:
+            return True
+    return False
 
 
 def _requests_rendered_fixture(
@@ -331,7 +499,8 @@ def _requests_rendered_fixture(
     for name, deps in _fixture_dependencies(facts).items():
         fixture_deps[name] = fixture_deps.get(name, frozenset()) | deps
     tests = [
-        parameters for name, _, parameters in facts.functions
+        parameters | explicit
+        for name, _registered, _decorated, parameters, explicit in facts.functions
         if name.startswith("test")
     ]
     rendered_fixtures = set(BROWSER_FIXTURES)
@@ -355,13 +524,16 @@ def _browser_using_modules(directory: Path = TESTS_DIR) -> dict[str, Path]:
     with another name, a suite in a subdirectory, a suite that reaches
     ``browser`` through a conftest/imported fixture, or one that imports a flat
     or subdirectory helper which skips Playwright must not pass the guard
-    silently. Detect the property instead: recursive walk, AST import detection,
-    the transitive fixture graph, and the transitive browser-skipping helper
-    closure.
+    silently. Detect the property instead: pytest-pattern recursive
+    enumeration, AST import detection, the transitive fixture graph, the
+    transitive browser-skipping helper closure, and a subdirectory conftest's
+    collection-time skip for its subtree.
     """
-    paths = [path for path in sorted(directory.rglob("test_*.py")) if path.is_file()]
+    paths = suite_module_paths(directory)
     shared_fixtures = _shared_fixture_dependencies(directory)
     rendered_helpers = _rendered_helper_modules(directory)
+    skipping_helpers = _skipping_helper_modules(directory)
+    conftest_facts: dict[Path, _ModuleFacts] = {}
     stems: dict[str, Path] = {}
     for path in paths:
         if path.stem in stems:
@@ -379,6 +551,8 @@ def _browser_using_modules(directory: Path = TESTS_DIR) -> dict[str, Path]:
         )
         if (facts.imports_rendered
                 or (facts.import_candidates & rendered_helpers)
-                or _requests_rendered_fixture(facts, shared_fixtures)):
+                or _requests_rendered_fixture(facts, shared_fixtures)
+                or _conftest_renders_subtree(
+                    path, directory, skipping_helpers, conftest_facts)):
             found[path.stem] = path
     return found

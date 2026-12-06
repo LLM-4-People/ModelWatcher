@@ -100,6 +100,7 @@ export function refreshModelList() { return Promise.resolve(null); }
 export function renderSchedule() {}
 export function buildProviderSections() {}
 export function modelKeys() { return new Set(); }
+export function beginCapsRefresh() { return 1; }
 """,
     "help.mjs": "export function renderHelpLegends() {}\n",
     "notifications.mjs": """

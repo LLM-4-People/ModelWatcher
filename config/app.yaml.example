@@ -188,14 +188,17 @@ metrics:
   # bytes/record (typical/heavy mix) and the process's real cgroup memory
   # limit at 2,928 bytes/record (worst legal shape: the bounded 512-byte error
   # and 256-byte request_id text, a 176 MiB baseline allowance, one 89 MiB
-  # chart, and metrics.cold_cache_mb). The shipped compose 512M limit is the
+  # chart, the measured 71 MiB hot-add adoption transient, and
+  # metrics.cold_cache_mb). The shipped compose 512M limit is the
   # fallback when no finite cgroup limit is visible, not a code constant:
   # raising the compose limit raises the admitted count, raising this budget
   # alone cannot. Never a silent runtime clamp. Must be an integer >= 16.
-  # The shipped 2d fleet's 720-record cap and 64 MB cache admit 91 models by history
-  # (121 by budget alone); the shipped document's stagger: true at 7200 s admits
-  # 48 models. 93 needs benchmark.interval >= 15027; stagger: false alone admits
-  # only 91, not 93.
+  # The shipped 2d fleet's 720-record cap and 64 MB cache admit 55 models by history
+  # (121 by budget alone); the reserve prices the measured 71 MiB hot-add adoption
+  # transient. The shipped document's stagger: true at 7200 s admits
+  # 48 models. 56 needs benchmark.interval >= 8400; stagger: false alone admits
+  # only 55, not 56. 57 needs >= 16200 (cap 703); 58 needs >= 259200 (cap 691,
+  # the health-only floor); 59 is impossible at 512 MiB.
   recent_history_memory_budget_mb: 128
   # Minimum data points needed to compute composite scores
   min_data_points_score: 3

@@ -491,11 +491,24 @@ def test_a_repair_keeps_the_status_and_uptime_of_a_newer_write(
         task = db._adoption_repairs.get(KEY)
         assert task is not None
         assert await asyncio.to_thread(started.wait, 5)
-        # Simulate the write path staging a result while the repair reads.
+        # Simulate a committed write that staged while the repair reads: the
+        # cache and the durable sequence must move together, or the repair
+        # correctly reads it as an in-flight write and waits instead of
+        # installing the counters.
         entry["_write_seq"] = 1
         entry["status"] = "error"
         entry["degraded_source"] = "benchmark"
         entry["uptime_pct"] = 42.0
+        db.upsert_model_state(KEY, {
+            "status": "error",
+            "degraded_source": "benchmark",
+            "uptime_pct": 42.0,
+            "first_ts_epoch": entry.get("first_ts_epoch"),
+            "total_tests": entry["total_tests"],
+            "total_success": entry["total_success"],
+            "write_seq": 1,
+        })
+        db.commit()
         release.set()
         await task
 
@@ -625,20 +638,28 @@ def test_a_failed_repair_is_visible_not_an_empty_success(fresh_db, monkeypatch,
     assert "adoption repair for" in caplog.text
 
 
-# ── S1-4: the chart reserve does not price the fold; capacity unchanged ───
+# ── S1-4: the chart reserve does not price the fold ───────────────────────
 
 
 def test_the_chart_reserve_does_not_claim_to_price_the_fold():
-    # The documented 91-model/512 MiB capacity is unchanged: the fold's
-    # measured arena is a separate owner guarded at runtime, not silently
-    # folded into the admission arithmetic (which would move 91 -> 55).
+    # The fold's measured arena is a separate owner guarded at runtime, not
+    # silently folded into the admission arithmetic. The additive adoption
+    # term is a different measured transient and does move the 512 MiB bound
+    # from 91 to 55 models.
     assert config_validation._history_reserved_mib(64) == (
         config_validation._HISTORY_BASELINE_MIB
-        + config_validation._HISTORY_MAX_CHART_MIB + 64)
-    assert config_validation._history_worst_model_limit(720, 64, 512) == 91
+        + config_validation._HISTORY_MAX_CHART_MIB
+        + config_validation._HISTORY_MAX_ADOPT_MIB + 64)
+    assert config_validation._history_worst_model_limit(720, 64, 512) == 55
     assert config_validation._HISTORY_MAX_FOLD_MIB == 71
-    assert (config_validation._HISTORY_MAX_FOLD_MIB
-            not in (config_validation._history_reserved_mib(64),))
+    assert config_validation._HISTORY_MAX_ADOPT_MIB == 71
+    # A second fold term would reserve another 71 MiB; the owner has only the
+    # adoption term, even though both measured transients happen to be 71 MiB.
+    assert (config_validation._history_reserved_mib(64)
+            != config_validation._HISTORY_MAX_FOLD_MIB
+            + config_validation._HISTORY_MAX_ADOPT_MIB
+            + config_validation._HISTORY_BASELINE_MIB
+            + config_validation._HISTORY_MAX_CHART_MIB + 64)
 
 
 def test_the_write_budget_refuses_the_over_budget_chart_text(fresh_db):

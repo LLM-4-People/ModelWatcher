@@ -890,6 +890,25 @@ def _migration_cold_encoding_v2(conn: sqlite3.Connection):
     del conn  # marker only: no schema or row change
 
 
+def _migration_cold_retry_bounds(conn: sqlite3.Connection):
+    """Record retry-attempt extents on chunks and mark legacy bounds incomplete.
+
+    v43 chunk bounds cover final rows (``min_ts``/``max_ts``) and successful
+    rows (``max_success_ts``) only. A failed retry outside its chunk period
+    therefore has no extent, and a geometry-only whole-chunk delete can remove
+    a legal row the retention/archive contract must keep. New chunks record
+    ``min_retry_ts``/``max_retry_ts`` and ``bounds_version = 1``; an existing
+    chunk stays at 0, which the destructive prunes read as "retry extents not
+    recorded" and decode before deleting. A rewrite (retention trim, merge)
+    upgrades it, so the decode cost is paid once per legacy chunk.
+    """
+    _migrate_columns(conn, "cold_chunks", [
+        ("min_retry_ts", "REAL"),
+        ("max_retry_ts", "REAL"),
+        ("bounds_version", "INTEGER NOT NULL DEFAULT 0"),
+    ])
+
+
 _MIGRATIONS: list[tuple[int, str, object]] = [
     (1,  "test_type",                   _migration_test_type),
     (2,  "first_ts_epoch",             _migration_first_ts_epoch),
@@ -937,6 +956,7 @@ _MIGRATIONS: list[tuple[int, str, object]] = [
     (41, "model_info_price_bounds",     _migration_model_info_price_bounds),
     (42, "cold_decode_row_cap",         _migration_cold_decode_row_cap),
     (43, "cold_encoding_v2",            _migration_cold_encoding_v2),
+    (44, "cold_retry_bounds",           _migration_cold_retry_bounds),
 ]
 
 _LATEST_VERSION = _MIGRATIONS[-1][0]

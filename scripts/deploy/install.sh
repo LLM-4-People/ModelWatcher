@@ -21,7 +21,8 @@ say() { printf 'install: %s\n' "$*"; }
 # Every temporary this installer creates is owned by this one cleanup, so a
 # SIGINT/SIGTERM cannot leave a mode-0644 unit file containing the health URL
 # (or the cron staging directory) behind. SIGKILL cannot be trapped; the unit
-# sweep below removes that leftover on the next install or --uninstall.
+# and cron sweeps below remove those leftovers on the next install or
+# --uninstall.
 MW_UNIT_TEMP=""
 MW_UNIT_TEMP_PREFIX=""
 cleanup_install_temps() {
@@ -209,7 +210,7 @@ write_unit_file() {
   # completion runs the trap before the assignment, and the glob still owns
   # the file mktemp just created. The PID keeps a concurrent installer's
   # random suffix out of this cleanup.
-  MW_UNIT_TEMP_PREFIX="$dir/.$(basename "$dest").$$"
+  MW_UNIT_TEMP_PREFIX="$dir/.$(basename "$dest").tmp.$$"
   tmp="$(mktemp "$MW_UNIT_TEMP_PREFIX.XXXXXX")" || {
     MW_UNIT_TEMP_PREFIX=""
     return 1
@@ -229,13 +230,44 @@ write_unit_file() {
 
 # Remove an atomic-write temporary left by an untrappable SIGKILL (a previous
 # installer's own in-memory cleanup cannot run then). Only the exact hidden
-# names this installer creates are considered; the destination is never a
-# candidate, and a symlink is removed as a link, never followed. A directory is
-# not a unit temporary and is refused instead of being recursively deleted.
+# names this installer creates are considered: a new temporary is
+#   .<unit>.(service|timer).tmp.<pid>.<six mktemp chars>
+# and the one-release legacy shape is
+#   .<unit>.(service|timer).<pid>.<six mktemp chars>
+# The destination is never a candidate, and a symlink is removed as a link,
+# never followed. A directory is not a unit temporary and is refused instead
+# of being recursively deleted.
+#
+# The suffix is validated field by field instead of with a broad `.<unit>.*`
+# glob: `.service.bak`, `.service.dpkg-old`, and operator copies are not names
+# this installer ever creates, so they must survive.
+unit_temp_suffix_is_owned() {
+  local suffix=$1 pid rest
+  case "$suffix" in
+    *.*) ;;
+    *) return 1 ;;
+  esac
+  pid=${suffix%%.*}
+  rest=${suffix#*.}
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#rest}" -eq 6 ] || return 1
+  case "$rest" in *[!A-Za-z0-9]*) return 1 ;; esac
+  return 0
+}
+
 remove_stale_unit_temps() {
-  local path
+  local path name suffix
   for path in "$MW_UNIT_DIR/.$MW_UNIT.service".* "$MW_UNIT_DIR/.$MW_UNIT.timer".*; do
     [ -e "$path" ] || [ -L "$path" ] || continue
+    name=${path##*/}
+    suffix=${name#".$MW_UNIT.service."}
+    if [ "$suffix" = "$name" ]; then
+      suffix=${name#".$MW_UNIT.timer."}
+    fi
+    case "$suffix" in
+      tmp.*) suffix=${suffix#tmp.} ;;
+    esac
+    unit_temp_suffix_is_owned "$suffix" || continue
     if [ -d "$path" ] && [ ! -L "$path" ]; then
       die "refusing to remove unexpected directory at a unit temporary path: $path"
     fi
@@ -370,9 +402,45 @@ MW_CRON_END="# <<< modelwatcher-update <<<"
 : "${MW_CRON_PATH:=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 MW_CRON_TMP=""
 
+# Remove a cron staging directory left by an untrappable SIGKILL. The current
+# shape is modelwatcher-install.<pid>.<six mktemp chars>: the recorded PID lets
+# this sweep leave a live concurrent installer's directory alone, and the
+# same-uid/non-symlink checks keep it inside this user's own files. The legacy
+# v1.2.10 shape (no PID) is swept only after a day, when no installer can still
+# be using it.
+remove_stale_cron_temps() {
+  local base=${TMPDIR:-/tmp} path name rest pid suffix now mtime uid
+  uid="$(id -u)"
+  now="$(date +%s)"
+  for path in "$base"/modelwatcher-install.*.*; do
+    [ -d "$path" ] && [ ! -L "$path" ] || continue
+    [ "$(stat -c '%u' "$path" 2>/dev/null || true)" = "$uid" ] || continue
+    name=${path##*/}
+    rest=${name#modelwatcher-install.}
+    pid=${rest%%.*}
+    suffix=${rest#*.}
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    [ "${#suffix}" -eq 6 ] || continue
+    case "$suffix" in *[!A-Za-z0-9]*) continue ;; esac
+    if kill -0 "$pid" 2>/dev/null; then continue; fi
+    rm -rf -- "$path" 2>/dev/null || true
+  done
+  for path in "$base"/modelwatcher-install.*; do
+    name=${path##*/}
+    case "$name" in modelwatcher-install.*.*) continue ;; esac
+    [ -d "$path" ] && [ ! -L "$path" ] || continue
+    [ "$(stat -c '%u' "$path" 2>/dev/null || true)" = "$uid" ] || continue
+    mtime="$(stat -c '%Y' "$path" 2>/dev/null || printf '0')"
+    case "$mtime" in ''|*[!0-9]*) continue ;; esac
+    [ $((now - mtime)) -ge 86400 ] || continue
+    rm -rf -- "$path" 2>/dev/null || true
+  done
+}
+
 cron_tmp_init() {
   [ -n "$MW_CRON_TMP" ] && return 0
-  MW_CRON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/modelwatcher-install.XXXXXX")" \
+  remove_stale_cron_temps
+  MW_CRON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/modelwatcher-install.$$.XXXXXX")" \
     || die "could not create a temporary directory"
 }
 
@@ -440,6 +508,10 @@ validate_cron_block() {
 
 cron_uninstall() {
   local current
+  # Create the staging directory in this shell before read_crontab's command
+  # substitution runs: a directory created inside $(...) is invisible to the
+  # EXIT trap, so every uninstall would leave the user's crontab in TMPDIR.
+  cron_tmp_init
   current="$(read_crontab)"
   validate_cron_block "$current"
   if ! printf '%s\n' "$current" | grep -qxF "$MW_CRON_BEGIN"; then

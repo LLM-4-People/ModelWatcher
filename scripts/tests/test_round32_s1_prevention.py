@@ -139,20 +139,22 @@ def test_the_chart_reserve_is_derived_from_the_gate_constant(monkeypatch):
     assert st.WINDOW_READ_CONCURRENCY == 1
     assert config_validation._history_reserved_mib(64) == (
         config_validation._HISTORY_BASELINE_MIB
-        + config_validation._HISTORY_MAX_CHART_MIB + 64)
+        + config_validation._HISTORY_MAX_CHART_MIB
+        + config_validation._HISTORY_MAX_ADOPT_MIB + 64)
     cap = 720
-    assert config_validation._history_worst_model_limit(cap, 64, 512) == 91
-    assert config_validation._history_worst_model_limit(cap, 64, 1024) == 345
+    assert config_validation._history_worst_model_limit(cap, 64, 512) == 55
+    assert config_validation._history_worst_model_limit(cap, 64, 1024) == 310
 
     # Two admitted charts must lower the same bound; if the term were a copied
     # literal, monkeypatching the gate would not move it.
     monkeypatch.setattr(st, "WINDOW_READ_CONCURRENCY", 2)
-    assert config_validation._history_reserved_mib(64) == 176 + 2 * 89 + 64
-    assert config_validation._history_worst_model_limit(cap, 64, 512) == 46
+    assert config_validation._history_reserved_mib(64) == (
+        176 + 2 * 89 + config_validation._HISTORY_MAX_ADOPT_MIB + 64)
+    assert config_validation._history_worst_model_limit(cap, 64, 512) == 11
 
 
 def test_the_accepted_max_prices_every_admitted_chart():
-    """The shipped 91-model document still fits one chart, not two."""
+    """The shipped 55-model document still fits one chart, not two."""
     cap = 720
     fits = config_validation._history_worst_model_limit(cap, 64, 512)
     reserved = (

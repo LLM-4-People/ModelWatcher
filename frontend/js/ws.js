@@ -7,13 +7,12 @@ import { state, setMetrics, adjustCount, applyConfig, beginConfigRequest, settle
 import { isOK, logError, logInfo, logWarn, logDebug, cap, logTag, stripEphemeral, setWSStatusText } from './utils.js';
 import { STATUS_DOT } from './format.js';
 import { api, fetchProviderMetrics, fetchModelInfoCapabilities, recoverBackend, probeBackend, probeLiveness, trackFail, requestedMetricsScope, setBackendUIHook } from './api.js';
-import { refreshModelList, renderSchedule, buildProviderSections, modelKeys, mergeModelInfo } from './dom.js';
-import { renderHelpLegends } from './help.js';
-import { handleNotification, refreshNotifHistory, syncNotifSettingsUI } from './notifications.js';
+import { refreshModelList, buildProviderSections, modelKeys, mergeModelInfo, beginCapsRefresh } from './dom.js';
+import { handleNotification, refreshNotifHistory } from './notifications.js';
 import { syncWSPrefs } from './prefs.js';
 import { scheduleUI } from './frame.js';
 import { clearModelChartCache, getCardView } from './chart.js';
-import { refreshScoreRanges, invalidateFilterCache } from './filter.js';
+import { invalidateFilterCache } from './filter.js';
 import { cacheSet } from './cache.js';
 
 const _STALE_MS = 5 * 60 * 1000;
@@ -204,6 +203,35 @@ function _wsLogTag(msg) {
   else if (msg.type === "notification" && msg.notification) detail = cap(msg.notification.event_type);
   else if (msg.type === 'server_shutdown') detail = cap(msg.reason);
   return logTag('WS', '←', type, subtype, model, detail);
+}
+
+// The page's config acceptance owner (apply + cache + fleet repaint) lives in
+// app.js. Wiring it in keeps this transport module free of an app.js import
+// cycle while every network trigger — the `config_updated` broadcast and a
+// reconnected socket — still lands in the exact same owner as Phase 2 and the
+// recovery tick. A ws-only harness that never wires a projection still gets
+// the generation-checked state apply.
+let _configAcceptedHook = null;
+export function setConfigAcceptedHook(fn) { _configAcceptedHook = fn; }
+
+function _acceptConfigBody(cfg, gen) {
+  return _configAcceptedHook
+    ? _configAcceptedHook(cfg, { confirmed: true, gen })
+    : applyConfig(cfg, { confirmed: true, gen });
+}
+
+// One config reconciliation owner for the socket triggers. Beginning the
+// request records the generation and arms the recovery gate; the acceptance
+// hook applies, caches and repaints only an accepted body; a 304 re-confirms
+// the body its filed validator describes; a failure leaves the gate armed so
+// the bounded 15 s tick retries.
+function _reconcileConfig() {
+  const cfgGen = beginConfigRequest();
+  return api('/api/config', {
+    accept: cfg => _acceptConfigBody(cfg, cfgGen),
+    onNotModified: () => settleConfigRequest(cfgGen, true),
+  }).catch(e => logError(logTag('API', '←', 'Error', 'Config'), e))
+    .finally(() => settleConfigRequest(cfgGen));
 }
 
 function handleWS(msg) {
@@ -455,9 +483,11 @@ function handleWS(msg) {
       // a models.yaml declaration outranks it and only the server's merged
       // projection knows that. Assigning the raw booleans here flipped a
       // declared-off badge on, so refetch /api/model-info (whose ETag the
-      // probe write invalidates) and apply the effective summary instead.
+      // probe write invalidates) and apply the effective summary instead. The
+      // request sequence keeps this answer from reverting a newer refresh.
+      const capsSeq = beginCapsRefresh();
       fetchModelInfoCapabilities()
-        .then(caps => { if (caps) mergeModelInfo(caps); })
+        .then(caps => { if (caps) mergeModelInfo(caps, { seq: capsSeq }); })
         .catch(e => logError(logTag('API', '\u2190', 'Error', 'ModelInfoCaps'), e));
     } else {
       state.metrics[msg.model].testing_probe = false;
@@ -467,19 +497,12 @@ function handleWS(msg) {
   }
   if (msg.type === 'config_updated') {
     logInfo(logTag('WS', '←', 'Config', 'Updated'));
-    const cfgGen = beginConfigRequest();
-    api('/api/config', {
-      accept: cfg => applyConfig(cfg, { confirmed: true, gen: cfgGen }),
-      onNotModified: () => settleConfigRequest(cfgGen, true),
-    }).then(cfg => {
-      if (!cfg) return;
-      cacheSet('config', cfg, 3600);
-      if (cfg.color_thresholds) { refreshScoreRanges(); renderHelpLegends(); syncNotifSettingsUI(); }
-      renderSchedule();
-    }).catch(e => logError(logTag('API', '←', 'Error', 'Config'), e))
-      .finally(() => settleConfigRequest(cfgGen));
+    _reconcileConfig();
     refreshNotifHistory();
     refreshModelList().then(providers => {
+      // `refreshModelList` returns only an accepted body; a request superseded
+      // by a newer WS/reconnect answer returns null, so this cache write cannot
+      // resurrect the older registry the acceptance gate rejected.
       if (providers) cacheSet('providers_full', providers, 3600);
       _refreshAllMetrics().then(metrics => {
         if (metrics) scheduleUI({ models: Object.keys(metrics), summary: true, providers: true });
@@ -596,8 +619,12 @@ export function connectWS() {
     updateWSStatus('connected'); logInfo(logTag('WS', '\u2190', 'Open')); syncWSPrefs();
     if (_wsFirstOpen) { _wsFirstOpen = false; return; }
     refreshNotifHistory();
-    // A config change applied while the socket was down reaches the client only
-    // through the HTTP registry. Reconcile it before the metrics refresh.
+    // The server does not replay the transient `config_updated` broadcast, so a
+    // cadence/label/threshold edit applied while the socket was down is only
+    // visible over HTTP. Reconcile the config through the same generation-gated
+    // acceptance owner (and let the bounded 15 s tick retry a failure) before
+    // the registry/metrics refresh.
+    _reconcileConfig();
     syncRegistry().catch(e => logError(logTag('API', '\u2190', 'Error', 'RegistrySync'), e));
   };
   ws.onclose = (event) => {

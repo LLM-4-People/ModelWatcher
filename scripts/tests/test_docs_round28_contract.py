@@ -273,13 +273,17 @@ def test_the_tier_minimum_is_the_named_constant_and_the_docs_state_it():
         _validate_config(_two_tier_config(cv.MIN_TIER_COUNT - 1))
 
 
-def _lifespan_task_names() -> set[str]:
-    """The task names the non-disabled `_startup` branch actually starts."""
-    source = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
-    startup = next(
+def _startup_node(source: str) -> ast.AsyncFunctionDef:
+    return next(
         node for node in ast.parse(source).body
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "_startup"
     )
+
+
+def _lifespan_task_names() -> set[str]:
+    """The task names the non-disabled `_startup` branch actually starts."""
+    source = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
+    startup = _startup_node(source)
     branch = next(
         node for node in ast.walk(startup)
         if isinstance(node, ast.If) and "_disable_tests" in ast.unparse(node.test)
@@ -307,8 +311,16 @@ def _normalized_words(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
 
 
+def _missing_task_names(text: str, expected: set[str]) -> list[str]:
+    """Lifespan task names absent from a hand-maintained copy of the set."""
+    words = _normalized_words(text)
+    return sorted(
+        name for name in expected if _normalized_words(name) not in words
+    )
+
+
 def test_the_disabled_test_tables_and_log_name_every_lifespan_task():
-    """Both MW_DISABLE_TESTS rows and the startup log enumerate the same tasks."""
+    """Every MW_DISABLE_TESTS copy enumerates the same lifespan tasks."""
     expected = _lifespan_task_names()
     assert {"scheduler", "BroadcastBatcher", "config_watcher", "favicons",
             "model_info", "cold_fold"} <= expected, expected
@@ -317,12 +329,29 @@ def test_the_disabled_test_tables_and_log_name_every_lifespan_task():
             line for line in path.read_text(encoding="utf-8").splitlines()
             if line.startswith("| `MW_DISABLE_TESTS`")
         )
-        row_words = _normalized_words(row)
-        for name in expected:
-            assert _normalized_words(name) in row_words, (label, name, row)
+        assert not (missing := _missing_task_names(row, expected)), (
+            label, missing, row)
         assert "cold storage does not advance" in row
 
+    env_row = next(
+        line for line in (ROOT / ".env.example").read_text(
+            encoding="utf-8").splitlines()
+        if line.startswith("# MW_DISABLE_TESTS")
+    )
+    assert not (missing := _missing_task_names(env_row, expected)), (
+        "ENV_EXAMPLE", missing, env_row)
+    assert _missing_task_names(
+        env_row.replace("cold_fold", "cold storage"), expected) == ["cold_fold"], (
+        "a row mutation that drops a lifespan task must fail the gate")
+
     source = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
+    start_doc = ast.get_docstring(_startup_node(source), clean=False) or ""
+    assert not (missing := _missing_task_names(start_doc, expected)), (
+        "STARTUP_DOC", missing)
+    assert _missing_task_names(
+        start_doc.replace("cold_fold", "cold storage"), expected) == ["cold_fold"], (
+        "a docstring mutation that drops a lifespan task must fail the gate")
+
     log_line = next(
         ast.literal_eval(node.args[0])
         for node in ast.walk(ast.parse(source))

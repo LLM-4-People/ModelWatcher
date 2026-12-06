@@ -14,6 +14,133 @@ upgrade action required."). Name every new required `config/app.yaml` key and
 every changed admission bound; the contract tests derive the required-key set
 from `backend.config_validation` rather than a hand-maintained list.
 
+## v1.2.11
+
+Round 35 audits v1.2.10 in eight scopes and closes the confirmed findings,
+including the independent rechecks' escalation of the destructive failed-retry
+delete to P1. There are **no new required config keys** and one additive schema
+migration, **v44 (`cold_retry_bounds`)**; the runtime lock is unchanged. This
+section is cumulative for readers upgrading from v1.2.5 or earlier:
+`notifications.push.max_per_source` remains the newest required key, and a
+rollback below v1.2.4 still needs the pre-v43 schema-42 database pair.
+
+### Fixes
+
+- **Retry extents gate every destructive cold delete.** A failed retry outside
+  its chunk's stored period had no metadata bound: `min_ts`/`max_ts` cover
+  final rows and `max_success_ts` covers successful rows. Retention could
+  therefore delete a whole chunk holding a retry newer than its cutoff, and the
+  archive prune could delete one older than the last success, with no raw copy.
+  Schema v44 adds nullable `min_retry_ts`/`max_retry_ts` and
+  `bounds_version INTEGER NOT NULL DEFAULT 0`; the encoder, merge, and trim
+  record the retry extents and advertise version 1. A v43 chunk stays at 0 and
+  is decoded before a geometry-only delete; its first rewrite upgrades it.
+  Retention and the archive prune also select a chunk whose retry extent lies
+  outside its stored period, so the pass that owns that timestamp considers it.
+- **The exact state-less repair owns the first write.** The repair now reads
+  `model_state.write_seq` in the same pinned snapshot as the streamed rollup,
+  and installs only when the cache sequence equals that durable value. A write
+  that staged but has not committed is waited out (200 x 10 ms passes), then
+  the rollup is re-read, so a commit is included and a rollback leaves the
+  exact counters. A genuinely newer committed write keeps its status, outage
+  start, and uptime while the counters stay exact. The write's own settle point
+  (direct success/failure and the batcher commit) re-arms a repair that
+  exhausted the wait; the entry keeps a visible `write in flight` reason. There
+  is no counter `max()` and no provisional delta.
+- **A re-init no longer marks a state-less entry as adopted.** `_write_seq` is
+  installed only when a `model_state` row exists or the replacement is empty,
+  so the first write after a re-entrant init adopts the retained rows and the
+  old start instead of persisting lifetime counters starting at 1.
+- **A no-op straddler pass is not rewritten.** When a retention/archive decode
+  removes no row, the chunk is left in place instead of re-encoded, verified,
+  and replaced; the decode still proves the payload and the decoded cache is
+  not invalidated on every cleanup pass.
+- **Deploy updater.** The updater owns the image refresh: the explicit pull now
+  uses `docker compose pull --policy always`, so a service-level
+  `pull_policy: never`/`build` cannot silently skip an update, and every `up`
+  passes `--pull never` while the one-run preflight/rollback overrides pin
+  `pull_policy: never`. A `pull_policy: always` can no longer re-pull the
+  failed candidate or a local rollback tag during a start, and a rollback now
+  verifies the recreated container's image id before reporting success. A
+  post-pull inspect failure exits 1 (operational failure), not 2. The
+  last-good snapshot writes its identity while staging is still writable,
+  records the intended final directory mode in it, and applies the live mode
+  last; startup recovery adopts a `.tmp` staging directory only when that
+  recorded mode matches, so a read-only live config still captures and a
+  SIGKILL cannot leave a 0700 staging directory adopted over a 0755 live
+  config. `git_logged` reuses one parent-registered stderr temp so a SIGTERM
+  during `git fetch` cannot leave the credential URL in `/tmp`.
+- **Scale generator.** The app template is validated by the deployment
+  preflight's owner before the generator consumes `testing`/`metrics`, so a
+  malformed template is a one-line `parser.error` (exit 2) instead of a
+  traceback; the exact 100-year span bound now prices the emitted timestamp
+  jitter; and an absurd fleet is refused before formatting an integer above
+  Python's digit limit.
+- **Installer.** The stale-unit sweep matches only the installer's atomic-write
+  grammar, so operator `.bak`/`.dpkg-old`/copy files, directories, and
+  symlinks survive; the cron staging directory is PID-scoped, swept when its
+  installer is gone, and removed by the normal `--uninstall` path as well as
+  the signal traps.
+- **Snapshot compatibility.** A stale snapshot is never trusted, and an
+  unbound pre-v1.2.7 snapshot is adopted only when the rollback target loads
+  it. A failed rollback restores the last-good compose tag in image and build
+  mode, so a later manual `up` cannot start the refused candidate.
+
+### Upgrade notes
+
+- **No new required config keys.** The v1.2.6 key set is unchanged
+  (`notifications.push.max_per_source` is still the newest required key).
+- **Schema v44 is additive.** The first v1.2.11 start adds the two nullable
+  retry extents and a `bounds_version` column defaulting to 0, and decodes no
+  payload, so the start is not proportional to the cold store. Existing chunks
+  are decoded only when a destructive decision is about to include them, and a
+  rewrite records the retry extents.
+- **Capacity is re-priced.** The admission owner now reserves the measured
+  71 MiB hot-add adoption transient; the legal cap at 512 MiB with the
+  shipped 720-record window and the contract's 64 MiB decoded cache becomes
+  **55 models** (310 at 1024 MiB), down from 91. A configuration with 56-91
+  models is refused at 512 MiB; reduce the model count or raise the memory
+  limit (lowering `cold_cache_mb` also lowers the reserve). This is a
+  deliberate correctness fix: the old cap measured 569.8 MiB at the legal
+  fold + 250k chart + 20k hot-add worst case, so it could OOM-kill the
+  container. This **supersedes the v1.2.10/round-34 statement that the
+  91-model / 512 MiB capacity was unchanged**: that conclusion priced the
+  fold+chart guard but not the legal 20,000-row hot-add. With stagger enabled,
+  56 models need `benchmark.interval >= 8,400` (cap 715, the stagger floor),
+  57 need `>= 16,200` (cap 703), and 58 need `>= 259,200` (cap 691, the
+  health-only floor); 59 is impossible at 512 MiB.
+- **Rollback.** v1.2.11 -> v1.2.10 is a **database-pair rollback, not an
+  image-only swap**: v1.2.10 supports schema 43 and refuses the v44 ledger at
+  boot (`database schema v44 is newer than this build supports (v43)`). Restore
+  the pre-upgrade database pair together with the v1.2.10 image. The last-good
+  config snapshot binding is unchanged: a stale snapshot is never trusted, and
+  an unbound pre-v1.2.7 snapshot is adopted only when the rollback target loads
+  it. A trappable signal after a pull or build restores the captured compose
+  reference, and a failed post-pull inspect restores the previous image
+  instead of leaving the pulled candidate. Rolling back below v1.2.4 still
+  needs the pre-v43 schema-42 pair and the matching config.
+- **No manual action required for the image swap itself.** A v1.2.10 ->
+  v1.2.11 image swap needs no new key; take the pre-upgrade database pair
+  before the first v1.2.11 start if a rollback to v1.2.10 may be needed, and
+  apply the capacity change above.
+
+### Residual
+
+The failed-retry reader omission remains for the accepted out-of-period merge
+shape: a windowed history query whose window excludes the stored period, or the
+any-slot scan, can still omit that retry row (all-time history serves it). The
+destructive retention/archive consequence is closed. A legacy `bounds_version
+0` chunk with an out-of-period retry is decoded before it can be deleted, which
+is the one-time cost of not backfilling every chunk at boot; a legacy chunk
+whose stored period never makes it a retention/archive candidate can still keep
+such a retry past its nominal cutoff because its NULL retry extents are "not
+recorded", not proof (retained data, not loss, and closing that needs a boot
+decode of every legacy chunk). A retry row with a NULL or unusable `ts_epoch`
+is outside every bound and any rewrite drops it, the pre-existing payload-trust
+boundary. The exact repair is still live-entry state until the next result
+write persists it, unchanged from v1.2.10. There is no new required config key
+and the runtime lock is unchanged.
+
 ## v1.2.10
 
 Round 34 audits v1.2.9 in eight scopes and closes **55 findings: 1 P1, 6 P2,
@@ -54,6 +181,9 @@ rollback below v1.2.4 still needs the pre-v43 schema-42 database pair.
   coalesced exact streaming repair. The cold fold's measured VmHWM transient
   now has its own `_HISTORY_MAX_FOLD_MIB` term; the documented 91-model/512 MiB
   capacity is unchanged and is held by the same-database runtime guard.
+  **Superseded in v1.2.11:** the legal 20k hot-add transient was not priced;
+  the 512 MiB capacity is 55 models (310 at 1024 MiB). See the v1.2.11
+  upgrade notes.
 - **HTTP and WebSocket.** An empty or whitespace-only `HOST` resolves to the
   loopback default, while explicit `0.0.0.0`/`::` and the container's
   `${HOST:-0.0.0.0}` entrypoint stay valid. `PORT` is either absent (8080) or
@@ -157,10 +287,14 @@ rollback below v1.2.4 still needs the pre-v43 schema-42 database pair.
 A failed retry whose timestamp lies outside its chunk's stored period has no
 metadata bound: `max_ts` covers final rows and `max_success_ts` covers
 successful retries, so retry-inclusive history and the any-slot can omit that
-row. It is a pre-existing limitation, not introduced by v1.2.10; the
-successful-retry and final-row shapes are fixed, and a `max_retry_ts`-style
-metadata owner is deferred to round 35. The residual adds no new required key
-and no migration in v1.2.10; schema 43 and the runtime lock are unchanged.
+row. It is a pre-existing limitation, not introduced by v1.2.10. The round-35
+recheck proved that it was also **destructive** in v1.2.10, not only a reader
+omission: retention could delete the whole chunk while it held a failed retry
+newer than the cutoff, and the archive prune could delete one older than the
+last success, with no raw copy. v1.2.11 closes that consequence with the schema
+v44 retry extents and decodes a v43 chunk before a geometry-only delete. v1.2.10
+itself added no required key and no migration; schema 43 and the runtime lock
+were unchanged.
 
 ## v1.2.9
 
@@ -415,7 +549,11 @@ schema-42 database pair.
   container-derived bound. A 100-model registry is still refused. A
   `stagger: true` fleet of 93 needs a longer benchmark interval (15,027 s at the
   shipped 300 s health interval, where the cap falls to 704); 94 needs
-  30,495 s (cap 697).
+  30,495 s (cap 697). **Superseded in v1.2.11:** the admission owner now prices
+  the legal 71 MiB hot-add adoption transient, so the 512 MiB bound is 55
+  models (310 at 1024 MiB) and the stagger mapping is 56/57/58 at
+  8,400/16,200/259,200 s; a 56-91-model v1.2.10 configuration is refused at
+  512 MiB and must reduce the model count or raise the memory limit.
 - **Deploy and rollback safety.** The updater saves the last-good mounted config
   after a successful deploy and binds that snapshot to the local image id that
   was running. A snapshot is used for an automatic rollback only when it belongs

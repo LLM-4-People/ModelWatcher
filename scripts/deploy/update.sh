@@ -130,19 +130,62 @@ restore_snapshot_aside() {
   return 0
 }
 
+# The permission bits of a live path with setuid/setgid/sticky dropped. Every
+# snapshot mode is derived from its source through this one owner, so a copy is
+# never more restrictive than the live mount the container already reads (which
+# would make a rollback unreadable to its uid) and never broader than what the
+# operator granted the source.
+path_mode() {
+  local value=$1
+  value="$(stat -c '%a' "$1" 2>/dev/null)" || return 1
+  case "$value" in
+    ''|*[!0-7]*) return 1 ;;
+  esac
+  printf '%04o' $((0$value & 0777))
+}
+
+# One reader for the `key=value` identity record. Prints the first value for
+# `key`, or nothing when the file is absent, a symlink, or the field is missing;
+# a caller treats an empty result as "not recorded". The startup recovery and
+# `snapshot_identity` share this parser so the completion rule can never drift
+# between the reader that adopts a staging directory and the reader that binds a
+# rollback target.
+snapshot_identity_field() {
+  local file=$1 wanted=$2 line key value
+  if [ ! -f "$file" ] || [ -L "$file" ]; then
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    key=${line%%=*}
+    value=${line#*=}
+    if [ "$key" = "$wanted" ]; then
+      printf '%s' "$value"
+      return 0
+    fi
+  done < "$file"
+  return 0
+}
+
 # A candidate the startup recovery may adopt or must remove: a real directory
 # (never a symlink) with both documents. A `.tmp.*` staging directory is
-# adoptable only when its identity file was also written, because the capture
-# writes that file after the documents and before the rename: a tmp without it
-# was interrupted mid-copy and is incomplete, never last-good. A `.old.*`
-# directory is a completed snapshot and predates the identity requirement.
+# adoptable only when its identity is present and its recorded `dir_mode` equals
+# the directory's actual mode. The capture writes the identity while staging is
+# still 0700 (it must be writable even when the live config is 0555) and applies
+# the live mode last, so a mismatching dir_mode means it was interrupted before
+# the final chmod and is incomplete, never last-good. A pre-v1.2.11 staging
+# identity has no dir_mode and is rejected for the same reason: a `.tmp` was
+# never a completed snapshot. A `.old.*` directory is a completed snapshot and
+# predates the identity requirement, so it stays adoptable without one.
 snapshot_recovery_candidate() {
-  local candidate=$1 require_identity=$2
+  local candidate=$1 require_identity=$2 identity dir_mode
   [ -d "$candidate" ] && [ ! -L "$candidate" ] || return 1
   [ -f "$candidate/app.yaml" ] && [ -f "$candidate/models.yaml" ] || return 1
-  if [ "$require_identity" = "1" ] \
-      && [ ! -f "$candidate/$MW_CONFIG_SNAPSHOT_IDENTITY" ]; then
-    return 1
+  if [ "$require_identity" = "1" ]; then
+    identity="$candidate/$MW_CONFIG_SNAPSHOT_IDENTITY"
+    [ -f "$identity" ] && [ ! -L "$identity" ] || return 1
+    dir_mode="$(snapshot_identity_field "$identity" dir_mode)"
+    [ -n "$dir_mode" ] || return 1
+    [ "$dir_mode" = "$(path_mode "$candidate")" ] || return 1
   fi
   return 0
 }
@@ -153,8 +196,9 @@ snapshot_recovery_candidate() {
 # restored. `capture_config_snapshot` and `invalidate_config_snapshot` create
 # `.tmp.*` staging directories; a SIGKILL there leaves the same documents a
 # `.old.*` window does, so both names are scanned. Validation is directory, not
-# symlink, with both documents (and, for a staging directory, its identity), so
-# a stray, partial, or attacker-planted link is never installed as last-good.
+# symlink, with both documents and, for a staging directory, its identity and a
+# matching recorded dir_mode, so a stray, partial, or attacker-planted link is
+# never installed as last-good.
 #
 # Defined before the mode branches: the SIGKILL recovery must run before either
 # mode's "already deployed" fast path, including the build-mode marker exit,
@@ -354,9 +398,11 @@ MW_COMPOSE_FILE="$(readlink -f "$MW_COMPOSE_FILE")"
 # preflights and recreates from this snapshot, never from the operator's live
 # document (which may already contain the new release's required keys).
 : "${MW_CONFIG_SNAPSHOT_DIR:=${MW_STATE_FILE}.config}"
-# The identity filename inside a snapshot. Defined before the startup
-# recovery call (which validates a staging directory's identity) so the
-# recovery never reads an unset variable.
+# The identity filename inside a snapshot. It is the completion record: it
+# records the bound image id and the snapshot directory's intended final mode
+# (`dir_mode`), so startup recovery can reject a `.tmp.*` interrupted before the
+# final chmod. Defined before the startup recovery call (which validates a
+# staging directory's identity) so the recovery never reads an unset variable.
 MW_CONFIG_SNAPSHOT_IDENTITY=identity
 # The failed-target record is the durable "attempted and failed" state the
 # success-only marker cannot express. It is derived from the marker path so the
@@ -449,6 +495,27 @@ run() {
   fi
 }
 
+# The one owner for an updater-controlled `up` against the image this tick
+# already pulled or built. A service-level `pull_policy` is operator-owned and
+# may be `always`; the explicit pull/build above is authoritative, so pass
+# `--pull never` or Compose would refresh the service tag during the start
+# (possibly starting the failed candidate) or fail to pull a local-only
+# rollback tag. Compose v2.24+, the documented minimum, supports this flag on
+# `up`; the preflight `run` gets the same policy from its one-run override's
+# `pull_policy: never` because `run --pull` arrived only in a later release.
+compose_up() {
+  local override=""
+  if [ "${1:-}" = "--override" ]; then
+    override=${2:?compose_up --override requires a path}
+    shift 2
+  fi
+  if [ -n "$override" ]; then
+    run "${compose[@]}" -f "$override" up -d --no-deps --pull never "$@"
+  else
+    run "${compose[@]}" up -d --no-deps --pull never "$@"
+  fi
+}
+
 # The one "is the service up" predicate for the equal-identity fast path and the
 # failed-target gate. `compose ps -q` lists running containers only, which is
 # exactly the question: a stopped or removed container must take the deploy path
@@ -478,6 +545,17 @@ if [ "$MW_MODE" = "image" ]; then image_mode=1; fi
 recover_config_snapshot_aside
 
 if [ "$image_mode" = "0" ]; then
+  # The one git stderr temp for this tick. It is created in the parent shell,
+  # after the repository is the working directory, so it is in the temp
+  # registry even when git_logged runs inside a command substitution; a
+  # per-call mktemp there is invisible to the EXIT trap. url_scrub.sh keeps its
+  # own per-call fallback for callers that do not define this (the mirror sync
+  # script).
+  MW_GIT_ERR_FILE="$(mktemp "${TMPDIR:-/tmp}/modelwatcher-git.XXXXXX")" || {
+    log "ERROR: cannot create a temporary file for git output" >&2
+    exit 1
+  }
+  register_temp_file "$MW_GIT_ERR_FILE"
   old_rev="$(git_logged rev-parse HEAD)" || die "cannot resolve HEAD in $MW_REPO"
   if [ "$MW_BRANCH" != "-" ]; then
     if ! run git_logged fetch --quiet --prune origin "$MW_BRANCH"; then
@@ -660,18 +738,16 @@ canonical_image_id() {
   esac
 }
 
-# The permission bits of a live path with setuid/setgid/sticky dropped. Every
-# snapshot mode is derived from its source through this one owner, so a copy is
-# never more restrictive than the live mount the container already reads (which
-# would make a rollback unreadable to its uid) and never broader than what the
-# operator granted the source.
-path_mode() {
-  local value=$1
-  value="$(stat -c '%a' "$1" 2>/dev/null)" || return 1
-  case "$value" in
-    ''|*[!0-7]*) return 1 ;;
-  esac
-  printf '%04o' $((0$value & 0777))
+# The running container's local image id, or empty when the service has no
+# container. This is the same `.Image` source the rollback capture uses, so a
+# post-rollback guard can prove the recreate actually started the captured
+# image instead of trusting the `up` exit status alone.
+running_service_image_id() {
+  local container_id raw_image_id
+  container_id="$("${compose[@]}" ps -q "$MW_SERVICE" 2>/dev/null | head -n1 || true)"
+  [ -n "$container_id" ] || return 0
+  raw_image_id="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || true)"
+  canonical_image_id "$raw_image_id"
 }
 
 snapshot_documents_present() {
@@ -683,20 +759,8 @@ snapshot_documents_present() {
 # The image id the snapshot was captured for, or empty for an unbound snapshot
 # written by a pre-identity updater (or for a missing/unreadable identity file).
 snapshot_identity() {
-  local file line key value
-  file="$MW_CONFIG_SNAPSHOT_DIR/$MW_CONFIG_SNAPSHOT_IDENTITY"
-  if [ ! -f "$file" ] || [ -L "$file" ]; then
-    return 0
-  fi
-  while IFS= read -r line || [ -n "$line" ]; do
-    key=${line%%=*}
-    value=${line#*=}
-    if [ "$key" = "image_id" ]; then
-      printf '%s' "$value"
-      return 0
-    fi
-  done < "$file"
-  return 0
+  snapshot_identity_field \
+    "$MW_CONFIG_SNAPSHOT_DIR/$MW_CONFIG_SNAPSHOT_IDENTITY" image_id
 }
 
 # The one predicate every rollback consumer uses: this snapshot is usable for
@@ -809,13 +873,16 @@ yaml_squote() {
 
 # A one-run compose override that pins the service image and, when
 # ``snapshot`` is non-empty, mounts that snapshot read-only and selects its
-# documents with the loader's absolute overrides. The same writer is used by
-# build-mode rollback, image-mode rollback, and the config preflight, so the
-# recreated container and its check always read the same document.
+# documents with the loader's absolute overrides. It also pins
+# `pull_policy: never`: the explicit pull/build established the image, and a
+# service-level `pull_policy: always` must not re-pull a local rollback tag or a
+# bare previous image id. The same writer is used by build-mode rollback,
+# image-mode rollback, and the config preflight, so the recreated container and
+# its check always read the same document and the same image policy.
 write_service_override() {
   local path=$1 image=$2 snapshot=$3
   {
-    printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$image"
+    printf 'services:\n  %s:\n    image: %s\n    pull_policy: never\n' "$MW_SERVICE" "$image"
     if [ -n "$snapshot" ]; then
       printf '    environment:\n'
       printf '      MW_APP_YAML: %s\n' "$(yaml_squote "$MW_SNAPSHOT_MOUNT/app.yaml")"
@@ -931,9 +998,20 @@ capture_config_snapshot() {
       return 1
     }
   fi
+  # The identity is the completion record the startup recovery trusts, and it
+  # records the directory's intended final mode. Write it while staging is still
+  # owner-writable: a read-only live config (for example 0555) cannot receive a
+  # new file after the final chmod. Recovery adopts a `.tmp.*` only when the
+  # recorded dir_mode equals the directory's actual mode, so a SIGKILL before
+  # the final chmod leaves a mismatching identity that is discarded, never
+  # adopted over the live config.
+  mode="$(path_mode "$source")" || {
+    log "ERROR: cannot read the mode of the live config directory $source" >&2
+    return 1
+  }
   if ! {
-    printf 'image_id=%s\ndeployed=%s\ncaptured_at=%s\n' \
-      "$image_id" "${identity:-unknown}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    printf 'image_id=%s\ndeployed=%s\ncaptured_at=%s\ndir_mode=%s\n' \
+      "$image_id" "${identity:-unknown}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" \
       >"$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY" \
       && chmod 0600 "$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY"
   }; then
@@ -949,14 +1027,11 @@ capture_config_snapshot() {
       return 1
     }
   fi
-  # Preserve the live directory's mode (special bits dropped) after the complete
-  # snapshot, including the identity, is staged. A 0755 live config produces a
-  # 0755 snapshot that the fixed uid 1000 container can traverse; a 0700 live
-  # config stays private. Staging stays 0700 until this last step.
-  mode="$(path_mode "$source")" || {
-    log "ERROR: cannot read the mode of the live config directory $source" >&2
-    return 1
-  }
+  # Final mode last: nothing is created or modified inside the directory after
+  # this chmod. The identity already records exactly this mode, so a kill here
+  # or later leaves an adoptable `.tmp`; a kill before it leaves a mismatch that
+  # recovery discards. A 0755 live config produces a 0755 snapshot that the
+  # fixed uid 1000 container can traverse; a 0700 live config stays private.
   chmod "$mode" "$tmp" || {
     log "ERROR: cannot preserve the mode of $source on the config snapshot" >&2
     return 1
@@ -986,7 +1061,7 @@ invalidate_config_snapshot() {
   if tmp="$(mktemp -d "${MW_CONFIG_SNAPSHOT_DIR}.tmp.XXXXXX")"; then
     register_temp_file "$tmp"
     if {
-      printf 'image_id=%s\nunavailable=the mounted config documents could not be captured\n' \
+      printf 'image_id=%s\nunavailable=the mounted config documents could not be captured\ndir_mode=0700\n' \
         "${image_id:-unavailable}" \
         >"$tmp/$MW_CONFIG_SNAPSHOT_IDENTITY" \
         && chmod 0700 "$tmp" \
@@ -1034,6 +1109,7 @@ restore_last_good_reference() {
 
 _rollback() {
   local override="" restored=0 snapshot_id canonical_snapshot_id canonical_rollback_id services
+  local actual_id expected_id
   if [ "$have_rollback" != "1" ]; then
     log "no rollback image available; leaving the current container as-is" >&2
     return 1
@@ -1083,8 +1159,19 @@ _rollback() {
   if ! run docker tag "$rollback_tag" "$image_name"; then
     log "WARNING: could not retag $image_name for a manual rollback; the override still pins $rollback_tag" >&2
   fi
-  if run "${compose[@]}" -f "$override" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
+  if compose_up --override "$override" --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
     restored=1
+  fi
+  if [ "$restored" = "1" ]; then
+    expected_id="$(canonical_image_id "$rollback_image_id")"
+    actual_id="$(running_service_image_id)"
+    if [ -n "$actual_id" ] && [ "$actual_id" != "$expected_id" ]; then
+      log "ERROR: rollback started the wrong image for $MW_SERVICE: expected ${expected_id:-$rollback_image_id}, found $actual_id; reporting the rollback as failed" >&2
+      return 1
+    fi
+    if [ -z "$actual_id" ]; then
+      log "WARNING: could not read the recreated $MW_SERVICE container's image id; the rollback is not identity-verified" >&2
+    fi
   fi
   if [ "$restored" != "1" ]; then
     log "ERROR: rollback also failed" >&2
@@ -1117,7 +1204,7 @@ stop_and_start() {
     log "WARNING: stop failed; continuing to start (a missing container is harmless)" >&2
   fi
   log "starting $MW_SERVICE"
-  run "${compose[@]}" up -d --no-deps --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"
+  compose_up --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"
 }
 
 check_health() {
@@ -1169,7 +1256,12 @@ config_preflight() {
       return 1
     }
     register_temp_file "$override"
-    if ! printf 'services:\n  %s:\n    image: %s\n' "$MW_SERVICE" "$image" >"$override"; then
+    # The explicit pull/build is authoritative. `up` gets `--pull never`; the
+    # preflight uses the compose-file field because Compose v2.24 (the
+    # documented minimum) has no `run --pull` flag. Either form overrides a
+    # service-level `pull_policy: always`, so the check cannot re-pull a bare
+    # previous image id or a local-only tag.
+    if ! printf 'services:\n  %s:\n    image: %s\n    pull_policy: never\n' "$MW_SERVICE" "$image" >"$override"; then
       log "ERROR: cannot write the config preflight compose override" >&2
       return 1
     fi
@@ -1410,6 +1502,7 @@ write_rollback_record() {
 
 restore_image_rollback() {
   local rollback_tag override="" restored=0 digest_reference=0
+  local actual_id expected_id
   if [ -z "$rollback_image_id" ]; then
     log "no previous running image for $MW_SERVICE; cannot restore it" >&2
     return 1
@@ -1461,7 +1554,7 @@ restore_image_rollback() {
     else
       log "restoring previous image $rollback_image_id as $rollback_tag (revision ${rollback_revision:-unknown}; the compose reference is digest-pinned)" >&2
     fi
-    if run "${compose[@]}" -f "$override" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
+    if compose_up --override "$override" --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
       restored=1
     fi
   else
@@ -1470,8 +1563,20 @@ restore_image_rollback() {
       return 1
     fi
     log "restoring previous image $rollback_image_id as $pull_name (revision ${rollback_revision:-unknown})" >&2
-    if run "${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
+    if compose_up --force-recreate --wait --wait-timeout "$MW_WAIT_TIMEOUT" "$MW_SERVICE"; then
       restored=1
+    fi
+  fi
+  if [ "$restored" = "1" ]; then
+    expected_id="$(canonical_image_id "$rollback_image_id")"
+    actual_id="$(running_service_image_id)"
+    if [ -n "$actual_id" ] && [ "$actual_id" != "$expected_id" ]; then
+      log "ERROR: the restored $MW_SERVICE container is not running the captured rollback image $rollback_image_id (found $actual_id); reporting the rollback as failed" >&2
+      restore_compose_tag "after the rollback image mismatch" || true
+      return 1
+    fi
+    if [ -z "$actual_id" ]; then
+      log "WARNING: could not read the restored $MW_SERVICE container's image id; the rollback recreate is not identity-verified" >&2
     fi
   fi
   if [ "$restored" != "1" ]; then
@@ -1700,7 +1805,7 @@ if [ "$image_mode" = "1" ]; then
   capture_image_rollback
   log "pulling $MW_SERVICE ($pull_name)"
   if [ "$MW_DRY_RUN" = "1" ]; then
-    run "${compose[@]}" pull "$MW_SERVICE"
+    run "${compose[@]}" pull --policy always "$MW_SERVICE"
     identity="$pull_name"
   else
     # From the moment the pull client starts, it can move the service tag. Set
@@ -1708,7 +1813,7 @@ if [ "$image_mode" = "1" ]; then
     # while the client is finishing still has to restore the previous
     # reference, and the command's success cannot be observed in that window.
     compose_tag_moved=1
-    if ! pull_output="$("${compose[@]}" pull "$MW_SERVICE" 2>&1)"; then
+    if ! pull_output="$("${compose[@]}" pull --policy always "$MW_SERVICE" 2>&1)"; then
       compose_tag_moved=0
       printf '%s\n' "$pull_output" >&2
       log "ERROR: pull failed; $MW_SERVICE keeps running the previous image" >&2
@@ -1719,8 +1824,11 @@ if [ "$image_mode" = "1" ]; then
     if [ -n "$skipped" ]; then
       # A skipped pull did not move the tag, so the guard is cleared before the
       # refusal; only a successful pull reaches the paths below with it set.
+      # `--policy always` overrides a service-level `pull_policy: never`/`build`
+      # (N1), so this now means the service genuinely has no registry image
+      # (a build-only service), not that the operator's policy skipped it.
       compose_tag_moved=0
-      die "image mode needs a registry-backed image for service '$MW_SERVICE' in $MW_COMPOSE_FILE: docker compose pull reported '$skipped'. Use an 'image: registry/repo:tag' reference (no build:), or --mode build for a local build."
+      die "image mode needs a registry-backed image for service '$MW_SERVICE' in $MW_COMPOSE_FILE: docker compose pull --policy always reported '$skipped'. Use an 'image: registry/repo:tag' reference (no build:), or --mode build for a local build."
     fi
     # The deployed identity is the registry digest, never a local image id. A
     # build-only service has no RepoDigests and must not be restarted as if a
@@ -1733,7 +1841,11 @@ if [ "$image_mode" = "1" ]; then
       # Restore like every other post-pull refusal instead of clearing the
       # guard and calling the unreadable image "local-only".
       restore_compose_tag "after the unreadable image identity" || true
-      die "image mode could not read the image identity for service '$MW_SERVICE' in $MW_COMPOSE_FILE: docker image inspect '$pull_name' exited $image_inspect_rc. The pull may already have moved the compose reference; check the daemon and retry."
+      # A daemon/inspect failure is an operational failure, not a usage or
+      # configuration error: the header reserves 2 for usage/config and 1 for
+      # refused/failed.
+      log "ERROR: image mode could not read the image identity for service '$MW_SERVICE' in $MW_COMPOSE_FILE: docker image inspect '$pull_name' exited $image_inspect_rc. The pull may already have moved the compose reference; check the daemon and retry." >&2
+      exit 1
     fi
     identity="${image_info%%|*}"
     image_revision="${image_info#*|}"

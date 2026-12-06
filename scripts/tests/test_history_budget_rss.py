@@ -10,7 +10,7 @@ mix (115k records), rounded up to 1,536 B.
 Round 30 adds the byte contract. The stored ``error``/``request_id`` budgets
 are UTF-8 **bytes** (512/256), not characters: a 512-character budget stored
 2,048 bytes of four-byte text, which the container bound had priced at 512 B
-and which reached 544.7 MiB at the accepted 93 x 720 shape. The worst legal
+and which reached 544.7 MiB at the then-accepted 93 x 720 shape. The worst legal
 shape is now measured at 2,922.6 B/record (93 models x 720 rows, 66,867
 records) and the owner rounds it to 2,928.
 
@@ -21,19 +21,25 @@ The cases below lock:
   container MiB injected so the host cgroup cannot decide the result; every
   case builds a *loadable* document (stagger disabled and the record ceiling
   raised to the computed cap) and runs the full ``validate_documents`` sequence;
-* the container bound follows the real cgroup limit (512 MiB admits 91 and
-  rejects 92; at 1024 MiB the container bound is 345, where the shipped 128 MB
+* the container bound follows the real cgroup limit (512 MiB admits 55 and
+  rejects 56; at 1024 MiB the container bound is 310, where the shipped 128 MB
   budget binds at 121) and the 512 MiB compose default is only the fallback
   when no finite limit is visible;
 * the shipped document's stagger owner admits 48 models at the 7200 s interval,
-  `stagger: false` makes the 91/92 history boundary effective, and 93 needs
-  15,027 s (cap 704); 94 needs 30,495 s (cap 697);
+  `stagger: false` makes the 55/56 history boundary effective, and the
+  stagger-enabled intervals recover at most three models: 56 at 8,400 s
+  (cap 715, the stagger floor), 57 at 16,200 s (cap 703), and 58 at the 691
+  health-only floor; 59 is impossible at 512 MiB;
 * the 486-model / 291k-record shape the old constant admitted is rejected;
 * the worst legal retained text shape is byte-bounded end to end, its measured
   per-record cost is <= the owner, and the 93 x 720 load stays under the
   container in a fresh child;
 * one 250,000-row chart's measured VmHWM delta is <= the chart owner, and the
-  accepted maximum plus the measured terms fits the 512 MiB container.
+  accepted maximum plus the measured terms fits the 512 MiB container;
+* the legal hot-add adoption transient is priced by the admission owner and
+  measured: fold + chart + one 20,000-row state-less adoption with the
+  contract's primed 64 MiB cache stays under 512 MiB for the admitted count,
+  with state-present and fold+chart controls.
 
 Measured values are fresh-child probes: separate seed and load children, the
 production ``db._normalized_record`` write path, and ``/proc/self/status``
@@ -71,9 +77,11 @@ MEMORY_ROWS = 600
 # ~1.4x for interpreter/allocator variation while still failing a 1.65x-class
 # loader regression.
 MEMORY_CEILING_MIB = 48
-# S8-1 worst-shape fixture: the accepted 93 x 720 registry carrying the exact
+# S8-1 worst-shape measurement fixture: the 93 x 720 shape carrying the exact
 # bounded text (512-byte error, 256-byte request_id) through the production
-# writer, loaded in a fresh child.
+# writer, loaded in a fresh child. The count is the round-30 calibration shape,
+# not the current admission bound (55 models); the per-record owner is what
+# this fixture calibrates.
 WORST_MODELS = 93
 WORST_ROWS = 720
 # S8-2 chart fixture: the live fold shape - 250,000 health rows at the shipped
@@ -183,6 +191,7 @@ _ADMISSION_CASES = [
     ("2d", 60, 60, False, 128, CONTAINER_MIB),     # all-benchmark, fastest interval
     ("1h", 300, 7200, True, 16, CONTAINER_MIB),    # short window
     ("7d", 14400, 7200, True, 128, CONTAINER_MIB), # long window, slow health
+    ("2d", 300, 7200, True, 128, 720),             # mid-size container
     ("2d", 300, 7200, True, 128, 1024),            # roomier container
 ]
 
@@ -321,10 +330,10 @@ def test_the_cgroup_probe_is_the_history_bound_on_this_host(monkeypatch):
 
 
 def test_the_container_bound_is_the_real_cgroup_limit():
-    """512 MiB admits 91/rejects 92; at 1024 MiB the container bound is 345.
+    """512 MiB admits 55/rejects 56; at 1024 MiB the container bound is 310.
 
     The container owner and the operator budget are separate: at 1024 MiB the
-    container would admit 345 models, but the shipped 128 MB budget rejects 122
+    container would admit 310 models, but the shipped 128 MB budget rejects 122
     first. The test pins both facts so neither bound is mistaken for the other.
     """
     doc = _app_doc()
@@ -333,20 +342,22 @@ def test_the_container_bound_is_the_real_cgroup_limit():
     cap = _cap(metrics, testing)
     cache_mb = metrics["cold_cache_mb"]
     assert cap == 720
+    assert config_validation._HISTORY_MAX_ADOPT_MIB == 71
+    assert config_validation._history_reserved_mib(cache_mb) == 400
 
-    assert config_validation._history_worst_model_limit(cap, cache_mb, 512) == 91
+    assert config_validation._history_worst_model_limit(cap, cache_mb, 512) == 55
     config_validation.validate_history_budget(
-        doc, _models_doc(91), container_mib=512)
+        doc, _models_doc(55), container_mib=512)
     with pytest.raises(ValueError, match=r"512 MB container") as excinfo:
         config_validation.validate_history_budget(
-            doc, _models_doc(92), container_mib=512)
+            doc, _models_doc(56), container_mib=512)
     message = str(excinfo.value)
-    assert "container-derived limit is 91 models" in message
+    assert "container-derived limit is 55 models" in message
     assert f"{config_validation._HISTORY_WORST_RECORD_BYTES} B/record" in message
 
-    assert config_validation._history_worst_model_limit(cap, cache_mb, 1024) == 345
+    assert config_validation._history_worst_model_limit(cap, cache_mb, 1024) == 310
     # The budget binds first at 1024 MiB: 121 is the budget limit and 122 is
-    # its refusal, even though the container alone would hold 345.
+    # its refusal, even though the container alone would hold 310.
     config_validation.validate_history_budget(
         doc, _models_doc(121), container_mib=1024)
     with pytest.raises(ValueError, match=r"recent_history_memory_budget_mb"):
@@ -356,13 +367,56 @@ def test_the_container_bound_is_the_real_cgroup_limit():
     roomy = copy.deepcopy(doc)
     roomy["metrics"]["recent_history_memory_budget_mb"] = 400
     config_validation.validate_history_budget(
-        roomy, _models_doc(345), container_mib=1024)
+        roomy, _models_doc(310), container_mib=1024)
     with pytest.raises(ValueError, match=r"1024 MB container"):
         config_validation.validate_history_budget(
-            roomy, _models_doc(346), container_mib=1024)
+            roomy, _models_doc(311), container_mib=1024)
 
 
-def test_the_shipped_document_admits_48_and_stagger_off_reaches_91():
+def test_the_admission_matrix_pins_the_documented_capacity():
+    """The shipped 512/720/64 mapping is 55; 720 MiB is 159, 1024 MiB is 310.
+
+    Every number is the admission owner's product at the same 720-record cap
+    and 64 MiB cache; the full loader proves the effective boundary. The
+    per-container mapping is the documented operator table, not a second
+    formula: a changed reserve or record constant fails the pinned values.
+    """
+    doc = _app_doc()
+    doc["testing"]["benchmark"]["stagger"] = False
+    metrics, testing = doc["metrics"], doc["testing"]
+    cap = _cap(metrics, testing)
+    cache_mb = metrics["cold_cache_mb"]
+    assert (cap, cache_mb) == (720, 64)
+    assert config_validation.history_model_limit(
+        doc, container_mib=512) == 55
+    assert config_validation.history_model_limit(
+        doc, container_mib=720) == 159
+    assert config_validation.history_model_limit(
+        doc, container_mib=1024) == 310
+
+    # 512 MiB / 720-record cap / 64 MiB cache: 55 admitted, 56 refused.
+    config_validation.validate_documents(
+        doc, _models_doc(55), {}, container_mib=512)
+    with pytest.raises(ValueError, match=r"512 MB container"):
+        config_validation.validate_documents(
+            doc, _models_doc(56), {}, container_mib=512)
+
+    # Raise the operator budget so the container owner binds at 720/1024 MiB.
+    roomy = copy.deepcopy(doc)
+    roomy["metrics"]["recent_history_memory_budget_mb"] = 400
+    for container_mib, admitted in ((720, 159), (1024, 310)):
+        config_validation.validate_documents(
+            roomy, _models_doc(admitted), {}, container_mib=container_mib)
+        with pytest.raises(
+                ValueError, match=rf"{container_mib} MB container") as excinfo:
+            config_validation.validate_documents(
+                roomy, _models_doc(admitted + 1), {},
+                container_mib=container_mib)
+        assert f"container-derived limit is {admitted} models" in str(
+            excinfo.value)
+
+
+def test_the_shipped_document_admits_48_and_stagger_off_reaches_55():
     """S1-1: stagger is the effective owner at the shipped interval."""
     doc = _app_doc()
     bench = doc["testing"]["benchmark"]
@@ -382,43 +436,44 @@ def test_the_shipped_document_admits_48_and_stagger_off_reaches_91():
     stagger_off = copy.deepcopy(doc)
     stagger_off["testing"]["benchmark"]["stagger"] = False
     config_validation.validate_documents(
-        stagger_off, _models_doc(91), {}, container_mib=512)
+        stagger_off, _models_doc(55), {}, container_mib=512)
     with pytest.raises(ValueError, match=r"512 MB container"):
         config_validation.validate_documents(
-            stagger_off, _models_doc(92), {}, container_mib=512)
+            stagger_off, _models_doc(56), {}, container_mib=512)
     config_validation.validate_documents(
-        stagger_off, _models_doc(92), {}, container_mib=1024)
+        stagger_off, _models_doc(56), {}, container_mib=1024)
 
-    # With stagger enabled, 93 needs a longer benchmark interval; the cap then
-    # falls, so the container admits it again. The exact minimum is derived
-    # from the owner functions, not copied: 15,027 s -> cap 704 -> 93 models.
-    cache_mb = doc["metrics"]["cold_cache_mb"]
-    avail = ((CONTAINER_MIB - config_validation._HISTORY_BASELINE_MIB
-              - config_validation._HISTORY_MAX_CHART_MIB - cache_mb)
-             * config_validation._BYTES_PER_MB)
 
-    def _admits_93(interval: int) -> bool:
-        testing = copy.deepcopy(doc["testing"])
-        testing["benchmark"]["interval"] = interval
-        cap_at = _cap(doc["metrics"], testing)
-        return (93 * cap_at * config_validation._HISTORY_WORST_RECORD_BYTES
-                <= avail)
+def test_the_stagger_interval_recovers_at_most_three_models():
+    """The owner-derived interval mapping: 56/8,400, 57/16,200, 58/floor.
 
-    interval = next(
-        value for value in range(
-            93 * config_validation.STAGGER_SECONDS_PER_MODEL, 40_000)
-        if _admits_93(value)
-    )
-    assert interval == 15_027
-    assert not _admits_93(interval - 1)
-    longer = copy.deepcopy(doc)
-    longer["testing"]["benchmark"]["interval"] = interval
-    assert _cap(longer["metrics"], longer["testing"]) == 704
-    config_validation.validate_documents(
-        longer, _models_doc(93), {}, container_mib=512)
+    A longer benchmark interval lowers the cap, so a stagger-true fleet can
+    recover models the 7,200 s cap refuses. The minimum interval for each count
+    is derived by the same ``history_cap``/container owners, not copied; 58 is
+    the health-only floor (cap 691), and 59 stays refused at 512 MiB.
+    """
+    expected = {8_400: (56, 715), 16_200: (57, 703), 259_200: (58, 691)}
+    for interval, (models, cap_expected) in expected.items():
+        doc, cap, fits = _loadable_case(
+            "2d", 300, interval, True, 128, 512)
+        assert cap == cap_expected
+        assert fits == models
+        assert fits == config_validation._history_worst_model_limit(
+            _cap(doc["metrics"], doc["testing"]), 64, 512)
+        config_validation.validate_documents(
+            doc, _models_doc(fits), {}, container_mib=512)
+        with pytest.raises(ValueError, match=r"512 MB container"):
+            config_validation.validate_documents(
+                doc, _models_doc(fits + 1), {}, container_mib=512)
+
+    # 59 models cannot be admitted even at the health-only floor.
+    floor_doc, floor_cap, floor_fits = _loadable_case(
+        "2d", 300, 259_200, True, 128, 512)
+    assert floor_cap == 691
+    assert floor_fits == 58
     with pytest.raises(ValueError, match=r"512 MB container"):
         config_validation.validate_documents(
-            longer, _models_doc(94), {}, container_mib=512)
+            floor_doc, _models_doc(59), {}, container_mib=512)
 
 
 def _measure_import_baseline(tmp_path: Path) -> float:
@@ -521,17 +576,20 @@ def test_the_250k_chart_is_within_its_measured_owner(measured_chart):
 @memory_test
 def test_the_accepted_maximum_leaves_the_documented_chart_margin(
         tmp_path, measured_worst_shape, measured_chart):
-    """History estimate + baseline + cache + one max chart <= 512 MiB.
+    """History estimate + baseline + cache + chart + adoption fit 512 MiB.
 
     The measured record and chart terms from the fresh-child fixtures replace
     the owner constants on both sides: the arithmetic consumes evidence, while
-    the constants stay guarded by the two measurement tests above.
+    the constants stay guarded by the measurement tests above and the
+    fold+chart+adopt guard below.
     """
     doc = _app_doc()
     budget_mb = doc["metrics"]["recent_history_memory_budget_mb"]
     cap = _cap(doc["metrics"], doc["testing"])
     cache_mib = doc["metrics"]["cold_cache_mb"]
     fits = _accepted_models(budget_mb, cap, cache_mib, CONTAINER_MIB)
+    assert fits == config_validation.history_model_limit(
+        doc, container_mib=CONTAINER_MIB)
     baseline_mib = _measure_import_baseline(tmp_path)
     measured_record = ((measured_worst_shape["peak_mib"]
                         - measured_worst_shape["before_mib"]) * 2**20
@@ -539,21 +597,22 @@ def test_the_accepted_maximum_leaves_the_documented_chart_margin(
     measured_chart_mib = measured_chart["chart_delta_mib"]
 
     estimate_mib = measured_record * fits * cap / 2**20
-    total = baseline_mib + estimate_mib + cache_mib + measured_chart_mib
+    total = (baseline_mib + estimate_mib + cache_mib + measured_chart_mib
+             + config_validation._HISTORY_MAX_ADOPT_MIB)
     assert total <= CONTAINER_MIB, (
         f"accepted {fits} models at the measured {measured_record:.0f} B/record "
         f"and {measured_chart_mib:.1f} MiB chart: baseline {baseline_mib:.1f} + "
         f"history {estimate_mib:.1f} + cache {cache_mib} + chart "
-        f"{measured_chart_mib:.1f} = {total:.1f} MiB over the {CONTAINER_MIB} MiB "
-        "container"
+        f"{measured_chart_mib:.1f} + adopt "
+        f"{config_validation._HISTORY_MAX_ADOPT_MIB} = {total:.1f} MiB over "
+        f"the {CONTAINER_MIB} MiB container"
     )
-    # The owner's own worst-case arithmetic must also fit. Its record and chart
-    # terms are each >= the measurement above, so a constant mutated below the
-    # measured shape fails here too.
+    # The owner's own worst-case arithmetic must also fit. Its record, chart,
+    # adoption, baseline and cache terms are each >= the measurement above, so
+    # a constant mutated below the measured shape fails here too.
     worst_mib = (
-        baseline_mib
-        + fits * cap * config_validation._HISTORY_WORST_RECORD_BYTES / 2**20
-        + cache_mib + config_validation._HISTORY_MAX_CHART_MIB
+        fits * cap * config_validation._HISTORY_WORST_RECORD_BYTES / 2**20
+        + config_validation._history_reserved_mib(cache_mib)
     )
     assert worst_mib <= CONTAINER_MIB, (
         f"accepted {fits} models at {config_validation._HISTORY_WORST_RECORD_BYTES} B/record: "
@@ -726,8 +785,9 @@ def _seed_daily_chunks(path: Path, model: str, rows: int) -> None:
 # `metrics.purge_removed_models` defaults to false, so rows for models removed
 # from models.yaml stay durable. The history admission prices the registry, not
 # every retained key; loading those rows anyway bypassed the container bound
-# (measured 341 keys / 245,179 records / 432 MiB anonymous against a 91-model
-# admission) and could OOM-kill startup or a hot refill. The loader takes the
+# (measured 341 keys / 245,179 records / 432 MiB anonymous against the
+# round-31 91-model fixture; the current admission bound is 55 models) and
+# could OOM-kill startup or a hot refill. The loader takes the
 # served set at its boundary; the unfiltered discovery stays for reconcile.
 
 SCOPE_LIVE = 91
@@ -804,7 +864,7 @@ def test_the_refill_reads_only_the_cached_keys(fresh_db, monkeypatch):
 
 
 def _seed_scope(path: Path) -> list[str]:
-    """91 served + 250 removed models at the calibrated worst legal shape."""
+    """91 served fixture + 250 removed models at the calibrated worst shape."""
     config.reload_config()
     db.close()
     db.init(path)
@@ -839,7 +899,7 @@ def measured_scope(tmp_path_factory):
 @memory_test
 def test_the_startup_history_loader_is_bounded_by_the_served_registry(
         measured_scope):
-    """341 durable keys, 91 admitted: the scoped child must load only 91."""
+    """341 durable keys, 91 served fixture: the scoped child loads only 91."""
     path, registry = measured_scope
     result = _run_child("scope", path, registry=registry)
     document = _app_doc()
@@ -863,7 +923,7 @@ def test_the_startup_history_loader_is_bounded_by_the_served_registry(
 # `_apply_pragmas` requested 4 GiB of mmap and never read the effective value.
 # A build/filesystem that reports 0 moves the 128 MiB heap page cache into
 # anonymous memory (3,787 B/record observed at 93 x 720 vs the 2,928 owner),
-# so the 512 MiB / 91-model bound is no longer valid. The boot refuses instead
+# so the container bound is no longer valid. The boot refuses instead
 # of serving against a bound it cannot meet.
 
 
@@ -901,16 +961,19 @@ def test_boot_refuses_a_store_without_mmap(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="memory-mapped I/O"):
         db.init(tmp_path / "no-mmap.db")
 
-# ── Round-34 S1-4: the fold's write-executor arena is its own term ──────────
+# ── Round-34 S1-4 / round-35 S1: fold, chart, and adoption are measured ─────
 #
 # The fold takes the heavy owner for time but runs on the db-owned write
 # executor, so its allocator arena survives beside the model-read worker's
-# chart arena. The 91-model accepted layout plus the project's 250k chart
-# owner and one legal 20k fold is the measured case that must stay inside the
-# unchanged 512 MiB capacity; the fold's own delta is priced and guarded by
-# ``_HISTORY_MAX_FOLD_MIB``.
+# chart arena. Round 34 measured the fold+chart shape; round 35 adds the legal
+# 20k hot-add adoption, which the admission owner now prices. The admitted
+# 55-model layout (52 history + chart + fold + one retained adopt model) plus
+# the project's 250k chart owner, one legal 20k fold, and the primed 64 MiB
+# cache is the case that must stay inside the 512 MiB container; the fold's
+# own delta stays priced and guarded by ``_HISTORY_MAX_FOLD_MIB``.
 
 FOLD_MODEL = "P::slotcold"
+ADOPT_MODEL = "P::adoptcold"
 FOLD_ROWS = 20_000
 FOLD_CHILD = Path(__file__).with_name("_round34_fold_child.py")
 
@@ -919,13 +982,26 @@ def _cap_period() -> int:
     return int(st.c.cold_chunk_period_seconds)
 
 
-def _seed_fold_layout(path: Path) -> None:
-    """89 worst-shape history models + the 250k chart + one foldable period."""
+def _admitted_models() -> int:
+    """The admission owner's 512 MiB count for the shipped cap/cache."""
+    return config_validation.history_model_limit(
+        _app_doc(), container_mib=CONTAINER_MIB)
+
+
+def _seed_fold_layout(path: Path, *, history_models: int = 89,
+                      with_adopt: bool = False) -> None:
+    """Worst-shape history models + the 250k chart + one foldable period.
+
+    ``history_models`` and ``with_adopt`` let the caller build the admitted
+    layout from the admission owner: 52 history + chart + fold + one retained
+    20k cold adoption model = the 55-model worst case. The retained adopt model
+    is excluded from the served set by the child and hot-added during the
+    measured workload.
+    """
     from backend import cold_db, coldstore, db
 
-    # 89 served history models and the 250k-row chart: the project's accepted
-    # layouts, built with the measured fixture's exact timestamps, key shape,
-    # and insertion order so the btree page cache matches that measurement. A
+    # The measured fixture's exact timestamps, key shape, and insertion order
+    # keep the btree page cache comparable to the accepted measurement. A
     # longer-key or denser insertion order keeps the same admission charge but
     # retains more file-backed pages (reported as a residual).
     _seed_daily_chunks(path, CHART_MODEL, CHART_ROWS)
@@ -936,7 +1012,7 @@ def _seed_fold_layout(path: Path) -> None:
     now = float(int(time.time() // 300) * 300)
     old = float(int((now - 40 * DAY) // DAY) * DAY)
     with db._write_lock, db._write_transaction():
-        for model in range(89):
+        for model in range(history_models):
             key = f"P::hist-{model:03d}"
             for index in range(WORST_ROWS):
                 record = _record(index, model, WORST_ROWS, now,
@@ -961,9 +1037,9 @@ def _seed_fold_layout(path: Path) -> None:
         db.commit()
         # Build the fold source as one production-encoded chunk, then convert
         # it back to raw rows exactly like the project's measured foldbig
-        # fixture. The delete/reinsert layout is what the 505.5 MiB
-        # same-database measurement used; inserting the rows directly leaves
-        # a denser btree whose file-backed pages measure several MiB higher.
+        # fixture. The delete/reinsert layout is what the same-database
+        # measurement used; inserting the rows directly leaves a denser btree
+        # whose file-backed pages measure several MiB higher.
         batch = []
         for index in range(FOLD_ROWS):
             record = _record(index, 0, FOLD_ROWS, now, all_benchmark=True)
@@ -1003,6 +1079,63 @@ def _seed_fold_layout(path: Path) -> None:
             "total_success": 20_720, "write_seq": 920_720,
         })
         db.commit()
+        if with_adopt:
+            _seed_adopt_layout(db, coldstore, columns, now, old)
+    finally:
+        db.close()
+
+
+def _seed_adopt_layout(db, coldstore, columns, now: float,
+                       old: float) -> None:
+    """One retained 20k cold benchmark chunk + recent health for the hot add."""
+    health = []
+    for index in range(720):
+        record = _record(index, 0, 720, now, all_benchmark=True,
+                         worst=True)
+        record["model_key"] = ADOPT_MODEL
+        record["test_type"] = "health"
+        record["ts_epoch"] = now - (720 - index) * 220.0
+        health.append(record)
+    batch = []
+    for index in range(FOLD_ROWS):
+        record = _record(index, 0, FOLD_ROWS, now, all_benchmark=True)
+        record["error"] = "x" * 512
+        record["request_id"] = "r" * 256
+        record["model_key"] = ADOPT_MODEL
+        record["ts_epoch"] = old + 10 + index * 4.0
+        record["id"] = 600_000 + index + 1
+        batch.append(record)
+    chunk = coldstore.encode_rows(
+        batch, ADOPT_MODEL, "benchmark", columns=columns, codec="zlib",
+        level=1)
+    chunk["period_start"] = old
+    chunk["period_seconds"] = _cap_period()
+    with db._write_lock, db._write_transaction():
+        for record in health:
+            db.insert_result(ADOPT_MODEL, db._normalized_record(record))
+        db._write_conn.execute(coldstore._INSERT_SQL,
+                               coldstore._insert_params(chunk))
+    db.commit()
+
+
+def _add_adopt_state(path: Path) -> None:
+    """Make a copy state-present: the adopt model has a durable state row."""
+    from backend import db
+
+    config.reload_config()
+    db.close()
+    db.init(path)
+    try:
+        with db._ReadConn() as conn:
+            period = conn.execute(
+                "SELECT MIN(period_start) FROM cold_chunks "
+                "WHERE model_key = ?", (ADOPT_MODEL,)).fetchone()[0]
+        db.upsert_model_state(ADOPT_MODEL, {
+            "status": "online", "first_ts_epoch": period,
+            "last_result_id": 620_000, "total_tests": 20_720,
+            "total_success": 20_720, "write_seq": 620_000,
+        })
+        db.commit()
     finally:
         db.close()
 
@@ -1010,7 +1143,9 @@ def _seed_fold_layout(path: Path) -> None:
 @pytest.fixture(scope="module")
 def measured_fold_layout(tmp_path_factory):
     path = tmp_path_factory.mktemp("foldguard") / "layout.db"
-    _seed_fold_layout(path)
+    admitted = _admitted_models()
+    assert admitted == 55, admitted
+    _seed_fold_layout(path, history_models=admitted - 3, with_adopt=True)
     return path
 
 
@@ -1038,6 +1173,7 @@ def test_the_legal_20k_fold_arena_is_within_its_measured_owner(
     path = tmp_path / "fold-only.db"
     shutil.copyfile(measured_fold_layout, path)
     result = _run_fold_child("fold", path)
+    assert result["served_before"] == _admitted_models() - 1, result
     assert result["fold"]["chunks"] == 1, result
     assert result["fold"]["rows"] == FOLD_ROWS, result
     assert result["fold_delta_hwm_mib"] <= config_validation._HISTORY_MAX_FOLD_MIB, (
@@ -1047,18 +1183,79 @@ def test_the_legal_20k_fold_arena_is_within_its_measured_owner(
 
 
 @memory_test
-def test_the_legal_91_fold_and_250k_chart_stay_under_512(
+def test_the_admitted_fold_and_250k_chart_stay_under_512(
         measured_fold_layout, tmp_path):
-    """The measured legal same-DB worst case holds the unchanged capacity."""
+    """The fold+chart control measures the pre-adoption admitted layout."""
+    admitted = _admitted_models()
+    assert admitted == 55, admitted
     path = tmp_path / "fold-chart.db"
     shutil.copyfile(measured_fold_layout, path)
     result = _run_fold_child("both", path)
-    assert result["served"] == 91, result
+    assert result["served_before"] == admitted - 1, result
+    assert result["served_after"] == admitted - 1, result
     assert result["fold"]["chunks"] == 1, result
     assert result["fold"]["rows"] == FOLD_ROWS, result
     assert result["chart"] == 200, result
     assert result["peak_hwm_mib"] <= CONTAINER_MIB, (
-        f"91 served models + one legal 20k fold + the 250k chart peaked at "
+        f"{admitted - 1} served fixed-layout models + one legal 20k fold + "
+        f"the 250k chart peaked at {result['peak_hwm_mib']:.1f} MiB, over the "
+        f"{CONTAINER_MIB} MiB container")
+
+
+@memory_test
+def test_the_admitted_fold_chart_adopt_stays_under_512(
+        measured_fold_layout, tmp_path):
+    """Three state-less legal worst cases: fold + chart + 20k hot add.
+
+    The served count comes from the admission owner, not a copied 55: the
+    fixture seeds ``admitted - 3`` history models so chart + fold + the
+    retained adopt model complete the admitted registry. The cache is primed
+    to the contract's 64 MiB, the adoption is the production hot-add path, and
+    the exact state-less repair is awaited before the VmHWM read.
+    """
+    admitted = _admitted_models()
+    assert admitted == 55, admitted
+    peaks = []
+    for run in range(3):
+        path = tmp_path / f"fold-chart-adopt-{run}.db"
+        shutil.copyfile(measured_fold_layout, path)
+        result = _run_fold_child("fold-chart-adopt", path)
+        assert result["served_before"] == admitted - 1, result
+        assert result["served_after"] == admitted, result
+        assert result["fold"]["chunks"] == 1, result
+        assert result["fold"]["rows"] == FOLD_ROWS, result
+        assert result["chart"] == 200, result
+        assert result["adopt"]["ok"] is True, result
+        assert result["adopt"]["total_tests"] == 20_720, result
+        assert result["adopt"]["pending_repair"] is False, result
+        assert result["cache_before"] == result["cache_after"] == [
+            64, 64 * 2**20], result
+        assert result["peak_hwm_mib"] <= CONTAINER_MIB, (
+            f"run {run}: {admitted} served models + one legal 20k fold + the "
+            f"250k chart + the 20k hot add peaked at "
+            f"{result['peak_hwm_mib']:.1f} MiB, over the {CONTAINER_MIB} MiB "
+            "container; the adoption reserve no longer covers the legal shape")
+        peaks.append(result["peak_hwm_mib"])
+    assert len(peaks) == 3, peaks
+
+
+@memory_test
+def test_the_admitted_state_present_adopt_stays_under_512(
+        measured_fold_layout, tmp_path):
+    """The state-present control adopts its durable counters without repair."""
+    admitted = _admitted_models()
+    path = tmp_path / "fold-chart-adopt-state.db"
+    shutil.copyfile(measured_fold_layout, path)
+    _add_adopt_state(path)
+    result = _run_fold_child("fold-chart-adopt", path)
+    assert result["served_before"] == admitted - 1, result
+    assert result["served_after"] == admitted, result
+    assert result["adopt"]["ok"] is True, result
+    assert result["adopt"]["pending_repair"] in (False, None), result
+    assert result["adopt"]["write_seq"] == 620_000, result
+    assert result["cache_before"] == result["cache_after"] == [
+        64, 64 * 2**20], result
+    assert result["peak_hwm_mib"] <= CONTAINER_MIB, (
+        f"the state-present adoption at {admitted} served models peaked at "
         f"{result['peak_hwm_mib']:.1f} MiB, over the {CONTAINER_MIB} MiB "
-        "container; the accepted capacity cannot be held without an admission "
-        "cut")
+        "container")

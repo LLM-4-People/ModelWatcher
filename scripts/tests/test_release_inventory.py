@@ -10,6 +10,9 @@ registry contract itself remains in ``test_release_upgrade_notes.py``.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
+import conftest
 from _release_inventory import _browser_using_modules
 
 _CONFTEST_BROWSER_FIXTURE = """\
@@ -194,3 +197,188 @@ def test_a_conftest_import_without_a_browser_request_is_static(tmp_path):
     (tmp_path / "test_static.py").write_text(
         _STATIC_CONFTEST_SUITE, encoding="utf-8")
     assert _browser_using_modules(tmp_path) == {}
+
+
+# --- S8-R35-1: pytest's registered fixture shapes ---------------------------
+#
+# Each shape is legal pytest: the suite runs, the browser fixture skips where
+# Playwright is absent, and the release hook stays green unless the inventory
+# resolves the name pytest actually registers.
+
+_CONFTEST_ALIAS_RELAY = """\
+from _fixture_helpers import helper_page as hp
+"""
+
+_CONFTEST_ALIAS_CONFTEST = """\
+from _relay import hp  # noqa: F401
+"""
+
+_CONFTEST_ALIAS_SUITE = """\
+def test_a_conftest_alias_chain_case(hp):
+    assert hp is not None
+"""
+
+_CONFTEST_NAMED_FIXTURE = """\
+import pytest
+
+
+@pytest.fixture(name="remote_page")
+def _make(browser):
+    return browser
+"""
+
+_CONFTEST_NAMED_SUITE = """\
+def test_a_conftest_registered_name_case(remote_page):
+    assert remote_page is not None
+"""
+
+_CONFTEST_DYNAMIC_FIXTURE = """\
+import pytest
+
+
+@pytest.fixture
+def remote(request):
+    return request.getfixturevalue("browser")
+"""
+
+_CONFTEST_DYNAMIC_SUITE = """\
+def test_a_conftest_getfixturevalue_case(remote):
+    assert remote is not None
+"""
+
+_MODULE_NAMED_FIXTURE_SUITE = """\
+import pytest
+
+
+@pytest.fixture(name="proxy")
+def _proxy(browser):
+    return browser
+
+
+def test_a_module_registered_name_case(proxy):
+    assert proxy is not None
+"""
+
+_IMPORTED_DECORATOR_HELPER = """\
+from pytest import fixture
+
+
+@fixture
+def deco_page(browser):
+    return browser
+"""
+
+_IMPORTED_DECORATOR_SUITE = """\
+from _fixture_helpers import deco_page
+
+
+def test_an_imported_fixture_decorator_case(deco_page):
+    assert deco_page is not None
+"""
+
+_SUBDIR_CONFTEST_SKIP = """\
+import pytest
+
+pytest.importorskip("playwright.sync_api")
+"""
+
+_SUBDIR_CONFTEST_STATIC_SUITE = """\
+def test_a_static_contract_under_a_skipping_conftest():
+    assert True
+"""
+
+_SIBLING_STATIC_SUITE = """\
+def test_a_sibling_outside_the_skipping_subtree():
+    assert True
+"""
+
+_SUFFIX_BROWSER_SUITE = """\
+def test_a_suffix_named_browser_case(browser):
+    assert browser is not None
+"""
+
+
+def _assert_registry_rejects(directory: Path, stem: str) -> None:
+    """The rendered registry fails by name for an unregistered module."""
+    found = _browser_using_modules(directory)
+    assert sorted(found) == [stem]
+    unregistered = sorted(
+        set(found)
+        - conftest.RELEASE_REQUIRED_RENDERED_MODULES
+        - conftest.RELEASE_EXEMPT_RENDERED_MODULES.keys()
+    )
+    assert unregistered == [stem], (
+        f"{stem} would pass the release registry instead of failing by name")
+
+
+def test_the_inventory_follows_a_conftest_alias_chain(tmp_path):
+    (tmp_path / "_fixture_helpers.py").write_text(
+        _HELPER_FIXTURE_MODULE, encoding="utf-8")
+    (tmp_path / "_relay.py").write_text(
+        _CONFTEST_ALIAS_RELAY, encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        _CONFTEST_ALIAS_CONFTEST, encoding="utf-8")
+    (tmp_path / "test_hidden_alias_chain.py").write_text(
+        _CONFTEST_ALIAS_SUITE, encoding="utf-8")
+    _assert_registry_rejects(tmp_path, "test_hidden_alias_chain")
+
+
+def test_the_inventory_follows_a_conftest_registered_name(tmp_path):
+    (tmp_path / "conftest.py").write_text(
+        _CONFTEST_NAMED_FIXTURE, encoding="utf-8")
+    (tmp_path / "test_hidden_name_kwarg.py").write_text(
+        _CONFTEST_NAMED_SUITE, encoding="utf-8")
+    _assert_registry_rejects(tmp_path, "test_hidden_name_kwarg")
+
+
+def test_the_inventory_follows_a_conftest_getfixturevalue(tmp_path):
+    (tmp_path / "conftest.py").write_text(
+        _CONFTEST_DYNAMIC_FIXTURE, encoding="utf-8")
+    (tmp_path / "test_hidden_getfixturevalue.py").write_text(
+        _CONFTEST_DYNAMIC_SUITE, encoding="utf-8")
+    _assert_registry_rejects(tmp_path, "test_hidden_getfixturevalue")
+
+
+def test_the_inventory_follows_a_module_registered_name(tmp_path):
+    (tmp_path / "test_hidden_local_name_kwarg.py").write_text(
+        _MODULE_NAMED_FIXTURE_SUITE, encoding="utf-8")
+    _assert_registry_rejects(tmp_path, "test_hidden_local_name_kwarg")
+
+
+def test_the_inventory_follows_an_imported_fixture_decorator(tmp_path):
+    (tmp_path / "_fixture_helpers.py").write_text(
+        _IMPORTED_DECORATOR_HELPER, encoding="utf-8")
+    (tmp_path / "test_hidden_imported_decorator.py").write_text(
+        _IMPORTED_DECORATOR_SUITE, encoding="utf-8")
+    _assert_registry_rejects(tmp_path, "test_hidden_imported_decorator")
+
+
+def test_the_inventory_follows_a_subdirectory_conftest_skip(tmp_path):
+    """A subdirectory conftest's ``importorskip`` skips its whole subtree."""
+    nested = tmp_path / "sub"
+    nested.mkdir()
+    (nested / "conftest.py").write_text(
+        _SUBDIR_CONFTEST_SKIP, encoding="utf-8")
+    (nested / "test_static.py").write_text(
+        _SUBDIR_CONFTEST_STATIC_SUITE, encoding="utf-8")
+    (tmp_path / "test_sibling.py").write_text(
+        _SIBLING_STATIC_SUITE, encoding="utf-8")
+    _assert_registry_rejects(tmp_path, "test_static")
+
+
+def test_the_inventory_sees_a_suffix_named_nested_browser_suite(tmp_path):
+    """pytest collects ``*_test.py`` recursively; the inventory must too."""
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "round35_suffix_test.py").write_text(
+        _SUFFIX_BROWSER_SUITE, encoding="utf-8")
+    _assert_registry_rejects(tmp_path, "round35_suffix_test")
+
+
+def test_an_unregistered_suffix_browser_suite_fails_the_registry(tmp_path):
+    """The registry contract fails by name, exactly as it does for a prefix."""
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "round35_suffix_test.py").write_text(
+        _SUFFIX_BROWSER_SUITE, encoding="utf-8")
+    _assert_registry_rejects(tmp_path, "round35_suffix_test")
