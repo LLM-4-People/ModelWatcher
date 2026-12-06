@@ -1,7 +1,7 @@
 # Human-editable source of compatible ranges. The Docker image installs only
 # requirements.lock (the hashed resolution of this file); regenerate it after
 # any change here with: python3 scripts/util/regen_requirements_lock.py
-fastapi>=0.165.0,<1
+fastapi>=0.165.1,<1
 # Imported directly by backend/schemas.py for the request-body models; FastAPI
 # only guarantees it transitively, so declare the contract we rely on.
 pydantic>=2.14.4,<3
@@ -21,6 +21,6 @@ pywebpush>=2.5.0,<3
 # Imported directly by backend/push_service.py for VAPID key handling; pywebpush
 # only guarantees it transitively, so declare the contract we rely on.
 py-vapid>=1.9.6,<2
-cryptography>=50.0.2,<51
+cryptography>=51.0.0,<52
 Pillow>=13.0.0,<14
 tiktoken>=0.14.0,<1
