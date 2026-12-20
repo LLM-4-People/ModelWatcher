@@ -1,11 +1,11 @@
 # Human-editable source of compatible ranges. The Docker image installs only
 # requirements.lock (the hashed resolution of this file); regenerate it after
 # any change here with: python3 scripts/util/regen_requirements_lock.py
-fastapi>=0.165.0,<1
+fastapi>=0.168.3,<1
 # Imported directly by backend/schemas.py for the request-body models; FastAPI
 # only guarantees it transitively, so declare the contract we rely on.
 pydantic>=2.14.4,<3
-uvicorn[standard]>=0.55.0,<1
+uvicorn[standard]>=0.58.0,<1
 # Imported directly by backend/main.py (middleware, static files) and
 # backend/routes.py (Response). FastAPI pins it, so keep the range compatible
 # rather than exact; the direct import is what we declare here.
@@ -14,13 +14,13 @@ starlette>=1.10.0,<2
 # already pulls it on Linux, and the marker mirrors uvicorn's own.
 uvloop>=0.19,<1; sys_platform != "win32"
 httpx>=0.29.0,<1
-pyyaml>=6.0.4,<7
+pyyaml>=6.0.5,<7
 watchfiles>=1.3.0,<2
 orjson>=3.13.0,<4
 pywebpush>=2.5.0,<3
 # Imported directly by backend/push_service.py for VAPID key handling; pywebpush
 # only guarantees it transitively, so declare the contract we rely on.
 py-vapid>=1.9.6,<2
-cryptography>=50.0.2,<51
+cryptography>=51.0.1,<52
 Pillow>=13.0.0,<14
 tiktoken>=0.14.0,<1
